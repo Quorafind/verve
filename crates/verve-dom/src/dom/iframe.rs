@@ -9,6 +9,9 @@ use super::{Dom, Namespace, NodeId};
 pub(super) struct Iframes {
     docs: HashMap<NodeId, NodeId>,
     hosts: HashMap<NodeId, NodeId>,
+    /// The frames whose `src` or `srcdoc` changed since the bindings last looked: each is to
+    /// be given the document they now name.
+    navigations: Vec<NodeId>,
 }
 
 impl Iframes {
@@ -70,11 +73,11 @@ impl Dom {
     /// Returns (creating on demand) the initial `about:blank` subdocument of a connected blank
     /// `<iframe>`. Returns `None` for disconnected frames or frames pointing at another URL.
     pub fn ensure_iframe_document(&mut self, iframe: NodeId) -> Option<NodeId> {
-        if !self.is_blank_iframe(iframe) {
-            return None;
-        }
         if let Some(doc) = self.iframes.doc_of_host(iframe) {
             return Some(doc);
+        }
+        if !self.is_blank_iframe(iframe) {
+            return None;
         }
         let (doc, html, _, _) = self.create_html_document();
         self.roots.remove(&doc);
@@ -85,6 +88,40 @@ impl Dom {
         self.mark(doc);
         self.mark(html);
         Some(doc)
+    }
+
+    /// Whether `id` is an HTML `<iframe>` in the document.
+    pub fn is_connected_iframe(&self, id: NodeId) -> bool {
+        self.get(id)
+            .is_some_and(|n| n.namespace == Namespace::Html && n.tag() == Some("iframe"))
+            && self.is_connected(id)
+    }
+
+    /// `iframe`'s `src` or `srcdoc` changed: what it shows is to be read again.
+    pub(crate) fn note_iframe_navigation(&mut self, iframe: NodeId) {
+        if self.is_connected_iframe(iframe) && !self.iframes.navigations.contains(&iframe) {
+            self.iframes.navigations.push(iframe);
+        }
+    }
+
+    /// The frames to read again, as [`Dom::note_iframe_navigation`] noted them.
+    pub(crate) fn take_iframe_navigations(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.iframes.navigations)
+    }
+
+    /// Puts in `iframe` a new same-origin document read from `markup` (its `srcdoc`, or a
+    /// `blob:` URL's text), in place of what it had.
+    pub fn load_iframe_document(&mut self, iframe: NodeId, markup: &str) -> NodeId {
+        self.detach_iframe_document(iframe);
+        let (doc, ..) = self.create_html_document();
+        self.roots.remove(&doc);
+        self.iframes.docs.insert(iframe, doc);
+        self.iframes.hosts.insert(doc, iframe);
+        self.set_connected(doc, true);
+        crate::html::parse_document(self, doc, markup);
+        self.mark(iframe);
+        self.mark(doc);
+        doc
     }
 
     /// Detaches any hosted subdocument from `iframe` so it is disconnected and eligible for

@@ -1237,3 +1237,18 @@ fn a_picture_a_style_names_is_fetched_even_when_the_embedder_asked_for_requests_
             .contains_key("app://page/m.svg")
     );
 }
+
+#[test]
+fn an_empty_script_the_parser_made_runs_when_it_is_given_text() {
+    let html = format!(
+        "{LOG}<script id=none></script><script id=blank> </script>\
+         <script for=window event=onclick>__log.push('click')</script>\
+         <script for=' WINDOW ' event='onload()'>__log.push('load')</script>\
+         <script>\
+         for (const id of ['none', 'blank']) \
+           document.getElementById(id).appendChild(document.createTextNode(`__log.push('${{id}}')`));\
+         </script>"
+    );
+    let mut page = loaded(&[], &html);
+    assert_eq!(page.log(), ["load", "none"]);
+}

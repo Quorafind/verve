@@ -23,6 +23,7 @@ mod edit;
 mod fields;
 mod ids;
 mod iframe;
+mod iterators;
 pub(crate) mod marks;
 mod mutation;
 mod names;
@@ -39,6 +40,8 @@ pub(crate) use ids::pseudo_place;
 pub use ids::{DEFAULT_MAX_NODES, is_pseudo_node, pseudo_node};
 use ids::{INDEX_MASK, MAX_GENERATION, Slot, join, split};
 use iframe::Iframes;
+pub use iterators::IteratorPoint;
+use iterators::Iterators;
 pub(crate) use mutation::AttrChange;
 pub use mutation::Mutation;
 pub use names::{camel_name, css_name, parse_style};
@@ -127,6 +130,8 @@ pub struct Dom {
     partitions: HashSet<NodeId>,
     /// The live ranges and the selection: see `ranges.rs`.
     pub(crate) ranges: Ranges,
+    /// The live `NodeIterator`s: see `iterators.rs`.
+    iterators: Iterators,
     /// `document.designMode = "on"`: the whole document is editable.
     pub design_mode: bool,
     /// Every `<style>` element made: the ones in the document are stylesheets.
@@ -210,6 +215,7 @@ impl Dom {
             pinned: HashSet::new(),
             partitions: HashSet::new(),
             ranges: Ranges::default(),
+            iterators: Iterators::default(),
             design_mode: false,
             styles: HashSet::new(),
             shadows: Shadows::default(),
@@ -247,7 +253,7 @@ impl Dom {
         (document, html, head, body)
     }
 
-    fn fill_html_document(&mut self, document: NodeId) -> (NodeId, NodeId, NodeId) {
+    pub(crate) fn fill_html_document(&mut self, document: NodeId) -> (NodeId, NodeId, NodeId) {
         let html = self.create_element("html");
         let head = self.create_element("head");
         let body = self.create_element("body");
@@ -909,6 +915,7 @@ impl Dom {
             (None, None)
         };
         self.ranges_removing(id, parent, at);
+        self.iterators_removing(id);
         if let Some(node) = self.node_mut(parent) {
             node.children_mut().remove(at);
         }
@@ -928,7 +935,7 @@ impl Dom {
     pub(crate) fn detach_many(&mut self, ids: &[NodeId]) {
         let selected: HashSet<NodeId> = ids.iter().copied().collect();
         let parents: HashSet<NodeId> = ids.iter().filter_map(|id| self.parent(*id)).collect();
-        if !self.ranges_unaffected(&selected, &parents) {
+        if !self.ranges_unaffected(&selected, &parents) || self.iterators_live() {
             ids.iter().for_each(|id| self.detach(*id));
             return;
         }
@@ -1082,6 +1089,9 @@ impl Dom {
         let nodes = if matches!(self.get(child).map(|n| &n.kind), Some(NodeKind::Fragment)) {
             // A fragment gives up all its children at once, heard as one change of each list.
             self.ranges_emptying(child);
+            for node in self.children(child).to_vec() {
+                self.iterators_removing(node);
+            }
             let moved = match self.node_mut(child) {
                 Some(fragment) => fragment.children_mut().take_vec(),
                 None => Vec::new(),
@@ -1165,6 +1175,13 @@ impl Dom {
 
     /// Takes every child out of `id`, recording each removal in document order.
     pub fn empty(&mut self, id: NodeId) {
+        if self.iterators_live() {
+            // Each child leaves in turn, so each iterator moves as it would for one at a time.
+            while let Some(&first) = self.children(id).first() {
+                self.detach(first);
+            }
+            return;
+        }
         let children = match self.node_mut(id) {
             Some(node) if !node.children().is_empty() => node.children_mut().take_vec(),
             _ => return,

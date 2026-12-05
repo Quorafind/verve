@@ -264,6 +264,9 @@ pub struct State {
     /// Blank `<iframe>` elements awaiting their initial `about:blank` `load` event.
     pub pending_iframe_loads: Vec<NodeId>,
     pub iframe_load_queued: bool,
+    /// The documents other than the window's a script has opened (`document.open()`) and not
+    /// closed, each with the parser that reads what is written to it.
+    pub open_documents: HashMap<NodeId, crate::html::StreamParser>,
     pub fullscreen: Option<NodeId>,
     pub fonts: Fonts,
     /// Whether the window is out of sight (minimized, hidden): `document.hidden`.
@@ -401,6 +404,7 @@ impl State {
             iframe_windows: HashMap::new(),
             pending_iframe_loads: Vec::new(),
             iframe_load_queued: false,
+            open_documents: HashMap::new(),
             fullscreen: None,
             fonts: Default::default(),
             hidden: false,
@@ -886,6 +890,7 @@ impl State {
             .retain(|t, f| !gone.contains(t) && !gone.contains(f));
         self.iframe_windows.retain(|doc, _| !gone.contains(doc));
         self.pending_iframe_loads.retain(|id| !gone.contains(id));
+        self.open_documents.retain(|doc, _| !gone.contains(doc));
         if self.fullscreen.is_some_and(|id| gone.contains(&id)) {
             self.fullscreen = None;
         }

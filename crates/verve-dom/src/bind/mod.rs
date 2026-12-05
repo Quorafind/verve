@@ -26,6 +26,7 @@ mod geometry;
 pub mod iframe;
 pub mod live;
 pub mod mse;
+mod named;
 pub mod navigation;
 pub mod node;
 mod node_subtypes;
@@ -446,4 +447,82 @@ pub fn dictionary(context: &mut Context, pairs: &[(&str, JsValue)]) -> JsResult<
         object.set(JsString::from(*key), value.clone(), false, context)?;
     }
     Ok(object)
+}
+
+/// WebIDL constants of interfaces that have no installer of their own to put them on.
+const CONSTANTS: &[(&str, &[(&str, i32)])] = &[
+    (
+        "Range",
+        &[
+            ("START_TO_START", 0),
+            ("START_TO_END", 1),
+            ("END_TO_END", 2),
+            ("END_TO_START", 3),
+        ],
+    ),
+    (
+        "CSSRule",
+        &[
+            ("STYLE_RULE", 1),
+            ("CHARSET_RULE", 2),
+            ("IMPORT_RULE", 3),
+            ("MEDIA_RULE", 4),
+            ("FONT_FACE_RULE", 5),
+            ("PAGE_RULE", 6),
+            ("KEYFRAMES_RULE", 7),
+            ("KEYFRAME_RULE", 8),
+            ("MARGIN_RULE", 9),
+            ("NAMESPACE_RULE", 10),
+            ("COUNTER_STYLE_RULE", 11),
+            ("SUPPORTS_RULE", 12),
+            ("FONT_FEATURE_VALUES_RULE", 14),
+        ],
+    ),
+    (
+        "KeyboardEvent",
+        &[
+            ("DOM_KEY_LOCATION_STANDARD", 0),
+            ("DOM_KEY_LOCATION_LEFT", 1),
+            ("DOM_KEY_LOCATION_RIGHT", 2),
+            ("DOM_KEY_LOCATION_NUMPAD", 3),
+        ],
+    ),
+    (
+        "HTMLMediaElement",
+        &[
+            ("NETWORK_EMPTY", 0),
+            ("NETWORK_IDLE", 1),
+            ("NETWORK_LOADING", 2),
+            ("NETWORK_NO_SOURCE", 3),
+            ("HAVE_NOTHING", 0),
+            ("HAVE_METADATA", 1),
+            ("HAVE_CURRENT_DATA", 2),
+            ("HAVE_FUTURE_DATA", 3),
+            ("HAVE_ENOUGH_DATA", 4),
+        ],
+    ),
+];
+
+/// Puts each interface's constants on its interface object and its prototype, read-only and
+/// enumerable, as WebIDL does: `Range.START_TO_END` and `range.START_TO_END` alike.
+pub(crate) fn install_constants(context: &mut Context) -> JsResult<()> {
+    for (class, constants) in CONSTANTS {
+        let Some((interface, prototype)) = crate::state::class_of(context, class) else {
+            continue;
+        };
+        for (name, value) in *constants {
+            for target in [&interface, &prototype] {
+                target.define_property_or_throw(
+                    JsString::from(*name),
+                    PropertyDescriptor::builder()
+                        .value(*value)
+                        .writable(false)
+                        .enumerable(true)
+                        .configurable(false),
+                    context,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }

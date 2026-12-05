@@ -30,27 +30,80 @@ struct Prepared {
     defer: bool,
 }
 
-/// The kind of script `type` names, `None` for those that are data blocks (and classic
-/// `nomodule` ones, since modules are supported).
+/// The kind of script `type` (or the old `language`) names, as HTML's "prepare the script
+/// element" reads them; `None` for those that are data blocks, and for classic `nomodule` ones,
+/// since modules are supported.
 fn kind_of(state: &State, node: NodeId) -> Option<Kind> {
-    let kind = state.dom.get_attr(node, "type").unwrap_or_default();
     let classic = state.dom.get_attr(node, "nomodule").is_none();
-    match kind.trim().to_ascii_lowercase().as_str() {
-        ""
-        | "text/javascript"
-        | "application/javascript"
-        | "text/ecmascript"
-        | "application/ecmascript"
-        | "application/x-javascript"
-        | "text/x-javascript"
-        | "text/jscript"
-        | "text/livescript"
-        | "text/x-ecmascript" => classic.then_some(Kind::Classic),
-        "module" => Some(Kind::Module),
-        "importmap" => Some(Kind::ImportMap),
-        _ => None,
+    let kind = script_type(
+        state.dom.get_attr(node, "type").as_deref(),
+        state.dom.get_attr(node, "language").as_deref(),
+    );
+    if JAVASCRIPT_TYPES
+        .iter()
+        .any(|known| kind.eq_ignore_ascii_case(known))
+    {
+        let for_onload = for_window_onload(
+            state.dom.get_attr(node, "for").as_deref(),
+            state.dom.get_attr(node, "event").as_deref(),
+        );
+        return (classic && for_onload).then_some(Kind::Classic);
+    }
+    if kind.eq_ignore_ascii_case("module") {
+        Some(Kind::Module)
+    } else if kind.eq_ignore_ascii_case("importmap") {
+        Some(Kind::ImportMap)
+    } else {
+        None
     }
 }
+
+/// Whether a classic script's old `for` and `event` let it run: only one for the window's load,
+/// when it has both.
+fn for_window_onload(target: Option<&str>, event: Option<&str>) -> bool {
+    let (Some(target), Some(event)) = (target, event) else {
+        return true;
+    };
+    let trim = |text: &str| {
+        text.trim_matches(['\t', '\n', '\x0c', '\r', ' '])
+            .to_owned()
+    };
+    let event = trim(event);
+    trim(target).eq_ignore_ascii_case("window")
+        && (event.eq_ignore_ascii_case("onload") || event.eq_ignore_ascii_case("onload()"))
+}
+
+/// The type a script's `type` and `language` give it: JavaScript when both say nothing, `type`
+/// without the ASCII white space around it, or else `text/` and the language.
+fn script_type(kind: Option<&str>, language: Option<&str>) -> String {
+    match (kind, language) {
+        (Some(""), _) | (None, Some("") | None) => "text/javascript".to_owned(),
+        (Some(kind), _) => kind
+            .trim_matches(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' '))
+            .to_owned(),
+        (None, Some(language)) => format!("text/{language}"),
+    }
+}
+
+/// The JavaScript MIME types, which a classic script's type must be, whole, in any case.
+const JAVASCRIPT_TYPES: &[&str] = &[
+    "application/ecmascript",
+    "application/javascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "text/javascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+];
 
 fn read(state: &State, node: NodeId) -> Option<Prepared> {
     let kind = kind_of(state, node)?;
@@ -72,9 +125,20 @@ fn read(state: &State, node: NodeId) -> Option<Prepared> {
     })
 }
 
-/// A `<script>` the parser has just completed.
+/// A `<script>` the parser has just completed. One with nothing to run (no `src`, no text) or
+/// of no script type is not started after all, as HTML's "prepare the script element" returns
+/// before it marks it: text or a type given later make it run.
 pub(super) fn parsed(doc: &Document, runtime: &mut verve::Runtime, node: NodeId) {
-    let prepared = read(&doc.state.borrow(), node);
+    let prepared = {
+        let mut state = doc.state.borrow_mut();
+        let prepared = read(&state, node);
+        let empty = state.dom.get_attr(node, "src").is_none()
+            && prepared.as_ref().is_none_or(|p| p.text.is_empty());
+        if prepared.is_none() || empty {
+            state.dom.unmark_started(node);
+        }
+        prepared.filter(|_| !empty)
+    };
     let Some(prepared) = prepared else { return };
     if prepared.kind == Kind::ImportMap {
         return import_map(doc, runtime, &prepared.text);
@@ -90,6 +154,8 @@ pub(super) fn parsed(doc: &Document, runtime: &mut verve::Runtime, node: NodeId)
 struct Found {
     scripts: Vec<NodeId>,
     links: Vec<NodeId>,
+    /// `<style>`s that joined, or whose text changed: each has a new sheet.
+    styles: Vec<NodeId>,
     images: Vec<NodeId>,
 }
 
@@ -116,6 +182,25 @@ fn outermost(state: &State, roots: &[NodeId]) -> Vec<NodeId> {
 
 fn collect(state: &State, roots: &[NodeId]) -> Found {
     let mut found = Found::default();
+    // What joins a script that has not started is its text changing: it is prepared again.
+    for root in roots {
+        if let Some(parent) = state.dom.parent(*root)
+            && state.dom.get(parent).and_then(|n| n.tag()) == Some("script")
+            && !state.dom.is_started(parent)
+            && state.dom.is_connected(parent)
+            && !state.dom.in_template(parent)
+            && !found.scripts.contains(&parent)
+        {
+            found.scripts.push(parent);
+        }
+        if let Some(parent) = state.dom.parent(*root)
+            && state.dom.get(parent).and_then(|n| n.tag()) == Some("style")
+            && state.dom.is_connected(parent)
+            && !found.styles.contains(&parent)
+        {
+            found.styles.push(parent);
+        }
+    }
     let nodes = outermost(state, roots)
         .into_iter()
         .flat_map(|root| state.dom.shadow_including_tree(root))
@@ -126,6 +211,9 @@ fn collect(state: &State, roots: &[NodeId]) -> Found {
                 found.scripts.push(id)
             }
             Some("link") if state.dom.is_connected(id) => found.links.push(id),
+            Some("style") if state.dom.is_connected(id) && !found.styles.contains(&id) => {
+                found.styles.push(id)
+            }
             // An image in the page is asked for as it joins it.
             Some("img") => found.images.push(id),
             _ => {}
@@ -155,6 +243,9 @@ pub(crate) fn connected(context: &mut Context, roots: &[NodeId]) {
     }
     for node in found.links {
         super::sheets::discover(context, node);
+    }
+    for node in found.styles {
+        super::sheets::style_updated(context, node);
     }
 }
 
@@ -539,5 +630,37 @@ fn write_now(context: &mut Context) {
         if let Some(prepared) = prepared.filter(|p| p.kind != Kind::ImportMap) {
             schedule(context, node, prepared, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runs(kind: Option<&str>, language: Option<&str>) -> bool {
+        let kind = script_type(kind, language);
+        JAVASCRIPT_TYPES
+            .iter()
+            .any(|known| kind.eq_ignore_ascii_case(known))
+    }
+
+    #[test]
+    fn a_script_runs_when_its_type_is_javascript_whole() {
+        assert!(runs(None, None));
+        assert!(runs(Some(""), Some("vbscript")));
+        assert!(runs(None, Some("")));
+        assert!(runs(Some("\tAPPLICATION/X-JavaScript\n"), None));
+        assert!(runs(None, Some("JavaScript1.5")));
+        assert!(!runs(Some(" "), None));
+        assert!(!runs(Some("text/javascript1.6"), None));
+        assert!(!runs(Some("text/javascript\0"), None));
+        assert!(!runs(Some("text/javascript; charset=utf-8"), None));
+        assert!(!runs(Some("javascript"), None));
+        assert!(!runs(None, Some(" javascript")));
+        assert!(!runs(Some("\u{a0}text/javascript"), None));
+        assert!(for_window_onload(None, Some("onclick")));
+        assert!(for_window_onload(Some(" WINDOW "), Some("onload()")));
+        assert!(!for_window_onload(Some("w\u{130}ndow"), Some("onload")));
+        assert!(!for_window_onload(Some("window"), Some("onclick")));
     }
 }

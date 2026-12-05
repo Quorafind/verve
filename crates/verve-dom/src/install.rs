@@ -136,6 +136,7 @@ pub(crate) fn install_classes(context: &mut Context, options: &Options) -> JsRes
     bind::validation::install(context)?;
     bind::numeric::install(context)?;
     bind::events::install_handlers(context)?;
+    bind::install_constants(context)?;
     editing::install(context)?;
     let document_id = shared(context).borrow().dom.document;
     let document = bind::node::wrap(context, document_id);
