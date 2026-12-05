@@ -56,6 +56,10 @@ pub struct PageConfig {
     pub visible: bool,
     pub measurer: Arc<dyn TextMeasurer>,
     pub cookies: BrowserCookies,
+    /// Whether the page's `@font-face` fonts are loaded. Off in the browser: the faces go into
+    /// the process-wide text system, where another site could see them, until a page's fonts
+    /// can be let go with it. On for conformance runs (`verve-wpt --web-fonts`).
+    pub remote_fonts: bool,
 }
 
 /// Low-level events emitted by [`WebPageGuest`] to its owning [`TabSession`].
@@ -169,7 +173,11 @@ impl WebPageGuest {
         }
         // Keep remote `@font-face` binaries out of GPUI's process-global TextSystem until
         // per-page font unloading exists, avoiding cross-site leakage across tabs.
-        let layout = PageLayout::install_with_fonts(&document, config.measurer.for_page(), false);
+        let layout = PageLayout::install_with_fonts(
+            &document,
+            config.measurer.for_page(),
+            config.remote_fonts,
+        );
         let mut images = PageImages::new();
         if !config.visible {
             images.set_hidden(true, Instant::now());
@@ -744,6 +752,7 @@ pub struct TabSession {
     visible: bool,
     measurer: Arc<dyn TextMeasurer>,
     cookies: BrowserCookies,
+    remote_fonts: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
     isolate: Option<Isolate<WebPageGuest>>,
     /// The page was let go in the background ([`TabSession::discard`]); showing the tab loads
@@ -764,6 +773,8 @@ pub struct TabInit {
     pub visible: bool,
     pub measurer: Arc<dyn TextMeasurer>,
     pub cookies: BrowserCookies,
+    /// [`PageConfig::remote_fonts`] for every page the tab loads.
+    pub remote_fonts: bool,
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -781,6 +792,7 @@ impl TabSession {
             visible: init.visible,
             measurer: init.measurer,
             cookies: init.cookies,
+            remote_fonts: init.remote_fonts,
             wake: init.wake,
             isolate: None,
             discarded: false,
@@ -1085,6 +1097,7 @@ impl TabSession {
             visible: self.visible,
             measurer: Arc::clone(&self.measurer),
             cookies: self.cookies.clone(),
+            remote_fonts: self.remote_fonts,
         };
         let wake = Arc::clone(&self.wake);
         let options = IsolateOptions {

@@ -75,6 +75,7 @@ fn loads_http_enforces_zero_trust_sandbox_and_navigates_history() {
         visible: true,
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
+        remote_fonts: false,
         wake: Arc::new(|| {}),
     });
 
@@ -129,6 +130,7 @@ fn background_hibernation_releases_layout_and_preserves_js_state() {
         visible: true,
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
+        remote_fonts: false,
     });
     guest.load_url(START_URL);
     guest.tick();
@@ -179,6 +181,7 @@ fn test_config(viewport: (f32, f32)) -> PageConfig {
         visible: true,
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
+        remote_fonts: false,
     }
 }
 
@@ -309,6 +312,7 @@ fn native_media_backend_decodes_data_wav_in_browser_guest() {
         visible: true,
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
+        remote_fonts: false,
     });
     let can_mp4 = guest
         .eval_string("document.createElement('video').canPlayType('video/mp4')")
@@ -594,6 +598,7 @@ fn a_discarded_tab_loads_again_when_shown_and_typed_tabs_are_kept() {
         visible: true,
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
+        remote_fonts: false,
         wake: Arc::new(|| {}),
     });
     let wait = Duration::from_secs(10);
@@ -782,6 +787,7 @@ fn blocking_head_stylesheet_holds_fouc_and_applies_link_and_font_styles() {
         visible: true,
         measurer: Arc::new(HeadlessMeasurer),
         cookies: BrowserCookies::new(),
+        remote_fonts: false,
         wake: Arc::new(|| {}),
     });
     let start = Instant::now();

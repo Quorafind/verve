@@ -7353,6 +7353,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "mimalloc-safe",
+ "tiny-skia",
  "url",
  "verve",
  "verve-dom",
