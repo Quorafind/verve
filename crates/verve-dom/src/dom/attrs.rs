@@ -12,6 +12,7 @@ impl Dom {
         if name == "form" {
             self.unlink_form(id);
         }
+        self.renamed(id, &name, Some(value));
         let old = if self.record_mutations || self.watch_attrs {
             self.get_attr(id, &name)
         } else {
@@ -138,6 +139,7 @@ impl Dom {
         if old.is_none() {
             return;
         }
+        self.renamed(id, &name, None);
         let old_type = self.input_type_before(id, &name);
         self.attr_ids.forget(id, &name);
         if let Some(node) = self.node_mut(id) {
@@ -349,6 +351,22 @@ where
 }
 
 /// The classes `value` names: its words between runs of ASCII whitespace.
+impl Dom {
+    /// The attribute `name` of `id` is about to become `value` (`None`: to go): an `id` or a
+    /// `name` moves the arena's counts of what names an element.
+    fn renamed(&mut self, id: NodeId, name: &str, value: Option<&str>) {
+        if !super::named_values::is_naming(name) || !self.get(id).is_some_and(|n| n.is_element()) {
+            return;
+        }
+        if let Some(old) = self.get(id).and_then(|n| n.attr(name)).map(str::to_owned) {
+            self.named_values.remove(&old);
+        }
+        if let Some(value) = value {
+            self.named_values.add(value);
+        }
+    }
+}
+
 pub(crate) fn class_words(value: &str) -> impl Iterator<Item = &str> {
     value
         .split(['\t', '\n', '\x0C', '\r', ' '])

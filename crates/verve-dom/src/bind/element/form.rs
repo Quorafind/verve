@@ -516,7 +516,14 @@ pub(super) const SELECT_ACCESSORS: &[Accessor] = &[
             let id = node_of(this)?;
             Ok(read_dom(cx, |dom| dom.options(id).len()).into())
         }),
-        None,
+        Some(|this, args, cx| {
+            let select = this
+                .as_object()
+                .ok_or_else(|| verve::native::type_error("Illegal invocation"))?;
+            let length = arg(args, 0).to_u32(cx)?;
+            crate::bind::live::set_length(&select, length, cx)?;
+            Ok(JsValue::undefined())
+        }),
     ),
     (
         "selectedIndex",
@@ -712,6 +719,16 @@ pub(super) const BUTTON_ACCESSORS: &[Accessor] = &[
     ("labels", Some(|this, _, cx| labels_of(this, cx)), None),
 ];
 
+/// The controls in `form`'s `elements`, in tree order: the listed elements it owns, but no
+/// image button.
+pub(crate) fn form_elements(dom: &Dom, form: NodeId) -> Vec<NodeId> {
+    let mut listed = dom.form_listed(form);
+    listed.retain(|id| {
+        !(dom.get(*id).and_then(|n| n.tag()) == Some("input") && input_type(dom, *id) == "image")
+    });
+    listed
+}
+
 /// The controls a form holds, in document order.
 pub(crate) fn form_controls(dom: &Dom, form: NodeId) -> Vec<NodeId> {
     dom.descendants(form)
@@ -730,9 +747,7 @@ pub(super) const FORM_ACCESSORS: &[Accessor] = &[
         "elements",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            crate::bind::live::same_collection(this, "elements", cx, move |dom| {
-                form_controls(dom, id)
-            })
+            crate::bind::live::form_controls_collection(this, cx, move |dom| form_elements(dom, id))
         }),
         None,
     ),
@@ -740,7 +755,7 @@ pub(super) const FORM_ACCESSORS: &[Accessor] = &[
         "length",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| form_controls(dom, id).len()).into())
+            Ok(read_dom(cx, |dom| form_elements(dom, id).len()).into())
         }),
         None,
     ),

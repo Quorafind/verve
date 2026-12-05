@@ -1,16 +1,16 @@
 //! `ParentNode` / `ChildNode` mixins and non-element `Node` subclasses: `CharacterData`, `Text`,
-//! `CDATASection`, `Comment`, `DocumentFragment`, `DocumentType`, `NodeList`, `FileList`, and
-//! `HTMLCollection`.
+//! `CDATASection`, `Comment`, `DocumentFragment` and `DocumentType`. The collections are in
+//! `live`.
 
-use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
-use verve::native::{arg, arg_text, illegal_constructor, js_text, list_of, type_error};
+use boa_engine::{Context, JsResult, JsValue};
+use verve::native::{arg, arg_text, illegal_constructor, js_text, type_error};
 
 use super::node::{
     adopt, convert_nodes, host_id_of, insert, node_list, read_dom, viable_sibling, with_dom, wrap,
     wrap_opt,
 };
 use super::{
-    Accessor, Method, WebIdlClass, dom_error, node_id, node_of, opt_string, prototype_of_target,
+    Accessor, Method, WebIdlClass, dom_error, node_of, opt_string, prototype_of_target,
     webidl_class,
 };
 use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
@@ -584,112 +584,5 @@ pub(super) fn install_doctype_and_lists(context: &mut Context) -> JsResult<()> {
             global: true,
         },
     )?;
-    // Lists of nodes are arrays here, with the list's own methods on top.
-    let array_prototype = context.intrinsics().constructors().array().prototype();
-    for (name, methods) in [
-        ("NodeList", LIST_METHODS),
-        ("FileList", LIST_METHODS),
-        ("HTMLCollection", COLLECTION_METHODS),
-    ] {
-        let (_, prototype) = webidl_class(
-            context,
-            WebIdlClass {
-                name,
-                length: 0,
-                construct: illegal_constructor,
-                parent: None,
-                methods,
-                accessors: &[],
-                statics: &[],
-                global: true,
-            },
-        )?;
-        prototype.set_prototype(Some(array_prototype.clone()));
-    }
-    webidl_class(
-        context,
-        WebIdlClass {
-            name: "HTMLOptionsCollection",
-            length: 0,
-            construct: illegal_constructor,
-            parent: Some("HTMLCollection"),
-            methods: OPTIONS_METHODS,
-            accessors: OPTIONS_ACCESSORS,
-            statics: &[],
-            global: true,
-        },
-    )?;
-    Ok(())
+    super::live::install(context)
 }
-
-/// The `<select>` an `HTMLOptionsCollection` lists the options of.
-fn select_of(this: &JsValue, context: &mut Context) -> JsResult<JsObject> {
-    let select = match this.as_object() {
-        Some(list) => list.get(js_string!("__select"), context)?,
-        None => JsValue::undefined(),
-    };
-    select
-        .as_object()
-        .ok_or_else(|| type_error("Illegal invocation"))
-}
-
-/// Calls the select's own method `name`, which the collection passes its call on to.
-fn on_select(
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-    name: &str,
-) -> JsResult<JsValue> {
-    let select = select_of(this, context)?;
-    let method = select.get(JsString::from(name), context)?;
-    verve::call(context, &method, &select.into(), args)
-}
-
-const OPTIONS_METHODS: &[Method] = &[
-    ("add", 1, |this, args, cx| on_select(this, args, cx, "add")),
-    ("remove", 1, |this, args, cx| {
-        on_select(this, args, cx, "remove")
-    }),
-];
-
-const OPTIONS_ACCESSORS: &[Accessor] = &[(
-    "selectedIndex",
-    Some(|this, _, cx| select_of(this, cx)?.get(js_string!("selectedIndex"), cx)),
-    Some(|this, args, cx| {
-        select_of(this, cx)?.set(js_string!("selectedIndex"), arg(args, 0), true, cx)?;
-        Ok(JsValue::undefined())
-    }),
-)];
-
-const LIST_METHODS: &[Method] = &[("item", 1, |this, args, cx| {
-    let at = arg(args, 0).to_number(cx)?;
-    let found = match this.as_object() {
-        Some(list) if at >= 0. => list.get(at as u32, cx)?,
-        _ => JsValue::undefined(),
-    };
-    Ok(if found.is_undefined() {
-        JsValue::null()
-    } else {
-        found
-    })
-})];
-
-const COLLECTION_METHODS: &[Method] = &[
-    ("item", 1, |this, args, cx| {
-        let at = arg(args, 0).to_number(cx)?;
-        let found = match this.as_object() {
-            Some(list) if at >= 0. => list.get(at as u32, cx)?,
-            _ => JsValue::undefined(),
-        };
-        Ok(if found.is_undefined() {
-            JsValue::null()
-        } else {
-            found
-        })
-    }),
-    ("namedItem", 1, |this, args, cx| {
-        let name = arg_text(args, 0, cx)?;
-        let nodes: Vec<NodeId> = list_of(this, cx)?.iter().filter_map(node_id).collect();
-        Ok(wrap_opt(cx, super::live::named_item(cx, &nodes, &name)))
-    }),
-];
