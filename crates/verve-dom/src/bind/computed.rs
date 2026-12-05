@@ -113,9 +113,61 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
     };
     // A logical name reads the physical values its element's direction maps it to.
     if let Some(value) = crate::css::logical_computed(&style, property, tag.as_deref()) {
+        return resolved_min_size(context, id, target, &style, property, value);
+    }
+    // A box shorthand is what its four longhands are, which an animation may be moving.
+    if let Some(sides) = crate::css::box_sides(property) {
+        let side = |at: usize| crate::css::value_or_initial(&style, sides[at], tag.as_deref());
+        let values = [side(0), side(1), side(2), side(3)];
+        if values.iter().all(|v| !v.is_empty()) {
+            return crate::css::sides_text(values);
+        }
+    }
+    let value = crate::css::value_or_initial(&style, property, tag.as_deref());
+    // Shorthands and keyword lists are written as CSSOM has them: `flex: none` is `0 0 auto`.
+    let value = crate::css::computed_text(property, value).unwrap_or_else(|| value.to_owned());
+    resolved_min_size(context, id, target, &style, property, value)
+}
+
+/// A minimum size of `auto` as `getComputedStyle` resolves it: `auto` on a flex or grid item,
+/// whose automatic minimum it is, and `0px` on any other box (css-sizing-3, `auto`).
+fn resolved_min_size(
+    context: &Context,
+    id: NodeId,
+    target: Target,
+    style: &Style,
+    property: &str,
+    value: String,
+) -> String {
+    let min_size = matches!(
+        property,
+        "min-width" | "min-height" | "min-inline-size" | "min-block-size"
+    );
+    if !min_size || value != "auto" {
         return value;
     }
-    crate::css::value_or_initial(&style, property, tag.as_deref()).to_owned()
+    let own = |name: &str| style.get(name).map(|v| v.trim().to_ascii_lowercase());
+    let out_of_flow = matches!(own("position").as_deref(), Some("absolute" | "fixed"));
+    let no_box = matches!(own("display").as_deref(), Some("none" | "contents"));
+    let parent = match target {
+        Target::Element => shared(context).borrow().dom.parent(id),
+        Target::Part(_) => Some(id),
+        Target::Nothing => None,
+    };
+    let in_flex_or_grid = parent.is_some_and(|parent| {
+        let display = style_of_target(context, parent, Target::Element)
+            .get("display")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        display
+            .split_whitespace()
+            .any(|word| matches!(word, "flex" | "inline-flex" | "grid" | "inline-grid"))
+    });
+    if in_flex_or_grid && !out_of_flow && !no_box {
+        value
+    } else {
+        "0px".to_owned()
+    }
 }
 
 /// `innerText` of `id`: see [`crate::inner_text`].
@@ -139,10 +191,7 @@ const COMPUTED_METHODS: &[Method] = &[
     ("item", 1, |this, args, cx| {
         let (id, target) = computed_target(this).ok_or_else(|| type_error("Illegal invocation"))?;
         let at = arg(args, 0).to_number(cx)? as usize;
-        let style = style_of_target(cx, id, target);
-        let mut names: Vec<&String> = style.keys().collect();
-        names.sort();
-        Ok(names.get(at).map_or(js_text(""), |n| js_text(n)))
+        Ok(property_at(cx, id, target, at).map_or(js_text(""), |n| js_text(&n)))
     }),
     ("setProperty", 2, |_, _, cx| {
         Err(super::dom_error(
@@ -186,6 +235,11 @@ pub fn computed_style(context: &mut Context, id: NodeId, target: Target) -> JsRe
                 "parentRule" => return Ok(JsValue::null()),
                 _ => {}
             }
+            if let Ok(at) = name.parse::<usize>() {
+                return Ok(
+                    property_at(cx, id, target, at).map_or(JsValue::undefined(), |n| js_text(&n))
+                );
+            }
             let property = if name.contains('-') {
                 name
             } else {
@@ -194,6 +248,57 @@ pub fn computed_style(context: &mut Context, id: NodeId, target: Target) -> JsRe
             Ok(js_text(computed_value(cx, id, target, &property).trim()))
         })
         .set(|_, _, _| Ok(true.into()))
+        .has(|_, args, cx| {
+            let declaration = arg(args, 0);
+            let key = arg(args, 1);
+            if let Some(name) = key.as_string().map(|n| n.to_std_string_escaped()) {
+                if is_member(&name) {
+                    return Ok(true.into());
+                }
+                if let Ok(at) = name.parse::<usize>() {
+                    let (id, target) = computed_target(&declaration).unwrap_or_default();
+                    return Ok((at < style_of_target(cx, id, target).len()).into());
+                }
+            }
+            // Whatever else the declaration's prototype has: `toString`, symbols.
+            let Some(object) = declaration.as_object() else {
+                return Ok(false.into());
+            };
+            let key = key.to_property_key(cx)?;
+            Ok(object.has_property(key, cx)?.into())
+        })
         .build(context)?;
     Ok(JsObject::from(proxy).into())
+}
+
+/// Whether `name` is a member every computed declaration has: a method, an attribute, or a
+/// property the engine knows, by its CSS name (`grid-template-columns`) or its camel-cased one
+/// (`gridTemplateColumns`). What `'color' in getComputedStyle(el)` answers, which is how pages
+/// and tests find out whether a property is supported.
+fn is_member(name: &str) -> bool {
+    if COMPUTED_METHODS.iter().any(|(method, ..)| *method == name)
+        || matches!(name, "length" | "cssText" | "parentRule" | "constructor")
+    {
+        return true;
+    }
+    if name.starts_with("--") || name.is_empty() {
+        return false;
+    }
+    let property = if name.contains('-') {
+        name.to_owned()
+    } else {
+        crate::dom::css_name(name)
+    };
+    property
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && crate::css::supports::is_known_property(&property)
+}
+
+/// The name of the `at`th property of the declaration, in the order `item()` gives them.
+fn property_at(context: &Context, id: NodeId, target: Target, at: usize) -> Option<String> {
+    let style = style_of_target(context, id, target);
+    let mut names: Vec<&String> = style.keys().collect();
+    names.sort();
+    names.get(at).map(|name| (*name).clone())
 }

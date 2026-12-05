@@ -417,7 +417,20 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
         return;
     }
     match expansion(key) {
-        Some(expand) => expand(style, key, value),
+        Some(expand) => {
+            expand(style, key, value);
+            // The longhands it marked are its own to set once the `var()` is read: a shorthand
+            // declared before it that marked them too (`border` before `border-left`) is not.
+            if value.contains("var(") {
+                for longhand in super::shorthand::longhands(key) {
+                    if let Some(owner) = style.get_mut(&pending(&longhand))
+                        && owner.is_empty()
+                    {
+                        key.clone_into(owner);
+                    }
+                }
+            }
+        }
         None => {
             if key.starts_with("animation")
                 || key.starts_with("transition")
@@ -724,7 +737,7 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "transform" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter"
         | "box-shadow" | "text-shadow" | "max-width" | "max-height" | "border-style"
         | "max-inline-size" | "max-block-size" => "none",
-        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => "0px",
+        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => "auto",
         _ if property.starts_with("border-") && property.ends_with("-style") => "none",
         _ if property.starts_with("border-") && property.ends_with("-radius") => "0px",
         "margin-top"
@@ -801,7 +814,7 @@ pub const USER_AGENT_SHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, blockquote, section, article,
 aside, header, footer, nav, main, form, fieldset, figure, figcaption, address, details, summary,
 hr, legend, menu, dir, dialog, search, hgroup, center, optgroup { display: block }
-head, script, style, template, title, meta, link, base, noscript, datalist, param, area { display: none }
+head, script, style, template, title, meta, link, base, noscript, datalist, param, area, rp { display: none }
 [hidden] { display: none }
 dialog:not([open]) { display: none }
 dialog:modal { position: fixed; inset: 0; margin: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }

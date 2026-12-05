@@ -270,8 +270,8 @@ impl Children {
 /// mutations clone on write via `Arc::make_mut`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementData {
-    /// Every attribute (with `class` and `style` keeping an empty value marker to preserve order
-    /// and presence).
+    /// Every attribute, in the order they were set, each with its text as written (`class` and
+    /// `style` too: the classes and the declarations below are what those say).
     pub attrs: Box<[(Arc<str>, Box<str>)]>,
     pub classes: Box<[Arc<str>]>,
     /// The inline style declarations (`property`, `value`) in CSS spelling.

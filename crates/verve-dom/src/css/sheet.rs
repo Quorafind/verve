@@ -58,7 +58,7 @@ fn parse_declaration(declaration: &str) -> Option<Declaration> {
     })
 }
 
-fn valid_float_value(value: &str) -> bool {
+pub(crate) fn valid_float_value(value: &str) -> bool {
     let trimmed = value.trim();
     trimmed.contains("var(")
         || trimmed.eq_ignore_ascii_case("none")

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::calc::{Metrics, length, length_calc_with_metrics, math_text_with_metrics};
-use super::color::color_text_with_scheme;
+use super::color::{color_text_with_current, color_text_with_scheme};
 use super::media::Environment;
 use super::style::{CustomsPool, Style};
 use super::values::format_px;
@@ -90,10 +90,25 @@ pub(super) fn normalize_colors(
         &mut memo.colors_light
     };
     let mut has_plain_currentcolor = false;
+    // Colours with `currentcolor` inside them, worked out once the element's colour is.
+    let mut with_current: Vec<String> = Vec::new();
     for (property, value) in style.plain_iter_mut() {
+        if super::color_value::is_alpha_property(property) {
+            if let Some(text) = super::color_value::alpha_computed(value) {
+                *value = text;
+            }
+            continue;
+        }
         if is_color_property(property) {
             if value.contains('(') && value.to_ascii_lowercase().contains("light-dark(") {
                 *used_color_scheme = true;
+            }
+            if property != "color"
+                && value.contains('(')
+                && value.to_ascii_lowercase().contains("currentcolor")
+            {
+                with_current.push(property.clone());
+                continue;
             }
             if let Some(cached) = color_memo.get(value.as_str()) {
                 if let Some(text) = cached {
@@ -110,6 +125,19 @@ pub(super) fn normalize_colors(
             }
             if property.ends_with("-color") && value.eq_ignore_ascii_case("currentcolor") {
                 has_plain_currentcolor = true;
+            }
+        }
+    }
+    if !with_current.is_empty() {
+        let current = style
+            .get("color")
+            .cloned()
+            .unwrap_or_else(|| "rgb(0, 0, 0)".to_owned());
+        for name in &with_current {
+            if let Some(value) = style.get_mut(name)
+                && let Some(text) = color_text_with_current(value, &current, dark)
+            {
+                *value = text;
             }
         }
     }

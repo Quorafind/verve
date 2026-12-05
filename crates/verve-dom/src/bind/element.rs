@@ -25,8 +25,8 @@ mod class_list;
 use class_list::*;
 
 mod style;
-pub use style::style_proxy;
 use style::{STYLE_METHODS, dataset_proxy};
+pub use style::{declaration_proxy, style_proxy};
 
 mod form;
 pub(crate) use form::form_controls;

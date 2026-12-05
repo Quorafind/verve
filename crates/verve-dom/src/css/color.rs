@@ -8,6 +8,7 @@
 //! colour into the function's own space first.
 
 use super::calc::{Metrics, degrees, math_text_with_vars};
+use super::color_value::{self, Color, Space};
 use super::media::Environment;
 use super::syntax::{decimal, function_parts, matching_parenthesis, split_outside};
 
@@ -26,6 +27,17 @@ pub fn color_with(text: &str, current: Current) -> Option<[f32; 4]> {
 
 /// [`color_with`], evaluating `light-dark()` against `dark`.
 pub(super) fn color_with_scheme(text: &str, current: Current, dark: bool) -> Option<[f32; 4]> {
+    if let Some(value) = color_value::parse(text) {
+        let [r, g, b, a] = current.map(f64::from);
+        let current = Color {
+            space: Space::Srgb,
+            channels: [Some(r), Some(g), Some(b)],
+            alpha: Some(a),
+        };
+        if let Some(color) = color_value::resolve(&value, Some(current), dark) {
+            return Some(color.to_srgb_clipped());
+        }
+    }
     let text = text.trim().to_ascii_lowercase();
     if text == "currentcolor" {
         return Some(current);
@@ -45,7 +57,30 @@ pub(super) fn color_with_scheme(text: &str, current: Current, dark: bool) -> Opt
 /// The computed text of a colour `getComputedStyle` answers: `rgb(0, 128, 0)` for the notations
 /// that are sRGB already, `rgba(0, 0, 0, 0.5)` with alpha, and `None` for one of the newer
 /// spaces — which keeps the text it was written with, its own space and all.
+/// The computed text of a colour that has `currentcolor` inside it (a mix, a relative colour),
+/// with the element's own computed colour `current` standing for it.
+pub(super) fn color_text_with_current(text: &str, current: &str, dark: bool) -> Option<String> {
+    let value = color_value::parse(text)?;
+    let current = color_value::parse(current).and_then(|c| color_value::resolve(&c, None, dark));
+    color_value::computed_text(&value, current, dark)
+}
+
 pub(super) fn color_text_with_scheme(text: &str, dark: bool) -> Option<String> {
+    // A colour CSS Color 4 and 5 know is written as they say; `currentcolor` alone stays, to be
+    // the element's colour, and in a mix it stands for black.
+    if let Some(value) = color_value::parse(text) {
+        if value == color_value::Value::CurrentColor {
+            return None;
+        }
+        let black = Color {
+            space: Space::Srgb,
+            channels: [Some(0.); 3],
+            alpha: Some(1.),
+        };
+        if let Some(text) = color_value::computed_text(&value, Some(black), dark) {
+            return Some(text);
+        }
+    }
     let lower = text.trim().to_ascii_lowercase();
     if let Some((name, args)) = function_parts(&lower)
         && name == "light-dark"
@@ -142,6 +177,11 @@ fn hex_color(hex: &str) -> Option<[f32; 4]> {
         ],
         _ => return None,
     })
+}
+
+/// A named colour by its (lower-case) name: the name as CSS writes it, and its sRGB bytes.
+pub(super) fn named(word: &str) -> Option<(&'static str, u32)> {
+    NAMED_COLORS.iter().find(|(name, _)| *name == word).copied()
 }
 
 fn named_color(text: &str) -> Option<[f32; 4]> {

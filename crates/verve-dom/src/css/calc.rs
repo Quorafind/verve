@@ -171,6 +171,7 @@ fn is_function(text: &str) -> bool {
                 | "acos"
                 | "atan"
                 | "atan2"
+                | "progress"
         )
 }
 
@@ -208,9 +209,10 @@ impl Amount {
                 px: times(a.px),
                 percent: times(a.percent),
             }),
-            Amount::Number(a) => Amount::Number(times(a)),
-            Amount::Angle(a) => Amount::Angle(times(a)),
-            Amount::Time(a) => Amount::Time(times(a)),
+            // One value, no parts: `calc(0 / 0)` is `NaN`, as the standard has it.
+            Amount::Number(a) => Amount::Number(a * by),
+            Amount::Angle(a) => Amount::Angle(a * by),
+            Amount::Time(a) => Amount::Time(a * by),
         }
     }
 
@@ -528,6 +530,20 @@ impl Reader<'_> {
         if name == "round" {
             return self.round_call();
         }
+        // `progress([no-clamp]? value, start, end)`: how far `value` is from `start` to `end`.
+        let mut clamped = true;
+        if name == "progress" {
+            self.skip_space();
+            let rest = &self.text[self.at..];
+            if rest.len() >= 8
+                && rest.is_char_boundary(8)
+                && rest[..8].eq_ignore_ascii_case("no-clamp")
+                && rest[8..].starts_with(char::is_whitespace)
+            {
+                clamped = false;
+                self.at += 8;
+            }
+        }
         let mut args = Vec::new();
         loop {
             args.push(self.sum()?);
@@ -538,6 +554,9 @@ impl Reader<'_> {
             if !self.eat(b',') {
                 return None;
             }
+        }
+        if name == "progress" {
+            return progress(&args, clamped);
         }
         apply(&name, &args)
     }
@@ -615,6 +634,76 @@ fn apply_round(strategy: RoundStrategy, args: &[Amount]) -> Option<Amount> {
     Some(kind.of_kind(rounded * step))
 }
 
+/// The lesser of two numbers as CSS Values 4 § 10.9 orders them: −0 is less than 0, and NaN
+/// in either is NaN.
+fn least(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a == b {
+        if a.is_sign_negative() { a } else { b }
+    } else {
+        a.min(b)
+    }
+}
+
+/// The greater of two numbers, ordered as [`least`] orders them.
+fn most(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a == b {
+        if a.is_sign_negative() { b } else { a }
+    } else {
+        a.max(b)
+    }
+}
+
+/// `progress()` of its three arguments, which are of one kind: a number, 0 at `start` and 1 at
+/// `end`, held between the two unless `clamped` is off. When `start` is `end` it is ±∞ past
+/// them and 0 at them, and 0 held.
+fn progress(args: &[Amount], clamped: bool) -> Option<Amount> {
+    let &[value, start, end] = args else {
+        return None;
+    };
+    if !value.same_kind(start) || !value.same_kind(end) {
+        return None;
+    }
+    // Lengths with percentages compare when every one is a percentage, or none is.
+    let parts = |a: Amount| match a {
+        Amount::Length(l) => (l.px, l.percent),
+        other => (other.plain().unwrap_or(f32::NAN), 0.),
+    };
+    let ((v, vp), (s, sp), (e, ep)) = (parts(value), parts(start), parts(end));
+    let (v, s, e) = if vp == 0. && sp == 0. && ep == 0. {
+        (v, s, e)
+    } else if v == 0. && s == 0. && e == 0. {
+        (vp, sp, ep)
+    } else {
+        return None;
+    };
+    let mut ratio = (v - s) / (e - s);
+    if ratio.is_nan() {
+        ratio = 0.;
+    }
+    if clamped {
+        ratio = if e == s { 0. } else { ratio.clamp(0., 1.) };
+    }
+    Some(Amount::Number(ratio))
+}
+
+/// The exponential functions of CSS Values 4 § 10.8, of numbers: `pow()`, `sqrt()`, `log()`,
+/// `exp()`.
+fn apply_exponential(name: &str, args: &[Amount]) -> Option<Amount> {
+    let number = match (name, args) {
+        ("pow", &[Amount::Number(base), Amount::Number(power)]) => base.powf(power),
+        ("sqrt", &[Amount::Number(n)]) => n.sqrt(),
+        ("exp", &[Amount::Number(n)]) => n.exp(),
+        ("log", &[Amount::Number(n)]) => n.ln(),
+        ("log", &[Amount::Number(n), Amount::Number(base)]) => n.ln() / base.ln(),
+        _ => return None,
+    };
+    Some(Amount::Number(number))
+}
+
 /// The function `name` of `args`. Most compare numbers, which a percentage is not until a
 /// layout says what it is a percentage of: `min(50%, 10px)` keeps its text.
 fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
@@ -627,37 +716,27 @@ fn apply(name: &str, args: &[Amount]) -> Option<Amount> {
     if let Some(trig) = apply_trig(name, args) {
         return Some(trig);
     }
-    if let Some(exp) = apply_exp(name, args) {
-        return Some(exp);
+    if let Some(exponential) = apply_exponential(name, args) {
+        return Some(exponential);
     }
     let (kind, numbers) = numbers(args)?;
     match (name, numbers[..].as_ref()) {
-        ("min", _) => Some(kind.of_kind(numbers.iter().copied().fold(f32::INFINITY, f32::min))),
-        ("max", _) => Some(kind.of_kind(numbers.iter().copied().fold(f32::NEG_INFINITY, f32::max))),
+        ("min", _) => Some(kind.of_kind(numbers.iter().copied().fold(f32::INFINITY, least))),
+        ("max", _) => Some(kind.of_kind(numbers.iter().copied().fold(f32::NEG_INFINITY, most))),
         // The value held between the bounds, and the lower bound when they cross (CSS Values 4
         // §10.3: `clamp(MIN, VAL, MAX)` is `max(MIN, min(VAL, MAX))`).
-        ("clamp", &[least, value, most]) => Some(kind.of_kind(value.min(most).max(least))),
+        ("clamp", &[low, value, high]) => Some(kind.of_kind(most(low, least(value, high)))),
         ("abs", &[one]) => Some(kind.of_kind(one.abs())),
-        ("sign", &[one]) => Some(Amount::Number(one.signum())),
-        ("hypot", vals) if !vals.is_empty() => {
-            let sum_sq: f32 = vals.iter().map(|v| v * v).sum();
-            Some(kind.of_kind(sum_sq.sqrt()))
-        }
+        ("hypot", _) => Some(kind.of_kind(numbers.iter().map(|n| n * n).sum::<f32>().sqrt())),
+        // `sign(0)` is 0 and `sign(-0)` is −0, where `signum` gives ±1.
+        ("sign", &[one]) => Some(Amount::Number(if one == 0. || one.is_nan() {
+            one
+        } else {
+            one.signum()
+        })),
+        // `round()` is read by `round_call`, strategy and all, so it never gets here.
         ("mod", &[a, b]) if b != 0. => Some(kind.of_kind(a - b * (a / b).floor())),
         ("rem", &[a, b]) if b != 0. => Some(kind.of_kind(a % b)),
-        _ => None,
-    }
-}
-
-fn apply_exp(name: &str, args: &[Amount]) -> Option<Amount> {
-    match (name, args) {
-        ("pow", &[Amount::Number(base), Amount::Number(exp)]) => {
-            Some(Amount::Number(base.powf(exp)))
-        }
-        ("sqrt", &[Amount::Number(x)]) => Some(Amount::Number(x.sqrt())),
-        ("exp", &[Amount::Number(x)]) => Some(Amount::Number(x.exp())),
-        ("log", &[Amount::Number(x)]) => Some(Amount::Number(x.ln())),
-        ("log", &[Amount::Number(x), Amount::Number(base)]) => Some(Amount::Number(x.log(base))),
         _ => None,
     }
 }
@@ -752,6 +831,60 @@ pub(super) fn milliseconds(token: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
+    fn math(text: &str) -> Option<String> {
+        math_text_with_vars(
+            text,
+            Metrics::from_fonts(16., 16.),
+            &Environment::default(),
+            &[],
+        )
+    }
+
+    #[test]
+    fn progress_and_the_exponential_functions_come_to_numbers() {
+        assert_eq!(math("progress(50px, 0px, 100px)").as_deref(), Some("0.5"));
+        assert_eq!(math("progress(200px, 0px, 100px)").as_deref(), Some("1"));
+        assert_eq!(
+            math("progress(no-clamp 200px, 0px, 100px)").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            math("progress(1%, (10% - 10%), 100%)").as_deref(),
+            Some("0.01")
+        );
+        assert_eq!(math("progress(10em, 0px, 10rem)").as_deref(), Some("1"));
+        assert_eq!(math("progress(2rad, 1rad, 1rad)").as_deref(), Some("0"));
+        assert_eq!(math("progress(50px, 0px, 100%)"), None);
+        assert_eq!(math("pow(2, 10)").as_deref(), Some("1024"));
+        assert_eq!(math("sqrt(16)").as_deref(), Some("4"));
+        assert_eq!(math("hypot(3px, 4px)").as_deref(), Some("5px"));
+        assert_eq!(math("log(8, 2)").as_deref(), Some("3"));
+        assert_eq!(math("exp(0)").as_deref(), Some("1"));
+        assert_eq!(math("calc(1px * pow(2, 3))").as_deref(), Some("8px"));
+    }
+
+    #[test]
+    fn min_and_max_order_negative_zero_below_zero() {
+        assert_eq!(
+            apply("max", &[Amount::Number(-0.), Amount::Number(0.)])
+                .map(|a| a.plain().unwrap().is_sign_positive()),
+            Some(true)
+        );
+        assert_eq!(
+            apply("min", &[Amount::Number(0.), Amount::Number(-0.)])
+                .map(|a| a.plain().unwrap().is_sign_negative()),
+            Some(true)
+        );
+        assert_eq!(
+            apply("sign", &[Amount::Number(-0.)]).map(|a| a.plain().unwrap().is_sign_negative()),
+            Some(true)
+        );
+        assert_eq!(
+            apply("sign", &[Amount::Number(0.)]).and_then(Amount::plain),
+            Some(0.)
+        );
+    }
+
     #[test]
     fn an_angle_may_be_written_with_an_exponent() {
         // CSS Syntax 3 section 4.3.12: a number token takes `e` and an exponent.
@@ -769,7 +902,11 @@ mod tests {
             assert_eq!(degrees(text), None, "{text}");
         }
         let hue = |text: &str| crate::css::color(text).unwrap();
-        assert_eq!(hue("hsl(45\u{b0} 50% 50%)"), hue("hsl(0 50% 50%)"));
+        let (odd, zero) = (hue("hsl(45\u{b0} 50% 50%)"), hue("hsl(0 50% 50%)"));
+        assert!(
+            odd.iter().zip(zero).all(|(a, b)| (a - b).abs() < 1e-5),
+            "{odd:?}"
+        );
     }
 
     #[test]

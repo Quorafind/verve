@@ -856,8 +856,9 @@ fn same_plain_attrs(before: &Node, after: &Node) -> bool {
     plain_attrs(before.attrs()).eq(plain_attrs(after.attrs()))
 }
 
-/// The attributes but `class` and `style`: the DOM keeps a marker for each of those two, empty,
-/// beside their values, and both only reach layout as the computed style they make.
+/// The attributes but `class` and `style`: the DOM keeps the text of each of those two, as
+/// written, beside their parsed values, and both only reach layout as the computed style they
+/// make.
 fn plain_attrs(attrs: &[(Arc<str>, Box<str>)]) -> impl Iterator<Item = &(Arc<str>, Box<str>)> {
     attrs
         .iter()

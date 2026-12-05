@@ -156,8 +156,17 @@ pub struct State {
     pub style_revision: Option<u64>,
     pub styler: Option<(u64, Rc<Styler>)>,
     pub env: Environment,
-    /// Each `new CSSStyleSheet()`'s rules, by its number; and which the document adopted.
-    pub constructed_sheets: HashMap<u32, Vec<String>>,
+    /// The sheets scripts asked for, read into CSSOM rules; a changed one is what the cascade
+    /// reads in place of its element's text.
+    pub cssom: crate::cssom::Cssom,
+    /// The script object of each CSSOM sheet, rule, rule list, declaration block and media
+    /// list, by what it is of that number and the number.
+    pub cssom_objects: HashMap<(u8, u32), JsObject>,
+    /// The CSSOM's revision when the sheets were last read.
+    pub cssom_seen: u64,
+    /// Each `<link>`'s fetched sheet text and where it came from: what its CSSOM sheet is read
+    /// from, and what the cascade reads again when a script's change is undone.
+    pub link_sources: HashMap<NodeId, (String, url::Url)>,
     /// What each tree (a document, or a shadow root) adopted, by the tree's root.
     pub adopted: BTreeMap<NodeId, Vec<(u32, JsObject)>>,
     /// Where the drawer last painted each node it measured.
@@ -337,7 +346,10 @@ impl State {
             style_revision: None,
             styler: None,
             env: Environment::default(),
-            constructed_sheets: HashMap::new(),
+            cssom: crate::cssom::Cssom::default(),
+            cssom_objects: HashMap::new(),
+            cssom_seen: 0,
+            link_sources: HashMap::new(),
             adopted: BTreeMap::new(),
             rects: HashMap::new(),
             layout_hook: None,
@@ -461,14 +473,24 @@ impl State {
     /// Reads the `<style>` elements and the adopted sheets again, when what they hold changed:
     /// answers whether the cascade's effective sheets changed.
     pub fn read_style_elements(&mut self) -> bool {
-        let pruned_effective = self.prune_links();
         let revision = self.dom.styles_revision();
-        let found = if self.style_revision == Some(revision) {
+        let cssom = self.cssom.revision();
+        let relinked = self.cssom_seen != cssom && self.read_changed_links();
+        let pruned_effective = self.prune_links() | relinked;
+        let found = if self.style_revision == Some(revision) && self.cssom_seen == cssom {
             None
         } else {
-            Some(self.dom.style_sheets())
+            // A sheet a script changed counts as its rules, not its element's text.
+            let mut found = self.dom.style_sheets();
+            for (id, text) in &mut found {
+                if let Some(changed) = self.cssom.effective_text(*id, text) {
+                    *text = changed;
+                }
+            }
+            Some(found)
         };
         self.style_revision = Some(revision);
+        self.cssom_seen = cssom;
         // A `<style>` in a document a script made (`DOMParser`) is no sheet of the window's.
         let adopted = self.adopted_texts();
         let adopted_same = self.adopted_matches(&adopted);
@@ -494,17 +516,18 @@ impl State {
         effective_changed
     }
 
-    fn adopted_texts(&self) -> Vec<(u32, String, NodeId)> {
+    fn adopted_texts(&mut self) -> Vec<(u32, String, NodeId)> {
         if self.adopted.is_empty() {
             return Vec::new();
         }
-        self.adopted
+        let adopted: Vec<(u32, NodeId)> = self
+            .adopted
             .iter()
             .flat_map(|(tree, sheets)| sheets.iter().map(move |(id, _)| (*id, *tree)))
-            .filter_map(|(id, tree)| {
-                let rules = self.constructed_sheets.get(&id)?;
-                Some((id, rules.join("\n"), tree))
-            })
+            .collect();
+        adopted
+            .into_iter()
+            .map(|(id, tree)| (id, self.cssom.sheet_text(id), tree))
             .collect()
     }
 
@@ -587,9 +610,31 @@ impl State {
 
     /// Forgets the sheets of `<link>`s that left the document. Answers whether any removed sheet
     /// had an effect on the cascade.
+    /// Puts in the cascade the rules of each `<link>` sheet a script changed, or its fetched
+    /// text again once the change is gone. Whether any changed.
+    fn read_changed_links(&mut self) -> bool {
+        let mut any = false;
+        for record in &mut self.sheets {
+            let SheetOwner::Link(node) = record.owner else {
+                continue;
+            };
+            let Some((source, url)) = self.link_sources.get(&node) else {
+                continue;
+            };
+            let wanted = self.cssom.changed_text(node);
+            let wanted = wanted.as_deref().unwrap_or(source);
+            if record.sheet.source() != wanted {
+                record.sheet = crate::css::Sheet::parse(wanted).with_base(url.clone());
+                any = true;
+            }
+        }
+        any
+    }
+
     fn prune_links(&mut self) -> bool {
         let mut removed_effective = false;
         let dom = &self.dom;
+        self.link_sources.retain(|node, _| dom.is_connected(*node));
         self.sheets.retain(|r| {
             let keep = match r.owner {
                 SheetOwner::Link(node) | SheetOwner::Import(node, _) => dom.is_connected(node),

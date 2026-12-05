@@ -25,17 +25,156 @@ const LERPS: &[Lerp] = &[
 /// Colors mix in sRGB, as Chromium mixes the ones written in a legacy notation.
 pub(crate) fn interpolate(from: &str, to: &str, t: f32) -> String {
     let (from, to) = (from.trim(), to.trim());
-    if t <= 0. {
+    // Colours go on past either end, and come out computed, at the ends too.
+    if let Some(color) = super::color_value::interpolate(from, to, t) {
+        return color;
+    }
+    if t == 0. {
         return from.to_owned();
     }
-    if t >= 1. {
+    if t == 1. {
         return to.to_owned();
     }
+    // Past either end (an easing that overshoots) a value that moves goes on moving.
     LERPS
         .iter()
         .find_map(|lerp| lerp(from, to, t))
         .unwrap_or_else(|| if t < 0.5 { from } else { to }.to_owned())
 }
+
+/// [`interpolate`] for `property`: what goes on past either end held to what the property can
+/// be (a width is never negative, an opacity is between 0 and 1), and an integer rounded.
+pub(crate) fn interpolate_property(property: &str, from: &str, to: &str, t: f32) -> String {
+    if property == "aspect-ratio" {
+        return aspect_ratio(from, to, t);
+    }
+    let value = interpolate(from, to, t);
+    if INTEGER_PROPERTIES.contains(&property)
+        && let Ok(n) = value.parse::<f32>()
+    {
+        return decimal(n.round());
+    }
+    if (0. ..=1.).contains(&t) {
+        return value;
+    }
+    let range = match property {
+        "opacity" | "fill-opacity" | "stroke-opacity" | "flood-opacity" | "stop-opacity" => {
+            (0., 1.)
+        }
+        "font-weight" => (1., 1000.),
+        "font-style" => (-90., 90.),
+        _ if NON_NEGATIVE_PROPERTIES.contains(&property) => (0., f32::INFINITY),
+        _ => return value,
+    };
+    let held: Vec<String> = css_words(&value)
+        .into_iter()
+        .map(|word| match measured(word) {
+            Some((n, unit)) if n < range.0 || n > range.1 => {
+                format!("{}{unit}", decimal(n.clamp(range.0, range.1)))
+            }
+            _ => word.to_owned(),
+        })
+        .collect();
+    held.join(" ")
+}
+
+/// `aspect-ratio`: the ratio moves as its logarithm does and is written `N / 1`. With `auto`
+/// on one side only, or a ratio of nothing or of infinity, it does not move.
+fn aspect_ratio(from: &str, to: &str, t: f32) -> String {
+    fn read(value: &str) -> Option<(bool, f32)> {
+        let spaced = value.replace('/', " / ");
+        let mut auto = false;
+        let mut numbers = Vec::new();
+        for word in spaced.split_whitespace() {
+            if word.eq_ignore_ascii_case("auto") {
+                auto = true;
+            } else if word != "/" {
+                numbers.push(word.parse::<f32>().ok()?);
+            }
+        }
+        let ratio = match numbers[..] {
+            [w] => w,
+            [w, h] => w / h,
+            _ => return None,
+        };
+        (ratio.is_finite() && ratio > 0.).then_some((auto, ratio))
+    }
+    match (read(from), read(to)) {
+        (Some((auto, a)), Some((other, b))) if auto == other => {
+            let ratio = (a.ln() + (b.ln() - a.ln()) * t).exp();
+            let ratio = decimal((ratio * 1e5).round() / 1e5);
+            if auto {
+                format!("auto {ratio} / 1")
+            } else {
+                format!("{ratio} / 1")
+            }
+        }
+        _ => if t < 0.5 { from } else { to }.to_owned(),
+    }
+}
+
+/// The properties whose values are integers.
+const INTEGER_PROPERTIES: &[&str] = &["z-index", "order", "column-count", "orphans", "widows"];
+
+/// The properties that are never negative.
+const NON_NEGATIVE_PROPERTIES: &[&str] = &[
+    "width",
+    "height",
+    "min-width",
+    "min-height",
+    "max-width",
+    "max-height",
+    "inline-size",
+    "block-size",
+    "min-inline-size",
+    "min-block-size",
+    "max-inline-size",
+    "max-block-size",
+    "padding",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "padding-block-start",
+    "padding-block-end",
+    "padding-inline-start",
+    "padding-inline-end",
+    "border-width",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "outline-width",
+    "column-rule-width",
+    "border-radius",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "font-size",
+    "line-height",
+    "font-stretch",
+    "font-size-adjust",
+    "flex-grow",
+    "flex-shrink",
+    "flex-basis",
+    "perspective",
+    "column-gap",
+    "row-gap",
+    "gap",
+    "column-width",
+    "tab-size",
+    "shape-margin",
+    "stroke-width",
+    "border-spacing",
+    "background-size",
+    "mask-size",
+    "contain-intrinsic-width",
+    "contain-intrinsic-height",
+    "contain-intrinsic-size",
+    "transition-duration",
+    "animation-duration",
+];
 
 /// Whether a value can move between `from` and `to`, rather than switch.
 pub(crate) fn can_interpolate(from: &str, to: &str) -> bool {
@@ -128,6 +267,9 @@ fn measured(text: &str) -> Option<(f32, &str)> {
 }
 
 fn tint(from: &str, to: &str, t: f32) -> Option<String> {
+    if let Some(color) = super::color_value::interpolate(from, to, t) {
+        return Some(color);
+    }
     let (a, b) = (color(from)?, color(to)?);
     let mix = |i: usize| a[i] + (b[i] - a[i]) * t;
     Some(srgb_text(mix(0), mix(1), mix(2), mix(3)))
@@ -135,10 +277,18 @@ fn tint(from: &str, to: &str, t: f32) -> Option<String> {
 
 /// `visibility` between `visible` and a hidden one is `visible` the whole way, so that a fade
 /// that ends hidden is seen to its end.
-fn visibility(from: &str, to: &str, _: f32) -> Option<String> {
+fn visibility(from: &str, to: &str, t: f32) -> Option<String> {
     let known = |v: &str| matches!(v, "visible" | "hidden" | "collapse");
-    (known(from) && known(to) && (from == "visible" || to == "visible"))
-        .then(|| "visible".to_owned())
+    (known(from) && known(to) && (from == "visible" || to == "visible")).then(|| {
+        // Past the ends it is what the end is.
+        if t <= 0. {
+            from.to_owned()
+        } else if t >= 1. {
+            to.to_owned()
+        } else {
+            "visible".to_owned()
+        }
+    })
 }
 
 /// Lists and functions whose parts line up: `translateX(0px) scale(1)` to
@@ -174,6 +324,15 @@ fn structure(from: &str, to: &str, t: f32) -> Option<String> {
     }
     let ((name, a), (other, b)) = (function_parts(from)?, function_parts(to)?);
     (name == other).then_some(())?;
+    // `repeat()`s of different counts are different lists: they do not move into each other.
+    if name.eq_ignore_ascii_case("repeat") {
+        let count = |args: &str| {
+            split_outside(args, ',')
+                .first()
+                .map(|c| c.trim().to_owned())
+        };
+        (count(a) == count(b)).then_some(())?;
+    }
     Some(format!(
         "{name}({})",
         structure(a, b, t).or_else(|| part(a, b, t))?
@@ -288,5 +447,58 @@ mod tests {
         assert_eq!(interpolate("visible", "hidden", 0.1), "visible");
         assert_eq!(interpolate("hidden", "visible", 0.9), "visible");
         assert!(can_interpolate("visible", "hidden") && !can_interpolate("hidden", "collapse"));
+    }
+
+    #[test]
+    fn past_the_ends_values_go_on_within_what_the_property_takes() {
+        assert_eq!(interpolate_property("left", "0px", "10px", 1.5), "15px");
+        assert_eq!(interpolate_property("left", "0px", "10px", -0.5), "-5px");
+        assert_eq!(interpolate_property("width", "0px", "10px", -0.5), "0px");
+        assert_eq!(interpolate_property("opacity", "0", "1", 1.5), "1");
+        assert_eq!(interpolate_property("z-index", "1", "4", 0.6), "3");
+        assert_eq!(
+            interpolate_property("visibility", "visible", "hidden", 1.5),
+            "hidden"
+        );
+        assert_eq!(
+            interpolate_property("font-style", "oblique -90deg", "oblique 90deg", -1.),
+            "oblique -90deg"
+        );
+    }
+
+    #[test]
+    fn ratios_move_as_their_logarithms() {
+        assert_eq!(
+            interpolate_property("aspect-ratio", "1 / 2", "2 / 1", 0.5),
+            "1 / 1"
+        );
+        assert_eq!(
+            interpolate_property("aspect-ratio", "0.5", "2", 1.5),
+            "4 / 1"
+        );
+        assert_eq!(
+            interpolate_property("aspect-ratio", "auto 1 / 2", "auto 2 / 1", 0.),
+            "auto 0.5 / 1"
+        );
+        assert_eq!(
+            interpolate_property("aspect-ratio", "1 / 0", "1 / 1", -0.3),
+            "1 / 0"
+        );
+        assert_eq!(
+            interpolate_property("aspect-ratio", "auto", "2 / 1", 0.6),
+            "2 / 1"
+        );
+    }
+
+    #[test]
+    fn repeats_of_other_counts_do_not_move() {
+        assert_eq!(
+            interpolate("repeat(2, 10px)", "repeat(3, 20px)", 0.4),
+            "repeat(2, 10px)"
+        );
+        assert_eq!(
+            interpolate("repeat(2, 10px)", "repeat(2, 20px)", 0.5),
+            "repeat(2, 15px)"
+        );
     }
 }

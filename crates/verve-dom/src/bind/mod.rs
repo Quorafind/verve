@@ -14,6 +14,7 @@ pub mod attr;
 pub mod caret;
 pub mod clipboard;
 pub mod computed;
+pub mod cssom;
 pub mod custom;
 pub mod data_transfer;
 pub mod document;
@@ -82,10 +83,19 @@ pub enum Kind {
     /// `getComputedStyle`'s answer, read-only.
     Computed,
     Dataset,
-    /// The sheet of a `<style>` element, by the element's id.
+    /// A CSSOM sheet (a `<style>`'s, or a `new CSSStyleSheet()`), by its number in the CSSOM.
     Sheet,
-    /// A `new CSSStyleSheet()`, by its number.
-    Constructed,
+    /// A CSSOM rule, by its number.
+    Rule,
+    /// A sheet's or a rule's `cssRules`, by the sheet's or rule's number.
+    RuleList,
+    /// A CSSOM rule's `style`, by the rule's number.
+    RuleStyle,
+    /// A sheet's, an `@media`'s or an `@import`'s `media`, by its number.
+    MediaList,
+    /// One block of an `@font-feature-values` rule (`rule.styleset`): the rule's number times
+    /// eight, and the block's kind.
+    FeatureMap,
     /// A `CanvasRenderingContext2D`, by the canvas it draws into.
     #[cfg(feature = "canvas")]
     Context2d,

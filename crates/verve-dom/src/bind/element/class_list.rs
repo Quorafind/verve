@@ -56,12 +56,7 @@ pub(super) const CLASS_LIST_METHODS: &[Method] = &[
         let id = list_node(this)?;
         let classes = class_args(args, cx)?;
         with_dom(cx, |dom| {
-            if dom
-                .get(id)
-                .is_some_and(|n| classes.iter().any(|c| n.has_class(c)))
-            {
-                dom.change_classes(id, |list| list.retain(|c| !classes.contains(c)));
-            }
+            dom.change_classes(id, |list| list.retain(|c| !classes.contains(c)))
         });
         Ok(JsValue::undefined())
     }),
@@ -83,9 +78,10 @@ pub(super) const CLASS_LIST_METHODS: &[Method] = &[
             } else {
                 force.to_boolean()
             };
-            if on {
+            // Only a change writes the attribute.
+            if on && !has {
                 dom.add_class(id, &class)
-            } else {
+            } else if !on && has {
                 dom.remove_class(id, &class)
             }
             on

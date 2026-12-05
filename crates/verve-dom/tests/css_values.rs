@@ -233,10 +233,10 @@ fn a_computed_color_is_rgb_unless_it_keeps_its_space() {
             style(&mut page, "target", "outline-color"),
             "rgb(102, 51, 153)"
         );
-        // A color of the newer spaces keeps the text it was written with.
+        // A color of the newer spaces keeps its space, its lightness a number.
         assert_eq!(
             style(&mut page, "target", "background-color"),
-            "oklch(63.7% 0.237 25.331)"
+            "oklch(0.637 0.237 25.331)"
         );
         assert_eq!(
             style(&mut page, "target", "caret-color"),
@@ -263,7 +263,7 @@ fn a_variable_holding_a_color_reads_as_one() {
         assert_eq!(style(&mut page, "target", "color"), "rgb(0, 128, 0)");
         assert_eq!(
             style(&mut page, "target", "background-color"),
-            "oklch(63.7% 0.237 25.331)"
+            "oklch(0.637 0.237 25.331)"
         );
         // The custom property itself keeps what it was given, as a browser's does.
         assert_eq!(
