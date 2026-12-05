@@ -495,6 +495,13 @@ impl Context {
         self.vm.frame().realm.intrinsics()
     }
 
+    /// Returns the currently active realm's global protector cells.
+    #[inline]
+    #[must_use]
+    pub(crate) fn protectors(&self) -> &crate::object::protectors::Protectors {
+        self.vm.frame().realm.intrinsics().protectors()
+    }
+
     /// Returns the amount of remaining instructions to be executed
     #[cfg(feature = "fuzz")]
     #[inline]

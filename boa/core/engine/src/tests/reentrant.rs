@@ -123,13 +123,13 @@ mod declines_a_borrowed_object {
                 typed_array_element_set_shortcut(&array, 0, &JsValue::from(1), context).is_none()
             );
             assert!(typed_array_length_read(&array).is_none());
-            assert!(!typed_array_length_guard(&array));
+            assert!(!typed_array_length_guard(&array, context));
         }
         assert_eq!(
             typed_array_element_get_shortcut(&array, 1),
             Some(JsValue::from(8))
         );
-        assert!(typed_array_length_guard(&array));
+        assert!(typed_array_length_guard(&array, context));
         assert_eq!(typed_array_length_read(&array), Some(JsValue::from(2)));
     }
 
@@ -139,7 +139,7 @@ mod declines_a_borrowed_object {
         let array = object(context, "new Uint8Array(2)");
         let prototype = array.prototype().expect("has a prototype");
         let _writing = prototype.borrow_mut();
-        assert!(!typed_array_length_guard(&array));
+        assert!(!typed_array_length_guard(&array, context));
     }
 
     #[cfg(feature = "jit")]

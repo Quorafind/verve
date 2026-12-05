@@ -292,12 +292,6 @@ impl Stepper {
         })?
     }
 
-    pub(super) fn of_heap_val(next_method: &HeapVal, context: &Context) -> Option<Self> {
-        let function = next_method.as_heap_object()?;
-        let native = function.downcast_ref::<NativeFunctionObject>()?;
-        Self::of_native(&native, context)
-    }
-
     fn of_native(native: &NativeFunctionObject, context: &Context) -> Option<Self> {
         if native.realm.as_ref() != Some(context.realm()) {
             return None;

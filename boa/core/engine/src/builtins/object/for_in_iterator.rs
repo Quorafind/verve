@@ -10,73 +10,121 @@ use crate::{
     error::JsNativeError,
     heap::HeapObj,
     object::{
-        JsObject,
-        internal_methods::{InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS},
-        shape::HeapShape,
+        ErasedObjectData, JsObject, cell_try_borrow, cell_vtable,
+        internal_methods::{
+            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+        },
+        prototype::{HeapValidityCell, ensure_valid_cell, existing_valid_cell},
+        shape::{HeapShape, ShapeView, v2::TempRoot},
     },
     property::PropertyKey,
 };
-use boa_heap::Trace;
+use boa_heap::{CellPtr, Heap, Trace, mark_dirty_cell};
 use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
 
-/// Fast-path snapshot for iterating an ordinary object with no indexed properties
-/// whose prototype chain ends at `null` or at an ordinary prototype with no enumerable keys
-/// (the common `Object.prototype` case).
+const MAX_PROTO_CHAIN_DEPTH: usize = 1024;
+
+#[inline]
+fn has_ordinary_for_in_methods(vtable: &InternalObjectMethods) -> bool {
+    std::ptr::fn_addr_eq(
+        vtable.__get_own_property__,
+        ORDINARY_INTERNAL_METHODS.__get_own_property__,
+    ) && std::ptr::fn_addr_eq(
+        vtable.__get_prototype_of__,
+        ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
+    ) && std::ptr::fn_addr_eq(
+        vtable.__own_property_keys__,
+        ORDINARY_INTERNAL_METHODS.__own_property_keys__,
+    )
+}
+
+/// Checks that every prototype in the chain from `direct_proto` uses ordinary enumeration methods
+/// and has neither indexed properties nor enumerable string keys.
+fn prototype_chain_has_no_enumerable_keys(direct_proto: CellPtr) -> bool {
+    let mut current = Some(direct_proto);
+    for _ in 0..MAX_PROTO_CHAIN_DEPTH {
+        let Some(proto_cell) = current else {
+            return true;
+        };
+        if !has_ordinary_for_in_methods(cell_vtable(proto_cell)) {
+            return false;
+        }
+        let Ok(proto_ref) = cell_try_borrow::<ErasedObjectData>(proto_cell) else {
+            return false;
+        };
+        let proto_props = proto_ref.properties();
+        let proto_sv = proto_props.shape();
+        if !proto_props.indexed_properties_is_empty() || proto_sv.has_enumerable_string_key() {
+            return false;
+        }
+        current = proto_sv.prototype_ptr();
+    }
+    false
+}
+
+/// Fast-path snapshot for iterating an ordinary object with no indexed properties whose entire
+/// ordinary prototype chain has no indexed properties and no enumerable string keys.
+///
+/// Validates in two comparisons: receiver shape (+ unique count) and the direct prototype's
+/// [`HeapValidityCell`].
 #[derive(Debug, Clone, Trace)]
 struct FastState {
     obj_shape: HeapShape,
     obj_unique_count: u32,
-    proto: Option<HeapObj>,
-    proto_shape: Option<HeapShape>,
-    proto_unique_count: u32,
+    proto_validity: Option<HeapValidityCell>,
     keys: Vec<JsString>,
     pos: usize,
 }
 
 impl FastState {
-    fn try_new(obj: &HeapObj) -> Option<Self> {
-        if !std::ptr::eq(obj.vtable(), &raw const ORDINARY_INTERNAL_METHODS) {
+    fn try_new(obj: &JsObject, heap: Option<&mut Heap>) -> Option<Self> {
+        if !has_ordinary_for_in_methods(obj.vtable()) {
             return None;
         }
-        let obj_ref = obj.try_borrow().ok()?;
-        let obj_props = obj_ref.properties();
-        if !obj_props.indexed_properties_is_empty() {
-            return None;
-        }
-        let obj_shape_view = obj_props.shape();
-        let obj_shape = obj_shape_view.to_heap_shape();
-        let obj_unique_count = obj_shape_view.unique_property_count();
-        let proto = obj_shape_view.prototype();
-
-        let (proto_shape, proto_unique_count) = if let Some(ref proto_obj) = proto {
-            if !std::ptr::eq(proto_obj.vtable(), &raw const ORDINARY_INTERNAL_METHODS) {
+        let (obj_shape_cell, obj_unique_count, direct_proto, keys) = {
+            let obj_ref = obj.try_borrow().ok()?;
+            let obj_props = obj_ref.properties();
+            if !obj_props.indexed_properties_is_empty() {
                 return None;
             }
-            let proto_ref = proto_obj.try_borrow().ok()?;
-            let proto_props = proto_ref.properties();
-            let proto_sv = proto_props.shape();
-            if proto_sv.prototype().is_some()
-                || !proto_props.indexed_properties_is_empty()
-                || proto_sv.has_enumerable_string_key()
+            let obj_sv = obj_props.shape();
+            let direct_proto = obj_sv.prototype_ptr();
+            if let Some(proto_cell) = direct_proto
+                && !prototype_chain_has_no_enumerable_keys(proto_cell)
             {
                 return None;
             }
-            let ps = proto_sv.to_heap_shape();
-            let pc = proto_sv.unique_property_count();
-            (Some(ps), pc)
-        } else {
-            (None, 0)
+            let mut keys = Vec::new();
+            obj_sv.collect_enumerable_string_keys(&mut keys);
+            (
+                obj_sv.cell_ptr(),
+                obj_sv.unique_property_count(),
+                direct_proto,
+                keys,
+            )
         };
 
-        let mut keys = Vec::new();
-        obj_shape_view.collect_enumerable_string_keys(&mut keys);
+        let Some(proto_cell) = direct_proto else {
+            return Some(Self {
+                obj_shape: ShapeView::from_cell(obj_shape_cell).to_heap_shape(),
+                obj_unique_count,
+                proto_validity: None,
+                keys,
+                pos: 0,
+            });
+        };
+
+        let obj_shape_root = TempRoot::new(obj_shape_cell);
+        let proto_root = TempRoot::new(proto_cell);
+        let validity_cell = match heap {
+            Some(heap) => ensure_valid_cell(proto_root.cell_ptr(), heap),
+            None => existing_valid_cell(proto_root.cell_ptr())?,
+        };
         Some(Self {
-            obj_shape,
+            obj_shape: ShapeView::from_cell(obj_shape_root.cell_ptr()).to_heap_shape(),
             obj_unique_count,
-            proto: proto.map(HeapObj::from_js_object),
-            proto_shape,
-            proto_unique_count,
+            proto_validity: Some(HeapValidityCell::from_cell_ptr(validity_cell)),
             keys,
             pos: 0,
         })
@@ -94,20 +142,15 @@ impl FastState {
         {
             return false;
         }
-        if let (Some(proto), Some(proto_shape)) = (&self.proto, &self.proto_shape) {
-            let Ok(proto_ref) = proto.try_borrow() else {
-                return false;
-            };
-            let proto_props = proto_ref.properties();
-            let proto_sv = proto_props.shape();
-            if !proto_props.indexed_properties_is_empty()
-                || !proto_sv.same_heap_shape(proto_shape)
-                || proto_sv.unique_property_count() != self.proto_unique_count
-            {
-                return false;
-            }
-        }
-        true
+        self.proto_validity
+            .as_ref()
+            .is_none_or(HeapValidityCell::is_valid)
+    }
+
+    fn next_key(&mut self) -> Option<JsValue> {
+        let key = self.keys.get(self.pos)?.clone();
+        self.pos += 1;
+        Some(JsValue::new(key))
     }
 }
 
@@ -145,11 +188,6 @@ impl ForInIterator {
     /// Creates a new iterator over the given object, stepped directly via
     /// [`Stepper::ForIn`](crate::builtins::iterable::Stepper::ForIn) without allocating a `next`
     /// function object or per-step iterator result objects.
-    ///
-    /// More information:
-    ///  - [ECMA reference][spec]
-    ///
-    /// [spec]: https://tc39.es/ecma262/#sec-createforiniterator
     pub(crate) fn create_for_in_iterator(object: JsObject, context: &mut Context) -> JsObject {
         JsObject::from_proto_and_data_with_shared_shape_in(
             &context.root_shape,
@@ -165,7 +203,6 @@ impl ForInIterator {
         let next_key = fast.keys.get(fast.pos);
         let shape_keys = fast.obj_shape.keys();
         if shape_keys.is_empty() && !fast.keys.is_empty() {
-            // Detached old dictionary shape: preserve visited/remaining boundary from cached keys.
             for key in &fast.keys[..fast.pos] {
                 self.visited_keys.insert(key.clone());
             }
@@ -192,8 +229,19 @@ impl ForInIterator {
         self.object_was_visited = true;
     }
 
-    /// Steps the `ForInIterator` without running JavaScript, returning `Err(())` if the slow path
-    /// (which may invoke traps or allocate prototype walks) is needed.
+    fn install_fast(&mut self, mut fast: FastState, iterator_obj: &JsObject) -> Option<JsValue> {
+        if let Some(val) = fast.next_key() {
+            self.fast = Some(fast);
+            mark_dirty_cell(iterator_obj.cell_ptr());
+            Some(val)
+        } else {
+            self.done = true;
+            None
+        }
+    }
+
+    /// Steps the `ForInIterator` without running JavaScript or allocating on the GC heap,
+    /// returning `Err(())` if the slow path is needed.
     #[cfg(feature = "jit")]
     pub(crate) fn advance_quietly(iterator_obj: &JsObject) -> Result<Option<JsValue>, ()> {
         if !iterator_obj.is::<Self>() || iterator_obj.try_borrow_mut().is_err() {
@@ -208,30 +256,71 @@ impl ForInIterator {
             if !fast.is_still_valid(&iterator.object) {
                 return Err(());
             }
-            return if fast.pos < fast.keys.len() {
-                let key = fast.keys[fast.pos].clone();
-                fast.pos += 1;
-                Ok(Some(JsValue::new(key)))
-            } else {
-                iterator.done = true;
-                iterator.fast = None;
-                Ok(None)
-            };
+            if let Some(val) = fast.next_key() {
+                return Ok(Some(val));
+            }
+            iterator.done = true;
+            iterator.fast = None;
+            return Ok(None);
         }
-        if !iterator.object_was_visited
-            && let Some(mut fast) = FastState::try_new(&iterator.object)
-        {
-            return if fast.pos < fast.keys.len() {
-                let key = fast.keys[fast.pos].clone();
-                fast.pos += 1;
-                iterator.fast = Some(fast);
-                Ok(Some(JsValue::new(key)))
-            } else {
-                iterator.done = true;
-                Ok(None)
-            };
+        if !iterator.object_was_visited {
+            let target = iterator.object.to_js_object();
+            if let Some(fast) = FastState::try_new(&target, None) {
+                return Ok(iterator.install_fast(fast, iterator_obj));
+            }
         }
         Err(())
+    }
+
+    fn advance_slow(&mut self, context: &mut Context) -> JsResult<Option<JsValue>> {
+        let mut object = self.object.to_js_object();
+        loop {
+            if !self.object_was_visited {
+                let skip_terminal = has_ordinary_for_in_methods(object.vtable())
+                    && object.try_borrow().is_ok_and(|obj_ref| {
+                        let props = obj_ref.properties();
+                        let sv = props.shape();
+                        sv.prototype().is_none()
+                            && props.indexed_properties_is_empty()
+                            && !sv.has_enumerable_string_key()
+                    });
+                if skip_terminal {
+                    self.done = true;
+                    return Ok(None);
+                }
+
+                let keys = object
+                    .__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+                for k in keys {
+                    match k {
+                        PropertyKey::String(ref k) => self.remaining_keys.push_back(k.clone()),
+                        PropertyKey::Index(i) => self.remaining_keys.push_back(i.get().into()),
+                        PropertyKey::Symbol(_) => {}
+                    }
+                }
+                self.object_was_visited = true;
+            }
+            while let Some(r) = self.remaining_keys.pop_front() {
+                if !self.visited_keys.contains(&r)
+                    && let Some(desc) = object.__get_own_property__(
+                        &PropertyKey::from(r.clone()),
+                        &mut InternalMethodPropertyContext::new(context),
+                    )?
+                {
+                    self.visited_keys.insert(r.clone());
+                    if desc.expect_enumerable() {
+                        return Ok(Some(JsValue::new(r)));
+                    }
+                }
+            }
+            let Some(proto) = object.prototype() else {
+                self.done = true;
+                return Ok(None);
+            };
+            object = proto;
+            self.object = HeapObj::from_js_object(object.clone());
+            self.object_was_visited = false;
+        }
     }
 
     /// Advances the `ForInIterator`, returning the next enumerable property key or `None` when
@@ -240,98 +329,47 @@ impl ForInIterator {
         iterator_obj: &JsObject,
         context: &mut Context,
     ) -> JsResult<Option<JsValue>> {
-        let mut iterator = iterator_obj
-            .downcast_mut::<Self>()
-            .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a ForInIterator"))?;
-
-        if iterator.done {
-            return Ok(None);
-        }
-
-        // Continue on fast path if active and unmodified.
-        if let Some(mut fast) = iterator.fast.take() {
-            if fast.is_still_valid(&iterator.object) {
-                return if fast.pos < fast.keys.len() {
-                    let key = fast.keys[fast.pos].clone();
-                    fast.pos += 1;
-                    iterator.fast = Some(fast);
-                    Ok(Some(JsValue::new(key)))
-                } else {
-                    iterator.done = true;
-                    Ok(None)
-                };
+        let try_init_target = {
+            let mut iterator = iterator_obj.downcast_mut::<Self>().ok_or_else(|| {
+                JsNativeError::typ().with_message("`this` is not a ForInIterator")
+            })?;
+            if iterator.done {
+                return Ok(None);
             }
-            iterator.deopt_fast(&fast);
-        } else if !iterator.object_was_visited
-            && let Some(mut fast) = FastState::try_new(&iterator.object)
-        {
-            return if fast.pos < fast.keys.len() {
-                let key = fast.keys[fast.pos].clone();
-                fast.pos += 1;
-                iterator.fast = Some(fast);
-                Ok(Some(JsValue::new(key)))
-            } else {
-                iterator.done = true;
-                Ok(None)
-            };
-        }
-
-        let mut object = iterator.object.to_js_object();
-        loop {
-            if !iterator.object_was_visited {
-                // Skip scanning the terminal ordinary prototype (typically `Object.prototype`)
-                // when it has no indexed properties and no enumerable string keys.
-                let skip_terminal =
-                    std::ptr::eq(object.vtable(), &raw const ORDINARY_INTERNAL_METHODS)
-                        && object.try_borrow().is_ok_and(|obj_ref| {
-                            let props = obj_ref.properties();
-                            let sv = props.shape();
-                            sv.prototype().is_none()
-                                && props.indexed_properties_is_empty()
-                                && !sv.has_enumerable_string_key()
-                        });
-                if skip_terminal {
+            if let Some(mut fast) = iterator.fast.take() {
+                if fast.is_still_valid(&iterator.object) {
+                    if let Some(val) = fast.next_key() {
+                        iterator.fast = Some(fast);
+                        return Ok(Some(val));
+                    }
                     iterator.done = true;
                     return Ok(None);
                 }
-
-                let keys = object
-                    .__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
-                for k in keys {
-                    match k {
-                        PropertyKey::String(ref k) => {
-                            iterator.remaining_keys.push_back(k.clone());
-                        }
-                        PropertyKey::Index(i) => {
-                            iterator.remaining_keys.push_back(i.get().into());
-                        }
-                        PropertyKey::Symbol(_) => {}
-                    }
-                }
-                iterator.object_was_visited = true;
-            }
-            while let Some(r) = iterator.remaining_keys.pop_front() {
-                if !iterator.visited_keys.contains(&r)
-                    && let Some(desc) = object.__get_own_property__(
-                        &PropertyKey::from(r.clone()),
-                        &mut InternalMethodPropertyContext::new(context),
-                    )?
-                {
-                    iterator.visited_keys.insert(r.clone());
-                    if desc.expect_enumerable() {
-                        return Ok(Some(JsValue::new(r)));
-                    }
-                }
-            }
-            let proto = object.prototype().clone();
-            if let Some(o) = proto {
-                object = o;
+                iterator.deopt_fast(&fast);
+                None
+            } else if !iterator.object_was_visited {
+                Some(iterator.object.to_js_object())
             } else {
-                iterator.done = true;
-                return Ok(None);
+                None
             }
-            iterator.object = HeapObj::from_js_object(object.clone());
-            iterator.object_was_visited = false;
+        };
+
+        // Release `iterator_obj` borrow before allocating a `ValidityCell` on `context.heap`.
+        if let Some(target) = try_init_target
+            && let Some(fast) = FastState::try_new(&target, Some(&mut context.heap))
+        {
+            let mut iterator = iterator_obj.downcast_mut::<Self>().ok_or_else(|| {
+                JsNativeError::typ().with_message("`this` is not a ForInIterator")
+            })?;
+            return Ok(iterator.install_fast(fast, iterator_obj));
         }
+
+        let mut iterator = iterator_obj
+            .downcast_mut::<Self>()
+            .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a ForInIterator"))?;
+        let res = iterator.advance_slow(context);
+        drop(iterator);
+        mark_dirty_cell(iterator_obj.cell_ptr());
+        res
     }
 }

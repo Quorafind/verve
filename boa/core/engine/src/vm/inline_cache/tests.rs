@@ -560,7 +560,8 @@ fn a_changed_prototype_replaces_its_cache_entry() -> JsResult<()> {
 
     assert_eq!(call(context)?.to_string(context)?, js_string!("d"));
     assert_eq!(code.ic[0].entries.borrow().len(), 1);
-    assert!(code.ic[0].entries.borrow()[0].prototype_shape.is_some());
+    assert!(code.ic[0].entries.borrow()[0].proto_validity.is_some());
+    assert!(code.ic[0].entries.borrow()[0].holder.is_some());
 
     // The prototype changes shape: the entry is dropped on the next access and recorded again,
     // not added next to the stale one, so the cache never fills up with entries of one receiver.
@@ -677,4 +678,147 @@ fn a_site_with_many_shapes_stops_recording() -> JsResult<()> {
     assert!(code.ic[0].adds.is_full());
     assert_eq!(code.ic[0].adds.len(), 0);
     Ok(())
+}
+
+#[test]
+fn deep_prototype_chain_ic_hits_and_cascades_invalidation() -> JsResult<()> {
+    let context = &mut Context::default();
+    context.set_lazy_compile(false);
+    let function = context.eval(Source::from_bytes("(function (o) { return o.x; })"))?;
+    let (function, code) = get_codeblock(&function).unwrap();
+    let leaf = context.eval(Source::from_bytes(
+        "globalThis.p4 = { x: 10 }; \
+         globalThis.p3 = Object.create(p4); \
+         globalThis.p2 = Object.create(p3); \
+         globalThis.p1 = Object.create(p2); \
+         Object.create(p1)",
+    ))?;
+
+    // 4-hop prototype lookup is cached in 2-cmp IC (shape + direct prototype ValidityCell).
+    assert_eq!(
+        function.call(&JsValue::undefined(), std::slice::from_ref(&leaf), context)?,
+        JsValue::from(10)
+    );
+    assert_eq!(code.ic[0].entries.borrow().len(), 1);
+    assert!(code.ic[0].entries.borrow()[0].proto_validity.is_some());
+    assert!(code.ic[0].entries.borrow()[0].holder.is_some());
+
+    // Data value update on holder stays a cache hit and returns the fresh value.
+    context.eval(Source::from_bytes("p4.x = 20;"))?;
+    assert_eq!(
+        function.call(&JsValue::undefined(), std::slice::from_ref(&leaf), context)?,
+        JsValue::from(20)
+    );
+    assert_eq!(code.ic[0].entries.borrow().len(), 1);
+
+    // Shadowing on an intermediate prototype cascades invalidation and re-caches cleanly.
+    context.eval(Source::from_bytes("p2.x = 30;"))?;
+    assert_eq!(
+        function.call(&JsValue::undefined(), std::slice::from_ref(&leaf), context)?,
+        JsValue::from(30)
+    );
+    assert_eq!(code.ic[0].entries.borrow().len(), 1);
+    assert!(!code.ic[0].megamorphic.get());
+
+    // Replacing holder property with an accessor invalidates and invokes the getter.
+    context.eval(Source::from_bytes(
+        "delete p2.x; Object.defineProperty(p4, 'x', { get() { return 40; }, configurable: true });",
+    ))?;
+    assert_eq!(
+        function.call(&JsValue::undefined(), std::slice::from_ref(&leaf), context)?,
+        JsValue::from(40)
+    );
+    assert!(!code.ic[0].megamorphic.get());
+    Ok(())
+}
+
+#[test]
+fn deep_prototype_chain_add_cache_hits_and_invalidates_on_ancestor_setter() -> JsResult<()> {
+    let context = &mut Context::default();
+    context.set_lazy_compile(false);
+    let function = context.eval(Source::from_bytes("(function (o) { o.x = 42; })"))?;
+    let (function, code) = get_codeblock(&function).unwrap();
+    context.eval(Source::from_bytes(
+        "globalThis.d5 = {}; \
+         globalThis.d4 = Object.create(d5); \
+         globalThis.d3 = Object.create(d4); \
+         globalThis.d2 = Object.create(d3); \
+         globalThis.d1 = Object.create(d2); \
+         globalThis.seen = 0;",
+    ))?;
+
+    // 5-hop prototype chain now caches in AddCache via ValidityCell.
+    for _ in 0..3 {
+        let o = context.eval(Source::from_bytes("Object.create(d1)"))?;
+        function.call(&JsValue::undefined(), std::slice::from_ref(&o), context)?;
+        assert_eq!(
+            o.as_object().unwrap().get(js_string!("x"), context)?,
+            JsValue::from(42)
+        );
+    }
+    assert_eq!(code.ic[0].adds.len(), 1);
+
+    // Installing a setter on the 5th-level ancestor cascades invalidation to AddCache.
+    context.eval(Source::from_bytes(
+        "Object.defineProperty(d5, 'x', { set(v) { seen = v; }, configurable: true });",
+    ))?;
+    let o = context.eval(Source::from_bytes("Object.create(d1)"))?;
+    function.call(&JsValue::undefined(), std::slice::from_ref(&o), context)?;
+    assert_eq!(context.eval(Source::from_bytes("seen"))?, JsValue::from(42));
+    assert_eq!(
+        context.eval(Source::from_bytes("Object.keys(Object.create(d1)).length"))?,
+        JsValue::from(0)
+    );
+    Ok(())
+}
+
+#[test]
+fn set_ic_and_add_cache_skip_prototype_and_watched_objects() -> JsResult<()> {
+    let context = &mut Context::default();
+    context.set_lazy_compile(false);
+    let function = context.eval(Source::from_bytes("(function (o, v) { o.exec = v; })"))?;
+    let (function, code) = get_codeblock(&function).unwrap();
+    let rx_proto = context.intrinsics().constructors().regexp().prototype();
+    let custom_fn = context.eval(Source::from_bytes("() => ['ok']"))?;
+
+    function.call(
+        &JsValue::undefined(),
+        &[rx_proto.clone().into(), custom_fn.clone()],
+        context,
+    )?;
+    function.call(
+        &JsValue::undefined(),
+        &[rx_proto.into(), custom_fn],
+        context,
+    )?;
+
+    assert_eq!(code.ic[0].entries.borrow().len(), 0);
+    assert_eq!(code.ic[0].adds.len(), 0);
+    assert!(
+        !context
+            .protectors()
+            .is_intact(crate::object::protectors::ProtectorKind::RegExpExec)
+    );
+    Ok(())
+}
+
+#[test]
+fn for_in_deep_prototype_chain_fast_path_and_invalidation() {
+    assert_eq!(
+        eval_string(
+            r#"
+            const g2 = Object.create(null);
+            const g1 = Object.create(g2);
+            const obj = Object.create(g1);
+            obj.a = 1; obj.b = 2; obj.c = 3;
+            const out = [];
+            for (const k in obj) {
+                out.push(k);
+                if (k === 'a') g2.extra = 99;
+            }
+            out.join(',')
+            "#
+        ),
+        "a,b,c,extra"
+    );
 }

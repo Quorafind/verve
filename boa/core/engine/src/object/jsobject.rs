@@ -1077,6 +1077,13 @@ impl<T: NativeObject> JsObject<T> {
         self.borrow().extensible()
     }
 
+    /// Single bit-test fast guard checking if this object is a prototype or protector-watched.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_prototype_or_watched(&self) -> bool {
+        cell_header(self.cell_ptr()).is_prototype_or_watched()
+    }
+
     /// Set the prototype of the object.
     ///
     /// # Panics

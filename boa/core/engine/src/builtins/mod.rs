@@ -350,6 +350,9 @@ impl Realm {
             temporal::PlainYearMonth::init(self, heap);
             temporal::ZonedDateTime::init(self, heap);
         }
+
+        // Arm global protector watches only after every intrinsic and template is initialized.
+        crate::object::protectors::arm_watched_intrinsics(self.intrinsics(), heap);
     }
 }
 

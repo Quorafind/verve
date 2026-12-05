@@ -8,7 +8,10 @@ use crate::{
     js_string,
     object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
-    vm::opcode::{IndexOperand, Operation, RegisterOperand, nullish_base_error},
+    vm::{
+        inline_cache::InlineCache,
+        opcode::{IndexOperand, Operation, RegisterOperand, nullish_base_error},
+    },
 };
 
 fn get_by_name<const LENGTH: bool>(
@@ -32,7 +35,7 @@ fn get_by_name<const LENGTH: bool>(
                 .set_register(dst.into(), (string.len() as u32).into());
             return Ok(());
         } else if let Some(object) = object.as_object()
-            && typed_array_length_guard(&object)
+            && typed_array_length_guard(&object, context)
             && let Some(value) = typed_array_length_read(&object)
         {
             context.vm.set_register(dst.into(), value);
@@ -81,10 +84,7 @@ fn get_by_name<const LENGTH: bool>(
     // Cache the property.
     let slot = *context.slot();
     if slot.is_cacheable() {
-        let ic = &context.vm.frame().code_block.ic[usize::from(index)];
-        let object_borrowed = object.borrow();
-        let shape = object_borrowed.shape();
-        ic.set(shape, slot);
+        InlineCache::record_in_frame(usize::from(index), &object, slot, false, context);
     }
 
     context.vm.set_register(dst.into(), result);

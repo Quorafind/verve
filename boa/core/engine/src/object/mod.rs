@@ -26,13 +26,18 @@ use std::{
 };
 
 #[cfg(test)]
+mod j3c_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) mod cell;
+pub(crate) mod dictionary;
 pub(crate) mod elements;
 pub(crate) mod guard;
 pub(crate) mod header;
 pub(crate) mod internal_methods;
+pub(crate) mod protectors;
+pub(crate) mod prototype;
 pub(crate) mod slots;
 
 pub mod builtins;

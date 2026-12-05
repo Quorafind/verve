@@ -19,22 +19,24 @@ use thin_vec::ThinVec;
 
 use crate::JsValue;
 use crate::builtins::{Array, OrdinaryObject};
-use crate::heap::{HeapVal, TracedValue};
+use crate::heap::TracedValue;
 use crate::property::{PropertyDescriptor, PropertyKey};
 use crate::string::StaticJsStrings;
 
 use super::cell::{
-    AccessorPair, DictEntry, DictProperties, cell_array_length, cell_array_length_writable,
-    cell_borrow_native_mut_typed, cell_borrow_native_mut_unit, cell_borrow_native_typed,
-    cell_borrow_native_unit, cell_clear_inobject, cell_get_inobject, cell_header, cell_is_array,
-    cell_is_ordinary, cell_set_array_length, cell_set_inobject, cell_shape_ptr,
-    cell_uses_header_borrow,
+    AccessorPair, cell_array_length, cell_array_length_writable, cell_borrow_native_mut_typed,
+    cell_borrow_native_mut_unit, cell_borrow_native_typed, cell_borrow_native_unit,
+    cell_clear_inobject, cell_get_inobject, cell_header, cell_is_array, cell_is_ordinary,
+    cell_set_array_length, cell_set_inobject, cell_shape_ptr, cell_uses_header_borrow,
 };
+use super::dictionary::NameDictionary;
 use super::elements::{
     Elements, SPARSE_ELEMENTS_THRESHOLD, SparseElements, default_data_descriptor,
     elements_kind_name, is_default_data_descriptor, join_elements_kind, make_holey,
     next_elements_capacity, should_transition_to_dictionary, value_to_element_traced,
 };
+use super::protectors::{WatchedMutation, notify_watched_mutation};
+use super::prototype::{invalidate_prototype_chain, register_prototype_parent_in};
 use super::shape::ShapeView;
 use super::shape::slot::{Slot, SlotAttributes};
 use super::shape::v2::{
@@ -382,10 +384,25 @@ impl<T: NativeObject> ObjectGuardMut<'_, T> {
             return false;
         }
         let obj_root = TempRoot::new(obj_ptr);
+        let proto_root = new_proto_ptr.map(TempRoot::new);
         let next_shape = ShapeCell::transition_change_prototype_in(old_shape, new_proto_ptr, heap);
         self.cell.refresh(&obj_root);
         let live_obj = obj_root.cell_ptr();
         cell_header(live_obj).set_shape(live_obj, next_shape);
+        let hdr = cell_header(live_obj);
+        if hdr.is_prototype_or_watched() {
+            if hdr.is_prototype() {
+                invalidate_prototype_chain(live_obj);
+                if let Some(ref p_root) = proto_root {
+                    register_prototype_parent_in(live_obj, p_root.cell_ptr(), heap);
+                    self.cell.refresh(&obj_root);
+                }
+            }
+            let live_obj = obj_root.cell_ptr();
+            if cell_header(live_obj).is_watched() {
+                notify_watched_mutation(live_obj, WatchedMutation::Prototype);
+            }
+        }
         true
     }
 
@@ -529,7 +546,29 @@ impl<'a> PropertiesView<'a> {
     #[inline]
     #[must_use]
     pub(crate) fn slot_count(self) -> usize {
-        self.shape().property_count() as usize
+        let cell = self.cell_ptr();
+        let shape = ShapeView::from_cell(cell_shape_ptr(cell));
+        if shape.is_unique() {
+            cell_header(cell)
+                .slots_ptr()
+                .map_or(0, |dict| NameDictionary::from_cell(dict).len() as usize)
+        } else {
+            shape.property_count() as usize
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_live_slot(self, logical_idx: u32) -> bool {
+        let cell = self.cell_ptr();
+        let shape = ShapeView::from_cell(cell_shape_ptr(cell));
+        if shape.is_unique() {
+            cell_header(cell)
+                .slots_ptr()
+                .is_some_and(|dict| NameDictionary::from_cell(dict).is_slot_live(logical_idx))
+        } else {
+            logical_idx < shape.property_count()
+        }
     }
 
     #[inline]
@@ -544,12 +583,6 @@ impl<'a> PropertiesView<'a> {
     #[must_use]
     pub(crate) fn get_slot_value(self, logical_idx: u32) -> JsValue {
         self.read_slot_raw(logical_idx).to_js_value()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn get_slot_heap_val(self, logical_idx: u32) -> HeapVal {
-        HeapVal::from_js_value(self.get_slot_value(logical_idx))
     }
 
     #[inline]
@@ -920,13 +953,46 @@ impl PropertiesViewMut<'_> {
             return self.remove_indexed_in(index.get(), heap);
         }
         if self.shape().is_shared() {
-            if self.shape().lookup(key).is_none() {
+            let Some(slot) = self.shape().lookup(key) else {
                 return false;
+            };
+            if self.try_tail_delete_shared(slot, key) {
+                return true;
             }
             self.convert_to_dictionary_in(Some(key), heap);
+            notify_structural_mutation(self.cell.cell_ptr(), WatchedMutation::Property(key));
             return true;
         }
         self.remove_dictionary_in(key, heap)
+    }
+
+    fn try_tail_delete_shared(&mut self, slot: Slot, key: &PropertyKey) -> bool {
+        let obj_ptr = self.cell.cell_ptr();
+        let shape = ShapeView::from_cell(cell_shape_ptr(obj_ptr));
+        let sc = shape.shape_cell();
+        if slot.index + 1 != sc.property_count() {
+            return false;
+        }
+        let Some(parent_ptr) = sc.parent_ptr() else {
+            return false;
+        };
+        // SAFETY: `parent_ptr` is kept live by `sc.parent`.
+        let parent = unsafe { ShapeCell::from_cell(parent_ptr) };
+        if parent.is_dictionary()
+            || parent.property_count() + 1 != sc.property_count()
+            || parent.prototype_ptr() != sc.prototype_ptr()
+            || parent.elements_kind != sc.elements_kind
+            || parent.proto_info_ptr() != sc.proto_info_ptr()
+            || parent.is_prototype_shape() != sc.is_prototype_shape()
+            || parent.is_watched() != sc.is_watched()
+        {
+            return false;
+        }
+        // Clear the deleted slot to release any external RC leaf before shrinking property_count.
+        write_slot_raw_inner(obj_ptr, shape, slot.index, TracedValue::undefined());
+        cell_header(obj_ptr).set_shape(obj_ptr, parent_ptr);
+        notify_structural_mutation(obj_ptr, WatchedMutation::Property(key));
+        true
     }
 
     /// Transitions this object's [`ShapeCell`] to `next_kind` inside `heap`.
@@ -997,11 +1063,15 @@ impl PropertiesViewMut<'_> {
         let cur_kind = self.as_view().elements_kind();
         if cur_kind == ElementsKind::Dictionary || !is_default_data_descriptor(&desc) {
             let sparse = self.convert_elements_to_dictionary_in(heap);
-            return sparse.insert_descriptor(index, desc);
+            let replaced = sparse.insert_descriptor(index, desc);
+            notify_elements_mutation(self.cell.cell_ptr());
+            return replaced;
         }
         let Some(value) = desc.value() else {
             let sparse = self.convert_elements_to_dictionary_in(heap);
-            return sparse.insert_descriptor(index, desc);
+            let replaced = sparse.insert_descriptor(index, desc);
+            notify_elements_mutation(self.cell.cell_ptr());
+            return replaced;
         };
         let obj_ptr = self.cell.cell_ptr();
         let existing = Elements::from_raw_value(cell_header(obj_ptr).elements_raw());
@@ -1018,7 +1088,9 @@ impl PropertiesViewMut<'_> {
             || index >= cap.saturating_add(SPARSE_ELEMENTS_THRESHOLD)
         {
             let sparse = self.convert_elements_to_dictionary_in(heap);
-            return sparse.insert_descriptor(index, desc);
+            let replaced = sparse.insert_descriptor(index, desc);
+            notify_elements_mutation(self.cell.cell_ptr());
+            return replaced;
         }
         let min_cap = index.saturating_add(1);
         if index >= cap {
@@ -1036,7 +1108,9 @@ impl PropertiesViewMut<'_> {
                     non_hole.saturating_add(1),
                 ) {
                     let sparse = self.convert_elements_to_dictionary_in(heap);
-                    return sparse.insert_descriptor(index, desc);
+                    let replaced = sparse.insert_descriptor(index, desc);
+                    notify_elements_mutation(self.cell.cell_ptr());
+                    return replaced;
                 }
             }
         }
@@ -1047,16 +1121,21 @@ impl PropertiesViewMut<'_> {
         let elems = self.ensure_dense_writable_in(min_cap, heap);
         let replaced = elems.has_element(index);
         elems.set_raw(index, value_to_element_traced(value));
+        notify_elements_mutation(self.cell.cell_ptr());
         replaced
     }
 
     fn remove_indexed_in(&mut self, index: u32, heap: &mut Heap) -> bool {
         let cur_kind = self.as_view().elements_kind();
         if cur_kind == ElementsKind::Dictionary {
-            return self
+            let removed = self
                 .as_view()
                 .sparse_elements()
                 .is_some_and(|s| s.remove(index));
+            if removed {
+                notify_elements_mutation(self.cell.cell_ptr());
+            }
+            return removed;
         }
         if !self.as_view().contains_indexed(index) {
             return false;
@@ -1066,6 +1145,7 @@ impl PropertiesViewMut<'_> {
         if cur_kind.is_packed() {
             self.transition_elements_kind_in(make_holey(cur_kind), heap);
         }
+        notify_elements_mutation(self.cell.cell_ptr());
         true
     }
 
@@ -1088,6 +1168,7 @@ impl PropertiesViewMut<'_> {
         }
         let elems = self.ensure_dense_writable_in(index + 1, heap);
         elems.set_raw(index, value_to_element_traced(value));
+        notify_elements_mutation(self.cell.cell_ptr());
         true
     }
 
@@ -1127,7 +1208,9 @@ impl PropertiesViewMut<'_> {
         }
         let elems = self.ensure_dense_writable_in(min_cap, heap);
         elems.set_raw(len, value_to_element_traced(value));
-        cell_set_array_length(self.cell.cell_ptr(), min_cap);
+        let live_obj = self.cell.cell_ptr();
+        cell_set_array_length(live_obj, min_cap);
+        notify_elements_mutation(live_obj);
         true
     }
 
@@ -1146,7 +1229,9 @@ impl PropertiesViewMut<'_> {
         if cur_kind == ElementsKind::Empty || cur_kind.is_packed() {
             self.transition_elements_kind_in(make_holey(cur_kind), heap);
         }
-        cell_set_array_length(self.cell.cell_ptr(), len + 1);
+        let live_obj = self.cell.cell_ptr();
+        cell_set_array_length(live_obj, len + 1);
+        notify_elements_mutation(live_obj);
         true
     }
 
@@ -1164,6 +1249,7 @@ impl PropertiesViewMut<'_> {
         }
         let elems = self.ensure_dense_writable_in(cap, heap);
         elems.truncate(new_len);
+        notify_elements_mutation(self.cell.cell_ptr());
     }
 
     /// Shifts a packed `ArrayObjectCell` left by one element (`Array.prototype.shift` fast path).
@@ -1178,7 +1264,9 @@ impl PropertiesViewMut<'_> {
         }
         let elems = self.ensure_dense_writable_in(len, heap);
         let first = elems.shift_left(len);
-        cell_set_array_length(self.cell.cell_ptr(), len - 1);
+        let live_obj = self.cell.cell_ptr();
+        cell_set_array_length(live_obj, len - 1);
+        notify_elements_mutation(live_obj);
         Some(first)
     }
 
@@ -1212,6 +1300,7 @@ impl PropertiesViewMut<'_> {
         for idx in start..end {
             elems.set_raw(idx, value_to_element_traced(value));
         }
+        notify_elements_mutation(self.cell.cell_ptr());
         true
     }
 
@@ -1224,6 +1313,7 @@ impl PropertiesViewMut<'_> {
         if properties.is_empty() {
             let cell = self.cell.cell_ptr();
             cell_header(cell).set_elements(cell, RawValue::NULL);
+            notify_elements_mutation(cell);
             return;
         }
         let obj_root = TempRoot::new(self.cell.cell_ptr());
@@ -1236,6 +1326,7 @@ impl PropertiesViewMut<'_> {
         let raw_elems = raw_from_opt_cell(elems_root.as_ref().map(TempRoot::cell_ptr));
         cell_header(live_obj).set_elements(live_obj, raw_elems);
         cell_header(live_obj).set_shape(live_obj, next_shape);
+        notify_elements_mutation(live_obj);
     }
 
     /// Appends a single shared data slot and transitions the object to `target_shape`
@@ -1290,9 +1381,9 @@ impl PropertiesViewMut<'_> {
         let dict_root = if rooted.is_empty() {
             None
         } else {
-            let cell = DictProperties::alloc_in(Vec::new(), heap);
-            let root = TempRoot::new(cell);
-            populate_dict_entries(root.cell_ptr(), rooted);
+            let dict = NameDictionary::alloc_for_count_in(count, heap);
+            let root = TempRoot::new(dict.cell_ptr());
+            populate_name_dict(NameDictionary::from_cell(root.cell_ptr()), rooted);
             Some(root)
         };
         let old_shape = cell_shape_ptr(obj_root.cell_ptr());
@@ -1313,6 +1404,20 @@ impl PropertiesViewMut<'_> {
             raw_from_opt_cell(dict_root.as_ref().map(TempRoot::cell_ptr)),
         );
         cell_header(live_obj).set_shape(live_obj, new_shape);
+        let hdr = cell_header(live_obj);
+        if hdr.is_prototype_or_watched() {
+            if hdr.is_prototype() {
+                invalidate_prototype_chain(live_obj);
+                if let Some(ref p_root) = proto_root {
+                    register_prototype_parent_in(live_obj, p_root.cell_ptr(), heap);
+                    self.cell.refresh(&obj_root);
+                }
+            }
+            let live_obj = obj_root.cell_ptr();
+            if cell_header(live_obj).is_watched() {
+                notify_watched_mutation(live_obj, WatchedMutation::Prototype);
+            }
+        }
     }
 
     // ---- Internal shared/dictionary transition helpers ----
@@ -1335,6 +1440,50 @@ impl PropertiesViewMut<'_> {
         cell_header(live_obj).set_slots(live_obj, new_arr.to_raw_value());
     }
 
+    fn update_existing_shared_in(
+        &mut self,
+        slot: Slot,
+        key: &PropertyKey,
+        attributes: SlotAttributes,
+        packed: &PackedWriteVal,
+        out_slot: &mut Slot,
+        heap: &mut Heap,
+    ) -> bool {
+        let obj_ptr = self.cell.cell_ptr();
+        let shape_ptr = cell_shape_ptr(obj_ptr);
+        let sc = ShapeView::from_cell(shape_ptr).shape_cell();
+        let attrs_changed = slot.attributes != attributes;
+        if attrs_changed {
+            let kind_changed =
+                slot.attributes.is_accessor_descriptor() != attributes.is_accessor_descriptor();
+            if (kind_changed && !sc.is_prototype_shape())
+                || sc.transition_count >= TRANSITION_COUNT_MAX
+                || sc.exceeds_branch_limit(false, key, attributes)
+            {
+                self.convert_to_dictionary_in(None, heap);
+                return self.insert_dictionary_in(key, attributes, packed, out_slot, heap);
+            }
+            let obj_root = TempRoot::new(obj_ptr);
+            let next_shape =
+                ShapeCell::transition_change_attributes_in(shape_ptr, key, attributes, heap);
+            self.cell.refresh(&obj_root);
+            let live_obj = obj_root.cell_ptr();
+            cell_header(live_obj).set_shape(live_obj, next_shape);
+        }
+        let live_obj = self.cell.cell_ptr();
+        let live_shape = ShapeView::from_cell(cell_shape_ptr(live_obj));
+        write_slot_raw_inner(live_obj, live_shape, slot.index, packed.to_traced());
+        if attrs_changed {
+            notify_structural_mutation(live_obj, WatchedMutation::Property(key));
+        } else {
+            notify_watched_mutation(live_obj, WatchedMutation::Property(key));
+        }
+        out_slot.index = slot.index;
+        out_slot.attributes =
+            (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS) | attributes;
+        true
+    }
+
     fn insert_shared_in(
         &mut self,
         key: &PropertyKey,
@@ -1347,30 +1496,14 @@ impl PropertiesViewMut<'_> {
         let shape_ptr = cell_shape_ptr(obj_ptr);
         let shape = ShapeView::from_cell(shape_ptr);
         if let Some(slot) = shape.lookup(key) {
-            if slot.attributes != attributes {
-                if shape.shape_cell().transition_count >= TRANSITION_COUNT_MAX {
-                    self.convert_to_dictionary_in(None, heap);
-                    return self.insert_dictionary_in(key, attributes, packed, out_slot, heap);
-                }
-                let obj_root = TempRoot::new(obj_ptr);
-                let next_shape =
-                    ShapeCell::transition_change_attributes_in(shape_ptr, key, attributes, heap);
-                self.cell.refresh(&obj_root);
-                let live_obj = obj_root.cell_ptr();
-                cell_header(live_obj).set_shape(live_obj, next_shape);
-            }
-            let live_obj = self.cell.cell_ptr();
-            let live_shape = ShapeView::from_cell(cell_shape_ptr(live_obj));
-            write_slot_raw_inner(live_obj, live_shape, slot.index, packed.to_traced());
-            out_slot.index = slot.index;
-            out_slot.attributes =
-                (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS) | attributes;
-            return true;
+            return self.update_existing_shared_in(slot, key, attributes, packed, out_slot, heap);
         }
 
+        let sc = shape.shape_cell();
         let count = shape.property_count();
         if count >= SHARED_PROPERTY_LIMIT
-            || shape.shape_cell().transition_count >= TRANSITION_COUNT_MAX
+            || sc.transition_count >= TRANSITION_COUNT_MAX
+            || sc.exceeds_branch_limit(true, key, attributes)
         {
             self.convert_to_dictionary_in(None, heap);
             return self.insert_dictionary_in(key, attributes, packed, out_slot, heap);
@@ -1395,6 +1528,7 @@ impl PropertiesViewMut<'_> {
             count,
             packed.to_traced(),
         );
+        notify_structural_mutation(live_obj, WatchedMutation::Property(key));
         out_slot.index = count;
         out_slot.attributes =
             (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS) | attributes;
@@ -1410,23 +1544,36 @@ impl PropertiesViewMut<'_> {
         heap: &mut Heap,
     ) -> bool {
         let dict_cell = self.ensure_dict_cell_in(heap);
-        let (idx, existed, attrs_changed) = DictProperties::insert_or_update(
-            dict_cell,
+        let obj_root = TempRoot::new(self.cell.cell_ptr());
+        let (dict, index, existed, attrs_changed, rehashed) = NameDictionary::insert_or_update_in(
+            NameDictionary::from_cell(dict_cell),
             key.clone(),
             attributes,
             packed.to_traced(),
+            heap,
         );
-        let new_len = u32::try_from(DictProperties::len(dict_cell)).expect("dict len fits in u32");
-        if !existed {
-            let shape_ptr = cell_shape_ptr(self.cell.cell_ptr());
+        self.cell.refresh(&obj_root);
+        let live_obj = obj_root.cell_ptr();
+        let live_count = dict.live_count();
+        if rehashed {
+            cell_header(live_obj).set_slots(live_obj, dict.to_raw_value());
+            self.reallocate_dictionary_shape_in(dict.cell_ptr(), live_count, heap);
+        } else if attrs_changed {
+            self.reallocate_dictionary_shape_in(dict.cell_ptr(), live_count, heap);
+        } else if !existed {
+            let shape_ptr = cell_shape_ptr(live_obj);
             ShapeView::from_cell(shape_ptr)
                 .shape_cell()
                 .property_count
-                .set(new_len);
-        } else if attrs_changed {
-            self.reallocate_dictionary_shape_in(dict_cell, new_len, heap);
+                .set(live_count);
         }
-        out_slot.index = idx;
+        let live_obj = self.cell.cell_ptr();
+        if !existed || attrs_changed || rehashed {
+            notify_structural_mutation(live_obj, WatchedMutation::Property(key));
+        } else {
+            notify_watched_mutation(live_obj, WatchedMutation::Property(key));
+        }
+        out_slot.index = index;
         out_slot.attributes =
             (out_slot.attributes & SlotAttributes::INLINE_CACHE_BITS) | attributes;
         existed
@@ -1436,11 +1583,13 @@ impl PropertiesViewMut<'_> {
         let Some(dict_cell) = cell_header(self.cell.cell_ptr()).slots_ptr() else {
             return false;
         };
-        if !DictProperties::remove(dict_cell, key) {
+        let dict = NameDictionary::from_cell(dict_cell);
+        if !dict.remove(key) {
             return false;
         }
-        let new_len = u32::try_from(DictProperties::len(dict_cell)).expect("dict len fits in u32");
-        self.reallocate_dictionary_shape_in(dict_cell, new_len, heap);
+        let live_count = dict.live_count();
+        self.reallocate_dictionary_shape_in(dict_cell, live_count, heap);
+        notify_structural_mutation(self.cell.cell_ptr(), WatchedMutation::Property(key));
         true
     }
 
@@ -1449,16 +1598,16 @@ impl PropertiesViewMut<'_> {
             return existing;
         }
         let obj_root = TempRoot::new(self.cell.cell_ptr());
-        let dict_cell = DictProperties::alloc_in(Vec::new(), heap);
+        let dict = NameDictionary::alloc_for_count_in(1, heap);
         self.cell.refresh(&obj_root);
         let live_obj = obj_root.cell_ptr();
-        let raw = raw_from_opt_cell(Some(dict_cell));
+        let raw = dict.to_raw_value();
         cell_header(live_obj).set_slots(live_obj, raw);
         let shape_ptr = cell_shape_ptr(live_obj);
         ShapeView::from_cell(shape_ptr)
             .shape_cell()
             .set_descriptors(shape_ptr, raw);
-        dict_cell
+        dict.cell_ptr()
     }
 
     fn reallocate_dictionary_shape_in(
@@ -1514,9 +1663,9 @@ impl PropertiesViewMut<'_> {
         let dict_root = if rooted.is_empty() {
             None
         } else {
-            let cell = DictProperties::alloc_in(Vec::new(), heap);
-            let root = TempRoot::new(cell);
-            populate_dict_entries(root.cell_ptr(), rooted);
+            let dict = NameDictionary::alloc_for_count_in(new_count, heap);
+            let root = TempRoot::new(dict.cell_ptr());
+            populate_name_dict(NameDictionary::from_cell(root.cell_ptr()), rooted);
             Some(root)
         };
         let old_shape = cell_shape_ptr(obj_root.cell_ptr());
@@ -1540,15 +1689,34 @@ impl PropertiesViewMut<'_> {
     }
 }
 
-// ---- Low-level slot read/write helpers ----
+// ---- Low-level slot read/write & invalidation helpers ----
+
+#[inline]
+fn notify_structural_mutation(obj: CellPtr, mutation: WatchedMutation<'_>) {
+    let hdr = cell_header(obj);
+    if hdr.is_prototype_or_watched() {
+        if hdr.is_prototype() {
+            invalidate_prototype_chain(obj);
+        }
+        if hdr.is_watched() {
+            notify_watched_mutation(obj, mutation);
+        }
+    }
+}
+
+#[inline]
+fn notify_elements_mutation(obj: CellPtr) {
+    notify_structural_mutation(obj, WatchedMutation::Index);
+}
 
 #[inline]
 fn read_slot_raw_inner(cell: CellPtr, shape: ShapeView<'_>, logical_idx: u32) -> TracedValue {
     if shape.is_unique() {
         let dict = cell_header(cell)
             .slots_ptr()
-            .expect("dictionary property access requires DictProperties cell");
-        return DictProperties::get_entry(dict, logical_idx as usize)
+            .expect("dictionary property access requires NameDictionaryCell");
+        return NameDictionary::from_cell(dict)
+            .get_entry(logical_idx)
             .expect("dictionary slot index in bounds")
             .1;
     }
@@ -1567,8 +1735,8 @@ fn write_slot_raw_inner(cell: CellPtr, shape: ShapeView<'_>, logical_idx: u32, v
     if shape.is_unique() {
         let dict = cell_header(cell)
             .slots_ptr()
-            .expect("dictionary property write requires DictProperties cell");
-        let ok = DictProperties::set_value(dict, logical_idx as usize, val);
+            .expect("dictionary property write requires NameDictionaryCell");
+        let ok = NameDictionary::from_cell(dict).set_value(logical_idx, val);
         debug_assert!(ok);
         return;
     }
@@ -1604,28 +1772,11 @@ fn pack_descriptor_in(
     }
 }
 
-fn populate_dict_entries(
-    dict_cell: CellPtr,
+fn populate_name_dict(
+    dict: NameDictionary,
     rooted: Vec<(PropertyKey, SlotAttributes, RootedSlotVal)>,
 ) {
-    let mut inner = DictProperties::from_cell(dict_cell).0.borrow_mut();
-    let mut has_obj = false;
-    inner.entries.reserve(rooted.len());
-    inner.map.reserve(rooted.len());
-    for (idx, (key, attributes, val)) in rooted.into_iter().enumerate() {
-        let traced = val.into_traced();
-        has_obj |= traced.is_object();
-        let idx_u32 = u32::try_from(idx).expect("dictionary index fits in u32");
-        inner.map.insert(key.clone(), idx_u32);
-        inner.entries.push(DictEntry {
-            key,
-            attributes,
-            value: traced,
-        });
-    }
-    inner.version = u32::try_from(inner.entries.len()).unwrap_or(u32::MAX);
-    drop(inner);
-    if has_obj {
-        mark_dirty_cell(dict_cell);
+    for (key, attributes, val) in rooted {
+        let _ = dict.push_unique_unchecked(key, attributes, val.into_traced());
     }
 }

@@ -2,16 +2,18 @@ use arrayvec::ArrayVec;
 use itertools::Itertools;
 use std::{cell::Cell, fmt};
 
-use boa_heap::Trace;
+use boa_heap::{CellPtr, Trace, WeakSlot, weak_slot_ref};
 
 use crate::{
-    JsString, JsValue,
+    Context, JsObject, JsString, JsValue,
     heap::HeapRefCell,
     object::{
-        ErasedObjectData, PropertiesView, cell_try_borrow,
+        ErasedObjectData, PropertiesView, cell_try_borrow, cell_vtable,
+        prototype::{WeakValidityCell, ensure_valid_cell},
         shape::{
             ShapeView, WeakShape,
             slot::{Slot, SlotAttributes},
+            v2::TempRoot,
         },
     },
     property::PropertyKey,
@@ -24,65 +26,92 @@ mod tests;
 pub(crate) use add::{AddCache, has_ordinary_property_methods};
 
 pub(crate) const PIC_CAPACITY: usize = 4;
+const MAX_PROTO_CHAIN_DEPTH: usize = 1024;
 
 /// A cached shape-to-slot mapping for a polymorphic inline cache.
-#[derive(Clone, Debug, Trace)]
+///
+/// Prototype hits validate in two comparisons: receiver shape match + direct prototype
+/// [`WeakValidityCell`] validity, supporting arbitrary prototype chain depth.
+#[derive(Debug)]
 pub(crate) struct CacheEntry {
-    /// A weak reference is kept to the shape to avoid the shape preventing deallocation.
+    /// Weak reference to the receiver's shape.
     pub(crate) shape: WeakShape,
-    /// For a slot in the receiver's prototype, the shape that prototype had when the entry was
-    /// recorded; a hit needs the prototype to still have it.
-    pub(crate) prototype_shape: Option<WeakShape>,
-    #[boa_heap(ignore)]
+    /// Holder object that owns the property on a prototype hit (`None` for own properties).
+    pub(crate) holder: Option<WeakSlot>,
+    /// Validity cell on the receiver's direct prototype (`None` for own properties).
+    pub(crate) proto_validity: Option<WeakValidityCell>,
     pub(crate) slot: Slot,
+}
+
+impl Clone for CacheEntry {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            shape: self.shape.clone(),
+            holder: self.holder.as_ref().map(|h| WeakSlot::new(h.get())),
+            proto_validity: self.proto_validity.clone(),
+            slot: self.slot,
+        }
+    }
+}
+
+impl Trace for CacheEntry {
+    #[inline]
+    fn trace(&self, visitor: &mut boa_heap::Visitor) {
+        visitor.note_weak_container();
+        self.shape.trace(visitor);
+        if let Some(ref holder) = self.holder {
+            visitor.visit_weak_slot(weak_slot_ref(holder));
+        }
+        self.proto_validity.trace(visitor);
+    }
 }
 
 /// What reading a cache entry for a receiver found.
 enum Read {
     /// The slot's value.
     Value(JsValue),
-    /// The prototype has changed shape since the entry was recorded: the entry is stale.
+    /// The prototype chain validity cell was invalidated or holder died: the entry is stale.
     Stale,
-    /// The storage cannot be read (borrowed, or too short): a miss that leaves the entry alone.
+    /// The storage cannot be read (borrowed, or out of range): a miss that leaves the entry alone.
     Unreadable,
 }
 
 impl CacheEntry {
-    /// Reads the entry's slot for a receiver of `shape` whose own properties are `receiver`: for
-    /// a get, the data value or the getter; for a set, the setter, and nothing (the value is
-    /// `undefined`) for a data property, which the caller writes. A storage that is too short is a miss, never a
-    /// panic: the checks below make that impossible, and this is the last guard if one is ever
-    /// wrong.
-    ///
-    /// For a slot in the prototype the prototype must still have the shape recorded. A shape pins
-    /// what `lookup` answers for a name unless it is a unique shape that has gained a property
-    /// in place, which leaves the slots it already had alone. So the receiver's shape (which also
-    /// pins the prototype) and the prototype's shape, both equal to the recorded ones, mean the
-    /// slot is still where, and what, it was.
+    /// Reads the entry's slot for a receiver of `shape` whose own properties are `receiver`.
     #[inline]
     fn read(&self, shape: ShapeView<'_>, receiver: PropertiesView<'_>, for_set: bool) -> Read {
         let accessor = self.slot.attributes.is_accessor_descriptor();
-        let Some(recorded) = &self.prototype_shape else {
-            return if for_set && !accessor {
-                Read::Value(JsValue::undefined())
-            } else if (self.slot.index as usize) < receiver.slot_count() {
+        let Some(validity) = &self.proto_validity else {
+            if for_set && !accessor {
+                if shape.is_prototype_or_watched() {
+                    return Read::Stale;
+                }
+                return if receiver.has_live_slot(self.slot.index) {
+                    Read::Value(JsValue::undefined())
+                } else {
+                    Read::Unreadable
+                };
+            }
+            return if receiver.has_live_slot(self.slot.index) {
                 Read::Value(receiver.get_slot_for_ic(self.slot, for_set))
             } else {
                 Read::Unreadable
             };
         };
-        // A prototype entry is only recorded for a receiver with a shared shape.
-        let Some(proto_cell) = shape.shared_prototype_ptr() else {
-            return Read::Unreadable;
-        };
-        let Ok(prototype) = cell_try_borrow::<ErasedObjectData>(proto_cell) else {
-            return Read::Unreadable;
-        };
-        if !recorded.points_to(prototype.shape()) {
+
+        // Second comparison: O(1) validity check on the receiver's direct prototype.
+        if !validity.is_valid() {
             return Read::Stale;
         }
-        let props = prototype.properties();
-        if (self.slot.index as usize) < props.slot_count() {
+        let Some(holder_cell) = self.holder.as_ref().and_then(WeakSlot::get) else {
+            return Read::Stale;
+        };
+        let Ok(holder) = cell_try_borrow::<ErasedObjectData>(holder_cell) else {
+            return Read::Unreadable;
+        };
+        let props = holder.properties();
+        if props.has_live_slot(self.slot.index) {
             Read::Value(props.get_slot_for_ic(self.slot, for_set))
         } else {
             Read::Unreadable
@@ -131,6 +160,35 @@ impl fmt::Display for InlineCache {
     }
 }
 
+#[inline]
+fn slot_descriptor_attrs(slot: Slot) -> SlotAttributes {
+    slot.attributes & !SlotAttributes::INLINE_CACHE_BITS
+}
+
+/// Resolves the holder along an ordinary prototype chain of arbitrary depth and verifies `slot`.
+fn resolve_prototype_holder(
+    direct_proto: CellPtr,
+    key: &PropertyKey,
+    slot: Slot,
+) -> Option<CellPtr> {
+    let mut current = Some(direct_proto);
+    for _ in 0..MAX_PROTO_CHAIN_DEPTH {
+        let proto_cell = current?;
+        if !has_ordinary_property_methods(cell_vtable(proto_cell)) {
+            return None;
+        }
+        let proto = cell_try_borrow::<ErasedObjectData>(proto_cell).ok()?;
+        let proto_shape = proto.shape();
+        if let Some(found) = proto_shape.lookup(key) {
+            let matches = found.index == slot.index
+                && slot_descriptor_attrs(found) == slot_descriptor_attrs(slot);
+            return matches.then_some(proto_cell);
+        }
+        current = proto_shape.prototype_ptr();
+    }
+    None
+}
+
 impl InlineCache {
     pub(crate) fn new(name: JsString) -> Self {
         Self {
@@ -141,54 +199,96 @@ impl InlineCache {
         }
     }
 
-    /// Records `slot` for receivers of `shape`, unless it cannot be trusted to stay valid.
-    pub(crate) fn set(&self, shape: ShapeView<'_>, slot: Slot) {
-        if self.megamorphic.get() {
+    /// Records `slot` for `object` into the current frame's IC at `ic_idx` without holding any
+    /// object or cache borrow across `ValidityCell` allocation.
+    pub(crate) fn record_in_frame(
+        ic_idx: usize,
+        object: &JsObject,
+        slot: Slot,
+        for_set: bool,
+        context: &mut Context,
+    ) {
+        if context.vm.frame().code_block.ic[ic_idx].megamorphic.get() {
             return;
         }
-        let Some(entry) = self.new_entry(shape, slot) else {
-            return;
-        };
-
-        let mut entries = self.entries.borrow_mut();
-
-        // Add a new entry if there's space.
-        if entries.try_push(entry).is_err() {
-            // Polymorphic cache is full, transition to megamorphic.
-            self.megamorphic.set(true);
-            entries.clear();
+        let name = context.vm.frame().code_block.ic[ic_idx].name.clone();
+        let shape_cell = object.borrow().shape().cell_ptr();
+        if let Some(entry) =
+            Self::prepare_entry(&name, shape_cell, slot, for_set, &mut context.heap)
+        {
+            context.vm.frame().code_block.ic[ic_idx].push_entry(entry);
         }
     }
 
-    /// The entry for a slot to record, if the slot is what the shape that holds it has now.
-    /// The slot comes from a lookup that may have run a getter, which can change objects before
-    /// the entry is made.
-    ///
-    /// A slot in a prototype is not recorded for a unique receiver: it gains own properties in
-    /// place, keeping its shape, and one of them can shadow the prototype's.
-    fn new_entry(&self, shape: ShapeView<'_>, slot: Slot) -> Option<CacheEntry> {
-        let (holder_cell, prototype_shape) = if slot.attributes.contains(SlotAttributes::PROTOTYPE)
-        {
-            if shape.is_unique() {
-                return None;
-            }
-            let proto_cell = shape.prototype_ptr()?;
-            let proto = cell_try_borrow::<ErasedObjectData>(proto_cell).ok()?;
-            let proto_shape = proto.shape();
-            (proto_shape.cell_ptr(), Some(proto_shape.downgrade()))
-        } else {
-            (shape.cell_ptr(), None)
-        };
-        let current =
-            ShapeView::from_cell(holder_cell).lookup(&PropertyKey::from(self.name.clone()))?;
-        let attributes = |slot: Slot| slot.attributes & !SlotAttributes::INLINE_CACHE_BITS;
-        (current.index == slot.index && attributes(current) == attributes(slot)).then(|| {
-            CacheEntry {
+    /// Builds a [`CacheEntry`] for `shape_cell` and `slot` without holding any cache borrow
+    /// across potential heap allocation of a prototype [`ValidityCell`](crate::object::prototype::ValidityCell).
+    pub(crate) fn prepare_entry(
+        name: &JsString,
+        shape_cell: CellPtr,
+        slot: Slot,
+        for_set: bool,
+        heap: &mut boa_heap::Heap,
+    ) -> Option<CacheEntry> {
+        let shape = ShapeView::from_cell(shape_cell);
+        let accessor = slot.attributes.is_accessor_descriptor();
+        let in_proto = slot.attributes.contains(SlotAttributes::PROTOTYPE);
+
+        // Never cache direct data writes to prototype or watched objects, nor prototype data slots.
+        if for_set && !accessor && (in_proto || shape.is_prototype_or_watched()) {
+            return None;
+        }
+
+        let key = PropertyKey::from(name.clone());
+        if !in_proto {
+            let current = shape.lookup(&key)?;
+            let matches = current.index == slot.index
+                && slot_descriptor_attrs(current) == slot_descriptor_attrs(slot);
+            return matches.then(|| CacheEntry {
                 shape: shape.into(),
-                prototype_shape,
+                holder: None,
+                proto_validity: None,
                 slot,
-            }
+            });
+        }
+
+        // Dictionary receivers can gain own properties in place without changing shape.
+        if shape.is_unique() {
+            return None;
+        }
+        let direct_proto = shape.prototype_ptr()?;
+        let holder_cell = resolve_prototype_holder(direct_proto, &key, slot)?;
+
+        let shape_root = TempRoot::new(shape_cell);
+        let proto_root = TempRoot::new(direct_proto);
+        let holder_root = TempRoot::new(holder_cell);
+        let validity_cell = ensure_valid_cell(proto_root.cell_ptr(), heap);
+        Some(CacheEntry {
+            shape: ShapeView::from_cell(shape_root.cell_ptr()).into(),
+            holder: Some(WeakSlot::new(Some(holder_root.cell_ptr()))),
+            proto_validity: Some(WeakValidityCell::from_cell_ptr(validity_cell)),
+            slot,
         })
+    }
+
+    /// Inserts a pre-built [`CacheEntry`] into this polymorphic cache.
+    pub(crate) fn push_entry(&self, entry: CacheEntry) {
+        if self.megamorphic.get() {
+            return;
+        }
+        let mut entries = self.entries.borrow_mut();
+        if let Err(err) = entries.try_push(entry) {
+            let entry = err.element();
+            entries.retain(|e| {
+                e.shape.is_alive()
+                    && e.proto_validity
+                        .as_ref()
+                        .is_none_or(WeakValidityCell::is_valid)
+            });
+            if entries.try_push(entry).is_err() {
+                self.megamorphic.set(true);
+                entries.clear();
+            }
+        }
     }
 
     /// The cached slot for `shape` and its value (see [`CacheEntry::read`]), if the cache has

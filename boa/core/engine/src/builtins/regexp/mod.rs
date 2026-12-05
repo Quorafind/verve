@@ -15,8 +15,10 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
-    native_function::{NativeFunctionObject, NativeFunctionPointer},
-    object::{CONSTRUCTOR, JsObject, internal_methods::get_prototype_from_constructor},
+    object::{
+        CONSTRUCTOR, JsObject, internal_methods::get_prototype_from_constructor,
+        protectors::ProtectorKind,
+    },
     property::Attribute,
     realm::Realm,
     string::{CodePoint, CommonJsStringBuilder, JsStr, JsStrVariant, StaticJsStrings},
@@ -37,15 +39,6 @@ use thin_vec::ThinVec;
 const COMPILED_LIMIT: usize = 1024;
 /// Maximum Latin-1 subject length widened on the stack instead of heap `Rc<[u16]>` + TLS.
 const STACK_WIDEN_MAX: usize = 128;
-#[derive(Clone, Copy)]
-struct ProtoFastSlots {
-    proto_addr: usize,
-    shape_addr: usize,
-    unique_count: u32,
-    exec_slot: u32,
-    flags_slot: u32,
-    flag_slots: [u32; 8],
-}
 
 thread_local! {
     /// Patterns already compiled on this thread, by their source and flags.
@@ -59,9 +52,6 @@ thread_local! {
     /// The last Latin-1 string given to `regress` as UTF-16 code units, with the string it was
     /// widened from. Kept for the matches of one scan; [`ReleaseWidened`] drops it at the end.
     static WIDENED: RefCell<Option<(JsString, Rc<[u16]>)>> = const { RefCell::new(None) };
-
-    /// Cached slot indices of untouched `RegExp.prototype` properties per realm on this thread.
-    static PROTO_SLOTS: RefCell<Vec<ProtoFastSlots>> = const { RefCell::new(Vec::new()) };
 }
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
@@ -1055,9 +1045,7 @@ impl RegExp {
 
         // Fast path: untouched RegExp instance with untouched RegExp.prototype.exec and integer
         // lastIndex — match directly without allocating a Match Array or capture substrings.
-        if let Some((matcher, flags, last_index)) =
-            fast_regexp_for_exec(&this, ProtoCheck::ExecOnly, context)
-        {
+        if let Some((matcher, flags, last_index)) = fast_regexp_for_exec(&this, context) {
             let global = flags.contains(RegExpFlags::GLOBAL);
             let sticky = flags.contains(RegExpFlags::STICKY);
             let full_unicode =
@@ -1486,7 +1474,7 @@ impl RegExp {
         let arg_str = args.get_or_undefined(0).to_string(context)?;
 
         // Fast path: untouched RegExp instance with untouched RegExp.prototype exec/flags getters.
-        if let Some((matcher, flags, _)) = fast_regexp_for_exec(&rx, ProtoCheck::Full, context) {
+        if let Some((matcher, flags, _)) = fast_regexp_for_exec(&rx, context) {
             let global = flags.contains(RegExpFlags::GLOBAL);
             if !global {
                 let rx_typed = rx
@@ -1733,9 +1721,7 @@ impl RegExp {
 
         // Fast path (checked after `ToString(replaceValue)` side effects): untouched RegExp
         // instance with untouched RegExp.prototype exec/flags getters and integer lastIndex.
-        if let Some((matcher, flags, last_index)) =
-            fast_regexp_for_exec(&rx, ProtoCheck::Full, context)
-        {
+        if let Some((matcher, flags, last_index)) = fast_regexp_for_exec(&rx, context) {
             let global = flags.contains(RegExpFlags::GLOBAL);
             let sticky = flags.contains(RegExpFlags::STICKY);
             let full_unicode =
@@ -2441,158 +2427,10 @@ impl Drop for ReleaseWidened {
         WIDENED.with_borrow_mut(Option::take);
     }
 }
-#[derive(Clone, Copy)]
-enum ProtoCheck {
-    ExecOnly,
-    FlagsOnly,
-    Full,
-}
-
-const FLAG_GETTERS: [NativeFunctionPointer; 8] = [
-    RegExp::get_has_indices,
-    RegExp::get_global,
-    RegExp::get_ignore_case,
-    RegExp::get_multiline,
-    RegExp::get_dot_all,
-    RegExp::get_unicode,
-    RegExp::get_unicode_sets,
-    RegExp::get_sticky,
-];
-#[inline]
-fn is_native_fn(val: &JsValue, expected: NativeFunctionPointer, realm: &Realm) -> bool {
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    let Some(native) = obj.downcast_ref::<NativeFunctionObject>() else {
-        return false;
-    };
-    native.realm.as_ref() == Some(realm)
-        && native
-            .f
-            .as_fn_ptr()
-            .is_some_and(|ptr| ptr as usize == expected as usize)
-}
-
-fn resolve_proto_slots(proto: &JsObject) -> Option<ProtoFastSlots> {
-    let proto_ref = proto.try_borrow().ok()?;
-    let shape = proto_ref.shape();
-    let exec_slot = shape.lookup(&js_string!("exec").into())?;
-    if exec_slot.attributes.is_accessor_descriptor() {
-        return None;
-    }
-    let flags_slot = shape.lookup(&js_string!("flags").into())?;
-    if !flags_slot.attributes.is_accessor_descriptor() || !flags_slot.attributes.has_get() {
-        return None;
-    }
-    let names = [
-        js_string!("hasIndices"),
-        js_string!("global"),
-        js_string!("ignoreCase"),
-        js_string!("multiline"),
-        js_string!("dotAll"),
-        js_string!("unicode"),
-        js_string!("unicodeSets"),
-        js_string!("sticky"),
-    ];
-    let mut flag_slots = [0u32; 8];
-    for (slot_out, name) in flag_slots.iter_mut().zip(names) {
-        let slot = shape.lookup(&name.into())?;
-        if !slot.attributes.is_accessor_descriptor() || !slot.attributes.has_get() {
-            return None;
-        }
-        *slot_out = slot.index;
-    }
-    Some(ProtoFastSlots {
-        proto_addr: proto.cell_ptr().addr(),
-        shape_addr: shape.to_addr_usize(),
-        unique_count: shape.unique_property_count(),
-        exec_slot: exec_slot.index,
-        flags_slot: flags_slot.index,
-        flag_slots,
-    })
-}
-
-fn proto_is_untouched(mode: ProtoCheck, context: &Context) -> bool {
-    let proto = context.intrinsics().constructors().regexp().prototype();
-    let realm = context.realm();
-    let Ok(proto_ref) = proto.try_borrow() else {
-        return false;
-    };
-    let props = proto_ref.properties();
-    let proto_addr = proto.cell_ptr().addr();
-    let shape_addr = props.shape().to_addr_usize();
-    let unique_count = props.shape().unique_property_count();
-
-    let cached = PROTO_SLOTS.with_borrow(|slots| {
-        slots
-            .iter()
-            .find(|s| {
-                s.proto_addr == proto_addr
-                    && s.shape_addr == shape_addr
-                    && s.unique_count == unique_count
-            })
-            .copied()
-    });
-    let Some(slots) = cached else {
-        drop(proto_ref);
-        let Some(resolved) = resolve_proto_slots(&proto) else {
-            return false;
-        };
-        PROTO_SLOTS.with_borrow_mut(|list| {
-            if list.len() >= 8 {
-                list.clear();
-            }
-            list.push(resolved);
-        });
-        let Ok(proto_ref2) = proto.try_borrow() else {
-            return false;
-        };
-        return check_proto_storage(proto_ref2.properties(), resolved, mode, realm);
-    };
-    check_proto_storage(props, slots, mode, realm)
-}
-#[inline]
-fn check_proto_storage(
-    props: crate::object::PropertiesView<'_>,
-    slots: ProtoFastSlots,
-    mode: ProtoCheck,
-    realm: &Realm,
-) -> bool {
-    let check_exec = matches!(mode, ProtoCheck::ExecOnly | ProtoCheck::Full);
-    let check_flags = matches!(mode, ProtoCheck::FlagsOnly | ProtoCheck::Full);
-    let count = props.slot_count() as u32;
-    if check_exec
-        && (slots.exec_slot >= count
-            || !is_native_fn(&props.get_slot_value(slots.exec_slot), RegExp::exec, realm))
-    {
-        return false;
-    }
-    if check_flags {
-        if matches!(mode, ProtoCheck::Full)
-            && (slots.flags_slot >= count
-                || !is_native_fn(
-                    &props.get_slot_accessor(slots.flags_slot, false),
-                    RegExp::get_flags,
-                    realm,
-                ))
-        {
-            return false;
-        }
-        for (slot_idx, expected) in slots.flag_slots.into_iter().zip(FLAG_GETTERS) {
-            if slot_idx >= count
-                || !is_native_fn(&props.get_slot_accessor(slot_idx, false), expected, realm)
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 /// Checks if `rx` is an unmodified `RegExp` instance of the current realm with untouched flag
 /// getters on `RegExp.prototype`, returning its `RegExpFlags`.
 fn fast_regexp_flags(rx: &JsObject, context: &Context) -> Option<RegExpFlags> {
-    if !rx.is::<RegExp>() {
+    if !context.protectors().is_intact(ProtectorKind::RegExpExec) || !rx.is::<RegExp>() {
         return None;
     }
     let template_shape = context.intrinsics().templates().regexp().shape();
@@ -2603,21 +2441,17 @@ fn fast_regexp_flags(rx: &JsObject, context: &Context) -> Option<RegExpFlags> {
             return None;
         }
     }
-    if !proto_is_untouched(ProtoCheck::FlagsOnly, context) {
-        return None;
-    }
     let data = rx.downcast_ref::<RegExp>()?;
     Some(data.flags)
 }
 
 /// Checks if `rx` is an unmodified `RegExp` instance of the current realm with an integer
-/// `lastIndex` and untouched `RegExp.prototype` properties according to `mode`.
+/// `lastIndex` and intact `RegExpExec` protector.
 fn fast_regexp_for_exec(
     rx: &JsObject,
-    mode: ProtoCheck,
     context: &Context,
 ) -> Option<(Rc<Regex>, RegExpFlags, usize)> {
-    if !rx.is::<RegExp>() {
+    if !context.protectors().is_intact(ProtectorKind::RegExpExec) || !rx.is::<RegExp>() {
         return None;
     }
     let template_shape = context.intrinsics().templates().regexp().shape();
@@ -2629,9 +2463,6 @@ fn fast_regexp_for_exec(
         }
         rx_ref.properties().get_slot_value(0).as_i32()?.max(0) as usize
     };
-    if !proto_is_untouched(mode, context) {
-        return None;
-    }
     let data = rx.downcast_ref::<RegExp>()?;
     Some((Rc::clone(&data.matcher), data.flags, last_index))
 }

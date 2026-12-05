@@ -18,7 +18,7 @@ fn define_new_own_property(
     value: JsValue,
     heap: &mut boa_heap::Heap,
 ) -> bool {
-    if !object.is_ordinary() {
+    if !object.is_ordinary() || object.is_prototype_or_watched() {
         return false;
     }
     let mut borrowed = object.borrow_mut();

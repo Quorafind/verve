@@ -314,7 +314,7 @@ pub(crate) unsafe extern "C" fn jit_get_length(
             .with_object(|object| {
                 // SAFETY: compiled code passes one of its own sites, which it keeps alive.
                 let site = unsafe { &*site };
-                site.typed_array_length(object)
+                site.typed_array_length(object, context)
             })
             .flatten()
         {
@@ -339,6 +339,9 @@ pub(crate) unsafe extern "C" fn jit_set_property(
         let ic = code_block.ic.get(ic as usize)?;
         let value = register(context, rp, value).clone();
         let object = register(context, rp, object).as_object()?;
+        if object.is_prototype_or_watched() {
+            return None;
+        }
         let mut borrowed = object.try_borrow_mut().ok()?;
         let Some((slot, _)) = ic.slot_for(borrowed.shape(), borrowed.properties(), true) else {
             drop(borrowed);
@@ -352,7 +355,7 @@ pub(crate) unsafe extern "C" fn jit_set_property(
         {
             return None;
         }
-        if (slot.index as usize) >= borrowed.properties().slot_count() {
+        if !borrowed.properties().has_live_slot(slot.index) {
             return None;
         }
         borrowed.properties_mut().set_slot_value(slot.index, value);
@@ -489,7 +492,7 @@ pub(crate) unsafe extern "C" fn jit_set_element(
         if object.is::<TypedArray>() {
             return typed_array_element_set_shortcut(&object, index, &value, context)?.ok();
         }
-        if !object.is_array() {
+        if !object.is_array() || object.is_prototype_or_watched() {
             return None;
         }
         {

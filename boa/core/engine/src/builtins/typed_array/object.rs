@@ -4,18 +4,15 @@ use std::sync::atomic::Ordering;
 
 use crate::{
     Context, JsExpect, JsNativeError, JsResult, JsString, JsValue,
-    builtins::{
-        OrdinaryObject,
-        array_buffer::{BufferObject, BufferRef},
-    },
-    native_function::{NativeFunctionObject, NativeFunctionPointer},
+    builtins::array_buffer::{BufferObject, BufferRef},
     object::{
-        JsData, JsObject,
+        ErasedObjectData, JsData, JsObject, cell_try_borrow,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
             ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
             ordinary_has_property, ordinary_prevent_extensions, ordinary_set, ordinary_try_get,
         },
+        protectors::ProtectorKind,
     },
     property::{PropertyDescriptor, PropertyKey},
     string::StaticJsStrings,
@@ -23,7 +20,7 @@ use crate::{
 use boa_heap::Trace;
 use boa_macros::js_str;
 
-use super::{BuiltinTypedArray, ContentType, TypedArrayKind, is_valid_integer_index};
+use super::{ContentType, TypedArrayKind, is_valid_integer_index};
 
 /// A `TypedArray` object is an exotic object that performs special handling of integer
 /// index property keys.
@@ -378,66 +375,44 @@ fn canonical_numeric_index_string(argument: &JsString) -> Option<f64> {
     None
 }
 
-/// Whether `get` is the intrinsic getter of `%TypedArray%.prototype.length`.
-fn is_intrinsic_length_getter(get: &JsValue) -> bool {
-    let Some(function) = get.as_object() else {
-        return false;
-    };
-    let Some(native) = function.try_downcast_ref::<NativeFunctionObject>() else {
-        return false;
-    };
-    let Some(pointer) = native.f.as_fn_ptr() else {
-        return false;
-    };
-    let intrinsic: NativeFunctionPointer = BuiltinTypedArray::length;
-    pointer as usize == intrinsic as usize
-}
-
-/// Whether `object` is a typed array whose `length` is the intrinsic getter's.
-///
-/// True only if `object` is a typed array, it has no own `length`, everything between it and
-/// `%TypedArray%.prototype` is an ordinary object without `length`, and the accessor found at
-/// the end has the intrinsic getter. The getter itself only reads internal slots, so finding it
-/// anywhere on the chain gives the same answer as calling it: [`typed_array_length_read`]. When
-/// this is false the access takes the spec path, which also covers a replaced or shadowed
-/// accessor.
-pub(crate) fn typed_array_length_guard(object: &JsObject) -> bool {
-    if !object.is::<TypedArray>() {
+/// Whether `object` is a current-realm typed array whose `length` resolves to the intrinsic
+/// `%TypedArray%.prototype.length` getter, guarded by the `TypedArrayLength` protector.
+pub(crate) fn typed_array_length_guard(object: &JsObject, context: &Context) -> bool {
+    if !context
+        .protectors()
+        .is_intact(ProtectorKind::TypedArrayLength)
+        || !object.is::<TypedArray>()
+    {
         return false;
     }
 
-    let key = PropertyKey::from(StaticJsStrings::LENGTH);
-
-    // An own `length` shadows the accessor. A typed array that is being written to is not
-    // answered for: the caller takes the spec path.
-    let Ok(borrowed) = object.try_borrow() else {
-        return false;
-    };
-    if borrowed.shape().lookup(&key).is_some() {
-        return false;
-    }
-    let mut current = borrowed.prototype().clone();
-    drop(borrowed);
-    loop {
-        let Some(prototype) = current else {
+    let proto_ptr = {
+        let Ok(borrowed) = object.try_borrow() else {
             return false;
         };
-        if !prototype.is::<OrdinaryObject>() {
+        let shape = borrowed.shape();
+        if shape
+            .lookup(&PropertyKey::from(StaticJsStrings::LENGTH))
+            .is_some()
+        {
             return false;
         }
-        let Ok(borrowed) = prototype.try_borrow() else {
+        let Some(proto_ptr) = shape.prototype_ptr() else {
             return false;
         };
-        let Some(slot) = borrowed.shape().lookup(&key) else {
-            current = borrowed.shape().prototype();
-            continue;
-        };
-        if !slot.attributes.has_get() {
-            return false;
-        }
-        let get = borrowed.properties().get_slot_accessor(slot.index, false);
-        return is_intrinsic_length_getter(&get);
+        proto_ptr
+    };
+
+    let Some(typed_array) = object.try_downcast_ref::<TypedArray>() else {
+        return false;
+    };
+    let expected_proto =
+        (typed_array.kind().standard_constructor())(context.intrinsics().constructors())
+            .prototype();
+    if proto_ptr != expected_proto.cell_ptr() {
+        return false;
     }
+    cell_try_borrow::<ErasedObjectData>(proto_ptr).is_ok()
 }
 
 /// The value of `length` for `object`, as the intrinsic getter computes it from the internal

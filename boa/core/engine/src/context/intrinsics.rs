@@ -11,6 +11,7 @@ use crate::{
     js_string,
     object::{
         CONSTRUCTOR, JsFunction, JsObject, PROTOTYPE,
+        protectors::Protectors,
         shape::{
             RootShape, Shape, shared_shape::template::ObjectTemplate, slot::SlotAttributes,
             v2::ShapeCell,
@@ -31,6 +32,8 @@ pub struct Intrinsics {
     pub(super) objects: IntrinsicObjects,
     /// Cached object templates.
     pub(super) templates: ObjectTemplates,
+    /// Per-realm global protector cells.
+    pub(super) protectors: Protectors,
 }
 
 impl Intrinsics {
@@ -44,11 +47,14 @@ impl Intrinsics {
     pub(crate) fn uninit(root_shape: &RootShape, heap: &mut boa_heap::Heap) -> Option<Self> {
         let constructors = StandardConstructors::uninit(heap);
         let templates = ObjectTemplates::new(root_shape, &constructors, heap);
+        let objects = IntrinsicObjects::uninit(heap)?;
+        let protectors = Protectors::new_in(heap);
 
         Some(Self {
             constructors,
-            objects: IntrinsicObjects::uninit(heap)?,
+            objects,
             templates,
+            protectors,
         })
     }
 
@@ -68,6 +74,13 @@ impl Intrinsics {
 
     pub(crate) const fn templates(&self) -> &ObjectTemplates {
         &self.templates
+    }
+
+    /// Returns this realm's global protector cells.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn protectors(&self) -> &Protectors {
+        &self.protectors
     }
 }
 
