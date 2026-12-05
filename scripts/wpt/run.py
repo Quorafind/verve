@@ -270,8 +270,14 @@ def main():
                         help="load pages' @font-face fonts (the browser does not)")
     parser.add_argument("--install-fonts", action="store_true",
                         help="give every page Ahem as a system font, as `wpt run --install-fonts` does")
+    parser.add_argument("--include-from", metavar="FILE",
+                        help="a file of test paths to run, one a line, beside the ones given")
     parser.add_argument("include", nargs="*", help="test paths to run (default: everything)")
     args = parser.parse_args()
+    if args.include_from:
+        # A long list does not fit on a Windows command line.
+        with open(args.include_from, encoding="utf-8") as listed:
+            args.include += [line.strip() for line in listed if line.strip()]
     os.makedirs(args.out, exist_ok=True)
     results_path = os.path.join(args.out, "results.jsonl")
 
