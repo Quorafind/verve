@@ -1660,3 +1660,154 @@ fn o5_global_decl_const_folding_invalidation_and_reduce_overflow_recovery() {
         .expect("eager moving-gc o5 eval");
     assert_eq!(got_eager, expected);
 }
+
+#[test]
+fn o6_multiframe_inline_deopt_poly_devirt_branching_ctor_and_construct_generic() {
+    let script = r#"
+        // 1. Multi-frame inlining with mid-callee heap writes, VirtualObject, and exact mid-call deopt.
+        class Vec2 {
+            constructor(x, y, flag) {
+                this.x = x;
+                this.y = y;
+                this.tag = flag ? 1 : 2;
+            }
+        }
+        class Counter {
+            constructor() {
+                this.a = 0;
+                this.b = 0;
+                this.c = 0;
+            }
+            leaf(v, bonus, triggerThrow) {
+                this.b = (this.b + 1) | 0;
+                if (triggerThrow) {
+                    throw new Error("o6-boom");
+                }
+                // Deopts on Int32 overflow / Float64 bonus AFTER `this.a` and `this.b` were mutated!
+                const r = v.x + v.y + v.tag + bonus;
+                this.c = (this.c + 1) | 0;
+                return r;
+            }
+            mid(v, bonus, triggerThrow) {
+                this.a = (this.a + 1) | 0;
+                const inner = this.leaf(v, bonus, triggerThrow);
+                return inner + this.b;
+            }
+        }
+        function driveNested(ctr, x, y, bonus, triggerThrow) {
+            const p = new Vec2(x, y, (x & 1) === 0);
+            const r = ctr.mid(p, bonus, triggerThrow);
+            return r + p.x + p.tag;
+        }
+        // Wrapper forcing `driveNested` to also be called via T2-to-T2 `try_direct_t2_call`
+        // so `resume_deopted_direct_t2` multi-frame materialization is exercised too.
+        function directCaller(fn, ctr, x, y, bonus) {
+            return fn(ctr, x, y, bonus, false);
+        }
+
+        const ctr = new Counter();
+        let warmSum = 0;
+        for (let i = 0; i < 60; i++) {
+            warmSum += driveNested(ctr, i, i + 1, 3, false);
+        }
+        // Trigger mid-leaf deopt (Float64 bonus) inside top-level T2 frame.
+        const deoptTop = driveNested(ctr, 10, 20, 1.5, false);
+        const snap1 = ctr.a + "," + ctr.b + "," + ctr.c;
+
+        // Re-warm and trigger mid-leaf deopt inside direct T2-to-T2 call.
+        for (let i = 0; i < 60; i++) {
+            warmSum += directCaller(driveNested, ctr, i, 2, 1);
+        }
+        const deoptDirect = directCaller(driveNested, ctr, 7, 8, 2.25);
+        const snap2 = ctr.a + "," + ctr.b + "," + ctr.c;
+
+        // Exception thrown inside deeply inlined cold block must unwind cleanly.
+        let caughtMsg = "";
+        try {
+            driveNested(ctr, 1, 2, 3, true);
+        } catch (e) {
+            caughtMsg = e.message;
+        }
+        const snap3 = ctr.a + "," + ctr.b + "," + ctr.c;
+
+        // 2. 4-shape polymorphic devirtualization + shared base method + 5th shape fallback + Math.trunc.
+        class BaseOp {
+            constructor(v) { this.v = v; }
+            scale() { return Math.trunc(this.v / 2); }
+        }
+        class OpA extends BaseOp {
+            constructor(v) { super(v); this.k = 1; }
+            apply(x) { this.v = (this.v + x + this.k) | 0; return this.v; }
+        }
+        class OpB extends BaseOp {
+            constructor(v) { super(v); this.p1 = 0; this.k = 2; }
+            apply(x) { this.v = (this.v + x * 2 + this.k) | 0; return this.v; }
+        }
+        class OpC extends BaseOp {
+            constructor(v) { super(v); this.p1 = 0; this.p2 = 0; this.k = 3; }
+            apply(x) { this.v = (this.v + x * 3 + this.k) | 0; return this.v; }
+        }
+        class OpD extends BaseOp {
+            constructor(v) { super(v); this.p1 = 0; this.p2 = 0; this.p3 = 0; this.k = 4; }
+            apply(x) { this.v = (this.v + x * 4 + this.k) | 0; return this.v; }
+        }
+        class OpE extends BaseOp {
+            constructor(v) { super(v); this.p1 = 0; this.p2 = 0; this.p3 = 0; this.p4 = 0; this.k = 5; }
+            apply(x) { this.v = (this.v + x * 5 + this.k) | 0; return this.v; }
+        }
+
+        // Non-inlineable derived constructor (`new OpA(v)`) falls back via `ConstructGeneric`
+        // without blocking T2 compilation of `makeAndRun`.
+        function runPolyOps(arr, step) {
+            let acc = 0;
+            for (let i = 0; i < arr.length; i++) {
+                const o = arr[i];
+                acc = (acc + o.apply(step) + o.scale()) | 0;
+            }
+            return acc;
+        }
+        function makeDerivedAndScale(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) {
+                const o = new OpA(i * 3 - 5);
+                s += o.scale();
+            }
+            return s;
+        }
+
+        const poly4 = [new OpA(1), new OpB(2), new OpC(3), new OpD(4)];
+        let polySum = 0;
+        for (let r = 0; r < 60; r++) {
+            polySum = (polySum + runPolyOps(poly4, 1)) | 0;
+        }
+        // Trigger 5th unseen shape on the devirtualized call site (zero-deopt fallback).
+        const poly5Sum = runPolyOps([new OpA(1), new OpE(9), new OpC(2)], 2);
+        let derivedSum = 0;
+        for (let r = 0; r < 40; r++) {
+            derivedSum += makeDerivedAndScale(6);
+        }
+
+        warmSum + "|" + deoptTop + "|" + snap1 + "|" + deoptDirect + "|" + snap2 + "|" + caughtMsg + "|" + snap3 + "|" + polySum + "|" + poly5Sum + "|" + derivedSum;
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o6 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o6 eval");
+    assert_eq!(got_def, expected);
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o6 eval");
+    assert_eq!(got_eager, expected);
+}

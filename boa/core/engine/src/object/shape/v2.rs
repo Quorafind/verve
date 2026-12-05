@@ -1271,6 +1271,19 @@ impl ShapeCell {
         child_root.cell_ptr()
     }
 
+    /// Zero-GC lookup of an existing `ElementsKind` transition child on a non-dictionary shape.
+    #[inline]
+    #[must_use]
+    pub(crate) fn lookup_elements_kind_transition(
+        &self,
+        elements_kind: ElementsKind,
+    ) -> Option<CellPtr> {
+        if self.is_dictionary() || self.is_exclusive() {
+            return None;
+        }
+        self.lookup_property_transition(&TransitionKey::ElementsKind(elements_kind))
+    }
+
     #[must_use]
     pub(crate) fn transition_elements_kind_in(
         shape: CellPtr,

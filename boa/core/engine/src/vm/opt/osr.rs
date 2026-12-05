@@ -63,7 +63,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
             .ok_or(BuildFailure::Unsupported)?;
 
     let live_in = compute_reg_liveness(&decoded, &all_leaders, code.register_count as usize);
-    let snap = OptSnapshot::capture(context, code, fb_cell);
+    let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);
     let mut ctx = build_osr_ctx(
         code.register_count as usize,
         max_arg_count,

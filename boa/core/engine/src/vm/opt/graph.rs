@@ -12,7 +12,8 @@ use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{compare_bits, type_bits};
 use boa_mir::{
     BitOp, BlockId, ConstVal, DeoptReason, FloatCmp, FrameState, FsId, FsValue, Func, FuncBuilder,
-    FunctionRef, IntCmp, IntrinsicOp, OnOverflow, Op, Reg, Repr, Terminator, TypeSet, ValueId,
+    FunctionRef, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op, Reg, Repr, Terminator, TypeSet,
+    ValueId,
 };
 use rustc_hash::FxHashMap;
 
@@ -156,12 +157,12 @@ pub(super) struct DecodedInst {
     pub(super) instr: Instruction,
 }
 
-struct ScannedT2 {
-    decoded: Vec<DecodedInst>,
-    all_leaders: Vec<u32>,
-    reachable: Vec<u32>,
-    max_arg_count: u32,
-    pure_for_self_call: bool,
+pub(super) struct ScannedT2 {
+    pub(super) decoded: Vec<DecodedInst>,
+    pub(super) all_leaders: Vec<u32>,
+    pub(super) reachable: Vec<u32>,
+    pub(super) max_arg_count: u32,
+    pub(super) pure_for_self_call: bool,
 }
 
 /// Attempts to build a verified MIR [`Func`] from `code` and optional live `fb_cell`.
@@ -186,7 +187,7 @@ pub(crate) fn build_mir_from_bytecode(
         &scanned.all_leaders,
         code.register_count as usize,
     );
-    let snap = OptSnapshot::capture(context, code, fb_cell);
+    let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);
     let mut ctx = GraphCtx::new(
         code.register_count as usize,
         scanned.max_arg_count,
@@ -268,7 +269,7 @@ pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u
 
 /// Decodes bytecode for top-level T2 compilation, allowing unsupported opcodes inside non-entry
 /// cold blocks (e.g. `if (err) throw new Error(...)`) to truncate cleanly into `Deopt(Unreached)`.
-fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
+pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
     let bc = Bytecode {
         bytes: bytes.to_vec().into_boxed_slice(),
     };
@@ -717,6 +718,18 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
     }
 }
 
+/// Active inlined frame context inside [`GraphCtx`].
+pub(super) enum InlineFrame {
+    /// Side-effect-free constructor inlining: guards deopt back to the caller's `ConstructReg`.
+    Ctor { caller_fs: FsId },
+    /// General JS function inlining with exact multi-frame `FrameState.outer` materialization.
+    Call {
+        outer_fs: FsId,
+        fn_href: HeapRef,
+        raw_args: Vec<ValueId>,
+    },
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct GraphCtx {
     pub(super) b: FuncBuilder,
@@ -738,6 +751,8 @@ pub(super) struct GraphCtx {
     pub(super) state: Vec<ValueId>,
     /// Known scalar tags tracked per slot inside a basic block to emit tight guards.
     pub(super) state_ty: Vec<TypeSet>,
+    /// Intra-block known candidate JS method cells loaded via mono/poly `ProtoLoad` ICs.
+    pub(super) reg_known_fns: Vec<Option<Vec<CellPtr>>>,
     /// Cached `Op::Param(i)` emitted in entry block.
     pub(super) params: Vec<ValueId>,
     /// Cached `Op::Param(THIS_PARAM_IDX)` emitted in entry block.
@@ -746,10 +761,14 @@ pub(super) struct GraphCtx {
     pub(super) env_param: ValueId,
     /// Intra-block virtual operand stack for `PushFromRegister`/`PopIntoRegister`/`Pop`.
     pub(super) vstack: Vec<(ValueId, TypeSet)>,
-    /// Active monomorphic inlining depth (`0` = top-level function).
+    /// Active monomorphic/polymorphic inlining depth (`0` = top-level function).
     pub(super) inline_depth: u8,
-    /// Caller's `CallReg` `FrameState` reused for all guards while emitting an inlined callee.
-    pub(super) inline_caller_fs: Option<FsId>,
+    /// Remaining bytecode-byte inlining budget for the entire compiled T2 function.
+    pub(super) inline_budget: usize,
+    /// Stack of currently active inlined callee `CellPtr::addr()`s preventing recursive cycles.
+    pub(super) inline_stack: Vec<usize>,
+    /// Active inlined frame descriptor (`None` = top-level function).
+    pub(super) inline_frame: Option<InlineFrame>,
     /// Merge block receiving the return value when emitting an inlined callee.
     pub(super) inline_return_bb: Option<BlockId>,
     /// True when currently emitting a single-block callee inline in the caller's active block.
@@ -824,12 +843,15 @@ impl GraphCtx {
             block_params,
             state: init_state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
+            reg_known_fns: vec![None; slot_count],
             params,
             this_param,
             env_param,
             vstack: Vec::new(),
             inline_depth: 0,
-            inline_caller_fs: None,
+            inline_budget: super::inline::MAX_TOTAL_INLINE_BYTECODE,
+            inline_stack: Vec::new(),
+            inline_frame: None,
             inline_return_bb: None,
             inline_in_place: false,
             inline_ret_val: None,
@@ -873,12 +895,15 @@ impl GraphCtx {
             block_params,
             state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
+            reg_known_fns: vec![None; slot_count],
             params,
             this_param,
             env_param,
             vstack: Vec::new(),
             inline_depth: 0,
-            inline_caller_fs: None,
+            inline_budget: super::inline::MAX_TOTAL_INLINE_BYTECODE,
+            inline_stack: Vec::new(),
+            inline_frame: None,
             inline_return_bb: None,
             inline_in_place: false,
             inline_ret_val: None,
@@ -904,15 +929,27 @@ impl GraphCtx {
         let idx = usize::from(reg);
         self.state[idx] = val;
         self.state_ty[idx] = ty;
+        self.reg_known_fns[idx] = None;
     }
 
     pub(super) fn frame_state(&mut self, pc: u32) -> Option<FsId> {
         if !self.vstack.is_empty() {
             return None;
         }
-        if let Some(cfs) = self.inline_caller_fs {
-            return Some(cfs);
-        }
+        let (function, outer, this, args) = match self.inline_frame.as_ref() {
+            None => (FunctionRef::new(0), None, FsValue::Undefined, Vec::new()),
+            Some(InlineFrame::Ctor { caller_fs }) => return Some(*caller_fs),
+            Some(InlineFrame::Call {
+                outer_fs,
+                fn_href,
+                raw_args,
+            }) => (
+                FunctionRef::new(fn_href.raw()),
+                Some(*outer_fs),
+                FsValue::Value(self.this_param),
+                raw_args.iter().map(|&v| FsValue::Value(v)).collect(),
+            ),
+        };
         let live_mask = self.live_in.get(&pc).copied().unwrap_or(u128::MAX);
         let registers = self
             .state
@@ -927,11 +964,11 @@ impl GraphCtx {
             })
             .collect();
         Some(self.b.create_frame_state(FrameState {
-            function: FunctionRef::new(0),
+            function,
             bytecode_offset: pc,
-            outer: None,
-            this: FsValue::Undefined,
-            args: Vec::new(),
+            outer,
+            this,
+            args,
             registers,
             context: FsValue::Undefined,
             after_call: None,
@@ -943,9 +980,24 @@ impl GraphCtx {
         next_pc: u32,
         dst: RegisterOperand,
     ) -> Option<FsId> {
-        if !self.vstack.is_empty() || self.inline_caller_fs.is_some() {
+        if !self.vstack.is_empty() {
             return None;
         }
+        let (function, outer, this, args) = match self.inline_frame.as_ref() {
+            None => (FunctionRef::new(0), None, FsValue::Undefined, Vec::new()),
+            Some(InlineFrame::Ctor { .. }) => return None,
+            Some(InlineFrame::Call {
+                outer_fs,
+                fn_href,
+                raw_args,
+            }) => (
+                FunctionRef::new(fn_href.raw()),
+                Some(*outer_fs),
+                FsValue::Value(self.this_param),
+                raw_args.iter().map(|&v| FsValue::Value(v)).collect(),
+            ),
+        };
+        let dst_idx = usize::from(dst);
         let dst_reg = u16::try_from(u32::from(dst)).ok()?;
         let live_mask = self.live_in.get(&next_pc).copied().unwrap_or(u128::MAX);
         let registers = self
@@ -953,7 +1005,7 @@ impl GraphCtx {
             .iter()
             .enumerate()
             .map(|(i, &v)| {
-                if i < 128 && ((live_mask >> i) & 1) != 0 {
+                if i != dst_idx && i < 128 && ((live_mask >> i) & 1) != 0 {
                     FsValue::Value(v)
                 } else {
                     FsValue::OptimizedOut
@@ -961,11 +1013,11 @@ impl GraphCtx {
             })
             .collect();
         Some(self.b.create_frame_state(FrameState {
-            function: FunctionRef::new(0),
+            function,
             bytecode_offset: next_pc,
-            outer: None,
-            this: FsValue::Undefined,
-            args: Vec::new(),
+            outer,
+            this,
+            args,
             registers,
             context: FsValue::Undefined,
             after_call: Some(Reg::new(dst_reg)),
@@ -977,7 +1029,7 @@ impl GraphCtx {
         self.warm_for_cold_deopt
             && !self.cur_block_is_header
             && self.vstack.is_empty()
-            && self.inline_caller_fs.is_none()
+            && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
     }
 
     fn param_val(&self, idx: u16) -> Option<ValueId> {
@@ -1007,6 +1059,9 @@ impl GraphCtx {
             self.cur_block_is_header = leader_pc == 0;
             self.state = self.block_params[&bb].clone();
             self.state_ty.fill(TypeSet::ANY_JS);
+            for slot in &mut self.reg_known_fns {
+                *slot = None;
+            }
             self.vstack.clear();
 
             let start = decoded.partition_point(|d| d.pc < leader_pc);
@@ -1018,7 +1073,7 @@ impl GraphCtx {
                 if !is_supported_instr(&item.instr) {
                     if !self.cur_block_is_header
                         && self.vstack.is_empty()
-                        && self.inline_caller_fs.is_none()
+                        && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
                     {
                         let fs = self.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
                         self.b.terminate(Terminator::Deopt {
@@ -1093,7 +1148,9 @@ impl GraphCtx {
         match *instr {
             Instruction::Move { dst, src } => {
                 let s = usize::from(src);
+                let fns = self.reg_known_fns[s].clone();
                 self.set_reg(dst, self.state[s], self.state_ty[s]);
+                self.reg_known_fns[usize::from(dst)] = fns;
             }
             Instruction::StoreUndefined { dst } => {
                 let v = self.c_val(ConstVal::Undefined);
@@ -1267,7 +1324,7 @@ impl GraphCtx {
                 args_start,
                 argument_count,
                 slot,
-            } => self.emit_construct_reg(dst, func, args_start, argument_count, slot, pc),
+            } => self.emit_construct_reg(dst, func, args_start, argument_count, slot, pc, next_pc),
             Instruction::JumpIfNotEqual { address, lhs, rhs } => self
                 .emit_jump_not_eq(address, lhs, rhs, pc, next_pc)
                 .ok_or(BuildFailure::Unsupported),
@@ -1511,7 +1568,7 @@ impl GraphCtx {
 
     fn emit_neg(&mut self, value: RegisterOperand, pc: u32) -> Option<()> {
         let fs = self.frame_state(pc)?;
-        if self.state_ty[usize::from(value)] == TypeSet::DOUBLE {
+        if self.state_ty[usize::from(value)] != TypeSet::INT32 {
             let (f, m1) = (self.guard_unbox_f64(value, fs), self.c_f64(-1.0));
             let res = self.b.emit_val(Op::MulF64(f, m1), None);
             self.box_set_f64(value, res);

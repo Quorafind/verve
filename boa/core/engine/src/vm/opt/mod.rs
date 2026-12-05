@@ -58,7 +58,7 @@ const T2_TICK_THRESHOLD: u16 = 8;
 const T2_OSR_TICK_THRESHOLD: u16 = 4;
 /// Maximum T2 compilation attempts per SFI before permanently sticking to T1.
 #[cfg(target_arch = "x86_64")]
-const MAX_OPT_ATTEMPTS: u16 = 10;
+const MAX_OPT_ATTEMPTS: u16 = 16;
 /// Maximum concurrent OSR loop entries cached per function before refusing additional OSR compiles.
 #[cfg(target_arch = "x86_64")]
 const MAX_OSR_ENTRIES: usize = 4;
@@ -438,6 +438,13 @@ fn lower_mir_to_opt_code(
         opt_level: OptLevel::Speed,
     };
     let output = lower_and_compile(&built.func, &lower_opts).ok()?;
+    if output
+        .deopt_layouts
+        .iter()
+        .any(|l| l.value_reprs.len().saturating_add(1) > runtime::MAX_DEOPT_SLOTS)
+    {
+        return None;
+    }
     let live = Rc::clone(context.vm.baseline.live_code());
     let region = ExecRegion::new(&output.compiled.code, &live, None).ok()?;
 
@@ -473,6 +480,10 @@ fn lower_mir_to_opt_code(
     let mut frame_states_vec = Vec::with_capacity(built.func.frame_states.len());
     for (_, fs) in built.func.frame_states.iter_enumerated() {
         let mut cloned = fs.clone();
+        if cloned.outer.is_some() {
+            let mapped = remap_href(boa_mir::HeapRef::new(cloned.function.raw()))?;
+            cloned.function = boa_mir::FunctionRef::new(mapped.raw());
+        }
         if let boa_mir::FsValue::Const(boa_mir::ConstVal::Heap(ref mut h)) = cloned.this {
             *h = remap_href(*h)?;
         }
