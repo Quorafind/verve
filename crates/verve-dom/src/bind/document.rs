@@ -438,10 +438,10 @@ const DOCUMENT_METHODS: &[Method] = &[
         for value in args {
             markup.push_str(&text_of(value, cx)?);
         }
-        // While the page is read, what a script writes to the page goes in where the parser is;
-        // a document of the script's own making is not the parser's.
-        let windows = read_dom(cx, |dom| dom.document) == doc;
-        if windows && crate::load::write(cx, &markup) {
+        // While the page is read, what a script writes to the page goes in where the parser is,
+        // and so it does to a frame's document its own parser reads; a document of the script's
+        // own making is no parser's.
+        if crate::load::write(cx, doc, &markup) {
             return Ok(JsValue::undefined());
         }
         // A frame's document that is not open is opened by the write, as HTML says.
@@ -749,7 +749,12 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "readyState",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().load.ready.name()))),
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            Ok(js_text(
+                crate::load::ready_of(&shared(cx).borrow(), doc).name(),
+            ))
+        }),
         None,
     ),
     (
@@ -842,8 +847,12 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "currentScript",
-        Some(|_, _, cx| {
+        // The script running is its own document's current one only.
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
             let current = shared(cx).borrow().load.current_script;
+            let current =
+                current.filter(|node| read_dom(cx, |dom| dom.node_document(*node)) == doc);
             Ok(current.map_or(JsValue::null(), |node| super::node::wrap(cx, node)))
         }),
         None,

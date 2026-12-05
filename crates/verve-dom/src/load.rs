@@ -18,6 +18,7 @@ use verve::ImportMap;
 use crate::html::{Step, StreamParser};
 use crate::{Document, FontFaceId, FontOutcome, Request};
 
+mod frame_parse;
 mod frames;
 mod handlers;
 mod modules;
@@ -25,6 +26,7 @@ mod net;
 mod script;
 mod sheets;
 
+pub(crate) use frame_parse::{begin as begin_frame, ready_of};
 pub(crate) use frames::go as frame_go;
 pub(crate) use frames::navigate as navigate_frame;
 pub(crate) use frames::shown as frame_shown;
@@ -188,6 +190,18 @@ impl Wait {
     fn holds_load(&self) -> bool {
         !matches!(self, Wait::Fetch(..) | Wait::Worker(_) | Wait::Callback(_))
     }
+
+    /// The element it is for, when it is for one.
+    fn node(&self) -> Option<crate::dom::NodeId> {
+        match self {
+            Wait::Frame(node, _)
+            | Wait::Script(node)
+            | Wait::Sheet(node, _)
+            | Wait::Import(node, ..)
+            | Wait::Module { script: node, .. } => Some(*node),
+            _ => None,
+        }
+    }
 }
 
 /// Lets the runtime's `new Worker(url)` fetch its script through the page's loader: the request
@@ -272,6 +286,9 @@ pub(crate) enum Status {
 /// A `<script>` the page has to run.
 pub(crate) struct Script {
     pub node: crate::dom::NodeId,
+    /// The document whose script it is, as it was when it was put on the list: the window's,
+    /// or a frame's, whose parser and phases it is run among.
+    pub home: crate::dom::NodeId,
     pub flow: Flow,
     pub module: bool,
     pub url: Option<Url>,
@@ -292,7 +309,23 @@ impl Load {
         self.link_events.retain(|node, _| !gone.contains(node));
         self.pending.retain(|node, _| !gone.contains(node));
         self.failed_graphs.retain(|node| !gone.contains(node));
+        self.frame_parses.retain(|doc, _| !gone.contains(doc));
         self.frames.forget(gone);
+    }
+
+    /// The parser reading `doc`, and whether a script it stopped at is running (what is
+    /// written then goes in where it stands): the window's own for its document `main`, a
+    /// frame's for a frame's document being read; `None` for any other document.
+    pub(crate) fn reading(
+        &mut self,
+        doc: crate::dom::NodeId,
+        main: crate::dom::NodeId,
+    ) -> Option<(&mut Option<StreamParser>, &mut bool)> {
+        if doc == main {
+            return Some((&mut self.parser, &mut self.writing));
+        }
+        let parse = self.frame_parses.get_mut(&doc)?;
+        Some((&mut parse.parser, &mut parse.writing))
     }
 }
 
@@ -354,6 +387,9 @@ pub(crate) struct Load {
     pending: HashMap<crate::dom::NodeId, HashSet<String>>,
     failed_graphs: HashSet<crate::dom::NodeId>,
     pub(crate) frames: frames::Frames,
+    /// The frames' documents being read by parsers of their own, and how far each one's load
+    /// has gone.
+    pub(crate) frame_parses: HashMap<crate::dom::NodeId, frame_parse::FrameParse>,
     pub import_map: Option<ImportMap>,
     /// Where each module that was redirected ended up, by the address it was asked for at.
     pub redirects: HashMap<String, Url>,
@@ -454,6 +490,7 @@ impl Document {
         let state = self.state.borrow();
         state.load.active
             && (state.load.ready != Ready::Complete
+                || !state.load.frame_parses.is_empty()
                 || !state.load.waiting.is_empty()
                 || !state.load.workers.is_empty()
                 || state.requests.iter().any(is_load_request))
@@ -707,6 +744,7 @@ impl Document {
             did = true;
         }
         did |= self.parse(runtime);
+        did |= frame_parse::advance(self, runtime);
         did |= self.phases(runtime);
         let notices = std::mem::take(&mut self.state.borrow_mut().load.notices);
         for (node, kind) in notices {
@@ -716,23 +754,39 @@ impl Document {
         did
     }
 
-    /// The next script that may run now, taken out of the list.
+    /// The next script that may run now, taken out of the list. Each document's scripts go in
+    /// their own order, after its own parse: the window's, or a frame's (whose scripts do not
+    /// wait for sheets).
     fn next_script(&self) -> Option<Script> {
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let main = state.dom.document;
         let load = &mut state.load;
-        let (parsed, sheets) = (load.phase >= Phase::Read, load.blocking_sheets);
-        let (mut deferred_waits, mut ordered_waits) = (false, false);
+        // The documents with a deferred, and an ordered, script still coming.
+        let (mut deferred_waits, mut ordered_waits) = (Vec::new(), Vec::new());
         let mut found = None;
         for (at, script) in load.scripts.iter().enumerate() {
             let here = script.status != Status::Fetching;
+            let (parsed, sheets) = if script.home == main {
+                (load.phase >= Phase::Read, load.blocking_sheets)
+            } else {
+                let parse = load.frame_parses.get(&script.home);
+                (parse.is_none_or(frame_parse::FrameParse::is_read), 0)
+            };
+            let deferred_wait = deferred_waits.contains(&script.home);
+            let ordered_wait = ordered_waits.contains(&script.home);
             let may = match script.flow {
                 Flow::Async => here,
                 Flow::Blocking => here && sheets == 0,
-                Flow::Defer => parsed && sheets == 0 && here && !deferred_waits,
-                Flow::Ordered => here && !ordered_waits,
+                Flow::Defer => parsed && sheets == 0 && here && !deferred_wait,
+                Flow::Ordered => here && !ordered_wait,
             };
-            deferred_waits |= script.flow == Flow::Defer && !here;
-            ordered_waits |= script.flow == Flow::Ordered && !here;
+            if !here && script.flow == Flow::Defer {
+                deferred_waits.push(script.home);
+            }
+            if !here && script.flow == Flow::Ordered {
+                ordered_waits.push(script.home);
+            }
             if may {
                 found = Some(at);
                 break;
@@ -747,8 +801,10 @@ impl Document {
         loop {
             let ready = {
                 let state = self.state.borrow();
+                let main = state.dom.document;
                 state.load.parser.is_some()
-                    && !state.load.scripts.iter().any(|s| s.flow == Flow::Blocking)
+                    && !(state.load.scripts.iter())
+                        .any(|s| s.flow == Flow::Blocking && s.home == main)
             };
             if !ready {
                 return did;
@@ -783,7 +839,8 @@ impl Document {
         let (parsed, ready, deferred, dcl) = {
             let state = self.state.borrow();
             let load = &state.load;
-            let deferred = load.scripts.iter().any(|s| s.flow == Flow::Defer);
+            let main = state.dom.document;
+            let deferred = (load.scripts.iter()).any(|s| s.flow == Flow::Defer && s.home == main);
             (
                 load.phase >= Phase::Read,
                 load.ready,
@@ -849,6 +906,7 @@ impl Document {
             load.phase >= Phase::Interactive
                 && load.ready == Ready::Interactive
                 && load.scripts.is_empty()
+                && load.frame_parses.is_empty()
                 && !load.waiting.values().any(Wait::holds_load)
         };
         if !done {

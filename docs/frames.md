@@ -1,14 +1,16 @@
 # Frames: a realm per frame, and the origin boundary
 
-Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 and 2 below are done
-(`crates/verve-dom/src/bind/frames.rs`), the rest is design.
+Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 to 3 below are done
+(`crates/verve-dom/src/bind/frames.rs`, `crates/verve-dom/src/load/frame_parse.rs`), the rest is
+design.
 
 ## Where we are
 
 An `<iframe>` gets the document its `src` names (`crates/verve-dom/src/load/frames.rs`): read in its
 own encoding, at its own address, with its own base URL and origin. Its document lives in the one
-arena (`Dom`) beside the window's and is laid out inside the frame's box. Its scripts do not run:
-the frame has no realm. `contentWindow` is a plain object copying some of the window's globals.
+arena (`Dom`) beside the window's and is laid out inside the frame's box. Before step 2 its
+scripts did not run (the frame had no realm) and `contentWindow` was a plain object copying some of
+the window's globals; steps 2 and 3 gave it a realm and a parser of its own.
 
 ## What Chromium does, and what goes wrong with it
 
@@ -91,6 +93,19 @@ show no loss.
    held back until step 3. A frame sandboxed without `allow-scripts` runs none, and without
    `allow-same-origin` has an opaque origin. A node out of any tree keeps its node document.
 3. A frame's scripts and handlers run in its realm, in order; its `DOMContentLoaded` and `load`.
+   Done: a frame's document (its `srcdoc`, a `blob:`, what the loader brought) is read by a
+   `StreamParser` of its own, as far as the first script at once and on from there as the page is
+   pumped. Each script on the page's one list notes the document it is of: a frame's scripts go in
+   their own order after their own parse and wait for no sheet; one with a `src` holds only its own
+   frame's parser; what it `document.write`s goes in where that parser stands. The frame's
+   document then turns `interactive`, hears `DOMContentLoaded` once its deferred scripts ran, and
+   turns `complete` with `load` at its window and then at its `<iframe>` once its scripts, the
+   sheets, scripts and frames its elements asked for, and its own frames are in (its pictures are
+   not waited for: their loads are not kept by element). The window's `load` waits for every frame
+   still being read. A frame's events are fired only when its realm exists: none was made, so no
+   listener can hear them. In a page that does not load (no loader, no page handed over), a frame's
+   document is read whole at once and its scripts do not run, as before. A frame's import map is
+   ignored: the page keeps one, the window's.
 4. `postMessage` across windows with `origin` and `source`.
 5. The cross-origin `WindowProxy` and `Location`, with their `SecurityError`.
 6. `X-Frame-Options` and `frame-ancestors`, with a document that says why.

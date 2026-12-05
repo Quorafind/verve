@@ -150,14 +150,29 @@ impl Dom {
     /// Puts in `iframe` a new same-origin document read from `markup` (its `srcdoc`, or a
     /// `blob:` URL's text), in place of what it had.
     pub fn load_iframe_document(&mut self, iframe: NodeId, markup: &str) -> NodeId {
+        let doc = self.new_iframe_document(iframe);
+        self.read_iframe_document(doc, markup);
+        doc
+    }
+
+    /// Puts in `iframe` a new, empty same-origin document (its `html`, `head` and `body`), in
+    /// place of what it had, for a parser to read into.
+    pub(crate) fn new_iframe_document(&mut self, iframe: NodeId) -> NodeId {
         self.detach_iframe_document(iframe);
         let (doc, ..) = self.create_html_document();
         self.roots.remove(&doc);
         self.iframes.docs.insert(iframe, doc);
         self.iframes.hosts.insert(doc, iframe);
         self.set_connected(doc, true);
+        self.mark(iframe);
+        self.mark(doc);
+        doc
+    }
+
+    /// Reads the whole of `markup` into the frame's new document `doc` at once, with no parser of
+    /// its own: its scripts are not to run.
+    pub(crate) fn read_iframe_document(&mut self, doc: NodeId, markup: &str) {
         crate::html::parse_document(self, doc, markup);
-        // P-frames step 3: a frame's own parser runs these, in order.
         let scripts: Vec<NodeId> = self
             .descendants(doc)
             .into_iter()
@@ -166,9 +181,6 @@ impl Dom {
         for script in scripts {
             self.mark_started(script);
         }
-        self.mark(iframe);
-        self.mark(doc);
-        doc
     }
 
     /// Detaches any hosted subdocument from `iframe` so it is disconnected and eligible for

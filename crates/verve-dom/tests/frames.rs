@@ -1,6 +1,6 @@
 //! Frames that name a place: the loader brings the document, which is read in its own encoding,
-//! keeps its own address and origin, and holds back the window's `load`; its scripts do not run
-//! in the window.
+//! keeps its own address and origin, and holds back the window's `load`; a parser of its own reads
+//! it, and its scripts run in order in the frame's realm, not the window's.
 
 #![allow(
     clippy::unwrap_used,
@@ -126,15 +126,94 @@ fn text_is_shown_as_text_in_the_encoding_its_type_names() {
 }
 
 #[test]
-fn a_frames_scripts_and_handlers_do_not_run_in_the_window() {
+fn a_frames_scripts_and_handlers_run_in_the_frame_not_the_window() {
     let page = "<iframe id=f src=c.html></iframe>";
     let child: &[u8] =
         b"<body onload='window.handled = 1'><script>window.ran = 1</script><p id=p>x</p>";
-    let probe =
-        "[typeof ran, typeof handled, f.contentDocument.getElementById('p').textContent].join()";
+    let probe = "const w = f.contentWindow; \
+                 [typeof ran, typeof handled, w.ran, w.handled, \
+                  f.contentDocument.getElementById('p').textContent].join()";
     assert_eq!(
         loaded(page, &[("c.html", child, "text/html")], probe),
-        "undefined,undefined,x"
+        "undefined,undefined,1,1,x"
+    );
+}
+
+#[test]
+fn a_frames_parser_runs_its_scripts_in_order_and_waits_for_those_it_fetches() {
+    let page = "<iframe id=f src=c.html></iframe>";
+    let child: &[u8] = b"<script>var order = ['a:' + document.readyState]; \
+        document.addEventListener('DOMContentLoaded', () => order.push('dcl')); \
+        addEventListener('load', () => order.push('load:' + document.readyState));</script>\
+        <script src=s.js></script>\
+        <script>order.push('c:' + fromS + ':' + document.getElementById('late'))</script>\
+        <p id=late></p><script defer src=d.js></script>\
+        <script>document.write('<i id=w>w</i>'); \
+        order.push('w:' + !!document.getElementById('w') + ':' + (document.currentScript !== null))\
+        </script>";
+    let served: &[(&str, &[u8], &'static str)] = &[
+        ("c.html", child, "text/html"),
+        (
+            "s.js",
+            b"var fromS = document.scripts.length; order.push('s');",
+            "text/javascript",
+        ),
+        (
+            "d.js",
+            b"order.push('defer:' + document.readyState)",
+            "text/javascript",
+        ),
+    ];
+    let probe = "[f.contentWindow.order.join(' '), typeof order, document.currentScript].join('|')";
+    assert_eq!(
+        loaded(page, served, probe),
+        "a:loading s c:2:null w:true:true defer:interactive dcl load:complete|undefined|"
+    );
+}
+
+#[test]
+fn a_frame_loads_before_its_iframe_and_the_window_hear_load() {
+    let page = "<script>var seen = []; addEventListener('load', () => seen.push('window'));</script>\
+                <iframe id=f src=c.html onload=\"seen.push('iframe:' + f.contentDocument.readyState)\"></iframe>";
+    let child: &[u8] = b"<script>document.addEventListener('DOMContentLoaded', () => parent.seen.push('dcl')); \
+        addEventListener('load', () => parent.seen.push('frame')); \
+        parent.seen.push('frame says ' + parent.document.readyState);</script><script src=slow.js></script>";
+    let served: &[(&str, &[u8], &'static str)] = &[
+        ("c.html", child, "text/html"),
+        ("slow.js", b"parent.seen.push('slow')", "text/javascript"),
+    ];
+    assert_eq!(
+        loaded(page, served, "seen.join()"),
+        "frame says interactive,slow,dcl,frame,iframe:complete,window"
+    );
+}
+
+#[test]
+fn a_srcdoc_frames_scripts_run_there_after_it_is_put_in() {
+    let page = "<body>";
+    let probe = "var f = document.createElement('iframe'); \
+                 f.srcdoc = '<script>parent.hits = (parent.hits || 0) + 1; var mine = document.URL<' + '/script><p id=p>'; \
+                 document.body.appendChild(f); typeof hits";
+    let answers = session(
+        page,
+        &[],
+        &[
+            probe,
+            "[hits, f.contentWindow.mine, f.contentDocument.readyState].join()",
+        ],
+    );
+    assert_eq!(answers, ["undefined", "1,about:srcdoc,complete"]);
+}
+
+#[test]
+fn a_sandboxed_frames_parser_runs_none_of_its_scripts() {
+    let page = "<iframe id=f sandbox=allow-same-origin src=c.html></iframe>";
+    let child: &[u8] = b"<script>parent.ran = 1</script><p id=p>x</p>";
+    let probe = "[typeof ran, f.contentDocument.getElementById('p').textContent, \
+                  f.contentDocument.readyState].join()";
+    assert_eq!(
+        loaded(page, &[("c.html", child, "text/html")], probe),
+        "undefined,x,complete"
     );
 }
 

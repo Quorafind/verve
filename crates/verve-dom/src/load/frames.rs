@@ -2,8 +2,9 @@
 //! there, as a browser navigates the frame (HTML's "process the iframe attributes" and
 //! "navigate"). Each frame's document keeps its own address, which its `URL`, its base URL and
 //! the URLs its elements name follow; its own encoding, its parent's when it says none; and its
-//! own origin, which decides whether the window's scripts may reach into it. The scripts of a
-//! frame's document do not run: a frame has no realm of its own yet.
+//! own origin, which decides whether the window's scripts may reach into it. A parser of the
+//! frame's own reads the document, and runs its scripts in the frame's realm
+//! (`frame_parse.rs`).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -406,9 +407,9 @@ pub(crate) fn shown(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url
 
 /// The document a frame was sent to has come: it is read into the frame, which hears `load`.
 pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, result: LoadResult) {
-    {
+    let (markup, encoding, url) = {
         let state = shared(context);
-        let mut state = state.borrow_mut();
+        let state = state.borrow();
         if !state.dom.is_connected_iframe(iframe)
             || !state.load.frames.is_current(iframe, navigation)
         {
@@ -428,11 +429,13 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             }
             _ => (String::new(), UTF_8),
         };
-        let doc = state.dom.load_iframe_document(iframe, &markup);
-        state.dom.set_document_encoding(doc, encoding);
-        state.load.frames.urls.insert(doc, url);
+        (markup, encoding, url)
+    };
+    // Its own parser reads it, and fires its `load` when it is in.
+    let (_, reads) = super::begin_frame(context, iframe, &markup, encoding, Some(url));
+    if !reads {
+        fire_load(context, iframe);
     }
-    fire_load(context, iframe);
 }
 
 /// A frame's document is in at `url`: its elements are settled and the frame hears `load`.
@@ -448,7 +451,7 @@ fn arrived_at(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url) {
 
 /// Settles what the new document brought (its sheets and pictures are asked for), then fires
 /// `load` at the frame: before its window's, which waited for it.
-fn fire_load(context: &mut Context, iframe: NodeId) {
+pub(super) fn fire_load(context: &mut Context, iframe: NodeId) {
     crate::bind::node::with_dom(context, |_| ());
     if let Err(error) = crate::bind::events::fire_at(context, iframe, "Event", "load", &[], true) {
         verve::report(context, &error);
