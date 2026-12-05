@@ -147,6 +147,8 @@ pub struct Dom {
     /// Where the last child looked up was among its parent's children: walking siblings one
     /// by one finds each next to the last, not by a search. Only a hint, always checked.
     sibling_hint: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The option a `<select>` was last found to have chosen, for as long as nothing changes.
+    pub(crate) chosen_hint: crate::controls::list_box::ChosenHint,
     /// 宿主建议的节点上限；创建前可通过 [`Dom::is_full`] 检查。
     pub max_nodes: usize,
     /// The files each `type=file` input holds (P32).
@@ -223,6 +225,7 @@ impl Dom {
             slot_dirty: false,
             styles_revision: 0,
             sibling_hint: Default::default(),
+            chosen_hint: Default::default(),
             max_nodes: DEFAULT_MAX_NODES,
             files: HashMap::new(),
             custom_validity: HashMap::new(),
