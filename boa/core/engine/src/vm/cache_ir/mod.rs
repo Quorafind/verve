@@ -3,10 +3,13 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod interp;
 pub(crate) mod megamorphic;
 pub(crate) mod ops;
 pub(crate) mod stub;
 
+#[allow(unused_imports)]
+pub(crate) use interp::{StubOutcome, run_ic_chain_get, run_ic_chain_set, run_stub_linear};
 #[allow(unused_imports)]
 pub(crate) use megamorphic::{MegamorphicCache, MegamorphicHit, MegamorphicKind};
 #[allow(unused_imports)]
