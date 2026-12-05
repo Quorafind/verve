@@ -89,6 +89,10 @@ pub struct RequestHead {
     pub referrer: String,
     /// The origin of the page that made the request, when the host said which.
     pub initiator: Option<String>,
+    /// Whether the request carries cookies and keeps those its response sets, as its
+    /// credentials mode and the same-origin policy decide (`docs/cookies.md`). A host that
+    /// attaches cookies itself heeds it.
+    pub credentials: bool,
 }
 
 /// A response's status line and headers.
@@ -425,6 +429,19 @@ pub(crate) fn fresh_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The cookies a realm's requests carry: the embedder's jar, which `document.cookie` reads too.
+/// A request that includes credentials gets its `Cookie` header from [`CookieJar::header`]
+/// before the host is asked about it, and each `Set-Cookie` of its response goes to
+/// [`CookieJar::store`] once the host has seen the head (`docs/cookies.md`).
+pub trait CookieJar {
+    /// The `Cookie` header of a request for `url`: the `name=value` pairs of the cookies it
+    /// carries, `HttpOnly` ones included, joined with `; `; empty for none.
+    fn header(&self, url: &url::Url) -> String;
+
+    /// The response to a request for `url` said `Set-Cookie: line`: stored if the jar takes it.
+    fn store(&self, url: &url::Url, line: &str);
+}
+
 /// What is waiting for a host's decision.
 pub(crate) enum Waiting {
     Request(RequestThen),
@@ -440,6 +457,8 @@ pub(crate) type ResponseThen = Box<dyn FnOnce(Option<ResponseDecision>, &mut Con
 #[derive(Default)]
 pub(crate) struct State {
     pub net: Option<Rc<dyn BrowserNet>>,
+    /// The cookies the realm's requests carry.
+    pub jar: Option<Rc<dyn CookieJar>>,
     /// The page whose script or document is calling `fetch` now ([`as_page`]).
     page: Option<PageClient>,
     inbox: Option<Arc<Inbox>>,
@@ -492,6 +511,11 @@ pub fn as_page<R>(
 /// (a getter of its init, a DOM load it starts) fetches as itself.
 pub(crate) fn page_client(cx: &Context) -> Option<PageClient> {
     crate::shared(cx).browser.borrow_mut().page.take()
+}
+
+/// The realm's cookie jar.
+pub(crate) fn cookie_jar(cx: &Context) -> Option<Rc<dyn CookieJar>> {
+    crate::shared(cx).browser.borrow().jar.clone()
 }
 
 /// The hook the realm's own `fetch` goes through.
@@ -558,6 +582,12 @@ impl crate::Runtime {
     /// away. Requests already under way finish as they began.
     pub fn set_browser_net(&mut self, net: Option<Rc<dyn BrowserNet>>) {
         crate::shared(&self.context).browser.borrow_mut().net = net;
+    }
+
+    /// Gives this realm's requests the cookies of `jar`, as [`CookieJar`] describes; `None`
+    /// sends them without.
+    pub fn set_cookie_jar(&mut self, jar: Option<Rc<dyn CookieJar>>) {
+        crate::shared(&self.context).browser.borrow_mut().jar = jar;
     }
 }
 

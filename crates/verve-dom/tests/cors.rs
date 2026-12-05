@@ -4,8 +4,10 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpListener};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,7 +20,8 @@ const OTHER: &str = "cors.verve-test.invalid";
 /// Serves on the loopback, forever: `/plain` answers without CORS, `/open` allows any origin
 /// and exposes `x-shown`, `/origin` answers the request's `Origin`, `/to?<url>` redirects there.
 /// A preflight of `/put` allows `PUT` with `x-custom` for a minute, one of `/deny` allows
-/// nothing; `/preflights` counts the preflights.
+/// nothing; `/preflights` counts the preflights. `/cookie` answers the request's `Cookie` and
+/// `/set?<v>` sets `s=<v>`, both allowing the request's origin with credentials.
 fn serve() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback port");
     let port = listener.local_addr().unwrap().port();
@@ -31,6 +34,7 @@ fn serve() -> u16 {
                 let mut first = String::new();
                 reader.read_line(&mut first).unwrap_or_default();
                 let mut origin = "none".to_owned();
+                let mut cookie = "none".to_owned();
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or_default() == 0 || line == "\r\n" {
@@ -40,10 +44,17 @@ fn serve() -> u16 {
                         && name.eq_ignore_ascii_case("origin")
                     {
                         origin = value.trim().to_owned();
+                    } else if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("cookie")
+                    {
+                        cookie = value.trim().to_owned();
                     }
                 }
                 let target = first.split(' ').nth(1).unwrap_or("/").to_owned();
                 let open = "access-control-allow-origin: *\r\n".to_owned();
+                let credentialed = format!(
+                    "access-control-allow-origin: {origin}\r\naccess-control-allow-credentials: true\r\n"
+                );
                 let (status, headers, body) = if first.starts_with("OPTIONS ") {
                     preflights.fetch_add(1, Ordering::SeqCst);
                     let allowed = if target == "/put" {
@@ -64,10 +75,12 @@ fn serve() -> u16 {
                 } else {
                     match target.split_once('?') {
                     Some(("/to", to)) => ("302 Found", format!("location: {to}\r\naccess-control-allow-origin: *\r\n"), String::new()),
+                    Some(("/set", v)) => ("200 OK", format!("{credentialed}set-cookie: s={v}\r\n"), String::new()),
                     _ => match target.as_str() {
                         "/plain" => ("200 OK", "x-hidden: 1\r\nset-cookie: a=b\r\n".to_owned(), "secret".to_owned()),
                         "/open" => ("200 OK", "access-control-allow-origin: *\r\nx-hidden: 1\r\nx-shown: 2\r\naccess-control-expose-headers: X-Shown\r\n".to_owned(), "open".to_owned()),
                         "/origin" => ("200 OK", "access-control-allow-origin: *\r\n".to_owned(), origin),
+                        "/cookie" => ("200 OK", credentialed, cookie),
                         "/open.js" => ("200 OK", "access-control-allow-origin: *\r\n".to_owned(), "out.push('ran open')".to_owned()),
                         "/closed.js" => ("200 OK", String::new(), "out.push('ran closed')".to_owned()),
                         _ => ("404 Not Found", String::new(), String::new()),
@@ -298,5 +311,93 @@ fn without_web_security_a_page_reads_any_origin() {
             "#
         ));
         assert_eq!(outcome(&mut page, 1), ["basic secret"]);
+    });
+}
+
+/// A jar that keeps each cookie as its host and its `name=value`.
+#[derive(Default)]
+struct Jar(RefCell<Vec<(String, String)>>);
+
+impl verve::browser_net::CookieJar for Jar {
+    fn header(&self, url: &url::Url) -> String {
+        let host = url.host_str().unwrap_or_default();
+        let jar = self.0.borrow();
+        let pairs: Vec<&str> = jar
+            .iter()
+            .filter(|(h, _)| h == host)
+            .map(|(_, pair)| pair.as_str())
+            .collect();
+        pairs.join("; ")
+    }
+
+    fn store(&self, url: &url::Url, line: &str) {
+        let pair = line.split(';').next().unwrap_or_default().to_owned();
+        self.0
+            .borrow_mut()
+            .push((url.host_str().unwrap_or_default().to_owned(), pair));
+    }
+}
+
+#[test]
+fn a_request_carries_cookies_and_keeps_new_ones_as_its_credentials_mode_says() {
+    on_page(|| {
+        let port = serve();
+        let mut page = page_at(port, true);
+        let a = format!("a.{OTHER}");
+        let jar = Rc::new(Jar::default());
+        jar.0
+            .borrow_mut()
+            .push(("127.0.0.1".to_owned(), "mine=1".to_owned()));
+        jar.0.borrow_mut().push((a.clone(), "theirs=2".to_owned()));
+        page.runtime.set_cookie_jar(Some(
+            Rc::clone(&jar) as Rc<dyn verve::browser_net::CookieJar>
+        ));
+        page.eval(&format!(
+            r#"
+            globalThis.out = [];
+            const same = 'http://127.0.0.1:{port}', a = 'http://{a}:{port}';
+            const sent = (label, url, init) => fetch(url, init).then(r => r.text())
+                .then(text => out.push(label + ' ' + text), e => out.push(label + ' ' + e.message));
+            sent('same', same + '/cookie');
+            sent('same-omit', same + '/cookie', {{credentials: 'omit'}});
+            sent('cross', a + '/cookie');
+            sent('cross-include', a + '/cookie', {{credentials: 'include'}});
+            sent('away', same + '/to?' + a + '/cookie');
+            sent('set-same', same + '/set?1');
+            sent('set-cross', a + '/set?2');
+            sent('set-include', a + '/set?3', {{credentials: 'include'}});
+            const xhr = new XMLHttpRequest();
+            xhr.onload = () => out.push('xhr ' + xhr.responseText);
+            xhr.open('GET', a + '/cookie');
+            xhr.withCredentials = true;
+            xhr.send();
+            "#
+        ));
+        assert_eq!(
+            outcome(&mut page, 9),
+            [
+                "away none",
+                "cross none",
+                "cross-include theirs=2",
+                "same mine=1",
+                "same-omit none",
+                "set-cross ",
+                "set-include ",
+                "set-same ",
+                "xhr theirs=2",
+            ]
+        );
+        // A cross-origin response sets its cookie only for a request that included credentials.
+        let mut kept = jar.0.borrow().clone();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                ("127.0.0.1".to_owned(), "mine=1".to_owned()),
+                ("127.0.0.1".to_owned(), "s=1".to_owned()),
+                (a.clone(), "s=3".to_owned()),
+                (a, "theirs=2".to_owned()),
+            ]
+        );
     });
 }
