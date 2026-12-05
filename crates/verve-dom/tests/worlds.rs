@@ -52,7 +52,10 @@ fn a_node_has_an_object_in_each_world_and_expandos_are_not_shared() {
             ),
             "true,true,true,true"
         );
-        assert_eq!(page.eval("typeof made"), "undefined");
+        // The isolated world's globals are not the main world's: `made` here is the element
+        // named by its id, as the main world's own object for it.
+        assert_eq!(page.eval("Object.hasOwn(globalThis, 'made')"), "false");
+        assert_eq!(page.eval("made === found"), "true");
         let same = in_world(
             &mut page,
             world,

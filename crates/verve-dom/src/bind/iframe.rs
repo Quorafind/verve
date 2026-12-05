@@ -65,6 +65,7 @@ const SHARED_GLOBALS: &[&str] = &[
 /// Initializes any blank `<iframe>` elements inside newly connected subtrees and queues their
 /// initial `about:blank` `load` events.
 pub(crate) fn on_connected(context: &mut Context, roots: &[NodeId]) {
+    let mut loaded = Vec::new();
     let should_queue = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -73,10 +74,16 @@ pub(crate) fn on_connected(context: &mut Context, roots: &[NodeId]) {
             for id in state.dom.shadow_including_tree(root) {
                 if state.dom.is_blank_iframe(id) {
                     iframes.push(id);
+                } else if state.dom.is_connected_iframe(id) {
+                    loaded.push(id);
                 }
             }
         }
         if iframes.is_empty() {
+            drop(state);
+            if !loaded.is_empty() {
+                navigate(context, &loaded);
+            }
             return;
         }
         for id in iframes {
@@ -92,6 +99,68 @@ pub(crate) fn on_connected(context: &mut Context, roots: &[NodeId]) {
     if should_queue {
         queue_microtask(context, "iframeLoad", deliver_loads);
     }
+    if !loaded.is_empty() {
+        navigate(context, &loaded);
+    }
+}
+
+/// Gives each of `iframes` the document its `srcdoc` or its `blob:` `src` holds, and queues its
+/// `load`. A frame that names another place keeps no document here: the embedder's to load.
+pub(crate) fn navigate(context: &mut Context, iframes: &[NodeId]) {
+    let mut queued = false;
+    for &iframe in iframes {
+        let markup = {
+            let state = shared(context);
+            let state = state.borrow();
+            if !state.dom.is_connected_iframe(iframe) {
+                continue;
+            }
+            match (
+                state.dom.get_attr(iframe, "srcdoc"),
+                state.dom.get_attr(iframe, "src"),
+            ) {
+                (Some(srcdoc), _) => Some(srcdoc),
+                (None, Some(src)) if src.trim_start().starts_with("blob:") => {
+                    verve::blob::object_url_bytes(src.trim(), context)
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                }
+                _ => None,
+            }
+        };
+        let Some(markup) = markup else { continue };
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        state.dom.load_iframe_document(iframe, &markup);
+        if !state.pending_iframe_loads.contains(&iframe) {
+            state.pending_iframe_loads.push(iframe);
+        }
+        if !state.iframe_load_queued {
+            state.iframe_load_queued = true;
+            queued = true;
+        }
+    }
+    if queued {
+        queue_microtask(context, "iframeLoad", deliver_loads);
+    }
+}
+
+/// Queues the `load` event of the frame holding `doc`, which a script has just closed after
+/// writing it.
+pub(crate) fn document_closed(context: &mut Context, doc: NodeId) {
+    let queue = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let Some(host) = state.dom.iframe_host(doc) else {
+            return;
+        };
+        if !state.pending_iframe_loads.contains(&host) {
+            state.pending_iframe_loads.push(host);
+        }
+        !std::mem::replace(&mut state.iframe_load_queued, true)
+    };
+    if queue {
+        queue_microtask(context, "iframeLoad", deliver_loads);
+    }
 }
 
 fn deliver_loads(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -102,8 +171,9 @@ fn deliver_loads(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<
         std::mem::take(&mut state.pending_iframe_loads)
     };
     for id in pending {
-        if read_dom(context, |dom| dom.is_blank_iframe(id))
-            && let Err(error) = events::fire_at(context, id, "Event", "load", &[], true)
+        if read_dom(context, |dom| {
+            dom.is_connected_iframe(id) && dom.iframe_document(id).is_some()
+        }) && let Err(error) = events::fire_at(context, id, "Event", "load", &[], true)
         {
             verve::report(context, &error);
         }

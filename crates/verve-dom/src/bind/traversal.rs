@@ -1,23 +1,57 @@
-//! `NodeFilter`, `document.createNodeIterator` and `document.createTreeWalker`: walking a
-//! subtree in document order, the nodes a script asked to see and its filter accepts.
+//! `NodeFilter`, `NodeIterator` and `TreeWalker`: walking a subtree in tree order, seeing the
+//! nodes `whatToShow` names that the filter accepts, as DOM's traversal algorithms say.
 //!
-//! Lifted from su-editor's Obsidian host.
-//!
-//! Both read the tree as it is at each step, so a node the walk changed is walked as it is now.
-//! Where they stand is kept on the object itself (`referenceNode`, `currentNode`).
+//! A `NodeIterator` keeps where it stands in the arena ([`crate::dom::IteratorPoint`]), so that a
+//! node removed under it moves it, whoever removes it. A `TreeWalker` keeps its current node
+//! itself: removals do not move it. Both read the tree as it is at each step, and both refuse
+//! to be walked again from inside their own filter.
 
-use boa_engine::{Context, JsResult, JsValue, js_string};
-use verve::native::{self, arg, function, get};
+use std::sync::{Arc, Mutex};
+
+use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, js_string};
+use verve::native::{self, arg, type_error};
 
 use super::node::{read_dom, wrap};
-use super::{call_method, node_of, set};
-use crate::dom::{Dom, NodeId, NodeKind};
+use super::{Accessor, Method, dom_error, node_of, set};
+use crate::dom::{Dom, IteratorPoint, NodeId, NodeKind};
+use crate::state::{class_prototype, shared};
 
 const SHOW_ALL: u32 = u32::MAX;
-const FILTER_ACCEPT: u32 = 1;
-const FILTER_REJECT: u32 = 2;
+const FILTER_ACCEPT: u16 = 1;
+const FILTER_REJECT: u16 = 2;
+const FILTER_SKIP: u16 = 3;
 
-/// The global `NodeFilter`, with its constants.
+/// What a `NodeIterator` or a `TreeWalker` object holds.
+#[derive(Trace, JsData)]
+struct Walk {
+    /// The root's object, held so that the tree under it stays.
+    root: JsValue,
+    filter: JsValue,
+    /// A walker's current node's object; an iterator keeps its place in the arena instead.
+    current: JsValue,
+    #[unsafe_ignore_trace]
+    root_id: NodeId,
+    #[unsafe_ignore_trace]
+    what: u32,
+    /// Set while the filter runs: walking again from inside it is an error.
+    #[unsafe_ignore_trace]
+    active: bool,
+    /// An iterator's slot in the arena's table, and where it gives it back.
+    #[unsafe_ignore_trace]
+    slot: Option<(u32, Arc<Mutex<Vec<u32>>>)>,
+}
+
+impl Finalize for Walk {
+    fn finalize(&self) {
+        if let Some((slot, queue)) = &self.slot
+            && let Ok(mut queue) = queue.lock()
+        {
+            queue.push(*slot);
+        }
+    }
+}
+
+/// The global `NodeFilter` with its constants, and the `NodeIterator` and `TreeWalker` classes.
 pub fn install(context: &mut Context) -> JsResult<()> {
     let filter = native::object(context);
     for (key, value) in [
@@ -29,11 +63,14 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         ("SHOW_ATTRIBUTE", 0x2 as f64),
         ("SHOW_TEXT", 0x4 as f64),
         ("SHOW_CDATA_SECTION", 0x8 as f64),
+        ("SHOW_ENTITY_REFERENCE", 0x10 as f64),
+        ("SHOW_ENTITY", 0x20 as f64),
         ("SHOW_PROCESSING_INSTRUCTION", 0x40 as f64),
         ("SHOW_COMMENT", 0x80 as f64),
         ("SHOW_DOCUMENT", 0x100 as f64),
         ("SHOW_DOCUMENT_TYPE", 0x200 as f64),
         ("SHOW_DOCUMENT_FRAGMENT", 0x400 as f64),
+        ("SHOW_NOTATION", 0x800 as f64),
     ] {
         set(&filter, key, value, context)?;
     }
@@ -42,317 +79,505 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         filter,
         boa_engine::property::Attribute::WRITABLE | boa_engine::property::Attribute::CONFIGURABLE,
     )?;
+    super::platform::simple_class(
+        context,
+        "NodeIterator",
+        native::illegal_constructor,
+        None,
+        ITERATOR_METHODS,
+        ITERATOR_ACCESSORS,
+        true,
+    )?;
+    super::platform::simple_class(
+        context,
+        "TreeWalker",
+        native::illegal_constructor,
+        None,
+        WALKER_METHODS,
+        WALKER_ACCESSORS,
+        true,
+    )?;
     Ok(())
 }
 
-/// Whether `whatToShow` includes nodes of `id`'s kind.
-fn shown(dom: &Dom, id: NodeId, what: u32) -> bool {
-    let bit = match dom.get(id).map(|n| &n.kind) {
-        Some(NodeKind::Element(_)) => 0x1,
-        Some(NodeKind::Text(_)) => 0x4,
-        Some(NodeKind::ProcessingInstruction(_)) => 0x40,
-        Some(NodeKind::Comment(_)) => 0x80,
-        Some(NodeKind::Document) => 0x100,
-        Some(NodeKind::Fragment) => 0x400,
-        Some(NodeKind::Doctype(_)) => 0x200,
-        None => return false,
+/// `document.createNodeIterator(root, whatToShow, filter)`, or `createTreeWalker(…)`.
+pub fn create(args: &[JsValue], context: &mut Context, walker: bool) -> JsResult<JsValue> {
+    let method = if walker {
+        "createTreeWalker"
+    } else {
+        "createNodeIterator"
     };
-    what & bit != 0
+    let root = arg(args, 0);
+    let root_id = node_of(&root).map_err(|_| {
+        type_error(format!(
+            "Failed to execute '{method}' on 'Document': parameter 1 is not of type 'Node'."
+        ))
+    })?;
+    let what = match arg(args, 1) {
+        what if what.is_undefined() => SHOW_ALL,
+        what => what.to_u32(context)?,
+    };
+    let filter = match arg(args, 2) {
+        filter if filter.is_null_or_undefined() => JsValue::null(),
+        filter if filter.is_object() => filter,
+        _ => {
+            return Err(type_error(format!(
+                "Failed to execute '{method}' on 'Document': The provided value is not of type 'NodeFilter'."
+            )));
+        }
+    };
+    let slot = (!walker).then(|| {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let slot = state.dom.new_iterator(root_id);
+        (slot, state.dom.iterator_queue())
+    });
+    let walk = Walk {
+        current: if walker {
+            root.clone()
+        } else {
+            JsValue::undefined()
+        },
+        root,
+        filter,
+        root_id,
+        what,
+        active: false,
+        slot,
+    };
+    let class = if walker { "TreeWalker" } else { "NodeIterator" };
+    let prototype = class_prototype(context, class);
+    Ok(JsObject::from_proto_and_data(prototype, walk).into())
 }
 
-/// What the walk's filter says of `id`: accept, reject or skip. Nodes `whatToShow` leaves out
-/// are skipped without asking.
-fn judge(context: &mut Context, walk: &JsValue, id: NodeId) -> JsResult<u32> {
-    let what = what_to_show(walk, context)?;
-    if !read_dom(context, |dom| shown(dom, id, what)) {
-        return Ok(3);
+fn object_of(this: &JsValue) -> JsResult<JsObject> {
+    this.as_object()
+        .filter(|o| o.downcast_ref::<Walk>().is_some())
+        .ok_or_else(|| type_error("Illegal invocation"))
+}
+
+/// One field of the walk `this` is.
+fn read<T>(this: &JsValue, f: impl FnOnce(&Walk) -> T) -> JsResult<T> {
+    let object = object_of(this)?;
+    let walk = object
+        .downcast_ref::<Walk>()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    Ok(f(&walk))
+}
+
+fn write(object: &JsObject, f: impl FnOnce(&mut Walk)) {
+    if let Some(mut walk) = object.downcast_mut::<Walk>() {
+        f(&mut walk);
     }
-    let filter = get(walk, "filter", context)?;
-    if filter.is_null_or_undefined() {
+}
+
+/// The bit of `whatToShow` for `id`'s kind of node: its `nodeType` less one.
+fn type_bit(dom: &Dom, id: NodeId) -> Option<u32> {
+    let node_type = match &dom.get(id)?.kind {
+        NodeKind::Element(_) => 1,
+        NodeKind::Text(_) => 3,
+        NodeKind::ProcessingInstruction { .. } => 7,
+        NodeKind::Comment(_) => 8,
+        NodeKind::Document => 9,
+        NodeKind::Doctype(_) => 10,
+        NodeKind::Fragment => 11,
+    };
+    Some(1 << (node_type - 1))
+}
+
+/// DOM's "filter": skip what `whatToShow` leaves out, then ask the filter, if there is one —
+/// calling it when it is a function, its `acceptNode` otherwise.
+fn filter(object: &JsObject, context: &mut Context, id: NodeId) -> JsResult<u16> {
+    let (what, filter, active) = {
+        let walk = object
+            .downcast_ref::<Walk>()
+            .ok_or_else(|| type_error("Illegal invocation"))?;
+        (walk.what, walk.filter.clone(), walk.active)
+    };
+    if active {
+        return Err(dom_error(
+            context,
+            "The filter is already running: a walk cannot go on from inside its own filter.",
+            "InvalidStateError",
+        ));
+    }
+    let shown = read_dom(context, |dom| type_bit(dom, id)).is_some_and(|bit| what & bit != 0);
+    if !shown {
+        return Ok(FILTER_SKIP);
+    }
+    if filter.is_null() {
         return Ok(FILTER_ACCEPT);
     }
+    write(object, |walk| walk.active = true);
     let node = wrap(context, id);
-    let answer = if filter.is_callable() {
-        verve::call(context, &filter, &JsValue::undefined(), &[node])?
-    } else {
-        call_method(&filter, "acceptNode", &[node], context)?
-    };
-    answer.to_u32(context)
+    let answer = ask(&filter, node, context);
+    write(object, |walk| walk.active = false);
+    Ok(answer?.to_u32(context)? as u16)
 }
 
-fn what_to_show(walk: &JsValue, context: &mut Context) -> JsResult<u32> {
-    let what = get(walk, "whatToShow", context)?;
-    Ok(if what.is_undefined() {
-        SHOW_ALL
-    } else {
-        what.to_u32(context)?
-    })
-}
-
-fn node_at(walk: &JsValue, key: &str, context: &mut Context) -> JsResult<NodeId> {
-    node_of(&get(walk, key, context)?)
-}
-
-/// The subtree under the walk's root, in document order, root first.
-fn order(context: &mut Context, walk: &JsValue) -> JsResult<Vec<NodeId>> {
-    let root = node_at(walk, "root", context)?;
-    Ok(read_dom(context, |dom| dom.subtree(root)))
-}
-
-/// `document.createNodeIterator(root, whatToShow, filter)` or `createTreeWalker(…)`.
-pub fn create(args: &[JsValue], context: &mut Context, walker: bool) -> JsResult<JsValue> {
-    let root = arg(args, 0);
-    node_of(&root)?;
-    let walk = native::object(context);
-    set(&walk, "root", root.clone(), context)?;
-    let what = arg(args, 1);
-    let what = if what.is_undefined() {
-        f64::from(SHOW_ALL)
-    } else {
-        f64::from(what.to_u32(context)?)
-    };
-    set(&walk, "whatToShow", what, context)?;
-    let filter = arg(args, 2);
-    set(
-        &walk,
-        "filter",
-        if filter.is_undefined() {
-            JsValue::null()
-        } else {
-            filter
-        },
-        context,
-    )?;
-    if walker {
-        set(&walk, "currentNode", root, context)?;
-        for (name, f) in [
-            (
-                "nextNode",
-                walker_next as boa_engine::native_function::NativeFunctionPointer,
-            ),
-            ("previousNode", walker_previous),
-            ("parentNode", walker_parent),
-            ("firstChild", walker_first_child),
-            ("lastChild", walker_last_child),
-            ("nextSibling", walker_next_sibling),
-            ("previousSibling", walker_previous_sibling),
-        ] {
-            let method = function(context, name, 0, f);
-            set(&walk, name, method, context)?;
-        }
-    } else {
-        set(&walk, "referenceNode", root, context)?;
-        set(&walk, "pointerBeforeReferenceNode", true, context)?;
-        for (name, f) in [
-            (
-                "nextNode",
-                iterator_next as boa_engine::native_function::NativeFunctionPointer,
-            ),
-            ("previousNode", iterator_previous),
-            ("detach", |_: &JsValue, _: &[JsValue], _: &mut Context| {
-                Ok(JsValue::undefined())
-            }),
-        ] {
-            let method = function(context, name, 0, f);
-            set(&walk, name, method, context)?;
-        }
+fn ask(filter: &JsValue, node: JsValue, context: &mut Context) -> JsResult<JsValue> {
+    if filter.is_callable() {
+        return verve::call(context, filter, &JsValue::undefined(), &[node]);
     }
-    Ok(walk.into())
+    let method = filter
+        .as_object()
+        .map(|o| o.get(js_string!("acceptNode"), context))
+        .transpose()?
+        .unwrap_or_default();
+    if !method.is_callable() {
+        return Err(type_error("The NodeFilter has no acceptNode method."));
+    }
+    verve::call(context, &method, filter, &[node])
 }
 
 // ─── NodeIterator ───────────────────────────────────────────────────────────────────────────
 
-fn iterator_step(this: &JsValue, context: &mut Context, forward: bool) -> JsResult<JsValue> {
-    let order = order(context, this)?;
-    let reference = node_at(this, "referenceNode", context)?;
-    let mut before = get(this, "pointerBeforeReferenceNode", context)?.to_boolean();
-    let Some(mut at) = order.iter().position(|id| *id == reference) else {
+const ITERATOR_METHODS: &[Method] = &[
+    ("nextNode", 0, |this, _, cx| traverse(this, cx, true)),
+    ("previousNode", 0, |this, _, cx| traverse(this, cx, false)),
+    ("detach", 0, |_, _, _| Ok(JsValue::undefined())),
+];
+
+const ITERATOR_ACCESSORS: &[Accessor] = &[
+    (
+        "root",
+        Some(|this, _, _| read(this, |w| w.root.clone())),
+        None,
+    ),
+    (
+        "referenceNode",
+        Some(|this, _, cx| {
+            let point = point_of(this, cx)?;
+            Ok(point.map_or(JsValue::null(), |p| wrap(cx, p.reference)))
+        }),
+        None,
+    ),
+    (
+        "pointerBeforeReferenceNode",
+        Some(|this, _, cx| Ok(point_of(this, cx)?.is_none_or(|p| p.before).into())),
+        None,
+    ),
+    (
+        "whatToShow",
+        Some(|this, _, _| read(this, |w| JsValue::from(w.what))),
+        None,
+    ),
+    (
+        "filter",
+        Some(|this, _, _| read(this, |w| w.filter.clone())),
+        None,
+    ),
+];
+
+fn point_of(this: &JsValue, context: &Context) -> JsResult<Option<IteratorPoint>> {
+    let slot = read(this, |w| w.slot.as_ref().map(|(slot, _)| *slot))?
+        .ok_or_else(|| type_error("Illegal invocation: not a NodeIterator"))?;
+    Ok(read_dom(context, |dom| dom.iterator(slot)))
+}
+
+/// DOM's "traverse" of a `NodeIterator`: from where it stands, to the next (or previous) node
+/// of its root's subtree the filter accepts; it moves only when it finds one.
+fn traverse(this: &JsValue, context: &mut Context, next: bool) -> JsResult<JsValue> {
+    let object = object_of(this)?;
+    let slot = read(this, |w| w.slot.as_ref().map(|(slot, _)| *slot))?
+        .ok_or_else(|| type_error("Illegal invocation: not a NodeIterator"))?;
+    let Some(IteratorPoint {
+        root,
+        mut reference,
+        mut before,
+    }) = read_dom(context, |dom| dom.iterator(slot))
+    else {
         return Ok(JsValue::null());
     };
     loop {
-        // Where the pointer goes next, and which node it passes.
-        let candidate = match (forward, before) {
-            (true, true) => {
+        if next {
+            if before {
                 before = false;
-                at
-            }
-            (true, false) => {
-                at += 1;
-                if at >= order.len() {
-                    return Ok(JsValue::null());
+            } else {
+                match read_dom(context, |dom| following(dom, reference, root)) {
+                    Some(node) => reference = node,
+                    None => return Ok(JsValue::null()),
                 }
-                at
             }
-            (false, false) => {
-                before = true;
-                at
+        } else if before {
+            match read_dom(context, |dom| preceding(dom, reference, root)) {
+                Some(node) => reference = node,
+                None => return Ok(JsValue::null()),
             }
-            (false, true) => {
-                if at == 0 {
-                    return Ok(JsValue::null());
-                }
-                at -= 1;
-                at
-            }
-        };
-        let id = order[candidate];
-        let node = wrap(context, id);
-        set(
-            &this.as_object().expect("an iterator is an object"),
-            "referenceNode",
-            node.clone(),
-            context,
-        )?;
-        set(
-            &this.as_object().expect("an iterator is an object"),
-            "pointerBeforeReferenceNode",
-            before,
-            context,
-        )?;
-        if judge(context, this, id)? == FILTER_ACCEPT {
-            return Ok(node);
+        } else {
+            before = true;
         }
+        if filter(&object, context, reference)? == FILTER_ACCEPT {
+            break;
+        }
+    }
+    shared(context).borrow_mut().dom.set_iterator(
+        slot,
+        IteratorPoint {
+            root,
+            reference,
+            before,
+        },
+    );
+    Ok(wrap(context, reference))
+}
+
+/// The node after `node` in tree order, inside `root`.
+fn following(dom: &Dom, node: NodeId, root: NodeId) -> Option<NodeId> {
+    if let Some(first) = dom.children(node).first() {
+        return Some(*first);
+    }
+    let mut at = node;
+    loop {
+        if at == root {
+            return None;
+        }
+        if let Some(next) = dom.sibling(at, 1, false) {
+            return Some(next);
+        }
+        at = dom.parent(at)?;
     }
 }
 
-fn iterator_next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    iterator_step(this, context, true)
-}
-
-fn iterator_previous(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    iterator_step(this, context, false)
+/// The node before `node` in tree order, inside `root`.
+fn preceding(dom: &Dom, node: NodeId, root: NodeId) -> Option<NodeId> {
+    if node == root {
+        return None;
+    }
+    match dom.sibling(node, -1, false) {
+        Some(previous) => Some(dom.last_inclusive_descendant(previous)),
+        None => dom.parent(node),
+    }
 }
 
 // ─── TreeWalker ─────────────────────────────────────────────────────────────────────────────
 
-/// Makes `id` the walker's current node and answers it.
-fn land(this: &JsValue, context: &mut Context, id: NodeId) -> JsResult<JsValue> {
-    let node = wrap(context, id);
-    set(
-        &this.as_object().expect("a walker is an object"),
+const WALKER_METHODS: &[Method] = &[
+    ("parentNode", 0, walker_parent),
+    ("firstChild", 0, |this, _, cx| children(this, cx, true)),
+    ("lastChild", 0, |this, _, cx| children(this, cx, false)),
+    ("nextSibling", 0, |this, _, cx| siblings(this, cx, true)),
+    ("previousSibling", 0, |this, _, cx| {
+        siblings(this, cx, false)
+    }),
+    ("nextNode", 0, walker_next),
+    ("previousNode", 0, walker_previous),
+];
+
+const WALKER_ACCESSORS: &[Accessor] = &[
+    (
+        "root",
+        Some(|this, _, _| read(this, |w| w.root.clone())),
+        None,
+    ),
+    (
+        "whatToShow",
+        Some(|this, _, _| read(this, |w| JsValue::from(w.what))),
+        None,
+    ),
+    (
+        "filter",
+        Some(|this, _, _| read(this, |w| w.filter.clone())),
+        None,
+    ),
+    (
         "currentNode",
-        node.clone(),
-        context,
-    )?;
+        Some(|this, _, _| read(this, |w| w.current.clone())),
+        Some(|this, args, _| {
+            let node = arg(args, 0);
+            node_of(&node).map_err(|_| {
+                type_error(
+                    "Failed to set the 'currentNode' property on 'TreeWalker': The provided value is not of type 'Node'.",
+                )
+            })?;
+            write(&object_of(this)?, |w| w.current = node);
+            Ok(JsValue::undefined())
+        }),
+    ),
+];
+
+fn current_of(object: &JsObject) -> JsResult<(NodeId, NodeId)> {
+    let walk = object
+        .downcast_ref::<Walk>()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    if walk.slot.is_some() {
+        return Err(type_error("Illegal invocation: not a TreeWalker"));
+    }
+    Ok((node_of(&walk.current)?, walk.root_id))
+}
+
+/// Makes `id` the walker's current node and answers it.
+fn land(object: &JsObject, context: &mut Context, id: NodeId) -> JsResult<JsValue> {
+    let node = wrap(context, id);
+    write(object, |w| w.current = node.clone());
     Ok(node)
 }
 
-/// Whether `id` is inside a node under the root that the filter rejected — a rejected node's
-/// subtree is not walked.
-fn under_rejected(
-    context: &mut Context,
-    this: &JsValue,
-    id: NodeId,
-    root: NodeId,
-) -> JsResult<bool> {
-    let mut at = read_dom(context, |dom| dom.parent(id));
-    while let Some(parent) = at {
-        if parent == root {
-            return Ok(false);
-        }
-        if judge(context, this, parent)? == FILTER_REJECT {
-            return Ok(true);
-        }
-        at = read_dom(context, |dom| dom.parent(parent));
-    }
-    Ok(false)
-}
-
-fn walker_step(this: &JsValue, context: &mut Context, forward: bool) -> JsResult<JsValue> {
-    let order = order(context, this)?;
-    let root = node_at(this, "root", context)?;
-    let current = node_at(this, "currentNode", context)?;
-    let Some(at) = order.iter().position(|id| *id == current) else {
-        return Ok(JsValue::null());
-    };
-    let candidates: Vec<NodeId> = match forward {
-        true => order[at + 1..].to_vec(),
-        false => order[..at].iter().rev().copied().collect(),
-    };
-    for id in candidates {
-        if judge(context, this, id)? == FILTER_ACCEPT && !under_rejected(context, this, id, root)? {
-            return land(this, context, id);
-        }
-    }
-    Ok(JsValue::null())
-}
-
-fn walker_next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    walker_step(this, context, true)
-}
-
-fn walker_previous(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    walker_step(this, context, false)
-}
-
 fn walker_parent(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let root = node_at(this, "root", context)?;
-    let mut at = node_at(this, "currentNode", context)?;
-    while at != root {
-        let Some(parent) = read_dom(context, |dom| dom.parent(at)) else {
+    let object = object_of(this)?;
+    let (mut node, root) = current_of(&object)?;
+    while node != root {
+        let Some(parent) = read_dom(context, |dom| dom.parent(node)) else {
             break;
         };
-        if judge(context, this, parent)? == FILTER_ACCEPT {
-            return land(this, context, parent);
-        }
-        at = parent;
-    }
-    Ok(JsValue::null())
-}
-
-/// The first (or last) of `ids` the filter accepts.
-fn first_accepted(this: &JsValue, context: &mut Context, ids: Vec<NodeId>) -> JsResult<JsValue> {
-    for id in ids {
-        if judge(context, this, id)? == FILTER_ACCEPT {
-            return land(this, context, id);
+        node = parent;
+        if filter(&object, context, node)? == FILTER_ACCEPT {
+            return land(&object, context, node);
         }
     }
     Ok(JsValue::null())
 }
 
-fn walker_first_child(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let current = node_at(this, "currentNode", context)?;
-    let children = read_dom(context, |dom| dom.children(current).to_vec());
-    first_accepted(this, context, children)
-}
-
-fn walker_last_child(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let current = node_at(this, "currentNode", context)?;
-    let children = read_dom(context, |dom| {
-        dom.children(current).iter().rev().copied().collect()
-    });
-    first_accepted(this, context, children)
-}
-
-fn siblings(context: &mut Context, this: &JsValue, forward: bool) -> JsResult<Vec<NodeId>> {
-    let root = node_at(this, "root", context)?;
-    let current = node_at(this, "currentNode", context)?;
-    if current == root {
-        return Ok(Vec::new());
+/// DOM's "traverse children": the first (or last) child the filter accepts, looking into the
+/// children of a skipped one.
+fn children(this: &JsValue, context: &mut Context, first: bool) -> JsResult<JsValue> {
+    let object = object_of(this)?;
+    let (current, root) = current_of(&object)?;
+    let end = |dom: &Dom, id: NodeId| {
+        let children = dom.children(id);
+        if first {
+            children.first().copied()
+        } else {
+            children.last().copied()
+        }
+    };
+    let step = |dom: &Dom, id: NodeId| dom.sibling(id, if first { 1 } else { -1 }, false);
+    let mut at = read_dom(context, |dom| end(dom, current));
+    'nodes: while let Some(node) = at {
+        let result = filter(&object, context, node)?;
+        if result == FILTER_ACCEPT {
+            return land(&object, context, node);
+        }
+        if result == FILTER_SKIP
+            && let Some(child) = read_dom(context, |dom| end(dom, node))
+        {
+            at = Some(child);
+            continue;
+        }
+        let mut node = node;
+        loop {
+            if let Some(sibling) = read_dom(context, |dom| step(dom, node)) {
+                at = Some(sibling);
+                continue 'nodes;
+            }
+            let parent = read_dom(context, |dom| dom.parent(node));
+            match parent {
+                Some(parent) if parent != root && parent != current => node = parent,
+                _ => return Ok(JsValue::null()),
+            }
+        }
     }
-    Ok(read_dom(context, |dom| {
-        let Some(parent) = dom.parent(current) else {
-            return Vec::new();
+    Ok(JsValue::null())
+}
+
+/// DOM's "traverse siblings": the next (or previous) sibling the filter accepts, looking into
+/// skipped ones, and on up through parents the filter does not accept.
+fn siblings(this: &JsValue, context: &mut Context, next: bool) -> JsResult<JsValue> {
+    let object = object_of(this)?;
+    let (mut node, root) = current_of(&object)?;
+    if node == root {
+        return Ok(JsValue::null());
+    }
+    let step = |dom: &Dom, id: NodeId| dom.sibling(id, if next { 1 } else { -1 }, false);
+    let end = |dom: &Dom, id: NodeId| {
+        let children = dom.children(id);
+        if next {
+            children.first().copied()
+        } else {
+            children.last().copied()
+        }
+    };
+    loop {
+        let mut sibling = read_dom(context, |dom| step(dom, node));
+        while let Some(at) = sibling {
+            node = at;
+            let result = filter(&object, context, node)?;
+            if result == FILTER_ACCEPT {
+                return land(&object, context, node);
+            }
+            sibling = read_dom(context, |dom| end(dom, node));
+            if result == FILTER_REJECT || sibling.is_none() {
+                sibling = read_dom(context, |dom| step(dom, node));
+            }
+        }
+        match read_dom(context, |dom| dom.parent(node)) {
+            Some(parent) if parent != root => node = parent,
+            _ => return Ok(JsValue::null()),
+        }
+        if filter(&object, context, node)? == FILTER_ACCEPT {
+            return Ok(JsValue::null());
+        }
+    }
+}
+
+/// DOM's `previousNode()`: the last node before the current one the filter accepts, a
+/// rejected node's subtree left out.
+fn walker_previous(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let object = object_of(this)?;
+    let (mut node, root) = current_of(&object)?;
+    while node != root {
+        let mut sibling = read_dom(context, |dom| dom.sibling(node, -1, false));
+        while let Some(at) = sibling {
+            node = at;
+            let mut result = filter(&object, context, node)?;
+            while result != FILTER_REJECT
+                && let Some(last) = read_dom(context, |dom| dom.children(node).last().copied())
+            {
+                node = last;
+                result = filter(&object, context, node)?;
+            }
+            if result == FILTER_ACCEPT {
+                return land(&object, context, node);
+            }
+            sibling = read_dom(context, |dom| dom.sibling(node, -1, false));
+        }
+        let parent = read_dom(context, |dom| dom.parent(node));
+        let Some(parent) = parent.filter(|_| node != root) else {
+            return Ok(JsValue::null());
         };
-        let all = dom.children(parent);
-        let at = all.iter().position(|id| *id == current).unwrap_or(0);
-        match forward {
-            true => all[at + 1..].to_vec(),
-            false => all[..at].iter().rev().copied().collect(),
+        node = parent;
+        if filter(&object, context, node)? == FILTER_ACCEPT {
+            return land(&object, context, node);
         }
-    }))
+    }
+    Ok(JsValue::null())
 }
 
-fn walker_next_sibling(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let ids = siblings(context, this, true)?;
-    first_accepted(this, context, ids)
-}
-
-fn walker_previous_sibling(
-    this: &JsValue,
-    _: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let ids = siblings(context, this, false)?;
-    first_accepted(this, context, ids)
+/// DOM's `nextNode()`: the first node after the current one the filter accepts, a rejected
+/// node's subtree left out.
+fn walker_next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let object = object_of(this)?;
+    let (mut node, root) = current_of(&object)?;
+    let mut result = FILTER_ACCEPT;
+    loop {
+        while result != FILTER_REJECT
+            && let Some(first) = read_dom(context, |dom| dom.children(node).first().copied())
+        {
+            node = first;
+            result = filter(&object, context, node)?;
+            if result == FILTER_ACCEPT {
+                return land(&object, context, node);
+            }
+        }
+        let mut temporary = Some(node);
+        let mut found = None;
+        while let Some(at) = temporary {
+            if at == root {
+                return Ok(JsValue::null());
+            }
+            if let Some(sibling) = read_dom(context, |dom| dom.sibling(at, 1, false)) {
+                found = Some(sibling);
+                break;
+            }
+            temporary = read_dom(context, |dom| dom.parent(at));
+        }
+        let Some(sibling) = found else {
+            return Ok(JsValue::null());
+        };
+        node = sibling;
+        result = filter(&object, context, node)?;
+        if result == FILTER_ACCEPT {
+            return land(&object, context, node);
+        }
+    }
 }

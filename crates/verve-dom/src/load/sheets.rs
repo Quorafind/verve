@@ -53,6 +53,23 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
     }
 }
 
+/// A `<style>` joined the document, or its text changed: the sheets it `@import`s are asked
+/// for, and its `load` is heard once they are in (at once when it imports nothing new).
+pub(super) fn style_updated(context: &mut Context, node: NodeId) {
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    let text = state.dom.child_text(node);
+    let base = state.base_url();
+    let coming = |state: &State| state.load.imports_coming.get(&node).copied().unwrap_or(0);
+    let before = coming(&state);
+    request_imports(&mut state, node, &[], &text, &base, false);
+    if coming(&state) > before {
+        state.load.link_events.insert(node, "load");
+    } else if !state.load.link_events.contains_key(&node) {
+        state.load.notices.push((node, "load"));
+    }
+}
+
 /// Whether the sheet of `node` holds back scripts and the first paint: the page's parser made
 /// the link, in `<head>`.
 fn blocks(state: &State, node: NodeId) -> bool {
@@ -116,6 +133,8 @@ pub(super) fn imported(
     *coming = coming.saturating_sub(1);
     if *coming == 0
         && let Some(kind) = state.load.link_events.remove(&node)
+        // An element taken out of the page meanwhile hears nothing.
+        && state.dom.is_connected(node)
     {
         state.load.notices.push((node, kind));
     }
@@ -129,10 +148,14 @@ fn take_import(
     blocking: bool,
 ) {
     let Ok(bytes) = &result.body else { return };
+    // A `<style>`'s sheet is read when the styles are next worked out: its element stands
+    // for it.
     let linked = state
         .sheets
         .iter()
-        .any(|r| r.owner == SheetOwner::Link(node));
+        .any(|r| r.owner == SheetOwner::Link(node))
+        || (state.dom.is_connected(node)
+            && state.dom.get(node).and_then(|n| n.tag()) == Some("style"));
     if result.status >= 400 || !linked {
         return;
     }
@@ -156,7 +179,9 @@ fn request_imports(
     from: &Url,
     blocking: bool,
 ) {
-    for rule in crate::css::split_rules(text) {
+    // A statement the sheet's end closes (`@import url(a.css)` with no `;`) is one too.
+    let closed = format!("{text}\n;");
+    for rule in crate::css::split_rules(&closed) {
         let Some(url) = import_of(&rule).and_then(|href| from.join(&href).ok()) else {
             continue;
         };

@@ -81,6 +81,10 @@ fn settle(context: &mut Context) {
     if !connected_roots.is_empty() {
         super::iframe::on_connected(context, &connected_roots);
     }
+    let navigated = state.borrow_mut().dom.take_iframe_navigations();
+    if !navigated.is_empty() {
+        super::iframe::navigate(context, &navigated);
+    }
     if let Err(error) = crate::media::sync(context) {
         verve::report(context, &error);
     }

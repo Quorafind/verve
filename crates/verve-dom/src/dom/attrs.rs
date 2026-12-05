@@ -71,6 +71,7 @@ impl Dom {
         }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
             self.detach_iframe_document(id);
+            self.note_iframe_navigation(id);
         }
         self.note_slot_input(Some(&name));
         if name == "style" {
@@ -172,6 +173,7 @@ impl Dom {
         }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
             self.detach_iframe_document(id);
+            self.note_iframe_navigation(id);
         }
         self.note_slot_input(Some(&name));
         self.log_attr(id, &name, old.clone(), None);

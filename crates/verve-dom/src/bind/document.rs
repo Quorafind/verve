@@ -28,6 +28,41 @@ fn document_of(this: &JsValue, context: &Context) -> NodeId {
     })
 }
 
+/// `document.open()` of a document that is not the window's: what it held is taken out, and
+/// a parser of its own reads what is written to it from now on.
+fn open_document(context: &mut Context, doc: NodeId) {
+    with_dom(context, |dom| {
+        dom.empty(doc);
+        dom.fill_html_document(doc);
+    });
+    let parser = read_dom(context, |dom| crate::html::StreamParser::new(dom, doc));
+    shared(context)
+        .borrow_mut()
+        .open_documents
+        .insert(doc, parser);
+}
+
+/// `markup` written to `doc`, when it is open: read as far as it goes. Answers whether it was.
+fn write_open(context: &mut Context, doc: NodeId, markup: &str) -> bool {
+    let parser = shared(context).borrow_mut().open_documents.remove(&doc);
+    let Some(mut parser) = parser else {
+        return false;
+    };
+    parser.feed(markup);
+    with_dom(context, |dom| read_written(&mut parser, dom));
+    shared(context)
+        .borrow_mut()
+        .open_documents
+        .insert(doc, parser);
+    true
+}
+
+/// Reads on as far as what was written goes. The scripts in it do not run: the document has
+/// no window of its own to run them in.
+fn read_written(parser: &mut crate::html::StreamParser, dom: &mut Dom) {
+    while let crate::html::Step::Script(_) = parser.step(dom) {}
+}
+
 fn root_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {
     dom.children(doc)
         .iter()
@@ -368,6 +403,14 @@ const DOCUMENT_METHODS: &[Method] = &[
         if windows && crate::load::write(cx, &markup) {
             return Ok(JsValue::undefined());
         }
+        // A frame's document that is not open is opened by the write, as HTML says.
+        let open = shared(cx).borrow().open_documents.contains_key(&doc);
+        if !open && read_dom(cx, |dom| dom.iframe_host(doc).is_some()) {
+            open_document(cx, doc);
+        }
+        if write_open(cx, doc, &markup) {
+            return Ok(JsValue::undefined());
+        }
         with_dom(cx, |dom| {
             let body = child_tagged(dom, doc, "body").unwrap_or(doc);
             crate::html::parse_into(dom, body, &markup);
@@ -381,6 +424,10 @@ const DOCUMENT_METHODS: &[Method] = &[
     }),
     ("open", 0, |this, _, cx| {
         let doc = document_of(this, cx);
+        if read_dom(cx, |dom| dom.document) != doc {
+            open_document(cx, doc);
+            return Ok(this.clone());
+        }
         with_dom(cx, |dom| {
             if let Some(body) = child_tagged(dom, doc, "body") {
                 dom.empty(body);
@@ -388,7 +435,18 @@ const DOCUMENT_METHODS: &[Method] = &[
         });
         Ok(this.clone())
     }),
-    ("close", 0, |_, _, _| Ok(JsValue::undefined())),
+    // The end of what is written to an open document: the parser reads it to the end, and the
+    // frame holding it hears `load`.
+    ("close", 0, |this, _, cx| {
+        let doc = document_of(this, cx);
+        let parser = shared(cx).borrow_mut().open_documents.remove(&doc);
+        if let Some(mut parser) = parser {
+            parser.finish();
+            with_dom(cx, |dom| read_written(&mut parser, dom));
+            super::iframe::document_closed(cx, doc);
+        }
+        Ok(JsValue::undefined())
+    }),
     // The old editing commands: see `editing.rs`.
     ("execCommand", 3, |_, args, cx| {
         let command = arg_text(args, 0, cx)?;
@@ -544,9 +602,17 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
                             x.tag() == Some("title") && x.namespace == Namespace::Html
                         })
                     })
+                    // Its child text, with ASCII whitespace stripped and collapsed (only
+                    // ASCII: a vertical tab or a no-break space stays).
                     .map(|t| {
-                        dom.text_content(t)
-                            .split_whitespace()
+                        let text: String = (dom.children(t).iter())
+                            .filter_map(|c| match dom.get(*c).map(|n| &n.kind) {
+                                Some(crate::dom::NodeKind::Text(text)) => Some(text.as_ref()),
+                                _ => None,
+                            })
+                            .collect();
+                        text.split(|c: char| c.is_ascii_whitespace())
+                            .filter(|word| !word.is_empty())
                             .collect::<Vec<_>>()
                             .join(" ")
                     })

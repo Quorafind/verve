@@ -70,3 +70,36 @@ fn form_elements_and_select_options_are_live_and_named() {
         );
     });
 }
+
+#[test]
+fn an_element_with_an_id_is_a_name_on_the_window() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                document.body.innerHTML =
+                    '<div id=box></div><img name=pic><span name=pic></span><p id=two></p><b id=two></b>' +
+                    '<div id=addEventListener></div><span name=lonely></span><iframe name=frame></iframe>';
+                const out = [];
+                out.push(box === document.getElementById('box'), window.box === box, 'box' in window);
+                out.push(window.hasOwnProperty('box'), typeof lonely, typeof pic, pic.tagName);
+                out.push(two.length, two[1].tagName);
+                // The window's and its prototypes' own come first.
+                out.push(typeof addEventListener, typeof frame.document);
+                document.getElementById('box').remove();
+                out.push(typeof box);
+                var later = 1;
+                document.body.insertAdjacentHTML('beforeend', '<i id=later></i>');
+                out.push(later);
+                window.pic = 5;
+                out.push(pic, Object.getPrototypeOf(Window.prototype) === Object.getPrototypeOf(Object.getPrototypeOf(window)),
+                    Object.prototype.toString.call(Object.getPrototypeOf(Window.prototype)),
+                    Object.getPrototypeOf(Object.getPrototypeOf(Window.prototype)) === EventTarget.prototype);
+                out.join('|')
+            "#
+            ),
+            "true|true|true|false|undefined|object|IMG|2|B|function|object|undefined|1|5|true|[object WindowProperties]|true"
+        );
+    });
+}

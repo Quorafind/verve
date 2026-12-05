@@ -12,7 +12,7 @@ use verve::native::{self, arg, arg_text, closure, get, js_text};
 use super::geometry::{self, Part};
 use super::node::{read_dom, with_dom, wrap, wrap_opt};
 use super::{Accessor, Method, dom_error, node_id, node_of, opt_string};
-use crate::dom::{NodeId, ShadowMode};
+use crate::dom::{Dom, NodeId, NodeKind, ShadowMode};
 use crate::state::shared;
 use crate::{Align, Rect};
 
@@ -1038,7 +1038,7 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
-            let value = opt_string(args, 0, cx)?.unwrap_or_default();
+            let value = null_to_empty(args, cx)?;
             set_inner_text(cx, id, &value);
             Ok(JsValue::undefined())
         }),
@@ -1049,7 +1049,18 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
             let id = node_of(this)?;
             Ok(js_text(&super::computed::rendered_text(cx, id)))
         }),
-        None,
+        Some(|this, args, cx| {
+            let id = node_of(this)?;
+            let value = null_to_empty(args, cx)?;
+            if !with_dom(cx, |dom| set_outer_text(dom, id, &value)) {
+                return Err(dom_error(
+                    cx,
+                    "Failed to set the 'outerText' property on 'HTMLElement': The element has no parent.",
+                    "NoModificationAllowedError",
+                ));
+            }
+            Ok(JsValue::undefined())
+        }),
     ),
     (
         "tabIndex",
@@ -1155,18 +1166,84 @@ const HTML_ELEMENT_METHODS: &[Method] = &[
     ("togglePopover", 0, |_, _, _| Ok(false.into())),
 ];
 
+/// A `[LegacyNullToEmptyString] DOMString` argument: null is the empty string, anything else
+/// (`undefined` too) its string.
+fn null_to_empty(args: &[JsValue], context: &mut Context) -> JsResult<String> {
+    let value = arg(args, 0);
+    if value.is_null() {
+        return Ok(String::new());
+    }
+    Ok(value.to_string(context)?.to_std_string_escaped())
+}
+
+/// HTML's "rendered text fragment": the lines of `text` as text nodes, with a `<br>` for each
+/// line break in it (a CR LF pair, a CR, or a LF).
+fn rendered_text_fragment(dom: &mut Dom, text: &str) -> NodeId {
+    let fragment = dom.create_fragment();
+    let mut rest = text;
+    loop {
+        let end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+        if end > 0 {
+            let run = dom.create_text(&rest[..end]);
+            dom.append(fragment, run);
+        }
+        rest = &rest[end..];
+        if rest.is_empty() {
+            return fragment;
+        }
+        rest = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
+        let br = dom.create_element("br");
+        dom.append(fragment, br);
+    }
+}
+
 fn set_inner_text(context: &mut Context, id: NodeId, value: &str) {
     with_dom(context, |dom| {
         dom.empty(id);
-        for (i, line) in value.split('\n').enumerate() {
-            if i > 0 {
-                let br = dom.create_element("br");
-                dom.append(id, br);
-            }
-            if !line.is_empty() {
-                let run = dom.create_text(line);
-                dom.append(id, run);
-            }
+        if !value.is_empty() {
+            let fragment = rendered_text_fragment(dom, value);
+            dom.insert_before(id, fragment, None);
         }
     });
+}
+
+/// The `outerText` setter: `id` is replaced by the rendered text fragment of `value` (an empty
+/// text when that has nothing), which joins the text nodes on either side. Answers whether
+/// `id` had a parent to be replaced in.
+fn set_outer_text(dom: &mut Dom, id: NodeId, value: &str) -> bool {
+    let Some(parent) = dom.parent(id) else {
+        return false;
+    };
+    let next = dom.sibling(id, 1, false);
+    let previous = dom.sibling(id, -1, false);
+    let fragment = rendered_text_fragment(dom, value);
+    if dom.children(fragment).is_empty() {
+        let empty = dom.create_text("");
+        dom.append(fragment, empty);
+    }
+    dom.detach(id);
+    dom.insert_before(parent, fragment, next);
+    if let Some(before) = next.and_then(|next| dom.sibling(next, -1, false)) {
+        merge_with_next_text(dom, before);
+    }
+    if let Some(previous) = previous {
+        merge_with_next_text(dom, previous);
+    }
+    true
+}
+
+/// HTML's "merge with the next text node": when `node` and the node after it are both text,
+/// the second's data joins the first's and the second goes.
+fn merge_with_next_text(dom: &mut Dom, node: NodeId) {
+    let is_text =
+        |dom: &Dom, id: NodeId| matches!(dom.get(id).map(|n| &n.kind), Some(NodeKind::Text(_)));
+    if !is_text(dom, node) {
+        return;
+    }
+    let Some(next) = dom.sibling(node, 1, false).filter(|n| is_text(dom, *n)) else {
+        return;
+    };
+    let data = dom.text_content(next);
+    dom.replace_data(node, usize::MAX, 0, &data);
+    dom.detach(next);
 }

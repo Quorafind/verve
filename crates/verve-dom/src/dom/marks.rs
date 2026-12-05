@@ -36,6 +36,12 @@ impl Dom {
         self.started.insert(id);
     }
 
+    /// Takes the "already started" mark off a script the parser made and then found it had
+    /// nothing to run: it runs when it is given some.
+    pub fn unmark_started(&mut self, id: NodeId) {
+        self.started.remove(&id);
+    }
+
     /// Marks the `<link>` `id` as one the page's own parser made.
     pub fn mark_parser_made(&mut self, id: NodeId) {
         self.parser_made.insert(id);
