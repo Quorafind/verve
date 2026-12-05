@@ -96,33 +96,6 @@ impl HeapValidityCell {
     }
 }
 
-/// Weak 8-byte reference to a [`ValidityCell`] (used by `InlineCache` and `AddCache`).
-#[repr(transparent)]
-#[derive(Debug)]
-pub(crate) struct WeakValidityCell(WeakSlot);
-
-impl Clone for WeakValidityCell {
-    fn clone(&self) -> Self {
-        Self(WeakSlot::new(self.0.get()))
-    }
-}
-
-impl Trace for WeakValidityCell {
-    fn trace(&self, visitor: &mut Visitor) {
-        visitor.visit_weak_slot(weak_slot_ref(&self.0));
-    }
-}
-
-impl WeakValidityCell {
-    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
-        Self(WeakSlot::new(Some(cell)))
-    }
-
-    pub(crate) fn is_valid(&self) -> bool {
-        self.0.get().is_some_and(ValidityCell::is_valid_cell)
-    }
-}
-
 /// Per-prototype metadata holding three-state validity (`FALSE` = inactive, `TRUE` = active
 /// ancestor without materialized cell, `OBJECT_TAG` = [`ValidityCell`]), weak child `users`,
 /// and optional watched binding.

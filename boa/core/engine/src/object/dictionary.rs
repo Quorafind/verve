@@ -304,10 +304,6 @@ impl NameDictionary {
             .filter(|e| idx < hdr.len.get() && !e.key.get().is_hole())
     }
 
-    pub(crate) fn is_slot_live(self, idx: u32) -> bool {
-        self.live_entry(idx).is_some()
-    }
-
     pub(crate) fn get_entry(self, idx: u32) -> Option<(SlotAttributes, TracedValue)> {
         let e = self.live_entry(idx)?;
         Some((attrs_from_u32(e.attributes.get()), e.value.clone()))

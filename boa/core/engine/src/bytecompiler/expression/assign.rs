@@ -212,21 +212,11 @@ impl ByteCompiler<'_> {
                             let key = compiler.register_allocator.alloc();
                             compiler.compile_expr(expr, &key);
 
-                            compiler.bytecode.emit_get_property_by_value_push(
-                                dst.variable(),
-                                key.variable(),
-                                object.variable(),
-                                object.variable(),
-                            );
+                            compiler.emit_get_property_by_value_push(dst, &key, &object, &object);
 
                             early_exit = emit(&mut compiler, dst, assign.rhs(), assign.op());
 
-                            compiler.bytecode.emit_set_property_by_value(
-                                dst.variable(),
-                                key.variable(),
-                                object.variable(),
-                                object.variable(),
-                            );
+                            compiler.emit_set_property_by_value(dst, &key, &object, &object);
 
                             compiler.register_allocator.dealloc(key);
                             compiler.register_allocator.dealloc(object);
@@ -287,21 +277,11 @@ impl ByteCompiler<'_> {
                             let key = compiler.register_allocator.alloc();
                             compiler.compile_expr(expr, &key);
 
-                            compiler.bytecode.emit_get_property_by_value_push(
-                                dst.variable(),
-                                key.variable(),
-                                receiver.variable(),
-                                object.variable(),
-                            );
+                            compiler.emit_get_property_by_value_push(dst, &key, &receiver, &object);
 
                             early_exit = emit(&mut compiler, dst, assign.rhs(), assign.op());
 
-                            compiler.bytecode.emit_set_property_by_value(
-                                dst.variable(),
-                                key.variable(),
-                                receiver.variable(),
-                                object.variable(),
-                            );
+                            compiler.emit_set_property_by_value(dst, &key, &receiver, &object);
 
                             compiler.register_allocator.dealloc(key);
                             compiler.register_allocator.dealloc(receiver);

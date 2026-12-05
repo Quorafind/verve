@@ -515,20 +515,6 @@ impl<'a> PropertiesView<'a> {
 
     #[inline]
     #[must_use]
-    pub(crate) fn has_live_slot(self, logical_idx: u32) -> bool {
-        let cell = self.cell_ptr();
-        let shape = ShapeView::from_cell(cell_shape_ptr(cell));
-        if shape.is_unique() {
-            cell_header(cell)
-                .slots_ptr()
-                .is_some_and(|dict| NameDictionary::from_cell(dict).is_slot_live(logical_idx))
-        } else {
-            logical_idx < shape.property_count()
-        }
-    }
-
-    #[inline]
-    #[must_use]
     pub(crate) fn read_slot_raw(self, logical_idx: u32) -> TracedValue {
         let cell = self.cell_ptr();
         let shape = ShapeView::from_cell(cell_shape_ptr(cell));
@@ -554,23 +540,6 @@ impl<'a> PropertiesView<'a> {
         } else {
             pair.get.to_js_value()
         }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn get_slot_for_ic(self, slot: Slot, for_set: bool) -> JsValue {
-        if slot.attributes.is_accessor_descriptor() {
-            let present = if for_set {
-                slot.attributes.has_set()
-            } else {
-                slot.attributes.has_get()
-            };
-            if !present {
-                return JsValue::undefined();
-            }
-            return self.get_slot_accessor(slot.index, for_set);
-        }
-        self.get_slot_value(slot.index)
     }
 
     /// Materializes a [`PropertyDescriptor`] from a resolved [`Slot`].

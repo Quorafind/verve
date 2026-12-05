@@ -272,3 +272,101 @@ fn ic_chain_transitions_polymorphic_to_megamorphic_and_megamorphic_cache_clears_
     );
     let _ = context.pop_vm_heap_root();
 }
+
+#[test]
+fn end_to_end_named_proto_accessor_add_and_megamorphic_ics() {
+    let context = &mut Context::default();
+    let res = eval(
+        context,
+        r#"
+        // 1. Own fixed & dynamic slots + polymorphism + megamorphic cache
+        function readX(o) { return o.x; }
+        function writeX(o, v) { o.x = v; }
+        const objs = [
+            { x: 1, a1: 0 },
+            { x: 2, a2: 0 },
+            { x: 3, a3: 0 },
+            { x: 4, a4: 0 },
+            { x: 5, a5: 0 },
+            { x: 6, a6: 0 },
+        ];
+        let sum = 0;
+        for (let i = 0; i < 6; i++) {
+            writeX(objs[i], i + 10);
+            sum += readX(objs[i]);
+            sum += readX(objs[i]);
+        }
+
+        // 2. Prototype chain load + invalidation + prototype getter/setter
+        const base = { p: 100, _v: 1, get v() { return this._v * 2; }, set v(x) { this._v = x + 1; } };
+        const mid = Object.create(base);
+        const leaf = Object.create(mid);
+        function getP(o) { return o.p; }
+        function getV(o) { return o.v; }
+        function setV(o, x) { o.v = x; }
+        const p1 = getP(leaf) + getP(leaf);
+        mid.p = 200;
+        const p2 = getP(leaf) + getP(leaf);
+        setV(leaf, 5);
+        setV(leaf, 7);
+        const v1 = getV(leaf) + getV(leaf);
+
+        // 3. Constructor add-property transitions
+        function Point(a, b, c) { this.a = a; this.b = b; this.c = c; }
+        let psum = 0;
+        for (let i = 0; i < 8; i++) {
+            const pt = new Point(i, i + 1, i + 2);
+            psum += pt.a + pt.b + pt.c;
+        }
+
+        // 4. Own accessor must not leak across same-shape instances
+        const g1 = { get k() { return 11; } };
+        const g2 = { get k() { return 22; } };
+        function getK(o) { return o.k; }
+        const gk = getK(g1) + getK(g2) + getK(g1);
+
+        [sum, p1, p2, v1, psum, gk].join(",")
+        "#,
+    );
+    assert_eq!(
+        res.as_string().expect("string").to_std_string_escaped(),
+        "150,200,400,32,108,44"
+    );
+    assert!(
+        context.vm.megamorphic_cache.stats().0 > 0,
+        "megamorphic site should record cache hits"
+    );
+}
+
+#[test]
+fn end_to_end_keyed_length_global_ics_and_code_cache_v9_roundtrip() {
+    let source = r#"
+        globalThis.gVal = 40;
+        function run(arr, ta, str) {
+            let s = gVal + arr.length + ta.length + str.length;
+            for (let i = 0; i < arr.length; i++) {
+                arr[i] += 1;
+                ta[i] = ta[i] + 2;
+                s += arr[i] + ta[i] + str[i % str.length].charCodeAt(0);
+            }
+            return s;
+        }
+        const a = [1, 2, 3, 4];
+        const t = new Int32Array([10, 20, 30, 40]);
+        run(a, t, "AB") + run(a, t, "AB")
+    "#;
+    let ctx1 = &mut Context::default();
+    let script1 = crate::Script::parse(Source::from_bytes(source), None, ctx1).expect("parse");
+    let bytes = script1
+        .code_cache(ctx1)
+        .expect("code_cache ok")
+        .expect("code_cache bytes");
+    let expected = script1.evaluate(ctx1).expect("eval1");
+
+    let ctx2 = &mut Context::default();
+    let script2 = crate::Script::from_code_cache(&bytes, source, None, None, ctx2)
+        .expect("decode code_cache v9");
+    let actual = script2.evaluate(ctx2).expect("eval2");
+    assert_eq!(actual, expected);
+    assert_eq!(actual.to_number(ctx2).expect("num"), 880.0);
+}

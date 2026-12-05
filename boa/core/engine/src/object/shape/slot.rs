@@ -61,12 +61,6 @@ impl SlotAttributes {
     pub(crate) const fn is_cacheable(self) -> bool {
         !self.contains(Self::NOT_CACHEABLE) && self.contains(Self::FOUND)
     }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn in_prototype(self) -> bool {
-        self.contains(Self::PROTOTYPE)
-    }
 }
 
 /// Logical slot index (`0..property_count`) and descriptor attributes for a named property.
@@ -91,11 +85,5 @@ impl Slot {
     #[inline]
     pub(crate) const fn is_cacheable(self) -> bool {
         self.attributes.is_cacheable()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn in_prototype(self) -> bool {
-        self.attributes.in_prototype()
     }
 }
