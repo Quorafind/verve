@@ -1131,6 +1131,10 @@ impl HeapOptCell {
         self.0
             .set(cell.to_raw_value().expect("live cell fits in RawValue"));
     }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn clear(&self) {
+        self.0.set(RawValue::NULL);
+    }
 }
 
 const _: () = {

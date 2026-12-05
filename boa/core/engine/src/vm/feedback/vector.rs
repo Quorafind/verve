@@ -477,6 +477,13 @@ impl FeedbackVector {
         new_cell
     }
 
+    /// Returns the IC stub chain head cell for an `Ic` slot, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn ic_stub_head(cell: CellPtr, index: u32) -> Option<CellPtr> {
+        Self::slot(cell, index).and_then(|e| cell_ptr_from_raw_value(e.strong.get()))
+    }
+
     /// Returns the IC polymorphism state for an `Ic` slot.
     #[inline]
     #[must_use]

@@ -42,6 +42,7 @@ pub use {
 pub(crate) use call_frame::Lent;
 pub(crate) use code_block::GlobalFunctionBinding;
 
+pub(crate) mod cache_ir;
 mod call_frame;
 mod code_block;
 mod completion_record;
@@ -118,6 +119,9 @@ pub struct Vm {
     /// Where `prototype` is in the last shared shape of a constructor that `function_construct`
     /// read it from: the shape (weakly held) and the slot of the data property.
     pub(crate) construct_prototype_slot: Option<(WeakShape, Slot)>,
+
+    /// Fixed-size direct-mapped megamorphic data-property cache (cleared on every GC).
+    pub(crate) megamorphic_cache: cache_ir::MegamorphicCache,
 
     /// How many runs of the interpreter are nested on the native stack.
     pub(crate) run_depth: usize,
@@ -255,6 +259,7 @@ impl Vm {
             native_active_function: None,
             host_call_depth: 0,
             construct_prototype_slot: None,
+            megamorphic_cache: cache_ir::MegamorphicCache::new(),
             run_depth: 0,
             native_stack_base: 0,
             shadow_stack: ShadowStack::default(),
