@@ -10,6 +10,8 @@ pub(crate) mod code_cell;
 #[cfg(target_arch = "x86_64")]
 mod compiler;
 #[cfg(target_arch = "x86_64")]
+mod emit_ops;
+#[cfg(target_arch = "x86_64")]
 mod runtime;
 #[cfg(target_arch = "x86_64")]
 mod trampoline;
@@ -244,12 +246,17 @@ fn execute_t1_frame(
             (entry, resume)
         };
 
+        let loop_limit_active = u8::from(
+            context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+                || context.heap.zeal().is_some(),
+        );
         let mut rctx = T1RuntimeCtx {
             context: core::ptr::from_mut(context),
             fb_ptr,
             js_fp,
             frame_depth,
             jump_pc: 0,
+            loop_limit_active,
             completion: None,
         };
 

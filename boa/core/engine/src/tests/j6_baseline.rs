@@ -114,3 +114,45 @@ fn t1_hot_loop_triggers_osr_and_collects_dead_code_cells_on_gc() {
         "dead CodeCell should be reclaimed on GC: before={before:?}, after={after:?}"
     );
 }
+
+#[test]
+fn t1_inline_arith_bitwise_float_nan_neg_zero_and_branches_match_spec() {
+    let ctx = &mut eager_context();
+    let res = ctx
+        .eval(Source::from_bytes(
+            r#"
+            function edgeCases() {
+                const addOv = 2147483647 + 1;
+                const subOv = -2147483648 - 1;
+                const mulNegZero = Object.is(-1 * 0, -0);
+                const negZero = Object.is(-(0), -0);
+                const negMin = -(-2147483648);
+                const ushr = (-1) >>> 0;
+                const div = 7 / 2;
+                const nanCheck = Number.isNaN(0 / 0) && !(NaN < 1) && !(NaN <= 1) && !(NaN > 1) && !(NaN >= 1) && (NaN !== NaN);
+                const bits = ((0xF0 & 0x3C) | 0x03) ^ 0x55;
+                const shifts = ((1 << 5) >> 2) + (17 % 5);
+                let sum = 0.5;
+                for (let i = 0; i < 100; i++) {
+                    if (i === 50) continue;
+                    sum += i * 1.5;
+                }
+                let nullish = 0;
+                for (const x of [null, undefined, 0, 1, false, true, "", "a"]) {
+                    if (x ?? false) nullish += 1;
+                }
+                return [
+                    addOv, subOv, mulNegZero, negZero, negMin,
+                    ushr, div, nanCheck, bits, shifts, sum, nullish
+                ].join("|");
+            }
+            edgeCases()
+            "#,
+        ))
+        .expect("t1 arithmetic edge cases should succeed");
+
+    assert_eq!(
+        res.as_string().expect("string").to_std_string_escaped(),
+        "2147483648|-2147483649|true|true|2147483648|4294967295|3.5|true|102|10|7350.5|3"
+    );
+}
