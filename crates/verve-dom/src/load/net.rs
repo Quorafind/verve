@@ -418,6 +418,9 @@ fn read_body(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult
         "accept-ranges",
         "etag",
         "last-modified",
+        // What a frame reads before it shows what came (`frame_policy`).
+        "x-frame-options",
+        "content-security-policy",
     ] {
         if let Some(value) = read_header(name, context)? {
             kept_headers.push((name.to_owned(), value));
