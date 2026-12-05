@@ -19,6 +19,7 @@ mod j4_sfi_context;
 mod j5_cache_ir;
 mod j5_feedback;
 mod j6_baseline;
+mod j7_opt;
 mod job;
 mod lazy;
 mod operators;

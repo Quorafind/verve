@@ -50,6 +50,8 @@ mod completion_record;
 pub(crate) mod feedback;
 pub(crate) mod frame;
 pub(crate) mod interp;
+#[cfg(feature = "jit")]
+pub(crate) mod opt;
 pub(crate) mod options;
 mod runtime_limits;
 pub(crate) mod sfi;

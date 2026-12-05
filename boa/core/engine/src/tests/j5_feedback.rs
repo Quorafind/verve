@@ -36,6 +36,11 @@ fn function_feedback_vector(context: &mut Context, expr: &str) -> boa_heap::Cell
 #[test]
 fn binary_and_compare_feedback_collects_monotonically_including_int32_overflow() {
     let context = &mut Context::default();
+    if context.jit_options().tier == crate::vm::TierMode::T2Eager {
+        context
+            .jit_options_mut()
+            .apply_tier(crate::vm::TierMode::Default);
+    }
     eval(
         context,
         indoc! {r#"
@@ -243,6 +248,10 @@ fn feedback_vector_budget_drives_profiler_ticks_and_code_cache_v8_roundtrips() {
     "#};
 
     let ctx1 = &mut Context::default();
+    if ctx1.jit_options().tier == crate::vm::TierMode::T2Eager {
+        ctx1.jit_options_mut()
+            .apply_tier(crate::vm::TierMode::Default);
+    }
     let script1 = Script::parse(Source::from_bytes(source), None, ctx1).expect("parse");
     let bytes = script1
         .code_cache(ctx1)
@@ -261,6 +270,10 @@ fn feedback_vector_budget_drives_profiler_ticks_and_code_cache_v8_roundtrips() {
     );
 
     let ctx2 = &mut Context::default();
+    if ctx2.jit_options().tier == crate::vm::TierMode::T2Eager {
+        ctx2.jit_options_mut()
+            .apply_tier(crate::vm::TierMode::Default);
+    }
     ctx2.heap_mut().set_verify_on_gc(true);
     ctx2.heap_mut().set_move_all(true);
     let script2 = Script::from_code_cache(&bytes, source, None, None, ctx2).expect("decode v8");

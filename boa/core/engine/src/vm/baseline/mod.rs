@@ -119,6 +119,33 @@ impl BaselineEngine {
         self.ic_stubs.get_or_compile(stub)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_unavailable(&self) -> bool {
+        self.unavailable.is_some()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn live_code(&self) -> &Rc<LiveCode> {
+        &self.live
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn record_entry(&mut self) {
+        self.entries += 1;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn record_compiled(&mut self, elapsed: std::time::Duration) {
+        self.compiled += 1;
+        self.compile_time += elapsed;
+    }
+
     /// Ensures the single shared entry/exit trampoline is compiled.
     #[cfg(target_arch = "x86_64")]
     fn ensure_trampoline(&mut self) -> Option<&T1Trampoline> {
@@ -174,7 +201,15 @@ pub(crate) fn try_enter_t1_at_depth(
     }
 
     let code_cell_ptr = ensure_frame_baseline_code(context, &opts)?;
-    Some(execute_t1_frame(context, code_cell_ptr, native_depth))
+    let code_root = TempRoot::new(code_cell_ptr);
+    if let Some(flow) = crate::vm::opt::try_enter_t2(context, code_root.cell_ptr()) {
+        return Some(flow);
+    }
+    Some(execute_t1_frame(
+        context,
+        code_root.cell_ptr(),
+        native_depth,
+    ))
 }
 
 #[cfg(target_arch = "x86_64")]
