@@ -18,15 +18,20 @@
 //! [`create_write_stream`]), reading and writing the disk a chunk at a time.
 
 use boa_engine::{
-    Context, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue, js_string,
+    Context, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction,
+    heap::{HeapObj, HeapVal},
+    js_string,
     native_function::NativeFunctionPointer,
-    object::builtins::{JsArray, JsPromise, JsUint8Array},
+    object::{
+        FunctionObjectBuilder,
+        builtins::{JsArray, JsPromise, JsUint8Array},
+    },
 };
 
 use crate::events::{abort_error, coded_type_error};
 use crate::native::{
-    ClassSpec, arg, arg_text, array, class, closure, coded_error_value, function, get, hidden,
-    invoke, js_text, list_of, object, text_of,
+    ClassSpec, HeapResolvers, arg, arg_text, array, class, closure, coded_error_value, function,
+    get, hidden, invoke, js_text, list_of, object, text_of,
 };
 
 // ─── Small things ────────────────────────────────────────────────────────────────────────────
@@ -82,7 +87,7 @@ fn listener_count(stream: &JsValue, name: &str, context: &mut Context) -> JsResu
 /// `f` with `args` a tick from now, as Node's `process.nextTick`.
 fn next_tick(context: &mut Context, f: NativeFunctionPointer, args: Vec<JsValue>) {
     let f = function(context, "", 0, f);
-    crate::microtask(context, f.into(), args);
+    crate::next_tick(context, f.into(), args);
 }
 
 /// Calls the method `name` of any value, a string's included.
@@ -111,6 +116,26 @@ fn type_error_value(context: &mut Context, message: &str, code: &str) -> JsValue
 /// A native function holding a state object: the handlers `pipe`, `finished` and `pipeline`
 /// make share one each.
 type Handler = fn(&JsValue, &[JsValue], &JsObject, &mut Context) -> JsResult<JsValue>;
+
+/// Like [`closure`], capturing a state [`JsObject`] in a GC-traced [`HeapObj`] slot.
+fn state_closure(
+    context: &mut Context,
+    name: &str,
+    length: usize,
+    f: Handler,
+    state: &JsObject,
+) -> JsObject {
+    let realm = context.realm().clone();
+    let f = NativeFunction::from_copy_closure_with_captures(
+        move |this, args, s: &HeapObj, cx| f(this, args, &s.to_js_object(), cx),
+        HeapObj::from(state.clone()),
+    );
+    FunctionObjectBuilder::new(&realm, f)
+        .name(JsString::from(name))
+        .length(length)
+        .build_in(context.heap_mut())
+        .into()
+}
 
 fn nop() -> NativeFunctionPointer {
     |_, _, _| Ok(JsValue::undefined())
@@ -295,7 +320,7 @@ fn run_destroy(
     put(&state, "stream", this.clone(), context)?;
     put(&state, "callback", callback, context)?;
     put(&state, "called", false, context)?;
-    let on_destroy = closure(
+    let on_destroy = state_closure(
         context,
         "onDestroy",
         1,
@@ -334,7 +359,7 @@ fn run_destroy(
             }
             Ok(JsValue::undefined())
         },
-        state,
+        &state,
     );
     let error = if error.is_undefined() {
         JsValue::null()
@@ -464,11 +489,11 @@ fn construct_later(stream: &JsValue, context: &mut Context) -> JsResult<()> {
                 cx,
                 "onConstruct",
                 1,
-                |_, args, stream, cx| {
-                    on_constructed(stream, arg(args, 0), cx)?;
+                |_, args, stream: &HeapVal, cx| {
+                    on_constructed(&stream.to_js_value(), arg(args, 0), cx)?;
                     Ok(JsValue::undefined())
                 },
-                stream.clone(),
+                HeapVal::from(stream.clone()),
             );
             if let Err(error) = invoke(&stream, "_construct", &[done.into()], cx) {
                 let error = error.into_opaque(cx)?;
@@ -520,7 +545,7 @@ fn on_constructed(stream: &JsValue, error: JsValue, context: &mut Context) -> Js
 fn readable_state(options: &JsValue, is_duplex: bool, context: &mut Context) -> JsResult<JsObject> {
     let state = object(context);
     if let Ok(prototype) = state_prototype(context, "ReadableState") {
-        state.set_prototype(Some(prototype));
+        state.set_prototype_in(Some(prototype), context.heap_mut());
     }
     let object_mode = get(options, "objectMode", context)?.to_boolean()
         || (is_duplex && get(options, "readableObjectMode", context)?.to_boolean());
@@ -1419,13 +1444,13 @@ fn readable_pipe(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         }),
     ];
     for (name, length, f) in handlers {
-        let handler = closure(context, name, length, f, ps.clone());
+        let handler = state_closure(context, name, length, f, &ps);
         put(&ps, name, handler, context)?;
     }
     let end_handler = sget(&ps, if do_end { "onend" } else { "unpipe" }, context)?;
     put(&ps, "endFn", end_handler.clone(), context)?;
     if flag(&state, "endEmitted", context)? {
-        crate::microtask(context, end_handler, Vec::new());
+        crate::next_tick(context, end_handler, Vec::new());
     } else {
         invoke(this, "once", &[js_text("end"), end_handler], context)?;
     }
@@ -1492,7 +1517,7 @@ fn pipe_pause(ps: &JsObject, context: &mut Context) -> JsResult<()> {
         invoke(&src, "pause", &[], context)?;
     }
     if sget(ps, "ondrain", context)?.is_undefined() {
-        let ondrain = closure(
+        let ondrain = state_closure(
             context,
             "ondrain",
             0,
@@ -1516,7 +1541,7 @@ fn pipe_pause(ps: &JsObject, context: &mut Context) -> JsResult<()> {
                 }
                 Ok(JsValue::undefined())
             },
-            ps.clone(),
+            ps,
         );
         put(ps, "ondrain", ondrain.clone(), context)?;
         invoke(&dest, "on", &[js_text("drain"), ondrain.into()], context)?;
@@ -1608,16 +1633,16 @@ fn readable_unpipe(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
 /// this one.
 fn readable_wrap(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let old = arg(args, 0);
-    let pair = array(context, vec![this.clone(), old.clone()]);
+    let pair = (HeapVal::from(this.clone()), HeapVal::from(old.clone()));
     let on_data = closure(
         context,
         "ondata",
         1,
-        |_, args, pair, cx| {
-            let pair = list_of(pair, cx)?;
-            let pushed = invoke(&pair[0], "push", &[arg(args, 0)], cx)?;
-            if !pushed.to_boolean() && get(&pair[1], "pause", cx)?.is_callable() {
-                invoke(&pair[1], "pause", &[], cx)?;
+        |_, args, (stream, old): &(HeapVal, HeapVal), cx| {
+            let pushed = invoke(&stream.to_js_value(), "push", &[arg(args, 0)], cx)?;
+            let old = old.to_js_value();
+            if !pushed.to_boolean() && get(&old, "pause", cx)?.is_callable() {
+                invoke(&old, "pause", &[], cx)?;
             }
             Ok(JsValue::undefined())
         },
@@ -1627,32 +1652,25 @@ fn readable_wrap(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         context,
         "onend",
         0,
-        |_, _, pair, cx| {
-            let pair = list_of(pair, cx)?;
-            invoke(&pair[0], "push", &[JsValue::null()], cx)
-        },
-        pair.clone(),
+        |_, _, stream: &HeapVal, cx| invoke(&stream.to_js_value(), "push", &[JsValue::null()], cx),
+        pair.0.clone(),
     );
     let on_error = closure(
         context,
         "onerror",
         1,
-        |_, args, pair, cx| {
-            let pair = list_of(pair, cx)?;
-            error_or_destroy(&pair[0], arg(args, 0), false, cx)?;
+        |_, args, stream: &HeapVal, cx| {
+            error_or_destroy(&stream.to_js_value(), arg(args, 0), false, cx)?;
             Ok(JsValue::undefined())
         },
-        pair.clone(),
+        pair.0.clone(),
     );
     let on_close = closure(
         context,
         "onclose",
         0,
-        |_, _, pair, cx| {
-            let pair = list_of(pair, cx)?;
-            invoke(&pair[0], "destroy", &[], cx)
-        },
-        pair.clone(),
+        |_, _, stream: &HeapVal, cx| invoke(&stream.to_js_value(), "destroy", &[], cx),
+        pair.0,
     );
     invoke(&old, "on", &[js_text("data"), on_data.into()], context)?;
     invoke(&old, "on", &[js_text("end"), on_end.into()], context)?;
@@ -1662,14 +1680,14 @@ fn readable_wrap(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         context,
         "_read",
         0,
-        |_, _, pair, cx| {
-            let pair = list_of(pair, cx)?;
-            if get(&pair[1], "resume", cx)?.is_callable() {
-                invoke(&pair[1], "resume", &[], cx)?;
+        |_, _, old: &HeapVal, cx| {
+            let old = old.to_js_value();
+            if get(&old, "resume", cx)?.is_callable() {
+                invoke(&old, "resume", &[], cx)?;
             }
             Ok(JsValue::undefined())
         },
-        pair,
+        pair.1,
     );
     if let Some(target) = this.as_object() {
         target.set(js_string!("_read"), read, false, context)?;
@@ -1694,7 +1712,7 @@ fn async_iterator(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         !get(&options, "destroyOnReturn", context)?.strict_equals(&false.into()),
         context,
     )?;
-    let wake = closure(
+    let wake = state_closure(
         context,
         "next",
         0,
@@ -1702,9 +1720,9 @@ fn async_iterator(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             iterator_fulfil(state, cx)?;
             Ok(JsValue::undefined())
         },
-        state.clone(),
+        &state,
     );
-    let on_end = closure(
+    let on_end = state_closure(
         context,
         "onend",
         0,
@@ -1713,9 +1731,9 @@ fn async_iterator(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             iterator_fulfil(state, cx)?;
             Ok(JsValue::undefined())
         },
-        state.clone(),
+        &state,
     );
-    let on_error = closure(
+    let on_error = state_closure(
         context,
         "onerror",
         1,
@@ -1724,9 +1742,9 @@ fn async_iterator(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             iterator_fulfil(state, cx)?;
             Ok(JsValue::undefined())
         },
-        state.clone(),
+        &state,
     );
-    let on_close = closure(
+    let on_close = state_closure(
         context,
         "onclose",
         0,
@@ -1750,7 +1768,7 @@ fn async_iterator(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             iterator_fulfil(state, cx)?;
             Ok(JsValue::undefined())
         },
-        state.clone(),
+        &state,
     );
     put(
         &state,
@@ -1772,7 +1790,7 @@ fn async_iterator(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     invoke(this, "on", &[js_text("close"), on_close.into()], context)?;
 
     let iterator = object(context);
-    let next = closure(
+    let next = state_closure(
         context,
         "next",
         0,
@@ -1783,9 +1801,9 @@ fn async_iterator(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             iterator_fulfil(state, cx)?;
             Ok(promise.into())
         },
-        state.clone(),
+        &state,
     );
-    let finish = closure(
+    let finish = state_closure(
         context,
         "return",
         0,
@@ -1805,7 +1823,7 @@ fn async_iterator(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             put(&result, "done", true, cx)?;
             Ok(JsPromise::resolve(result, cx)?.into())
         },
-        state.clone(),
+        &state,
     );
     let itself = function(context, "[Symbol.asyncIterator]", 0, |this, _, _| {
         Ok(this.clone())
@@ -1901,7 +1919,7 @@ fn collect(this: &JsValue, each: JsValue, context: &mut Context) -> JsResult<JsV
     put(&state, "resolve", resolvers.resolve.clone(), context)?;
     put(&state, "reject", resolvers.reject.clone(), context)?;
     put(&state, "stream", this.clone(), context)?;
-    let on_data = closure(
+    let on_data = state_closure(
         context,
         "ondata",
         1,
@@ -1914,9 +1932,9 @@ fn collect(this: &JsValue, each: JsValue, context: &mut Context) -> JsResult<JsV
             }
             Ok(JsValue::undefined())
         },
-        state.clone(),
+        &state,
     );
-    let done = closure(
+    let done = state_closure(
         context,
         "done",
         1,
@@ -1935,7 +1953,7 @@ fn collect(this: &JsValue, each: JsValue, context: &mut Context) -> JsResult<JsV
                 crate::call(cx, &reject, &JsValue::undefined(), &[error])
             }
         },
-        state,
+        &state,
     );
     eos(this, &JsValue::undefined(), done.into(), context)?;
     invoke(this, "on", &[js_text("data"), on_data.into()], context)?;
@@ -1965,11 +1983,11 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             context,
             "read",
             0,
-            |this, _, chunk, cx| {
-                invoke(this, "push", std::slice::from_ref(chunk), cx)?;
+            |this, _, chunk: &HeapVal, cx| {
+                invoke(this, "push", &[chunk.to_js_value()], cx)?;
                 invoke(this, "push", &[JsValue::null()], cx)
             },
-            iterable,
+            HeapVal::from(iterable),
         );
         stream.set(js_string!("_read"), read, false, context)?;
         return Ok(stream.into());
@@ -1999,7 +2017,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     put(&state, "iterator", iterator, context)?;
     put(&state, "reading", false, context)?;
     put(&state, "stream", stream.clone(), context)?;
-    let read = closure(
+    let read = state_closure(
         context,
         "read",
         0,
@@ -2010,9 +2028,9 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             }
             Ok(JsValue::undefined())
         },
-        state.clone(),
+        &state,
     );
-    let destroy = closure(
+    let destroy = state_closure(
         context,
         "destroy",
         2,
@@ -2023,7 +2041,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             }
             crate::call(cx, &arg(args, 1), &JsValue::undefined(), &[arg(args, 0)])
         },
-        state,
+        &state,
     );
     stream.set(js_string!("_read"), read, false, context)?;
     stream.set(js_string!("_destroy"), destroy, false, context)?;
@@ -2043,7 +2061,7 @@ fn from_next(state: &JsObject, context: &mut Context) -> JsResult<()> {
             return Ok(());
         }
     };
-    let on_result = closure(
+    let on_result = state_closure(
         context,
         "onResult",
         1,
@@ -2056,7 +2074,7 @@ fn from_next(state: &JsObject, context: &mut Context) -> JsResult<()> {
             }
             let value = get(&result, "value", cx)?;
             // A sync iterator's promise is waited for, as Node waits for it.
-            let on_value = closure(
+            let on_value = state_closure(
                 cx,
                 "onValue",
                 1,
@@ -2079,19 +2097,19 @@ fn from_next(state: &JsObject, context: &mut Context) -> JsResult<()> {
                     }
                     Ok(JsValue::undefined())
                 },
-                state.clone(),
+                state,
             );
             then(&value, on_value.into(), on_failure(state, cx), cx)?;
             Ok(JsValue::undefined())
         },
-        state.clone(),
+        state,
     );
     let on_error = on_failure(state, context);
     then(&result, on_result.into(), on_error, context)
 }
 
 fn on_failure(state: &JsObject, context: &mut Context) -> JsValue {
-    closure(
+    state_closure(
         context,
         "onError",
         1,
@@ -2099,7 +2117,7 @@ fn on_failure(state: &JsObject, context: &mut Context) -> JsValue {
             let stream = sget(state, "stream", cx)?;
             invoke(&stream, "destroy", &[arg(args, 0)], cx)
         },
-        state.clone(),
+        state,
     )
     .into()
 }
@@ -2127,7 +2145,7 @@ fn writable_state(
 ) -> JsResult<JsObject> {
     let state = object(context);
     if let Ok(prototype) = state_prototype(context, "WritableState") {
-        state.set_prototype(Some(prototype));
+        state.set_prototype_in(Some(prototype), context.heap_mut());
     }
     let object_mode = get(options, "objectMode", context)?.to_boolean()
         || (is_duplex && get(options, "writableObjectMode", context)?.to_boolean());
@@ -2176,7 +2194,7 @@ fn writable_state(
     put(&state, "length", 0, context)?;
     put(&state, "corked", 0, context)?;
     put(&state, "sync", true, context)?;
-    let onwrite = closure(
+    let onwrite = state_closure(
         context,
         "onwrite",
         1,
@@ -2184,7 +2202,7 @@ fn writable_state(
             on_write(&stream.clone().into(), arg(args, 0), cx)?;
             Ok(JsValue::undefined())
         },
-        stream.clone(),
+        stream,
     );
     put(&state, "onwrite", onwrite, context)?;
     put(&state, "writecb", JsValue::null(), context)?;
@@ -2313,7 +2331,7 @@ fn write(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
         None
     };
     if let Some(error) = error {
-        crate::microtask(context, callback, vec![error.clone()]);
+        crate::next_tick(context, callback, vec![error.clone()]);
         error_or_destroy(this, error.clone(), true, context)?;
         return Ok(error);
     }
@@ -2630,20 +2648,24 @@ fn clear_buffer(stream: &JsValue, state: &JsObject, context: &mut Context) -> Js
         let pending = num(state, "pendingcb", context)? - (count as f64 - 1.);
         put(state, "pendingcb", pending, context)?;
         let chunks: Vec<JsValue> = entries[index..].to_vec();
-        let callbacks = {
-            let mut list = Vec::new();
-            for entry in &chunks {
-                list.push(get(entry, "callback", context)?);
-            }
-            array(context, list)
-        };
+        // Rooted while `get` can run script; heap references only once nothing runs.
+        let callbacks: Vec<JsValue> = chunks
+            .iter()
+            .map(|entry| get(entry, "callback", context))
+            .collect::<JsResult<_>>()?;
+        let callbacks: Vec<HeapVal> = callbacks.into_iter().map(HeapVal::from).collect();
         let all = closure(
             context,
             "callback",
             1,
-            |_, args, callbacks, cx| {
-                for callback in list_of(callbacks, cx)? {
-                    crate::call(cx, &callback, &JsValue::undefined(), &[arg(args, 0)])?;
+            |_, args, callbacks: &Vec<HeapVal>, cx| {
+                for callback in callbacks {
+                    crate::call(
+                        cx,
+                        &callback.to_js_value(),
+                        &JsValue::undefined(),
+                        &[arg(args, 0)],
+                    )?;
                 }
                 Ok(JsValue::undefined())
             },
@@ -2764,9 +2786,9 @@ fn end(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
     }
     if callback.is_callable() {
         if !error.is_undefined() {
-            crate::microtask(context, callback, vec![error]);
+            crate::next_tick(context, callback, vec![error]);
         } else if flag(&state, "finished", context)? {
-            crate::microtask(context, callback, vec![JsValue::null()]);
+            crate::next_tick(context, callback, vec![JsValue::null()]);
         } else {
             invoke(
                 &sget(&state, "__onFinished", context)?,
@@ -2796,7 +2818,7 @@ fn call_final(stream: &JsValue, state: &JsObject, context: &mut Context) -> JsRe
     let captured = object(context);
     put(&captured, "stream", stream.clone(), context)?;
     put(&captured, "called", false, context)?;
-    let on_finish = closure(
+    let on_finish = state_closure(
         context,
         "onFinish",
         1,
@@ -2851,7 +2873,7 @@ fn call_final(stream: &JsValue, state: &JsObject, context: &mut Context) -> JsRe
             }
             Ok(JsValue::undefined())
         },
-        captured,
+        &captured,
     );
     put(state, "sync", true, context)?;
     let pending = num(state, "pendingcb", context)? + 1.;
@@ -3349,7 +3371,7 @@ fn legacy_pipe(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
         }),
     ];
     for (name, length, f) in handlers {
-        let handler = closure(context, name, length, f, ps.clone());
+        let handler = state_closure(context, name, length, f, &ps);
         put(&ps, name, handler, context)?;
     }
     invoke(
@@ -3519,33 +3541,31 @@ fn transform_final(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let flush = get(this, "_flush", context)?;
     let destroyed = get(this, "destroyed", context)?.to_boolean();
     if flush.is_callable() && !destroyed {
-        let pair = array(context, vec![this.clone(), callback]);
         let done = closure(
             context,
             "flushed",
             2,
-            |_, args, pair, cx| {
-                let pair = list_of(pair, cx)?;
-                let (stream, callback) = (&pair[0], &pair[1]);
+            |_, args, (stream, callback): &(HeapVal, HeapVal), cx| {
+                let (stream, callback) = (stream.to_js_value(), callback.to_js_value());
                 let (error, data) = (arg(args, 0), arg(args, 1));
                 if !error.is_null_or_undefined() {
                     if callback.is_callable() {
-                        crate::call(cx, callback, &JsValue::undefined(), &[error])?;
+                        crate::call(cx, &callback, &JsValue::undefined(), &[error])?;
                     } else {
-                        invoke(stream, "destroy", &[error], cx)?;
+                        invoke(&stream, "destroy", &[error], cx)?;
                     }
                     return Ok(JsValue::undefined());
                 }
                 if !data.is_null_or_undefined() {
-                    invoke(stream, "push", &[data], cx)?;
+                    invoke(&stream, "push", &[data], cx)?;
                 }
-                invoke(stream, "push", &[JsValue::null()], cx)?;
+                invoke(&stream, "push", &[JsValue::null()], cx)?;
                 if callback.is_callable() {
-                    crate::call(cx, callback, &JsValue::undefined(), &[])?;
+                    crate::call(cx, &callback, &JsValue::undefined(), &[])?;
                 }
                 Ok(JsValue::undefined())
             },
-            pair,
+            (HeapVal::from(this.clone()), HeapVal::from(callback)),
         );
         crate::call(context, &flush, this, &[done.into()])?;
     } else {
@@ -3564,47 +3584,39 @@ fn transform_write(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let r = rstate(this, context)?
         .ok_or_else(|| crate::native::type_error("not a transform stream"))?;
     let length = num(&r, "length", context)?;
-    let captured = array(context, vec![this.clone(), callback, length.into()]);
     let done = closure(
         context,
         "afterTransform",
         2,
-        |_, args, captured, cx| {
-            let captured = list_of(captured, cx)?;
-            let (stream, callback, length) =
-                (&captured[0], &captured[1], captured[2].to_number(cx)?);
+        |_, args, (stream, callback, length): &(HeapVal, HeapVal, f64), cx| {
+            let (stream, callback) = (stream.to_js_value(), callback.to_js_value());
             let (error, value) = (arg(args, 0), arg(args, 1));
             if !error.is_null_or_undefined() {
-                crate::call(cx, callback, &JsValue::undefined(), &[error])?;
+                crate::call(cx, &callback, &JsValue::undefined(), &[error])?;
                 return Ok(JsValue::undefined());
             }
             if !value.is_null_or_undefined() {
-                invoke(stream, "push", &[value], cx)?;
+                invoke(&stream, "push", &[value], cx)?;
             }
-            let Some(r) = rstate(stream, cx)? else {
+            let Some(r) = rstate(&stream, cx)? else {
                 return Ok(JsValue::undefined());
             };
-            let w = wstate(stream, cx)?;
+            let w = wstate(&stream, cx)?;
             let w_ended = match &w {
                 Some(w) => flag(w, "ended", cx)?,
                 None => false,
             };
             if w_ended
-                || length == num(&r, "length", cx)?
+                || *length == num(&r, "length", cx)?
                 || num(&r, "length", cx)? < num(&r, "highWaterMark", cx)?
             {
-                crate::call(cx, callback, &JsValue::undefined(), &[])?;
+                crate::call(cx, &callback, &JsValue::undefined(), &[])?;
             } else if let Some(target) = stream.as_object() {
-                target.set(
-                    js_string!("__transformCallback"),
-                    callback.clone(),
-                    false,
-                    cx,
-                )?;
+                target.set(js_string!("__transformCallback"), callback, false, cx)?;
             }
             Ok(JsValue::undefined())
         },
-        captured,
+        (HeapVal::from(this.clone()), HeapVal::from(callback), length),
     );
     invoke(this, "_transform", &[chunk, encoding, done.into()], context)?;
     Ok(JsValue::undefined())
@@ -3718,7 +3730,7 @@ fn eos(
         ("onclose", 0, |_, _, st, cx| eos_close(st, cx)),
     ];
     for (name, length, f) in handlers {
-        let handler = closure(context, name, length, f, st.clone());
+        let handler = state_closure(context, name, length, f, &st);
         put(&st, name, handler, context)?;
     }
     for (event, handler) in [
@@ -3752,11 +3764,11 @@ fn eos(
     let done = (!readable || readable_finished) && (!writable || writable_finished);
     if closed || error_emitted || (done && !will_close && (r.is_some() || w.is_some())) {
         let onclose = sget(&st, "onclose", context)?;
-        crate::microtask(context, onclose, Vec::new());
+        crate::next_tick(context, onclose, Vec::new());
     }
     let signal = get(options, "signal", context)?;
     if signal.is_object() {
-        let on_abort = closure(
+        let on_abort = state_closure(
             context,
             "onabort",
             0,
@@ -3768,11 +3780,11 @@ fn eos(
                 let _ = stream;
                 Ok(JsValue::undefined())
             },
-            st.clone(),
+            &st,
         );
         put(&st, "signal", signal.clone(), context)?;
         if get(&signal, "aborted", context)?.to_boolean() {
-            crate::microtask(context, on_abort.into(), Vec::new());
+            crate::next_tick(context, on_abort.into(), Vec::new());
         } else {
             put(&st, "onabort", on_abort.clone(), context)?;
             invoke(
@@ -3783,7 +3795,7 @@ fn eos(
             )?;
         }
     }
-    let cleanup = closure(
+    let cleanup = state_closure(
         context,
         "cleanup",
         0,
@@ -3791,7 +3803,7 @@ fn eos(
             eos_cleanup(st, cx)?;
             Ok(JsValue::undefined())
         },
-        st,
+        &st,
     );
     Ok(cleanup.into())
 }
@@ -3984,34 +3996,32 @@ fn run_pipeline(
             put(&options, "writable", at > 0, context)?;
             let remaining = num(&st, "remaining", context)? + 1.;
             put(&st, "remaining", remaining, context)?;
-            let pair = array(context, vec![st.clone().into(), (at == last_index).into()]);
             let on_done = closure(
                 context,
                 "onStreamDone",
                 1,
-                |_, args, pair, cx| {
-                    let pair = list_of(pair, cx)?;
-                    let st = pair[0].as_object().expect("the pipeline's state");
+                |_, args, (st, is_last): &(HeapObj, bool), cx| {
+                    let st = &st.to_js_object();
                     let error = arg(args, 0);
                     if !error.is_null_or_undefined() {
-                        pipeline_finish(&st, error, cx)?;
+                        pipeline_finish(st, error, cx)?;
                         return Ok(JsValue::undefined());
                     }
-                    let remaining = num(&st, "remaining", cx)? - 1.;
-                    put(&st, "remaining", remaining, cx)?;
-                    if pair[1].to_boolean() || remaining <= 0. {
-                        pipeline_finish(&st, JsValue::undefined(), cx)?;
+                    let remaining = num(st, "remaining", cx)? - 1.;
+                    put(st, "remaining", remaining, cx)?;
+                    if *is_last || remaining <= 0. {
+                        pipeline_finish(st, JsValue::undefined(), cx)?;
                     }
                     Ok(JsValue::undefined())
                 },
-                pair,
+                (HeapObj::from(st.clone()), at == last_index),
             );
             eos(&current, &options.into(), on_done.into(), context)?;
             previous = current;
         }
     }
     if !last_value_promise.is_undefined() {
-        let on_value = closure(
+        let on_value = state_closure(
             context,
             "onValue",
             1,
@@ -4020,9 +4030,9 @@ fn run_pipeline(
                 pipeline_finish(st, JsValue::undefined(), cx)?;
                 Ok(JsValue::undefined())
             },
-            st.clone(),
+            &st,
         );
-        let on_error = closure(
+        let on_error = state_closure(
             context,
             "onError",
             1,
@@ -4030,7 +4040,7 @@ fn run_pipeline(
                 pipeline_finish(st, arg(args, 0), cx)?;
                 Ok(JsValue::undefined())
             },
-            st.clone(),
+            &st,
         );
         then(
             &last_value_promise,
@@ -4041,7 +4051,7 @@ fn run_pipeline(
     }
     if signal.is_object() {
         put(&st, "signal", signal.clone(), context)?;
-        let on_abort = closure(
+        let on_abort = state_closure(
             context,
             "onabort",
             0,
@@ -4051,10 +4061,10 @@ fn run_pipeline(
                 pipeline_finish(st, error, cx)?;
                 Ok(JsValue::undefined())
             },
-            st.clone(),
+            &st,
         );
         if get(&signal, "aborted", context)?.to_boolean() {
-            crate::microtask(context, on_abort.into(), Vec::new());
+            crate::next_tick(context, on_abort.into(), Vec::new());
         } else {
             invoke(
                 &signal,
@@ -4088,7 +4098,7 @@ fn pipeline_finish(st: &JsObject, error: JsValue, context: &mut Context) -> JsRe
     } else {
         vec![error]
     };
-    crate::microtask(context, callback, args);
+    crate::next_tick(context, callback, args);
     Ok(())
 }
 
@@ -4124,29 +4134,24 @@ fn pipeline_promise(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         stages = list_of(&stages[0], context)?;
     }
     let (promise, resolvers) = JsPromise::new_pending(context);
-    let pair = array(
-        context,
-        vec![resolvers.resolve.into(), resolvers.reject.into()],
-    );
+    let resolvers = HeapResolvers::from_resolvers(resolvers);
     let callback = closure(
         context,
         "callback",
         2,
-        |_, args, pair, cx| {
-            let pair = list_of(pair, cx)?;
+        |_, args, resolvers: &HeapResolvers, cx| {
             let error = arg(args, 0);
             if error.is_null_or_undefined() {
-                crate::call(cx, &pair[0], &JsValue::undefined(), &[arg(args, 1)])
+                resolvers.resolve(arg(args, 1), cx)
             } else {
-                crate::call(cx, &pair[1], &JsValue::undefined(), &[error])
+                resolvers.reject(error, cx)
             }
         },
-        pair.clone(),
+        resolvers.clone(),
     );
     if let Err(error) = run_pipeline(stages, callback.into(), signal, context) {
         let error = error.into_opaque(context)?;
-        let pair = list_of(&pair, context)?;
-        crate::call(context, &pair[1], &JsValue::undefined(), &[error])?;
+        resolvers.reject(error, context)?;
     }
     Ok(promise.into())
 }
@@ -4154,24 +4159,19 @@ fn pipeline_promise(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 fn finished_promise(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let (stream, options) = (arg(args, 0), arg(args, 1));
     let (promise, resolvers) = JsPromise::new_pending(context);
-    let pair = array(
-        context,
-        vec![resolvers.resolve.into(), resolvers.reject.into()],
-    );
     let callback = closure(
         context,
         "callback",
         1,
-        |_, args, pair, cx| {
-            let pair = list_of(pair, cx)?;
+        |_, args, resolvers: &HeapResolvers, cx| {
             let error = arg(args, 0);
             if error.is_null_or_undefined() {
-                crate::call(cx, &pair[0], &JsValue::undefined(), &[])
+                resolvers.resolve(JsValue::undefined(), cx)
             } else {
-                crate::call(cx, &pair[1], &JsValue::undefined(), &[error])
+                resolvers.reject(error, cx)
             }
         },
-        pair,
+        HeapResolvers::from_resolvers(resolvers),
     );
     eos(&stream, &options, callback.into(), context)?;
     Ok(promise.into())
@@ -4190,18 +4190,16 @@ fn add_abort_signal(
         invoke(stream, "destroy", &[error], context)?;
         return Ok(stream.clone());
     }
-    let pair = array(context, vec![signal.clone(), stream.clone()]);
     let on_abort = closure(
         context,
         "onAbort",
         0,
-        |_, _, pair, cx| {
-            let pair = list_of(pair, cx)?;
-            let reason = get(&pair[0], "reason", cx)?;
+        |_, _, (signal, stream): &(HeapVal, HeapVal), cx| {
+            let reason = get(&signal.to_js_value(), "reason", cx)?;
             let error = abort_error(cx, reason);
-            invoke(&pair[1], "destroy", &[error], cx)
+            invoke(&stream.to_js_value(), "destroy", &[error], cx)
         },
-        pair,
+        (HeapVal::from(signal.clone()), HeapVal::from(stream.clone())),
     );
     if get(signal, "addEventListener", context)?.is_callable() {
         invoke(

@@ -12,7 +12,7 @@ use boa_engine::{
     Context, JsData, JsNativeError, JsResult, JsString, JsValue, boa_class, js_error, js_str,
     js_string,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use http::{HeaderName, HeaderValue, StatusCode};
 use std::rc::Rc;
 
@@ -120,11 +120,11 @@ fn is_valid_reason_phrase(s: &str) -> bool {
 // You can create a new Response object using the `Response` constructor, but you
 // are more likely to encounter a `Response` object being returned as the result of
 // another API operation.
-#[derive(Clone, Debug, Trace, Finalize, JsData)]
+#[derive(Clone, Debug, Trace, JsData)]
 pub struct JsResponse {
     url: JsString,
 
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     r#type: ResponseType,
 
     /// The HTTP status code. 0 is used for error/opaque/opaqueredirect responses.
@@ -139,7 +139,7 @@ pub struct JsResponse {
 
     headers: JsHeaders,
 
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     body: Rc<Vec<u8>>,
 }
 
@@ -190,7 +190,7 @@ impl JsResponse {
 /// Options used in the construction of a `Response` object.
 ///
 /// See <https://fetch.spec.whatwg.org/#dictdef-responseinit>
-#[derive(Debug, Default, Clone, TryFromJs, TryIntoJs, Trace, Finalize, JsData)]
+#[derive(Debug, Default, Clone, TryFromJs, TryIntoJs, Trace, JsData)]
 #[boa(rename_all = "camelCase")]
 pub struct JsResponseOptions {
     status: Option<u16>,
@@ -286,7 +286,6 @@ fn extract_body(val: &JsValue, context: &mut Context) -> JsResult<(Vec<u8>, Opti
     let bytes = val.to_string(context)?.to_std_string_escaped().into_bytes();
     Ok((bytes, Some("text/plain;charset=UTF-8")))
 }
-
 #[boa_class(rename = "Response")]
 #[boa(rename_all = "camelCase")]
 impl JsResponse {

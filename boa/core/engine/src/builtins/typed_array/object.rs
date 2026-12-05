@@ -4,35 +4,53 @@ use std::sync::atomic::Ordering;
 
 use crate::{
     Context, JsExpect, JsNativeError, JsResult, JsString, JsValue,
-    builtins::{
-        OrdinaryObject,
-        array_buffer::{BufferObject, BufferRef},
+    builtins::array_buffer::{
+        BufferObject, BufferRef,
+        utils::{SliceRef, SliceRefMut},
     },
-    native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
         JsData, JsObject,
+        cell::{
+            TypedArrayObjectCell, cell_array_buffer_data, cell_array_buffer_data_mut,
+            cell_array_buffer_ref, cell_is_typed_array, cell_shape_ptr, cell_typed_array_ref,
+            cell_typed_array_snapshot,
+        },
         internal_methods::{
-            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
             ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
             ordinary_has_property, ordinary_prevent_extensions, ordinary_set, ordinary_try_get,
         },
+        protectors::ProtectorKind,
+        shape::ShapeView,
     },
     property::{PropertyDescriptor, PropertyKey},
     string::StaticJsStrings,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
+use boa_jit_abi::ARRAY_BUFFER_FLAG_DETACHED;
 use boa_macros::js_str;
 
-use super::{BuiltinTypedArray, ContentType, TypedArrayKind, is_valid_integer_index};
+use super::{ContentType, TypedArrayKind, is_valid_integer_index};
+
+/// Exotic internal method vtable shared by all 64-byte `TypedArrayObjectCell` instances.
+pub(crate) static TYPED_ARRAY_EXOTIC_INTERNAL_METHODS: InternalObjectMethods =
+    InternalObjectMethods {
+        __get_own_property__: typed_array_exotic_get_own_property,
+        __has_property__: typed_array_exotic_has_property,
+        __define_own_property__: typed_array_exotic_define_own_property,
+        __try_get__: typed_array_exotic_try_get,
+        __get__: typed_array_exotic_get,
+        __set__: typed_array_exotic_set,
+        __delete__: typed_array_exotic_delete,
+        __own_property_keys__: typed_array_exotic_own_property_keys,
+        __prevent_extensions__: typed_array_exotic_prevent_extensions,
+        ..ORDINARY_INTERNAL_METHODS_BASE
+    };
 
 /// A `TypedArray` object is an exotic object that performs special handling of integer
 /// index property keys.
 ///
-/// More information:
-///  - [ECMAScript reference][spec]
-///
-/// [spec]: https://tc39.es/ecma262/#sec-typedarray-exotic-objects
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct TypedArray {
     viewed_array_buffer: BufferObject,
     kind: TypedArrayKind,
@@ -41,33 +59,15 @@ pub struct TypedArray {
     array_length: Option<u64>,
 }
 
-impl JsData for TypedArray {
-    fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static METHODS: InternalObjectMethods = InternalObjectMethods {
-            __get_own_property__: typed_array_exotic_get_own_property,
-            __has_property__: typed_array_exotic_has_property,
-            __define_own_property__: typed_array_exotic_define_own_property,
-            __try_get__: typed_array_exotic_try_get,
-            __get__: typed_array_exotic_get,
-            __set__: typed_array_exotic_set,
-            __delete__: typed_array_exotic_delete,
-            __own_property_keys__: typed_array_exotic_own_property_keys,
-            __prevent_extensions__: typed_array_exotic_prevent_extensions,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        &METHODS
-    }
+impl Trace for TypedArray {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
-// Where a typed array keeps the fields compiled code reads, in bytes from the start of the
-// `TypedArray` (`vm/jit/typed_elements.rs` finds the rest by looking at real ones).
-#[cfg(feature = "jit")]
-impl TypedArray {
-    pub(crate) const BUFFER_OFFSET: usize = std::mem::offset_of!(Self, viewed_array_buffer);
-    pub(crate) const KIND_OFFSET: usize = std::mem::offset_of!(Self, kind);
-    pub(crate) const BYTE_OFFSET_OFFSET: usize = std::mem::offset_of!(Self, byte_offset);
-    pub(crate) const ARRAY_LENGTH_OFFSET: usize = std::mem::offset_of!(Self, array_length);
+impl JsData for TypedArray {
+    fn internal_methods(&self) -> &'static InternalObjectMethods {
+        &TYPED_ARRAY_EXOTIC_INTERNAL_METHODS
+    }
 }
 
 impl TypedArray {
@@ -85,6 +85,11 @@ impl TypedArray {
             byte_length,
             array_length,
         }
+    }
+
+    #[inline]
+    pub(crate) const fn raw_array_length(&self) -> Option<u64> {
+        self.array_length
     }
 
     /// Returns `true` if the typed array has an automatic array length.
@@ -138,6 +143,7 @@ impl TypedArray {
     }
 
     /// Get a reference to the `TypedArray` object's viewed array buffer.
+    #[inline]
     #[must_use]
     pub(crate) const fn viewed_array_buffer(&self) -> &BufferObject {
         &self.viewed_array_buffer
@@ -325,17 +331,10 @@ pub(crate) fn typed_array_exotic_prevent_extensions(
     obj: &JsObject,
     context: &mut Context,
 ) -> JsResult<bool> {
-    let is_fixed_length = {
-        let ta = obj
-            .downcast_ref::<TypedArray>()
-            .js_expect("must be a TypedArray")?;
-
-        ta.is_fixed_length()
-    }; // Note: this block ensures that the borrow of obj is dropped
-    // so it may be re-borrowed in step 3
+    let ta = cell_typed_array_snapshot(obj.cell_ptr()).js_expect("must be a TypedArray")?;
 
     // 1. If IsTypedArrayFixedLength(O) is false, return false.
-    if !is_fixed_length {
+    if !ta.is_fixed_length() {
         return Ok(false);
     }
 
@@ -388,83 +387,79 @@ fn canonical_numeric_index_string(argument: &JsString) -> Option<f64> {
     None
 }
 
-/// Whether `get` is the intrinsic getter of `%TypedArray%.prototype.length`.
-fn is_intrinsic_length_getter(get: &JsValue) -> bool {
-    let Some(function) = get.as_object() else {
+/// Whether `object` is a current-realm typed array whose `length` resolves to the intrinsic
+/// `%TypedArray%.prototype.length` getter, guarded by the `TypedArrayLength` protector.
+pub(crate) fn typed_array_length_guard(object: &JsObject, context: &Context) -> bool {
+    let cell = object.cell_ptr();
+    if !context
+        .protectors()
+        .is_intact(ProtectorKind::TypedArrayLength)
+        || !cell_is_typed_array(cell)
+    {
+        return false;
+    }
+
+    let shape = ShapeView::from_cell(cell_shape_ptr(cell));
+    if shape
+        .lookup(&PropertyKey::from(StaticJsStrings::LENGTH))
+        .is_some()
+    {
+        return false;
+    }
+    let Some(proto_ptr) = shape.prototype_ptr() else {
         return false;
     };
-    let Some(native) = function.try_downcast_ref::<NativeFunctionObject>() else {
-        return false;
-    };
-    let Some(pointer) = native.f.as_fn_ptr() else {
-        return false;
-    };
-    let intrinsic: NativeFunctionPointer = BuiltinTypedArray::length;
-    pointer as usize == intrinsic as usize
+
+    let kind = cell_typed_array_ref(cell).kind;
+    let expected_proto =
+        (kind.standard_constructor())(context.intrinsics().constructors()).prototype();
+    proto_ptr == expected_proto.cell_ptr()
 }
 
-/// Whether `object` is a typed array whose `length` is the intrinsic getter's.
-///
-/// True only if `object` is a typed array, it has no own `length`, everything between it and
-/// `%TypedArray%.prototype` is an ordinary object without `length`, and the accessor found at
-/// the end has the intrinsic getter. The getter itself only reads internal slots, so finding it
-/// anywhere on the chain gives the same answer as calling it: [`typed_array_length_read`]. When
-/// this is false the access takes the spec path, which also covers a replaced or shadowed
-/// accessor.
-pub(crate) fn typed_array_length_guard(object: &JsObject) -> bool {
-    if !object.is::<TypedArray>() {
-        return false;
-    }
+#[inline]
+fn raw_typed_array_len(ta: &TypedArrayObjectCell, buf_byte_len: usize) -> Option<u64> {
+    let buf_len = buf_byte_len as u64;
+    let off = ta.byte_offset.get();
+    let elem = ta.kind.element_size();
+    let arr_len = ta.array_length();
+    let end = arr_len.map_or(buf_len, |len| off + len * elem);
+    (off <= buf_len && end <= buf_len).then(|| arr_len.unwrap_or_else(|| (buf_len - off) / elem))
+}
 
-    let key = PropertyKey::from(StaticJsStrings::LENGTH);
-
-    // An own `length` shadows the accessor. A typed array that is being written to is not
-    // answered for: the caller takes the spec path.
-    let Ok(borrowed) = object.try_borrow() else {
-        return false;
-    };
-    if borrowed.shape().lookup(&key).is_some() {
-        return false;
-    }
-    let mut current = borrowed.prototype().clone();
-    drop(borrowed);
-    loop {
-        let Some(prototype) = current else {
-            return false;
-        };
-        if !prototype.is::<OrdinaryObject>() {
-            return false;
-        }
-        let Ok(borrowed) = prototype.try_borrow() else {
-            return false;
-        };
-        let Some(slot) = borrowed.shape().lookup(&key) else {
-            current = borrowed.shape().prototype();
-            continue;
-        };
-        if !slot.attributes.has_get() {
-            return false;
-        }
-        let get = borrowed.properties().storage[slot.index as usize].clone();
-        return is_intrinsic_length_getter(&get);
-    }
+#[inline]
+fn raw_typed_array_byte_index(
+    ta: &TypedArrayObjectCell,
+    index: u32,
+    buf_len: usize,
+) -> Option<usize> {
+    let len = raw_typed_array_len(ta, buf_len)?;
+    let idx = u64::from(index);
+    (idx < len).then(|| (idx * ta.kind.element_size() + ta.byte_offset.get()) as usize)
 }
 
 /// The value of `length` for `object`, as the intrinsic getter computes it from the internal
 /// slots, once [`typed_array_length_guard`] has accepted `object`.
-///
-/// A detached buffer and a variable-length buffer that shrank under the view read as zero.
-/// Returns `None` if `object` is not a typed array.
 pub(crate) fn typed_array_length_read(object: &JsObject) -> Option<JsValue> {
-    let typed_array = object.try_downcast_ref::<TypedArray>()?;
-    let buffer = typed_array.viewed_array_buffer().as_buffer();
-    let Some(bytes) = buffer.bytes(Ordering::SeqCst) else {
-        return Some(0.into());
-    };
-    if typed_array.is_out_of_bounds(bytes.len()) {
-        return Some(0.into());
+    let cell = object.cell_ptr();
+    if !cell_is_typed_array(cell) {
+        return None;
     }
-    Some(typed_array.array_length(bytes.len()).into())
+    let ta = cell_typed_array_ref(cell);
+    let buf_len = if ta.is_shared() {
+        let buf = ta.buffer_object();
+        let borrowed = buf.as_buffer();
+        let Some(bytes) = borrowed.bytes(Ordering::SeqCst) else {
+            return Some(0.into());
+        };
+        bytes.len()
+    } else {
+        let ab = cell_array_buffer_ref(ta.buffer_cell());
+        if (ab.ab_flags.get() & ARRAY_BUFFER_FLAG_DETACHED) != 0 {
+            return Some(0.into());
+        }
+        ab.byte_length.get()
+    };
+    Some(raw_typed_array_len(ta, buf_len).unwrap_or(0).into())
 }
 
 /// `[[GetOwnProperty]]` internal method for `TypedArray` exotic objects.
@@ -755,15 +750,14 @@ pub(crate) fn typed_array_exotic_own_property_keys(
     obj: &JsObject,
     _context: &mut Context,
 ) -> JsResult<Vec<PropertyKey>> {
-    let inner = obj
-        .downcast_ref::<TypedArray>()
+    let inner = cell_typed_array_snapshot(obj.cell_ptr())
         .js_expect("TypedArray exotic method should only be callable from TypedArray objects")?;
 
     // 1. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
     // 2. Let keys be a new empty List.
     // 3. If IsTypedArrayOutOfBounds(taRecord) is false, then
     let mut keys = match inner
-        .viewed_array_buffer
+        .viewed_array_buffer()
         .as_buffer()
         .bytes(Ordering::SeqCst)
     {
@@ -783,7 +777,7 @@ pub(crate) fn typed_array_exotic_own_property_keys(
     //     a. Append P to keys.
     // 5. For each own property key P of O such that P is a Symbol, in ascending chronological order of property creation, do
     //     a. Append P to keys.
-    keys.extend(obj.borrow().properties.shape.keys());
+    keys.extend(obj.borrow().shape().keys());
 
     // 6. Return keys.
     Ok(keys)
@@ -794,65 +788,92 @@ pub(crate) fn typed_array_exotic_own_property_keys(
 /// Returns `None` when `object` is not a typed array, so that the caller takes the spec path.
 /// No receiver can observe an integer-indexed read, so there is nothing else to check.
 pub(crate) fn typed_array_element_get_shortcut(object: &JsObject, index: u32) -> Option<JsValue> {
-    let typed_array = object.try_downcast_ref::<TypedArray>()?;
-    let buffer = typed_array.viewed_array_buffer().as_buffer();
-    let Some(bytes) = buffer.bytes(Ordering::Relaxed) else {
+    let cell = object.cell_ptr();
+    if !cell_is_typed_array(cell) {
+        return None;
+    }
+    let ta = cell_typed_array_ref(cell);
+    if !ta.is_shared() {
+        let Some(slice) = cell_array_buffer_data(ta.buffer_cell()) else {
+            return Some(JsValue::undefined());
+        };
+        let Some(byte_index) = raw_typed_array_byte_index(ta, index, slice.len()) else {
+            return Some(JsValue::undefined());
+        };
+        // SAFETY: buffer is aligned for `ta.kind` and `raw_typed_array_byte_index` checked bounds.
+        return Some(
+            unsafe {
+                SliceRef::Slice(&slice)
+                    .subslice(byte_index..)
+                    .get_value(ta.kind, Ordering::Relaxed)
+            }
+            .into(),
+        );
+    }
+    let buffer = ta.buffer_object();
+    let borrowed = buffer.as_buffer();
+    let Some(bytes) = borrowed.bytes(Ordering::Relaxed) else {
         return Some(JsValue::undefined());
     };
-    let Some(index) = typed_array.validate_index_u64(u64::from(index), bytes.len()) else {
+    let Some(byte_index) = raw_typed_array_byte_index(ta, index, bytes.len()) else {
         return Some(JsValue::undefined());
     };
-    let kind = typed_array.kind();
-    let byte_index = (index * kind.element_size() + typed_array.byte_offset()) as usize;
-
-    // SAFETY: the typed array's buffer is aligned for its element type, and `validate_index_u64`
-    // keeps the index in bounds.
-    let value = unsafe {
-        bytes
-            .subslice(byte_index..)
-            .get_value(kind, Ordering::Relaxed)
-    };
-    Some(value.into())
+    // SAFETY: buffer is aligned for `ta.kind` and `raw_typed_array_byte_index` checked bounds.
+    Some(
+        unsafe {
+            bytes
+                .subslice(byte_index..)
+                .get_value(ta.kind, Ordering::Relaxed)
+        }
+        .into(),
+    )
 }
 
 /// Writes `value` to element `index` of `object` when the conversion cannot run user code.
-///
-/// Returns `None` when `object` is not a typed array, or `value` is not already of the array's
-/// content type: `ToNumber` and `ToBigInt` may call a user `valueOf` that detaches the buffer, and
-/// the spec order converts before it checks, so those go through the spec path. A `BigInt` array
-/// written with a `Number`, or the other way around, also needs the spec path, which throws.
 pub(crate) fn typed_array_element_set_shortcut(
     object: &JsObject,
     index: u32,
     value: &JsValue,
     context: &mut Context,
 ) -> Option<JsResult<()>> {
-    let kind = object.try_downcast_ref::<TypedArray>()?.kind();
-    let same_content_type = match kind.content_type() {
+    let cell = object.cell_ptr();
+    if !cell_is_typed_array(cell) {
+        return None;
+    }
+    let kind = cell_typed_array_ref(cell).kind;
+    let same_content = match kind.content_type() {
         ContentType::Number => value.is_number(),
         ContentType::BigInt => value.as_bigint().is_some(),
     };
-    if !same_content_type {
+    if !same_content {
         return None;
     }
     let element = kind.get_element(value, context).ok()?;
-
-    let typed_array = object.try_downcast_ref::<TypedArray>()?;
-    let mut buffer = typed_array.viewed_array_buffer().as_buffer_mut();
-    let Some(mut bytes) = buffer.bytes(Ordering::Relaxed) else {
+    let ta = cell_typed_array_ref(object.cell_ptr());
+    if !ta.is_shared() {
+        if let Some(mut slice) = cell_array_buffer_data_mut(ta.buffer_cell())
+            && let Some(bi) = raw_typed_array_byte_index(ta, index, slice.len())
+        {
+            // SAFETY: buffer is aligned for `kind` and `raw_typed_array_byte_index` checked bounds.
+            unsafe {
+                SliceRefMut::Slice(&mut slice)
+                    .subslice_mut(bi..)
+                    .set_value(element, Ordering::Relaxed);
+            }
+        }
         return Some(Ok(()));
-    };
-    let Some(index) = typed_array.validate_index_u64(u64::from(index), bytes.len()) else {
-        return Some(Ok(()));
-    };
-    let byte_index = (index * kind.element_size() + typed_array.byte_offset()) as usize;
-
-    // SAFETY: the typed array's buffer is aligned for its element type, and `validate_index_u64`
-    // keeps the index in bounds.
-    unsafe {
-        bytes
-            .subslice_mut(byte_index..)
-            .set_value(element, Ordering::Relaxed);
+    }
+    let buf = ta.buffer_object();
+    let mut borrowed = buf.as_buffer_mut();
+    if let Some(mut bytes) = borrowed.bytes(Ordering::Relaxed)
+        && let Some(bi) = raw_typed_array_byte_index(ta, index, bytes.len())
+    {
+        // SAFETY: buffer is aligned for `kind` and `raw_typed_array_byte_index` checked bounds.
+        unsafe {
+            bytes
+                .subslice_mut(bi..)
+                .set_value(element, Ordering::Relaxed);
+        }
     }
     Some(Ok(()))
 }
@@ -864,8 +885,7 @@ pub(crate) fn typed_array_element_set_shortcut(
 ///
 /// [spec]: https://tc39.es/ecma262/sec-typedarraygetelement
 fn typed_array_get_element(obj: &JsObject, index: f64) -> JsResult<Option<JsValue>> {
-    let inner = obj
-        .downcast_ref::<TypedArray>()
+    let inner = cell_typed_array_snapshot(obj.cell_ptr())
         .js_expect("typed_array_get_element should only be called on TypedArray objects")?;
     let buffer = inner.viewed_array_buffer();
     let buffer = buffer.as_buffer();

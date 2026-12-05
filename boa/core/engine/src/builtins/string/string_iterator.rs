@@ -17,7 +17,7 @@ use crate::{
     string::{CodePoint, StaticJsStrings},
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 /// The `StringIterator` object represents an iteration over a string. It implements the iterator protocol.
 ///
@@ -25,15 +25,15 @@ use boa_gc::{Finalize, Trace};
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-string-iterator-objects
-#[derive(Debug, Clone, Finalize, Trace, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct StringIterator {
     string: JsString,
     next_index: usize,
 }
 
 impl IntrinsicObject for StringIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_property(
@@ -52,8 +52,8 @@ impl IntrinsicObject for StringIterator {
 impl StringIterator {
     /// Create a new `StringIterator`.
     pub(crate) fn create_string_iterator(string: JsString, context: &mut Context) -> JsObject {
-        JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context
                 .intrinsics()
                 .objects()
@@ -63,6 +63,7 @@ impl StringIterator {
                 string,
                 next_index: 0,
             },
+            &mut context.heap,
         )
         .upcast()
     }

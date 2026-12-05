@@ -148,7 +148,8 @@ impl<'a> Reader<'a> {
             let mut value = match self.peek() {
                 Some(unit) if unit == u16::from(b'{') => {
                     self.pos += 1;
-                    let object = JsObject::with_object_proto(context.intrinsics());
+                    let proto = context.intrinsics().constructors().object().prototype();
+                    let object = JsObject::with_object_proto_in(proto, &mut context.heap);
                     if self.peek_after_whitespace() == Some(u16::from(b'}')) {
                         self.pos += 1;
                         node = self

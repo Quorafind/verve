@@ -15,14 +15,16 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
-    object::{JsObject, internal_methods::get_prototype_from_constructor},
+    object::{
+        JsObject, cell::cell_data_view_snapshot, internal_methods::get_prototype_from_constructor,
+    },
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
     symbol::JsSymbol,
     value::JsValue,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use bytemuck::{bytes_of, bytes_of_mut};
 
 use super::{
@@ -35,11 +37,17 @@ use super::{
 };
 
 /// The internal representation of a `DataView` object.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+///
+#[derive(Debug, Clone, JsData)]
 pub struct DataView {
     pub(crate) viewed_array_buffer: BufferObject,
     pub(crate) byte_length: Option<u64>,
     pub(crate) byte_offset: u64,
+}
+
+impl Trace for DataView {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 impl DataView {
@@ -94,22 +102,22 @@ impl DataView {
 }
 
 impl IntrinsicObject for DataView {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let flag_attributes = Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE;
 
-        let get_buffer = BuiltInBuilder::callable(realm, Self::get_buffer)
+        let get_buffer = BuiltInBuilder::callable(realm, heap, Self::get_buffer)
             .name(js_string!("get buffer"))
             .build();
 
-        let get_byte_length = BuiltInBuilder::callable(realm, Self::get_byte_length)
+        let get_byte_length = BuiltInBuilder::callable(realm, heap, Self::get_byte_length)
             .name(js_string!("get byteLength"))
             .build();
 
-        let get_byte_offset = BuiltInBuilder::callable(realm, Self::get_byte_offset)
+        let get_byte_offset = BuiltInBuilder::callable(realm, heap, Self::get_byte_offset)
             .name(js_string!("get byteOffset"))
             .build();
 
-        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .accessor(
                 js_string!("buffer"),
                 Some(get_buffer),
@@ -294,8 +302,8 @@ impl BuiltInConstructor for DataView {
                 .into());
         }
 
-        let obj = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let obj = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             Self {
                 // 15. Set O.[[ViewedArrayBuffer]] to buffer.
@@ -305,6 +313,7 @@ impl BuiltInConstructor for DataView {
                 // 17. Set O.[[ByteOffset]] to offset.
                 byte_offset: offset,
             },
+            &mut context.heap,
         );
 
         // 18. Return O.
@@ -331,10 +340,9 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[DataView]]).
-        let object = this.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = this
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
         // 4. Let buffer be O.[[ViewedArrayBuffer]].
@@ -361,10 +369,9 @@ impl DataView {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[DataView]]).
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
-        let object = this.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = this
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 4. Let viewRecord be MakeDataViewWithBufferWitnessRecord(O, seq-cst).
@@ -404,10 +411,9 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[DataView]]).
-        let object = this.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = this
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
@@ -448,10 +454,9 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Perform ? RequireInternalSlot(view, [[DataView]]).
         // 2. Assert: view has a [[ViewedArrayBuffer]] internal slot.
-        let object = view.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = view
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 3. Let getIndex be ? ToIndex(requestIndex).
@@ -790,10 +795,9 @@ impl DataView {
     ) -> JsResult<JsValue> {
         // 1. Perform ? RequireInternalSlot(view, [[DataView]]).
         // 2. Assert: view has a [[ViewedArrayBuffer]] internal slot.
-        let object = view.as_object();
-        let view = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+        let view = view
+            .as_object()
+            .and_then(|o| cell_data_view_snapshot(o.cell_ptr()))
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 3. Let getIndex be ? ToIndex(requestIndex).

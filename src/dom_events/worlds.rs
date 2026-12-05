@@ -4,11 +4,13 @@
 //! that world's own, which carries what the listener did to it (`preventDefault`,
 //! `stopPropagation`) back to the dispatch.
 
+use boa_engine::heap::{HeapBox, HeapObj, HeapRefCell, HeapVal};
 use boa_engine::realm::Realm;
-use boa_engine::{Context, Finalize, JsObject, JsResult, JsValue, Trace, js_string};
-use boa_gc::{Gc, GcRefCell};
+use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
+use boa_heap::Trace;
 
-use super::{EventData, EventState, Listener, call_listener, dom, holder};
+use super::invoke::{ListenerCall, call_listener};
+use super::{EventData, EventState, dom, holder};
 use crate::clone::Cloned;
 use crate::world::{
     current_world, in_realm, in_world, realm_data, set_realm_data, world_global, world_of_global,
@@ -18,7 +20,6 @@ use crate::world::{
 /// the same thing in this world, or `None` when this world has none to give. See
 /// [`set_world_counterpart`].
 pub type Counterpart = fn(target: &JsValue, context: &mut Context) -> JsResult<Option<JsValue>>;
-
 #[derive(Clone, Copy)]
 struct CounterpartHook(Counterpart);
 
@@ -48,30 +49,33 @@ fn counterpart(target: &JsValue, context: &mut Context) -> JsResult<Option<JsVal
 }
 
 // ---------- the classes of a world, by name ----------
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Named {
-    prototype: JsObject,
-    #[unsafe_ignore_trace]
+    prototype: HeapObj,
+    #[boa_heap(ignore)]
     name: &'static str,
 }
 
 /// The prototypes of the web classes a realm made, with their names: what tells an event's class
 /// without asking the page, whose `constructor` and globals are its own to change.
-#[derive(Clone, Trace, Finalize)]
-struct ClassNames(Gc<GcRefCell<Vec<Named>>>);
+#[derive(Clone, Trace)]
+struct ClassNames(HeapBox<HeapRefCell<Vec<Named>>>);
 
 /// Notes that `prototype` is the web class `name`'s in the running realm.
-pub(super) fn register_class(context: &Context, prototype: &JsObject, name: &'static str) {
+pub(super) fn register_class(context: &mut Context, prototype: &JsObject, name: &'static str) {
     let names = realm_data::<ClassNames>(context).unwrap_or_else(|| {
-        let names = ClassNames(Gc::new(GcRefCell::new(Vec::new())));
+        let names = ClassNames(HeapBox::new_in(
+            HeapRefCell::new(Vec::new()),
+            context.heap_mut(),
+        ));
         set_realm_data(context, names.clone());
         names
     });
     names.0.borrow_mut().push(Named {
-        prototype: prototype.clone(),
+        prototype: HeapObj::from_js_object(prototype.clone()),
         name,
     });
+    names.0.mark_dirty();
 }
 
 /// The web class of the running realm that `event` is an instance of, nearest first.
@@ -82,7 +86,7 @@ fn class_name(event: &JsObject, context: &Context) -> Option<&'static str> {
     while let Some(prototype) = at {
         if let Some(found) = names
             .iter()
-            .find(|n| JsObject::equals(&n.prototype, &prototype))
+            .find(|n| n.prototype.equals_js_object(&prototype))
         {
             return Some(found.name);
         }
@@ -98,7 +102,7 @@ fn class_prototype(name: &str, context: &Context) -> Option<JsObject> {
     names
         .iter()
         .find(|n| n.name == name)
-        .map(|n| n.prototype.clone())
+        .map(|n| n.prototype.to_js_object())
 }
 
 /// Whether code of the worlds `a` and `b` sees the same objects: the same world, or the page's
@@ -109,7 +113,7 @@ pub(super) fn same_objects(context: &Context, a: crate::WorldId, b: crate::World
 
 /// Calls `listener` in its own world for `event`, dispatched in another, at `this`.
 pub(super) fn call_in_world(
-    listener: &Listener,
+    listener: &ListenerCall,
     this: &JsValue,
     kind: &str,
     event: &JsObject,
@@ -132,7 +136,7 @@ struct Source {
 }
 
 fn call_mirrored(
-    listener: &Listener,
+    listener: &ListenerCall,
     this: &JsValue,
     kind: &str,
     event: &JsObject,
@@ -175,6 +179,7 @@ fn mirror_of(event: &JsObject, source: &Source, context: &mut Context) -> JsResu
         Some(prototype) => prototype,
         None => dom(context)?
             .event
+            .to_js_object()
             .get(js_string!("prototype"), context)?
             .as_object()
             .expect("the Event class has a prototype"),
@@ -184,9 +189,10 @@ fn mirror_of(event: &JsObject, source: &Source, context: &mut Context) -> JsResu
         .map(|data| data.0.borrow().clone())
         .ok_or_else(|| crate::native::type_error("Illegal invocation"))?;
     translate(&mut state, &source.realm, context)?;
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype,
-        EventData(GcRefCell::new(state)),
+        EventData(HeapRefCell::new(state)),
+        context.heap_mut(),
     ))
 }
 
@@ -210,17 +216,30 @@ fn translate(state: &mut EventState, from: &Realm, context: &mut Context) -> JsR
             Err(_) => Ok(JsValue::null()),
         }
     };
-    state.target = same(&state.target, context)?;
-    state.current = same(&state.current, context)?;
-    let mut path = Vec::with_capacity(state.path.len());
-    for item in &state.path {
+    // Rooted copies first: a structured clone can run script (getters), the collector can run
+    // then, and `state` is a Rust value it neither sees nor updates. Its heap references are
+    // written back only once nothing runs any more.
+    let target = state.target.to_js_value();
+    let current = state.current.to_js_value();
+    let items: Vec<JsValue> = state.path.iter().map(HeapVal::to_js_value).collect();
+    let values: Vec<JsValue> = state.fields.iter().map(|(_, v)| v.to_js_value()).collect();
+    let target = same(&target, context)?;
+    let current = same(&current, context)?;
+    let mut path = Vec::with_capacity(items.len());
+    for item in &items {
         if let Some(item) = counterpart(item, context)? {
             path.push(item);
         }
     }
-    state.path = path;
-    for (_, value) in &mut state.fields {
-        *value = mine(value, context)?;
+    let values = values
+        .iter()
+        .map(|value| mine(value, context))
+        .collect::<JsResult<Vec<_>>>()?;
+    state.target = HeapVal::from_js_value(target);
+    state.current = HeapVal::from_js_value(current);
+    state.path = path.into_iter().map(HeapVal::from_js_value).collect();
+    for ((_, slot), value) in state.fields.iter_mut().zip(values) {
+        *slot = HeapVal::from_js_value(value);
     }
     Ok(())
 }

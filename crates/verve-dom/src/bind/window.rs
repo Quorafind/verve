@@ -7,7 +7,9 @@
 //! [`crate::Request`] it reads with [`crate::Document::take_requests`].
 
 use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue, js_string,
+    Context, JsObject, JsResult, JsString, JsValue,
+    heap::HeapVal,
+    js_string,
     object::builtins::JsProxyBuilder,
     property::{Attribute, PropertyDescriptor},
 };
@@ -378,18 +380,18 @@ pub(crate) fn traverse(context: &mut Context, delta: i64) -> JsResult<JsValue> {
             context,
             "popstate",
             0,
-            |_, _, value: &JsValue, cx| {
+            |_, _, value: &HeapVal, cx| {
                 let global: JsValue = cx.global_object().into();
                 super::events::fire(
                     cx,
                     &global,
                     "PopStateEvent",
                     "popstate",
-                    &[("state", value.clone()), ("bubbles", false.into())],
+                    &[("state", value.to_js_value()), ("bubbles", false.into())],
                 )?;
                 Ok(JsValue::undefined())
             },
-            value,
+            HeapVal::from_js_value(value),
         );
         verve::set_timeout(context, fire.into(), 0., false, Vec::new());
     }
@@ -688,7 +690,7 @@ const FRAME_FUNCTIONS: &[Method] = &[
             cx,
             "idle",
             0,
-            |_, _, callback: &JsValue, cx| {
+            |_, _, callback: &HeapVal, cx| {
                 let deadline = native::object(cx);
                 let start = verve::now(cx);
                 set(&deadline, "didTimeout", false, cx)?;
@@ -700,9 +702,14 @@ const FRAME_FUNCTIONS: &[Method] = &[
                     start,
                 );
                 set(&deadline, "timeRemaining", remaining, cx)?;
-                verve::call(cx, callback, &JsValue::undefined(), &[deadline.into()])
+                verve::call(
+                    cx,
+                    &callback.to_js_value(),
+                    &JsValue::undefined(),
+                    &[deadline.into()],
+                )
             },
-            callback,
+            HeapVal::from_js_value(callback),
         );
         Ok(verve::set_timeout(cx, run.into(), 1., false, Vec::new()).into())
     }),
@@ -1205,7 +1212,7 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
     verve::dom_events::install_window_target(context)?;
     verve::dom_events::set_window_proxies(context, super::window_proxy::window_of_proxy);
     let global = context.global_object();
-    global.set_prototype(Some(window));
+    global.set_prototype_in(Some(window), context.heap_mut());
     super::named::install(context)?;
     for name in ["window", "self", "top", "parent", "frames"] {
         global.define_property_or_throw(

@@ -8,18 +8,19 @@ mod tests;
 
 pub(crate) use lent::Lent;
 
-use super::ActiveRunnable;
+use super::{ActiveRunnable, HeapActiveRunnable};
 use crate::{
     JsValue,
-    builtins::iterable::IteratorRecord,
+    builtins::iterable::StoredIteratorRecord,
     bytecompiler::Register,
     environments::EnvironmentStack,
+    heap::{HeapBox, HeapOptCell},
     realm::Realm,
     vm::{CodeBlock, SourcePath},
 };
 use boa_ast::Position;
 use boa_ast::scope::BindingLocator;
-use boa_gc::{Finalize, Gc, Trace};
+use boa_heap::Trace;
 use boa_string::JsString;
 use thin_vec::ThinVec;
 
@@ -41,7 +42,6 @@ bitflags::bitflags! {
         const THIS_VALUE_CACHED = 0b0000_1000;
     }
 }
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CallFrameLocation {
     pub function_name: JsString,
@@ -50,10 +50,10 @@ pub struct CallFrameLocation {
 }
 
 /// A `CallFrame` holds the state of a function call.
-#[derive(Debug, Finalize, Trace)]
+#[derive(Debug, Trace)]
 pub struct CallFrame {
     /// The code this frame runs. Lent by the callee for the frame of an ordinary function.
-    pub(crate) code_block: Lent<Gc<CodeBlock>>,
+    pub(crate) code_block: Lent<HeapBox<CodeBlock>>,
     pub(crate) pc: u32,
     /// The frame pointer, points to the start of this frame's data in the stack
     /// (i.e., the `this` value position).
@@ -65,18 +65,18 @@ pub struct CallFrame {
     pub(crate) rp: u32,
 
     // Iterators and their `[[Done]]` flags that must be closed when an abrupt completion is thrown.
-    pub(crate) iterators: ThinVec<IteratorRecord>,
+    pub(crate) iterators: ThinVec<StoredIteratorRecord>,
 
     // The stack of bindings being updated.
     // SAFETY: Nothing in `BindingLocator` requires tracing, so this is safe.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) binding_stack: ThinVec<BindingLocator>,
 
     /// How many iterations a loop has done.
     pub(crate) loop_iteration_count: u64,
 
     /// `[[ScriptOrModule]]`
-    pub(crate) active_runnable: Lent<Option<ActiveRunnable>>,
+    pub(crate) active_runnable: Lent<Option<HeapActiveRunnable>>,
 
     /// \[\[Environment\]\]
     pub(crate) environments: Lent<EnvironmentStack>,
@@ -85,9 +85,21 @@ pub struct CallFrame {
     pub(crate) realm: Lent<Realm>,
 
     // SAFETY: Nothing in `CallFrameFlags` requires tracing, so this is safe.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) flags: CallFrameFlags,
+
+    /// Caller destination register for register-range calls (`0` = discard, `u32::MAX` = legacy
+    /// value-stack return convention).
+    #[boa_heap(ignore)]
+    pub(crate) ret_dst: u32,
+
+    /// Per-function [`FeedbackVector`](super::feedback::FeedbackVector) cell, if allocated.
+    pub(crate) feedback: HeapOptCell,
 }
+
+const _: () = {
+    assert!(size_of::<Lent<HeapBox<CodeBlock>>>() == 16);
+};
 
 impl Clone for CallFrame {
     /// A frame whose handles are all its own, lent ones counted.
@@ -106,6 +118,8 @@ impl Clone for CallFrame {
             environments: self.environments.duplicate(),
             realm: self.realm.duplicate(),
             flags: self.flags,
+            ret_dst: self.ret_dst,
+            feedback: self.feedback.clone(),
         }
     }
 }
@@ -115,7 +129,7 @@ impl CallFrame {
     /// Retrieves the [`CodeBlock`] of this call frame.
     #[inline]
     #[must_use]
-    pub fn code_block(&self) -> &Gc<CodeBlock> {
+    pub fn code_block(&self) -> &HeapBox<CodeBlock> {
         &self.code_block
     }
 
@@ -128,7 +142,9 @@ impl CallFrame {
         CallFrameLocation {
             function_name: source_info.function_name().clone(),
             path: source_info.map().path().clone(),
-            position: source_info.map().find(self.pc),
+            // `self.pc` points past the currently executing instruction, so offset by -1
+            // to stay inside its half-open `[start, end)` source map range.
+            position: source_info.map().find(self.pc.saturating_sub(1)),
         }
     }
 }
@@ -136,6 +152,10 @@ impl CallFrame {
 /// ---- `CallFrame` creation methods ----
 impl CallFrame {
     pub(crate) const FUNCTION_PROLOGUE: u32 = 2;
+    /// Sentinel `ret_dst` indicating that a register-range call discards its return value.
+    pub(crate) const DISCARD_RET: u32 = 0;
+    /// Sentinel `ret_dst` indicating legacy value-stack return convention.
+    pub(crate) const LEGACY_STACK_RET: u32 = u32::MAX;
     pub(crate) const UNDEFINED_REGISTER_INDEX: usize = 0;
     pub(crate) const PROMISE_CAPABILITY_PROMISE_REGISTER_INDEX: usize = 1;
     pub(crate) const PROMISE_CAPABILITY_RESOLVE_REGISTER_INDEX: usize = 2;
@@ -164,14 +184,14 @@ impl CallFrame {
 
     /// Creates a new `CallFrame` with the provided `CodeBlock`.
     pub(crate) fn new(
-        code_block: Gc<CodeBlock>,
+        code_block: HeapBox<CodeBlock>,
         active_runnable: Option<ActiveRunnable>,
         environments: EnvironmentStack,
         realm: Realm,
     ) -> Self {
         Self::with_handles(
             Lent::owned(code_block),
-            Lent::owned(active_runnable),
+            Lent::owned(active_runnable.map(|r| r.to_heap())),
             Lent::owned(environments),
             Lent::owned(realm),
         )
@@ -179,8 +199,8 @@ impl CallFrame {
 
     /// Creates a new `CallFrame` from handles that may be lent by the callee.
     pub(crate) fn with_handles(
-        code_block: Lent<Gc<CodeBlock>>,
-        active_runnable: Lent<Option<ActiveRunnable>>,
+        code_block: Lent<HeapBox<CodeBlock>>,
+        active_runnable: Lent<Option<HeapActiveRunnable>>,
         environments: Lent<EnvironmentStack>,
         realm: Lent<Realm>,
     ) -> Self {
@@ -198,6 +218,8 @@ impl CallFrame {
             environments,
             realm,
             flags: CallFrameFlags::empty(),
+            ret_dst: Self::LEGACY_STACK_RET,
+            feedback: HeapOptCell::none(),
         }
     }
 
@@ -225,6 +247,15 @@ impl CallFrame {
     /// Updates a `CallFrame`'s `flags` field with the value provided.
     pub(crate) fn with_flags(mut self, flags: CallFrameFlags) -> Self {
         self.flags = flags;
+        self
+    }
+
+    /// Attaches a `FeedbackVector` cell to this `CallFrame`.
+    #[allow(dead_code)]
+    pub(crate) fn with_feedback(self, feedback: Option<boa_heap::CellPtr>) -> Self {
+        if let Some(cell) = feedback {
+            self.feedback.set(cell);
+        }
         self
     }
 

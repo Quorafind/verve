@@ -1,0 +1,94 @@
+//! GC-managed T2 optimizing JIT code cell ([`OptCode`]) and deoptimization metadata (JIT v2 J7-1).
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
+use core::cell::Cell;
+
+use boa_heap::{CellPtr, RawValue, Trace, Visitor, managed_payload_ref, raw_value_slot_ref};
+use boa_masm::exec::ExecRegion;
+use boa_mir::lower::DeoptLayout;
+use boa_mir::{Dependency, FrameState};
+
+/// Compiled T2 SSA machine code cell managed by `boa_heap`.
+///
+/// Constant heap references (`Shape`, `Holder`, `ValidityCell`, `Function`) live in a heap-owned
+/// `Box<[Cell<RawValue>]>` traced by moving GC so `JitContext::const_pool` stays at a fixed
+/// address while every entry is updated in place on relocation.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(crate) struct OptCode {
+    pub(crate) region: ExecRegion,
+    pub(crate) const_pool: Box<[Cell<RawValue>]>,
+    pub(crate) deopt_layouts: Box<[DeoptLayout]>,
+    pub(crate) frame_states: Box<[FrameState]>,
+    pub(crate) register_count: u32,
+    pub(crate) max_arg_count: u32,
+    pub(crate) uses_this: bool,
+    pub(crate) uses_env_chain: bool,
+    pub(crate) is_pure_read_only: bool,
+    pub(crate) env_stack_idx: Option<u32>,
+    pub(crate) global_env_len: Option<usize>,
+    pub(crate) osr_pc: Option<u32>,
+    pub(crate) invalidated: Box<Cell<u8>>,
+    pub(crate) stress_hits: Cell<u32>,
+    pub(crate) dependencies: Box<[Dependency]>,
+}
+
+impl Trace for OptCode {
+    fn trace(&self, visitor: &mut Visitor) {
+        for slot in &self.const_pool {
+            visitor.visit_raw_value_slot(raw_value_slot_ref(slot));
+        }
+    }
+}
+
+impl OptCode {
+    /// Raw entry pointer to offset `0` of the compiled machine code.
+    #[inline]
+    #[must_use]
+    pub(crate) fn entry_ptr(&self) -> *const u8 {
+        self.region.as_ptr()
+    }
+
+    /// Stable pointer to `const_pool[0]` (or null when empty) for `JitContext::const_pool`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn const_pool_ptr(&self) -> usize {
+        if self.const_pool.is_empty() {
+            0
+        } else {
+            self.const_pool.as_ptr() as usize
+        }
+    }
+
+    /// Stable pointer to the invalidation byte for `JitContext::code_invalidated`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn invalidated_ptr(&self) -> usize {
+        core::ptr::from_ref(self.invalidated.as_ref()) as usize
+    }
+
+    /// Returns `true` if this T2 code cell has been invalidated.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.invalidated.get() != 0
+    }
+
+    /// Marks this T2 code cell as invalidated so future entries and lazy checks deoptimize.
+    #[inline]
+    pub(crate) fn invalidate(&self) {
+        self.invalidated.set(1);
+    }
+
+    /// Borrows a live `ManagedCell<OptCode>` payload reference.
+    ///
+    /// # Safety
+    /// Caller guarantees `cell` is a live, non-forwarded `ManagedCell<OptCode>`.
+    #[inline]
+    #[must_use]
+    pub(crate) unsafe fn from_cell<'a>(cell: CellPtr) -> &'a Self {
+        // SAFETY: Caller upholds live `ManagedCell<OptCode>` invariant.
+        unsafe { managed_payload_ref::<Self>(cell) }
+    }
+}

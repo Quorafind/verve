@@ -95,7 +95,7 @@ pub fn construct_html_element(
     };
     if let Some(id) = upgrading {
         let object = wrap(context, id).as_object().expect("a node's object");
-        object.set_prototype(Some(prototype));
+        object.set_prototype_in(Some(prototype), context.heap_mut());
         return Ok(object.into());
     }
     let doc = super::frames::window_document(context);
@@ -104,7 +104,8 @@ pub fn construct_html_element(
         dom.set_owner(id, doc);
         id
     });
-    let object = verve::dom_events::host_target(prototype, super::node::host_id_of(id));
+    let host = super::node::host_id_of(id);
+    let object = verve::dom_events::host_target_in(prototype, host, context.heap_mut());
     super::node::adopt(context, id, &object);
     shared(context).borrow_mut().custom.nodes.insert(id);
     Ok(object.into())

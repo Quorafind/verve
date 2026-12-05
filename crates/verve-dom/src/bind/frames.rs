@@ -187,8 +187,8 @@ fn install_frame_window(context: &mut Context, proxy: &JsObject, doc: NodeId) ->
 }
 
 /// The document a frame's window is of, kept by its getters.
-#[derive(Clone, boa_engine::Trace, boa_engine::Finalize)]
-struct Shown(#[unsafe_ignore_trace] NodeId);
+#[derive(Clone, boa_heap::Trace)]
+struct Shown(#[boa_heap(ignore)] NodeId);
 
 type ShownFn = fn(&JsValue, &[JsValue], &Shown, &mut Context) -> JsResult<JsValue>;
 

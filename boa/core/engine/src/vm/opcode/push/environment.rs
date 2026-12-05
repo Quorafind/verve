@@ -2,9 +2,9 @@ use crate::{
     Context, JsExpect, JsResult,
     builtins::function::OrdinaryFunction,
     environments::PrivateEnvironment,
+    heap::HeapBox,
     vm::opcode::{IndexOperand, Operation, RegisterOperand},
 };
-use boa_gc::Gc;
 use thin_vec::ThinVec;
 
 /// `PushScope` implements the Opcode Operation for `Opcode::PushScope`
@@ -22,7 +22,7 @@ impl PushScope {
         let global = frame.realm.environment();
         frame
             .environments
-            .push_lexical(scope.num_bindings_non_local(), global);
+            .push_lexical(scope.num_bindings_non_local(), global, &mut context.heap);
     }
 }
 
@@ -44,7 +44,11 @@ impl PushObjectEnvironment {
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
         let object = context.vm.get_register(value.into()).clone();
         let object = object.to_object(context)?;
-        context.vm.frame_mut().environments.push_object(object);
+        context
+            .vm
+            .frame_mut()
+            .environments
+            .push_object(object, &mut context.heap);
         Ok(())
     }
 }
@@ -80,8 +84,10 @@ impl PushPrivateEnvironment {
             names.push(name);
         }
 
-        let ptr: *const _ = class.as_ref();
-        let environment = Gc::new(PrivateEnvironment::new(ptr.cast::<()>() as usize, names));
+        let environment = HeapBox::new_in(
+            PrivateEnvironment::new(class.identity_hash() as usize, names),
+            &mut context.heap,
+        );
 
         class
             .downcast_mut::<OrdinaryFunction>()

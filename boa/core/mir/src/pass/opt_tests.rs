@@ -1,0 +1,841 @@
+//! Unit tests for LICM, integer range analysis, escape analysis/SRA, write-barrier
+//! elimination, intra-block load forwarding/DSE, and full O-4 pipeline integration.
+
+use crate::pass::{
+    IntRange, escape_and_forward, licm, range_analysis, run_default_pipeline_checked,
+};
+use crate::{
+    BitOp, BlockId, CallTarget, ConstVal, FieldKind, FrameState, FsValue, Func, FuncBuilder,
+    FunctionRef, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op, Repr, Terminator, TypeSet, ValueId,
+    verify,
+};
+
+fn empty_fs(function: u32, bytecode_offset: u32) -> FrameState {
+    FrameState {
+        function: FunctionRef::new(function),
+        bytecode_offset,
+        outer: None,
+        this: FsValue::Undefined,
+        args: Vec::new(),
+        registers: Vec::new(),
+        context: FsValue::Undefined,
+        after_call: None,
+    }
+}
+
+fn count_ops(func: &Func, pred: impl Fn(&Op) -> bool) -> usize {
+    func.blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| pred(&func.insts[iid].op))
+        .count()
+}
+
+fn count_ops_in(func: &Func, bid: BlockId, pred: impl Fn(&Op) -> bool) -> usize {
+    func.blocks[bid]
+        .insts
+        .iter()
+        .filter(|&&iid| pred(&func.insts[iid].op))
+        .count()
+}
+
+fn jump(b: &mut FuncBuilder, target: BlockId, args: Vec<ValueId>) {
+    b.terminate(Terminator::Jump { target, args });
+}
+
+fn branch(
+    b: &mut FuncBuilder,
+    cond: ValueId,
+    then_target: BlockId,
+    then_args: Vec<ValueId>,
+    else_target: BlockId,
+    else_args: Vec<ValueId>,
+) {
+    b.terminate(Terminator::Branch {
+        cond,
+        then_target,
+        then_args,
+        else_target,
+        else_args,
+    });
+}
+
+#[test]
+fn licm_hoists_pure_ops_alias_safe_loads_and_dominating_guards() {
+    let mut b = FuncBuilder::new();
+    let (header, body, cond_bb, latch, exit) = (
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+    );
+    let (obj, p_n, p_val) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+        b.emit_val(Op::Param(2), None),
+    );
+    let fs_entry = b.create_frame_state(FrameState {
+        args: vec![
+            FsValue::Value(obj),
+            FsValue::Value(p_n),
+            FsValue::Value(p_val),
+        ],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardInt32(p_n), Some(fs_entry));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let two = b.emit_val(Op::Const(ConstVal::Int32(2)), None);
+    jump(&mut b, header, vec![zero, zero]);
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let acc = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cont = b.emit_val(Op::CmpI32(IntCmp::Lt, i, n), None);
+    branch(&mut b, cont, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    let fs_loop = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(i), FsValue::Value(acc)],
+        ..empty_fs(0, 12)
+    });
+    // Dominating guards + alias-safe Fixed[0] load + pure chain -> must hoist to entry.
+    b.emit_void(Op::GuardShape(obj, HeapRef::new(3)), Some(fs_loop));
+    let inv_load = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 0, Repr::Tagged), None);
+    b.emit_void(Op::GuardInt32(inv_load), Some(fs_loop));
+    let inv_i = b.emit_val(Op::UnboxInt32(inv_load), None);
+    let inv_mul = b.emit_val(Op::MulI32(inv_i, two, OnOverflow::Wrap), None);
+    // Conflicting Fixed[8] load (written below) -> must NOT hoist.
+    let alias_load = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 8, Repr::Tagged), None);
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 8, p_val, false), None);
+    let is_even = b.emit_val(Op::CmpI32(IntCmp::Eq, i, zero), None);
+    branch(&mut b, is_even, cond_bb, vec![], latch, vec![acc]);
+
+    // Non-dominating branch guard -> must NOT hoist.
+    b.switch_to_block(cond_bb);
+    b.emit_void(Op::GuardInt32(p_val), Some(fs_loop));
+    let cond_acc = b.emit_val(Op::AddI32(acc, inv_mul, OnOverflow::Wrap), None);
+    jump(&mut b, latch, vec![cond_acc]);
+
+    let next_acc = b.add_block_param(latch, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(latch);
+    let alias_i = b.emit_val(Op::UnboxInt32(alias_load), None);
+    let next_sum = b.emit_val(Op::AddI32(next_acc, alias_i, OnOverflow::Wrap), None);
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Wrap), None);
+    jump(&mut b, header, vec![next_i, next_sum]);
+
+    b.switch_to_block(exit);
+    let out = b.emit_val(Op::BoxInt32(acc), None);
+    b.terminate(Terminator::Return(out));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    let entry = func.entry;
+
+    let stats = licm(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert!(stats.simplified >= 5);
+    assert_eq!(
+        count_ops_in(&func, entry, |op| matches!(op, Op::GuardShape(_, _))),
+        1
+    );
+    assert_eq!(
+        count_ops_in(&func, entry, |op| matches!(
+            op,
+            Op::LoadField(_, FieldKind::Fixed, 0, _)
+        )),
+        1
+    );
+    assert_eq!(
+        count_ops_in(&func, entry, |op| matches!(op, Op::MulI32(_, _, _))),
+        1
+    );
+    // Hoisted GuardShape must carry `fs_entry`, not `fs_loop`.
+    let hoisted_shape_fs = func.blocks[entry]
+        .insts
+        .iter()
+        .find_map(|&iid| {
+            matches!(func.insts[iid].op, Op::GuardShape(_, _)).then(|| func.insts[iid].fs)
+        })
+        .flatten();
+    assert_eq!(hoisted_shape_fs, Some(fs_entry));
+    // Conflicting Fixed[8] load stays in body; non-dominating guard stays in cond_bb.
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(
+            op,
+            Op::LoadField(_, FieldKind::Fixed, 8, _)
+        )),
+        1
+    );
+    assert_eq!(
+        count_ops_in(&func, cond_bb, |op| matches!(op, Op::GuardInt32(_))),
+        1
+    );
+}
+
+#[test]
+fn licm_creates_preheader_forwarding_block_params_for_multi_entry_loop() {
+    let mut b = FuncBuilder::new();
+    let (left, right, header, body, exit) = (
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+    );
+    let p_flag = b.emit_val(Op::Param(0), None);
+    let p_n = b.emit_val(Op::Param(1), None);
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p_flag), FsValue::Value(p_n)],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardInt32(p_n), Some(fs));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let ten = b.emit_val(Op::Const(ConstVal::Int32(10)), None);
+    let is_zero = b.emit_val(Op::CmpI32(IntCmp::Eq, n, zero), None);
+    branch(&mut b, is_zero, left, vec![], right, vec![]);
+
+    b.switch_to_block(left);
+    jump(&mut b, header, vec![zero, one]);
+
+    b.switch_to_block(right);
+    jump(&mut b, header, vec![one, ten]);
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let acc = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cont = b.emit_val(Op::CmpI32(IntCmp::Lt, i, n), None);
+    branch(&mut b, cont, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    // Pure invariant inside loop with two outside predecessors -> forces preheader creation.
+    let inv = b.emit_val(Op::MulI32(n, ten, OnOverflow::Wrap), None);
+    let next_acc = b.emit_val(Op::AddI32(acc, inv, OnOverflow::Wrap), None);
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Wrap), None);
+    jump(&mut b, header, vec![next_i, next_acc]);
+
+    b.switch_to_block(exit);
+    let out = b.emit_val(Op::BoxInt32(acc), None);
+    b.terminate(Terminator::Return(out));
+
+    let mut func = b.finish();
+    let blocks_before = func.blocks.len();
+    assert_eq!(verify(&func), Ok(()));
+
+    let stats = licm(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(stats.simplified, 1);
+    assert_eq!(func.blocks.len(), blocks_before + 1);
+    let preheader = BlockId::new(u32::try_from(blocks_before).unwrap());
+    assert_eq!(func.blocks[preheader].params.len(), 2);
+    assert_eq!(
+        count_ops_in(&func, preheader, |op| matches!(op, Op::MulI32(_, _, _))),
+        1
+    );
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(op, Op::MulI32(_, _, _))),
+        0
+    );
+}
+
+#[test]
+fn licm_nested_loops_hoist_inner_to_outer() {
+    let mut b = FuncBuilder::new();
+    let (outer_hdr, inner_hdr, inner_body, outer_latch, exit) = (
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+    );
+    let p_n = b.emit_val(Op::Param(0), None);
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p_n)],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardInt32(p_n), Some(fs));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let seven = b.emit_val(Op::Const(ConstVal::Int32(7)), None);
+    jump(&mut b, outer_hdr, vec![zero, zero]);
+
+    let i = b.add_block_param(outer_hdr, Repr::Int32, TypeSet::INT32);
+    let sum = b.add_block_param(outer_hdr, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(outer_hdr);
+    let outer_cond = b.emit_val(Op::CmpI32(IntCmp::Lt, i, n), None);
+    branch(&mut b, outer_cond, inner_hdr, vec![zero, sum], exit, vec![]);
+
+    let j = b.add_block_param(inner_hdr, Repr::Int32, TypeSet::INT32);
+    let inner_sum = b.add_block_param(inner_hdr, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(inner_hdr);
+    let inner_cond = b.emit_val(Op::CmpI32(IntCmp::Lt, j, n), None);
+    branch(&mut b, inner_cond, inner_body, vec![], outer_latch, vec![]);
+
+    b.switch_to_block(inner_body);
+    // `n * 7` is invariant to both loops -> hoists inner -> outer preheader (entry)!
+    // `i + 7` is invariant only to inner loop -> hoists to inner preheader!
+    let both_inv = b.emit_val(Op::MulI32(n, seven, OnOverflow::Wrap), None);
+    let inner_inv = b.emit_val(Op::AddI32(i, seven, OnOverflow::Wrap), None);
+    let step = b.emit_val(Op::AddI32(both_inv, inner_inv, OnOverflow::Wrap), None);
+    let next_sum = b.emit_val(Op::AddI32(inner_sum, step, OnOverflow::Wrap), None);
+    let next_j = b.emit_val(Op::AddI32(j, one, OnOverflow::Wrap), None);
+    jump(&mut b, inner_hdr, vec![next_j, next_sum]);
+
+    b.switch_to_block(outer_latch);
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Wrap), None);
+    jump(&mut b, outer_hdr, vec![next_i, inner_sum]);
+
+    b.switch_to_block(exit);
+    let out = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(out));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    let entry = func.entry;
+
+    let stats = licm(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert!(stats.simplified >= 3);
+    assert_eq!(
+        count_ops_in(&func, entry, |op| matches!(op, Op::MulI32(_, _, _))),
+        1
+    );
+    assert_eq!(
+        count_ops_in(&func, inner_body, |op| matches!(op, Op::MulI32(_, _, _))),
+        0
+    );
+    // Only `next_sum` and `next_j` remain as AddI32 inside `inner_body`.
+    assert_eq!(
+        count_ops_in(&func, inner_body, |op| matches!(op, Op::AddI32(_, _, _))),
+        2
+    );
+}
+
+#[test]
+fn int_range_arithmetic_and_bounds_helpers() {
+    let a = IntRange::new(0, 100);
+    let b = IntRange::new(-50, 200);
+    assert_eq!(a.join(b), IntRange::new(-50, 200));
+    assert_eq!(a.intersect(b), IntRange::new(0, 100));
+    assert_eq!(a.add(b), IntRange::new(-50, 300));
+    assert_eq!(a.sub(b), IntRange::new(-200, 150));
+    assert_eq!(a.mul(b), IntRange::new(-5_000, 20_000));
+    assert!(a.mul(b).fits_i32());
+
+    let big = IntRange::new(100_000, 100_000);
+    assert!(!big.mul(big).fits_i32());
+    assert!(IntRange::const_val(i32::MAX).fits_i32());
+    assert!(
+        !IntRange::const_val(i32::MAX)
+            .add(IntRange::const_val(1))
+            .fits_i32()
+    );
+    assert!(IntRange::NON_NEG_I32.fits_i32());
+    assert!(IntRange::new(5, 3).is_empty());
+    assert!(!IntRange::new(5, 3).fits_i32());
+}
+
+#[test]
+fn range_eliminates_loop_bounds_and_safe_overflow_while_preserving_risky_ops() {
+    let mut b = FuncBuilder::new();
+    let (header, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+    let arr = b.emit_val(Op::Param(0), None);
+    let big_p = b.emit_val(Op::Param(1), None);
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(arr), FsValue::Value(big_p)],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardInt32(big_p), Some(fs));
+    let big = b.emit_val(Op::UnboxInt32(big_p), None);
+    let len = b.emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let mask63 = b.emit_val(Op::Const(ConstVal::Int32(63)), None);
+    // `small` in [0, 63]: add/sub/mul with [0, 63] cannot overflow i32.
+    let small = b.emit_val(Op::BitOpI32(BitOp::And, big, mask63), None);
+    let safe_add = b.emit_val(Op::AddI32(small, mask63, OnOverflow::Deopt), Some(fs));
+    let safe_sub = b.emit_val(Op::SubI32(safe_add, small, OnOverflow::Deopt), Some(fs));
+    let safe_mul = b.emit_val(Op::MulI32(safe_sub, mask63, OnOverflow::Deopt), Some(fs));
+    // `big + big` can overflow i32 -> MUST stay Deopt.
+    let risky_add = b.emit_val(Op::AddI32(big, big, OnOverflow::Deopt), Some(fs));
+    let init_sum = b.emit_val(Op::AddI32(safe_mul, risky_add, OnOverflow::Wrap), None);
+    jump(&mut b, header, vec![zero, init_sum]);
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let sum = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, i, len), None);
+    branch(&mut b, cond, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    // 0 <= i < len -> GuardBounds eliminated; i + 1 <= len <= i32::MAX -> Wrap!
+    b.emit_void(Op::GuardBounds(i, len), Some(fs));
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Deopt), Some(fs));
+    let next_sum = b.emit_val(Op::AddI32(sum, i, OnOverflow::Wrap), None);
+    jump(&mut b, header, vec![next_i, next_sum]);
+
+    b.switch_to_block(exit);
+    let out = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(out));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+
+    let stats = range_analysis(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(stats.eliminated, 1);
+    assert_eq!(stats.simplified, 4);
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::GuardBounds(_, _))),
+        0
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(
+            op,
+            Op::AddI32(_, _, OnOverflow::Deopt)
+                | Op::SubI32(_, _, OnOverflow::Deopt)
+                | Op::MulI32(_, _, OnOverflow::Deopt)
+        )),
+        1
+    );
+}
+
+#[test]
+fn range_branch_narrowing_isolates_then_and_else_subtrees() {
+    let mut b = FuncBuilder::new();
+    let (then_bb, else_bb, merge_bb) = (b.create_block(), b.create_block(), b.create_block());
+    let p = b.emit_val(Op::Param(0), None);
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p)],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardInt32(p), Some(fs));
+    let x = b.emit_val(Op::UnboxInt32(p), None);
+    let c100 = b.emit_val(Op::Const(ConstVal::Int32(100)), None);
+    let c1 = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, x, c100), None);
+    branch(&mut b, cond, then_bb, vec![], else_bb, vec![]);
+
+    // In then_bb: x <= 99 -> x + 1 cannot overflow, downgraded to Wrap.
+    b.switch_to_block(then_bb);
+    let t_inc = b.emit_val(Op::AddI32(x, c1, OnOverflow::Deopt), Some(fs));
+    jump(&mut b, merge_bb, vec![t_inc]);
+
+    // In else_bb: x >= 100 -> x + 1 may overflow at i32::MAX, MUST stay Deopt.
+    b.switch_to_block(else_bb);
+    let e_inc = b.emit_val(Op::AddI32(x, c1, OnOverflow::Deopt), Some(fs));
+    jump(&mut b, merge_bb, vec![e_inc]);
+
+    let res = b.add_block_param(merge_bb, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(merge_bb);
+    let out = b.emit_val(Op::BoxInt32(res), None);
+    b.terminate(Terminator::Return(out));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+
+    let stats = range_analysis(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(stats.simplified, 1);
+    assert_eq!(
+        count_ops_in(&func, then_bb, |op| matches!(
+            op,
+            Op::AddI32(_, _, OnOverflow::Wrap)
+        )),
+        1
+    );
+    assert_eq!(
+        count_ops_in(&func, else_bb, |op| matches!(
+            op,
+            Op::AddI32(_, _, OnOverflow::Deopt)
+        )),
+        1
+    );
+}
+
+#[test]
+fn range_ushr_and_string_length_eliminate_overflow_and_bounds() {
+    let mut b = FuncBuilder::new();
+    let (p_str, p_x) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+    );
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p_str), FsValue::Value(p_x)],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardString(p_str), Some(fs));
+    b.emit_void(Op::GuardInt32(p_x), Some(fs));
+    let x = b.emit_val(Op::UnboxInt32(p_x), None);
+    let slen = b.emit_val(Op::Intrinsic(IntrinsicOp::StringLength(p_str)), None);
+    let shift24 = b.emit_val(Op::Const(ConstVal::Int32(24)), None);
+    let byte_val = b.emit_val(Op::BitOpI32(BitOp::Ushr, x, shift24), None);
+    // byte_val in [0, 255] -> byte_val * byte_val in [0, 65025] -> safe Wrap!
+    let sq = b.emit_val(Op::MulI32(byte_val, byte_val, OnOverflow::Deopt), Some(fs));
+    let then_bb = b.create_block();
+    let else_bb = b.create_block();
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, byte_val, slen), None);
+    branch(&mut b, cond, then_bb, vec![], else_bb, vec![]);
+
+    b.switch_to_block(then_bb);
+    // byte_val >= 0 (from Ushr 24) and byte_val < slen (from branch) -> GuardBounds eliminated!
+    b.emit_void(Op::GuardBounds(byte_val, slen), Some(fs));
+    let out_t = b.emit_val(Op::BoxInt32(sq), None);
+    b.terminate(Terminator::Return(out_t));
+
+    b.switch_to_block(else_bb);
+    let out_e = b.emit_val(Op::BoxInt32(slen), None);
+    b.terminate(Terminator::Return(out_e));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+
+    let stats = range_analysis(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(stats.simplified, 1);
+    assert_eq!(stats.eliminated, 1);
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::GuardBounds(_, _))),
+        0
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::MulI32(_, _, OnOverflow::Wrap))),
+        1
+    );
+}
+
+#[test]
+fn escape_sra_eliminates_non_escaping_object_and_materializes_deopt_snapshots() {
+    let mut b = FuncBuilder::new();
+    let (p0, p1) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+    );
+    let fs_alloc = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p0), FsValue::Value(p1)],
+        ..empty_fs(0, 0)
+    });
+    let obj = b.emit_val(Op::Allocate(HeapRef::new(11), 4), Some(fs_alloc));
+    let fs_with_obj = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(obj)],
+        ..empty_fs(0, 8)
+    });
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 8, p0, true), None);
+    // First deopt point sees { off 8: p0, off 16: Undefined }.
+    b.emit_void(Op::GuardInt32(p0), Some(fs_with_obj));
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 16, p1, true), None);
+    b.emit_void(Op::GuardShape(obj, HeapRef::new(11)), Some(fs_with_obj));
+    // Second deopt point shares `fs_with_obj` originally, sees { off 8: p0, off 16: p1 }.
+    b.emit_void(Op::GuardInt32(p1), Some(fs_with_obj));
+
+    let lx = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 8, Repr::Tagged), None);
+    let ly = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 16, Repr::Tagged), None);
+    let ux = b.emit_val(Op::UnboxInt32(lx), None);
+    let uy = b.emit_val(Op::UnboxInt32(ly), None);
+    let sum = b.emit_val(Op::AddI32(ux, uy, OnOverflow::Wrap), None);
+    let out = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(out));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+
+    let stats = escape_and_forward(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert!(stats.eliminated >= 6);
+    assert_eq!(count_ops(&func, |op| matches!(op, Op::Allocate(_, _))), 0);
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::StoreField(_, _, _, _, _))),
+        0
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::LoadField(_, _, _, _))),
+        0
+    );
+    assert_eq!(count_ops(&func, |op| matches!(op, Op::GuardShape(_, _))), 0);
+    assert_eq!(func.allocations.len(), 2);
+
+    // Check the two GuardInt32 instructions received distinct Materialize snapshots.
+    let guard_allocs: Vec<_> = func.blocks[func.entry]
+        .insts
+        .iter()
+        .filter(|&&iid| matches!(func.insts[iid].op, Op::GuardInt32(_)))
+        .map(|&iid| {
+            let fid = func.insts[iid].fs.unwrap();
+            match func.frame_states[fid].registers[0] {
+                FsValue::Materialize(aid) => aid,
+                other => panic!("expected Materialize, got {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(guard_allocs.len(), 2);
+    assert_ne!(guard_allocs[0], guard_allocs[1]);
+    assert_eq!(
+        func.allocations[guard_allocs[0]].fields[1],
+        FsValue::Undefined
+    );
+    assert!(matches!(
+        func.allocations[guard_allocs[1]].fields[1],
+        FsValue::Value(_)
+    ));
+}
+
+#[test]
+fn escape_preserves_escaping_allocs_and_removes_young_write_barriers() {
+    let mut b = FuncBuilder::new();
+    let (p0, p1) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+    );
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p0), FsValue::Value(p1)],
+        ..empty_fs(0, 0)
+    });
+    // Escapes via Return: Allocate stays, pre-GC StoreField loses write barrier, post-GC keeps it.
+    let obj1 = b.emit_val(Op::Allocate(HeapRef::new(1), 4), Some(fs));
+    b.emit_void(Op::StoreField(obj1, FieldKind::Fixed, 8, p0, true), None);
+    let _call = b.emit_val(
+        Op::CallJs(CallTarget::Known(HeapRef::new(2)), p1, vec![obj1]),
+        Some(fs),
+    );
+    b.emit_void(Op::StoreField(obj1, FieldKind::Fixed, 16, p1, true), None);
+    b.terminate(Terminator::Return(obj1));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+
+    let stats = escape_and_forward(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(stats.simplified, 1);
+    assert_eq!(count_ops(&func, |op| matches!(op, Op::Allocate(_, _))), 1);
+    assert_eq!(
+        count_ops(&func, |op| matches!(
+            op,
+            Op::StoreField(_, FieldKind::Fixed, 8, _, false)
+        )),
+        1
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(
+            op,
+            Op::StoreField(_, FieldKind::Fixed, 16, _, true)
+        )),
+        1
+    );
+}
+
+#[test]
+fn escape_keeps_alloc_escaping_to_field_self_store_and_loop_backedge_store() {
+    let mut b = FuncBuilder::new();
+    let (header, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+    let (host, p_n) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+    );
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(host), FsValue::Value(p_n)],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardInt32(p_n), Some(fs));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+
+    // 1. Escapes into another object's field -> kept.
+    let field_esc = b.emit_val(Op::Allocate(HeapRef::new(1), 2), Some(fs));
+    b.emit_void(
+        Op::StoreField(host, FieldKind::Fixed, 8, field_esc, false),
+        None,
+    );
+
+    // 2. Self-referential store `self_obj[8] = self_obj` -> kept (prevents VirtualObject cycle).
+    let self_obj = b.emit_val(Op::Allocate(HeapRef::new(2), 2), Some(fs));
+    b.emit_void(
+        Op::StoreField(self_obj, FieldKind::Fixed, 8, self_obj, false),
+        None,
+    );
+
+    // 3. Allocated outside loop, mutated inside loop body -> kept conservatively.
+    let loop_obj = b.emit_val(Op::Allocate(HeapRef::new(3), 2), Some(fs));
+    b.emit_void(
+        Op::StoreField(loop_obj, FieldKind::Fixed, 8, p_n, false),
+        None,
+    );
+    jump(&mut b, header, vec![zero]);
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, i, n), None);
+    branch(&mut b, cond, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    let bi = b.emit_val(Op::BoxInt32(i), None);
+    b.emit_void(
+        Op::StoreField(loop_obj, FieldKind::Fixed, 8, bi, false),
+        None,
+    );
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Wrap), None);
+    jump(&mut b, header, vec![next_i]);
+
+    b.switch_to_block(exit);
+    let loaded = b.emit_val(
+        Op::LoadField(loop_obj, FieldKind::Fixed, 8, Repr::Tagged),
+        None,
+    );
+    b.terminate(Terminator::Return(loaded));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+
+    let _ = escape_and_forward(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(count_ops(&func, |op| matches!(op, Op::Allocate(_, _))), 3);
+}
+
+#[test]
+fn forward_and_dse_respects_alias_and_deopt_barriers() {
+    let mut b = FuncBuilder::new();
+    let (o1, o2, v1, v2) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+        b.emit_val(Op::Param(2), None),
+        b.emit_val(Op::Param(3), None),
+    );
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(o1), FsValue::Value(v1)],
+        ..empty_fs(0, 0)
+    });
+    // 1. Store -> Load forwarding + subsequent overwrite kills dead first store!
+    b.emit_void(Op::StoreField(o1, FieldKind::Fixed, 0, v1, false), None);
+    let fwd = b.emit_val(Op::LoadField(o1, FieldKind::Fixed, 0, Repr::Tagged), None);
+    b.emit_void(Op::StoreField(o1, FieldKind::Fixed, 0, v2, false), None);
+
+    // 2. Aliasing write on `o2[0]` blocks forwarding `o1[0]`.
+    b.emit_void(Op::StoreField(o2, FieldKind::Fixed, 0, v1, false), None);
+    let reloaded = b.emit_val(Op::LoadField(o1, FieldKind::Fixed, 0, Repr::Tagged), None);
+
+    // 3. Guard (`can_deopt`) between two stores to `o1[8]` blocks DSE.
+    b.emit_void(Op::StoreField(o1, FieldKind::Fixed, 8, fwd, false), None);
+    b.emit_void(Op::GuardInt32(reloaded), Some(fs));
+    b.emit_void(Op::StoreField(o1, FieldKind::Fixed, 8, v2, false), None);
+    b.terminate(Terminator::Return(reloaded));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+
+    let stats = escape_and_forward(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(stats.eliminated, 2);
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::LoadField(_, _, _, _))),
+        1
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::StoreField(_, _, _, _, _))),
+        4
+    );
+}
+
+#[test]
+fn default_pipeline_combines_licm_range_escape_gvn_and_dce_idempotently() {
+    let mut b = FuncBuilder::new();
+    let (header, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+    let (arr, cfg_obj) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+    );
+    let fs_entry = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(arr), FsValue::Value(cfg_obj)],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardObject(arr), Some(fs_entry));
+    let len = b.emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    jump(&mut b, header, vec![zero, zero]);
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let sum = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, i, len), None);
+    branch(&mut b, cond, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    let fs_loop = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(i), FsValue::Value(sum)],
+        ..empty_fs(0, 20)
+    });
+    // Loop-invariant shape guard + fixed field load (offset 24, disjoint from tmp's 8/16).
+    b.emit_void(Op::GuardShape(cfg_obj, HeapRef::new(9)), Some(fs_loop));
+    let factor_t = b.emit_val(
+        Op::LoadField(cfg_obj, FieldKind::Fixed, 24, Repr::Tagged),
+        None,
+    );
+    b.emit_void(Op::GuardInt32(factor_t), Some(fs_loop));
+    // Redundant bounds check & safe i+1 overflow check.
+    b.emit_void(Op::GuardBounds(i, len), Some(fs_loop));
+    // Non-escaping temporary object inside loop body.
+    let tmp = b.emit_val(Op::Allocate(HeapRef::new(4), 3), Some(fs_loop));
+    let boxed_i = b.emit_val(Op::BoxInt32(i), None);
+    b.emit_void(
+        Op::StoreField(tmp, FieldKind::Fixed, 8, boxed_i, true),
+        None,
+    );
+    b.emit_void(
+        Op::StoreField(tmp, FieldKind::Fixed, 16, factor_t, true),
+        None,
+    );
+    b.emit_void(Op::GuardShape(tmp, HeapRef::new(4)), Some(fs_loop));
+    let lx = b.emit_val(Op::LoadField(tmp, FieldKind::Fixed, 8, Repr::Tagged), None);
+    let ly = b.emit_val(Op::LoadField(tmp, FieldKind::Fixed, 16, Repr::Tagged), None);
+    let ux = b.emit_val(Op::UnboxInt32(lx), None);
+    let uy = b.emit_val(Op::UnboxInt32(ly), None);
+    let term = b.emit_val(Op::AddI32(ux, uy, OnOverflow::Wrap), None);
+    let next_sum = b.emit_val(Op::AddI32(sum, term, OnOverflow::Wrap), None);
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Deopt), Some(fs_loop));
+    jump(&mut b, header, vec![next_i, next_sum]);
+
+    b.switch_to_block(exit);
+    let out = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(out));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    let entry = func.entry;
+
+    let stats = run_default_pipeline_checked(&mut func).expect("pipeline must preserve valid MIR");
+    assert_eq!(verify(&func), Ok(()));
+    assert!(stats.licm.simplified >= 3);
+    assert!(stats.range.eliminated >= 1 && stats.range.simplified >= 1);
+    assert!(stats.escape.eliminated >= 5);
+    assert_eq!(count_ops(&func, |op| matches!(op, Op::Allocate(_, _))), 0);
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::GuardBounds(_, _))),
+        0
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(
+            op,
+            Op::AddI32(_, _, OnOverflow::Deopt)
+        )),
+        0
+    );
+    assert_eq!(
+        count_ops_in(&func, entry, |op| matches!(
+            op,
+            Op::LoadField(_, FieldKind::Fixed, 24, _)
+        )),
+        1
+    );
+
+    // Second pass folds newly exposed UnboxInt32(BoxInt32) and hoists UnboxInt32(factor_t);
+    // third pass reaches a strict fixpoint.
+    let _second = run_default_pipeline_checked(&mut func).expect("second run must stay valid");
+    let third = run_default_pipeline_checked(&mut func).expect("third run must stay valid");
+    assert_eq!(third.total_eliminated(), 0);
+    assert_eq!(third.total_simplified(), 0);
+}

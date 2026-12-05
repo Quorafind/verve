@@ -1,6 +1,6 @@
 mod options;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use fixed_decimal::{CompactDecimal, Decimal, SignedRoundingMode, UnsignedRoundingMode};
 use icu_locale::Locale;
 use icu_plurals::{
@@ -28,10 +28,9 @@ use super::{
     number_format::{DigitFormatOptions, Extrema, NotationKind},
     options::{IntlOptions, coerce_options_to_object},
 };
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 // SAFETY: `PluralRules` doesn't contain any traceable data.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub(crate) struct PluralRules {
     locale: Locale,
     native: PluralRulesWithRanges<NativePluralRules>,
@@ -47,8 +46,8 @@ impl Service for PluralRules {
 }
 
 impl IntrinsicObject for PluralRules {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(
                 Self::supported_locales_of,
                 js_string!("supportedLocalesOf"),
@@ -150,8 +149,8 @@ impl BuiltInConstructor for PluralRules {
         .map_err(|e| JsNativeError::typ().with_message(e.to_string()))?;
 
         // 12. Return pluralRules.
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             proto,
             Self {
                 locale,
@@ -160,6 +159,7 @@ impl BuiltInConstructor for PluralRules {
                 notation,
                 format_options,
             },
+            &mut context.heap,
         )
         .into())
     }
@@ -447,7 +447,6 @@ impl PluralRules {
         Ok(options.build().into())
     }
 }
-
 #[derive(Debug)]
 #[allow(unused)] // Will be used when we implement `selectRange`
 struct ResolvedPlural {

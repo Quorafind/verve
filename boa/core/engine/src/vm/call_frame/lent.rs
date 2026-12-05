@@ -7,7 +7,7 @@ use std::{
     ptr,
 };
 
-use boa_gc::{Finalize, Trace, Tracer};
+use boa_heap::{Trace, Visitor};
 
 /// A `T` that is either the frame's own, or lent to it by something that outlives the frame.
 ///
@@ -125,35 +125,9 @@ impl<T: Trace + fmt::Debug> fmt::Debug for Lent<T> {
     }
 }
 
-impl<T: Trace> Finalize for Lent<T> {
-    fn finalize(&self) {
-        if self.owned {
-            self.value.finalize();
-        }
-    }
-}
-
-// SAFETY: it traces what it holds, owned or lent (a lent one is reachable from its owner, so
-// marking it again is harmless), and takes part in the counts of roots only when it counted.
-unsafe impl<T: Trace> Trace for Lent<T> {
+impl<T: Trace> Trace for Lent<T> {
     #[inline]
-    unsafe fn trace(&self, tracer: &mut Tracer) {
-        // SAFETY: as `T::trace`.
-        unsafe { self.value.trace(tracer) };
-    }
-
-    #[inline]
-    unsafe fn trace_non_roots(&self) {
-        if self.owned {
-            // SAFETY: as `T::trace_non_roots`.
-            unsafe { self.value.trace_non_roots() };
-        }
-    }
-
-    #[inline]
-    fn run_finalizer(&self) {
-        if self.owned {
-            self.value.run_finalizer();
-        }
+    fn trace(&self, visitor: &mut Visitor) {
+        self.value.trace(visitor);
     }
 }

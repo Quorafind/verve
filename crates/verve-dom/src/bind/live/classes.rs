@@ -51,7 +51,7 @@ pub(in crate::bind) fn install(context: &mut Context) -> JsResult<()> {
     iterates_with(&node_list, &values, context)?;
     // A `FileList` is an array still, with `item` on top.
     let (_, file_list) = webidl_class(context, class("FileList", None, LIST_METHODS, &[]))?;
-    file_list.set_prototype(Some(array.clone()));
+    file_list.set_prototype_in(Some(array.clone()), context.heap_mut());
     let (_, html_collection) = webidl_class(
         context,
         class("HTMLCollection", None, COLLECTION_METHODS, LENGTH),

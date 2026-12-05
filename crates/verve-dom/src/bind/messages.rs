@@ -8,7 +8,9 @@
 //! than `*` is checked when the message arrives, against the origin the window has then: a
 //! message meant for another origin is dropped, and the console names both origins.
 
-use boa_engine::{Context, Finalize, JsObject, JsResult, JsValue, Trace};
+use boa_engine::heap::{HeapObj, HeapVal};
+use boa_engine::{Context, JsResult, JsValue};
+use boa_heap::Trace;
 use verve::WorldId;
 use verve::native::{arg, closure, get, text_of};
 
@@ -54,14 +56,14 @@ pub(super) fn post_across(
 
 /// What is posted, on its way: the copy of the message, who posted it, and the origin it is for
 /// (`None` for any).
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct Posted {
-    data: JsValue,
+    data: HeapVal,
     origin: String,
-    source: JsValue,
-    ports: Vec<JsObject>,
+    source: HeapVal,
+    ports: Vec<HeapObj>,
     wanted: Option<String>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     from: NodeId,
 }
 
@@ -81,10 +83,10 @@ fn post(context: &mut Context, target: WorldId, sender: WorldId, args: &[JsValue
     verve::in_world(context, target, |context| {
         let (data, ports) = verve::messaging::window_message(&message, &transfer, context)?;
         let posted = Posted {
-            data,
+            data: HeapVal::from_js_value(data),
             origin,
-            source,
-            ports,
+            source: HeapVal::from_js_value(source),
+            ports: ports.into_iter().map(HeapObj::from).collect(),
             wanted,
             from,
         };
@@ -166,10 +168,10 @@ fn deliver(
     }
     verve::messaging::fire_window_message(
         context,
-        posted.data.clone(),
+        posted.data.to_js_value(),
         &posted.origin,
-        posted.source.clone(),
-        posted.ports.clone(),
+        posted.source.to_js_value(),
+        posted.ports.iter().map(HeapObj::to_js_object).collect(),
     )?;
     Ok(JsValue::undefined())
 }

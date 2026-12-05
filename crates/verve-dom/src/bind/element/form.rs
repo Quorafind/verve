@@ -80,11 +80,12 @@ fn queue_select(this: &JsValue, context: &mut Context) -> JsResult<()> {
         context,
         "",
         0,
-        |_, _, field: &JsValue, cx| {
-            crate::bind::events::fire_event(cx, field, "Event", "select", &[], true)?;
+        |_, _, field: &boa_engine::heap::HeapVal, cx| {
+            let field = field.to_js_value();
+            crate::bind::events::fire_event(cx, &field, "Event", "select", &[], true)?;
             Ok(JsValue::undefined())
         },
-        this.clone(),
+        boa_engine::heap::HeapVal::from_js_value(this.clone()),
     );
     let timer = native::global(context, "setTimeout")?;
     verve::call(

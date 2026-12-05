@@ -170,7 +170,22 @@ pub trait HostHooks {
     ///
     /// [ihdr]: https://tc39.es/ecma262/#sec-initializehostdefinedrealm
     fn create_global_object(&self, intrinsics: &Intrinsics) -> JsObject {
-        JsObject::with_object_proto(intrinsics)
+        crate::object::with_fallback_heap(|heap| {
+            JsObject::with_object_proto_in(intrinsics.constructors().object().prototype(), heap)
+        })
+    }
+
+    /// Creates the global object of a new [`Context`] from the initial intrinsics in `heap`.
+    ///
+    /// Equivalent to step 7 of [`InitializeHostDefinedRealm ( )`][ihdr].
+    ///
+    /// [ihdr]: https://tc39.es/ecma262/#sec-initializehostdefinedrealm
+    fn create_global_object_in(
+        &self,
+        intrinsics: &Intrinsics,
+        heap: &mut boa_heap::Heap,
+    ) -> JsObject {
+        JsObject::with_object_proto_in(intrinsics.constructors().object().prototype(), heap)
     }
 
     /// Creates the global `this` of a new [`Context`] from the initial intrinsics.
@@ -180,6 +195,19 @@ pub trait HostHooks {
     /// [ihdr]: https://tc39.es/ecma262/#sec-initializehostdefinedrealm
     fn create_global_this(&self, _intrinsics: &Intrinsics) -> Option<JsObject> {
         None
+    }
+
+    /// Creates the global `this` of a new [`Context`] from the initial intrinsics in `heap`.
+    ///
+    /// Equivalent to step 8 of [`InitializeHostDefinedRealm ( )`][ihdr].
+    ///
+    /// [ihdr]: https://tc39.es/ecma262/#sec-initializehostdefinedrealm
+    fn create_global_this_in(
+        &self,
+        intrinsics: &Intrinsics,
+        _heap: &mut boa_heap::Heap,
+    ) -> Option<JsObject> {
+        self.create_global_this(intrinsics)
     }
 
     /// Gets the current UTC time of the host, in milliseconds since epoch.
@@ -229,4 +257,12 @@ pub trait HostHooks {
 #[derive(Debug, Clone, Copy)]
 pub struct DefaultHooks;
 
-impl HostHooks for DefaultHooks {}
+impl HostHooks for DefaultHooks {
+    fn create_global_object_in(
+        &self,
+        intrinsics: &Intrinsics,
+        heap: &mut boa_heap::Heap,
+    ) -> JsObject {
+        JsObject::with_object_proto_in(intrinsics.constructors().object().prototype(), heap)
+    }
+}

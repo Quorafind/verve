@@ -2,10 +2,11 @@ use crate::{
     Context, JsData, JsExpect, JsResult, JsValue,
     bytecompiler::ToJsString,
     environments::DeclarativeEnvironment,
+    heap::HeapBox,
     object::{
         JsObject,
         internal_methods::{
-            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
             ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
             ordinary_set, ordinary_try_get,
         },
@@ -13,13 +14,12 @@ use crate::{
     property::{DescriptorKind, PropertyDescriptor, PropertyKey},
 };
 use boa_ast::{function::FormalParameterList, operations::bound_names, scope::Scope};
-use boa_gc::{Finalize, Gc, Trace};
+use boa_heap::Trace;
 use boa_interner::Interner;
 use rustc_hash::FxHashMap;
 use thin_vec::{ThinVec, thin_vec};
-
-#[derive(Debug, Copy, Clone, Trace, Finalize, JsData)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Copy, Clone, Trace, JsData)]
+#[boa_heap(empty)]
 pub(crate) struct UnmappedArguments;
 
 impl UnmappedArguments {
@@ -41,10 +41,12 @@ impl UnmappedArguments {
         // 3. Set obj.[[ParameterMap]] to undefined.
         // skipped because the `Arguments` enum ensures ordinary argument objects don't have a `[[ParameterMap]]`
         let obj = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .unmapped_arguments()
-            .create(
+            .create_in(
                 Self,
                 vec![
                     // 4. Perform DefinePropertyOrThrow(obj, "length", PropertyDescriptor { [[Value]]: 𝔽(len),
@@ -60,6 +62,7 @@ impl UnmappedArguments {
                     throw_type_error.clone().into(), // get
                     throw_type_error.into(),         // set
                 ],
+                &mut context.heap,
             );
 
         // 5. Let index be 0.
@@ -69,7 +72,7 @@ impl UnmappedArguments {
         //    c. Set index to index + 1.
         obj.borrow_mut()
             .properties_mut()
-            .override_indexed_properties(arguments_list.iter().cloned().collect());
+            .override_indexed_properties_in(arguments_list, &mut context.heap);
 
         // 9. Return obj.
         obj
@@ -79,11 +82,11 @@ impl UnmappedArguments {
 /// `MappedArguments` represents an Arguments exotic object.
 ///
 /// This struct stores all the data to access mapped function parameters in their environment.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct MappedArguments {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     binding_indices: Vec<Option<u32>>,
-    environment: Gc<DeclarativeEnvironment>,
+    environment: HeapBox<DeclarativeEnvironment>,
 }
 
 impl JsData for MappedArguments {
@@ -95,7 +98,7 @@ impl JsData for MappedArguments {
             __get__: arguments_exotic_get,
             __set__: arguments_exotic_set,
             __delete__: arguments_exotic_delete,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         &METHODS
@@ -137,7 +140,7 @@ impl MappedArguments {
     /// [spec]: https://tc39.es/ecma262/#sec-makeargsetter
     pub(crate) fn set(&self, index: u32, value: &JsValue) {
         if let Some(binding_index) = self.binding_indices.get(index as usize).copied().flatten() {
-            self.environment.set(binding_index, value.clone());
+            DeclarativeEnvironment::set(&self.environment, binding_index, value.clone());
         }
     }
 }
@@ -215,8 +218,9 @@ impl MappedArguments {
         func: &JsObject,
         binding_indices: &[Option<u32>],
         arguments_list: &[JsValue],
-        env: &Gc<DeclarativeEnvironment>,
-        context: &Context,
+        env: &HeapBox<DeclarativeEnvironment>,
+        realm: &crate::realm::Realm,
+        heap: &mut boa_heap::Heap,
     ) -> JsObject {
         // 1. Assert: formals does not contain a rest parameter, any binding patterns, or any initializers.
         // It may contain duplicate identifiers.
@@ -238,10 +242,10 @@ impl MappedArguments {
         };
 
         // %Array.prototype.values%
-        let values_function = context.intrinsics().objects().array_prototype_values();
+        let values_function = realm.intrinsics().objects().array_prototype_values();
 
         // 11. Set obj.[[ParameterMap]] to map.
-        let obj = context.intrinsics().templates().mapped_arguments().create(
+        let obj = realm.intrinsics().templates().mapped_arguments().create_in(
             map,
             vec![
                 // 16. Perform ! DefinePropertyOrThrow(obj, "length", PropertyDescriptor { [[Value]]: 𝔽(len),
@@ -255,6 +259,7 @@ impl MappedArguments {
                 // [[Value]]: func, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true }).
                 func.clone().into(),
             ],
+            heap,
         );
 
         // 14. Let index be 0.
@@ -266,7 +271,7 @@ impl MappedArguments {
         //     in the environment are initialized.
         obj.borrow_mut()
             .properties_mut()
-            .override_indexed_properties(arguments_list.iter().cloned().collect());
+            .override_indexed_properties_in(arguments_list, heap);
 
         // 22. Return obj.
         obj

@@ -1,21 +1,24 @@
 //! A Rust API wrapper for Boa's `ArrayBuffer` Builtin ECMAScript Object
+#[doc(inline)]
+pub use crate::builtins::array_buffer::AlignedVec;
+use crate::object::{Ref, RefMut};
 use crate::{
     Context, JsResult, JsValue,
     builtins::array_buffer::ArrayBuffer,
     context::intrinsics::StandardConstructors,
     error::JsNativeError,
-    object::{JsObject, internal_methods::get_prototype_from_constructor},
+    object::{
+        JsObject,
+        cell::{cell_array_buffer_data, cell_array_buffer_data_mut, cell_array_buffer_ref},
+        internal_methods::get_prototype_from_constructor,
+    },
     value::TryFromJs,
 };
-use boa_gc::{Finalize, GcRef, GcRefMut, Trace};
+use boa_jit_abi::ARRAY_BUFFER_FLAG_EXTERNAL;
 use std::ops::Deref;
 
-#[doc(inline)]
-pub use crate::builtins::array_buffer::AlignedVec;
-
 /// `JsArrayBuffer` provides a wrapper for Boa's implementation of the ECMAScript `ArrayBuffer` object
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone)]
 pub struct JsArrayBuffer {
     inner: JsObject<ArrayBuffer>,
 }
@@ -123,13 +126,53 @@ impl JsArrayBuffer {
 
         // 3. Set obj.[[ArrayBufferData]] to block.
         // 4. Set obj.[[ArrayBufferByteLength]] to byteLength.
-        let obj = JsObject::new(
-            context.root_shape(),
+        let obj = JsObject::new_in(
+            &context.root_shape,
             prototype,
             ArrayBuffer::from_data(block, JsValue::undefined()),
+            &mut context.heap,
         );
 
         Ok(Self { inner: obj })
+    }
+
+    /// Creates a fixed-length `ArrayBuffer` backed directly by externally owned memory without
+    /// copying.
+    ///
+    /// # Safety
+    /// If `byte_length > 0`, `ptr` must be non-null and point to a readable and writable region of
+    /// at least `byte_length` bytes that stays valid until the `ArrayBuffer` is garbage collected
+    /// or detached. Deallocation remains the caller's responsibility.
+    pub unsafe fn from_external(
+        ptr: *mut u8,
+        byte_length: usize,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let constructor = context
+            .intrinsics()
+            .constructors()
+            .array_buffer()
+            .constructor()
+            .into();
+        let prototype = get_prototype_from_constructor(
+            &constructor,
+            StandardConstructors::array_buffer,
+            context,
+        )?;
+        // SAFETY: invariants are upheld by the caller of `from_external`.
+        let buffer = unsafe { ArrayBuffer::from_external(ptr, byte_length, JsValue::undefined()) };
+        let obj = JsObject::new_in(&context.root_shape, prototype, buffer, &mut context.heap);
+        Ok(Self { inner: obj })
+    }
+
+    /// Whether the buffer's memory is the host's, made by [`JsArrayBuffer::from_external`] and
+    /// not detached since. Such memory belongs to whoever made it, so a host refuses to move it
+    /// elsewhere (Node marks Node-API external buffers untransferable).
+    #[inline]
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        (cell_array_buffer_ref(self.inner.cell_ptr()).ab_flags.get() & ARRAY_BUFFER_FLAG_EXTERNAL)
+            != 0
     }
 
     /// Set a maximum length for the underlying array buffer.
@@ -182,7 +225,9 @@ impl JsArrayBuffer {
     #[inline]
     #[must_use]
     pub fn byte_length(&self) -> usize {
-        self.inner.borrow().data().len()
+        cell_array_buffer_ref(self.inner.cell_ptr())
+            .byte_length
+            .get()
     }
 
     /// Take the inner `ArrayBuffer`'s `array_buffer_data` field and replace it with `None`
@@ -253,8 +298,8 @@ impl JsArrayBuffer {
     /// ```
     #[inline]
     #[must_use]
-    pub fn data(&self) -> Option<GcRef<'_, [u8]>> {
-        GcRef::try_map(self.inner.borrow(), |o| o.data().bytes())
+    pub fn data(&self) -> Option<Ref<'_, [u8]>> {
+        cell_array_buffer_data(self.inner.cell_ptr())
     }
 
     /// Copies the contents of this [`JsArrayBuffer`] into a new [`Vec<u8>`].
@@ -315,8 +360,8 @@ impl JsArrayBuffer {
     /// ```
     #[inline]
     #[must_use]
-    pub fn data_mut(&self) -> Option<GcRefMut<'_, [u8]>> {
-        GcRefMut::try_map(self.inner.borrow_mut(), |o| o.data_mut().bytes_mut())
+    pub fn data_mut(&self) -> Option<RefMut<'_, [u8]>> {
+        cell_array_buffer_data_mut(self.inner.cell_ptr())
     }
 }
 
@@ -354,7 +399,6 @@ impl TryFromJs for JsArrayBuffer {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

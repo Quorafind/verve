@@ -56,20 +56,12 @@ impl ByteCompiler<'_> {
                                     let key = self.register_allocator.alloc();
                                     self.compile_expr(node, &key);
                                     if rest_exits {
-                                        self.bytecode.emit_get_property_by_value_push(
-                                            dst.variable(),
-                                            key.variable(),
-                                            object.variable(),
-                                            object.variable(),
+                                        self.emit_get_property_by_value_push(
+                                            &dst, &key, object, object,
                                         );
                                         excluded_keys_registers.push(key);
                                     } else {
-                                        self.bytecode.emit_get_property_by_value(
-                                            dst.variable(),
-                                            key.variable(),
-                                            object.variable(),
-                                            object.variable(),
-                                        );
+                                        self.emit_get_property_by_value(&dst, &key, object, object);
                                         self.register_allocator.dealloc(key);
                                     }
                                 }
@@ -165,19 +157,13 @@ impl ByteCompiler<'_> {
                                         }
                                         PropertyName::Computed(_) => {
                                             if rest_exits {
-                                                compiler.bytecode.emit_get_property_by_value_push(
-                                                    dst.variable(),
-                                                    key.variable(),
-                                                    object.variable(),
-                                                    object.variable(),
+                                                compiler.emit_get_property_by_value_push(
+                                                    &dst, &key, object, object,
                                                 );
                                                 excluded_keys_registers.push(key);
                                             } else {
-                                                compiler.bytecode.emit_get_property_by_value(
-                                                    dst.variable(),
-                                                    key.variable(),
-                                                    object.variable(),
-                                                    object.variable(),
+                                                compiler.emit_get_property_by_value(
+                                                    &dst, &key, object, object,
                                                 );
                                                 compiler.register_allocator.dealloc(key);
                                             }
@@ -209,12 +195,7 @@ impl ByteCompiler<'_> {
                                 PropertyName::Computed(node) => {
                                     let key = self.register_allocator.alloc();
                                     self.compile_expr(node, &key);
-                                    self.bytecode.emit_get_property_by_value(
-                                        dst.variable(),
-                                        key.variable(),
-                                        object.variable(),
-                                        object.variable(),
-                                    );
+                                    self.emit_get_property_by_value(&dst, &key, object, object);
                                     self.register_allocator.dealloc(key);
                                 }
                             }

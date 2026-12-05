@@ -191,8 +191,9 @@ impl Runtime {
     /// `SecurityError` is thrown at once (a `file:` document gets an `error` event instead);
     /// one that does is handed to `source`, which answers later: the worker's thread starts then,
     /// with the messages posted meanwhile waiting for it, or the `Worker` gets an `error` event
-    /// when the script did not come, or never starts when the page terminated it first. A module
-    /// worker at such an address throws `ERR_NOT_SUPPORTED`. `None` takes the hook away.
+    /// when the script did not come, or never starts when the page terminated it first. Module
+    /// workers (`{ type: 'module' }`) resolve relative static and dynamic imports against the
+    /// worker's URL and fetch same-origin dependencies through `source`. `None` takes the hook away.
     pub fn set_worker_host(&mut self, host: Option<WorkerHost>) {
         *shared(&self.context).worker_host.borrow_mut() = host;
     }
@@ -256,5 +257,87 @@ impl Runtime {
     /// host answers with `document.baseURI`. See [`ImportBase`].
     pub fn set_import_base(&mut self, base: Option<ImportBase>) {
         shared(&self.context).esm.set_import_base(base);
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        crate::addon::shutdown(&mut self.context);
+    }
+}
+
+/// `VERVE_JIT=0` switches the JIT off, `VERVE_JIT_THRESHOLD=<n>` sets its compile threshold, and
+/// `VERVE_JIT_BACKGROUND=0` compiles inline. Boa's `BOA_JIT*` and `BOA_TIER` variables apply first.
+#[cfg(feature = "jit")]
+pub(crate) fn jit_from_env(context: &mut Context) {
+    apply_verve_jit_env(context.jit_options_mut(), |key| std::env::var(key).ok());
+}
+
+#[cfg(feature = "jit")]
+fn apply_verve_jit_env<F>(options: &mut boa_engine::vm::JitOptions, lookup: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(value) = lookup("VERVE_JIT") {
+        let enabled = !matches!(value.trim(), "0" | "off" | "false" | "no");
+        options.enabled = enabled;
+        if !enabled {
+            options.tier = boa_engine::vm::TierMode::T0;
+        } else if options.tier == boa_engine::vm::TierMode::T0 {
+            options.tier = boa_engine::vm::TierMode::Default;
+        }
+    }
+    if let Some(threshold) =
+        lookup("VERVE_JIT_THRESHOLD").and_then(|value| value.trim().parse().ok())
+    {
+        options.threshold = threshold;
+    }
+    if let Some(value) = lookup("VERVE_JIT_BACKGROUND") {
+        options.background = !matches!(value.trim(), "0" | "off" | "false" | "no");
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+mod tests {
+    use boa_engine::vm::{JitOptions, TierMode};
+
+    use super::apply_verve_jit_env;
+
+    #[test]
+    fn verve_jit_zero_disables_jit_and_sets_t0() {
+        let mut options = JitOptions::default();
+        apply_verve_jit_env(&mut options, |key| match key {
+            "VERVE_JIT" => Some("0".to_string()),
+            _ => None,
+        });
+        assert!(!options.enabled);
+        assert_eq!(options.tier, TierMode::T0);
+    }
+
+    #[test]
+    fn verve_jit_overrides_threshold_background_and_reenables_from_t0() {
+        let mut options = JitOptions::default();
+        options.apply_tier(TierMode::T0);
+        apply_verve_jit_env(&mut options, |key| match key {
+            "VERVE_JIT" => Some("1".to_string()),
+            "VERVE_JIT_THRESHOLD" => Some("64".to_string()),
+            "VERVE_JIT_BACKGROUND" => Some("0".to_string()),
+            _ => None,
+        });
+        assert!(options.enabled);
+        assert_eq!(options.tier, TierMode::Default);
+        assert_eq!(options.threshold, 64);
+        assert!(!options.background);
+    }
+
+    #[test]
+    fn verve_jit_unset_preserves_boa_tier_mode() {
+        let mut options = JitOptions::default();
+        options.apply_tier(TierMode::T1Eager);
+        apply_verve_jit_env(&mut options, |_| None);
+        assert!(options.enabled);
+        assert_eq!(options.tier, TierMode::T1Eager);
+        assert_eq!(options.threshold, 0);
+        assert!(!options.background);
     }
 }

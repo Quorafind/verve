@@ -1,6 +1,9 @@
 use crate::{
     Context, JsResult,
-    vm::opcode::{Address, Operation, RegisterOperand},
+    vm::{
+        feedback::{FeedbackVector, record_compare_feedback},
+        opcode::{Address, IndexOperand, Operation, RegisterOperand},
+    },
 };
 use thin_vec::ThinVec;
 
@@ -24,6 +27,52 @@ impl Operation for Jump {
     const COST: u8 = 1;
 }
 
+/// `JumpLoop` implements the Opcode Operation for `Opcode::JumpLoop`.
+///
+/// Operation:
+///  - Loop back-edge jump combining loop-iteration-limit enforcement, tiering budget deduction,
+///    and periodic GC/interrupt safepoint polling.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpLoop;
+
+impl JumpLoop {
+    #[inline(always)]
+    pub(crate) fn operation(address: Address, context: &mut Context) -> JsResult<()> {
+        let target = u32::from(address);
+        let max = context.vm.runtime_limits.loop_iteration_limit();
+        let frame = context.vm.frame_mut();
+        let prev = frame.loop_iteration_count;
+        if prev > max {
+            return Err(crate::error::RuntimeLimitError::LoopIteration.into());
+        }
+        frame.loop_iteration_count = prev.wrapping_add(1);
+        let back_dist = frame.pc.saturating_sub(target).max(1) as i32;
+        frame.pc = target;
+
+        if let Some(fb) = frame.feedback.get() {
+            if FeedbackVector::deduct_budget(fb, back_dist) {
+                FeedbackVector::increment_ticks(fb);
+                FeedbackVector::reset_budget(fb, crate::vm::interp::INITIAL_TIERING_BUDGET);
+                context.tiering_safepoint()?;
+            }
+        } else {
+            let remaining = context.vm.tiering_budget.get() - back_dist;
+            if remaining <= 0 {
+                context.tiering_safepoint()?;
+            } else {
+                context.vm.tiering_budget.set(remaining);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Operation for JumpLoop {
+    const NAME: &'static str = "JumpLoop";
+    const INSTRUCTION: &'static str = "INST - JumpLoop";
+    const COST: u8 = 2;
+}
+
 // `JumpIfTrue` implements the Opcode Operation for `Opcode::JumpIfTrue`
 ///
 /// Operation:
@@ -34,7 +83,7 @@ pub(crate) struct JumpIfTrue;
 impl JumpIfTrue {
     #[inline(always)]
     pub(crate) fn operation((address, value): (Address, RegisterOperand), context: &mut Context) {
-        let value = context.vm.get_register(value.into());
+        let value = context.vm.get_register_slot(value.into());
         if value.to_boolean() {
             context.vm.frame_mut().pc = u32::from(address);
         }
@@ -57,7 +106,7 @@ pub(crate) struct JumpIfFalse;
 impl JumpIfFalse {
     #[inline(always)]
     pub(crate) fn operation((address, value): (Address, RegisterOperand), context: &mut Context) {
-        let value = context.vm.get_register(value.into());
+        let value = context.vm.get_register_slot(value.into());
         if !value.to_boolean() {
             context.vm.frame_mut().pc = u32::from(address);
         }
@@ -80,7 +129,7 @@ pub(crate) struct JumpIfNotUndefined;
 impl JumpIfNotUndefined {
     #[inline(always)]
     pub(crate) fn operation((address, value): (Address, RegisterOperand), context: &mut Context) {
-        let value = context.vm.get_register(value.into());
+        let value = context.vm.get_register_slot(value.into());
         if !value.is_undefined() {
             context.vm.frame_mut().pc = u32::from(address);
         }
@@ -103,7 +152,7 @@ pub(crate) struct JumpIfNullOrUndefined;
 impl JumpIfNullOrUndefined {
     #[inline(always)]
     pub(crate) fn operation((address, value): (Address, RegisterOperand), context: &mut Context) {
-        let value = context.vm.get_register(value.into());
+        let value = context.vm.get_register_slot(value.into());
         if value.is_null_or_undefined() {
             context.vm.frame_mut().pc = u32::from(address);
         }
@@ -126,19 +175,22 @@ pub(crate) struct JumpIfNotLessThan;
 impl JumpIfNotLessThan {
     #[inline(always)]
     pub(crate) fn operation(
-        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        (address, lhs, rhs, slot): (Address, RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            let lhs_raw = context.vm.get_register_slot(lhs.into()).raw();
+            let rhs_raw = context.vm.get_register_slot(rhs.into()).raw();
+            record_compare_feedback(fb, u32::from(slot), lhs_raw, rhs_raw);
+        }
         let lhs = context.vm.get_register(lhs.into());
         let rhs = context.vm.get_register(rhs.into());
-        if let Some(result) = lhs.lt_fast(rhs) {
+        if let Some(result) = lhs.lt_fast(&rhs) {
             if !result {
                 context.vm.frame_mut().pc = u32::from(address);
             }
             return Ok(());
         }
-        let lhs = lhs.clone();
-        let rhs = rhs.clone();
         if !lhs.lt(&rhs, context)? {
             context.vm.frame_mut().pc = u32::from(address);
         }
@@ -162,19 +214,22 @@ pub(crate) struct JumpIfNotLessThanOrEqual;
 impl JumpIfNotLessThanOrEqual {
     #[inline(always)]
     pub(crate) fn operation(
-        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        (address, lhs, rhs, slot): (Address, RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            let lhs_raw = context.vm.get_register_slot(lhs.into()).raw();
+            let rhs_raw = context.vm.get_register_slot(rhs.into()).raw();
+            record_compare_feedback(fb, u32::from(slot), lhs_raw, rhs_raw);
+        }
         let lhs = context.vm.get_register(lhs.into());
         let rhs = context.vm.get_register(rhs.into());
-        if let Some(result) = lhs.le_fast(rhs) {
+        if let Some(result) = lhs.le_fast(&rhs) {
             if !result {
                 context.vm.frame_mut().pc = u32::from(address);
             }
             return Ok(());
         }
-        let lhs = lhs.clone();
-        let rhs = rhs.clone();
         if !lhs.le(&rhs, context)? {
             context.vm.frame_mut().pc = u32::from(address);
         }
@@ -198,19 +253,22 @@ pub(crate) struct JumpIfNotGreaterThan;
 impl JumpIfNotGreaterThan {
     #[inline(always)]
     pub(crate) fn operation(
-        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        (address, lhs, rhs, slot): (Address, RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            let lhs_raw = context.vm.get_register_slot(lhs.into()).raw();
+            let rhs_raw = context.vm.get_register_slot(rhs.into()).raw();
+            record_compare_feedback(fb, u32::from(slot), lhs_raw, rhs_raw);
+        }
         let lhs = context.vm.get_register(lhs.into());
         let rhs = context.vm.get_register(rhs.into());
-        if let Some(result) = lhs.gt_fast(rhs) {
+        if let Some(result) = lhs.gt_fast(&rhs) {
             if !result {
                 context.vm.frame_mut().pc = u32::from(address);
             }
             return Ok(());
         }
-        let lhs = lhs.clone();
-        let rhs = rhs.clone();
         if !lhs.gt(&rhs, context)? {
             context.vm.frame_mut().pc = u32::from(address);
         }
@@ -234,19 +292,22 @@ pub(crate) struct JumpIfNotGreaterThanOrEqual;
 impl JumpIfNotGreaterThanOrEqual {
     #[inline(always)]
     pub(crate) fn operation(
-        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        (address, lhs, rhs, slot): (Address, RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            let lhs_raw = context.vm.get_register_slot(lhs.into()).raw();
+            let rhs_raw = context.vm.get_register_slot(rhs.into()).raw();
+            record_compare_feedback(fb, u32::from(slot), lhs_raw, rhs_raw);
+        }
         let lhs = context.vm.get_register(lhs.into());
         let rhs = context.vm.get_register(rhs.into());
-        if let Some(result) = lhs.ge_fast(rhs) {
+        if let Some(result) = lhs.ge_fast(&rhs) {
             if !result {
                 context.vm.frame_mut().pc = u32::from(address);
             }
             return Ok(());
         }
-        let lhs = lhs.clone();
-        let rhs = rhs.clone();
         if !lhs.ge(&rhs, context)? {
             context.vm.frame_mut().pc = u32::from(address);
         }
@@ -273,8 +334,8 @@ impl JumpIfNotEqual {
         (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) {
-        let lhs = context.vm.get_register(lhs.into());
-        let rhs = context.vm.get_register(rhs.into());
+        let lhs = context.vm.get_register_slot(lhs.into());
+        let rhs = context.vm.get_register_slot(rhs.into());
         if lhs != rhs {
             context.vm.frame_mut().pc = u32::from(address);
         }
@@ -297,7 +358,7 @@ pub(crate) struct JumpTable;
 impl JumpTable {
     #[inline(always)]
     pub(crate) fn operation((index, addresses): (u32, ThinVec<Address>), context: &mut Context) {
-        let value = context.vm.get_register(index as usize);
+        let value = context.vm.get_register_slot(index as usize);
         let Some(offset) = value.as_i32().map(|i| i as usize) else {
             return;
         };

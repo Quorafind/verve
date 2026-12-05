@@ -1,0 +1,19 @@
+error: lifetime may not live long enough
+  --> tests/ui/local_escape_scope.rs:27:9
+   |
+26 |       let _escaped = heap.scope(|heap, scope| {
+   |                                        ------ return type of closure is Local<'2, Node>
+   |                                        |
+   |                                        has type `&boa_heap::Scope<'1>`
+27 | /         heap.alloc(
+28 | |             scope,
+29 | |             &SHAPE,
+30 | |             Node {
+...  |
+33 | |             },
+34 | |         )
+   | |_________^ returning this value requires that `'1` must outlive `'2`
+   |
+   = note: requirement occurs because of the type `Local<'_, Node>`, which makes the generic argument `'_` invariant
+   = note: the struct `Local<'s, T>` is invariant over the parameter `'s`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

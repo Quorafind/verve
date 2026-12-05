@@ -3,7 +3,7 @@
 
 use boa_engine::property::Attribute;
 use boa_engine::{JsObject, JsValue, js_string};
-use verve::dom_events::{self, host_target, host_target_beside, set_world_counterpart};
+use verve::dom_events::{self, host_target_beside_in, host_target_in, set_world_counterpart};
 use verve::{MAIN_WORLD, Runtime, WorldId};
 
 fn run(rt: &mut Runtime, world: WorldId, source: &str) -> String {
@@ -18,7 +18,6 @@ fn two() -> (Runtime, WorldId) {
     let world = rt.create_world().expect("a world");
     (rt, world)
 }
-
 #[test]
 fn a_world_has_built_ins_of_its_own() {
     let (mut rt, world) = two();
@@ -34,7 +33,6 @@ fn a_world_has_built_ins_of_its_own() {
     assert_eq!(run(&mut rt, world, "typeof marker"), "undefined");
     assert_eq!(run(&mut rt, world, "globalThis === global"), "true");
 }
-
 #[test]
 fn a_world_has_the_web_globals_over_one_event_loop() {
     let (mut rt, world) = two();
@@ -63,7 +61,6 @@ fn a_world_has_the_web_globals_over_one_event_loop() {
     let first = run(&mut rt, MAIN_WORLD, "typeof URL");
     assert_eq!(first, "function");
 }
-
 #[test]
 fn the_world_that_runs_is_the_one_of_the_function() {
     let (mut rt, world) = two();
@@ -108,8 +105,8 @@ fn node_in_both(rt: &mut Runtime, world: WorldId) {
         proto
     };
     let (first, second) = (proto(rt, MAIN_WORLD), proto(rt, world));
-    let main = host_target(first, 7);
-    let other = host_target_beside(second, 7, &main);
+    let main = host_target_in(first, 7, rt.context().heap_mut());
+    let other = host_target_beside_in(second, 7, &main, rt.context().heap_mut());
     for (world, node) in [(MAIN_WORLD, main), (world, other)] {
         let previous = rt.enter_world(world);
         rt.context()
@@ -118,7 +115,6 @@ fn node_in_both(rt: &mut Runtime, world: WorldId) {
         rt.enter_world(previous);
     }
 }
-
 #[test]
 fn the_listeners_of_a_node_in_two_worlds_are_heard_in_the_order_they_were_added() {
     let (mut rt, world) = two();
@@ -157,7 +153,6 @@ fn the_listeners_of_a_node_in_two_worlds_are_heard_in_the_order_they_were_added(
     );
     assert_eq!(run(&mut rt, world, "log.join()"), "isolated 1,isolated 2");
 }
-
 #[test]
 fn a_listener_gets_its_own_worlds_target_and_event() {
     let (mut rt, world) = two();
@@ -185,10 +180,9 @@ fn a_listener_gets_its_own_worlds_target_and_event() {
 }
 
 /// A value the collector can be seen to free.
-#[derive(boa_engine::Trace, boa_engine::Finalize, boa_engine::JsData)]
+#[derive(boa_heap::Trace, boa_engine::JsData)]
 #[allow(dead_code)]
-struct Probe(#[unsafe_ignore_trace] Freed);
-
+struct Probe(#[boa_heap(ignore)] Freed);
 struct Freed(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for Freed {
@@ -196,7 +190,6 @@ impl Drop for Freed {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
-
 #[test]
 fn a_dropped_runtime_frees_its_realms() {
     use std::sync::Arc;
@@ -215,7 +208,11 @@ fn a_dropped_runtime_frees_its_realms() {
                 "new Event('x'); new Headers(); new ReadableStream(); new MessageChannel(); 0",
             );
             let global = rt.world_global(id).expect("a global");
-            let probe = JsObject::from_proto_and_data(None, Probe(Freed(freed[at].clone())));
+            let probe = JsObject::from_proto_and_data_in(
+                None,
+                Probe(Freed(freed[at].clone())),
+                rt.context().heap_mut(),
+            );
             global
                 .set(
                     js_string!("probe"),
@@ -226,11 +223,9 @@ fn a_dropped_runtime_frees_its_realms() {
                 .expect("set");
         }
     }
-    boa_gc::force_collect();
     assert!(freed[0].load(Ordering::SeqCst), "the first realm is freed");
     assert!(freed[1].load(Ordering::SeqCst), "the second realm is freed");
 }
-
 #[test]
 fn what_an_event_carries_into_a_world_is_a_copy_of_that_world() {
     let (mut rt, world) = two();
@@ -249,7 +244,6 @@ fn what_an_event_carries_into_a_world_is_a_copy_of_that_world() {
     );
     assert_eq!(run(&mut rt, world, "got.join()"), "true,7,true");
 }
-
 #[test]
 fn the_class_of_a_mirrored_event_is_not_the_page_s_to_name() {
     let (mut rt, world) = two();
@@ -269,7 +263,6 @@ fn the_class_of_a_mirrored_event_is_not_the_page_s_to_name() {
     );
     assert_eq!(run(&mut rt, world, "got.join()"), "true,false");
 }
-
 #[test]
 fn a_target_of_the_listeners_own_world_is_heard_when_another_world_dispatches() {
     let (mut rt, world) = two();

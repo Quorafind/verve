@@ -55,7 +55,7 @@ impl ByteCompiler<'_> {
         self.register_allocator.dealloc(empty);
 
         self.iterator_close(self.is_async_generator());
-        self.bytecode.emit_jump(start);
+        self.bytecode.emit_jump_loop(start);
         self.patch_jump(exit);
     }
 

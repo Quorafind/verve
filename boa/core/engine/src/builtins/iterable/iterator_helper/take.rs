@@ -1,10 +1,10 @@
 use std::cell::Cell;
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     JsValue,
-    builtins::iterable::IteratorRecord,
+    builtins::iterable::{IteratorRecord, StoredIteratorRecord},
     native_function::{CoroutineBranch, CoroutineState, NativeCoroutine},
 };
 
@@ -13,14 +13,13 @@ use crate::{
 /// Takes `limit` values from the underlying iterator, and drops the rest.
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator.prototype.take
-#[derive(Trace, Finalize, Default)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Trace, Default)]
 pub(crate) enum Take {
     #[default]
     Completed,
     Yielding {
         remaining: Option<u64>,
-        iterated: IteratorRecord,
+        iterated: StoredIteratorRecord,
     },
 }
 
@@ -37,14 +36,13 @@ impl Take {
             // a. Let remaining be integerLimit.
             // b. Repeat,
             |completion, state, context| {
-                let st = state.take();
-
-                let (mut iterated, remaining) = match st {
+                let (mut iterated, remaining) = match state.take() {
                     Self::Completed => return CoroutineState::Break(Ok(())),
                     Self::Yielding {
                         remaining: None,
                         iterated,
                     } => {
+                        let iterated = iterated.into_rooted();
                         // vi. IfAbruptCloseIterator(completion, iterated).
                         iterated.if_abrupt_close_iterator(completion, context)?;
 
@@ -54,6 +52,7 @@ impl Take {
                         remaining: Some(remaining),
                         iterated,
                     } => {
+                        let iterated = iterated.into_rooted();
                         // vi. IfAbruptCloseIterator(completion, iterated).
                         iterated.if_abrupt_close_iterator(completion, context)?;
 
@@ -75,7 +74,7 @@ impl Take {
                     Some(value) => {
                         state.set(Self::Yielding {
                             remaining,
-                            iterated,
+                            iterated: iterated.into_stored(),
                         });
 
                         // v. Let completion be Completion(Yield(value)).
@@ -86,7 +85,7 @@ impl Take {
                 }
             },
             Cell::new(Self::Yielding {
-                iterated,
+                iterated: iterated.into_stored(),
                 remaining: limit,
             }),
         )

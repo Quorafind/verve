@@ -22,12 +22,11 @@
 //! origin (its `parent`, its `top`, a message's `source`); code of the window's origin is handed
 //! the window's global object itself.
 
-use boa_engine::object::{HostExotic, JsPrototype, WeakJsObject};
+use boa_engine::heap::{HeapObj, HeapRefCell, HeapWeakObj};
+use boa_engine::object::{HostExotic, JsPrototype};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
-use boa_engine::{
-    Context, Finalize, JsData, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue, Trace,
-};
-use boa_gc::GcRefCell;
+use boa_engine::{Context, JsData, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue};
+use boa_heap::Trace;
 use verve::native::{arg, closure, text_of};
 use verve::{MAIN_WORLD, WorldId};
 
@@ -67,32 +66,32 @@ pub(crate) enum Part {
 pub(crate) type CrossKey = (WorldId, Browsing, NodeId, &'static str, Part);
 
 /// A `WindowProxy`.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct ProxyData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     browsing: Browsing,
     /// The last window the frame showed: what the proxy stands for once the frame is discarded.
-    last: GcRefCell<Option<Last>>,
+    last: HeapRefCell<Option<Last>>,
     /// Whether the frame was discarded.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     discarded: std::cell::Cell<bool>,
 }
 
 /// A document a frame showed, and its window, if it was made.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct Last {
     window: Option<Held>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     doc: NodeId,
 }
 
 /// How a proxy keeps a window: weakly while its frame is there (the window of a document the
 /// frame went away from is collected when no code holds it), strongly once the frame is
 /// discarded (the proxy stands for that window for good).
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 enum Held {
-    Weak(WeakJsObject),
-    Strong(JsObject),
+    Weak(HeapWeakObj),
+    Strong(HeapObj),
 }
 
 impl Last {
@@ -100,27 +99,31 @@ impl Last {
     fn window(&self) -> Option<JsObject> {
         match self.window.as_ref()? {
             Held::Weak(window) => window.upgrade(),
-            Held::Strong(window) => Some(window.clone()),
+            Held::Strong(window) => Some(window.to_js_object()),
         }
     }
 }
 
 /// The `Location` of a browsing context, as code of another origin holds it: of the window its
 /// `WindowProxy` stands for.
-#[derive(Trace, Finalize, JsData)]
-struct LocationData(JsObject);
+#[derive(Trace, JsData)]
+struct LocationData(HeapObj);
 
 /// The `WindowProxy` of `browsing`, made the first time it is asked for.
-pub(crate) fn proxy(context: &Context, browsing: Browsing) -> JsObject {
+pub(crate) fn proxy(context: &mut Context, browsing: Browsing) -> JsObject {
     if let Some(made) = shared(context).borrow().window_proxies.get(&browsing) {
         return made.clone();
     }
     let data = ProxyData {
         browsing,
-        last: GcRefCell::new(None),
+        last: HeapRefCell::new(None),
         discarded: std::cell::Cell::new(false),
     };
-    let made = JsObject::from_proto_and_data_host_exotic::<WindowMethods, _, _>(None, data);
+    let made = JsObject::from_proto_and_data_host_exotic_in::<WindowMethods, _, _>(
+        None,
+        data,
+        context.heap_mut(),
+    );
     (shared(context).borrow_mut().window_proxies).insert(browsing, made.clone());
     made
 }
@@ -128,11 +131,12 @@ pub(crate) fn proxy(context: &Context, browsing: Browsing) -> JsObject {
 /// The frame of the `WindowProxy` `proxy` shows `window`, the window of the document `doc`, made
 /// just now.
 pub(crate) fn showed(proxy: &JsObject, window: JsObject, doc: NodeId) {
-    if let Some(data) = proxy.downcast_ref::<ProxyData>() {
+    // `downcast_mut` records the write for the generational collector.
+    if let Some(data) = proxy.downcast_mut::<ProxyData>() {
         let held = if data.discarded.get() {
-            Held::Strong(window)
+            Held::Strong(HeapObj::from(window))
         } else {
-            Held::Weak(window.downgrade())
+            Held::Weak(HeapWeakObj::from_js_object(&window))
         };
         *data.last.borrow_mut() = Some(Last {
             window: Some(held),
@@ -155,9 +159,10 @@ pub(crate) fn discard(context: &Context, iframe: NodeId, doc: NodeId, window: Op
             .retain(|(_, of, ..), _| *of != browsing);
         state.window_proxies.remove(&browsing)
     };
+    // `downcast_mut` records the write for the generational collector.
     let Some(data) = proxy
         .as_ref()
-        .and_then(|proxy| proxy.downcast_ref::<ProxyData>())
+        .and_then(|proxy| proxy.downcast_mut::<ProxyData>())
     else {
         return;
     };
@@ -170,21 +175,22 @@ pub(crate) fn discard(context: &Context, iframe: NodeId, doc: NodeId, window: Op
             .and_then(Last::window)
     });
     *last = Some(Last {
-        window: window.map(Held::Strong),
+        window: window.map(|window| Held::Strong(HeapObj::from(window))),
         doc,
     });
 }
 
 /// The `Location` of the window `window` (a `WindowProxy`) stands for, as code of another origin
 /// holds it, made the first time.
-fn location(context: &Context, window: &JsObject) -> JsObject {
+fn location(context: &mut Context, window: &JsObject) -> JsObject {
     let browsing = browsing_of(window);
     if let Some(made) = shared(context).borrow().location_proxies.get(&browsing) {
         return made.clone();
     }
-    let made = JsObject::from_proto_and_data_host_exotic::<LocationMethods, _, _>(
+    let made = JsObject::from_proto_and_data_host_exotic_in::<LocationMethods, _, _>(
         None,
-        LocationData(window.clone()),
+        LocationData(HeapObj::from(window.clone())),
+        context.heap_mut(),
     );
     (shared(context).borrow_mut().location_proxies).insert(browsing, made.clone());
     made
@@ -193,7 +199,7 @@ fn location(context: &Context, window: &JsObject) -> JsObject {
 /// The window of the document `doc` as the code of the window of the document `viewer` sees it:
 /// the window's own global object for code of its origin, else its `WindowProxy`; a frame's
 /// `WindowProxy` always. `null` for a document no window shows.
-pub(crate) fn seen_by(context: &Context, viewer: NodeId, doc: NodeId) -> JsValue {
+pub(crate) fn seen_by(context: &mut Context, viewer: NodeId, doc: NodeId) -> JsValue {
     let (main, host, reach) = {
         let state = shared(context);
         let state = state.borrow();
@@ -427,14 +433,14 @@ const LOCATION_CROSS: &[(&str, Cross)] = &[("href", Cross::Set), ("replace", Cro
 
 /// What a function made for a cross-origin property keeps: the object it is a property of, what
 /// that stands for, and which function of which property it is.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct Holder {
-    object: JsObject,
-    #[unsafe_ignore_trace]
+    object: HeapObj,
+    #[boa_heap(ignore)]
     browsing: Browsing,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     name: &'static str,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     part: Part,
 }
 
@@ -460,7 +466,7 @@ fn cross_function(
         Part::Value => name.to_owned(),
     };
     let holder = Holder {
-        object: object.clone(),
+        object: HeapObj::from(object.clone()),
         browsing,
         name,
         part,
@@ -565,7 +571,7 @@ fn frame_named(context: &Context, doc: NodeId, name: &str) -> Option<NodeId> {
         .find(|iframe| state.dom.get_attr(*iframe, "name").as_deref() == Some(name))
 }
 
-fn frame_desc(context: &Context, iframe: NodeId, enumerable: bool) -> PropertyDescriptor {
+fn frame_desc(context: &mut Context, iframe: NodeId, enumerable: bool) -> PropertyDescriptor {
     PropertyDescriptor::builder()
         .value(proxy(context, Browsing::Frame(iframe)))
         .writable(false)
@@ -727,16 +733,16 @@ fn window_steps(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let browsing = holder.browsing;
-    let doc = showing(context, &holder.object);
+    let doc = showing(context, &holder.object.to_js_object());
     match (holder.name, holder.part) {
-        ("location", Part::Get) => Ok(location(context, &holder.object).into()),
+        ("location", Part::Get) => Ok(location(context, &holder.object.to_js_object()).into()),
         ("location", Part::Set) => {
             let href = text_of(&arg(args, 0), context)?;
-            go(context, &holder.object, &href)?;
+            go(context, &holder.object.to_js_object(), &href)?;
             Ok(JsValue::undefined())
         }
-        ("window" | "self" | "frames", _) => Ok(holder.object.clone().into()),
-        ("closed", _) => Ok(is_discarded(&holder.object).into()),
+        ("window" | "self" | "frames", _) => Ok(holder.object.to_js_object().into()),
+        ("closed", _) => Ok(is_discarded(&holder.object.to_js_object()).into()),
         ("length", _) => {
             let count = doc.map_or(0, |doc| child_frames(context, doc).len());
             Ok(JsValue::from(u32::try_from(count).unwrap_or(u32::MAX)))
@@ -750,7 +756,7 @@ fn window_steps(
             Ok(seen_by(context, viewer(context), main))
         }
         ("parent", _) => match browsing {
-            Browsing::Top => Ok(holder.object.clone().into()),
+            Browsing::Top => Ok(holder.object.to_js_object().into()),
             Browsing::Frame(_) if doc.is_none() => Ok(JsValue::null()),
             Browsing::Frame(iframe) => {
                 let parent = read_dom(context, |dom| dom.node_document(iframe));
@@ -822,7 +828,7 @@ struct LocationMethods;
 fn window_proxy_of(object: &JsObject) -> Option<JsObject> {
     object
         .downcast_ref::<LocationData>()
-        .map(|data| data.0.clone())
+        .map(|data| data.0.to_js_object())
 }
 
 fn location_browsing(object: &JsObject) -> Browsing {
@@ -961,7 +967,7 @@ fn location_steps(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let href = text_of(&arg(args, 0), context)?;
-    let Some(window) = window_proxy_of(&holder.object) else {
+    let Some(window) = window_proxy_of(&holder.object.to_js_object()) else {
         return Ok(JsValue::undefined());
     };
     go(context, &window, &href)?;

@@ -10,22 +10,19 @@
 //! [spec]: https://url.spec.whatwg.org/
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/URL
 #![allow(clippy::needless_pass_by_value)]
-
 #[cfg(test)]
 mod tests;
 
 use boa_engine::class::Class;
 use boa_engine::realm::Realm;
 use boa_engine::value::Convert;
-use boa_engine::{
-    Context, Finalize, JsData, JsResult, JsString, JsValue, Trace, boa_class, boa_module, js_error,
-};
+use boa_engine::{Context, JsData, JsResult, JsString, JsValue, boa_class, boa_module, js_error};
+use boa_heap::Trace;
 use std::fmt::Display;
 
 /// The `URL` class represents a (properly parsed) Uniform Resource Locator.
-#[derive(Debug, Clone, JsData, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
-pub struct Url(#[unsafe_ignore_trace] url::Url);
+#[derive(Debug, Clone, JsData, Trace)]
+pub struct Url(#[boa_heap(ignore)] url::Url);
 
 impl Url {
     /// Register the `URL` class into the realm. Pass `None` for the realm to
@@ -55,7 +52,6 @@ impl From<Url> for url::Url {
         url.0
     }
 }
-
 #[boa_class(rename = "URL")]
 #[boa(rename_all = "camelCase")]
 impl Url {

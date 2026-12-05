@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `*heap` as mutable because it is also borrowed as immutable
+  --> tests/ui/gc_across_mut_heap.rs:36:9
+   |
+35 |         let gc = local.get(heap.no_gc());
+   |                            ---- immutable borrow occurs here
+36 |         heap.collect_auto();
+   |         ^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+37 |         let _ = gc.as_ref().id;
+   |                 -- immutable borrow later used here

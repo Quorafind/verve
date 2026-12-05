@@ -2,7 +2,7 @@
 //! `document.someForm`, `form.someInput`, `form[0]` and `select[0]` ([WebIDL §3.9][spec]).
 //!
 //! A host describes the properties with a [`LegacyPlatformObject`] and makes the object with
-//! [`JsObject::from_proto_and_data_legacy_platform`]. Its internal methods are the ordinary ones
+//! [`JsObject::from_proto_and_data_legacy_platform_in`]. Its internal methods are the ordinary ones
 //! with WebIDL's `[[GetOwnProperty]]`, `[[Set]]`, `[[DefineOwnProperty]]`, `[[Delete]]`,
 //! `[[PreventExtensions]]` and `[[OwnPropertyKeys]]`. No lookup on such an object is inline
 //! cached: its properties follow the host's state (a document's tree), not the object's shape.
@@ -131,14 +131,18 @@ impl<H: LegacyPlatformObject> Methods<H> {
 impl JsObject {
     /// Creates a WebIDL legacy platform object with `prototype` and `data`, whose indexed and
     /// named properties `H` describes (see [`LegacyPlatformObject`]).
-    pub fn from_proto_and_data_legacy_platform<H, O, T>(prototype: O, data: T) -> Self
+    pub fn from_proto_and_data_legacy_platform_in<H, O, T>(
+        prototype: O,
+        data: T,
+        heap: &mut boa_heap::Heap,
+    ) -> Self
     where
         H: LegacyPlatformObject,
         O: Into<Option<Self>>,
         T: NativeObject,
     {
         let methods: &'static InternalObjectMethods = &Methods::<H>::METHODS;
-        Self::from_proto_and_data_with_methods(prototype, data, methods)
+        Self::from_proto_and_data_with_methods_in(prototype, data, methods, heap)
     }
 }
 

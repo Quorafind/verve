@@ -23,7 +23,7 @@ path = "src/bin/verve.rs"
 # `verve-page`: shared page engine glue (layout/DOM bridge, async image decode, input protocol), with zero GPUI/Electron deps.
 # `verve-webview`: embeddable GPUI webview component (`DomView`, `DomElement`, `GpuiMeasurer`, `screenshot`), zero Electron deps.
 # `verve-browser`: standalone multi-tab sandboxed web browser, zero Electron deps.
-members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
+members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
 # Boa keeps its own workspace, as upstream has it, so `git subtree pull` stays a plain merge.
 exclude = ["boa", "patches/taffy"]
 
@@ -37,6 +37,7 @@ gpui_platform = { git = "https://github.com/Quorafind/zed-c", rev = "3672759c89d
 # Image decoding and encoding, once for `verve-dom` (`<img>`, canvas) and `verve-electron` (`nativeImage`): the
 # codecs the browser needs and no more.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+boa_heap = { path = "boa/core/heap" }
 
 # The stricter lints every new crate takes (`[lints] workspace = true`); see docs/electron/style.md.
 # `verve` and `verve-dom` take them once the refactor gates have cleaned them up.
@@ -53,7 +54,7 @@ undocumented_unsafe_blocks = "warn"
 
 [dependencies]
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
-boa_gc = "=0.22.0"
+boa_heap = { workspace = true }
 web-time = "1.1"
 # `URL` and `URLSearchParams`: the WHATWG URL standard.
 url = "2.5"
@@ -96,6 +97,8 @@ unicode-segmentation = "1.12"
 iana-time-zone = "0.1"
 # WebAssembly, run by an interpreter written in Rust. Only with the `wasm` feature.
 wasmi = { version = "0.35", optional = true }
+# Node-API (N-API v10) native addons (`.node`). Only with the `napi` feature.
+verve-napi = { path = "crates/verve-napi", optional = true }
 
 # Permissioned TCP/UDP: one portable readiness reactor, with kernel socket options; `os-ext` for
 # the pipes of child processes (`mio::windows::NamedPipe`, `mio::net::UnixStream` pairs).
@@ -152,12 +155,12 @@ base64 = { version = "0.23", optional = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [features]
 # Every API Verve carries by default. An Electron build turns off what its compatibility target
 # does not need, one switch at a time; see `docs/electron/size.md`.
-default = ["npm", "typescript", "wasm", "dns-records", "x509", "brotli"]
+default = ["npm", "typescript", "wasm", "napi", "dns-records", "x509", "brotli"]
 # The npm installer: an embedder that installs no packages leaves out its HTTP client.
 npm = ["dep:ureq", "dep:tar", "dep:base64"]
 # `module.stripTypeScriptTypes`: oxc's TypeScript parser and transformer. Without it the
@@ -175,6 +178,8 @@ typescript = [
 ]
 # `WebAssembly`, run by wasmi. Without it there is no `WebAssembly` global.
 wasm = ["dep:wasmi"]
+# Node-API (N-API v10) native `.node` addons via `require` and `process.dlopen`.
+napi = ["dep:verve-napi"]
 # `dns.resolve4/6/Txt/Srv`: record queries by hickory. Without it only `dns.lookup` answers.
 dns-records = ["dep:hickory-resolver"]
 # `getPeerCertificate`'s subject, issuer, validity and SANs, by x509-parser. Without it the
@@ -212,7 +217,6 @@ rcgen = "0.14"
 [patch.crates-io]
 boa_ast = { path = "boa/core/ast" }
 boa_engine = { path = "boa/core/engine" }
-boa_gc = { path = "boa/core/gc" }
 boa_interner = { path = "boa/core/interner" }
 boa_macros = { path = "boa/core/macros" }
 boa_parser = { path = "boa/core/parser" }
@@ -228,7 +232,15 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.boa_ast]
 opt-level = 3
-[profile.dev.package.boa_gc]
+[profile.dev.package.boa_heap]
+opt-level = 3
+[profile.dev.package.boa_jit_abi]
+opt-level = 3
+[profile.dev.package.boa_masm]
+opt-level = 3
+[profile.dev.package.boa_mir]
+opt-level = 3
+[profile.dev.package.boa_regex]
 opt-level = 3
 [profile.dev.package.boa_interner]
 opt-level = 3
@@ -273,7 +285,15 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.boa_ast]
 opt-level = 3
-[profile.release.package.boa_gc]
+[profile.release.package.boa_heap]
+opt-level = 3
+[profile.release.package.boa_jit_abi]
+opt-level = 3
+[profile.release.package.boa_masm]
+opt-level = 3
+[profile.release.package.boa_mir]
+opt-level = 3
+[profile.release.package.boa_regex]
 opt-level = 3
 [profile.release.package.boa_interner]
 opt-level = 3

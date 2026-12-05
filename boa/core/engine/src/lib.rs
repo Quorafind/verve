@@ -78,7 +78,6 @@ extern crate self as boa_engine;
 compile_error!("Boa requires a lock free `AtomicUsize` in order to work properly.");
 
 pub use boa_ast as ast;
-pub use boa_gc as gc;
 pub use boa_interner as interner;
 pub use boa_parser as parser;
 
@@ -90,6 +89,8 @@ pub mod code_cache;
 pub mod context;
 pub mod environments;
 pub mod error;
+pub mod heap_bridge;
+pub use heap_bridge as heap;
 pub mod interop;
 pub mod job;
 pub mod module;
@@ -131,7 +132,6 @@ pub mod prelude {
         symbol::JsSymbol,
         value::{JsValue, JsVariant, js_object, js_value},
     };
-    pub use boa_gc::{Finalize, Trace};
     pub use boa_macros::{JsData, js_str};
     pub use boa_parser::Source;
 }

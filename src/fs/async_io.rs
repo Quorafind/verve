@@ -23,7 +23,6 @@ use super::{
     Flags, bytes_in, callback_of, encoding_of, flags_of, io_error, open_with, opening, option,
     path_of, write_file,
 };
-
 struct FsJob {
     path: String,
     flags: Flags,
@@ -31,7 +30,6 @@ struct FsJob {
     ticket: u64,
     inbox: Arc<Inbox>,
 }
-
 struct Inbox {
     queue: Mutex<VecDeque<(u64, std::io::Result<()>)>>,
     wake: Arc<WakeSlot>,
@@ -53,7 +51,6 @@ impl Inbox {
         self.queue.lock().is_ok_and(|q| q.is_empty())
     }
 }
-
 enum Completion {
     Promise {
         resolvers: ResolvingFunctions,
@@ -106,7 +103,6 @@ fn realm_inbox(cx: &Context) -> Arc<Inbox> {
         })
     }))
 }
-
 struct PreparedWrite {
     path: String,
     flags: Flags,
@@ -164,18 +160,16 @@ fn submit_write(cx: &Context, prepared: PreparedWrite, completion: Completion) -
     }
     true
 }
-
 #[derive(Clone, Copy)]
 struct WriteSpec {
     original: bool,
     append: bool,
 }
 
-impl boa_gc::Finalize for WriteSpec {}
-
 // SAFETY: two booleans hold no garbage-collected values.
-unsafe impl boa_gc::Trace for WriteSpec {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for WriteSpec {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 fn write_promise(
@@ -331,7 +325,6 @@ fn settle_completion(cx: &mut Context, completion: Completion, outcome: std::io:
         },
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Condvar, Mutex};

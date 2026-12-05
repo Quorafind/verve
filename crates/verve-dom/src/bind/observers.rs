@@ -141,7 +141,9 @@ fn release_target(context: &Context, node: NodeId, observer: &JsValue) {
         super::node::existing_wrapper(context, node),
         observer.as_object(),
     ) {
-        verve::dom_events::hold(&target, |held| held.retain(|object| object != &observer));
+        verve::dom_events::hold(&target, |held| {
+            held.retain(|object| !object.equals_js_object(&observer));
+        });
     }
 }
 
@@ -207,8 +209,8 @@ const OBSERVER_METHODS: &[Method] = &[
         });
         if let (Some(target), Some(observer)) = (wrap(cx, node).as_object(), this.as_object()) {
             verve::dom_events::hold(&target, |held| {
-                if !held.contains(&observer) {
-                    held.push(observer);
+                if !held.iter().any(|held| held.equals_js_object(&observer)) {
+                    held.push(observer.into());
                 }
             });
         }
@@ -419,7 +421,7 @@ fn record_nodes(record: &Mutation) -> Vec<NodeId> {
 fn mutation_record(context: &mut Context, mutation: &Mutation) -> JsResult<JsValue> {
     let record = native::object(context);
     let prototype = crate::state::class_prototype(context, "MutationRecord");
-    record.set_prototype(Some(prototype));
+    record.set_prototype_in(Some(prototype), context.heap_mut());
     let target = wrap(context, mutation.target());
     set(&record, "target", target, context)?;
     let empty = node_list(Vec::new(), context);
@@ -641,7 +643,7 @@ fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
         });
         let entry = native::object(context);
         let prototype = crate::state::class_prototype(context, "ResizeObserverEntry");
-        entry.set_prototype(Some(prototype));
+        entry.set_prototype_in(Some(prototype), context.heap_mut());
         let target = wrap(context, node);
         set(&entry, "target", target, context)?;
         let rect = rect_object(
@@ -721,7 +723,7 @@ fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>
         };
         let entry = native::object(context);
         let prototype = crate::state::class_prototype(context, "IntersectionObserverEntry");
-        entry.set_prototype(Some(prototype));
+        entry.set_prototype_in(Some(prototype), context.heap_mut());
         let target = wrap(context, node);
         set(&entry, "target", target, context)?;
         set(&entry, "isIntersecting", intersecting, context)?;

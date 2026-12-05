@@ -5,7 +5,7 @@ use std::{
 
 use portable_atomic::{AtomicU8, AtomicUsize};
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     Context, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
@@ -27,13 +27,12 @@ use super::{get_max_byte_len, utils::copy_shared_to_shared};
 ///
 /// This struct implements `Send` and `Sync`, meaning it can be shared between threads
 /// running different JS code at the same time.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub struct SharedArrayBuffer {
     // Shared buffers cannot be detached.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     data: Arc<Inner>,
 }
-
 #[derive(Debug)]
 struct Inner {
     // Technically we should have an `[[ArrayBufferData]]` internal slot,
@@ -96,26 +95,26 @@ impl SharedArrayBuffer {
 }
 
 impl IntrinsicObject for SharedArrayBuffer {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let flag_attributes = Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE;
 
-        let get_species = BuiltInBuilder::callable(realm, Self::get_species)
+        let get_species = BuiltInBuilder::callable(realm, heap, Self::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
-        let get_byte_length = BuiltInBuilder::callable(realm, Self::get_byte_length)
+        let get_byte_length = BuiltInBuilder::callable(realm, heap, Self::get_byte_length)
             .name(js_string!("get byteLength"))
             .build();
 
-        let get_growable = BuiltInBuilder::callable(realm, Self::get_growable)
+        let get_growable = BuiltInBuilder::callable(realm, heap, Self::get_growable)
             .name(js_string!("get growable"))
             .build();
 
-        let get_max_byte_length = BuiltInBuilder::callable(realm, Self::get_max_byte_length)
+        let get_max_byte_length = BuiltInBuilder::callable(realm, heap, Self::get_max_byte_length)
             .name(js_string!("get maxByteLength"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_accessor(
                 JsSymbol::species(),
                 Some(get_species),
@@ -536,8 +535,8 @@ impl SharedArrayBuffer {
 
         // 10. Else,
         //     a. Set obj.[[ArrayBufferByteLength]] to byteLength.
-        let obj = JsObject::new(
-            context.root_shape(),
+        let obj = JsObject::new_in(
+            &context.root_shape,
             prototype,
             Self {
                 data: Arc::new(Inner {
@@ -545,6 +544,7 @@ impl SharedArrayBuffer {
                     current_len,
                 }),
             },
+            &mut context.heap,
         );
 
         // 11. Return obj.

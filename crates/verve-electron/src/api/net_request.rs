@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use boa_engine::heap::HeapVal;
 use boa_engine::object::builtins::JsUint8Array;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use verve::browser_net::{BrowserNet, InternalFetch, ResourceType, fetch_internal};
@@ -429,8 +430,8 @@ fn abort(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsVal
             context,
             "",
             0,
-            |_, _, this: &JsValue, cx| invoke(this, "emit", &[js_text("abort")], cx),
-            this.clone(),
+            |_, _, this: &HeapVal, cx| invoke(&this.to_js_value(), "emit", &[js_text("abort")], cx),
+            HeapVal::from_js_value(this.clone()),
         );
         let process = native::global(context, "process")?;
         invoke(&process, "nextTick", &[announce.into()], context)?;
@@ -544,18 +545,20 @@ fn start(context: &mut Context, this: &JsValue) -> JsResult<()> {
     native::then(
         context,
         &promise.into(),
-        |_, args, this: &JsValue, cx| {
-            answered(cx, this, &arg(args, 0))?;
+        |_, args, this: &HeapVal, cx| {
+            let this = this.to_js_value();
+            answered(cx, &this, &arg(args, 0))?;
             Ok(JsValue::undefined())
         },
-        |_, args, this: &JsValue, cx| {
-            let aborted = with_req(this, cx, |req| req.aborted)?;
+        |_, args, this: &HeapVal, cx| {
+            let this = this.to_js_value();
+            let aborted = with_req(&this, cx, |req| req.aborted)?;
             if !aborted {
-                die(cx, this, Some(arg(args, 0)))?;
+                die(cx, &this, Some(arg(args, 0)))?;
             }
             Ok(JsValue::undefined())
         },
-        this.clone(),
+        HeapVal::from_js_value(this.clone()),
     )?;
     Ok(())
 }
@@ -804,9 +807,10 @@ fn read_more(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<J
     native::then(
         context,
         &promise,
-        |_, args, this: &JsValue, cx| {
+        |_, args, this: &HeapVal, cx| {
+            let this = this.to_js_value();
             let result = arg(args, 0);
-            let id = define::id_of(this, MESSAGE, cx);
+            let id = define::id_of(&this, MESSAGE, cx);
             let readers = &super::shared(cx).net.requests.readers;
             let done = get(&result, "done", cx)?.to_boolean();
             if let Some(id) = id {
@@ -817,17 +821,18 @@ fn read_more(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<J
                 }
             }
             if done {
-                invoke(this, "push", &[JsValue::null()], cx)?;
+                invoke(&this, "push", &[JsValue::null()], cx)?;
             } else {
                 let bytes =
                     verve::encoding::bytes_of(&get(&result, "value", cx)?, cx)?.unwrap_or_default();
                 let buffer = define::buffer_of(cx, bytes)?;
-                invoke(this, "push", &[buffer], cx)?;
+                invoke(&this, "push", &[buffer], cx)?;
             }
             Ok(JsValue::undefined())
         },
-        |_, args, this: &JsValue, cx| {
-            if let Some(id) = define::id_of(this, MESSAGE, cx) {
+        |_, args, this: &HeapVal, cx| {
+            let this = this.to_js_value();
+            if let Some(id) = define::id_of(&this, MESSAGE, cx) {
                 super::shared(cx)
                     .net
                     .requests
@@ -835,9 +840,9 @@ fn read_more(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<J
                     .borrow_mut()
                     .remove(&id);
             }
-            invoke(this, "destroy", &[arg(args, 0)], cx)
+            invoke(&this, "destroy", &[arg(args, 0)], cx)
         },
-        this.clone(),
+        HeapVal::from_js_value(this.clone()),
     )?;
     Ok(JsValue::undefined())
 }

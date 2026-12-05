@@ -1,8 +1,6 @@
 //! A Rust API wrapper for the `WeakSet` Builtin ECMAScript Object
 use std::ops::Deref;
 
-use boa_gc::{Finalize, Trace};
-
 use crate::{
     Context, JsResult, JsValue,
     builtins::weak_set::{NativeWeakSet, WeakSet},
@@ -12,7 +10,7 @@ use crate::{
 };
 
 /// `JsWeakSet` provides a wrapper for Boa's implementation of the ECMAScript `WeakSet` object.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsWeakSet {
     inner: JsObject,
 }
@@ -27,10 +25,11 @@ impl JsWeakSet {
     #[inline]
     pub fn new(context: &mut Context) -> Self {
         Self {
-            inner: JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            inner: JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 context.intrinsics().constructors().weak_set().prototype(),
                 NativeWeakSet::new(),
+                &mut context.heap,
             )
             .upcast(),
         }

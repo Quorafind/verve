@@ -29,52 +29,52 @@ use super::options::coerce_options_to_object;
 pub(crate) struct Locale;
 
 impl IntrinsicObject for Locale {
-    fn init(realm: &Realm) {
-        let base_name = BuiltInBuilder::callable(realm, Self::base_name)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let base_name = BuiltInBuilder::callable(realm, heap, Self::base_name)
             .name(js_string!("get baseName"))
             .build();
 
-        let calendar = BuiltInBuilder::callable(realm, Self::calendar)
+        let calendar = BuiltInBuilder::callable(realm, heap, Self::calendar)
             .name(js_string!("get calendar"))
             .build();
 
-        let case_first = BuiltInBuilder::callable(realm, Self::case_first)
+        let case_first = BuiltInBuilder::callable(realm, heap, Self::case_first)
             .name(js_string!("get caseFirst"))
             .build();
 
-        let collation = BuiltInBuilder::callable(realm, Self::collation)
+        let collation = BuiltInBuilder::callable(realm, heap, Self::collation)
             .name(js_string!("get collation"))
             .build();
 
-        let hour_cycle = BuiltInBuilder::callable(realm, Self::hour_cycle)
+        let hour_cycle = BuiltInBuilder::callable(realm, heap, Self::hour_cycle)
             .name(js_string!("get hourCycle"))
             .build();
 
-        let numeric = BuiltInBuilder::callable(realm, Self::numeric)
+        let numeric = BuiltInBuilder::callable(realm, heap, Self::numeric)
             .name(js_string!("get numeric"))
             .build();
 
-        let numbering_system = BuiltInBuilder::callable(realm, Self::numbering_system)
+        let numbering_system = BuiltInBuilder::callable(realm, heap, Self::numbering_system)
             .name(js_string!("get numberingSystem"))
             .build();
 
-        let language = BuiltInBuilder::callable(realm, Self::language)
+        let language = BuiltInBuilder::callable(realm, heap, Self::language)
             .name(js_string!("get language"))
             .build();
 
-        let script = BuiltInBuilder::callable(realm, Self::script)
+        let script = BuiltInBuilder::callable(realm, heap, Self::script)
             .name(js_string!("get script"))
             .build();
 
-        let region = BuiltInBuilder::callable(realm, Self::region)
+        let region = BuiltInBuilder::callable(realm, heap, Self::region)
             .name(js_string!("get region"))
             .build();
 
-        let variants = BuiltInBuilder::callable(realm, Self::variants)
+        let variants = BuiltInBuilder::callable(realm, heap, Self::variants)
             .name(js_string!("get variants"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .property(
                 JsSymbol::to_string_tag(),
                 js_string!("Intl.Locale"),
@@ -325,8 +325,12 @@ impl BuiltInConstructor for Locale {
             .locale_canonicalizer()?
             .canonicalize(&mut tag);
 
-        let locale =
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, tag);
+        let locale = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            tag,
+            &mut context.heap,
+        );
 
         // 39. Return locale.
         Ok(locale.into())
@@ -366,10 +370,13 @@ impl Locale {
 
         // 4. Return ! Construct(%Locale%, maximal).
         let prototype = context.intrinsics().constructors().locale().prototype();
-        Ok(
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, loc)
-                .into(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            loc,
+            &mut context.heap,
         )
+        .into())
     }
 
     /// [`Intl.Locale.prototype.minimize ( )`][spec]
@@ -405,10 +412,13 @@ impl Locale {
 
         // 4. Return ! Construct(%Locale%, minimal).
         let prototype = context.intrinsics().constructors().locale().prototype();
-        Ok(
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, loc)
-                .into(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            loc,
+            &mut context.heap,
         )
+        .into())
     }
 
     /// [`Intl.Locale.prototype.toString ( )`][spec].

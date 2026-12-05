@@ -7,9 +7,10 @@ use boa_engine::parser::source::UTF16Input;
 use boa_engine::property::Attribute;
 use boa_engine::value::{Nullable, TryFromJs};
 use boa_engine::{
-    js_error, js_str, js_string, Context, Finalize, IntoJsFunctionCopied, JsData, JsResult,
-    JsString, JsValue, Source, Trace,
+    js_error, js_str, js_string, Context, IntoJsFunctionCopied, JsData, JsResult, JsString,
+    JsValue, Source,
 };
+use boa_heap::Trace;
 use boa_runtime::url::Url;
 use boa_runtime::{DefaultLogger, NullLogger};
 use logger::RecordingLogEvent;
@@ -245,7 +246,6 @@ fn result_callback__(
 
     Ok(())
 }
-
 #[track_caller]
 fn complete_callback__(ContextData(test_done): ContextData<TestCompletion>, context: &mut Context) {
     test_done.done();
@@ -255,9 +255,8 @@ fn complete_callback__(ContextData(test_done): ContextData<TestCompletion>, cont
     // surfacing rather than masking by wholesale cancelling all queued jobs.
     boa_runtime::interval::clear_all(context);
 }
-
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-struct TestCompletion(#[unsafe_ignore_trace] Rc<RefCell<bool>>);
+#[derive(Debug, Clone, Trace, JsData)]
+struct TestCompletion(#[boa_heap(ignore)] Rc<RefCell<bool>>);
 
 impl TestCompletion {
     fn new() -> Self {
@@ -281,7 +280,9 @@ fn execute_test_file(path: &Path) {
     // Workspace `reqwest` uses `rustls-no-provider`; install ring as the
     // process-wide CryptoProvider so `BlockingReqwestFetcher` construction
     // in `create_context` doesn't panic with `No provider set`.
-    rustls::crypto::ring::default_provider().install_default().ok();
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
     let dir = path.parent().unwrap();
     let wpt_path = PathBuf::from(
         std::env::var("WPT_ROOT").expect("Could not find the WPT_ROOT environment variable"),

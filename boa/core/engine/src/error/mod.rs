@@ -1,7 +1,10 @@
 //! Error-related types and conversions.
 
+mod stored;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use stored::StoredError;
 
 use crate::{
     Context, JsResult, JsString, JsValue,
@@ -18,7 +21,7 @@ use crate::{
         shadow_stack::{Backtrace, ErrorStack, ShadowEntry},
     },
 };
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::Trace;
 use std::{borrow::Cow, error, fmt};
 use thiserror::Error;
 
@@ -202,8 +205,7 @@ macro_rules! js_error {
 /// let kind = native.kind();
 /// assert!(matches!(kind, JsNativeErrorKind::Type));
 /// ```
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone)]
 pub struct JsError {
     inner: Repr,
     pub(crate) backtrace: Option<Backtrace>,
@@ -230,8 +232,7 @@ impl PartialEq for JsError {
 /// This should never be used outside of this module. If that's not the case,
 /// you should add methods to either `JsError` or `JsNativeError` to
 /// represent that special use case.
-#[derive(Debug, Clone, PartialEq, Eq, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Repr {
     Opaque(JsValue),
     Native(Box<JsNativeError>),
@@ -302,8 +303,8 @@ pub enum TryNativeError {
 }
 
 /// Runtime limit related errors.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Error, Trace, Finalize)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Error, Trace)]
+#[boa_heap(empty)]
 pub enum RuntimeLimitError {
     /// Error for reaching the iteration loops limit.
     #[error("reached the maximum number of iteration loops on this execution")]
@@ -326,8 +327,7 @@ pub enum RuntimeLimitError {
 }
 
 /// Internal panic error.
-#[derive(Debug, Clone, Error, Eq, PartialEq, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Error, Eq, PartialEq)]
 #[error("{message}")]
 #[must_use]
 pub struct PanicError {
@@ -366,8 +366,7 @@ impl From<PanicError> for JsError {
 }
 
 /// Engine error that cannot be caught from within ECMAScript code.
-#[derive(Debug, Clone, Error, Eq, PartialEq, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone, Error, Eq, PartialEq)]
 #[allow(variant_size_differences)]
 pub enum EngineError {
     /// Error thrown when no instructions remain. Only used in a fuzzing context.
@@ -519,7 +518,7 @@ impl JsError {
                 {
                     error.stack = IgnoreEq(ErrorStack::Backtrace(backtrace));
                 }
-                Ok(v.clone())
+                Ok(v)
             }
             Repr::Engine(_) => Err(self),
         }
@@ -880,7 +879,7 @@ impl fmt::Display for JsError {
 }
 
 /// Helper struct that ignores equality operator.
-#[derive(Debug, Clone, Finalize)]
+#[derive(Debug, Clone)]
 pub(crate) struct IgnoreEq<T>(pub(crate) T);
 
 impl<T> Eq for IgnoreEq<T> {}
@@ -924,7 +923,7 @@ impl<T> From<T> for IgnoreEq<T> {
 ///
 /// assert_eq!(native_error.message(), "cannot decode uri");
 /// ```
-#[derive(Clone, Finalize, Error, PartialEq, Eq)]
+#[derive(Clone, Error, PartialEq, Eq)]
 pub struct JsNativeError {
     /// The kind of native error (e.g. `TypeError`, `SyntaxError`, etc.)
     kind: JsNativeErrorKind,
@@ -950,15 +949,6 @@ impl fmt::Display for JsNativeError {
 
         Ok(())
     }
-}
-
-// SAFETY: just mirroring the default derive to allow destructuring.
-unsafe impl Trace for JsNativeError {
-    custom_trace!(this, mark, {
-        mark(&this.kind);
-        mark(&this.cause);
-        mark(&this.realm);
-    });
 }
 
 impl fmt::Debug for JsNativeError {
@@ -1351,10 +1341,11 @@ impl JsNativeError {
             JsNativeErrorKind::Uri => (constructors.uri_error().prototype(), ErrorKind::Uri),
         };
 
-        let o = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let o = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             Error::with_stack(tag, stack.0.clone()),
+            &mut context.heap,
         )
         .upcast();
 
@@ -1419,7 +1410,7 @@ impl From<boa_parser::Error> for JsNativeError {
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-error-objects
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Error
-#[derive(Debug, Clone, Finalize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsNativeErrorKind {
     /// A collection of errors wrapped in a single error.
@@ -1500,24 +1491,6 @@ pub enum JsNativeErrorKind {
     Uri,
 }
 
-// SAFETY: just mirroring the default derive to allow destructuring.
-unsafe impl Trace for JsNativeErrorKind {
-    custom_trace!(
-        this,
-        mark,
-        match &this {
-            Self::Aggregate(errors) => mark(errors),
-            Self::Error
-            | Self::Eval
-            | Self::Range
-            | Self::Reference
-            | Self::Syntax
-            | Self::Type
-            | Self::Uri => {}
-        }
-    );
-}
-
 impl PartialEq<ErrorKind> for JsNativeErrorKind {
     fn eq(&self, other: &ErrorKind) -> bool {
         matches!(
@@ -1559,7 +1532,7 @@ impl fmt::Display for JsNativeErrorKind {
 /// Generally, the conversion from `PanicError` to `ErasedPanicError` is unidirectional,
 /// since any `JsError` that is a [`JsValue`] is converted to its string representation
 /// instead. This will lose information if that value was an object, a symbol or a big int.
-#[derive(Debug, Clone, Error, Eq, PartialEq, Trace, Finalize)]
+#[derive(Debug, Clone, Error, Eq, PartialEq, Trace)]
 #[error("{message}")]
 #[must_use]
 pub struct ErasedPanicError {
@@ -1584,7 +1557,7 @@ impl ErasedPanicError {
 /// Generally, the conversion from `EngineError` to `ErasedEngineError` is unidirectional,
 /// since any `JsError` that is a [`JsValue`] is converted to its string representation
 /// instead. This will lose information if that value was an object, a symbol or a big int.
-#[derive(Debug, Clone, Error, Eq, PartialEq, Trace, Finalize)]
+#[derive(Debug, Clone, Error, Eq, PartialEq, Trace)]
 #[allow(variant_size_differences)]
 pub enum ErasedEngineError {
     /// Error thrown when no instructions remain. Only used in a fuzzing context.
@@ -1610,12 +1583,11 @@ pub enum ErasedEngineError {
 /// Generally, the conversion from `JsError` to `JsErasedError` is unidirectional,
 /// since any `JsError` that is a [`JsValue`] is converted to its string representation
 /// instead. This will lose information if that value was an object, a symbol or a big int.
-#[derive(Debug, Clone, Trace, Finalize, PartialEq, Eq)]
+#[derive(Debug, Clone, Trace, PartialEq, Eq)]
 pub struct JsErasedError {
     inner: ErasedRepr,
 }
-
-#[derive(Debug, Clone, Trace, Finalize, PartialEq, Eq)]
+#[derive(Debug, Clone, Trace, PartialEq, Eq)]
 enum ErasedRepr {
     Native(JsErasedNativeError),
     Opaque(Cow<'static, str>),
@@ -1675,7 +1647,7 @@ impl JsErasedError {
 }
 
 /// Erased version of [`JsNativeError`].
-#[derive(Debug, Clone, Trace, Finalize, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Trace, Error, PartialEq, Eq)]
 pub struct JsErasedNativeError {
     /// The kind of native error (e.g. `TypeError`, `SyntaxError`, etc.)
     pub kind: JsErasedNativeErrorKind,
@@ -1698,7 +1670,7 @@ impl fmt::Display for JsErasedNativeError {
 }
 
 /// Erased version of [`JsNativeErrorKind`]
-#[derive(Debug, Clone, Trace, Finalize, PartialEq, Eq)]
+#[derive(Debug, Clone, Trace, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JsErasedNativeErrorKind {
     /// A collection of errors wrapped in a single error.

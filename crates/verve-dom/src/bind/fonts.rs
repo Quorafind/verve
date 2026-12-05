@@ -17,10 +17,12 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsSymbol, JsValue, Trace, js_string,
-    object::builtins::{JsFunction, JsPromise},
+    Context, JsData, JsObject, JsResult, JsSymbol, JsValue,
+    heap::{HeapObj, HeapRefCell, HeapVal},
+    js_string,
+    object::builtins::JsPromise,
 };
-use boa_gc::GcRefCell;
+use boa_heap::Trace;
 use url::Url;
 use verve::native::{
     self, arg, function, get, hidden, illegal_constructor, js_text, text_of, type_error,
@@ -81,29 +83,27 @@ const DESCRIPTORS: [(&str, &str); 13] = [
     ("lineGapOverride", "normal"),
     ("sizeAdjust", "100%"),
 ];
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Face {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     id: FontFaceId,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     descriptors: Vec<String>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     status: FaceStatus,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     source: Source,
     /// Whether a `@font-face` rule made it ("CSS-connected"): it is in the set while its rule is,
     /// and a script can neither delete it nor add it again.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     css: bool,
     /// The promise of `loaded`, and what settles it.
-    loaded: JsValue,
-    resolve: JsFunction,
-    reject: JsFunction,
+    loaded: HeapVal,
+    resolve: HeapObj,
+    reject: HeapObj,
 }
-
-#[derive(Trace, Finalize, JsData)]
-struct FaceData(GcRefCell<Face>);
+#[derive(Trace, JsData)]
+struct FaceData(HeapRefCell<Face>);
 
 /// What `ready` is: a promise already  or one waiting for the fonts loading now.
 enum Ready {
@@ -146,7 +146,7 @@ struct CssFace {
 /// Runs `f` on the face `value` is the object of.
 fn with_face<R>(value: &JsValue, f: impl FnOnce(&mut Face) -> R) -> JsResult<R> {
     let object = value.as_object();
-    match object.as_ref().and_then(|o| o.downcast_ref::<FaceData>()) {
+    match object.as_ref().and_then(|o| o.downcast_mut::<FaceData>()) {
         Some(data) => Ok(f(&mut data.0.borrow_mut())),
         None => Err(type_error("Illegal invocation")),
     }
@@ -209,11 +209,12 @@ fn new_face(
         status: FaceStatus::Unloaded,
         source,
         css,
-        loaded: promise.into(),
-        resolve: resolvers.resolve,
-        reject: resolvers.reject,
+        loaded: HeapVal::from_js_value(promise.into()),
+        resolve: HeapObj::from_js_object(resolvers.resolve.into()),
+        reject: HeapObj::from_js_object(resolvers.reject.into()),
     };
-    JsObject::from_proto_and_data(prototype, FaceData(GcRefCell::new(face)))
+    let data = FaceData(HeapRefCell::new(face));
+    JsObject::from_proto_and_data_in(prototype, data, context.heap_mut())
 }
 
 fn is_css(face: &JsObject) -> bool {
@@ -461,9 +462,9 @@ fn settle(context: &mut Context, face: &JsObject, outcome: FontOutcome) -> JsRes
             FaceStatus::Error
         };
         if ok {
-            f.resolve.clone()
+            f.resolve.to_js_object()
         } else {
-            f.reject.clone()
+            f.reject.to_js_object()
         }
     })?;
     let result: JsValue = if ok {
@@ -551,7 +552,7 @@ pub fn settle_face(context: &mut Context, id: FontFaceId, outcome: FontOutcome) 
 fn load_face(context: &mut Context, face: &JsObject) -> JsResult<JsValue> {
     let value = face.clone().into();
     let (id, source, loaded, status) = with_face(&value, |f| {
-        (f.id, f.source.clone(), f.loaded.clone(), f.status)
+        (f.id, f.source.clone(), f.loaded.to_js_value(), f.status)
     })?;
     if status == FaceStatus::Unloaded {
         with_face(&value, |f| f.status = FaceStatus::Loading)?;
@@ -663,7 +664,7 @@ pub fn font_set(context: &mut Context) -> JsResult<JsValue> {
     let target = constructor_of(context, "EventTarget").expect("made");
     let set = target.construct(&[], None, context)?;
     let prototype = crate::state::class_prototype(context, "FontFaceSet");
-    set.set_prototype(Some(prototype));
+    set.set_prototype_in(Some(prototype), context.heap_mut());
     let ready = native::settled(Ok(set.clone().into()), context)?;
     let state = shared(context);
     let mut state = state.borrow_mut();
@@ -843,7 +844,7 @@ const FACE_STATE: &[Accessor] = &[
     ),
     (
         "loaded",
-        Some(|this, _, _| with_face(this, |f| f.loaded.clone())),
+        Some(|this, _, _| with_face(this, |f| f.loaded.to_js_value())),
         None,
     ),
 ];
@@ -888,7 +889,6 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     hidden(&set, JsSymbol::iterator(), iterate, context)?;
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::families;

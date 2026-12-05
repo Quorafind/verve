@@ -1,9 +1,9 @@
-use boa_gc::{Finalize, Trace, empty_trace};
+use boa_heap::Trace;
 
 use crate::JsString;
 
 /// Private runtime environment.
-#[derive(Clone, Debug, Finalize)]
+#[derive(Clone, Debug)]
 pub(crate) struct PrivateEnvironment {
     /// The unique identifier of the private names.
     id: usize,
@@ -13,8 +13,9 @@ pub(crate) struct PrivateEnvironment {
 }
 
 // Safety: PrivateEnvironment does not contain any objects that need to be traced.
-unsafe impl Trace for PrivateEnvironment {
-    empty_trace!();
+impl Trace for PrivateEnvironment {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 impl PrivateEnvironment {

@@ -13,10 +13,10 @@
 //! #    JsArgs, Source, JsObject, js_str, js_string,
 //! #    JsNativeError, JsData,
 //! # };
-//! # use boa_gc::{Finalize, Trace};
+//! # use boa_heap::Trace;
 //! #
 //! // Can also be a struct containing `Trace` types.
-//! #[derive(Debug, Trace, Finalize, JsData)]
+//! #[derive(Debug, Trace, JsData)]
 //! enum Animal {
 //!     Cat,
 //!     Dog,
@@ -196,8 +196,12 @@ pub trait Class: NativeObject + Sized {
 
         let data = Self::data_constructor(new_target, args, context)?;
 
-        let object =
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, data);
+        let object = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            data,
+            &mut context.heap,
+        );
 
         Self::object_constructor(&object, args, context)?;
 
@@ -228,8 +232,12 @@ pub trait Class: NativeObject + Sized {
             })?
             .prototype();
 
-        let object =
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, data);
+        let object = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            data,
+            &mut context.heap,
+        );
 
         Self::object_constructor(&object, &[], context)?;
 

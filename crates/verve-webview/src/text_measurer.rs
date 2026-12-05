@@ -205,6 +205,16 @@ struct ResolvedFont {
     /// When a font of the stack draws only some characters: the whole stack, which each
     /// character is drawn from by [`shape_ranged`], and the request (for the default font).
     ranged: Option<(Arc<[Candidate]>, FontRequest)>,
+    /// GPUI's id for `with_fallbacks`: a font with fallbacks is a font of its own to GPUI, so a
+    /// run it shapes in the primary face carries this id, not `primary_id`.
+    fallbacks_id: Option<FontId>,
+}
+
+impl ResolvedFont {
+    /// Whether GPUI shaped a run in this font's primary face, with or without its fallbacks.
+    fn is_own(&self, id: FontId) -> bool {
+        id == self.primary_id || Some(id) == self.fallbacks_id
+    }
 }
 
 struct Inner {
@@ -701,6 +711,7 @@ fn shape_line(
             .get_mut(&font)
             .expect("resolved font entry present");
         let built = font_with_fallbacks(&resolved.base, &resolved.fallbacks);
+        resolved.fallbacks_id = Some(system.resolve_font(&built));
         resolved.with_fallbacks = Some(built.clone());
         built
     };
@@ -762,6 +773,7 @@ impl TextMeasurer for GpuiMeasurer {
                         fallbacks,
                         with_fallbacks: None,
                         ranged: ranged.then(|| (Arc::from(named), request)),
+                        fallbacks_id: None,
                     },
                 );
                 inner.resolved.insert(stack, key);
@@ -816,11 +828,18 @@ impl TextMeasurer for GpuiMeasurer {
         }
         crate::hooks::mark_text_trace(crate::hooks::TextTrace::ShapeStart);
         let layout = shape_line(&mut inner, &self.core.system, text, font, size);
+        let resolved = inner.fonts.get(&font);
         let glyphs: Vec<PlacedGlyph> = layout
             .runs
             .iter()
             .flat_map(|shaped| {
-                let drawn = FontKey(shaped.font_id.0 as u64);
+                // A run in the page's own face is drawn with the key it resolved to; only a
+                // fallback face gets a key of its own.
+                let drawn = if resolved.is_some_and(|resolved| resolved.is_own(shaped.font_id)) {
+                    font
+                } else {
+                    FontKey(shaped.font_id.0 as u64)
+                };
                 shaped.glyphs.iter().map(move |glyph| PlacedGlyph {
                     id: glyph.id.0,
                     x: f32::from(glyph.position.x),

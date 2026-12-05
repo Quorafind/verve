@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use boa_gc::{Finalize, Gc, Trace, custom_trace};
+use boa_heap::{Trace, Visitor};
 use boa_string::JsString;
 
 use crate::job::NativeAsyncJob;
@@ -18,7 +18,7 @@ use crate::{
     object::{
         FunctionObjectBuilder, JsData, JsFunction, JsPromise,
         internal_methods::{
-            CallValue, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            CallValue, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
             get_prototype_from_constructor,
         },
     },
@@ -26,8 +26,10 @@ use crate::{
 };
 
 mod continuation;
+mod erased;
 
 pub(crate) use continuation::{CoroutineBranch, CoroutineState, NativeCoroutine};
+pub(crate) use erased::DeferredBox;
 
 /// The required signature for all native built-in function pointers.
 ///
@@ -44,7 +46,7 @@ trait TraceableClosure: Trace {
     fn call(&self, this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue>;
 }
 
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Closure<F, T>
 where
     F: Fn(&JsValue, &[JsValue], &T, &mut Context) -> JsResult<JsValue>,
@@ -53,7 +55,7 @@ where
     // SAFETY: `NativeFunction`'s safe API ensures only `Copy` closures are stored; its unsafe API,
     // on the other hand, explains the invariants to hold in order for this to be safe, shifting
     // the responsibility to the caller.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     f: F,
     captures: T,
 }
@@ -68,7 +70,7 @@ where
     }
 }
 
-#[derive(Clone, Debug, Finalize)]
+#[derive(Clone, Debug)]
 /// The data of an object containing a `NativeFunction`.
 pub struct NativeFunctionObject {
     /// The rust function.
@@ -84,25 +86,25 @@ pub struct NativeFunctionObject {
     pub(crate) realm: Option<Realm>,
 }
 
-// SAFETY: this traces all fields that need to be traced by the GC.
-unsafe impl Trace for NativeFunctionObject {
-    custom_trace!(this, mark, {
-        mark(&this.f);
-        mark(&this.realm);
-    });
+impl Trace for NativeFunctionObject {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        self.f.trace(visitor);
+        self.realm.trace(visitor);
+    }
 }
 
 impl JsData for NativeFunctionObject {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         static FUNCTION: InternalObjectMethods = InternalObjectMethods {
             __call__: native_function_call,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         static CONSTRUCTOR: InternalObjectMethods = InternalObjectMethods {
             __call__: native_function_call,
             __construct__: native_function_construct,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         if self.constructor.is_some() {
@@ -126,25 +128,18 @@ impl JsData for NativeFunctionObject {
 /// to use. All other closures can also be stored in a `NativeFunction`, albeit by using an `unsafe`
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
-#[derive(Clone, Finalize)]
+#[derive(Clone, Trace)]
 pub struct NativeFunction {
     inner: Inner,
 }
 
-#[derive(Clone)]
-enum Inner {
-    PointerFn(NativeFunctionPointer),
-    Closure(Gc<dyn TraceableClosure>),
-}
+#[derive(Clone, Copy)]
+struct FnPtr(NativeFunctionPointer);
 
-// Manual implementation because deriving `Trace` triggers the `single_use_lifetimes` lint.
-// SAFETY: Only closures can contain `Trace` captures, so this implementation is safe.
-unsafe impl Trace for NativeFunction {
-    custom_trace!(this, mark, {
-        if let Inner::Closure(c) = &this.inner {
-            mark(c);
-        }
-    });
+#[derive(Clone, Trace)]
+enum Inner {
+    PointerFn(#[boa_heap(ignore)] FnPtr),
+    Closure(DeferredBox<dyn TraceableClosure>),
 }
 
 impl std::fmt::Debug for NativeFunction {
@@ -158,7 +153,7 @@ impl NativeFunction {
     #[inline]
     pub fn from_fn_ptr(function: NativeFunctionPointer) -> Self {
         Self {
-            inner: Inner::PointerFn(function),
+            inner: Inner::PointerFn(FnPtr(function)),
         }
     }
 
@@ -276,18 +271,20 @@ impl NativeFunction {
         F: Fn(&JsValue, &[JsValue], &T, &mut Context) -> JsResult<JsValue> + 'static,
         T: Trace + 'static,
     {
-        // Hopefully, this unsafe operation will be replaced by the `CoerceUnsized` API in the
-        // future: https://github.com/rust-lang/rust/issues/18598
-        let ptr = Gc::into_raw(Gc::new(Closure {
+        let boxed: Box<dyn TraceableClosure> = Box::new(Closure {
             f: closure,
             captures,
-        }));
-        // SAFETY: The pointer returned by `into_raw` is only used to coerce to a trait object,
-        // meaning this is safe.
-        unsafe {
-            Self {
-                inner: Inner::Closure(Gc::from_raw(ptr)),
-            }
+        });
+        Self {
+            inner: Inner::Closure(DeferredBox::pending(boxed)),
+        }
+    }
+
+    /// Materializes a pending closure into `heap` as a fixed-size [`HeapBox`].
+    #[inline]
+    pub(crate) fn materialize_in(&mut self, heap: &mut boa_heap::Heap) {
+        if let Inner::Closure(closure) = &mut self.inner {
+            closure.materialize_in(heap);
         }
     }
 
@@ -300,8 +297,8 @@ impl NativeFunction {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         match self.inner {
-            Inner::PointerFn(f) => f(this, args, context),
-            Inner::Closure(ref c) => c.call(this, args, context),
+            Inner::PointerFn(FnPtr(f)) => f(this, args, context),
+            Inner::Closure(ref c) => c.as_inner().call(this, args, context),
         }
     }
 
@@ -312,7 +309,7 @@ impl NativeFunction {
     #[must_use]
     pub(crate) const fn as_fn_ptr(&self) -> Option<NativeFunctionPointer> {
         match &self.inner {
-            Inner::PointerFn(f) => Some(*f),
+            Inner::PointerFn(FnPtr(f)) => Some(*f),
             Inner::Closure(_) => None,
         }
     }
@@ -323,6 +320,12 @@ impl NativeFunction {
     #[must_use]
     pub fn to_js_function(self, realm: &Realm) -> JsFunction {
         FunctionObjectBuilder::new(realm, self).build()
+    }
+
+    /// Converts this `NativeFunction` into a `JsFunction` in `heap` without setting its name or length.
+    #[must_use]
+    pub fn to_js_function_in(self, realm: &Realm, heap: &mut boa_heap::Heap) -> JsFunction {
+        FunctionObjectBuilder::new(realm, self).build_in(heap)
     }
 }
 
@@ -493,10 +496,12 @@ fn native_function_construct(
                         StandardConstructors::object,
                         context,
                     )?;
-                    Ok(JsObject::from_proto_and_data_with_shared_shape(
-                        context.root_shape(),
+                    let ctx: &mut Context = context;
+                    Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+                        &ctx.root_shape,
                         prototype,
                         OrdinaryObject,
+                        &mut ctx.heap,
                     )
                     .upcast())
                 } else {

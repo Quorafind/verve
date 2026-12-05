@@ -1,6 +1,7 @@
 //! What a host with a tree tells a dispatch: where each target sits in it ([`EventParent`]),
 //! and what each scope of it — a shadow tree — hides from the listeners outside ([`EventScope`]).
 
+use boa_engine::heap::HeapVal;
 use boa_engine::{Context, JsObject, JsResult, JsValue};
 
 use super::{EventData, field, set_field};
@@ -97,7 +98,7 @@ pub(super) fn apply(
     let related = (!related.is_undefined()).then(|| (scope.retarget)(node, related, context));
     if let Some(data) = event.downcast_ref::<EventData>() {
         let mut state = data.0.borrow_mut();
-        state.target = seen;
+        state.target = HeapVal::from_js_value(seen);
         if let Some(related) = related {
             set_field(&mut state, "relatedTarget", related);
         }

@@ -41,9 +41,6 @@ const HIBERNATE_DELAY: Duration = Duration::from_secs(6);
 /// preventing FOUC while guaranteeing progress if a stylesheet server hangs.
 const BLOCKING_SHEET_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Per-tab Boa GC minimum allocation threshold (8 MiB instead of the 24 MiB desktop-app default).
-const TAB_GC_THRESHOLD: usize = 8 * 1024 * 1024;
-
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
 const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
 
@@ -259,12 +256,13 @@ impl WebPageGuest {
     /// What this page holds, for memory diagnostics: this isolate thread's collector, the layout
     /// engine, decoded pictures and the code cache. Runs on the isolate thread.
     pub fn memory_fields(&self) -> Vec<(&'static str, u64)> {
-        let gc = verve::boa_gc::stats();
+        let gc = self.runtime.heap_stats();
         let mut out = vec![
-            ("gc_bytes", gc.bytes_allocated as u64),
-            ("gc_threshold", gc.threshold as u64),
-            ("gc_collections", gc.collections as u64),
-            ("gc_nodes", gc.nodes as u64),
+            ("gc_bytes", gc.live_bytes as u64),
+            ("gc_allocated", gc.allocated_bytes as u64),
+            ("gc_collections", gc.collections),
+            ("gc_reclaimed", gc.reclaimed_bytes as u64),
+            ("gc_moved", gc.moved_objects),
             ("hibernated", u64::from(self.hibernated)),
         ];
         out.extend(self.layout.memory());
@@ -722,7 +720,6 @@ impl Guest for WebPageGuest {
 /// access, web-standard ESM resolution, and all Node globals removed from the global object.
 fn build_sandbox_runtime() -> Runtime {
     let mut runtime = Runtime::new();
-    verve::boa_gc::set_threshold(TAB_GC_THRESHOLD);
     runtime.set_permissions(Permissions {
         outbound: vec![NetworkRule {
             host: None,

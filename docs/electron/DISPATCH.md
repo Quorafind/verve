@@ -70,3 +70,21 @@ P61、P64、P65、P66 都改 `boa/core`：范围已在各自任务书里按目�
 你在 Verve 仓库做一次**只重构、不加功能**的整理。范围：<区域/包列表>。先读 `docs/electron/conventions.md` 的「精炼」「重构节奏」。
 要求：行为不变（现有测试不改，只可新增）；找出这些包之间的重复样板、不一致命名、过长函数和文件、死代码并收拢；
 PR 描述给出删减行数、合并了哪些重复、`cargo test --workspace` 结果和 `scripts/size-report` 前后对比。分支 `electron/refactor-<区域>`。
+
+---
+
+## JIT v2 派发批次（分支 `jit-v2/main`）
+
+| 批次 | 可同时派发 | 说明 |
+|---|---|---|
+| JIT-1 | J0-1、J0-2、J1-1、M-1、O-1 | 零耦合起步批次：`boa_jit_abi` 骨架先由主控落位；J0-1 经典基准、J0-2 运行模式与 test262 差分脚本、J1-1 `boa_heap` 核心堆、M-1 `boa_masm` x64 编码器、O-1 `boa_mir` 核心 IR 与校验器 |
+| JIT-2 | J1-2、M-2、O-2、O-3 | J1-1 合并后开 J1-2 句柄与新 `Trace`；M-1 后开 M-2；O-1 后并行开 O-2/O-3 |
+| JIT-3 | J1-3、R1（并行） | J1-3 引擎接入 `boa_heap`/`RawGlobalSlot`/`ManagedCell` 桥接，R1 独立线 `boa_regex` 编译器与双特化回溯 VM（已合并） |
+| JIT-4 | J1-4、R2、O-4（并行） | J1-4 `boa_engine` 显式 `&mut Heap` 构造器与建堆顺序重构；R2 `boa_regex` x86-64 正则 JIT；O-4 `boa_mir` LICM、范围分析与逃逸分析/标量替换（已合并） |
+| JIT-5 | J1-5、J1-6、J2a-1（并行） | J1-5 外部与宿主显式 `&mut Heap` 构造器及 `collect_gc` 收口；J1-6 零跨堆环过渡抽象底座（`TracedValue`/`HeapVal`/`HeapObj`/`HeapBox`）与 `boa_engine/src/object/` 迁移；J2a-1 `boa_heap` sticky 分代 minor GC 与写屏障（已合并） |
+| JIT-6 | J1-7、J1-8、J1-11a、J2b-2（并行） | J1-7 `environments`/`realm`/`intrinsics`/`script`/`module` 迁移；J1-8 `vm`/`native_function`/`error` 迁移；J1-11a 外围与宿主 `verve-{dom,electron,napi}`/`boa_{runtime,wintertc}` `Trace` 迁移；J2b-2 `boa_heap` 移动压缩、转发指针与 `PinGuard`（已合并至 `main`） |
+| JIT-7 | J1-9、J1-10、J1-11b（并行） | J1-9 `builtins/` 核心容器与异步内建迁移；J1-10 `builtins/` 其余内建与 `object/builtins/` 核查迁移；J1-11b `verve/src` 82 处 `Trace`/闭包捕获迁移与根 `tests/` 尾巴收口（已合并至 `main`） |
+| JIT-8a | J1-11c、J2b-1（并行） | J1-11c 跨模块 5 处边界残留收口；J2b-1 对象惰性 32 位身份哈希与移动安全 `ForwardTransition`/`HeapWeakMap`（已合并至 `main`） |
+| JIT-8b | J1-11d、J1-11e（并行） | J1-11d 翻闸前 `&mut Heap` 全链路透传、3 个 DST 延迟内化零 `unsafe`、`BufferObject`/`verve-napi` 与 107 处 `as_js_*` 收口；J1-11e `boa_jit_abi`/`boa_heap` 翻闸核心原语（`from_symbol_addr`、`TypeId`、`owner_slab`、`HeapWeakMap` drop 钩子、GC epoch）（已合并至 `main`） |
+| JIT-8c | J1-12 → J1-z1 → J1-z2 | Phase J1 全部收官：`boa_heap` 全切、`boa/core/gc` 彻底删除（净减 5,886 行，0 `boa_gc` 残留，已合入 `main`） |
+| JIT-9 | J2（单包收官） | Phase J2 全部收官：分代写屏障 `mark_dirty_cell`、sticky minor GC + 幸存者复制与 `GlobalSlab` O(1) 槽回收全面启用（2,906 项高压 test262 0 差异、`splay` JIT -11.1%，已合入 `main`）；下一步 J3 对象模型（J3-A1/A2/B/C/D）→ J4 固定栈帧 → J5–J7 |

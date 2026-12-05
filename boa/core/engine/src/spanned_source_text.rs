@@ -1,13 +1,12 @@
 use std::{cell::OnceCell, rc::Rc};
 
 use boa_ast::LinearSpan;
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{JsString, string::JsStr};
 
 const DIGEST_K: u64 = 0x517c_c1b7_2722_0a95;
 const DIGEST_SEED: u64 = 0xcbf2_9ce4_8422_2325;
-
 struct SourceDigest {
     hash: u64,
     len: usize,
@@ -125,7 +124,6 @@ pub(crate) fn source_digest_utf8(s: &str) -> (usize, u64) {
     }
     state.finish()
 }
-
 struct Inner {
     /// Original UTF-8 source text when constructed lazily (e.g. from code cache),
     /// converted to UTF-16 only on demand (e.g. `Function.prototype.toString()`).
@@ -159,10 +157,9 @@ impl Inner {
         })
     }
 }
-
-#[derive(Default, Trace, Finalize, Clone)]
+#[derive(Default, Trace, Clone)]
 pub(crate) struct SourceText {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     source_text: Option<Rc<Inner>>,
 }
 
@@ -416,6 +413,16 @@ fn slice_utf8_by_utf16_units(
     JsString::from(&units[..])
 }
 
+impl std::fmt::Debug for SpannedSourceText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceTextSpanned").finish()
+    }
+}
+impl std::fmt::Debug for SourceText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceTextInner").finish()
+    }
+}
 #[cfg(test)]
 mod tests {
     use boa_ast::{LinearPosition, LinearSpan};
@@ -456,16 +463,5 @@ mod tests {
                     .is_none()
             );
         }
-    }
-}
-
-impl std::fmt::Debug for SpannedSourceText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SourceTextSpanned").finish()
-    }
-}
-impl std::fmt::Debug for SourceText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SourceTextInner").finish()
     }
 }

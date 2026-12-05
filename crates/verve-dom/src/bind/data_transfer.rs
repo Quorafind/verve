@@ -8,10 +8,9 @@
 //! the drop. The rules are the HTML standard's "drag data store"; the values the drag events show
 //! were observed on Electron 39.8.10 (see `tests/drag.rs`).
 
-use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsSymbol, JsValue, Trace, js_string,
-};
-use boa_gc::GcRefCell;
+use boa_engine::heap::{HeapObj, HeapRefCell, HeapVal};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsSymbol, JsValue, js_string};
+use boa_heap::Trace;
 use verve::native::{self, arg, arg_text, illegal_constructor, js_text, type_error};
 
 use super::{Accessor, Method, WebIdlClass, prototype_of_target, set, webidl_class};
@@ -30,12 +29,10 @@ pub enum Mode {
 }
 
 /// One thing a transfer holds: a string under a type, or a file.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone)]
 pub enum Entry {
     Text {
-        #[unsafe_ignore_trace]
         kind: String,
-        #[unsafe_ignore_trace]
         data: String,
     },
     /// A `File`.
@@ -51,35 +48,60 @@ impl Entry {
         }
     }
 }
-
-#[derive(Trace, Finalize)]
-struct Store {
-    entries: Vec<Entry>,
-    #[unsafe_ignore_trace]
-    mode: Mode,
-    #[unsafe_ignore_trace]
-    drop_effect: String,
-    /// Whether a script has set `dropEffect`: an explicit `none` is not the same as leaving it.
-    #[unsafe_ignore_trace]
-    drop_effect_set: bool,
-    #[unsafe_ignore_trace]
-    effect_allowed: String,
-    /// Where `setDragImage` said the image's hot spot is: recorded, never drawn.
-    #[unsafe_ignore_trace]
-    image: Option<(i32, i32)>,
-    items: Option<JsObject>,
+#[derive(Clone, Trace)]
+enum HeapEntry {
+    Text {
+        #[boa_heap(ignore)]
+        kind: String,
+        #[boa_heap(ignore)]
+        data: String,
+    },
+    File(HeapObj),
 }
 
-#[derive(Trace, Finalize, JsData)]
-struct Transfer(GcRefCell<Store>);
+impl HeapEntry {
+    fn from_entry(entry: Entry) -> Self {
+        match entry {
+            Entry::Text { kind, data } => Self::Text { kind, data },
+            Entry::File(file) => Self::File(HeapObj::from_js_object(file)),
+        }
+    }
 
-#[derive(Trace, Finalize, JsData)]
-struct ItemList(JsObject);
-
-#[derive(Trace, Finalize, JsData)]
+    fn to_entry(&self) -> Entry {
+        match self {
+            Self::Text { kind, data } => Entry::Text {
+                kind: kind.clone(),
+                data: data.clone(),
+            },
+            Self::File(file) => Entry::File(file.to_js_object()),
+        }
+    }
+}
+#[derive(Trace)]
+struct Store {
+    entries: Vec<HeapEntry>,
+    #[boa_heap(ignore)]
+    mode: Mode,
+    #[boa_heap(ignore)]
+    drop_effect: String,
+    /// Whether a script has set `dropEffect`: an explicit `none` is not the same as leaving it.
+    #[boa_heap(ignore)]
+    drop_effect_set: bool,
+    #[boa_heap(ignore)]
+    effect_allowed: String,
+    /// Where `setDragImage` said the image's hot spot is: recorded, never drawn.
+    #[boa_heap(ignore)]
+    image: Option<(i32, i32)>,
+    items: Option<HeapObj>,
+}
+#[derive(Trace, JsData)]
+struct Transfer(HeapRefCell<Store>);
+#[derive(Trace, JsData)]
+struct ItemList(HeapObj);
+#[derive(Trace, JsData)]
 struct Item {
-    transfer: JsObject,
-    entry: Entry,
+    transfer: HeapObj,
+    entry: HeapEntry,
 }
 
 /// The type `kind` is stored under: lower case, with the legacy names mapped.
@@ -104,7 +126,7 @@ const EFFECTS_ALLOWED: &[&str] = &[
     "uninitialized",
 ];
 
-fn new_store(mode: Mode, entries: Vec<Entry>, effect_allowed: &str) -> Store {
+fn new_store(mode: Mode, entries: Vec<HeapEntry>, effect_allowed: &str) -> Store {
     Store {
         entries,
         mode,
@@ -124,15 +146,17 @@ pub fn create(
     effect_allowed: &str,
 ) -> JsObject {
     let prototype = class_prototype(context, "DataTransfer");
-    JsObject::from_proto_and_data(
+    let entries = entries.into_iter().map(HeapEntry::from_entry).collect();
+    JsObject::from_proto_and_data_in(
         prototype,
-        Transfer(GcRefCell::new(new_store(mode, entries, effect_allowed))),
+        Transfer(HeapRefCell::new(new_store(mode, entries, effect_allowed))),
+        context.heap_mut(),
     )
 }
 
 fn with<R>(this: &JsValue, f: impl FnOnce(&mut Store) -> R) -> JsResult<R> {
     let object = this.as_object();
-    match object.as_ref().and_then(|o| o.downcast_ref::<Transfer>()) {
+    match object.as_ref().and_then(|o| o.downcast_mut::<Transfer>()) {
         Some(transfer) => Ok(f(&mut transfer.0.borrow_mut())),
         None => Err(type_error("Illegal invocation: not a DataTransfer")),
     }
@@ -140,7 +164,10 @@ fn with<R>(this: &JsValue, f: impl FnOnce(&mut Store) -> R) -> JsResult<R> {
 
 /// What the transfer holds now.
 pub fn entries_of(transfer: &JsObject) -> Vec<Entry> {
-    with(&transfer.clone().into(), |s| s.entries.clone()).unwrap_or_default()
+    with(&transfer.clone().into(), |s| {
+        s.entries.iter().map(HeapEntry::to_entry).collect()
+    })
+    .unwrap_or_default()
 }
 
 /// The transfer's `effectAllowed`.
@@ -173,7 +200,12 @@ pub fn image_hot_spot(transfer: &JsObject) -> Option<(i32, i32)> {
 fn construct(new_target: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let prototype = prototype_of_target(new_target, context)?;
     let store = new_store(Mode::Write, Vec::new(), "none");
-    Ok(JsObject::from_proto_and_data(prototype, Transfer(GcRefCell::new(store))).into())
+    Ok(JsObject::from_proto_and_data_in(
+        prototype,
+        Transfer(HeapRefCell::new(store)),
+        context.heap_mut(),
+    )
+    .into())
 }
 
 fn file_type(file: &JsObject, context: &mut Context) -> JsResult<String> {
@@ -182,21 +214,25 @@ fn file_type(file: &JsObject, context: &mut Context) -> JsResult<String> {
 }
 
 /// The `DataTransferItem` for `entry`.
-fn item_object(context: &mut Context, transfer: &JsObject, entry: Entry) -> JsObject {
+fn item_object(context: &mut Context, transfer: &JsObject, entry: HeapEntry) -> JsObject {
     let prototype = class_prototype(context, "DataTransferItem");
-    JsObject::from_proto_and_data(
+    JsObject::from_proto_and_data_in(
         prototype,
         Item {
-            transfer: transfer.clone(),
+            transfer: HeapObj::from_js_object(transfer.clone()),
             entry,
         },
+        context.heap_mut(),
     )
 }
 
 /// Brings the `items` list (when a script has asked for it) in line with the entries.
 fn rebuild(context: &mut Context, transfer: &JsObject) -> JsResult<()> {
     let (list, entries) = with(&transfer.clone().into(), |s| {
-        (s.items.clone(), s.entries.clone())
+        (
+            s.items.as_ref().map(HeapObj::to_js_object),
+            s.entries.clone(),
+        )
     })?;
     let Some(list) = list else {
         return Ok(());
@@ -222,8 +258,8 @@ fn set_data(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
     if writable(this)? {
         with(this, |s| {
             s.entries
-                .retain(|e| !matches!(e, Entry::Text { kind: k, .. } if *k == kind));
-            s.entries.push(Entry::Text { kind, data });
+                .retain(|e| !matches!(e, HeapEntry::Text { kind: k, .. } if *k == kind));
+            s.entries.push(HeapEntry::Text { kind, data });
         })?;
         if let Some(object) = this.as_object() {
             rebuild(cx, &object)?;
@@ -239,7 +275,7 @@ fn get_data(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
             return None;
         }
         s.entries.iter().find_map(|e| match e {
-            Entry::Text { kind: k, data } if *k == kind => Some(data.clone()),
+            HeapEntry::Text { kind: k, data } if *k == kind => Some(data.clone()),
             _ => None,
         })
     })?;
@@ -264,9 +300,9 @@ fn clear_data(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<Js
     if writable(this)? {
         with(this, |s| {
             s.entries.retain(|e| match (e, &only) {
-                (Entry::Text { kind, .. }, Some(only)) => kind != only,
-                (Entry::Text { .. }, None) => false,
-                (Entry::File(_), _) => true,
+                (HeapEntry::Text { kind, .. }, Some(only)) => kind != only,
+                (HeapEntry::Text { .. }, None) => false,
+                (HeapEntry::File(_), _) => true,
             });
         })?;
         if let Some(object) = this.as_object() {
@@ -296,13 +332,16 @@ fn types(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let (mut kinds, files) = with(this, |s| {
         let mut kinds: Vec<String> = Vec::new();
         for entry in &s.entries {
-            if let Entry::Text { kind, .. } = entry
+            if let HeapEntry::Text { kind, .. } = entry
                 && !kinds.contains(kind)
             {
                 kinds.push(kind.clone());
             }
         }
-        (kinds, s.entries.iter().any(|e| matches!(e, Entry::File(_))))
+        (
+            kinds,
+            s.entries.iter().any(|e| matches!(e, HeapEntry::File(_))),
+        )
     })?;
     if files {
         kinds.push("Files".to_owned());
@@ -318,8 +357,8 @@ fn files(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
             .entries
             .iter()
             .filter_map(|e| match e {
-                Entry::File(file) => Some(JsValue::from(file.clone())),
-                Entry::Text { .. } => None,
+                HeapEntry::File(file) => Some(JsValue::from(file.to_js_object())),
+                HeapEntry::Text { .. } => None,
             })
             .collect(),
     })?;
@@ -330,13 +369,19 @@ fn items(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let Some(transfer) = this.as_object() else {
         return Err(type_error("Illegal invocation"));
     };
-    if let Some(list) = with(this, |s| s.items.clone())? {
+    if let Some(list) = with(this, |s| s.items.as_ref().map(HeapObj::to_js_object))? {
         return Ok(list.into());
     }
     let prototype = class_prototype(cx, "DataTransferItemList");
-    let list = JsObject::from_proto_and_data(prototype, ItemList(transfer.clone()));
+    let list = JsObject::from_proto_and_data_in(
+        prototype,
+        ItemList(HeapObj::from_js_object(transfer.clone())),
+        cx.heap_mut(),
+    );
     set(&list, "length", 0, cx)?;
-    with(this, |s| s.items = Some(list.clone()))?;
+    with(this, |s| {
+        s.items = Some(HeapObj::from_js_object(list.clone()))
+    })?;
     rebuild(cx, &transfer)?;
     Ok(list.into())
 }
@@ -386,7 +431,7 @@ fn list_transfer(this: &JsValue) -> JsResult<JsObject> {
     let object = this.as_object();
     object
         .as_ref()
-        .and_then(|o| o.downcast_ref::<ItemList>().map(|l| l.0.clone()))
+        .and_then(|o| o.downcast_ref::<ItemList>().map(|l| l.0.to_js_object()))
         .ok_or_else(|| type_error("Illegal invocation: not a DataTransferItemList"))
 }
 
@@ -399,14 +444,14 @@ fn list_add(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
     let first = arg(args, 0);
     let entry = if verve::blob::is_blob(&first, cx) {
         let file = first.as_object().ok_or_else(|| type_error("not a File"))?;
-        Entry::File(file)
+        HeapEntry::File(HeapObj::from_js_object(file))
     } else {
         let data = native::text_of(&first, cx)?;
         let kind = normal(&arg_text(args, 1, cx)?);
         let taken = with(&transfer.clone().into(), |s| {
             s.entries
                 .iter()
-                .any(|e| matches!(e, Entry::Text { kind: k, .. } if *k == kind))
+                .any(|e| matches!(e, HeapEntry::Text { kind: k, .. } if *k == kind))
         })?;
         if taken {
             return Err(super::dom_error(
@@ -415,7 +460,7 @@ fn list_add(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsVa
                 "NotSupportedError",
             ));
         }
-        Entry::Text { kind, data }
+        HeapEntry::Text { kind, data }
     };
     with(&transfer.clone().into(), |s| s.entries.push(entry.clone()))?;
     rebuild(cx, &transfer)?;
@@ -455,28 +500,28 @@ const LIST_METHODS: &[Method] = &[
     ("clear", 0, list_clear),
 ];
 
-fn item_of(this: &JsValue) -> JsResult<(JsObject, Entry)> {
+fn item_of(this: &JsValue) -> JsResult<(JsObject, HeapEntry)> {
     let object = this.as_object();
     object
         .as_ref()
         .and_then(|o| {
             o.downcast_ref::<Item>()
-                .map(|i| (i.transfer.clone(), i.entry.clone()))
+                .map(|i| (i.transfer.to_js_object(), i.entry.clone()))
         })
         .ok_or_else(|| type_error("Illegal invocation: not a DataTransferItem"))
 }
 
 fn item_kind(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok(js_text(match item_of(this)?.1 {
-        Entry::Text { .. } => "string",
-        Entry::File(_) => "file",
+        HeapEntry::Text { .. } => "string",
+        HeapEntry::File(_) => "file",
     }))
 }
 
 fn item_type(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     Ok(match &item_of(this)?.1 {
-        Entry::Text { kind, .. } => js_text(kind),
-        Entry::File(file) => js_text(&file_type(file, cx)?),
+        HeapEntry::Text { kind, .. } => js_text(kind),
+        HeapEntry::File(file) => js_text(&file_type(&file.to_js_object(), cx)?),
     })
 }
 
@@ -488,17 +533,22 @@ fn readable(transfer: &JsObject) -> bool {
 fn item_as_string(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let (transfer, entry) = item_of(this)?;
     let callback = arg(args, 0);
-    if let (Entry::Text { data, .. }, true, true) =
+    if let (HeapEntry::Text { data, .. }, true, true) =
         (&entry, readable(&transfer), callback.is_callable())
     {
         let task = native::closure(
             cx,
             "",
             0,
-            |_, _, (callback, data): &(JsValue, String), cx| {
-                verve::call(cx, callback, &JsValue::undefined(), &[js_text(data)])
+            |_, _, (callback, data): &(HeapVal, String), cx| {
+                verve::call(
+                    cx,
+                    &callback.to_js_value(),
+                    &JsValue::undefined(),
+                    &[js_text(data)],
+                )
             },
-            (callback, data.clone()),
+            (HeapVal::from_js_value(callback), data.clone()),
         );
         let timer = native::global(cx, "setTimeout")?;
         verve::call(cx, &timer, &JsValue::undefined(), &[task.into(), 0.into()])?;
@@ -509,7 +559,7 @@ fn item_as_string(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResul
 fn item_as_file(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     let (transfer, entry) = item_of(this)?;
     Ok(match &entry {
-        Entry::File(file) if readable(&transfer) => file.clone().into(),
+        HeapEntry::File(file) if readable(&transfer) => file.to_js_object().into(),
         _ => JsValue::null(),
     })
 }

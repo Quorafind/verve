@@ -2,7 +2,9 @@
 //! realm's own. Every isolated world's window is the first world's, and shares its listeners; a
 //! frame's window (`crate::world::make_frame_world`) is one of its own.
 
-use boa_engine::{Context, Finalize, JsObject, JsResult, JsValue, Trace};
+use boa_engine::heap::HeapObj;
+use boa_engine::{Context, JsObject, JsResult, JsValue};
+use boa_heap::Trace;
 
 use super::{Kind, TargetData, classes};
 use crate::world::{
@@ -12,12 +14,12 @@ use crate::world::{
 
 /// The window's own listeners, once a host made the global object a target; see
 /// [`install_window_target`].
-#[derive(Clone, Trace, Finalize)]
-struct WindowTarget(JsObject);
+#[derive(Clone, Trace)]
+struct WindowTarget(HeapObj);
 
 /// The running realm's window's target, if it has one.
 pub(super) fn running(context: &Context) -> Option<JsObject> {
-    realm_data::<WindowTarget>(context).map(|w| w.0.clone())
+    realm_data::<WindowTarget>(context).map(|w| w.0.to_js_object())
 }
 
 /// The target of the window whose global object `object` is: the running realm's, or another's
@@ -35,7 +37,7 @@ pub(super) fn of(object: &JsObject, context: &Context) -> Option<JsObject> {
         }
     };
     let realm = world_realm(context, world)?;
-    realm_data_of::<WindowTarget>(&realm).map(|w| w.0.clone())
+    realm_data_of::<WindowTarget>(&realm).map(|w| w.0.to_js_object())
 }
 
 /// What code sees of `target`: a frame's window (its world's global object) is seen through its
@@ -79,14 +81,12 @@ pub fn install_window_target(context: &mut Context) -> JsResult<JsObject> {
     let main = world_realm(context, MAIN_WORLD)
         .and_then(|realm| realm_data_of::<WindowTarget>(&realm))
         .filter(|_| world != MAIN_WORLD && !is_frame_world(context, world));
-    let data = match main
+    let shared = main
         .as_ref()
         .and_then(|main| main.0.downcast_ref::<TargetData>())
-    {
-        Some(main) => main.sharing(Kind::Plain),
-        None => TargetData::new(Kind::Plain),
-    };
-    let target = JsObject::from_proto_and_data(prototype, data);
-    set_realm_data(context, WindowTarget(target.clone()));
+        .map(|main| main.sharing(Kind::Plain));
+    let data = shared.unwrap_or_else(|| TargetData::new(Kind::Plain, context.heap_mut()));
+    let target = JsObject::from_proto_and_data_in(prototype, data, context.heap_mut());
+    set_realm_data(context, WindowTarget(HeapObj::from(target.clone())));
     Ok(target)
 }

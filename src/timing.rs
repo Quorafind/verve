@@ -209,7 +209,7 @@ pub fn reset() {
     if !enabled() {
         return;
     }
-    let gc_base = boa_gc::stats().collections as u64;
+    let gc_base = boa_engine::heap::collection_epoch();
     LOCAL.with(|l| {
         *l.borrow_mut() = Local {
             acc: Accounts::default(),
@@ -232,7 +232,7 @@ pub fn snapshot() -> Accounts {
         (l.acc.clone(), l.base, l.gc_base)
     });
     acc.wall_us = base.elapsed().as_micros() as u64;
-    acc.gc = (boa_gc::stats().collections as u64).saturating_sub(gc_base);
+    acc.gc = boa_engine::heap::collection_epoch().saturating_sub(gc_base);
     acc.host_calls = HOST.get();
     acc.main_files = std::array::from_fn(|i| MAIN_FILES[i].load(Ordering::Relaxed));
     acc

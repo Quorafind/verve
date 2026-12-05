@@ -13,37 +13,39 @@
 //! `formData()` read either, once. `FormData` is sent as `multipart/form-data` and read back from
 //! that or from a urlencoded body.
 
+use boa_engine::heap::{HeapBox, HeapObj, HeapVal};
 use boa_engine::{
-    Context, JsData, JsError, JsObject, JsResult, JsSymbol, JsValue,
-    builtins::promise::ResolvingFunctions, js_string, native_function::NativeFunctionPointer,
+    Context, JsData, JsError, JsObject, JsResult, JsSymbol, JsValue, js_string,
+    native_function::NativeFunctionPointer,
 };
-use boa_gc::{Finalize, Gc, Trace};
+use boa_heap::Trace;
 
-use crate::native::{arg, arg_text, array, get, js_text, list_of, object, text_of, type_error};
+use crate::native::{
+    HeapResolvers, arg, arg_text, array, get, js_text, list_of, object, text_of, type_error,
+};
 use crate::streams::{
-    error_value, pending, prototype_for, reject, resolve, rethrow, symbol_method, type_error_value,
-    u8array, web_class, when,
+    error_value, pending, prototype_for, rethrow, symbol_method, type_error_value, u8array,
+    web_class, when,
 };
 
 // ─── The classes, made once ─────────────────────────────────────────────────────────────────
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Classes {
-    headers: JsObject,
-    headers_proto: JsObject,
-    request: JsObject,
-    request_proto: JsObject,
-    response: JsObject,
-    response_proto: JsObject,
-    form_data: JsObject,
-    form_data_proto: JsObject,
+    headers: HeapObj,
+    headers_proto: HeapObj,
+    request: HeapObj,
+    request_proto: HeapObj,
+    response: HeapObj,
+    response_proto: HeapObj,
+    form_data: HeapObj,
+    form_data_proto: HeapObj,
 }
 
-fn classes(context: &mut Context) -> JsResult<Gc<Classes>> {
-    if let Some(classes) = crate::world::realm_data::<Gc<Classes>>(context) {
+fn classes(context: &mut Context) -> JsResult<HeapBox<Classes>> {
+    if let Some(classes) = crate::world::realm_data::<HeapBox<Classes>>(context) {
         return Ok(classes);
     }
-    let classes = Gc::new(make_classes(context)?);
+    let classes = HeapBox::new_in(make_classes(context)?, context.heap_mut());
     crate::world::set_realm_data(context, classes.clone());
     Ok(classes)
 }
@@ -99,15 +101,16 @@ fn make_classes(context: &mut Context) -> JsResult<Classes> {
         "entries",
         |this, _, cx| form_iterator(this, cx, 2),
     )?;
+    let o = HeapObj::from;
     Ok(Classes {
-        headers,
-        headers_proto,
-        request,
-        request_proto,
-        response,
-        response_proto,
-        form_data,
-        form_data_proto,
+        headers: o(headers),
+        headers_proto: o(headers_proto),
+        request: o(request),
+        request_proto: o(request_proto),
+        response: o(response),
+        response_proto: o(response_proto),
+        form_data: o(form_data),
+        form_data_proto: o(form_data_proto),
     })
 }
 
@@ -115,11 +118,11 @@ fn make_classes(context: &mut Context) -> JsResult<Classes> {
 
 /// A header list: names in lower case, in the order they were added; `immutable` for a
 /// `Response.error()`'s or `Response.redirect()`'s.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Headers {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     list: Vec<(String, String)>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     immutable: bool,
 }
 
@@ -265,25 +268,24 @@ fn new_headers(
     list: Vec<(String, String)>,
     immutable: bool,
 ) -> JsResult<JsObject> {
-    let proto = classes(context)?.headers_proto.clone();
-    Ok(JsObject::from_proto_and_data(
+    let proto = classes(context)?.headers_proto.to_js_object();
+    let data = Headers { list, immutable };
+    Ok(JsObject::from_proto_and_data_in(
         Some(proto),
-        Headers { list, immutable },
+        data,
+        context.heap_mut(),
     ))
 }
 
 fn construct_headers(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let proto = classes(context)?.headers_proto.clone();
+    let proto = classes(context)?.headers_proto.to_js_object();
     let proto = prototype_for(this, "Headers", proto, context)?;
     let list = fill_headers(&arg(args, 0), context)?;
-    Ok(JsObject::from_proto_and_data(
-        Some(proto),
-        Headers {
-            list,
-            immutable: false,
-        },
-    )
-    .into())
+    let data = Headers {
+        list,
+        immutable: false,
+    };
+    Ok(JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut()).into())
 }
 
 /// An iterator over the headers as iteration sees them: names (`0`), values (`1`) or pairs (`2`).
@@ -395,11 +397,11 @@ fn content_type(headers: &JsObject) -> String {
 // ─── Bodies ─────────────────────────────────────────────────────────────────────────────────
 
 /// A body: none, bytes not yet asked for as a stream, or a stream.
-#[derive(Trace, Finalize, Clone)]
+#[derive(Trace, Clone)]
 enum Body {
     Empty,
     Bytes(Vec<u8>),
-    Stream(JsObject),
+    Stream(HeapObj),
 }
 
 /// Whether `value` is a `Blob` (or `File`) of this runtime's: its bytes kept with it.
@@ -435,7 +437,7 @@ fn extract_body(value: &JsValue, context: &mut Context) -> JsResult<(Body, Optio
         if crate::streams::is_locked(&stream) || crate::streams::is_disturbed(&stream) {
             return Err(type_error("The body stream is locked or has been read"));
         }
-        return Ok((Body::Stream(stream), None));
+        return Ok((Body::Stream(HeapObj::from(stream)), None));
     }
     if is_blob(value, context) {
         let bytes = crate::web::blob_bytes(value, context)?;
@@ -487,11 +489,11 @@ fn bodied(value: &JsValue) -> JsResult<JsObject> {
 
 fn headers_object(target: &JsObject) -> JsObject {
     if let Some(response) = target.downcast_ref::<Response>() {
-        return response.headers.clone();
+        return response.headers.to_js_object();
     }
     target
         .downcast_ref::<Request>()
-        .map(|r| r.headers.clone())
+        .map(|r| r.headers.to_js_object())
         .expect("a Request or a Response")
 }
 
@@ -502,15 +504,16 @@ fn body_stream(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult
     let body = with_body(&target, |body, _| body.clone()).expect("a body");
     match &body {
         Body::Empty => Ok(JsValue::null()),
-        Body::Stream(stream) => Ok(stream.clone().into()),
+        Body::Stream(stream) => Ok(stream.to_js_object().into()),
         Body::Bytes(bytes) => {
-            let chunks = if bytes.is_empty() {
-                Vec::new()
-            } else {
-                vec![bytes.clone()]
-            };
+            let chunks = (!bytes.is_empty())
+                .then(|| bytes.clone())
+                .into_iter()
+                .collect();
             let stream = crate::streams::readable_of_chunks(context, chunks)?;
-            with_body(&target, |body, _| *body = Body::Stream(stream.clone()));
+            with_body(&target, |body, _| {
+                *body = Body::Stream(HeapObj::from(stream.clone()))
+            });
             Ok(stream.into())
         }
     }
@@ -519,7 +522,7 @@ fn body_stream(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult
 fn body_used(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     let target = bodied(this)?;
     Ok(with_body(&target, |body, used| {
-        *used || matches!(body, Body::Stream(stream) if crate::streams::is_disturbed(stream))
+        *used || matches!(body, Body::Stream(s) if crate::streams::is_disturbed(&s.to_js_object()))
     })
     .unwrap_or(false)
     .into())
@@ -528,7 +531,8 @@ fn body_used(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue
 /// Reads the whole body, once: a promise of its bytes as a `Uint8Array`.
 fn consume(context: &mut Context, target: &JsObject) -> JsResult<JsValue> {
     let taken = with_body(target, |body, used| {
-        let disturbed = matches!(body, Body::Stream(stream) if crate::streams::is_disturbed(stream) || crate::streams::is_locked(stream));
+        let disturbed =
+            matches!(body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object()));
         if *used || disturbed {
             return Err(());
         }
@@ -549,29 +553,30 @@ fn consume(context: &mut Context, target: &JsObject) -> JsResult<JsValue> {
             let bytes = u8array(bytes.clone(), context)?;
             crate::native::settled(Ok(bytes), context)
         }
-        Ok(Body::Stream(stream)) => read_all(context, stream),
+        Ok(Body::Stream(stream)) => read_all(context, &stream.to_js_object()),
     }
 }
 
 /// Every chunk of a stream, read to its end and joined.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Collect {
-    reader: JsObject,
-    #[unsafe_ignore_trace]
+    reader: HeapObj,
+    #[boa_heap(ignore)]
     bytes: Vec<u8>,
-    resolvers: ResolvingFunctions,
+    resolvers: HeapResolvers,
 }
 
 fn read_all(context: &mut Context, stream: &JsObject) -> JsResult<JsValue> {
     let reader = crate::streams::acquire_reader(context, stream, false)?;
     let (promise, resolvers) = pending(context);
-    let collect = JsObject::from_proto_and_data(
+    let collect = JsObject::from_proto_and_data_in(
         None,
         Collect {
-            reader,
+            reader: HeapObj::from(reader),
             bytes: Vec::new(),
-            resolvers,
+            resolvers: HeapResolvers::from_resolvers(resolvers),
         },
+        context.heap_mut(),
     );
     collect_step(context, &collect)?;
     Ok(promise.into())
@@ -580,17 +585,18 @@ fn read_all(context: &mut Context, stream: &JsObject) -> JsResult<JsValue> {
 fn collect_step(context: &mut Context, collect: &JsObject) -> JsResult<()> {
     let reader = collect
         .downcast_ref::<Collect>()
-        .map(|c| c.reader.clone())
+        .map(|c| c.reader.to_js_object())
         .expect("a collect");
     let read = crate::streams::read(context, &reader)?;
     when(
         context,
         read.into(),
-        collect.clone(),
+        HeapObj::from(collect.clone()),
         |collect, result, cx| {
+            let collect = &collect.to_js_object();
             let (reader, resolvers) = {
                 let c = collect.downcast_ref::<Collect>().expect("a collect");
-                (c.reader.clone(), c.resolvers.clone())
+                (c.reader.to_js_object(), c.resolvers.clone())
             };
             if get(&result, "done", cx)?.to_boolean() {
                 let bytes = std::mem::take(
@@ -598,7 +604,7 @@ fn collect_step(context: &mut Context, collect: &JsObject) -> JsResult<()> {
                 );
                 crate::streams::release_reader(cx, &reader);
                 let bytes = u8array(bytes, cx)?;
-                resolve(&resolvers, bytes, cx);
+                let _ = resolvers.resolve(bytes, cx);
                 return Ok(JsValue::undefined());
             }
             let chunk = get(&result, "value", cx)?;
@@ -614,7 +620,7 @@ fn collect_step(context: &mut Context, collect: &JsObject) -> JsResult<()> {
                 None => {
                     let reason = type_error_value("A body stream's chunk is not a Uint8Array", cx);
                     crate::streams::release_reader(cx, &reader);
-                    reject(&resolvers, reason, cx);
+                    let _ = resolvers.reject(reason, cx);
                 }
             }
             Ok(JsValue::undefined())
@@ -624,7 +630,7 @@ fn collect_step(context: &mut Context, collect: &JsObject) -> JsResult<()> {
                 .downcast_ref::<Collect>()
                 .map(|c| c.resolvers.clone())
                 .expect("a collect");
-            reject(&resolvers, reason, cx);
+            let _ = resolvers.reject(reason, cx);
             Ok(JsValue::undefined())
         },
     )?;
@@ -646,7 +652,7 @@ fn body_bytes_of(value: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
 fn consume_then(
     this: &JsValue,
     context: &mut Context,
-    then: fn(&JsValue, JsValue, &mut Context) -> JsResult<JsValue>,
+    then: fn(&String, JsValue, &mut Context) -> JsResult<JsValue>,
 ) -> JsResult<JsValue> {
     let target = match bodied(this) {
         Ok(target) => target,
@@ -655,7 +661,7 @@ fn consume_then(
             return crate::native::settled(Err(JsError::from_opaque(reason)), context);
         }
     };
-    let kind = js_text(&content_type(&headers_object(&target)));
+    let kind = content_type(&headers_object(&target));
     let bytes = consume(context, &target)?;
     Ok(when(context, bytes, kind, then, rethrow)?.into())
 }
@@ -686,17 +692,16 @@ const BODY_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("blob", 0, |this, _, cx| {
         consume_then(this, cx, |kind, bytes, cx| {
             let options = object(cx);
-            let kind = text_of(kind, cx)?.to_ascii_lowercase();
-            options.set(js_string!("type"), js_text(&kind), false, cx)?;
+            let mime = js_text(&kind.to_ascii_lowercase());
+            options.set(js_string!("type"), mime, false, cx)?;
             let parts = array(cx, vec![bytes]);
             Ok(crate::native::construct_global(cx, "Blob", &[parts, options.into()])?.into())
         })
     }),
     ("formData", 0, |this, _, cx| {
         consume_then(this, cx, |kind, bytes, cx| {
-            let kind = text_of(kind, cx)?;
             let bytes = body_bytes_of(&bytes, cx)?;
-            Ok(parse_form(&kind, &bytes, cx)?.into())
+            Ok(parse_form(kind, &bytes, cx)?.into())
         })
     }),
 ];
@@ -719,15 +724,14 @@ struct RequestFields {
     duplex: String,
     destination: String,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Request {
     body: Body,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     used: bool,
-    headers: JsObject,
-    signal: JsValue,
-    #[unsafe_ignore_trace]
+    headers: HeapObj,
+    signal: HeapVal,
+    #[boa_heap(ignore)]
     fields: RequestFields,
 }
 
@@ -755,7 +759,7 @@ fn normalize_method(method: &str) -> JsResult<String> {
 }
 
 fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let proto = classes(context)?.request_proto.clone();
+    let proto = classes(context)?.request_proto.to_js_object();
     let proto = prototype_for(this, "Request", proto, context)?;
     let (input, init) = (arg(args, 0), arg(args, 1));
     let field = |name: &str, cx: &mut Context| -> JsResult<Option<String>> {
@@ -773,8 +777,8 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
             let r = other.downcast_ref::<Request>().expect("a Request");
             (
                 r.fields.clone(),
-                headers_list(&r.headers),
-                r.signal.clone(),
+                headers_list(&r.headers.to_js_object()),
+                r.signal.to_js_value(),
                 Some((r.body.clone(), r.used)),
             )
         }
@@ -864,17 +868,14 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
         headers.push(("content-type".into(), kind));
     }
     let headers = new_headers(context, headers, false)?;
-    Ok(JsObject::from_proto_and_data(
-        Some(proto),
-        Request {
-            body,
-            used: false,
-            headers,
-            signal,
-            fields,
-        },
-    )
-    .into())
+    let data = Request {
+        body,
+        used: false,
+        headers: HeapObj::from(headers),
+        signal: HeapVal::from(signal),
+        fields,
+    };
+    Ok(JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut()).into())
 }
 
 macro_rules! request_text {
@@ -926,7 +927,7 @@ const REQUEST_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPo
                 .downcast_ref::<Request>()
                 .expect("a Request")
                 .headers
-                .clone()
+                .to_js_object()
                 .into())
         },
         None,
@@ -938,7 +939,7 @@ const REQUEST_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPo
                 .downcast_ref::<Request>()
                 .expect("a Request")
                 .signal
-                .clone())
+                .to_js_value())
         },
         None,
     ),
@@ -949,16 +950,14 @@ const REQUEST_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPo
 /// A body copied for `clone()`: a stream is teed, one branch kept, the other given.
 fn clone_body(context: &mut Context, target: &JsObject) -> JsResult<Body> {
     let (body, used) = with_body(target, |body, used| (body.clone(), *used)).expect("a body");
-    if used
-        || matches!(&body, Body::Stream(s) if crate::streams::is_disturbed(s) || crate::streams::is_locked(s))
-    {
+    if used || matches!(&body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object())) {
         return Err(type_error("Cannot clone a body that was already read"));
     }
     Ok(match &body {
         Body::Stream(stream) => {
-            let (mine, theirs) = crate::streams::tee(context, stream)?;
-            with_body(target, |body, _| *body = Body::Stream(mine));
-            Body::Stream(theirs)
+            let (mine, theirs) = crate::streams::tee(context, &stream.to_js_object())?;
+            with_body(target, |body, _| *body = Body::Stream(HeapObj::from(mine)));
+            Body::Stream(HeapObj::from(theirs))
         }
         _ => body.clone(),
     })
@@ -970,23 +969,21 @@ const REQUEST_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let body = clone_body(cx, &request)?;
         let (headers, signal, fields) = {
             let r = request.downcast_ref::<Request>().expect("a Request");
-            (headers_list(&r.headers), r.signal.clone(), r.fields.clone())
+            let list = headers_list(&r.headers.to_js_object());
+            (list, r.signal.clone(), r.fields.clone())
         };
         let headers = new_headers(cx, headers, false)?;
         let proto = request
             .prototype()
-            .unwrap_or(classes(cx)?.request_proto.clone());
-        Ok(JsObject::from_proto_and_data(
-            Some(proto),
-            Request {
-                body,
-                used: false,
-                headers,
-                signal,
-                fields,
-            },
-        )
-        .into())
+            .unwrap_or(classes(cx)?.request_proto.to_js_object());
+        let data = Request {
+            body,
+            used: false,
+            headers: HeapObj::from(headers),
+            signal,
+            fields,
+        };
+        Ok(JsObject::from_proto_and_data_in(Some(proto), data, cx.heap_mut()).into())
     }),
     BODY_METHODS[0],
     BODY_METHODS[1],
@@ -997,22 +994,21 @@ const REQUEST_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 ];
 
 // ─── Response ───────────────────────────────────────────────────────────────────────────────
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Response {
     body: Body,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     used: bool,
-    headers: JsObject,
-    #[unsafe_ignore_trace]
+    headers: HeapObj,
+    #[boa_heap(ignore)]
     status: u16,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     status_text: String,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     kind: &'static str,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     url: String,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     redirected: bool,
 }
 
@@ -1069,18 +1065,20 @@ fn make_response(
         headers.push(("content-type".into(), kind));
     }
     let headers = new_headers(context, headers, false)?;
-    Ok(JsObject::from_proto_and_data(
+    let data = Response {
+        body,
+        used: false,
+        headers: HeapObj::from(headers),
+        status,
+        status_text,
+        kind: "default",
+        url: String::new(),
+        redirected: false,
+    };
+    Ok(JsObject::from_proto_and_data_in(
         Some(proto),
-        Response {
-            body,
-            used: false,
-            headers,
-            status,
-            status_text,
-            kind: "default",
-            url: String::new(),
-            redirected: false,
-        },
+        data,
+        context.heap_mut(),
     ))
 }
 
@@ -1089,7 +1087,7 @@ fn construct_response(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let proto = classes(context)?.response_proto.clone();
+    let proto = classes(context)?.response_proto.to_js_object();
     let proto = prototype_for(this, "Response", proto, context)?;
     Ok(make_response(context, proto, &arg(args, 0), &arg(args, 1))?.into())
 }
@@ -1133,7 +1131,7 @@ const RESPONSE_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionP
     ),
     (
         "headers",
-        |this, _, _| response_field(this, |r| r.headers.clone().into()),
+        |this, _, _| response_field(this, |r| r.headers.to_js_object().into()),
         None,
     ),
     ("body", body_stream, None),
@@ -1146,9 +1144,9 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let body = clone_body(cx, &response)?;
         let (headers, status, status_text, kind, url, redirected, immutable) = {
             let r = response.downcast_ref::<Response>().expect("a Response");
-            let immutable = with_headers(&r.headers, |h| h.immutable);
+            let immutable = with_headers(&r.headers.to_js_object(), |h| h.immutable);
             (
-                headers_list(&r.headers),
+                headers_list(&r.headers.to_js_object()),
                 r.status,
                 r.status_text.clone(),
                 r.kind,
@@ -1160,21 +1158,18 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let headers = new_headers(cx, headers, immutable)?;
         let proto = response
             .prototype()
-            .unwrap_or(classes(cx)?.response_proto.clone());
-        Ok(JsObject::from_proto_and_data(
-            Some(proto),
-            Response {
-                body,
-                used: false,
-                headers,
-                status,
-                status_text,
-                kind,
-                url,
-                redirected,
-            },
-        )
-        .into())
+            .unwrap_or(classes(cx)?.response_proto.to_js_object());
+        let data = Response {
+            body,
+            used: false,
+            headers: HeapObj::from(headers),
+            status,
+            status_text,
+            kind,
+            url,
+            redirected,
+        };
+        Ok(JsObject::from_proto_and_data_in(Some(proto), data, cx.heap_mut()).into())
     }),
     BODY_METHODS[0],
     BODY_METHODS[1],
@@ -1186,22 +1181,19 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 
 const RESPONSE_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("error", 0, |_, _, cx| {
-        let proto = classes(cx)?.response_proto.clone();
+        let proto = classes(cx)?.response_proto.to_js_object();
         let headers = new_headers(cx, Vec::new(), true)?;
-        Ok(JsObject::from_proto_and_data(
-            Some(proto),
-            Response {
-                body: Body::Empty,
-                used: false,
-                headers,
-                status: 0,
-                status_text: String::new(),
-                kind: "error",
-                url: String::new(),
-                redirected: false,
-            },
-        )
-        .into())
+        let data = Response {
+            body: Body::Empty,
+            used: false,
+            headers: HeapObj::from(headers),
+            status: 0,
+            status_text: String::new(),
+            kind: "error",
+            url: String::new(),
+            redirected: false,
+        };
+        Ok(JsObject::from_proto_and_data_in(Some(proto), data, cx.heap_mut()).into())
     }),
     ("redirect", 2, |_, args, cx| {
         let text = arg_text(args, 0, cx)?;
@@ -1217,22 +1209,19 @@ const RESPONSE_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
                 "Invalid status code {status}"
             )));
         }
-        let proto = classes(cx)?.response_proto.clone();
+        let proto = classes(cx)?.response_proto.to_js_object();
         let headers = new_headers(cx, vec![("location".into(), href)], true)?;
-        Ok(JsObject::from_proto_and_data(
-            Some(proto),
-            Response {
-                body: Body::Empty,
-                used: false,
-                headers,
-                status,
-                status_text: String::new(),
-                kind: "default",
-                url: String::new(),
-                redirected: false,
-            },
-        )
-        .into())
+        let data = Response {
+            body: Body::Empty,
+            used: false,
+            headers: HeapObj::from(headers),
+            status,
+            status_text: String::new(),
+            kind: "default",
+            url: String::new(),
+            redirected: false,
+        };
+        Ok(JsObject::from_proto_and_data_in(Some(proto), data, cx.heap_mut()).into())
     }),
     ("json", 2, |_, args, cx| {
         let json = cx.intrinsics().objects().json();
@@ -1241,7 +1230,7 @@ const RESPONSE_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
         if text.is_undefined() {
             return Err(type_error("Value is not JSON serializable"));
         }
-        let proto = classes(cx)?.response_proto.clone();
+        let proto = classes(cx)?.response_proto.to_js_object();
         let response = make_response(cx, proto, &text, &arg(args, 1))?;
         let headers = headers_object(&response);
         with_headers(&headers, |h| {
@@ -1254,15 +1243,13 @@ const RESPONSE_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
 ];
 
 // ─── FormData ───────────────────────────────────────────────────────────────────────────────
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Entry {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     name: String,
-    value: JsValue,
+    value: HeapVal,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct FormData {
     entries: Vec<Entry>,
 }
@@ -1277,15 +1264,12 @@ fn form_of(value: &JsValue) -> JsResult<JsObject> {
 fn construct_form_data(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     // A form element to read the fields of is the DOM's, which the host owns: one given is
     // not read here.
-    let proto = classes(context)?.form_data_proto.clone();
+    let proto = classes(context)?.form_data_proto.to_js_object();
     let proto = prototype_for(this, "FormData", proto, context)?;
-    Ok(JsObject::from_proto_and_data(
-        Some(proto),
-        FormData {
-            entries: Vec::new(),
-        },
-    )
-    .into())
+    let data = FormData {
+        entries: Vec::new(),
+    };
+    Ok(JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut()).into())
 }
 
 /// What an entry holds: text, or a `File` — a blob given is made a `File`, named by
@@ -1332,7 +1316,7 @@ fn form_entries(form: &JsObject) -> Vec<(String, JsValue)> {
         .map(|f| {
             f.entries
                 .iter()
-                .map(|e| (e.name.clone(), e.value.clone()))
+                .map(|e| (e.name.clone(), e.value.to_js_value()))
                 .collect()
         })
         .unwrap_or_default()
@@ -1356,7 +1340,7 @@ const FORM_DATA_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("append", 3, |this, args, cx| {
         let form = form_of(this)?;
         let name = arg_text(args, 0, cx)?;
-        let value = entry_value(&arg(args, 1), &arg(args, 2), cx)?;
+        let value = HeapVal::from(entry_value(&arg(args, 1), &arg(args, 2), cx)?);
         form.downcast_mut::<FormData>()
             .expect("a FormData")
             .entries
@@ -1366,7 +1350,7 @@ const FORM_DATA_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("set", 3, |this, args, cx| {
         let form = form_of(this)?;
         let name = arg_text(args, 0, cx)?;
-        let value = entry_value(&arg(args, 1), &arg(args, 2), cx)?;
+        let value = HeapVal::from(entry_value(&arg(args, 1), &arg(args, 2), cx)?);
         let mut f = form.downcast_mut::<FormData>().expect("a FormData");
         match f.entries.iter().position(|e| e.name == name) {
             Some(at) => {
@@ -1509,7 +1493,7 @@ fn parameter(header: &str, key: &str) -> Option<String> {
 /// `formData()`: a body read back as a `FormData`, from `multipart/form-data` or a urlencoded
 /// body.
 fn parse_form(kind: &str, bytes: &[u8], context: &mut Context) -> JsResult<JsObject> {
-    let proto = classes(context)?.form_data_proto.clone();
+    let proto = classes(context)?.form_data_proto.to_js_object();
     let mut entries = Vec::new();
     let essence = kind
         .split(';')
@@ -1521,7 +1505,7 @@ fn parse_form(kind: &str, bytes: &[u8], context: &mut Context) -> JsResult<JsObj
         for (name, value) in form_urlencoded::parse(bytes) {
             entries.push(Entry {
                 name: name.into_owned(),
-                value: js_text(&value),
+                value: HeapVal::from(js_text(&value)),
             });
         }
     } else if essence == "multipart/form-data" {
@@ -1584,7 +1568,10 @@ fn parse_form(kind: &str, bytes: &[u8], context: &mut Context) -> JsResult<JsObj
                 }
                 None => js_text(&String::from_utf8_lossy(body)),
             };
-            entries.push(Entry { name, value });
+            entries.push(Entry {
+                name,
+                value: HeapVal::from(value),
+            });
             at = end;
         }
     } else {
@@ -1592,9 +1579,11 @@ fn parse_form(kind: &str, bytes: &[u8], context: &mut Context) -> JsResult<JsObj
             "formData: cannot read a body of type '{kind}'"
         )));
     }
-    Ok(JsObject::from_proto_and_data(
+    let data = FormData { entries };
+    Ok(JsObject::from_proto_and_data_in(
         Some(proto),
-        FormData { entries },
+        data,
+        context.heap_mut(),
     ))
 }
 
@@ -1624,10 +1613,10 @@ pub(crate) fn outgoing(
     init: &JsValue,
     context: &mut Context,
 ) -> JsResult<Outgoing> {
-    let class = classes(context)?.request.clone();
+    let class = classes(context)?.request.to_js_object();
     let request = class.construct(&[input.clone(), init.clone()], None, context)?;
     let body = with_body(&request, |body, used| {
-        if *used || matches!(body, Body::Stream(s) if is_disturbed_or_locked(s)) {
+        if *used || matches!(body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object())) {
             return Err(type_error("Body is unusable: Body has already been read"));
         }
         let taken = std::mem::replace(body, Body::Empty);
@@ -1635,7 +1624,7 @@ pub(crate) fn outgoing(
         Ok(match &taken {
             Body::Empty => OutgoingBody::None,
             Body::Bytes(bytes) => OutgoingBody::Bytes(bytes.clone()),
-            Body::Stream(stream) => OutgoingBody::Stream(stream.clone()),
+            Body::Stream(stream) => OutgoingBody::Stream(stream.to_js_object()),
         })
     })
     .expect("a body")?;
@@ -1644,9 +1633,9 @@ pub(crate) fn outgoing(
         url: r.fields.url.clone(),
         method: r.fields.method.clone(),
         redirect: r.fields.redirect.clone(),
-        headers: headers_list(&r.headers),
+        headers: headers_list(&r.headers.to_js_object()),
         body,
-        signal: r.signal.clone(),
+        signal: r.signal.to_js_value(),
     })
 }
 
@@ -1675,35 +1664,41 @@ pub(crate) enum FetchedBody {
     Stream(JsObject),
 }
 
-pub(crate) fn fetched_response(fetched: Fetched, context: &mut Context) -> JsResult<JsObject> {
-    let proto = classes(context)?.response_proto.clone();
-    let headers = new_headers(context, fetched.headers, true)?;
-    Ok(JsObject::from_proto_and_data(
-        Some(proto),
-        Response {
-            body: match fetched.body {
-                None => Body::Empty,
-                Some(FetchedBody::Bytes(bytes)) => Body::Bytes(bytes),
-                Some(FetchedBody::Stream(stream)) => Body::Stream(stream),
-            },
-            used: false,
-            headers,
-            status: fetched.status,
-            status_text: fetched.status_text,
-            kind: "basic",
-            url: fetched.url,
-            redirected: fetched.redirected,
+pub(crate) fn fetched_response(fetched: Fetched, cx: &mut Context) -> JsResult<JsObject> {
+    let proto = classes(cx)?.response_proto.to_js_object();
+    let headers = new_headers(cx, fetched.headers, true)?;
+    let data = Response {
+        body: match fetched.body {
+            None => Body::Empty,
+            Some(FetchedBody::Bytes(bytes)) => Body::Bytes(bytes),
+            Some(FetchedBody::Stream(stream)) => Body::Stream(HeapObj::from(stream)),
         },
+        used: false,
+        headers: HeapObj::from(headers),
+        status: fetched.status,
+        status_text: fetched.status_text,
+        kind: "basic",
+        url: fetched.url,
+        redirected: fetched.redirected,
+    };
+    Ok(JsObject::from_proto_and_data_in(
+        Some(proto),
+        data,
+        cx.heap_mut(),
     ))
 }
 
 // ─── Installing them ────────────────────────────────────────────────────────────────────────
 
+fn cls(cx: &mut Context, pick: fn(&Classes) -> &HeapObj) -> JsResult<JsValue> {
+    Ok(pick(&*classes(cx)?).to_js_object().into())
+}
+
 const GLOBALS: &[(&str, crate::native::GlobalMaker)] = &[
-    ("Headers", |cx| Ok(classes(cx)?.headers.clone().into())),
-    ("Request", |cx| Ok(classes(cx)?.request.clone().into())),
-    ("Response", |cx| Ok(classes(cx)?.response.clone().into())),
-    ("FormData", |cx| Ok(classes(cx)?.form_data.clone().into())),
+    ("Headers", |cx| cls(cx, |c| &c.headers)),
+    ("Request", |cx| cls(cx, |c| &c.request)),
+    ("Response", |cx| cls(cx, |c| &c.response)),
+    ("FormData", |cx| cls(cx, |c| &c.form_data)),
     ("fetch", |cx| Ok(crate::network::fetch::create(cx).into())),
 ];
 

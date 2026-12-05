@@ -9,14 +9,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use boa_engine::gc::{Finalize, Gc, Trace, WeakGc};
+use boa_engine::heap::{HeapBox, HeapObj};
 use boa_engine::object::builtins::{JsFunction, JsPromise};
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
+use boa_heap::Trace;
 use verve::clone::Cloned;
 use verve::events::emitter_init;
 use verve::messaging::PortEnd;
@@ -44,10 +45,14 @@ pub(crate) struct IpcState {
     pub(crate) pages: RefCell<BTreeMap<ContentsId, Contents>>,
     /// The reply of the last `sendSync` heard, to see after its listeners ran whether it was
     /// answered.
-    last_sync: RefCell<Option<WeakGc<ReplySlot>>>,
+    ///
+    /// Weak references outside the heap are plain [`Weak`]s to the reply, not heap weak handles:
+    /// this state is context data, which the collector does not trace, so a heap weak handle here
+    /// would never be cleared and would still point at the slot after it was collected.
+    last_sync: RefCell<Option<Weak<Reply>>>,
     /// The `sendSync` events still without an answer, with how many times each was looked for, and
     /// when the collector next looks for the ones let go.
-    unanswered: RefCell<Vec<(WeakGc<ReplySlot>, u8)>>,
+    unanswered: RefCell<Vec<(Weak<Reply>, u8)>>,
     sweep_due: Cell<Option<Instant>>,
 }
 
@@ -232,7 +237,7 @@ fn make_event(
         "get senderFrame",
         0,
         sender_frame,
-        (id, page.frame.clone()),
+        (id, HeapObj::from_js_object(page.frame.clone())),
     );
     let accessor = PropertyDescriptor::builder()
         .get(frame)
@@ -252,11 +257,11 @@ fn make_event(
 fn sender_frame(
     _: &JsValue,
     _: &[JsValue],
-    (id, frame): &(ContentsId, JsObject),
+    (id, frame): &(ContentsId, HeapObj),
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if contents_ipc::is_open(context, *id) {
-        Ok(frame.clone().into())
+        Ok(frame.to_js_object().into())
     } else {
         Ok(JsValue::null())
     }
@@ -368,11 +373,16 @@ fn emit_chain(
 
 /// What a `sendSync` is answered with, held by the event's `returnValue` setter: when the
 /// event is collected with the reply unsent, the page is told no answer is coming.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct ReplySlot {
-    #[unsafe_ignore_trace]
-    reply: RefCell<Option<SyncReply>>,
+    /// Shared with [`IpcState`]'s weak references only: when the collector frees the slot, the
+    /// reply is dropped with it and the page stops waiting.
+    #[boa_heap(ignore)]
+    reply: Rc<Reply>,
 }
+
+/// A `sendSync`'s answer, until it is sent.
+type Reply = RefCell<Option<SyncReply>>;
 
 fn sync_heard(
     context: &mut Context,
@@ -393,10 +403,9 @@ fn sync_heard(
         return Ok(());
     }
     let event = make_event(Heard::Sync, page, id, context)?;
-    let slot = Gc::new(ReplySlot {
-        reply: RefCell::new(Some(reply)),
-    });
-    *state(context)?.last_sync.borrow_mut() = Some(WeakGc::new(&slot));
+    let reply = Rc::new(RefCell::new(Some(reply)));
+    *state(context)?.last_sync.borrow_mut() = Some(Rc::downgrade(&reply));
+    let slot = HeapBox::new_in(ReplySlot { reply }, context.heap_mut());
     let setter = native::closure(context, "set returnValue", 1, set_return_value, slot);
     let getter = native::function(context, "get returnValue", 0, |_, _, _| {
         Ok(JsValue::undefined())
@@ -415,7 +424,7 @@ fn sync_heard(
 fn set_return_value(
     _: &JsValue,
     args: &[JsValue],
-    slot: &Gc<ReplySlot>,
+    slot: &HeapBox<ReplySlot>,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     if slot.reply.borrow().is_none() {
@@ -465,9 +474,7 @@ pub(crate) fn watch_unanswered(context: &mut Context) -> Option<Instant> {
     let state = state(context).ok()?;
     let heard = state.last_sync.borrow_mut().take();
     if let Some(weak) = heard
-        && weak
-            .upgrade()
-            .is_some_and(|slot| slot.reply.borrow().is_some())
+        && weak.upgrade().is_some_and(|reply| reply.borrow().is_some())
     {
         state.unanswered.borrow_mut().push((weak, 0));
         let soon = Instant::now() + SWEEP_EVERY;
@@ -484,14 +491,11 @@ pub(crate) fn sweep(context: &mut Context) -> Option<Instant> {
     if Instant::now() < due {
         return Some(due);
     }
-    boa_engine::gc::force_collect();
+    context.collect_gc();
     let mut watched = state.unanswered.borrow_mut();
     watched.retain_mut(|(weak, tries)| {
         *tries += 1;
-        *tries < SWEEPS
-            && weak
-                .upgrade()
-                .is_some_and(|slot| slot.reply.borrow().is_some())
+        *tries < SWEEPS && weak.upgrade().is_some_and(|reply| reply.borrow().is_some())
     });
     let next = (!watched.is_empty()).then(|| Instant::now() + SWEEP_EVERY);
     state.sweep_due.set(next);
@@ -501,9 +505,9 @@ pub(crate) fn sweep(context: &mut Context) -> Option<Instant> {
 // ---------- invoke ----------
 
 /// The page and call an `invoke` answers, and the channel for the log.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct Pending {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     hub: Arc<Hub>,
     contents: ContentsId,
     call: u64,

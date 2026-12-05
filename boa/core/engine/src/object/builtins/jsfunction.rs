@@ -5,7 +5,6 @@ use crate::{
     builtins::function::ConstructorKind, native_function::NativeFunctionObject, object::JsObject,
     value::TryFromJs,
 };
-use boa_gc::{Finalize, Trace};
 use std::marker::PhantomData;
 use std::ops::Deref;
 
@@ -42,7 +41,7 @@ impl_try_into_js_args!(a: A, b: B, c: C, d: D, e: E);
 /// actually have strong typing).
 ///
 /// To create this type, use the [`JsFunction::typed`] method.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct TypedJsFunction<A: TryIntoJsArguments, R: TryFromJs> {
     inner: JsFunction,
     _args: PhantomData<A>,
@@ -111,7 +110,7 @@ impl<A: TryIntoJsArguments, R: TryFromJs> From<TypedJsFunction<A, R>> for JsFunc
 }
 
 /// JavaScript `Function` rust object.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsFunction {
     inner: JsObject,
 }
@@ -122,14 +121,18 @@ impl JsFunction {
         Self { inner: object }
     }
 
-    /// Creates a new, empty intrinsic function object with only its function internal methods set.
+    /// Creates a new, empty intrinsic function object in `heap` with only its function internal
+    /// methods set.
     ///
     /// Mainly used to initialize objects before a [`Context`] is available to do so.
     ///
     /// [`Context`]: crate::Context
-    pub(crate) fn empty_intrinsic_function(constructor: bool) -> Self {
+    pub(crate) fn empty_intrinsic_function_in(
+        constructor: bool,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         Self {
-            inner: JsObject::from_proto_and_data(
+            inner: JsObject::from_proto_and_data_in(
                 None,
                 NativeFunctionObject {
                     f: NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
@@ -137,6 +140,7 @@ impl JsFunction {
                     constructor: constructor.then_some(ConstructorKind::Base),
                     realm: None,
                 },
+                heap,
             ),
         }
     }

@@ -34,6 +34,73 @@ impl Operation for New {
     const COST: u8 = 3;
 }
 
+/// `ConstructReg` implements the value-stack-free register-range construct call for `Opcode::ConstructReg`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConstructReg;
+
+impl ConstructReg {
+    #[inline(always)]
+    pub(super) fn operation(
+        (dst, func, args_start, argument_count, slot): (
+            super::RegisterOperand,
+            super::RegisterOperand,
+            super::RegisterOperand,
+            IndexOperand,
+            IndexOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let Some(cons) = context.vm.get_register_slot(func.into()).as_object() else {
+            if let Some(fb) = context.vm.frame().feedback.get() {
+                crate::vm::feedback::FeedbackVector::record_call_target(fb, u32::from(slot), None);
+            }
+            return Err(JsNativeError::typ()
+                .with_message("not a constructor")
+                .into());
+        };
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            crate::vm::feedback::FeedbackVector::record_call_target(
+                fb,
+                u32::from(slot),
+                Some(cons.cell_ptr()),
+            );
+        }
+        let argc = usize::from(argument_count);
+        let rp = context.vm.frame().rp as usize;
+        let saved_top = context.vm.stack.len();
+        let saved_frames = context.vm.frames.len();
+        context
+            .vm
+            .stack
+            .push_construct_slots_from_regs(rp, func.into(), args_start.into(), argc);
+        let complete = match cons.__construct__(argc).resolve(context) {
+            Ok(complete) => complete,
+            Err(err) => {
+                if context.vm.frames.len() == saved_frames {
+                    context.vm.stack.truncate(saved_top);
+                }
+                return Err(err);
+            }
+        };
+        let dst_idx = u32::from(dst);
+        if complete {
+            let result = context.vm.stack.pop_raw();
+            if dst_idx != crate::vm::CallFrame::DISCARD_RET {
+                context.vm.set_register_raw(dst_idx as usize, result);
+            }
+        } else {
+            context.vm.frame_mut().ret_dst = dst_idx;
+        }
+        Ok(())
+    }
+}
+
+impl Operation for ConstructReg {
+    const NAME: &'static str = "ConstructReg";
+    const INSTRUCTION: &'static str = "INST - ConstructReg";
+    const COST: u8 = 3;
+}
+
 /// `NewSpread` implements the Opcode Operation for `Opcode::NewSpread`
 ///
 /// Operation:

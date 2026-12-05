@@ -16,28 +16,34 @@ use crate::{
         intrinsics::{Intrinsics, StandardConstructor},
     },
     environments::DeclarativeEnvironment,
-    module::Module,
-    object::shape::RootShape,
+    heap::{HeapBox, HeapObj, HeapOptCell, HeapRefCell, RootedBox},
+    module::HeapModule,
+    object::{
+        Ref, RefMut,
+        cell::{ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND},
+        shape::{RootShape, v2::ShapeCell},
+    },
 };
 use boa_ast::scope::Scope;
 use boa_engine::JsValue;
 use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
-use boa_gc::{Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace};
+use boa_heap::Trace;
+use boa_jit_abi::{ElementsKind, InstanceType};
 use rustc_hash::FxHashMap;
 
 /// Representation of a Realm.
 ///
 /// In the specification these are called Realm Records.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub struct Realm {
-    inner: Gc<Inner>,
+    inner: RootedBox<Inner>,
 }
 
 impl Eq for Realm {}
 
 impl PartialEq for Realm {
     fn eq(&self, other: &Self) -> bool {
-        Gc::ptr_eq(&self.inner, &other.inner)
+        RootedBox::ptr_eq(&self.inner, &other.inner)
     }
 }
 
@@ -51,69 +57,87 @@ impl std::fmt::Debug for Realm {
             .finish()
     }
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Inner {
     intrinsics: Intrinsics,
 
     /// The global declarative environment of this realm.
-    environment: Gc<DeclarativeEnvironment>,
+    environment: HeapBox<DeclarativeEnvironment>,
 
     /// The global scope of this realm.
     /// This is directly related to the global declarative environment.
     // Safety: Nothing in `Scope` needs tracing.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     scope: Scope,
 
-    global_object: JsObject,
-    global_this: JsObject,
-    template_map: GcRefCell<FxHashMap<u64, JsObject>>,
-    loaded_modules: GcRefCell<FxHashMap<JsString, Module>>,
-    host_classes: GcRefCell<FxHashMap<TypeId, StandardConstructor>>,
+    global_object: HeapObj,
+    global_this: HeapObj,
+    template_map: HeapRefCell<FxHashMap<u64, HeapObj>>,
+    loaded_modules: HeapRefCell<FxHashMap<JsString, HeapModule>>,
+    host_classes: HeapRefCell<FxHashMap<TypeId, StandardConstructor>>,
+    ordinary_literal_roots: Box<[HeapOptCell]>,
 
-    host_defined: GcRefCell<HostDefined>,
+    host_defined: HeapRefCell<HostDefined>,
 }
 
 impl Realm {
-    /// Create a new [`Realm`].
+    /// Create a new [`Realm`] in the fallback [`boa_heap::Heap`].
     #[inline]
     pub fn create(hooks: &dyn HostHooks, root_shape: &RootShape) -> JsResult<Self> {
-        Self::create_with_this(hooks, root_shape, None)
+        crate::object::with_fallback_heap(|heap| Self::create_in(hooks, root_shape, heap))
     }
 
-    /// Create a new [`Realm`] whose global `this` is `global_this` when it is given, rather than
-    /// what the hooks make: a host's `WindowProxy` for a frame's realm, made before the realm.
-    pub(crate) fn create_with_this(
+    /// Create a new [`Realm`] in `heap`.
+    #[inline]
+    pub fn create_in(
+        hooks: &dyn HostHooks,
+        root_shape: &RootShape,
+        heap: &mut boa_heap::Heap,
+    ) -> JsResult<Self> {
+        Self::create_with_this_in(hooks, root_shape, None, heap)
+    }
+
+    /// Create a new [`Realm`] in `heap` whose global `this` is `global_this` when it is given,
+    /// rather than what the hooks make: a host's `WindowProxy` for a frame's realm, made before
+    /// the realm.
+    pub(crate) fn create_with_this_in(
         hooks: &dyn HostHooks,
         root_shape: &RootShape,
         global_this: Option<JsObject>,
+        heap: &mut boa_heap::Heap,
     ) -> JsResult<Self> {
-        let intrinsics = Intrinsics::uninit(root_shape).ok_or_else(|| {
+        let intrinsics = Intrinsics::uninit(root_shape, heap).ok_or_else(|| {
             JsNativeError::typ().with_message("failed to create the realm intrinsics")
         })?;
 
-        let global_object = hooks.create_global_object(&intrinsics);
+        let global_object = hooks.create_global_object_in(&intrinsics, heap);
         let global_this = global_this
-            .or_else(|| hooks.create_global_this(&intrinsics))
+            .or_else(|| hooks.create_global_this_in(&intrinsics, heap))
             .unwrap_or_else(|| global_object.clone());
-        let environment = Gc::new(DeclarativeEnvironment::global());
+        let environment = HeapBox::new_in(DeclarativeEnvironment::global(), heap);
         let scope = Scope::new_global();
 
         let realm = Self {
-            inner: Gc::new(Inner {
-                intrinsics,
-                environment,
-                scope,
-                global_object,
-                global_this,
-                template_map: GcRefCell::default(),
-                loaded_modules: GcRefCell::default(),
-                host_classes: GcRefCell::default(),
-                host_defined: GcRefCell::default(),
-            }),
+            inner: RootedBox::new_in(
+                Inner {
+                    intrinsics,
+                    environment,
+                    scope,
+                    global_object: HeapObj::from_js_object(global_object),
+                    global_this: HeapObj::from_js_object(global_this),
+                    template_map: HeapRefCell::default(),
+                    loaded_modules: HeapRefCell::default(),
+                    host_classes: HeapRefCell::default(),
+                    ordinary_literal_roots: std::iter::repeat_with(HeapOptCell::none)
+                        .take(64)
+                        .collect(),
+                    host_defined: HeapRefCell::default(),
+                },
+                heap,
+            ),
         };
 
-        realm.initialize();
+        realm.initialize(heap);
 
         Ok(realm)
     }
@@ -135,7 +159,7 @@ impl Realm {
     /// Panics if [`HostDefined`] field is mutably borrowed.
     #[inline]
     #[must_use]
-    pub fn host_defined(&self) -> GcRef<'_, HostDefined> {
+    pub fn host_defined(&self) -> Ref<'_, HostDefined> {
         self.inner.host_defined.borrow()
     }
 
@@ -149,8 +173,10 @@ impl Realm {
     /// Panics if [`HostDefined`] field is borrowed.
     #[inline]
     #[must_use]
-    pub fn host_defined_mut(&self) -> GcRefMut<'_, HostDefined> {
-        self.inner.host_defined.borrow_mut()
+    pub fn host_defined_mut(&self) -> RefMut<'_, HostDefined> {
+        let guard = self.inner.host_defined.borrow_mut();
+        self.inner.mark_dirty();
+        guard
     }
 
     /// Checks if this `Realm` has the class `C` registered into its class map.
@@ -172,7 +198,7 @@ impl Realm {
             .cloned()
     }
 
-    pub(crate) fn environment(&self) -> &Gc<DeclarativeEnvironment> {
+    pub(crate) fn environment(&self) -> &HeapBox<DeclarativeEnvironment> {
         &self.inner.environment
     }
 
@@ -182,16 +208,21 @@ impl Realm {
         &self.inner.scope
     }
 
-    pub(crate) fn global_object(&self) -> &JsObject {
-        &self.inner.global_object
+    pub(crate) fn global_object(&self) -> JsObject {
+        self.inner.global_object.to_js_object()
     }
 
-    pub(crate) fn global_this(&self) -> &JsObject {
-        &self.inner.global_this
+    pub(crate) fn global_this(&self) -> JsObject {
+        self.inner.global_this.to_js_object()
     }
 
-    pub(crate) fn loaded_modules(&self) -> &GcRefCell<FxHashMap<JsString, Module>> {
-        &self.inner.loaded_modules
+    pub(crate) fn insert_loaded_module(&self, specifier: JsString, module: HeapModule) {
+        self.inner
+            .loaded_modules
+            .borrow_mut()
+            .entry(specifier)
+            .or_insert(module);
+        self.inner.mark_dirty();
     }
 
     /// Resizes the number of bindings on the global environment.
@@ -210,11 +241,57 @@ impl Realm {
     }
 
     pub(crate) fn push_template(&self, site: u64, template: JsObject) {
-        self.inner.template_map.borrow_mut().insert(site, template);
+        self.inner
+            .template_map
+            .borrow_mut()
+            .insert(site, HeapObj::from_js_object(template));
+        self.inner.mark_dirty();
     }
 
     pub(crate) fn lookup_template(&self, site: u64) -> Option<JsObject> {
-        self.inner.template_map.borrow().get(&site).cloned()
+        self.inner
+            .template_map
+            .borrow()
+            .get(&site)
+            .map(HeapObj::to_js_object)
+    }
+
+    /// Returns the shared root [`ShapeCell`] for plain object literals with `cap` (`1..=64`)
+    /// in-object slots in this realm, creating and caching it on first use.
+    pub(crate) fn ordinary_literal_root(
+        &self,
+        cap: u16,
+        heap: &mut boa_heap::Heap,
+    ) -> boa_heap::CellPtr {
+        if usize::from(cap) == ORDINARY_INOBJECT_SLOTS {
+            return self
+                .intrinsics()
+                .templates()
+                .ordinary_object()
+                .shape()
+                .cell_ptr();
+        }
+        let slot = &self.inner.ordinary_literal_roots[usize::from(cap - 1)];
+        if let Some(root) = slot.get() {
+            return root;
+        }
+        let proto = self.intrinsics().constructors().object().prototype();
+        let root = ShapeCell::root_in(
+            &ORDINARY_OBJECT_CELL_KIND,
+            InstanceType::Ordinary,
+            ElementsKind::Empty,
+            ORDINARY_INOBJECT_START_WORDS,
+            cap,
+            Some(proto.cell_ptr()),
+            heap,
+        );
+        // SAFETY: `root` was just allocated on the mutator thread.
+        unsafe { ShapeCell::from_cell(root) }
+            .construction_counter
+            .set(0);
+        slot.set(root);
+        self.inner.mark_dirty();
+        root
     }
 
     /// Register a property on the global object of this realm.
@@ -249,6 +326,7 @@ impl Realm {
             .host_classes
             .borrow_mut()
             .insert(TypeId::of::<C>(), spec);
+        self.inner.mark_dirty();
     }
 
     /// Unregister a class `C` in this realm.

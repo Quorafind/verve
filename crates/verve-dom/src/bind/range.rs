@@ -8,7 +8,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, js_string};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
+use boa_heap::Trace;
 use verve::native::{self, arg, arg_text, hidden, js_text, type_error};
 
 use super::node::{read_dom, with_dom, wrap};
@@ -21,14 +22,14 @@ use crate::state::{class_prototype, shared};
 /// What a `Range` object holds: its slot in the arena's table.
 #[derive(Trace, JsData)]
 pub struct RangeHandle {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     slot: u32,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     queue: Arc<Mutex<Vec<u32>>>,
 }
 
-impl Finalize for RangeHandle {
-    fn finalize(&self) {
+impl Drop for RangeHandle {
+    fn drop(&mut self) {
         if let Ok(mut queue) = self.queue.lock() {
             queue.push(self.slot);
         }
@@ -38,7 +39,7 @@ impl Finalize for RangeHandle {
 /// A `Range` object for `slot`, taking over the reference `slot` was allocated with.
 fn range_object(context: &mut Context, slot: u32, prototype: JsObject) -> JsObject {
     let queue = shared(context).borrow().dom.ranges.release_queue();
-    JsObject::from_proto_and_data(prototype, RangeHandle { slot, queue })
+    JsObject::from_proto_and_data_in(prototype, RangeHandle { slot, queue }, context.heap_mut())
 }
 
 /// A new `Range` holding `data`.
@@ -380,7 +381,7 @@ fn construct_static_range(
         made.as_object(),
         super::prototype_of_target(new_target, context),
     ) {
-        object.set_prototype(Some(prototype));
+        object.set_prototype_in(Some(prototype), context.heap_mut());
     }
     Ok(made)
 }

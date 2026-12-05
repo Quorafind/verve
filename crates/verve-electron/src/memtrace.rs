@@ -237,15 +237,15 @@ pub(crate) fn wakes() -> Vec<(String, u64)> {
     out
 }
 
-/// The figures of the collector on the calling thread, for a source to say.
-pub fn gc() -> Fields {
-    let s = boa_gc::stats();
+/// The figures of the collector on `runtime`'s heap, for a source to say.
+pub fn gc(runtime: &verve::Runtime) -> Fields {
+    let s = runtime.heap_stats();
     vec![
-        ("gc_bytes", s.bytes_allocated as u64),
-        ("gc_threshold", s.threshold as u64),
-        ("gc_collections", s.collections as u64),
-        ("gc_nodes", s.nodes as u64),
-        ("gc_unfreed", s.unfreed as u64),
+        ("gc_bytes", s.live_bytes as u64),
+        ("gc_allocated", s.allocated_bytes as u64),
+        ("gc_collections", s.collections),
+        ("gc_reclaimed", s.reclaimed_bytes as u64),
+        ("gc_moved", s.moved_objects),
     ]
 }
 

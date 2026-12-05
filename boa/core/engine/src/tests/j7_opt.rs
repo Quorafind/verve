@@ -1,0 +1,698 @@
+//! Targeted unit tests for JIT v2 Phase J7-1 (T2 SSA optimizing compiler + deoptimization).
+
+#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+
+use boa_parser::Source;
+
+use crate::{Context, JsValue, vm::TierMode};
+
+fn t2_eager_context() -> Context {
+    let mut ctx = Context::default();
+    ctx.jit_options_mut().apply_tier(TierMode::T2Eager);
+    ctx
+}
+
+#[test]
+fn t2_optimizes_unboxed_int32_and_float64_loops_accurately() {
+    let ctx = &mut t2_eager_context();
+    let res = ctx
+        .eval(Source::from_bytes(
+            r#"
+            function sumInt(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = (s + i) | 0;
+                }
+                return s;
+            }
+            function sumFloat(n, dt) {
+                let x = 0.5;
+                for (let i = 0; i < n; i++) {
+                    x = x + dt * 1.5;
+                }
+                return x;
+            }
+            function bitMix(n) {
+                let acc = 0x123456;
+                for (let i = 0; i < n; i++) {
+                    acc = ((acc << 1) ^ (acc >> 2) ^ (i & 0xFF)) | 0;
+                }
+                return acc;
+            }
+            [sumInt(10000), sumFloat(100, 0.25), bitMix(50)].join(",")
+            "#,
+        ))
+        .expect("t2 loop eval should succeed");
+
+    // Verify exact parity with T0 interpreter.
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0
+        .eval(Source::from_bytes(
+            r#"
+            function sumInt(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = (s + i) | 0;
+                }
+                return s;
+            }
+            function sumFloat(n, dt) {
+                let x = 0.5;
+                for (let i = 0; i < n; i++) {
+                    x = x + dt * 1.5;
+                }
+                return x;
+            }
+            function bitMix(n) {
+                let acc = 0x123456;
+                for (let i = 0; i < n; i++) {
+                    acc = ((acc << 1) ^ (acc >> 2) ^ (i & 0xFF)) | 0;
+                }
+                return acc;
+            }
+            [sumInt(10000), sumFloat(100, 0.25), bitMix(50)].join(",")
+            "#,
+        ))
+        .expect("t0 eval");
+
+    assert_eq!(res, expected);
+    for name in ["sumInt", "sumFloat", "bitMix"] {
+        let f = ctx
+            .global_object()
+            .get(crate::JsString::from(name), ctx)
+            .expect("get fn");
+        let obj = f.as_object().expect("fn obj");
+        let of = obj
+            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .expect("ordinary fn");
+        let fb = crate::object::cell::cell_function_feedback_cell(obj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        let size = crate::vm::opt::diagnose_code_block(ctx, of.codeblock(), fb)
+            .unwrap_or_else(|e| panic!("T2 failed for {name}: {e}"));
+        assert!(size > 0, "{name} should produce non-empty T2 machine code");
+    }
+    let stats = ctx.jit_stats();
+    assert!(
+        stats.compiled >= 6,
+        "expected T1+T2 compilations: {stats:?}"
+    );
+}
+
+#[test]
+fn t2_deoptimizes_mid_loop_on_overflow_neg_zero_and_type_change() {
+    let ctx = &mut t2_eager_context();
+    ctx.heap_mut().set_move_all(true);
+    ctx.heap_mut().set_verify_on_gc(true);
+
+    let res = ctx
+        .eval(Source::from_bytes(
+            r#"
+            function addLoop(n, step) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = s + step;
+                }
+                return s;
+            }
+            function mulPair(a, b) {
+                return a * b;
+            }
+            // Warm up as Int32, then overflow Int32 mid-loop (triggers exact deopt & resume!).
+            const a = addLoop(10, 5);
+            const b = addLoop(5, 1000000000);
+            // Re-run with float after deopt re-specialization.
+            const c = addLoop(4, 1.5);
+            // Warm up mul as Int32, then trigger -0.0 deopt.
+            const m1 = mulPair(3, 4);
+            const m2 = Object.is(mulPair(-1, 0), -0);
+            // Type change to string triggers deopt and returns exact string concat.
+            const d = addLoop(2, "x");
+            [a, b, c, m1, m2, d].join("|")
+            "#,
+        ))
+        .expect("t2 deopt eval should succeed");
+
+    assert_eq!(
+        res,
+        JsValue::from(crate::js_string!("50|5000000000|6|12|true|0xx"))
+    );
+}
+
+#[test]
+fn t2_optimizes_objects_prototypes_dense_and_typed_arrays() {
+    let ctx = &mut t2_eager_context();
+    ctx.heap_mut().set_move_all(true);
+    ctx.heap_mut().set_verify_on_gc(true);
+
+    let script = r#"
+        const proto = { bonus: 7 };
+        function makeObj(x, y) {
+            const o = Object.create(proto);
+            o.x = x;
+            o.y = y;
+            o.z = 1; o.w = 2; o.extra = 3;
+            return o;
+        }
+        function sumObj(o, n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) {
+                o.x = o.x + 1;
+                o.extra = o.extra + 2;
+                s = s + o.x + o.y + o.extra + o.bonus;
+            }
+            return s;
+        }
+        function sumAndBumpArray(arr) {
+            let s = 0;
+            for (let i = 0; i < arr.length; i++) {
+                arr[i] = arr[i] + 1;
+                s = s + arr[i];
+            }
+            return s;
+        }
+        function dotFloat64(a, b) {
+            let s = 0.0;
+            for (let i = 0; i < a.length; i++) {
+                a[i] = a[i] * 1.5 + b[i];
+                s = s + a[i];
+            }
+            return s;
+        }
+        const o1 = makeObj(1, 10);
+        const r1 = sumObj(o1, 20);
+        const r2 = sumObj(o1, 20);
+        // Mutating prototype invalidates ProtoLoad ValidityCell cleanly.
+        proto.bonus = 100;
+        const r3 = sumObj(o1, 5);
+        // Writing RC leaf string into previously Int32 slot deopts cleanly without RC corruption.
+        o1.x = "hi";
+        const arr = [1, 2, 3, 4, 5, 6, 7, 8];
+        const a1 = sumAndBumpArray(arr);
+        const a2 = sumAndBumpArray(arr);
+        const fa = new Float64Array([1.0, 2.0, 3.0, 4.0]);
+        const fb = new Float64Array([0.5, 1.5, 2.5, 3.5]);
+        const f1 = dotFloat64(fa, fb);
+        const f2 = dotFloat64(fa, fb);
+        [r1, r2, r3, o1.x, a1, a2, f1, f2].join("|")
+    "#;
+    let res = ctx.eval(Source::from_bytes(script)).expect("t2 mem eval");
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 mem eval");
+    assert_eq!(res, expected);
+
+    for name in ["sumObj", "sumAndBumpArray", "dotFloat64"] {
+        let f = ctx
+            .global_object()
+            .get(crate::JsString::from(name), ctx)
+            .expect("get fn");
+        let obj = f.as_object().expect("fn obj");
+        let of = obj
+            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .expect("ordinary fn");
+        let fb = crate::object::cell::cell_function_feedback_cell(obj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        let has_opt = fb
+            .and_then(crate::vm::feedback::FeedbackVector::optimized_code)
+            .is_some();
+        if !has_opt {
+            let of = obj
+                .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+                .expect("ordinary fn");
+            let diag = crate::vm::opt::diagnose_code_block(ctx, of.codeblock(), fb);
+            panic!("{name} should have live T2 OptCode installed; diag={diag:?}");
+        }
+        assert!(of.codeblock().register_count > 0);
+    }
+}
+
+#[test]
+fn t2_optimizes_self_recursion_math_intrinsics_this_and_closures() {
+    let ctx = &mut t2_eager_context();
+    ctx.heap_mut().set_move_all(true);
+    ctx.heap_mut().set_verify_on_gc(true);
+
+    let script = r#"
+        const GLOBAL_BIAS = 5;
+        function fib(n) {
+            return n < 2 ? n : fib(n - 1) + fib(n - 2);
+        }
+        function mathMix(x, a, b) {
+            return Math.sqrt(Math.abs(x)) + Math.floor(x * 0.3) + Math.ceil(x * 0.2)
+                + Math.imul(a, b) + Math.clz32(a) + GLOBAL_BIAS;
+        }
+        class Vec2 {
+            constructor(x, y) { this.x = x; this.y = y; }
+            normSq() { return this.x * this.x + this.y * this.y; }
+        }
+        function makeScaler(scale) {
+            return function scaleVal(v) {
+                return v * scale + 1;
+            };
+        }
+        const v = new Vec2(3, 4);
+        const scaler = makeScaler(7);
+        const f1 = fib(10);
+        const f2 = fib(20);
+        const m1 = mathMix(-16.0, 12, 34);
+        const m2 = mathMix(-25.0, 100, 200);
+        const n1 = v.normSq();
+        const n2 = v.normSq();
+        const s1 = scaler(10);
+        const s2 = scaler(20);
+        [f1, f2, m1, m2, n1, n2, s1, s2].join("|")
+    "#;
+    let res = ctx.eval(Source::from_bytes(script)).expect("t2 call eval");
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 call eval");
+    assert_eq!(res, expected);
+
+    for name in ["fib", "mathMix"] {
+        let f = ctx
+            .global_object()
+            .get(crate::JsString::from(name), ctx)
+            .expect("get fn");
+        let obj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(obj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        let has_opt = fb
+            .and_then(crate::vm::feedback::FeedbackVector::optimized_code)
+            .is_some();
+        if !has_opt {
+            let of = obj
+                .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+                .expect("ordinary fn");
+            let diag = crate::vm::opt::diagnose_code_block(ctx, of.codeblock(), fb);
+            panic!("{name} should have live T2 OptCode installed; diag={diag:?}");
+        }
+    }
+}
+
+#[test]
+fn t2_inlines_monomorphic_getters_setters_and_helpers_with_exact_deopt() {
+    let script = r#"
+        var MASK = 3;
+        function Box(v, s) {
+            this.v = v;
+            this.state = s;
+        }
+        Box.prototype.get = function () { return this.v; };
+        Box.prototype.clearBit = function () { this.state = this.state & MASK; };
+        function sq(x) { return x * x; }
+        function norm2(a, b) { return sq(a) + sq(b); }
+        function runBatch(arr, n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const o = arr[i & 3];
+                acc += o.get() + norm2(i & 7, 3);
+                o.clearBit();
+            }
+            return acc;
+        }
+        const items = [new Box(1, 7), new Box(2, 6), new Box(3, 5), new Box(4, 15)];
+        // Warm up callees and caller in T1/T2.
+        const r1 = runBatch(items, 8);
+        const r2 = runBatch(items, 500);
+        // Trigger monomorphic GuardFunction / GuardShape deopt mid-loop with zero drift.
+        const rogue = [
+            new Box(10, 7),
+            { v: 20, state: 9, get() { return 200; }, clearBit() { this.state = 99; } },
+            new Box(30, 5),
+            new Box(40, 15),
+        ];
+        const r3 = runBatch(rogue, 8);
+        [r1, r2, r3, items[0].state, items[3].state, rogue[1].state].join("|")
+    "#;
+
+    let mut t2 = Context::default();
+    t2.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let res = t2.eval(Source::from_bytes(script)).expect("t2 inline eval");
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 inline eval");
+    assert_eq!(res, expected);
+
+    // Re-run warm pure loop and assert `runBatch` holds live T2 OptCode with inlined calls.
+    let mut warm = Context::default();
+    warm.jit_options_mut().apply_tier(TierMode::Default);
+    let warm_script = r#"
+        var MASK = 3;
+        function Box(v, s) { this.v = v; this.state = s; }
+        Box.prototype.get = function () { return this.v; };
+        Box.prototype.clearBit = function () { this.state = this.state & MASK; };
+        function sq(x) { return x * x; }
+        function norm2(a, b) { return sq(a) + sq(b); }
+        function runBatch(arr, n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const o = arr[i & 3];
+                acc += o.get() + norm2(i & 7, 3);
+                o.clearBit();
+            }
+            return acc;
+        }
+        const items = [new Box(1, 7), new Box(2, 6), new Box(3, 5), new Box(4, 15)];
+        let total = 0;
+        for (let k = 0; k < 250; k++) total += runBatch(items, 16);
+        total
+    "#;
+    let w_t2 = warm
+        .eval(Source::from_bytes(warm_script))
+        .expect("warm t2 eval");
+    let mut warm_t0 = Context::default();
+    warm_t0.jit_options_mut().apply_tier(TierMode::T0);
+    let w_t0 = warm_t0
+        .eval(Source::from_bytes(warm_script))
+        .expect("warm t0 eval");
+    assert_eq!(w_t2, w_t0);
+
+    let f = warm
+        .global_object()
+        .get(crate::JsString::from("runBatch"), &mut warm)
+        .expect("runBatch");
+    let obj = f.as_object().expect("runBatch obj");
+    let fb = crate::object::cell::cell_function_feedback_cell(obj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+    let has_opt = fb
+        .and_then(crate::vm::feedback::FeedbackVector::optimized_code)
+        .is_some();
+    if !has_opt {
+        let of = obj
+            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .expect("ordinary fn");
+        let diag = crate::vm::opt::diagnose_code_block(&warm, of.codeblock(), fb);
+        panic!("runBatch should have live inlined T2 OptCode installed; diag={diag:?}");
+    }
+}
+
+#[test]
+fn t2_deopt_stress_first_and_random_match_t0() {
+    let script = r#"
+        function add2(a, b) { return a + b; }
+        function sumUp(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += add2(i, 1);
+            return s;
+        }
+        let out = 0;
+        for (let k = 0; k < 40; k++) out += sumUp(25);
+        out
+    "#;
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 stress eval");
+
+    for stress in [
+        crate::vm::DeoptStress::First,
+        crate::vm::DeoptStress::Random {
+            seed: 42,
+            probability: 0.5,
+        },
+    ] {
+        let mut ctx = Context::default();
+        ctx.jit_options_mut().apply_tier(TierMode::T2Eager);
+        ctx.jit_options_mut().deopt_stress = stress;
+        let got = ctx
+            .eval(Source::from_bytes(script))
+            .expect("t2 stress eval");
+        assert_eq!(got, expected, "deopt stress {stress:?} mismatch");
+    }
+}
+
+#[test]
+fn t2_osr_enters_hot_top_level_and_function_loops_with_exact_deopt() {
+    let script = r#"
+        function singleShotLoop(n, triggerOverflow) {
+            const arr = new Float64Array(32);
+            for (let k = 0; k < 32; k++) arr[k] = k + 0.5;
+            let acc = 0;
+            let bump = 1;
+            for (let i = 0; i < n; i++) {
+                if (triggerOverflow && i === 12000) {
+                    acc = 2147483640;
+                    bump = 100;
+                }
+                acc = acc + bump;
+                arr[i & 31] = arr[i & 31] + 0.25;
+            }
+            return acc + arr[0] + arr[31];
+        }
+        const a = singleShotLoop(20000, false);
+        const b = singleShotLoop(20000, true);
+        const buf = new Int32Array(16);
+        let topSum = 0;
+        for (let i = 0; i < 30000; i++) {
+            buf[i & 15] = (buf[i & 15] + i) | 0;
+            topSum = (topSum + buf[i & 15]) | 0;
+        }
+        [a, b, topSum].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 osr eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default osr eval");
+    assert_eq!(got_def, expected);
+
+    let pure_script = r#"
+        function hotOnce(n) {
+            const ta = new Float64Array(16);
+            let s = 0.0;
+            for (let i = 0; i < n; i++) {
+                ta[i & 15] = i * 0.5;
+                s += ta[i & 15];
+            }
+            return s;
+        }
+        hotOnce(40000)
+    "#;
+    let r_def = def
+        .eval(Source::from_bytes(pure_script))
+        .expect("hotOnce default");
+    let r_t0 = t0
+        .eval(Source::from_bytes(pure_script))
+        .expect("hotOnce t0");
+    assert_eq!(r_def, r_t0);
+    let hf = def
+        .global_object()
+        .get(crate::JsString::from("hotOnce"), &mut def)
+        .expect("hotOnce");
+    let hobj = hf.as_object().expect("hotOnce obj");
+    let hfb = crate::object::cell::cell_function_feedback_cell(hobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("hotOnce fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(hfb).is_some(),
+        "hotOnce should install live T2 OSR OptCode on a single call (fb flags={:#x})",
+        crate::vm::feedback::FeedbackVector::flags(hfb)
+    );
+
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    let got_gc = gc_ctx
+        .eval(Source::from_bytes(script))
+        .expect("gc osr eval");
+    assert_eq!(got_gc, expected);
+}
+
+#[test]
+fn t2_direct_callback_accelerates_array_sort_map_filter_reduce_safely() {
+    let script = r#"
+        function runPipeline(scale) {
+            const arr = [];
+            for (let i = 0; i < 200; i++) arr.push(((i * 73 + 19) % 200) - 100);
+            arr.sort((a, b) => a - b);
+            const mapped = arr.map((x) => x * scale + 1);
+            const filtered = mapped.filter((x) => (x & 1) === 0);
+            const total = filtered.reduce((acc, x) => acc + x, 0);
+            // Mutation/hole edge cases mid-iteration must match spec identically.
+            const holey = [1, 2, 3, 4, 5, 6];
+            const hMap = holey.map((v, idx, a) => {
+                if (idx === 1) delete a[3];
+                return v * 10;
+            });
+            let errTag = "none";
+            try {
+                [3, 1, 2].sort((a, b) => {
+                    if (a === 1 || b === 1) throw new Error("boom");
+                    return a - b;
+                });
+            } catch (e) {
+                errTag = e.message;
+            }
+            return [
+                arr[0], arr[199], mapped.length, filtered.length, total,
+                hMap.length, 3 in hMap, hMap[4], errTag
+            ].join("|");
+        }
+        [runPipeline(3), runPipeline(5)].join("::")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0
+        .eval(Source::from_bytes(script))
+        .expect("t0 array direct eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default array direct eval");
+    assert_eq!(got_def, expected);
+
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    let got_gc = gc_ctx
+        .eval(Source::from_bytes(script))
+        .expect("gc array direct eval");
+    assert_eq!(got_gc, expected);
+}
+
+#[test]
+fn t1_div_mod_and_closure_self_rec_and_holey_array_compile_to_t2() {
+    let script = r#"
+        function divModLoop(arr, c) {
+            const invC = 1.0 / c;
+            let acc = 0.0;
+            for (let i = 0; i < arr.length; i++) {
+                arr[i] = (arr[i] + (i % 7)) * invC;
+                acc += arr[i];
+            }
+            return acc;
+        }
+        var wrappedFib = (function () {
+            function fib(n) {
+                return n < 2 ? n : fib(n - 1) + fib(n - 2);
+            }
+            return fib;
+        })();
+        const f64 = new Float64Array(64);
+        for (let i = 0; i < f64.length; i++) f64[i] = i * 0.5;
+        let divSum = 0.0;
+        for (let r = 0; r < 40; r++) divSum += divModLoop(f64, 4.0);
+        const fibRes = wrappedFib(14);
+        const holey = new Array(80);
+        for (let i = 0; i < 80; i++) holey[i] = ((i * 37 + 11) % 80) - 40;
+        holey.sort((a, b) => a - b);
+        const sparseHoley = [3, , 1, undefined, 2, ,];
+        sparseHoley.sort((a, b) => a - b);
+        const mappedSum = holey
+            .map((v) => v * 2 + 1)
+            .filter((v) => (v & 3) === 1)
+            .reduce((s, v) => s + v, 0);
+        [
+            Math.round(divSum * 1000),
+            fibRes,
+            holey[0],
+            holey[79],
+            sparseHoley.length,
+            sparseHoley[0],
+            sparseHoley[2],
+            3 in sparseHoley,
+            4 in sparseHoley,
+            mappedSum,
+        ].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("default eval");
+    assert_eq!(got_def, expected);
+
+    // Assert both `divModLoop` (contains `/` and `%`) and `wrappedFib` (closure self-recursion)
+    // compiled all the way to live T2 OptCode instead of failing T1 or T2.
+    for name in ["divModLoop", "wrappedFib"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let obj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(obj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must compile to live T2 OptCode (flags={:#x})",
+            crate::vm::feedback::FeedbackVector::flags(fb)
+        );
+    }
+
+    // Verify nested inner 2D grid loop OSR succeeds even when an outer loop calls an uninlined
+    // method (`this.setBnd(b, x)`), matching `navierstokes`'s `linSolve` shape.
+    let nested_script = r#"
+        class Solver {
+            constructor(n) { this.n = n; this.row = n + 2; this.iters = 4; }
+            setBnd(b, x) {
+                const n = this.n, row = this.row;
+                for (let i = 1; i <= n; i++) {
+                    x[i] = b === 2 ? -x[i + row] : x[i + row];
+                    x[i + (n + 1) * row] = b === 2 ? -x[i + n * row] : x[i + n * row];
+                }
+            }
+            linSolve(b, x, x0, a, c) {
+                const n = this.n, row = this.row, invC = 1.0 / c, iters = this.iters;
+                for (let k = 0; k < iters; k++) {
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            x[idx] = (x0[idx] + a * (x[idx - 1] + x[idx + 1] + x[idx - row] + x[idx + row])) * invC;
+                            idx++;
+                        }
+                    }
+                    this.setBnd(b, x);
+                }
+            }
+        }
+        const s = new Solver(24);
+        const x = new Float64Array(26 * 26), x0 = new Float64Array(26 * 26);
+        for (let i = 0; i < x0.length; i++) x0[i] = (i % 13) * 0.1;
+        for (let r = 0; r < 6; r++) s.linSolve(r % 3, x, x0, 1.0, 4.0);
+        let sum = 0.0;
+        for (let i = 0; i < x.length; i++) sum += x[i];
+        var linSolveFn = Solver.prototype.linSolve;
+        Math.round(sum * 10000)
+    "#;
+    let mut nt0 = Context::default();
+    nt0.jit_options_mut().apply_tier(TierMode::T0);
+    let n_expected = nt0
+        .eval(Source::from_bytes(nested_script))
+        .expect("t0 nested osr");
+    let mut ndef = Context::default();
+    ndef.jit_options_mut().apply_tier(TierMode::Default);
+    let n_got = ndef
+        .eval(Source::from_bytes(nested_script))
+        .expect("default nested osr");
+    assert_eq!(n_got, n_expected);
+    let lf = ndef
+        .global_object()
+        .get(crate::JsString::from("linSolveFn"), &mut ndef)
+        .expect("linSolveFn");
+    let lobj = lf.as_object().expect("linSolve obj");
+    let lfb = crate::object::cell::cell_function_feedback_cell(lobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("linSolve fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(lfb).is_some(),
+        "linSolve inner 2D loop must install live T2 OSR code (flags={:#x})",
+        crate::vm::feedback::FeedbackVector::flags(lfb)
+    );
+}

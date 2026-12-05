@@ -1,8 +1,13 @@
 //! The ECMAScript context.
 
 use std::any::Any;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{cell::Cell, path::Path, rc::Rc};
 
+pub use crate::builtins::error::CallSiteInfo;
 use boa_ast::StatementList;
 use boa_interner::Interner;
 use boa_parser::source::ReadChar;
@@ -18,15 +23,18 @@ use timezone_provider::experimental_tzif::ZeroCompiledTzdbProvider;
 use crate::job::Job;
 use crate::js_error;
 use crate::module::DynModuleLoader;
-use crate::vm::{CodeBlock, RuntimeLimits, create_function_object_fast};
+use crate::vm::{
+    CodeBlock, HeapOptions, HeapOptionsGuard, RuntimeLimits, create_function_object_fast,
+};
 use crate::{
-    HostDefined, JsNativeError, JsResult, JsString, JsValue, Source, builtins,
+    HostDefined, JsError, JsNativeError, JsResult, JsString, JsValue, Source, builtins,
+    builtins::finalization_registry::FinalizationRegistry,
     class::{Class, ClassBuilder},
     job::{JobExecutor, SimpleJobExecutor},
     js_string,
     module::{IdleModuleLoader, ModuleLoader, SimpleModuleLoader},
     native_function::NativeFunction,
-    object::{FunctionObjectBuilder, JsObject, shape::RootShape},
+    object::{FunctionObjectBuilder, JsObject, WeakJsObject, shape::RootShape},
     optimizer::{Optimizer, OptimizerOptions, OptimizerStatistics},
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
@@ -92,6 +100,14 @@ thread_local! {
 ///
 /// assert_eq!(value.as_number(), Some(12.0))
 /// ```
+struct FinalizationRegistryEntry {
+    id: u64,
+    registry: WeakJsObject<FinalizationRegistry>,
+    dirty: Arc<AtomicBool>,
+    notifier: async_channel::WeakSender<()>,
+}
+
+/// ECMAScript context. It is the primary way to interact with the runtime.
 pub struct Context {
     /// String interner in the context.
     interner: Interner,
@@ -106,6 +122,9 @@ pub struct Context {
     pub(crate) vm: Vm,
 
     pub(crate) kept_alive: Vec<JsObject>,
+
+    finalization_registries: Vec<FinalizationRegistryEntry>,
+    next_finalization_registry_id: u64,
 
     can_block: bool,
 
@@ -125,7 +144,14 @@ pub struct Context {
     module_loader: Rc<dyn DynModuleLoader>,
 
     optimizer_options: OptimizerOptions,
-    root_shape: RootShape,
+    heap_options: HeapOptions,
+    pub(crate) root_shape: RootShape,
+    /// Permanent `capacity = 0` singleton [`crate::object::slots::SlotArray`] cached per context.
+    #[allow(dead_code)]
+    pub(crate) empty_slot_array: crate::object::slots::SlotArray,
+    /// Permanent `capacity = 0` singleton [`crate::object::elements::Elements`] cached per context.
+    #[allow(dead_code)]
+    pub(crate) empty_elements: crate::object::elements::Elements,
 
     /// Whether a function's body is compiled when it is first called, not with the code that
     /// declares it (see [`Context::set_lazy_compile`]).
@@ -135,6 +161,15 @@ pub struct Context {
     parser_identifier: u32,
 
     data: HostDefined<dyn Any>,
+
+    /// Per-object `[[PrivateElements]]` side table (`object -> ManagedCell<PrivateElementsCell>`).
+    /// Declared before `heap` so its weak table drops before `heap` tears down.
+    pub(crate) private_elements: boa_heap::HeapWeakMap,
+
+    /// Garbage-collected heap for this context. Declared last so every rooted/weak handle on
+    /// `Context` (`vm`, `kept_alive`, `finalization_registries`, `job_executor`, `module_loader`,
+    /// `data`, `private_elements`) drops before `heap` tears down its slabs and spaces.
+    pub(crate) heap: boa_heap::Heap,
 }
 
 impl std::fmt::Debug for Context {
@@ -150,7 +185,9 @@ impl std::fmt::Debug for Context {
             .field("hooks", &"HostHooks")
             .field("clock", &"Clock")
             .field("module_loader", &"ModuleLoader")
-            .field("optimizer_options", &self.optimizer_options);
+            .field("optimizer_options", &self.optimizer_options)
+            .field("heap_options", &self.heap_options)
+            .field("heap_stats", &self.heap.stats());
 
         #[cfg(feature = "intl")]
         debug.field("intl_provider", &self.intl_provider);
@@ -293,11 +330,11 @@ impl Context {
         length: usize,
         body: NativeFunction,
     ) -> JsResult<()> {
-        let function = FunctionObjectBuilder::new(self.realm(), body)
+        let function = FunctionObjectBuilder::new(self.vm.realm(), body)
             .name(name.clone())
             .length(length)
             .constructor(true)
-            .build();
+            .build_in(&mut self.heap);
 
         self.global_object().define_property_or_throw(
             name,
@@ -326,11 +363,11 @@ impl Context {
         length: usize,
         body: NativeFunction,
     ) -> JsResult<()> {
-        let function = FunctionObjectBuilder::new(self.realm(), body)
+        let function = FunctionObjectBuilder::new(self.vm.realm(), body)
             .name(name.clone())
             .length(length)
             .constructor(false)
-            .build();
+            .build_in(&mut self.heap);
 
         self.global_object().define_property_or_throw(
             name,
@@ -350,7 +387,7 @@ impl Context {
     ///
     /// # Example
     /// ```ignore
-    /// #[derive(Debug, Trace, Finalize)]
+    /// #[derive(Debug, Trace)]
     /// struct MyClass;
     ///
     /// impl Class for MyClass {
@@ -395,7 +432,7 @@ impl Context {
     ///
     /// # Example
     /// ```ignore
-    /// #[derive(Debug, Trace, Finalize)]
+    /// #[derive(Debug, Trace)]
     /// struct MyClass;
     ///
     /// impl Class for MyClass {
@@ -438,6 +475,12 @@ impl Context {
         &mut self.interner
     }
 
+    /// Splits borrows of the string interner and managed heap.
+    #[inline]
+    pub(crate) fn interner_and_heap_mut(&mut self) -> (&mut Interner, &mut boa_heap::Heap) {
+        (&mut self.interner, &mut self.heap)
+    }
+
     /// Returns the global object.
     #[inline]
     #[must_use]
@@ -450,6 +493,13 @@ impl Context {
     #[must_use]
     pub fn intrinsics(&self) -> &Intrinsics {
         self.vm.frame().realm.intrinsics()
+    }
+
+    /// Returns the currently active realm's global protector cells.
+    #[inline]
+    #[must_use]
+    pub(crate) fn protectors(&self) -> &crate::object::protectors::Protectors {
+        self.vm.frame().realm.intrinsics().protectors()
     }
 
     /// Returns the amount of remaining instructions to be executed
@@ -472,7 +522,10 @@ impl Context {
     /// `postMessage`), else [`Context::realm`].
     #[must_use]
     pub fn caller_realm(&self) -> &Realm {
-        self.vm.caller_realm.as_ref().unwrap_or_else(|| self.realm())
+        self.vm
+            .caller_realm
+            .as_ref()
+            .unwrap_or_else(|| self.realm())
     }
 
     /// Set the value of trace on the context
@@ -546,6 +599,74 @@ impl Context {
         self.kept_alive.clear();
     }
 
+    /// Allocates the next unique identifier for a [`FinalizationRegistry`] on this context.
+    pub(crate) fn next_finalization_registry_id(&mut self) -> u64 {
+        let id = self.next_finalization_registry_id;
+        self.next_finalization_registry_id = id.wrapping_add(1);
+        id
+    }
+
+    /// Records a [`FinalizationRegistry`] so GC collections can route dead target tokens to it
+    /// and synchronous hosts can drive its cleanup callbacks.
+    pub(crate) fn register_finalization_registry(
+        &mut self,
+        id: u64,
+        registry: WeakJsObject<FinalizationRegistry>,
+        dirty: Arc<AtomicBool>,
+        notifier: async_channel::WeakSender<()>,
+    ) {
+        self.finalization_registries
+            .push(FinalizationRegistryEntry {
+                id,
+                registry,
+                dirty,
+                notifier,
+            });
+    }
+
+    /// Drains pending finalization tokens produced by [`boa_heap::Heap`] and notifies the
+    /// corresponding live [`FinalizationRegistry`] instances.
+    pub(crate) fn process_pending_finalizations(&mut self) {
+        let tokens = self.heap.take_pending_cleanups();
+        if tokens.is_empty() {
+            return;
+        }
+        self.finalization_registries.retain(|entry| {
+            if !entry.registry.is_alive() {
+                return false;
+            }
+            if tokens.iter().any(|t| t.0 == entry.id) {
+                entry.dirty.store(true, Ordering::Release);
+                if let Some(sender) = entry.notifier.upgrade() {
+                    let _ = sender.try_send(());
+                }
+            }
+            true
+        });
+    }
+
+    /// Runs cleanup callbacks for every live [`FinalizationRegistry`] whose registered targets
+    /// were collected, returning any errors thrown by those callbacks.
+    pub fn run_finalization_registries(&mut self) -> Vec<JsError> {
+        let mut ready = Vec::new();
+        self.finalization_registries.retain(|entry| {
+            let Some(registry) = entry.registry.upgrade() else {
+                return false;
+            };
+            if entry.dirty.swap(false, Ordering::AcqRel) {
+                ready.push(registry);
+            }
+            true
+        });
+        let mut errors = Vec::new();
+        for registry in ready {
+            if let Err(err) = FinalizationRegistry::cleanup(&registry, self) {
+                errors.push(err);
+            }
+        }
+        errors
+    }
+
     /// Retrieves the current stack trace of the context.
     ///
     /// The stack trace is returned ordered with the most recent frames first.
@@ -554,6 +675,12 @@ impl Context {
         // The first frame is always a dummy frame (see `Vm` implementation for more details),
         // so skip the dummy frame and return the reversed list so that the most recent frames are first.
         self.vm.frames.iter().skip(1).rev()
+    }
+
+    /// Captures up to `limit` call sites (newest first) with source file, line, column and name.
+    #[must_use]
+    pub fn capture_call_sites(&self, limit: usize) -> Vec<CallSiteInfo> {
+        builtins::error::capture_call_site_infos(self, limit)
     }
 
     /// Replaces the currently active realm with `realm`, and returns the old realm.
@@ -575,8 +702,12 @@ impl Context {
     ///
     /// What setting up the realm's global bindings threw.
     pub fn create_realm_with_this(&mut self, global_this: Option<JsObject>) -> JsResult<Realm> {
-        let realm =
-            Realm::create_with_this(self.host_hooks.as_ref(), &self.root_shape, global_this)?;
+        let realm = Realm::create_with_this_in(
+            self.host_hooks.as_ref(),
+            &self.root_shape,
+            global_this,
+            &mut self.heap,
+        )?;
 
         let old_realm = self.enter_realm(realm);
 
@@ -625,7 +756,7 @@ impl Context {
     /// iteration or call throws a [`RuntimeLimitError::Interrupted`](crate::RuntimeLimitError),
     /// which JavaScript cannot catch. Every handle asked for stops the same context.
     pub fn interrupt_handle(&mut self) -> InterruptHandle {
-        InterruptHandle(std::sync::Arc::clone(self.vm.requests()))
+        InterruptHandle(Arc::clone(self.vm.requests()))
     }
 
     /// Get the [`RuntimeLimits`].
@@ -645,6 +776,29 @@ impl Context {
     #[inline]
     pub fn runtime_limits_mut(&mut self) -> &mut RuntimeLimits {
         &mut self.vm.runtime_limits
+    }
+
+    /// Returns the [`HeapOptions`] for this context.
+    #[inline]
+    #[must_use]
+    pub const fn heap_options(&self) -> &HeapOptions {
+        &self.heap_options
+    }
+
+    /// Returns a mutable guard for this context's [`HeapOptions`].
+    ///
+    /// Changes to [`HeapOptions::zeal`], [`HeapOptions::move_all`], and [`HeapOptions::verify`]
+    /// are synchronized with [`Context::heap`] when the guard drops.
+    #[inline]
+    pub fn heap_options_mut(&mut self) -> HeapOptionsGuard<'_> {
+        HeapOptionsGuard::new(&mut self.heap_options, &mut self.heap)
+    }
+
+    /// Replaces this context's [`HeapOptions`], synchronizing them with [`Context::heap`].
+    #[inline]
+    pub fn set_heap_options(&mut self, options: HeapOptions) {
+        self.heap_options = options;
+        crate::heap_bridge::sync_heap_options(&self.heap_options, &mut self.heap);
     }
 
     /// Returns `true` if this context can be suspended by an `Atomics.wait` call.
@@ -918,14 +1072,15 @@ impl Context {
         // 2. Let ec be the topmost execution context on the execution context stack whose ScriptOrModule component is not null.
         // 3. If no such execution context exists, return null. Otherwise, return ec's ScriptOrModule.
         if let Some(active_runnable) = &*self.vm.frame().active_runnable {
-            return Some(active_runnable.clone());
+            return Some(active_runnable.to_active_runnable());
         }
 
-        self.vm
-            .frames
-            .iter()
-            .rev()
-            .find_map(|frame| frame.active_runnable.clone())
+        self.vm.frames.iter().rev().find_map(|frame| {
+            frame
+                .active_runnable
+                .as_ref()
+                .map(crate::vm::HeapActiveRunnable::to_active_runnable)
+        })
     }
 
     /// Get `active function object`
@@ -1069,6 +1224,7 @@ pub struct ContextBuilder {
     clock: Option<Rc<dyn Clock>>,
     job_executor: Option<Rc<dyn JobExecutor>>,
     module_loader: Option<Rc<dyn DynModuleLoader>>,
+    heap_options: Option<HeapOptions>,
     can_block: bool,
     #[cfg(feature = "intl")]
     icu: Option<icu::IntlProvider>,
@@ -1102,6 +1258,7 @@ impl std::fmt::Debug for ContextBuilder {
                 "module_loader",
                 &self.module_loader.as_ref().map(|_| ModuleLoader),
             )
+            .field("heap_options", &self.heap_options)
             .field("can_block", &self.can_block);
 
         #[cfg(feature = "intl")]
@@ -1218,6 +1375,14 @@ impl ContextBuilder {
         self
     }
 
+    /// Configures the initial [`HeapOptions`] synchronized onto [`Context::heap`] before
+    /// the initial [`Realm`] is created.
+    #[must_use]
+    pub const fn heap_options(mut self, heap_options: HeapOptions) -> Self {
+        self.heap_options = Some(heap_options);
+        self
+    }
+
     /// [`AgentCanSuspend ( )`][spec] aka `[[CanBlock]]`
     ///
     /// Defines if this context can be suspended by calls to the [`Atomics.wait`][wait] function.
@@ -1263,12 +1428,20 @@ impl ContextBuilder {
             CANNOT_BLOCK_COUNTER.set(CANNOT_BLOCK_COUNTER.get() + 1);
         }
 
-        let root_shape = RootShape::default();
+        let heap_options = self.heap_options.unwrap_or_else(HeapOptions::from_env);
+        let mut heap = boa_heap::Heap::new();
+        heap.set_generational(true);
+        heap.set_defer_zeal(true);
+        crate::heap_bridge::sync_heap_options(&heap_options, &mut heap);
+
+        let root_shape = RootShape::new_in(&mut heap);
+        let empty_slot_array = crate::object::slots::SlotArray::empty_in(&mut heap);
+        let empty_elements = crate::object::elements::Elements::empty_in(&mut heap);
 
         let host_hooks = self.host_hooks.unwrap_or(Rc::new(DefaultHooks));
         let clock = self.clock.unwrap_or_else(|| Rc::new(StdClock::new()));
-        let realm = Realm::create(host_hooks.as_ref(), &root_shape)?;
-        let vm = Vm::new(realm);
+        let realm = Realm::create_in(host_hooks.as_ref(), &root_shape, &mut heap)?;
+        let vm = Vm::new_in(realm, &mut heap);
 
         let module_loader: Rc<dyn DynModuleLoader> = if let Some(loader) = self.module_loader {
             loader
@@ -1310,16 +1483,23 @@ impl ContextBuilder {
             #[cfg(feature = "fuzz")]
             instructions_remaining: self.instructions_remaining,
             kept_alive: Vec::new(),
+            finalization_registries: Vec::new(),
+            next_finalization_registry_id: 1,
             host_hooks,
             clock,
             job_executor,
             module_loader,
             optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
+            heap_options,
             root_shape,
+            empty_slot_array,
+            empty_elements,
             lazy_compile: lazy_compile_default(),
             parser_identifier: 0,
             can_block: self.can_block,
             data: HostDefined::default(),
+            private_elements: boa_heap::HeapWeakMap::new(),
+            heap,
         };
 
         builtins::set_default_global_bindings(&mut context)?;
@@ -1395,23 +1575,21 @@ where
 
 /// Stops what a [`Context`] is running, from any thread; see [`Context::interrupt_handle`].
 #[derive(Debug, Clone)]
-pub struct InterruptHandle(std::sync::Arc<crate::vm::sampling::Requests>);
+pub struct InterruptHandle(Arc<crate::vm::sampling::Requests>);
 
 impl InterruptHandle {
     /// Asks the context to stop: what it is running throws at its next loop iteration or call.
     /// Asked while nothing runs, it stops the next thing that does.
     pub fn interrupt(&self) {
-        self.0.flags.fetch_or(
-            crate::vm::sampling::INTERRUPT,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.0
+            .flags
+            .fetch_or(crate::vm::sampling::INTERRUPT, Ordering::Relaxed);
     }
 
     /// Withdraws a request not yet acted on.
     pub fn clear(&self) {
-        self.0.flags.fetch_and(
-            !crate::vm::sampling::INTERRUPT,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.0
+            .flags
+            .fetch_and(!crate::vm::sampling::INTERRUPT, Ordering::Relaxed);
     }
 }

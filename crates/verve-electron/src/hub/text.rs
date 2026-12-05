@@ -25,8 +25,10 @@ impl Hub {
         *lock(&self.measurer) = Some(measurer);
     }
 
-    /// The measurer for a new page: the shell's, or the headless one when there is no shell.
+    /// The measurer for a new page: the shell's, or the headless one when there is no shell. A
+    /// page the app's script makes while the shell starts waits for the shell to set its own.
     pub(crate) fn text_measurer(&self) -> Arc<dyn TextMeasurer> {
+        drop(self.wait_for_shell());
         self.measurer_taken.store(true, Ordering::Release);
         lock(&self.measurer)
             .clone()

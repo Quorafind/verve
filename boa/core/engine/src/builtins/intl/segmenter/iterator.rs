@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use icu_segmenter::{
     iterators::{GraphemeClusterBreakIterator, SentenceBreakIterator, WordBreakIterator},
     scaffold::{Latin1, Utf16},
@@ -8,6 +8,7 @@ use crate::{
     Context, JsData, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
     builtins::{BuiltInBuilder, IntrinsicObject, iterable::create_iter_result_object},
     context::intrinsics::Intrinsics,
+    heap::HeapObj,
     js_string,
     property::Attribute,
     realm::Realm,
@@ -50,17 +51,16 @@ impl NativeSegmentIterator<'_, '_> {
         }
     }
 }
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct SegmentIterator {
-    segmenter: JsObject,
+    segmenter: HeapObj,
     string: JsString,
     next_segment_index: usize,
 }
 
 impl IntrinsicObject for SegmentIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .static_property(
                 JsSymbol::to_string_tag(),
                 js_string!("Segmenter String Iterator"),
@@ -86,18 +86,19 @@ impl SegmentIterator {
         // 4. Set iterator.[[IteratedString]] to string.
         // 5. Set iterator.[[IteratedStringNextSegmentCodeUnitIndex]] to 0.
         // 6. Return iterator.
-        JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context
                 .intrinsics()
                 .objects()
                 .iterator_prototypes()
                 .segment(),
             Self {
-                segmenter,
+                segmenter: HeapObj::from_js_object(segmenter),
                 string,
                 next_segment_index: 0,
             },
+            &mut context.heap,
         )
         .upcast()
     }

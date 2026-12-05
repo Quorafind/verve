@@ -10,8 +10,8 @@
 
 use std::cell::RefCell;
 
-use boa_engine::gc::{Finalize, Trace};
 use boa_engine::{Context, JsData, JsObject, JsResult, JsValue};
+use boa_heap::Trace;
 use verve::encoding::bytes_of;
 use verve::native::{self, ClassSpec, arg};
 
@@ -19,9 +19,9 @@ use super::define::{self, Args, Fields};
 use crate::pixels::{NativeImage, Quality, Representation, decode};
 
 /// What a `NativeImage` object holds.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct ImageData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     image: RefCell<NativeImage>,
 }
 
@@ -65,7 +65,7 @@ pub(crate) fn wrap(context: &mut Context, image: NativeImage) -> JsResult<JsValu
     let data = ImageData {
         image: RefCell::new(image),
     };
-    Ok(JsObject::from_proto_and_data(prototype, data).into())
+    Ok(JsObject::from_proto_and_data_in(prototype, data, context.heap_mut()).into())
 }
 
 /// The image `value` stands for where an API takes "a path or a `NativeImage`" (the tray's

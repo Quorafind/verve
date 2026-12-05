@@ -69,6 +69,7 @@ impl MainGuest {
         // and a utility process are given their own permissions elsewhere, and keep them.
         runtime.set_permissions(verve::Permissions {
             child_process: true,
+            addon: true,
             ..verve::Permissions::all()
         });
         set_up_process(&mut runtime, &hub);
@@ -113,9 +114,14 @@ impl MainGuest {
         let Some(source) = self.mem.as_ref().filter(|source| source.due()) else {
             return;
         };
-        let mut fields = crate::memtrace::gc();
+        let mut fields = crate::memtrace::gc(&self.runtime);
         fields.extend(crate::memtrace::code_cache(&self.runtime));
         source.set(fields);
+    }
+
+    /// Runs garbage collection on the main process's JavaScript heap.
+    pub fn collect_gc(&mut self) {
+        self.runtime.collect_garbage();
     }
 
     /// Lets work finished on another thread — a socket, a worker — wake the isolate.

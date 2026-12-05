@@ -1,9 +1,10 @@
 use crate::{
     Context, JsResult, JsString, JsSymbol, JsValue,
+    heap::{HeapBox, HeapObj},
     object::{JsObject, PrivateName},
 };
 use boa_ast::scope::{BindingLocator, BindingLocatorScope, Scope};
-use boa_gc::{Finalize, Gc, Trace};
+use boa_heap::Trace;
 use thin_vec::ThinVec;
 
 mod declarative;
@@ -24,10 +25,10 @@ pub(crate) use self::{
 /// The chain is immutable from the perspective of other holders — pushing
 /// creates a new tip node, leaving existing nodes untouched. This makes
 /// cloning the chain O(1) (a single `Gc` ref-count bump).
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) struct EnvironmentNode {
     env: Environment,
-    parent: Option<Gc<EnvironmentNode>>,
+    parent: Option<HeapBox<EnvironmentNode>>,
 }
 
 /// The environment stack holds all environments at runtime.
@@ -39,35 +40,35 @@ pub(crate) struct EnvironmentNode {
 /// The global declarative environment is NOT stored here — it lives in the
 /// [`crate::realm::Realm`] and is accessed via `frame.realm.environment()`.
 /// This avoids a `Gc` clone on every function call.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) struct EnvironmentStack {
     /// The tip (most recently pushed) environment in the chain.
-    tip: Option<Gc<EnvironmentNode>>,
+    tip: Option<HeapBox<EnvironmentNode>>,
 
     /// Number of environments in the chain (not counting global).
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     depth: u32,
 
-    private_stack: ThinVec<Gc<PrivateEnvironment>>,
+    private_stack: ThinVec<HeapBox<PrivateEnvironment>>,
 }
 
 /// Saved environment state for `pop_to_global` / `restore_from_saved`.
 /// Used by indirect `eval` and `Function.prototype.toString` recompilation.
 pub(crate) struct SavedEnvironments {
-    tip: Option<Gc<EnvironmentNode>>,
+    tip: Option<HeapBox<EnvironmentNode>>,
     depth: u32,
 }
 
 /// A runtime environment.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) enum Environment {
-    Declarative(Gc<DeclarativeEnvironment>),
-    Object(JsObject),
+    Declarative(HeapBox<DeclarativeEnvironment>),
+    Object(HeapObj),
 }
 
 impl Environment {
     /// Returns the declarative environment if it is one.
-    pub(crate) const fn as_declarative(&self) -> Option<&Gc<DeclarativeEnvironment>> {
+    pub(crate) const fn as_declarative(&self) -> Option<&HeapBox<DeclarativeEnvironment>> {
         match self {
             Self::Declarative(env) => Some(env),
             Self::Object(_) => None,
@@ -86,7 +87,9 @@ impl EnvironmentStack {
     }
 
     /// Gets the next outer function environment.
-    pub(crate) fn outer_function_environment(&self) -> Option<(Gc<DeclarativeEnvironment>, Scope)> {
+    pub(crate) fn outer_function_environment(
+        &self,
+    ) -> Option<(HeapBox<DeclarativeEnvironment>, Scope)> {
         for (env, _) in self.iter_from_tip() {
             if let Some(decl) = env.as_declarative()
                 && let Some(function_env) = decl.kind().as_function()
@@ -168,17 +171,24 @@ impl EnvironmentStack {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-getthisenvironment
-    pub(crate) fn get_this_environment<'a>(
+    pub(crate) fn get_this_environment_box<'a>(
         &'a self,
-        global: &'a Gc<DeclarativeEnvironment>,
-    ) -> &'a DeclarativeEnvironmentKind {
+        global: &'a HeapBox<DeclarativeEnvironment>,
+    ) -> &'a HeapBox<DeclarativeEnvironment> {
         for (env, _) in self.iter_from_tip() {
             if let Some(decl) = env.as_declarative().filter(|decl| decl.has_this_binding()) {
-                return decl.kind();
+                return decl;
             }
         }
 
-        global.kind()
+        global
+    }
+
+    pub(crate) fn get_this_environment<'a>(
+        &'a self,
+        global: &'a HeapBox<DeclarativeEnvironment>,
+    ) -> &'a DeclarativeEnvironmentKind {
+        self.get_this_environment_box(global).kind()
     }
 
     /// `GetThisBinding`
@@ -203,27 +213,49 @@ impl EnvironmentStack {
     }
 
     /// Push a new object environment on the environments stack.
-    pub(crate) fn push_object(&mut self, object: JsObject) {
-        self.push_env(Environment::Object(object));
+    pub(crate) fn push_object(&mut self, object: JsObject, heap: &mut boa_heap::Heap) {
+        self.push_env(Environment::Object(HeapObj::from_js_object(object)), heap);
     }
 
-    /// Push a lexical environment on the environments stack and return it's index.
+    /// Returns the top-most enclosing `ContextCell` pointer in this environment chain, if any.
+    #[inline]
+    pub(crate) fn top_context_cell(&self) -> Option<boa_heap::CellPtr> {
+        for (env, _) in self.iter_from_tip() {
+            if let Some(decl) = env.as_declarative()
+                && let Some(ctx) = decl.context_cell()
+            {
+                return Some(ctx);
+            }
+        }
+        None
+    }
+
+    /// Push a lexical environment on the environments stack and return its index.
     pub(crate) fn push_lexical(
         &mut self,
         bindings_count: u32,
-        global: &Gc<DeclarativeEnvironment>,
+        global: &HeapBox<DeclarativeEnvironment>,
+        heap: &mut boa_heap::Heap,
     ) -> u32 {
         let (poisoned, with) = self.compute_poisoned_with(global);
-
+        let parent_ctx = self.top_context_cell();
         let index = self.depth;
+        let lex = LexicalEnvironment::new_in(parent_ctx, bindings_count, heap);
+        if poisoned {
+            lex.set_poisoned(true);
+        }
 
-        self.push_env(Environment::Declarative(Gc::new(
-            DeclarativeEnvironment::new(
-                DeclarativeEnvironmentKind::Lexical(LexicalEnvironment::new(bindings_count)),
-                poisoned,
-                with,
-            ),
-        )));
+        self.push_env(
+            Environment::Declarative(HeapBox::new_in(
+                DeclarativeEnvironment::new(
+                    DeclarativeEnvironmentKind::Lexical(lex),
+                    poisoned,
+                    with,
+                ),
+                heap,
+            )),
+            heap,
+        );
 
         index
     }
@@ -233,35 +265,45 @@ impl EnvironmentStack {
         &mut self,
         scope: Scope,
         function_slots: FunctionSlots,
-        global: &Gc<DeclarativeEnvironment>,
+        global: &HeapBox<DeclarativeEnvironment>,
+        heap: &mut boa_heap::Heap,
     ) {
         let num_bindings = scope.num_bindings_non_local();
-
         let (poisoned, with) = self.compute_poisoned_with(global);
+        let parent_ctx = self.top_context_cell();
+        let func_env =
+            FunctionEnvironment::new_in(parent_ctx, num_bindings, function_slots, scope, heap);
+        if poisoned {
+            func_env.set_poisoned(true);
+        }
 
-        self.push_env(Environment::Declarative(Gc::new(
-            DeclarativeEnvironment::new(
-                DeclarativeEnvironmentKind::Function(FunctionEnvironment::new(
-                    num_bindings,
-                    function_slots,
-                    scope,
-                )),
-                poisoned,
-                with,
-            ),
-        )));
+        self.push_env(
+            Environment::Declarative(HeapBox::new_in(
+                DeclarativeEnvironment::new(
+                    DeclarativeEnvironmentKind::Function(func_env),
+                    poisoned,
+                    with,
+                ),
+                heap,
+            )),
+            heap,
+        );
     }
 
     /// Push a module environment on the environments stack.
-    pub(crate) fn push_module(&mut self, scope: Scope) {
+    pub(crate) fn push_module(&mut self, scope: Scope, heap: &mut boa_heap::Heap) {
         let num_bindings = scope.num_bindings_non_local();
-        self.push_env(Environment::Declarative(Gc::new(
-            DeclarativeEnvironment::new(
-                DeclarativeEnvironmentKind::Module(ModuleEnvironment::new(num_bindings, scope)),
-                false,
-                false,
-            ),
-        )));
+        self.push_env(
+            Environment::Declarative(HeapBox::new_in(
+                DeclarativeEnvironment::new(
+                    DeclarativeEnvironmentKind::Module(ModuleEnvironment::new(num_bindings, scope)),
+                    false,
+                    false,
+                ),
+                heap,
+            )),
+            heap,
+        );
     }
 
     /// Pop environment from the environments stack.
@@ -278,8 +320,8 @@ impl EnvironmentStack {
     /// Get the most outer environment.
     pub(crate) fn current_declarative_ref<'a>(
         &'a self,
-        global: &'a Gc<DeclarativeEnvironment>,
-    ) -> Option<&'a Gc<DeclarativeEnvironment>> {
+        global: &'a HeapBox<DeclarativeEnvironment>,
+    ) -> Option<&'a HeapBox<DeclarativeEnvironment>> {
         if let Some(env) = self.last() {
             env.as_declarative()
         } else {
@@ -289,7 +331,7 @@ impl EnvironmentStack {
 
     /// Mark that there may be added bindings from the current environment to the next function
     /// environment.
-    pub(crate) fn poison_until_last_function(&mut self, global: &Gc<DeclarativeEnvironment>) {
+    pub(crate) fn poison_until_last_function(&mut self, global: &HeapBox<DeclarativeEnvironment>) {
         for (env, _) in self.iter_from_tip() {
             if let Some(decl) = env.as_declarative() {
                 decl.poison();
@@ -312,7 +354,7 @@ impl EnvironmentStack {
         environment: BindingLocatorScope,
         binding_index: u32,
         value: JsValue,
-        global: &Gc<DeclarativeEnvironment>,
+        global: &HeapBox<DeclarativeEnvironment>,
     ) {
         let env = match environment {
             BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => global,
@@ -321,7 +363,7 @@ impl EnvironmentStack {
                 .and_then(Environment::as_declarative)
                 .expect("must be declarative environment"),
         };
-        env.set(binding_index, value);
+        DeclarativeEnvironment::set(env, binding_index, value);
     }
 
     /// Set the value of a binding if it is uninitialized.
@@ -335,7 +377,7 @@ impl EnvironmentStack {
         environment: BindingLocatorScope,
         binding_index: u32,
         value: JsValue,
-        global: &Gc<DeclarativeEnvironment>,
+        global: &HeapBox<DeclarativeEnvironment>,
     ) {
         let env = match environment {
             BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => global,
@@ -345,12 +387,12 @@ impl EnvironmentStack {
                 .expect("must be declarative environment"),
         };
         if env.get(binding_index).is_none() {
-            env.set(binding_index, value);
+            DeclarativeEnvironment::set(env, binding_index, value);
         }
     }
 
     /// Push a private environment to the private environment stack.
-    pub(crate) fn push_private(&mut self, environment: Gc<PrivateEnvironment>) {
+    pub(crate) fn push_private(&mut self, environment: HeapBox<PrivateEnvironment>) {
         self.private_stack.push(environment);
     }
 
@@ -404,16 +446,19 @@ impl EnvironmentStack {
     // ---- Private helpers ----
 
     /// Push an environment onto the chain.
-    fn push_env(&mut self, env: Environment) {
-        self.tip = Some(Gc::new(EnvironmentNode {
-            env,
-            parent: self.tip.take(),
-        }));
+    fn push_env(&mut self, env: Environment, heap: &mut boa_heap::Heap) {
+        self.tip = Some(HeapBox::new_in(
+            EnvironmentNode {
+                env,
+                parent: self.tip.take(),
+            },
+            heap,
+        ));
         self.depth += 1;
     }
 
     /// Compute the `(poisoned, with)` flags for a new environment.
-    fn compute_poisoned_with(&self, global: &Gc<DeclarativeEnvironment>) -> (bool, bool) {
+    fn compute_poisoned_with(&self, global: &HeapBox<DeclarativeEnvironment>) -> (bool, bool) {
         let with = if let Some(env) = self.last() {
             env.as_declarative().is_none()
         } else {
@@ -497,7 +542,7 @@ impl Context {
                     }
                 }
                 Environment::Object(o) => {
-                    let o = o.clone();
+                    let o = o.to_js_object();
                     let key = locator.name().clone();
                     if o.has_property(key.clone(), self)? {
                         if let Some(unscopables) = o.get(JsSymbol::unscopables(), self)?.as_object()
@@ -575,7 +620,7 @@ impl Context {
                     }
                 }
                 Environment::Object(o) => {
-                    let o = o.clone();
+                    let o = o.to_js_object();
                     let key = locator.name().clone();
                     if o.has_property(key.clone(), self)? {
                         if let Some(unscopables) = o.get(JsSymbol::unscopables(), self)?.as_object()
@@ -612,7 +657,7 @@ impl Context {
                 Environment::Declarative(env) => Ok(env.get(locator.binding_index()).is_some()),
                 Environment::Object(obj) => {
                     let key = locator.name().clone();
-                    let obj = obj.clone();
+                    let obj = obj.to_js_object();
                     obj.has_property(key, self)
                 }
             },
@@ -658,7 +703,7 @@ impl Context {
                 Environment::Declarative(env) => Ok(env.get(locator.binding_index())),
                 Environment::Object(obj) => {
                     let key = locator.name().clone();
-                    let obj = obj.clone();
+                    let obj = obj.to_js_object();
                     obj.get(key, self).map(Some)
                 }
             },
@@ -685,15 +730,15 @@ impl Context {
             }
             BindingLocatorScope::GlobalDeclarative => {
                 let env = self.vm.frame().realm.environment();
-                env.set(locator.binding_index(), value);
+                DeclarativeEnvironment::set(env, locator.binding_index(), value);
             }
             BindingLocatorScope::Stack(index) => match self.environment_expect(index) {
                 Environment::Declarative(decl) => {
-                    decl.set(locator.binding_index(), value);
+                    DeclarativeEnvironment::set(decl, locator.binding_index(), value);
                 }
                 Environment::Object(obj) => {
                     let key = locator.name().clone();
-                    let obj = obj.clone();
+                    let obj = obj.to_js_object();
                     obj.set(key, value, strict, self)?;
                 }
             },
@@ -720,7 +765,7 @@ impl Context {
                 Environment::Declarative(env) => Ok(env.delete_binding(locator.binding_index())),
                 Environment::Object(obj) => {
                     let key = locator.name().clone();
-                    let obj = obj.clone();
+                    let obj = obj.to_js_object();
                     obj.__delete__(&key.into(), &mut self.into())
                 }
             },

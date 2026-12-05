@@ -652,17 +652,18 @@ dependencies = [
  "async-channel",
  "bitflags 2.13.2",
  "boa_ast",
- "boa_gc",
+ "boa_heap",
  "boa_interner",
+ "boa_jit_abi",
  "boa_macros",
+ "boa_masm",
+ "boa_mir",
  "boa_parser",
+ "boa_regex",
  "boa_string",
  "bytemuck",
  "cfg-if",
  "cow-utils",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-native",
  "dashmap",
  "dynify",
  "fast-float2",
@@ -673,7 +674,6 @@ dependencies = [
  "indexmap",
  "intrusive-collections",
  "itertools 0.15.0",
- "libc",
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
@@ -682,7 +682,6 @@ dependencies = [
  "pastey 0.2.3",
  "portable-atomic",
  "rand 0.10.3",
- "region",
  "regress",
  "rustc-hash 2.1.3",
  "ryu-js",
@@ -695,17 +694,16 @@ dependencies = [
  "thin-vec",
  "thiserror 2.0.21",
  "time",
- "wasmtime-internal-jit-icache-coherence",
 ]
 
 [[package]]
-name = "boa_gc"
+name = "boa_heap"
 version = "0.22.0"
 dependencies = [
  "arrayvec",
+ "boa_jit_abi",
  "boa_macros",
  "boa_string",
- "hashbrown 0.17.1",
  "thin-vec",
 ]
 
@@ -713,7 +711,7 @@ dependencies = [
 name = "boa_interner"
 version = "0.22.0"
 dependencies = [
- "boa_gc",
+ "boa_heap",
  "boa_macros",
  "hashbrown 0.17.1",
  "indexmap",
@@ -722,6 +720,10 @@ dependencies = [
  "rustc-hash 2.1.3",
  "static_assertions",
 ]
+
+[[package]]
+name = "boa_jit_abi"
+version = "0.22.0"
 
 [[package]]
 name = "boa_macros"
@@ -733,6 +735,27 @@ dependencies = [
  "quote",
  "syn 3.0.9",
  "synstructure 0.14.0",
+]
+
+[[package]]
+name = "boa_masm"
+version = "0.22.0"
+dependencies = [
+ "boa_jit_abi",
+ "libc",
+ "region",
+ "wasmtime-internal-jit-icache-coherence",
+]
+
+[[package]]
+name = "boa_mir"
+version = "0.22.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "boa_jit_abi",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-native",
 ]
 
 [[package]]
@@ -749,6 +772,14 @@ dependencies = [
  "num-traits",
  "regress",
  "rustc-hash 2.1.3",
+]
+
+[[package]]
+name = "boa_regex"
+version = "0.22.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "boa_masm",
 ]
 
 [[package]]
@@ -7308,7 +7339,7 @@ dependencies = [
  "aes",
  "base64 0.23.1",
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "brotli",
  "crc32fast",
  "encoding_rs",
@@ -7355,6 +7386,7 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "verve-napi",
  "wasmi",
  "wat",
  "web-time",
@@ -7401,7 +7433,7 @@ name = "verve-dom"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "brotli",
  "brotli-decompressor",
  "encoding_rs",
@@ -7423,7 +7455,7 @@ name = "verve-electron"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
- "boa_gc",
+ "boa_heap",
  "cookie",
  "getrandom 0.3.4",
  "image",
@@ -7488,6 +7520,16 @@ dependencies = [
  "unicode-linebreak",
  "verve",
  "verve-dom",
+]
+
+[[package]]
+name = "verve-napi"
+version = "0.1.0"
+dependencies = [
+ "boa_engine",
+ "boa_heap",
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

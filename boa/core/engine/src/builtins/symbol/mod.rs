@@ -94,7 +94,7 @@ impl GlobalSymbolRegistry {
 pub struct Symbol;
 
 impl IntrinsicObject for Symbol {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let symbol_async_iterator = JsSymbol::async_iterator();
         let symbol_has_instance = JsSymbol::has_instance();
         let symbol_is_concat_spreadable = JsSymbol::is_concat_spreadable();
@@ -113,16 +113,16 @@ impl IntrinsicObject for Symbol {
 
         let attribute = Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::PERMANENT;
 
-        let to_primitive = BuiltInBuilder::callable(realm, Self::to_primitive)
+        let to_primitive = BuiltInBuilder::callable(realm, heap, Self::to_primitive)
             .name(js_string!("[Symbol.toPrimitive]"))
             .length(1)
             .build();
 
-        let get_description = BuiltInBuilder::callable(realm, Self::get_description)
+        let get_description = BuiltInBuilder::callable(realm, heap, Self::get_description)
             .name(js_string!("get description"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(Self::for_, js_string!("for"), 1)
             .static_method(Self::key_for, js_string!("keyFor"), 1)
             .static_property(

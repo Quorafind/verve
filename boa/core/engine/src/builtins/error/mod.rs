@@ -25,7 +25,7 @@ use crate::{
         shadow_stack::{ErrorStack, ShadowEntry},
     },
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_macros::js_str;
 
 pub(crate) mod aggregate;
@@ -34,16 +34,17 @@ pub(crate) mod range;
 pub(crate) mod reference;
 mod stack;
 pub(crate) mod syntax;
-pub(crate) mod r#type;
-pub(crate) mod uri;
-
 #[cfg(test)]
 mod tests;
+pub(crate) mod r#type;
+pub(crate) mod uri;
 
 pub(crate) use self::aggregate::AggregateError;
 pub(crate) use self::eval::EvalError;
 pub(crate) use self::range::RangeError;
 pub(crate) use self::reference::ReferenceError;
+pub use self::stack::CallSiteInfo;
+pub(crate) use self::stack::capture_call_site_infos;
 pub(crate) use self::syntax::SyntaxError;
 pub(crate) use self::r#type::TypeError;
 pub(crate) use self::uri::UriError;
@@ -53,8 +54,8 @@ use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 /// A tag of built-in `Error` object, [ECMAScript spec][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-error-objects
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Trace, Finalize, JsData)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Trace, JsData)]
+#[boa_heap(empty)]
 #[non_exhaustive]
 pub enum ErrorKind {
     /// The `AggregateError` object type.
@@ -134,12 +135,12 @@ pub enum ErrorKind {
 /// [`JsNativeErrorKind`][crate::error::JsNativeErrorKind].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-error-objects
-#[derive(Debug, Clone, PartialEq, Eq, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, PartialEq, Eq, Trace, JsData)]
 pub struct Error {
     pub(crate) tag: ErrorKind,
 
     // The position of where the Error was created does not affect equality check.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) stack: IgnoreEq<ErrorStack>,
 }
 
@@ -178,20 +179,20 @@ impl Error {
 }
 
 impl IntrinsicObject for Error {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let property_attribute =
             Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE;
         let accessor_attribute = Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE;
 
-        let get_stack = BuiltInBuilder::callable(realm, Self::get_stack)
+        let get_stack = BuiltInBuilder::callable(realm, heap, Self::get_stack)
             .name(js_string!("get stack"))
             .build();
 
-        let set_stack = BuiltInBuilder::callable(realm, Self::set_stack)
+        let set_stack = BuiltInBuilder::callable(realm, heap, Self::set_stack)
             .name(js_string!("set stack"))
             .build();
 
-        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .property(js_string!("name"), Self::NAME, property_attribute)
             .property(js_string!("message"), js_string!(), property_attribute)
             .method(Self::to_string, js_string!("toString"), 0)
@@ -255,10 +256,12 @@ impl BuiltInConstructor for Error {
         // 2. Let O be ? OrdinaryCreateFromConstructor(newTarget, "%Error.prototype%", « [[ErrorData]] »).
         let prototype =
             get_prototype_from_constructor(new_target, StandardConstructors::error, context)?;
-        let o = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let err = Error::with_caller_position(ErrorKind::Error, context);
+        let o = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
-            Error::with_caller_position(ErrorKind::Error, context),
+            err,
+            &mut context.heap,
         )
         .upcast();
 
@@ -466,10 +469,12 @@ impl Error {
         };
 
         let prototype = get_prototype_from_constructor(new_target, constructor_fn, context)?;
-        let o = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let err = Error::with_caller_position(error_kind, context);
+        let o = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
-            Error::with_caller_position(error_kind, context),
+            err,
+            &mut context.heap,
         )
         .upcast();
 

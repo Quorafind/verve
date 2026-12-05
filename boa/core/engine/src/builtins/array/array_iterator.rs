@@ -4,25 +4,22 @@
 //!  - [ECMAScript reference][spec]
 //!
 //! [spec]: https://tc39.es/ecma262/#sec-array-iterator-objects
-
-#[cfg(feature = "jit")]
-use crate::builtins::iterable::Declined;
 use crate::{
     Context, JsData, JsResult,
     builtins::{
         BuiltInBuilder, IntrinsicObject, JsValue,
         iterable::{join_step, step_to_result_object},
-        typed_array::TypedArray,
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    heap::HeapObj,
     js_string,
     object::{JsObject, RefMut},
     property::{Attribute, PropertyNameKind},
     realm::Realm,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 /// The Array Iterator object represents an iteration over an array. It implements the iterator protocol.
 ///
@@ -30,18 +27,18 @@ use boa_gc::{Finalize, Trace};
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-array-iterator-objects
-#[derive(Debug, Clone, Finalize, Trace, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct ArrayIterator {
-    array: JsObject,
+    array: HeapObj,
     next_index: u64,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     kind: PropertyNameKind,
     done: bool,
 }
 
 impl IntrinsicObject for ArrayIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_property(
@@ -60,7 +57,7 @@ impl IntrinsicObject for ArrayIterator {
 impl ArrayIterator {
     fn new(array: JsObject, kind: PropertyNameKind) -> Self {
         Self {
-            array,
+            array: HeapObj::from_js_object(array),
             kind,
             next_index: 0,
             done: false,
@@ -78,12 +75,13 @@ impl ArrayIterator {
     pub(crate) fn create_array_iterator(
         array: JsObject,
         kind: PropertyNameKind,
-        context: &Context,
+        context: &mut Context,
     ) -> JsValue {
-        let array_iterator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let array_iterator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().objects().iterator_prototypes().array(),
             Self::new(array, kind),
+            &mut context.heap,
         );
         array_iterator.into()
     }
@@ -106,49 +104,6 @@ impl ArrayIterator {
         Ok(step_to_result_object(step, context))
     }
 
-    /// [`advance`](Self::advance) for the common case that needs no JavaScript: a value or entry
-    /// iterator over a plain array, whose `length` is an integer and whose next element is an
-    /// ordinary dense one. [`Declined`], with nothing changed, for any other.
-    #[cfg(feature = "jit")]
-    pub(crate) fn advance_dense(
-        object: &JsObject,
-        second: &mut Option<JsValue>,
-    ) -> Result<Option<JsValue>, Declined> {
-        let mut iterator = object.try_downcast_mut::<Self>().ok_or(Declined)?;
-        let kind = iterator.kind;
-        if matches!(kind, PropertyNameKind::Key) || !iterator.array.is_array() {
-            return Err(Declined);
-        }
-        if iterator.done {
-            return Ok(None);
-        }
-        let index = iterator.next_index;
-        let array = iterator.array.try_borrow().map_err(|_| Declined)?;
-        let length = array
-            .properties()
-            .storage
-            .first()
-            .and_then(JsValue::as_i32)
-            .and_then(|length| u64::try_from(length).ok())
-            .ok_or(Declined)?;
-        if index >= length {
-            drop(array);
-            iterator.done = true;
-            return Ok(None);
-        }
-        let value = u32::try_from(index)
-            .ok()
-            .and_then(|index| array.properties().get_dense_property(index))
-            .ok_or(Declined)?;
-        drop(array);
-        iterator.next_index = index + 1;
-        if matches!(kind, PropertyNameKind::KeyAndValue) {
-            *second = Some(value);
-            return Ok(Some(index.into()));
-        }
-        Ok(Some(value))
-    }
-
     /// The body of `next` without the result object: the next value, or `None` once the
     /// iterator is exhausted. Every read `next` makes of the array happens here. An entry
     /// iterator answers the index and the element, not the array of them.
@@ -168,10 +123,15 @@ impl ArrayIterator {
             if iterator.done {
                 return Ok(None);
             }
-            (iterator.array.clone(), iterator.next_index, iterator.kind)
+            (
+                iterator.array.to_js_object(),
+                iterator.next_index,
+                iterator.kind,
+            )
         };
 
-        let len = if let Some(f) = array.downcast_ref::<TypedArray>() {
+        let len = if let Some(f) = crate::object::cell::cell_typed_array_snapshot(array.cell_ptr())
+        {
             let buf = f.viewed_array_buffer().as_buffer();
             let Some(buf) = buf
                 .bytes(std::sync::atomic::Ordering::SeqCst)

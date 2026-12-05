@@ -4,11 +4,12 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsSymbol, JsValue, Trace,
-    builtins::promise::ResolvingFunctions,
+    Context, JsData, JsObject, JsResult, JsSymbol, JsValue,
+    heap::HeapObj,
     object::{WeakJsObject, builtins::JsPromise},
     property::PropertyDescriptor,
 };
+use boa_heap::Trace;
 use verve::native::{self, arg, js_text, type_error};
 
 use crate::bind::{self, Accessor, Method, dom_error, node_of};
@@ -34,7 +35,6 @@ pub(crate) struct MediaStore {
     queued_source_errors: VecDeque<NodeId>,
     source_errors_queued: bool,
 }
-
 #[derive(Default)]
 pub(crate) struct Record {
     pub data: MediaState,
@@ -101,14 +101,22 @@ impl MediaStore {
 }
 
 // Promise 只由 JS 图保活。Rust 状态只握弱引用，避免 then 回调闭包把脱离的节点永久钉住。
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct PendingPlay {
-    resolvers: ResolvingFunctions,
+    resolve: HeapObj,
+    reject: HeapObj,
 }
 
 fn promise(context: &mut Context, node: NodeId, request: u64) -> JsResult<JsValue> {
     let (promise, resolvers) = JsPromise::new_pending(context);
-    let pending = JsObject::from_proto_and_data(None, PendingPlay { resolvers });
+    let pending = JsObject::from_proto_and_data_in(
+        None,
+        PendingPlay {
+            resolve: HeapObj::from_js_object(resolvers.resolve.into()),
+            reject: HeapObj::from_js_object(resolvers.reject.into()),
+        },
+        context.heap_mut(),
+    );
     JsObject::from(promise.clone()).define_property_or_throw(
         JsSymbol::new(None).expect("媒体 Promise 的 symbol 空间不会耗尽"),
         PropertyDescriptor::builder().value(pending.clone()),
@@ -117,7 +125,7 @@ fn promise(context: &mut Context, node: NodeId, request: u64) -> JsResult<JsValu
     let wrapper = bind::node::wrap(context, node)
         .as_object()
         .expect("a media node");
-    verve::dom_events::hold(&wrapper, |held| held.push(pending.clone()));
+    verve::dom_events::hold(&wrapper, |held| held.push(pending.clone().into()));
     shared(context)
         .borrow_mut()
         .media
@@ -156,29 +164,22 @@ fn settle(
     };
     if let Some(wrapper) = bind::node::existing_wrapper(context, node) {
         verve::dom_events::hold(&wrapper, |held| {
-            held.retain(|object| !pending.contains(object))
+            held.retain(|object| !pending.iter().any(|p| object.equals_js_object(p)));
         });
     }
     let reason = failure
         .map(|(name, message)| dom_error(context, message, name).into_opaque(context))
         .transpose()?;
     for object in pending {
-        let resolvers = object
-            .downcast_ref::<PendingPlay>()
-            .expect("pending play")
-            .resolvers
-            .clone();
+        let (resolve, reject) = {
+            let data = object.downcast_ref::<PendingPlay>().expect("pending play");
+            (data.resolve.to_js_object(), data.reject.to_js_object())
+        };
         match &reason {
-            Some(reason) => resolvers.reject.call(
-                &JsValue::undefined(),
-                std::slice::from_ref(reason),
-                context,
-            )?,
-            None => {
-                resolvers
-                    .resolve
-                    .call(&JsValue::undefined(), &[JsValue::undefined()], context)?
+            Some(reason) => {
+                reject.call(&JsValue::undefined(), std::slice::from_ref(reason), context)?
             }
+            None => resolve.call(&JsValue::undefined(), &[JsValue::undefined()], context)?,
         };
     }
     Ok(())
@@ -838,7 +839,6 @@ fn same_generation(context: &Context, node: NodeId, generation: u64) -> bool {
 
 /// A play promise settled: which one (none for all), and the error it was rejected with.
 type Settlement = (Option<u64>, Option<(String, String)>);
-
 #[derive(Default)]
 struct Effects {
     events: Vec<&'static str>,

@@ -12,14 +12,16 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_heap::Trace;
 use boa_parser::{Parser, Source, source::ReadChar};
 
 use crate::{
-    Context, HostDefined, JsResult, JsString, JsValue, Module, SpannedSourceText,
+    Context, HostDefined, JsResult, JsString, JsValue, SpannedSourceText,
     bytecompiler::{ByteCompiler, global_declaration_instantiation_context},
     environments::EnvironmentStack,
+    heap::{HeapBox, HeapRefCell, RootedBox},
     js_string,
+    module::HeapModule,
     realm::Realm,
     spanned_source_text::SourceText,
     vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock},
@@ -28,9 +30,35 @@ use crate::{
 /// ECMAScript's [**Script Record**][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-script-records
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub struct Script {
-    inner: Gc<Inner>,
+    inner: RootedBox<Inner>,
+}
+
+/// Unrooted in-heap reference to a [`Script`] record.
+#[derive(Clone, Trace)]
+pub(crate) struct HeapScript {
+    inner: HeapBox<Inner>,
+}
+
+impl std::fmt::Debug for HeapScript {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeapScript")
+            .field("realm", &self.inner.realm.addr())
+            .field("phase", &self.inner.phase.borrow())
+            .finish()
+    }
+}
+
+impl HeapScript {
+    /// Upgrades this in-heap script handle into a rooted [`Script`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_script(&self) -> Script {
+        Script {
+            inner: RootedBox::from_heap_box(&self.inner),
+        }
+    }
 }
 
 impl std::fmt::Debug for Script {
@@ -42,39 +70,46 @@ impl std::fmt::Debug for Script {
             .finish()
     }
 }
-
-#[derive(Trace, Debug, Finalize)]
+#[derive(Trace, Debug)]
 enum ScriptPhase {
-    Ast(#[unsafe_ignore_trace] boa_ast::Script),
-    Codeblock(Gc<CodeBlock>),
+    Ast(#[boa_heap(ignore)] boa_ast::Script),
+    Codeblock(HeapBox<CodeBlock>),
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Inner {
     realm: Realm,
-    phase: GcRefCell<ScriptPhase>,
+    phase: HeapRefCell<ScriptPhase>,
     /// The global scope the script was parsed against, and the positions in it of its global
     /// lexical declarations. Parsing makes them, so the script's code can find them, but no
     /// other code may until the script's declarations are instantiated: they are hidden until
     /// then, and again if that fails.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     global_scope: boa_ast::scope::Scope,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     global_lexicals: std::ops::Range<u32>,
     /// Whether the script's global lexical declarations are instantiated.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     declared: std::cell::Cell<bool>,
     /// Whether compiling it made a global var binding for a block-level function declaration
     /// (Annex B.3.2.2), which code read back would not make.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     annex_b_binding: std::cell::Cell<bool>,
     source_text: SourceText,
-    loaded_modules: GcRefCell<FxHashMap<JsString, Module>>,
+    loaded_modules: HeapRefCell<FxHashMap<JsString, HeapModule>>,
     host_defined: HostDefined,
     path: Option<PathBuf>,
 }
 
 impl Script {
+    /// Converts this rooted [`Script`] into an unrooted in-heap [`HeapScript`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_heap(&self) -> HeapScript {
+        HeapScript {
+            inner: self.inner.to_heap_box(),
+        }
+    }
+
     /// Gets the realm of this script.
     #[must_use]
     pub fn realm(&self) -> &Realm {
@@ -89,9 +124,14 @@ impl Script {
         &self.inner.host_defined
     }
 
-    /// Gets the loaded modules of this script.
-    pub(crate) fn loaded_modules(&self) -> &GcRefCell<FxHashMap<JsString, Module>> {
-        &self.inner.loaded_modules
+    /// Records a loaded module for `specifier` if absent and triggers the write barrier.
+    pub(crate) fn insert_loaded_module(&self, specifier: JsString, module: HeapModule) {
+        self.inner
+            .loaded_modules
+            .borrow_mut()
+            .entry(specifier)
+            .or_insert(module);
+        self.inner.mark_dirty();
     }
 
     /// Abstract operation [`ParseScript ( sourceText, realm, hostDefined )`][spec].
@@ -123,18 +163,21 @@ impl Script {
         let source_text = SourceText::new(source);
 
         let script = Self {
-            inner: Gc::new(Inner {
-                realm: realm.unwrap_or_else(|| context.realm().clone()),
-                phase: GcRefCell::new(ScriptPhase::Ast(code)),
-                global_scope: scope,
-                global_lexicals,
-                declared: std::cell::Cell::new(false),
-                annex_b_binding: std::cell::Cell::new(false),
-                source_text,
-                loaded_modules: GcRefCell::default(),
-                host_defined: HostDefined::default(),
-                path,
-            }),
+            inner: RootedBox::new_in(
+                Inner {
+                    realm: realm.unwrap_or_else(|| context.realm().clone()),
+                    phase: HeapRefCell::new(ScriptPhase::Ast(code)),
+                    global_scope: scope,
+                    global_lexicals,
+                    declared: std::cell::Cell::new(false),
+                    annex_b_binding: std::cell::Cell::new(false),
+                    source_text,
+                    loaded_modules: HeapRefCell::default(),
+                    host_defined: HostDefined::default(),
+                    path,
+                },
+                &mut context.heap,
+            ),
         };
         // A script from a file is the one a cache keeps: one evaluated from a string, with no
         // path, is not, and is used as parsed.
@@ -206,12 +249,14 @@ impl Script {
             return Ok(None);
         }
         let source = self.get_source();
+        let (interner, heap) = context.interner_and_heap_mut();
         Ok(crate::code_cache::write_script(
             &codeblock,
             &source,
             &self.inner.realm,
-            context.interner(),
+            interner,
             &self.inner.global_lexicals,
+            heap,
         ))
     }
 
@@ -234,18 +279,18 @@ impl Script {
         let realm = realm.unwrap_or_else(|| context.realm().clone());
         let source_text = SourceText::from_utf8(source);
         let (codeblock, global_lexicals) =
-            crate::code_cache::read_script(bytes, &source_text, path, &realm).map_err(
-                |reason| {
+            crate::code_cache::read_script(bytes, &source_text, path, &realm, &mut context.heap)
+                .map_err(|reason| {
                     crate::JsNativeError::error()
                         .with_message(format!("code cache refused: {reason}"))
-                },
-            )?;
+                })?;
         Ok(Self::from_cached_parts(
             realm,
             codeblock,
             global_lexicals,
             source_text,
             path,
+            &mut context.heap,
         ))
     }
 
@@ -267,59 +312,68 @@ impl Script {
     ) -> JsResult<Self> {
         let realm = realm.unwrap_or_else(|| context.realm().clone());
         let source_text = SourceText::from_utf8(source);
-        let (codeblock, global_lexicals) =
-            crate::code_cache::read_script_authenticated(bytes.into(), &source_text, path, &realm)
-                .map_err(|reason| {
-                    crate::JsNativeError::error()
-                        .with_message(format!("code cache refused: {reason}"))
-                })?;
+        let (codeblock, global_lexicals) = crate::code_cache::read_script_authenticated(
+            bytes.into(),
+            &source_text,
+            path,
+            &realm,
+            &mut context.heap,
+        )
+        .map_err(|reason| {
+            crate::JsNativeError::error().with_message(format!("code cache refused: {reason}"))
+        })?;
         Ok(Self::from_cached_parts(
             realm,
             codeblock,
             global_lexicals,
             source_text,
             path,
+            &mut context.heap,
         ))
     }
 
     fn from_cached_parts(
         realm: Realm,
-        codeblock: Gc<CodeBlock>,
+        codeblock: HeapBox<CodeBlock>,
         global_lexicals: std::ops::Range<u32>,
         source_text: SourceText,
         path: Option<&Path>,
+        heap: &mut boa_heap::Heap,
     ) -> Self {
         let declared = global_lexicals.is_empty();
         Self {
-            inner: Gc::new(Inner {
-                global_scope: realm.scope().clone(),
-                realm,
-                phase: GcRefCell::new(ScriptPhase::Codeblock(codeblock)),
-                global_lexicals,
-                declared: std::cell::Cell::new(declared),
-                annex_b_binding: std::cell::Cell::new(false),
-                source_text,
-                loaded_modules: GcRefCell::default(),
-                host_defined: HostDefined::default(),
-                path: path.map(Path::to_path_buf),
-            }),
+            inner: RootedBox::new_in(
+                Inner {
+                    global_scope: realm.scope().clone(),
+                    realm,
+                    phase: HeapRefCell::new(ScriptPhase::Codeblock(codeblock)),
+                    global_lexicals,
+                    declared: std::cell::Cell::new(declared),
+                    annex_b_binding: std::cell::Cell::new(false),
+                    source_text,
+                    loaded_modules: HeapRefCell::default(),
+                    host_defined: HostDefined::default(),
+                    path: path.map(Path::to_path_buf),
+                },
+                heap,
+            ),
         }
     }
 
     /// Compiles the codeblock of this script.
     ///
     /// This is a no-op if this has been called previously.
-    pub fn codeblock(&self, context: &mut Context) -> JsResult<Gc<CodeBlock>> {
+    pub fn codeblock(&self, context: &mut Context) -> JsResult<HeapBox<CodeBlock>> {
         self.compiled(context, context.lazy_compile())
     }
 
     /// Compiles the codeblock of this script, with every function it declares, so that it can
     /// be written down: a function compiled when first called is compiled later.
-    fn codeblock_eager(&self, context: &mut Context) -> JsResult<Gc<CodeBlock>> {
+    fn codeblock_eager(&self, context: &mut Context) -> JsResult<HeapBox<CodeBlock>> {
         self.compiled(context, false)
     }
 
-    fn compiled(&self, context: &mut Context, lazy: bool) -> JsResult<Gc<CodeBlock>> {
+    fn compiled(&self, context: &mut Context, lazy: bool) -> JsResult<HeapBox<CodeBlock>> {
         // The script's own code finds its global lexical declarations while it compiles; other
         // code only once they are instantiated.
         let declared = self.inner.declared.get();
@@ -351,7 +405,7 @@ impl Script {
             })
     }
 
-    fn compile(&self, context: &mut Context, lazy: bool) -> JsResult<Gc<CodeBlock>> {
+    fn compile(&self, context: &mut Context, lazy: bool) -> JsResult<HeapBox<CodeBlock>> {
         let cb = {
             let phase = self.inner.phase.borrow();
             let source = match &*phase {
@@ -374,6 +428,7 @@ impl Script {
 
             let spanned_source_text = SpannedSourceText::new_source_only(self.get_source());
 
+            let (interner, heap) = context.interner_and_heap_mut();
             let mut compiler = ByteCompiler::new(
                 js_string!("<main>"),
                 source.strict(),
@@ -382,7 +437,8 @@ impl Script {
                 self.inner.realm.scope().clone(),
                 false,
                 false,
-                context.interner_mut(),
+                interner,
+                heap,
                 false,
                 spanned_source_text,
                 self.path().map(Path::to_owned).into(),
@@ -397,10 +453,11 @@ impl Script {
             compiler.global_declaration_instantiation(source);
             compiler.compile_statement_list(source.statements(), true, false);
 
-            Gc::new(compiler.finish())
+            HeapBox::new_in(compiler.finish(), &mut context.heap)
         };
 
         *self.inner.phase.borrow_mut() = ScriptPhase::Codeblock(cb.clone());
+        self.inner.mark_dirty();
 
         Ok(cb)
     }
@@ -485,6 +542,13 @@ impl Script {
             JsValue::undefined(),
             JsValue::null(),
         );
+        let script_fb = crate::vm::feedback::FeedbackVector::alloc_in(
+            None,
+            &codeblock.feedback_metadata,
+            crate::vm::interp::INITIAL_TIERING_BUDGET,
+            &mut context.heap,
+        );
+        context.vm.frame_mut().feedback.set(script_fb);
 
         self.realm().resize_global_env();
 

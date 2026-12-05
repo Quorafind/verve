@@ -24,20 +24,21 @@
 //! be run once, and putting a `JobExecutor` on a garbage collected object is not allowed.
 //!
 //! In addition to that, not implementing `Trace` makes it so that the garbage collector can consider
-//! any captured variables inside jobs as roots, since you cannot store jobs within a [`Gc`].
+//! any captured variables inside jobs as roots, since you cannot store jobs within a [`HeapBox`].
 //!
 //! [Job]: https://tc39.es/ecma262/#sec-jobs
 //! [JobCallback]: https://tc39.es/ecma262/#sec-jobcallback-records
-//! [`Gc`]: boa_gc::Gc
+//! [`HeapBox`]: crate::heap::HeapBox
 
 use crate::context::time::{JsDuration, JsInstant};
 use crate::sys::time;
 use crate::{
     Context, JsResult, JsValue,
+    heap::HeapObj,
     object::{JsFunction, NativeObject},
     realm::Realm,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use futures_concurrency::future::FutureGroup;
 use futures_lite::{StreamExt, future};
 use portable_atomic::AtomicBool;
@@ -638,7 +639,6 @@ impl PromiseJob {
 /// [`JobCallback`][spec] records.
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-jobcallback-records
-#[derive(Trace, Finalize)]
 pub struct JobCallback {
     callback: JsFunction,
     host_defined: Box<dyn NativeObject>,
@@ -666,8 +666,8 @@ impl JobCallback {
     /// Gets the inner callback of the job.
     #[inline]
     #[must_use]
-    pub const fn callback(&self) -> &JsFunction {
-        &self.callback
+    pub fn callback(&self) -> JsFunction {
+        self.callback.clone()
     }
 
     /// Gets a reference to the host defined additional field as an [`NativeObject`] trait object.
@@ -681,6 +681,52 @@ impl JobCallback {
     #[inline]
     pub fn host_defined_mut(&mut self) -> &mut dyn NativeObject {
         &mut *self.host_defined
+    }
+}
+
+/// In-heap storage mirror of [`JobCallback`] holding an unrooted [`HeapObj`] handle.
+#[derive(Trace)]
+pub(crate) struct StoredJobCallback {
+    callback: HeapObj,
+    host_defined: Box<dyn NativeObject>,
+}
+
+impl Debug for StoredJobCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredJobCallback")
+            .field("callback", &self.callback)
+            .field("host_defined", &"dyn NativeObject")
+            .finish()
+    }
+}
+
+impl StoredJobCallback {
+    /// Converts a rooted [`JobCallback`] into an in-heap [`StoredJobCallback`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_job_callback(job: JobCallback) -> Self {
+        Self {
+            callback: HeapObj::from_js_object(job.callback.into()),
+            host_defined: job.host_defined,
+        }
+    }
+
+    /// Upgrades this in-heap record back into a rooted [`JobCallback`] for off-heap execution.
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_job_callback(self) -> JobCallback {
+        JobCallback {
+            callback: JsFunction::from_object_unchecked(self.callback.to_js_object()),
+            host_defined: self.host_defined,
+        }
+    }
+
+    /// Returns a rooted clone of the callback function.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn callback(&self) -> JsFunction {
+        JsFunction::from_object_unchecked(self.callback.to_js_object())
     }
 }
 
@@ -844,7 +890,6 @@ impl JobExecutor for IdleJobExecutor {
         Ok(())
     }
 }
-
 #[derive(Debug)]
 enum ClockJob {
     Timeout(TimeoutJob),

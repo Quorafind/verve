@@ -21,7 +21,7 @@ mod nonmaxu32;
 use crate::{
     JsString, JsSymbol, JsValue, js_string, object::shape::slot::SlotAttributes, string::JsStr,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::{fmt, iter::FusedIterator};
 
 pub use {attribute::Attribute, nonmaxu32::NonMaxU32};
@@ -48,7 +48,7 @@ pub use {attribute::Attribute, nonmaxu32::NonMaxU32};
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-property-descriptor-specification-type
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/defineProperty
-#[derive(Default, Debug, Clone, Trace, Finalize)]
+#[derive(Default, Debug, Clone)]
 pub struct PropertyDescriptor {
     enumerable: Option<bool>,
     configurable: Option<bool>,
@@ -56,7 +56,7 @@ pub struct PropertyDescriptor {
 }
 
 /// `DescriptorKind` represents the different kinds of property descriptors.
-#[derive(Debug, Default, Clone, Trace, Finalize)]
+#[derive(Debug, Default, Clone)]
 pub enum DescriptorKind {
     /// A data property descriptor.
     Data {
@@ -262,6 +262,17 @@ impl PropertyDescriptor {
     #[must_use]
     pub const fn kind(&self) -> &DescriptorKind {
         &self.kind
+    }
+
+    /// Consumes this descriptor and returns its `(enumerable, configurable, kind)` parts.
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_parts(mut self) -> (Option<bool>, Option<bool>, DescriptorKind) {
+        (
+            self.enumerable,
+            self.configurable,
+            std::mem::take(&mut self.kind),
+        )
     }
 
     /// Creates a new [`PropertyDescriptorBuilder`].
@@ -611,7 +622,8 @@ impl From<PropertyDescriptorBuilder> for PropertyDescriptor {
 /// - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-ispropertykey
-#[derive(Finalize, PartialEq, Debug, Clone, Eq, Hash)]
+#[derive(PartialEq, Debug, Clone, Eq, Hash, Trace)]
+#[boa_heap(empty)]
 pub enum PropertyKey {
     /// A string property key.
     String(JsString),

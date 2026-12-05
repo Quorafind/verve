@@ -37,7 +37,7 @@ fn made_by(this: &JsValue, context: &mut Context) -> JsResult<JsObject> {
     let made = object(context);
     if let Some(constructor) = this.as_object() {
         let prototype = constructor.get(js_string!("prototype"), context)?;
-        made.set_prototype(prototype.as_object());
+        made.set_prototype_in(prototype.as_object(), context.heap_mut());
     }
     Ok(made)
 }
@@ -65,6 +65,14 @@ pub(crate) fn structured_clone(
             .as_ref()
             .filter(|o| JsArrayBuffer::from_object((*o).clone()).is_ok())
         {
+            // Memory a native addon lent (Node-API external buffers) stays with it: Node marks
+            // such buffers untransferable.
+            if JsArrayBuffer::from_object(buffer.clone()).is_ok_and(|b| b.is_external()) {
+                return Err(clone_error_at(
+                    context,
+                    "Cannot transfer object of unsupported type.",
+                ));
+            }
             if moved.iter().any(|b| JsObject::equals(b, buffer)) {
                 return Err(clone_error_at(
                     context,
@@ -688,6 +696,6 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     define_global(context, "Blob", blob)?;
     let (file, file_proto) = plain_class(context, class_spec("File", construct_file, &[]))?;
     define_global(context, "File", file)?;
-    file_proto.set_prototype(Some(blob_proto));
+    file_proto.set_prototype_in(Some(blob_proto), context.heap_mut());
     Ok(())
 }

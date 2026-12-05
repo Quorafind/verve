@@ -25,7 +25,7 @@ use crate::{
     symbol::JsSymbol,
     vm::CompletionRecord,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 /// `IfAbruptCloseIterator ( value, iteratorRecord )`, but specialized
 /// for usage in coroutines.
@@ -69,14 +69,16 @@ pub(crate) use take::Take;
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator-helper-objects
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct IteratorHelper {
-    pub(crate) coroutine: Option<NativeCoroutine>,
+    pub(crate) coroutine: NativeCoroutine,
+    #[boa_heap(ignore)]
+    executing: bool,
 }
 
 impl IntrinsicObject for IteratorHelper {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_method(Self::r#return, js_string!("return"), 0)
@@ -123,16 +125,7 @@ impl IteratorHelper {
         // 5. Let state be generator.[[GeneratorState]].
         // 6. If state is executing, throw a TypeError exception.
         // 7. Return state.
-        let coroutine = helper
-            .borrow_mut()
-            .data_mut()
-            .coroutine
-            .take()
-            .ok_or_else(|| {
-                js_error!(
-                    TypeError: "Iterator Helper is already executing"
-                )
-            })?;
+        let coroutine = Self::begin_execution(&helper)?;
 
         // 3. Assert: state is either suspended-start or suspended-yield.
         // 4. Let genContext be generator.[[GeneratorContext]].
@@ -162,7 +155,7 @@ impl IteratorHelper {
             ControlFlow::Break(Err(err)) => Err(err),
         };
 
-        helper.borrow_mut().data_mut().coroutine = Some(coroutine);
+        helper.borrow_mut().data_mut().executing = false;
 
         // 11. Return ? result.
         result
@@ -206,16 +199,7 @@ impl IteratorHelper {
         // 5. Let state be generator.[[GeneratorState]].
         // 6. If state is executing, throw a TypeError exception.
         // 7. Return state.
-        let coroutine = helper
-            .borrow_mut()
-            .data_mut()
-            .coroutine
-            .take()
-            .ok_or_else(|| {
-                js_error!(
-                    TypeError: "Iterator Helper is already executing"
-                )
-            })?;
+        let coroutine = Self::begin_execution(&helper)?;
 
         // 2. If state is suspended-start, then
         //    a. Set generator.[[GeneratorState]] to completed.
@@ -261,10 +245,22 @@ impl IteratorHelper {
             ControlFlow::Break(Err(err)) => Err(err),
         };
 
-        helper.borrow_mut().data_mut().coroutine = Some(coroutine);
+        helper.borrow_mut().data_mut().executing = false;
 
         // 12. Return ? result.
         result
+    }
+
+    fn begin_execution(helper: &JsObject<Self>) -> JsResult<NativeCoroutine> {
+        let mut helper_mut = helper.borrow_mut();
+        let data = helper_mut.data_mut();
+        if data.executing {
+            return Err(js_error!(
+                TypeError: "Iterator Helper is already executing"
+            ));
+        }
+        data.executing = true;
+        Ok(data.coroutine.clone())
     }
 
     /// [`GeneratorValidate ( generator, generatorBrand )`][spec]
@@ -287,7 +283,8 @@ impl IteratorHelper {
     }
 
     /// Creates a new `IteratorHelper` object.
-    pub(crate) fn create(op: NativeCoroutine, context: &mut Context) -> JsObject {
+    pub(crate) fn create(mut op: NativeCoroutine, context: &mut Context) -> JsObject {
+        op.materialize_in(&mut context.heap);
         // All eager iterators follow the following steps:
         //
         // i. Let result be CreateIteratorFromClosure(
@@ -295,16 +292,18 @@ impl IteratorHelper {
         //         %IteratorHelperPrototype%, « [[UnderlyingIterators]] »
         //     ).
         // ii. Set result.[[UnderlyingIterators]] to « iterated ».
-        JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context
                 .intrinsics()
                 .objects()
                 .iterator_prototypes()
                 .iterator_helper(),
             Self {
-                coroutine: Some(op),
+                coroutine: op,
+                executing: false,
             },
+            &mut context.heap,
         )
         .upcast()
     }

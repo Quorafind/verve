@@ -199,6 +199,16 @@ impl BytecodeEmitter {
         self.bytes[pos + 4] = bytes[3];
     }
 
+    /// Patches a jump at `label` to `patch`, upgrading a backward `Jump` into a `JumpLoop` so
+    /// backward `continue` edges also enforce loop iteration limits, tiering budgets, and safepoints.
+    pub(crate) fn patch_jump_as_loop(&mut self, label: Address, patch: Address) {
+        let pos = u32::from(label) as usize;
+        if patch < label && self.bytes[pos] == Opcode::Jump.encode() {
+            self.bytes[pos] = Opcode::JumpLoop.encode();
+        }
+        self.patch_jump(label, patch);
+    }
+
     /// Patch the jump instruction at the given label with jump table addresses.
     pub(crate) fn patch_jump_table(&mut self, label: Address, patch: &[Address]) {
         let length_offset = u32::from(label) as usize + 1;
@@ -441,54 +451,50 @@ macro_rules! generate_opcodes {
             )*
         }
 
-        type OpcodeHandler = fn(&mut Context, usize) -> ControlFlow<CompletionRecord>;
-
-        pub(crate) const OPCODE_HANDLERS: [OpcodeHandler; 256] = {
-            [
+        /// Dispatches a single bytecode instruction via direct match table (eliminating the
+        /// legacy 256-entry indirect function-pointer table so hot operations inline into T0).
+        #[inline(always)]
+        #[allow(unused_parens)]
+        pub(crate) fn dispatch_opcode(
+            context: &mut Context,
+            opcode: Opcode,
+            pc: usize,
+        ) -> ControlFlow<CompletionRecord> {
+            match opcode {
                 $(
-                    pastey::paste! { [<handle_ $Variant:snake>] },
+                    Opcode::$Variant => {
+                        let bytes = &context.vm.frame().code_block.bytecode.bytes;
+                        let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
+                        context.vm.frame_mut().pc = next_pc as u32;
+                        let result = $Variant::operation(args, context);
+                        IntoCompletionRecord::into_completion_record(result, context)
+                    }
                 )*
-            ]
-        };
+            }
+        }
 
-        type OpcodeHandlerBudget = fn(&mut Context, usize, &mut u32) -> ControlFlow<CompletionRecord>;
-
-        pub(crate) const OPCODE_HANDLERS_BUDGET: [OpcodeHandlerBudget; 256] = {
-            [
+        /// Budgeted bytecode dispatch for `run_async_with_budget`.
+        #[inline(always)]
+        #[allow(unused_parens)]
+        pub(crate) fn dispatch_opcode_budget(
+            context: &mut Context,
+            opcode: Opcode,
+            pc: usize,
+            budget: &mut u32,
+        ) -> ControlFlow<CompletionRecord> {
+            match opcode {
                 $(
-                    pastey::paste! { [<handle_ $Variant:snake _budget>] },
+                    Opcode::$Variant => {
+                        *budget = budget.saturating_sub(u32::from($Variant::COST));
+                        let bytes = &context.vm.frame().code_block.bytecode.bytes;
+                        let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
+                        context.vm.frame_mut().pc = next_pc as u32;
+                        let result = $Variant::operation(args, context);
+                        IntoCompletionRecord::into_completion_record(result, context)
+                    }
                 )*
-            ]
-        };
-
-        $(
-            pastey::paste! {
-                #[inline(always)]
-                #[allow(unused_parens)]
-                fn [<handle_ $Variant:snake>](context: &mut Context, pc: usize) -> ControlFlow<CompletionRecord> {
-                    let bytes = &context.vm.frame().code_block.bytecode.bytes;
-                    let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
-                    context.vm.frame_mut().pc = next_pc as u32;
-                    let result = $Variant::operation(args, context);
-                    IntoCompletionRecord::into_completion_record(result, context)
-                }
             }
-        )*
-
-        $(
-            pastey::paste! {
-                #[inline(always)]
-                #[allow(unused_parens)]
-                fn [<handle_ $Variant:snake _budget>](context: &mut Context, pc: usize, budget: &mut u32) -> ControlFlow<CompletionRecord> {
-                    *budget = budget.saturating_sub(u32::from($Variant::COST));
-                    let bytes = &context.vm.frame().code_block.bytecode.bytes;
-                    let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
-                    context.vm.frame_mut().pc = next_pc as u32;
-                    let result = $Variant::operation(args, context);
-                    IntoCompletionRecord::into_completion_record(result, context)
-                }
-            }
-        )*
+        }
 
         $(
             $(
@@ -839,84 +845,84 @@ generate_opcodes! {
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Add { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Add { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `-` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Sub { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Sub { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `/` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Div { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Div { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `*` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Mul { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Mul { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `%` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Mod { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Mod { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `**` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Pow { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Pow { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `>>` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    ShiftRight { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    ShiftRight { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `<<` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    ShiftLeft { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    ShiftLeft { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `>>>` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    UnsignedShiftRight { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    UnsignedShiftRight { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary bitwise `|` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    BitOr { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    BitOr { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary bitwise `&` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    BitAnd { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    BitAnd { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary bitwise `^` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    BitXor { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    BitXor { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Unary bitwise `~` operator.
     ///
@@ -945,56 +951,56 @@ generate_opcodes! {
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Eq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Eq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `===` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    StrictEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    StrictEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `!=` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    NotEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    NotEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `!==` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    StrictNotEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    StrictNotEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `>` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    GreaterThan { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    GreaterThan { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `>=` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    GreaterThanOrEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    GreaterThanOrEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `<` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    LessThan { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    LessThan { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `<=` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    LessThanOrEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    LessThanOrEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `instanceof` operator.
     ///
@@ -1132,7 +1138,12 @@ generate_opcodes! {
     ///   - ic_index: `IndexOperand`
     /// - Registers:
     ///   - Output: dst
-    GetNameGlobal { dst: RegisterOperand, binding_index: IndexOperand, ic_index: IndexOperand },
+    GetNameGlobal {
+        dst: RegisterOperand,
+        binding_index: IndexOperand,
+        ic_index: IndexOperand,
+        slot: IndexOperand,
+    },
 
     /// Find a binding on the environment and set the `current_binding` of the current frame.
     ///
@@ -1200,7 +1211,8 @@ generate_opcodes! {
     GetLengthProperty {
         dst: RegisterOperand,
         value: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Get a property by name from an object.
@@ -1215,7 +1227,8 @@ generate_opcodes! {
     GetPropertyByName {
         dst: RegisterOperand,
         value: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Get a property by name from an object.
@@ -1231,7 +1244,8 @@ generate_opcodes! {
         dst: RegisterOperand,
         receiver: RegisterOperand,
         value: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Get a property by value from an object.
@@ -1245,7 +1259,8 @@ generate_opcodes! {
         dst: RegisterOperand,
         key: RegisterOperand,
         receiver: RegisterOperand,
-        object: RegisterOperand
+        object: RegisterOperand,
+        slot: IndexOperand,
     },
 
     /// Get a property by value from an object.
@@ -1259,7 +1274,8 @@ generate_opcodes! {
         dst: RegisterOperand,
         key: RegisterOperand,
         receiver: RegisterOperand,
-        object: RegisterOperand
+        object: RegisterOperand,
+        slot: IndexOperand,
     },
 
     /// Sets a property by name of an object.
@@ -1273,7 +1289,8 @@ generate_opcodes! {
     SetPropertyByName {
         value: RegisterOperand,
         object: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Sets a property by name of an object.
@@ -1288,7 +1305,8 @@ generate_opcodes! {
         value: RegisterOperand,
         receiver: RegisterOperand,
         object: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Sets the name of a function object.
@@ -1348,7 +1366,8 @@ generate_opcodes! {
         value: RegisterOperand,
         key: RegisterOperand,
         receiver: RegisterOperand,
-        object: RegisterOperand
+        object: RegisterOperand,
+        slot: IndexOperand,
     },
 
     /// Defines a own property of an object by value.
@@ -1723,7 +1742,7 @@ generate_opcodes! {
     ///   - address: `u32`
     /// - Registers:
     ///   - Input: lhs, rhs
-    JumpIfNotLessThan { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+    JumpIfNotLessThan { address: Address, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Fused `<=` comparison + conditional jump.
     ///
@@ -1733,7 +1752,7 @@ generate_opcodes! {
     ///   - address: `u32`
     /// - Registers:
     ///   - Input: lhs, rhs
-    JumpIfNotLessThanOrEqual { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+    JumpIfNotLessThanOrEqual { address: Address, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Fused `>` comparison + conditional jump.
     ///
@@ -1743,7 +1762,7 @@ generate_opcodes! {
     ///   - address: `u32`
     /// - Registers:
     ///   - Input: lhs, rhs
-    JumpIfNotGreaterThan { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+    JumpIfNotGreaterThan { address: Address, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Fused `>=` comparison + conditional jump.
     ///
@@ -1753,7 +1772,7 @@ generate_opcodes! {
     ///   - address: `u32`
     /// - Registers:
     ///   - Input: lhs, rhs
-    JumpIfNotGreaterThanOrEqual { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+    JumpIfNotGreaterThanOrEqual { address: Address, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Conditional jump to address.
     ///
@@ -1891,7 +1910,7 @@ generate_opcodes! {
     ///   - index: `IndexOperand`
     /// - Registers:
     ///   - Output: dst
-    GetFunction { dst: RegisterOperand, index: IndexOperand },
+    GetFunction { dst: RegisterOperand, index: IndexOperand, slot: IndexOperand },
 
     /// Call a function named "eval".
     ///
@@ -2323,18 +2342,31 @@ generate_opcodes! {
     Reserved51 => Reserved,
     /// Reserved [`Opcode`].
     Reserved52 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved53 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved54 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved55 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved56 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved57 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved58 => Reserved,
+    /// Value-stack-free register-range construct call (`new func(args_start..+argument_count)`).
+    ConstructReg {
+        dst: RegisterOperand,
+        func: RegisterOperand,
+        args_start: RegisterOperand,
+        argument_count: IndexOperand,
+        slot: IndexOperand,
+    },
+    /// Value-stack-free register-range function call (`func.call(this, args_start..+argument_count)`).
+    CallReg {
+        dst: RegisterOperand,
+        this: RegisterOperand,
+        func: RegisterOperand,
+        args_start: RegisterOperand,
+        argument_count: IndexOperand,
+        slot: IndexOperand,
+    },
+    /// Loop back-edge jump enforcing iteration limit, tiering budget deduction, and safepoints.
+    JumpLoop { address: Address },
+    /// Allocates an ordinary object at the pre-built shape of `object_literals[index]`.
+    StoreObjectLiteral { dst: RegisterOperand, index: IndexOperand },
+    /// Writes `value` directly into in-object slot `index` of `object`.
+    InitInObjectSlot { object: RegisterOperand, value: RegisterOperand, index: IndexOperand },
+    /// Allocates an array sharing the COW constant elements template `array_literals[index]`.
+    StoreArrayLiteral { dst: RegisterOperand, index: IndexOperand },
     /// Gets the current value of the iterator record for a `[key, value]` pattern of two plain
     /// names, without the array when the record's step is an entry and destructuring that array
     /// cannot be observed.

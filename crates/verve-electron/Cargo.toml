@@ -11,8 +11,8 @@ publish = false
 # `crates/verve-gpui` is the shell, and headless tests build this crate alone.
 
 [dependencies]
-# The feature set docs/electron/size.md settled on for the Electron build: no defaults, WebAssembly.
-verve = { path = "../..", default-features = false, features = ["wasm"] }
+# The feature set docs/electron/size.md settled on for the Electron build: no defaults, WebAssembly and N-API.
+verve = { path = "../..", default-features = false, features = ["wasm", "napi"] }
 verve-dom = { path = "../verve-dom" }
 # The boxes of a page: laid out on its own thread, and the display list the shell draws.
 verve-layout = { path = "../verve-layout" }
@@ -20,7 +20,7 @@ verve-layout = { path = "../verve-layout" }
 verve-page = { path = "../verve-page" }
 boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
 # The collector's `Trace`, for the native state IPC keeps in the engine's objects.
-boa_gc = "=0.22.0"
+boa_heap = { workspace = true }
 # The address `loadURL` is given, read as the kernel's `data:` processor reads it.
 url = "2.5"
 # An app's `package.json`: its name, version and `main`.

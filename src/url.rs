@@ -7,30 +7,31 @@
 use std::cell::RefCell;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, js_string,
+    Context, JsData, JsObject, JsResult, JsString, JsValue,
+    heap::{HeapObj, HeapRefCell},
+    js_string,
     native_function::NativeFunctionPointer,
     object::builtins::JsArray,
     property::{PropertyDescriptor, PropertyKey},
 };
+use boa_heap::Trace;
 
 use crate::native::{
     PlainClass, arg, arg_text, define_global, function, js_text, plain_class, text_of, type_error,
 };
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct UrlData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     url: RefCell<url::Url>,
     /// Its `searchParams`, made once.
-    params: boa_gc::GcRefCell<Option<JsObject>>,
+    params: HeapRefCell<Option<HeapObj>>,
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct ParamsData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pairs: RefCell<Vec<(String, String)>>,
     /// The URL these are the query of, if they are one's.
-    owner: boa_gc::GcRefCell<Option<JsObject>>,
+    owner: HeapRefCell<Option<HeapObj>>,
 }
 
 /// The prototype `new_target` names, or `fallback`'s.
@@ -77,12 +78,13 @@ fn construct_url(
     };
     let url = parse(&input, base.as_deref()).map_err(type_error)?;
     let prototype = prototype_of(new_target, "URL", context)?;
-    let object = JsObject::from_proto_and_data(
+    let object = JsObject::from_proto_and_data_in(
         prototype,
         UrlData {
             url: RefCell::new(url),
-            params: boa_gc::GcRefCell::new(None),
+            params: HeapRefCell::new(None),
         },
+        context.heap_mut(),
     );
     Ok(object.into())
 }
@@ -103,7 +105,7 @@ fn change_url(this: &JsValue, f: impl FnOnce(&mut url::Url)) -> JsResult<()> {
             .downcast_ref::<UrlData>()
             .ok_or_else(|| type_error("not a URL"))?;
         f(&mut data.url.borrow_mut());
-        data.params.borrow().clone()
+        data.params.borrow().as_ref().map(HeapObj::to_js_object)
     };
     if let Some(params) = params
         && let Some(params) = params.downcast_ref::<ParamsData>()
@@ -245,21 +247,23 @@ fn search_params(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResu
         .ok_or_else(|| type_error("not a URL"))?
         .params
         .borrow()
-        .clone();
+        .as_ref()
+        .map(HeapObj::to_js_object);
     if let Some(params) = existing {
         return Ok(params.into());
     }
     let pairs = with_url(this, |u| u.query_pairs().into_owned().collect())?;
     let prototype = prototype_of(&JsValue::undefined(), "URLSearchParams", context)?;
-    let params = JsObject::from_proto_and_data(
+    let params = JsObject::from_proto_and_data_in(
         prototype,
         ParamsData {
             pairs: RefCell::new(pairs),
-            owner: boa_gc::GcRefCell::new(Some(object.clone())),
+            owner: HeapRefCell::new(Some(HeapObj::from_js_object(object.clone()))),
         },
+        context.heap_mut(),
     );
-    if let Some(data) = object.downcast_ref::<UrlData>() {
-        *data.params.borrow_mut() = Some(params.clone());
+    if let Some(data) = object.downcast_mut::<UrlData>() {
+        *data.params.borrow_mut() = Some(HeapObj::from_js_object(params.clone()));
     }
     Ok(params.into())
 }
@@ -283,12 +287,13 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             return Ok(JsValue::null());
         };
         let prototype = prototype_of(&JsValue::undefined(), "URL", cx)?;
-        let object = JsObject::from_proto_and_data(
+        let object = JsObject::from_proto_and_data_in(
             prototype,
             UrlData {
                 url: RefCell::new(url),
-                params: boa_gc::GcRefCell::new(None),
+                params: HeapRefCell::new(None),
             },
+            cx.heap_mut(),
         );
         Ok(object.into())
     }),
@@ -421,12 +426,13 @@ fn construct_params(
             .collect();
     }
     let prototype = prototype_of(new_target, "URLSearchParams", context)?;
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype,
         ParamsData {
             pairs: RefCell::new(pairs),
-            owner: boa_gc::GcRefCell::new(None),
+            owner: HeapRefCell::new(None),
         },
+        context.heap_mut(),
     )
     .into())
 }
@@ -459,7 +465,10 @@ fn change_pairs(this: &JsValue, f: impl FnOnce(&mut Vec<(String, String)>)) -> J
     let (query, owner) = {
         let data = object.downcast_ref::<ParamsData>().expect("checked");
         f(&mut data.pairs.borrow_mut());
-        (serialize(&data.pairs.borrow()), data.owner.borrow().clone())
+        (
+            serialize(&data.pairs.borrow()),
+            data.owner.borrow().as_ref().map(HeapObj::to_js_object),
+        )
     };
     if let Some(owner) = owner
         && let Some(url) = owner.downcast_ref::<UrlData>()
@@ -598,7 +607,6 @@ fn global_class(
     define_global(context, name, class.clone())?;
     Ok((class, prototype))
 }
-
 pub fn install(context: &mut Context) -> JsResult<()> {
     let (url_class, url_proto) = global_class(context, "URL", construct_url, URL_METHODS)?;
     for (name, get, set) in URL_ACCESSORS {

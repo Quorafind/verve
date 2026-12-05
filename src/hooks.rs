@@ -22,13 +22,14 @@ use boa_engine::{
     Context, JsData, JsError, JsObject, JsResult, JsString, JsValue,
     builtins::promise::{OperationType, Promise, PromiseState},
     context::{HostHooks, intrinsics::Intrinsics},
+    heap::{HeapObj, HeapVal},
     job::{JobCallback, PromiseJob},
     js_string,
     native_function::NativeFunctionPointer,
     object::builtins::{JsFunction, JsPromise},
     realm::Realm,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::native::{
     ClassSpec, arg, array, class, closure, coded_error, exports, function, get, hidden, js_text,
@@ -41,7 +42,6 @@ use crate::native::{
 #[derive(Default)]
 struct Stores {
     active: RefCell<Vec<(JsObject, JsValue)>>,
-    next_id: std::cell::Cell<u32>,
 }
 
 fn stores(context: &mut Context) -> Rc<Stores> {
@@ -94,11 +94,16 @@ pub(crate) fn carry_callback(callback: JsValue, context: &mut Context) -> JsValu
         context,
         "",
         0,
-        |this, args, (callback, pairs): &(JsValue, JsValue), cx| {
-            let snapshot = snapshot_of(pairs, cx)?;
-            within(cx, snapshot, |cx| crate::call(cx, callback, this, args))
+        |this, args, (callback, pairs): &(HeapVal, HeapVal), cx| {
+            let snapshot = snapshot_of(&pairs.to_js_value(), cx)?;
+            within(cx, snapshot, |cx| {
+                crate::call(cx, &callback.to_js_value(), this, args)
+            })
         },
-        (callback, pairs),
+        (
+            HeapVal::from_js_value(callback),
+            HeapVal::from_js_value(pairs),
+        ),
     )
     .into()
 }
@@ -110,14 +115,17 @@ pub(crate) fn carry_callback(callback: JsValue, context: &mut Context) -> JsValu
 /// [`report_rejections`].
 pub(crate) struct Hooks;
 
-/// The stores a reaction was registered under, kept on its job callback. Untraced: what it holds
-/// is held from Rust, and so is a root.
-#[derive(Trace, Finalize, JsData)]
-struct Registered(#[unsafe_ignore_trace] Vec<(JsObject, JsValue)>);
+/// The stores a reaction was registered under, kept on its job callback.
+#[derive(Trace, JsData)]
+struct Registered(Vec<(HeapObj, HeapVal)>);
 
 impl HostHooks for Hooks {
-    fn create_global_object(&self, intrinsics: &Intrinsics) -> JsObject {
-        crate::vm::global_object(intrinsics)
+    fn create_global_object_in(
+        &self,
+        intrinsics: &Intrinsics,
+        heap: &mut boa_engine::heap::Heap,
+    ) -> JsObject {
+        crate::vm::global_object(intrinsics, heap)
     }
 
     fn ensure_can_compile_strings(
@@ -132,7 +140,16 @@ impl HostHooks for Hooks {
     }
 
     fn make_job_callback(&self, callback: JsFunction, context: &mut Context) -> JobCallback {
-        JobCallback::new(callback, Registered(current(context)))
+        let snapshot = current(context)
+            .into_iter()
+            .map(|(storage, store)| {
+                (
+                    HeapObj::from_js_object(storage),
+                    HeapVal::from_js_value(store),
+                )
+            })
+            .collect();
+        JobCallback::new(callback, Registered(snapshot))
     }
 
     fn call_job_callback(
@@ -143,9 +160,15 @@ impl HostHooks for Hooks {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         match job.host_defined().downcast_ref::<Registered>() {
-            Some(Registered(snapshot)) => within(context, snapshot.clone(), |context| {
-                job.callback().call(this, args, context)
-            }),
+            Some(Registered(snapshot)) => {
+                let snapshot = snapshot
+                    .iter()
+                    .map(|(storage, store)| (storage.to_js_object(), store.to_js_value()))
+                    .collect();
+                within(context, snapshot, |context| {
+                    job.callback().call(this, args, context)
+                })
+            }
             None => job.callback().call(this, args, context),
         }
     }
@@ -386,11 +409,11 @@ fn snapshot(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsVal
         context,
         "runInAsyncScope",
         1,
-        |_, args, pairs: &JsValue, cx| {
-            let snapshot = snapshot_of(pairs, cx)?;
+        |_, args, pairs: &HeapVal, cx| {
+            let snapshot = snapshot_of(&pairs.to_js_value(), cx)?;
             within(cx, snapshot, |cx| call_rest(cx, args, 0))
         },
-        pairs,
+        HeapVal::from_js_value(pairs),
     )
     .into())
 }
@@ -402,18 +425,240 @@ fn bound(context: &mut Context, f: JsValue, this: JsValue) -> JsValue {
         context,
         "bound",
         0,
-        |call_this, args, (f, this, pairs): &(JsValue, JsValue, JsValue), cx| {
-            let snapshot = snapshot_of(pairs, cx)?;
+        |call_this, args, (f, this, pairs): &(HeapVal, HeapVal, HeapVal), cx| {
+            let snapshot = snapshot_of(&pairs.to_js_value(), cx)?;
             let this = if this.is_undefined() {
                 call_this.clone()
             } else {
-                this.clone()
+                this.to_js_value()
             };
-            within(cx, snapshot, |cx| crate::call(cx, f, &this, args))
+            within(cx, snapshot, |cx| {
+                crate::call(cx, &f.to_js_value(), &this, args)
+            })
         },
-        (f, this, pairs),
+        (
+            HeapVal::from_js_value(f),
+            HeapVal::from_js_value(this),
+            HeapVal::from_js_value(pairs),
+        ),
     )
     .into()
+}
+
+// ─── async_hooks engine ─────────────────────────────────────────────────────────────────────
+struct AsyncHookEntry {
+    id: u32,
+    enabled: bool,
+    init: Option<JsValue>,
+    before: Option<JsValue>,
+    after: Option<JsValue>,
+    destroy: Option<JsValue>,
+}
+struct AsyncHooksState {
+    next_async_id: Cell<u64>,
+    next_hook_id: Cell<u32>,
+    hooks: RefCell<Vec<AsyncHookEntry>>,
+    exec_stack: RefCell<Vec<(u64, u64, JsObject)>>,
+    root_resource: JsObject,
+    pending_destroys: RefCell<VecDeque<u64>>,
+    in_hook: Cell<bool>,
+}
+
+fn async_hooks_state(context: &mut Context) -> Rc<AsyncHooksState> {
+    if let Some(st) = context.get_data::<Rc<AsyncHooksState>>() {
+        return st.clone();
+    }
+    let root_resource = object(context);
+    let st = Rc::new(AsyncHooksState {
+        next_async_id: Cell::new(2),
+        next_hook_id: Cell::new(1),
+        hooks: RefCell::new(Vec::new()),
+        exec_stack: RefCell::new(Vec::new()),
+        root_resource,
+        pending_destroys: RefCell::new(VecDeque::new()),
+        in_hook: Cell::new(false),
+    });
+    context.insert_data(st.clone());
+    st
+}
+
+fn alloc_async_id(context: &mut Context) -> u64 {
+    let st = async_hooks_state(context);
+    let id = st.next_async_id.get();
+    st.next_async_id.set(id + 1);
+    id
+}
+
+pub(crate) fn execution_async_id(context: &Context) -> u64 {
+    context
+        .get_data::<Rc<AsyncHooksState>>()
+        .and_then(|st| st.exec_stack.borrow().last().map(|(id, _, _)| *id))
+        .unwrap_or(1)
+}
+
+fn current_trigger_async_id(context: &Context) -> u64 {
+    context
+        .get_data::<Rc<AsyncHooksState>>()
+        .and_then(|st| {
+            st.exec_stack
+                .borrow()
+                .last()
+                .map(|(_, trigger, _)| *trigger)
+        })
+        .unwrap_or(0)
+}
+
+/// Allocates a new async id, fires every enabled `init` hook synchronously, and returns the id.
+pub(crate) fn emit_init(
+    context: &mut Context,
+    resource: &JsObject,
+    kind: &str,
+    explicit_trigger: Option<u64>,
+) -> u64 {
+    let id = alloc_async_id(context);
+    let trigger = explicit_trigger.unwrap_or_else(|| execution_async_id(context));
+    let st = async_hooks_state(context);
+    if st.in_hook.get() {
+        return id;
+    }
+    let cbs: Vec<JsValue> = st
+        .hooks
+        .borrow()
+        .iter()
+        .filter(|h| h.enabled)
+        .filter_map(|h| h.init.clone())
+        .collect();
+    if cbs.is_empty() {
+        return id;
+    }
+    let prev = st.in_hook.replace(true);
+    let kind_val = js_text(kind);
+    let res_val: JsValue = resource.clone().into();
+    for cb in cbs {
+        if let Err(err) = crate::call(
+            context,
+            &cb,
+            &JsValue::undefined(),
+            &[
+                (id as f64).into(),
+                kind_val.clone(),
+                (trigger as f64).into(),
+                res_val.clone(),
+            ],
+        ) {
+            crate::report(context, &err);
+        }
+    }
+    st.in_hook.set(prev);
+    id
+}
+
+/// Pushes `(async_id, trigger, resource)` onto the execution stack and fires enabled `before` hooks.
+pub(crate) fn emit_before(context: &mut Context, async_id: u64, resource: &JsObject) {
+    let trigger = execution_async_id(context);
+    let st = async_hooks_state(context);
+    st.exec_stack
+        .borrow_mut()
+        .push((async_id, trigger, resource.clone()));
+    if st.in_hook.get() {
+        return;
+    }
+    let cbs: Vec<JsValue> = st
+        .hooks
+        .borrow()
+        .iter()
+        .filter(|h| h.enabled)
+        .filter_map(|h| h.before.clone())
+        .collect();
+    if cbs.is_empty() {
+        return;
+    }
+    let prev = st.in_hook.replace(true);
+    for cb in cbs {
+        if let Err(err) = crate::call(
+            context,
+            &cb,
+            &JsValue::undefined(),
+            &[(async_id as f64).into()],
+        ) {
+            crate::report(context, &err);
+        }
+    }
+    st.in_hook.set(prev);
+}
+
+/// Fires enabled `after` hooks and pops the execution stack frame pushed by [`emit_before`].
+pub(crate) fn emit_after(context: &mut Context, async_id: u64) {
+    let st = async_hooks_state(context);
+    if !st.in_hook.get() {
+        let cbs: Vec<JsValue> = st
+            .hooks
+            .borrow()
+            .iter()
+            .filter(|h| h.enabled)
+            .filter_map(|h| h.after.clone())
+            .collect();
+        if !cbs.is_empty() {
+            let prev = st.in_hook.replace(true);
+            for cb in cbs {
+                if let Err(err) = crate::call(
+                    context,
+                    &cb,
+                    &JsValue::undefined(),
+                    &[(async_id as f64).into()],
+                ) {
+                    crate::report(context, &err);
+                }
+            }
+            st.in_hook.set(prev);
+        }
+    }
+    let mut stack = st.exec_stack.borrow_mut();
+    if let Some(pos) = stack.iter().rposition(|(id, _, _)| *id == async_id) {
+        stack.truncate(pos);
+    }
+}
+
+/// Queues `async_id` for asynchronous `destroy` hook delivery (safe to call from finalizers).
+pub(crate) fn schedule_destroy(context: &mut Context, async_id: u64) {
+    if async_id == 0 {
+        return;
+    }
+    let st = async_hooks_state(context);
+    st.pending_destroys.borrow_mut().push_back(async_id);
+    crate::shared(context).wake.wake();
+}
+
+/// Delivers all queued `destroy` hook notifications. Returns `true` if any were processed.
+pub(crate) fn drain_destroys(context: &mut Context) -> bool {
+    let Some(st) = context.get_data::<Rc<AsyncHooksState>>().cloned() else {
+        return false;
+    };
+    let ids: Vec<u64> = st.pending_destroys.borrow_mut().drain(..).collect();
+    if ids.is_empty() || st.in_hook.get() {
+        return false;
+    }
+    let cbs: Vec<JsValue> = st
+        .hooks
+        .borrow()
+        .iter()
+        .filter(|h| h.enabled)
+        .filter_map(|h| h.destroy.clone())
+        .collect();
+    if cbs.is_empty() {
+        return false;
+    }
+    let prev = st.in_hook.replace(true);
+    for id in ids {
+        for cb in &cbs {
+            if let Err(err) = crate::call(context, cb, &JsValue::undefined(), &[(id as f64).into()])
+            {
+                crate::report(context, &err);
+            }
+        }
+    }
+    st.in_hook.set(prev);
+    true
 }
 
 // ─── AsyncResource ──────────────────────────────────────────────────────────────────────────
@@ -423,50 +668,121 @@ fn resource_snapshot(this: &JsValue, context: &mut Context) -> JsResult<Vec<(JsO
     snapshot_of(&pairs, context)
 }
 
-fn next_async_id(context: &mut Context) -> u32 {
-    let state = stores(context);
-    let id = state.next_id.get() + 1;
-    state.next_id.set(id);
-    // 1 is the top level's own.
-    id + 1
-}
-
 const RESOURCE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("runInAsyncScope", 2, |this, args, cx| {
         let snapshot = resource_snapshot(this, cx)?;
         let f = arg(args, 0);
         let call_this = arg(args, 1);
         let rest: Vec<JsValue> = args.iter().skip(2).cloned().collect();
-        within(cx, snapshot, |cx| crate::call(cx, &f, &call_this, &rest))
+        let async_id = get(this, "__asyncId", cx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .map_or(0, |n| n as u64);
+        let res_obj = this.as_object();
+        if let Some(ref obj) = res_obj
+            && async_id > 0
+        {
+            emit_before(cx, async_id, obj);
+        }
+        let result = within(cx, snapshot, |cx| crate::call(cx, &f, &call_this, &rest));
+        if res_obj.is_some() && async_id > 0 {
+            emit_after(cx, async_id);
+        }
+        result
     }),
     ("bind", 2, |this, args, cx| {
         let snapshot = resource_snapshot(this, cx)?;
         let f = arg(args, 0);
         within(cx, snapshot, |cx| Ok(bound(cx, f, arg(args, 1))))
     }),
-    ("emitDestroy", 0, |this, _, _| Ok(this.clone())),
+    ("emitDestroy", 0, |this, _, cx| {
+        if let Ok(val) = get(this, "__asyncId", cx)
+            && let Some(id) = val.as_number()
+        {
+            schedule_destroy(cx, id as u64);
+        }
+        Ok(this.clone())
+    }),
     ("asyncId", 0, |this, _, cx| get(this, "__asyncId", cx)),
     ("triggerAsyncId", 0, |this, _, cx| {
         get(this, "__triggerId", cx)
     }),
 ];
 
+fn set_hook_enabled(this: &JsValue, enabled: bool, cx: &mut Context) -> JsResult<JsValue> {
+    if let Ok(id_val) = get(this, "__hookId", cx)
+        && let Some(id) = id_val.as_number()
+    {
+        let st = async_hooks_state(cx);
+        let mut list = st.hooks.borrow_mut();
+        if let Some(entry) = list.iter_mut().find(|h| h.id == id as u32) {
+            entry.enabled = enabled;
+        }
+    }
+    Ok(this.clone())
+}
+
 const ASYNC_HOOKS: &[(&str, usize, NativeFunctionPointer)] = &[
-    ("executionAsyncId", 0, |_, _, _| Ok(1.into())),
-    ("triggerAsyncId", 0, |_, _, _| Ok(0.into())),
-    (
-        "executionAsyncResource",
-        0,
-        |_, _, cx| Ok(object(cx).into()),
-    ),
-    ("createHook", 1, |_, _, cx| {
+    ("executionAsyncId", 0, |_, _, cx| {
+        Ok((execution_async_id(cx) as f64).into())
+    }),
+    ("triggerAsyncId", 0, |_, _, cx| {
+        Ok((current_trigger_async_id(cx) as f64).into())
+    }),
+    ("executionAsyncResource", 0, |_, _, cx| {
+        let st = async_hooks_state(cx);
+        let res = st
+            .exec_stack
+            .borrow()
+            .last()
+            .map(|(_, _, r)| r.clone())
+            .unwrap_or_else(|| st.root_resource.clone());
+        Ok(res.into())
+    }),
+    ("createHook", 1, |_, args, cx| {
+        let callbacks = arg(args, 0);
+        let take_cb = |name: &str, cx: &mut Context| -> JsResult<Option<JsValue>> {
+            if !callbacks.is_object() {
+                return Ok(None);
+            }
+            let v = get(&callbacks, name, cx)?;
+            if v.is_undefined() {
+                return Ok(None);
+            }
+            if !v.is_callable() {
+                return Err(coded_error(
+                    cx,
+                    &format!("The \"{name}\" argument must be of type function"),
+                    "ERR_INVALID_ARG_TYPE",
+                ));
+            }
+            Ok(Some(v))
+        };
+        let init = take_cb("init", cx)?;
+        let before = take_cb("before", cx)?;
+        let after = take_cb("after", cx)?;
+        let destroy = take_cb("destroy", cx)?;
+        let st = async_hooks_state(cx);
+        let id = st.next_hook_id.get();
+        st.next_hook_id.set(id + 1);
+        st.hooks.borrow_mut().push(AsyncHookEntry {
+            id,
+            enabled: false,
+            init,
+            before,
+            after,
+            destroy,
+        });
         let hook = object(cx);
+        hidden(&hook, js_string!("__hookId"), id, cx)?;
         exports(
             cx,
             &hook,
             &[
-                ("enable", 0, |this, _, _| Ok(this.clone())),
-                ("disable", 0, |this, _, _| Ok(this.clone())),
+                ("enable", 0, |this, _, cx| set_hook_enabled(this, true, cx)),
+                ("disable", 0, |this, _, cx| {
+                    set_hook_enabled(this, false, cx)
+                }),
             ],
         )?;
         Ok(hook.into())
@@ -519,22 +835,16 @@ pub(crate) fn async_hooks_module(context: &mut Context, _: &str) -> JsResult<JsV
                         "ERR_INVALID_ARG_TYPE",
                     ));
                 }
+                let kind_str = kind.to_string(cx)?.to_std_string_escaped();
                 hidden(this, js_string!("__type"), kind, cx)?;
                 let pairs = snapshot_value(current(cx), cx);
                 hidden(this, js_string!("__stores"), pairs, cx)?;
-                let id = next_async_id(cx);
-                hidden(this, js_string!("__asyncId"), id, cx)?;
-                let trigger = get(&arg(args, 1), "triggerAsyncId", cx)?;
-                hidden(
-                    this,
-                    js_string!("__triggerId"),
-                    if trigger.is_number() {
-                        trigger
-                    } else {
-                        1.into()
-                    },
-                    cx,
-                )?;
+                let trigger_opt = get(&arg(args, 1), "triggerAsyncId", cx)?;
+                let explicit_trigger = trigger_opt.as_number().map(|n| n as u64);
+                let trigger_val = explicit_trigger.unwrap_or_else(|| execution_async_id(cx));
+                let id = emit_init(cx, this, &kind_str, explicit_trigger);
+                hidden(this, js_string!("__asyncId"), id as f64, cx)?;
+                hidden(this, js_string!("__triggerId"), trigger_val as f64, cx)?;
                 Ok(())
             },
             methods: RESOURCE_METHODS,
@@ -559,7 +869,7 @@ fn channel(context: &mut Context, name: &JsValue) -> JsResult<JsValue> {
     let registry = match context.get_data::<Channels>() {
         Some(channels) => channels.0.clone(),
         None => {
-            let registry = JsObject::with_null_proto();
+            let registry = JsObject::with_null_proto_in(context.heap_mut());
             context.insert_data(Channels(registry.clone()));
             registry
         }
@@ -748,7 +1058,7 @@ const DIAGNOSTICS: &[(&str, usize, NativeFunctionPointer)] = &[
         let module = crate::modules::node_module(cx, "diagnostics_channel")?;
         let prototype = get(&get(&module, "TracingChannel", cx)?, "prototype", cx)?;
         let tracing = object(cx);
-        tracing.set_prototype(prototype.as_object());
+        tracing.set_prototype_in(prototype.as_object(), cx.heap_mut());
         for event in TRACING_EVENTS {
             let channel = if given.is_string() {
                 let name = format!("tracing:{}:{event}", crate::print(&given));

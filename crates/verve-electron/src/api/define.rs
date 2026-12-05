@@ -719,6 +719,6 @@ pub fn buffer_of(context: &mut Context, bytes: Vec<u8>) -> JsResult<JsValue> {
         boa_engine::object::builtins::JsUint8Array::from_iter(bytes, context)?.into();
     let class = native::global(context, "Buffer")?;
     let prototype = native::get(&class, "prototype", context)?;
-    array.set_prototype(prototype.as_object());
+    array.set_prototype_in(prototype.as_object(), context.heap_mut());
     Ok(array.into())
 }

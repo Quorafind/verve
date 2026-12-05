@@ -15,13 +15,14 @@ use crate::{
     builtins::{BuiltInBuilder, IntrinsicObject, iterable::create_iter_result_object, regexp},
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    heap::HeapObj,
     js_string,
     object::JsObject,
     property::Attribute,
     realm::Realm,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use regexp::{RegExp, advance_string_index};
 
 /// The `RegExp String Iterator` object.
@@ -30,9 +31,9 @@ use regexp::{RegExp, advance_string_index};
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-regexp-string-iterator-objects
-#[derive(Debug, Clone, Finalize, Trace, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct RegExpStringIterator {
-    matcher: JsObject,
+    matcher: HeapObj,
     string: JsString,
     global: bool,
     unicode: bool,
@@ -40,8 +41,8 @@ pub(crate) struct RegExpStringIterator {
 }
 
 impl IntrinsicObject for RegExpStringIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_property(
@@ -61,7 +62,7 @@ impl IntrinsicObject for RegExpStringIterator {
 impl RegExpStringIterator {
     fn new(matcher: JsObject, string: JsString, global: bool, unicode: bool) -> Self {
         Self {
-            matcher,
+            matcher: HeapObj::from_js_object(matcher),
             string,
             global,
             unicode,
@@ -94,14 +95,15 @@ impl RegExpStringIterator {
 
         // 5. Return ! CreateIteratorFromClosure(closure, "%RegExpStringIteratorPrototype%", %RegExpStringIteratorPrototype%).
 
-        let regexp_string_iterator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let regexp_string_iterator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context
                 .intrinsics()
                 .objects()
                 .iterator_prototypes()
                 .regexp_string(),
             Self::new(matcher, string, global, unicode),
+            &mut context.heap,
         );
 
         regexp_string_iterator.into()
@@ -135,7 +137,7 @@ impl RegExpStringIterator {
                 ));
             }
             (
-                iterator.matcher.clone(),
+                iterator.matcher.to_js_object(),
                 iterator.string.clone(),
                 iterator.global,
                 iterator.unicode,
@@ -163,6 +165,19 @@ impl RegExpStringIterator {
         unicode: bool,
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        // Fast path: unmodified RegExp instance under an intact `RegExpExec` protector.
+        if let Some((result, done)) =
+            RegExp::try_fast_iterator_step(matcher, string, global, unicode, context)?
+        {
+            if done {
+                Self::complete(object);
+            }
+            return Ok(match result {
+                Some(m) => create_iter_result_object(m.into(), false, context),
+                None => create_iter_result_object(JsValue::undefined(), true, context),
+            });
+        }
+
         // TODO: This is the code that should be created as a closure in create_regexp_string_iterator.
 
         // i. Let match be ? RegExpExec(R, S).

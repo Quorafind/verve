@@ -11,10 +11,11 @@ use crate::{
         Promise,
         generator::GeneratorContext,
         iterable::create_iter_result_object,
-        promise::{PromiseCapability, if_abrupt_reject_promise},
+        promise::{PromiseCapability, StoredPromiseCapability, if_abrupt_reject_promise},
     },
     context::intrinsics::Intrinsics,
-    error::JsNativeError,
+    error::{JsNativeError, StoredError},
+    heap::{HeapObj, HeapVal},
     js_string,
     native_function::NativeFunction,
     object::{CONSTRUCTOR, FunctionObjectBuilder, JsObject},
@@ -25,7 +26,7 @@ use crate::{
     value::JsValue,
     vm::{CompletionRecord, GeneratorResumeKind},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::{collections::VecDeque, slice};
 
 use super::{BuiltInBuilder, IntrinsicObject};
@@ -40,26 +41,57 @@ pub(crate) enum AsyncGeneratorState {
     Completed,
 }
 
+#[derive(Debug, Clone, Trace)]
+enum StoredCompletionRecord {
+    Normal(HeapVal),
+    Return(HeapVal),
+    Throw(StoredError),
+}
+
+impl StoredCompletionRecord {
+    fn from_completion(completion: CompletionRecord) -> Self {
+        match completion {
+            CompletionRecord::Normal(v) => Self::Normal(HeapVal::from_js_value(v)),
+            CompletionRecord::Return(v) => Self::Return(HeapVal::from_js_value(v)),
+            CompletionRecord::Throw(e) => Self::Throw(StoredError::from_js_error(e)),
+        }
+    }
+
+    fn to_completion(&self) -> CompletionRecord {
+        match self {
+            Self::Normal(v) => CompletionRecord::Normal(v.to_js_value()),
+            Self::Return(v) => CompletionRecord::Return(v.to_js_value()),
+            Self::Throw(e) => CompletionRecord::Throw(e.to_js_error()),
+        }
+    }
+}
+
 /// `AsyncGeneratorRequest Records`
 ///
 /// More information:
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-asyncgeneratorrequest-records
-#[derive(Debug, Clone, Finalize, Trace)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct AsyncGeneratorRequest {
     /// The `[[Completion]]` slot.
-    pub(crate) completion: CompletionRecord,
+    completion: StoredCompletionRecord,
 
     /// The `[[Capability]]` slot.
-    capability: PromiseCapability,
+    capability: StoredPromiseCapability,
+}
+
+impl AsyncGeneratorRequest {
+    pub(crate) fn completion(&self) -> CompletionRecord {
+        self.completion.to_completion()
+    }
 }
 
 /// The internal representation of an `AsyncGenerator` object.
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub struct AsyncGenerator {
     /// The `[[AsyncGeneratorState]]` internal slot.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) state: AsyncGeneratorState,
 
     /// The `[[AsyncGeneratorContext]]` internal slot.
@@ -70,8 +102,8 @@ pub struct AsyncGenerator {
 }
 
 impl IntrinsicObject for AsyncGenerator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(
                 realm
                     .intrinsics()
@@ -385,8 +417,8 @@ impl AsyncGenerator {
         let mut r#gen = generator.borrow_mut();
         // 1. Let request be AsyncGeneratorRequest { [[Completion]]: completion, [[Capability]]: promiseCapability }.
         let request = AsyncGeneratorRequest {
-            completion,
-            capability: promise_capability,
+            completion: StoredCompletionRecord::from_completion(completion),
+            capability: StoredPromiseCapability::from_capability(promise_capability),
         };
 
         // 2. Append request to the end of generator.[[AsyncGeneratorQueue]].
@@ -579,9 +611,10 @@ impl AsyncGenerator {
         // 11. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures generator and performs the following steps when called:
         // 12. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
         let on_fulfilled = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, generator, context| {
+                    let generator = generator.to_js_object();
                     // a. Assert: generator.[[AsyncGeneratorState]] is draining-queue.
                     assert_eq!(
                         generator.borrow().data().state,
@@ -592,27 +625,28 @@ impl AsyncGenerator {
                     let result = Ok(args.get_or_undefined(0).clone());
 
                     // c. Perform AsyncGeneratorCompleteStep(generator, result, true).
-                    Self::complete_step(generator, result, true, None, context)?;
+                    Self::complete_step(&generator, result, true, None, context)?;
 
                     // d. Perform AsyncGeneratorDrainQueue(generator).
-                    Self::drain_queue(generator, context)?;
+                    Self::drain_queue(&generator, context)?;
 
                     // e. Return undefined.
                     Ok(JsValue::undefined())
                 },
-                generator.clone(),
+                HeapObj::from_js_object(generator.clone()),
             ),
         )
         .name(js_string!())
         .length(1)
-        .build();
+        .build_in(&mut context.heap);
 
         // 13. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures generator and performs the following steps when called:
         // 14. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
         let on_rejected = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 |_this, args, generator, context| {
+                    let generator = generator.to_js_object();
                     // a. Assert: generator.[[AsyncGeneratorState]] is draining-queue.
                     assert_eq!(
                         generator.borrow().data().state,
@@ -623,20 +657,20 @@ impl AsyncGenerator {
                     let result = Err(JsError::from_opaque(args.get_or_undefined(0).clone()));
 
                     // c. Perform AsyncGeneratorCompleteStep(generator, result, true).
-                    Self::complete_step(generator, result, true, None, context)?;
+                    Self::complete_step(&generator, result, true, None, context)?;
 
                     // d. Perform AsyncGeneratorDrainQueue(generator).
-                    Self::drain_queue(generator, context)?;
+                    Self::drain_queue(&generator, context)?;
 
                     // e. Return undefined.
                     Ok(JsValue::undefined())
                 },
-                generator.clone(),
+                HeapObj::from_js_object(generator.clone()),
             ),
         )
         .name(js_string!())
         .length(1)
-        .build();
+        .build_in(&mut context.heap);
 
         // 15. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
         Promise::perform_promise_then(
@@ -692,7 +726,7 @@ impl AsyncGenerator {
                 .front()
                 .js_expect("must have entry")?
                 .completion
-                .clone();
+                .to_completion();
 
             // b. Let completion be Completion(next.[[Completion]]).
             match next {

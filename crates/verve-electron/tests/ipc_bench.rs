@@ -111,10 +111,10 @@ fn a_collection_of_a_large_main_heap() {
     runtime
         .eval("globalThis.big = Array.from({ length: 400000 }, (_, i) => ({ i, text: 'item ' + i, list: [i, i + 1] })); 1")
         .expect("a large heap is built");
-    boa_engine::gc::force_collect();
+    runtime.context().collect_gc();
     let began = std::time::Instant::now();
     for _ in 0..5 {
-        boa_engine::gc::force_collect();
+        runtime.context().collect_gc();
     }
     println!(
         "one collection of a heap of 400000 objects with children (ms, mean of 5): {:.1}",

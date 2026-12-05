@@ -3,11 +3,12 @@ use std::hash::BuildHasherDefault;
 use indexmap::IndexSet;
 use rustc_hash::{FxHashMap, FxHasher};
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
+use crate::heap::HeapVal;
 use crate::object::internal_methods::immutable_prototype::immutable_prototype_exotic_set_prototype_of;
 use crate::object::internal_methods::{
-    InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+    InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS_BASE,
     ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
     ordinary_has_property, ordinary_own_property_keys, ordinary_try_get,
 };
@@ -16,29 +17,20 @@ use crate::property::{PropertyDescriptor, PropertyKey};
 use crate::{Context, JsExpect, JsResult, JsString, JsValue, js_string, object::JsObject};
 use crate::{JsNativeError, Module};
 
-use super::{BindingName, ResolvedBinding};
+use super::{BindingName, HeapModule, ResolvedBinding};
 
 /// Module namespace exotic object.
 ///
 /// Exposes the bindings exported by a [`Module`] to be accessed from ECMAScript code.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct ModuleNamespace {
-    module: Module,
-    #[unsafe_ignore_trace]
+    module: HeapModule,
+    #[boa_heap(ignore)]
     exports: IndexSet<JsString, BuildHasherDefault<FxHasher>>,
     /// Cached binding resolutions for each export name.
     /// Populated once during namespace creation; bindings are immutable after linking.
-    ///
-    /// SAFETY: Every `Module` inside a `ResolvedBinding` is a transitive dependency
-    /// of the parent `module` field (which IS traced). Those modules are reachable
-    /// through `SourceTextModule::loaded_modules` / `SyntheticModule`, so tracing
-    /// them again here would be redundant. Skipping the trace avoids walking the
-    /// entire hashmap on every GC cycle. This is a performance optimization:
-    /// our GC already ignores pointers that were already traced, but this avoids
-    /// a lookup to check if the pointer is alive. The logic is correct either way.
-    #[unsafe_ignore_trace]
     resolved_bindings: FxHashMap<JsString, ResolvedBinding>,
-    marker: Option<(JsString, JsValue)>,
+    marker: Option<(JsString, HeapVal)>,
 }
 
 impl JsData for ModuleNamespace {
@@ -56,7 +48,7 @@ impl JsData for ModuleNamespace {
             __set__: module_namespace_exotic_set,
             __delete__: module_namespace_exotic_delete,
             __own_property_keys__: module_namespace_exotic_own_property_keys,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         &METHODS
@@ -67,7 +59,7 @@ impl ModuleNamespace {
     /// Abstract operation [`ModuleNamespaceCreate ( module, exports )`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-modulenamespacecreate
-    pub(crate) fn create(module: Module, names: Vec<JsString>, context: &mut Context) -> JsObject {
+    pub(crate) fn create(module: &Module, names: Vec<JsString>, context: &mut Context) -> JsObject {
         // 1. Assert: module.[[Namespace]] is empty.
         // ignored since this is ensured by `Module::namespace`.
 
@@ -100,19 +92,26 @@ impl ModuleNamespace {
         // Ignored because this is done by `Module::namespace`
 
         // 10. Return M.
-        context.intrinsics().templates().namespace().create(
-            Self {
-                module,
-                exports,
-                resolved_bindings,
-                marker: None,
-            },
-            vec![js_string!("Module").into()],
-        )
+        context
+            .vm
+            .realm()
+            .intrinsics()
+            .templates()
+            .namespace()
+            .create_in(
+                Self {
+                    module: module.to_heap(),
+                    exports,
+                    resolved_bindings,
+                    marker: None,
+                },
+                vec![js_string!("Module").into()],
+                &mut context.heap,
+            )
     }
 
     pub(crate) fn create_with_marker(
-        module: Module,
+        module: &Module,
         names: Vec<JsString>,
         name: JsString,
         value: JsValue,
@@ -125,7 +124,7 @@ impl ModuleNamespace {
                 .expect("namespace factory creates a module namespace");
             if data.exports.insert(name.clone()) {
                 data.exports.sort();
-                data.marker = Some((name, value));
+                data.marker = Some((name, HeapVal::from_js_value(value)));
             }
         }
         namespace
@@ -137,8 +136,8 @@ impl ModuleNamespace {
     }
 
     /// Gets the module associated with this namespace.
-    pub(crate) const fn module(&self) -> &Module {
-        &self.module
+    pub(crate) fn module(&self) -> Module {
+        self.module.to_module()
     }
 
     /// Gets a cached resolved binding for the given export name.
@@ -336,7 +335,7 @@ fn module_namespace_exotic_try_get(
     if let Some((name, value)) = &obj.marker
         && name == &export_name
     {
-        return Ok(Some(value.clone()));
+        return Ok(Some(value.to_js_value()));
     }
 
     // 4. Let m be O.[[Module]].
@@ -429,7 +428,7 @@ fn module_namespace_exotic_get(
     if let Some((name, value)) = &obj.marker
         && name == &export_name
     {
-        return Ok(value.clone());
+        return Ok(value.to_js_value());
     }
 
     // 4. Let m be O.[[Module]].

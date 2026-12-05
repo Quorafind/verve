@@ -3,7 +3,7 @@ use crate::{
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
         CONSTRUCTOR, FunctionBinding, JsFunction, JsPrototype, PROTOTYPE,
-        shape::{property_table::PropertyTableInner, slot::SlotAttributes},
+        guard::PendingPropertyValue, shape::slot::SlotAttributes,
     },
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
@@ -60,45 +60,47 @@ pub(crate) struct OrdinaryObject;
 
 /// Applies the pending builder data to the object.
 pub(crate) trait ApplyToObject {
-    fn apply_to(self, object: &JsObject);
+    fn apply_to(self, object: &JsObject, heap: &mut boa_heap::Heap);
 }
 
 impl ApplyToObject for Constructor {
-    fn apply_to(self, object: &JsObject) {
-        object.insert(
+    fn apply_to(self, object: &JsObject, heap: &mut boa_heap::Heap) {
+        object.insert_in(
             PROTOTYPE,
             PropertyDescriptor::builder()
                 .value(self.prototype.clone())
                 .writable(false)
                 .enumerable(false)
                 .configurable(false),
+            heap,
         );
 
         {
             let mut prototype = self.prototype.borrow_mut();
-            prototype.set_prototype(self.inherits);
-            prototype.insert(
+            prototype.set_prototype_in(self.inherits, heap);
+            prototype.insert_in(
                 CONSTRUCTOR,
                 PropertyDescriptor::builder()
                     .value(object.clone())
                     .writable(self.attributes.writable())
                     .enumerable(self.attributes.enumerable())
                     .configurable(self.attributes.configurable()),
+                heap,
             );
         }
     }
 }
 
 impl ApplyToObject for ConstructorNoProto {
-    fn apply_to(self, _: &JsObject) {}
+    fn apply_to(self, _: &JsObject, _: &mut boa_heap::Heap) {}
 }
 
 impl ApplyToObject for OrdinaryFunction {
-    fn apply_to(self, _: &JsObject) {}
+    fn apply_to(self, _: &JsObject, _: &mut boa_heap::Heap) {}
 }
 
 impl<S: ApplyToObject + IsConstructor> ApplyToObject for Callable<S> {
-    fn apply_to(self, object: &JsObject) {
+    fn apply_to(self, object: &JsObject, heap: &mut boa_heap::Heap) {
         {
             let mut function = object
                 .downcast_mut::<NativeFunctionObject>()
@@ -107,50 +109,54 @@ impl<S: ApplyToObject + IsConstructor> ApplyToObject for Callable<S> {
             function.constructor = S::IS_CONSTRUCTOR.then_some(ConstructorKind::Base);
             function.realm = Some(self.realm);
         }
-        object.insert(
+        object.insert_in(
             StaticJsStrings::LENGTH,
             PropertyDescriptor::builder()
                 .value(self.length)
                 .writable(false)
                 .enumerable(false)
                 .configurable(true),
+            heap,
         );
-        object.insert(
+        object.insert_in(
             js_string!("name"),
             PropertyDescriptor::builder()
                 .value(self.name)
                 .writable(false)
                 .enumerable(false)
                 .configurable(true),
+            heap,
         );
 
-        self.kind.apply_to(object);
+        self.kind.apply_to(object, heap);
     }
 }
 
 impl ApplyToObject for OrdinaryObject {
-    fn apply_to(self, _: &JsObject) {}
+    fn apply_to(self, _: &JsObject, _: &mut boa_heap::Heap) {}
 }
 
 /// Builder for creating built-in objects, like `Array`.
 ///
 /// The marker `ObjectType` restricts the methods that can be called depending on the
 /// type of object that is being constructed.
-#[derive(Debug)]
 #[must_use = "You need to call the `build` method in order for this to correctly assign the inner data"]
-pub(crate) struct BuiltInBuilder<'ctx, Kind> {
+pub(crate) struct BuiltInBuilder<'ctx, 'heap, Kind> {
     realm: &'ctx Realm,
+    heap: &'heap mut boa_heap::Heap,
     object: JsObject,
     kind: Kind,
     prototype: JsObject,
 }
 
-impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
+impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
     pub(crate) fn with_intrinsic<I: IntrinsicObject>(
         realm: &'ctx Realm,
-    ) -> BuiltInBuilder<'ctx, OrdinaryObject> {
+        heap: &'heap mut boa_heap::Heap,
+    ) -> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
         BuiltInBuilder {
             realm,
+            heap,
             object: I::get(realm.intrinsics()),
             kind: OrdinaryObject,
             prototype: realm.intrinsics().constructors().object().prototype(),
@@ -158,20 +164,19 @@ impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
     }
 }
 
-pub(crate) struct BuiltInConstructorWithPrototype<'ctx> {
+pub(crate) struct BuiltInConstructorWithPrototype<'ctx, 'heap> {
     realm: &'ctx Realm,
+    heap: &'heap mut boa_heap::Heap,
     function: NativeFunctionPointer,
     name: JsString,
     length: usize,
 
-    constructor_property_table: PropertyTableInner,
-    constructor_storage: Vec<JsValue>,
+    constructor_entries: Vec<(PropertyKey, SlotAttributes, PendingPropertyValue)>,
     constructor: JsObject,
     #[cfg(debug_assertions)]
     constructor_storage_slots_expected: usize,
 
-    prototype_property_table: PropertyTableInner,
-    prototype_storage: Vec<JsValue>,
+    prototype_entries: Vec<(PropertyKey, SlotAttributes, PendingPropertyValue)>,
     prototype: JsObject,
     #[cfg(debug_assertions)]
     prototype_storage_slots_expected: usize,
@@ -181,7 +186,7 @@ pub(crate) struct BuiltInConstructorWithPrototype<'ctx> {
 }
 
 #[allow(dead_code)]
-impl BuiltInConstructorWithPrototype<'_> {
+impl BuiltInConstructorWithPrototype<'_, '_> {
     /// The number of storage slots that are always present in a standard
     /// constructor object.
     ///
@@ -222,22 +227,22 @@ impl BuiltInConstructorWithPrototype<'_> {
         B: Into<FunctionBinding>,
     {
         let binding = binding.into();
-        let function = BuiltInBuilder::callable(self.realm, function)
+        let function = BuiltInBuilder::callable(self.realm, &mut *self.heap, function)
             .name(binding.name)
             .length(length)
             .build();
 
         debug_assert!(
             !self
-                .constructor_property_table
-                .map
-                .contains_key(&binding.binding)
+                .constructor_entries
+                .iter()
+                .any(|(k, _, _)| k == &binding.binding)
         );
-        self.constructor_property_table.insert(
+        self.constructor_entries.push((
             binding.binding,
             SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
-        );
-        self.constructor_storage.push(function.into());
+            PendingPropertyValue::Data(function.into()),
+        ));
         self
     }
 
@@ -249,10 +254,12 @@ impl BuiltInConstructorWithPrototype<'_> {
     {
         let key = key.into();
 
-        debug_assert!(!self.constructor_property_table.map.contains_key(&key));
-        self.constructor_property_table
-            .insert(key, SlotAttributes::from_bits_truncate(attribute.bits()));
-        self.constructor_storage.push(value.into());
+        debug_assert!(!self.constructor_entries.iter().any(|(k, _, _)| k == &key));
+        self.constructor_entries.push((
+            key,
+            SlotAttributes::from_bits_truncate(attribute.bits()),
+            PendingPropertyValue::Data(value.into()),
+        ));
         self
     }
 
@@ -274,12 +281,15 @@ impl BuiltInConstructorWithPrototype<'_> {
 
         let key = key.into();
 
-        debug_assert!(!self.constructor_property_table.map.contains_key(&key));
-        self.constructor_property_table.insert(key, attributes);
-        self.constructor_storage.extend([
-            get.map(JsValue::new).unwrap_or_default(),
-            set.map(JsValue::new).unwrap_or_default(),
-        ]);
+        debug_assert!(!self.constructor_entries.iter().any(|(k, _, _)| k == &key));
+        self.constructor_entries.push((
+            key,
+            attributes,
+            PendingPropertyValue::Accessor {
+                get: get.map(JsValue::new).unwrap_or_default(),
+                set: set.map(JsValue::new).unwrap_or_default(),
+            },
+        ));
         self
     }
 
@@ -302,22 +312,22 @@ impl BuiltInConstructorWithPrototype<'_> {
         B: Into<FunctionBinding>,
     {
         let binding = binding.into();
-        let function = BuiltInBuilder::callable(self.realm, function)
+        let function = BuiltInBuilder::callable(self.realm, &mut *self.heap, function)
             .name(binding.name)
             .length(length)
             .build();
 
         debug_assert!(
             !self
-                .prototype_property_table
-                .map
-                .contains_key(&binding.binding)
+                .prototype_entries
+                .iter()
+                .any(|(k, _, _)| k == &binding.binding)
         );
-        self.prototype_property_table.insert(
+        self.prototype_entries.push((
             binding.binding,
             SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
-        );
-        self.prototype_storage.push(function.into());
+            PendingPropertyValue::Data(function.into()),
+        ));
         self
     }
 
@@ -329,10 +339,12 @@ impl BuiltInConstructorWithPrototype<'_> {
     {
         let key = key.into();
 
-        debug_assert!(!self.prototype_property_table.map.contains_key(&key));
-        self.prototype_property_table
-            .insert(key, SlotAttributes::from_bits_truncate(attribute.bits()));
-        self.prototype_storage.push(value.into());
+        debug_assert!(!self.prototype_entries.iter().any(|(k, _, _)| k == &key));
+        self.prototype_entries.push((
+            key,
+            SlotAttributes::from_bits_truncate(attribute.bits()),
+            PendingPropertyValue::Data(value.into()),
+        ));
         self
     }
 
@@ -354,12 +366,15 @@ impl BuiltInConstructorWithPrototype<'_> {
 
         let key = key.into();
 
-        debug_assert!(!self.prototype_property_table.map.contains_key(&key));
-        self.prototype_property_table.insert(key, attributes);
-        self.prototype_storage.extend([
-            get.map(JsValue::new).unwrap_or_default(),
-            set.map(JsValue::new).unwrap_or_default(),
-        ]);
+        debug_assert!(!self.prototype_entries.iter().any(|(k, _, _)| k == &key));
+        self.prototype_entries.push((
+            key,
+            attributes,
+            PendingPropertyValue::Accessor {
+                get: get.map(JsValue::new).unwrap_or_default(),
+                set: set.map(JsValue::new).unwrap_or_default(),
+            },
+        ));
         self
     }
 
@@ -392,67 +407,35 @@ impl BuiltInConstructorWithPrototype<'_> {
         self = self.property(CONSTRUCTOR, object, attributes);
         #[cfg(debug_assertions)]
         assert!(
-            self.prototype_storage.len()
+            self.prototype_entries.len()
                 <= self.prototype_storage_slots_expected + Self::OWN_PROTOTYPE_STORAGE_SLOTS,
             "expected to allocate at most {} prototype storage slots, got {}. \
                 constant {}::PROTOTYPE_STORAGE_SLOTS may need to be adjusted",
             self.prototype_storage_slots_expected,
-            self.prototype_storage.len() - Self::OWN_PROTOTYPE_STORAGE_SLOTS,
+            self.prototype_entries.len() - Self::OWN_PROTOTYPE_STORAGE_SLOTS,
             self.name.display_escaped(),
         );
 
         #[cfg(debug_assertions)]
         assert!(
-            self.constructor_storage.len()
+            self.constructor_entries.len()
                 <= self.constructor_storage_slots_expected + Self::OWN_CONSTRUCTOR_STORAGE_SLOTS,
             "expected to allocate at most {} constructor storage slots, got {}. \
             constant {}::CONSTRUCTOR_STORAGE_SLOTS may need to be adjusted",
             self.constructor_storage_slots_expected,
-            self.constructor_storage.len() - Self::OWN_CONSTRUCTOR_STORAGE_SLOTS,
+            self.constructor_entries.len() - Self::OWN_CONSTRUCTOR_STORAGE_SLOTS,
             self.name.display_escaped(),
         );
 
         {
+            let inherits = self.inherits.take();
+            let entries = std::mem::take(&mut self.prototype_entries);
             let mut prototype = self.prototype.borrow_mut();
-            prototype
-                .properties_mut()
-                .shape
-                .as_unique()
-                .expect("The object should have a unique shape")
-                .override_internal(self.prototype_property_table, self.inherits);
-
-            let prototype_old_storage = std::mem::replace(
-                &mut prototype.properties_mut().storage,
-                self.prototype_storage,
-            );
-
-            debug_assert_eq!(prototype_old_storage.len(), 0);
+            debug_assert_eq!(prototype.properties().slot_count(), 0);
+            prototype.init_unique_properties_in(&inherits, entries, self.heap);
         }
 
-        {
-            let mut function = self
-                .constructor
-                .downcast_mut::<NativeFunctionObject>()
-                .expect("Builtin must be a function object");
-            function.f = NativeFunction::from_fn_ptr(self.function);
-            function.constructor = Some(ConstructorKind::Base);
-            function.realm = Some(self.realm.clone());
-        }
-
-        let mut object = self.constructor.borrow_mut();
-        object
-            .properties_mut()
-            .shape
-            .as_unique()
-            .expect("The object should have a unique shape")
-            .override_internal(self.constructor_property_table, self.__proto__);
-
-        let object_old_storage = std::mem::replace(
-            &mut object.properties_mut().storage,
-            self.constructor_storage,
-        );
-
-        debug_assert_eq!(object_old_storage.len(), 0);
+        self.install_constructor_fn();
     }
 
     pub(crate) fn build_without_prototype(mut self) {
@@ -460,7 +443,10 @@ impl BuiltInConstructorWithPrototype<'_> {
         let name = self.name.clone();
         self = self.static_property(js_string!("length"), length, Attribute::CONFIGURABLE);
         self = self.static_property(js_string!("name"), name, Attribute::CONFIGURABLE);
+        self.install_constructor_fn();
+    }
 
+    fn install_constructor_fn(self) {
         {
             let mut function = self
                 .constructor
@@ -470,32 +456,21 @@ impl BuiltInConstructorWithPrototype<'_> {
             function.constructor = Some(ConstructorKind::Base);
             function.realm = Some(self.realm.clone());
         }
-
         let mut object = self.constructor.borrow_mut();
-        object
-            .properties_mut()
-            .shape
-            .as_unique()
-            .expect("The object should have a unique shape")
-            .override_internal(self.constructor_property_table, self.__proto__);
-
-        let object_old_storage = std::mem::replace(
-            &mut object.properties_mut().storage,
-            self.constructor_storage,
-        );
-
-        debug_assert_eq!(object_old_storage.len(), 0);
+        debug_assert_eq!(object.properties().slot_count(), 0);
+        object.init_unique_properties_in(&self.__proto__, self.constructor_entries, self.heap);
     }
 }
 
-pub(crate) struct BuiltInCallable<'ctx> {
+pub(crate) struct BuiltInCallable<'ctx, 'heap> {
     realm: &'ctx Realm,
+    heap: &'heap mut boa_heap::Heap,
     function: NativeFunctionPointer,
     name: JsString,
     length: usize,
 }
 
-impl BuiltInCallable<'_> {
+impl BuiltInCallable<'_, '_> {
     /// Specify how many arguments the constructor function takes.
     ///
     /// Default is `0`.
@@ -514,27 +489,35 @@ impl BuiltInCallable<'_> {
     }
 
     pub(crate) fn build(self) -> JsFunction {
-        let object = self.realm.intrinsics().templates().function().create(
-            NativeFunctionObject {
-                f: NativeFunction::from_fn_ptr(self.function),
-                name: self.name.clone(),
-                constructor: None,
-                realm: Some(self.realm.clone()),
-            },
-            vec![JsValue::new(self.length), JsValue::new(self.name)],
-        );
+        let object = self
+            .realm
+            .intrinsics()
+            .templates()
+            .native_function()
+            .create_in(
+                NativeFunctionObject {
+                    f: NativeFunction::from_fn_ptr(self.function),
+                    name: self.name.clone(),
+                    constructor: None,
+                    realm: Some(self.realm.clone()),
+                },
+                vec![JsValue::new(self.length), JsValue::new(self.name)],
+                self.heap,
+            );
 
         JsFunction::from_object_unchecked(object)
     }
 }
 
-impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
+impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
     pub(crate) fn callable(
         realm: &'ctx Realm,
+        heap: &'heap mut boa_heap::Heap,
         function: NativeFunctionPointer,
-    ) -> BuiltInCallable<'ctx> {
+    ) -> BuiltInCallable<'ctx, 'heap> {
         BuiltInCallable {
             realm,
+            heap,
             function,
             length: 0,
             name: js_string!(),
@@ -543,10 +526,12 @@ impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
 
     pub(crate) fn callable_with_intrinsic<I: IntrinsicObject>(
         realm: &'ctx Realm,
+        heap: &'heap mut boa_heap::Heap,
         function: NativeFunctionPointer,
-    ) -> BuiltInBuilder<'ctx, Callable<OrdinaryFunction>> {
+    ) -> BuiltInBuilder<'ctx, 'heap, Callable<OrdinaryFunction>> {
         BuiltInBuilder {
             realm,
+            heap,
             object: I::get(realm.intrinsics()),
             kind: Callable {
                 function,
@@ -561,11 +546,13 @@ impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
 
     pub(crate) fn callable_with_object(
         realm: &'ctx Realm,
+        heap: &'heap mut boa_heap::Heap,
         object: JsObject,
         function: NativeFunctionPointer,
-    ) -> BuiltInBuilder<'ctx, Callable<OrdinaryFunction>> {
+    ) -> BuiltInBuilder<'ctx, 'heap, Callable<OrdinaryFunction>> {
         BuiltInBuilder {
             realm,
+            heap,
             object,
             kind: Callable {
                 function,
@@ -579,36 +566,30 @@ impl<'ctx> BuiltInBuilder<'ctx, OrdinaryObject> {
     }
 }
 
-impl<'ctx> BuiltInBuilder<'ctx, Callable<Constructor>> {
+impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, Callable<Constructor>> {
     /// Create a new builder for a constructor function.
     ///
     /// This sets the properties ahead of time for optimizations
     /// (less reallocations).
     pub(crate) fn from_standard_constructor<SC: BuiltInConstructor>(
         realm: &'ctx Realm,
-    ) -> BuiltInConstructorWithPrototype<'ctx> {
+        heap: &'heap mut boa_heap::Heap,
+    ) -> BuiltInConstructorWithPrototype<'ctx, 'heap> {
         let constructor = SC::STANDARD_CONSTRUCTOR(realm.intrinsics().constructors());
         BuiltInConstructorWithPrototype {
             realm,
+            heap,
             function: SC::constructor,
             name: js_string!(SC::NAME),
             length: SC::CONSTRUCTOR_ARGUMENTS,
-            constructor_property_table: PropertyTableInner::with_capacity(
-                SC::CONSTRUCTOR_STORAGE_SLOTS
-                    + BuiltInConstructorWithPrototype::OWN_CONSTRUCTOR_STORAGE_SLOTS,
-            ),
-            constructor_storage: Vec::with_capacity(
+            constructor_entries: Vec::with_capacity(
                 SC::CONSTRUCTOR_STORAGE_SLOTS
                     + BuiltInConstructorWithPrototype::OWN_CONSTRUCTOR_STORAGE_SLOTS,
             ),
             constructor: constructor.constructor(),
             #[cfg(debug_assertions)]
             constructor_storage_slots_expected: SC::CONSTRUCTOR_STORAGE_SLOTS,
-            prototype_property_table: PropertyTableInner::with_capacity(
-                SC::PROTOTYPE_STORAGE_SLOTS
-                    + BuiltInConstructorWithPrototype::OWN_PROTOTYPE_STORAGE_SLOTS,
-            ),
-            prototype_storage: Vec::with_capacity(
+            prototype_entries: Vec::with_capacity(
                 SC::PROTOTYPE_STORAGE_SLOTS
                     + BuiltInConstructorWithPrototype::OWN_PROTOTYPE_STORAGE_SLOTS,
             ),
@@ -622,7 +603,7 @@ impl<'ctx> BuiltInBuilder<'ctx, Callable<Constructor>> {
     }
 }
 
-impl<T> BuiltInBuilder<'_, T> {
+impl<T> BuiltInBuilder<'_, '_, T> {
     /// Adds a new static method to the builtin object.
     pub(crate) fn static_method<B>(
         self,
@@ -634,18 +615,19 @@ impl<T> BuiltInBuilder<'_, T> {
         B: Into<FunctionBinding>,
     {
         let binding = binding.into();
-        let function = BuiltInBuilder::callable(self.realm, function)
+        let function = BuiltInBuilder::callable(self.realm, &mut *self.heap, function)
             .name(binding.name)
             .length(length)
             .build();
 
-        self.object.insert(
+        self.object.insert_in(
             binding.binding,
             PropertyDescriptor::builder()
                 .value(function)
                 .writable(true)
                 .enumerable(false)
                 .configurable(true),
+            self.heap,
         );
         self
     }
@@ -661,7 +643,7 @@ impl<T> BuiltInBuilder<'_, T> {
             .writable(attribute.writable())
             .enumerable(attribute.enumerable())
             .configurable(attribute.configurable());
-        self.object.insert(key, property);
+        self.object.insert_in(key, property, self.heap);
         self
     }
 
@@ -690,7 +672,7 @@ impl<T> BuiltInBuilder<'_, T> {
 
         let key = key.into();
 
-        self.object.insert(key, property);
+        self.object.insert_in(key, property, self.heap);
 
         self
     }
@@ -704,7 +686,7 @@ impl<T> BuiltInBuilder<'_, T> {
     }
 }
 
-impl<FnTyp> BuiltInBuilder<'_, Callable<FnTyp>> {
+impl<FnTyp> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
     /// Specify how many arguments the constructor function takes.
     ///
     /// Default is `0`.
@@ -723,23 +705,25 @@ impl<FnTyp> BuiltInBuilder<'_, Callable<FnTyp>> {
     }
 }
 
-impl BuiltInBuilder<'_, OrdinaryObject> {
+impl BuiltInBuilder<'_, '_, OrdinaryObject> {
     /// Build the builtin object.
     pub(crate) fn build(self) -> JsObject {
-        self.kind.apply_to(&self.object);
+        self.kind.apply_to(&self.object, self.heap);
 
-        self.object.set_prototype(Some(self.prototype));
+        self.object
+            .set_prototype_in(Some(self.prototype), self.heap);
 
         self.object
     }
 }
 
-impl<FnTyp: ApplyToObject + IsConstructor> BuiltInBuilder<'_, Callable<FnTyp>> {
+impl<FnTyp: ApplyToObject + IsConstructor> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
     /// Build the builtin callable.
     pub(crate) fn build(self) -> JsFunction {
-        self.kind.apply_to(&self.object);
+        self.kind.apply_to(&self.object, self.heap);
 
-        self.object.set_prototype(Some(self.prototype));
+        self.object
+            .set_prototype_in(Some(self.prototype), self.heap);
 
         JsFunction::from_object_unchecked(self.object)
     }

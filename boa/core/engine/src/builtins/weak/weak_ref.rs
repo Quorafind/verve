@@ -1,11 +1,12 @@
-use boa_gc::{Finalize, Trace, WeakGc};
+use boa_heap::Trace;
 
 use crate::{
     Context, JsArgs, JsNativeError, JsResult, JsString, JsValue,
     builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapWeakObj,
     js_string,
-    object::{ErasedVTableObject, JsObject, internal_methods::get_prototype_from_constructor},
+    object::{JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
@@ -22,7 +23,7 @@ use crate::{
 ///  - [ECMAScript Reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-weak-ref-objects
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct WeakRef;
 
 impl IntrinsicObject for WeakRef {
@@ -30,8 +31,8 @@ impl IntrinsicObject for WeakRef {
         Self::STANDARD_CONSTRUCTOR(intrinsics.constructors()).constructor()
     }
 
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .property(
                 JsSymbol::to_string_tag(),
                 js_string!("WeakRef"),
@@ -84,10 +85,11 @@ impl BuiltInConstructor for WeakRef {
         // 5. Set weakRef.[[WeakRefTarget]] to target.
         let prototype =
             get_prototype_from_constructor(new_target, StandardConstructors::weak_ref, context)?;
-        let weak_ref = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let weak_ref = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
-            WeakGc::new(target.inner()),
+            HeapWeakObj::from_js_object(&target),
+            &mut context.heap,
         );
 
         // 4. Perform AddToKeptObjects(target).
@@ -111,7 +113,7 @@ impl WeakRef {
         let object = this.as_object();
         let weak_ref = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<WeakGc<ErasedVTableObject>>)
+            .and_then(JsObject::downcast_ref::<HeapWeakObj>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "WeakRef.prototype.deref: expected `this` to be a `WeakRef` object",
@@ -125,8 +127,6 @@ impl WeakRef {
         // 1. Let target be weakRef.[[WeakRefTarget]].
         // 2. If target is not empty, then
         if let Some(object) = weak_ref.upgrade() {
-            let object = JsObject::from(object);
-
             // a. Perform AddToKeptObjects(target).
             context.kept_alive.push(object.clone());
 
@@ -138,7 +138,6 @@ impl WeakRef {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -161,7 +160,7 @@ mod tests {
             ),
             TestAction::inspect_context(|context| {
                 context.clear_kept_objects();
-                boa_gc::force_collect();
+                context.collect_gc();
             }),
             TestAction::assert_eq("ptr.deref()", JsValue::undefined()),
         ]);

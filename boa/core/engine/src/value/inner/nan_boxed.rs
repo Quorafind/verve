@@ -109,10 +109,9 @@
 #[cfg(feature = "annex-b")]
 use crate::builtins::is_html_dda::IsHTMLDDA;
 use crate::{
-    JsBigInt, JsObject, JsSymbol, JsVariant, bigint::RawBigInt, object::ErasedVTableObject,
-    symbol::RawJsSymbol, value::Type,
+    JsBigInt, JsObject, JsSymbol, JsVariant, bigint::RawBigInt, symbol::RawJsSymbol, value::Type,
 };
-use boa_gc::{Finalize, GcBox, Trace, custom_trace};
+use boa_heap::GlobalSlot;
 use boa_string::JsString;
 use core::fmt;
 use static_assertions::const_assert;
@@ -345,23 +344,6 @@ impl fmt::Debug for NanBoxedValue {
     }
 }
 
-impl Finalize for NanBoxedValue {
-    fn finalize(&self) {
-        if let Some(o) = self.as_object() {
-            o.finalize();
-        }
-    }
-}
-
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe impl Trace for NanBoxedValue {
-    custom_trace! {this, mark, {
-        if let Some(o) = this.as_object() {
-            mark(&o);
-        }
-    }}
-}
-
 impl Clone for NanBoxedValue {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -417,25 +399,6 @@ impl NanBoxedValue {
             half: (addr >> 32) as u32,
             ptr: ptr.cast::<()>().as_ptr().with_addr(addr as usize),
         }
-    }
-
-    /// The value's 64 bits, as compiled code sees them.
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub(crate) fn raw_bits(&self) -> u64 {
-        self.value()
-    }
-
-    /// A value from its 64 bits.
-    ///
-    /// # Safety
-    ///
-    /// `bits` must be a value that holds no pointer: a number, a boolean, `null` or
-    /// `undefined`.
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub(crate) const unsafe fn from_raw_bits(bits: u64) -> Self {
-        Self::from_inner_unchecked(bits)
     }
 
     /// Returns the value contained within this structure as a `u64`.
@@ -718,7 +681,7 @@ impl NanBoxedValue {
         // SAFETY: This is guaranteed by the caller.
         unsafe {
             ManuallyDrop::new(JsObject::from_raw(NonNull::new_unchecked(
-                self.ptr.with_addr(addr).cast::<GcBox<ErasedVTableObject>>(),
+                self.ptr.with_addr(addr).cast::<GlobalSlot>(),
             )))
         }
     }

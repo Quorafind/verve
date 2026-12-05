@@ -406,7 +406,7 @@ fn construct_node(
         dom.set_owner(id, doc);
         id
     });
-    let object = verve::dom_events::host_target(prototype, host_id_of(id));
+    let object = verve::dom_events::host_target_in(prototype, host_id_of(id), context.heap_mut());
     adopt(context, id, &object);
     Ok(object.into())
 }

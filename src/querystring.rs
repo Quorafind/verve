@@ -89,7 +89,7 @@ fn decode_part(text: &str, decoder: &JsValue, context: &mut Context) -> JsResult
 }
 
 fn parse(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let out = JsObject::with_null_proto();
+    let out = JsObject::with_null_proto_in(context.heap_mut());
     let input = arg(args, 0);
     if !input.is_string() {
         return Ok(out.into());

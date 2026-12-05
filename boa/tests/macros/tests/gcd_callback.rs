@@ -3,13 +3,17 @@
 
 use boa_engine::interop::ContextData;
 use boa_engine::object::builtins::JsFunction;
-use boa_engine::{Context, IntoJsFunctionCopied, Module, Source, js_string};
-use boa_gc::Gc;
+use boa_engine::{Context, IntoJsFunctionCopied, JsData, Module, Source, js_string};
+use boa_heap::Trace;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn callback_from_js(ContextData(r): ContextData<Gc<AtomicUsize>>, result: usize) {
-    r.store(result, Ordering::Relaxed);
+#[derive(Clone, Trace, JsData)]
+struct SharedCounter(#[boa_heap(ignore)] Rc<AtomicUsize>);
+
+fn callback_from_js(ContextData(r): ContextData<SharedCounter>, result: usize) {
+    r.0.store(result, Ordering::Relaxed);
 }
 
 #[test]
@@ -19,7 +23,7 @@ fn gcd_callback() {
 
     // Create the engine.
     let context = &mut Context::default();
-    let result = Gc::new(AtomicUsize::new(0));
+    let result = SharedCounter(Rc::new(AtomicUsize::new(0)));
     context.insert_data(result.clone());
 
     // Load the JavaScript code.
@@ -39,11 +43,11 @@ fn gcd_callback() {
         .into_js_function_copied(context)
         .to_js_function(context.realm());
 
-    result.store(0, Ordering::Relaxed);
+    result.0.store(0, Ordering::Relaxed);
     assert_eq!(js_gcd.call(context, (6, 9, function.clone())), Ok(()));
-    assert_eq!(result.load(Ordering::Relaxed), 3);
+    assert_eq!(result.0.load(Ordering::Relaxed), 3);
 
-    result.store(0, Ordering::Relaxed);
+    result.0.store(0, Ordering::Relaxed);
     assert_eq!(js_gcd.call(context, (9, 6, function)), Ok(()));
-    assert_eq!(result.load(Ordering::Relaxed), 3);
+    assert_eq!(result.0.load(Ordering::Relaxed), 3);
 }

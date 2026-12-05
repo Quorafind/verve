@@ -27,9 +27,10 @@ use crate::{
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
+    heap::HeapObj,
     js_error, js_string,
     object::{
-        FunctionObjectBuilder, JsFunction, JsObject, ObjectInitializer,
+        FunctionObjectBuilder, JsObject, ObjectInitializer,
         internal_methods::get_prototype_from_constructor,
     },
     property::{Attribute, PropertyDescriptor},
@@ -37,7 +38,7 @@ use crate::{
     string::StaticJsStrings,
 };
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use icu_calendar::{Iso, preferences::CalendarAlgorithm};
 use icu_datetime::{
     DateTimeFormatter, DateTimeFormatterPreferences,
@@ -59,10 +60,8 @@ use icu_time::{
 use timezone_provider::provider::TimeZoneId;
 
 mod options;
-
 #[cfg(all(test, feature = "intl_bundled"))]
 mod tests;
-
 #[derive(Debug, Clone)]
 pub(crate) enum FormatTimeZone {
     UtcOffset(UtcOffset),
@@ -77,12 +76,10 @@ impl FormatTimeZone {
         }
     }
 }
-
-/// JavaScript `Intl.DateTimeFormat` object.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)] // Safety: No traceable types
+#[derive(Debug, Clone, Trace)]
+#[boa_heap(empty)] // Safety: No traceable types
 #[allow(dead_code)]
-pub(crate) struct DateTimeFormat {
+struct DateTimeFormatData {
     locale: Locale,
     calendar_algorithm: Option<CalendarAlgorithm>, // TODO: Potentially remove ?
     numbering_system: Option<NumberingSystem>,
@@ -93,8 +90,14 @@ pub(crate) struct DateTimeFormat {
     time_zone: FormatTimeZone,
     fieldset: CompositeFieldSet,
     formatter: DateTimeFormatter<CompositeFieldSet>,
-    bound_format: Option<JsFunction>,
-    resolved_options: Option<JsObject>,
+}
+
+/// JavaScript `Intl.DateTimeFormat` object.
+#[derive(Debug, Clone, Trace, JsData)]
+pub(crate) struct DateTimeFormat {
+    data: DateTimeFormatData,
+    bound_format: Option<HeapObj>,
+    resolved_options: Option<HeapObj>,
 }
 
 impl Service for DateTimeFormat {
@@ -104,13 +107,13 @@ impl Service for DateTimeFormat {
 }
 
 impl IntrinsicObject for DateTimeFormat {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         use crate::JsSymbol;
-        let get_format = BuiltInBuilder::callable(realm, Self::get_format)
+        let get_format = BuiltInBuilder::callable(realm, heap, Self::get_format)
             .name(js_string!("get format"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(
                 Self::supported_locales_of,
                 js_string!("supportedLocalesOf"),
@@ -192,7 +195,7 @@ impl BuiltInConstructor for DateTimeFormat {
             FormatDefaults::Date,
             context,
         )?;
-        let date_time_format = JsObject::from_proto_and_data(prototype, dtf);
+        let date_time_format = JsObject::from_proto_and_data_in(prototype, dtf, &mut context.heap);
 
         // 3. If the implementation supports the normative optional constructor mode of 4.3 Note 1, then
         //     a. Let this be the this value.
@@ -256,14 +259,14 @@ impl DateTimeFormat {
 
         // 4. If dtf.[[BoundFormat]] is undefined, then
         // 5. Return dtf.[[BoundFormat]].
-        if let Some(bound_format) = &dtf.data_mut().bound_format.clone() {
-            Ok(bound_format.clone().into())
+        if let Some(bound_format) = dtf.data_mut().bound_format.as_ref() {
+            Ok(bound_format.to_js_object().into())
         } else {
             // a. Let F be a new built-in function object as defined in DateTime Format Functions (11.5.4).
             let bound_format = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 NativeFunction::from_copy_closure_with_captures(
-                    |_, args, dtf, context| {
+                    |_, args, dtf: &HeapObj<Self>, context| {
                         // 1. Let dtf be F.[[DateTimeFormat]].
                         // 2. Assert: dtf is an Object and dtf has an [[InitializedDateTimeFormat]] internal slot.
                         let date = args.get_or_undefined(0);
@@ -283,15 +286,16 @@ impl DateTimeFormat {
                         // 5. Return ? FormatDateTime(dtf, x).
                         format_timestamp_with_dtf(dtf.borrow().data(), x, context)
                     },
-                    dtf_clone,
+                    HeapObj::from_js_object(dtf_clone),
                 ),
             )
             .length(1)
-            .build();
+            .build_in(&mut context.heap);
 
             // b. Set F.[[DateTimeFormat]] to dtf.
             // c. Set dtf.[[BoundFormat]] to F.
-            dtf.data_mut().bound_format = Some(bound_format.clone());
+            dtf.data_mut().bound_format =
+                Some(HeapObj::from_js_object(bound_format.clone().into()));
             Ok(bound_format.into())
         }
     }
@@ -335,8 +339,8 @@ impl DateTimeFormat {
         //       a. Set dtf to ? UnwrapDateTimeFormat(dtf).
         // 3. Perform ? RequireInternalSlot(dtf, [[InitializedDateTimeFormat]]).
         let dtf_object = unwrap_date_time_format(this, context)?;
-        if let Some(cached) = dtf_object.borrow().data().resolved_options.clone() {
-            return Ok(cached.into());
+        if let Some(cached) = dtf_object.borrow().data().resolved_options.as_ref() {
+            return Ok(cached.to_js_object().into());
         }
 
         // 4. Let options be OrdinaryObjectCreate(%Object.prototype%).
@@ -361,7 +365,7 @@ impl DateTimeFormat {
         //          ii. Perform ! CreateDataPropertyOrThrow(options, p, v).
         let result = {
             let dtf = dtf_object.borrow();
-            let dtf = dtf.data();
+            let dtf = &dtf.data().data;
 
             let mut options = ObjectInitializer::new(context);
             options.property(
@@ -456,7 +460,8 @@ impl DateTimeFormat {
         };
 
         // 6. Return options.
-        dtf_object.borrow_mut().data_mut().resolved_options = Some(result.clone());
+        dtf_object.borrow_mut().data_mut().resolved_options =
+            Some(HeapObj::from_js_object(result.clone()));
         Ok(result.into())
     }
 }
@@ -824,16 +829,18 @@ pub(crate) fn create_date_time_format(
     .map_err(|e| JsNativeError::range().with_message(format!("failed to load formatter: {e}")))?;
 
     Ok(DateTimeFormat {
-        locale: resolved_locale,
-        calendar_algorithm: intl_options.preferences.calendar_algorithm,
-        numbering_system: intl_options.preferences.numbering_system,
-        hour_cycle: intl_options.preferences.hour_cycle,
-        date_style,
-        time_style,
-        fractional_second_digits: format_options.fractional_second_digits(),
-        time_zone,
-        fieldset,
-        formatter,
+        data: DateTimeFormatData {
+            locale: resolved_locale,
+            calendar_algorithm: intl_options.preferences.calendar_algorithm,
+            numbering_system: intl_options.preferences.numbering_system,
+            hour_cycle: intl_options.preferences.hour_cycle,
+            date_style,
+            time_style,
+            fractional_second_digits: format_options.fractional_second_digits(),
+            time_zone,
+            fieldset,
+            formatter,
+        },
         bound_format: None,
         resolved_options: None,
     })
@@ -878,7 +885,7 @@ pub(crate) fn format_timestamp_with_dtf(
 
     // PartitionDateTimePattern ( dtf, x ) step 4:
     // Let timeZone be dtf.[[`TimeZone`]].
-    let time_zone = &dtf.time_zone;
+    let time_zone = &dtf.data.time_zone;
 
     // PartitionDateTimePattern ( dtf, x ) step 5:
     // Let offsetNs be GetOffsetNanosecondsFor(timeZone, epochNanoseconds).
@@ -910,7 +917,7 @@ pub(crate) fn format_timestamp_with_dtf(
         time: dt.time,
         zone: tz_info_at_time,
     };
-    let result = dtf.formatter.format(&zdt).to_string();
+    let result = dtf.data.formatter.format(&zdt).to_string();
     Ok(JsString::from(result).into())
 }
 

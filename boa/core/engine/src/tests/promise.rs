@@ -1,6 +1,6 @@
 use indoc::indoc;
 
-use crate::{TestAction, run_test_actions};
+use crate::{TestAction, js_string, run_test_actions};
 
 #[test]
 #[allow(clippy::redundant_closure_for_method_calls)]
@@ -36,5 +36,33 @@ fn issue_2658() {
         TestAction::assert_eq("result1.value", 5),
         TestAction::assert("!result2.done"),
         TestAction::assert_eq("result2.value", 5),
+    ]);
+}
+
+#[test]
+fn a_throw_unwinds_to_the_handler_around_the_call() {
+    run_test_actions([
+        TestAction::run(indoc! {
+            r#"
+                var out = [];
+                function check() { throw new Error('boom'); }
+                // The call is the last instruction of the async function's body.
+                (async () => { check(); })()
+                    .then(() => out.push('resolved'), e => out.push('rejected ' + e.message));
+                (async () => { await null; check(); })()
+                    .then(() => out.push('resolved after await'), () => out.push('rejected after await'));
+                // A try that starts right after the call does not catch what the call threw.
+                function later() {
+                    check();
+                    try { return 'not thrown'; } catch (e) { return 'caught by the later try'; }
+                }
+                try { out.push(later()); } catch (e) { out.push('caught outside'); }
+            "#
+        }),
+        TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
+        TestAction::assert_eq(
+            "out.join('|')",
+            js_string!("caught outside|rejected boom|rejected after await"),
+        ),
     ]);
 }

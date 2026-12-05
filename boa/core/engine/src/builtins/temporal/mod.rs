@@ -82,8 +82,8 @@ impl BuiltInObject for Temporal {
 }
 
 impl IntrinsicObject for Temporal {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .static_property(
                 JsSymbol::to_string_tag(),
                 Self::NAME,

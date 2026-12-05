@@ -2,25 +2,35 @@
 //! objects alive with, and may make WebIDL legacy platform objects (a document, a `<form>`, a
 //! `<select>`).
 
-use boa_engine::{Finalize, JsObject, Trace, object::LegacyPlatformObject};
+use boa_engine::heap::{Heap, HeapObj};
+use boa_engine::{JsObject, object::LegacyPlatformObject};
+use boa_heap::Trace;
 
 use super::{Kind, TargetData};
 
-/// A new target on `prototype` that a host knows by `id` — a node of its document. See
-/// [`host_id`] and [`hold`].
-pub fn host_target(prototype: JsObject, id: u64) -> JsObject {
-    JsObject::from_proto_and_data(prototype, host_data(id, None))
+/// A new target on `prototype` that a host knows by `id` — a node of its document — allocated in
+/// `heap`. See [`host_id`] and [`hold`].
+pub fn host_target_in(prototype: JsObject, id: u64, heap: &mut Heap) -> JsObject {
+    let data = host_data(id, None, heap);
+    JsObject::from_proto_and_data_in(prototype, data, heap)
 }
 
-/// [`host_target`] for a node that has an object in another world already: `sibling`, which the
-/// new one shares its listeners with, as every world's objects for a node hear the same events.
-pub fn host_target_beside(prototype: JsObject, id: u64, sibling: &JsObject) -> JsObject {
-    JsObject::from_proto_and_data(prototype, host_data(id, Some(sibling)))
+/// [`host_target_in`] for a node that has an object in another world already: `sibling`, which
+/// the new one shares its listeners with, as every world's objects for a node hear the same
+/// events.
+pub fn host_target_beside_in(
+    prototype: JsObject,
+    id: u64,
+    sibling: &JsObject,
+    heap: &mut Heap,
+) -> JsObject {
+    let data = host_data(id, Some(sibling), heap);
+    JsObject::from_proto_and_data_in(prototype, data, heap)
 }
 
 /// A host target's data: its own listeners, or those of `sibling`, its node's object in another
 /// world.
-fn host_data(id: u64, sibling: Option<&JsObject>) -> TargetData {
+fn host_data(id: u64, sibling: Option<&JsObject>, heap: &mut Heap) -> TargetData {
     let kind = Kind::Host {
         id,
         held: Vec::new(),
@@ -28,7 +38,7 @@ fn host_data(id: u64, sibling: Option<&JsObject>) -> TargetData {
     };
     match sibling.and_then(|sibling| sibling.downcast_ref::<TargetData>()) {
         Some(sibling) => sibling.sharing(kind),
-        None => TargetData::new(kind),
+        None => TargetData::new(kind, heap),
     }
 }
 
@@ -42,8 +52,12 @@ pub fn host_id(object: &JsObject) -> Option<u64> {
 }
 
 /// Changes what a host target keeps alive with it. Does nothing for any other object.
-pub fn hold(object: &JsObject, f: impl FnOnce(&mut Vec<JsObject>)) {
-    if let Some(data) = object.downcast_ref::<TargetData>()
+///
+/// `f` gets the list itself, not rooted copies of it: a node with many children calls this once
+/// for each, and copying the list each time would make that quadratic.
+pub fn hold(object: &JsObject, f: impl FnOnce(&mut Vec<HeapObj>)) {
+    // `downcast_mut` records the write for the generational collector.
+    if let Some(data) = object.downcast_mut::<TargetData>()
         && let Kind::Host { held, .. } = &mut *data.kind.borrow_mut()
     {
         f(held);
@@ -53,20 +67,22 @@ pub fn hold(object: &JsObject, f: impl FnOnce(&mut Vec<JsObject>)) {
 /// [`host_target`] (or [`host_target_beside`], given a `sibling`) for a node whose object is a
 /// WebIDL legacy platform object: a document, a `<form>`, a `<select>`, whose indexed and named
 /// properties `H` gives.
-pub fn legacy_host_target<H: LegacyPlatformObject>(
+pub fn legacy_host_target_in<H: LegacyPlatformObject>(
     prototype: JsObject,
     id: u64,
     sibling: Option<&JsObject>,
+    heap: &mut Heap,
 ) -> JsObject {
-    JsObject::from_proto_and_data_legacy_platform::<H, _, _>(prototype, host_data(id, sibling))
+    let data = host_data(id, sibling, heap);
+    JsObject::from_proto_and_data_legacy_platform_in::<H, _, _>(prototype, data, heap)
 }
 
 /// An object a host target keeps for one of its `[SameObject]` attributes.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Kept {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     key: &'static str,
-    object: JsObject,
+    object: HeapObj,
 }
 
 /// The object the host target `object` keeps for `key`, if it keeps one: what a `[SameObject]`
@@ -78,7 +94,7 @@ pub fn kept(object: &JsObject, key: &'static str) -> Option<JsObject> {
         Kind::Host { kept, .. } => kept
             .iter()
             .find(|kept| kept.key == key)
-            .map(|kept| kept.object.clone()),
+            .map(|kept| kept.object.to_js_object()),
         _ => None,
     }
 }
@@ -86,10 +102,14 @@ pub fn kept(object: &JsObject, key: &'static str) -> Option<JsObject> {
 /// Keeps `value` with the host target `object` as what it answers for `key`: see [`kept`]. Does
 /// nothing for any other object.
 pub fn keep(object: &JsObject, key: &'static str, value: JsObject) {
-    if let Some(data) = object.downcast_ref::<TargetData>()
+    // `downcast_mut` records the write for the generational collector.
+    if let Some(data) = object.downcast_mut::<TargetData>()
         && let Kind::Host { kept, .. } = &mut *data.kind.borrow_mut()
     {
         kept.retain(|kept| kept.key != key);
-        kept.push(Kept { key, object: value });
+        kept.push(Kept {
+            key,
+            object: HeapObj::from(value),
+        });
     }
 }

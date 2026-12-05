@@ -1,0 +1,980 @@
+//! End-to-end host execution tests for `boa_mir::lower` compiled machine code.
+//!
+//! Maps `CompiledFunction::code` into executable pages via `region` and invokes the
+//! compiled C-ABI entry points against a real `JitContext` and runtime dispatch table.
+
+#![allow(clippy::unwrap_used, unused_crate_dependencies)]
+
+use std::cell::Cell;
+use std::ptr;
+
+use boa_jit_abi::{Bump, CANONICAL_NAN, JitContext, RawValue, RuntimeFn, Status};
+use boa_mir::lower::{LowerOptions, LowerOutput, lower_and_compile};
+use boa_mir::pass::run_default_pipeline_checked;
+use boa_mir::{
+    ConstVal, DeoptReason, FieldKind, FrameState, FsValue, Func, FuncBuilder, FunctionRef, HeapRef,
+    IntCmp, IntrinsicOp, OnOverflow, Op, Repr, Terminator, TypeSet, TypedArrayKind,
+};
+
+type JitEntryFn = extern "C" fn(*mut JitContext, *const u64, *mut u64) -> u32;
+
+struct ExecCode {
+    _alloc: region::Allocation,
+    ptr: *const u8,
+}
+
+impl ExecCode {
+    fn from_bytes(code: &[u8]) -> Self {
+        assert!(!code.is_empty(), "compiled machine code must not be empty");
+        let mut alloc =
+            region::alloc(code.len(), region::Protection::READ_WRITE).expect("allocate RW pages");
+        let dst = alloc.as_mut_ptr::<u8>();
+        // SAFETY: `alloc` is newly allocated, writable, and at least `code.len()` bytes long.
+        unsafe { ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len()) };
+        // SAFETY: `alloc` exclusively owns this page range and no code is executing in it yet.
+        unsafe {
+            region::protect(
+                dst.cast_const(),
+                alloc.len(),
+                region::Protection::READ_EXECUTE,
+            )
+        }
+        .expect("protect RX pages");
+        Self {
+            ptr: dst.cast_const(),
+            _alloc: alloc,
+        }
+    }
+
+    fn call(&self, jcx: &mut JitContext, args: &[u64]) -> (u32, u64) {
+        let mut out_ret = 0u64;
+        // SAFETY: `self.ptr` points to executable machine code compiled by `boa_mir::lower`
+        // with signature `extern "C" fn(*mut JitContext, *const u64, *mut u64) -> u32`.
+        let entry: JitEntryFn = unsafe { std::mem::transmute(self.ptr) };
+        let status = entry(
+            ptr::from_mut(jcx),
+            args.as_ptr(),
+            ptr::from_mut(&mut out_ret),
+        );
+        (status, out_ret)
+    }
+}
+
+thread_local! {
+    static DEOPT_CALLS: Cell<u32> = const { Cell::new(0) };
+    static LAST_DEOPT_ID: Cell<u32> = const { Cell::new(u32::MAX) };
+    static ALLOC_SLOW_CALLS: Cell<u32> = const { Cell::new(0) };
+    static LAST_ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
+    static ALLOC_SLOW_RESULT: Cell<u64> = const { Cell::new(0) };
+    static ADD_MODE: Cell<u8> = const { Cell::new(0) };
+}
+
+fn reset_tls() {
+    DEOPT_CALLS.with(|c| c.set(0));
+    LAST_DEOPT_ID.with(|c| c.set(u32::MAX));
+    ALLOC_SLOW_CALLS.with(|c| c.set(0));
+    LAST_ALLOC_BYTES.with(|c| c.set(0));
+    ALLOC_SLOW_RESULT.with(|c| c.set(0));
+    ADD_MODE.with(|c| c.set(0));
+}
+
+extern "C" fn rt_deoptimize(_jcx: *mut JitContext, deopt_id: u32) {
+    DEOPT_CALLS.with(|c| c.set(c.get() + 1));
+    LAST_DEOPT_ID.with(|c| c.set(deopt_id));
+}
+
+extern "C" fn rt_alloc_slow(_jcx: *mut JitContext, bytes: u64) -> u64 {
+    ALLOC_SLOW_CALLS.with(|c| c.set(c.get() + 1));
+    LAST_ALLOC_BYTES.with(|c| c.set(bytes));
+    ALLOC_SLOW_RESULT.with(Cell::get)
+}
+
+extern "C" fn rt_add_generic(jcx: *mut JitContext, lhs: u64, rhs: u64) -> u64 {
+    let mode = ADD_MODE.with(Cell::get);
+    if mode == 1 {
+        // SAFETY: `jcx` is a valid mutable pointer passed from the test harness.
+        unsafe { (*jcx).pending_exception = 1 };
+        return RawValue::UNDEFINED.to_bits();
+    }
+    if mode == 2 {
+        // SAFETY: `jcx` is valid and `code_invalidated` points to the test's `u8` flag.
+        let inv_ptr = unsafe { (*jcx).code_invalidated } as *mut u8;
+        if !inv_ptr.is_null() {
+            // SAFETY: `inv_ptr` points to a live mutable `u8` owned by the test.
+            unsafe { *inv_ptr = 1 };
+        }
+    }
+    let a = RawValue::from_bits(lhs).as_i32().unwrap_or(0);
+    let b = RawValue::from_bits(rhs).as_i32().unwrap_or(0);
+    RawValue::from_i32(a.wrapping_add(b)).to_bits()
+}
+
+fn make_runtime_table() -> [*const u8; RuntimeFn::COUNT] {
+    let mut table = [ptr::null::<u8>(); RuntimeFn::COUNT];
+    table[RuntimeFn::Deoptimize.index()] = rt_deoptimize as *const u8;
+    table[RuntimeFn::AllocSlow.index()] = rt_alloc_slow as *const u8;
+    table[RuntimeFn::AddGeneric.index()] = rt_add_generic as *const u8;
+    table
+}
+
+fn empty_fs(offset: u32) -> FrameState {
+    FrameState {
+        function: FunctionRef::new(0),
+        bytecode_offset: offset,
+        outer: None,
+        this: FsValue::Undefined,
+        args: Vec::new(),
+        registers: Vec::new(),
+        context: FsValue::Undefined,
+        after_call: None,
+    }
+}
+
+fn build_checked_loop_sum() -> LowerOutput {
+    let mut b = FuncBuilder::new();
+    let header = b.create_block();
+    let body = b.create_block();
+    let exit = b.create_block();
+
+    let p_n = b.emit_val(Op::Param(0), None);
+    let p_step = b.emit_val(Op::Param(1), None);
+    let fs_entry = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(p_n), FsValue::Value(p_step)],
+        ..empty_fs(0)
+    });
+    b.emit_void(Op::GuardInt32(p_n), Some(fs_entry));
+    b.emit_void(Op::GuardInt32(p_step), Some(fs_entry));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let step = b.emit_val(Op::UnboxInt32(p_step), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    b.terminate(Terminator::Jump {
+        target: header,
+        args: vec![zero, zero],
+    });
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let sum = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, i, n), None);
+    b.terminate(Terminator::Branch {
+        cond,
+        then_target: body,
+        then_args: vec![],
+        else_target: exit,
+        else_args: vec![],
+    });
+
+    b.switch_to_block(body);
+    let fs_loop = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(i), FsValue::Value(sum), FsValue::Value(step)],
+        ..empty_fs(16)
+    });
+    let next_sum = b.emit_val(Op::AddI32(sum, step, OnOverflow::Deopt), Some(fs_loop));
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Wrap), None);
+    b.terminate(Terminator::Jump {
+        target: header,
+        args: vec![next_i, next_sum],
+    });
+
+    b.switch_to_block(exit);
+    let boxed = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(boxed));
+
+    lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile loop sum")
+}
+
+#[test]
+fn exec_checked_int32_loop_sum_and_overflow_deopt() {
+    reset_tls();
+    let out = build_checked_loop_sum();
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+    let table = make_runtime_table();
+    let mut deopt_buf = [0u64; 8];
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        deopt_buf: deopt_buf.as_mut_ptr() as usize,
+        ..JitContext::default()
+    };
+
+    // Normal completion: 10 * 5 = 50.
+    let args_ok = [
+        RawValue::from_i32(10).to_bits(),
+        RawValue::from_i32(5).to_bits(),
+    ];
+    let (status, ret) = exec.call(&mut jcx, &args_ok);
+    assert_eq!(status, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ret).as_i32(), Some(50));
+    assert_eq!(DEOPT_CALLS.with(Cell::get), 0);
+
+    // Overflow on iteration 2: 0 -> 1e9 -> 2e9 -> 3e9 (overflow!).
+    let args_ov = [
+        RawValue::from_i32(5).to_bits(),
+        RawValue::from_i32(1_000_000_000).to_bits(),
+    ];
+    let (status, _) = exec.call(&mut jcx, &args_ov);
+    assert_eq!(status, Status::Deopt as u32);
+    assert_eq!(DEOPT_CALLS.with(Cell::get), 1);
+    let deopt_id = LAST_DEOPT_ID.with(Cell::get);
+    let layout = &out.deopt_layouts[deopt_id as usize];
+    assert_eq!(layout.reason, DeoptReason::Overflow);
+    assert_eq!(
+        layout.value_reprs,
+        vec![Repr::Int32, Repr::Int32, Repr::Int32]
+    );
+    assert_eq!(deopt_buf[0].cast_signed(), 2);
+    assert_eq!(deopt_buf[1].cast_signed(), 2_000_000_000);
+    assert_eq!(deopt_buf[2].cast_signed(), 1_000_000_000);
+
+    // Type mismatch on entry guard when passing `undefined`.
+    let args_bad = [
+        RawValue::UNDEFINED.to_bits(),
+        RawValue::from_i32(1).to_bits(),
+    ];
+    let (status, _) = exec.call(&mut jcx, &args_bad);
+    assert_eq!(status, Status::Deopt as u32);
+    let guard_layout = &out.deopt_layouts[LAST_DEOPT_ID.with(Cell::get) as usize];
+    assert_eq!(guard_layout.reason, DeoptReason::TypeMismatch);
+}
+
+#[test]
+fn exec_f64_arithmetic_intrinsics_and_boxing_roundtrip() {
+    reset_tls();
+    let mut b = FuncBuilder::new();
+    let p0 = b.emit_val(Op::Param(0), None);
+    let p1 = b.emit_val(Op::Param(1), None);
+    let fs = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(p0), FsValue::Value(p1)],
+        ..empty_fs(0)
+    });
+    b.emit_void(Op::GuardNumber(p0), Some(fs));
+    b.emit_void(Op::GuardNumber(p1), Some(fs));
+    let fa = b.emit_val(Op::UnboxFloat64(p0), None);
+    let fb = b.emit_val(Op::UnboxFloat64(p1), None);
+    let abs_a = b.emit_val(Op::Intrinsic(IntrinsicOp::MathAbsF64(fa)), None);
+    let root = b.emit_val(Op::Intrinsic(IntrinsicOp::MathSqrtF64(abs_a)), None);
+    let flr = b.emit_val(Op::Intrinsic(IntrinsicOp::MathFloorF64(fb)), None);
+    let two = b.emit_val(Op::Const(ConstVal::Float64(2.0f64.to_bits())), None);
+    let prod = b.emit_val(Op::MulF64(root, flr), None);
+    let half = b.emit_val(Op::DivF64(fb, two), None);
+    let sum = b.emit_val(Op::AddF64(prod, half), None);
+    let boxed = b.emit_val(Op::BoxFloat64(sum), None);
+    b.terminate(Terminator::Return(boxed));
+
+    let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile f64");
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+    let table = make_runtime_table();
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        ..JitContext::default()
+    };
+
+    // (-9.0, 4.5) -> sqrt(9) * floor(4.5) + 4.5 / 2 = 3 * 4 + 2.25 = 14.25.
+    let args = [
+        RawValue::from_f64(-9.0).to_bits(),
+        RawValue::from_f64(4.5).to_bits(),
+    ];
+    let (status, ret) = exec.call(&mut jcx, &args);
+    assert_eq!(status, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ret).as_f64(), Some(14.25));
+
+    // Mixed Int32 + Float64: (-16, 2.5) -> 4 * 2 + 1.25 = 9.25.
+    let mixed = [
+        RawValue::from_i32(-16).to_bits(),
+        RawValue::from_f64(2.5).to_bits(),
+    ];
+    let (status, ret) = exec.call(&mut jcx, &mixed);
+    assert_eq!(status, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ret).as_f64(), Some(9.25));
+
+    // NaN canonicalization on BoxFloat64.
+    let nan_args = [
+        RawValue::from_f64(f64::NAN).to_bits(),
+        RawValue::from_f64(1.0).to_bits(),
+    ];
+    let (status, ret) = exec.call(&mut jcx, &nan_args);
+    assert_eq!(status, Status::Ok as u32);
+    assert_eq!(ret, CANONICAL_NAN);
+
+    // Non-numeric boolean triggers GuardNumber deopt.
+    let bad = [
+        RawValue::from_bool(true).to_bits(),
+        RawValue::from_f64(1.0).to_bits(),
+    ];
+    let (status, _) = exec.call(&mut jcx, &bad);
+    assert_eq!(status, Status::Deopt as u32);
+}
+
+#[test]
+fn exec_const_pool_heap_ref_loading() {
+    reset_tls();
+    let mut b = FuncBuilder::new();
+    let then_bb = b.create_block();
+    let else_bb = b.create_block();
+    let p0 = b.emit_val(Op::Param(0), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Raw(RawValue::from_i32(0))), None);
+    let is_zero = b.emit_val(Op::CmpTaggedIdentity(p0, zero), None);
+    b.terminate(Terminator::Branch {
+        cond: is_zero,
+        then_target: then_bb,
+        then_args: vec![],
+        else_target: else_bb,
+        else_args: vec![],
+    });
+
+    b.switch_to_block(then_bb);
+    let h0 = b.emit_val(Op::Const(ConstVal::Heap(HeapRef::new(10))), None);
+    b.terminate(Terminator::Return(h0));
+
+    b.switch_to_block(else_bb);
+    let h1 = b.emit_val(Op::Const(ConstVal::Heap(HeapRef::new(20))), None);
+    b.terminate(Terminator::Return(h1));
+
+    let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile const pool");
+    assert_eq!(
+        out.compiled.constants,
+        vec![HeapRef::new(10), HeapRef::new(20)]
+    );
+
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+    let val0 = RawValue::from_object_addr(0x0000_0010_0000).unwrap();
+    let val1 = RawValue::from_string_addr(0x0000_0020_0000).unwrap();
+    let const_pool = [val0.to_bits(), val1.to_bits()];
+    let mut jcx = JitContext {
+        const_pool: const_pool.as_ptr() as usize,
+        ..JitContext::default()
+    };
+
+    let (s0, r0) = exec.call(&mut jcx, &[RawValue::from_i32(0).to_bits()]);
+    assert_eq!(s0, Status::Ok as u32);
+    assert_eq!(r0, val0.to_bits());
+
+    let (s1, r1) = exec.call(&mut jcx, &[RawValue::from_i32(1).to_bits()]);
+    assert_eq!(s1, Status::Ok as u32);
+    assert_eq!(r1, val1.to_bits());
+}
+
+#[test]
+fn exec_inline_allocate_fast_and_slow_path() {
+    reset_tls();
+    let mut b = FuncBuilder::new();
+    let p0 = b.emit_val(Op::Param(0), None);
+    let fs = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(p0)],
+        ..empty_fs(0)
+    });
+    let obj = b.emit_val(Op::Allocate(HeapRef::new(0), 4), Some(fs));
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 8, p0, false), None);
+    b.terminate(Terminator::Return(obj));
+
+    let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile allocate");
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+    let table = make_runtime_table();
+
+    let mut bump_mem = [0u64; 8];
+    let mut slow_mem = [0u64; 4];
+    let slow_obj = RawValue::from_object_addr(slow_mem.as_mut_ptr() as usize).unwrap();
+    ALLOC_SLOW_RESULT.with(|c| c.set(slow_obj.to_bits()));
+
+    let shape_word = 0x0000_1234_5678_9AB0u64;
+    let const_pool = [shape_word];
+    let bump_start = bump_mem.as_mut_ptr() as usize;
+    let mut jcx = JitContext {
+        bump: Bump {
+            cursor: bump_start,
+            limit: bump_start + 64,
+        },
+        runtime_table: table.as_ptr() as usize,
+        const_pool: const_pool.as_ptr() as usize,
+        ..JitContext::default()
+    };
+
+    // First fast allocation (32 bytes).
+    let payload1 = RawValue::from_i32(111).to_bits();
+    let (s1, r1) = exec.call(&mut jcx, &[payload1]);
+    assert_eq!(s1, Status::Ok as u32);
+    assert_eq!(
+        r1,
+        RawValue::from_object_addr(bump_start).unwrap().to_bits()
+    );
+    assert_eq!(jcx.bump.cursor, bump_start + 32);
+    assert_eq!(bump_mem[0], shape_word);
+    assert_eq!(bump_mem[1], payload1);
+    assert_eq!(ALLOC_SLOW_CALLS.with(Cell::get), 0);
+
+    // Second fast allocation (32 bytes, fills bump window exactly).
+    let payload2 = RawValue::from_i32(222).to_bits();
+    let (s2, r2) = exec.call(&mut jcx, &[payload2]);
+    assert_eq!(s2, Status::Ok as u32);
+    assert_eq!(
+        r2,
+        RawValue::from_object_addr(bump_start + 32)
+            .unwrap()
+            .to_bits()
+    );
+    assert_eq!(jcx.bump.cursor, bump_start + 64);
+    assert_eq!(bump_mem[4], shape_word);
+    assert_eq!(bump_mem[5], payload2);
+    assert_eq!(ALLOC_SLOW_CALLS.with(Cell::get), 0);
+
+    // Third allocation overflows bump window and invokes RuntimeFn::AllocSlow.
+    let payload3 = RawValue::from_i32(333).to_bits();
+    let (s3, r3) = exec.call(&mut jcx, &[payload3]);
+    assert_eq!(s3, Status::Ok as u32);
+    assert_eq!(r3, slow_obj.to_bits());
+    assert_eq!(ALLOC_SLOW_CALLS.with(Cell::get), 1);
+    assert_eq!(LAST_ALLOC_BYTES.with(Cell::get), 32);
+    assert_eq!(slow_mem[1], payload3);
+}
+
+#[test]
+fn exec_call_runtime_stack_map_exception_and_invalidation() {
+    reset_tls();
+    let mut builder = FuncBuilder::new();
+    let lhs = builder.emit_val(Op::Param(0), None);
+    let rhs = builder.emit_val(Op::Param(1), None);
+    let fs = builder.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(lhs), FsValue::Value(rhs)],
+        ..empty_fs(24)
+    });
+    let res = builder.emit_val(
+        Op::CallRuntime(RuntimeFn::AddGeneric, vec![lhs, rhs]),
+        Some(fs),
+    );
+    // Keep `lhs` live across the call so it must occupy a user stack map slot.
+    builder.emit_void(Op::GuardInt32(lhs), Some(fs));
+    builder.emit_void(Op::GuardInt32(res), Some(fs));
+    let lhs_i32 = builder.emit_val(Op::UnboxInt32(lhs), None);
+    let res_i32 = builder.emit_val(Op::UnboxInt32(res), None);
+    let total = builder.emit_val(Op::AddI32(lhs_i32, res_i32, OnOverflow::Wrap), None);
+    let boxed = builder.emit_val(Op::BoxInt32(total), None);
+    builder.terminate(Terminator::Return(boxed));
+
+    let out = lower_and_compile(&builder.finish(), &LowerOptions::default())
+        .expect("compile runtime call");
+    assert!(
+        out.compiled
+            .safepoints
+            .iter()
+            .any(|(_, offsets, _)| !offsets.is_empty()),
+        "expected non-empty user stack map for live tagged param across CallRuntime"
+    );
+
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+    let table = make_runtime_table();
+    let mut deopt_buf = [0u64; 4];
+    let mut invalidated = 0u8;
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        deopt_buf: deopt_buf.as_mut_ptr() as usize,
+        code_invalidated: ptr::from_mut(&mut invalidated) as usize,
+        ..JitContext::default()
+    };
+    let args = [
+        RawValue::from_i32(10).to_bits(),
+        RawValue::from_i32(7).to_bits(),
+    ];
+
+    // 1. Normal call: a + (a + c) = 10 + 17 = 27.
+    ADD_MODE.with(|m| m.set(0));
+    let (s_ok, r_ok) = exec.call(&mut jcx, &args);
+    assert_eq!(s_ok, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(r_ok).as_i32(), Some(27));
+
+    // 2. Pending exception flag raised during runtime call.
+    ADD_MODE.with(|m| m.set(1));
+    let (s_exc, _) = exec.call(&mut jcx, &args);
+    assert_eq!(s_exc, Status::Exception as u32);
+    jcx.pending_exception = 0;
+
+    // 3. Code invalidation flag raised during runtime call triggers lazy deopt.
+    ADD_MODE.with(|m| m.set(2));
+    let (s_inv, _) = exec.call(&mut jcx, &args);
+    assert_eq!(s_inv, Status::Deopt as u32);
+    assert_eq!(DEOPT_CALLS.with(Cell::get), 1);
+    let layout = &out.deopt_layouts[LAST_DEOPT_ID.with(Cell::get) as usize];
+    assert_eq!(layout.reason, DeoptReason::Invalidated);
+    assert_eq!(layout.value_reprs, vec![Repr::Tagged, Repr::Tagged]);
+    assert_eq!(deopt_buf[0], args[0]);
+    assert_eq!(deopt_buf[1], args[1]);
+}
+
+fn count_mir_ops(func: &Func, pred: impl Fn(&Op) -> bool) -> usize {
+    func.blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| pred(&func.insts[iid].op))
+        .count()
+}
+
+fn compile_pair(func: &Func) -> (LowerOutput, LowerOutput, Func) {
+    let opts = LowerOptions::default();
+    let unopt = lower_and_compile(func, &opts).expect("compile unoptimized MIR");
+    let mut opt_func = func.clone();
+    run_default_pipeline_checked(&mut opt_func).expect("optimize MIR");
+    let opt = lower_and_compile(&opt_func, &opts).expect("compile optimized MIR");
+    (unopt, opt, opt_func)
+}
+
+fn build_licm_loop_func() -> Func {
+    let mut b = FuncBuilder::new();
+    let (header, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+    let (obj, p_n) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+    );
+    let fs_entry = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(obj), FsValue::Value(p_n)],
+        ..empty_fs(0)
+    });
+    b.emit_void(Op::GuardInt32(p_n), Some(fs_entry));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let three = b.emit_val(Op::Const(ConstVal::Int32(3)), None);
+    b.terminate(Terminator::Jump {
+        target: header,
+        args: vec![zero, zero],
+    });
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let sum = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, i, n), None);
+    b.terminate(Terminator::Branch {
+        cond,
+        then_target: body,
+        then_args: vec![],
+        else_target: exit,
+        else_args: vec![],
+    });
+
+    b.switch_to_block(body);
+    let fs_loop = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(i), FsValue::Value(sum)],
+        ..empty_fs(16)
+    });
+    b.emit_void(Op::GuardShape(obj, HeapRef::new(0)), Some(fs_loop));
+    let field = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 8, Repr::Tagged), None);
+    b.emit_void(Op::GuardInt32(field), Some(fs_loop));
+    let f_i32 = b.emit_val(Op::UnboxInt32(field), None);
+    let scaled = b.emit_val(Op::MulI32(f_i32, three, OnOverflow::Wrap), None);
+    let next_sum = b.emit_val(Op::AddI32(sum, scaled, OnOverflow::Wrap), None);
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Wrap), None);
+    b.terminate(Terminator::Jump {
+        target: header,
+        args: vec![next_i, next_sum],
+    });
+
+    b.switch_to_block(exit);
+    let out = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(out));
+    b.finish()
+}
+
+#[test]
+fn exec_opt_equiv_licm_loop_hoisting_and_shape_deopt() {
+    reset_tls();
+    let func = build_licm_loop_func();
+    let (unopt, opt, opt_func) = compile_pair(&func);
+    // GuardShape, LoadField, and MulI32 must be hoisted into entry block.
+    let entry_insts = &opt_func.blocks[opt_func.entry].insts;
+    assert!(
+        entry_insts
+            .iter()
+            .any(|&i| matches!(opt_func.insts[i].op, Op::GuardShape(_, _)))
+    );
+    assert!(
+        entry_insts
+            .iter()
+            .any(|&i| matches!(opt_func.insts[i].op, Op::LoadField(_, _, 8, _)))
+    );
+    assert!(
+        entry_insts
+            .iter()
+            .any(|&i| matches!(opt_func.insts[i].op, Op::MulI32(_, _, _)))
+    );
+
+    let (ex_u, ex_o) = (
+        ExecCode::from_bytes(&unopt.compiled.code),
+        ExecCode::from_bytes(&opt.compiled.code),
+    );
+    let table = make_runtime_table();
+    let shape_ok = 0x0000_2222_3333_4440u64;
+    let const_pool = [shape_ok];
+    let mut obj_ok = [shape_ok, RawValue::from_i32(7).to_bits(), 0, 0];
+    let mut obj_bad = [
+        0x0000_9999_8888_7770u64,
+        RawValue::from_i32(7).to_bits(),
+        0,
+        0,
+    ];
+    let ok_val = RawValue::from_object_addr(obj_ok.as_mut_ptr() as usize).unwrap();
+    let bad_val = RawValue::from_object_addr(obj_bad.as_mut_ptr() as usize).unwrap();
+
+    let mut deopt_buf = [0u64; 8];
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        const_pool: const_pool.as_ptr() as usize,
+        deopt_buf: deopt_buf.as_mut_ptr() as usize,
+        ..JitContext::default()
+    };
+
+    let args_ok = [ok_val.to_bits(), RawValue::from_i32(10).to_bits()];
+    let (su, ru) = ex_u.call(&mut jcx, &args_ok);
+    let (so, ro) = ex_o.call(&mut jcx, &args_ok);
+    assert_eq!((su, ru), (so, ro));
+    assert_eq!(so, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ro).as_i32(), Some(210));
+
+    let args_bad = [bad_val.to_bits(), RawValue::from_i32(5).to_bits()];
+    let (unopt_deopt_status, _) = ex_u.call(&mut jcx, &args_bad);
+    let reason_u = unopt.deopt_layouts[LAST_DEOPT_ID.with(Cell::get) as usize].reason;
+    let (opt_deopt_status, _) = ex_o.call(&mut jcx, &args_bad);
+    let reason_o = opt.deopt_layouts[LAST_DEOPT_ID.with(Cell::get) as usize].reason;
+    assert_eq!(unopt_deopt_status, Status::Deopt as u32);
+    assert_eq!(opt_deopt_status, Status::Deopt as u32);
+    assert_eq!(reason_u, DeoptReason::ShapeMismatch);
+    assert_eq!(reason_o, DeoptReason::ShapeMismatch);
+}
+
+#[repr(C, align(8))]
+struct FakeArrayHeader {
+    _header_words: [u64; 4],
+    length: u32,
+    _pad: u32,
+}
+
+#[repr(C, align(8))]
+struct AlignedI32Buf([i32; 8]);
+
+fn build_range_sum_func() -> Func {
+    let mut b = FuncBuilder::new();
+    let (header, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+    let (arr, elems) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+    );
+    let len = b.emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    b.terminate(Terminator::Jump {
+        target: header,
+        args: vec![zero, zero],
+    });
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let sum = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, i, len), None);
+    b.terminate(Terminator::Branch {
+        cond,
+        then_target: body,
+        then_args: vec![],
+        else_target: exit,
+        else_args: vec![],
+    });
+
+    b.switch_to_block(body);
+    let fs_loop = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(i), FsValue::Value(sum)],
+        ..empty_fs(20)
+    });
+    b.emit_void(Op::GuardBounds(i, len), Some(fs_loop));
+    let elem = b.emit_val(Op::LoadTypedElement(elems, i, TypedArrayKind::Int32), None);
+    let next_sum = b.emit_val(Op::AddI32(sum, elem, OnOverflow::Wrap), None);
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Deopt), Some(fs_loop));
+    b.terminate(Terminator::Jump {
+        target: header,
+        args: vec![next_i, next_sum],
+    });
+
+    b.switch_to_block(exit);
+    let out = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(out));
+    b.finish()
+}
+
+#[test]
+fn exec_opt_equiv_range_eliminates_bounds_and_overflow_checks() {
+    reset_tls();
+    let func = build_range_sum_func();
+    let (unopt, opt, opt_func) = compile_pair(&func);
+    assert_eq!(
+        count_mir_ops(&opt_func, |op| matches!(op, Op::GuardBounds(_, _))),
+        0
+    );
+    assert_eq!(
+        count_mir_ops(&opt_func, |op| matches!(
+            op,
+            Op::AddI32(_, _, OnOverflow::Deopt)
+        )),
+        0
+    );
+
+    let (ex_u, ex_o) = (
+        ExecCode::from_bytes(&unopt.compiled.code),
+        ExecCode::from_bytes(&opt.compiled.code),
+    );
+    let table = make_runtime_table();
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        ..JitContext::default()
+    };
+    let mut elems = AlignedI32Buf([1, 2, 3, 4, 5, 6, 7, 8]);
+    let elems_val = RawValue::from_object_addr(ptr::from_mut(&mut elems) as usize).unwrap();
+
+    for len in [8u32, 3, 0] {
+        let mut arr = FakeArrayHeader {
+            _header_words: [0; 4],
+            length: len,
+            _pad: 0,
+        };
+        let arr_val = RawValue::from_object_addr(ptr::from_mut(&mut arr) as usize).unwrap();
+        let args = [arr_val.to_bits(), elems_val.to_bits()];
+        let (su, ru) = ex_u.call(&mut jcx, &args);
+        let (so, ro) = ex_o.call(&mut jcx, &args);
+        assert_eq!((su, ru), (so, ro));
+        assert_eq!(so, Status::Ok as u32);
+        let expected = i32::try_from((len * (len + 1)) / 2).unwrap();
+        assert_eq!(RawValue::from_bits(ro).as_i32(), Some(expected));
+    }
+    assert_eq!(DEOPT_CALLS.with(Cell::get), 0);
+}
+
+fn build_sra_point_func() -> Func {
+    let mut b = FuncBuilder::new();
+    let (p0, p1) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+    );
+    let fs_entry = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(p0), FsValue::Value(p1)],
+        ..empty_fs(0)
+    });
+    b.emit_void(Op::GuardInt32(p0), Some(fs_entry));
+    b.emit_void(Op::GuardInt32(p1), Some(fs_entry));
+
+    let obj = b.emit_val(Op::Allocate(HeapRef::new(0), 4), Some(fs_entry));
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 8, p0, false), None);
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 16, p1, false), None);
+    let fs_obj = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(obj)],
+        ..empty_fs(12)
+    });
+    b.emit_void(Op::GuardShape(obj, HeapRef::new(0)), Some(fs_obj));
+    let lx = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 8, Repr::Tagged), None);
+    let ly = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 16, Repr::Tagged), None);
+    let x = b.emit_val(Op::UnboxInt32(lx), None);
+    let y = b.emit_val(Op::UnboxInt32(ly), None);
+    let sum = b.emit_val(Op::AddI32(x, y, OnOverflow::Deopt), Some(fs_obj));
+    let out = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(out));
+    b.finish()
+}
+
+#[test]
+fn exec_opt_equiv_escape_sra_eliminates_allocation_and_materializes_deopt() {
+    reset_tls();
+    let func = build_sra_point_func();
+    let (unopt, opt, opt_func) = compile_pair(&func);
+    assert_eq!(
+        count_mir_ops(&opt_func, |op| matches!(op, Op::Allocate(_, _))),
+        0
+    );
+    assert_eq!(
+        count_mir_ops(&opt_func, |op| matches!(op, Op::GuardShape(_, _))),
+        0
+    );
+    assert_eq!(opt_func.allocations.len(), 1);
+
+    let (ex_u, ex_o) = (
+        ExecCode::from_bytes(&unopt.compiled.code),
+        ExecCode::from_bytes(&opt.compiled.code),
+    );
+    let table = make_runtime_table();
+    let shape_word = 0x0000_5555_6666_7770u64;
+    let const_pool = [shape_word];
+    let mut bump_mem = [0u64; 16];
+    let bump_base = bump_mem.as_mut_ptr() as usize;
+    let mut deopt_buf = [0u64; 8];
+    let mut jcx = JitContext {
+        bump: Bump {
+            cursor: bump_base,
+            limit: bump_base + 128,
+        },
+        runtime_table: table.as_ptr() as usize,
+        const_pool: const_pool.as_ptr() as usize,
+        deopt_buf: deopt_buf.as_mut_ptr() as usize,
+        ..JitContext::default()
+    };
+
+    // Normal execution: unopt bumps 32 bytes, opt consumes 0 heap bytes, identical result 42.
+    let args_ok = [
+        RawValue::from_i32(15).to_bits(),
+        RawValue::from_i32(27).to_bits(),
+    ];
+    let (su, ru) = ex_u.call(&mut jcx, &args_ok);
+    assert_eq!(jcx.bump.cursor, bump_base + 32);
+    let cursor_before_opt = jcx.bump.cursor;
+    let (so, ro) = ex_o.call(&mut jcx, &args_ok);
+    assert_eq!(jcx.bump.cursor, cursor_before_opt);
+    assert_eq!((su, ru), (so, ro));
+    assert_eq!(so, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ro).as_i32(), Some(42));
+
+    // Overflow deopt: both deopt with Overflow; opt spills materialized fields [p0, p1].
+    let args_ov = [
+        RawValue::from_i32(i32::MAX).to_bits(),
+        RawValue::from_i32(1).to_bits(),
+    ];
+    let (unopt_deopt_status, _) = ex_u.call(&mut jcx, &args_ov);
+    assert_eq!(unopt_deopt_status, Status::Deopt as u32);
+    let (opt_deopt_status, _) = ex_o.call(&mut jcx, &args_ov);
+    assert_eq!(opt_deopt_status, Status::Deopt as u32);
+    let opt_layout = &opt.deopt_layouts[LAST_DEOPT_ID.with(Cell::get) as usize];
+    assert_eq!(opt_layout.reason, DeoptReason::Overflow);
+    assert_eq!(opt_layout.value_reprs, vec![Repr::Tagged, Repr::Tagged]);
+    assert_eq!(deopt_buf[0], args_ov[0]);
+    assert_eq!(deopt_buf[1], args_ov[1]);
+}
+
+#[test]
+fn exec_opt_equiv_intra_block_forwarding_and_dse_memory_side_effects() {
+    reset_tls();
+    let mut b = FuncBuilder::new();
+    let (target, v1, v2) = (
+        b.emit_val(Op::Param(0), None),
+        b.emit_val(Op::Param(1), None),
+        b.emit_val(Op::Param(2), None),
+    );
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(v1), FsValue::Value(v2)],
+        ..empty_fs(0)
+    });
+    b.emit_void(Op::GuardInt32(v1), Some(fs));
+    b.emit_void(Op::GuardInt32(v2), Some(fs));
+    // Dead first store after r1 is forwarded to v1; second store remains and forwards to r2.
+    b.emit_void(Op::StoreField(target, FieldKind::Fixed, 8, v1, false), None);
+    let r1 = b.emit_val(
+        Op::LoadField(target, FieldKind::Fixed, 8, Repr::Tagged),
+        None,
+    );
+    b.emit_void(Op::StoreField(target, FieldKind::Fixed, 8, v2, false), None);
+    let r2 = b.emit_val(
+        Op::LoadField(target, FieldKind::Fixed, 8, Repr::Tagged),
+        None,
+    );
+    let u1 = b.emit_val(Op::UnboxInt32(r1), None);
+    let u2 = b.emit_val(Op::UnboxInt32(r2), None);
+    let sum = b.emit_val(Op::AddI32(u1, u2, OnOverflow::Wrap), None);
+    let out = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(out));
+
+    let func = b.finish();
+    let (unopt, opt, opt_func) = compile_pair(&func);
+    assert_eq!(
+        count_mir_ops(&opt_func, |op| matches!(op, Op::LoadField(_, _, _, _))),
+        0
+    );
+    assert_eq!(
+        count_mir_ops(&opt_func, |op| matches!(op, Op::StoreField(_, _, _, _, _))),
+        1
+    );
+
+    let (ex_u, ex_o) = (
+        ExecCode::from_bytes(&unopt.compiled.code),
+        ExecCode::from_bytes(&opt.compiled.code),
+    );
+    let table = make_runtime_table();
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        ..JitContext::default()
+    };
+    let (mut mem_u, mut mem_o) = ([0u64; 4], [0u64; 4]);
+    let obj_u = RawValue::from_object_addr(mem_u.as_mut_ptr() as usize).unwrap();
+    let obj_o = RawValue::from_object_addr(mem_o.as_mut_ptr() as usize).unwrap();
+    let (a1, a2) = (
+        RawValue::from_i32(10).to_bits(),
+        RawValue::from_i32(32).to_bits(),
+    );
+
+    let (su, ru) = ex_u.call(&mut jcx, &[obj_u.to_bits(), a1, a2]);
+    let (so, ro) = ex_o.call(&mut jcx, &[obj_o.to_bits(), a1, a2]);
+    assert_eq!((su, ru), (so, ro));
+    assert_eq!(so, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ro).as_i32(), Some(42));
+    assert_eq!(mem_u, mem_o);
+    assert_eq!(mem_o[1], a2);
+}
+
+#[test]
+fn exec_call_self_fib_and_guard_not_rc() {
+    reset_tls();
+    // Build recursive fib(n) using Op::CallSelf.
+    let mut b = FuncBuilder::new();
+    let (base_bb, rec_bb) = (b.create_block(), b.create_block());
+    let p0 = b.emit_val(Op::Param(0), None);
+    let fs = b.create_frame_state(FrameState {
+        function: FunctionRef::new(0),
+        bytecode_offset: 0,
+        outer: None,
+        this: FsValue::Undefined,
+        args: vec![FsValue::Value(p0)],
+        registers: vec![],
+        context: FsValue::Undefined,
+        after_call: None,
+    });
+    b.emit_void(Op::GuardNotRc(p0), Some(fs));
+    b.emit_void(Op::GuardInt32(p0), Some(fs));
+    let n = b.emit_val(Op::UnboxInt32(p0), None);
+    let two = b.emit_val(Op::Const(ConstVal::Int32(2)), None);
+    let is_base = b.emit_val(Op::CmpI32(IntCmp::Lt, n, two), None);
+    b.terminate(Terminator::Branch {
+        cond: is_base,
+        then_target: base_bb,
+        then_args: vec![],
+        else_target: rec_bb,
+        else_args: vec![],
+    });
+
+    b.switch_to_block(base_bb);
+    b.terminate(Terminator::Return(p0));
+
+    b.switch_to_block(rec_bb);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let n1 = b.emit_val(Op::SubI32(n, one, OnOverflow::Deopt), Some(fs));
+    let n2 = b.emit_val(Op::SubI32(n, two, OnOverflow::Deopt), Some(fs));
+    let bn1 = b.emit_val(Op::BoxInt32(n1), None);
+    let bn2 = b.emit_val(Op::BoxInt32(n2), None);
+    let r1 = b.emit_val(Op::CallSelf(vec![bn1]), Some(fs));
+    let r2 = b.emit_val(Op::CallSelf(vec![bn2]), Some(fs));
+    b.emit_void(Op::GuardInt32(r1), Some(fs));
+    b.emit_void(Op::GuardInt32(r2), Some(fs));
+    let u1 = b.emit_val(Op::UnboxInt32(r1), None);
+    let u2 = b.emit_val(Op::UnboxInt32(r2), None);
+    let sum = b.emit_val(Op::AddI32(u1, u2, OnOverflow::Deopt), Some(fs));
+    let boxed = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(boxed));
+
+    let mut func = b.finish();
+    boa_mir::pass::run_default_pipeline(&mut func).expect("pipeline");
+    let out = lower_and_compile(&func, &LowerOptions::default()).expect("compile fib");
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+    let table = make_runtime_table();
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        self_entry: exec.ptr as usize,
+        ..JitContext::default()
+    };
+
+    let (st, ret) = exec.call(&mut jcx, &[RawValue::from_i32(15).to_bits()]);
+    assert_eq!(st, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ret).as_i32(), Some(610));
+    assert_eq!(jcx.self_depth, 0);
+
+    // String tag triggers GuardNotRc deopt.
+    let str_val = RawValue::from_string_addr(0x0000_0010_0000).unwrap();
+    let (st_rc, _) = exec.call(&mut jcx, &[str_val.to_bits()]);
+    assert_eq!(st_rc, Status::Deopt as u32);
+}

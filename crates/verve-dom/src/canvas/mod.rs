@@ -201,6 +201,7 @@ pub(crate) fn forget(state: &mut State, gone: &HashSet<NodeId>) {
     #[cfg(feature = "canvas")]
     state.canvas.forget_elements(gone);
     state.images.nodes.retain(|node, _| !gone.contains(node));
+    state.images.kept.retain(|node, _| !gone.contains(node));
     state.images.retain_referenced();
 }
 

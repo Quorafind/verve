@@ -1,5 +1,9 @@
 use super::{IndexOperand, RegisterOperand};
-use crate::{Context, JsResult, error::JsNativeError, vm::opcode::Operation};
+use crate::{
+    Context, JsResult,
+    error::JsNativeError,
+    vm::{feedback::record_compare_feedback, opcode::Operation},
+};
 
 pub(crate) mod logical;
 pub(crate) mod macro_defined;
@@ -17,13 +21,23 @@ pub(crate) struct StrictEq;
 impl StrictEq {
     #[inline(always)]
     pub(super) fn operation(
-        (dst, lhs, rhs): (RegisterOperand, RegisterOperand, RegisterOperand),
+        (dst, lhs, rhs, slot): (
+            RegisterOperand,
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+        ),
         context: &mut Context,
     ) {
-        let lhs = context.vm.get_register(lhs.into());
-        let rhs = context.vm.get_register(rhs.into());
+        let lhs = context.vm.get_register_slot(lhs.into());
+        let rhs = context.vm.get_register_slot(rhs.into());
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            record_compare_feedback(fb, u32::from(slot), lhs.raw(), rhs.raw());
+        }
         let value = lhs.strict_equals(rhs);
-        context.vm.set_register(dst.into(), value.into());
+        context
+            .vm
+            .set_register_raw(dst.into(), crate::heap::TracedValue::from_bool(value));
     }
 }
 
@@ -43,13 +57,23 @@ pub(crate) struct StrictNotEq;
 impl StrictNotEq {
     #[inline(always)]
     pub(super) fn operation(
-        (dst, lhs, rhs): (RegisterOperand, RegisterOperand, RegisterOperand),
+        (dst, lhs, rhs, slot): (
+            RegisterOperand,
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+        ),
         context: &mut Context,
     ) {
-        let lhs = context.vm.get_register(lhs.into());
-        let rhs = context.vm.get_register(rhs.into());
+        let lhs = context.vm.get_register_slot(lhs.into());
+        let rhs = context.vm.get_register_slot(rhs.into());
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            record_compare_feedback(fb, u32::from(slot), lhs.raw(), rhs.raw());
+        }
         let value = !lhs.strict_equals(rhs);
-        context.vm.set_register(dst.into(), value.into());
+        context
+            .vm
+            .set_register_raw(dst.into(), crate::heap::TracedValue::from_bool(value));
     }
 }
 
@@ -131,7 +155,9 @@ impl InPrivate {
             .resolve_private_identifier(name)
             .expect("private name must be in environment");
 
-        let value = rhs.private_element_find(&name, true, true).is_some();
+        let value = rhs
+            .private_element_find(&name, true, true, context)
+            .is_some();
 
         context.vm.set_register(dst.into(), value.into());
         Ok(())

@@ -9,7 +9,7 @@
 //! whose instances write to the streams they are given.
 
 use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsSymbol, JsValue, js_string,
+    Context, JsObject, JsResult, JsString, JsSymbol, JsValue, heap::HeapObj, js_string,
     native_function::NativeFunctionPointer,
 };
 
@@ -98,9 +98,10 @@ fn feed(interface: &JsObject, text: &str, context: &mut Context) -> JsResult<()>
 fn on_data(
     _: &JsValue,
     args: &[JsValue],
-    interface: &JsObject,
+    interface: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let interface = &interface.to_js_object();
     let chunk = arg(args, 0);
     let text = match crate::encoding::bytes_of(&chunk, context)? {
         Some(bytes) => {
@@ -141,9 +142,10 @@ fn complete_utf8(bytes: &[u8]) -> usize {
 fn on_end(
     _: &JsValue,
     _: &[JsValue],
-    interface: &JsObject,
+    interface: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let interface = &interface.to_js_object();
     let rest = text_of(&interface.get(js_string!("__partial"), context)?, context)?;
     if !rest.is_empty() {
         hidden(interface, js_string!("__partial"), js_text(""), context)?;
@@ -226,14 +228,14 @@ fn interface_init(this: &JsObject, args: &[JsValue], context: &mut Context) -> J
         hidden(this, JsString::from(key), list, context)?;
     }
     if get(&input, "on", context)?.is_callable() {
-        let data = closure(context, "", 1, on_data, this.clone());
+        let data = closure(context, "", 1, on_data, HeapObj::from(this.clone()));
         invoke(
             &input,
             "on",
             &[js_text("data"), data.clone().into()],
             context,
         )?;
-        let end = closure(context, "", 0, on_end, this.clone());
+        let end = closure(context, "", 0, on_end, HeapObj::from(this.clone()));
         invoke(&input, "on", &[js_text("end"), end.clone().into()], context)?;
         hidden(this, js_string!("__onData"), data, context)?;
         hidden(this, js_string!("__onEnd"), end, context)?;

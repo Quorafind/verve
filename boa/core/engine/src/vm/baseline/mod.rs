@@ -1,0 +1,379 @@
+//! T1 single-pass template baseline JIT engine (JIT v2 J6).
+//!
+//! Coordinates [`CodeCell`] compilation, [`T1Trampoline`] invocation, tiering thresholds, OSR
+//! entry from T0, and [`JitStats`] reporting while preserving exact Moving GC safety.
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod code_cell;
+#[cfg(target_arch = "x86_64")]
+mod compiler;
+#[cfg(target_arch = "x86_64")]
+mod emit_ic;
+#[cfg(target_arch = "x86_64")]
+mod emit_ops;
+#[cfg(target_arch = "x86_64")]
+mod ic_stubs;
+#[cfg(target_arch = "x86_64")]
+mod runtime;
+#[cfg(target_arch = "x86_64")]
+mod trampoline;
+
+use std::ops::ControlFlow;
+use std::rc::Rc;
+use std::time::Instant;
+
+use boa_jit_abi::TierState;
+use boa_masm::exec::{CodeLimits, LiveCode};
+
+use crate::Context;
+use crate::vm::options::TierMode;
+use crate::vm::{CompletionRecord, JitOptions, JitStats, JitUnavailable};
+
+#[cfg(target_arch = "x86_64")]
+use crate::object::shape::v2::TempRoot;
+#[cfg(target_arch = "x86_64")]
+use crate::vm::CodeBlock;
+#[cfg(target_arch = "x86_64")]
+use crate::vm::cache_ir::CacheIrStub;
+#[cfg(target_arch = "x86_64")]
+use crate::vm::feedback::FeedbackVector;
+#[cfg(target_arch = "x86_64")]
+use crate::vm::sfi::SharedFunctionInfo;
+#[cfg(target_arch = "x86_64")]
+use boa_heap::CellPtr;
+#[cfg(target_arch = "x86_64")]
+use code_cell::CodeCell;
+#[cfg(target_arch = "x86_64")]
+use ic_stubs::IcStubCache;
+#[cfg(target_arch = "x86_64")]
+use trampoline::{T1Exit, T1RuntimeCtx, T1Trampoline};
+
+/// Per-`Vm` state for the T1 baseline JIT compiler and executable-memory accounting.
+#[derive(Debug)]
+pub(crate) struct BaselineEngine {
+    live: Rc<LiveCode>,
+    #[cfg(target_arch = "x86_64")]
+    trampoline_live: Rc<LiveCode>,
+    #[cfg(target_arch = "x86_64")]
+    trampoline: Option<T1Trampoline>,
+    #[cfg(target_arch = "x86_64")]
+    ic_stubs: IcStubCache,
+    compiled: u64,
+    rejected: u64,
+    entries: u64,
+    compile_time: std::time::Duration,
+    unavailable: Option<JitUnavailable>,
+}
+
+impl BaselineEngine {
+    /// Creates a new baseline engine configured with `options`.
+    #[must_use]
+    pub(crate) fn new(options: &JitOptions) -> Self {
+        let limits = CodeLimits {
+            max_live_bytes: options.max_live_code_bytes,
+            max_total_bytes: options.max_total_code_bytes,
+        };
+        let live = Rc::new(LiveCode::new(limits));
+        Self {
+            live,
+            #[cfg(target_arch = "x86_64")]
+            trampoline_live: Rc::new(LiveCode::unlimited()),
+            #[cfg(target_arch = "x86_64")]
+            trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            ic_stubs: IcStubCache::new(),
+            compiled: 0,
+            rejected: 0,
+            entries: 0,
+            compile_time: std::time::Duration::ZERO,
+            unavailable: if cfg!(target_arch = "x86_64") {
+                None
+            } else {
+                Some(JitUnavailable::NoExecutableMemory)
+            },
+        }
+    }
+
+    /// Snapshot of compilation, entry, and live executable memory statistics.
+    #[must_use]
+    pub(crate) fn stats(&self) -> JitStats {
+        JitStats {
+            compiled: self.compiled,
+            rejected: self.rejected,
+            entries: self.entries,
+            code_bytes: self.live.total_bytes(),
+            live_code_bytes: self.live.live_bytes(),
+            live_functions: self.live.regions(),
+            compile_time: self.compile_time,
+        }
+    }
+
+    /// Compiles (or reuses) shared native x86-64 machine code for a `CacheIR` stub pattern.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn compile_ic_stub(&mut self, stub: &CacheIrStub) -> usize {
+        if self.unavailable.is_some() {
+            return 0;
+        }
+        self.ic_stubs.get_or_compile(stub)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_unavailable(&self) -> bool {
+        self.unavailable.is_some()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn live_code(&self) -> &Rc<LiveCode> {
+        &self.live
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn record_entry(&mut self) {
+        self.entries += 1;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn record_compiled(&mut self, elapsed: std::time::Duration) {
+        self.compiled += 1;
+        self.compile_time += elapsed;
+    }
+
+    /// Ensures the single shared entry/exit trampoline is compiled.
+    #[cfg(target_arch = "x86_64")]
+    fn ensure_trampoline(&mut self) -> Option<&T1Trampoline> {
+        if self.unavailable.is_some() {
+            return None;
+        }
+        if self.trampoline.is_none() {
+            let Ok(t) = T1Trampoline::new(&self.trampoline_live) else {
+                self.unavailable = Some(JitUnavailable::NoExecutableMemory);
+                return None;
+            };
+            self.trampoline = Some(t);
+        }
+        self.trampoline.as_ref()
+    }
+}
+
+/// Checks whether the active top JS frame should run in T1 (compiling it if hot or eager) and
+/// executes it in native x86-64 machine code until it returns, yields, or throws out of the frame.
+///
+/// Returns `None` when the frame should remain in T0.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn try_enter_t1(_context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
+    None
+}
+
+/// Checks whether the active top JS frame should run in T1 (compiling it if hot or eager) and
+/// executes it in native x86-64 machine code until it returns, yields, or throws out of the frame.
+///
+/// Returns `None` when the frame should remain in T0.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_enter_t1(context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
+    try_enter_t1_at_depth(context, 0)
+}
+
+/// Attempts to enter T1 for the active top frame at the given native inline call depth.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_enter_t1_at_depth(
+    context: &mut Context,
+    native_depth: u32,
+) -> Option<ControlFlow<CompletionRecord>> {
+    let opts = context.vm.jit_options;
+    if !opts.enabled || opts.tier == TierMode::T0 || context.vm.baseline.unavailable.is_some() {
+        return None;
+    }
+    #[cfg(feature = "trace")]
+    if context.vm.trace || context.vm.frame().code_block.traceable() {
+        return None;
+    }
+    #[cfg(feature = "fuzz")]
+    {
+        return None;
+    }
+
+    let code_cell_ptr = ensure_frame_baseline_code(context, &opts)?;
+    let code_root = TempRoot::new(code_cell_ptr);
+    if context.vm.frame().pc > 0
+        && let Some(flow) = crate::vm::opt::try_enter_osr(context)
+    {
+        return Some(flow);
+    }
+    if let Some(flow) = crate::vm::opt::try_enter_t2(context, code_root.cell_ptr()) {
+        return Some(flow);
+    }
+    Some(execute_t1_frame(
+        context,
+        code_root.cell_ptr(),
+        native_depth,
+    ))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn should_compile_frame(context: &Context, opts: &JitOptions) -> bool {
+    if opts.threshold == 0 || matches!(opts.tier, TierMode::T1Eager | TierMode::T2Eager) {
+        return true;
+    }
+    let Some(fb) = context.vm.frame().feedback.get() else {
+        return false;
+    };
+    let ticks = u32::from(FeedbackVector::profiler_ticks(fb));
+    let invocs = FeedbackVector::invocation_count(fb);
+    let score = invocs.saturating_add(ticks.saturating_mul(32));
+    score >= opts.threshold
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Option<CellPtr> {
+    let cb_cell = context.vm.frame().code_block.cell_ptr();
+    let existing_sfi = context.vm.frame().code_block.sfi.get();
+    if let Some(sfi_cell) = existing_sfi {
+        let sfi = SharedFunctionInfo::from_cell(sfi_cell);
+        if let Some(code_cell) = sfi.baseline_code_cell() {
+            let _ = context.vm.baseline.ensure_trampoline()?;
+            return Some(code_cell);
+        }
+        if sfi.tier() == TierState::BaselineFailed {
+            return None;
+        }
+    }
+
+    if !should_compile_frame(context, opts) {
+        return None;
+    }
+    if context.vm.baseline.compiled >= opts.max_compiled_functions {
+        return None;
+    }
+
+    // Ensure the trampoline is initialized before compiling the first function.
+    let _ = context.vm.baseline.ensure_trampoline()?;
+
+    // Materialize SFI if this top-level script or function did not allocate one yet.
+    let sfi_cell = CodeBlock::shared_function_info_for_cell(cb_cell, &mut context.heap);
+    let sfi_root = TempRoot::new(sfi_cell);
+    let live = Rc::clone(&context.vm.baseline.live);
+
+    let start = Instant::now();
+    // Re-read CodeBlock after potential GC during SFI allocation.
+    let cb = context.vm.frame().code_block.clone();
+    let compiled = compiler::compile_baseline(&cb, opts.max_bytecode_len, &live, &mut context.heap);
+    let elapsed = start.elapsed();
+
+    let live_sfi = sfi_root.cell_ptr();
+    if let Ok(boxed) = compiled {
+        let code_ptr = boxed.cell_ptr();
+        SharedFunctionInfo::set_baseline_code(live_sfi, code_ptr);
+        context.vm.baseline.compiled += 1;
+        context.vm.baseline.compile_time += elapsed;
+        Some(code_ptr)
+    } else {
+        SharedFunctionInfo::set_tier(live_sfi, TierState::BaselineFailed);
+        context.vm.baseline.rejected += 1;
+        None
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn execute_t1_frame(
+    context: &mut Context,
+    code_cell_ptr: CellPtr,
+    native_depth: u32,
+) -> ControlFlow<CompletionRecord> {
+    let code_root = TempRoot::new(code_cell_ptr);
+    let frame_depth = context.vm.frames.len();
+    context.vm.baseline.entries += 1;
+
+    loop {
+        let frame = context.vm.frame();
+        let pc = frame.pc;
+        let rp = frame.rp as usize;
+        let is_construct = u8::from(frame.construct());
+        let arg_range = frame.arguments_range();
+        let fb_ptr = frame
+            .feedback
+            .get()
+            .map_or(core::ptr::null_mut(), CellPtr::as_ptr);
+        let js_fp = context.vm.stack.slot_raw_ptr(rp);
+        let args_ptr = if arg_range.is_empty() {
+            core::ptr::null()
+        } else {
+            context.vm.stack.slot_raw_ptr(arg_range.start).cast_const()
+        };
+        let argc = arg_range.len() as u32;
+
+        // SAFETY: `code_root` roots `ManagedCell<CodeCell>` across any GC in this loop.
+        let (entry_ptr, resume_ptr) = unsafe {
+            let cell = CodeCell::from_cell(code_root.cell_ptr());
+            let entry = cell.entry_ptr();
+            let resume = if pc == 0 {
+                core::ptr::null()
+            } else if let Some(ptr) = cell.native_ptr_for_pc(pc) {
+                ptr
+            } else {
+                // Unknown PC (should never happen for valid bytecode); fall back to T0.
+                return ControlFlow::Continue(());
+            };
+            (entry, resume)
+        };
+
+        let loop_limit_active = u8::from(
+            context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+                || context.heap.zeal().is_some(),
+        );
+        let ret_val_ptr = (&raw mut context.vm.return_value).cast::<u64>();
+        let mut rctx = T1RuntimeCtx {
+            context: core::ptr::from_mut(context),
+            fb_ptr,
+            js_fp,
+            frame_depth,
+            jump_pc: 0,
+            loop_limit_active,
+            is_construct,
+            ret_val_ptr,
+            args_ptr,
+            argc,
+            native_depth,
+            completion: None,
+        };
+
+        let trampoline_ptr = core::ptr::from_ref(
+            context
+                .vm
+                .baseline
+                .trampoline
+                .as_ref()
+                .expect("trampoline initialized before T1 execution"),
+        );
+
+        // SAFETY: `trampoline` and `entry_ptr` are live RX mappings rooted by `BaselineEngine`
+        // and `code_root`; `rctx` lives on this stack frame and `js_fp` is fixed-address memory.
+        let exit_code =
+            unsafe { (*trampoline_ptr).call(entry_ptr, resume_ptr, &raw mut rctx, js_fp) };
+
+        match exit_code {
+            x if x == T1Exit::Break as u32 => {
+                if let Some(record) = rctx.completion.take() {
+                    return ControlFlow::Break(record);
+                }
+                return ControlFlow::Continue(());
+            }
+            x if x == T1Exit::FrameExited as u32 => {
+                return ControlFlow::Continue(());
+            }
+            x if x == T1Exit::JumpPc as u32 => {
+                context.vm.frame_mut().pc = rctx.jump_pc;
+            }
+            _ => {
+                return ControlFlow::Continue(());
+            }
+        }
+    }
+}

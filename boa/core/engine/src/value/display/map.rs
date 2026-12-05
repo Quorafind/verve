@@ -29,9 +29,9 @@ pub(super) fn log_map_to(
             f.write_str(", ")?;
         }
         first = false;
-        super::value::log_value_to(f, key, print_internals, false)?;
+        super::value::log_value_to(f, &key, print_internals, false)?;
         f.write_str(" \u{2192} ")?;
-        super::value::log_value_to(f, value, print_internals, false)?;
+        super::value::log_value_to(f, &value, print_internals, false)?;
     }
     f.write_str(" }")
 }
@@ -63,9 +63,9 @@ pub(super) fn log_map_compact(
             f.write_str(", ")?;
         }
         first = false;
-        super::value::log_value_compact(f, key, depth + 1, print_internals, encounters)?;
+        super::value::log_value_compact(f, &key, depth + 1, print_internals, encounters)?;
         f.write_str(" \u{2192} ")?;
-        super::value::log_value_compact(f, value, depth + 1, print_internals, encounters)?;
+        super::value::log_value_compact(f, &value, depth + 1, print_internals, encounters)?;
     }
     f.write_str(" }")
 }

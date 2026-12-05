@@ -3,7 +3,6 @@
 use crate::{
     Context, JsNativeError, JsResult, JsValue, builtins::Date, object::JsObject, value::TryFromJs,
 };
-use boa_gc::{Finalize, Trace};
 use std::ops::Deref;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -34,7 +33,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 ///     Ok(())
 /// }
 /// ```
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsDate {
     inner: JsObject,
 }
@@ -45,9 +44,13 @@ impl JsDate {
     pub fn new(context: &mut Context) -> Self {
         let prototype = context.intrinsics().constructors().date().prototype();
         let now = Date::utc_now(context);
-        let inner =
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, now)
-                .upcast();
+        let inner = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            now,
+            &mut context.heap,
+        )
+        .upcast();
 
         Self { inner }
     }
@@ -551,10 +554,11 @@ impl JsDate {
         let date_time = Date::new((t.unix_timestamp() * 1000 + i64::from(t.millisecond())) as f64);
 
         Ok(Self {
-            inner: JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            inner: JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 prototype,
                 date_time,
+                &mut context.heap,
             )
             .upcast(),
         })

@@ -1,3 +1,4 @@
+use super::cell::{PrivateElementsCell, cell_header};
 use super::internal_methods::{InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS};
 use crate::js_error;
 use crate::value::JsVariant;
@@ -10,12 +11,14 @@ use crate::{
     context::intrinsics::{StandardConstructor, StandardConstructors},
     error::JsNativeError,
     native_function::{NativeFunctionObject, call_native_direct, is_native_function_call},
-    object::{CONSTRUCTOR, JsObject, PROTOTYPE, PrivateElement, PrivateName},
+    object::{CONSTRUCTOR, JsObject, PROTOTYPE, PrivateElement, PrivateName, StoredPrivateElement},
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
     string::StaticJsStrings,
     value::Type,
 };
+use boa_heap::{CellPtr, cell_ptr_from_raw_value, mark_dirty_cell};
+use thin_vec::ThinVec;
 
 /// Object integrity level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,9 +112,7 @@ impl JsObject {
         )?;
         // 5. If success is false and Throw is true, throw a TypeError exception.
         if !success && throw {
-            return Err(JsNativeError::typ()
-                .with_message(format!("cannot set non-writable property: {key}"))
-                .into());
+            return Err(set_property_error(self, &key, &self.clone().into()).into());
         }
         // 6. Return success.
         Ok(success)
@@ -316,6 +317,24 @@ impl JsObject {
         Ok(success)
     }
 
+    /// The object's `[[Delete]]` for `key`: `false` for a property that cannot be deleted, where
+    /// [`JsObject::delete_property_or_throw`] throws. A host deleting on a caller's behalf (as
+    /// Node-API's `napi_delete_property` does) reports the outcome instead of throwing.
+    ///
+    /// More information:
+    /// - [ECMAScript reference][spec]
+    ///
+    /// [spec]: https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-delete-p
+    pub fn delete_property<K>(&self, key: K, context: &mut Context) -> JsResult<bool>
+    where
+        K: Into<PropertyKey>,
+    {
+        self.__delete__(
+            &key.into(),
+            &mut InternalMethodPropertyContext::new(context),
+        )
+    }
+
     /// Defines the property or throws a `TypeError` if the operation fails.
     ///
     /// More information:
@@ -333,9 +352,7 @@ impl JsObject {
         let success = self.__delete__(&key, &mut InternalMethodPropertyContext::new(context))?;
         // 4. If success is false, throw a TypeError exception.
         if !success {
-            return Err(JsNativeError::typ()
-                .with_message(format!("cannot delete non-configurable property: {key}"))
-                .into());
+            return Err(delete_property_error(self, &key).into());
         }
         // 5. Return success.
         Ok(success)
@@ -401,7 +418,7 @@ impl JsObject {
             self.vtable().__get_own_property__,
             ORDINARY_INTERNAL_METHODS.__get_own_property__,
         ) {
-            return Ok(self.borrow().properties.contains_key(&key));
+            return Ok(self.borrow().properties().contains_key(&key));
         }
         let desc =
             self.__get_own_property__(&key, &mut InternalMethodPropertyContext::new(context))?;
@@ -669,15 +686,9 @@ impl JsObject {
     pub(crate) fn length_of_array_like(&self, context: &mut Context) -> JsResult<u64> {
         // 1. Assert: Type(obj) is Object.
 
-        // NOTE: This is an optimization, most of the cases that `LengthOfArrayLike` will be called
-        //       is for arrays. The "length" property of an array is stored in the first index.
+        // Fast path: read the inline 32-bit `length` field on 40B `ArrayObjectCell`.
         if self.is_array() {
-            let borrowed_object = self.borrow();
-            // NOTE: using `to_u32` instead of `to_length` is an optimization,
-            //       since arrays are limited to [0, 2^32 - 1] range.
-            return borrowed_object.properties().storage[0]
-                .to_u32(context)
-                .map(u64::from);
+            return Ok(u64::from(self.array_length()));
         }
 
         // 2. Return ℝ(? ToLength(? Get(obj, "length"))).
@@ -972,29 +983,90 @@ impl JsObject {
     ///  - [ECMAScript specification][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-privateelementfind
+    #[inline]
+    fn private_elements_cell(&self, context: &Context) -> Option<CellPtr> {
+        let cell = self.cell_ptr();
+        if !cell_header(cell).has_private_elements() {
+            return None;
+        }
+        let raw = context
+            .private_elements
+            .get_hashed(cell, self.identity_hash())?;
+        cell_ptr_from_raw_value(raw)
+    }
+
+    fn ensure_private_elements_cell(&self, context: &mut Context) -> CellPtr {
+        if let Some(existing) = self.private_elements_cell(context) {
+            return existing;
+        }
+        let list_cell = PrivateElementsCell::alloc_in(ThinVec::new(), &mut context.heap);
+        let obj_cell = self.cell_ptr();
+        cell_header(obj_cell).set_has_private_elements();
+        let raw = list_cell
+            .to_raw_value()
+            .expect("PrivateElementsCell fits in 48-bit RawValue");
+        context
+            .private_elements
+            .insert_hashed(obj_cell, self.identity_hash(), raw);
+        list_cell
+    }
+
+    /// Appends or merges a private element into `Context::private_elements` for this object.
+    pub(crate) fn append_private_element(
+        &self,
+        name: PrivateName,
+        element: PrivateElement,
+        context: &mut Context,
+    ) {
+        let list_cell = self.ensure_private_elements_cell(context);
+        let element = StoredPrivateElement::from_private_element(element);
+        let mut list = PrivateElementsCell::from_cell(list_cell).0.borrow_mut();
+        if let StoredPrivateElement::Accessor { getter, setter } = &element {
+            for (key, value) in list.iter_mut() {
+                if name == *key
+                    && let StoredPrivateElement::Accessor {
+                        getter: existing_getter,
+                        setter: existing_setter,
+                    } = value
+                {
+                    if existing_getter.is_none() {
+                        existing_getter.clone_from(getter);
+                    }
+                    if existing_setter.is_none() {
+                        existing_setter.clone_from(setter);
+                    }
+                    drop(list);
+                    mark_dirty_cell(list_cell);
+                    return;
+                }
+            }
+        }
+        list.push((name, element));
+        drop(list);
+        mark_dirty_cell(list_cell);
+    }
+
     #[allow(clippy::similar_names)]
     pub(crate) fn private_element_find(
         &self,
         name: &PrivateName,
         is_getter: bool,
         is_setter: bool,
+        context: &Context,
     ) -> Option<PrivateElement> {
-        // 1. If O.[[PrivateElements]] contains a PrivateElement whose [[Key]] is P, then
-        for (key, value) in &self.borrow().private_elements {
+        let list_cell = self.private_elements_cell(context)?;
+        let list = PrivateElementsCell::from_cell(list_cell).0.borrow();
+        for (key, value) in list.iter() {
             if key == name {
-                // a. Let entry be that PrivateElement.
-                // b. Return entry.
-                if let PrivateElement::Accessor { getter, setter } = value {
+                if let StoredPrivateElement::Accessor { getter, setter } = value {
                     if getter.is_some() && is_getter || setter.is_some() && is_setter {
-                        return Some(value.clone());
+                        return Some(value.to_private_element());
                     }
                 } else {
-                    return Some(value.clone());
+                    return Some(value.to_private_element());
                 }
             }
         }
-
-        // 2. Return empty.
         None
     }
 
@@ -1027,7 +1099,7 @@ impl JsObject {
         }
 
         // 3. Let entry be PrivateElementFind(O, P).
-        let entry = self.private_element_find(name, false, false);
+        let entry = self.private_element_find(name, false, false, context);
 
         // 4. If entry is not empty, throw a TypeError exception.
         if entry.is_some() {
@@ -1035,9 +1107,7 @@ impl JsObject {
         }
 
         // 5. Append PrivateElement { [[Key]]: P, [[Kind]]: field, [[Value]]: value } to O.[[PrivateElements]].
-        self.borrow_mut()
-            .private_elements
-            .push((name.clone(), PrivateElement::Field(value)));
+        self.append_private_element(name.clone(), PrivateElement::Field(value), context);
 
         // 5. Return unused.
         Ok(())
@@ -1090,7 +1160,7 @@ impl JsObject {
         }
 
         // 3. Let entry be PrivateElementFind(O, method.[[Key]]).
-        let entry = self.private_element_find(name, getter, setter);
+        let entry = self.private_element_find(name, getter, setter, context);
 
         // 4. If entry is not empty, throw a TypeError exception.
         if entry.is_some() {
@@ -1106,8 +1176,7 @@ impl JsObject {
         }
 
         // 5. Append method to O.[[PrivateElements]].
-        self.borrow_mut()
-            .append_private_element(name.clone(), method.clone());
+        self.append_private_element(name.clone(), method.clone(), context);
 
         // 6. Return unused.
         Ok(())
@@ -1127,7 +1196,7 @@ impl JsObject {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         // 1. Let entry be PrivateElementFind(O, P).
-        let entry = self.private_element_find(name, true, true);
+        let entry = self.private_element_find(name, true, true, context);
 
         match &entry {
             // 2. If entry is empty, throw a TypeError exception.
@@ -1149,7 +1218,7 @@ impl JsObject {
                         .with_message("private property was defined without a getter")
                 })?;
 
-                // 7. Return ? Call(getter, O).
+                // 7. Return ? Call(getter, O).
                 getter.call(&self.clone().into(), &[], context)
             }
         }
@@ -1169,53 +1238,44 @@ impl JsObject {
         value: JsValue,
         context: &mut Context,
     ) -> JsResult<()> {
-        // 1. Let entry be PrivateElementFind(O, P).
-        // Note: This function is inlined here for mutable access.
-        let mut object_mut = self.borrow_mut();
-        let entry = object_mut
-            .private_elements
+        let Some(list_cell) = self.private_elements_cell(context) else {
+            return Err(JsNativeError::typ()
+                .with_message("Private element does not exist on object")
+                .into());
+        };
+        let mut list = PrivateElementsCell::from_cell(list_cell).0.borrow_mut();
+        let entry = list
             .iter_mut()
-            .find_map(|(key, value)| if key == name { Some(value) } else { None });
+            .find_map(|(key, val)| if key == name { Some(val) } else { None });
 
         match entry {
-            // 2. If entry is empty, throw a TypeError exception.
             None => {
                 return Err(JsNativeError::typ()
                     .with_message("Private element does not exist on object")
                     .into());
             }
-
-            // 3. If entry.[[Kind]] is field, then
-            // a. Set entry.[[Value]] to value.
-            Some(PrivateElement::Field(field)) => {
-                *field = value;
+            Some(StoredPrivateElement::Field(field)) => {
+                *field = crate::heap::HeapVal::from_js_value(value);
+                drop(list);
+                mark_dirty_cell(list_cell);
             }
-
-            // 4. Else if entry.[[Kind]] is method, then
-            // a. Throw a TypeError exception.
-            Some(PrivateElement::Method(_)) => {
+            Some(StoredPrivateElement::Method(_)) => {
                 return Err(JsNativeError::typ()
                     .with_message("private method is not writable")
                     .into());
             }
-
-            // 5. Else,
-            Some(PrivateElement::Accessor { setter, .. }) => {
-                // a. Assert: entry.[[Kind]] is accessor.
-                // b. If entry.[[Set]] is undefined, throw a TypeError exception.
-                // c. Let setter be entry.[[Set]].
-                let setter = setter.clone().ok_or_else(|| {
-                    JsNativeError::typ()
-                        .with_message("private property was defined without a setter")
-                })?;
-
-                // d. Perform ? Call(setter, O, « value »).
-                drop(object_mut);
+            Some(StoredPrivateElement::Accessor { setter, .. }) => {
+                let setter = setter
+                    .as_ref()
+                    .map(crate::heap::HeapObj::to_js_object)
+                    .ok_or_else(|| {
+                        JsNativeError::typ()
+                            .with_message("private property was defined without a setter")
+                    })?;
+                drop(list);
                 setter.call(&self.clone().into(), &[value], context)?;
             }
         }
-
-        // 6. Return unused.
         Ok(())
     }
 
@@ -1444,10 +1504,11 @@ impl JsValue {
         })?;
 
         if element_types.is_empty()
-            && let Some((borrowed, _)) = Array::plain_dense_array_like(&obj, context)
+            && let Some((borrowed, len)) = Array::plain_dense_array_like(&obj, context)
         {
             return Ok(crate::builtins::array::fast::copy_dense_to_vec(
-                &borrowed.properties().indexed_properties,
+                borrowed.properties(),
+                len,
             ));
         }
 
@@ -1582,4 +1643,95 @@ impl JsValue {
             }
         }
     }
+}
+
+/// Formats `#<ClassName>` for an object without invoking any user code or accessors.
+fn object_display_name(object: &JsObject) -> String {
+    let mut current = Some(object.clone());
+    let ctor_key = PropertyKey::from(CONSTRUCTOR);
+    let name_key = PropertyKey::from(crate::js_string!("name"));
+    while let Some(obj) = current {
+        let found = obj.borrow().properties().get(&ctor_key);
+        if let Some(desc) = found {
+            if let Some(mut ctor) = desc.value().and_then(JsValue::as_object) {
+                while let Some(target) = ctor
+                    .downcast_ref::<Proxy>()
+                    .and_then(|proxy| proxy.target())
+                {
+                    ctor = target;
+                }
+                if let Some(name_desc) = ctor.borrow().properties().get(&name_key)
+                    && let Some(name) = name_desc.value().and_then(JsValue::as_string)
+                {
+                    let text = name.to_std_string_escaped();
+                    if !text.is_empty() {
+                        return format!("#<{text}>");
+                    }
+                }
+            }
+            break;
+        }
+        current = obj.prototype();
+    }
+    if object.is_array() {
+        "#<Array>".to_owned()
+    } else {
+        "#<Object>".to_owned()
+    }
+}
+
+/// Builds a V8-compatible `TypeError` for a failed strict-mode `[[Set]]` without side effects.
+pub(crate) fn set_property_error(
+    object: &JsObject,
+    key: &PropertyKey,
+    receiver: &JsValue,
+) -> JsNativeError {
+    let target_obj = receiver.as_object().unwrap_or_else(|| object.clone());
+    let target = object_display_name(&target_obj);
+    let mut current = Some(object.clone());
+    while let Some(obj) = current {
+        let found = obj.borrow().properties().get(key);
+        if let Some(desc) = found {
+            if desc.is_accessor_descriptor() && desc.set().is_none_or(JsValue::is_undefined) {
+                return JsNativeError::typ().with_message(format!(
+                    "Cannot set property {key} of {target} which has only a getter"
+                ));
+            }
+            if desc.writable() == Some(false) {
+                return JsNativeError::typ().with_message(format!(
+                    "Cannot assign to read only property '{key}' of object '{target}'"
+                ));
+            }
+            break;
+        }
+        current = obj.prototype();
+    }
+    if let Some(recv) = receiver.as_object() {
+        if let Some(desc) = recv.borrow().properties().get(key)
+            && desc.writable() == Some(false)
+        {
+            return JsNativeError::typ().with_message(format!(
+                "Cannot assign to read only property '{key}' of object '{target}'"
+            ));
+        }
+        if !recv.extensible() {
+            return JsNativeError::typ().with_message(format!(
+                "Cannot add property {key}, object is not extensible"
+            ));
+        }
+    }
+    if !object.extensible() {
+        return JsNativeError::typ().with_message(format!(
+            "Cannot add property {key}, object is not extensible"
+        ));
+    }
+    JsNativeError::typ().with_message(format!(
+        "Cannot assign to read only property '{key}' of object '{target}'"
+    ))
+}
+
+/// Builds a V8-compatible `TypeError` for a failed strict-mode `[[Delete]]` without side effects.
+pub(crate) fn delete_property_error(object: &JsObject, key: &PropertyKey) -> JsNativeError {
+    let target = object_display_name(object);
+    JsNativeError::typ().with_message(format!("Cannot delete property '{key}' of {target}"))
 }

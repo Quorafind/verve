@@ -15,9 +15,10 @@ use std::cell::RefCell;
 use std::io::Write;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    Trace, js_string, native_function::NativeFunctionPointer,
+    Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, heap::HeapObj,
+    js_string, native_function::NativeFunctionPointer,
 };
+use boa_heap::Trace;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 use crate::native::{
@@ -207,7 +208,6 @@ impl Deflater {
         Ok(out)
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     /// Unzip, before it has seen which format it has.
@@ -430,7 +430,6 @@ pub(crate) enum Codec {
     #[cfg(not(feature = "brotli"))]
     Unsupported,
 }
-
 #[cfg(not(feature = "brotli"))]
 fn unsupported() -> ZlibError {
     ZlibError {
@@ -630,9 +629,9 @@ fn input_bytes(value: &JsValue, context: &mut Context) -> JsResult<Vec<u8>> {
 }
 
 /// A codec as JavaScript holds it.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct CodecData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     codec: RefCell<Codec>,
 }
 
@@ -675,11 +674,13 @@ pub(crate) fn codec_object(
     kind: Kind,
     options: Options,
 ) -> JsResult<JsObject> {
-    let codec = JsObject::from_proto_and_data(
-        Some(context.intrinsics().constructors().object().prototype()),
+    let proto = context.intrinsics().constructors().object().prototype();
+    let codec = JsObject::from_proto_and_data_in(
+        Some(proto),
         CodecData {
             codec: RefCell::new(Codec::new(kind, options)),
         },
+        context.heap_mut(),
     );
     crate::native::methods(context, &codec, CODEC_METHODS)?;
     Ok(codec)
@@ -737,7 +738,7 @@ fn with_callback(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
 fn stream_transform(
     this: &JsValue,
     args: &[JsValue],
-    codec: &JsObject,
+    codec: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let callback = arg(args, 2);
@@ -754,7 +755,7 @@ fn stream_transform(
             )?;
         }
         crate::native::invoke(
-            &codec.clone().into(),
+            &codec.to_js_object().into(),
             "push",
             &[crate::encoding::make_buffer(context, data)?],
             context,
@@ -767,10 +768,10 @@ fn stream_transform(
 fn stream_flush(
     _: &JsValue,
     args: &[JsValue],
-    codec: &JsObject,
+    codec: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let outcome = crate::native::invoke(&codec.clone().into(), "finish", &[], context);
+    let outcome = crate::native::invoke(&codec.to_js_object().into(), "finish", &[], context);
     answer_stream(&arg(args, 0), outcome, context)
 }
 
@@ -813,9 +814,21 @@ fn create_stream(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
         .ok_or_else(|| type_error("stream.Transform is not a class"))?;
     let codec = codec_object(context, kind, options)?;
     let config = object(context);
-    let transform = closure(context, "transform", 3, stream_transform, codec.clone());
+    let transform = closure(
+        context,
+        "transform",
+        3,
+        stream_transform,
+        HeapObj::from(codec.clone()),
+    );
     config.set(js_string!("transform"), transform, false, context)?;
-    let flush = closure(context, "flush", 1, stream_flush, codec.clone());
+    let flush = closure(
+        context,
+        "flush",
+        1,
+        stream_flush,
+        HeapObj::from(codec.clone()),
+    );
     config.set(js_string!("flush"), flush, false, context)?;
     let stream = transform_class.construct(&[config.into()], None, context)?;
     stream.set(js_string!("bytesWritten"), 0, false, context)?;
@@ -825,9 +838,9 @@ fn create_stream(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
         context,
         "flush",
         2,
-        |this, args, codec: &JsObject, cx| {
+        |this, args, codec: &HeapObj, cx| {
             // `stream.flush(kind?, callback?)`: what the codec holds, pushed on now.
-            let out = crate::native::invoke(&codec.clone().into(), "flush", &[], cx)?;
+            let out = crate::native::invoke(&codec.to_js_object().into(), "flush", &[], cx)?;
             if get(&out, "length", cx)?.to_number(cx)? > 0. {
                 crate::native::invoke(this, "push", &[out], cx)?;
             }
@@ -836,7 +849,7 @@ fn create_stream(kind: Kind, args: &[JsValue], context: &mut Context) -> JsResul
             }
             Ok(JsValue::undefined())
         },
-        codec,
+        HeapObj::from(codec),
     );
     hidden(&stream, js_string!("flush"), flush_now, context)?;
     let calls_back: [(&str, NativeFunctionPointer); 3] = [
@@ -897,14 +910,13 @@ const KINDS: &[(Kind, &str, &str, &str)] = &[
         "BrotliDecompress",
     ),
 ];
-
 #[derive(Clone, Copy)]
 struct KindBox(Kind);
 
-impl Finalize for KindBox {}
 // SAFETY: a `Kind` holds no garbage-collected value.
-unsafe impl boa_gc::Trace for KindBox {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for KindBox {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// zlib's numbers, as `zlib.constants` has them.
@@ -1053,8 +1065,9 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         );
         module.set(JsString::from(*create), create_fn, false, context)?;
         // `new zlib.Gzip(options)`, as old code writes it, makes the same stream.
+        let realm = context.realm().clone();
         let class_fn: JsObject = boa_engine::object::FunctionObjectBuilder::new(
-            context.realm(),
+            &realm,
             boa_engine::NativeFunction::from_copy_closure_with_captures(
                 |_, args, kind: &KindBox, cx| create_stream(kind.0, args, cx),
                 kind,
@@ -1063,7 +1076,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         .name(JsString::from(*class))
         .length(1)
         .constructor(true)
-        .build()
+        .build_in(context.heap_mut())
         .into();
         module.set(JsString::from(*class), class_fn, false, context)?;
     }
@@ -1113,7 +1126,6 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     module.set(js_string!("codes"), codes, false, context)?;
     Ok(module.into())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1225,9 +1237,9 @@ mod tests {
 // ─── CompressionStream and DecompressionStream ──────────────────────────────────────────────
 
 /// A web compression stream's codec, held by its transformer.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct WebCodec {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     codec: RefCell<Codec>,
 }
 
@@ -1280,22 +1292,30 @@ fn construct_web_codec(
             "Failed to construct '{name}': Unsupported compression format: '{format}'"
         ))
     })?;
-    let state = JsObject::from_proto_and_data(
+    let state = JsObject::from_proto_and_data_in(
         None,
         WebCodec {
             codec: RefCell::new(Codec::new(kind, Options::default())),
         },
+        context.heap_mut(),
     );
     let transform = crate::streams::native_transform(
         context,
-        state,
+        HeapObj::from(state),
         |state, chunk, controller, cx| {
             let bytes = crate::encoding::bytes_of(&chunk, cx)?.ok_or_else(|| {
                 type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'")
             })?;
-            web_codec_step(state, controller, |codec| codec.push(&bytes), cx)
+            web_codec_step(
+                &state.to_js_object(),
+                controller,
+                |codec| codec.push(&bytes),
+                cx,
+            )
         },
-        |state, controller, cx| web_codec_step(state, controller, Codec::finish, cx),
+        |state, controller, cx| {
+            web_codec_step(&state.to_js_object(), controller, Codec::finish, cx)
+        },
     )?;
     Ok(crate::streams::pair_instance(
         context,

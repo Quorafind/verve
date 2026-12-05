@@ -16,7 +16,7 @@ arbitrary = ["dep:arbitrary"]
 
 [dependencies]
 boa_macros.workspace = true
-boa_gc.workspace = true
+boa_heap.workspace = true
 phf = { workspace = true, default-features = false, features = ["macros"] }
 rustc-hash = { workspace = true, default-features = false }
 static_assertions.workspace = true

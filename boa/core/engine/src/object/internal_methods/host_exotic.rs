@@ -5,7 +5,7 @@
 //! properties only.
 //!
 //! A host describes the object with a [`HostExotic`] and makes it with
-//! [`JsObject::from_proto_and_data_host_exotic`]. For each operation the host first names the
+//! [`JsObject::from_proto_and_data_host_exotic_in`]. For each operation the host first names the
 //! object it is forwarded to ([`HostExotic::forward_to`]); Boa then runs that object's own
 //! internal method, with the receiver kept. When the host names none, the host's own methods
 //! answer. Unlike a `Proxy`, nothing is checked against a target: the host keeps what its
@@ -57,8 +57,7 @@ pub trait HostExotic: 'static {
     ) -> JsResult<bool>;
 
     /// `[[HasProperty]]`.
-    fn has_property(object: &JsObject, key: &PropertyKey, context: &mut Context)
-    -> JsResult<bool>;
+    fn has_property(object: &JsObject, key: &PropertyKey, context: &mut Context) -> JsResult<bool>;
 
     /// `[[Get]]`.
     fn get(
@@ -113,14 +112,18 @@ impl<H: HostExotic> Methods<H> {
 impl JsObject {
     /// Creates a host exotic object with `prototype` and `data`, whose internal methods `H`
     /// decides (see [`HostExotic`]).
-    pub fn from_proto_and_data_host_exotic<H, O, T>(prototype: O, data: T) -> Self
+    pub fn from_proto_and_data_host_exotic_in<H, O, T>(
+        prototype: O,
+        data: T,
+        heap: &mut boa_heap::Heap,
+    ) -> Self
     where
         H: HostExotic,
         O: Into<Option<Self>>,
         T: NativeObject,
     {
         let methods: &'static InternalObjectMethods = &Methods::<H>::METHODS;
-        Self::from_proto_and_data_with_methods(prototype, data, methods)
+        Self::from_proto_and_data_with_methods_in(prototype, data, methods, heap)
     }
 }
 

@@ -15,9 +15,10 @@
 //! or read as a pathname against `baseURL`.
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, js_string,
+    Context, JsData, JsObject, JsResult, JsString, JsValue, heap::HeapObj, js_string,
     native_function::NativeFunctionPointer,
 };
+use boa_heap::Trace;
 
 use crate::native::{arg, arg_text, get, invoke, js_text, object, text_of, type_error};
 
@@ -37,7 +38,6 @@ enum Kind {
     /// `*`: anything.
     Wildcard,
 }
-
 #[derive(Debug, Clone)]
 struct Part {
     kind: Kind,
@@ -311,14 +311,14 @@ fn regex_of(parts: &[Part], segment: &str) -> (String, Vec<String>, bool) {
 
 /// A pattern made: for each part, its pattern as given, its regular expression and the names of
 /// its groups.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Pattern {
-    regexes: Vec<JsObject>,
-    #[unsafe_ignore_trace]
+    regexes: Vec<HeapObj>,
+    #[boa_heap(ignore)]
     patterns: Vec<String>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     names: Vec<Vec<String>>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     custom: bool,
 }
 
@@ -555,14 +555,14 @@ fn construct(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
                 COMPONENTS[at]
             ))
         })?;
-        regexes.push(regex);
+        regexes.push(HeapObj::from_js_object(regex));
         names.push(group_names);
     }
     let prototype = new_target
         .get(js_string!("prototype"), context)?
         .as_object()
         .unwrap_or_else(|| object(context));
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         Some(prototype),
         Pattern {
             regexes,
@@ -570,6 +570,7 @@ fn construct(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
             names,
             custom,
         },
+        context.heap_mut(),
     )
     .into())
 }
@@ -640,7 +641,13 @@ fn run(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Opti
     };
     let (regexes, names) = {
         let data = pattern.downcast_ref::<Pattern>().expect("a pattern");
-        (data.regexes.clone(), data.names.clone())
+        (
+            data.regexes
+                .iter()
+                .map(HeapObj::to_js_object)
+                .collect::<Vec<_>>(),
+            data.names.clone(),
+        )
     };
     let result = object(context);
     result.set(js_string!("inputs"), inputs, false, context)?;
@@ -711,7 +718,6 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
         Ok(class.into())
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

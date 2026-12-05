@@ -15,19 +15,20 @@
 use boa_engine::{
     Context, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
     builtins::promise::PromiseState,
+    heap::{HeapObj, HeapVal},
     js_string,
     native_function::NativeFunctionPointer,
     object::builtins::{
-        JsArray, JsArrayBuffer, JsDataView, JsDate, JsGenerator, JsMap, JsMapIterator, JsPromise,
-        JsProxy, JsRegExp, JsSet, JsSetIterator, JsSharedArrayBuffer, JsTypedArray, JsWeakMap,
-        JsWeakSet,
+        JsArray, JsArrayBuffer, JsDataView, JsDate, JsFunction, JsGenerator, JsMap, JsMapIterator,
+        JsPromise, JsProxy, JsRegExp, JsSet, JsSetIterator, JsSharedArrayBuffer, JsTypedArray,
+        JsWeakMap, JsWeakSet,
     },
     property::PropertyKey,
 };
 
 use crate::native::{
-    arg, arg_text, array, closure, coded_error, exports, function, get, invoke, js_text, object,
-    text_of, type_error,
+    HeapResolvers, arg, arg_text, array, closure, coded_error, exports, function, get, invoke,
+    js_text, object, text_of, type_error,
 };
 
 // ─── Reaching the engine's own functions ─────────────────────────────────────────────────────
@@ -2252,18 +2253,17 @@ fn promisified(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let (promise, resolvers) = JsPromise::new_pending(context);
+    let resolvers = HeapResolvers::from_resolvers(resolvers);
     let settle = closure(
         context,
         "",
         2,
-        |_, args, resolvers: &boa_engine::builtins::promise::ResolvingFunctions, cx| {
+        |_, args, resolvers: &HeapResolvers, cx| {
             let error = arg(args, 0);
             if error.is_null_or_undefined() {
-                resolvers
-                    .resolve
-                    .call(&JsValue::undefined(), &[arg(args, 1)], cx)?;
+                resolvers.resolve(arg(args, 1), cx)?;
             } else {
-                resolvers.reject.call(&JsValue::undefined(), &[error], cx)?;
+                resolvers.reject(error, cx)?;
             }
             Ok(JsValue::undefined())
         },
@@ -2273,9 +2273,7 @@ fn promisified(
     call_args.push(settle.into());
     if let Err(error) = crate::call(context, f, this, &call_args) {
         let reason = error.into_opaque(context)?;
-        resolvers
-            .reject
-            .call(&JsValue::undefined(), &[reason], context)?;
+        resolvers.reject(reason, context)?;
     }
     Ok(promise.into())
 }
@@ -2314,12 +2312,12 @@ fn promisify(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         context,
         &crate::print(&name),
         0,
-        |this, args, f: &JsValue, cx| promisified(this, args, f, cx),
-        f.clone(),
+        |this, args, f: &HeapVal, cx| promisified(this, args, &f.to_js_value(), cx),
+        HeapVal::from(f.clone()),
     );
     // What it inherits and owns, as Node copies them over.
     if let Some(original) = f.as_object() {
-        wrapped.set_prototype(original.prototype());
+        wrapped.set_prototype_in(original.prototype(), context.heap_mut());
     }
     crate::native::hidden(&wrapped, custom_key, wrapped.clone(), context)?;
     Ok(wrapped.into())
@@ -2339,7 +2337,7 @@ fn callbackify(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         context,
         &format!("{}Callbackified", crate::print(&name)),
         0,
-        |this, args, f: &JsValue, cx| {
+        |this, args, f: &HeapVal, cx| {
             let Some((callback, rest)) = args.split_last() else {
                 return Err(coded_error(
                     cx,
@@ -2354,7 +2352,7 @@ fn callbackify(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
                     "ERR_INVALID_ARG_TYPE",
                 ));
             }
-            let outcome = crate::call(cx, f, this, rest);
+            let outcome = crate::call(cx, &f.to_js_value(), this, rest);
             let promise = match outcome {
                 Ok(value) => JsPromise::resolve(value, cx)?,
                 Err(error) => JsPromise::reject(error, cx)?,
@@ -2363,17 +2361,17 @@ fn callbackify(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
                 cx,
                 "",
                 1,
-                |_, args, callback: &JsValue, cx| {
-                    crate::microtask(cx, callback.clone(), vec![JsValue::null(), arg(args, 0)]);
+                |_, args, cb: &HeapVal, cx| {
+                    crate::microtask(cx, cb.to_js_value(), vec![JsValue::null(), arg(args, 0)]);
                     Ok(JsValue::undefined())
                 },
-                callback.clone(),
+                HeapVal::from(callback.clone()),
             );
             let on_error = closure(
                 cx,
                 "",
                 1,
-                |_, args, callback: &JsValue, cx| {
+                |_, args, cb: &HeapVal, cx| {
                     // A falsy reason is wrapped, so the callback can tell it was an error.
                     let mut reason = arg(args, 0);
                     if !reason.to_boolean() {
@@ -2389,25 +2387,19 @@ fn callbackify(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
                         wrapped.set(js_string!("reason"), reason, false, cx)?;
                         reason = wrapped.into();
                     }
-                    crate::microtask(cx, callback.clone(), vec![reason]);
+                    crate::microtask(cx, cb.to_js_value(), vec![reason]);
                     Ok(JsValue::undefined())
                 },
-                callback.clone(),
+                HeapVal::from(callback.clone()),
             );
             promise.then(
-                Some(
-                    boa_engine::object::builtins::JsFunction::from_object(on_value)
-                        .expect("a function"),
-                ),
-                Some(
-                    boa_engine::object::builtins::JsFunction::from_object(on_error)
-                        .expect("a function"),
-                ),
+                Some(JsFunction::from_object(on_value).expect("a function")),
+                Some(JsFunction::from_object(on_error).expect("a function")),
                 cx,
             )?;
             Ok(JsValue::undefined())
         },
-        f,
+        HeapVal::from(f),
     )
     .into())
 }
@@ -2430,22 +2422,29 @@ fn deprecate(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         context,
         &crate::print(&name),
         0,
-        |this, args, (f, message, code, state): &(JsValue, JsValue, JsValue, JsObject), cx| {
+        |this, args, (f, message, code, state): &(HeapVal, HeapVal, HeapVal, HeapObj), cx| {
+            let state = &state.to_js_object();
             if !state.get(js_string!("warned"), cx)?.to_boolean() {
                 state.set(js_string!("warned"), true, false, cx)?;
                 let process = crate::native::global(cx, "process")?;
                 let silent = get(&process, "noDeprecation", cx)?.to_boolean();
                 if !silent && process.is_object() {
-                    let mut warn_args = vec![message.clone(), js_text("DeprecationWarning")];
+                    let mut warn_args = vec![message.to_js_value(), js_text("DeprecationWarning")];
+                    let code = code.to_js_value();
                     if !code.is_undefined() {
-                        warn_args.push(code.clone());
+                        warn_args.push(code);
                     }
                     invoke(&process, "emitWarning", &warn_args, cx)?;
                 }
             }
-            crate::call(cx, f, this, args)
+            crate::call(cx, &f.to_js_value(), this, args)
         },
-        (f.clone(), arg(args, 1), arg(args, 2), state),
+        (
+            HeapVal::from(f.clone()),
+            HeapVal::from(arg(args, 1)),
+            HeapVal::from(arg(args, 2)),
+            HeapObj::from(state),
+        ),
     );
     if let Some(original) = f.as_object() {
         let prototype = original.get(js_string!("prototype"), context)?;
@@ -2491,19 +2490,15 @@ fn debuglog(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
         context,
         "debug",
         0,
-        |_, args, (section, enabled): &(JsValue, bool), cx| {
+        |_, args, (section, enabled): &(String, bool), cx| {
             if *enabled {
                 let text = format(args, &Options::default(), cx)?;
-                let line = format!(
-                    "{} {}: {text}",
-                    crate::print(section).to_ascii_uppercase(),
-                    std::process::id()
-                );
+                let line = format!("{section} {}: {text}", std::process::id());
                 crate::console_line(cx, crate::Level::Error, line);
             }
             Ok(JsValue::undefined())
         },
-        (js_text(&section), enabled),
+        (section.to_ascii_uppercase(), enabled),
     );
     logger.set(js_string!("enabled"), enabled, false, context)?;
     Ok(logger.into())
@@ -2689,8 +2684,8 @@ const UTIL_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(crate::native::construct_global(cx, "AbortController", &[])?.into())
     }),
     ("parseArgs", 1, parse_args),
-    ("getCallSite", 1, |_, _, cx| Ok(JsArray::new(cx)?.into())),
-    ("getCallSites", 1, |_, _, cx| Ok(JsArray::new(cx)?.into())),
+    ("getCallSite", 1, crate::jobs::get_call_sites),
+    ("getCallSites", 1, crate::jobs::get_call_sites),
     // The old type checks Node keeps for compatibility.
     ("isArray", 1, |_, args, _| {
         Ok(arg(args, 0)
@@ -2900,7 +2895,7 @@ fn parse_args(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<
             known.push((name, is_string, short, multiple));
         }
     }
-    let values = JsObject::with_null_proto();
+    let values = JsObject::with_null_proto_in(context.heap_mut());
     let positionals = JsArray::new(context)?;
     let mut at = 0;
     let store =

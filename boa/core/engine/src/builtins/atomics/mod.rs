@@ -39,8 +39,8 @@ use super::{
 pub(crate) struct Atomics;
 
 impl IntrinsicObject for Atomics {
-    fn init(realm: &Realm) {
-        let builder = BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let builder = BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .static_property(
                 JsSymbol::to_string_tag(),
                 Self::NAME,
@@ -490,10 +490,16 @@ impl Atomics {
             };
 
             Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .wait_async()
-                .create(OrdinaryObject, vec![is_async.into(), value])
+                .create_in(
+                    OrdinaryObject,
+                    vec![is_async.into(), value],
+                    &mut context.heap,
+                )
                 .into())
         } else {
             let result = unsafe {

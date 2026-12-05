@@ -35,37 +35,37 @@ use crate::{builtins::array_buffer::utils::memmove_naive, value::JsVariant};
 pub(crate) struct BuiltinTypedArray;
 
 impl IntrinsicObject for BuiltinTypedArray {
-    fn init(realm: &Realm) {
-        let get_species = BuiltInBuilder::callable(realm, Self::get_species)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_species = BuiltInBuilder::callable(realm, heap, Self::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
-        let get_buffer = BuiltInBuilder::callable(realm, Self::buffer)
+        let get_buffer = BuiltInBuilder::callable(realm, heap, Self::buffer)
             .name(js_string!("get buffer"))
             .build();
 
-        let get_byte_length = BuiltInBuilder::callable(realm, Self::byte_length)
+        let get_byte_length = BuiltInBuilder::callable(realm, heap, Self::byte_length)
             .name(js_string!("get byteLength"))
             .build();
 
-        let get_byte_offset = BuiltInBuilder::callable(realm, Self::byte_offset)
+        let get_byte_offset = BuiltInBuilder::callable(realm, heap, Self::byte_offset)
             .name(js_string!("get byteOffset"))
             .build();
 
-        let get_length = BuiltInBuilder::callable(realm, Self::length)
+        let get_length = BuiltInBuilder::callable(realm, heap, Self::length)
             .name(js_string!("get length"))
             .build();
 
-        let get_to_string_tag = BuiltInBuilder::callable(realm, Self::to_string_tag)
+        let get_to_string_tag = BuiltInBuilder::callable(realm, heap, Self::to_string_tag)
             .name(js_string!("get [Symbol.toStringTag]"))
             .build();
 
-        let values_function = BuiltInBuilder::callable(realm, Self::values)
+        let values_function = BuiltInBuilder::callable(realm, heap, Self::values)
             .name(js_string!("values"))
             .length(0)
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_accessor(
                 JsSymbol::species(),
                 Some(get_species),
@@ -409,10 +409,9 @@ impl BuiltinTypedArray {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
-        let object = this.as_object();
-        let ta = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<TypedArray>)
+        let ta = this
+            .as_object()
+            .and_then(|o| crate::object::cell::cell_typed_array_snapshot(o.cell_ptr()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("`this` is not a typed array object")
             })?;
@@ -432,10 +431,9 @@ impl BuiltinTypedArray {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
-        let object = this.as_object();
-        let ta = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<TypedArray>)
+        let ta = this
+            .as_object()
+            .and_then(|o| crate::object::cell::cell_typed_array_snapshot(o.cell_ptr()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("`this` is not a typed array object")
             })?;
@@ -463,10 +461,9 @@ impl BuiltinTypedArray {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
-        let object = this.as_object();
-        let ta = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<TypedArray>)
+        let ta = this
+            .as_object()
+            .and_then(|o| crate::object::cell::cell_typed_array_snapshot(o.cell_ptr()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("Value is not a typed array object")
             })?;
@@ -1327,10 +1324,9 @@ impl BuiltinTypedArray {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         // 3. Assert: O has [[ViewedArrayBuffer]] and [[ArrayLength]] internal slots.
-        let object = this.as_object();
-        let ta = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<TypedArray>)
+        let ta = this
+            .as_object()
+            .and_then(|o| crate::object::cell::cell_typed_array_snapshot(o.cell_ptr()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("`this` is not a typed array object")
             })?;
@@ -1830,7 +1826,7 @@ impl BuiltinTypedArray {
                 subslice.clone(context)?
             };
 
-            src_buf_obj = BufferObject::Buffer(s);
+            src_buf_obj = BufferObject::from_buffer(s);
 
             // d. Let srcByteIndex be 0.
             0
@@ -2485,9 +2481,9 @@ impl BuiltinTypedArray {
         })?;
 
         let (len, is_fixed_len) = {
-            let o = array.downcast_ref::<TypedArray>().ok_or_else(|| {
-                JsNativeError::typ().with_message("Value is not a typed array object")
-            })?;
+            let o = crate::object::cell::cell_typed_array_snapshot(array.cell_ptr()).ok_or_else(
+                || JsNativeError::typ().with_message("Value is not a typed array object"),
+            )?;
             let buf = o.viewed_array_buffer().as_buffer();
             let Some((buf_len, is_fixed_len)) = buf
                 .bytes(Ordering::SeqCst)
@@ -2683,8 +2679,13 @@ impl BuiltinTypedArray {
         Ok(this
             .as_object()
             .and_then(|obj| {
-                obj.downcast_ref::<TypedArray>()
-                    .map(|o| o.kind().js_name().into())
+                let cell = obj.cell_ptr();
+                crate::object::cell::cell_is_typed_array(cell).then(|| {
+                    crate::object::cell::cell_typed_array_ref(cell)
+                        .kind
+                        .js_name()
+                        .into()
+                })
             })
             .unwrap_or_default())
     }
@@ -2794,7 +2795,7 @@ impl BuiltinTypedArray {
         // 10. Return O.
         Ok(TypedArray::new(
             // 6. Set O.[[ViewedArrayBuffer]] to data.
-            BufferObject::Buffer(data),
+            BufferObject::from_buffer(data),
             T::ERASED,
             // 8. Set O.[[ByteOffset]] to 0.
             0,
@@ -2815,8 +2816,13 @@ impl BuiltinTypedArray {
         let len = values.len() as u64;
         // 2. Perform ? AllocateTypedArrayBuffer(O, len).
         let buf = Self::allocate_buffer::<T>(len, context)?;
-        let obj = JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), proto, buf)
-            .upcast();
+        let obj = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            proto,
+            buf,
+            &mut context.heap,
+        )
+        .upcast();
 
         // 3. Let k be 0.
         // 4. Repeat, while k < len,
@@ -2865,9 +2871,13 @@ impl BuiltinTypedArray {
         let indexed = Self::allocate_buffer::<T>(length, context)?;
 
         // 2. Let obj be ! IntegerIndexedObjectCreate(proto).
-        let obj =
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), proto, indexed)
-                .upcast();
+        let obj = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            proto,
+            indexed,
+            &mut context.heap,
+        )
+        .upcast();
 
         // 9. Return obj.
         Ok(obj)
@@ -3007,16 +3017,17 @@ impl BuiltinTypedArray {
         // 14. Set O.[[ByteLength]] to byteLength.
         // 15. Set O.[[ByteOffset]] to 0.
         // 16. Set O.[[ArrayLength]] to elementLength.
-        let obj = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let obj = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             proto,
             TypedArray::new(
-                BufferObject::Buffer(new_buffer),
+                BufferObject::from_buffer(new_buffer),
                 element_type,
                 0,
                 Some(byte_length),
                 Some(element_length),
             ),
+            &mut context.heap,
         )
         .upcast();
 
@@ -3127,10 +3138,11 @@ impl BuiltinTypedArray {
         // 10. Set O.[[ViewedArrayBuffer]] to buffer.
         // 11. Set O.[[ByteOffset]] to offset.
         // 12. Return unused.
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             proto,
             TypedArray::new(buffer, T::ERASED, offset, byte_length, array_length),
+            &mut context.heap,
         )
         .upcast())
     }
@@ -3151,8 +3163,13 @@ impl BuiltinTypedArray {
 
         // 2. Perform ? AllocateTypedArrayBuffer(O, len).
         let buf = Self::allocate_buffer::<T>(len, context)?;
-        let obj = JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), proto, buf)
-            .upcast();
+        let obj = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            proto,
+            buf,
+            &mut context.heap,
+        )
+        .upcast();
 
         // 3. Let k be 0.
         // 4. Repeat, while k < len,
@@ -3279,7 +3296,7 @@ fn compare_typed_array_elements(
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-isvalidintegerindex
 pub(crate) fn is_valid_integer_index(obj: &JsObject, index: f64) -> JsResult<bool> {
-    let inner = obj.downcast_ref::<TypedArray>().js_expect(
+    let inner = crate::object::cell::cell_typed_array_snapshot(obj.cell_ptr()).js_expect(
         "integer indexed exotic method should only be callable from TypedArray objects",
     )?;
 

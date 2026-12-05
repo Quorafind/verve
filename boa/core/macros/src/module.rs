@@ -79,33 +79,35 @@ fn fn_item(
         quote! {
             m.set_export(
                 &boa_engine::js_string!( #name ),
-                boa_engine::JsValue::from(
+                boa_engine::JsValue::from({
+                    let realm = context.realm().clone();
                     boa_engine::NativeFunction::from_fn_ptr( #fn_body )
-                        .to_js_function(context.realm())
-                ),
+                        .to_js_function_in(&realm, context.heap_mut())
+                }),
             )?;
         },
         quote! {
-            let function = #fn_body;
-            if let Some(ref realm) = realm {
-                realm.register_property(
-                    boa_engine::js_string!( #name ),
-                    boa_engine::JsValue::from(
-                        boa_engine::NativeFunction::from_fn_ptr( function )
-                            .to_js_function(context.realm())
-                    ),
-                    boa_engine::property::Attribute::all(),
-                    context,
-                )?;
-            } else {
-                context.register_global_property(
-                    boa_engine::js_string!( #name ),
-                    boa_engine::JsValue::from(
-                        boa_engine::NativeFunction::from_fn_ptr( function )
-                            .to_js_function(context.realm())
-                    ),
-                    boa_engine::property::Attribute::all(),
-                )?;
+            {
+                let function = #fn_body;
+                let js_fn = {
+                    let active_realm = context.realm().clone();
+                    boa_engine::NativeFunction::from_fn_ptr( function )
+                        .to_js_function_in(&active_realm, context.heap_mut())
+                };
+                if let Some(ref realm) = realm {
+                    realm.register_property(
+                        boa_engine::js_string!( #name ),
+                        boa_engine::JsValue::from(js_fn),
+                        boa_engine::property::Attribute::all(),
+                        context,
+                    )?;
+                } else {
+                    context.register_global_property(
+                        boa_engine::js_string!( #name ),
+                        boa_engine::JsValue::from(js_fn),
+                        boa_engine::property::Attribute::all(),
+                    )?;
+                }
             }
         },
     ))

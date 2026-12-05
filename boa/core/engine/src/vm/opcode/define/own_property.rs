@@ -12,15 +12,20 @@ use crate::{
 /// module namespace, a proxy or a typed array has its own `[[DefineOwnProperty]]` or shape rules,
 /// and a non-extensible object or an existing key has to compare against the current descriptor, so
 /// those return `false` and the caller takes the full path.
-fn define_new_own_property(object: &JsObject, key: &PropertyKey, value: JsValue) -> bool {
-    if !object.is_ordinary() {
+fn define_new_own_property(
+    object: &JsObject,
+    key: &PropertyKey,
+    value: JsValue,
+    heap: &mut boa_heap::Heap,
+) -> bool {
+    if !object.is_ordinary() || object.is_prototype_or_watched() {
         return false;
     }
     let mut borrowed = object.borrow_mut();
-    if !borrowed.extensible || borrowed.properties().get(key).is_some() {
+    if !borrowed.extensible() || borrowed.properties().get(key).is_some() {
         return false;
     }
-    borrowed.properties.insert(
+    borrowed.properties_mut().insert_in(
         key,
         PropertyDescriptor::builder()
             .value(value)
@@ -28,6 +33,7 @@ fn define_new_own_property(object: &JsObject, key: &PropertyKey, value: JsValue)
             .enumerable(true)
             .configurable(true)
             .build(),
+        heap,
     );
     true
 }
@@ -54,7 +60,7 @@ impl DefineOwnPropertyByName {
             .constant_string(index.into());
         let object = object.to_object(context)?;
         let key = PropertyKey::from(name);
-        if define_new_own_property(&object, &key, value.clone()) {
+        if define_new_own_property(&object, &key, value.clone(), &mut context.heap) {
             return Ok(());
         }
         object.__define_own_property__(

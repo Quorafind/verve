@@ -6,7 +6,6 @@
 use crate::builtins::is_html_dda::IsHTMLDDA;
 use crate::{JsBigInt, JsObject, JsSymbol, value::Type};
 use boa_engine::JsVariant;
-use boa_gc::{Finalize, Trace, custom_trace};
 use boa_string::JsString;
 
 #[derive(Clone, Debug)]
@@ -20,23 +19,6 @@ pub(crate) enum EnumBasedValue {
     Object(JsObject),
     Symbol(JsSymbol),
     String(JsString),
-}
-
-impl Finalize for EnumBasedValue {
-    fn finalize(&self) {
-        if let Some(o) = self.as_object() {
-            o.finalize();
-        }
-    }
-}
-
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe impl Trace for EnumBasedValue {
-    custom_trace! {this, mark, {
-        if let Some(o) = this.as_object() {
-            mark(&o);
-        }
-    }}
 }
 
 impl EnumBasedValue {

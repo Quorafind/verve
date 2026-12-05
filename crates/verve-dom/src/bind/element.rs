@@ -6,6 +6,7 @@
 //! [`crate::Document::set_layout`]): `getBoundingClientRect`, `scrollWidth`…; `client*` and
 //! `offset*` are `geometry`'s.
 
+use boa_engine::heap::HeapVal;
 use boa_engine::{Context, JsResult, JsValue, js_string};
 use verve::native::{self, arg, arg_text, closure, get, js_text};
 
@@ -365,8 +366,9 @@ pub fn request_scroll(context: &mut Context, request: crate::ScrollRequest) {
             context,
             "scroll",
             0,
-            |_, _, node: &JsValue, cx| {
-                let Some(id) = node_id(node) else {
+            |_, _, node: &HeapVal, cx| {
+                let node = node.to_js_value();
+                let Some(id) = node_id(&node) else {
                     return Ok(JsValue::undefined());
                 };
                 let root = read_dom(cx, |dom| dom.html);
@@ -380,11 +382,17 @@ pub fn request_scroll(context: &mut Context, request: crate::ScrollRequest) {
                         &[("bubbles", true.into())],
                     )?;
                 } else {
-                    super::events::fire(cx, node, "Event", "scroll", &[("bubbles", false.into())])?;
+                    super::events::fire(
+                        cx,
+                        &node,
+                        "Event",
+                        "scroll",
+                        &[("bubbles", false.into())],
+                    )?;
                 }
                 Ok(JsValue::undefined())
             },
-            target,
+            HeapVal::from_js_value(target),
         );
         verve::set_timeout(context, fire.into(), 0., false, Vec::new());
     }

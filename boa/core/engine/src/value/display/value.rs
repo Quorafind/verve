@@ -104,7 +104,7 @@ pub(crate) fn log_value_to(
                     PromiseState::Pending => f.write_str("<pending>")?,
                     PromiseState::Fulfilled(val) => Display::fmt(&val.display(), f)?,
                     PromiseState::Rejected(reason) => {
-                        write!(f, "<rejected> {}", JsError::from_opaque(reason.clone()))?;
+                        write!(f, "<rejected> {}", JsError::from_opaque(reason))?;
                     }
                 }
                 f.write_str(" }")
@@ -126,7 +126,7 @@ pub(crate) fn log_value_to(
                     .and_then(|d| Some(d.value()?.as_string()?.to_std_string_escaped()));
                 let is_class = v
                     .downcast_ref::<OrdinaryFunction>()
-                    .is_some_and(|f| f.code.is_class_constructor());
+                    .is_some_and(|f| f.code_boxed().is_class_constructor());
 
                 if is_class {
                     match name {
@@ -223,10 +223,10 @@ pub(super) fn log_value_compact(
                 match promise.state() {
                     PromiseState::Pending => f.write_str("<pending>")?,
                     PromiseState::Fulfilled(val) => {
-                        log_value_compact(f, val, depth + 1, print_internals, encounters)?;
+                        log_value_compact(f, &val, depth + 1, print_internals, encounters)?;
                     }
                     PromiseState::Rejected(reason) => {
-                        write!(f, "<rejected> {}", JsError::from_opaque(reason.clone()))?;
+                        write!(f, "<rejected> {}", JsError::from_opaque(reason))?;
                     }
                 }
                 f.write_str(" }")

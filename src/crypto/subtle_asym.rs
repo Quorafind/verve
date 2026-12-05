@@ -2,9 +2,9 @@
 //! ECDSA (P-256 / P-384), ECDH (P-256 / P-384), Ed25519, and X25519.
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, js_string,
-    object::builtins::JsUint8Array,
+    Context, JsData, JsObject, JsResult, JsValue, js_string, object::builtins::JsUint8Array,
 };
+use boa_heap::Trace;
 use rsa::traits::PublicKeyParts as _;
 
 use super::keys::{AsymKey, Curve, parse_pkcs8_der, parse_raw_public, parse_spki_der};
@@ -18,7 +18,6 @@ use super::{
     number_member, usages_of,
 };
 use crate::native::{arg, array, get, js_text, object, text_of, type_error};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AsymWebAlg {
     RsaPkcs1(HashAlg),
@@ -66,14 +65,14 @@ impl AsymWebAlg {
 }
 
 /// Native storage for asymmetric `CryptoKey` objects.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(super) struct AsymCryptoKey {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(super) alg: AsymWebAlg,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(super) key: AsymKey,
     pub(super) extractable: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(super) usages: Vec<String>,
 }
 
@@ -152,7 +151,7 @@ fn make_asym_crypto_key(
     }
     let kind = key.kind_str();
     let usage_list = array(cx, usages.iter().map(|u| js_text(u)).collect());
-    let obj = JsObject::from_proto_and_data(
+    let obj = JsObject::from_proto_and_data_in(
         prototype,
         AsymCryptoKey {
             alg,
@@ -160,6 +159,7 @@ fn make_asym_crypto_key(
             extractable,
             usages,
         },
+        cx.heap_mut(),
     );
     obj.set(js_string!("type"), js_text(kind), false, cx)?;
     obj.set(js_string!("extractable"), extractable, false, cx)?;

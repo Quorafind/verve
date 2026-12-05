@@ -9,19 +9,21 @@
 //! kept on disk, one JSON file each, in the folder the host names
 //! ([`crate::Runtime::set_storage_dir`]); with none, in memory for the life of the runtime.
 
+mod globals;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    heap::{HeapObj, HeapVal},
     js_string,
     native_function::NativeFunctionPointer,
     object::{
         FunctionObjectBuilder,
         builtins::{JsArray, JsArrayBuffer, JsDate, JsMap, JsSet, JsUint8Array},
     },
-    property::Attribute,
 };
 use serde::{Deserialize, Serialize};
 
@@ -299,7 +301,7 @@ fn restore_value(stored: &Stored, context: &mut Context) -> JsResult<JsValue> {
             JsArray::from_iter(out, context).into()
         }
         Stored::Object(fields) => {
-            let object = JsObject::with_object_proto(context.intrinsics());
+            let object = object(context);
             for (name, item) in fields {
                 let item = restore_value(item, context)?;
                 object.set(JsString::from(name.as_str()), item, false, context)?;
@@ -836,7 +838,7 @@ fn with_proto(context: &mut Context, class: &str) -> JsObject {
         && let Some(class) = class.as_object()
         && let Ok(prototype) = class.get(js_string!("prototype"), context)
     {
-        made.set_prototype(prototype.as_object());
+        made.set_prototype_in(prototype.as_object(), context.heap_mut());
     }
     made
 }
@@ -861,16 +863,38 @@ fn hidden_text(target: &JsValue, name: &str, context: &mut Context) -> Option<St
 /// An event target's listeners and `on…` handler hear `kind`. Answers whether a listener
 /// called `preventDefault`.
 fn fire(target: &JsObject, kind: &str, extra: &[(&str, JsValue)], context: &mut Context) -> bool {
-    let event = object(context);
+    let event = if matches!(kind, "upgradeneeded" | "versionchange")
+        && let Ok(ev) = crate::dom_events::new_event(context, kind)
+    {
+        if let Some(proto) = context
+            .global_object()
+            .get(js_string!("IDBVersionChangeEvent"), context)
+            .ok()
+            .and_then(|c| c.as_object())
+            .and_then(|c| c.get(js_string!("prototype"), context).ok())
+            .and_then(|p| p.as_object())
+        {
+            ev.set_prototype_in(Some(proto), context.heap_mut());
+        }
+        ev
+    } else {
+        object(context)
+    };
     let _ = event.set(js_string!("type"), js_text(kind), false, context);
-    let _ = event.set(js_string!("target"), target.clone(), false, context);
-    let _ = event.set(js_string!("currentTarget"), target.clone(), false, context);
+    if crate::dom_events::is_event(&event) {
+        // A real `IDBVersionChangeEvent`: its targets are accessors, which writes do not reach.
+        let _ = crate::dom_events::set_targets(&event.clone().into(), &target.clone().into());
+    } else {
+        let _ = event.set(js_string!("target"), target.clone(), false, context);
+        let _ = event.set(js_string!("currentTarget"), target.clone(), false, context);
+    }
     for (key, value) in extra {
         let _ = event.set(JsString::from(*key), value.clone(), false, context);
     }
     let _ = hidden(&event, js_string!("__prevented"), false, context);
+    let realm = context.realm().clone();
     let prevent = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(|this, _, cx| {
             if let Some(event) = this.as_object() {
                 event.set(js_string!("__prevented"), true, false, cx)?;
@@ -879,13 +903,13 @@ fn fire(target: &JsObject, kind: &str, extra: &[(&str, JsValue)], context: &mut 
             Ok(JsValue::undefined())
         }),
     )
-    .build();
+    .build_in(context.heap_mut());
     let _ = event.set(js_string!("preventDefault"), prevent, false, context);
     let stop = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
     )
-    .build();
+    .build_in(context.heap_mut());
     let _ = event.set(js_string!("stopPropagation"), stop, false, context);
     let mut handlers = Vec::new();
     if let Ok(handler) = target.get(JsString::from(format!("on{kind}")), context)
@@ -961,7 +985,8 @@ const TARGET_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 
 /// Runs `f` as a task of its own, after the script that asked and its microtasks.
 fn task(context: &mut Context, f: NativeFunction) -> JsResult<()> {
-    let function = FunctionObjectBuilder::new(context.realm(), f).build();
+    let realm = context.realm().clone();
+    let function = FunctionObjectBuilder::new(&realm, f).build_in(context.heap_mut());
     let set_timeout = context
         .global_object()
         .get(js_string!("setTimeout"), context)?;
@@ -1023,16 +1048,11 @@ fn answer(
     outcome: Result<JsValue, (String, String)>,
 ) -> JsResult<()> {
     let captures = (
-        request.clone(),
+        HeapObj::from(request.clone()),
         tx.map_or(-1., f64::from),
-        match &outcome {
-            Ok(value) => (
-                true,
-                value.clone(),
-                JsValue::undefined(),
-                JsValue::undefined(),
-            ),
-            Err((name, message)) => (false, JsValue::undefined(), js_text(name), js_text(message)),
+        match outcome {
+            Ok(value) => (true, HeapVal::from(value), String::new(), String::new()),
+            Err((name, message)) => (false, HeapVal::from(JsValue::undefined()), name, message),
         },
     );
     task(
@@ -1041,19 +1061,19 @@ fn answer(
             |_,
              _,
              (request, tx, (ok, value, name, message)): &(
-                JsObject,
+                HeapObj,
                 f64,
-                (bool, JsValue, JsValue, JsValue),
+                (bool, HeapVal, String, String),
             ),
              cx| {
+                let request = &request.to_js_object();
                 let tx = (*tx >= 0.).then_some(*tx as u32);
                 request.set(js_string!("readyState"), js_string!("done"), false, cx)?;
                 if *ok {
-                    request.set(js_string!("result"), value.clone(), false, cx)?;
+                    request.set(js_string!("result"), value.to_js_value(), false, cx)?;
                     fire(request, "success", &[], cx);
                 } else {
-                    let (name, message) = (text_of(name, cx)?, text_of(message, cx)?);
-                    let error = dom_exception(cx, &name, &message);
+                    let error = dom_exception(cx, name, message);
                     request.set(js_string!("error"), error.clone(), false, cx)?;
                     let prevented = fire(request, "error", &[], cx);
                     if let Some(tx) = tx {
@@ -1204,16 +1224,17 @@ fn abort(context: &mut Context, tx: u32) -> JsResult<()> {
     task(
         context,
         NativeFunction::from_copy_closure_with_captures(
-            |_, _, (object, open_request): &(JsObject, JsValue), cx| {
-                fire(object, "abort", &[], cx);
-                if let Some(request) = open_request.as_object() {
+            |_, _, (object, open_request): &(HeapObj, Option<HeapObj>), cx| {
+                fire(&object.to_js_object(), "abort", &[], cx);
+                if let Some(request) = open_request {
+                    let request = &request.to_js_object();
                     let error = dom_exception(cx, "AbortError", "The version change was aborted.");
                     request.set(js_string!("error"), error, false, cx)?;
-                    fire(&request, "error", &[], cx);
+                    fire(request, "error", &[], cx);
                 }
                 Ok(JsValue::undefined())
             },
-            (object, open_request.map_or(JsValue::null(), JsValue::from)),
+            (HeapObj::from(object), open_request.map(HeapObj::from)),
         ),
     )
 }
@@ -1292,7 +1313,8 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
     task(
         context,
         NativeFunction::from_copy_closure_with_captures(
-            |_, _, (request, tx, old, new): &(JsObject, f64, f64, f64), cx| {
+            |_, _, (request, tx, old, new): &(HeapObj, f64, f64, f64), cx| {
+                let request = &request.to_js_object();
                 let tx = *tx as u32;
                 request.set(js_string!("readyState"), js_string!("done"), false, cx)?;
                 fire(
@@ -1307,7 +1329,7 @@ fn open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
                 check_done(cx, tx).map(|_| JsValue::undefined())
             },
             (
-                request.clone(),
+                HeapObj::from(request.clone()),
                 f64::from(tx_id),
                 old as f64,
                 version as f64,
@@ -1354,8 +1376,9 @@ fn database_object(context: &mut Context, name: &str) -> JsResult<JsObject> {
 fn string_list(context: &mut Context, names: Vec<String>) -> JsValue {
     let items: Vec<JsValue> = names.iter().map(|n| js_text(n)).collect();
     let list = JsArray::from_iter(items, context);
+    let realm = context.realm().clone();
     let contains = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(|this, args, cx| {
             let wanted = arg_text(args, 0, cx)?;
             Ok(list_from(this, cx)?
@@ -1367,9 +1390,9 @@ fn string_list(context: &mut Context, names: Vec<String>) -> JsValue {
                 .into())
         }),
     )
-    .build();
+    .build_in(context.heap_mut());
     let item = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(|this, args, cx| {
             let at = arg(args, 0).to_number(cx)? as usize;
             Ok(list_from(this, cx)?
@@ -1378,7 +1401,7 @@ fn string_list(context: &mut Context, names: Vec<String>) -> JsValue {
                 .unwrap_or(JsValue::null()))
         }),
     )
-    .build();
+    .build_in(context.heap_mut());
     let _ = list.set(js_string!("contains"), contains, false, context);
     let _ = list.set(js_string!("item"), item, false, context);
     list.into()
@@ -2411,66 +2434,13 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             range_class.set(JsString::from(*name), f, false, context)?;
         }
     }
-    let factory = object(context);
-    for (name, length, f) in [
-        ("open", 2, open as NativeFunctionPointer),
-        ("deleteDatabase", 1, delete_database),
-        ("cmp", 2, |_, args, cx| {
-            let a = require_key(&arg(args, 0), cx)?;
-            let b = require_key(&arg(args, 1), cx)?;
-            Ok(match a.cmp(&b) {
-                Ordering::Less => -1,
-                Ordering::Equal => 0,
-                Ordering::Greater => 1,
-            }
-            .into())
-        }),
-        ("databases", 0, |_, _, cx| {
-            let state = idb(cx);
-            let names: Vec<(String, u64)> = {
-                let mut state = state.idb.borrow_mut();
-                if let Some(dir) = state.dir.clone()
-                    && let Ok(entries) = std::fs::read_dir(dir)
-                {
-                    for entry in entries.flatten() {
-                        let file = entry.file_name().to_string_lossy().into_owned();
-                        if let Some(name) = file.strip_suffix(".idb.json") {
-                            state.database(name);
-                        }
-                    }
-                }
-                state
-                    .databases
-                    .iter()
-                    .map(|(n, d)| (n.clone(), d.version))
-                    .collect()
-            };
-            let mut out = Vec::new();
-            for (name, version) in names {
-                let info = object(cx);
-                info.set(js_string!("name"), js_text(&name), false, cx)?;
-                info.set(js_string!("version"), version as f64, false, cx)?;
-                out.push(info.into());
-            }
-            let list = JsArray::from_iter(out, cx);
-            Ok(boa_engine::object::builtins::JsPromise::resolve(list, cx)?.into())
-        }),
-    ] {
-        let f = function(context, name, length, f);
-        factory.set(JsString::from(name), f, false, context)?;
-    }
-    context.register_global_property(
-        js_string!("indexedDB"),
-        factory,
-        Attribute::WRITABLE | Attribute::CONFIGURABLE,
-    )?;
-    Ok(())
+    globals::install_factory_and_events(context)
 }
 
 /// Where the databases are kept from now on.
 pub(crate) fn set_dir(context: &Context, dir: Option<PathBuf>) {
-    let state = idb(context);
-    let mut state = state.idb.borrow_mut();
+    let holder = idb(context);
+    let mut state = holder.idb.borrow_mut();
     state.dir = dir;
     state.databases.clear();
 }
@@ -2478,7 +2448,6 @@ pub(crate) fn set_dir(context: &Context, dir: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn keys_order_as_the_spec_says() {
         let mut keys = vec![

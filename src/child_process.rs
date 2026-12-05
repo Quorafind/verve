@@ -14,6 +14,7 @@
 mod denied;
 mod exec;
 mod fork;
+pub(crate) mod handle;
 mod ipc;
 mod launch;
 mod pipes;
@@ -27,6 +28,7 @@ mod windows;
 
 use std::io;
 
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::native_function::NativeFunctionPointer;
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 
@@ -40,6 +42,7 @@ use crate::sockets::{emitter_class, emitter_init, make};
 use launch::{Mode, Parent};
 use spec::{Behavior, Parsed, Serialization, SpawnSpec, Stdio};
 
+pub(crate) use handle::{ExportedHandle, HandleKind};
 pub(crate) use ipc::join_parent;
 pub(crate) use launch::{Flow, Io, Process};
 pub(crate) use pipes::Pipes;
@@ -146,10 +149,15 @@ fn start(parsed: Parsed, context: &mut Context) -> JsResult<JsObject> {
                 context,
                 "",
                 0,
-                |_, _, child: &JsObject, cx| {
-                    invoke(&child.clone().into(), "emit", &[js_text("spawn")], cx)
+                |_, _, child: &HeapObj, cx| {
+                    invoke(
+                        &child.to_js_object().into(),
+                        "emit",
+                        &[js_text("spawn")],
+                        cx,
+                    )
                 },
-                child.clone(),
+                HeapObj::from(child.clone()),
             );
             crate::microtask(context, spawned.into(), Vec::new());
         }
@@ -253,12 +261,13 @@ fn pipe_socket(child: &JsObject, io: Io, flow: Flow, context: &mut Context) -> J
         context,
         "",
         0,
-        |_, _, child: &JsObject, cx| {
+        |_, _, child: &HeapObj, cx| {
+            let child = &child.to_js_object();
             count_open(child, -1, cx)?;
             maybe_close(child, cx)?;
             Ok(JsValue::undefined())
         },
-        child.clone(),
+        HeapObj::from(child.clone()),
     );
     invoke(&this, "once", &[js_text("close"), closed.into()], context)?;
     Ok(socket)
@@ -296,10 +305,16 @@ fn fail(
         context,
         "",
         0,
-        |_, _, (child, failure, errno): &(JsObject, JsValue, f64), cx| {
+        |_, _, (child, failure, errno): &(HeapObj, HeapVal, f64), cx| {
+            let child = &child.to_js_object();
             let this: JsValue = child.clone().into();
             child.set(js_string!("exitCode"), *errno, false, cx)?;
-            invoke(&this, "emit", &[js_text("error"), failure.clone()], cx)?;
+            invoke(
+                &this,
+                "emit",
+                &[js_text("error"), failure.to_js_value()],
+                cx,
+            )?;
             invoke(
                 &this,
                 "emit",
@@ -307,7 +322,11 @@ fn fail(
                 cx,
             )
         },
-        (child.clone(), failure, errno as f64),
+        (
+            HeapObj::from(child.clone()),
+            HeapVal::from(failure),
+            errno as f64,
+        ),
     );
     crate::microtask(context, report.into(), Vec::new());
     Ok(())
@@ -322,10 +341,15 @@ fn watch_limits(child: &JsObject, behavior: &Behavior, context: &mut Context) ->
             context,
             "",
             0,
-            |_, _, (child, signal): &(JsObject, i32), cx| {
-                invoke(&child.clone().into(), "kill", &[(*signal).into()], cx)
+            |_, _, (child, signal): &(HeapObj, i32), cx| {
+                invoke(
+                    &child.to_js_object().into(),
+                    "kill",
+                    &[(*signal).into()],
+                    cx,
+                )
             },
-            (child.clone(), behavior.kill_signal),
+            (HeapObj::from(child.clone()), behavior.kill_signal),
         );
         let set_timeout = global(context, "setTimeout")?;
         let timer = crate::call(
@@ -341,10 +365,14 @@ fn watch_limits(child: &JsObject, behavior: &Behavior, context: &mut Context) ->
             context,
             "",
             0,
-            |_, _, (child, signal, kill): &(JsObject, JsObject, i32), cx| {
-                abort(child, signal, *kill, cx)
+            |_, _, (child, signal, kill): &(HeapObj, HeapObj, i32), cx| {
+                abort(&child.to_js_object(), &signal.to_js_object(), *kill, cx)
             },
-            (child.clone(), signal.clone(), behavior.kill_signal),
+            (
+                HeapObj::from(child.clone()),
+                HeapObj::from(signal.clone()),
+                behavior.kill_signal,
+            ),
         );
         let this: JsValue = signal.clone().into();
         if get(&this, "aborted", context)?.to_boolean() {

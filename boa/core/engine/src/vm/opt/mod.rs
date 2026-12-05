@@ -1,0 +1,400 @@
+//! T2 SSA optimizing compiler integration (`Bytecode + Feedback -> boa_mir -> Cranelift`)
+//! (JIT v2 J7-1).
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod code;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod direct;
+#[cfg(target_arch = "x86_64")]
+mod emit_mem;
+#[cfg(target_arch = "x86_64")]
+mod graph;
+#[cfg(target_arch = "x86_64")]
+mod inline;
+#[cfg(target_arch = "x86_64")]
+mod osr;
+#[cfg(target_arch = "x86_64")]
+mod runtime;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use direct::DirectT2Callback;
+
+use std::ops::ControlFlow;
+
+use crate::Context;
+use crate::vm::CompletionRecord;
+
+#[cfg(target_arch = "x86_64")]
+use {
+    crate::heap::HeapBox,
+    crate::object::shape::v2::TempRoot,
+    crate::vm::CodeBlock,
+    crate::vm::baseline::code_cell::CodeCell,
+    crate::vm::feedback::FeedbackVector,
+    crate::vm::options::TierMode,
+    crate::vm::sfi::SharedFunctionInfo,
+    boa_heap::{CellPtr, RawValue},
+    boa_jit_abi::{TierState, feedback_flags},
+    boa_masm::exec::ExecRegion,
+    boa_mir::lower::{LowerOptions, OptLevel, lower_and_compile},
+    boa_mir::pass::run_default_pipeline,
+    code::OptCode,
+    core::cell::Cell,
+    std::rc::Rc,
+    std::time::Instant,
+};
+
+/// Minimum function invocations before compiling T2 in default `TierMode::Tiered`.
+#[cfg(target_arch = "x86_64")]
+const T2_INVOCATION_THRESHOLD: u32 = 20;
+/// Minimum loop/return profiler ticks before compiling T2 in default `TierMode::Tiered`.
+#[cfg(target_arch = "x86_64")]
+const T2_TICK_THRESHOLD: u16 = 8;
+/// Minimum profiler ticks before triggering T2 OSR at a hot loop header.
+#[cfg(target_arch = "x86_64")]
+const T2_OSR_TICK_THRESHOLD: u16 = 4;
+/// Maximum T2 compilation attempts per SFI before permanently sticking to T1.
+#[cfg(target_arch = "x86_64")]
+const MAX_OPT_ATTEMPTS: u16 = 10;
+
+/// Attempts to execute the active top JS frame in compiled T2 optimized machine code.
+///
+/// Returns `None` when the frame should continue in T1/T0 (including after a T2 deoptimization).
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn try_enter_t2(
+    _context: &mut Context,
+    _base_code_cell: boa_heap::CellPtr,
+) -> Option<ControlFlow<CompletionRecord>> {
+    None
+}
+
+/// Attempts to execute the active top JS frame in compiled T2 optimized machine code.
+///
+/// Returns `None` when the frame should continue in T1/T0 (including after a T2 deoptimization).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_enter_t2(
+    context: &mut Context,
+    base_code_cell: CellPtr,
+) -> Option<ControlFlow<CompletionRecord>> {
+    let opts = context.vm.jit_options;
+    if !opts.enabled
+        || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
+        || context.vm.baseline.is_unavailable()
+        || context.vm.requests.is_some()
+        || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+    {
+        return None;
+    }
+    #[cfg(feature = "trace")]
+    if context.vm.trace || context.vm.frame().code_block.traceable() {
+        return None;
+    }
+    #[cfg(feature = "fuzz")]
+    {
+        return None;
+    }
+
+    let frame = context.vm.frame();
+    if frame.pc != 0 || frame.construct() {
+        return None;
+    }
+    let fb_cell = frame.feedback.get()?;
+
+    if let Some(opt_cell) = FeedbackVector::optimized_code(fb_cell) {
+        // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`.
+        let valid = !unsafe { OptCode::from_cell(opt_cell) }.is_invalidated();
+        if valid {
+            context.vm.baseline.record_entry();
+            return runtime::execute_opt_frame(context, opt_cell);
+        }
+        FeedbackVector::set_optimized_code(fb_cell, None);
+    }
+
+    let flags = FeedbackVector::flags(fb_cell);
+    if (flags & (feedback_flags::T2_FAILED | feedback_flags::NO_SPECULATION)) != 0 {
+        return None;
+    }
+    if !should_compile_t2(fb_cell, opts.tier) {
+        return None;
+    }
+
+    let opt_cell = compile_and_install_t2(context, fb_cell, base_code_cell)?;
+    context.vm.baseline.record_entry();
+    runtime::execute_opt_frame(context, opt_cell)
+}
+
+/// Attempts to enter compiled T2 OSR machine code at the active frame's current loop header PC.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn try_enter_osr(_context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
+    None
+}
+
+/// Attempts to enter compiled T2 OSR machine code at the active frame's current loop header PC.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_enter_osr(context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
+    let opts = context.vm.jit_options;
+    if !opts.enabled
+        || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
+        || context.vm.baseline.is_unavailable()
+        || context.vm.requests.is_some()
+        || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+    {
+        return None;
+    }
+    #[cfg(feature = "trace")]
+    if context.vm.trace || context.vm.frame().code_block.traceable() {
+        return None;
+    }
+    #[cfg(feature = "fuzz")]
+    {
+        return None;
+    }
+
+    let frame = context.vm.frame();
+    let loop_pc = frame.pc;
+    if loop_pc == 0 || frame.construct() {
+        return None;
+    }
+    let fb_cell = frame.feedback.get()?;
+
+    if let Some(opt_cell) = FeedbackVector::osr_code(fb_cell) {
+        // SAFETY: `opt_cell` is live in `FeedbackVector::osr_code`.
+        let (valid, matches_pc) = unsafe {
+            let opt = OptCode::from_cell(opt_cell);
+            (!opt.is_invalidated(), opt.osr_pc == Some(loop_pc))
+        };
+        if valid && matches_pc {
+            context.vm.baseline.record_entry();
+            return runtime::execute_osr_frame(context, opt_cell);
+        }
+        if !valid {
+            FeedbackVector::set_osr_code(fb_cell, None);
+        }
+    }
+
+    let flags = FeedbackVector::flags(fb_cell);
+    if (flags & (feedback_flags::OSR_FAILED | feedback_flags::NO_SPECULATION)) != 0 {
+        return None;
+    }
+    if opts.tier != TierMode::T2Eager
+        && FeedbackVector::profiler_ticks(fb_cell) < T2_OSR_TICK_THRESHOLD
+    {
+        return None;
+    }
+
+    let opt_cell = compile_and_install_osr(context, fb_cell, loop_pc)?;
+    context.vm.baseline.record_entry();
+    runtime::execute_osr_frame(context, opt_cell)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn should_compile_t2(fb_cell: CellPtr, tier: TierMode) -> bool {
+    if tier == TierMode::T2Eager {
+        return true;
+    }
+    FeedbackVector::invocation_count(fb_cell) >= T2_INVOCATION_THRESHOLD
+        || FeedbackVector::profiler_ticks(fb_cell) >= T2_TICK_THRESHOLD
+}
+
+#[cfg(target_arch = "x86_64")]
+fn compile_and_install_t2(
+    context: &mut Context,
+    fb_cell: CellPtr,
+    base_code_cell: CellPtr,
+) -> Option<CellPtr> {
+    let cb_cell = context.vm.frame().code_block.cell_ptr();
+    let fb_root = TempRoot::new(fb_cell);
+    let base_root = TempRoot::new(base_code_cell);
+
+    // Ensure SFI exists before capturing raw `CellPtr`s into `built.consts` (zero GC afterward).
+    let sfi_cell = CodeBlock::shared_function_info_for_cell(cb_cell, &mut context.heap);
+    let sfi_root = TempRoot::new(sfi_cell);
+
+    let start = Instant::now();
+    let cb = context.vm.frame().code_block.clone();
+    let mut built = match graph::build_mir_from_bytecode(context, &cb, Some(fb_root.cell_ptr())) {
+        Ok(b) => b,
+        Err(graph::BuildFailure::NeedsFeedback) => return None,
+        Err(graph::BuildFailure::Unsupported) => {
+            FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+            return None;
+        }
+    };
+
+    if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+        return None;
+    }
+
+    let Some((opt, const_cells)) = lower_mir_to_opt_code(&mut built, &cb, context, None) else {
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+        return None;
+    };
+
+    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, &mut context.heap);
+    FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
+    CodeCell::set_opt_code(base_root.cell_ptr(), Some(opt_ptr));
+    SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
+    context.vm.baseline.record_compiled(start.elapsed());
+    Some(opt_ptr)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn compile_and_install_osr(
+    context: &mut Context,
+    fb_cell: CellPtr,
+    loop_pc: u32,
+) -> Option<CellPtr> {
+    let cb_cell = context.vm.frame().code_block.cell_ptr();
+    let fb_root = TempRoot::new(fb_cell);
+
+    let sfi_cell = CodeBlock::shared_function_info_for_cell(cb_cell, &mut context.heap);
+    let sfi_root = TempRoot::new(sfi_cell);
+
+    let start = Instant::now();
+    let cb = context.vm.frame().code_block.clone();
+    let mut built =
+        match osr::build_osr_mir_from_bytecode(context, &cb, Some(fb_root.cell_ptr()), loop_pc) {
+            Ok(b) => b,
+            Err(graph::BuildFailure::NeedsFeedback) => return None,
+            Err(graph::BuildFailure::Unsupported) => {
+                // Another inner loop in this function may still be OSR-eligible; only give up
+                // permanently once the per-SFI attempt budget is exhausted.
+                if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr())
+                    > MAX_OPT_ATTEMPTS
+                {
+                    FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+                }
+                return None;
+            }
+        };
+
+    if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        return None;
+    }
+
+    let Some((opt, const_cells)) = lower_mir_to_opt_code(&mut built, &cb, context, Some(loop_pc))
+    else {
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        return None;
+    };
+
+    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, &mut context.heap);
+    FeedbackVector::set_osr_code(fb_root.cell_ptr(), Some(opt_ptr));
+    context.vm.baseline.record_compiled(start.elapsed());
+    Some(opt_ptr)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn alloc_opt_code_in_heap(
+    opt: OptCode,
+    const_cells: Vec<CellPtr>,
+    heap: &mut boa_heap::Heap,
+) -> CellPtr {
+    // Root every constant-pool heap cell across `HeapBox::new_in` so moving GC updates them live.
+    let const_roots: Vec<TempRoot> = const_cells.into_iter().map(TempRoot::new).collect();
+    let boxed = HeapBox::new_in(opt, heap);
+    let opt_ptr = boxed.cell_ptr();
+    // SAFETY: `opt_ptr` is newly allocated and rooted via `boxed`; every `const_roots[i]` is live.
+    unsafe {
+        let opt_ref = OptCode::from_cell(opt_ptr);
+        for (slot, root) in opt_ref.const_pool.iter().zip(&const_roots) {
+            if let Some(raw) = root.cell_ptr().to_raw_value() {
+                slot.set(raw);
+            }
+        }
+    }
+    boa_heap::mark_dirty_cell(opt_ptr);
+    opt_ptr
+}
+
+#[cfg(target_arch = "x86_64")]
+fn lower_mir_to_opt_code(
+    built: &mut graph::BuiltMir,
+    cb: &CodeBlock,
+    context: &Context,
+    osr_pc: Option<u32>,
+) -> Option<(OptCode, Vec<CellPtr>)> {
+    run_default_pipeline(&mut built.func).ok()?;
+    let lower_opts = LowerOptions {
+        verify_mir: cfg!(debug_assertions),
+        verify_clif: cfg!(debug_assertions),
+        opt_level: OptLevel::Speed,
+    };
+    let output = lower_and_compile(&built.func, &lower_opts).ok()?;
+    let live = Rc::clone(context.vm.baseline.live_code());
+    let region = ExecRegion::new(&output.compiled.code, &live, None).ok()?;
+
+    let mut const_cells = Vec::with_capacity(output.compiled.constants.len());
+    for &href in &output.compiled.constants {
+        const_cells.push(built.consts.resolve(href)?);
+    }
+    let const_pool: Box<[Cell<RawValue>]> = (0..const_cells.len())
+        .map(|_| Cell::new(RawValue::UNDEFINED))
+        .collect();
+    let frame_states: Box<[_]> = built
+        .func
+        .frame_states
+        .iter_enumerated()
+        .map(|(_, fs)| fs.clone())
+        .collect();
+    Some((
+        OptCode {
+            region,
+            const_pool,
+            deopt_layouts: output.deopt_layouts.into_boxed_slice(),
+            frame_states,
+            register_count: cb.register_count,
+            max_arg_count: built.max_arg_count,
+            uses_this: built.uses_this,
+            uses_env_chain: built.uses_env_chain,
+            is_pure_read_only: built.is_pure_read_only,
+            env_stack_idx: built.env_stack_idx,
+            global_env_len: built.global_env_len,
+            osr_pc,
+            invalidated: Box::new(Cell::new(0)),
+            stress_hits: Cell::new(0),
+            dependencies: output.compiled.dependencies.into_boxed_slice(),
+        },
+        const_cells,
+    ))
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn diagnose_code_block(
+    context: &Context,
+    cb: &CodeBlock,
+    fb_cell: Option<CellPtr>,
+) -> Result<usize, String> {
+    let bc = crate::vm::opcode::Bytecode {
+        bytes: cb.bytecode.bytes.clone(),
+    };
+    let mut built = graph::build_mir_from_bytecode(context, cb, fb_cell).map_err(|reason| {
+        let mut ops = Vec::new();
+        let mut pc = 0usize;
+        while pc < cb.bytecode.bytes.len() {
+            let op = crate::vm::opcode::Opcode::decode(cb.bytecode.bytes[pc]).as_str();
+            let (_, next) = bc.next_instruction(pc);
+            ops.push(format!("{pc}:{op}"));
+            pc = next;
+        }
+        format!(
+            "graph rejected (needs_fb={}, regs={}, handlers={}, ops={ops:?})",
+            reason == graph::BuildFailure::NeedsFeedback,
+            cb.register_count,
+            cb.handlers.len()
+        )
+    })?;
+    run_default_pipeline(&mut built.func).map_err(|e| format!("pipeline error: {e:?}"))?;
+    let lower_opts = LowerOptions {
+        verify_mir: true,
+        verify_clif: true,
+        opt_level: OptLevel::Speed,
+    };
+    let output =
+        lower_and_compile(&built.func, &lower_opts).map_err(|e| format!("lower error: {e:?}"))?;
+    Ok(output.compiled.code.len())
+}

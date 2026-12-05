@@ -6,6 +6,7 @@
 
 use std::rc::Rc;
 
+use boa_engine::heap::HeapObj;
 use boa_engine::{
     Context, JsNativeError, JsObject, JsResult, JsString, JsValue, object::LegacyPlatformObject,
 };
@@ -17,26 +18,31 @@ use crate::bind::node::{read_dom, wrap};
 use crate::dom::NodeId;
 
 /// The object of a collection of `kind`, holding `data`.
-pub(super) fn collection_object(kind: Kind, prototype: JsObject, data: Collection) -> JsObject {
+pub(super) fn collection_object(
+    kind: Kind,
+    prototype: JsObject,
+    data: Collection,
+    heap: &mut boa_engine::heap::Heap,
+) -> JsObject {
     match kind {
         Kind::NodeList | Kind::RadioNodeList => {
-            JsObject::from_proto_and_data_legacy_platform::<NodeListProperties, _, _>(
-                prototype, data,
+            JsObject::from_proto_and_data_legacy_platform_in::<NodeListProperties, _, _>(
+                prototype, data, heap,
             )
         }
         Kind::HtmlCollection => {
-            JsObject::from_proto_and_data_legacy_platform::<CollectionProperties, _, _>(
-                prototype, data,
+            JsObject::from_proto_and_data_legacy_platform_in::<CollectionProperties, _, _>(
+                prototype, data, heap,
             )
         }
         Kind::OptionsCollection => {
-            JsObject::from_proto_and_data_legacy_platform::<OptionsProperties, _, _>(
-                prototype, data,
+            JsObject::from_proto_and_data_legacy_platform_in::<OptionsProperties, _, _>(
+                prototype, data, heap,
             )
         }
         Kind::FormControlsCollection => {
-            JsObject::from_proto_and_data_legacy_platform::<FormControlsProperties, _, _>(
-                prototype, data,
+            JsObject::from_proto_and_data_legacy_platform_in::<FormControlsProperties, _, _>(
+                prototype, data, heap,
             )
         }
     }
@@ -54,7 +60,7 @@ pub(super) fn nodes(object: &JsObject, context: &Context) -> Rc<Vec<NodeId>> {
 pub(super) fn owner(object: &JsObject) -> JsResult<JsObject> {
     object
         .downcast_ref::<Collection>()
-        .and_then(|collection| collection.owner.clone())
+        .and_then(|collection| collection.owner.as_ref().map(HeapObj::to_js_object))
         .ok_or_else(|| {
             JsNativeError::typ()
                 .with_message("Illegal invocation")

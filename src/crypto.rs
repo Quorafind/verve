@@ -2,23 +2,28 @@
 //! Node's `crypto` module — hashes, HMAC, PBKDF2, HKDF, scrypt, AES (GCM/CBC/CTR/ECB/KW),
 //! RSA (generate, PKCS#1 v1.5, PSS, OAEP), ECDSA/ECDH (P-256, P-384), Ed25519, and X25519.
 
+mod encrypted;
 mod keys;
 mod node_asym;
 mod ops;
+mod pkcs12;
 pub mod primitives;
 mod subtle_asym;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use boa_engine::{
-    Context, Finalize, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    Trace, js_string, native_function::NativeFunctionPointer, object::builtins::JsUint8Array,
+    Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, heap::HeapObj,
+    js_string, native_function::NativeFunctionPointer, object::builtins::JsUint8Array,
 };
+use boa_heap::Trace;
 use ghash::universal_hash::UniversalHash;
+pub(crate) use keys::decrypt_private_key_pkcs8_der;
+pub(crate) use pkcs12::parse_pfx;
 use sha2::digest::DynDigest;
 use std::cell::RefCell;
 
 use crate::native::{
-    arg, arg_text, array, closure, coded_error, function, get, hidden, js_text, methods, object,
-    text_of, type_error,
+    arg, arg_text, array, coded_error, function, get, hidden, js_text, methods, object, text_of,
+    type_error,
 };
 
 // ─── Randomness ─────────────────────────────────────────────────────────────────────────────
@@ -170,7 +175,6 @@ fn array_buffer(bytes: Vec<u8>, context: &mut Context) -> JsResult<JsValue> {
 }
 
 // ─── Digests and HMAC ───────────────────────────────────────────────────────────────────────
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HashAlg {
     Md5,
@@ -697,7 +701,6 @@ fn dom_error(context: &mut Context, name: &str, message: &str) -> JsError {
     let _ = error.set(js_string!("name"), js_text(name), false, context);
     JsError::from_opaque(error.into())
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyAlg {
     AesGcm,
@@ -731,14 +734,14 @@ impl KeyAlg {
 }
 
 /// A `CryptoKey`'s secret, kept natively where script cannot read it.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct KeyData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     alg: KeyAlg,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     bytes: Vec<u8>,
     extractable: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     usages: Vec<String>,
 }
 
@@ -852,7 +855,7 @@ fn make_key(
     }
     let usage_values: Vec<JsValue> = usages.iter().map(|u| js_text(u)).collect();
     let usage_list = array(context, usage_values);
-    let key = JsObject::from_proto_and_data(
+    let key = JsObject::from_proto_and_data_in(
         prototype,
         KeyData {
             alg,
@@ -860,6 +863,7 @@ fn make_key(
             extractable,
             usages,
         },
+        context.heap_mut(),
     );
     key.set(js_string!("type"), js_text("secret"), false, context)?;
     key.set(js_string!("extractable"), extractable, false, context)?;
@@ -1408,7 +1412,7 @@ fn wrap_with_cipher(
 fn web_crypto(context: &mut Context) -> JsResult<JsObject> {
     let crypto = object(context);
     if let Ok(prototype) = class_prototype(context, "Crypto") {
-        crypto.set_prototype(Some(prototype));
+        crypto.set_prototype_in(Some(prototype), context.heap_mut());
     }
     let get_random_values = function(context, "getRandomValues", 1, |_, args, cx| {
         // Fills the typed array it is given and answers it.
@@ -1439,7 +1443,7 @@ fn web_crypto(context: &mut Context) -> JsResult<JsObject> {
     hidden(&crypto, js_string!("randomUUID"), uuid, context)?;
     let subtle = object(context);
     if let Ok(prototype) = class_prototype(context, "SubtleCrypto") {
-        subtle.set_prototype(Some(prototype));
+        subtle.set_prototype_in(Some(prototype), context.heap_mut());
     }
     methods(context, &subtle, SUBTLE_METHODS)?;
     crypto.set(js_string!("subtle"), subtle, false, context)?;
@@ -1479,14 +1483,13 @@ pub(crate) fn install(context: &mut Context) -> JsResult<()> {
 
 /// What a `Hash`, `Hmac`, `Cipher` or `Decipher` is, natively. Each is an `EventEmitter` too,
 /// and has `write`/`end`/`read` as the stream Node's is would, gathering what it made for `read`.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct NodeCrypto {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     state: RefCell<State>,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     output: RefCell<Vec<u8>>,
 }
-
 enum State {
     Hash(Box<dyn DynDigest>),
     Hmac(Mac),
@@ -1515,15 +1518,12 @@ fn finalized(context: &mut Context) -> JsError {
 }
 
 /// An object on `prototype` holding `state`.
-fn node_object(prototype: &JsObject, state: State) -> JsValue {
-    JsObject::from_proto_and_data(
-        Some(prototype.clone()),
-        NodeCrypto {
-            state: RefCell::new(state),
-            output: RefCell::new(Vec::new()),
-        },
-    )
-    .into()
+fn node_object(proto: Option<&JsObject>, state: State, context: &mut Context) -> JsValue {
+    let data = NodeCrypto {
+        state: RefCell::new(state),
+        output: RefCell::new(Vec::new()),
+    };
+    JsObject::from_proto_and_data_in(proto.cloned(), data, context.heap_mut()).into()
 }
 
 fn hash_update(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -1568,14 +1568,7 @@ const HASH_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         })?;
         let copy = copy.ok_or_else(|| finalized(cx))?;
         let prototype = this.as_object().and_then(|o| o.prototype());
-        Ok(JsObject::from_proto_and_data(
-            prototype,
-            NodeCrypto {
-                state: RefCell::new(copy),
-                output: RefCell::new(Vec::new()),
-            },
-        )
-        .into())
+        Ok(node_object(prototype.as_ref(), copy, cx))
     }),
     ("write", 3, |this, args, cx| {
         hash_update(this, args, cx)?;
@@ -1610,7 +1603,6 @@ fn read_output(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult
     }
     crate::encoding::make_buffer(context, bytes)
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Gcm,
@@ -1841,7 +1833,11 @@ fn create_cipher(
         tag_len,
         tag: None,
     };
-    Ok(node_object(prototype, State::Cipher(Box::new(cipher))))
+    Ok(node_object(
+        Some(prototype),
+        State::Cipher(Box::new(cipher)),
+        context,
+    ))
 }
 
 fn with_cipher<R>(
@@ -1953,9 +1949,9 @@ const CIPHER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 // ─── Node's crypto: keys ────────────────────────────────────────────────────────────────────
 
 /// A secret `KeyObject`'s bytes.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct SecretKey {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     bytes: Vec<u8>,
 }
 
@@ -1972,7 +1968,7 @@ fn make_secret(bytes: Vec<u8>, context: &mut Context) -> JsResult<JsValue> {
         .ok()
         .and_then(|p| p.as_object());
     let size = bytes.len();
-    let key = JsObject::from_proto_and_data(prototype, SecretKey { bytes });
+    let key = JsObject::from_proto_and_data_in(prototype, SecretKey { bytes }, context.heap_mut());
     key.set(js_string!("type"), js_text("secret"), false, context)?;
     key.set(js_string!("symmetricKeySize"), size, false, context)?;
     Ok(key.into())
@@ -2324,8 +2320,8 @@ const CRYPTO_FUNCTIONS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("generateKeyPairSync", 2, node_asym::generate_key_pair_sync),
     ("publicEncrypt", 2, node_asym::public_encrypt),
     ("privateDecrypt", 2, node_asym::private_decrypt),
-    ("privateEncrypt", 2, unsupported),
-    ("publicDecrypt", 2, unsupported),
+    ("privateEncrypt", 2, node_asym::private_encrypt),
+    ("publicDecrypt", 2, node_asym::public_decrypt),
     ("createECDH", 1, node_asym::create_ecdh),
     ("createDiffieHellman", 2, unsupported),
     ("createDiffieHellmanGroup", 1, unsupported),
@@ -2345,7 +2341,7 @@ fn emitter_prototype(
     let prototype = object(context);
     let emitter = crate::modules::node_module(context, "events")?;
     if let Some(parent) = get(&emitter, "prototype", context)?.as_object() {
-        prototype.set_prototype(Some(parent));
+        prototype.set_prototype_in(Some(parent), context.heap_mut());
     }
     methods(context, &prototype, list)?;
     Ok(prototype)
@@ -2360,22 +2356,24 @@ fn maker(
     prototype: &JsObject,
     make: fn(&JsValue, &[JsValue], &JsObject, &mut Context) -> JsResult<JsValue>,
 ) -> JsResult<()> {
-    let function = closure(context, names.0, 2, make, prototype.clone());
-    module.set(JsString::from(names.0), function, false, context)?;
-    let class: JsObject = boa_engine::object::FunctionObjectBuilder::new(
-        context.realm(),
-        boa_engine::NativeFunction::from_copy_closure_with_captures(
-            move |_, args, prototype: &JsObject, context| {
-                make(&JsValue::undefined(), args, prototype, context)
+    let realm = context.realm().clone();
+    let build = |name: &str, ctor: bool, cx: &mut Context| -> JsObject {
+        let f = boa_engine::NativeFunction::from_copy_closure_with_captures(
+            move |_, args, proto: &HeapObj, cx| {
+                make(&JsValue::undefined(), args, &proto.to_js_object(), cx)
             },
-            prototype.clone(),
-        ),
-    )
-    .name(JsString::from(names.1))
-    .length(2)
-    .constructor(true)
-    .build()
-    .into();
+            HeapObj::from(prototype.clone()),
+        );
+        boa_engine::object::FunctionObjectBuilder::new(&realm, f)
+            .name(JsString::from(name))
+            .length(2)
+            .constructor(ctor)
+            .build_in(cx.heap_mut())
+            .into()
+    };
+    let function = build(names.0, false, context);
+    module.set(JsString::from(names.0), function, false, context)?;
+    let class = build(names.1, true, context);
     class.set(js_string!("prototype"), prototype.clone(), false, context)?;
     hidden(prototype, js_string!("constructor"), class.clone(), context)?;
     module.set(JsString::from(names.1), class, false, context)?;
@@ -2395,7 +2393,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         &hash,
         |_, args, prototype, cx| {
             let alg = hash_alg_arg(&arg(args, 0), cx)?;
-            Ok(node_object(prototype, State::Hash(alg.hasher())))
+            Ok(node_object(Some(prototype), State::Hash(alg.hasher()), cx))
         },
     )?;
     let hmac = emitter_prototype(context, HASH_METHODS)?;
@@ -2407,7 +2405,11 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         |_, args, prototype, cx| {
             let alg = hash_alg_arg(&arg(args, 0), cx)?;
             let key = key_bytes(&arg(args, 1), &JsValue::undefined(), cx)?;
-            Ok(node_object(prototype, State::Hmac(Mac::new(alg, &key))))
+            Ok(node_object(
+                Some(prototype),
+                State::Hmac(Mac::new(alg, &key)),
+                cx,
+            ))
         },
     )?;
     let cipher = emitter_prototype(context, CIPHER_METHODS)?;
@@ -2465,18 +2467,15 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     module.set(js_string!("constants"), constants, false, context)?;
     Ok(module.into())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn counters_wrap_within_their_bits() {
         let mut c = [0u8; 16];
         c[15] = 0xff;
         increment(&mut c, 8);
-        assert_eq!(c[15], 0);
-        assert_eq!(c[14], 0);
+        assert_eq!((c[14], c[15]), (0, 0));
         c[15] = 0xff;
         increment(&mut c, 16);
         assert_eq!((c[14], c[15]), (1, 0));
@@ -2484,14 +2483,9 @@ mod tests {
         increment(&mut c, 128);
         assert_eq!(c, [0; 16]);
     }
-
     #[test]
     fn key_wrap_matches_rfc_3394() {
-        let kek = from_hex(
-            "000102030405060708090A0B0C0D0E0F"
-                .to_ascii_lowercase()
-                .as_str(),
-        );
+        let kek = from_hex("000102030405060708090a0b0c0d0e0f");
         let key = from_hex("00112233445566778899aabbccddeeff");
         let wrapped = key_wrap(&kek, &key).unwrap();
         assert_eq!(

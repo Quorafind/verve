@@ -1,5 +1,5 @@
-use boa_engine::{Context, Finalize, JsData, JsResult, Trace};
-use boa_gc::Gc;
+use boa_engine::{Context, JsData, JsResult};
+use boa_heap::Trace;
 use boa_runtime::{ConsoleState, Logger};
 use std::cell::RefCell;
 use std::fmt::Debug;
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// A unique index of all logs.
 static UNIQUE: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone, Debug, Trace, Finalize, JsData)]
+#[derive(Clone, Debug, Trace, JsData)]
 pub(crate) struct RecordingLogEvent {
     pub index: usize,
     pub indent: usize,
@@ -26,18 +26,19 @@ impl RecordingLogEvent {
     }
 }
 
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default, Trace, JsData)]
 struct RecordingLoggerInner {
     pub log: Vec<RecordingLogEvent>,
     pub error: Vec<RecordingLogEvent>,
 }
 
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 pub(crate) struct RecordingLogger {
     /// Also send logs to this logger.
-    tee: Gc<Box<dyn Logger>>,
+    #[boa_heap(ignore)]
+    tee: Rc<dyn Logger>,
 
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     inner: Rc<RefCell<RecordingLoggerInner>>,
 }
 
@@ -88,7 +89,7 @@ impl Logger for RecordingLogger {
 impl RecordingLogger {
     pub(crate) fn new<L: Logger + 'static>(tee: L) -> Self {
         Self {
-            tee: Gc::new(Box::new(tee)),
+            tee: Rc::new(tee),
             inner: Rc::new(RefCell::new(Default::default())),
         }
     }

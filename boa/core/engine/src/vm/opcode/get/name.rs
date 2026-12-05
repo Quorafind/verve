@@ -1,9 +1,15 @@
+use boa_jit_abi::FeedbackIcState;
+
 use crate::{
     Context, JsResult, JsValue,
     error::JsNativeError,
     object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
-    vm::opcode::{IndexOperand, Operation, RegisterOperand},
+    vm::{
+        cache_ir::{IcKind, attach_get_named, run_ic_chain_get, try_megamorphic_get},
+        feedback::FeedbackVector,
+        opcode::{IndexOperand, Operation, RegisterOperand},
+    },
 };
 
 /// `GetName` implements the Opcode Operation for `Opcode::GetName`
@@ -47,7 +53,12 @@ pub(crate) struct GetNameGlobal;
 impl GetNameGlobal {
     #[inline(always)]
     pub(crate) fn operation(
-        (dst, index, ic_index): (RegisterOperand, IndexOperand, IndexOperand),
+        (dst, index, ic_index, fb_slot): (
+            RegisterOperand,
+            IndexOperand,
+            IndexOperand,
+            IndexOperand,
+        ),
         context: &mut Context,
     ) -> JsResult<()> {
         let mut binding_locator =
@@ -56,47 +67,52 @@ impl GetNameGlobal {
 
         if binding_locator.is_global() {
             let object = context.global_object();
-
-            let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
-
-            let object_borrowed = object.borrow();
-            if let Some((slot, mut result)) =
-                ic.get(object_borrowed.shape(), object_borrowed.properties(), false)
-            {
-                drop(object_borrowed);
-                if slot.attributes.has_get() && result.is_object() {
-                    result = result.as_object().expect("should contain getter").call(
-                        &object.clone().into(),
-                        &[],
-                        context,
-                    )?;
+            let receiver: JsValue = object.clone().into();
+            let slot_idx = u32::from(fb_slot);
+            let fb_cell = context.vm.frame().feedback.get();
+            if let Some(fb) = fb_cell {
+                let state = FeedbackVector::ic_state(fb, slot_idx);
+                if state == FeedbackIcState::Megamorphic {
+                    let name = context.vm.frame().code_block().ic[usize::from(ic_index)].clone();
+                    if let Some(v) = try_megamorphic_get(&receiver, &name, context) {
+                        context.vm.set_register(dst.into(), v);
+                        return Ok(());
+                    }
+                } else if state != FeedbackIcState::Uninitialized
+                    && let Some(v) = run_ic_chain_get(fb, slot_idx, &receiver, None, context)?
+                {
+                    context.vm.set_register(dst.into(), v);
+                    return Ok(());
                 }
-                context.vm.set_register(dst.into(), result);
-                return Ok(());
             }
 
-            drop(object_borrowed);
+            let name = context.vm.frame().code_block().ic[usize::from(ic_index)].clone();
+            let key: PropertyKey = name.clone().into();
 
-            let key: PropertyKey = ic.name.clone().into();
-
-            let context = &mut InternalMethodPropertyContext::new(context);
-            let Some(result) = object.__try_get__(&key, object.clone().into(), context)? else {
-                let name = binding_locator.name().to_std_string_escaped();
+            let prop_ctx = &mut InternalMethodPropertyContext::new(context);
+            let Some(result) = object.__try_get__(&key, receiver, prop_ctx)? else {
+                let name_str = binding_locator.name().to_std_string_escaped();
                 return Err(JsNativeError::reference()
-                    .with_message(format!("{name} is not defined"))
+                    .with_message(format!("{name_str} is not defined"))
                     .into());
             };
 
-            // Cache the property.
-            let slot = *context.slot();
-            if slot.is_cacheable() {
-                let ic = &context.vm.frame().code_block.ic[usize::from(ic_index)];
-                let object_borrowed = object.borrow();
-                let shape = object_borrowed.shape();
-                ic.set(shape, slot);
+            let prop_slot = *prop_ctx.slot();
+            if prop_slot.is_cacheable()
+                && let Some(fb) = prop_ctx.vm.frame().feedback.get()
+            {
+                attach_get_named(
+                    fb,
+                    slot_idx,
+                    IcKind::GetGlobal,
+                    &name,
+                    &object,
+                    prop_slot,
+                    prop_ctx,
+                );
             }
 
-            context.vm.set_register(dst.into(), result);
+            prop_ctx.vm.set_register(dst.into(), result);
             return Ok(());
         }
 

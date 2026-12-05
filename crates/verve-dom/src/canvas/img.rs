@@ -8,8 +8,9 @@
 
 use std::sync::Arc;
 
+use boa_engine::heap::HeapObj;
 use boa_engine::object::WeakJsObject;
-use boa_engine::{Context, JsObject, JsResult, JsValue, builtins::promise::ResolvingFunctions};
+use boa_engine::{Context, JsObject, JsResult, JsValue};
 use verve::native::{self, arg, closure, js_text, text_of};
 
 use crate::Request;
@@ -20,7 +21,6 @@ use crate::canvas::image::{ElementImage, Keep, Status, image_size};
 use crate::canvas::{Axis, set_dimension};
 use crate::dom::NodeId;
 use crate::state::{State, shared};
-
 pub const IMAGE_ACCESSORS: &[Accessor] = &[
     (
         "naturalWidth",
@@ -58,7 +58,6 @@ pub const IMAGE_ACCESSORS: &[Accessor] = &[
         Some(|this, args, cx| set_dimension(this, args, cx, Axis::Height)),
     ),
 ];
-
 pub const IMAGE_METHODS: &[Method] = &[("decode", 0, |this, _, cx| {
     decode_promise(cx, node_of(this)?)
 })];
@@ -230,9 +229,21 @@ pub(crate) fn flush_events(context: &mut Context) {
 fn fire_event(_: &JsValue, args: &[JsValue], _: &(), context: &mut Context) -> JsResult<JsValue> {
     let node = arg(args, 0).as_number().unwrap_or_default() as NodeId;
     let name = text_of(&arg(args, 1), context)?;
-    if shared(context).borrow().dom.exists(node) {
-        bind::events::fire_at(context, node, "Event", &name, &[], true)?;
+    let fired = if shared(context).borrow().dom.exists(node) {
+        bind::events::fire_at(context, node, "Event", &name, &[], true)
+    } else {
+        Ok(false)
+    };
+    // Heard: the element goes back to being kept by what refers to it, unless a listener
+    // started another load.
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    let loading = (state.images.nodes.get(&node)).is_some_and(|img| img.status == Status::Loading);
+    if !loading {
+        state.images.kept.remove(&node);
     }
+    drop(state);
+    fired?;
     Ok(JsValue::undefined())
 }
 
@@ -268,6 +279,15 @@ pub(crate) fn report(context: &mut Context, node: NodeId) -> Report {
             natural,
         }
     };
+    if report.status == Status::Loading
+        && let Some(wrapper) = bind::node::existing_wrapper(context, node)
+    {
+        shared(context)
+            .borrow_mut()
+            .images
+            .kept
+            .insert(node, wrapper);
+    }
     flush_events(context);
     report
 }
@@ -305,9 +325,10 @@ fn rendered(context: &mut Context, node: NodeId, axis: Axis) -> u32 {
 // ─── decode() ───────────────────────────────────────────────────────────────────────────────
 
 /// A `decode()` promise waiting for the image: settled by [`deliver`].
-#[derive(boa_engine::Trace, boa_engine::Finalize, boa_engine::JsData)]
+#[derive(boa_heap::Trace, boa_engine::JsData)]
 struct PendingDecode {
-    resolvers: ResolvingFunctions,
+    resolve: HeapObj,
+    reject: HeapObj,
 }
 
 /// `img.decode()`: settled now when the image is, waiting for it otherwise.
@@ -330,10 +351,17 @@ fn decode_promise(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
 
 fn wait_for(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
     let (promise, resolvers) = boa_engine::object::builtins::JsPromise::new_pending(context);
-    let pending = JsObject::from_proto_and_data(None, PendingDecode { resolvers });
+    let pending = JsObject::from_proto_and_data_in(
+        None,
+        PendingDecode {
+            resolve: HeapObj::from_js_object(resolvers.resolve.into()),
+            reject: HeapObj::from_js_object(resolvers.reject.into()),
+        },
+        context.heap_mut(),
+    );
     let weak = pending.downgrade();
     if let Some(wrapper) = bind::node::existing_wrapper(context, node) {
-        verve::dom_events::hold(&wrapper, |held| held.push(pending));
+        verve::dom_events::hold(&wrapper, |held| held.push(pending.into()));
     }
     let state = shared(context);
     let mut state = state.borrow_mut();
@@ -363,18 +391,21 @@ fn settle_promise(
         return Ok(());
     };
     if let Some(wrapper) = bind::node::existing_wrapper(context, node) {
-        verve::dom_events::hold(&wrapper, |held| held.retain(|object| *object != pending));
+        verve::dom_events::hold(&wrapper, |held| {
+            held.retain(|object| !object.equals_js_object(&pending));
+        });
     }
-    let resolvers = pending
-        .downcast_ref::<PendingDecode>()
-        .expect("a pending decode")
-        .resolvers
-        .clone();
+    let (resolve, reject) = {
+        let data = pending
+            .downcast_ref::<PendingDecode>()
+            .expect("a pending decode");
+        (data.resolve.to_js_object(), data.reject.to_js_object())
+    };
     let (settle, value) = match failure {
-        None => (resolvers.resolve, JsValue::undefined()),
+        None => (resolve, JsValue::undefined()),
         Some(message) => {
             let error = decode_error(context, message);
-            (resolvers.reject, error.into_opaque(context)?)
+            (reject, error.into_opaque(context)?)
         }
     };
     settle.call(&JsValue::undefined(), &[value], context)?;

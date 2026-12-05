@@ -3,6 +3,7 @@
 //! is made into the `Response` that `protocol.handle`'s handlers return, so one engine answers
 //! every kind (`protocol_serve`). Electron 39.8.10 warns of none of them.
 
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::object::builtins::JsUint8Array;
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 use verve::native::{self, arg, get, invoke, js_text, object};
@@ -192,21 +193,25 @@ fn from_stream(
         context,
         "",
         1,
-        |_, args, chunks: &JsValue, cx| invoke(chunks, "push", &[arg(args, 0)], cx),
-        chunks.clone(),
+        |_, args, chunks: &HeapVal, cx| invoke(&chunks.to_js_value(), "push", &[arg(args, 0)], cx),
+        HeapVal::from_js_value(chunks.clone()),
     );
     let on_end = native::closure(
         context,
         "",
         0,
-        |_, _, (serial, chunks, init): &(u64, JsValue, JsObject), cx| {
+        |_, _, (serial, chunks, init): &(u64, HeapVal, HeapObj), cx| {
             let buffer = native::global(cx, "Buffer")?;
-            let joined = invoke(&buffer, "concat", std::slice::from_ref(chunks), cx)?;
+            let joined = invoke(&buffer, "concat", &[chunks.to_js_value()], cx)?;
             let bytes = verve::encoding::bytes_of(&joined, cx)?.unwrap_or_default();
-            respond(cx, *serial, bytes, init.clone())?;
+            respond(cx, *serial, bytes, init.to_js_object())?;
             Ok(JsValue::undefined())
         },
-        (serial, chunks, init),
+        (
+            serial,
+            HeapVal::from_js_value(chunks),
+            HeapObj::from_js_object(init),
+        ),
     );
     let on_error = native::closure(
         context,
