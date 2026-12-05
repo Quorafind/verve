@@ -7,7 +7,9 @@ use std::ops::ControlFlow;
 use std::ptr;
 
 use boa_heap::{CellPtr, RawValue};
-use boa_jit_abi::{HOLE_BITS, JitContext, RuntimeFn, Status, feedback_flags};
+use boa_jit_abi::{
+    HOLE_BITS, JitContext, MAX_T2_SELF_RECURSION, RuntimeFn, Status, feedback_flags,
+};
 use boa_mir::lower::DeoptLayout;
 use boa_mir::{ConstVal, Dependency, FrameState, FsValue, Repr};
 
@@ -19,6 +21,7 @@ use crate::object::shape::v2::TempRoot;
 use crate::vm::CompletionRecord;
 use crate::vm::baseline::code_cell::CodeCell;
 use crate::vm::feedback::FeedbackVector;
+use crate::vm::options::DeoptStress;
 use crate::vm::sfi::SharedFunctionInfo;
 
 use super::code::OptCode;
@@ -109,6 +112,28 @@ fn dependencies_intact(context: &Context, deps: &[Dependency]) -> bool {
     true
 }
 
+fn should_force_stress_deopt(stress: DeoptStress, opt: &OptCode) -> bool {
+    match stress {
+        DeoptStress::Off => false,
+        DeoptStress::First => {
+            let n = opt.stress_hits.get();
+            opt.stress_hits.set(n.saturating_add(1));
+            n == 0
+        }
+        DeoptStress::Random { seed, probability } => {
+            let n = opt.stress_hits.get();
+            opt.stress_hits.set(n.saturating_add(1));
+            let mut x = seed.wrapping_add(u64::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            #[allow(clippy::cast_precision_loss)]
+            let unit = ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+            unit < probability
+        }
+    }
+}
+
 fn env_chain_intact(
     context: &Context,
     uses_env_chain: bool,
@@ -140,19 +165,27 @@ fn env_chain_intact(
     (true, false)
 }
 
-/// Executes the active top JS frame in compiled T2 machine code.
-///
-/// Returns `Some(ControlFlow)` when the frame completed (`Status::Ok`) or threw
-/// (`Status::Exception`), and `None` when it deoptimized (`Status::Deopt`) so the caller resumes
-/// seamlessly in T1/T0 from the exact materialized `FrameState`.
-pub(crate) fn execute_opt_frame(
-    context: &mut Context,
-    opt_cell: CellPtr,
-) -> Option<ControlFlow<CompletionRecord>> {
-    let opt_root = TempRoot::new(opt_cell);
-    // SAFETY: `opt_root` keeps `ManagedCell<OptCode>` rooted; no GC runs during pure T2 execution.
-    let (entry_ptr, const_pool_ptr, inv_ptr, max_args, uses_this, env_idx) = unsafe {
-        let opt = OptCode::from_cell(opt_root.cell_ptr());
+struct OptLaunch {
+    entry_ptr: *const u8,
+    const_pool_ptr: usize,
+    inv_ptr: usize,
+    max_args: usize,
+    uses_this: bool,
+    env_idx: Option<u32>,
+    init_self_depth: u32,
+}
+
+fn validate_opt_launch(context: &Context, opt_cell: CellPtr) -> Option<OptLaunch> {
+    let avail = context
+        .runtime_limits()
+        .recursion_limit()
+        .saturating_sub(context.vm.frames.len());
+    if avail <= usize::from(super::inline::MAX_INLINE_DEPTH) {
+        return None;
+    }
+    // SAFETY: Caller roots `opt_cell` via `TempRoot`; read-only checks never trigger GC.
+    unsafe {
+        let opt = OptCode::from_cell(opt_cell);
         if opt.is_invalidated() {
             return None;
         }
@@ -167,18 +200,43 @@ pub(crate) fn execute_opt_frame(
             }
             return None;
         }
-        (
-            opt.entry_ptr(),
-            opt.const_pool_ptr(),
-            opt.invalidated_ptr(),
-            opt.max_arg_count as usize,
-            opt.uses_this,
-            opt.env_stack_idx,
-        )
-    };
+        if should_force_stress_deopt(context.jit_options().deopt_stress, opt) {
+            return None;
+        }
+        let init_self_depth = MAX_T2_SELF_RECURSION
+            .saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
+        Some(OptLaunch {
+            entry_ptr: opt.entry_ptr(),
+            const_pool_ptr: opt.const_pool_ptr(),
+            inv_ptr: opt.invalidated_ptr(),
+            max_args: opt.max_arg_count as usize,
+            uses_this: opt.uses_this,
+            env_idx: opt.env_stack_idx,
+            init_self_depth,
+        })
+    }
+}
+
+/// Executes the active top JS frame in compiled T2 machine code.
+///
+/// Returns `Some(ControlFlow)` when the frame completed (`Status::Ok`) or threw
+/// (`Status::Exception`), and `None` when it deoptimized (`Status::Deopt`) so the caller resumes
+/// seamlessly in T1/T0 from the exact materialized `FrameState`.
+pub(crate) fn execute_opt_frame(
+    context: &mut Context,
+    opt_cell: CellPtr,
+) -> Option<ControlFlow<CompletionRecord>> {
+    let opt_root = TempRoot::new(opt_cell);
+    let launch = validate_opt_launch(context, opt_root.cell_ptr())?;
 
     let mut args_buf = [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN];
-    if !populate_t2_args(context, &mut args_buf, max_args, uses_this, env_idx) {
+    if !populate_t2_args(
+        context,
+        &mut args_buf,
+        launch.max_args,
+        launch.uses_this,
+        launch.env_idx,
+    ) {
         return None;
     }
 
@@ -189,10 +247,10 @@ pub(crate) fn execute_opt_frame(
             side_table_base: 1,
             runtime_table: table.as_ptr() as usize,
             deopt_buf: deopt_buf.as_mut_ptr() as usize,
-            const_pool: const_pool_ptr,
-            code_invalidated: inv_ptr,
-            self_depth: 0,
-            self_entry: entry_ptr as usize,
+            const_pool: launch.const_pool_ptr,
+            code_invalidated: launch.inv_ptr,
+            self_depth: launch.init_self_depth,
+            self_entry: launch.entry_ptr as usize,
             ..JitContext::default()
         },
         context: ptr::from_mut(context),
@@ -200,10 +258,10 @@ pub(crate) fn execute_opt_frame(
     };
 
     let mut out_ret = RawValue::UNDEFINED.to_bits();
-    // SAFETY: `entry_ptr` points to verified Cranelift machine code matching `T2EntryFn`;
+    // SAFETY: `launch.entry_ptr` points to verified Cranelift machine code matching `T2EntryFn`;
     // `exec_ctx`, `args_buf`, and `out_ret` remain live for the duration of the call.
     let status = unsafe {
-        let func: T2EntryFn = core::mem::transmute(entry_ptr);
+        let func: T2EntryFn = core::mem::transmute(launch.entry_ptr);
         func(&raw mut exec_ctx.jcx, args_buf.as_ptr(), &raw mut out_ret)
     };
 

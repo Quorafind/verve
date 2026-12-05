@@ -329,25 +329,21 @@ enum UnboxKind {
 }
 
 fn unbox_tagged_block_params(func: &mut Func, dom: &DomTree) -> usize {
-    let mut in_edges: Vec<Vec<(BlockId, Vec<ValueId>)>> = vec![Vec::new(); func.blocks.len()];
-    for &bid in dom.rpo() {
-        func.blocks[bid].term.visit_edges(|dst, args| {
-            in_edges[dst.index()].push((bid, args.to_vec()));
-        });
-    }
-
     let mut changed = 0usize;
     for &bid in dom.rpo() {
         let params = func.blocks[bid].params.clone();
-        if params.is_empty() || in_edges[bid.index()].is_empty() {
+        if params.is_empty() {
             continue;
         }
         for (pidx, param) in params.into_iter().enumerate() {
             if func.values[param].repr != Repr::Tagged {
                 continue;
             }
-            let Some(kind) = detect_unboxable_param(func, param, pidx, &in_edges[bid.index()])
-            else {
+            let edges = collect_incoming_args(func, bid, pidx);
+            if edges.is_empty() {
+                continue;
+            }
+            let Some(kind) = detect_unboxable_param(func, param, &edges) else {
                 continue;
             };
             apply_param_unbox(func, bid, param, pidx, kind);
@@ -357,15 +353,24 @@ fn unbox_tagged_block_params(func: &mut Func, dom: &DomTree) -> usize {
     changed
 }
 
-fn detect_unboxable_param(
-    func: &Func,
-    param: ValueId,
-    pidx: usize,
-    edges: &[(BlockId, Vec<ValueId>)],
-) -> Option<UnboxKind> {
+fn collect_incoming_args(func: &Func, target_bid: BlockId, pidx: usize) -> Vec<ValueId> {
+    let mut out = Vec::new();
+    for idx in 0..func.blocks.len() {
+        let src = BlockId::from_index(idx);
+        func.blocks[src].term.visit_edges(|dst, args| {
+            if dst == target_bid
+                && let Some(&arg) = args.get(pidx)
+            {
+                out.push(arg);
+            }
+        });
+    }
+    out
+}
+
+fn detect_unboxable_param(func: &Func, param: ValueId, args: &[ValueId]) -> Option<UnboxKind> {
     let mut kind: Option<UnboxKind> = None;
-    for (_, args) in edges {
-        let &arg = args.get(pidx)?;
+    for &arg in args {
         if arg == param {
             continue;
         }

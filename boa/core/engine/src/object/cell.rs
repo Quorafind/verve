@@ -752,6 +752,31 @@ pub(crate) fn cell_function_set_home_object(cell: CellPtr, obj: &JsObject) {
     unsafe { cell_function_write_ptr(cell, FUNCTION_HOME_OBJECT_OFFSET, obj.cell_ptr()) };
 }
 
+/// Returns `(resolved_code, realm_global_cell, env_clean)` for an ordinary JS function cell
+/// without allocating or triggering GC.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_function_inline_info(
+    cell: CellPtr,
+) -> Option<(crate::heap::HeapBox<CodeBlock>, CellPtr, bool)> {
+    if !cell_is_function(cell) {
+        return None;
+    }
+    let data = cell_function_data_ref(cell).try_borrow().ok()?;
+    let resolved = CodeBlock::resolved(data.code());
+    if resolved.is_lazy() {
+        return None;
+    }
+    let global_env = data.realm.environment();
+    let env_clean = !global_env.poisoned()
+        && data
+            .environments
+            .current_declarative_ref(global_env)
+            .is_some_and(|env| !env.with() && !env.poisoned());
+    Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
+}
+
 #[inline]
 fn buffer_object_from_raw(raw: RawValue, shared: bool) -> BufferObject {
     let buf = cell_ptr_from_raw_value(raw).expect("buffer view cell pointer live");
