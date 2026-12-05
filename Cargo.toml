@@ -222,6 +222,14 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.boa_heap]
 opt-level = 3
+[profile.dev.package.boa_jit_abi]
+opt-level = 3
+[profile.dev.package.boa_masm]
+opt-level = 3
+[profile.dev.package.boa_mir]
+opt-level = 3
+[profile.dev.package.boa_regex]
+opt-level = 3
 [profile.dev.package.boa_interner]
 opt-level = 3
 [profile.dev.package.boa_string]
@@ -266,6 +274,14 @@ opt-level = 3
 [profile.release.package.boa_ast]
 opt-level = 3
 [profile.release.package.boa_heap]
+opt-level = 3
+[profile.release.package.boa_jit_abi]
+opt-level = 3
+[profile.release.package.boa_masm]
+opt-level = 3
+[profile.release.package.boa_mir]
+opt-level = 3
+[profile.release.package.boa_regex]
 opt-level = 3
 [profile.release.package.boa_interner]
 opt-level = 3

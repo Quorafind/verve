@@ -160,7 +160,6 @@ impl BaselineCompiler {
     ) {
         let done = self.masm.new_label();
         let slow = self.push_slow_opcode(pc, next_pc, done);
-        let try_f64 = self.masm.new_label();
 
         let asm = self.masm.asm_mut();
         asm.mov_rm(Gpr::Rax, reg_mem(lhs));
@@ -172,15 +171,22 @@ impl BaselineCompiler {
             return;
         }
 
+        let try_f64 = if op == ArithOp::Mod {
+            slow
+        } else {
+            self.masm.new_label()
+        };
+        let asm = self.masm.asm_mut();
+
         // Fast Int32 check on both operands.
         asm.mov_rr(Gpr::R10, Gpr::Rax);
         asm.shr_imm(Gpr::R10, 48);
         asm.cmp32_ri(Gpr::R10, INT32_HI);
-        asm.jcc(Cond::Ne, if op == ArithOp::Mod { slow } else { try_f64 });
+        asm.jcc(Cond::Ne, try_f64);
         asm.mov_rr(Gpr::R11, Gpr::Rdx);
         asm.shr_imm(Gpr::R11, 48);
         asm.cmp32_ri(Gpr::R11, INT32_HI);
-        asm.jcc(Cond::Ne, if op == ArithOp::Mod { slow } else { try_f64 });
+        asm.jcc(Cond::Ne, try_f64);
 
         match op {
             ArithOp::Add => {

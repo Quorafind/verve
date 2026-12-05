@@ -262,6 +262,8 @@ pub(crate) enum FastStub {
     StringLength,
     DenseElementLoad,
     DenseElementStore,
+    TypedElementLoad,
+    TypedElementStore,
 }
 
 /// In-heap `CacheIR` stub cell linked from a [`FeedbackVector`] `Ic` slot.
@@ -561,6 +563,36 @@ fn detect_fast_stub(kind: IcKind, ops: &[u8], fields: &[StubFieldEntry]) -> Fast
                 I::ReturnUnit {},
             ],
         ) => FastStub::DenseElementStore,
+        (
+            IcKind::GetKeyed,
+            [
+                I::GuardToObject { src: 0, dst: 2 },
+                I::GuardInstanceType { obj: 2, .. },
+                I::GuardNotDetached { obj: 2 },
+                I::GuardIsInt32 { src: 1, dst: 3 },
+                I::LoadTypedElement {
+                    obj: 2,
+                    index: 3,
+                    dst: 4,
+                },
+                I::ReturnValue { val: 4 },
+            ],
+        ) => FastStub::TypedElementLoad,
+        (
+            IcKind::SetKeyed,
+            [
+                I::GuardToObject { src: 0, dst: 3 },
+                I::GuardInstanceType { obj: 3, .. },
+                I::GuardNotDetached { obj: 3 },
+                I::GuardIsInt32 { src: 1, dst: 4 },
+                I::StoreTypedElement {
+                    obj: 3,
+                    index: 4,
+                    val: 2,
+                },
+                I::ReturnUnit {},
+            ],
+        ) => FastStub::TypedElementStore,
         _ => FastStub::None,
     }
 }

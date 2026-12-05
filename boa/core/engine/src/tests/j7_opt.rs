@@ -562,3 +562,137 @@ fn t2_direct_callback_accelerates_array_sort_map_filter_reduce_safely() {
         .expect("gc array direct eval");
     assert_eq!(got_gc, expected);
 }
+
+#[test]
+fn t1_div_mod_and_closure_self_rec_and_holey_array_compile_to_t2() {
+    let script = r#"
+        function divModLoop(arr, c) {
+            const invC = 1.0 / c;
+            let acc = 0.0;
+            for (let i = 0; i < arr.length; i++) {
+                arr[i] = (arr[i] + (i % 7)) * invC;
+                acc += arr[i];
+            }
+            return acc;
+        }
+        var wrappedFib = (function () {
+            function fib(n) {
+                return n < 2 ? n : fib(n - 1) + fib(n - 2);
+            }
+            return fib;
+        })();
+        const f64 = new Float64Array(64);
+        for (let i = 0; i < f64.length; i++) f64[i] = i * 0.5;
+        let divSum = 0.0;
+        for (let r = 0; r < 40; r++) divSum += divModLoop(f64, 4.0);
+        const fibRes = wrappedFib(14);
+        const holey = new Array(80);
+        for (let i = 0; i < 80; i++) holey[i] = ((i * 37 + 11) % 80) - 40;
+        holey.sort((a, b) => a - b);
+        const sparseHoley = [3, , 1, undefined, 2, ,];
+        sparseHoley.sort((a, b) => a - b);
+        const mappedSum = holey
+            .map((v) => v * 2 + 1)
+            .filter((v) => (v & 3) === 1)
+            .reduce((s, v) => s + v, 0);
+        [
+            Math.round(divSum * 1000),
+            fibRes,
+            holey[0],
+            holey[79],
+            sparseHoley.length,
+            sparseHoley[0],
+            sparseHoley[2],
+            3 in sparseHoley,
+            4 in sparseHoley,
+            mappedSum,
+        ].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("default eval");
+    assert_eq!(got_def, expected);
+
+    // Assert both `divModLoop` (contains `/` and `%`) and `wrappedFib` (closure self-recursion)
+    // compiled all the way to live T2 OptCode instead of failing T1 or T2.
+    for name in ["divModLoop", "wrappedFib"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let obj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(obj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must compile to live T2 OptCode (flags={:#x})",
+            crate::vm::feedback::FeedbackVector::flags(fb)
+        );
+    }
+
+    // Verify nested inner 2D grid loop OSR succeeds even when an outer loop calls an uninlined
+    // method (`this.setBnd(b, x)`), matching `navierstokes`'s `linSolve` shape.
+    let nested_script = r#"
+        class Solver {
+            constructor(n) { this.n = n; this.row = n + 2; this.iters = 4; }
+            setBnd(b, x) {
+                const n = this.n, row = this.row;
+                for (let i = 1; i <= n; i++) {
+                    x[i] = b === 2 ? -x[i + row] : x[i + row];
+                    x[i + (n + 1) * row] = b === 2 ? -x[i + n * row] : x[i + n * row];
+                }
+            }
+            linSolve(b, x, x0, a, c) {
+                const n = this.n, row = this.row, invC = 1.0 / c, iters = this.iters;
+                for (let k = 0; k < iters; k++) {
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            x[idx] = (x0[idx] + a * (x[idx - 1] + x[idx + 1] + x[idx - row] + x[idx + row])) * invC;
+                            idx++;
+                        }
+                    }
+                    this.setBnd(b, x);
+                }
+            }
+        }
+        const s = new Solver(24);
+        const x = new Float64Array(26 * 26), x0 = new Float64Array(26 * 26);
+        for (let i = 0; i < x0.length; i++) x0[i] = (i % 13) * 0.1;
+        for (let r = 0; r < 6; r++) s.linSolve(r % 3, x, x0, 1.0, 4.0);
+        let sum = 0.0;
+        for (let i = 0; i < x.length; i++) sum += x[i];
+        var linSolveFn = Solver.prototype.linSolve;
+        Math.round(sum * 10000)
+    "#;
+    let mut nt0 = Context::default();
+    nt0.jit_options_mut().apply_tier(TierMode::T0);
+    let n_expected = nt0
+        .eval(Source::from_bytes(nested_script))
+        .expect("t0 nested osr");
+    let mut ndef = Context::default();
+    ndef.jit_options_mut().apply_tier(TierMode::Default);
+    let n_got = ndef
+        .eval(Source::from_bytes(nested_script))
+        .expect("default nested osr");
+    assert_eq!(n_got, n_expected);
+    let lf = ndef
+        .global_object()
+        .get(crate::JsString::from("linSolveFn"), &mut ndef)
+        .expect("linSolveFn");
+    let lobj = lf.as_object().expect("linSolve obj");
+    let lfb = crate::object::cell::cell_function_feedback_cell(lobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("linSolve fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(lfb).is_some(),
+        "linSolve inner 2D loop must install live T2 OSR code (flags={:#x})",
+        crate::vm::feedback::FeedbackVector::flags(lfb)
+    );
+}

@@ -33,14 +33,21 @@ fn function_feedback_vector(context: &mut Context, expr: &str) -> boa_heap::Cell
         .expect("FeedbackVector allocated")
 }
 
-#[test]
-fn binary_and_compare_feedback_collects_monotonically_including_int32_overflow() {
-    let context = &mut Context::default();
+fn disable_eager_t2(context: &mut Context) {
+    #[cfg(feature = "jit")]
     if context.jit_options().tier == crate::vm::TierMode::T2Eager {
         context
             .jit_options_mut()
             .apply_tier(crate::vm::TierMode::Default);
     }
+    #[cfg(not(feature = "jit"))]
+    let _ = context;
+}
+
+#[test]
+fn binary_and_compare_feedback_collects_monotonically_including_int32_overflow() {
+    let context = &mut Context::default();
+    disable_eager_t2(context);
     eval(
         context,
         indoc! {r#"
@@ -103,11 +110,7 @@ fn binary_and_compare_feedback_collects_monotonically_including_int32_overflow()
 #[test]
 fn closures_from_same_site_share_feedback_cell_and_vector_across_moving_gc() {
     let context = &mut Context::default();
-    if context.jit_options().tier == crate::vm::TierMode::T2Eager {
-        context
-            .jit_options_mut()
-            .apply_tier(crate::vm::TierMode::Default);
-    }
+    disable_eager_t2(context);
     context.heap_mut().set_verify_on_gc(true);
     context.heap_mut().set_move_all(true);
 
@@ -253,10 +256,7 @@ fn feedback_vector_budget_drives_profiler_ticks_and_code_cache_v8_roundtrips() {
     "#};
 
     let ctx1 = &mut Context::default();
-    if ctx1.jit_options().tier == crate::vm::TierMode::T2Eager {
-        ctx1.jit_options_mut()
-            .apply_tier(crate::vm::TierMode::Default);
-    }
+    disable_eager_t2(ctx1);
     let script1 = Script::parse(Source::from_bytes(source), None, ctx1).expect("parse");
     let bytes = script1
         .code_cache(ctx1)
@@ -275,10 +275,7 @@ fn feedback_vector_budget_drives_profiler_ticks_and_code_cache_v8_roundtrips() {
     );
 
     let ctx2 = &mut Context::default();
-    if ctx2.jit_options().tier == crate::vm::TierMode::T2Eager {
-        ctx2.jit_options_mut()
-            .apply_tier(crate::vm::TierMode::Default);
-    }
+    disable_eager_t2(ctx2);
     ctx2.heap_mut().set_verify_on_gc(true);
     ctx2.heap_mut().set_move_all(true);
     let script2 = Script::from_code_cache(&bytes, source, None, None, ctx2).expect("decode v8");
