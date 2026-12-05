@@ -77,7 +77,7 @@ use crate::{
 
 const MAGIC: [u8; 4] = *b"BOAC";
 /// The layout of what is written down; changed whenever it changes.
-const FORMAT: u32 = 7;
+const FORMAT: u32 = 8;
 /// More registers than a frame of real code has, so a count beyond it is refused.
 const MAX_REGISTERS: u32 = 1 << 20;
 
@@ -737,6 +737,11 @@ impl<'a> Writer<'a> {
         for index in &code.global_vars {
             write_u32(out, *index);
         }
+        let fb_slots = code.feedback_metadata.slots();
+        write_u32(out, fb_slots.len() as u32);
+        for &kind in fb_slots {
+            out.push(kind as u8);
+        }
         Some(())
     }
 
@@ -1342,6 +1347,7 @@ struct RawCode {
     global_lexs: Box<[u32]>,
     global_fns: Box<[GlobalFunctionBinding]>,
     global_vars: Box<[u32]>,
+    feedback_metadata: crate::vm::feedback::FeedbackMetadata,
 }
 
 enum RawConstant {
@@ -1542,6 +1548,7 @@ impl CachedModule {
             traced: std::cell::Cell::new(false),
             lazy: None,
             sfi: crate::heap::HeapOptCell::none(),
+            feedback_metadata: raw.feedback_metadata,
         })
     }
 }
@@ -2180,7 +2187,6 @@ fn skim_code(reader: &mut Reader<'_>, ctx: &SkimCtx<'_>) -> Read<Vec<usize>> {
     }
     let obj_lits = decode_object_literals(reader, ctx.string_count, None)?.0;
     let arr_lits = decode_array_literals(reader, ctx.string_count, None)?.0;
-    check_indices(&indices, &kinds, [bindings, ics, obj_lits, arr_lits])?;
     drop(read_source_map(reader, false)?);
 
     let kind_of = |index: u32| kinds.get(index as usize).copied();
@@ -2201,6 +2207,13 @@ fn skim_code(reader: &mut Reader<'_>, ctx: &SkimCtx<'_>) -> Read<Vec<usize>> {
             return Err("a global name that is not a string constant");
         }
     }
+    let feedback_metadata = decode_feedback_metadata(reader)?;
+    check_indices(
+        &indices,
+        &kinds,
+        [bindings, ics, obj_lits, arr_lits],
+        &feedback_metadata,
+    )?;
     Ok(functions)
 }
 
@@ -2280,21 +2293,47 @@ fn decode_array_literals(
     Ok((count, sites.into_boxed_slice()))
 }
 
+fn decode_feedback_metadata(
+    reader: &mut Reader<'_>,
+) -> Read<crate::vm::feedback::FeedbackMetadata> {
+    let count = reader.u32()? as usize;
+    if count > reader.remaining() {
+        return Err("feedback metadata exceeds code record");
+    }
+    let mut slots = Vec::with_capacity(count);
+    for _ in 0..count {
+        let raw = reader.u8()?;
+        let kind =
+            boa_jit_abi::FeedbackSlotKind::from_u8(raw).ok_or("unknown feedback slot kind")?;
+        slots.push(kind);
+    }
+    Ok(crate::vm::feedback::FeedbackMetadata::from_slots(
+        slots.into_boxed_slice(),
+    ))
+}
+
 /// Checks each index the instructions hold against the table their instruction reads it from:
-/// `kinds` the kinds of the constants (0 a string, 1 a function, 2 a bigint, 3 a scope), and how
-/// many bindings, inline caches, object literal sites, and array literal sites there are.
-fn check_indices(indices: &[(Table, u32)], kinds: &[u8], counts: [usize; 4]) -> Read<()> {
+/// `kinds` the kinds of the constants (0 a string, 1 a function, 2 a bigint, 3 a scope), how
+/// many bindings, inline caches, object literal sites, and array literal sites there are, and
+/// the feedback metadata slot kinds.
+fn check_indices(
+    indices: &[(Table, u32)],
+    kinds: &[u8],
+    counts: [usize; 4],
+    feedback: &crate::vm::feedback::FeedbackMetadata,
+) -> Read<()> {
     for (table, value) in indices {
-        let value = *value as usize;
+        let value_usize = *value as usize;
         let fits = match table {
-            Table::Binding => value < counts[0],
-            Table::InlineCache => value < counts[1],
-            Table::ObjectLiteral => value < counts[2],
-            Table::ArrayLiteral => value < counts[3],
-            Table::String => kinds.get(value) == Some(&0),
-            Table::Function => kinds.get(value) == Some(&1),
-            Table::StringOrBigInt => matches!(kinds.get(value), Some(0 | 2)),
-            Table::Scope => kinds.get(value) == Some(&3),
+            Table::Binding => value_usize < counts[0],
+            Table::InlineCache => value_usize < counts[1],
+            Table::ObjectLiteral => value_usize < counts[2],
+            Table::ArrayLiteral => value_usize < counts[3],
+            Table::String => kinds.get(value_usize) == Some(&0),
+            Table::Function => kinds.get(value_usize) == Some(&1),
+            Table::StringOrBigInt => matches!(kinds.get(value_usize), Some(0 | 2)),
+            Table::Scope => kinds.get(value_usize) == Some(&3),
+            Table::Feedback(expected) => feedback.kind(*value) == Some(*expected),
         };
         if !fits {
             return Err("an instruction's index outside its table, or of the wrong kind");
@@ -2315,6 +2354,7 @@ enum Table {
     StringOrBigInt,
     Function,
     Scope,
+    Feedback(boa_jit_abi::FeedbackSlotKind),
 }
 
 /// What an index operand (or plain `u32`) of an instruction is, as the handlers in `vm/opcode`
@@ -2341,6 +2381,42 @@ fn operand_use(opcode: Opcode, field: &str) -> Option<Use> {
         | (Opcode::InPrivate | Opcode::ThrowMutateImmutable, "index") => Use::Index(Table::String),
         (Opcode::StoreLiteral, "index") => Use::Index(Table::StringOrBigInt),
         (Opcode::GetFunction, "index") => Use::Index(Table::Function),
+        (Opcode::GetFunction, "slot") => {
+            Use::Index(Table::Feedback(boa_jit_abi::FeedbackSlotKind::Closure))
+        }
+        (Opcode::CallReg | Opcode::ConstructReg, "slot") => {
+            Use::Index(Table::Feedback(boa_jit_abi::FeedbackSlotKind::Call))
+        }
+        (
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Div
+            | Opcode::Mul
+            | Opcode::Mod
+            | Opcode::Pow
+            | Opcode::ShiftRight
+            | Opcode::ShiftLeft
+            | Opcode::UnsignedShiftRight
+            | Opcode::BitOr
+            | Opcode::BitAnd
+            | Opcode::BitXor,
+            "slot",
+        ) => Use::Index(Table::Feedback(boa_jit_abi::FeedbackSlotKind::BinaryOp)),
+        (
+            Opcode::Eq
+            | Opcode::StrictEq
+            | Opcode::NotEq
+            | Opcode::StrictNotEq
+            | Opcode::GreaterThan
+            | Opcode::GreaterThanOrEq
+            | Opcode::LessThan
+            | Opcode::LessThanOrEq
+            | Opcode::JumpIfNotLessThan
+            | Opcode::JumpIfNotLessThanOrEqual
+            | Opcode::JumpIfNotGreaterThan
+            | Opcode::JumpIfNotGreaterThanOrEqual,
+            "slot",
+        ) => Use::Index(Table::Feedback(boa_jit_abi::FeedbackSlotKind::Compare)),
         (Opcode::StoreObjectLiteral, "index") => Use::Index(Table::ObjectLiteral),
         (Opcode::StoreArrayLiteral, "index") => Use::Index(Table::ArrayLiteral),
         (Opcode::JumpTable, "index") | (Opcode::TemplateCreate, "values") => Use::Register,
@@ -2537,15 +2613,6 @@ fn read_code(
     }
     let object_literals = decode_object_literals(reader, usize::MAX, Some(get_string))?.1;
     let array_literals = decode_array_literals(reader, usize::MAX, Some(get_string))?.1;
-    if let Some((_, ref indices)) = verified {
-        let counts = [
-            bindings.len(),
-            ic.len(),
-            object_literals.len(),
-            array_literals.len(),
-        ];
-        check_indices(indices, &kinds, counts)?;
-    }
 
     let entries = read_source_map(reader, true)?;
 
@@ -2583,6 +2650,16 @@ fn read_code(
         }
         global_vars.push(index);
     }
+    let feedback_metadata = decode_feedback_metadata(reader)?;
+    if let Some((_, ref indices)) = verified {
+        let counts = [
+            bindings.len(),
+            ic.len(),
+            object_literals.len(),
+            array_literals.len(),
+        ];
+        check_indices(indices, &kinds, counts, &feedback_metadata)?;
+    }
 
     Ok(RawCode {
         stub,
@@ -2599,6 +2676,7 @@ fn read_code(
         global_lexs: global_lexs.into_boxed_slice(),
         global_fns: global_fns.into_boxed_slice(),
         global_vars: global_vars.into_boxed_slice(),
+        feedback_metadata,
     })
 }
 
@@ -2660,28 +2738,41 @@ mod tests {
         let code = bytes(|e| {
             e.emit_get_name(RegisterOperand::new(0), IndexOperand::new(1));
             e.emit_store_literal(RegisterOperand::new(0), IndexOperand::new(0));
-            e.emit_get_function(RegisterOperand::new(0), IndexOperand::new(1));
+            e.emit_get_function(
+                RegisterOperand::new(0),
+                IndexOperand::new(1),
+                IndexOperand::new(0),
+            );
         });
         let (_, indices) = verify_bytecode(&code, 1).unwrap();
+        let fb_closure = crate::vm::feedback::FeedbackMetadata::from_slots(
+            vec![boa_jit_abi::FeedbackSlotKind::Closure].into_boxed_slice(),
+        );
+        let fb_empty = crate::vm::feedback::FeedbackMetadata::default();
         assert!(matches!(
             indices.as_slice(),
             [
                 (Table::Binding, 1),
                 (Table::StringOrBigInt, 0),
-                (Table::Function, 1)
+                (Table::Function, 1),
+                (Table::Feedback(boa_jit_abi::FeedbackSlotKind::Closure), 0)
             ]
         ));
-        assert!(check_indices(&indices, &[0, 1], [2, 0, 0, 0]).is_ok());
+        assert!(check_indices(&indices, &[0, 1], [2, 0, 0, 0], &fb_closure).is_ok());
         assert!(
-            check_indices(&indices, &[0, 1], [1, 0, 0, 0]).is_err(),
+            check_indices(&indices, &[0, 1], [2, 0, 0, 0], &fb_empty).is_err(),
+            "missing feedback slot"
+        );
+        assert!(
+            check_indices(&indices, &[0, 1], [1, 0, 0, 0], &fb_closure).is_err(),
             "binding 1 of 1"
         );
         assert!(
-            check_indices(&indices, &[1, 1], [2, 0, 0, 0]).is_err(),
+            check_indices(&indices, &[1, 1], [2, 0, 0, 0], &fb_closure).is_err(),
             "a literal that is a function"
         );
         assert!(
-            check_indices(&indices, &[0, 0], [2, 0, 0, 0]).is_err(),
+            check_indices(&indices, &[0, 0], [2, 0, 0, 0], &fb_closure).is_err(),
             "a function that is a string"
         );
 
@@ -2699,9 +2790,9 @@ mod tests {
             lit_indices.as_slice(),
             [(Table::ObjectLiteral, 0), (Table::ArrayLiteral, 0)]
         ));
-        assert!(check_indices(&lit_indices, &[], [0, 0, 1, 1]).is_ok());
-        assert!(check_indices(&lit_indices, &[], [0, 0, 0, 1]).is_err());
-        assert!(check_indices(&lit_indices, &[], [0, 0, 1, 0]).is_err());
+        assert!(check_indices(&lit_indices, &[], [0, 0, 1, 1], &fb_empty).is_ok());
+        assert!(check_indices(&lit_indices, &[], [0, 0, 0, 1], &fb_empty).is_err());
+        assert!(check_indices(&lit_indices, &[], [0, 0, 1, 0], &fb_empty).is_err());
     }
 
     #[test]

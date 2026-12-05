@@ -845,84 +845,84 @@ generate_opcodes! {
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Add { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Add { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `-` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Sub { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Sub { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `/` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Div { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Div { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `*` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Mul { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Mul { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `%` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Mod { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Mod { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `**` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Pow { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Pow { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `>>` operator.
     ///
     /// - Registers
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    ShiftRight { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    ShiftRight { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `<<` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    ShiftLeft { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    ShiftLeft { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `>>>` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    UnsignedShiftRight { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    UnsignedShiftRight { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary bitwise `|` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    BitOr { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    BitOr { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary bitwise `&` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    BitAnd { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    BitAnd { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary bitwise `^` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    BitXor { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    BitXor { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Unary bitwise `~` operator.
     ///
@@ -951,56 +951,56 @@ generate_opcodes! {
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    Eq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    Eq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `===` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    StrictEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    StrictEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `!=` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    NotEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    NotEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `!==` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    StrictNotEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    StrictNotEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `>` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    GreaterThan { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    GreaterThan { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `>=` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    GreaterThanOrEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    GreaterThanOrEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `<` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    LessThan { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    LessThan { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `<=` operator.
     ///
     /// - Registers:
     ///   - Input: lhs, rhs
     ///   - Output: dst
-    LessThanOrEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand },
+    LessThanOrEq { dst: RegisterOperand, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Binary `instanceof` operator.
     ///
@@ -1729,7 +1729,7 @@ generate_opcodes! {
     ///   - address: `u32`
     /// - Registers:
     ///   - Input: lhs, rhs
-    JumpIfNotLessThan { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+    JumpIfNotLessThan { address: Address, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Fused `<=` comparison + conditional jump.
     ///
@@ -1739,7 +1739,7 @@ generate_opcodes! {
     ///   - address: `u32`
     /// - Registers:
     ///   - Input: lhs, rhs
-    JumpIfNotLessThanOrEqual { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+    JumpIfNotLessThanOrEqual { address: Address, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Fused `>` comparison + conditional jump.
     ///
@@ -1749,7 +1749,7 @@ generate_opcodes! {
     ///   - address: `u32`
     /// - Registers:
     ///   - Input: lhs, rhs
-    JumpIfNotGreaterThan { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+    JumpIfNotGreaterThan { address: Address, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Fused `>=` comparison + conditional jump.
     ///
@@ -1759,7 +1759,7 @@ generate_opcodes! {
     ///   - address: `u32`
     /// - Registers:
     ///   - Input: lhs, rhs
-    JumpIfNotGreaterThanOrEqual { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+    JumpIfNotGreaterThanOrEqual { address: Address, lhs: RegisterOperand, rhs: RegisterOperand, slot: IndexOperand },
 
     /// Conditional jump to address.
     ///
@@ -1897,7 +1897,7 @@ generate_opcodes! {
     ///   - index: `IndexOperand`
     /// - Registers:
     ///   - Output: dst
-    GetFunction { dst: RegisterOperand, index: IndexOperand },
+    GetFunction { dst: RegisterOperand, index: IndexOperand, slot: IndexOperand },
 
     /// Call a function named "eval".
     ///
@@ -2335,6 +2335,7 @@ generate_opcodes! {
         func: RegisterOperand,
         args_start: RegisterOperand,
         argument_count: IndexOperand,
+        slot: IndexOperand,
     },
     /// Value-stack-free register-range function call (`func.call(this, args_start..+argument_count)`).
     CallReg {
@@ -2343,6 +2344,7 @@ generate_opcodes! {
         func: RegisterOperand,
         args_start: RegisterOperand,
         argument_count: IndexOperand,
+        slot: IndexOperand,
     },
     /// Loop back-edge jump enforcing iteration limit, tiering budget deduction, and safepoints.
     JumpLoop { address: Address },

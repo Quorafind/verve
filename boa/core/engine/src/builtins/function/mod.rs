@@ -27,7 +27,8 @@ use crate::{
         JsData, JsFunction, JsObject, PrivateElement, PrivateName, Ref,
         cell::{
             ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, alloc_ordinary_cell_in,
-            cell_function_home_object, cell_function_initial_shape, cell_function_set_home_object,
+            cell_function_feedback_cell, cell_function_home_object, cell_function_initial_shape,
+            cell_function_set_feedback_cell, cell_function_set_home_object,
             cell_function_set_initial_shape, cell_function_sfi,
         },
         cell_to_js_object,
@@ -45,6 +46,8 @@ use crate::{
     vm::{
         ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, HeapActiveRunnable, Lent,
         SharedFunctionInfo,
+        feedback::{FeedbackCell, FeedbackVector},
+        interp::INITIAL_TIERING_BUDGET,
     },
 };
 use boa_ast::{
@@ -1182,8 +1185,8 @@ fn compile_lazy_function<'a>(
         function.code = compiled.clone();
     }
     if let Some(sfi_cell) = cell_function_sfi(function_object.cell_ptr()) {
-        SharedFunctionInfo::update_compiled(sfi_cell, &compiled);
-        compiled.sfi.set(sfi_cell);
+        let live_sfi = SharedFunctionInfo::update_compiled(sfi_cell, &compiled, &mut context.heap);
+        compiled.sfi.set(live_sfi);
         compiled.mark_dirty();
     }
     Ok(function_object
@@ -1342,6 +1345,7 @@ pub(crate) fn enter_ordinary_function(
 
     // `push_frame` has set the return value to `undefined`.
     context.vm.push_frame(frame);
+    attach_function_feedback(function_object, context);
 
     let lexical_this_mode = context.vm.frame().code_block.this_mode == ThisMode::Lexical;
     if !lexical_this_mode {
@@ -1678,6 +1682,7 @@ fn function_construct(
     }
 
     context.vm.push_frame(frame);
+    attach_function_feedback(this_function_object, context.context());
 
     push_construct_scopes(this_function_object, &new_target, this.as_ref(), context)?;
 
@@ -1688,4 +1693,34 @@ fn function_construct(
     );
 
     Ok(CallValue::Ready)
+}
+
+/// Ensures `function_object` owns a `FeedbackCell` with a matching `FeedbackVector`, binds it to
+/// the newly pushed current frame, and increments the vector's invocation counter.
+fn attach_function_feedback(function_object: &JsObject, context: &mut Context) {
+    let target_cell = function_object.cell_ptr();
+    let feedback_cell = if let Some(existing) = cell_function_feedback_cell(target_cell) {
+        existing
+    } else {
+        let allocated = FeedbackCell::alloc_in(&mut context.heap);
+        cell_function_set_feedback_cell(function_object.cell_ptr(), allocated);
+        allocated
+    };
+    let expected_slots = context.vm.frame().code_block.feedback_metadata.len();
+    let existing_vec = FeedbackCell::from_cell(feedback_cell)
+        .vector()
+        .filter(|&v| FeedbackVector::slot_count(v) as usize == expected_slots);
+    let vec_cell = if let Some(v) = existing_vec {
+        v
+    } else {
+        let fc_root = crate::object::shape::v2::TempRoot::new(feedback_cell);
+        let sfi = cell_function_sfi(function_object.cell_ptr());
+        let metadata = context.vm.frame().code_block.feedback_metadata.clone();
+        let allocated =
+            FeedbackVector::alloc_in(sfi, &metadata, INITIAL_TIERING_BUDGET, &mut context.heap);
+        FeedbackCell::set_vector(fc_root.cell_ptr(), allocated);
+        allocated
+    };
+    FeedbackVector::increment_invocations(vec_cell);
+    context.vm.frame_mut().feedback.set(vec_cell);
 }

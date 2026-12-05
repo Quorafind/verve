@@ -689,12 +689,20 @@ pub(crate) fn cell_function_context(cell: CellPtr) -> Option<CellPtr> {
     // SAFETY: `FUNCTION_CONTEXT_OFFSET` (`+40`) is a `Cell<RawValue>` prefix field.
     unsafe { cell_function_opt_ptr(cell, FUNCTION_CONTEXT_OFFSET) }
 }
-#[cfg(test)]
+#[inline]
+#[must_use]
 pub(crate) fn cell_function_feedback_cell(cell: CellPtr) -> Option<CellPtr> {
     // SAFETY: `FUNCTION_FEEDBACK_CELL_OFFSET` (`+48`) is a `Cell<RawValue>` prefix field.
     unsafe { cell_function_opt_ptr(cell, FUNCTION_FEEDBACK_CELL_OFFSET) }
 }
-#[cfg(test)]
+#[inline]
+pub(crate) fn cell_function_set_feedback_cell(cell: CellPtr, feedback_cell: CellPtr) {
+    // SAFETY: `FUNCTION_FEEDBACK_CELL_OFFSET` (`+48`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_write_ptr(cell, FUNCTION_FEEDBACK_CELL_OFFSET, feedback_cell) };
+}
+#[inline]
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::cast_ptr_alignment)]
 pub(crate) fn cell_function_entry(cell: CellPtr) -> usize {
     debug_assert!(cell_is_function(cell));
@@ -706,6 +714,20 @@ pub(crate) fn cell_function_entry(cell: CellPtr) -> usize {
             .cast::<Cell<usize>>()
     }
     .get()
+}
+#[inline]
+#[allow(dead_code)]
+#[allow(clippy::cast_ptr_alignment)]
+pub(crate) fn cell_function_set_entry(cell: CellPtr, entry: usize) {
+    debug_assert!(cell_is_function(cell));
+    // SAFETY: `FUNCTION_ENTRY_OFFSET` (`+56`) holds `Cell<usize>` disjoint from `data`.
+    unsafe {
+        &*cell
+            .as_ptr()
+            .add(FUNCTION_ENTRY_OFFSET)
+            .cast::<Cell<usize>>()
+    }
+    .set(entry);
 }
 #[inline]
 #[must_use]

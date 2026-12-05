@@ -16,6 +16,7 @@ mod j3d;
 mod j4_interp_calls;
 mod j4_js_stack;
 mod j4_sfi_context;
+mod j5_feedback;
 mod job;
 mod lazy;
 mod operators;

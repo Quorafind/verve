@@ -41,19 +41,30 @@ pub(crate) struct ConstructReg;
 impl ConstructReg {
     #[inline(always)]
     pub(super) fn operation(
-        (dst, func, args_start, argument_count): (
+        (dst, func, args_start, argument_count, slot): (
             super::RegisterOperand,
             super::RegisterOperand,
             super::RegisterOperand,
+            IndexOperand,
             IndexOperand,
         ),
         context: &mut Context,
     ) -> JsResult<()> {
         let Some(cons) = context.vm.get_register_slot(func.into()).as_object() else {
+            if let Some(fb) = context.vm.frame().feedback.get() {
+                crate::vm::feedback::FeedbackVector::record_call_target(fb, u32::from(slot), None);
+            }
             return Err(JsNativeError::typ()
                 .with_message("not a constructor")
                 .into());
         };
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            crate::vm::feedback::FeedbackVector::record_call_target(
+                fb,
+                u32::from(slot),
+                Some(cons.cell_ptr()),
+            );
+        }
         let argc = usize::from(argument_count);
         let rp = context.vm.frame().rp as usize;
         let saved_top = context.vm.stack.len();

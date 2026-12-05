@@ -14,7 +14,7 @@ use crate::{
     builtins::iterable::StoredIteratorRecord,
     bytecompiler::Register,
     environments::EnvironmentStack,
-    heap::HeapBox,
+    heap::{HeapBox, HeapOptCell},
     realm::Realm,
     vm::{CodeBlock, SourcePath},
 };
@@ -92,6 +92,9 @@ pub struct CallFrame {
     /// value-stack return convention).
     #[boa_heap(ignore)]
     pub(crate) ret_dst: u32,
+
+    /// Per-function [`FeedbackVector`](super::feedback::FeedbackVector) cell, if allocated.
+    pub(crate) feedback: HeapOptCell,
 }
 
 const _: () = {
@@ -116,6 +119,7 @@ impl Clone for CallFrame {
             realm: self.realm.duplicate(),
             flags: self.flags,
             ret_dst: self.ret_dst,
+            feedback: self.feedback.clone(),
         }
     }
 }
@@ -215,6 +219,7 @@ impl CallFrame {
             realm,
             flags: CallFrameFlags::empty(),
             ret_dst: Self::LEGACY_STACK_RET,
+            feedback: HeapOptCell::none(),
         }
     }
 
@@ -242,6 +247,15 @@ impl CallFrame {
     /// Updates a `CallFrame`'s `flags` field with the value provided.
     pub(crate) fn with_flags(mut self, flags: CallFrameFlags) -> Self {
         self.flags = flags;
+        self
+    }
+
+    /// Attaches a `FeedbackVector` cell to this `CallFrame`.
+    #[allow(dead_code)]
+    pub(crate) fn with_feedback(self, feedback: Option<boa_heap::CellPtr>) -> Self {
+        if let Some(cell) = feedback {
+            self.feedback.set(cell);
+        }
         self
     }
 

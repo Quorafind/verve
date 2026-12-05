@@ -221,6 +221,23 @@ impl Context {
         let exit_early = frame.exit_early();
         let ret_dst = frame.ret_dst;
         let bytecode_len = frame.code_block.bytecode.bytes.len().max(1) as i32;
+        let budget_expired = if let Some(fb) = frame.feedback.get() {
+            if crate::vm::feedback::FeedbackVector::deduct_budget(fb, bytecode_len) {
+                crate::vm::feedback::FeedbackVector::increment_ticks(fb);
+                crate::vm::feedback::FeedbackVector::reset_budget(fb, INITIAL_TIERING_BUDGET);
+                true
+            } else {
+                false
+            }
+        } else {
+            let remaining = self.vm.tiering_budget.get() - bytecode_len;
+            if remaining <= 0 {
+                true
+            } else {
+                self.vm.tiering_budget.set(remaining);
+                false
+            }
+        };
         self.vm.stack.truncate_to_frame(frame);
 
         let result = self.vm.take_return_value_raw();
@@ -238,13 +255,8 @@ impl Context {
             }
         }
 
-        let remaining = self.vm.tiering_budget.get() - bytecode_len;
-        if remaining <= 0 {
-            if let Err(err) = self.tiering_safepoint() {
-                return self.handle_error(err);
-            }
-        } else {
-            self.vm.tiering_budget.set(remaining);
+        if budget_expired && let Err(err) = self.tiering_safepoint() {
+            return self.handle_error(err);
         }
         ControlFlow::Continue(())
     }

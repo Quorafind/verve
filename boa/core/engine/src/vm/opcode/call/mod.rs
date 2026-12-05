@@ -224,18 +224,29 @@ pub(crate) struct CallReg;
 impl CallReg {
     #[inline(always)]
     pub(super) fn operation(
-        (dst, this, func, args_start, argument_count): (
+        (dst, this, func, args_start, argument_count, slot): (
             RegisterOperand,
             RegisterOperand,
             RegisterOperand,
             RegisterOperand,
             IndexOperand,
+            IndexOperand,
         ),
         context: &mut Context,
     ) -> JsResult<()> {
         let Some(object) = context.vm.get_register_slot(func.into()).as_object() else {
+            if let Some(fb) = context.vm.frame().feedback.get() {
+                crate::vm::feedback::FeedbackVector::record_call_target(fb, u32::from(slot), None);
+            }
             return Err(Call::handle_not_callable());
         };
+        if let Some(fb) = context.vm.frame().feedback.get() {
+            crate::vm::feedback::FeedbackVector::record_call_target(
+                fb,
+                u32::from(slot),
+                Some(object.cell_ptr()),
+            );
+        }
         let argc = usize::from(argument_count);
         let rp = context.vm.frame().rp as usize;
         let saved_top = context.vm.stack.len();

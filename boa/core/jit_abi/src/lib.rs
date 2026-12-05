@@ -203,6 +203,169 @@ pub const FRAME_ARG0_OFFSET: isize = -16;
 /// Signed byte offset from `fp` to `registers[0]` (`fp + FRAME_HEADER_SIZE`).
 pub const FRAME_REG0_OFFSET: isize = FRAME_HEADER_SIZE.cast_signed();
 
+/// Byte offset of `FeedbackCell::vector` (`Cell<RawValue>`).
+pub const FEEDBACK_CELL_VECTOR_OFFSET: usize = 8;
+/// Byte offset of `FeedbackCell::closure_count` (`Cell<u32>`).
+pub const FEEDBACK_CELL_CLOSURE_COUNT_OFFSET: usize = 16;
+/// Byte offset of `FeedbackCell::flags` (`Cell<u32>`).
+pub const FEEDBACK_CELL_FLAGS_OFFSET: usize = 20;
+/// Fixed byte size of `FeedbackCell`.
+pub const FEEDBACK_CELL_SIZE: usize = 24;
+
+/// Byte offset of `FeedbackVectorHeader::sfi` (`Cell<RawValue>`).
+pub const FEEDBACK_VECTOR_SFI_OFFSET: usize = 8;
+/// Byte offset of `FeedbackVectorHeader::optimized_code` (`WeakSlot`).
+pub const FEEDBACK_VECTOR_OPTIMIZED_OFFSET: usize = 16;
+/// Byte offset of `FeedbackVectorHeader::osr_code` (`WeakSlot`).
+pub const FEEDBACK_VECTOR_OSR_OFFSET: usize = 24;
+/// Byte offset of `FeedbackVectorHeader::budget` (`Cell<i32>`).
+pub const FEEDBACK_VECTOR_BUDGET_OFFSET: usize = 32;
+/// Byte offset of `FeedbackVectorHeader::invocation_count` (`Cell<u32>`).
+pub const FEEDBACK_VECTOR_INVOCATIONS_OFFSET: usize = 36;
+/// Byte offset of `FeedbackVectorHeader::profiler_ticks` (`Cell<u16>`).
+pub const FEEDBACK_VECTOR_TICKS_OFFSET: usize = 40;
+/// Byte offset of `FeedbackVectorHeader::flags` (`Cell<u16>`).
+pub const FEEDBACK_VECTOR_FLAGS_OFFSET: usize = 42;
+/// Byte offset of `FeedbackVectorHeader::slot_count` (`u32`).
+pub const FEEDBACK_VECTOR_SLOT_COUNT_OFFSET: usize = 44;
+/// Byte offset of `FeedbackVectorHeader::epoch` (`Cell<u64>`).
+pub const FEEDBACK_VECTOR_EPOCH_OFFSET: usize = 48;
+/// Byte offset of the first inline `FeedbackSlotEntry` in `FeedbackVector`.
+pub const FEEDBACK_VECTOR_SLOTS_OFFSET: usize = 56;
+
+/// Byte offset of `FeedbackSlotEntry::strong` (`Cell<RawValue>`).
+pub const FEEDBACK_SLOT_STRONG_OFFSET: usize = 0;
+/// Byte offset of `FeedbackSlotEntry::weak` (`WeakSlot`).
+pub const FEEDBACK_SLOT_WEAK_OFFSET: usize = 8;
+/// Byte offset of `FeedbackSlotEntry::kind` (`u8`).
+pub const FEEDBACK_SLOT_KIND_OFFSET: usize = 16;
+/// Byte offset of `FeedbackSlotEntry::bits` (`Cell<u8>`).
+pub const FEEDBACK_SLOT_BITS_OFFSET: usize = 17;
+/// Byte offset of `FeedbackSlotEntry::aux` (`Cell<u16>`).
+pub const FEEDBACK_SLOT_AUX_OFFSET: usize = 18;
+/// Byte offset of `FeedbackSlotEntry::count` (`Cell<u32>`).
+pub const FEEDBACK_SLOT_COUNT_OFFSET: usize = 20;
+/// Fixed byte size of each inline `FeedbackSlotEntry`.
+pub const FEEDBACK_SLOT_SIZE: usize = 24;
+
+/// Monotonic operand type bits recorded at binary arithmetic feedback slots.
+/// Bit positions match `boa_mir::snapshot::TypeBits` 1:1.
+pub mod type_bits {
+    /// Observed an `Int32` operand or result.
+    pub const INT32: u8 = 1 << 0;
+    /// Observed a `Float64` operand or result.
+    pub const DOUBLE: u8 = 1 << 1;
+    /// Observed a `String` operand.
+    pub const STRING: u8 = 1 << 2;
+    /// Observed a `BigInt` operand.
+    pub const BIGINT: u8 = 1 << 3;
+    /// Observed another operand type (boolean, null, undefined, symbol, object).
+    pub const OTHER: u8 = 1 << 4;
+    /// Observed an `Int32` arithmetic overflow promoted to `Float64`.
+    pub const INT32_OVERFLOWED: u8 = 1 << 5;
+}
+
+/// Monotonic operand type bits recorded at comparison feedback slots.
+/// Bit positions match `boa_mir::snapshot::CompareBits` 1:1.
+pub mod compare_bits {
+    /// Observed an `Int32` operand.
+    pub const INT32: u8 = 1 << 0;
+    /// Observed a `Float64` operand.
+    pub const NUMBER: u8 = 1 << 1;
+    /// Observed a `String` operand.
+    pub const STRING: u8 = 1 << 2;
+    /// Observed a `Symbol` operand.
+    pub const SYMBOL: u8 = 1 << 3;
+    /// Observed an `Object` (receiver) operand.
+    pub const RECEIVER: u8 = 1 << 4;
+    /// Observed `null` or `undefined`.
+    pub const NULLISH: u8 = 1 << 5;
+    /// Observed another operand type (boolean, `BigInt`).
+    pub const OTHER: u8 = 1 << 6;
+}
+
+/// Monotonic `FeedbackVector` state flags stored at `FEEDBACK_VECTOR_FLAGS_OFFSET`.
+pub mod feedback_flags {
+    /// T2 compilation job is queued or active for this vector.
+    pub const T2_QUEUED: u16 = 1 << 0;
+    /// T2 compilation failed permanently for this function.
+    pub const T2_FAILED: u16 = 1 << 1;
+    /// Speculation disabled after excessive deoptimizations.
+    pub const NO_SPECULATION: u16 = 1 << 2;
+    /// T2 OSR compilation job is queued or active.
+    pub const OSR_QUEUED: u16 = 1 << 3;
+}
+
+/// Call feedback polymorphism state stored in `FeedbackSlotEntry::bits` for `Call` slots.
+pub mod call_state {
+    /// No callee observed yet.
+    pub const UNINITIALIZED: u8 = 0;
+    /// Single `FunctionObject` target observed (`weak` holds the function cell).
+    pub const MONOMORPHIC_FN: u8 = 1;
+    /// Multiple closures of the same `SharedFunctionInfo` observed (`weak` holds the SFI cell).
+    pub const MONOMORPHIC_SFI: u8 = 2;
+    /// Multiple unrelated callees or non-JS callees observed.
+    pub const MEGAMORPHIC: u8 = 3;
+}
+
+/// Kind tag for each slot registered in `FeedbackMetadata` and stored in `FeedbackSlotEntry::kind`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum FeedbackSlotKind {
+    BinaryOp = 0,
+    Compare = 1,
+    Call = 2,
+    Ic = 3,
+    Literal = 4,
+    ForIn = 5,
+    TypeOf = 6,
+    Closure = 7,
+}
+
+impl FeedbackSlotKind {
+    /// Decodes a raw `u8` tag into [`FeedbackSlotKind`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::BinaryOp),
+            1 => Some(Self::Compare),
+            2 => Some(Self::Call),
+            3 => Some(Self::Ic),
+            4 => Some(Self::Literal),
+            5 => Some(Self::ForIn),
+            6 => Some(Self::TypeOf),
+            7 => Some(Self::Closure),
+            _ => None,
+        }
+    }
+}
+
+/// Polymorphism state of an inline-cache slot (matches `boa_mir::snapshot::IcState`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum FeedbackIcState {
+    #[default]
+    Uninitialized = 0,
+    Monomorphic = 1,
+    Polymorphic = 2,
+    Megamorphic = 3,
+}
+
+impl FeedbackIcState {
+    /// Decodes a raw `u8` state byte into [`FeedbackIcState`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Monomorphic,
+            2 => Self::Polymorphic,
+            3 => Self::Megamorphic,
+            _ => Self::Uninitialized,
+        }
+    }
+}
+
 /// Coarse runtime classification stored on `ShapeCell` to dispatch object internal methods.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

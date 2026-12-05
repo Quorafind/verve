@@ -114,7 +114,9 @@ fn function_object_cell_abi_offsets_and_native_separation() {
         assert_eq!(obj.is_constructor(), expected_ctor, "{expr} is_constructor");
 
         let sfi_cell = cell_function_sfi(cell).expect("FunctionObjectCell::sfi must be populated");
-        assert_eq!(cell_function_feedback_cell(cell), None);
+        let expected_fc = cell_function_feedback_cell(cell).map_or(RawValue::NULL, |fc| {
+            fc.to_raw_value().expect("feedback_cell raw")
+        });
         assert_eq!(cell_function_entry(cell), 0);
 
         let expected_home = cell_function_home_object(cell).map_or(RawValue::NULL, |home| {
@@ -146,7 +148,7 @@ fn function_object_cell_abi_offsets_and_native_separation() {
             );
             assert_eq!(
                 RawValue::from_bits(read_u64_at(cell, FUNCTION_FEEDBACK_CELL_OFFSET)),
-                RawValue::NULL
+                expected_fc
             );
             assert_eq!(read_u64_at(cell, FUNCTION_ENTRY_OFFSET), 0);
             assert_eq!(

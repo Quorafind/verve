@@ -542,6 +542,13 @@ impl Script {
             JsValue::undefined(),
             JsValue::null(),
         );
+        let script_fb = crate::vm::feedback::FeedbackVector::alloc_in(
+            None,
+            &codeblock.feedback_metadata,
+            crate::vm::interp::INITIAL_TIERING_BUDGET,
+            &mut context.heap,
+        );
+        context.vm.frame_mut().feedback.set(script_fb);
 
         self.realm().resize_global_env();
 
