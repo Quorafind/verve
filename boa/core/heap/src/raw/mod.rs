@@ -242,18 +242,21 @@ pub struct CellPtr(NonNull<CellHeader>);
 
 impl CellPtr {
     /// Returns the raw byte address of the cell start.
+    #[inline]
     #[must_use]
     pub fn addr(self) -> usize {
         self.0.as_ptr() as usize
     }
 
     /// Returns a provenance-preserving byte pointer to the start of this cell.
+    #[inline]
     #[must_use]
     pub fn as_ptr(self) -> *mut u8 {
         self.0.as_ptr().cast::<u8>()
     }
 
     /// Encodes this cell address as a NaN-boxed [`RawValue`] object pointer.
+    #[inline]
     #[must_use]
     pub fn to_raw_value(self) -> Option<RawValue> {
         RawValue::from_object_addr(self.addr())
@@ -263,6 +266,7 @@ impl CellPtr {
     ///
     /// Uses [`CellKind::type_id`] as a cross-CGU fallback so type checks do not rely on static
     /// `&CellShape` pointer identity across crates or codegen units.
+    #[inline]
     #[must_use]
     pub fn is_managed<T: Trace + 'static>(self) -> bool {
         if (self.read_header_word() & (FORWARDING_BIT | HEAP_SHAPE_BIT)) != 0 {
@@ -274,6 +278,7 @@ impl CellPtr {
     }
 
     /// Reconstructs a `CellPtr` from an aligned non-zero cell address (e.g. from a JIT cache).
+    #[inline]
     #[must_use]
     pub fn from_addr(addr: usize) -> Option<Self> {
         let ok = addr != 0 && addr.is_multiple_of(CELL_ALIGN);
@@ -281,6 +286,7 @@ impl CellPtr {
             .map(Self)
     }
 
+    #[inline]
     pub(crate) fn from_object_raw_value(raw: RawValue) -> Option<Self> {
         raw.is_object()
             .then(|| raw.as_pointer_addr())
@@ -288,11 +294,13 @@ impl CellPtr {
             .and_then(Self::from_addr)
     }
 
+    #[inline]
     pub(crate) fn read_header_word(self) -> usize {
         // SAFETY: Only invoked on verified live cell addresses aligned to `CELL_ALIGN`.
         unsafe { self.0.as_ptr().cast::<usize>().read() }
     }
 
+    #[inline]
     pub(crate) fn as_cell_ref<'a>(self) -> CellRef<'a> {
         CellRef(self, PhantomData)
     }
@@ -412,18 +420,21 @@ pub struct WeakSlot(Cell<Option<CellPtr>>);
 
 impl WeakSlot {
     /// Creates a weak slot initialized with `target`.
+    #[inline]
     #[must_use]
     pub const fn new(target: Option<CellPtr>) -> Self {
         Self(Cell::new(target))
     }
 
     /// Returns the referenced cell, or `None` if empty or cleared by GC.
+    #[inline]
     #[must_use]
     pub fn get(&self) -> Option<CellPtr> {
         self.0.get()
     }
 
     /// Updates the target of this weak slot.
+    #[inline]
     pub fn set(&self, target: Option<CellPtr>) {
         self.0.set(target);
     }
@@ -748,6 +759,7 @@ pub(crate) fn deref_cell<'g, T: 'static>(cell: CellPtr) -> &'g T {
 /// Reads the owning [`GlobalSlabPtr`] associated with a live, non-forwarded cell.
 ///
 /// Returns `None` if `cell` is forwarded or the stored slab pointer is null.
+#[inline]
 pub(crate) fn read_owner_slab_checked(cell: CellPtr) -> Option<GlobalSlabPtr> {
     let header_word = cell.read_header_word();
     if (header_word & FORWARDING_BIT) != 0 {
@@ -784,6 +796,7 @@ pub(crate) fn read_owner_slab_checked(cell: CellPtr) -> Option<GlobalSlabPtr> {
 ///
 /// Panics if `cell` is forwarded, lacks an owning slab pointer, or exceeds the 48-bit NaN-boxed
 /// object address range.
+#[inline]
 #[must_use]
 pub fn raw_global_from_cell(cell: CellPtr) -> RawGlobalSlot {
     let slab_ptr =
@@ -863,12 +876,14 @@ pub fn mark_dirty_cell(cell: CellPtr) {
 
 /// Decodes a NaN-boxed object [`RawValue`] into a [`CellPtr`], returning `None` for non-object
 /// values or null/misaligned addresses.
+#[inline]
 #[must_use]
 pub fn cell_ptr_from_raw_value(raw: RawValue) -> Option<CellPtr> {
     CellPtr::from_object_raw_value(raw)
 }
 
 /// Extracts the [`CellPtr`] stored inside `slot` if it holds a valid object [`RawValue`].
+#[inline]
 #[must_use]
 pub fn raw_global_cell_ptr(slot: RawGlobalSlot) -> Option<CellPtr> {
     cell_ptr_from_raw_value(slot.get_raw())
@@ -886,16 +901,17 @@ pub fn raw_global_cell_ptr(slot: RawGlobalSlot) -> Option<CellPtr> {
 ///
 /// # Panics
 ///
-/// Panics if `cell` is forwarded, is not a [`ManagedCell<T>`] per [`CellPtr::is_managed`], or
-/// has an incompatible alignment or payload size.
+/// In debug builds, panics if `cell` is forwarded, is not a [`ManagedCell<T>`] per
+/// [`CellPtr::is_managed`], or has an incompatible alignment or payload size.
+#[inline]
 #[must_use]
 pub unsafe fn managed_payload_ref<'a, T: Trace + 'static>(cell: CellPtr) -> &'a T {
-    assert!(
+    debug_assert!(
         cell.is_managed::<T>(),
         "managed_payload_ref target is not a live ManagedCell<T>"
     );
     let value_offset = ManagedCell::<T>::value_offset();
-    assert!(
+    debug_assert!(
         align_of::<T>() <= CELL_ALIGN
             && value_offset >= CELL_ALIGN
             && value_offset
@@ -903,8 +919,8 @@ pub unsafe fn managed_payload_ref<'a, T: Trace + 'static>(cell: CellPtr) -> &'a 
                 .is_some_and(|end| end <= cell.as_cell_ref().byte_size()),
         "managed cell layout incompatible for payload access"
     );
-    // SAFETY: Caller upholds liveness, immobility for `'a`, and aliasing invariants; type identity
-    // (`is_managed::<T>()`), alignment, and payload bounds were verified above.
+    // SAFETY: Caller upholds liveness, immobility for `'a`, type identity, and aliasing
+    // invariants; debug builds additionally verify `is_managed::<T>()` and payload bounds.
     #[allow(clippy::cast_ptr_alignment)]
     unsafe {
         &*cell.0.as_ptr().cast::<u8>().add(value_offset).cast::<T>()
@@ -912,6 +928,7 @@ pub unsafe fn managed_payload_ref<'a, T: Trace + 'static>(cell: CellPtr) -> &'a 
 }
 
 /// Returns the byte offset of `T` from the leading [`CellHeader`] inside [`ManagedCell<T>`].
+#[inline]
 #[must_use]
 pub const fn cell_header_payload_offset<T: Trace + 'static>() -> usize {
     ManagedCell::<T>::value_offset()
@@ -924,12 +941,16 @@ pub const fn cell_header_payload_offset<T: Trace + 'static>() -> usize {
 /// and unaliased by `&mut`.
 ///
 /// # Panics
-/// Panics if `cell` is forwarded, `align_of::<T>() > CELL_ALIGN`, or `size_of::<T>()` exceeds bounds.
+/// In debug builds, panics if `cell` is forwarded, `align_of::<T>() > CELL_ALIGN`, or
+/// `size_of::<T>()` exceeds bounds.
+#[inline]
 #[must_use]
 pub unsafe fn cell_prefix_ref<'a, T: 'static>(cell: CellPtr) -> &'a T {
-    assert!((cell.read_header_word() & FORWARDING_BIT) == 0);
-    assert!(align_of::<T>() <= CELL_ALIGN && size_of::<T>() <= cell.as_cell_ref().byte_size());
-    // SAFETY: Caller upholds liveness, immobility, and initialization; header, align, bounds checked.
+    debug_assert!((cell.read_header_word() & FORWARDING_BIT) == 0);
+    debug_assert!(
+        align_of::<T>() <= CELL_ALIGN && size_of::<T>() <= cell.as_cell_ref().byte_size()
+    );
+    // SAFETY: Caller upholds liveness, immobility, and initialization; debug builds check bounds.
     #[allow(clippy::cast_ptr_alignment)]
     unsafe {
         &*cell.0.as_ptr().cast::<T>()
@@ -953,15 +974,16 @@ pub unsafe fn cell_prefix_ref<'a, T: 'static>(cell: CellPtr) -> &'a T {
 ///
 /// # Panics
 ///
-/// Panics if `cell` is forwarded, `align_of::<T>() > CELL_ALIGN`, or `CELL_ALIGN + size_of::<T>()`
-/// exceeds `cell`'s aligned byte size.
+/// In debug builds, panics if `cell` is forwarded, `align_of::<T>() > CELL_ALIGN`, or
+/// `CELL_ALIGN + size_of::<T>()` exceeds `cell`'s aligned byte size.
+#[inline]
 #[must_use]
 pub unsafe fn cell_payload_prefix_ref<'a, T: 'static>(cell: CellPtr) -> &'a T {
-    assert!(
+    debug_assert!(
         (cell.read_header_word() & FORWARDING_BIT) == 0,
         "cell_payload_prefix_ref target must not be forwarded"
     );
-    assert!(
+    debug_assert!(
         align_of::<T>() <= CELL_ALIGN
             && CELL_ALIGN
                 .checked_add(size_of::<T>())
@@ -969,8 +991,8 @@ pub unsafe fn cell_payload_prefix_ref<'a, T: 'static>(cell: CellPtr) -> &'a T {
         "cell layout incompatible for payload prefix access"
     );
     // SAFETY: Caller guarantees `cell` is live, immobile for `'a`, unaliased by `&mut`, and
-    // stores a valid `#[repr(C)]` prefix `T` at byte offset `CELL_ALIGN`; non-forwarded header,
-    // alignment <= `CELL_ALIGN`, and bounds were verified above.
+    // stores a valid `#[repr(C)]` prefix `T` at byte offset `CELL_ALIGN`; debug builds verify
+    // non-forwarded header, alignment <= `CELL_ALIGN`, and bounds.
     #[allow(clippy::cast_ptr_alignment)]
     unsafe {
         &*cell.0.as_ptr().cast::<u8>().add(CELL_ALIGN).cast::<T>()

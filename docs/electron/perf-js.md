@@ -705,3 +705,17 @@ Classic suite (`run.sh --classic --runs 5`, median (best), ms) on branch `jit-v2
 | `splay` | 7.3 (7.1) | 175.9 (174.8) | 285.1 (271.8) | 24× | 39× |
 
 On allocation- and GC-heavy `splay`, sticky minor GC + survivor evacuation cut JIT runtime by **11.1 %** vs J1-z2 (`197.9 -> 175.9 ms`, **−14.2 %** vs J1-12 `205.0 ms`), closing within 8 % of pre-v2 Boa despite still carrying transitional `RawGlobalSlot` VM stack handles and baseline pointer fallback. Compute-bound suites pay a small ~5 % per-`borrow_mut` barrier check until J3 (in-object slots without `RefCell`) and J4 (raw-value `JsStack`). Details in `packages/J2-generational-and-moving-enablement.md`.
+
+### J3: flat fixed-layout object cells, `ElementsCell`, `ValidityCell`/protectors, slack tracking, and literal templates (Phase J3 complete)
+
+Classic suite (`run.sh --classic --runs 5`, median (best), ms) on branch `jit-v2/main` after completing all five Phase J3 packages (`J3-A1` through `J3-D`: 64B variable-size `OrdinaryObjectCell`, 40B `ArrayObjectCell` + dense/COW `ElementsCell`, 64B `TypedArrayObjectCell`/`DataViewObjectCell`, flat-prefix `ArrayBufferObjectCell`, 16B `ValidityCell` + per-realm `ProtectorCell`, in-heap `NameDictionaryCell`, constructor slack tracking, pre-built object/COW array literal templates, zero-drop fixed-layout `ObjectGuard`, plus `boa_heap` hot-path `#[inline]` / `debug_assert!` cleanup). Verve built with `cargo build --release --bin verve --no-default-features --features wasm,jit` (25,536,512 bytes), `--no-code-cache`, against Node v22.21.1. Note: legacy Cranelift `vm/jit/` property/element fast paths remain disabled in helper fallback mode until removed in `J4-1` and replaced by CacheIR (`J5`), T1 (`J6`), and T2 (`J7`).
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.1 (10.0) | 2504.8 (2352.6) | 4248.4 (4149.1) | 248× | 421× |
+| `deltablue` | 5.8 (5.6) | 1133.4 (1117.4) | 1645.3 (1624.8) | 195× | 284× |
+| `raytrace` | 5.9 (5.8) | 819.1 (804.9) | 1151.9 (1148.2) | 139× | 195× |
+| `navierstokes` | 3.8 (3.7) | 104.2 (102.4) | 327.0 (320.8) | 27× | 86× |
+| `splay` | 8.3 (7.6) | 89.3 (88.7) | 155.8 (154.4) | 11× | 19× |
+
+Every classic benchmark improved substantially over Phase J2 in both modes: interpreter time dropped by **−45.4 %** on `splay` (`285.1 -> 155.8 ms`, already **17.4 % faster than pre-v2 Boa `188.6 ms`**), **−34.3 %** on `deltablue` (`2503.3 -> 1645.3 ms`), **−24.7 %** on `navierstokes` (`434.1 -> 327.0 ms`), **−23.2 %** on `raytrace` (`1499.8 -> 1151.9 ms`), and **−7.7 %** on `richards` (`4600.4 -> 4248.4 ms`). On `splay`, JIT mode reached **89.3 ms** (**−49.2 %** vs J2 `175.9 ms`, **1.82× faster** than pre-v2 Boa `162.4 ms`, 11× of Node v22.21.1). Details in `packages/J3-D-binary-builtins-slack-and-literals.md`.
