@@ -610,6 +610,24 @@ impl JsStack {
 
     // ---- Flat value-slot operations (replaces legacy `Stack { Vec<JsValue> }`) ----
 
+    /// Returns a raw `*mut u64` pointer to the `index`-th slot in this fixed-address stack.
+    ///
+    /// Because [`JsStack`] lives in fixed virtual memory, this pointer remains stable across
+    /// moving GC cycles while the owning frame is live.
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn slot_raw_ptr(&self, index: usize) -> *mut u64 {
+        debug_assert!(
+            index <= self.len(),
+            "JsStack raw pointer out of bounds: index {index}, len {}",
+            self.len()
+        );
+        // SAFETY: `TracedValue` is `#[repr(transparent)]` over 8-byte `Cell<RawValue>` and
+        // `index <= len() <= committed_slots`.
+        unsafe { self.base.as_ptr().add(index).cast::<u64>() }
+    }
+
     /// Returns an immutable reference to the [`TracedValue`] at absolute stack slot `index`.
     #[inline]
     #[track_caller]
