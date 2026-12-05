@@ -400,7 +400,9 @@ const DOCUMENT_METHODS: &[Method] = &[
         if let Some(root) = root.filter(|root| !found.is_empty() && found.last() != Some(root)) {
             found.push(root);
         }
-        Ok(super::node::node_list(found, cx))
+        // A `sequence<Element>`: an array, not a `NodeList`.
+        let found = found.into_iter().map(|id| wrap(cx, id)).collect();
+        Ok(native::array(cx, found))
     }),
     ("caretRangeFromPoint", 2, |_, args, cx| {
         super::caret::range_from_point(cx, args)
