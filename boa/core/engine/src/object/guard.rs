@@ -1097,6 +1097,64 @@ impl PropertiesViewMut<'_> {
         true
     }
 
+    /// Writes `value` to an existing dense slot or fills an in-bounds hole of a plain dense
+    /// `Array` when `default_proto_clean` holds (`NoElements` protector intact and default
+    /// `%Array.prototype%`). Returns `false` if dictionary-mode, out-of-bounds, or too sparse.
+    pub(crate) fn set_dense_array_element_in(
+        &mut self,
+        index: u32,
+        value: &JsValue,
+        default_proto_clean: bool,
+        heap: &mut Heap,
+    ) -> bool {
+        let cur_kind = self.as_view().elements_kind();
+        if cur_kind == ElementsKind::Dictionary {
+            return false;
+        }
+        if self.as_view().contains_indexed(index) {
+            let next_kind = join_elements_kind(cur_kind, value, false);
+            if next_kind != cur_kind {
+                self.transition_elements_kind_in(next_kind, heap);
+            }
+            let elems = self.ensure_dense_writable_in(index + 1, heap);
+            elems.set_raw(index, value_to_element_traced(value));
+            notify_elements_mutation(self.cell.cell_ptr());
+            return true;
+        }
+        let obj_ptr = self.cell.cell_ptr();
+        if !default_proto_clean || !cell_is_array(obj_ptr) {
+            return false;
+        }
+        let len = cell_array_length(obj_ptr);
+        if index >= len {
+            return false;
+        }
+        let existing = Elements::from_raw_value(cell_header(obj_ptr).elements_raw());
+        let cap = existing.map_or(0, Elements::capacity);
+        if index >= cap.saturating_add(SPARSE_ELEMENTS_THRESHOLD) {
+            return false;
+        }
+        let min_cap = index + 1;
+        if index >= cap {
+            let new_cap = next_elements_capacity(cap, min_cap);
+            if new_cap >= SPARSE_ELEMENTS_THRESHOLD {
+                let non_hole = existing.map_or(0, |e| e.count_non_hole(cap));
+                if should_transition_to_dictionary(len, index, new_cap, non_hole.saturating_add(1))
+                {
+                    return false;
+                }
+            }
+        }
+        let next_kind = join_elements_kind(cur_kind, value, false);
+        if next_kind != cur_kind {
+            self.transition_elements_kind_in(next_kind, heap);
+        }
+        let elems = self.ensure_dense_writable_in(min_cap, heap);
+        elems.set_raw(index, value_to_element_traced(value));
+        notify_elements_mutation(self.cell.cell_ptr());
+        true
+    }
+
     /// Appends `value` at `ArrayObjectCell::length` in dense storage and increments `length`.
     /// Returns `false` if the array is dictionary-mode, at max length, or too sparse.
     pub(crate) fn push_dense_array_in(&mut self, value: &JsValue, heap: &mut Heap) -> bool {

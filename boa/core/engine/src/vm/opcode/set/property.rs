@@ -246,14 +246,28 @@ impl SetPropertyByValue {
                     .is_some_and(|recv| JsObject::equals(&object, &recv))
             {
                 if object.is_array() && !object.is_prototype_or_watched() {
+                    let array_proto = context
+                        .protectors()
+                        .is_intact(crate::object::protectors::ProtectorKind::NoElements)
+                        .then(|| {
+                            context
+                                .intrinsics()
+                                .constructors()
+                                .array()
+                                .prototype()
+                                .cell_ptr()
+                        });
                     let stored = {
                         let mut object_borrowed = object.borrow_mut();
                         if !object_borrowed.extensible() {
                             break 'fast_path;
                         }
-                        object_borrowed.properties_mut().set_dense_existing_in(
+                        let default_proto_clean = array_proto.is_some()
+                            && object_borrowed.shape().prototype_ptr() == array_proto;
+                        object_borrowed.properties_mut().set_dense_array_element_in(
                             index.get(),
                             &value,
+                            default_proto_clean,
                             &mut context.heap,
                         )
                     };

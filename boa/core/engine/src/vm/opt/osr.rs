@@ -48,8 +48,17 @@ pub(crate) fn build_osr_mir_from_bytecode(
     if !all_leaders.contains(&loop_header_pc) {
         return Err(BuildFailure::Unsupported);
     }
-    let (reachable, max_backedge_pc, max_arg_count) =
-        collect_osr_region(&decoded, &all_leaders, loop_header_pc)
+    let max_backedge_pc = decoded
+        .iter()
+        .filter_map(|d| match d.instr {
+            Instruction::JumpLoop { address } if u32::from(address) == loop_header_pc => Some(d.pc),
+            _ => None,
+        })
+        .max()
+        .filter(|&p| p >= loop_header_pc)
+        .ok_or(BuildFailure::Unsupported)?;
+    let (reachable, max_arg_count) =
+        collect_osr_region(&decoded, &all_leaders, loop_header_pc, max_backedge_pc)
             .ok_or(BuildFailure::Unsupported)?;
 
     let snap = OptSnapshot::capture(context, code, fb_cell);
@@ -119,23 +128,39 @@ fn block_slice<'a>(
     (&decoded[start..end], next_leader)
 }
 
+fn outer_loop_is_pure(decoded: &[DecodedInst], target_pc: u32, backedge_pc: u32) -> bool {
+    let start = decoded.partition_point(|d| d.pc < target_pc);
+    for item in &decoded[start..] {
+        if item.pc > backedge_pc {
+            break;
+        }
+        if !is_supported_instr(&item.instr) || matches!(item.instr, Instruction::CallReg { .. }) {
+            return false;
+        }
+    }
+    true
+}
+
 fn collect_osr_region(
     decoded: &[DecodedInst],
     all_leaders: &[u32],
     loop_header_pc: u32,
-) -> Option<(Vec<u32>, u32, u32)> {
+    max_backedge_pc: u32,
+) -> Option<(Vec<u32>, u32)> {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     visited.insert(loop_header_pc);
     queue.push_back(loop_header_pc);
-    let mut max_backedge_pc = 0u32;
     let mut max_args = 0u32;
 
     while let Some(lpc) = queue.pop_front() {
         let (insts, next_leader) = block_slice(decoded, all_leaders, lpc);
         let mut terminated = false;
         for item in insts {
-            if !is_supported_instr(&item.instr) {
+            let in_tail = item.pc > max_backedge_pc;
+            if !is_supported_instr(&item.instr)
+                || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
+            {
                 terminated = true;
                 break;
             }
@@ -147,9 +172,12 @@ fn collect_osr_region(
                 max_args = max_args.max(idx + 1);
             }
             if let Instruction::JumpLoop { address } = item.instr
-                && u32::from(address) == loop_header_pc
+                && in_tail
+                && u32::from(address) < loop_header_pc
+                && !outer_loop_is_pure(decoded, u32::from(address), item.pc)
             {
-                max_backedge_pc = max_backedge_pc.max(item.pc);
+                terminated = true;
+                break;
             }
             if let Some(target) = branch_target(&item.instr) {
                 if visited.insert(target) {
@@ -179,10 +207,7 @@ fn collect_osr_region(
         }
     }
 
-    if max_backedge_pc < loop_header_pc {
-        return None;
-    }
-    Some((visited.into_iter().collect(), max_backedge_pc, max_args))
+    Some((visited.into_iter().collect(), max_args))
 }
 
 fn build_osr_ctx(
@@ -267,8 +292,15 @@ fn emit_osr_blocks(
                 break;
             }
             let in_tail = item.pc > max_backedge_pc;
+            let unfollowed_tail_loop = in_tail
+                && matches!(
+                    item.instr,
+                    Instruction::JumpLoop { address }
+                        if !ctx.pc_to_block.contains_key(&u32::from(address))
+                );
             let force_tail_deopt = !is_supported_instr(&item.instr)
-                || (in_tail && matches!(item.instr, Instruction::CallReg { .. }));
+                || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
+                || unfollowed_tail_loop;
             if force_tail_deopt {
                 if !in_tail {
                     return Err(BuildFailure::Unsupported);
@@ -283,7 +315,9 @@ fn emit_osr_blocks(
             }
             match ctx.emit_instr(&item.instr, item.pc, item.next_pc) {
                 Ok(done) => terminated = done,
-                Err(BuildFailure::Unsupported) if in_tail && ctx.vstack.is_empty() => {
+                Err(BuildFailure::Unsupported | BuildFailure::NeedsFeedback)
+                    if in_tail && ctx.vstack.is_empty() =>
+                {
                     let fs = ctx.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
                     ctx.b.terminate(Terminator::Deopt {
                         fs,

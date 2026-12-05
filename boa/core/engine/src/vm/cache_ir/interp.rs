@@ -231,6 +231,16 @@ fn fast_run_get(
                 .get_dense_property(idx)
                 .map_or(StubOutcome::Miss, StubOutcome::Hit)
         }
+        FastStub::TypedElementLoad => {
+            let (Some(o), Some(idx)) = (
+                receiver.as_object(),
+                key.and_then(JsValue::as_i32)
+                    .and_then(|i| u32::try_from(i).ok()),
+            ) else {
+                return StubOutcome::Miss;
+            };
+            typed_array_element_get_shortcut(&o, idx).map_or(StubOutcome::Miss, StubOutcome::Hit)
+        }
         _ => StubOutcome::Miss,
     }
 }
@@ -285,17 +295,47 @@ fn fast_run_set(
             if o.is_prototype_or_watched() {
                 return StubOutcome::Miss;
             }
+            let array_proto = context
+                .protectors()
+                .is_intact(ProtectorKind::NoElements)
+                .then(|| {
+                    context
+                        .intrinsics()
+                        .constructors()
+                        .array()
+                        .prototype()
+                        .cell_ptr()
+                });
             let Ok(mut borrowed) = o.try_borrow_mut() else {
                 return StubOutcome::Miss;
             };
+            let default_proto_clean =
+                array_proto.is_some() && borrowed.shape().prototype_ptr() == array_proto;
             if borrowed.extensible()
-                && borrowed
-                    .properties_mut()
-                    .set_dense_existing_in(idx, value, &mut context.heap)
+                && borrowed.properties_mut().set_dense_array_element_in(
+                    idx,
+                    value,
+                    default_proto_clean,
+                    &mut context.heap,
+                )
             {
                 StubOutcome::HitUnit
             } else {
                 StubOutcome::Miss
+            }
+        }
+        FastStub::TypedElementStore => {
+            let (Some(o), Some(idx)) = (
+                receiver.as_object(),
+                key.and_then(JsValue::as_i32)
+                    .and_then(|i| u32::try_from(i).ok()),
+            ) else {
+                return StubOutcome::Miss;
+            };
+            match typed_array_element_set_shortcut(&o, idx, value, context) {
+                Some(Ok(())) => StubOutcome::HitUnit,
+                Some(Err(e)) => StubOutcome::Err(e),
+                None => StubOutcome::Miss,
             }
         }
         _ => StubOutcome::Miss,

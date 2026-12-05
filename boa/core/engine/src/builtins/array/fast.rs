@@ -209,6 +209,29 @@ impl Array {
         None
     }
 
+    /// Checks that `o` is a default-shaped dense (packed or holey) `Array` of the current realm
+    /// with intact `NoElements` protector.
+    pub(crate) fn plain_dense_or_holey_array<'a>(
+        o: &'a JsObject,
+        context: &Context,
+    ) -> Option<(ObjectGuard<'a>, usize)> {
+        if !o.is_array() || !context.protectors().is_intact(ProtectorKind::NoElements) {
+            return None;
+        }
+        let array_proto = context.intrinsics().constructors().array().prototype();
+        let obj = o.try_borrow().ok()?;
+        let shape = obj.shape();
+        if shape.property_count() != 0 || shape.prototype_ptr() != Some(array_proto.cell_ptr()) {
+            return None;
+        }
+        let kind = shape.elements_kind();
+        if kind != ElementsKind::Empty && !kind.is_packed() && !kind.is_holey() {
+            return None;
+        }
+        let len = o.array_length() as usize;
+        Some((obj, len))
+    }
+
     /// Fast element read for `Array.prototype.forEach`: if `o` is a dense `ArrayObjectCell`
     /// containing own element `index`, reads it directly without prototype dispatch.
     #[inline]

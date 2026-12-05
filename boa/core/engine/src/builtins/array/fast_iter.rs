@@ -10,7 +10,7 @@ use boa_heap::RawValue;
 use crate::{Context, JsObject, JsResult, JsValue, object::elements::value_to_element_traced};
 use boa_jit_abi::ElementsKind;
 
-use super::fast::{array_species_is_default, copy_dense_to_vec};
+use super::fast::array_species_is_default;
 use super::{Array, compare_array_elements, stable_sort_by};
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -140,21 +140,23 @@ impl Array {
     /// Dense fast path for `Array.prototype.sort` with a JS comparator.
     ///
     /// Returns `Ok(Some(obj))` on fast completion or `Ok(None)` when the receiver is not a plain
-    /// packed array. Falls back per-element on comparator deopt or mutation during sorting.
+    /// dense (packed or holey) array. Falls back per-element on comparator deopt or mutation.
     pub(super) fn sort_dense_fast(
         obj: &JsObject,
         len: u64,
         comparefn: &JsObject,
         context: &mut Context,
     ) -> JsResult<Option<JsValue>> {
-        let Some((guard, dense_len)) = Self::plain_dense_array_like(obj, context) else {
+        let Some((guard, dense_len)) = Self::plain_dense_or_holey_array(obj, context) else {
             return Ok(None);
         };
-        if !obj.is_array() || dense_len as u64 != len {
+        if dense_len as u64 != len {
             return Ok(None);
         }
         let kind_before = guard.properties().elements_kind();
-        let mut items = copy_dense_to_vec(guard.properties(), dense_len);
+        let Some(mut items) = copy_dense_present_to_vec(guard.properties(), dense_len) else {
+            return Ok(None);
+        };
         drop(guard);
 
         let mut fast = FastCallback::new(comparefn);
@@ -173,16 +175,21 @@ impl Array {
             compare_array_elements(x, y, Some(comparefn), context)
         })?;
 
-        if write_back_dense_same_kind(obj, kind_before, &items, context) {
+        if items.len() == dense_len && write_back_dense_same_kind(obj, kind_before, &items, context)
+        {
             return Ok(Some(obj.clone().into()));
         }
+        let item_count = items.len();
         for (j, item) in items.into_iter().enumerate() {
             obj.set(j, item, true, context)?;
+        }
+        for j in item_count..dense_len {
+            obj.delete_property_or_throw(j, context)?;
         }
         Ok(Some(obj.clone().into()))
     }
 
-    /// Dense fast path for `Array.prototype.map` on a plain packed array with default species.
+    /// Dense fast path for `Array.prototype.map` on a plain dense array with default species.
     pub(super) fn map_dense_fast(
         o: &JsObject,
         len: u64,
@@ -193,10 +200,10 @@ impl Array {
         if !o.is_array() || !array_species_is_default(context) || len == 0 {
             return Ok(None);
         }
-        let Some((guard, dense_len)) = Self::plain_dense_array_like(o, context) else {
+        let Some((guard, dense_len)) = Self::plain_dense_or_holey_array(o, context) else {
             return Ok(None);
         };
-        if dense_len as u64 != len {
+        if dense_len as u64 != len || guard.properties().dense_elements().is_none() {
             return Ok(None);
         }
         drop(guard);
@@ -217,7 +224,7 @@ impl Array {
         Ok(Some(Self::create_array_from_list(out, context).into()))
     }
 
-    /// Dense fast path for `Array.prototype.filter` on a plain packed array with default species.
+    /// Dense fast path for `Array.prototype.filter` on a plain dense array with default species.
     pub(super) fn filter_dense_fast(
         o: &JsObject,
         len: u64,
@@ -228,10 +235,10 @@ impl Array {
         if !o.is_array() || !array_species_is_default(context) || len == 0 {
             return Ok(None);
         }
-        let Some((guard, dense_len)) = Self::plain_dense_array_like(o, context) else {
+        let Some((guard, dense_len)) = Self::plain_dense_or_holey_array(o, context) else {
             return Ok(None);
         };
-        if dense_len as u64 != len {
+        if dense_len as u64 != len || guard.properties().dense_elements().is_none() {
             return Ok(None);
         }
         drop(guard);
@@ -260,7 +267,7 @@ impl Array {
         Ok(Some(Self::create_array_from_list(out, context).into()))
     }
 
-    /// Dense fast path for `Array.prototype.reduce` on a plain packed array.
+    /// Dense fast path for `Array.prototype.reduce` on a plain dense array.
     pub(super) fn reduce_dense_fast(
         o: &JsObject,
         len: u64,
@@ -271,10 +278,10 @@ impl Array {
         if !o.is_array() || len == 0 {
             return Ok(None);
         }
-        let Some((guard, dense_len)) = Self::plain_dense_array_like(o, context) else {
+        let Some((guard, dense_len)) = Self::plain_dense_or_holey_array(o, context) else {
             return Ok(None);
         };
-        if dense_len as u64 != len {
+        if dense_len as u64 != len || guard.properties().dense_elements().is_none() {
             return Ok(None);
         }
         drop(guard);
@@ -311,13 +318,32 @@ impl Array {
     }
 }
 
+fn copy_dense_present_to_vec(
+    props: crate::object::PropertiesView<'_>,
+    len: usize,
+) -> Option<Vec<JsValue>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let elems = props.dense_elements()?;
+    let limit = len.min(elems.capacity() as usize);
+    let mut out = Vec::with_capacity(limit);
+    for i in 0..limit {
+        #[allow(clippy::cast_possible_truncation)]
+        if let Some(val) = elems.get_js_value(i as u32) {
+            out.push(val);
+        }
+    }
+    Some(out)
+}
+
 fn write_back_dense_same_kind(
     obj: &JsObject,
     kind_before: ElementsKind,
     items: &[JsValue],
     context: &Context,
 ) -> bool {
-    let Some((guard, cur_len)) = Array::plain_dense_array_like(obj, context) else {
+    let Some((guard, cur_len)) = Array::plain_dense_or_holey_array(obj, context) else {
         return false;
     };
     if cur_len != items.len()

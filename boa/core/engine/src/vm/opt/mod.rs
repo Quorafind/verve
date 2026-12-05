@@ -260,7 +260,13 @@ fn compile_and_install_osr(
             Ok(b) => b,
             Err(graph::BuildFailure::NeedsFeedback) => return None,
             Err(graph::BuildFailure::Unsupported) => {
-                FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+                // Another inner loop in this function may still be OSR-eligible; only give up
+                // permanently once the per-SFI attempt budget is exhausted.
+                if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr())
+                    > MAX_OPT_ATTEMPTS
+                {
+                    FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+                }
                 return None;
             }
         };

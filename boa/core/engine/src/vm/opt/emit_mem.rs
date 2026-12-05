@@ -377,7 +377,10 @@ fn classify_stub(stub: &CacheIrStub) -> MonoIc {
         FastStub::ArrayLength => MonoIc::ArrayLength,
         FastStub::DenseElementLoad => MonoIc::DenseElementLoad,
         FastStub::DenseElementStore => MonoIc::DenseElementStore,
-        FastStub::None | FastStub::StringLength => classify_typed_stub(stub),
+        FastStub::TypedElementLoad
+        | FastStub::TypedElementStore
+        | FastStub::None
+        | FastStub::StringLength => classify_typed_stub(stub),
     }
 }
 
@@ -908,17 +911,20 @@ impl GraphCtx {
             return self.emit_math_intrinsic(math_op, dst, func, target_cell, (start, argc), fs);
         }
 
-        // Fast path 2: pure direct native self-recursion (`fib`, etc.).
+        // Fast path 2: pure direct native self-recursion (`fib`, including CJS/ESM closure-scoped).
         if self.pure_for_self_call
             && !self.uses_this
-            && self.env_stack_idx.is_none()
             && argc <= 8
             && self.snap.self_fn == Some(target_cell)
         {
             let callee = self.reg_val(func);
             let fref = self.consts.intern(target_cell);
             self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
-            let needed = argc.max(self.max_arg_count as usize);
+            let needed = if self.env_stack_idx.is_some() {
+                usize::from(ENV_PARAM_IDX) + 1
+            } else {
+                argc.max(self.max_arg_count as usize)
+            };
             let mut call_args = Vec::with_capacity(needed);
             for i in 0..argc {
                 call_args.push(self.state[start + i]);
@@ -926,6 +932,9 @@ impl GraphCtx {
             if needed > argc {
                 let undef = self.c_val(ConstVal::Undefined);
                 call_args.resize(needed, undef);
+            }
+            if self.env_stack_idx.is_some() {
+                call_args[usize::from(ENV_PARAM_IDX)] = self.env_param;
             }
             let ret = self.b.emit_val(Op::CallSelf(call_args), Some(fs));
             self.set_reg(dst, ret, TypeSet::ANY_JS);
