@@ -415,6 +415,7 @@ impl Context {
         if self.vm.jit_options.enabled {
             self.vm.jit_check_pending.set(true);
         }
+        #[cfg_attr(not(feature = "jit"), allow(clippy::while_let_loop))]
         loop {
             #[cfg(feature = "jit")]
             if self.vm.jit_check_pending.replace(false)
@@ -460,6 +461,7 @@ impl Context {
         if self.vm.jit_options.enabled {
             self.vm.jit_check_pending.set(true);
         }
+        #[cfg_attr(not(feature = "jit"), allow(clippy::while_let_loop))]
         loop {
             #[cfg(feature = "jit")]
             if self.vm.jit_check_pending.replace(false)

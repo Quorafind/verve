@@ -366,6 +366,42 @@ impl FeedbackVector {
         hdr.flags.set(hdr.flags.get() | bits);
     }
 
+    /// Returns the attached T2 optimized code cell, if still live.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn optimized_code(cell: CellPtr) -> Option<CellPtr> {
+        Self::header(cell).optimized_code.get()
+    }
+
+    /// Attaches or clears the weak T2 optimized code cell reference on `fb_cell`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn set_optimized_code(fb_cell: CellPtr, code_cell: Option<CellPtr>) {
+        Self::header(fb_cell).optimized_code.set(code_cell);
+        if code_cell.is_some() {
+            mark_dirty_cell(fb_cell);
+        }
+    }
+
+    /// Returns the attached T2 OSR code cell, if still live.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn osr_code(cell: CellPtr) -> Option<CellPtr> {
+        Self::header(cell).osr_code.get()
+    }
+
+    /// Attaches or clears the weak T2 OSR code cell reference on `fb_cell`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn set_osr_code(fb_cell: CellPtr, code_cell: Option<CellPtr>) {
+        Self::header(fb_cell).osr_code.set(code_cell);
+        if code_cell.is_some() {
+            mark_dirty_cell(fb_cell);
+        }
+    }
+
     /// Monotonically merges `bits` into a `BinaryOp` or `Compare` slot.
     #[inline(always)]
     pub(crate) fn or_slot_bits(cell: CellPtr, index: u32, bits: u8) {

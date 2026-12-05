@@ -396,6 +396,7 @@ dependencies = [
  "boa_jit_abi",
  "boa_macros",
  "boa_masm",
+ "boa_mir",
  "boa_parser",
  "boa_regex",
  "boa_string",

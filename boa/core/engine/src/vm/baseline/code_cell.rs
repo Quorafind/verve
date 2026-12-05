@@ -5,8 +5,10 @@
 
 use std::cell::Cell;
 
-use boa_heap::{CellPtr, Trace, Visitor, managed_payload_ref};
+use boa_heap::{CellPtr, Trace, Visitor, managed_payload_ref, mark_dirty_cell};
 use boa_masm::exec::ExecRegion;
+
+use crate::heap::HeapOptCell;
 
 /// Compilation tier of a [`CodeCell`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,10 +35,17 @@ pub(crate) struct CodeCell {
     pub(crate) kind: CodeKind,
     /// Non-zero once invalidated by a speculative dependency change (used by T2 in J7).
     pub(crate) invalidated: Box<Cell<u8>>,
+    /// Strong root keeping the latest live T2 `OptCode` alive alongside this function's T1 code.
+    pub(crate) opt_code: HeapOptCell,
+    /// Strong root keeping the latest live T2 OSR `OptCode` alive alongside this function's T1 code.
+    pub(crate) osr_code: HeapOptCell,
 }
 
 impl Trace for CodeCell {
-    fn trace(&self, _visitor: &mut Visitor) {}
+    fn trace(&self, visitor: &mut Visitor) {
+        self.opt_code.trace(visitor);
+        self.osr_code.trace(visitor);
+    }
 }
 
 impl CodeCell {
@@ -55,6 +64,21 @@ impl CodeCell {
             register_count,
             kind,
             invalidated: Box::new(Cell::new(0)),
+            opt_code: HeapOptCell::none(),
+            osr_code: HeapOptCell::none(),
+        }
+    }
+
+    /// Strongly anchors `opt_cell` to `code_cell` so moving GC preserves the T2 code while live.
+    #[inline]
+    pub(crate) fn set_opt_code(code_cell: CellPtr, opt_cell: Option<CellPtr>) {
+        // SAFETY: Caller passes a live `ManagedCell<CodeCell>`.
+        let cell = unsafe { Self::from_cell(code_cell) };
+        if let Some(opt) = opt_cell {
+            cell.opt_code.set(opt);
+            mark_dirty_cell(code_cell);
+        } else {
+            cell.opt_code.clear();
         }
     }
 
