@@ -423,6 +423,14 @@ impl State {
         }
     }
 
+    /// `input` parsed as the document parses a URL that its markup or a script gives it (HTML's
+    /// "encoding-parsing a URL"): against [`State::base_url`], its query in the document's
+    /// encoding.
+    pub(crate) fn parse_url(&self, input: &str) -> Result<url::Url, url::ParseError> {
+        let encoding = self.dom.document_encoding(self.dom.document);
+        crate::charset::parse_url(&self.base_url(), input, encoding)
+    }
+
     /// What relative addresses resolve against: the first `<base href>`, else the document's own.
     pub fn base_url(&self) -> url::Url {
         if let Some((revision, url, base)) = &*self.base_cache.borrow()
@@ -434,7 +442,7 @@ impl State {
         let base = self.dom.query(self.dom.document, "base[href]");
         let href = base.and_then(|node| self.dom.get_attr(node, "href"));
         let base = href
-            .and_then(|href| self.url.join(href.trim()).ok())
+            .and_then(|href| self.url.join(href.trim_ascii()).ok())
             .unwrap_or_else(|| self.url.clone());
         *self.base_cache.borrow_mut() = Some((self.dom.revision, self.url.clone(), base.clone()));
         base

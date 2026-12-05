@@ -12,7 +12,7 @@ use crate::state::shared;
 fn anchor_url(this: &JsValue, context: &Context) -> Option<url::Url> {
     let id = node_of(this).ok()?;
     let href = read_dom(context, |dom| dom.get_attr(id, "href"))?;
-    shared(context).borrow().base_url().join(href.trim()).ok()
+    shared(context).borrow().parse_url(href.trim_ascii()).ok()
 }
 
 /// Changes one part of the anchor's URL, as setting `a.pathname` does.

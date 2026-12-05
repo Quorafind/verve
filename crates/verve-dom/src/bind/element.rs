@@ -429,10 +429,11 @@ pub fn scroll_to(
 
 // ─── Reflected attributes ───────────────────────────────────────────────────────────────────
 
-/// `value` resolved against the document's address; as written when it cannot be.
+/// `value` resolved against the document's address, its query in the document's encoding; as
+/// written when it cannot be.
 pub(crate) fn absolute_url(context: &Context, value: String) -> String {
-    let base = shared(context).borrow().base_url();
-    base.join(&value).map_or(value, |url| url.to_string())
+    let parsed = shared(context).borrow().parse_url(&value);
+    parsed.map_or(value, |url| url.to_string())
 }
 
 // ─── Element ────────────────────────────────────────────────────────────────────────────────
