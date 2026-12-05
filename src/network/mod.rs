@@ -49,6 +49,8 @@ pub struct NetworkDiagnostics {
 
 #[derive(Default)]
 pub(crate) struct State {
+    /// What CORS preflights allowed this realm's pages, until it runs out.
+    pub preflights: cors::PreflightCache,
     pub permissions: Permissions,
     /// The filesystem half of `permissions`, resolved for checking.
     pub grants: std::rc::Rc<crate::permission::Grants>,
