@@ -23,7 +23,7 @@ use super::Array;
 /// Checks that `ArraySpeciesCreate(O, len)` for a default-shaped `Array` of the current realm is
 /// observably equivalent to creating a fresh `%Array%` via O(1) protector reads.
 #[inline]
-fn array_species_is_default(context: &Context) -> bool {
+pub(super) fn array_species_is_default(context: &Context) -> bool {
     let p = context.protectors();
     p.is_intact(ProtectorKind::NoElements) && p.is_intact(ProtectorKind::ArraySpecies)
 }

@@ -667,6 +667,7 @@ impl GraphCtx {
         slot: IndexOperand,
         pc: u32,
     ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
         let wb = self.may_be_object(value);
@@ -800,6 +801,7 @@ impl GraphCtx {
         slot: IndexOperand,
         pc: u32,
     ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
         if u32::from(receiver) != u32::from(object) {
             return Err(BuildFailure::Unsupported);
         }

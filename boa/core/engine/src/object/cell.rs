@@ -777,6 +777,40 @@ pub(crate) fn cell_function_inline_info(
     Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
 }
 
+/// Returns `(realm_global_cell, env_clean, env_ctx_bits)` for a direct pure-T2 callback call
+/// without allocating or triggering GC.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_function_direct_info(
+    cell: CellPtr,
+    env_idx: Option<u32>,
+) -> Option<(CellPtr, bool, u64)> {
+    if !cell_is_function(cell) {
+        return None;
+    }
+    let data = cell_function_data_ref(cell).try_borrow().ok()?;
+    let global_env = data.realm.environment();
+    let env_clean = !global_env.poisoned()
+        && data
+            .environments
+            .current_declarative_ref(global_env)
+            .is_some_and(|env| !env.with() && !env.poisoned());
+    let env_bits = if let Some(idx) = env_idx {
+        let env = data.environments.get(idx as usize)?;
+        let crate::environments::Environment::Declarative(decl) = env else {
+            return None;
+        };
+        if decl.poisoned() {
+            return None;
+        }
+        decl.context_cell()?.to_raw_value()?.to_bits()
+    } else {
+        RawValue::UNDEFINED.to_bits()
+    };
+    Some((data.realm.global_object().cell_ptr(), env_clean, env_bits))
+}
+
 #[inline]
 fn buffer_object_from_raw(raw: RawValue, shared: bool) -> BufferObject {
     let buf = cell_ptr_from_raw_value(raw).expect("buffer view cell pointer live");
