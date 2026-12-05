@@ -149,6 +149,8 @@ fn canonicalize_op(op: &Op, replacements: &HashMap<ValueId, ValueId>) -> Op {
         | Op::Param(_)
         | Op::LoadFrameReg(_)
         | Op::GuardShape(_, _)
+        | Op::TestShape(_, _)
+        | Op::ToBool(_)
         | Op::GuardInt32(_)
         | Op::GuardNumber(_)
         | Op::GuardString(_)

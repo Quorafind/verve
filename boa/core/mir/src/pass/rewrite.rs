@@ -42,6 +42,8 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::GuardProtector(_)
         | Op::Allocate(_, _) => {}
         Op::GuardShape(v, _)
+        | Op::TestShape(v, _)
+        | Op::ToBool(v)
         | Op::GuardInt32(v)
         | Op::GuardNumber(v)
         | Op::GuardString(v)

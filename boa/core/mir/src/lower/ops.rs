@@ -50,6 +50,8 @@ impl Lowerer<'_, '_> {
             Op::Param(i) => Some(self.load_t(I64, self.args_ptr, i32::from(*i) * 8)),
             Op::LoadFrameReg(r) => Some(self.load_t(I64, self.args_ptr, i32::from(r.raw()) * 8)),
             Op::GuardShape(o, s) => self.lower_guard_shape(*o, *s, req_fs(fs)?)?,
+            Op::TestShape(o, s) => Some(self.lower_test_shape(*o, *s)?),
+            Op::ToBool(v) => Some(self.lower_to_bool(*v, req_fs(fs)?)?),
             Op::GuardInt32(v) => self.lower_guard_tag(*v, INT32_TAG, req_fs(fs)?)?,
             Op::GuardNumber(v) => self.lower_guard_number(*v, req_fs(fs)?)?,
             Op::GuardString(v) => self.lower_guard_tag(*v, STRING_TAG, req_fs(fs)?)?,

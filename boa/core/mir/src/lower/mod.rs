@@ -247,6 +247,7 @@ pub(super) struct PendingDeopt {
     pub(super) block: Block,
     pub(super) deopt_id: u32,
     pub(super) live_values: Vec<ValueId>,
+    pub(super) call_ret: Option<Value>,
 }
 
 pub(super) struct Lowerer<'a, 'b> {

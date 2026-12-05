@@ -40,6 +40,8 @@ use crate::vm::cache_ir::CacheIrStub;
 #[cfg(target_arch = "x86_64")]
 use crate::vm::feedback::FeedbackVector;
 #[cfg(target_arch = "x86_64")]
+use crate::vm::opt::runtime::T2SafepointTrampoline;
+#[cfg(target_arch = "x86_64")]
 use crate::vm::sfi::SharedFunctionInfo;
 #[cfg(target_arch = "x86_64")]
 use boa_heap::CellPtr;
@@ -58,6 +60,8 @@ pub(crate) struct BaselineEngine {
     trampoline_live: Rc<LiveCode>,
     #[cfg(target_arch = "x86_64")]
     trampoline: Option<T1Trampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_call_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
     ic_stubs: IcStubCache,
     compiled: u64,
@@ -82,6 +86,8 @@ impl BaselineEngine {
             trampoline_live: Rc::new(LiveCode::unlimited()),
             #[cfg(target_arch = "x86_64")]
             trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_call_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             ic_stubs: IcStubCache::new(),
             compiled: 0,
@@ -144,6 +150,24 @@ impl BaselineEngine {
     pub(crate) fn record_compiled(&mut self, elapsed: std::time::Duration) {
         self.compiled += 1;
         self.compile_time += elapsed;
+    }
+
+    /// Ensures the shared T2 `CallGeneric` safepoint trampoline is compiled and returns its address.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn ensure_t2_call_trampoline(&mut self) -> Option<*const u8> {
+        if self.unavailable.is_some() {
+            return None;
+        }
+        if self.t2_call_trampoline.is_none() {
+            let Ok(t) = T2SafepointTrampoline::new_call_generic(&self.trampoline_live) else {
+                self.unavailable = Some(JitUnavailable::NoExecutableMemory);
+                return None;
+            };
+            self.t2_call_trampoline = Some(t);
+        }
+        self.t2_call_trampoline
+            .as_ref()
+            .map(T2SafepointTrampoline::entry_ptr)
     }
 
     /// Ensures the single shared entry/exit trampoline is compiled.

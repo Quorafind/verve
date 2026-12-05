@@ -2,7 +2,7 @@
 
 use boa_jit_abi::{RuntimeFn, Status, jit_context_offsets};
 use cranelift_codegen::ir::types::{I32, I64};
-use cranelift_codegen::ir::{Block, InstBuilder, MemFlagsData, SigRef};
+use cranelift_codegen::ir::{Block, InstBuilder, MemFlagsData, SigRef, Value};
 
 use crate::index::{AllocId, FsId, ValueId};
 use crate::ir::{DeoptReason, FsValue, Func, Repr};
@@ -14,6 +14,15 @@ impl Lowerer<'_, '_> {
         &mut self,
         fs: FsId,
         reason: DeoptReason,
+    ) -> Result<Block, LowerError> {
+        self.register_deopt_with_ret(fs, reason, None)
+    }
+
+    pub(super) fn register_deopt_with_ret(
+        &mut self,
+        fs: FsId,
+        reason: DeoptReason,
+        call_ret: Option<Value>,
     ) -> Result<Block, LowerError> {
         let live_values = collect_live_values(self.func, fs)?;
         let value_reprs = live_values
@@ -34,6 +43,7 @@ impl Lowerer<'_, '_> {
             block,
             deopt_id,
             live_values,
+            call_ret,
         });
         Ok(block)
     }
@@ -47,7 +57,7 @@ impl Lowerer<'_, '_> {
 
     fn emit_deopt_exit(&mut self, exit: &PendingDeopt) -> Result<(), LowerError> {
         self.b.switch_to_block(exit.block);
-        if !exit.live_values.is_empty() {
+        if !exit.live_values.is_empty() || exit.call_ret.is_some() {
             let buf = self.load_jcx_ptr(jit_context_offsets::DEOPT_BUF);
             let (spill_bb, after_spill) = (self.cold_block(), self.cold_block());
             self.br_nz(buf, spill_bb, after_spill);
@@ -59,6 +69,15 @@ impl Lowerer<'_, '_> {
                     .and_then(|b| i32::try_from(b).ok())
                     .ok_or_else(|| LowerError::Cranelift("deopt_buf offset overflow".to_owned()))?;
                 self.store_t(encoded, buf, off);
+            }
+            if let Some(ret_val) = exit.call_ret {
+                let off = exit
+                    .live_values
+                    .len()
+                    .checked_mul(8)
+                    .and_then(|b| i32::try_from(b).ok())
+                    .ok_or_else(|| LowerError::Cranelift("deopt_buf offset overflow".to_owned()))?;
+                self.store_t(ret_val, buf, off);
             }
             self.b.ins().jump(after_spill, &[]);
             self.b.switch_to_block(after_spill);

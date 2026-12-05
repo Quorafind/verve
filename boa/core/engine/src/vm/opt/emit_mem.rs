@@ -10,8 +10,8 @@ use boa_jit_abi::{
     SLOT_ARRAY_USED_OFFSET, TYPED_ARRAY_ARRAY_LENGTH_OFFSET, call_state,
 };
 use boa_mir::{
-    ConstVal, DeoptReason, FieldKind, HeapRef, IntCmp, IntrinsicOp, Op, ProtectorId, Repr, TypeSet,
-    TypedArrayKind as MirTypedKind, ValueId,
+    CallTarget, ConstVal, DeoptReason, FieldKind, HeapRef, IntCmp, IntrinsicOp, Op, ProtectorId,
+    Repr, Terminator, TypeSet, TypedArrayKind as MirTypedKind, ValueId,
 };
 use rustc_hash::FxHashMap;
 
@@ -106,6 +106,29 @@ pub(crate) enum MonoIc {
     TypedElementStore(MirTypedKind),
 }
 
+impl MonoIc {
+    const fn shape_cell(self) -> Option<CellPtr> {
+        match self {
+            Self::OwnFixedLoad { shape, .. }
+            | Self::OwnDynamicLoad { shape, .. }
+            | Self::ProtoLoad { shape, .. }
+            | Self::OwnFixedStore { shape, .. }
+            | Self::OwnDynamicStore { shape, .. } => Some(shape),
+            _ => None,
+        }
+    }
+}
+
+/// Snapshot of a property/element IC site: monomorphic or 2–4 shape polymorphic dispatch chain.
+#[derive(Clone)]
+pub(crate) enum IcPlan {
+    Mono(MonoIc),
+    Poly(Vec<MonoIc>),
+}
+
+/// Maximum number of distinct shapes inlined in a T2 polymorphic IC chain.
+const MAX_POLY_SHAPES: usize = 4;
+
 #[derive(Clone, Copy)]
 pub(crate) enum BindingMeta {
     GlobalDeclarative(u32),
@@ -124,7 +147,7 @@ pub(crate) struct DictSlot {
 /// Compile-time snapshot of live feedback, realm objects, and binding metadata (zero GC).
 pub(crate) struct OptSnapshot {
     pub(crate) fb_bits: Vec<u8>,
-    pub(crate) ic_entries: Vec<MonoIc>,
+    pub(crate) ic_entries: Vec<IcPlan>,
     pub(crate) call_entries: Vec<(u8, Option<CellPtr>)>,
     pub(crate) global_object: CellPtr,
     pub(crate) global_dict_slots: Vec<Option<DictSlot>>,
@@ -300,23 +323,57 @@ fn snapshot_math_fns(context: &Context) -> Vec<(MathIntrinsic, CellPtr)> {
     out
 }
 
-fn snapshot_ic_slot(fb: CellPtr, slot: u32) -> MonoIc {
+fn snapshot_ic_slot(fb: CellPtr, slot: u32) -> IcPlan {
     let state = FeedbackVector::ic_state(fb, slot);
     if state == FeedbackIcState::Uninitialized {
-        return MonoIc::Uninitialized;
+        return IcPlan::Mono(MonoIc::Uninitialized);
     }
-    if state != FeedbackIcState::Monomorphic {
-        return MonoIc::Unsupported;
-    }
-    let Some(stub_cell) = FeedbackVector::ic_stub_head(fb, slot) else {
-        return MonoIc::Uninitialized;
+    let Some(mut cur_opt) = FeedbackVector::ic_stub_head(fb, slot) else {
+        return IcPlan::Mono(MonoIc::Uninitialized);
     };
-    // SAFETY: `stub_cell` is a live `ManagedCell<CacheIrStub>` linked from `fb`.
-    let stub = unsafe { CacheIrStub::from_cell(stub_cell) };
-    if stub.next.get().is_some() || stub.is_stale() {
-        return MonoIc::Unsupported;
+    if state == FeedbackIcState::Monomorphic {
+        // SAFETY: `cur_opt` is a live `ManagedCell<CacheIrStub>` linked from `fb`.
+        let stub = unsafe { CacheIrStub::from_cell(cur_opt) };
+        if stub.next.get().is_some() || stub.is_stale() {
+            return IcPlan::Mono(MonoIc::Unsupported);
+        }
+        return IcPlan::Mono(classify_stub(stub));
     }
-    classify_stub(stub)
+    if state != FeedbackIcState::Polymorphic {
+        return IcPlan::Mono(MonoIc::Unsupported);
+    }
+    let mut entries: Vec<MonoIc> = Vec::with_capacity(MAX_POLY_SHAPES);
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > MAX_POLY_SHAPES * 2 {
+            return IcPlan::Mono(MonoIc::Unsupported);
+        }
+        // SAFETY: `cur_opt` is a live `ManagedCell<CacheIrStub>` linked from `fb`.
+        let stub = unsafe { CacheIrStub::from_cell(cur_opt) };
+        let next = stub.next.get();
+        if !stub.is_stale() {
+            let classified = classify_stub(stub);
+            let Some(shape) = classified.shape_cell() else {
+                return IcPlan::Mono(MonoIc::Unsupported);
+            };
+            if !entries.iter().any(|e| e.shape_cell() == Some(shape)) {
+                if entries.len() >= MAX_POLY_SHAPES {
+                    return IcPlan::Mono(MonoIc::Unsupported);
+                }
+                entries.push(classified);
+            }
+        }
+        let Some(next_cell) = next else {
+            break;
+        };
+        cur_opt = next_cell;
+    }
+    match entries.len() {
+        0 => IcPlan::Mono(MonoIc::Uninitialized),
+        1 => IcPlan::Mono(entries[0]),
+        _ => IcPlan::Poly(entries),
+    }
 }
 
 fn classify_stub(stub: &CacheIrStub) -> MonoIc {
@@ -454,12 +511,14 @@ impl GraphCtx {
                 Ok(())
             }
             BindingMeta::StackDeclarative { env_idx, slot_idx } => {
-                if let Some(prev) = self.env_stack_idx
-                    && prev != env_idx
-                {
-                    return Err(BuildFailure::Unsupported);
+                if self.inline_caller_fs.is_none() {
+                    if let Some(prev) = self.env_stack_idx
+                        && prev != env_idx
+                    {
+                        return Err(BuildFailure::Unsupported);
+                    }
+                    self.env_stack_idx = Some(env_idx);
                 }
-                self.env_stack_idx = Some(env_idx);
                 let byte_off = u32_off(CONTEXT_SLOTS_OFFSET)
                     .checked_add(slot_idx.checked_mul(8).ok_or(BuildFailure::Unsupported)?)
                     .ok_or(BuildFailure::Unsupported)?;
@@ -482,13 +541,17 @@ impl GraphCtx {
         ic_index: IndexOperand,
         slot: IndexOperand,
         pc: u32,
-    ) -> Result<(), BuildFailure> {
+    ) -> Result<bool, BuildFailure> {
         self.uses_env_chain = true;
         let g_ref = self.consts.intern(self.snap.global_object);
         let obj = self.c_val(ConstVal::Heap(g_ref));
         if matches!(
-            self.ic_entry(slot),
-            MonoIc::OwnFixedLoad { .. } | MonoIc::OwnDynamicLoad { .. } | MonoIc::ProtoLoad { .. }
+            self.ic_plan(slot),
+            IcPlan::Mono(
+                MonoIc::OwnFixedLoad { .. }
+                    | MonoIc::OwnDynamicLoad { .. }
+                    | MonoIc::ProtoLoad { .. }
+            ) | IcPlan::Poly(_)
         ) {
             return self.emit_get_named_from_val(dst, obj, slot, pc);
         }
@@ -506,7 +569,7 @@ impl GraphCtx {
                 .flatten(),
             self.snap.global_env_len,
         ) else {
-            return Err(BuildFailure::NeedsFeedback);
+            return self.emit_cold_unreached_or_needs_fb(pc);
         };
         if !is_global_binding {
             return Err(BuildFailure::Unsupported);
@@ -515,7 +578,7 @@ impl GraphCtx {
         self.global_env_len = Some(env_len);
         let val = self.emit_dict_slot_load(obj, gslot, fs);
         self.set_reg(dst, val, TypeSet::ANY_JS);
-        Ok(())
+        Ok(false)
     }
 
     fn emit_dict_slot_load(&mut self, obj: ValueId, dslot: DictSlot, fs: boa_mir::FsId) -> ValueId {
@@ -561,9 +624,9 @@ impl GraphCtx {
         ic_index: IndexOperand,
         slot: IndexOperand,
         pc: u32,
-    ) -> Result<(), BuildFailure> {
+    ) -> Result<bool, BuildFailure> {
         let obj = self.reg_val(value);
-        if matches!(self.ic_entry(slot), MonoIc::Uninitialized)
+        if matches!(self.ic_plan(slot), IcPlan::Mono(MonoIc::Uninitialized))
             && let Some(mslot) = self
                 .snap
                 .math_dict_slots
@@ -574,7 +637,7 @@ impl GraphCtx {
             let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
             let val = self.emit_dict_slot_load(obj, mslot, fs);
             self.set_reg(dst, val, TypeSet::ANY_JS);
-            return Ok(());
+            return Ok(false);
         }
         self.emit_get_named_from_val(dst, obj, slot, pc)
     }
@@ -585,12 +648,11 @@ impl GraphCtx {
         obj: ValueId,
         slot: IndexOperand,
         pc: u32,
-    ) -> Result<(), BuildFailure> {
+    ) -> Result<bool, BuildFailure> {
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-        let entry = self.ic_entry(slot);
-        match entry {
-            MonoIc::Uninitialized => Err(BuildFailure::NeedsFeedback),
-            MonoIc::OwnFixedLoad { shape, slot_index } => {
+        match self.ic_plan(slot) {
+            IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
+            IcPlan::Mono(MonoIc::OwnFixedLoad { shape, slot_index }) => {
                 let sref = self.consts.intern(shape);
                 self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
                 let off = fixed_slot_off(slot_index)?;
@@ -599,25 +661,25 @@ impl GraphCtx {
                     None,
                 );
                 self.set_reg(dst, v, TypeSet::ANY_JS);
-                Ok(())
+                Ok(false)
             }
-            MonoIc::OwnDynamicLoad {
+            IcPlan::Mono(MonoIc::OwnDynamicLoad {
                 shape,
                 dynamic_index,
-            } => {
+            }) => {
                 let sref = self.consts.intern(shape);
                 self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
                 let v = self.emit_load_dynamic_slot(obj, dynamic_index, fs)?;
                 self.set_reg(dst, v, TypeSet::ANY_JS);
-                Ok(())
+                Ok(false)
             }
-            MonoIc::ProtoLoad {
+            IcPlan::Mono(MonoIc::ProtoLoad {
                 shape,
                 validity,
                 holder,
                 slot_index,
                 in_object,
-            } => {
+            }) => {
                 let (sref, vref, href) = (
                     self.consts.intern(shape),
                     self.consts.intern(validity),
@@ -636,9 +698,77 @@ impl GraphCtx {
                     self.emit_load_dynamic_slot(hval, slot_index, fs)?
                 };
                 self.set_reg(dst, v, TypeSet::ANY_JS);
-                Ok(())
+                Ok(false)
             }
-            MonoIc::ArrayLength => {
+            IcPlan::Poly(entries) => {
+                let merge_bb = self.b.create_block();
+                let res = self
+                    .b
+                    .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+                for entry in entries {
+                    let Some(shape) = entry.shape_cell() else {
+                        return Err(BuildFailure::Unsupported);
+                    };
+                    let sref = self.consts.intern(shape);
+                    let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
+                    let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
+                    self.b.terminate(Terminator::Branch {
+                        cond,
+                        then_target: hit_bb,
+                        then_args: Vec::new(),
+                        else_target: miss_bb,
+                        else_args: Vec::new(),
+                    });
+                    self.b.switch_to_block(hit_bb);
+                    let v = match entry {
+                        MonoIc::OwnFixedLoad { slot_index, .. } => {
+                            let off = fixed_slot_off(slot_index)?;
+                            self.b.emit_val(
+                                Op::LoadField(obj, FieldKind::Fixed, off, Repr::Tagged),
+                                None,
+                            )
+                        }
+                        MonoIc::OwnDynamicLoad { dynamic_index, .. } => {
+                            self.emit_load_dynamic_slot(obj, dynamic_index, fs)?
+                        }
+                        MonoIc::ProtoLoad {
+                            validity,
+                            holder,
+                            slot_index,
+                            in_object,
+                            ..
+                        } => {
+                            let (vref, href) =
+                                (self.consts.intern(validity), self.consts.intern(holder));
+                            self.b.emit_void(Op::GuardValidity(vref), Some(fs));
+                            let hval = self.c_val(ConstVal::Heap(href));
+                            if in_object {
+                                let off = fixed_slot_off(slot_index)?;
+                                self.b.emit_val(
+                                    Op::LoadField(hval, FieldKind::Fixed, off, Repr::Tagged),
+                                    None,
+                                )
+                            } else {
+                                self.emit_load_dynamic_slot(hval, slot_index, fs)?
+                            }
+                        }
+                        _ => return Err(BuildFailure::Unsupported),
+                    };
+                    self.b.terminate(Terminator::Jump {
+                        target: merge_bb,
+                        args: vec![v],
+                    });
+                    self.b.switch_to_block(miss_bb);
+                }
+                self.b.terminate(Terminator::Deopt {
+                    fs,
+                    reason: DeoptReason::ShapeMismatch,
+                });
+                self.b.switch_to_block(merge_bb);
+                self.set_reg(dst, res, TypeSet::ANY_JS);
+                Ok(false)
+            }
+            IcPlan::Mono(MonoIc::ArrayLength) => {
                 self.b.emit_void(Op::GuardDenseArray(obj), Some(fs));
                 let len = self
                     .b
@@ -647,9 +777,9 @@ impl GraphCtx {
                 let ok = self.b.emit_val(Op::CmpI32(IntCmp::Ge, len, zero), None);
                 self.emit_deopt_if_false(ok, fs, DeoptReason::Overflow);
                 self.box_set_i32(dst, len);
-                Ok(())
+                Ok(false)
             }
-            MonoIc::TypedArrayLength(kind) => {
+            IcPlan::Mono(MonoIc::TypedArrayLength(kind)) => {
                 self.b.emit_void(
                     Op::GuardProtector(ProtectorId::new(ProtectorKind::TypedArrayLength as u16)),
                     Some(fs),
@@ -657,9 +787,9 @@ impl GraphCtx {
                 let _ = self.b.emit_val(Op::LoadTypedData(obj, kind), Some(fs));
                 let len = self.emit_typed_len_i32(obj, fs);
                 self.box_set_i32(dst, len);
-                Ok(())
+                Ok(false)
             }
-            _ => Err(BuildFailure::Unsupported),
+            IcPlan::Mono(_) => Err(BuildFailure::Unsupported),
         }
     }
 
@@ -669,69 +799,132 @@ impl GraphCtx {
         object: RegisterOperand,
         slot: IndexOperand,
         pc: u32,
-    ) -> Result<(), BuildFailure> {
+    ) -> Result<bool, BuildFailure> {
         self.is_pure_read_only = false;
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
         let wb = self.may_be_object(value);
-        match self.ic_entry(slot) {
-            MonoIc::Uninitialized => Err(BuildFailure::NeedsFeedback),
-            MonoIc::OwnFixedStore { shape, slot_index } => {
+        match self.ic_plan(slot) {
+            IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
+            IcPlan::Mono(MonoIc::OwnFixedStore { shape, slot_index }) => {
                 let sref = self.consts.intern(shape);
                 self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
-                let off = fixed_slot_off(slot_index)?;
-                let old = self.b.emit_val(
-                    Op::LoadField(obj, FieldKind::Fixed, off, Repr::Tagged),
-                    None,
-                );
-                self.b.emit_void(Op::GuardNotRc(old), Some(fs));
-                self.b.emit_void(Op::GuardNotRc(val), Some(fs));
-                self.b
-                    .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
-                Ok(())
+                self.emit_fixed_store_unchecked(obj, val, slot_index, wb, fs)?;
+                Ok(false)
             }
-            MonoIc::OwnDynamicStore {
+            IcPlan::Mono(MonoIc::OwnDynamicStore {
                 shape,
                 dynamic_index,
-            } => {
+            }) => {
                 let sref = self.consts.intern(shape);
                 self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
-                let slots = self.b.emit_val(
-                    Op::LoadField(
-                        obj,
-                        FieldKind::Fixed,
-                        u32_off(OBJECT_SLOTS_OFFSET),
-                        Repr::Tagged,
-                    ),
-                    None,
-                );
-                self.b.emit_void(Op::GuardObject(slots), Some(fs));
-                let used = self.b.emit_val(
-                    Op::LoadField(
-                        slots,
-                        FieldKind::Fixed,
-                        u32_off(SLOT_ARRAY_USED_OFFSET),
-                        Repr::Int32,
-                    ),
-                    None,
-                );
-                let idx_i32 =
-                    i32::try_from(dynamic_index).map_err(|_| BuildFailure::Unsupported)?;
-                let idx_v = self.c_i32(idx_i32);
-                self.b.emit_void(Op::GuardBounds(idx_v, used), Some(fs));
-                let off = dynamic_slot_off(dynamic_index)?;
-                let old = self.b.emit_val(
-                    Op::LoadField(slots, FieldKind::Fixed, off, Repr::Tagged),
-                    None,
-                );
-                self.b.emit_void(Op::GuardNotRc(old), Some(fs));
-                self.b.emit_void(Op::GuardNotRc(val), Some(fs));
-                self.b
-                    .emit_void(Op::StoreField(slots, FieldKind::Fixed, off, val, wb), None);
-                Ok(())
+                self.emit_dynamic_store_unchecked(obj, val, dynamic_index, wb, fs)?;
+                Ok(false)
             }
-            _ => Err(BuildFailure::Unsupported),
+            IcPlan::Poly(entries) => {
+                self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+                let merge_bb = self.b.create_block();
+                for entry in entries {
+                    let Some(shape) = entry.shape_cell() else {
+                        return Err(BuildFailure::Unsupported);
+                    };
+                    let sref = self.consts.intern(shape);
+                    let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
+                    let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
+                    self.b.terminate(Terminator::Branch {
+                        cond,
+                        then_target: hit_bb,
+                        then_args: Vec::new(),
+                        else_target: miss_bb,
+                        else_args: Vec::new(),
+                    });
+                    self.b.switch_to_block(hit_bb);
+                    match entry {
+                        MonoIc::OwnFixedStore { slot_index, .. } => {
+                            self.emit_fixed_store_unchecked(obj, val, slot_index, wb, fs)?;
+                        }
+                        MonoIc::OwnDynamicStore { dynamic_index, .. } => {
+                            self.emit_dynamic_store_unchecked(obj, val, dynamic_index, wb, fs)?;
+                        }
+                        _ => return Err(BuildFailure::Unsupported),
+                    }
+                    self.b.terminate(Terminator::Jump {
+                        target: merge_bb,
+                        args: Vec::new(),
+                    });
+                    self.b.switch_to_block(miss_bb);
+                }
+                self.b.terminate(Terminator::Deopt {
+                    fs,
+                    reason: DeoptReason::ShapeMismatch,
+                });
+                self.b.switch_to_block(merge_bb);
+                Ok(false)
+            }
+            IcPlan::Mono(_) => Err(BuildFailure::Unsupported),
         }
+    }
+
+    fn emit_fixed_store_unchecked(
+        &mut self,
+        obj: ValueId,
+        val: ValueId,
+        slot_index: u32,
+        wb: bool,
+        fs: boa_mir::FsId,
+    ) -> Result<(), BuildFailure> {
+        let off = fixed_slot_off(slot_index)?;
+        let old = self.b.emit_val(
+            Op::LoadField(obj, FieldKind::Fixed, off, Repr::Tagged),
+            None,
+        );
+        self.b.emit_void(Op::GuardNotRc(old), Some(fs));
+        self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+        self.b
+            .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+        Ok(())
+    }
+
+    fn emit_dynamic_store_unchecked(
+        &mut self,
+        obj: ValueId,
+        val: ValueId,
+        dynamic_index: u32,
+        wb: bool,
+        fs: boa_mir::FsId,
+    ) -> Result<(), BuildFailure> {
+        let slots = self.b.emit_val(
+            Op::LoadField(
+                obj,
+                FieldKind::Fixed,
+                u32_off(OBJECT_SLOTS_OFFSET),
+                Repr::Tagged,
+            ),
+            None,
+        );
+        self.b.emit_void(Op::GuardObject(slots), Some(fs));
+        let used = self.b.emit_val(
+            Op::LoadField(
+                slots,
+                FieldKind::Fixed,
+                u32_off(SLOT_ARRAY_USED_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let idx_i32 = i32::try_from(dynamic_index).map_err(|_| BuildFailure::Unsupported)?;
+        let idx_v = self.c_i32(idx_i32);
+        self.b.emit_void(Op::GuardBounds(idx_v, used), Some(fs));
+        let off = dynamic_slot_off(dynamic_index)?;
+        let old = self.b.emit_val(
+            Op::LoadField(slots, FieldKind::Fixed, off, Repr::Tagged),
+            None,
+        );
+        self.b.emit_void(Op::GuardNotRc(old), Some(fs));
+        self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+        self.b
+            .emit_void(Op::StoreField(slots, FieldKind::Fixed, off, val, wb), None);
+        Ok(())
     }
 
     pub(super) fn emit_get_keyed(
@@ -742,15 +935,15 @@ impl GraphCtx {
         object: RegisterOperand,
         slot: IndexOperand,
         pc: u32,
-    ) -> Result<(), BuildFailure> {
+    ) -> Result<bool, BuildFailure> {
         if u32::from(receiver) != u32::from(object) {
             return Err(BuildFailure::Unsupported);
         }
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let obj = self.reg_val(object);
-        match self.ic_entry(slot) {
-            MonoIc::Uninitialized => Err(BuildFailure::NeedsFeedback),
-            MonoIc::DenseElementLoad => {
+        match self.ic_plan(slot) {
+            IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
+            IcPlan::Mono(MonoIc::DenseElementLoad) => {
                 self.b.emit_void(Op::GuardDenseArray(obj), Some(fs));
                 let elems = self.b.emit_val(
                     Op::LoadField(
@@ -776,9 +969,9 @@ impl GraphCtx {
                 let val = self.b.emit_val(Op::LoadElement(elems, idx), None);
                 self.b.emit_void(Op::GuardNotHole(val), Some(fs));
                 self.set_reg(dst, val, TypeSet::ANY_JS);
-                Ok(())
+                Ok(false)
             }
-            MonoIc::TypedElementLoad(kind) => {
+            IcPlan::Mono(MonoIc::TypedElementLoad(kind)) => {
                 let data = self.b.emit_val(Op::LoadTypedData(obj, kind), Some(fs));
                 let len = self.emit_typed_len_i32(obj, fs);
                 let idx = self.guard_unbox_i32(key, fs);
@@ -789,7 +982,7 @@ impl GraphCtx {
                     Repr::Float64 => self.box_set_f64(dst, raw),
                     _ => return Err(BuildFailure::Unsupported),
                 }
-                Ok(())
+                Ok(false)
             }
             _ => Err(BuildFailure::Unsupported),
         }
@@ -803,16 +996,16 @@ impl GraphCtx {
         object: RegisterOperand,
         slot: IndexOperand,
         pc: u32,
-    ) -> Result<(), BuildFailure> {
+    ) -> Result<bool, BuildFailure> {
         self.is_pure_read_only = false;
         if u32::from(receiver) != u32::from(object) {
             return Err(BuildFailure::Unsupported);
         }
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
-        match self.ic_entry(slot) {
-            MonoIc::Uninitialized => Err(BuildFailure::NeedsFeedback),
-            MonoIc::DenseElementStore => {
+        match self.ic_plan(slot) {
+            IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
+            IcPlan::Mono(MonoIc::DenseElementStore) => {
                 self.b.emit_void(Op::GuardDenseArray(obj), Some(fs));
                 let elems = self.b.emit_val(
                     Op::LoadField(
@@ -843,9 +1036,9 @@ impl GraphCtx {
                 let wb = self.may_be_object(value);
                 self.b
                     .emit_void(Op::StoreElement(elems, idx, val, wb), None);
-                Ok(())
+                Ok(false)
             }
-            MonoIc::TypedElementStore(kind) => {
+            IcPlan::Mono(MonoIc::TypedElementStore(kind)) => {
                 let data = self.b.emit_val(Op::LoadTypedData(obj, kind), Some(fs));
                 let len = self.emit_typed_len_i32(obj, fs);
                 let idx = self.guard_unbox_i32(key, fs);
@@ -864,7 +1057,7 @@ impl GraphCtx {
                 };
                 self.b
                     .emit_void(Op::StoreTypedRaw(data, idx, unboxed, kind), None);
-                Ok(())
+                Ok(false)
             }
             _ => Err(BuildFailure::Unsupported),
         }
@@ -880,7 +1073,8 @@ impl GraphCtx {
         argument_count: IndexOperand,
         slot: IndexOperand,
         pc: u32,
-    ) -> Result<(), BuildFailure> {
+        next_pc: u32,
+    ) -> Result<bool, BuildFailure> {
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (cstate, ctarget) = self
             .snap
@@ -889,64 +1083,97 @@ impl GraphCtx {
             .copied()
             .unwrap_or((call_state::UNINITIALIZED, None));
         if cstate == call_state::UNINITIALIZED {
-            return Err(BuildFailure::NeedsFeedback);
+            return self.emit_cold_unreached_or_needs_fb(pc);
         }
-        let (call_state::MONOMORPHIC_FN, Some(target_cell)) = (cstate, ctarget) else {
-            return Err(BuildFailure::Unsupported);
-        };
         let argc = usize::from(argument_count);
         let start = usize::from(args_start);
         if start + argc > self.reg_count {
             return Err(BuildFailure::Unsupported);
         }
 
-        // Fast path 1: hardware-lowered `Math.*` intrinsics.
-        if let Some((math_op, _)) = self
-            .snap
-            .math_fns
-            .iter()
-            .copied()
-            .find(|&(_, cell)| cell == target_cell)
+        if cstate == call_state::MONOMORPHIC_FN
+            && let Some(target_cell) = ctarget
         {
-            return self.emit_math_intrinsic(math_op, dst, func, target_cell, (start, argc), fs);
+            // Fast path 1: hardware-lowered `Math.*` intrinsics.
+            if let Some((math_op, _)) = self
+                .snap
+                .math_fns
+                .iter()
+                .copied()
+                .find(|&(_, cell)| cell == target_cell)
+            {
+                self.emit_math_intrinsic(math_op, dst, func, target_cell, (start, argc), fs)?;
+                return Ok(false);
+            }
+
+            // Fast path 2: pure direct native self-recursion (`fib`, including CJS/ESM closure-scoped).
+            if self.pure_for_self_call
+                && !self.uses_this
+                && argc <= 8
+                && self.snap.self_fn == Some(target_cell)
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let needed = if self.env_stack_idx.is_some() {
+                    usize::from(ENV_PARAM_IDX) + 1
+                } else {
+                    argc.max(self.max_arg_count as usize)
+                };
+                let mut call_args = Vec::with_capacity(needed);
+                for i in 0..argc {
+                    call_args.push(self.state[start + i]);
+                }
+                if needed > argc {
+                    let undef = self.c_val(ConstVal::Undefined);
+                    call_args.resize(needed, undef);
+                }
+                if self.env_stack_idx.is_some() {
+                    call_args[usize::from(ENV_PARAM_IDX)] = self.env_param;
+                }
+                let ret = self.b.emit_val(Op::CallSelf(call_args), Some(fs));
+                self.set_reg(dst, ret, TypeSet::ANY_JS);
+                return Ok(false);
+            }
+
+            // Fast path 3: monomorphic small ordinary JS callee inlining.
+            if self.try_emit_inlined_call(dst, this_reg, func, target_cell, (start, argc), fs)? {
+                return Ok(false);
+            }
         }
 
-        // Fast path 2: pure direct native self-recursion (`fib`, including CJS/ESM closure-scoped).
-        if self.pure_for_self_call
-            && !self.uses_this
-            && argc <= 8
-            && self.snap.self_fn == Some(target_cell)
-        {
-            let callee = self.reg_val(func);
-            let fref = self.consts.intern(target_cell);
-            self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
-            let needed = if self.env_stack_idx.is_some() {
-                usize::from(ENV_PARAM_IDX) + 1
-            } else {
-                argc.max(self.max_arg_count as usize)
-            };
-            let mut call_args = Vec::with_capacity(needed);
-            for i in 0..argc {
-                call_args.push(self.state[start + i]);
-            }
-            if needed > argc {
-                let undef = self.c_val(ConstVal::Undefined);
-                call_args.resize(needed, undef);
-            }
-            if self.env_stack_idx.is_some() {
-                call_args[usize::from(ENV_PARAM_IDX)] = self.env_param;
-            }
-            let ret = self.b.emit_val(Op::CallSelf(call_args), Some(fs));
-            self.set_reg(dst, ret, TypeSet::ANY_JS);
-            return Ok(());
+        // General path: safepoint-backed `CallJs` -> `rt_t2_call_generic` (with T2-to-T2 fast path).
+        if self.inline_caller_fs.is_some() {
+            return Err(BuildFailure::Unsupported);
         }
-
-        // Fast path 3: monomorphic small ordinary JS callee inlining.
-        if self.try_emit_inlined_call(dst, this_reg, func, target_cell, (start, argc), fs)? {
-            return Ok(());
+        self.is_pure_read_only = false;
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let callee_val = self.reg_val(func);
+        let this_val = self.reg_val(this_reg);
+        let mut call_args = Vec::with_capacity(argc);
+        for i in 0..argc {
+            call_args.push(self.state[start + i]);
         }
+        let ret = self.b.emit_val(
+            Op::CallJs(CallTarget::Dynamic(callee_val), this_val, call_args),
+            Some(after_fs),
+        );
+        self.set_reg(dst, ret, TypeSet::ANY_JS);
+        Ok(false)
+    }
 
-        Err(BuildFailure::Unsupported)
+    fn emit_cold_unreached_or_needs_fb(&mut self, pc: u32) -> Result<bool, BuildFailure> {
+        if self.can_soft_deopt_cold() {
+            let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+            self.b.terminate(Terminator::Deopt {
+                fs,
+                reason: DeoptReason::GuardFail,
+            });
+            return Ok(true);
+        }
+        Err(BuildFailure::NeedsFeedback)
     }
 
     fn emit_math_intrinsic(
@@ -1056,12 +1283,12 @@ impl GraphCtx {
         lo
     }
 
-    fn ic_entry(&self, slot: IndexOperand) -> MonoIc {
+    fn ic_plan(&self, slot: IndexOperand) -> IcPlan {
         self.snap
             .ic_entries
             .get(usize::from(slot))
-            .copied()
-            .unwrap_or(MonoIc::Unsupported)
+            .cloned()
+            .unwrap_or(IcPlan::Mono(MonoIc::Unsupported))
     }
 
     fn may_be_object(&self, reg: RegisterOperand) -> bool {

@@ -7,9 +7,10 @@ use boa_jit_abi::{
     TAG_MASK, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAGS_OFFSET,
     TYPED_ARRAY_KIND_OFFSET, jit_context_offsets,
 };
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
-use cranelift_codegen::ir::{BlockArg, InstBuilder, Type, Value};
+use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Type, Value};
 
 use crate::index::{FsId, HeapRef, ProtectorId, ValueId};
 use crate::ir::{DeoptReason, FieldKind, Repr, TypedArrayKind};
@@ -275,6 +276,129 @@ impl Lowerer<'_, '_> {
         self.b.ins().brif(ok, cont_bb, &[], deopt_bb, &[]);
         self.b.switch_to_block(cont_bb);
         Ok(None)
+    }
+
+    pub(super) fn lower_test_shape(&mut self, obj: ValueId, expected_shape: HeapRef) -> ValRes {
+        let v = self.clif_val(obj)?;
+        let (chk_hdr, done_bb) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(done_bb, I8);
+        let is_obj = self.is_object_tag(v);
+        let zero = self.b.ins().iconst(I8, 0);
+        self.b
+            .ins()
+            .brif(is_obj, chk_hdr, &[], done_bb, &[BlockArg::Value(zero)]);
+
+        self.b.switch_to_block(chk_hdr);
+        let ptr = self.untag_pointer(v);
+        let raw_hdr = self.load_t(I64, ptr, 0);
+        let actual = self.b.ins().band_imm_s(raw_hdr, -8);
+        let exp_raw = self.load_heap_ref(expected_shape)?;
+        let exp = self.untag_pointer(exp_raw);
+        let ok = self.b.ins().icmp(IntCC::Equal, actual, exp);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(ok)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
+    }
+
+    /// Fast-path `ToBoolean` covering `Bool`, `Null`/`Undefined`, `Int32`, `Float64`, `Symbol`,
+    /// and non-host JS objects (`InstanceType < Host`, excluding Annex B `IsHTMLDDA`).
+    pub(super) fn lower_to_bool(&mut self, val: ValueId, fs: FsId) -> ValRes {
+        let v = self.clif_val(val)?;
+        let top16 = self.b.ins().ushr_imm_s(v, 48);
+        let deopt_bb = self.register_deopt(fs, DeoptReason::TypeMismatch)?;
+        let done_bb = self.b.create_block();
+        self.b.append_block_param(done_bb, I8);
+
+        let (chk_bool, chk_other, chk_obj, chk_sym, chk_int, chk_float) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let zero_i8 = self.b.ins().iconst(I8, 0);
+        let one_i8 = self.b.ins().iconst(I8, 1);
+
+        // Most common branches first: Bool (0x7FFA), Other/null/undef (0x7FFB), Object (0x7FFC).
+        let is_bool = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FFA);
+        self.b.ins().brif(is_bool, chk_bool, &[], chk_other, &[]);
+
+        self.b.switch_to_block(chk_bool);
+        let low1 = self.b.ins().band_imm_s(v, 1);
+        let b_res = self.b.ins().ireduce(I8, low1);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(b_res)]);
+
+        self.b.switch_to_block(chk_other);
+        let is_other = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FFB);
+        let chk_hole = self.b.create_block();
+        self.b.ins().brif(is_other, chk_hole, &[], chk_obj, &[]);
+
+        self.b.switch_to_block(chk_hole);
+        let hole = self.iconst64(HOLE_BITS);
+        let not_hole = self.b.ins().icmp(IntCC::NotEqual, v, hole);
+        self.b.ins().brif(
+            not_hole,
+            done_bb,
+            &[BlockArg::Value(zero_i8)],
+            deopt_bb,
+            &[],
+        );
+
+        self.b.switch_to_block(chk_obj);
+        let is_obj = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FFC);
+        let chk_itype = self.b.create_block();
+        self.b.ins().brif(is_obj, chk_itype, &[], chk_int, &[]);
+
+        self.b.switch_to_block(chk_itype);
+        let ptr = self.untag_pointer(v);
+        let raw_hdr = self.load_t(I64, ptr, 0);
+        let shape = self.b.ins().band_imm_s(raw_hdr, -8);
+        let itype = self.load_t(I8, shape, jcx_offset(SHAPE_INSTANCE_TYPE_OFFSET));
+        let non_host = self.b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThan,
+            itype,
+            i64::from(InstanceType::Host as u8),
+        );
+        self.b
+            .ins()
+            .brif(non_host, done_bb, &[BlockArg::Value(one_i8)], deopt_bb, &[]);
+
+        self.b.switch_to_block(chk_int);
+        let is_int = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FF9);
+        let do_int = self.b.create_block();
+        self.b.ins().brif(is_int, do_int, &[], chk_sym, &[]);
+
+        self.b.switch_to_block(do_int);
+        let n = self.b.ins().ireduce(I32, v);
+        let nz = self.b.ins().icmp_imm_s(IntCC::NotEqual, n, 0);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(nz)]);
+
+        self.b.switch_to_block(chk_sym);
+        let is_sym = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FFE);
+        let chk_rc = self.b.create_block();
+        self.b
+            .ins()
+            .brif(is_sym, done_bb, &[BlockArg::Value(one_i8)], chk_rc, &[]);
+
+        self.b.switch_to_block(chk_rc);
+        // Reject String (0x7FFD) and BigInt (0x7FFF); all remaining top16 values are IEEE-754 f64.
+        let rc_diff = self.b.ins().iadd_imm_s(top16, -0x7FFD);
+        let is_float = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, rc_diff, 2);
+        self.b.ins().brif(is_float, chk_float, &[], deopt_bb, &[]);
+
+        self.b.switch_to_block(chk_float);
+        let f = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
+        let fzero = self.b.ins().f64const(Ieee64::with_bits(0.0f64.to_bits()));
+        let f_truthy = self.b.ins().fcmp(FloatCC::OrderedNotEqual, f, fzero);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(f_truthy)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
     }
 
     pub(super) fn lower_guard_function(

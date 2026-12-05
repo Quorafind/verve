@@ -88,6 +88,13 @@ impl Vm {
         }
         self.stack.trace_roots(visitor);
         self.return_value.trace(visitor);
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if !self.active_t2_safepoints.is_empty() {
+            crate::vm::opt::runtime::trace_active_t2_safepoints(
+                &self.active_t2_safepoints,
+                visitor,
+            );
+        }
     }
 }
 

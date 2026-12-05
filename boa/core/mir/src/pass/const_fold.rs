@@ -148,6 +148,7 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         }
         Op::TruncateToInt32(v) => opt(c_f64(consts, v).map(|f| ConstVal::Int32(js_to_int32(f)))),
         Op::Intrinsic(iop) => opt(fold_intrinsic(iop, consts)),
+        Op::ToBool(v) => opt(consts.get(&v).and_then(|&c| fold_to_bool(c))),
         Op::GuardInt32(v) => tag_is(v, |t| t == ValueTag::Int32),
         Op::GuardNumber(v) => tag_is(v, |t| matches!(t, ValueTag::Int32 | ValueTag::Float64)),
         Op::GuardString(v) => tag_is(v, |t| t == ValueTag::String),
@@ -161,6 +162,7 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         | Op::Param(_)
         | Op::LoadFrameReg(_)
         | Op::GuardShape(_, _)
+        | Op::TestShape(_, _)
         | Op::GuardDenseArray(_)
         | Op::GuardDenseStore(_, _, _)
         | Op::GuardFunction(_, _)
@@ -181,6 +183,27 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         | Op::CallRuntime(_, _)
         | Op::CallNative(_, _, _) => FoldOutcome::Unchanged,
     }
+}
+
+fn fold_to_bool(c: ConstVal) -> Option<ConstVal> {
+    let b = match c {
+        ConstVal::Undefined | ConstVal::Null => false,
+        ConstVal::Bool(b) => b,
+        ConstVal::Int32(n) => n != 0,
+        ConstVal::Float64(bits) => {
+            let f = f64::from_bits(bits);
+            f != 0.0 && !f.is_nan()
+        }
+        ConstVal::Raw(r) => match r.tag() {
+            ValueTag::Undefined | ValueTag::Null => false,
+            ValueTag::Bool => r.as_bool().unwrap_or(false),
+            ValueTag::Int32 => r.as_i32().unwrap_or(0) != 0,
+            ValueTag::Float64 => r.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+            _ => return None,
+        },
+        ConstVal::Hole | ConstVal::Word(_) | ConstVal::Heap(_) => return None,
+    };
+    Some(ConstVal::Bool(b))
 }
 
 const fn is_const_not_hole(val: Option<&ConstVal>) -> bool {
