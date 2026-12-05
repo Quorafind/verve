@@ -72,6 +72,32 @@ pub struct LoadRequest {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// Whether the server's CORS answer must allow it.
+    pub cors: CorsMode,
+}
+
+/// How a load may cross origins: the Fetch standard's request mode for it (`docs/cors.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CorsMode {
+    /// Read whole, whatever its origin: a document, or an element without `crossorigin`.
+    #[default]
+    NoCors,
+    /// Allowed by the server's CORS answer, or failed: a module script, a font, an element with
+    /// `crossorigin`. `credentials` when it says `use-credentials`.
+    Cors { credentials: bool },
+}
+
+impl CorsMode {
+    /// The mode an element's `crossorigin` attribute asks for: none without one, and any value
+    /// but `use-credentials` is `anonymous`.
+    pub fn of_attribute(value: Option<&str>) -> Self {
+        match value {
+            None => Self::NoCors,
+            Some(value) => Self::Cors {
+                credentials: value.eq_ignore_ascii_case("use-credentials"),
+            },
+        }
+    }
 }
 
 /// What a fetched thing is for.
@@ -648,19 +674,25 @@ impl Document {
             let base = self.state.borrow().base_url();
             match request {
                 Request::Image(url) => match Url::parse(&url) {
-                    Ok(parsed) => net::start(
-                        runtime.context(),
-                        parsed,
-                        Destination::Image,
-                        Wait::Image(url),
-                    ),
+                    Ok(parsed) => {
+                        let (cors, client) = self.image_cors(&url);
+                        net::start_as(
+                            runtime.context(),
+                            (parsed, Destination::Image),
+                            Vec::new(),
+                            (cors, client),
+                            Wait::Image(url),
+                        );
+                    }
                     Err(_) => self.fail_image(runtime, &url),
                 },
+                // A font is always fetched `cors`, as the CSS Fonts standard says.
                 Request::LoadFont { face, url } => match base.join(&url) {
-                    Ok(parsed) => net::start(
+                    Ok(parsed) => net::start_as(
                         runtime.context(),
-                        parsed,
-                        Destination::Font,
+                        (parsed, Destination::Font),
+                        Vec::new(),
+                        (CorsMode::Cors { credentials: false }, None),
                         Wait::Font(face),
                     ),
                     Err(_) => self.settle_font(runtime, face, FontOutcome::Failed),
@@ -669,6 +701,24 @@ impl Document {
             }
         }
         did
+    }
+
+    /// How the image at `url` is fetched: `cors` when an `<img>` naming it has `crossorigin`,
+    /// and then its pixels do not taint a canvas once the server allows it.
+    fn image_cors(&self, url: &str) -> (CorsMode, Option<crate::dom::NodeId>) {
+        let mut state = self.state.borrow_mut();
+        let asking = state.images.nodes.iter().find_map(|(node, img)| {
+            let attribute = state.dom.get_attr(*node, "crossorigin");
+            (img.url.as_deref() == Some(url) && attribute.is_some())
+                .then(|| (*node, CorsMode::of_attribute(attribute.as_deref())))
+        });
+        match asking {
+            Some((node, cors)) => {
+                state.images.cors.insert(url.to_owned());
+                (cors, Some(node))
+            }
+            None => (CorsMode::NoCors, None),
+        }
     }
 
     /// Takes the results that came back.

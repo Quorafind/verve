@@ -343,7 +343,17 @@ fn schedule(context: &mut Context, node: NodeId, prepared: Prepared, parser: boo
         Status::Fetching,
     );
     if !module {
-        net::start(context, url, Destination::Script, Wait::Script(node));
+        // With `crossorigin`, a script of another origin runs only as the server allows.
+        let attribute = shared(context).borrow().dom.get_attr(node, "crossorigin");
+        let cors = super::CorsMode::of_attribute(attribute.as_deref());
+        let to = (url, Destination::Script);
+        net::start_as(
+            context,
+            to,
+            Vec::new(),
+            (cors, Some(node)),
+            Wait::Script(node),
+        );
     }
 }
 

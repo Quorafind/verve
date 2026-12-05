@@ -44,6 +44,8 @@ pub(crate) struct Cors {
     include: bool,
     /// Its redirect mode is `follow`.
     follow: bool,
+    /// What asks, as the console names it.
+    what: &'static str,
     pub tainting: Tainting,
 }
 
@@ -77,8 +79,15 @@ impl Cors {
             },
             include: credentials == "include",
             follow,
+            what: "fetch",
             tainting: Tainting::Basic,
         }
+    }
+
+    /// The same, asked by `what` (`XMLHttpRequest`, `script`, `font`...) rather than `fetch`.
+    pub fn asked_by(mut self, what: &'static str) -> Self {
+        self.what = what;
+        self
     }
 
     /// The request's origin as it is sent: `null` once a redirect tainted it.
@@ -146,8 +155,9 @@ impl Cors {
     /// The console's message for a request to `url` the policy refused for `reason`.
     fn blocked(&self, url: &url::Url, reason: &str) -> String {
         let origin = self.request_origin();
+        let what = self.what;
         format!(
-            "Access to fetch at '{url}' from origin '{origin}' has been blocked by CORS policy: \
+            "Access to {what} at '{url}' from origin '{origin}' has been blocked by CORS policy: \
              {reason}"
         )
     }

@@ -143,7 +143,14 @@ fn need(
                 script: node,
                 url: key,
             };
-            net::start(context, url.clone(), Destination::Module, wait);
+            // A module script is always fetched `cors`: the server must allow another origin.
+            let attribute = shared(context).borrow().dom.get_attr(node, "crossorigin");
+            let cors = match super::CorsMode::of_attribute(attribute.as_deref()) {
+                super::CorsMode::NoCors => super::CorsMode::Cors { credentials: false },
+                cors => cors,
+            };
+            let to = (url.clone(), Destination::Module);
+            net::start_as(context, to, Vec::new(), (cors, Some(node)), wait);
         }
         Some(edges) => {
             for edge in edges {

@@ -167,7 +167,12 @@ fn fetch_of(
     // The page's own request: the same-origin policy holds for it (`docs/cors.md`).
     match page_origin(context) {
         Some(origin) => {
-            verve::browser_net::as_page(context, &origin, |cx| original.call(this, &sent, cx))
+            let what = if captures.xhr {
+                "XMLHttpRequest"
+            } else {
+                "fetch"
+            };
+            verve::browser_net::as_page(context, &origin, what, |cx| original.call(this, &sent, cx))
         }
         None => original.call(this, &sent, context),
     }

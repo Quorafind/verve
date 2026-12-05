@@ -304,6 +304,9 @@ pub struct ImageStore {
     /// The addresses whose pixels taint a canvas.
     #[cfg(feature = "canvas")]
     tainted: HashSet<String>,
+    /// The addresses fetched `cors` for an `<img crossorigin>`: the server allowed them, so
+    /// drawn from an element with `crossorigin` they do not taint a canvas.
+    pub cors: HashSet<String>,
     /// `load` (for [`Status::Loaded`]) and `error` (for [`Status::Broken`]) events owed to
     /// elements, queued by `img::flush_events`.
     pub events: Vec<(NodeId, Status)>,

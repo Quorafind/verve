@@ -101,7 +101,7 @@ pub use input::{Key, Modifiers, Pointer};
 pub use install::install;
 pub(crate) use install::install_classes;
 pub use load::{
-    Destination, FrameEvent, LoadError, LoadEvent, LoadRequest, LoadResult, Loader, Ready,
+    CorsMode, Destination, FrameEvent, LoadError, LoadEvent, LoadRequest, LoadResult, Loader, Ready,
 };
 pub use media::{
     AppendMode, EndOfStreamError, MediaCommand, MediaCommandKind, MediaError, MediaSettings,

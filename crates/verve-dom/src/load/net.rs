@@ -9,7 +9,8 @@ use boa_heap::Trace;
 use url::Url;
 use verve::native::{self, closure, get, invoke, js_text, object};
 
-use super::{Destination, Inbox, LoadError, LoadRequest, LoadResult, Wait};
+use super::{CorsMode, Destination, Inbox, LoadError, LoadRequest, LoadResult, Wait};
+use crate::dom::NodeId;
 use crate::state::shared;
 
 /// The schemes Verve's own `fetch` answers.
@@ -83,6 +84,19 @@ pub(crate) fn start_with_headers(
     headers: Vec<(String, String)>,
     wait: Wait,
 ) {
+    let how = (CorsMode::NoCors, None);
+    start_as(context, (url, destination), headers, how, wait);
+}
+
+/// Asks for `url` in CORS mode `cors`, for the document of `client` (the window's when
+/// `None`): a `cors` load of another origin goes only as the server allows it.
+pub(crate) fn start_as(
+    context: &mut Context,
+    (url, destination): (Url, Destination),
+    headers: Vec<(String, String)>,
+    (cors, client): (CorsMode, Option<NodeId>),
+    wait: Wait,
+) {
     let (token, inbox, loader) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
@@ -96,6 +110,10 @@ pub(crate) fn start_with_headers(
         Destination::Document => None,
         _ => Some(shared(context).borrow().url.clone()),
     };
+    let origin = match cors {
+        CorsMode::NoCors => None,
+        CorsMode::Cors { .. } => client_origin(context, client),
+    };
     let request = LoadRequest {
         url,
         destination,
@@ -103,13 +121,38 @@ pub(crate) fn start_with_headers(
         method: "GET".into(),
         headers,
         body: None,
+        cors,
     };
-    send(context, request, inbox, token, loader);
+    send(context, (request, origin), inbox, token, loader);
+}
+
+/// The origin a `cors` load of `client`'s document goes from; `None` without web security,
+/// where every load goes as it is.
+fn client_origin(context: &Context, client: Option<NodeId>) -> Option<String> {
+    let state = shared(context);
+    let state = state.borrow();
+    if state.universal_access {
+        return None;
+    }
+    let doc = client.map_or(state.dom.document, |node| state.dom.node_document(node));
+    Some(state.document_origin(doc))
+}
+
+/// What asks for a load of `destination`, as the console names it.
+fn asker(destination: Destination) -> &'static str {
+    match destination {
+        Destination::Script | Destination::Module => "script",
+        Destination::Font => "font",
+        Destination::Image | Destination::Icon => "image",
+        Destination::Style => "CSS stylesheet",
+        Destination::Media => "media",
+        Destination::Document | Destination::Frame | Destination::Fetch => "resource",
+    }
 }
 
 fn send(
     context: &mut Context,
-    request: LoadRequest,
+    (request, origin): (LoadRequest, Option<String>),
     inbox: Inbox,
     token: u64,
     loader: Option<std::rc::Rc<dyn super::Loader>>,
@@ -127,13 +170,22 @@ fn send(
             request,
             Box::new(move |result| inbox.borrow_mut().push((token, result))),
         ),
-        None if is_network(&scheme) => through_fetch(
-            context,
-            request.url,
-            &request.headers,
-            (inbox, token),
-            document,
-        ),
+        None if is_network(&scheme) => {
+            let cors = match (request.cors, origin) {
+                (CorsMode::Cors { credentials }, Some(origin)) => Some(CorsLoad {
+                    origin,
+                    credentials,
+                    what: asker(request.destination),
+                }),
+                _ => None,
+            };
+            through_fetch(
+                context,
+                (request.url, &request.headers, cors),
+                (inbox, token),
+                document,
+            );
+        }
         None => inbox
             .borrow_mut()
             .push((token, LoadResult::failed(request.url, -2, "ERR_FAILED"))),
@@ -201,10 +253,17 @@ impl Reply {
     }
 }
 
+/// A `cors` load, as the realm's `fetch` is asked to send it.
+struct CorsLoad {
+    /// The origin of the document it is for.
+    origin: String,
+    credentials: bool,
+    what: &'static str,
+}
+
 fn through_fetch(
     context: &mut Context,
-    url: Url,
-    headers: &[(String, String)],
+    (url, headers, cors): (Url, &[(String, String)], Option<CorsLoad>),
     (inbox, token): (Inbox, u64),
     document: bool,
 ) {
@@ -225,8 +284,27 @@ fn through_fetch(
             .clone()
             .unwrap_or_default();
         let mut call_args = vec![js_text(reply.url.as_str())];
-        if !headers.is_empty() {
+        if !headers.is_empty() || cors.is_some() {
             let init = object(context);
+            if let Some(cors) = &cors {
+                let credentials = if cors.credentials {
+                    "include"
+                } else {
+                    "same-origin"
+                };
+                init.set(
+                    boa_engine::js_string!("mode"),
+                    js_text("cors"),
+                    false,
+                    context,
+                )?;
+                init.set(
+                    boa_engine::js_string!("credentials"),
+                    js_text(credentials),
+                    false,
+                    context,
+                )?;
+            }
             let hdr_obj = object(context);
             for (name, value) in headers {
                 let _ = hdr_obj.set(
@@ -244,7 +322,12 @@ fn through_fetch(
             );
             call_args.push(init.into());
         }
-        let promise = verve::call(context, &fetch, &JsValue::undefined(), &call_args)?;
+        let call = |cx: &mut Context| verve::call(cx, &fetch, &JsValue::undefined(), &call_args);
+        let promise = match &cors {
+            // The page's own load: the same-origin policy holds for it.
+            Some(cors) => verve::browser_net::as_page(context, &cors.origin, cors.what, call)?,
+            None => call(context)?,
+        };
         let on_response = closure(context, "response", 0, got_response, copy_of(&reply));
         let on_error = closure(context, "failed", 0, failed, copy_of(&reply));
         invoke(
@@ -473,8 +556,9 @@ pub(crate) fn fetch_response(context: &mut Context, url: Url, method: &str) -> J
         method: method.to_owned(),
         headers: Vec::new(),
         body: None,
+        cors: CorsMode::NoCors,
     };
-    send(context, request, inbox, token, loader);
+    send(context, (request, None), inbox, token, loader);
     Ok(promise.into())
 }
 
