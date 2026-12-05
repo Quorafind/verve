@@ -321,13 +321,6 @@ impl Shape {
         self.as_view().prototype()
     }
 
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
-        self.as_view().lookup(key)
-    }
-
     /// Returns the keys of this [`Shape`]: strings in insertion order followed by symbols.
     #[inline]
     #[must_use]
@@ -532,20 +525,8 @@ impl WeakShape {
 
     #[inline]
     #[must_use]
-    pub(crate) fn to_addr_usize(&self) -> usize {
-        self.0.get().map_or(0, CellPtr::addr)
-    }
-
-    #[inline]
-    #[must_use]
     pub(crate) fn points_to(&self, shape: ShapeView<'_>) -> bool {
         self.0.get() == Some(shape.cell_ptr())
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_alive(&self) -> bool {
-        self.0.get().is_some()
     }
 
     #[inline]

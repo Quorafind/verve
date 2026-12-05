@@ -69,7 +69,7 @@ use crate::{
     string::JsStrVariant,
     vm::{
         ArrayLiteralElement, ArrayLiteralSite, CodeBlock, CodeBlockFlags, Constant,
-        GlobalFunctionBinding, Handler, InlineCache, LazyCode, ObjectLiteralSite,
+        GlobalFunctionBinding, Handler, LazyCode, ObjectLiteralSite,
         opcode::{Address, Bytecode, Opcode, Operand},
         source_info::{Entry, SourceInfo, SourceMap, SourcePath},
     },
@@ -77,7 +77,7 @@ use crate::{
 
 const MAGIC: [u8; 4] = *b"BOAC";
 /// The layout of what is written down; changed whenever it changes.
-const FORMAT: u32 = 8;
+const FORMAT: u32 = 9;
 /// More registers than a frame of real code has, so a count beyond it is refused.
 const MAX_REGISTERS: u32 = 1 << 20;
 
@@ -658,8 +658,8 @@ impl<'a> Writer<'a> {
             write_u32(out, handler.environment_count);
         }
         write_u32(out, code.ic.len() as u32);
-        for ic in &code.ic {
-            self.write_string_ref(out, &ic.name);
+        for ic_name in &code.ic {
+            self.write_string_ref(out, ic_name);
         }
         write_u32(out, code.object_literals.len() as u32);
         for s in &code.object_literals {
@@ -1340,7 +1340,7 @@ struct RawCode {
     constants: Vec<RawConstant>,
     bindings: Box<[BindingLocator]>,
     handlers: ThinVec<Handler>,
-    ic: Box<[InlineCache]>,
+    ic: Box<[JsString]>,
     object_literals: Box<[ObjectLiteralSite]>,
     array_literals: Box<[ArrayLiteralSite]>,
     entries: Box<[Entry]>,
@@ -2417,6 +2417,18 @@ fn operand_use(opcode: Opcode, field: &str) -> Option<Use> {
             | Opcode::JumpIfNotGreaterThanOrEqual,
             "slot",
         ) => Use::Index(Table::Feedback(boa_jit_abi::FeedbackSlotKind::Compare)),
+        (
+            Opcode::GetNameGlobal
+            | Opcode::GetLengthProperty
+            | Opcode::GetPropertyByName
+            | Opcode::GetPropertyByNameWithThis
+            | Opcode::GetPropertyByValue
+            | Opcode::GetPropertyByValuePush
+            | Opcode::SetPropertyByName
+            | Opcode::SetPropertyByNameWithThis
+            | Opcode::SetPropertyByValue,
+            "slot",
+        ) => Use::Index(Table::Feedback(boa_jit_abi::FeedbackSlotKind::Ic)),
         (Opcode::StoreObjectLiteral, "index") => Use::Index(Table::ObjectLiteral),
         (Opcode::StoreArrayLiteral, "index") => Use::Index(Table::ArrayLiteral),
         (Opcode::JumpTable, "index") | (Opcode::TemplateCreate, "values") => Use::Register,
@@ -2609,7 +2621,7 @@ fn read_code(
     let n = reader.count(1)?;
     let mut ic = Vec::with_capacity(n);
     for _ in 0..n {
-        ic.push(InlineCache::new(get_string(reader.u32()?)?));
+        ic.push(get_string(reader.u32()?)?);
     }
     let object_literals = decode_object_literals(reader, usize::MAX, Some(get_string))?.1;
     let array_literals = decode_array_literals(reader, usize::MAX, Some(get_string))?.1;

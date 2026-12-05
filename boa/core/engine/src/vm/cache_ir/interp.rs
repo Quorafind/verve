@@ -69,7 +69,7 @@ fn field_int(fields: &[StubFieldEntry], idx: u16) -> Option<i32> {
 }
 
 #[inline(always)]
-fn read_cell_slot(cell: CellPtr, index: u32, in_object: bool) -> Option<JsValue> {
+pub(crate) fn read_cell_slot(cell: CellPtr, index: u32, in_object: bool) -> Option<JsValue> {
     if in_object {
         Some(cell_get_inobject(cell, index as usize).to_js_value())
     } else {
@@ -78,7 +78,7 @@ fn read_cell_slot(cell: CellPtr, index: u32, in_object: bool) -> Option<JsValue>
 }
 
 #[inline(always)]
-fn write_cell_slot(cell: CellPtr, index: u32, in_object: bool, val: &JsValue) -> bool {
+pub(crate) fn write_cell_slot(cell: CellPtr, index: u32, in_object: bool, val: &JsValue) -> bool {
     let raw = TracedValue::from_js_value(val.clone());
     if in_object {
         cell_set_inobject(cell, index as usize, raw);
@@ -282,6 +282,9 @@ fn fast_run_set(
             ) else {
                 return StubOutcome::Miss;
             };
+            if o.is_prototype_or_watched() {
+                return StubOutcome::Miss;
+            }
             let Ok(mut borrowed) = o.try_borrow_mut() else {
                 return StubOutcome::Miss;
             };
@@ -618,7 +621,7 @@ fn exec_store_or_call(
             let o = or_miss!(regs[obj as usize].as_object());
             let new_shape = or_stale!(field_cell(fields, new_shape_field));
             let expected = or_miss!(field_off(fields, slot_field));
-            if !crate::vm::inline_cache::has_ordinary_property_methods(cell_vtable(o.cell_ptr())) {
+            if !super::attach::has_ordinary_property_methods(cell_vtable(o.cell_ptr())) {
                 return Some(StubOutcome::Miss);
             }
             let Ok(mut b) = o.try_borrow_mut() else {
@@ -635,6 +638,9 @@ fn exec_store_or_call(
         }
         CacheIrInstr::StoreDenseElement { obj, index, val } => {
             let o = or_miss!(regs[obj as usize].as_object());
+            if o.is_prototype_or_watched() {
+                return Some(StubOutcome::Miss);
+            }
             let idx = or_miss!(
                 regs[index as usize]
                     .as_i32()

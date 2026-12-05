@@ -322,12 +322,7 @@ impl ByteCompiler<'_> {
                             PropertyAccessField::Expr(field) => {
                                 let key = self.register_allocator.alloc();
                                 self.compile_expr(field, &key);
-                                self.bytecode.emit_get_property_by_value(
-                                    function.variable(),
-                                    key.variable(),
-                                    this.variable(),
-                                    this.variable(),
-                                );
+                                self.emit_get_property_by_value(&function, &key, &this, &this);
                                 self.register_allocator.dealloc(key);
                             }
                         }

@@ -30,7 +30,6 @@ pub(crate) use {
     },
     completion_record::CompletionRecord,
     frame::JsStack,
-    inline_cache::InlineCache,
     sfi::SharedFunctionInfo,
 };
 pub use {
@@ -48,7 +47,6 @@ mod code_block;
 mod completion_record;
 pub(crate) mod feedback;
 pub(crate) mod frame;
-mod inline_cache;
 pub(crate) mod interp;
 pub(crate) mod options;
 mod runtime_limits;

@@ -1,13 +1,19 @@
-//! Linear `CacheIR` stub representation, verifier, T0 interpreter, and megamorphic cache (J5-2).
+//! Linear `CacheIR` stub representation, verifier, T0 interpreter, attachers, and megamorphic
+//! cache (J5-2 / J5-3).
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
-#![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod attach;
 pub(crate) mod interp;
 pub(crate) mod megamorphic;
 pub(crate) mod ops;
 pub(crate) mod stub;
 
+#[allow(unused_imports)]
+pub(crate) use attach::{
+    attach_add_named, attach_get_keyed, attach_get_length, attach_get_named, attach_set_keyed,
+    attach_set_named, has_ordinary_property_methods, try_megamorphic_get, try_megamorphic_set,
+};
 #[allow(unused_imports)]
 pub(crate) use interp::{StubOutcome, run_ic_chain_get, run_ic_chain_set, run_stub_linear};
 #[allow(unused_imports)]

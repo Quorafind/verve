@@ -28,7 +28,6 @@ use std::{
 use thin_vec::ThinVec;
 
 use super::{
-    InlineCache,
     opcode::{Address, Bytecode, Instruction, InstructionIterator},
     sfi::{SharedFunctionInfo, function_kind_from_code_block, sfi_flags_from_code_block},
     source_info::{SourceInfo, SourceMap, SourcePath},
@@ -286,8 +285,8 @@ pub struct CodeBlock {
     #[boa_heap(ignore)]
     pub(crate) handlers: ThinVec<Handler>,
 
-    /// inline caching
-    pub(crate) ic: Box<[InlineCache]>,
+    /// Property names referenced by inline-cache sites.
+    pub(crate) ic: Box<[JsString]>,
 
     /// Static estimate of own properties assigned on `this` (or public class fields) for slack tracking.
     pub(crate) expected_properties: u16,
@@ -1062,8 +1061,11 @@ impl CodeBlock {
                 dst,
                 binding_index,
                 ic_index,
+                slot,
             } => {
-                format!("dst:{dst}, binding_index:{binding_index}, ic_index:{ic_index}")
+                format!(
+                    "dst:{dst}, binding_index:{binding_index}, ic_index:{ic_index}, slot:{slot}"
+                )
             }
             Instruction::DefineOwnPropertyByName {
                 object,
@@ -1178,62 +1180,72 @@ impl CodeBlock {
                 dst,
                 value,
                 ic_index,
+                slot,
             }
             | Instruction::GetPropertyByName {
                 dst,
                 value,
                 ic_index,
+                slot,
             } => {
-                let ic = &self.ic[u32::from(*ic_index) as usize];
-                format!("dst:{dst}, value:{value}, ic:{ic}")
+                let ic = self.ic[u32::from(*ic_index) as usize].display_escaped();
+                format!("dst:{dst}, value:{value}, ic:{ic}, slot:{slot}")
             }
             Instruction::GetPropertyByNameWithThis {
                 dst,
                 receiver,
                 value,
                 ic_index,
+                slot,
             } => {
-                let ic = &self.ic[u32::from(*ic_index) as usize];
-                format!("dst:{dst}, receiver:{receiver}, value:{value}, ic:{ic}")
+                let ic = self.ic[u32::from(*ic_index) as usize].display_escaped();
+                format!("dst:{dst}, receiver:{receiver}, value:{value}, ic:{ic}, slot:{slot}")
             }
             Instruction::SetPropertyByName {
                 value,
                 object,
                 ic_index,
+                slot,
             } => {
-                let ic = &self.ic[u32::from(*ic_index) as usize];
-                format!("object:{object}, value:{value}, ic:{ic}")
+                let ic = self.ic[u32::from(*ic_index) as usize].display_escaped();
+                format!("object:{object}, value:{value}, ic:{ic}, slot:{slot}")
             }
             Instruction::SetPropertyByNameWithThis {
                 value,
                 receiver,
                 object,
                 ic_index,
+                slot,
             } => {
-                let ic = &self.ic[u32::from(*ic_index) as usize];
-                format!("object:{object}, receiver:{receiver}, value:{value}, ic:{ic}")
+                let ic = self.ic[u32::from(*ic_index) as usize].display_escaped();
+                format!("object:{object}, receiver:{receiver}, value:{value}, ic:{ic}, slot:{slot}")
             }
             Instruction::GetPropertyByValue {
                 dst,
                 key,
                 receiver,
                 object,
+                slot,
             }
             | Instruction::GetPropertyByValuePush {
                 dst,
                 key,
                 receiver,
                 object,
+                slot,
             } => {
-                format!("dst:{dst}, object:{object}, receiver:{receiver}, key:{key}")
+                format!("dst:{dst}, object:{object}, receiver:{receiver}, key:{key}, slot:{slot}")
             }
             Instruction::SetPropertyByValue {
                 value,
                 key,
                 receiver,
                 object,
+                slot,
             } => {
-                format!("object:{object}, receiver:{receiver}, key:{key}, value:{value}")
+                format!(
+                    "object:{object}, receiver:{receiver}, key:{key}, value:{value}, slot:{slot}"
+                )
             }
             Instruction::DefineOwnPropertyByValue { value, key, object }
             | Instruction::DefineClassStaticMethodByValue { value, key, object }

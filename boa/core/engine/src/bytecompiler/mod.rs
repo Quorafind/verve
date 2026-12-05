@@ -46,7 +46,7 @@ use crate::{
     js_string,
     vm::{
         ArrayLiteralSite, CallFrame, CodeBlock, CodeBlockFlags, Constant, GeneratorResumeKind,
-        GlobalFunctionBinding, Handler, InlineCache, ObjectLiteralSite,
+        GlobalFunctionBinding, Handler, ObjectLiteralSite,
         opcode::{Address, BindingOpcode, BytecodeEmitter, IndexOperand, RegisterOperand},
         source_info::{SourceInfo, SourceMap, SourceMapBuilder, SourcePath},
     },
@@ -532,7 +532,7 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) current_open_environments_count: u32,
     code_block_flags: CodeBlockFlags,
     handlers: ThinVec<Handler>,
-    pub(crate) ic: Vec<InlineCache>,
+    pub(crate) ic: Vec<JsString>,
     pub(crate) expected_properties: u16,
     pub(crate) object_literals: Vec<ObjectLiteralSite>,
     pub(crate) array_literals: Vec<ArrayLiteralSite>,
@@ -942,11 +942,13 @@ impl<'ctx> ByteCompiler<'ctx> {
                 BindingAccessOpcode::GetName => {
                     let ic_index = self.ic.len() as u32;
                     let name = self.bindings[*index as usize].name().clone();
-                    self.ic.push(InlineCache::new(name));
+                    self.ic.push(name);
+                    let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
                     self.bytecode.emit_get_name_global(
                         value.variable(),
                         (*index).into(),
                         ic_index.into(),
+                        slot,
                     );
                 }
                 BindingAccessOpcode::GetLocator => self.bytecode.emit_get_locator((*index).into()),
@@ -1044,7 +1046,8 @@ impl<'ctx> ByteCompiler<'ctx> {
         let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
             unreachable!("there should be a string at index")
         };
-        self.ic.push(InlineCache::new(name.clone()));
+        self.ic.push(name.clone());
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
 
         if let Some(receiver) = receiver {
             self.bytecode.emit_get_property_by_name_with_this(
@@ -1052,18 +1055,21 @@ impl<'ctx> ByteCompiler<'ctx> {
                 receiver.variable(),
                 value.variable(),
                 ic_index.into(),
+                slot,
             );
         } else if name == &StaticJsStrings::LENGTH {
             self.bytecode.emit_get_length_property(
                 dst.variable(),
                 value.variable(),
                 ic_index.into(),
+                slot,
             );
         } else {
             self.bytecode.emit_get_property_by_name(
                 dst.variable(),
                 value.variable(),
                 ic_index.into(),
+                slot,
             );
         }
     }
@@ -1081,7 +1087,8 @@ impl<'ctx> ByteCompiler<'ctx> {
         let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
             unreachable!("there should be a string at index")
         };
-        self.ic.push(InlineCache::new(name.clone()));
+        self.ic.push(name.clone());
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
 
         if let Some(receiver) = receiver {
             self.bytecode.emit_set_property_by_name_with_this(
@@ -1089,14 +1096,67 @@ impl<'ctx> ByteCompiler<'ctx> {
                 receiver.variable(),
                 object.variable(),
                 ic_index.into(),
+                slot,
             );
         } else {
             self.bytecode.emit_set_property_by_name(
                 value.variable(),
                 object.variable(),
                 ic_index.into(),
+                slot,
             );
         }
+    }
+
+    pub(crate) fn emit_get_property_by_value(
+        &mut self,
+        dst: &Register,
+        key: &Register,
+        receiver: &Register,
+        object: &Register,
+    ) {
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
+        self.bytecode.emit_get_property_by_value(
+            dst.variable(),
+            key.variable(),
+            receiver.variable(),
+            object.variable(),
+            slot,
+        );
+    }
+
+    pub(crate) fn emit_get_property_by_value_push(
+        &mut self,
+        dst: &Register,
+        key: &Register,
+        receiver: &Register,
+        object: &Register,
+    ) {
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
+        self.bytecode.emit_get_property_by_value_push(
+            dst.variable(),
+            key.variable(),
+            receiver.variable(),
+            object.variable(),
+            slot,
+        );
+    }
+
+    pub(crate) fn emit_set_property_by_value(
+        &mut self,
+        value: &Register,
+        key: &Register,
+        receiver: &Register,
+        object: &Register,
+    ) {
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
+        self.bytecode.emit_set_property_by_value(
+            value.variable(),
+            key.variable(),
+            receiver.variable(),
+            object.variable(),
+            slot,
+        );
     }
 
     fn emit_type_error(&mut self, message: &str) {
@@ -1538,12 +1598,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                         PropertyAccessField::Expr(expr) => {
                             let key = compiler.register_allocator.alloc();
                             compiler.compile_expr(expr, &key);
-                            compiler.bytecode.emit_get_property_by_value(
-                                dst.variable(),
-                                key.variable(),
-                                object.variable(),
-                                object.variable(),
-                            );
+                            compiler.emit_get_property_by_value(dst, &key, &object, &object);
                             compiler.register_allocator.dealloc(key);
                         }
                     }
@@ -1581,12 +1636,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                         PropertyAccessField::Expr(expr) => {
                             let key = compiler.register_allocator.alloc();
                             compiler.compile_expr(expr, &key);
-                            compiler.bytecode.emit_get_property_by_value(
-                                dst.variable(),
-                                key.variable(),
-                                receiver.variable(),
-                                value.variable(),
-                            );
+                            compiler.emit_get_property_by_value(dst, &key, &receiver, &value);
                             compiler.register_allocator.dealloc(key);
                         }
                     }
@@ -1653,12 +1703,7 @@ impl<'ctx> ByteCompiler<'ctx> {
 
                         let value = expr_fn(self);
 
-                        self.bytecode.emit_set_property_by_value(
-                            value.variable(),
-                            key.variable(),
-                            object.variable(),
-                            object.variable(),
-                        );
+                        self.emit_set_property_by_value(value, &key, &object, &object);
 
                         self.register_allocator.dealloc(object);
                         self.register_allocator.dealloc(key);
@@ -1703,12 +1748,7 @@ impl<'ctx> ByteCompiler<'ctx> {
 
                         let value = expr_fn(self);
 
-                        self.bytecode.emit_set_property_by_value(
-                            value.variable(),
-                            key.variable(),
-                            receiver.variable(),
-                            object.variable(),
-                        );
+                        self.emit_set_property_by_value(value, &key, &receiver, &object);
 
                         self.register_allocator.dealloc(key);
                         self.register_allocator.dealloc(receiver);
@@ -1920,12 +1960,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                     PropertyAccessField::Expr(field) => {
                         let key = self.register_allocator.alloc();
                         self.compile_expr(field, &key);
-                        self.bytecode.emit_get_property_by_value(
-                            dst.variable(),
-                            key.variable(),
-                            this.variable(),
-                            this.variable(),
-                        );
+                        self.emit_get_property_by_value(dst, &key, this, this);
                         self.register_allocator.dealloc(key);
                     }
                 }
@@ -1948,12 +1983,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                     PropertyAccessField::Expr(expr) => {
                         let key = self.register_allocator.alloc();
                         self.compile_expr(expr, &key);
-                        self.bytecode.emit_get_property_by_value(
-                            dst.variable(),
-                            key.variable(),
-                            this.variable(),
-                            object.variable(),
-                        );
+                        self.emit_get_property_by_value(dst, &key, this, &object);
                         self.register_allocator.dealloc(key);
                     }
                 }
@@ -2162,12 +2192,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                     PropertyAccessField::Expr(expr) => {
                         let key = compiler.register_allocator.alloc();
                         compiler.compile_expr(expr, &key);
-                        compiler.bytecode.emit_get_property_by_value(
-                            value.variable(),
-                            key.variable(),
-                            value.variable(),
-                            value.variable(),
-                        );
+                        compiler.emit_get_property_by_value(value, &key, value, value);
                         compiler.register_allocator.dealloc(key);
                     }
                 }

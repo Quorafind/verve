@@ -1138,7 +1138,12 @@ generate_opcodes! {
     ///   - ic_index: `IndexOperand`
     /// - Registers:
     ///   - Output: dst
-    GetNameGlobal { dst: RegisterOperand, binding_index: IndexOperand, ic_index: IndexOperand },
+    GetNameGlobal {
+        dst: RegisterOperand,
+        binding_index: IndexOperand,
+        ic_index: IndexOperand,
+        slot: IndexOperand,
+    },
 
     /// Find a binding on the environment and set the `current_binding` of the current frame.
     ///
@@ -1206,7 +1211,8 @@ generate_opcodes! {
     GetLengthProperty {
         dst: RegisterOperand,
         value: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Get a property by name from an object.
@@ -1221,7 +1227,8 @@ generate_opcodes! {
     GetPropertyByName {
         dst: RegisterOperand,
         value: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Get a property by name from an object.
@@ -1237,7 +1244,8 @@ generate_opcodes! {
         dst: RegisterOperand,
         receiver: RegisterOperand,
         value: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Get a property by value from an object.
@@ -1251,7 +1259,8 @@ generate_opcodes! {
         dst: RegisterOperand,
         key: RegisterOperand,
         receiver: RegisterOperand,
-        object: RegisterOperand
+        object: RegisterOperand,
+        slot: IndexOperand,
     },
 
     /// Get a property by value from an object.
@@ -1265,7 +1274,8 @@ generate_opcodes! {
         dst: RegisterOperand,
         key: RegisterOperand,
         receiver: RegisterOperand,
-        object: RegisterOperand
+        object: RegisterOperand,
+        slot: IndexOperand,
     },
 
     /// Sets a property by name of an object.
@@ -1279,7 +1289,8 @@ generate_opcodes! {
     SetPropertyByName {
         value: RegisterOperand,
         object: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Sets a property by name of an object.
@@ -1294,7 +1305,8 @@ generate_opcodes! {
         value: RegisterOperand,
         receiver: RegisterOperand,
         object: RegisterOperand,
-        ic_index: IndexOperand
+        ic_index: IndexOperand,
+        slot: IndexOperand,
     },
 
     /// Sets the name of a function object.
@@ -1354,7 +1366,8 @@ generate_opcodes! {
         value: RegisterOperand,
         key: RegisterOperand,
         receiver: RegisterOperand,
-        object: RegisterOperand
+        object: RegisterOperand,
+        slot: IndexOperand,
     },
 
     /// Defines a own property of an object by value.

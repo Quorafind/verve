@@ -1,3 +1,6 @@
+use boa_jit_abi::FeedbackIcState;
+use boa_macros::js_str;
+
 use crate::JsExpect;
 use crate::JsValue;
 use crate::value::JsVariant;
@@ -7,14 +10,17 @@ use crate::{
     builtins::{
         function::set_function_name, typed_array::object::typed_array_element_set_shortcut,
     },
-    object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
+    object::internal_methods::InternalMethodPropertyContext,
     property::{PropertyDescriptor, PropertyKey},
     vm::{
-        inline_cache::{AddCache, InlineCache, has_ordinary_property_methods},
+        cache_ir::{
+            attach_add_named, attach_set_keyed, attach_set_named, has_ordinary_property_methods,
+            run_ic_chain_set, try_megamorphic_set,
+        },
+        feedback::FeedbackVector,
         opcode::Operation,
     },
 };
-use boa_macros::js_str;
 
 /// Sets `key` on `object` when no part of `[[Set]]` can be observed.
 ///
@@ -67,133 +73,94 @@ fn set_new_own_property(
     Some(from)
 }
 
-/// Sets through the inline cache if it has a valid entry for the object, returning whether it did.
-///
-/// Only a setter in the prototype and an own data property are cached: a data property in the
-/// prototype is never cacheable (the write creates an own property), so such an entry would be
-/// a bug, and is treated as a miss.
-fn cached_set(
-    index: IndexOperand,
-    object: &JsObject,
-    receiver: &JsValue,
-    value: &JsValue,
-    context: &mut Context,
-) -> JsResult<bool> {
-    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
-    let object_borrowed = object.borrow();
-    let Some((slot, setter)) = ic.get(object_borrowed.shape(), object_borrowed.properties(), true)
-    else {
-        return Ok(false);
-    };
-
-    if slot.attributes.is_accessor_descriptor() {
-        // No setter function is for `[[Set]]` to decide: it fails, and a strict function throws.
-        let Some(setter) = setter.as_object().filter(|_| slot.attributes.has_set()) else {
-            return Ok(false);
-        };
-        drop(object_borrowed);
-        setter.call(receiver, std::slice::from_ref(value), context)?;
-        return Ok(true);
-    }
-
-    if slot.attributes.contains(SlotAttributes::PROTOTYPE) || object.is_prototype_or_watched() {
-        return Ok(false);
-    }
-    drop(object_borrowed);
-    let mut object_borrowed = object.borrow_mut();
-    if !object_borrowed.properties().has_live_slot(slot.index) {
-        return Ok(false);
-    }
-    object_borrowed
-        .properties_mut()
-        .set_slot_value(slot.index, value.clone());
-    Ok(true)
-}
-
 fn set_by_name(
     value: RegisterOperand,
     value_object: &JsValue,
     receiver: &JsValue,
     index: IndexOperand,
+    fb_slot: IndexOperand,
     context: &mut Context,
 ) -> JsResult<()> {
     let value = context.vm.get_register(value.into());
+    let slot_idx = u32::from(fb_slot);
+    let same_obj = value_object
+        .as_object()
+        .zip(receiver.as_object())
+        .is_some_and(|(a, b)| JsObject::equals(&a, &b));
+
+    if same_obj && let Some(fb) = context.vm.frame().feedback.get() {
+        let state = FeedbackVector::ic_state(fb, slot_idx);
+        if state == FeedbackIcState::Megamorphic {
+            let name = context.vm.frame().code_block().ic[usize::from(index)].clone();
+            if try_megamorphic_set(value_object, &name, &value, context) {
+                return Ok(());
+            }
+        } else if state != FeedbackIcState::Uninitialized
+            && run_ic_chain_set(fb, slot_idx, value_object, None, &value, context)?
+        {
+            return Ok(());
+        }
+    }
 
     if value_object.is_null_or_undefined() {
-        let name = context.vm.frame().code_block().ic[usize::from(index)]
-            .name
-            .clone();
+        let name = context.vm.frame().code_block().ic[usize::from(index)].clone();
         return Err(nullish_base_error(value_object, Some(&name.into()), true));
     }
     let object = value_object.to_object(context)?;
 
-    if cached_set(index, &object, receiver, &value, context)? {
-        return Ok(());
-    }
-
     let ic_idx = usize::from(index);
-    // `[[Set]]` inserts on the receiver, so the shortcuts only apply when the receiver is the
-    // object being written through.
     let is_receiver = receiver
         .as_object()
-        .is_some_and(|receiver| JsObject::equals(&object, &receiver));
-    if is_receiver
-        && context.vm.frame().code_block().ic[ic_idx]
-            .adds
-            .add(&object, &value, &mut context.heap)
-    {
-        return Ok(());
-    }
-    let name: PropertyKey = context.vm.frame().code_block().ic[ic_idx]
-        .name
-        .clone()
-        .into();
+        .is_some_and(|recv| JsObject::equals(&object, &recv));
+    let name_str = context.vm.frame().code_block().ic[ic_idx].clone();
+    let name: PropertyKey = name_str.clone().into();
     if is_receiver
         && let Some(from) = set_new_own_property(&object, &name, value.clone(), &mut context.heap)
     {
-        if let Some(entry) = AddCache::prepare_record(&from, &name, &object, &mut context.heap) {
-            context.vm.frame().code_block().ic[ic_idx]
-                .adds
-                .push_entry(entry);
+        if name_str != js_str!("length")
+            && let Some(fb) = context.vm.frame().feedback.get()
+        {
+            attach_add_named(fb, slot_idx, &from, &name, &object, context);
         }
         return Ok(());
     }
 
-    let context = &mut InternalMethodPropertyContext::new(context);
-    let succeeded = object.__set__(name.clone(), value.clone(), receiver.clone(), context)?;
-    if !succeeded && context.vm.frame().code_block.strict() {
+    let prop_ctx = &mut InternalMethodPropertyContext::new(context);
+    let succeeded = object.__set__(name.clone(), value, receiver.clone(), prop_ctx)?;
+    if !succeeded && prop_ctx.vm.frame().code_block.strict() {
         return Err(crate::object::operations::set_property_error(&object, &name, receiver).into());
     }
 
-    // Cache the property. A set of `length` is never cached: on an array it has to run
-    // ArraySetLength (convert, validate, truncate), not overwrite the slot, and an
-    // ordinary object can share an array's shape, so the shape alone can't tell them apart.
-    let slot = *context.slot();
+    let prop_slot = *prop_ctx.slot();
     if succeeded
-        && slot.is_cacheable()
-        && !matches!(&name, PropertyKey::String(s) if *s == js_str!("length"))
+        && same_obj
+        && prop_slot.is_cacheable()
+        && name_str != js_str!("length")
+        && let Some(fb) = prop_ctx.vm.frame().feedback.get()
     {
-        InlineCache::record_in_frame(ic_idx, &object, slot, true, context);
+        attach_set_named(fb, slot_idx, &name_str, &object, prop_slot, prop_ctx);
     }
 
     Ok(())
 }
 
-/// `SetPropertyByName` implements the Opcode Operation for `Opcode::SetPropertyByName`
-///
-/// Operation:
-///  - Sets a property by name of an object.
+/// `SetPropertyByName` implements the Opcode Operation for `Opcode::SetPropertyByName`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SetPropertyByName;
 
 impl SetPropertyByName {
     #[inline(always)]
     pub(crate) fn operation(
-        (value, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
+        (value, object, index, slot): (
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+            IndexOperand,
+        ),
         context: &mut Context,
     ) -> JsResult<()> {
         let object = context.vm.get_register(object.into());
-        set_by_name(value, &object, &object, index, context)
+        set_by_name(value, &object, &object, index, slot, context)
     }
 }
 
@@ -203,27 +170,25 @@ impl Operation for SetPropertyByNameWithThis {
     const COST: u8 = 4;
 }
 
-/// `SetPropertyByNameWithThis` implements the Opcode Operation for `Opcode::SetPropertyByNameWithThis`
-///
-/// Operation:
-///  - Sets a property by name of an object.
+/// `SetPropertyByNameWithThis` implements the Opcode Operation for `Opcode::SetPropertyByNameWithThis`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SetPropertyByNameWithThis;
 
 impl SetPropertyByNameWithThis {
     #[inline(always)]
     pub(crate) fn operation(
-        (value, receiver, object, index): (
+        (value, receiver, object, index, slot): (
             RegisterOperand,
             RegisterOperand,
             RegisterOperand,
+            IndexOperand,
             IndexOperand,
         ),
         context: &mut Context,
     ) -> JsResult<()> {
         let value_object = context.vm.get_register(object.into());
         let receiver = context.vm.get_register(receiver.into());
-        set_by_name(value, &value_object, &receiver, index, context)
+        set_by_name(value, &value_object, &receiver, index, slot, context)
     }
 }
 
@@ -233,80 +198,102 @@ impl Operation for SetPropertyByName {
     const COST: u8 = 4;
 }
 
-/// `SetPropertyByValue` implements the Opcode Operation for `Opcode::SetPropertyByValue`
-///
-/// Operation:
-///  - Sets a property by value of an object.
+/// `SetPropertyByValue` implements the Opcode Operation for `Opcode::SetPropertyByValue`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SetPropertyByValue;
 
 impl SetPropertyByValue {
     #[inline(always)]
     pub(crate) fn operation(
-        (value, key, receiver, object): (
+        (value, key, receiver, object, fb_slot): (
             RegisterOperand,
             RegisterOperand,
             RegisterOperand,
             RegisterOperand,
+            IndexOperand,
         ),
         context: &mut Context,
     ) -> JsResult<()> {
         let value = context.vm.get_register(value.into());
-        let key = context.vm.get_register(key.into());
+        let key_val = context.vm.get_register(key.into());
         let receiver = context.vm.get_register(receiver.into());
-        let object = context.vm.get_register(object.into());
-        if object.is_null_or_undefined() {
-            return Err(nullish_base_error(&object, Some(&key), true));
+        let object_val = context.vm.get_register(object.into());
+        let slot_idx = u32::from(fb_slot);
+        let same_obj = object_val
+            .as_object()
+            .zip(receiver.as_object())
+            .is_some_and(|(a, b)| JsObject::equals(&a, &b));
+
+        if same_obj
+            && key_val.as_i32().is_some_and(|i| i >= 0)
+            && let Some(fb) = context.vm.frame().feedback.get()
+            && FeedbackVector::ic_state(fb, slot_idx) != FeedbackIcState::Uninitialized
+            && run_ic_chain_set(fb, slot_idx, &object_val, Some(&key_val), &value, context)?
+        {
+            return Ok(());
         }
-        let object = object.to_object(context)?;
 
-        let key = key.to_property_key(context)?;
+        if object_val.is_null_or_undefined() {
+            return Err(nullish_base_error(&object_val, Some(&key_val), true));
+        }
+        let object = object_val.to_object(context)?;
+        let key_prop = key_val.to_property_key(context)?;
 
-        // Fast Path: both shortcuts store on `object`, which is where `[[Set]]` stores only when
-        // the receiver is that object; `super[key] = value` has the prototype as `object`.
         'fast_path: {
-            if let PropertyKey::Index(index) = &key
+            if let PropertyKey::Index(index) = &key_prop
                 && receiver
                     .as_object()
-                    .is_some_and(|receiver| JsObject::equals(&object, &receiver))
+                    .is_some_and(|recv| JsObject::equals(&object, &recv))
             {
                 if object.is_array() && !object.is_prototype_or_watched() {
-                    let mut object_borrowed = object.borrow_mut();
-
-                    // Cannot modify if not extensible.
-                    if !object_borrowed.extensible() {
-                        break 'fast_path;
-                    }
-
-                    if object_borrowed.properties_mut().set_dense_existing_in(
-                        index.get(),
-                        &value,
-                        &mut context.heap,
-                    ) {
+                    let stored = {
+                        let mut object_borrowed = object.borrow_mut();
+                        if !object_borrowed.extensible() {
+                            break 'fast_path;
+                        }
+                        object_borrowed.properties_mut().set_dense_existing_in(
+                            index.get(),
+                            &value,
+                            &mut context.heap,
+                        )
+                    };
+                    if stored {
+                        if same_obj
+                            && key_val.as_i32().is_some_and(|i| i >= 0)
+                            && let Some(fb) = context.vm.frame().feedback.get()
+                        {
+                            attach_set_keyed(fb, slot_idx, true, false, context);
+                        }
                         return Ok(());
                     }
                 }
 
-                // The typed array shortcut also refuses a conversion that could run user code.
                 if let Some(result) =
                     typed_array_element_set_shortcut(&object, index.get(), &value, context)
                 {
+                    if result.is_ok()
+                        && same_obj
+                        && key_val.as_i32().is_some_and(|i| i >= 0)
+                        && let Some(fb) = context.vm.frame().feedback.get()
+                    {
+                        attach_set_keyed(fb, slot_idx, false, true, context);
+                    }
                     return result;
                 }
             }
         }
 
-        // Slow path:
         let succeeded = object.__set__(
-            key.clone(),
-            value.clone(),
+            key_prop.clone(),
+            value,
             receiver.clone(),
             &mut context.into(),
         )?;
         if !succeeded && context.vm.frame().code_block.strict() {
-            return Err(
-                crate::object::operations::set_property_error(&object, &key, &receiver).into(),
-            );
+            return Err(crate::object::operations::set_property_error(
+                &object, &key_prop, &receiver,
+            )
+            .into());
         }
 
         Ok(())
