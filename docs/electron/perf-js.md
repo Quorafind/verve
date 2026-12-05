@@ -761,3 +761,50 @@ Key takeaways vs pre-v2 Boa (P60 / P76 / P84 / J0-1) and Node v22.21.1 (V8):
 - **10 of 14 P60 throughput tests now land within 3.1×–10× of V8**: `sort` (**3.1×**, 518.6 ms vs P76 2,238.8 ms = **4.3× faster**), `fib` (**3.2×**, 17.6 ms vs P84 216.1 ms = **12.3× faster**), `concat` (**5.1×**, 3.6 ms), `mapset` (**6.3×**, 34.4 ms), `json` (**6.9×**, 1,111.0 ms), `typed` (**7.8×**, 35.3 ms vs P76 211.0 ms = **6.0× faster**, **98.8× faster** than P60 baseline 3,487.4 ms), `template` (**8.0×**, 0.8 ms), `regex` (**8.1×**, 13.7 ms vs P76 22.4 ms = **1.64× faster**, **35.7× faster** than P60 baseline), `splitjoin` (**8.7×**, 22.5 ms), and `closure` (**10×**, 183.8 ms vs P84 442.7 ms = **2.4× faster**).
 - On Classic, `navierstokes` reaches **69.4 ms** (**17× of V8**, **1.37× faster** than pre-v2 J0-1 Cranelift JIT `95.4 ms`, **8.0× faster** than T0 interpreter `552.4 ms`) via T2 OSR nested 2D grid loops; `splay` reaches **156.9 ms** (**19× of V8**, slightly ahead of pre-v2 J0-1 `162.4 ms`).
 - Remaining gap to V8 is concentrated in allocation-heavy and polymorphic OOP workloads (`oo` 376×, `richards` 246×, `deltablue` 257×, `raytrace` 196×, `alloc` 51×, `tokenize` 71×), where functions stay on T1 due to uninlined `CallJs`/polymorphic ICs, object/class `ConstructReg` allocation still calling into Rust, and per-token `RegExp.prototype.exec` wrapper allocation.
+
+### JIT v2 Optimization Pass (O1–O4): polymorphic T2, nursery SRA, typed-array & RegExp fast paths, multi-OSR
+
+Full end-to-end release benchmark pass on branch `jit-v2/main` (`6d4c63c84`, covering O1 `fd368018d`, O2 `96223e7b7`, O3 `f103487f2`, O4 `bf5722070`, and multi-OSR / OSR entry unboxing `5242417f5` + `6d4c63c84`). Highlights:
+- **O1**: dense `memmove` `Array.prototype.shift` on `Holey*` arrays, `RegExp` match object template, capped `NeedsFeedback` retries, T1 leaf `ProtoLoad`.
+- **O2**: generic T2 `Op::CallJs` with GC safepoint trampoline and Moving-GC `user_stack_maps`, zero-`CallFrame` T2-to-T2 direct calls, 2–4 shape polymorphic ICs, `Op::ToBool`, cold-block soft deopt, single-hop closure environment inlining.
+- **O3**: T2 nursery TLAB inline object allocation, escape analysis + scalar replacement (SRA) with 128-bit reverse register liveness, ordinary & base-class constructor inlining, inline object-literal allocation, Moving-GC-safe `VirtualObject` deopt materialization, `DirectShadowGuard`, `OptCode::has_alloc`.
+- **O4 + multi-OSR**: single-op `Op::LoadTypedLength`, real `JS_STRING_LEN_OFFSET` (40) `MonoIc::StringLength`, MIR trivial-phi elimination (`dce_init`), connected-component nested-loop & OSR-entry `LoadFrameReg` unboxing (`Int32`/`Float64`), LICM preheader `FrameState` synthesis, `LoadTypedRaw`/`StoreTypedRaw` forwarding, `GetPropertyByValuePush` + float-operand bitwise T2 lowering, `boa_regex` thread-local backtrack stack reuse, `JsString::slice_unchecked` zero-alloc ASCII static fast path, dictionary-mode `RegExp.prototype` T2 dispatch & zero-clone `try_direct_regexp_exec`, plus GC-rooted per-function multi-loop OSR chains (`OptCode::next_osr` + `CodeCell::osr_code`).
+
+Build & conditions: `cargo build --release --bin verve --no-default-features --features wasm,jit` (**26,581,504 bytes**, +193,536 bytes / +0.73 % vs initial JIT v2 `26,387,968 bytes`, still **−256,512 bytes / −0.96 %** smaller than pre-v2 P84 `26,838,016 bytes`), `--no-code-cache`, `--runs 5`, median (best) ms, against Node v22.21.1. Machine CPU load (`Get-Counter '\Processor(_Total)\% Processor Time'`, five 1 s samples): 4.3–7.9 % before (median 4.4 %), 47.8–77.2 % after (median 61.5 %; background spike after the run ended, while Classic and P60 medians sit within 1–2 % of best).
+
+Classic suite (`run.sh --classic --runs 5`):
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.4 (10.2) | 379.0 (371.7) | 7159.3 (5707.1) | 36× | 688× |
+| `deltablue` | 6.0 (5.7) | 584.2 (574.0) | 2684.6 (2055.1) | 97× | 447× |
+| `raytrace` | 5.7 (5.6) | 361.7 (354.1) | 1683.4 (1613.2) | 63× | 295× |
+| `navierstokes` | 3.6 (3.6) | 12.2 (11.5) | 530.8 (526.4) | 3.4× | 147× |
+| `splay` | 7.3 (6.9) | 121.8 (119.9) | 181.9 (176.6) | 17× | 25× |
+
+P60 throughput suite (`run.sh --runs 5`):
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `fib` | 5.3 (5.3) | 16.7 (16.6) | 611.6 (607.0) | 3.2× | 115× |
+| `alloc` | 9.4 (9.1) | 294.1 (290.1) | 321.8 (318.4) | 31× | 34× |
+| `concat` | 0.7 (0.7) | 3.5 (3.4) | 4.2 (4.2) | 5.0× | 6.0× |
+| `splitjoin` | 2.8 (2.7) | 16.6 (16.2) | 18.0 (17.1) | 5.9× | 6.4× |
+| `regex` | 1.8 (1.7) | 11.0 (10.9) | 11.2 (11.0) | 6.1× | 6.2× |
+| `json` | 149.0 (148.6) | 1063.3 (1048.1) | 1033.4 (1029.7) | 7.1× | 6.9× |
+| `sort` | 165.5 (161.7) | 535.3 (525.6) | 4534.0 (4234.7) | 3.2× | 27× |
+| `mapset` | 3.8 (3.6) | 31.0 (30.9) | 33.8 (33.0) | 8.2× | 8.9× |
+| `oo` | 2.9 (2.8) | 45.9 (44.7) | 1099.5 (1097.3) | 16× | 379× |
+| `typed` | 4.0 (4.0) | 6.8 (6.7) | 2618.5 (2450.4) | 1.7× | 655× |
+| `vdom` | 3.8 (3.6) | 77.7 (77.7) | 81.6 (81.4) | 20× | 21× |
+| `tokenize` | 2.5 (2.4) | 38.9 (38.4) | 107.4 (106.3) | 16× | 43× |
+| `template` | 0.1 (0.1) | 0.8 (0.8) | 0.8 (0.8) | 8.0× | 8.0× |
+| `closure` | 18.1 (17.4) | 178.1 (176.1) | 626.1 (624.3) | 9.8× | 35× |
+
+Scaling probes (`run.sh --scaling --runs 5`, 44 probes): **42 / 44 linear** (3.3×–4.6×; `split-char-unicode` now `linear` at `4.3×` interp / `4.7×` JIT; `exec-loop-latin1` / `exec-loop-unicode` accelerated to `2.0 ms` / `2.1 ms` JIT vs `4.6 ms` interp); **1 / 44 suspicious** (`replaceAll-regex-unicode`, `0.2 -> 0.9 ms` interp `4.5×` linear / `0.2 -> 1.1 ms` JIT `5.5×` at the 0.2 ms timing floor); **1 / 44 super-linear** (`array-shift`, `n = 50000`, `54.0 ms` JIT / `62.0 ms` interp — **530× faster** than initial JIT v2 `28,608.4 ms` and within **1.31×** of Node v22.21.1 `41.3 -> 848.7 ms` at the same `21×` quadratic ratio of repeated `memmove` shifts).
+
+Key takeaways vs initial JIT v2 (J0–J8), pre-v2 Boa (J0-1 / P84), and Node v22.21.1 (V8):
+- **All 5 Classic programs now beat pre-v2 Cranelift JIT by 1.33×–7.82×** and drop 1.29×–6.48× vs initial JIT v2: `navierstokes` **12.2 ms** (**3.4× of V8**, **5.69× faster** than initial JIT v2 `69.4 ms`, **7.82× faster** than pre-v2 `95.4 ms`), `richards` **379.0 ms** (**36× of V8**, **6.48× faster** than `2,456.9 ms`), `raytrace` **361.7 ms** (**63× of V8**, **3.15× faster** than `1,139.1 ms`), `deltablue` **584.2 ms** (**97× of V8**, **2.55× faster** than `1,491.2 ms`), `splay` **121.8 ms** (**17× of V8**, **1.29× faster** than `156.9 ms`).
+- **Every single P60 benchmark now lands within 1.7×–31× of V8** (down from 3.1×–376×): `typed` reaches **6.8 ms** (**1.7× of V8**, **5.19× faster** than `35.3 ms`, **513× faster** than P60 baseline `3,487.4 ms`), `oo` plunges from `1,091.7 ms` to **45.9 ms** (**23.8× faster**, 16× of V8), `tokenize` drops from `178.2 ms` to **38.9 ms** (**4.58× faster**, 16× of V8), `alloc` drops from `450.1 ms` to **294.1 ms** (**1.53× faster**), `splitjoin` drops to **16.6 ms** (**1.36× faster**, 5.9× of V8), and `regex` drops to **11.0 ms** (**1.25× faster**, 6.1× of V8).
+- **10 of 14 P60 tests sit within 1.7×–9.8× of V8**, and **12 of 14 within 1.7×–16×** (`typed` 1.7×, `fib` 3.2×, `sort` 3.2×, `concat` 5.0×, `splitjoin` 5.9×, `regex` 6.1×, `json` 7.1×, `template` 8.0×, `mapset` 8.2×, `closure` 9.8×, `oo` 16×, `tokenize` 16×).
+- Remaining headroom to V8 is now focused in allocation-intensive non-escaping object/array workloads (`alloc` 31×, `vdom` 20×, `splay` 17×) and deeper cross-call polymorphic inlining / devirtualization (`deltablue` 97×, `raytrace` 63×, `richards` 36×).
