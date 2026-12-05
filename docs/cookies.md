@@ -1,6 +1,6 @@
 # Cookies on a page's requests, and the headers a page may not set
 
-Status: 2026-12-06. Step 1 done; the steps below are in order of work. Follows `docs/cors.md`.
+Status: 2026-12-06. Steps 1 and 2 done. Follows `docs/cors.md`.
 
 ## Where we are
 
@@ -65,6 +65,20 @@ The WPT checkout now has `cookies/resources`, which tests in our sets call. The 
 2336 to 2348 of 4086, the loads set 2267 to 2273 of 3452 (`script-crossorigin-network` passes);
 frames, messages and framing are level. The module `credentials` tests still fail on their
 descendant modules, which a frame's `load` does not wait for (`docs/cors.md`).
+
+## Where step 2 left it
+
+`Headers` carry a `Guard` (`src/fetch/guard.rs`): a `Request` or `Response` made in a web page's
+realm (`Runtime::set_web_page`, set by verve-dom's install) takes its init's headers through
+it, a fetched response's are `Immutable`. The DOM's loads call `fetch` inside
+`browser_net::as_host`, where nothing is guarded. `XMLHttpRequest.withCredentials` throws
+`InvalidStateError` once the request is sent. The cors set went 2348 to 2554 of 4086
+(`request-forbidden-headers` 96 of 96, `request-headers` 61 of 61); the others are level.
+
+Left for later: workers' realms are not marked as pages; `Headers`' own WebIDL (`new
+Headers(null)`, a custom iterator, enumerable methods, iteration while `Set-Cookie` changes), 9
+subtests of `headers-basic`; XHR's own forbidden-name check (`setRequestHeader` silently drops
+`X-HTTP-Method-Override: TRACE`, but the combined value of two calls is checked only by fetch).
 
 ## Order of work
 

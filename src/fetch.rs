@@ -28,7 +28,9 @@ use crate::streams::{
     web_class, when,
 };
 
+mod guard;
 mod wire;
+use guard::Guard;
 
 pub(crate) use wire::{
     Fetched, FetchedBody, Outgoing, OutgoingBody, fetched_response, outgoing, read_stream,
@@ -122,14 +124,14 @@ fn make_classes(context: &mut Context) -> JsResult<Classes> {
 
 // ─── Headers ────────────────────────────────────────────────────────────────────────────────
 
-/// A header list: names in lower case, in the order they were added; `immutable` for a
-/// `Response.error()`'s or `Response.redirect()`'s.
+/// A header list: names in lower case, in the order they were added, and what may change it
+/// ([`Guard`]).
 #[derive(Trace, JsData)]
 struct Headers {
     #[boa_heap(ignore)]
     list: Vec<(String, String)>,
     #[boa_heap(ignore)]
-    immutable: bool,
+    guard: Guard,
 }
 
 fn headers_of(value: &JsValue) -> JsResult<JsObject> {
@@ -171,13 +173,6 @@ fn header_value(value: &JsValue, context: &mut Context) -> JsResult<String> {
 
 fn with_headers<R>(headers: &JsObject, f: impl FnOnce(&mut Headers) -> R) -> R {
     f(&mut headers.downcast_mut::<Headers>().expect("a Headers"))
-}
-
-fn check_mutable(headers: &JsObject) -> JsResult<()> {
-    if with_headers(headers, |h| h.immutable) {
-        return Err(type_error("These headers are immutable"));
-    }
-    Ok(())
 }
 
 /// The value of `name`: its values joined by `, `, or `None`.
@@ -272,10 +267,10 @@ fn fill_headers(init: &JsValue, context: &mut Context) -> JsResult<Vec<(String, 
 fn new_headers(
     context: &mut Context,
     list: Vec<(String, String)>,
-    immutable: bool,
+    guard: Guard,
 ) -> JsResult<JsObject> {
     let proto = classes(context)?.headers_proto.to_js_object();
-    let data = Headers { list, immutable };
+    let data = Headers { list, guard };
     Ok(JsObject::from_proto_and_data_in(
         Some(proto),
         data,
@@ -289,7 +284,7 @@ fn construct_headers(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     let list = fill_headers(&arg(args, 0), context)?;
     let data = Headers {
         list,
-        immutable: false,
+        guard: Guard::None,
     };
     Ok(JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut()).into())
 }
@@ -317,8 +312,9 @@ const HEADERS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             header_name(&arg(args, 0), cx)?,
             header_value(&arg(args, 1), cx)?,
         );
-        check_mutable(&headers)?;
-        with_headers(&headers, |h| h.list.push((name, value)));
+        with_headers(&headers, |h| {
+            guard::append(h.guard, &mut h.list, name, value)
+        })?;
         Ok(JsValue::undefined())
     }),
     ("set", 2, |this, args, cx| {
@@ -327,28 +323,13 @@ const HEADERS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             header_name(&arg(args, 0), cx)?,
             header_value(&arg(args, 1), cx)?,
         );
-        check_mutable(&headers)?;
-        with_headers(&headers, |h| {
-            match h.list.iter().position(|(n, _)| *n == name) {
-                Some(at) => {
-                    h.list[at].1 = value;
-                    let mut index = 0;
-                    h.list.retain(|(n, _)| {
-                        let keep = index <= at || *n != name;
-                        index += 1;
-                        keep
-                    });
-                }
-                None => h.list.push((name, value)),
-            }
-        });
+        with_headers(&headers, |h| guard::set(h.guard, &mut h.list, name, value))?;
         Ok(JsValue::undefined())
     }),
     ("delete", 1, |this, args, cx| {
         let headers = headers_of(this)?;
         let name = header_name(&arg(args, 0), cx)?;
-        check_mutable(&headers)?;
-        with_headers(&headers, |h| h.list.retain(|(n, _)| *n != name));
+        with_headers(&headers, |h| guard::delete(h.guard, &mut h.list, &name))?;
         Ok(JsValue::undefined())
     }),
     ("get", 1, |this, args, cx| {
@@ -879,7 +860,8 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     {
         headers.push(("content-type".into(), kind));
     }
-    let headers = new_headers(context, headers, false)?;
+    let guard = Guard::of_request(&fields.mode, context);
+    let headers = new_headers(context, guard::filled(guard, headers), guard)?;
     let data = Request {
         body,
         used: false,
@@ -979,12 +961,13 @@ const REQUEST_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("clone", 0, |this, _, cx| {
         let request = request_of(this)?;
         let body = clone_body(cx, &request)?;
-        let (headers, signal, fields) = {
+        let (headers, guard, signal, fields) = {
             let r = request.downcast_ref::<Request>().expect("a Request");
             let list = headers_list(&r.headers.to_js_object());
-            (list, r.signal.clone(), r.fields.clone())
+            let guard = with_headers(&r.headers.to_js_object(), |h| h.guard);
+            (list, guard, r.signal.clone(), r.fields.clone())
         };
-        let headers = new_headers(cx, headers, false)?;
+        let headers = new_headers(cx, headers, guard)?;
         let proto = request
             .prototype()
             .unwrap_or(classes(cx)?.request_proto.to_js_object());
@@ -1076,7 +1059,8 @@ fn make_response(
     {
         headers.push(("content-type".into(), kind));
     }
-    let headers = new_headers(context, headers, false)?;
+    let guard = Guard::of_response(context);
+    let headers = new_headers(context, guard::filled(guard, headers), guard)?;
     let data = Response {
         body,
         used: false,
@@ -1154,9 +1138,9 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("clone", 0, |this, _, cx| {
         let response = response_of(this)?;
         let body = clone_body(cx, &response)?;
-        let (headers, status, status_text, kind, url, redirected, immutable) = {
+        let (headers, status, status_text, kind, url, redirected, guard) = {
             let r = response.downcast_ref::<Response>().expect("a Response");
-            let immutable = with_headers(&r.headers.to_js_object(), |h| h.immutable);
+            let guard = with_headers(&r.headers.to_js_object(), |h| h.guard);
             (
                 headers_list(&r.headers.to_js_object()),
                 r.status,
@@ -1164,10 +1148,10 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
                 r.kind,
                 r.url.clone(),
                 r.redirected,
-                immutable,
+                guard,
             )
         };
-        let headers = new_headers(cx, headers, immutable)?;
+        let headers = new_headers(cx, headers, guard)?;
         let proto = response
             .prototype()
             .unwrap_or(classes(cx)?.response_proto.to_js_object());
@@ -1194,7 +1178,7 @@ const RESPONSE_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
 const RESPONSE_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("error", 0, |_, _, cx| {
         let proto = classes(cx)?.response_proto.to_js_object();
-        let headers = new_headers(cx, Vec::new(), true)?;
+        let headers = new_headers(cx, Vec::new(), Guard::Immutable)?;
         let data = Response {
             body: Body::Empty,
             used: false,
@@ -1222,7 +1206,7 @@ const RESPONSE_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             )));
         }
         let proto = classes(cx)?.response_proto.to_js_object();
-        let headers = new_headers(cx, vec![("location".into(), href)], true)?;
+        let headers = new_headers(cx, vec![("location".into(), href)], Guard::Immutable)?;
         let data = Response {
             body: Body::Empty,
             used: false,

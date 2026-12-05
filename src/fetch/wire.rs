@@ -91,7 +91,7 @@ pub(crate) enum FetchedBody {
 
 pub(crate) fn fetched_response(fetched: Fetched, cx: &mut Context) -> JsResult<JsObject> {
     let proto = classes(cx)?.response_proto.to_js_object();
-    let headers = new_headers(cx, fetched.headers, true)?;
+    let headers = new_headers(cx, fetched.headers, super::Guard::Immutable)?;
     let data = Response {
         body: match fetched.body {
             None => Body::Empty,

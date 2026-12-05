@@ -49,12 +49,11 @@ fn construct(new_target: &JsValue, _: &[JsValue], context: &mut Context) -> JsRe
     set(&hidden, "responseURL", js_text(""), context)?;
     set(&hidden, "responseHeaders", js_text(""), context)?;
     set(&hidden, "aborted", false, context)?;
+    set(&hidden, "withCredentials", false, context)?;
+    // The standard's send() flag: a request is under way.
+    set(&hidden, "sent", false, context)?;
     native::hidden(&object, js_string!("__xhr"), hidden, context)?;
-    for (key, value) in [
-        ("responseType", js_text("")),
-        ("timeout", 0.into()),
-        ("withCredentials", false.into()),
-    ] {
+    for (key, value) in [("responseType", js_text("")), ("timeout", 0.into())] {
         set(&object, key, value, context)?;
     }
     let upload = target.construct(&[], None, context)?;
@@ -85,6 +84,9 @@ fn fire(this: &JsValue, kind: &str, context: &mut Context) -> JsResult<()> {
 fn ready(this: &JsValue, state: u32, context: &mut Context) -> JsResult<()> {
     let hidden = record(this, context)?;
     set(&hidden, "readyState", state, context)?;
+    if state == 4 {
+        set(&hidden, "sent", false, context)?;
+    }
     fire(this, "readystatechange", context)
 }
 
@@ -119,6 +121,25 @@ const XHR_ACCESSORS: &[Accessor] = &[
         "responseURL",
         Some(|this, _, cx| read(this, "responseURL", cx)),
         None,
+    ),
+    (
+        "withCredentials",
+        Some(|this, _, cx| read(this, "withCredentials", cx)),
+        Some(|this, args, cx| {
+            // Only before `send()`: the request in flight was sent as it was.
+            let hidden = record(this, cx)?;
+            let state = hidden.get(js_string!("readyState"), cx)?.to_number(cx)?;
+            if state > 1. || hidden.get(js_string!("sent"), cx)?.to_boolean() {
+                return Err(super::dom_error(
+                    cx,
+                    "Failed to set the 'withCredentials' property on 'XMLHttpRequest': The \
+                     value may only be set if the object's state is UNSENT or OPENED.",
+                    "InvalidStateError",
+                ));
+            }
+            set(&hidden, "withCredentials", arg(args, 0).to_boolean(), cx)?;
+            Ok(JsValue::undefined())
+        }),
     ),
     (
         "responseXML",
@@ -157,6 +178,7 @@ const XHR_METHODS: &[Method] = &[
         set(&hidden, "method", js_text(&method), cx)?;
         set(&hidden, "url", js_text(&resolved), cx)?;
         set(&hidden, "aborted", false, cx)?;
+        set(&hidden, "sent", false, cx)?;
         let headers = native::array(cx, Vec::new());
         set(&hidden, "headers", headers, cx)?;
         ready(this, 1, cx)?;
@@ -184,8 +206,9 @@ const XHR_METHODS: &[Method] = &[
         }
         let init = native::object(cx);
         set(&init, "method", method.clone(), cx)?;
+        set(&hidden, "sent", true, cx)?;
         // A request to another origin sends credentials only when `withCredentials` says so.
-        let credentials = if get(this, "withCredentials", cx)?.to_boolean() {
+        let credentials = if read(this, "withCredentials", cx)?.to_boolean() {
             "include"
         } else {
             "same-origin"
@@ -357,6 +380,7 @@ fn failed(xhr: &JsValue, kind: &str, context: &mut Context) -> JsResult<JsValue>
     let hidden = record(xhr, context)?;
     set(&hidden, "status", 0, context)?;
     set(&hidden, "readyState", 4, context)?;
+    set(&hidden, "sent", false, context)?;
     fire(xhr, "readystatechange", context)?;
     fire(xhr, kind, context)?;
     fire(xhr, "loadend", context)?;

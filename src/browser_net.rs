@@ -461,6 +461,11 @@ pub(crate) struct State {
     pub jar: Option<Rc<dyn CookieJar>>,
     /// The page whose script or document is calling `fetch` now ([`as_page`]).
     page: Option<PageClient>,
+    /// The realm is a web page's: its `Request`s and `Response`s guard their headers
+    /// ([`crate::Runtime::set_web_page`]).
+    web_page: bool,
+    /// The host's own request is being made ([`as_host`]).
+    host: bool,
     inbox: Option<Arc<Inbox>>,
     waiting: HashMap<u64, Waiting>,
     pub custom: HashMap<u64, custom::Custom>,
@@ -505,6 +510,24 @@ pub fn as_page<R>(
     let result = f(cx);
     crate::shared(cx).browser.borrow_mut().page = before;
     result
+}
+
+/// Runs `f`, in which the realm's `fetch` makes the host's own request, a DOM's load: the
+/// `Request` it makes keeps the headers the host set, those a page may not set included (a
+/// media load's `Accept-Encoding: identity`), as the browser's own requests do in Chromium.
+pub fn as_host<R>(cx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
+    let before = std::mem::replace(&mut crate::shared(cx).browser.borrow_mut().host, true);
+    let result = f(cx);
+    crate::shared(cx).browser.borrow_mut().host = before;
+    result
+}
+
+/// Whether a `Request` or `Response` made now guards its headers: in a web page's realm, when
+/// the request is not the host's own.
+pub(crate) fn guards_headers(cx: &Context) -> bool {
+    let shared = crate::shared(cx);
+    let state = shared.browser.borrow();
+    state.web_page && !state.host
 }
 
 /// The page the `fetch` called now is sent for ([`as_page`]). Taken: whatever that `fetch` runs
@@ -582,6 +605,14 @@ impl crate::Runtime {
     /// away. Requests already under way finish as they began.
     pub fn set_browser_net(&mut self, net: Option<Rc<dyn BrowserNet>>) {
         crate::shared(&self.context).browser.borrow_mut().net = net;
+    }
+
+    /// Says whether this realm is a web page's. A page's `Request` drops the headers only the
+    /// browser may set (`Cookie`, `Host`, `Origin`, `Sec-*`...) and its `Response` drops
+    /// `Set-Cookie`, as the Fetch standard's guards have it; Node's realm, like undici, forbids
+    /// nothing, and that is the default. The host's own requests ([`as_host`]) are not guarded.
+    pub fn set_web_page(&mut self, on: bool) {
+        crate::shared(&self.context).browser.borrow_mut().web_page = on;
     }
 
     /// Gives this realm's requests the cookies of `jar`, as [`CookieJar`] describes; `None`
