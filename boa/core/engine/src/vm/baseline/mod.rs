@@ -202,6 +202,11 @@ pub(crate) fn try_enter_t1_at_depth(
 
     let code_cell_ptr = ensure_frame_baseline_code(context, &opts)?;
     let code_root = TempRoot::new(code_cell_ptr);
+    if context.vm.frame().pc > 0
+        && let Some(flow) = crate::vm::opt::try_enter_osr(context)
+    {
+        return Some(flow);
+    }
     if let Some(flow) = crate::vm::opt::try_enter_t2(context, code_root.cell_ptr()) {
         return Some(flow);
     }

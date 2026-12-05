@@ -12,6 +12,8 @@ mod graph;
 #[cfg(target_arch = "x86_64")]
 mod inline;
 #[cfg(target_arch = "x86_64")]
+mod osr;
+#[cfg(target_arch = "x86_64")]
 mod runtime;
 
 use std::ops::ControlFlow;
@@ -45,6 +47,9 @@ const T2_INVOCATION_THRESHOLD: u32 = 20;
 /// Minimum loop/return profiler ticks before compiling T2 in default `TierMode::Tiered`.
 #[cfg(target_arch = "x86_64")]
 const T2_TICK_THRESHOLD: u16 = 8;
+/// Minimum profiler ticks before triggering T2 OSR at a hot loop header.
+#[cfg(target_arch = "x86_64")]
+const T2_OSR_TICK_THRESHOLD: u16 = 4;
 /// Maximum T2 compilation attempts per SFI before permanently sticking to T1.
 #[cfg(target_arch = "x86_64")]
 const MAX_OPT_ATTEMPTS: u16 = 10;
@@ -115,6 +120,70 @@ pub(crate) fn try_enter_t2(
     runtime::execute_opt_frame(context, opt_cell)
 }
 
+/// Attempts to enter compiled T2 OSR machine code at the active frame's current loop header PC.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn try_enter_osr(_context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
+    None
+}
+
+/// Attempts to enter compiled T2 OSR machine code at the active frame's current loop header PC.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_enter_osr(context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
+    let opts = context.vm.jit_options;
+    if !opts.enabled
+        || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
+        || context.vm.baseline.is_unavailable()
+        || context.vm.requests.is_some()
+        || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+    {
+        return None;
+    }
+    #[cfg(feature = "trace")]
+    if context.vm.trace || context.vm.frame().code_block.traceable() {
+        return None;
+    }
+    #[cfg(feature = "fuzz")]
+    {
+        return None;
+    }
+
+    let frame = context.vm.frame();
+    let loop_pc = frame.pc;
+    if loop_pc == 0 || frame.construct() {
+        return None;
+    }
+    let fb_cell = frame.feedback.get()?;
+
+    if let Some(opt_cell) = FeedbackVector::osr_code(fb_cell) {
+        // SAFETY: `opt_cell` is live in `FeedbackVector::osr_code`.
+        let (valid, matches_pc) = unsafe {
+            let opt = OptCode::from_cell(opt_cell);
+            (!opt.is_invalidated(), opt.osr_pc == Some(loop_pc))
+        };
+        if valid && matches_pc {
+            context.vm.baseline.record_entry();
+            return runtime::execute_osr_frame(context, opt_cell);
+        }
+        if !valid {
+            FeedbackVector::set_osr_code(fb_cell, None);
+        }
+    }
+
+    let flags = FeedbackVector::flags(fb_cell);
+    if (flags & (feedback_flags::OSR_FAILED | feedback_flags::NO_SPECULATION)) != 0 {
+        return None;
+    }
+    if opts.tier != TierMode::T2Eager
+        && FeedbackVector::profiler_ticks(fb_cell) < T2_OSR_TICK_THRESHOLD
+    {
+        return None;
+    }
+
+    let opt_cell = compile_and_install_osr(context, fb_cell, loop_pc)?;
+    context.vm.baseline.record_entry();
+    runtime::execute_osr_frame(context, opt_cell)
+}
+
 #[cfg(target_arch = "x86_64")]
 fn should_compile_t2(fb_cell: CellPtr, tier: TierMode) -> bool {
     if tier == TierMode::T2Eager {
@@ -154,14 +223,69 @@ fn compile_and_install_t2(
         return None;
     }
 
-    let Some((opt, const_cells)) = lower_mir_to_opt_code(&mut built, &cb, context) else {
+    let Some((opt, const_cells)) = lower_mir_to_opt_code(&mut built, &cb, context, None) else {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
         return None;
     };
 
+    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, &mut context.heap);
+    FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
+    CodeCell::set_opt_code(base_root.cell_ptr(), Some(opt_ptr));
+    SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
+    context.vm.baseline.record_compiled(start.elapsed());
+    Some(opt_ptr)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn compile_and_install_osr(
+    context: &mut Context,
+    fb_cell: CellPtr,
+    loop_pc: u32,
+) -> Option<CellPtr> {
+    let cb_cell = context.vm.frame().code_block.cell_ptr();
+    let fb_root = TempRoot::new(fb_cell);
+
+    let sfi_cell = CodeBlock::shared_function_info_for_cell(cb_cell, &mut context.heap);
+    let sfi_root = TempRoot::new(sfi_cell);
+
+    let start = Instant::now();
+    let cb = context.vm.frame().code_block.clone();
+    let mut built =
+        match osr::build_osr_mir_from_bytecode(context, &cb, Some(fb_root.cell_ptr()), loop_pc) {
+            Ok(b) => b,
+            Err(graph::BuildFailure::NeedsFeedback) => return None,
+            Err(graph::BuildFailure::Unsupported) => {
+                FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+                return None;
+            }
+        };
+
+    if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        return None;
+    }
+
+    let Some((opt, const_cells)) = lower_mir_to_opt_code(&mut built, &cb, context, Some(loop_pc))
+    else {
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        return None;
+    };
+
+    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, &mut context.heap);
+    FeedbackVector::set_osr_code(fb_root.cell_ptr(), Some(opt_ptr));
+    context.vm.baseline.record_compiled(start.elapsed());
+    Some(opt_ptr)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn alloc_opt_code_in_heap(
+    opt: OptCode,
+    const_cells: Vec<CellPtr>,
+    heap: &mut boa_heap::Heap,
+) -> CellPtr {
     // Root every constant-pool heap cell across `HeapBox::new_in` so moving GC updates them live.
     let const_roots: Vec<TempRoot> = const_cells.into_iter().map(TempRoot::new).collect();
-    let boxed = HeapBox::new_in(opt, &mut context.heap);
+    let boxed = HeapBox::new_in(opt, heap);
     let opt_ptr = boxed.cell_ptr();
     // SAFETY: `opt_ptr` is newly allocated and rooted via `boxed`; every `const_roots[i]` is live.
     unsafe {
@@ -173,11 +297,7 @@ fn compile_and_install_t2(
         }
     }
     boa_heap::mark_dirty_cell(opt_ptr);
-    FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
-    CodeCell::set_opt_code(base_root.cell_ptr(), Some(opt_ptr));
-    SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
-    context.vm.baseline.record_compiled(start.elapsed());
-    Some(opt_ptr)
+    opt_ptr
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -185,6 +305,7 @@ fn lower_mir_to_opt_code(
     built: &mut graph::BuiltMir,
     cb: &CodeBlock,
     context: &Context,
+    osr_pc: Option<u32>,
 ) -> Option<(OptCode, Vec<CellPtr>)> {
     run_default_pipeline(&mut built.func).ok()?;
     let lower_opts = LowerOptions {
@@ -221,7 +342,7 @@ fn lower_mir_to_opt_code(
             uses_env_chain: built.uses_env_chain,
             env_stack_idx: built.env_stack_idx,
             global_env_len: built.global_env_len,
-            osr_pc: None,
+            osr_pc,
             invalidated: Box::new(Cell::new(0)),
             stress_hits: Cell::new(0),
             dependencies: output.compiled.dependencies.into_boxed_slice(),

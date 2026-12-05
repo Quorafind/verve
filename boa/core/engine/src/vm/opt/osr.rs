@@ -1,0 +1,316 @@
+//! T2 On-Stack Replacement (OSR) MIR graph builder for hot loops (JIT v2 J7-3).
+//!
+//! Compiles the loop subgraph reachable from `loop_header_pc` directly into SSA MIR, loading
+//! live interpreter/T1 frame registers via `Op::LoadFrameReg`. Instructions before the loop
+//! header are ignored, and unsupported tail operations after the loop exit gracefully via
+//! `DeoptReason::Unreached` back to T1/T0 with exact register materialization.
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
+use std::collections::{BTreeSet, VecDeque};
+
+use boa_heap::CellPtr;
+use boa_mir::{BlockId, DeoptReason, FuncBuilder, Op, Reg, Repr, Terminator, TypeSet, ValueId};
+use rustc_hash::FxHashMap;
+
+use crate::Context;
+use crate::vm::CodeBlock;
+use crate::vm::opcode::{Bytecode, Instruction};
+
+use super::emit_mem::OptSnapshot;
+use super::graph::{
+    BuildFailure, BuiltMir, DecodedInst, GraphCtx, MAX_T2_ARGS, MAX_T2_BYTECODE_LEN,
+    MAX_T2_REGISTERS, branch_target, is_supported_instr,
+};
+
+/// Stack buffer capacity (`u64` words) passed via `args_ptr` into OSR `T2EntryFn`:
+/// `64` registers + `1` accumulator + `1` `this` + `1` `env` + `14` arguments = `81 <= 96`.
+pub(crate) const OSR_BUF_LEN: usize = 96;
+
+/// Builds a verified OSR MIR [`boa_mir::Func`] entering at `loop_header_pc`.
+pub(crate) fn build_osr_mir_from_bytecode(
+    context: &Context,
+    code: &CodeBlock,
+    fb_cell: Option<CellPtr>,
+    loop_header_pc: u32,
+) -> Result<BuiltMir, BuildFailure> {
+    let bytes = &code.bytecode.bytes;
+    if loop_header_pc == 0
+        || bytes.is_empty()
+        || bytes.len() > MAX_T2_BYTECODE_LEN
+        || code.register_count > MAX_T2_REGISTERS
+        || !code.handlers.is_empty()
+    {
+        return Err(BuildFailure::Unsupported);
+    }
+
+    let (decoded, all_leaders) = decode_all_instructions(bytes);
+    if !all_leaders.contains(&loop_header_pc) {
+        return Err(BuildFailure::Unsupported);
+    }
+    let (reachable, max_backedge_pc, max_arg_count) =
+        collect_osr_region(&decoded, &all_leaders, loop_header_pc)
+            .ok_or(BuildFailure::Unsupported)?;
+
+    let snap = OptSnapshot::capture(context, code, fb_cell);
+    let mut ctx = build_osr_ctx(
+        code.register_count as usize,
+        max_arg_count,
+        snap,
+        &reachable,
+        loop_header_pc,
+    );
+    emit_osr_blocks(
+        &mut ctx,
+        &decoded,
+        &all_leaders,
+        &reachable,
+        max_backedge_pc,
+    )?;
+    Ok(BuiltMir {
+        func: ctx.b.finish(),
+        max_arg_count,
+        uses_this: ctx.uses_this,
+        uses_env_chain: ctx.uses_env_chain,
+        env_stack_idx: ctx.env_stack_idx,
+        global_env_len: ctx.global_env_len,
+        consts: ctx.consts,
+    })
+}
+
+fn decode_all_instructions(bytes: &[u8]) -> (Vec<DecodedInst>, Vec<u32>) {
+    let bc = Bytecode {
+        bytes: bytes.to_vec().into_boxed_slice(),
+    };
+    let mut decoded = Vec::new();
+    let mut leader_set = BTreeSet::new();
+    leader_set.insert(0u32);
+    let mut pc = 0usize;
+    while pc < bytes.len() {
+        let (instr, next) = bc.next_instruction(pc);
+        #[allow(clippy::cast_possible_truncation)]
+        let (pc_u32, next_u32) = (pc as u32, next as u32);
+        if let Some(target) = branch_target(&instr) {
+            leader_set.insert(target);
+            if next < bytes.len() {
+                leader_set.insert(next_u32);
+            }
+        }
+        decoded.push(DecodedInst {
+            pc: pc_u32,
+            next_pc: next_u32,
+            instr,
+        });
+        pc = next;
+    }
+    (decoded, leader_set.into_iter().collect())
+}
+
+fn block_slice<'a>(
+    decoded: &'a [DecodedInst],
+    all_leaders: &[u32],
+    leader_pc: u32,
+) -> (&'a [DecodedInst], Option<u32>) {
+    let pos = all_leaders.binary_search(&leader_pc).unwrap_or(0);
+    let next_leader = all_leaders.get(pos + 1).copied();
+    let start = decoded.partition_point(|d| d.pc < leader_pc);
+    let end = next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
+    (&decoded[start..end], next_leader)
+}
+
+fn collect_osr_region(
+    decoded: &[DecodedInst],
+    all_leaders: &[u32],
+    loop_header_pc: u32,
+) -> Option<(Vec<u32>, u32, u32)> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(loop_header_pc);
+    queue.push_back(loop_header_pc);
+    let mut max_backedge_pc = 0u32;
+    let mut max_args = 0u32;
+
+    while let Some(lpc) = queue.pop_front() {
+        let (insts, next_leader) = block_slice(decoded, all_leaders, lpc);
+        let mut terminated = false;
+        for item in insts {
+            if !is_supported_instr(&item.instr) {
+                terminated = true;
+                break;
+            }
+            if let Instruction::GetArgument { index, .. } = item.instr {
+                let idx = u32::from(index);
+                if idx >= MAX_T2_ARGS {
+                    return None;
+                }
+                max_args = max_args.max(idx + 1);
+            }
+            if let Instruction::JumpLoop { address } = item.instr
+                && u32::from(address) == loop_header_pc
+            {
+                max_backedge_pc = max_backedge_pc.max(item.pc);
+            }
+            if let Some(target) = branch_target(&item.instr) {
+                if visited.insert(target) {
+                    queue.push_back(target);
+                }
+                if !matches!(
+                    item.instr,
+                    Instruction::Jump { .. } | Instruction::JumpLoop { .. }
+                ) && let Some(nl) = next_leader
+                    && visited.insert(nl)
+                {
+                    queue.push_back(nl);
+                }
+                terminated = true;
+                break;
+            }
+            if matches!(item.instr, Instruction::Return) {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated
+            && let Some(nl) = next_leader
+            && visited.insert(nl)
+        {
+            queue.push_back(nl);
+        }
+    }
+
+    if max_backedge_pc < loop_header_pc {
+        return None;
+    }
+    Some((visited.into_iter().collect(), max_backedge_pc, max_args))
+}
+
+fn build_osr_ctx(
+    reg_count: usize,
+    max_arg_count: u32,
+    snap: OptSnapshot,
+    reachable_leaders: &[u32],
+    loop_header_pc: u32,
+) -> GraphCtx {
+    let mut b = FuncBuilder::new();
+    let entry_block = b.entry_block();
+    let mut pc_to_block = FxHashMap::default();
+    let mut block_params = FxHashMap::default();
+    let slot_count = reg_count + 1;
+
+    for &pc in reachable_leaders {
+        let bb = b.create_block();
+        let mut ps = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            ps.push(b.add_block_param(bb, Repr::Tagged, TypeSet::ANY_JS));
+        }
+        pc_to_block.insert(pc, bb);
+        block_params.insert(bb, ps);
+    }
+
+    b.switch_to_block(entry_block);
+    let mut loaded_state = Vec::with_capacity(slot_count);
+    for i in 0..slot_count {
+        #[allow(clippy::cast_possible_truncation)]
+        loaded_state.push(b.emit_val(Op::LoadFrameReg(Reg::new(i as u16)), None));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let this_param = b.emit_val(Op::LoadFrameReg(Reg::new(slot_count as u16)), None);
+    #[allow(clippy::cast_possible_truncation)]
+    let env_param = b.emit_val(Op::LoadFrameReg(Reg::new((slot_count + 1) as u16)), None);
+    let mut params = Vec::with_capacity(max_arg_count as usize);
+    for i in 0..max_arg_count as usize {
+        #[allow(clippy::cast_possible_truncation)]
+        let r = Reg::new((slot_count + 2 + i) as u16);
+        params.push(b.emit_val(Op::LoadFrameReg(r), None));
+    }
+
+    let header_bb = pc_to_block[&loop_header_pc];
+    b.set_osr_entry(header_bb, loop_header_pc);
+    b.terminate(Terminator::Jump {
+        target: header_bb,
+        args: loaded_state.clone(),
+    });
+
+    GraphCtx::from_osr_parts(
+        b,
+        reg_count,
+        max_arg_count,
+        snap,
+        pc_to_block,
+        block_params,
+        loaded_state,
+        params,
+        this_param,
+        env_param,
+    )
+}
+
+fn emit_osr_blocks(
+    ctx: &mut GraphCtx,
+    decoded: &[DecodedInst],
+    all_leaders: &[u32],
+    reachable_leaders: &[u32],
+    max_backedge_pc: u32,
+) -> Result<(), BuildFailure> {
+    for &leader_pc in reachable_leaders {
+        let bb: BlockId = ctx.pc_to_block[&leader_pc];
+        ctx.b.switch_to_block(bb);
+        ctx.state = ctx.block_params[&bb].clone();
+        ctx.state_ty.fill(TypeSet::ANY_JS);
+        ctx.vstack.clear();
+
+        let (insts, next_leader) = block_slice(decoded, all_leaders, leader_pc);
+        let mut terminated = false;
+        for item in insts {
+            if terminated {
+                break;
+            }
+            let in_tail = item.pc > max_backedge_pc;
+            let force_tail_deopt = !is_supported_instr(&item.instr)
+                || (in_tail && matches!(item.instr, Instruction::CallReg { .. }));
+            if force_tail_deopt {
+                if !in_tail {
+                    return Err(BuildFailure::Unsupported);
+                }
+                let fs = ctx.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
+                ctx.b.terminate(Terminator::Deopt {
+                    fs,
+                    reason: DeoptReason::Unreached,
+                });
+                terminated = true;
+                break;
+            }
+            match ctx.emit_instr(&item.instr, item.pc, item.next_pc) {
+                Ok(done) => terminated = done,
+                Err(BuildFailure::Unsupported) if in_tail && ctx.vstack.is_empty() => {
+                    let fs = ctx.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
+                    ctx.b.terminate(Terminator::Deopt {
+                        fs,
+                        reason: DeoptReason::Unreached,
+                    });
+                    terminated = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if !ctx.vstack.is_empty() {
+            return Err(BuildFailure::Unsupported);
+        }
+        if !terminated {
+            if let Some(nl) = next_leader
+                && let Some(&target) = ctx.pc_to_block.get(&nl)
+            {
+                ctx.b.terminate(Terminator::Jump {
+                    target,
+                    args: ctx.state.clone(),
+                });
+            } else {
+                let accum: ValueId = ctx.state[ctx.reg_count];
+                ctx.b.terminate(Terminator::Return(accum));
+            }
+        }
+    }
+    Ok(())
+}

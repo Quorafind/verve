@@ -11,7 +11,7 @@ use boa_jit_abi::{
     HOLE_BITS, JitContext, MAX_T2_SELF_RECURSION, RuntimeFn, Status, feedback_flags,
 };
 use boa_mir::lower::DeoptLayout;
-use boa_mir::{ConstVal, Dependency, FrameState, FsValue, Repr};
+use boa_mir::{ConstVal, DeoptReason, Dependency, FrameState, FsValue, Repr};
 
 use crate::Context;
 use crate::environments::Environment;
@@ -27,6 +27,7 @@ use crate::vm::sfi::SharedFunctionInfo;
 use super::code::OptCode;
 use super::emit_mem::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 use super::graph::MAX_T2_ARGS;
+use super::osr::OSR_BUF_LEN;
 
 /// Maximum number of deoptimization buffer slots supported per exit point.
 const MAX_DEOPT_SLOTS: usize = 128;
@@ -239,7 +240,36 @@ pub(crate) fn execute_opt_frame(
     ) {
         return None;
     }
+    invoke_opt_code(context, &opt_root, &launch, args_buf.as_ptr(), false)
+}
 
+/// Executes the active top JS frame starting from a compiled T2 OSR loop entry.
+pub(crate) fn execute_osr_frame(
+    context: &mut Context,
+    opt_cell: CellPtr,
+) -> Option<ControlFlow<CompletionRecord>> {
+    let opt_root = TempRoot::new(opt_cell);
+    let launch = validate_opt_launch(context, opt_root.cell_ptr())?;
+    let mut osr_buf = [RawValue::UNDEFINED.to_bits(); OSR_BUF_LEN];
+    if !populate_osr_args(
+        context,
+        &mut osr_buf,
+        launch.max_args,
+        launch.uses_this,
+        launch.env_idx,
+    ) {
+        return None;
+    }
+    invoke_opt_code(context, &opt_root, &launch, osr_buf.as_ptr(), true)
+}
+
+fn invoke_opt_code(
+    context: &mut Context,
+    opt_root: &TempRoot,
+    launch: &OptLaunch,
+    args_ptr: *const u64,
+    is_osr: bool,
+) -> Option<ControlFlow<CompletionRecord>> {
     let table = build_runtime_table();
     let mut deopt_buf = [0u64; MAX_DEOPT_SLOTS];
     let mut exec_ctx = T2ExecCtx {
@@ -250,7 +280,7 @@ pub(crate) fn execute_opt_frame(
             const_pool: launch.const_pool_ptr,
             code_invalidated: launch.inv_ptr,
             self_depth: launch.init_self_depth,
-            self_entry: launch.entry_ptr as usize,
+            self_entry: if is_osr { 0 } else { launch.entry_ptr as usize },
             ..JitContext::default()
         },
         context: ptr::from_mut(context),
@@ -259,10 +289,10 @@ pub(crate) fn execute_opt_frame(
 
     let mut out_ret = RawValue::UNDEFINED.to_bits();
     // SAFETY: `launch.entry_ptr` points to verified Cranelift machine code matching `T2EntryFn`;
-    // `exec_ctx`, `args_buf`, and `out_ret` remain live for the duration of the call.
+    // `exec_ctx`, `args_ptr`, and `out_ret` remain live for the duration of the call.
     let status = unsafe {
         let func: T2EntryFn = core::mem::transmute(launch.entry_ptr);
-        func(&raw mut exec_ctx.jcx, args_buf.as_ptr(), &raw mut out_ret)
+        func(&raw mut exec_ctx.jcx, args_ptr, &raw mut out_ret)
     };
 
     match status {
@@ -277,11 +307,66 @@ pub(crate) fn execute_opt_frame(
                 opt_root.cell_ptr(),
                 exec_ctx.last_deopt_id,
                 &deopt_buf,
+                is_osr,
             );
             None
         }
         _ => Some(context.handle_throw()),
     }
+}
+
+fn resolve_env_cell_bits(context: &Context, idx: u32) -> Option<u64> {
+    let env = context.vm.frame().environments.get(idx as usize)?;
+    let Environment::Declarative(decl) = env else {
+        return None;
+    };
+    if decl.poisoned() {
+        return None;
+    }
+    let ctx_cell = decl.context_cell()?;
+    ctx_cell.to_raw_value().map(RawValue::to_bits)
+}
+
+fn populate_osr_args(
+    context: &Context,
+    osr_buf: &mut [u64; OSR_BUF_LEN],
+    max_args: usize,
+    uses_this: bool,
+    env_idx: Option<u32>,
+) -> bool {
+    let frame = context.vm.frame();
+    let reg_count = frame.code_block.register_count as usize;
+    let slot_count = reg_count + 1;
+    let needed = slot_count + 2 + max_args.min(MAX_T2_ARGS as usize);
+    if needed > OSR_BUF_LEN {
+        return false;
+    }
+    let rp = frame.rp as usize;
+    for (i, dst) in osr_buf[..reg_count].iter_mut().enumerate() {
+        *dst = context.vm.stack.get_slot(rp + i).to_bits();
+    }
+    osr_buf[reg_count] = context.vm.get_return_value_raw().to_bits();
+    if uses_this {
+        if !frame.has_this_value_cached() {
+            return false;
+        }
+        osr_buf[slot_count] = context.vm.stack.get_slot(frame.this_index()).to_bits();
+    }
+    if let Some(idx) = env_idx {
+        let Some(bits) = resolve_env_cell_bits(context, idx) else {
+            return false;
+        };
+        osr_buf[slot_count + 1] = bits;
+    }
+    let raw_args = context.vm.stack.get_arguments_raw(frame);
+    let copy_len = raw_args.len().min(max_args.min(MAX_T2_ARGS as usize));
+    for (dst, src) in osr_buf[slot_count + 2..slot_count + 2 + copy_len]
+        .iter_mut()
+        .zip(&raw_args[..copy_len])
+    {
+        *dst = src.to_bits();
+    }
+    true
 }
 
 fn populate_t2_args(
@@ -300,22 +385,10 @@ fn populate_t2_args(
             context.vm.stack.get_slot(frame.this_index()).to_bits();
     }
     if let Some(idx) = env_idx {
-        let Some(env) = frame.environments.get(idx as usize) else {
+        let Some(bits) = resolve_env_cell_bits(context, idx) else {
             return false;
         };
-        let Environment::Declarative(decl) = env else {
-            return false;
-        };
-        if decl.poisoned() {
-            return false;
-        }
-        let Some(ctx_cell) = decl.context_cell() else {
-            return false;
-        };
-        let Some(raw) = ctx_cell.to_raw_value() else {
-            return false;
-        };
-        args_buf[usize::from(ENV_PARAM_IDX)] = raw.to_bits();
+        args_buf[usize::from(ENV_PARAM_IDX)] = bits;
     }
     let raw_args = context.vm.stack.get_arguments_raw(frame);
     let copy_len = raw_args.len().min(max_args.min(MAX_T2_ARGS as usize));
@@ -330,15 +403,19 @@ fn handle_t2_deopt(
     opt_cell: CellPtr,
     deopt_id: u32,
     deopt_buf: &[u64; MAX_DEOPT_SLOTS],
+    is_osr: bool,
 ) {
     // SAFETY: `opt_cell` is rooted by caller's `TempRoot` and no GC runs while reading metadata.
-    let (resume_pc, materialized) = unsafe {
+    let (resume_pc, reason, materialized) = unsafe {
         let opt = OptCode::from_cell(opt_cell);
-        opt.invalidate();
         let layout = &opt.deopt_layouts[deopt_id as usize];
+        let reason = layout.reason;
+        if !(is_osr && reason == DeoptReason::Unreached) {
+            opt.invalidate();
+        }
         let fs = &opt.frame_states[layout.fs.index()];
         let vals = materialize_frame_state(fs, layout, deopt_buf, &opt.const_pool);
-        (fs.bytecode_offset, vals)
+        (fs.bytecode_offset, reason, vals)
     };
 
     let reg_count = context.vm.frame().code_block.register_count as usize;
@@ -352,12 +429,22 @@ fn handle_t2_deopt(
     }
     context.vm.frame_mut().pc = resume_pc;
 
+    if is_osr && reason == DeoptReason::Unreached {
+        return;
+    }
+
     // Clear the invalidated optimized code so T1 collects fresh feedback before re-optimizing,
     // and permanently bail out to T1 if deoptimizations exceed `MAX_DEOPTS_BEFORE_BAIL`.
     if let Some(fb) = context.vm.frame().feedback.get() {
-        FeedbackVector::set_optimized_code(fb, None);
+        if is_osr {
+            FeedbackVector::set_osr_code(fb, None);
+        } else {
+            FeedbackVector::set_optimized_code(fb, None);
+        }
         if let Some(sfi) = context.vm.frame().code_block.sfi.get() {
-            if let Some(base_code) = SharedFunctionInfo::from_cell(sfi).baseline_code_cell() {
+            if !is_osr
+                && let Some(base_code) = SharedFunctionInfo::from_cell(sfi).baseline_code_cell()
+            {
                 CodeCell::set_opt_code(base_code, None);
             }
             if SharedFunctionInfo::increment_deopt_count(sfi) >= MAX_DEOPTS_BEFORE_BAIL {
