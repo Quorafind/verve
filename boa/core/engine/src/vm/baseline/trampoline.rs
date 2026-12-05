@@ -44,6 +44,8 @@ pub(crate) struct T1RuntimeCtx {
     pub(crate) frame_depth: usize,
     /// Target bytecode `pc` populated when returning [`T1Exit::JumpPc`] (`offset 32`).
     pub(crate) jump_pc: u32,
+    /// Non-zero when a custom `loop_iteration_limit` or `BOA_GC_ZEAL` is active (`offset 36`).
+    pub(crate) loop_limit_active: u8,
     /// Optional [`CompletionRecord`] populated when returning [`T1Exit::Break`].
     pub(crate) completion: Option<CompletionRecord>,
 }
@@ -53,6 +55,8 @@ pub(crate) const RCTX_FB_PTR_OFFSET: i32 = offset_of!(T1RuntimeCtx, fb_ptr) as i
 /// Byte offset of `T1RuntimeCtx::js_fp` loaded into `R13` after helpers that may shift `frame.rp`
 /// (such as `RestParameterInit`).
 pub(crate) const RCTX_JS_FP_OFFSET: i32 = offset_of!(T1RuntimeCtx, js_fp) as i32;
+/// Byte offset of `T1RuntimeCtx::loop_limit_active` checked by inline `JumpLoop`.
+pub(crate) const RCTX_LOOP_LIMIT_OFFSET: i32 = offset_of!(T1RuntimeCtx, loop_limit_active) as i32;
 
 const _: () = {
     assert!(offset_of!(T1RuntimeCtx, context) == 0);
@@ -60,6 +64,7 @@ const _: () = {
     assert!(offset_of!(T1RuntimeCtx, js_fp) == 16);
     assert!(offset_of!(T1RuntimeCtx, frame_depth) == 24);
     assert!(offset_of!(T1RuntimeCtx, jump_pc) == 32);
+    assert!(offset_of!(T1RuntimeCtx, loop_limit_active) == 36);
 };
 
 /// Signature of the single generated x86-64 entry trampoline.

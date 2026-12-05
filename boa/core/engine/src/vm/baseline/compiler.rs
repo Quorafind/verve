@@ -1,4 +1,4 @@
-//! Single-pass T1 template baseline compiler (`Bytecode -> x86-64 machine code`) (JIT v2 J6-1).
+//! Single-pass T1 template baseline compiler (`Bytecode -> x86-64 machine code`) (JIT v2 J6-1/J6-2).
 //!
 //! Operates directly on the shared fixed-address `JsStack` register file (`R13 = JS_FP`):
 //! values are never kept live in native registers across bytecode boundaries, so GC scans the
@@ -21,6 +21,7 @@ use crate::vm::CodeBlock;
 use crate::vm::opcode::{Instruction, RegisterOperand};
 
 use super::code_cell::{CodeCell, CodeKind};
+use super::emit_ops::{ArithOp, BitOp, CmpOp};
 use super::runtime::{rt_exec_opcode, rt_move_slot, rt_store_non_rc_slot};
 use super::trampoline::{RCTX_FB_PTR_OFFSET, RCTX_JS_FP_OFFSET, T1_FRAME_BYTES, t1_unwind_spec};
 
@@ -29,7 +30,7 @@ use super::trampoline::{RCTX_FB_PTR_OFFSET, RCTX_JS_FP_OFFSET, T1_FRAME_BYTES, t
 pub(crate) const EXTERNAL_RC_TAG_BASE: i32 = 0x7FFD;
 pub(crate) const EXTERNAL_RC_TAG_SPAN: i32 = 2;
 
-/// Maximum single-function bytecode length compiled by T1 (`u32` displacement safety).
+/// Maximum single-function register count compiled by T1 (`u32` displacement safety).
 const MAX_T1_REGISTERS: u32 = 1 << 20;
 
 /// Errors that reject a function from T1 compilation (falling back to T0).
@@ -68,6 +69,14 @@ pub(crate) fn reg_mem(reg: RegisterOperand) -> Mem {
     Mem::disp(REG_JS_FP, (idx * 8).cast_signed())
 }
 
+/// Out-of-line slow path emitted at the tail of the compiled function.
+struct SlowOpcode {
+    label: Label,
+    pc: u32,
+    next_pc: u32,
+    resume: Label,
+}
+
 /// Compiles `code` in a single pass into an executable [`CodeCell`] allocated on `heap`.
 pub(crate) fn compile_baseline(
     code: &CodeBlock,
@@ -81,10 +90,12 @@ pub(crate) fn compile_baseline(
         return Err(CompileError::TooLarge);
     }
 
-    let mut compiler = BaselineCompiler::new(bytes.len());
+    let has_feedback = !code.feedback_metadata.is_empty();
+    let mut compiler = BaselineCompiler::new(bytes.len(), has_feedback);
     compiler.scan_targets(bytes);
     compiler.emit_prologue();
     compiler.emit_body(bytes)?;
+    compiler.emit_slow_paths()?;
     compiler.emit_epilogue()?;
 
     let (machine_code, pc_map) = compiler.finish()?;
@@ -93,32 +104,49 @@ pub(crate) fn compile_baseline(
     Ok(HeapBox::new_in(cell, heap))
 }
 
-struct BaselineCompiler {
-    masm: X64MacroAssembler,
+pub(crate) struct BaselineCompiler {
+    pub(crate) masm: X64MacroAssembler,
+    pub(crate) has_feedback: bool,
     labels: FxHashMap<u32, Label>,
     pc_map: Vec<(u32, u32)>,
+    slow_paths: Vec<SlowOpcode>,
     epilogue: Label,
 }
 
 type CompiledBody = (Vec<u8>, Box<[(u32, u32)]>);
 
 impl BaselineCompiler {
-    fn new(bytecode_len: usize) -> Self {
+    fn new(bytecode_len: usize, has_feedback: bool) -> Self {
         let mut masm = X64MacroAssembler::new();
         let epilogue = masm.new_label();
         Self {
             masm,
+            has_feedback,
             labels: FxHashMap::default(),
             pc_map: Vec::with_capacity(bytecode_len / 3 + 4),
+            slow_paths: Vec::new(),
             epilogue,
         }
     }
 
-    fn label_for_pc(&mut self, pc: u32) -> Label {
+    pub(crate) fn label_for_pc(&mut self, pc: u32) -> Label {
         *self
             .labels
             .entry(pc)
             .or_insert_with(|| self.masm.new_label())
+    }
+
+    /// Registers an out-of-line slow path invoking `rt_exec_opcode(rctx, pc, next_pc)` and jumping
+    /// back to `resume` on `T1Exit::Continue`.
+    pub(crate) fn push_slow_opcode(&mut self, pc: u32, next_pc: u32, resume: Label) -> Label {
+        let label = self.masm.new_label();
+        self.slow_paths.push(SlowOpcode {
+            label,
+            pc,
+            next_pc,
+            resume,
+        });
+        label
     }
 
     /// Pass 1: discover every internal branch target so forward jumps bind cleanly in Pass 2.
@@ -129,8 +157,20 @@ impl BaselineCompiler {
         let mut pc = 0usize;
         while pc < bytes.len() {
             let (instr, next_pc) = bc.next_instruction(pc);
-            if let Instruction::Jump { address } = instr {
-                let _ = self.label_for_pc(u32::from(address));
+            match instr {
+                Instruction::Jump { address }
+                | Instruction::JumpLoop { address }
+                | Instruction::JumpIfTrue { address, .. }
+                | Instruction::JumpIfFalse { address, .. }
+                | Instruction::JumpIfNotUndefined { address, .. }
+                | Instruction::JumpIfNullOrUndefined { address, .. }
+                | Instruction::JumpIfNotLessThan { address, .. }
+                | Instruction::JumpIfNotLessThanOrEqual { address, .. }
+                | Instruction::JumpIfNotGreaterThan { address, .. }
+                | Instruction::JumpIfNotGreaterThanOrEqual { address, .. } => {
+                    let _ = self.label_for_pc(u32::from(address));
+                }
+                _ => {}
             }
             pc = next_pc;
         }
@@ -202,9 +242,195 @@ impl BaselineCompiler {
             Instruction::StoreDouble { dst, value } => {
                 self.emit_store_imm64(dst, RawValue::from_f64(value).to_bits());
             }
+            Instruction::Add {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_arith(ArithOp::Add, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::Sub {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_arith(ArithOp::Sub, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::Mul {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_arith(ArithOp::Mul, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::Div {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_arith(ArithOp::Div, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::Mod {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_arith(ArithOp::Mod, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::BitAnd {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_bitwise(BitOp::And, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::BitOr {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_bitwise(BitOp::Or, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::BitXor {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_bitwise(BitOp::Xor, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::ShiftLeft {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_bitwise(BitOp::Shl, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::ShiftRight {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_bitwise(BitOp::Sar, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::UnsignedShiftRight {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_binary_bitwise(BitOp::Shr, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::Inc { dst, src } => self.emit_inc_dec(true, dst, src, pc, next_pc),
+            Instruction::Dec { dst, src } => self.emit_inc_dec(false, dst, src, pc, next_pc),
+            Instruction::Neg { value } => self.emit_unary_int(0, value, pc, next_pc),
+            Instruction::BitNot { value } => self.emit_unary_int(1, value, pc, next_pc),
+            Instruction::LogicalNot { value } => self.emit_unary_int(2, value, pc, next_pc),
+            Instruction::LessThan {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_compare(CmpOp::Lt, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::LessThanOrEq {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_compare(CmpOp::Le, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::GreaterThan {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_compare(CmpOp::Gt, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::GreaterThanOrEq {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_compare(CmpOp::Ge, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::StrictEq {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_compare(CmpOp::StrictEq, dst, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::StrictNotEq {
+                dst,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_compare(CmpOp::StrictNe, dst, lhs, rhs, slot, pc, next_pc);
+            }
             Instruction::Jump { address } => {
                 let target = self.label_for_pc(u32::from(address));
                 self.masm.jump(target);
+            }
+            Instruction::JumpLoop { address } => self.emit_jump_loop(address, pc, next_pc),
+            Instruction::JumpIfTrue { address, value } => {
+                self.emit_jump_if_truthy(true, address, value, pc, next_pc);
+            }
+            Instruction::JumpIfFalse { address, value } => {
+                self.emit_jump_if_truthy(false, address, value, pc, next_pc);
+            }
+            Instruction::JumpIfNotUndefined { address, value } => {
+                self.emit_jump_if_nullish(true, address, value);
+            }
+            Instruction::JumpIfNullOrUndefined { address, value } => {
+                self.emit_jump_if_nullish(false, address, value);
+            }
+            Instruction::JumpIfNotLessThan {
+                address,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_fused_cmp_jump(CmpOp::Lt, address, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::JumpIfNotLessThanOrEqual {
+                address,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_fused_cmp_jump(CmpOp::Le, address, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::JumpIfNotGreaterThan {
+                address,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_fused_cmp_jump(CmpOp::Gt, address, lhs, rhs, slot, pc, next_pc);
+            }
+            Instruction::JumpIfNotGreaterThanOrEqual {
+                address,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                self.emit_fused_cmp_jump(CmpOp::Ge, address, lhs, rhs, slot, pc, next_pc);
             }
             _ => self.emit_rt_exec_opcode(pc, next_pc),
         }
@@ -268,7 +494,8 @@ impl BaselineCompiler {
     }
 
     /// Calls `rt_exec_opcode(rctx, pc, next_pc) -> T1Exit`.
-    /// On `Continue (0)`, reloads `R14 (FB)` and falls through; otherwise jumps to `epilogue`.
+    /// On `Continue (0)`, reloads `R14 (FB)` and `R13 (JS_FP)` and falls through; otherwise jumps
+    /// to `epilogue`.
     fn emit_rt_exec_opcode(&mut self, pc: u32, next_pc: u32) {
         let epilogue = self.epilogue;
         let asm = self.masm.asm_mut();
@@ -283,10 +510,24 @@ impl BaselineCompiler {
         asm.mov_rm(REG_JS_FP, Mem::disp(REG_RCTX, RCTX_JS_FP_OFFSET));
     }
 
-    fn emit_epilogue(&mut self) -> Result<(), CompileError> {
+    /// Emits all deferred cold slow paths at the end of the function body.
+    fn emit_slow_paths(&mut self) -> Result<(), CompileError> {
+        let fallthrough = self.epilogue;
         self.masm
             .asm_mut()
             .mov32_ri(Gpr::Rax, super::trampoline::T1Exit::FrameExited as u32);
+        self.masm.jump(fallthrough);
+
+        let slow_paths = core::mem::take(&mut self.slow_paths);
+        for slow in slow_paths {
+            self.masm.bind(slow.label)?;
+            self.emit_rt_exec_opcode(slow.pc, slow.next_pc);
+            self.masm.jump(slow.resume);
+        }
+        Ok(())
+    }
+
+    fn emit_epilogue(&mut self) -> Result<(), CompileError> {
         self.masm.bind(self.epilogue)?;
         self.masm.emit_fixed_epilogue(T1_FRAME_BYTES);
         Ok(())
