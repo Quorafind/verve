@@ -50,6 +50,9 @@ impl Dom {
                 self.pinned.remove(&at);
                 self.started.remove(&at);
                 self.parser_made.remove(&at);
+                self.nonces.remove(&at);
+                self.doctype_ids.remove(&at);
+                self.form_links.remove(&at);
                 self.note_slot_input(None);
                 freed.push(at);
             }

@@ -419,9 +419,41 @@ const DOCTYPE_ACCESSORS: &[Accessor] = &[
         }),
         None,
     ),
-    ("publicId", Some(|_, _, _| Ok(js_text(""))), None),
-    ("systemId", Some(|_, _, _| Ok(js_text(""))), None),
+    (
+        "publicId",
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            Ok(js_text(
+                read_dom(cx, |dom| dom.doctype_ids(id).0.to_owned()).as_str(),
+            ))
+        }),
+        None,
+    ),
+    (
+        "systemId",
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            Ok(js_text(
+                read_dom(cx, |dom| dom.doctype_ids(id).1.to_owned()).as_str(),
+            ))
+        }),
+        None,
+    ),
 ];
+
+const PROCESSING_INSTRUCTION_ACCESSORS: &[Accessor] = &[(
+    "target",
+    Some(|this, _, cx| {
+        let id = node_of(this)?;
+        Ok(js_text(&read_dom(cx, |dom| {
+            match dom.get(id).map(|n| &n.kind) {
+                Some(NodeKind::ProcessingInstruction(pi)) => pi.target.to_string(),
+                _ => String::new(),
+            }
+        })))
+    }),
+    None,
+)];
 
 pub(super) fn install_character_data(context: &mut Context) -> JsResult<()> {
     webidl_class(
@@ -485,6 +517,19 @@ pub(super) fn install_character_data(context: &mut Context) -> JsResult<()> {
             parent: Some("CharacterData"),
             methods: &[],
             accessors: &[],
+            statics: &[],
+            global: true,
+        },
+    )?;
+    webidl_class(
+        context,
+        WebIdlClass {
+            name: "ProcessingInstruction",
+            length: 0,
+            construct: illegal_constructor,
+            parent: Some("CharacterData"),
+            methods: &[],
+            accessors: PROCESSING_INSTRUCTION_ACCESSORS,
             statics: &[],
             global: true,
         },

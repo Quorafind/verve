@@ -720,7 +720,7 @@ fn checked(dom: &Dom, id: NodeId, node: &Node, tag: &str) -> bool {
 fn is_empty(dom: &Dom, id: NodeId) -> bool {
     dom.children(id).iter().all(|c| {
         dom.get(*c).is_some_and(|n| match &n.kind {
-            NodeKind::Comment(_) => true,
+            NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => true,
             NodeKind::Text(text) => text.is_empty(),
             _ => false,
         })

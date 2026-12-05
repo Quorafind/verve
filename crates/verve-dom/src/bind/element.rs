@@ -770,7 +770,8 @@ pub fn set_inner_html(context: &mut Context, id: NodeId, markup: &str) {
     with_dom(context, |dom| {
         dom.empty(target);
         let fragment = dom.create_fragment();
-        crate::html::parse_fragment(dom, fragment, target, markup);
+        // A template's markup is read as the inside of the template, into its content.
+        crate::html::parse_fragment(dom, fragment, id, markup);
         dom.append(target, fragment);
     });
 }
@@ -942,12 +943,42 @@ const ELEMENT_METHODS: &[Method] = &[
             place.to_ascii_lowercase().as_str(),
             "beforebegin" | "afterend"
         );
+        let ctx = if outer {
+            // Beside the element is its parent's: no parent, or the document, takes nothing.
+            let parent = read_dom(cx, |dom| {
+                dom.parent(id).filter(|parent| {
+                    !matches!(
+                        dom.get(*parent).map(|n| &n.kind),
+                        Some(crate::dom::NodeKind::Document)
+                    )
+                })
+            });
+            match parent {
+                Some(parent) => parent,
+                _ => {
+                    return Err(dom_error(
+                        cx,
+                        "Failed to execute 'insertAdjacentHTML' on 'Element': The element has no parent.",
+                        "NoModificationAllowedError",
+                    ));
+                }
+            }
+        } else {
+            id
+        };
         let fragment = with_dom(cx, |dom| {
             let fragment = dom.create_fragment();
-            let ctx = if outer {
-                dom.parent(id).unwrap_or(id)
-            } else {
-                id
+            // Markup put beside `<body>` or `<head>`, or in a fragment, reads as in a `<body>`,
+            // not as the start of a page.
+            let ctx = match dom.get(ctx) {
+                Some(node)
+                    if !node.is_element()
+                        || (node.tag() == Some("html")
+                            && node.namespace == crate::dom::Namespace::Html) =>
+                {
+                    dom.create_element("body")
+                }
+                _ => ctx,
             };
             crate::html::parse_fragment(dom, fragment, ctx, &markup);
             fragment
