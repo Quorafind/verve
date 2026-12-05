@@ -4,8 +4,6 @@
 //!  - [ECMAScript reference][spec]
 //!
 //! [spec]: https://tc39.es/ecma262/#sec-array-iterator-objects
-#[cfg(feature = "jit")]
-use crate::builtins::iterable::Declined;
 use crate::{
     Context, JsData, JsResult,
     builtins::{
@@ -104,43 +102,6 @@ impl ArrayIterator {
         let step = Self::advance(&object, context, &mut second)?
             .map(|first| join_step(first, second, context));
         Ok(step_to_result_object(step, context))
-    }
-
-    /// [`advance`](Self::advance) for the common case that needs no JavaScript: a value or entry
-    /// iterator over a plain array, whose `length` is an integer and whose next element is an
-    /// ordinary dense one. [`Declined`], with nothing changed, for any other.
-    #[cfg(feature = "jit")]
-    pub(crate) fn advance_dense(
-        object: &JsObject,
-        second: &mut Option<JsValue>,
-    ) -> Result<Option<JsValue>, Declined> {
-        let mut iterator = object.try_downcast_mut::<Self>().ok_or(Declined)?;
-        let kind = iterator.kind;
-        if matches!(kind, PropertyNameKind::Key) || !iterator.array.is_array() {
-            return Err(Declined);
-        }
-        if iterator.done {
-            return Ok(None);
-        }
-        let index = iterator.next_index;
-        let array = iterator.array.try_borrow().map_err(|_| Declined)?;
-        let length = u64::from(crate::object::cell::cell_array_length(array.cell_ptr()));
-        if index >= length {
-            drop(array);
-            iterator.done = true;
-            return Ok(None);
-        }
-        let value = u32::try_from(index)
-            .ok()
-            .and_then(|index| array.properties().get_dense_property(index))
-            .ok_or(Declined)?;
-        drop(array);
-        iterator.next_index = index + 1;
-        if matches!(kind, PropertyNameKind::KeyAndValue) {
-            *second = Some(value);
-            return Ok(Some(index.into()));
-        }
-        Ok(Some(value))
     }
 
     /// The body of `next` without the result object: the next value, or `None` once the

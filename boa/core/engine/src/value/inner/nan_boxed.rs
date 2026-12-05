@@ -401,25 +401,6 @@ impl NanBoxedValue {
         }
     }
 
-    /// The value's 64 bits, as compiled code sees them.
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub(crate) fn raw_bits(&self) -> u64 {
-        self.value()
-    }
-
-    /// A value from its 64 bits.
-    ///
-    /// # Safety
-    ///
-    /// `bits` must be a value that holds no pointer: a number, a boolean, `null` or
-    /// `undefined`.
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub(crate) const unsafe fn from_raw_bits(bits: u64) -> Self {
-        Self::from_inner_unchecked(bits)
-    }
-
     /// Returns the value contained within this structure as a `u64`.
     #[must_use]
     #[inline(always)]

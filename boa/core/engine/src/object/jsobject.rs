@@ -2,11 +2,6 @@
 //!
 //! The `JsObject` is a garbage collected Object.
 
-#[cfg(feature = "jit")]
-use super::cell::{
-    cell_try_downcast_mut as raw_cell_try_downcast_mut,
-    cell_try_downcast_ref as raw_cell_try_downcast_ref,
-};
 use super::{
     JsPrototype, NativeObject, ObjectGuard, ObjectGuardMut, PrivateName,
     cell::{
@@ -438,22 +433,6 @@ impl JsObject {
     #[track_caller]
     pub fn downcast_mut<T: NativeObject>(&self) -> Option<RefMut<'_, T>> {
         cell_downcast_mut::<T>(self.cell_ptr())
-    }
-
-    /// [`downcast_ref`](Self::downcast_ref), but `None` while the object is mutably borrowed.
-    ///
-    /// For the paths that must not panic and have a slow path to fall back on.
-    #[cfg(feature = "jit")]
-    #[must_use]
-    pub(crate) fn try_downcast_ref<T: NativeObject>(&self) -> Option<Ref<'_, T>> {
-        cell_try_downcast_ref::<T>(self.cell_ptr())
-    }
-
-    /// [`downcast_mut`](Self::downcast_mut), but `None` while the object is borrowed.
-    #[cfg(feature = "jit")]
-    #[must_use]
-    pub(crate) fn try_downcast_mut<T: NativeObject>(&self) -> Option<RefMut<'_, T>> {
-        cell_try_downcast_mut::<T>(self.cell_ptr())
     }
 
     /// Checks if this object is an instance of a certain `NativeObject`.
@@ -1646,18 +1625,6 @@ pub(crate) fn cell_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Re
 #[track_caller]
 pub(crate) fn cell_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<RefMut<'a, U>> {
     raw_cell_downcast_mut::<U>(cell)
-}
-
-#[cfg(feature = "jit")]
-#[inline]
-pub(crate) fn cell_try_downcast_ref<'a, U: NativeObject>(cell: CellPtr) -> Option<Ref<'a, U>> {
-    raw_cell_try_downcast_ref::<U>(cell)
-}
-
-#[cfg(feature = "jit")]
-#[inline]
-pub(crate) fn cell_try_downcast_mut<'a, U: NativeObject>(cell: CellPtr) -> Option<RefMut<'a, U>> {
-    raw_cell_try_downcast_mut::<U>(cell)
 }
 
 /// Heap-traced wrapper around [`boa_heap::HeapWeakMap`] for `WeakMap` and `WeakSet`.

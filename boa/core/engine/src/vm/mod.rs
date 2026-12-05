@@ -52,12 +52,14 @@ pub(crate) mod options;
 mod runtime_limits;
 
 #[cfg(feature = "jit")]
-pub(crate) mod jit;
+mod jit_compat;
 pub(crate) mod opcode;
 pub(crate) mod sampling;
 pub(crate) mod shadow_stack;
 #[cfg(feature = "jit")]
-pub use jit::{JitOptions, JitStats, JitUnavailable, jit_unavailable, object_layout_checked};
+pub use jit_compat::{
+    JitOptions, JitStats, JitUnavailable, jit_unavailable, object_layout_checked,
+};
 #[cfg(feature = "flowgraph")]
 pub mod flowgraph;
 pub(crate) mod source_info;
@@ -126,9 +128,9 @@ pub struct Vm {
     /// Explicit [`boa_heap`] roots held on the VM stack during incremental J1 migration.
     pub(crate) heap_roots: Vec<boa_heap::CellPtr>,
 
-    /// The JIT's options, statistics, and whether to look for compiled code to run.
+    /// The JIT's runtime options.
     #[cfg(feature = "jit")]
-    pub(crate) jit: jit::JitVm,
+    pub(crate) jit_options: JitOptions,
 
     #[cfg(feature = "trace")]
     pub(crate) trace: bool,
@@ -536,7 +538,7 @@ impl Vm {
             shadow_stack: ShadowStack::default(),
             heap_roots: Vec::new(),
             #[cfg(feature = "jit")]
-            jit: jit::JitVm::new(),
+            jit_options: JitOptions::from_env(),
             #[cfg(feature = "trace")]
             trace: false,
             #[cfg(feature = "trace")]
@@ -747,12 +749,6 @@ impl Vm {
         self.shadow_stack.push_bytecode(current_pc, source_info);
 
         self.frames.push(frame);
-
-        // A new frame on top: its code may be compiled, or getting hot.
-        #[cfg(feature = "jit")]
-        {
-            self.jit.pending = self.jit.options.enabled;
-        }
     }
 
     pub(crate) fn push_frame_with_stack(
@@ -773,11 +769,6 @@ impl Vm {
             return None;
         }
         self.shadow_stack.pop();
-        // The caller is back on top, after its call: compiled code can go on there.
-        #[cfg(feature = "jit")]
-        {
-            self.jit.pending = self.jit.options.enabled;
-        }
         self.frames.pop()
     }
 
@@ -800,12 +791,6 @@ impl Vm {
         self.frame_mut()
             .environments
             .truncate(environment_sp as usize);
-
-        // Compiled code can go on at the handler.
-        #[cfg(feature = "jit")]
-        {
-            self.jit.pending = self.jit.options.enabled;
-        }
 
         true
     }
@@ -1150,11 +1135,6 @@ impl Context {
     }
 
     fn run_loop(&mut self) -> CompletionRecord {
-        #[cfg(feature = "jit")]
-        if let Some(value) = self.jit_poll() {
-            return value;
-        }
-
         while let Some(byte) = self
             .vm
             .frame()
@@ -1178,35 +1158,12 @@ impl Context {
                     if self.heap.should_collect() {
                         let _ = self.collect_heap_auto();
                     }
-                    #[cfg(feature = "jit")]
-                    if self.vm.jit.pending
-                        && let Some(value) = self.jit_poll()
-                    {
-                        return value;
-                    }
                 }
                 ControlFlow::Break(value) => return value,
             }
         }
 
         CompletionRecord::Throw(JsError::from_native(JsNativeError::error()))
-    }
-
-    /// The frame on top changed, or got hotter: runs compiled code while there is some to run
-    /// for the frame on top. `Some` is the run's end.
-    #[cfg(feature = "jit")]
-    #[inline(never)]
-    fn jit_poll(&mut self) -> Option<CompletionRecord> {
-        while self.vm.jit.pending {
-            self.vm.jit.pending = false;
-            match jit::try_enter(self) {
-                // Compiled code returned at a frame change: look again at the new top.
-                Some(ControlFlow::Continue(())) => {}
-                Some(ControlFlow::Break(value)) => return Some(value),
-                None => return None,
-            }
-        }
-        None
     }
 
     /// A safe point: throws, uncatchably, when the host has asked for what is running to stop —
