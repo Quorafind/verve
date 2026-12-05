@@ -777,3 +777,232 @@ fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
     let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o1 eval");
     assert_eq!(got_gc, expected);
 }
+
+#[test]
+fn o2_poly_ic_generic_call_cold_deopt_closure_inline_and_moving_gc() {
+    let script = r#"
+        (function () {
+            // 1. Closure-captured constant + monomorphic small method inlining (CJS wrapper shape).
+            const FLAG_HELD = 4;
+            const FLAG_SUSP = 2;
+
+            class TaskA {
+                constructor(v) { this.x = v; }
+                step(n) { this.x = (this.x + n) | 0; return this.x; }
+            }
+            class TaskB {
+                constructor(v) { this.pad = 1; this.x = v; }
+                step(n) { this.x = (this.x + n * 2) | 0; return this.x; }
+            }
+            class TaskC {
+                constructor(v) { this.p1 = 1; this.p2 = 2; this.x = v; }
+                step(n) { this.x = (this.x + n * 3) | 0; return this.x; }
+            }
+            class TaskD {
+                constructor(v) { this.p1 = 1; this.p2 = 2; this.p3 = 3; this.x = v; }
+                step(n) { this.x = (this.x + n * 4) | 0; return this.x; }
+            }
+            class TaskE {
+                constructor(v) { this.p1 = 1; this.p2 = 2; this.p3 = 3; this.p4 = 4; this.x = v; }
+                step(n) { this.x = (this.x + n * 5) | 0; return this.x; }
+            }
+
+            class Node {
+                constructor(state, link, task) {
+                    this.state = state;
+                    this.link = link;
+                    this.task = task;
+                }
+                isHeldOrSuspended() {
+                    return (this.state & FLAG_HELD) !== 0 || this.state === FLAG_SUSP;
+                }
+                markHeld() {
+                    this.state |= FLAG_HELD;
+                }
+            }
+
+            // 2. Polymorphic 4-shape property load/store + polymorphic method dispatch + null/object compares.
+            function runPoly(list, stepVal) {
+                let sum = 0;
+                let cur = list;
+                while (cur !== null) {
+                    if (cur && !cur.isHeldOrSuspended()) {
+                        const r = cur.task.step(stepVal);
+                        cur.task.x = (cur.task.x + 1) | 0;
+                        sum = (sum + r + cur.task.x) | 0;
+                    }
+                    cur = cur.link;
+                }
+                return sum;
+            }
+
+            const n4 = new Node(0, null, new TaskD(4));
+            const n3 = new Node(0, n4, new TaskC(3));
+            const n2 = new Node(0, n3, new TaskB(2));
+            const n1 = new Node(0, n2, new TaskA(1));
+
+            let polyAcc = 0;
+            for (let i = 0; i < 60; i++) {
+                polyAcc = (polyAcc + runPoly(n1, 1)) | 0;
+            }
+            // Trigger 5th shape deopt fallback cleanly.
+            const n5 = new Node(0, n1, new TaskE(5));
+            const polyWith5th = runPoly(n5, 1);
+
+            // 3. Cold branch soft-deopt: warm function compiles to T2 despite unreached cold branch,
+            // then executes the cold branch later without losing precision.
+            function withColdBranch(obj, cold) {
+                if (cold) {
+                    return obj.rareField + 100;
+                }
+                return obj.hotField + 1;
+            }
+            const oHot = { hotField: 7, rareField: 9 };
+            let coldAcc = 0;
+            for (let i = 0; i < 50; i++) {
+                coldAcc += withColdBranch(oHot, false);
+            }
+            const coldHit = withColdBranch(oHot, true);
+
+            // 4. Generic CallJs: exception propagation, RC string return, and non-pure mid-call deopt.
+            let sideCalls = 0;
+            function mutateAndMaybeDeopt(box, x) {
+                sideCalls++;
+                box.count = (box.count + 1) | 0;
+                return (box.count + x) | 0;
+            }
+            function callerWithSideEffects(box, fn, x) {
+                const a = fn(box, x);
+                const b = fn(box, x);
+                return (a + b) | 0;
+            }
+            const box = { count: 0 };
+            let sideAcc = 0;
+            for (let i = 0; i < 40; i++) {
+                sideAcc = (sideAcc + callerWithSideEffects(box, mutateAndMaybeDeopt, 2)) | 0;
+            }
+            // Pass a non-int32 to trigger deopt AFTER `box.count` was already mutated once.
+            const afterDeopt = callerWithSideEffects(box, mutateAndMaybeDeopt, 1.5);
+
+            // Exception thrown inside callee propagates through T2 caller cleanly.
+            function maybeThrow(flag) {
+                if (flag) throw new Error("boom-o2");
+                return 11;
+            }
+            function callMaybeThrow(flag) {
+                return maybeThrow(flag) + 1;
+            }
+            let throwAcc = 0;
+            for (let i = 0; i < 40; i++) {
+                throwAcc += callMaybeThrow(false);
+            }
+            let caught = "";
+            try {
+                callMaybeThrow(true);
+            } catch (e) {
+                caught = e.message;
+            }
+
+            // External RC String return + GC pressure across T2 CallJs safepoint.
+            function allocGarbageAndStr(n) {
+                const tmp = { a: n, b: [n, n + 1, n + 2] };
+                return "s" + tmp.a + "_" + tmp.b[2];
+            }
+            function keepAliveAcrossCall(holder, n) {
+                const s = allocGarbageAndStr(n);
+                return holder.tag + ":" + s;
+            }
+            const holder = { tag: "H" };
+            let lastStr = "";
+            for (let i = 0; i < 80; i++) {
+                lastStr = keepAliveAcrossCall(holder, i);
+            }
+
+            // 5. ToBool & strict/abstract equality edge cases (NaN, -0, null, undefined, objects).
+            function eqChecks(a, b) {
+                const t1 = a ? 1 : 0;
+                const t2 = a === null ? 2 : 0;
+                const t3 = a == null ? 4 : 0;
+                const t4 = a === b ? 8 : 0;
+                return t1 | t2 | t3 | t4;
+            }
+            let eqSum = 0;
+            const eqObj = { k: 1 };
+            const inputs = [
+                [null, null], [null, undefined], [undefined, undefined],
+                [0, 0], [-0, 0], [NaN, NaN], [1, 1], [true, true],
+                [false, true], [eqObj, eqObj], [eqObj, null],
+            ];
+            for (let r = 0; r < 10; r++) {
+                for (let i = 0; i < inputs.length; i++) {
+                    eqSum = (eqSum * 31 + eqChecks(inputs[i][0], inputs[i][1])) | 0;
+                }
+            }
+
+            // 6. Export `runPoly` & `withColdBranch` so Rust can assert T2 compilation succeeded.
+            globalThis.__o2_runPoly = runPoly;
+            globalThis.__o2_withColdBranch = withColdBranch;
+
+            return [
+                polyAcc, polyWith5th,
+                coldAcc, coldHit,
+                sideAcc, sideCalls, box.count, afterDeopt,
+                throwAcc, caught,
+                lastStr,
+                eqSum,
+            ].join("|");
+        })()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o2 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o2 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify `runPoly` (polymorphic 4-shape IC + closure-inlined method + CallJs) compiled to T2.
+    for name in ["__o2_runPoly", "__o2_withColdBranch"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        assert_eq!(
+            crate::vm::feedback::FeedbackVector::flags(fb) & boa_jit_abi::feedback_flags::T2_FAILED,
+            0,
+            "{name} must not fail T2 compilation"
+        );
+    }
+
+    // T2Eager mode.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager o2 eval");
+    assert_eq!(got_eager, expected);
+
+    // Moving GC + Heap Verify + GC Zeal stress across active T2 safepoints!
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    gc_ctx.heap_mut().set_zeal(Some(50));
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o2 eval");
+    assert_eq!(got_gc, expected);
+
+    // DeoptStress::First mode.
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o2 eval");
+    assert_eq!(got_stress, expected);
+}

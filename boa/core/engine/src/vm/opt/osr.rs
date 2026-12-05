@@ -33,6 +33,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
     code: &CodeBlock,
     fb_cell: Option<CellPtr>,
     loop_header_pc: u32,
+    warm_for_cold_deopt: bool,
 ) -> Result<BuiltMir, BuildFailure> {
     let bytes = &code.bytecode.bytes;
     if loop_header_pc == 0
@@ -68,12 +69,14 @@ pub(crate) fn build_osr_mir_from_bytecode(
         snap,
         &reachable,
         loop_header_pc,
+        warm_for_cold_deopt,
     );
     emit_osr_blocks(
         &mut ctx,
         &decoded,
         &all_leaders,
         &reachable,
+        loop_header_pc,
         max_backedge_pc,
     )?;
     Ok(BuiltMir {
@@ -216,6 +219,7 @@ fn build_osr_ctx(
     snap: OptSnapshot,
     reachable_leaders: &[u32],
     loop_header_pc: u32,
+    warm_for_cold_deopt: bool,
 ) -> GraphCtx {
     let mut b = FuncBuilder::new();
     let entry_block = b.entry_block();
@@ -268,6 +272,7 @@ fn build_osr_ctx(
         params,
         this_param,
         env_param,
+        warm_for_cold_deopt,
     )
 }
 
@@ -276,11 +281,13 @@ fn emit_osr_blocks(
     decoded: &[DecodedInst],
     all_leaders: &[u32],
     reachable_leaders: &[u32],
+    loop_header_pc: u32,
     max_backedge_pc: u32,
 ) -> Result<(), BuildFailure> {
     for &leader_pc in reachable_leaders {
         let bb: BlockId = ctx.pc_to_block[&leader_pc];
         ctx.b.switch_to_block(bb);
+        ctx.cur_block_is_header = leader_pc == loop_header_pc;
         ctx.state = ctx.block_params[&bb].clone();
         ctx.state_ty.fill(TypeSet::ANY_JS);
         ctx.vstack.clear();

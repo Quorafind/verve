@@ -15,17 +15,23 @@ use boa_mir::{Dependency, FrameState};
 /// `Box<[Cell<RawValue>]>` traced by moving GC so `JitContext::const_pool` stays at a fixed
 /// address while every entry is updated in place on relocation.
 #[derive(Debug)]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::struct_excessive_bools)]
 pub(crate) struct OptCode {
     pub(crate) region: ExecRegion,
     pub(crate) const_pool: Box<[Cell<RawValue>]>,
+    /// Realm global object cell traced by moving GC for O(1) same-realm checks in direct T2 calls.
+    pub(crate) realm_global: Cell<RawValue>,
     pub(crate) deopt_layouts: Box<[DeoptLayout]>,
     pub(crate) frame_states: Box<[FrameState]>,
+    /// Sorted `(return_code_offset, stack_slot_offsets_from_caller_sp)` Cranelift GC safepoints.
+    pub(crate) safepoints: Box<[(u32, Box<[u32]>)]>,
     pub(crate) register_count: u32,
     pub(crate) max_arg_count: u32,
     pub(crate) uses_this: bool,
     pub(crate) uses_env_chain: bool,
     pub(crate) is_pure_read_only: bool,
+    pub(crate) is_strict: bool,
+    pub(crate) direct_call_ok: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) osr_pc: Option<u32>,
@@ -36,6 +42,7 @@ pub(crate) struct OptCode {
 
 impl Trace for OptCode {
     fn trace(&self, visitor: &mut Visitor) {
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.realm_global));
         for slot in &self.const_pool {
             visitor.visit_raw_value_slot(raw_value_slot_ref(slot));
         }

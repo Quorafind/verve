@@ -68,6 +68,8 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::Param(_)
         | Op::LoadFrameReg(_)
         | Op::GuardBounds(_, _)
+        | Op::TestShape(_, _)
+        | Op::ToBool(_)
         | Op::GuardDenseStore(_, _, _)
         | Op::GuardValidity(_)
         | Op::GuardProtector(_)

@@ -112,13 +112,34 @@ impl Lowerer<'_, '_> {
         args: &[ValueId],
         fs: FsId,
     ) -> ValRes {
-        let mut raw = Vec::with_capacity(args.len() + 2);
-        raw.push(callee);
-        raw.push(self.clif_val(receiver)?);
-        for &arg in args {
-            raw.push(self.clif_val(arg)?);
-        }
-        self.emit_runtime_call_raw(RuntimeFn::CallGeneric, &raw, fs)
+        let recv = self.clif_val(receiver)?;
+        let args_ptr = if args.is_empty() {
+            self.b.ins().iconst(self.ptr_ty, 0)
+        } else {
+            let arg_bytes = u32::try_from(args.len().saturating_mul(8)).map_err(|_| {
+                LowerError::Cranelift("CallGeneric argument buffer overflow".to_owned())
+            })?;
+            let args_slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                arg_bytes,
+                3,
+            ));
+            for (i, &arg) in args.iter().enumerate() {
+                let v = self.clif_val(arg)?;
+                let off = i32::try_from(i * 8).map_err(|_| {
+                    LowerError::Cranelift("CallGeneric arg offset overflow".to_owned())
+                })?;
+                self.b.ins().stack_store(self.ptr_ty, v, args_slot, off);
+            }
+            self.b.ins().stack_addr(self.ptr_ty, args_slot, 0)
+        };
+        #[allow(clippy::cast_possible_wrap)]
+        let arg_len = self.b.ins().iconst(I64, args.len() as i64);
+        self.emit_runtime_call_raw(
+            RuntimeFn::CallGeneric,
+            &[callee, recv, args_ptr, arg_len],
+            fs,
+        )
     }
 
     pub(super) fn emit_runtime_call_raw(
@@ -139,7 +160,11 @@ impl Lowerer<'_, '_> {
         self.meta.call_frame_states.push(Some(fs));
 
         self.emit_exception_check();
-        self.emit_invalidation_check(fs)?;
+        let after_ret = self.func.frame_states[fs]
+            .after_call
+            .is_some()
+            .then_some(ret);
+        self.emit_invalidation_check_with_ret(fs, after_ret)?;
         Ok(ret)
     }
 
@@ -187,13 +212,21 @@ impl Lowerer<'_, '_> {
     }
 
     pub(super) fn emit_invalidation_check(&mut self, fs: FsId) -> Result<(), LowerError> {
+        self.emit_invalidation_check_with_ret(fs, None)
+    }
+
+    fn emit_invalidation_check_with_ret(
+        &mut self,
+        fs: FsId,
+        call_ret: Option<Value>,
+    ) -> Result<(), LowerError> {
         let inv_ptr = self.load_jcx_ptr(jit_context_offsets::CODE_INVALIDATED);
         let (check_bb, cont_bb) = (self.b.create_block(), self.b.create_block());
         self.br_nz(inv_ptr, check_bb, cont_bb);
 
         self.b.switch_to_block(check_bb);
         let flag = self.load_t(I8, inv_ptr, 0);
-        let deopt_bb = self.register_deopt(fs, DeoptReason::Invalidated)?;
+        let deopt_bb = self.register_deopt_with_ret(fs, DeoptReason::Invalidated, call_ret)?;
         self.br_nz(flag, deopt_bb, cont_bb);
         self.b.switch_to_block(cont_bb);
         Ok(())

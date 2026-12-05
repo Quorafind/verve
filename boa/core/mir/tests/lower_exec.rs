@@ -8,12 +8,16 @@
 use std::cell::Cell;
 use std::ptr;
 
-use boa_jit_abi::{Bump, CANONICAL_NAN, JitContext, RawValue, RuntimeFn, Status};
+use boa_jit_abi::{
+    Bump, CANONICAL_NAN, InstanceType, JitContext, RawValue, RuntimeFn, SHAPE_INSTANCE_TYPE_OFFSET,
+    Status,
+};
 use boa_mir::lower::{LowerOptions, LowerOutput, lower_and_compile};
 use boa_mir::pass::run_default_pipeline_checked;
 use boa_mir::{
-    ConstVal, DeoptReason, FieldKind, FrameState, FsValue, Func, FuncBuilder, FunctionRef, HeapRef,
-    IntCmp, IntrinsicOp, OnOverflow, Op, Repr, Terminator, TypeSet, TypedArrayKind,
+    CallTarget, ConstVal, DeoptReason, FieldKind, FrameState, FsValue, Func, FuncBuilder,
+    FunctionRef, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op, Reg, Repr, Terminator, TypeSet,
+    TypedArrayKind,
 };
 
 type JitEntryFn = extern "C" fn(*mut JitContext, *const u64, *mut u64) -> u32;
@@ -977,4 +981,329 @@ fn exec_call_self_fib_and_guard_not_rc() {
     let str_val = RawValue::from_string_addr(0x0000_0010_0000).unwrap();
     let (st_rc, _) = exec.call(&mut jcx, &[str_val.to_bits()]);
     assert_eq!(st_rc, Status::Deopt as u32);
+}
+
+#[test]
+fn exec_test_shape() {
+    reset_tls();
+    let mut shape_ord = [0u8; 96];
+    shape_ord[SHAPE_INSTANCE_TYPE_OFFSET] = InstanceType::Ordinary as u8;
+    let mut shape_host = [0u8; 96];
+    shape_host[SHAPE_INSTANCE_TYPE_OFFSET] = InstanceType::Host as u8;
+
+    let mut obj_a = [0u64; 4];
+    obj_a[0] = (shape_ord.as_ptr() as u64) | 0x4;
+    let mut obj_host = [0u64; 4];
+    obj_host[0] = (shape_host.as_ptr() as u64) | 0x4;
+
+    let shape_ord_raw = RawValue::from_object_addr(shape_ord.as_ptr() as usize).unwrap();
+    let obj_a_raw = RawValue::from_object_addr(obj_a.as_ptr() as usize).unwrap();
+    let obj_host_raw = RawValue::from_object_addr(obj_host.as_ptr() as usize).unwrap();
+    let const_pool = [shape_ord_raw.to_bits()];
+
+    let mut b = FuncBuilder::new();
+    let (t_bb, f_bb) = (b.create_block(), b.create_block());
+    let p0 = b.emit_val(Op::Param(0), None);
+    let hit = b.emit_val(Op::TestShape(p0, HeapRef::new(0)), None);
+    b.terminate(Terminator::Branch {
+        cond: hit,
+        then_target: t_bb,
+        then_args: vec![],
+        else_target: f_bb,
+        else_args: vec![],
+    });
+    b.switch_to_block(t_bb);
+    let c1 = b.emit_val(Op::Const(ConstVal::Raw(RawValue::from_i32(1))), None);
+    b.terminate(Terminator::Return(c1));
+    b.switch_to_block(f_bb);
+    let c0 = b.emit_val(Op::Const(ConstVal::Raw(RawValue::from_i32(0))), None);
+    b.terminate(Terminator::Return(c0));
+
+    let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile test_shape");
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+    let table = make_runtime_table();
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        const_pool: const_pool.as_ptr() as usize,
+        ..JitContext::default()
+    };
+    assert_eq!(
+        exec.call(&mut jcx, &[obj_a_raw.to_bits()]),
+        (Status::Ok as u32, RawValue::from_i32(1).to_bits())
+    );
+    assert_eq!(
+        exec.call(&mut jcx, &[obj_host_raw.to_bits()]),
+        (Status::Ok as u32, RawValue::from_i32(0).to_bits())
+    );
+    assert_eq!(
+        exec.call(&mut jcx, &[RawValue::NULL.to_bits()]),
+        (Status::Ok as u32, RawValue::from_i32(0).to_bits())
+    );
+}
+
+#[test]
+fn exec_to_bool() {
+    reset_tls();
+    let mut shape_ord = [0u8; 96];
+    shape_ord[SHAPE_INSTANCE_TYPE_OFFSET] = InstanceType::Ordinary as u8;
+    let mut shape_host = [0u8; 96];
+    shape_host[SHAPE_INSTANCE_TYPE_OFFSET] = InstanceType::Host as u8;
+
+    let mut obj_a = [0u64; 4];
+    obj_a[0] = (shape_ord.as_ptr() as u64) | 0x4;
+    let mut obj_host = [0u64; 4];
+    obj_host[0] = (shape_host.as_ptr() as u64) | 0x4;
+    let obj_a_raw = RawValue::from_object_addr(obj_a.as_ptr() as usize).unwrap();
+    let obj_host_raw = RawValue::from_object_addr(obj_host.as_ptr() as usize).unwrap();
+
+    let mut b2 = FuncBuilder::new();
+    let (tb, fb) = (b2.create_block(), b2.create_block());
+    let arg = b2.emit_val(Op::Param(0), None);
+    let fs = b2.create_frame_state(empty_fs(0));
+    let tb_val = b2.emit_val(Op::ToBool(arg), Some(fs));
+    b2.terminate(Terminator::Branch {
+        cond: tb_val,
+        then_target: tb,
+        then_args: vec![],
+        else_target: fb,
+        else_args: vec![],
+    });
+    b2.switch_to_block(tb);
+    let t_ret = b2.emit_val(Op::Const(ConstVal::Raw(RawValue::TRUE)), None);
+    b2.terminate(Terminator::Return(t_ret));
+    b2.switch_to_block(fb);
+    let f_ret = b2.emit_val(Op::Const(ConstVal::Raw(RawValue::FALSE)), None);
+    b2.terminate(Terminator::Return(f_ret));
+
+    let out2 = lower_and_compile(&b2.finish(), &LowerOptions::default()).expect("compile to_bool");
+    let exec2 = ExecCode::from_bytes(&out2.compiled.code);
+    let table = make_runtime_table();
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        ..JitContext::default()
+    };
+    let cases = [
+        (RawValue::TRUE.to_bits(), true),
+        (RawValue::FALSE.to_bits(), false),
+        (RawValue::NULL.to_bits(), false),
+        (RawValue::UNDEFINED.to_bits(), false),
+        (RawValue::from_i32(0).to_bits(), false),
+        (RawValue::from_i32(-7).to_bits(), true),
+        (0.0f64.to_bits(), false),
+        ((-0.0f64).to_bits(), false),
+        (CANONICAL_NAN, false),
+        (3.5f64.to_bits(), true),
+        ((-0.25f64).to_bits(), true),
+        (obj_a_raw.to_bits(), true),
+    ];
+    for (input, expected) in cases {
+        let (st, ret) = exec2.call(&mut jcx, &[input]);
+        assert_eq!(st, Status::Ok as u32, "unexpected deopt for {input:#x}");
+        assert_eq!(
+            RawValue::from_bits(ret).as_bool(),
+            Some(expected),
+            "wrong ToBool for {input:#x}"
+        );
+    }
+    assert_eq!(
+        exec2.call(&mut jcx, &[obj_host_raw.to_bits()]).0,
+        Status::Deopt as u32
+    );
+    let str_raw = RawValue::from_string_addr(0x0000_0020_0000).unwrap();
+    assert_eq!(
+        exec2.call(&mut jcx, &[str_raw.to_bits()]).0,
+        Status::Deopt as u32
+    );
+}
+
+#[repr(C)]
+struct SafepointTestExec {
+    jcx: JitContext,
+    ret_pc: usize,
+    caller_sp: usize,
+    code_base: usize,
+    expected_a: u64,
+    expected_b: u64,
+    safepoints_ptr: *const (u32, Box<[u32]>, Option<boa_mir::FsId>),
+    safepoints_len: usize,
+    found_a: bool,
+    found_b: bool,
+    mode: u8,
+}
+
+extern "C" fn rt_call_generic_safepoint_test(
+    jcx: *mut JitContext,
+    callee: u64,
+    recv: u64,
+    args_ptr: *const u64,
+    arg_count: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset 0 of `SafepointTestExec`.
+    let te = unsafe { &mut *jcx.cast::<SafepointTestExec>() };
+    assert_eq!(arg_count, 2);
+    let count = usize::try_from(arg_count).expect("arg_count fits usize");
+    // SAFETY: `args_ptr` points to 2 contiguous `u64` stack arguments.
+    let vals = unsafe { std::slice::from_raw_parts(args_ptr, count) };
+    assert_eq!(callee, RawValue::from_i32(77).to_bits());
+    assert_eq!(recv, RawValue::from_i32(88).to_bits());
+    assert_eq!(vals[0], RawValue::from_i32(10).to_bits());
+    assert_eq!(vals[1], RawValue::from_i32(20).to_bits());
+
+    // Inspect Cranelift `user_stack_maps` using trampoline-captured `(ret_pc, caller_sp)`.
+    let rel_pc = u32::try_from(te.ret_pc - te.code_base).expect("rel_pc fits u32");
+    // SAFETY: `safepoints_ptr` lives on the test stack for the entire call.
+    let sps = unsafe { std::slice::from_raw_parts(te.safepoints_ptr, te.safepoints_len) };
+    let (_, offsets, _) = sps
+        .iter()
+        .find(|(off, _, _)| *off == rel_pc)
+        .expect("matching Cranelift user_stack_map entry at ret_pc");
+    for &slot_off in offsets {
+        // SAFETY: `caller_sp + slot_off` is a live 8-byte stackmap slot in caller's frame.
+        let val = unsafe { *((te.caller_sp + slot_off as usize) as *const u64) };
+        if val == te.expected_a {
+            te.found_a = true;
+        }
+        if val == te.expected_b {
+            te.found_b = true;
+        }
+    }
+
+    if te.mode == 1 {
+        te.jcx.pending_exception = 1;
+        return RawValue::UNDEFINED.to_bits();
+    }
+    if te.mode == 2 {
+        // SAFETY: `code_invalidated` points to test's live `u8`.
+        unsafe { *(te.jcx.code_invalidated as *mut u8) = 1 };
+    }
+    RawValue::from_i32(123).to_bits()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn build_test_safepoint_trampoline() -> ExecCode {
+    let off_pc = u32::try_from(core::mem::offset_of!(SafepointTestExec, ret_pc)).unwrap();
+    let off_sp = u32::try_from(core::mem::offset_of!(SafepointTestExec, caller_sp)).unwrap();
+    let target = rt_call_generic_safepoint_test as *const () as usize as u64;
+    let mut code = Vec::with_capacity(48);
+    // mov rax, [rsp]
+    code.extend_from_slice(&[0x48, 0x8B, 0x04, 0x24]);
+    // mov [arg0 + off_pc], rax  (Win64: rcx=0x81, SysV: rdi=0x87)
+    #[cfg(windows)]
+    code.extend_from_slice(&[0x48, 0x89, 0x81]);
+    #[cfg(not(windows))]
+    code.extend_from_slice(&[0x48, 0x89, 0x87]);
+    code.extend_from_slice(&off_pc.to_le_bytes());
+    // lea rax, [rsp + 8]
+    code.extend_from_slice(&[0x48, 0x8D, 0x44, 0x24, 0x08]);
+    // mov [arg0 + off_sp], rax
+    #[cfg(windows)]
+    code.extend_from_slice(&[0x48, 0x89, 0x81]);
+    #[cfg(not(windows))]
+    code.extend_from_slice(&[0x48, 0x89, 0x87]);
+    code.extend_from_slice(&off_sp.to_le_bytes());
+    // mov rax, imm64; jmp rax
+    code.extend_from_slice(&[0x48, 0xB8]);
+    code.extend_from_slice(&target.to_le_bytes());
+    code.extend_from_slice(&[0xFF, 0xE0]);
+    ExecCode::from_bytes(&code)
+}
+
+#[test]
+fn exec_generic_call_fixed_abi_after_call_deopt_and_safepoint_stackmap() {
+    reset_tls();
+    let mut b = FuncBuilder::new();
+    let p0 = b.emit_val(Op::Param(0), None);
+    let p1 = b.emit_val(Op::Param(1), None);
+    let p2 = b.emit_val(Op::Param(2), None);
+    let p3 = b.emit_val(Op::Param(3), None);
+    let a0 = b.emit_val(Op::Const(ConstVal::Raw(RawValue::from_i32(10))), None);
+    let a1 = b.emit_val(Op::Const(ConstVal::Raw(RawValue::from_i32(20))), None);
+    let fs_after = b.create_frame_state(FrameState {
+        function: FunctionRef::new(0),
+        bytecode_offset: 42,
+        outer: None,
+        this: FsValue::Undefined,
+        args: Vec::new(),
+        registers: vec![FsValue::Value(p0), FsValue::Value(p1)],
+        context: FsValue::Undefined,
+        after_call: Some(Reg::new(1)),
+    });
+    let call_res = b.emit_val(
+        Op::CallJs(CallTarget::Dynamic(p2), p3, vec![a0, a1]),
+        Some(fs_after),
+    );
+    let fs_post = b.create_frame_state(empty_fs(42));
+    b.emit_void(Op::GuardInt32(p0), Some(fs_post));
+    b.emit_void(Op::GuardInt32(p1), Some(fs_post));
+    b.emit_void(Op::GuardInt32(call_res), Some(fs_post));
+    let u0 = b.emit_val(Op::UnboxInt32(p0), None);
+    let u1 = b.emit_val(Op::UnboxInt32(p1), None);
+    let ur = b.emit_val(Op::UnboxInt32(call_res), None);
+    let s1 = b.emit_val(Op::AddI32(u0, u1, OnOverflow::Wrap), None);
+    let s2 = b.emit_val(Op::AddI32(s1, ur, OnOverflow::Wrap), None);
+    let boxed = b.emit_val(Op::BoxInt32(s2), None);
+    b.terminate(Terminator::Return(boxed));
+
+    let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile call_js");
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+    #[cfg(target_arch = "x86_64")]
+    let tramp = build_test_safepoint_trampoline();
+
+    let mut table = make_runtime_table();
+    #[cfg(target_arch = "x86_64")]
+    {
+        table[RuntimeFn::CallGeneric.index()] = tramp.ptr;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        table[RuntimeFn::CallGeneric.index()] = rt_call_generic_safepoint_test as *const u8;
+    }
+
+    let mut deopt_buf = [0u64; 8];
+    let mut inv_flag = 0u8;
+    let a_bits = RawValue::from_i32(1000).to_bits();
+    let b_bits = RawValue::from_i32(2000).to_bits();
+    let callee_bits = RawValue::from_i32(77).to_bits();
+    let recv_bits = RawValue::from_i32(88).to_bits();
+
+    let mut te = SafepointTestExec {
+        jcx: JitContext {
+            runtime_table: table.as_ptr() as usize,
+            deopt_buf: deopt_buf.as_mut_ptr() as usize,
+            code_invalidated: ptr::from_mut(&mut inv_flag) as usize,
+            ..JitContext::default()
+        },
+        ret_pc: 0,
+        caller_sp: 0,
+        code_base: exec.ptr as usize,
+        expected_a: a_bits,
+        expected_b: b_bits,
+        safepoints_ptr: out.compiled.safepoints.as_ptr(),
+        safepoints_len: out.compiled.safepoints.len(),
+        found_a: false,
+        found_b: false,
+        mode: 0,
+    };
+
+    let (st, ret) = exec.call(&mut te.jcx, &[a_bits, b_bits, callee_bits, recv_bits]);
+    assert_eq!(st, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ret).as_i32(), Some(3123));
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(te.found_a, "stackmap must report live Tagged p0");
+        assert!(te.found_b, "stackmap must report live Tagged p1");
+    }
+
+    te.mode = 1;
+    let (st_exc, _) = exec.call(&mut te.jcx, &[a_bits, b_bits, callee_bits, recv_bits]);
+    assert_eq!(st_exc, Status::Exception as u32);
+    te.jcx.pending_exception = 0;
+
+    te.mode = 2;
+    deopt_buf.fill(0);
+    let (st_deopt, _) = exec.call(&mut te.jcx, &[a_bits, b_bits, callee_bits, recv_bits]);
+    assert_eq!(st_deopt, Status::Deopt as u32);
+    assert_eq!(deopt_buf[0], a_bits);
+    assert_eq!(deopt_buf[1], b_bits);
+    assert_eq!(deopt_buf[2], RawValue::from_i32(123).to_bits());
 }

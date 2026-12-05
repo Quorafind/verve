@@ -215,6 +215,8 @@ define_ops! { |f, w|
     Param(i: u16) => (Fx(&[]), Some(Repr::Tagged)), TypeSet::ANY_JS, Effects::PURE, "Reads formal parameter.", {}, write!(w, "param {i}").map(|()| false);
     LoadFrameReg(r: Reg) => (Fx(&[]), Some(Repr::Tagged)), TypeSet::ANY, Effects::PURE, "Reads bytecode register at OSR entry.", {}, write!(w, "load.frame_reg {r}").map(|()| false);
     GuardShape(o: ValueId, s: HeapRef) => (Fx(&[Repr::Tagged]), None), TypeSet::empty(), Effects::mk(AliasSet::from_kinds(AliasKinds::GLOBAL), AliasSet::NONE, false, false, true), "Checks `(obj, shape)` hidden shape.", f(*o), write!(w, "guard.shape {o}, {s}").map(|()| false);
+    TestShape(o: ValueId, s: HeapRef) => (Fx(&[Repr::Tagged]), Some(Repr::Bool)), TypeSet::BOOL, Effects::read(AliasSet::from_kinds(AliasKinds::GLOBAL)), "Tests whether `(obj, shape)` matches hidden shape without deoptimizing.", f(*o), write!(w, "test.shape {o}, {s}").map(|()| false);
+    ToBool(v: ValueId) => (Fx(&[Repr::Tagged]), Some(Repr::Bool)), TypeSet::BOOL, Effects::DEOPT, "Fast-path JS `ToBoolean` for booleans, nullish, numbers, symbols, and non-host objects.", f(*v), w.write_str("to_bool").map(|()| true);
     GuardInt32(v: ValueId) => (Fx(&[Repr::Tagged]), None), TypeSet::empty(), Effects::DEOPT, "Checks `Int32` tag.", f(*v), w.write_str("guard.int32").map(|()| true);
     GuardNumber(v: ValueId) => (Fx(&[Repr::Tagged]), None), TypeSet::empty(), Effects::DEOPT, "Checks numeric tag.", f(*v), w.write_str("guard.number").map(|()| true);
     GuardString(v: ValueId) => (Fx(&[Repr::Tagged]), None), TypeSet::empty(), Effects::DEOPT, "Checks string tag.", f(*v), w.write_str("guard.string").map(|()| true);

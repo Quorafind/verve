@@ -16,7 +16,7 @@ mod inline;
 #[cfg(target_arch = "x86_64")]
 mod osr;
 #[cfg(target_arch = "x86_64")]
-mod runtime;
+pub(crate) mod runtime;
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use direct::DirectT2Callback;
@@ -220,7 +220,15 @@ fn compile_and_install_t2(
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();
-    let mut built = match graph::build_mir_from_bytecode(context, &cb, Some(fb_root.cell_ptr())) {
+    let warm_for_cold_deopt = context.vm.jit_options.tier != TierMode::T2Eager
+        && (FeedbackVector::invocation_count(fb_root.cell_ptr()) >= T2_INVOCATION_THRESHOLD + 8
+            || FeedbackVector::profiler_ticks(fb_root.cell_ptr()) >= T2_TICK_THRESHOLD + 4);
+    let mut built = match graph::build_mir_from_bytecode(
+        context,
+        &cb,
+        Some(fb_root.cell_ptr()),
+        warm_for_cold_deopt,
+    ) {
         Ok(b) => b,
         Err(graph::BuildFailure::NeedsFeedback) => {
             if context.vm.jit_options.tier != TierMode::T2Eager
@@ -246,7 +254,8 @@ fn compile_and_install_t2(
         return None;
     };
 
-    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, &mut context.heap);
+    let global_cell = context.vm.frame().realm.global_object().cell_ptr();
+    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, global_cell, &mut context.heap);
     FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
     CodeCell::set_opt_code(base_root.cell_ptr(), Some(opt_ptr));
     SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
@@ -268,26 +277,31 @@ fn compile_and_install_osr(
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();
-    let mut built =
-        match osr::build_osr_mir_from_bytecode(context, &cb, Some(fb_root.cell_ptr()), loop_pc) {
-            Ok(b) => b,
-            Err(graph::BuildFailure::NeedsFeedback) => {
-                if FeedbackVector::profiler_ticks(fb_root.cell_ptr()) >= MAX_NEEDS_FB_OSR_TICKS {
-                    FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
-                }
-                return None;
+    let warm_for_cold_deopt = context.vm.jit_options.tier != TierMode::T2Eager
+        && FeedbackVector::profiler_ticks(fb_root.cell_ptr()) >= T2_OSR_TICK_THRESHOLD + 2;
+    let mut built = match osr::build_osr_mir_from_bytecode(
+        context,
+        &cb,
+        Some(fb_root.cell_ptr()),
+        loop_pc,
+        warm_for_cold_deopt,
+    ) {
+        Ok(b) => b,
+        Err(graph::BuildFailure::NeedsFeedback) => {
+            if FeedbackVector::profiler_ticks(fb_root.cell_ptr()) >= MAX_NEEDS_FB_OSR_TICKS {
+                FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
             }
-            Err(graph::BuildFailure::Unsupported) => {
-                // Another inner loop in this function may still be OSR-eligible; only give up
-                // permanently once the per-SFI attempt budget is exhausted.
-                if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr())
-                    > MAX_OPT_ATTEMPTS
-                {
-                    FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
-                }
-                return None;
+            return None;
+        }
+        Err(graph::BuildFailure::Unsupported) => {
+            // Another inner loop in this function may still be OSR-eligible; only give up
+            // permanently once the per-SFI attempt budget is exhausted.
+            if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
+                FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
             }
-        };
+            return None;
+        }
+    };
 
     if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
@@ -300,7 +314,8 @@ fn compile_and_install_osr(
         return None;
     };
 
-    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, &mut context.heap);
+    let global_cell = context.vm.frame().realm.global_object().cell_ptr();
+    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, global_cell, &mut context.heap);
     FeedbackVector::set_osr_code(fb_root.cell_ptr(), Some(opt_ptr));
     context.vm.baseline.record_compiled(start.elapsed());
     Some(opt_ptr)
@@ -310,15 +325,20 @@ fn compile_and_install_osr(
 fn alloc_opt_code_in_heap(
     opt: OptCode,
     const_cells: Vec<CellPtr>,
+    global_cell: CellPtr,
     heap: &mut boa_heap::Heap,
 ) -> CellPtr {
     // Root every constant-pool heap cell across `HeapBox::new_in` so moving GC updates them live.
+    let global_root = TempRoot::new(global_cell);
     let const_roots: Vec<TempRoot> = const_cells.into_iter().map(TempRoot::new).collect();
     let boxed = HeapBox::new_in(opt, heap);
     let opt_ptr = boxed.cell_ptr();
-    // SAFETY: `opt_ptr` is newly allocated and rooted via `boxed`; every `const_roots[i]` is live.
+    // SAFETY: `opt_ptr` is newly allocated and rooted via `boxed`; every root is live.
     unsafe {
         let opt_ref = OptCode::from_cell(opt_ptr);
+        if let Some(raw) = global_root.cell_ptr().to_raw_value() {
+            opt_ref.realm_global.set(raw);
+        }
         for (slot, root) in opt_ref.const_pool.iter().zip(&const_roots) {
             if let Some(raw) = root.cell_ptr().to_raw_value() {
                 slot.set(raw);
@@ -359,17 +379,37 @@ fn lower_mir_to_opt_code(
         .iter_enumerated()
         .map(|(_, fs)| fs.clone())
         .collect();
+    let mut safepoints: Vec<(u32, Box<[u32]>)> = output
+        .compiled
+        .safepoints
+        .into_iter()
+        .map(|(pc, offs, _)| (pc, offs))
+        .collect();
+    safepoints.sort_unstable_by_key(|(pc, _)| *pc);
+    let is_strict = cb.strict();
+    let direct_call_ok = osr_pc.is_none()
+        && cb.is_ordinary()
+        && !cb.is_class_constructor()
+        && !cb.is_derived_constructor()
+        && !cb.in_class_field_initializer()
+        && !cb.has_binding_identifier()
+        && !cb.has_function_scope()
+        && !(built.uses_this && cb.this_mode == crate::builtins::function::ThisMode::Lexical);
     Some((
         OptCode {
             region,
             const_pool,
+            realm_global: Cell::new(RawValue::UNDEFINED),
             deopt_layouts: output.deopt_layouts.into_boxed_slice(),
             frame_states,
+            safepoints: safepoints.into_boxed_slice(),
             register_count: cb.register_count,
             max_arg_count: built.max_arg_count,
             uses_this: built.uses_this,
             uses_env_chain: built.uses_env_chain,
             is_pure_read_only: built.is_pure_read_only,
+            is_strict,
+            direct_call_ok,
             env_stack_idx: built.env_stack_idx,
             global_env_len: built.global_env_len,
             osr_pc,
@@ -390,22 +430,23 @@ pub(crate) fn diagnose_code_block(
     let bc = crate::vm::opcode::Bytecode {
         bytes: cb.bytecode.bytes.clone(),
     };
-    let mut built = graph::build_mir_from_bytecode(context, cb, fb_cell).map_err(|reason| {
-        let mut ops = Vec::new();
-        let mut pc = 0usize;
-        while pc < cb.bytecode.bytes.len() {
-            let op = crate::vm::opcode::Opcode::decode(cb.bytecode.bytes[pc]).as_str();
-            let (_, next) = bc.next_instruction(pc);
-            ops.push(format!("{pc}:{op}"));
-            pc = next;
-        }
-        format!(
-            "graph rejected (needs_fb={}, regs={}, handlers={}, ops={ops:?})",
-            reason == graph::BuildFailure::NeedsFeedback,
-            cb.register_count,
-            cb.handlers.len()
-        )
-    })?;
+    let mut built =
+        graph::build_mir_from_bytecode(context, cb, fb_cell, false).map_err(|reason| {
+            let mut ops = Vec::new();
+            let mut pc = 0usize;
+            while pc < cb.bytecode.bytes.len() {
+                let op = crate::vm::opcode::Opcode::decode(cb.bytecode.bytes[pc]).as_str();
+                let (_, next) = bc.next_instruction(pc);
+                ops.push(format!("{pc}:{op}"));
+                pc = next;
+            }
+            format!(
+                "graph rejected (needs_fb={}, regs={}, handlers={}, ops={ops:?})",
+                reason == graph::BuildFailure::NeedsFeedback,
+                cb.register_count,
+                cb.handlers.len()
+            )
+        })?;
     run_default_pipeline(&mut built.func).map_err(|e| format!("pipeline error: {e:?}"))?;
     let lower_opts = LowerOptions {
         verify_mir: true,

@@ -8,23 +8,29 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 use boa_ast::scope::BindingLocatorScope;
-use boa_heap::CellPtr;
-use boa_mir::{BlockId, ConstVal, FsId, Op, Repr, Terminator, TypeSet, ValueId};
+use boa_heap::{CellPtr, RawValue};
+use boa_jit_abi::{CONTEXT_FLAG_POISONED, CONTEXT_FLAGS_OFFSET, call_state};
+use boa_mir::{
+    BitOp, BlockId, ConstVal, DeoptReason, FieldKind, FsId, IntCmp, Op, Repr, Terminator, TypeSet,
+    ValueId,
+};
 use rustc_hash::FxHashMap;
 
 use crate::Context;
 use crate::builtins::function::ThisMode;
-use crate::object::cell::{cell_function_feedback_cell, cell_function_inline_info};
+use crate::object::cell::{
+    cell_function_direct_info, cell_function_feedback_cell, cell_function_inline_info,
+};
 use crate::vm::feedback::FeedbackCell;
 use crate::vm::opcode::{Instruction, RegisterOperand};
 
-use super::emit_mem::OptSnapshot;
+use super::emit_mem::{IcPlan, MonoIc, OptSnapshot};
 use super::graph::{BuildFailure, DecodedInst, GraphCtx, scan_and_validate};
 
 /// Maximum nested inlining depth.
 pub(super) const MAX_INLINE_DEPTH: u8 = 3;
 /// Maximum callee bytecode size in bytes eligible for inlining.
-const MAX_INLINE_BYTECODE_LEN: usize = 256;
+const MAX_INLINE_BYTECODE_LEN: usize = 320;
 /// Maximum callee virtual registers eligible for inlining.
 const MAX_INLINE_REGISTERS: u32 = 24;
 
@@ -34,6 +40,7 @@ pub(super) struct InlineCallee {
     pub(super) max_arg_count: u32,
     pub(super) strict: bool,
     pub(super) uses_this: bool,
+    pub(super) env_cell: Option<CellPtr>,
     pub(super) decoded: Vec<DecodedInst>,
     pub(super) leaders: Vec<u32>,
     pub(super) snap: Box<OptSnapshot>,
@@ -66,13 +73,32 @@ pub(super) fn snapshot_inline_callee(
     if bytes.is_empty()
         || bytes.len() > MAX_INLINE_BYTECODE_LEN
         || code.register_count > MAX_INLINE_REGISTERS
-        || code
-            .bindings
-            .iter()
-            .any(|b| matches!(b.scope(), BindingLocatorScope::Stack(_)))
     {
         return None;
     }
+
+    // Support up to one captured lexical/module `ContextCell` (e.g. CJS/ESM top-level constants).
+    let mut single_env_idx: Option<u32> = None;
+    for b in &code.bindings {
+        if let BindingLocatorScope::Stack(env_idx) = b.scope() {
+            if let Some(prev) = single_env_idx
+                && prev != env_idx
+            {
+                return None;
+            }
+            single_env_idx = Some(env_idx);
+        }
+    }
+    let env_cell = if let Some(idx) = single_env_idx {
+        let (_, direct_clean, env_bits) = cell_function_direct_info(target_cell, Some(idx))?;
+        if !direct_clean {
+            return None;
+        }
+        let addr = RawValue::from_bits(env_bits).as_pointer_addr()?;
+        Some(CellPtr::from_addr(addr)?)
+    } else {
+        None
+    };
 
     let (decoded, leaders, max_arg_count, _) = scan_and_validate(bytes)?;
     let uses_this = decoded
@@ -88,15 +114,72 @@ pub(super) fn snapshot_inline_callee(
     let fb_cell = cell_function_feedback_cell(target_cell)
         .and_then(|fc| FeedbackCell::from_cell(fc).vector());
     let snap = OptSnapshot::capture_with_depth(context, &code, fb_cell, depth + 1);
+    if !callee_snapshot_ready(&decoded, &snap) {
+        return None;
+    }
     Some(InlineCallee {
         reg_count: code.register_count as usize,
         max_arg_count,
         strict: code.strict(),
         uses_this,
+        env_cell,
         decoded,
         leaders,
         snap: Box::new(snap),
     })
+}
+
+/// Pre-checks that every IC and `CallReg` inside a candidate inline callee has ready feedback so
+/// inlining never aborts the enclosing caller's T2 compilation mid-way.
+fn callee_snapshot_ready(decoded: &[DecodedInst], snap: &OptSnapshot) -> bool {
+    for item in decoded {
+        match item.instr {
+            Instruction::CallReg { slot, .. } => {
+                let Some(&(cstate, Some(target))) = snap.call_entries.get(usize::from(slot)) else {
+                    return false;
+                };
+                if cstate != call_state::MONOMORPHIC_FN {
+                    return false;
+                }
+                let is_math = snap.math_fns.iter().any(|&(_, c)| c == target);
+                if !is_math && !snap.inline_callees.contains_key(&target.addr()) {
+                    return false;
+                }
+            }
+            Instruction::GetPropertyByName { ic_index, slot, .. }
+            | Instruction::GetLengthProperty { ic_index, slot, .. } => {
+                let plan = snap.ic_entries.get(usize::from(slot));
+                let ready = match plan {
+                    Some(IcPlan::Poly(v)) => !v.is_empty(),
+                    Some(IcPlan::Mono(MonoIc::Uninitialized)) => snap
+                        .math_dict_slots
+                        .get(usize::from(ic_index))
+                        .copied()
+                        .flatten()
+                        .is_some(),
+                    Some(IcPlan::Mono(MonoIc::Unsupported)) | None => false,
+                    Some(IcPlan::Mono(_)) => true,
+                };
+                if !ready {
+                    return false;
+                }
+            }
+            Instruction::SetPropertyByName { slot, .. }
+            | Instruction::GetPropertyByValue { slot, .. }
+            | Instruction::SetPropertyByValue { slot, .. } => {
+                let ready = match snap.ic_entries.get(usize::from(slot)) {
+                    Some(IcPlan::Poly(v)) => !v.is_empty(),
+                    Some(IcPlan::Mono(MonoIc::Uninitialized | MonoIc::Unsupported)) | None => false,
+                    Some(IcPlan::Mono(_)) => true,
+                };
+                if !ready {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Verifies that no guard can execute after a heap mutation inside an inlined callee tree.
@@ -170,6 +253,8 @@ struct SavedCallerFrame {
     state_ty: Vec<TypeSet>,
     params: Vec<ValueId>,
     this_param: ValueId,
+    env_param: ValueId,
+    env_stack_idx: Option<u32>,
     vstack: Vec<(ValueId, TypeSet)>,
     snap: OptSnapshot,
     inline_depth: u8,
@@ -205,6 +290,28 @@ impl GraphCtx {
         if callee.uses_this && !callee.strict {
             self.b.emit_void(Op::GuardObject(this_val), Some(fs));
         }
+        let callee_env_val = if let Some(env_cell) = callee.env_cell {
+            let eref = self.consts.intern(env_cell);
+            let ev = self.c_val(ConstVal::Heap(eref));
+            #[allow(clippy::cast_possible_truncation)]
+            let flags = self.b.emit_val(
+                Op::LoadField(
+                    ev,
+                    FieldKind::Context,
+                    CONTEXT_FLAGS_OFFSET as u32,
+                    Repr::Int32,
+                ),
+                None,
+            );
+            let mask = self.c_i32(CONTEXT_FLAG_POISONED.cast_signed());
+            let masked = self.b.emit_val(Op::BitOpI32(BitOp::And, flags, mask), None);
+            let zero = self.c_i32(0);
+            let clean = self.b.emit_val(Op::CmpI32(IntCmp::Eq, masked, zero), None);
+            self.emit_deopt_if_false(clean, fs, DeoptReason::Invalidated);
+            ev
+        } else {
+            self.c_val(ConstVal::Undefined)
+        };
 
         let ret_bb = self.b.create_block();
         let ret_val = self
@@ -221,7 +328,7 @@ impl GraphCtx {
             (reg_count, max_arg_count),
             *callee.snap,
             cfg,
-            (this_val, fs, ret_bb),
+            (this_val, callee_env_val, fs, ret_bb),
         );
         let res = self.emit_blocks(&callee.decoded, &callee.leaders);
         let callee_snap = self.exit_inline_frame(saved);
@@ -279,10 +386,10 @@ impl GraphCtx {
         counts: (usize, u32),
         callee_snap: OptSnapshot,
         cfg: CalleeCfg,
-        ctx: (ValueId, FsId, BlockId),
+        ctx: (ValueId, ValueId, FsId, BlockId),
     ) -> SavedCallerFrame {
         let (reg_count, max_arg_count) = counts;
-        let (this_val, fs, ret_bb) = ctx;
+        let (this_val, env_val, fs, ret_bb) = ctx;
         let slot_count = reg_count + 1;
         let saved = SavedCallerFrame {
             reg_count: core::mem::replace(&mut self.reg_count, reg_count),
@@ -294,6 +401,8 @@ impl GraphCtx {
             state_ty: core::mem::replace(&mut self.state_ty, vec![TypeSet::ANY_JS; slot_count]),
             params: core::mem::replace(&mut self.params, cfg.params),
             this_param: core::mem::replace(&mut self.this_param, this_val),
+            env_param: core::mem::replace(&mut self.env_param, env_val),
+            env_stack_idx: self.env_stack_idx,
             vstack: core::mem::take(&mut self.vstack),
             snap: core::mem::replace(&mut self.snap, callee_snap),
             inline_depth: self.inline_depth,
@@ -310,6 +419,8 @@ impl GraphCtx {
         self.inline_caller_fs = saved.inline_caller_fs;
         self.inline_depth = saved.inline_depth;
         self.vstack = saved.vstack;
+        self.env_stack_idx = saved.env_stack_idx;
+        self.env_param = saved.env_param;
         self.this_param = saved.this_param;
         self.params = saved.params;
         self.state_ty = saved.state_ty;

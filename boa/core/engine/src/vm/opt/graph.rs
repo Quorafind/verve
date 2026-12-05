@@ -6,13 +6,13 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{compare_bits, type_bits};
 use boa_mir::{
     BitOp, BlockId, ConstVal, DeoptReason, FloatCmp, FrameState, FsId, FsValue, Func, FuncBuilder,
-    FunctionRef, IntCmp, OnOverflow, Op, Repr, Terminator, TypeSet, ValueId,
+    FunctionRef, IntCmp, OnOverflow, Op, Reg, Repr, Terminator, TypeSet, ValueId,
 };
 use rustc_hash::FxHashMap;
 
@@ -67,6 +67,8 @@ enum RelCmp {
     Ge,
     StrictEq,
     StrictNe,
+    AbstractEq,
+    AbstractNe,
 }
 
 impl RelCmp {
@@ -76,8 +78,8 @@ impl RelCmp {
             Self::Le => FloatCmp::Le,
             Self::Gt => FloatCmp::Gt,
             Self::Ge => FloatCmp::Ge,
-            Self::StrictEq => FloatCmp::Eq,
-            Self::StrictNe => FloatCmp::Ne,
+            Self::StrictEq | Self::AbstractEq => FloatCmp::Eq,
+            Self::StrictNe | Self::AbstractNe => FloatCmp::Ne,
         }
     }
 
@@ -87,8 +89,8 @@ impl RelCmp {
             Self::Le => IntCmp::Le,
             Self::Gt => IntCmp::Gt,
             Self::Ge => IntCmp::Ge,
-            Self::StrictEq => IntCmp::Eq,
-            Self::StrictNe => IntCmp::Ne,
+            Self::StrictEq | Self::AbstractEq => IntCmp::Eq,
+            Self::StrictNe | Self::AbstractNe => IntCmp::Ne,
         }
     }
 }
@@ -125,7 +127,7 @@ const fn as_bit_op(instr: &Instruction) -> Option<(BitOp, BinOperands)> {
 }
 
 const fn as_cmp_op(instr: &Instruction) -> Option<(RelCmp, BinOperands)> {
-    match_bin4!(instr, LessThan => RelCmp::Lt, LessThanOrEq => RelCmp::Le, GreaterThan => RelCmp::Gt, GreaterThanOrEq => RelCmp::Ge, StrictEq => RelCmp::StrictEq, StrictNotEq => RelCmp::StrictNe, Eq => RelCmp::StrictEq, NotEq => RelCmp::StrictNe)
+    match_bin4!(instr, LessThan => RelCmp::Lt, LessThanOrEq => RelCmp::Le, GreaterThan => RelCmp::Gt, GreaterThanOrEq => RelCmp::Ge, StrictEq => RelCmp::StrictEq, StrictNotEq => RelCmp::StrictNe, Eq => RelCmp::AbstractEq, NotEq => RelCmp::AbstractNe)
 }
 
 type FusedJump = (
@@ -154,11 +156,20 @@ pub(super) struct DecodedInst {
     pub(super) instr: Instruction,
 }
 
+struct ScannedT2 {
+    decoded: Vec<DecodedInst>,
+    all_leaders: Vec<u32>,
+    reachable: Vec<u32>,
+    max_arg_count: u32,
+    pure_for_self_call: bool,
+}
+
 /// Attempts to build a verified MIR [`Func`] from `code` and optional live `fb_cell`.
 pub(crate) fn build_mir_from_bytecode(
     context: &Context,
     code: &CodeBlock,
     fb_cell: Option<CellPtr>,
+    warm_for_cold_deopt: bool,
 ) -> Result<BuiltMir, BuildFailure> {
     let bytes = &code.bytecode.bytes;
     if bytes.is_empty()
@@ -169,20 +180,20 @@ pub(crate) fn build_mir_from_bytecode(
         return Err(BuildFailure::Unsupported);
     }
 
-    let (decoded, leaders, max_arg_count, pure_for_self_call) =
-        scan_and_validate(bytes).ok_or(BuildFailure::Unsupported)?;
+    let scanned = scan_for_t2(bytes).ok_or(BuildFailure::Unsupported)?;
     let snap = OptSnapshot::capture(context, code, fb_cell);
     let mut ctx = GraphCtx::new(
         code.register_count as usize,
-        max_arg_count,
-        pure_for_self_call,
+        scanned.max_arg_count,
+        scanned.pure_for_self_call,
+        warm_for_cold_deopt,
         snap,
-        &leaders,
+        &scanned.reachable,
     );
-    ctx.emit_blocks(&decoded, &leaders)?;
+    ctx.emit_blocks_in(&scanned.decoded, &scanned.all_leaders, &scanned.reachable)?;
     Ok(BuiltMir {
         func: ctx.b.finish(),
-        max_arg_count,
+        max_arg_count: scanned.max_arg_count,
         uses_this: ctx.uses_this,
         uses_env_chain: ctx.uses_env_chain,
         is_pure_read_only: ctx.is_pure_read_only,
@@ -243,6 +254,113 @@ pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u
 
     let leaders: Vec<u32> = leader_set.into_iter().collect();
     Some((decoded, leaders, max_args, pure_for_self_call))
+}
+
+/// Decodes bytecode for top-level T2 compilation, allowing unsupported opcodes inside non-entry
+/// cold blocks (e.g. `if (err) throw new Error(...)`) to truncate cleanly into `Deopt(Unreached)`.
+fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
+    let bc = Bytecode {
+        bytes: bytes.to_vec().into_boxed_slice(),
+    };
+    let mut decoded = Vec::new();
+    let mut leader_set = BTreeSet::new();
+    leader_set.insert(0u32);
+    let mut pc = 0usize;
+    while pc < bytes.len() {
+        let (instr, next_pc) = bc.next_instruction(pc);
+        let pc_u32 = u32::try_from(pc).ok()?;
+        let next_u32 = u32::try_from(next_pc).ok()?;
+        if let Some(target) = branch_target(&instr) {
+            leader_set.insert(target);
+            if next_pc < bytes.len() {
+                leader_set.insert(next_u32);
+            }
+        } else if matches!(instr, Instruction::Return) && next_pc < bytes.len() {
+            leader_set.insert(next_u32);
+        }
+        decoded.push(DecodedInst {
+            pc: pc_u32,
+            next_pc: next_u32,
+            instr,
+        });
+        pc = next_pc;
+    }
+    let all_leaders: Vec<u32> = leader_set.into_iter().collect();
+
+    // BFS from entry `pc = 0`, stopping propagation at unsupported opcodes in non-entry blocks.
+    let mut reachable = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    reachable.insert(0u32);
+    queue.push_back(0u32);
+    let mut max_args = 0u32;
+    let mut pure_for_self_call = true;
+
+    while let Some(lpc) = queue.pop_front() {
+        let pos = all_leaders.binary_search(&lpc).unwrap_or(0);
+        let next_leader = all_leaders.get(pos + 1).copied();
+        let start = decoded.partition_point(|d| d.pc < lpc);
+        let end = next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
+        let mut terminated = false;
+        for item in &decoded[start..end] {
+            if !is_supported_instr(&item.instr) {
+                if lpc == 0 {
+                    return None;
+                }
+                pure_for_self_call = false;
+                terminated = true;
+                break;
+            }
+            if matches!(
+                item.instr,
+                Instruction::SetPropertyByName { .. }
+                    | Instruction::SetPropertyByValue { .. }
+                    | Instruction::This { .. }
+            ) {
+                pure_for_self_call = false;
+            }
+            if let Instruction::GetArgument { index, .. } = item.instr {
+                let idx = u32::from(index);
+                if idx >= MAX_T2_ARGS {
+                    return None;
+                }
+                max_args = max_args.max(idx + 1);
+            }
+            if let Some(target) = branch_target(&item.instr) {
+                if reachable.insert(target) {
+                    queue.push_back(target);
+                }
+                if !matches!(
+                    item.instr,
+                    Instruction::Jump { .. } | Instruction::JumpLoop { .. }
+                ) && let Some(nl) = next_leader
+                    && reachable.insert(nl)
+                {
+                    queue.push_back(nl);
+                }
+                terminated = true;
+                break;
+            }
+            if matches!(item.instr, Instruction::Return) {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated
+            && let Some(nl) = next_leader
+            && reachable.insert(nl)
+        {
+            queue.push_back(nl);
+        }
+    }
+
+    let reachable_vec: Vec<u32> = reachable.into_iter().collect();
+    Some(ScannedT2 {
+        decoded,
+        all_leaders,
+        reachable: reachable_vec,
+        max_arg_count: max_args,
+        pure_for_self_call,
+    })
 }
 
 pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
@@ -328,6 +446,8 @@ pub(super) struct GraphCtx {
     pub(super) uses_this: bool,
     pub(super) uses_env_chain: bool,
     pub(super) is_pure_read_only: bool,
+    pub(super) warm_for_cold_deopt: bool,
+    pub(super) cur_block_is_header: bool,
     pub(super) env_stack_idx: Option<u32>,
     pub(super) global_env_len: Option<usize>,
     pub(super) snap: OptSnapshot,
@@ -359,6 +479,7 @@ impl GraphCtx {
         reg_count: usize,
         max_arg_count: u32,
         pure_for_self_call: bool,
+        warm_for_cold_deopt: bool,
         snap: OptSnapshot,
         leaders: &[u32],
     ) -> Self {
@@ -402,6 +523,8 @@ impl GraphCtx {
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
+            warm_for_cold_deopt,
+            cur_block_is_header: true,
             env_stack_idx: None,
             global_env_len: None,
             snap,
@@ -432,6 +555,7 @@ impl GraphCtx {
         params: Vec<ValueId>,
         this_param: ValueId,
         env_param: ValueId,
+        warm_for_cold_deopt: bool,
     ) -> Self {
         let slot_count = reg_count + 1;
         Self {
@@ -442,6 +566,8 @@ impl GraphCtx {
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
+            warm_for_cold_deopt,
+            cur_block_is_header: true,
             env_stack_idx: None,
             global_env_len: None,
             snap,
@@ -498,6 +624,36 @@ impl GraphCtx {
         }))
     }
 
+    pub(super) fn after_call_frame_state(
+        &mut self,
+        next_pc: u32,
+        dst: RegisterOperand,
+    ) -> Option<FsId> {
+        if !self.vstack.is_empty() || self.inline_caller_fs.is_some() {
+            return None;
+        }
+        let dst_reg = u16::try_from(u32::from(dst)).ok()?;
+        let registers = self.state.iter().map(|&v| FsValue::Value(v)).collect();
+        Some(self.b.create_frame_state(FrameState {
+            function: FunctionRef::new(0),
+            bytecode_offset: next_pc,
+            outer: None,
+            this: FsValue::Undefined,
+            args: Vec::new(),
+            registers,
+            context: FsValue::Undefined,
+            after_call: Some(Reg::new(dst_reg)),
+        }))
+    }
+
+    #[inline]
+    pub(super) const fn can_soft_deopt_cold(&self) -> bool {
+        self.warm_for_cold_deopt
+            && !self.cur_block_is_header
+            && self.vstack.is_empty()
+            && self.inline_caller_fs.is_none()
+    }
+
     fn param_val(&self, idx: u16) -> Option<ValueId> {
         self.params.get(usize::from(idx)).copied()
     }
@@ -507,21 +663,46 @@ impl GraphCtx {
         decoded: &[DecodedInst],
         leaders: &[u32],
     ) -> Result<(), BuildFailure> {
-        let mut idx = 0usize;
-        for (li, &leader_pc) in leaders.iter().enumerate() {
-            let next_leader = leaders.get(li + 1).copied().unwrap_or(u32::MAX);
+        self.emit_blocks_in(decoded, leaders, leaders)
+    }
+
+    pub(super) fn emit_blocks_in(
+        &mut self,
+        decoded: &[DecodedInst],
+        all_leaders: &[u32],
+        reachable: &[u32],
+    ) -> Result<(), BuildFailure> {
+        for &leader_pc in reachable {
+            let pos = all_leaders.binary_search(&leader_pc).unwrap_or(0);
+            let next_leader = all_leaders.get(pos + 1).copied();
+            let next_pc_bound = next_leader.unwrap_or(u32::MAX);
             let bb = self.pc_to_block[&leader_pc];
             self.b.switch_to_block(bb);
+            self.cur_block_is_header = leader_pc == 0;
             self.state = self.block_params[&bb].clone();
             self.state_ty.fill(TypeSet::ANY_JS);
             self.vstack.clear();
 
+            let start = decoded.partition_point(|d| d.pc < leader_pc);
             let mut terminated = false;
-            while idx < decoded.len() && decoded[idx].pc < next_leader {
-                let item = &decoded[idx];
-                idx += 1;
-                if terminated {
-                    continue;
+            for item in &decoded[start..] {
+                if item.pc >= next_pc_bound || terminated {
+                    break;
+                }
+                if !is_supported_instr(&item.instr) {
+                    if !self.cur_block_is_header
+                        && self.vstack.is_empty()
+                        && self.inline_caller_fs.is_none()
+                    {
+                        let fs = self.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
+                        self.b.terminate(Terminator::Deopt {
+                            fs,
+                            reason: DeoptReason::Unreached,
+                        });
+                        terminated = true;
+                        break;
+                    }
+                    return Err(BuildFailure::Unsupported);
                 }
                 terminated = self.emit_instr(&item.instr, item.pc, item.next_pc)?;
             }
@@ -530,8 +711,9 @@ impl GraphCtx {
                 return Err(BuildFailure::Unsupported);
             }
             if !terminated {
-                if let Some(&fallthrough_pc) = leaders.get(li + 1) {
-                    let target = self.pc_to_block[&fallthrough_pc];
+                if let Some(fallthrough_pc) = next_leader
+                    && let Some(&target) = self.pc_to_block.get(&fallthrough_pc)
+                {
                     self.b.terminate(Terminator::Jump {
                         target,
                         args: self.state.clone(),
@@ -671,10 +853,7 @@ impl GraphCtx {
                 binding_index,
                 ic_index,
                 slot,
-            } => {
-                self.emit_get_name_global(dst, binding_index, ic_index, slot, pc)?;
-                Ok(false)
-            }
+            } => self.emit_get_name_global(dst, binding_index, ic_index, slot, pc),
             Instruction::GetPropertyByName {
                 dst,
                 value,
@@ -688,39 +867,27 @@ impl GraphCtx {
                 ic_index,
                 slot,
                 ..
-            } => {
-                self.emit_get_named(dst, value, ic_index, slot, pc)?;
-                Ok(false)
-            }
+            } => self.emit_get_named(dst, value, ic_index, slot, pc),
             Instruction::SetPropertyByName {
                 value,
                 object,
                 slot,
                 ..
-            } => {
-                self.emit_set_named(value, object, slot, pc)?;
-                Ok(false)
-            }
+            } => self.emit_set_named(value, object, slot, pc),
             Instruction::GetPropertyByValue {
                 dst,
                 key,
                 receiver,
                 object,
                 slot,
-            } => {
-                self.emit_get_keyed(dst, key, receiver, object, slot, pc)?;
-                Ok(false)
-            }
+            } => self.emit_get_keyed(dst, key, receiver, object, slot, pc),
             Instruction::SetPropertyByValue {
                 value,
                 key,
                 receiver,
                 object,
                 slot,
-            } => {
-                self.emit_set_keyed(value, key, receiver, object, slot, pc)?;
-                Ok(false)
-            }
+            } => self.emit_set_keyed(value, key, receiver, object, slot, pc),
             Instruction::CallReg {
                 dst,
                 this,
@@ -728,10 +895,16 @@ impl GraphCtx {
                 args_start,
                 argument_count,
                 slot,
-            } => {
-                self.emit_call_reg(dst, this, func, args_start, argument_count, slot, pc)?;
-                Ok(false)
-            }
+            } => self.emit_call_reg(
+                dst,
+                this,
+                func,
+                args_start,
+                argument_count,
+                slot,
+                pc,
+                next_pc,
+            ),
             Instruction::JumpIfNotEqual { address, lhs, rhs } => self
                 .emit_jump_not_eq(address, lhs, rhs, pc, next_pc)
                 .ok_or(BuildFailure::Unsupported),
@@ -750,9 +923,14 @@ impl GraphCtx {
         next_pc: u32,
     ) -> Option<bool> {
         let fs = self.frame_state(pc)?;
-        let use_float = self.state_ty[usize::from(lhs)] == TypeSet::DOUBLE
-            || self.state_ty[usize::from(rhs)] == TypeSet::DOUBLE;
-        let cond = if use_float {
+        let (l_ty, r_ty) = (
+            self.state_ty[usize::from(lhs)],
+            self.state_ty[usize::from(rhs)],
+        );
+        let cond = if is_identity_safe_ty(l_ty) || is_identity_safe_ty(r_ty) {
+            let (a, b) = (self.reg_val(lhs), self.reg_val(rhs));
+            self.b.emit_val(Op::CmpTaggedIdentity(a, b), None)
+        } else if l_ty == TypeSet::DOUBLE || r_ty == TypeSet::DOUBLE {
             let (a, b) = (self.guard_unbox_f64(lhs, fs), self.guard_unbox_f64(rhs, fs));
             self.b.emit_val(Op::CmpF64(FloatCmp::Eq, a, b), None)
         } else {
@@ -1010,10 +1188,143 @@ impl GraphCtx {
         slot: IndexOperand,
         pc: u32,
     ) -> Option<()> {
-        let cond = self.emit_cmp_bool(op, lhs, rhs, slot, pc)?;
-        let boxed = self.box_bool_inverted(cond, false);
+        let (cond, invert) = match op {
+            RelCmp::StrictEq => (self.emit_strict_eq_bool(lhs, rhs, slot, pc)?, false),
+            RelCmp::StrictNe => (self.emit_strict_eq_bool(lhs, rhs, slot, pc)?, true),
+            RelCmp::AbstractEq => (self.emit_abstract_eq_bool(lhs, rhs, slot, pc)?, false),
+            RelCmp::AbstractNe => (self.emit_abstract_eq_bool(lhs, rhs, slot, pc)?, true),
+            RelCmp::Lt | RelCmp::Le | RelCmp::Gt | RelCmp::Ge => {
+                (self.emit_cmp_bool(op, lhs, rhs, slot, pc)?, false)
+            }
+        };
+        let boxed = self.box_bool_inverted(cond, invert);
         self.set_reg(dst, boxed, TypeSet::BOOL);
         Some(())
+    }
+
+    fn emit_strict_eq_bool(
+        &mut self,
+        lhs: RegisterOperand,
+        rhs: RegisterOperand,
+        slot: IndexOperand,
+        pc: u32,
+    ) -> Option<ValueId> {
+        let (l_ty, r_ty) = (
+            self.state_ty[usize::from(lhs)],
+            self.state_ty[usize::from(rhs)],
+        );
+        let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+        if is_identity_safe_ty(l_ty) || is_identity_safe_ty(r_ty) {
+            return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
+        }
+        let fs = self.frame_state(pc)?;
+        let bits = self.slot_bits(slot);
+        let has_id_only = (bits
+            & (compare_bits::RECEIVER | compare_bits::NULLISH | compare_bits::OTHER))
+            != 0
+            && (bits & (compare_bits::INT32 | compare_bits::NUMBER | compare_bits::STRING)) == 0;
+        if has_id_only {
+            self.emit_guard_identity_safe(lv, fs);
+            return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
+        }
+        self.emit_cmp_bool(RelCmp::StrictEq, lhs, rhs, slot, pc)
+    }
+
+    fn emit_abstract_eq_bool(
+        &mut self,
+        lhs: RegisterOperand,
+        rhs: RegisterOperand,
+        slot: IndexOperand,
+        pc: u32,
+    ) -> Option<ValueId> {
+        let (l_ty, r_ty) = (
+            self.state_ty[usize::from(lhs)],
+            self.state_ty[usize::from(rhs)],
+        );
+        let l_nullish = matches!(l_ty, TypeSet::NULL | TypeSet::UNDEFINED);
+        let r_nullish = matches!(r_ty, TypeSet::NULL | TypeSet::UNDEFINED);
+        if l_nullish || r_nullish {
+            let other = if l_nullish {
+                self.reg_val(rhs)
+            } else {
+                self.reg_val(lhs)
+            };
+            let fs = self.frame_state(pc)?;
+            return Some(self.emit_is_nullish_abstract(other, fs));
+        }
+        let bits = self.slot_bits(slot);
+        if bits != 0
+            && (bits & compare_bits::RECEIVER) != 0
+            && (bits & !compare_bits::RECEIVER) == 0
+        {
+            let fs = self.frame_state(pc)?;
+            let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+            self.b.emit_void(Op::GuardObject(lv), Some(fs));
+            self.b.emit_void(Op::GuardObject(rv), Some(fs));
+            return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
+        }
+        self.emit_cmp_bool(RelCmp::AbstractEq, lhs, rhs, slot, pc)
+    }
+
+    fn emit_guard_identity_safe(&mut self, v: ValueId, fs: FsId) {
+        let ok_bb = self.b.create_block();
+        for raw in [
+            RawValue::NULL,
+            RawValue::UNDEFINED,
+            RawValue::TRUE,
+            RawValue::FALSE,
+        ] {
+            let next_bb = self.b.create_block();
+            let c = self.c_val(ConstVal::Raw(raw));
+            let hit = self.b.emit_val(Op::CmpTaggedIdentity(v, c), None);
+            self.b.terminate(Terminator::Branch {
+                cond: hit,
+                then_target: ok_bb,
+                then_args: Vec::new(),
+                else_target: next_bb,
+                else_args: Vec::new(),
+            });
+            self.b.switch_to_block(next_bb);
+        }
+        self.b.emit_void(Op::GuardObject(v), Some(fs));
+        self.b.terminate(Terminator::Jump {
+            target: ok_bb,
+            args: Vec::new(),
+        });
+        self.b.switch_to_block(ok_bb);
+    }
+
+    fn emit_is_nullish_abstract(&mut self, v: ValueId, fs: FsId) -> ValueId {
+        let merge = self.b.create_block();
+        let res = self.b.add_block_param(merge, Repr::Bool, TypeSet::BOOL);
+        let t_val = self.c_val(ConstVal::Bool(true));
+        let f_val = self.c_val(ConstVal::Bool(false));
+        for raw in [RawValue::NULL, RawValue::UNDEFINED] {
+            let next = self.b.create_block();
+            let c = self.c_val(ConstVal::Raw(raw));
+            let hit = self.b.emit_val(Op::CmpTaggedIdentity(v, c), None);
+            self.b.terminate(Terminator::Branch {
+                cond: hit,
+                then_target: merge,
+                then_args: vec![t_val],
+                else_target: next,
+                else_args: Vec::new(),
+            });
+            self.b.switch_to_block(next);
+        }
+        // Under Annex B, `IsHTMLDDA` objects (InstanceType::Host) are loosely equal to null/undefined.
+        #[cfg(feature = "annex-b")]
+        {
+            let _ = self.b.emit_val(Op::ToBool(v), Some(fs));
+        }
+        #[cfg(not(feature = "annex-b"))]
+        let _ = fs;
+        self.b.terminate(Terminator::Jump {
+            target: merge,
+            args: vec![f_val],
+        });
+        self.b.switch_to_block(merge);
+        res
     }
 
     fn emit_fused_jump(
@@ -1116,31 +1427,10 @@ impl GraphCtx {
             let (x, z) = (self.b.emit_val(Op::UnboxInt32(v), None), self.c_i32(0));
             return self.b.emit_val(Op::CmpI32(IntCmp::Ne, x, z), None);
         }
-        let merge = self.b.create_block();
-        let res = self.b.add_block_param(merge, Repr::Bool, TypeSet::BOOL);
-        for (raw, out) in [(RawValue::TRUE, true), (RawValue::FALSE, false)] {
-            let next = self.b.create_block();
-            let raw_v = self.c_val(ConstVal::Raw(raw));
-            let is_match = self.b.emit_val(Op::CmpTaggedIdentity(v, raw_v), None);
-            let bv = self.c_val(ConstVal::Bool(out));
-            self.b.terminate(Terminator::Branch {
-                cond: is_match,
-                then_target: merge,
-                then_args: vec![bv],
-                else_target: next,
-                else_args: Vec::new(),
-            });
-            self.b.switch_to_block(next);
+        if matches!(ty, TypeSet::NULL | TypeSet::UNDEFINED) {
+            return self.c_val(ConstVal::Bool(false));
         }
-        self.b.emit_void(Op::GuardInt32(v), Some(fs));
-        let (x, z) = (self.b.emit_val(Op::UnboxInt32(v), None), self.c_i32(0));
-        let nz = self.b.emit_val(Op::CmpI32(IntCmp::Ne, x, z), None);
-        self.b.terminate(Terminator::Jump {
-            target: merge,
-            args: vec![nz],
-        });
-        self.b.switch_to_block(merge);
-        res
+        self.b.emit_val(Op::ToBool(v), Some(fs))
     }
 
     fn box_bool_inverted(&mut self, cond: ValueId, invert: bool) -> ValueId {
@@ -1187,4 +1477,12 @@ impl GraphCtx {
         self.b.terminate(Terminator::Deopt { fs, reason });
         self.b.switch_to_block(ok_bb);
     }
+}
+
+#[inline]
+const fn is_identity_safe_ty(ty: TypeSet) -> bool {
+    matches!(
+        ty,
+        TypeSet::NULL | TypeSet::UNDEFINED | TypeSet::BOOL | TypeSet::OBJECT
+    )
 }
