@@ -10,7 +10,11 @@ pub(crate) mod code_cell;
 #[cfg(target_arch = "x86_64")]
 mod compiler;
 #[cfg(target_arch = "x86_64")]
+mod emit_ic;
+#[cfg(target_arch = "x86_64")]
 mod emit_ops;
+#[cfg(target_arch = "x86_64")]
+mod ic_stubs;
 #[cfg(target_arch = "x86_64")]
 mod runtime;
 #[cfg(target_arch = "x86_64")]
@@ -32,6 +36,8 @@ use crate::object::shape::v2::TempRoot;
 #[cfg(target_arch = "x86_64")]
 use crate::vm::CodeBlock;
 #[cfg(target_arch = "x86_64")]
+use crate::vm::cache_ir::CacheIrStub;
+#[cfg(target_arch = "x86_64")]
 use crate::vm::feedback::FeedbackVector;
 #[cfg(target_arch = "x86_64")]
 use crate::vm::sfi::SharedFunctionInfo;
@@ -39,6 +45,8 @@ use crate::vm::sfi::SharedFunctionInfo;
 use boa_heap::CellPtr;
 #[cfg(target_arch = "x86_64")]
 use code_cell::CodeCell;
+#[cfg(target_arch = "x86_64")]
+use ic_stubs::IcStubCache;
 #[cfg(target_arch = "x86_64")]
 use trampoline::{T1Exit, T1RuntimeCtx, T1Trampoline};
 
@@ -50,6 +58,8 @@ pub(crate) struct BaselineEngine {
     trampoline_live: Rc<LiveCode>,
     #[cfg(target_arch = "x86_64")]
     trampoline: Option<T1Trampoline>,
+    #[cfg(target_arch = "x86_64")]
+    ic_stubs: IcStubCache,
     compiled: u64,
     rejected: u64,
     entries: u64,
@@ -72,6 +82,8 @@ impl BaselineEngine {
             trampoline_live: Rc::new(LiveCode::unlimited()),
             #[cfg(target_arch = "x86_64")]
             trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            ic_stubs: IcStubCache::new(),
             compiled: 0,
             rejected: 0,
             entries: 0,
@@ -96,6 +108,15 @@ impl BaselineEngine {
             live_functions: self.live.regions(),
             compile_time: self.compile_time,
         }
+    }
+
+    /// Compiles (or reuses) shared native x86-64 machine code for a `CacheIR` stub pattern.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn compile_ic_stub(&mut self, stub: &CacheIrStub) -> usize {
+        if self.unavailable.is_some() {
+            return 0;
+        }
+        self.ic_stubs.get_or_compile(stub)
     }
 
     /// Ensures the single shared entry/exit trampoline is compiled.

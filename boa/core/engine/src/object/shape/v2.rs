@@ -516,6 +516,13 @@ pub(crate) struct ShapeCell {
     pub(crate) construction_counter: Cell<u8>,
 }
 
+/// Byte offset of `ShapeCell::instance_type` (`u8`) readable directly by JIT IC guards.
+#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const SHAPE_INSTANCE_TYPE_OFFSET: usize = offset_of!(ShapeCell, instance_type);
+/// Byte offset of `ShapeCell::elements_kind` (`u8`) readable directly by JIT IC guards.
+#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const SHAPE_ELEMENTS_KIND_OFFSET: usize = offset_of!(ShapeCell, elements_kind);
+
 const _: () = {
     assert!(offset_of!(ShapeCell, header) == 0);
     assert!(offset_of!(ShapeCell, instance_kind) == SHAPE_INSTANCE_KIND_OFFSET);

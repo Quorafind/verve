@@ -20,11 +20,12 @@ pub(crate) use interp::{StubOutcome, run_ic_chain_get, run_ic_chain_set, run_stu
 pub(crate) use megamorphic::{MegamorphicCache, MegamorphicHit, MegamorphicKind};
 #[allow(unused_imports)]
 pub(crate) use ops::{
-    CacheIrDecoder, CacheIrInstr, CacheIrWriter, CacheOp, FieldIdx, Int32Id, ObjId, StrId, ValueId,
-    hash_stub_ops, verify_cache_ir,
+    CacheIrDecoder, CacheIrInstr, CacheIrWriter, CacheOp, FieldIdx, Int32Id, MAX_STUB_OPERANDS,
+    ObjId, StrId, ValueId, hash_stub_ops, verify_cache_ir,
 };
 #[allow(unused_imports)]
 pub(crate) use stub::{
-    CacheIrStub, FastStub, IcKind, MAX_IC_STUBS, StubFieldEntry, StubFieldKind,
-    attach_stub_to_slot, prune_stale_stubs,
+    CacheIrStub, FastStub, IcKind, MAX_IC_STUBS, STUB_FIELD_SCALAR_OFFSET, STUB_FIELD_STRIDE,
+    STUB_FIELD_WEAK_OFFSET, STUB_FIELDS_PTR_OFFSET, STUB_JIT_ENTRY_OFFSET, STUB_NEXT_OFFSET,
+    StubFieldEntry, StubFieldKind, attach_stub_to_slot, prune_stale_stubs,
 };

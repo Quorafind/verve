@@ -432,6 +432,49 @@ impl BaselineCompiler {
             } => {
                 self.emit_fused_cmp_jump(CmpOp::Ge, address, lhs, rhs, slot, pc, next_pc);
             }
+            Instruction::GetPropertyByName {
+                dst, value, slot, ..
+            }
+            | Instruction::GetLengthProperty {
+                dst, value, slot, ..
+            } => {
+                self.emit_ic_get_named(dst, value, slot, pc, next_pc);
+            }
+            Instruction::GetPropertyByNameWithThis {
+                dst,
+                receiver,
+                value,
+                slot,
+                ..
+            } => {
+                self.emit_ic_get_named_with_this(dst, receiver, value, slot, pc, next_pc);
+            }
+            Instruction::GetPropertyByValue {
+                dst,
+                key,
+                receiver,
+                object,
+                slot,
+            } => {
+                self.emit_ic_get_keyed(dst, key, receiver, object, slot, (pc, next_pc));
+            }
+            Instruction::SetPropertyByName {
+                value,
+                object,
+                slot,
+                ..
+            } => {
+                self.emit_ic_set_named(value, object, slot, pc, next_pc);
+            }
+            Instruction::SetPropertyByValue {
+                value,
+                key,
+                receiver,
+                object,
+                slot,
+            } => {
+                self.emit_ic_set_keyed(value, key, receiver, object, slot, (pc, next_pc));
+            }
             _ => self.emit_rt_exec_opcode(pc, next_pc),
         }
     }
@@ -496,7 +539,7 @@ impl BaselineCompiler {
     /// Calls `rt_exec_opcode(rctx, pc, next_pc) -> T1Exit`.
     /// On `Continue (0)`, reloads `R14 (FB)` and `R13 (JS_FP)` and falls through; otherwise jumps
     /// to `epilogue`.
-    fn emit_rt_exec_opcode(&mut self, pc: u32, next_pc: u32) {
+    pub(crate) fn emit_rt_exec_opcode(&mut self, pc: u32, next_pc: u32) {
         let epilogue = self.epilogue;
         let asm = self.masm.asm_mut();
         asm.mov_rr(X64Regs::ARG0, REG_RCTX);

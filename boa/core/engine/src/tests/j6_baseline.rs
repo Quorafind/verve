@@ -156,3 +156,79 @@ fn t1_inline_arith_bitwise_float_nan_neg_zero_and_branches_match_spec() {
         "2147483648|-2147483649|true|true|2147483648|4294967295|3.5|true|102|10|7350.5|3"
     );
 }
+
+#[test]
+fn t1_native_ic_stubs_handle_named_proto_dense_gc_barriers_and_rc_leaves() {
+    let ctx = &mut eager_context();
+    ctx.heap_mut().set_move_all(true);
+    ctx.heap_mut().set_verify_on_gc(true);
+
+    let res = ctx
+        .eval(Source::from_bytes(
+            r#"
+            const proto = { p: 100 };
+            const a = Object.create(proto);
+            a.x = 1; a.y = 2; a.z = 3; a.w = 4; a.dyn0 = 10; a.dyn1 = "hello"; a.child = { k: 0 };
+            const b = { y: 20, x: 5, dyn0: 30, dyn1: "world", child: { k: 0 } };
+
+            function readNamed(o) { return o.x + o.dyn0; }
+            function writeNamed(o, v, child) {
+                o.x = v;
+                o.child = child;
+                return o.x + o.child.k;
+            }
+            function readProto(o) { return o.p; }
+            function readStr(o) { return o.dyn1; }
+
+            let acc = 0;
+            for (let i = 0; i < 40; i++) {
+                const target = (i & 1) === 0 ? a : b;
+                acc += readNamed(target);
+                acc += writeNamed(target, i, { k: i * 2 });
+                acc += readProto(a);
+                if (readStr(target).length !== 5) throw new Error("bad string ic");
+            }
+
+            // Invalidate prototype ValidityCell and verify T1 IC observes new value.
+            proto.p = 777;
+            const afterProto = readProto(a);
+
+            // Dense array length, Int32/Number/Any element loads & stores (including object write barrier).
+            const arr = [1, 2, 3, 4, 5, 6, 7, 8];
+            let arrSum = 0;
+            for (let i = 0; i < arr.length; i++) {
+                arr[i] = arr[i] + i;
+                arrSum += arr[i];
+            }
+            arr[0] = 1.5;
+            arr[1] = { m: 9 };
+            arr[2] = "str_rc";
+            const mixed = arr[0] + arr[1].m + arr[2].length;
+
+            // Megamorphic transition (> 4 shapes) stays exact.
+            const shapes = [{ k: 1 }, { a: 0, k: 2 }, { b: 0, k: 3 }, { c: 0, k: 4 }, { d: 0, k: 5 }, { e: 0, k: 6 }];
+            function mega(o) { return o.k; }
+            let megaSum = 0;
+            for (let r = 0; r < 5; r++) {
+                for (let i = 0; i < shapes.length; i++) megaSum += mega(shapes[i]);
+            }
+
+            [acc, afterProto, arrSum, mixed, megaSum].join(",")
+            "#,
+        ))
+        .expect("t1 native IC test should succeed");
+
+    // Verify exact values match JS spec:
+    // After loop i=0..39:
+    //   readProto(a) = 100 * 40 = 4000
+    //   arr: [1+0, 2+1, 3+2, 4+3, 5+4, 6+5, 7+6, 8+7] = [1,3,5,7,9,11,13,15] -> sum = 64
+    //   mixed = 1.5 + 9 + 6 = 16.5
+    //   megaSum = 5 * (1+2+3+4+5+6) = 105
+    let s = res.as_string().expect("string").to_std_string_escaped();
+    let parts: Vec<&str> = s.split(',').collect();
+    assert_eq!(parts.len(), 5, "unexpected output: {s}");
+    assert_eq!(parts[1], "777");
+    assert_eq!(parts[2], "64");
+    assert_eq!(parts[3], "16.5");
+    assert_eq!(parts[4], "105");
+}
