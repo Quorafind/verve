@@ -22,6 +22,7 @@ pub mod element;
 pub mod events;
 pub mod fetch;
 pub mod fonts;
+pub(crate) mod frames;
 mod geometry;
 pub mod iframe;
 mod legacy;

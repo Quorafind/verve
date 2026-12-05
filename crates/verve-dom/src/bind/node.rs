@@ -85,6 +85,7 @@ fn settle(context: &mut Context) {
     if !navigated.is_empty() {
         super::iframe::navigate(context, &navigated);
     }
+    super::frames::retire(context);
     if let Err(error) = crate::media::sync(context) {
         verve::report(context, &error);
     }
@@ -141,9 +142,14 @@ pub fn read_dom<R>(context: &Context, f: impl FnOnce(&Dom) -> R) -> R {
     f(&state.dom)
 }
 
+/// The world a node's object is kept under for the code running: the page's realms share one.
+fn kept_under(context: &Context) -> verve::WorldId {
+    verve::object_world(context, verve::current_world(context))
+}
+
 /// The node's object, if it still has one.
 pub fn existing_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
     shared(context)
         .borrow()
         .wrappers
@@ -154,7 +160,7 @@ pub fn existing_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
 /// The node's object in any other world, if one is alive: the one whose listeners the node's
 /// object here shares.
 fn sibling_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
     let state = shared(context);
     let state = state.borrow();
     (0..state.worlds)
@@ -203,14 +209,20 @@ pub fn wrap(context: &mut Context, id: NodeId) -> JsValue {
 }
 
 fn make_wrapper(context: &mut Context, id: NodeId) -> Option<JsObject> {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
+    // Made of the classes of the realm of its document's window, as a browser makes it.
+    let home = super::frames::class_world(context, id);
+    // Making the world of the node's window may have made the node's object (its `document`).
+    if let Some(made) = existing_wrapper(context, id) {
+        return Some(made);
+    }
     let prototype = {
         let state = shared(context);
         let state = state.borrow();
         if state.dom.is_shadow_root(id) {
-            state.prototype(world, "ShadowRoot")
+            state.prototype(home, "ShadowRoot")
         } else {
-            state.prototype(world, class_name(&state.dom, id)?)
+            state.prototype(home, class_name(&state.dom, id)?)
         }
     };
     let sibling = sibling_wrapper(context, id);
@@ -237,7 +249,7 @@ pub fn node_list(ids: Vec<NodeId>, context: &mut Context) -> JsValue {
 
 /// Remembers `object` as the node's object, linked to its parent's.
 pub fn adopt(context: &mut Context, id: NodeId, object: &JsObject) {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
     shared(context)
         .borrow_mut()
         .wrappers
@@ -246,7 +258,7 @@ pub fn adopt(context: &mut Context, id: NodeId, object: &JsObject) {
 }
 
 fn link(context: &mut Context, mut id: NodeId, object: &JsObject) {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
     let mut object = object.clone();
     loop {
         let Some(parent) = read_dom(context, |dom| dom.parent(id)) else {
@@ -279,9 +291,14 @@ pub fn relink(context: &mut Context) {
     if moved.is_empty() {
         return;
     }
+    // Once for each world's objects: the page's realms share theirs, and a world discarded has
+    // none.
     let worlds = shared(context).borrow().worlds;
     for world in 0..worlds {
-        verve::in_world(context, world, |cx| relink_world(cx, moved.clone()));
+        let own = verve::object_world(context, world) == world;
+        if own && verve::world_realm(context, world).is_some() {
+            verve::in_world(context, world, |cx| relink_world(cx, moved.clone()));
+        }
     }
 }
 
@@ -645,7 +662,7 @@ const NODE_ACCESSORS: &[Accessor] = &[
                 if matches!(dom.get(id).map(|n| &n.kind), Some(NodeKind::Document)) {
                     return None;
                 }
-                Some(dom.document_of(id).unwrap_or(dom.document))
+                Some(dom.node_document(id))
             });
             Ok(wrap_opt(cx, doc))
         }),

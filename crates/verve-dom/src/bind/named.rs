@@ -38,6 +38,9 @@ enum Named {
 #[derive(Trace, Finalize, JsData)]
 struct WindowNames {
     reflect_get: JsObject,
+    /// The document of the window whose names these are: the window's own, or a frame's.
+    #[unsafe_ignore_trace]
+    document: NodeId,
     #[unsafe_ignore_trace]
     found: RefCell<Found>,
 }
@@ -61,6 +64,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         .ok_or_else(|| boa_engine::JsNativeError::typ().with_message("no Reflect.get"))?;
     let names = WindowNames {
         reflect_get,
+        document: super::frames::window_document(context),
         found: RefCell::default(),
     };
     let target = JsObject::from_proto_and_data(parent, names);
@@ -115,6 +119,9 @@ fn trap_has(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
     if target.has_property(key.clone(), context)? {
         return Ok(true.into());
     }
+    if let PropertyKey::Index(index) = &key {
+        return Ok(frame_at(&target, index.get(), context).is_some().into());
+    }
     let PropertyKey::String(name) = &key else {
         return Ok(false.into());
     };
@@ -129,6 +136,15 @@ fn value_of(
     key: &PropertyKey,
     context: &mut Context,
 ) -> JsResult<Option<JsValue>> {
+    if let PropertyKey::Index(index) = key {
+        return match frame_at(target, index.get(), context) {
+            Some(frame) => {
+                let element = wrap(context, frame);
+                super::iframe::content_window(&element, &[], context).map(Some)
+            }
+            None => Ok(None),
+        };
+    }
     let PropertyKey::String(name) = key else {
         return Ok(None);
     };
@@ -141,14 +157,27 @@ fn value_of(
         }
         Some(Named::Elements(elements)) if elements.len() == 1 => Some(wrap(context, elements[0])),
         Some(Named::Elements(_)) => {
+            let document = target
+                .downcast_ref::<WindowNames>()
+                .map_or_else(|| read_dom(context, |dom| dom.document), |n| n.document);
             Some(super::live::collection(context, move |dom| {
-                match lookup(dom, &name) {
+                match lookup(dom, document, &name) {
                     Some(Named::Elements(elements)) => elements,
                     _ => Vec::new(),
                 }
             })?)
         }
     })
+}
+
+/// The `<iframe>` of the window's `index`th frame (`window[0]`, `frames[1]`), if it has one.
+fn frame_at(target: &JsObject, index: u32, context: &Context) -> Option<NodeId> {
+    let document = target.downcast_ref::<WindowNames>()?.document;
+    let state = crate::state::shared(context);
+    let state = state.borrow();
+    super::frames::child_frames(&state, document)
+        .get(usize::try_from(index).ok()?)
+        .copied()
 }
 
 /// What `name` is on the window, from what was found since the tree last changed.
@@ -165,7 +194,8 @@ fn found(target: &JsObject, name: &str, context: &Context) -> Option<Named> {
     if let Some(known) = found.1.get(name) {
         return known.clone();
     }
-    let named = read_dom(context, |dom| lookup(dom, name));
+    let document = names.document;
+    let named = read_dom(context, |dom| lookup(dom, document, name));
     found.1.insert(name.into(), named.clone());
     named
 }
@@ -173,10 +203,10 @@ fn found(target: &JsObject, name: &str, context: &Context) -> Option<Named> {
 /// The elements whose `name` attribute names them on the window (besides any element's `id`).
 const NAMED_BY_NAME: [&str; 4] = ["embed", "form", "img", "object"];
 
-/// What `name` is in the window's document, walking it in tree order.
-fn lookup(dom: &Dom, name: &str) -> Option<Named> {
+/// What `name` is in the window's document `document`, walking it in tree order.
+fn lookup(dom: &Dom, document: NodeId, name: &str) -> Option<Named> {
     let mut elements = Vec::new();
-    for id in dom.descendants(dom.document) {
+    for id in dom.descendants(document) {
         let Some(node) = dom.get(id) else {
             continue;
         };

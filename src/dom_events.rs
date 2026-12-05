@@ -34,6 +34,7 @@ mod abort;
 mod hooks;
 mod host;
 mod host_event;
+mod window;
 mod worlds;
 
 pub(crate) use host_event::{address_event, finish_event};
@@ -42,6 +43,7 @@ use abort::{SIGNAL_ACCESSORS, SIGNAL_METHODS, SIGNAL_STATICS};
 pub(crate) use abort::{abort, iterate, new_signal};
 pub use hooks::{EventParent, EventScope, is_composed, set_event_parent, set_event_scope};
 pub use host::{hold, host_id, host_target, host_target_beside, keep, kept, legacy_host_target};
+pub use window::install_window_target;
 pub use worlds::{Counterpart, set_world_counterpart};
 
 use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, text_of, type_error};
@@ -806,19 +808,14 @@ pub(crate) fn new_event_of(
 
 // ─── EventTarget ────────────────────────────────────────────────────────────────────────────
 
-/// The window's own listeners, once a host made the global object a target; see
-/// [`install_window_target`].
-#[derive(Clone, Trace, Finalize)]
-struct WindowTarget(JsObject);
-
-/// The object holding `this`'s listeners: `this` itself, or — for the global object, or no
-/// `this` at all, as `addEventListener(…)` called bare has — the window's, when there is one.
+/// The object holding `this`'s listeners: `this` itself, or — for a global object, or no
+/// `this` at all, as `addEventListener(…)` called bare has — the window's, when there is one
+/// (see [`window::of`]).
 fn holder(this: &JsValue, context: &Context) -> Option<JsObject> {
-    let window = || crate::world::realm_data::<WindowTarget>(context).map(|w| w.0.clone());
     match this.as_object() {
         Some(object) if object.downcast_ref::<TargetData>().is_some() => Some(object.clone()),
-        Some(object) => window().filter(|_| JsObject::equals(&object, &context.global_object())),
-        None if this.is_undefined() => window(),
+        Some(object) => window::of(&object, context),
+        None if this.is_undefined() => window::running(context),
         None => None,
     }
 }
@@ -878,14 +875,15 @@ fn add_listener(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
         return Ok(JsValue::undefined());
     }
     let world = crate::world::current_world(context);
-    let listener = with_holder(this, context, |data| {
+    let cx: &Context = context;
+    let listener = with_holder(this, cx, |data| {
         let mut listeners = data.listeners.borrow_mut();
         let present = listeners.iter().any(|l| {
             !l.handler
                 && l.kind == kind
                 && l.capture == capture
                 && l.callback == callback
-                && l.world == world
+                && worlds::same_objects(cx, l.world, world)
         });
         if present {
             return None;
@@ -963,13 +961,14 @@ fn remove_listener(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let callback = arg(args, 1);
     let (capture, ..) = listener_options(&arg(args, 2), context)?;
     let world = crate::world::current_world(context);
-    with_holder(this, context, |data| {
+    let cx: &Context = context;
+    with_holder(this, cx, |data| {
         data.listeners.borrow_mut().retain(|l| {
             let same = !l.handler
                 && l.kind == kind
                 && l.capture == capture
                 && l.callback == callback
-                && l.world == world;
+                && worlds::same_objects(cx, l.world, world);
             if same {
                 l.removed.set(true);
             }
@@ -1119,7 +1118,7 @@ fn invoke_listeners(
                 let data = event.downcast_ref::<EventData>().expect("an event");
                 data.0.borrow_mut().passive = listener.passive;
             }
-            let outcome = if ours && listener.world != world {
+            let outcome = if ours && !worlds::same_objects(context, listener.world, world) {
                 worlds::call_in_world(listener, this, kind, event, context)
             } else {
                 call_listener(listener, holder, this, kind, event, context)
@@ -1505,32 +1504,6 @@ pub fn set_trusted(event: &JsValue, trusted: bool) -> JsResult<()> {
 /// Whether a listener called `preventDefault` on `event` (when it could).
 pub fn default_prevented(event: &JsValue) -> JsResult<bool> {
     with_event(event, |state| state.canceled)
-}
-
-/// Makes the global object an event target — the window: `addEventListener` called on it (or
-/// bare) keeps its listeners on a target of the realm's own, which a dispatch whose path reaches
-/// the global object calls, with `this` and `currentTarget` the global object. Answers that
-/// target. The methods themselves are the host's to put where the window finds them (on its
-/// prototype, as a browser's `Window.prototype` inherits them from `EventTarget`).
-pub fn install_window_target(context: &mut Context) -> JsResult<JsObject> {
-    if let Some(window) = crate::world::realm_data::<WindowTarget>(context) {
-        return Ok(window.0.clone());
-    }
-    let prototype = classes(context)?.event_target.1;
-    // Every world's window is the one window: its listeners are one list.
-    let main = crate::world::world_realm(context, crate::world::MAIN_WORLD)
-        .and_then(|realm| crate::world::realm_data_of::<WindowTarget>(&realm))
-        .filter(|_| crate::world::current_world(context) != crate::world::MAIN_WORLD);
-    let data = match main
-        .as_ref()
-        .and_then(|main| main.0.downcast_ref::<TargetData>())
-    {
-        Some(main) => main.sharing(Kind::Plain),
-        None => TargetData::new(Kind::Plain),
-    };
-    let target = JsObject::from_proto_and_data(prototype, data);
-    crate::world::set_realm_data(context, WindowTarget(target.clone()));
-    Ok(target)
 }
 
 /// The event types `target` (or the window, for the global object) has listeners for, `on…`

@@ -147,9 +147,10 @@ const XHR_METHODS: &[Method] = &[
         let hidden = record(this, cx)?;
         let method = arg_text(args, 0, cx)?.to_ascii_uppercase();
         let url = arg_text(args, 1, cx)?;
+        let doc = super::frames::window_document(cx);
         let resolved = shared(cx)
             .borrow()
-            .parse_url(&url)
+            .parse_url_for(doc, &url)
             .map(|u| u.to_string())
             .unwrap_or(url);
         set(&hidden, "method", js_text(&method), cx)?;

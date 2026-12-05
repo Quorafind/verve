@@ -31,15 +31,21 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         .ok_or_else(|| type_error("DOM requires the runtime's fetch"))?;
     let request = install_request_proxy(context)?;
     // The page loads its own subresources through this one, whatever it makes of `window.fetch`.
-    shared(context).borrow_mut().load.original_fetch = Some(original.clone().into());
-    shared(context).borrow_mut().load.original_response_url = response_url_getter(context);
+    // The page loads its subresources through the window's world's, not a frame's, which goes.
+    let first = shared(context).borrow().load.original_fetch.is_none();
+    if first {
+        shared(context).borrow_mut().load.original_fetch = Some(original.clone().into());
+        shared(context).borrow_mut().load.original_response_url = response_url_getter(context);
+    }
     let captures = Captures {
         original,
         request,
         xhr: false,
     };
     let fetch = closure(context, "fetch", 0, page_fetch, captures.clone());
-    shared(context).borrow_mut().load.dom_fetch = Some(fetch.clone().into());
+    if first {
+        shared(context).borrow_mut().load.dom_fetch = Some(fetch.clone().into());
+    }
     global.set(js_string!("fetch"), fetch, true, context)?;
     let xhr = Captures {
         original: captures.original.clone(),
@@ -47,7 +53,9 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         xhr: true,
     };
     let xhr = closure(context, "fetch", 0, page_fetch, xhr);
-    shared(context).borrow_mut().load.dom_xhr_fetch = Some(xhr.into());
+    if first {
+        shared(context).borrow_mut().load.dom_xhr_fetch = Some(xhr.into());
+    }
     Ok(())
 }
 
@@ -72,10 +80,9 @@ fn install_request_proxy(context: &mut Context) -> JsResult<JsValue> {
                 let is_request = first.is_object() && first.instance_of(&target_val, cx)?;
                 if !is_request {
                     let address = text_of(first, cx)?;
-                    let resolved =
-                        shared(cx).borrow().base_url().join(&address).map_err(|_| {
-                            type_error(format!("Failed to parse URL from {address}"))
-                        })?;
+                    let resolved = super::frames::window_base(cx)
+                        .join(&address)
+                        .map_err(|_| type_error(format!("Failed to parse URL from {address}")))?;
                     given[0] = js_text(resolved.as_str());
                 }
             }
@@ -126,9 +133,7 @@ fn fetch_of(
     } else {
         text_of(&input, context)?
     };
-    let url = shared(context)
-        .borrow()
-        .base_url()
+    let url = super::frames::window_base(context)
         .join(&address)
         .map_err(|_| type_error(format!("Failed to parse URL from {address}")))?;
     if crate::load::claims(context, &url) {
@@ -163,9 +168,9 @@ fn fetch_of(
 /// Whether a page with no origin (a document of a non-standard custom scheme) asks `url`, a
 /// custom scheme's address.
 fn opaque_page_asks_custom(context: &Context, url: &url::Url) -> bool {
+    let page = super::frames::window_base(context);
     let state = shared(context);
     let state = state.borrow();
-    let page = state.base_url();
     !matches!(url.scheme(), "http" | "https" | "file" | "data" | "blob")
         && state.schemes.origin_of(&page) == "null"
 }

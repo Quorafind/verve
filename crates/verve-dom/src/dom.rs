@@ -145,6 +145,9 @@ pub struct Dom {
     shadows: Shadows,
     /// Hosted `about:blank` subdocuments of connected `<iframe>` elements.
     iframes: Iframes,
+    /// The node document of each root of a tree that is no document's, when it is not the
+    /// window's: the document that made it, or the one whose tree it was taken out of.
+    owners: HashMap<NodeId, NodeId>,
     /// Whether something that decides a slot's assignment changed since it was last asked.
     slot_dirty: bool,
     /// Moves when what a `<style>` holds, or which are in the document, may have changed.
@@ -229,6 +232,7 @@ impl Dom {
             styles: HashSet::new(),
             shadows: Shadows::default(),
             iframes: Iframes::default(),
+            owners: HashMap::new(),
             slot_dirty: false,
             styles_revision: 0,
             sibling_hint: Default::default(),
@@ -994,9 +998,12 @@ impl Dom {
     /// What taking `id` out of its parent does to `id`, once its parent no longer lists it.
     fn unlink(&mut self, id: NodeId) {
         let was_connected = self.is_connected(id);
+        // Taken out, it keeps the document it was in.
+        let owner = self.node_document(id);
         if let Some(node) = self.node_mut(id) {
             node.set_parent(None);
         }
+        self.set_owner(id, owner);
         // A control the parser gave a form loses it once the two are in different trees.
         if !self.form_links.is_empty() {
             let apart: Vec<NodeId> = self

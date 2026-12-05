@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use boa_engine::{Context, JsResult, js_string};
 
-use crate::state::{Shared, SheetOwner, SheetRecord, State, shared};
+use crate::state::{Shared, SheetOwner, SheetRecord, State};
 use crate::{Document, Environment, Options, bind, css, editing, load, schemes};
 
 /// Process-wide parsed user-agent stylesheet shared across documents via `Arc<Rule>`.
@@ -138,7 +138,7 @@ pub(crate) fn install_classes(context: &mut Context, options: &Options) -> JsRes
     bind::events::install_handlers(context)?;
     bind::install_constants(context)?;
     editing::install(context)?;
-    let document_id = shared(context).borrow().dom.document;
+    let document_id = bind::frames::window_document(context);
     let document = bind::node::wrap(context, document_id);
     context.register_global_property(
         js_string!("document"),

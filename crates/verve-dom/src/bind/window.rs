@@ -81,10 +81,24 @@ fn refuse(context: &mut Context, url: &url::Url) -> bool {
 }
 
 pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()> {
-    let resolved = shared(context).borrow().parse_url(href).ok();
+    let doc = super::frames::window_document(context);
+    let resolved = shared(context).borrow().parse_url_for(doc, href).ok();
     let Some(new) = resolved else {
         return Err(dom_error(context, "目标地址无效", "SyntaxError"));
     };
+    // A frame's window goes elsewhere in its frame; a fragment of its own address only moves it.
+    if let Some(iframe) = read_dom(context, |dom| dom.iframe_host(doc)) {
+        let old = window_url(context);
+        let (mut a, mut b) = (old.clone(), new.clone());
+        a.set_fragment(None);
+        b.set_fragment(None);
+        if a == b && new.fragment().is_some() {
+            shared(context).borrow_mut().load.frames.move_to(doc, new);
+        } else {
+            crate::load::frame_go(context, iframe, new);
+        }
+        return Ok(());
+    }
     let old = shared(context).borrow().url.clone();
     let same_page = {
         let mut a = old.clone();
@@ -150,8 +164,14 @@ pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()
     Ok(())
 }
 
+/// The address of the document of the running world's window: a frame's own in a frame's realm.
+fn window_url(context: &Context) -> url::Url {
+    let doc = super::frames::window_document(context);
+    shared(context).borrow().document_url(doc)
+}
+
 fn location_part(part: &str, context: &Context) -> String {
-    let url = shared(context).borrow().url.clone();
+    let url = window_url(context);
     if part == "origin" {
         return shared(context).borrow().schemes.origin_of(&url);
     }
@@ -169,7 +189,7 @@ macro_rules! location_accessor {
             Some(|_, _, cx| Ok(js_text(&location_part($name, cx)))),
             Some(|_, args, cx| {
                 let value = arg_text(args, 0, cx)?;
-                let mut url = shared(cx).borrow().url.clone();
+                let mut url = window_url(cx);
                 let change: fn(&mut url::Url, &str) = $set;
                 change(&mut url, &value);
                 navigate(cx, url.as_str(), false)?;
@@ -182,7 +202,7 @@ macro_rules! location_accessor {
 const LOCATION_ACCESSORS: &[Accessor] = &[
     (
         "href",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.as_str()))),
+        Some(|_, _, cx| Ok(js_text(window_url(cx).as_str()))),
         Some(|_, args, cx| {
             let href = arg_text(args, 0, cx)?;
             navigate(cx, &href, false)?;
@@ -234,6 +254,13 @@ const LOCATION_METHODS: &[Method] = &[
         Ok(JsValue::undefined())
     }),
     ("reload", 0, |_, _, cx| {
+        let doc = super::frames::window_document(cx);
+        let frame = read_dom(cx, |dom| dom.iframe_host(doc));
+        if let Some(iframe) = frame {
+            let url = window_url(cx);
+            crate::load::frame_go(cx, iframe, url);
+            return Ok(JsValue::undefined());
+        }
         shared(cx)
             .borrow_mut()
             .requests
@@ -241,7 +268,7 @@ const LOCATION_METHODS: &[Method] = &[
         Ok(JsValue::undefined())
     }),
     ("toString", 0, |_, _, cx| {
-        Ok(js_text(shared(cx).borrow().url.as_str()))
+        Ok(js_text(window_url(cx).as_str()))
     }),
 ];
 
@@ -261,6 +288,9 @@ fn same_but_query_and_fragment(a: &url::Url, b: &url::Url) -> bool {
 fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsResult<JsValue> {
     let state_value = arg(args, 0);
     let url = opt_string(args, 2, context)?;
+    if super::frames::in_frame(context) {
+        return change_frame_address(context, url.as_deref());
+    }
     let state = shared(context);
     let mut state = state.borrow_mut();
     let new = match url {
@@ -294,6 +324,34 @@ fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsR
     }
     state.touch();
     Ok(JsValue::undefined())
+}
+
+/// `pushState` and `replaceState` in a frame's window: its document's address changes, within its
+/// origin. A frame keeps no history of its own yet.
+fn change_frame_address(context: &mut Context, url: Option<&str>) -> JsResult<JsValue> {
+    let Some(url) = url else {
+        return Ok(JsValue::undefined());
+    };
+    let doc = super::frames::window_document(context);
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    let old = state.document_url(doc);
+    match state.parse_url_for(doc, url) {
+        Ok(new)
+            if state.schemes.same_origin(&new, &old) || same_but_query_and_fragment(&new, &old) =>
+        {
+            state.load.frames.move_to(doc, new);
+            Ok(JsValue::undefined())
+        }
+        _ => {
+            drop(state);
+            Err(dom_error(
+                context,
+                "Failed to execute 'pushState' on 'History': A history state object with URL cannot be created in a document with a different origin.",
+                "SecurityError",
+            ))
+        }
+    }
 }
 
 /// Moves `delta` through the history, as `history.go` does: the address and state of the entry
@@ -1193,7 +1251,6 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
     for (name, value) in [
         ("opener", JsValue::null()),
         ("frameElement", JsValue::null()),
-        ("length", 0.into()),
         ("closed", false.into()),
         ("crossOriginIsolated", false.into()),
         ("name", js_text("")),
@@ -1210,6 +1267,16 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
             context,
         )?;
     }
+    // How many frames the window's document holds.
+    let length = verve::native::function(context, "length", 0, super::frames::length);
+    global.define_property_or_throw(
+        js_string!("length"),
+        PropertyDescriptor::builder()
+            .get(length)
+            .enumerable(true)
+            .configurable(true),
+        context,
+    )?;
     define_secure_context(context, &global)?;
     Ok(())
 }

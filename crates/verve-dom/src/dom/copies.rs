@@ -11,6 +11,9 @@ impl Dom {
         if deep {
             self.clone_descendants(id, copy);
         }
+        // Of the original's document.
+        let owner = self.node_document(id);
+        self.set_owner(copy, owner);
         Some(copy)
     }
 

@@ -31,6 +31,9 @@ pub(crate) struct Frames {
     /// Each frame's document's base URL, with the revision of the tree it was found at: every
     /// URL its elements name is parsed against it.
     bases: RefCell<HashMap<NodeId, (u64, Url)>>,
+    /// The world (realm) of each frame's document that has one, and back.
+    worlds: HashMap<NodeId, verve::WorldId>,
+    documents: HashMap<verve::WorldId, NodeId>,
 }
 
 impl Frames {
@@ -38,6 +41,48 @@ impl Frames {
         self.urls.retain(|doc, _| !gone.contains(doc));
         self.navigations.retain(|iframe, _| !gone.contains(iframe));
         self.bases.borrow_mut().retain(|doc, _| !gone.contains(doc));
+    }
+
+    /// The world of the frame's document `doc`, if it has one yet.
+    pub(crate) fn world_of(&self, doc: NodeId) -> Option<verve::WorldId> {
+        self.worlds.get(&doc).copied()
+    }
+
+    /// The frame's document whose world `world` is; `None` for the window's world and an
+    /// isolated one.
+    pub(crate) fn document_of_world(&self, world: verve::WorldId) -> Option<NodeId> {
+        self.documents.get(&world).copied()
+    }
+
+    /// Notes that `world` is the realm of the frame's document `doc`.
+    pub(crate) fn attach_world(&mut self, doc: NodeId, world: verve::WorldId) {
+        self.worlds.insert(doc, world);
+        self.documents.insert(world, doc);
+    }
+
+    /// Lets go of the worlds of the documents no frame shows any more (`shown` says which do):
+    /// answers them, for the caller to discard.
+    pub(crate) fn retire_worlds(&mut self, shown: impl Fn(NodeId) -> bool) -> Vec<verve::WorldId> {
+        if self.worlds.is_empty() {
+            return Vec::new();
+        }
+        let gone: Vec<(NodeId, verve::WorldId)> = self
+            .worlds
+            .iter()
+            .filter(|(doc, _)| !shown(**doc))
+            .map(|(doc, world)| (*doc, *world))
+            .collect();
+        for (doc, world) in &gone {
+            self.worlds.remove(doc);
+            self.documents.remove(world);
+        }
+        gone.into_iter().map(|(_, world)| world).collect()
+    }
+
+    /// The frame's document `doc` is at `url` now, its document the same (a fragment, `pushState`).
+    pub(crate) fn move_to(&mut self, doc: NodeId, url: Url) {
+        self.urls.insert(doc, url);
+        self.bases.get_mut().remove(&doc);
     }
 
     /// Starts a navigation of `iframe`, which takes over from any it was on.
@@ -213,10 +258,41 @@ impl State {
     }
 
     /// Whether the documents `a` and `b` have the same origin: one an opaque origin is the same
-    /// as only where it came from.
+    /// as only where it came from, and a frame sandboxed without `allow-same-origin` has one.
     pub(crate) fn same_origin_documents(&self, a: NodeId, b: NodeId) -> bool {
+        if a != b
+            && (self.sandboxed(a, "allow-same-origin") || self.sandboxed(b, "allow-same-origin"))
+        {
+            return false;
+        }
         let (a, b) = (self.origin_document(a), self.origin_document(b));
         a == b || self.shares_origin(&self.document_url(a), b)
+    }
+
+    /// Whether the frame that shows `doc`, or a frame it is in, is sandboxed without the keyword
+    /// `allow`: it has a `sandbox` attribute, and that does not name it.
+    pub(crate) fn sandboxed(&self, doc: NodeId, allow: &str) -> bool {
+        let mut doc = doc;
+        for _ in 0..=DEEPEST {
+            let Some(iframe) = self.dom.iframe_host(doc) else {
+                return false;
+            };
+            if let Some(tokens) = self.dom.get_attr(iframe, "sandbox")
+                && !tokens
+                    .split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case(allow))
+            {
+                return true;
+            }
+            doc = self.dom.node_document(iframe);
+        }
+        false
+    }
+
+    /// Whether the scripts and the handlers of the node `id` run: its document is shown by a
+    /// window (the window's, a frame's) whose frame is not sandboxed without `allow-scripts`.
+    pub(crate) fn runs_scripts(&self, id: NodeId) -> bool {
+        self.dom.has_window(id) && !self.sandboxed(self.dom.node_document(id), "allow-scripts")
     }
 
     /// Whether the window's scripts may reach into the document `doc`.
