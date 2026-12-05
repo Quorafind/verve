@@ -572,3 +572,76 @@ fn without_web_security_every_frame_reaches_into_every_other() {
         "null,SecurityError,SecurityError,SecurityError,null,null"
     );
 }
+
+/// The page's frame events, each as `Debug` writes it.
+fn frame_events(page: &Page) -> Vec<String> {
+    page.document
+        .take_load_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            verve_dom::LoadEvent::Frame(event) => Some(format!("{event:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_embedder_hears_each_frame_made_sent_loaded_refused_and_gone() {
+    let served = serve(
+        "<iframe id=f name=one src='b.html'></iframe>\
+         <iframe id=g src='//other/c.html?h-x-frame-options=deny'></iframe>",
+        &[
+            (
+                "b.html",
+                b"<iframe name=inner srcdoc='<p>i</p>'></iframe>",
+                "text/html",
+            ),
+            ("c.html", b"<p>c</p>", "text/html"),
+        ],
+    );
+    let (loaded, removed, worlds) = on_page(move || {
+        let mut page = open(served, |_| ());
+        let loaded = frame_events(&page);
+        let mut worlds = |page: &mut Page| {
+            (1..=3)
+                .map(|frame| {
+                    page.document
+                        .frame_world(&mut page.runtime, frame)
+                        .is_some()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = worlds(&mut page);
+        page.eval("f.remove()");
+        settle(&mut page);
+        let removed = frame_events(&page);
+        (loaded, removed, (before, worlds(&mut page)))
+    });
+    // A frame's document is said before the frames it makes; each is read once.
+    let (loads, said): (Vec<&String>, Vec<&String>) =
+        loaded.iter().partition(|event| event.starts_with("Loaded"));
+    assert_eq!(
+        said,
+        [
+            r#"Created { frame: 1, parent: None, name: "one" }"#,
+            r#"Created { frame: 2, parent: None, name: "" }"#,
+            r#"Navigated { frame: 1, url: "http://page/b.html", origin: "http://page", status: 200, name: "one" }"#,
+            r#"Created { frame: 3, parent: Some(1), name: "inner" }"#,
+            r#"Navigated { frame: 3, url: "about:srcdoc", origin: "http://page", status: 200, name: "inner" }"#,
+            r#"Failed { frame: 2, code: -27, description: "ERR_BLOCKED_BY_RESPONSE", url: "http://other/c.html?h-x-frame-options=deny" }"#,
+        ]
+    );
+    // Each frame loads once, one in a frame before that frame (the refused frame and the inner one
+    // load in either order).
+    let at = |frame: u32| {
+        loads
+            .iter()
+            .position(|event| **event == format!("Loaded {{ frame: {frame} }}"))
+    };
+    assert_eq!(loads.len(), 3, "{loads:?}");
+    assert!(at(2).is_some() && at(3) < at(1), "{loads:?}");
+    // A frame that goes takes the frames in it along, theirs said first.
+    assert_eq!(removed, ["Gone { frame: 3 }", "Gone { frame: 1 }"]);
+    // Code runs in a frame while it is there.
+    assert_eq!(worlds, (vec![true, true, true], vec![false, true, false]));
+}

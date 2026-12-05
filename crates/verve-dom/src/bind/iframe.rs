@@ -18,14 +18,22 @@ pub(crate) fn on_connected(context: &mut Context, roots: &[NodeId]) {
         let state = shared(context);
         let mut state = state.borrow_mut();
         let mut iframes = Vec::new();
+        // A root may be inside another: each frame is read once.
         for &root in roots {
             for id in state.dom.shadow_including_tree(root) {
+                if iframes.contains(&id) || loaded.contains(&id) {
+                    continue;
+                }
                 if state.dom.is_blank_iframe(id) {
                     iframes.push(id);
                 } else if state.dom.is_connected_iframe(id) {
                     loaded.push(id);
                 }
             }
+        }
+        // Each is a frame of the page, made now.
+        for &id in iframes.iter().chain(&loaded) {
+            state.frame_number(id);
         }
         if iframes.is_empty() {
             drop(state);
@@ -86,12 +94,16 @@ pub(crate) fn navigate(context: &mut Context, iframes: &[NodeId]) {
             crate::load::navigate_frame(context, iframe);
             continue;
         };
+        let address = url.clone();
         let url = url::Url::parse(&url).ok();
         let (doc, reads) =
             crate::load::begin_frame(context, iframe, &markup, encoding, url.clone());
         if let Some(url) = url {
             crate::load::frame_shown(context, iframe, doc, url);
         }
+        shared(context)
+            .borrow_mut()
+            .frame_navigated(iframe, doc, &address, 200);
         // A frame's own parser fires its `load` once it is in; one read at once hears it soon.
         if !reads {
             let state = shared(context);
@@ -139,9 +151,11 @@ fn deliver_loads(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<
     for id in pending {
         if read_dom(context, |dom| {
             dom.is_connected_iframe(id) && dom.iframe_document(id).is_some()
-        }) && let Err(error) = events::fire_at(context, id, "Event", "load", &[], true)
-        {
-            verve::report(context, &error);
+        }) {
+            if let Err(error) = events::fire_at(context, id, "Event", "load", &[], true) {
+                verve::report(context, &error);
+            }
+            shared(context).borrow_mut().frame_loaded(id);
         }
     }
     Ok(JsValue::undefined())

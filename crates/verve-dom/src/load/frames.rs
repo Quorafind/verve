@@ -385,6 +385,9 @@ pub(crate) fn navigate(context: &mut Context, iframe: NodeId) {
                 state.load.frames.begin(iframe);
                 state.dom.load_iframe_document(iframe, "")
             };
+            shared(context)
+                .borrow_mut()
+                .frame_navigated(iframe, doc, "about:blank", 200);
             arrived_at(context, iframe, doc, about("blank"));
         }
         Target::Fetch(url, navigation) => fetch(context, iframe, url, navigation),
@@ -426,7 +429,7 @@ pub(crate) fn shown(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url
 /// document whose `X-Frame-Options` or `frame-ancestors` refuses the pages the frame is in is not:
 /// the frame shows one that says why, of an opaque origin, and the console says it.
 pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, result: LoadResult) {
-    let (markup, encoding, url) = {
+    let (markup, encoding, url, said) = {
         let state = shared(context);
         let state = state.borrow();
         if !state.dom.is_connected_iframe(iframe)
@@ -441,6 +444,11 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             let said = super::frame_policy::console_text(&refusal, &url);
             drop(state);
             verve::console_line(context, verve::Level::Error, said);
+            let refused_by = (-27, "ERR_BLOCKED_BY_RESPONSE");
+            let state = shared(context);
+            state
+                .borrow_mut()
+                .frame_failed(iframe, refused_by, url.as_str());
             let refused = Url::parse(REFUSED_URL).expect("a valid address");
             let (_, reads) = super::begin_frame(context, iframe, &markup, UTF_8, Some(refused));
             if !reads {
@@ -448,6 +456,10 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             }
             return;
         }
+        let said = match &result.body {
+            Ok(_) => Ok(result.status),
+            Err(error) => Err((error.code, error.description.clone())),
+        };
         let (markup, encoding) = match &result.body {
             // What is to be saved, or did not come, shows an empty document.
             Ok(bytes) if !is_attachment(&result.headers) => {
@@ -461,10 +473,22 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             }
             _ => (String::new(), UTF_8),
         };
-        (markup, encoding, url)
+        (markup, encoding, url, said)
     };
+    let address = url.to_string();
+    if let Err((code, description)) = &said {
+        let state = shared(context);
+        let failure = (*code, description.as_str());
+        state.borrow_mut().frame_failed(iframe, failure, &address);
+    }
     // Its own parser reads it, and fires its `load` when it is in.
-    let (_, reads) = super::begin_frame(context, iframe, &markup, encoding, Some(url));
+    let (doc, reads) = super::begin_frame(context, iframe, &markup, encoding, Some(url));
+    if let Ok(status) = said {
+        let state = shared(context);
+        state
+            .borrow_mut()
+            .frame_navigated(iframe, doc, &address, status);
+    }
     if !reads {
         fire_load(context, iframe);
     }
@@ -492,4 +516,5 @@ pub(super) fn fire_load(context: &mut Context, iframe: NodeId) {
     if let Err(error) = crate::bind::events::fire_at(context, iframe, "Event", "load", &[], true) {
         verve::report(context, &error);
     }
+    shared(context).borrow_mut().frame_loaded(iframe);
 }

@@ -20,6 +20,7 @@ use crate::{Document, FontFaceId, FontOutcome, Request};
 
 mod frame_parse;
 mod frame_policy;
+mod frame_tree;
 mod frames;
 mod handlers;
 mod modules;
@@ -28,6 +29,8 @@ mod script;
 mod sheets;
 
 pub(crate) use frame_parse::{begin as begin_frame, ready_of};
+pub use frame_tree::FrameEvent;
+pub(crate) use frame_tree::FrameNumbers;
 pub(crate) use frames::go as frame_go;
 pub(crate) use frames::navigate as navigate_frame;
 pub(crate) use frames::shown as frame_shown;
@@ -139,6 +142,8 @@ pub enum LoadEvent {
     Icons(Vec<String>),
     /// The parser reached `<body>` with every blocking sheet in: something can be drawn.
     FirstPaintable,
+    /// What happened to one of the page's frames.
+    Frame(FrameEvent),
 }
 
 /// Where the page is in loading: `document.readyState`.
@@ -312,6 +317,7 @@ impl Load {
         self.failed_graphs.retain(|node| !gone.contains(node));
         self.frame_parses.retain(|doc, _| !gone.contains(doc));
         self.frames.forget(gone);
+        self.numbers.forget(gone);
     }
 
     /// The parser reading `doc`, and whether a script it stopped at is running (what is
@@ -388,6 +394,8 @@ pub(crate) struct Load {
     pending: HashMap<crate::dom::NodeId, HashSet<String>>,
     failed_graphs: HashSet<crate::dom::NodeId>,
     pub(crate) frames: frames::Frames,
+    /// The number of each frame, as [`LoadEvent::Frame`] says them.
+    pub(crate) numbers: FrameNumbers,
     /// The frames' documents being read by parsers of their own, and how far each one's load
     /// has gone.
     pub(crate) frame_parses: HashMap<crate::dom::NodeId, frame_parse::FrameParse>,
@@ -468,6 +476,20 @@ impl Document {
     /// What happened since last asked, in order.
     pub fn take_load_events(&self) -> Vec<LoadEvent> {
         std::mem::take(&mut self.state.borrow_mut().load.events)
+    }
+
+    /// The world (realm) of the document the frame numbered `frame` ([`FrameEvent`]) shows, made
+    /// if it has none yet: where an embedder runs a script in that frame (Electron's
+    /// `webFrameMain.executeJavaScript`). `None` once the frame is gone.
+    pub fn frame_world(&self, runtime: &mut verve::Runtime, frame: u32) -> Option<verve::WorldId> {
+        let doc = {
+            let state = self.state.borrow();
+            let iframe = state.numbered_frame(frame)?;
+            state.dom.iframe_document(iframe)?
+        };
+        crate::bind::frames::world_for(runtime.context(), doc)
+            .ok()
+            .flatten()
     }
 
     /// The address of the page: where it was loaded from, after redirects.

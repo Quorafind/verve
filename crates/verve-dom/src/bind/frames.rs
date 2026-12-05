@@ -274,6 +274,8 @@ pub(crate) fn length(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsRes
 pub(crate) fn retire(context: &mut Context) {
     // The frames whose `<iframe>` left: their `WindowProxy` keeps the window each showed.
     let discarded = shared(context).borrow_mut().dom.take_discarded_frames();
+    let iframes: Vec<NodeId> = discarded.iter().map(|(iframe, _)| *iframe).collect();
+    shared(context).borrow_mut().frames_discarded(&iframes);
     for (iframe, doc) in discarded {
         let world = shared(context).borrow().load.frames.world_of(doc);
         let window = world.and_then(|world| verve::world_global(context, world));

@@ -276,7 +276,8 @@ impl RendererGuest {
                 code,
                 world,
                 user_gesture,
-            } => self.execute_javascript(call, &code, world, user_gesture),
+                frame,
+            } => self.execute_javascript(call, &code, (world, frame), user_gesture),
             ToRenderer::InsertCss { key, css, user } => {
                 page_script::insert_css(&mut self.runtime, &key, &css, user);
             }
@@ -307,12 +308,33 @@ impl RendererGuest {
     }
 
     /// Runs `code` in `world` (as a person's gesture if asked) and settles `call` with the result.
-    fn execute_javascript(&mut self, call: u64, code: &str, world: i32, user_gesture: bool) {
+    fn execute_javascript(
+        &mut self,
+        call: u64,
+        code: &str,
+        (world, frame): (i32, Option<u32>),
+        user_gesture: bool,
+    ) {
+        // A frame other than the main one runs it in its document's realm, made if need be.
+        let target = match frame {
+            None => Some(None),
+            Some(frame) => self
+                .document
+                .frame_world(&mut self.runtime, frame)
+                .map(Some),
+        };
         let runtime = &mut self.runtime;
+        let mut run = || match target {
+            Some(None) => page_script::run(runtime, code, world),
+            Some(Some(world)) => page_script::run_in(runtime, code, world),
+            None => Err(boa_engine::JsError::from_opaque(
+                boa_engine::JsValue::undefined(),
+            )),
+        };
         let ran = if user_gesture {
-            (self.document).with_activation(|| page_script::run(runtime, code, world))
+            (self.document).with_activation(run)
         } else {
-            page_script::run(runtime, code, world)
+            run()
         };
         // A `window.open` is heard before the script's result, as it is in Electron, where it
         // has been done by then; a navigation after it, as a page that has gone away says nothing.
@@ -649,6 +671,7 @@ impl RendererGuest {
                 }
                 LoadEvent::Icons(icons) => PageEvent::FaviconUpdated(icons),
                 LoadEvent::FirstPaintable => PageEvent::FirstPaintable,
+                LoadEvent::Frame(event) => PageEvent::Frame(event),
             };
             // With the console lines and requests, in the order they happened.
             self.tell(FromRenderer::Lifecycle(event));

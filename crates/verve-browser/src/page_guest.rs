@@ -495,7 +495,10 @@ impl WebPageGuest {
                 LoadEvent::Title(title) => {
                     self.pending_events.push(TabEvent::TitleChanged(title));
                 }
-                LoadEvent::DomContentLoaded | LoadEvent::Icons(_) | LoadEvent::FirstPaintable => {}
+                LoadEvent::DomContentLoaded
+                | LoadEvent::Icons(_)
+                | LoadEvent::FirstPaintable
+                | LoadEvent::Frame(_) => {}
             }
         }
         if let Some((url, code, description)) = failed {
