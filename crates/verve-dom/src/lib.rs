@@ -28,6 +28,7 @@ mod absorb;
 mod animation;
 mod bind;
 pub mod canvas;
+mod charset;
 mod clipboard;
 mod controls;
 mod cookies;

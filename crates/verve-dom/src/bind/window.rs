@@ -29,7 +29,7 @@ use crate::state::{FrameClock, shared};
 /// Goes to `href`: within the page (only the fragment differs) the address changes and
 /// `hashchange` is heard; anywhere else, the embedder is asked.
 pub(crate) fn http_url(context: &mut Context, href: &str) -> JsResult<url::Url> {
-    let resolved = shared(context).borrow().base_url().join(href).ok();
+    let resolved = shared(context).borrow().parse_url(href).ok();
     match resolved {
         Some(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
         _ => Err(dom_error(
@@ -81,7 +81,7 @@ fn refuse(context: &mut Context, url: &url::Url) -> bool {
 }
 
 pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()> {
-    let resolved = shared(context).borrow().base_url().join(href).ok();
+    let resolved = shared(context).borrow().parse_url(href).ok();
     let Some(new) = resolved else {
         return Err(dom_error(context, "目标地址无效", "SyntaxError"));
     };
@@ -264,7 +264,7 @@ fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsR
     let state = shared(context);
     let mut state = state.borrow_mut();
     let new = match url {
-        Some(url) => match state.base_url().join(&url) {
+        Some(url) => match state.parse_url(&url) {
             Ok(new)
                 if state.schemes.same_origin(&new, &state.url)
                     || same_but_query_and_fragment(&new, &state.url) =>
@@ -843,8 +843,8 @@ const WINDOW_FUNCTIONS: &[Method] = &[
         let url = opt_string(args, 0, cx)?.unwrap_or_default();
         let name = opt_string(args, 1, cx)?.unwrap_or_default();
         let features = opt_string(args, 2, cx)?.unwrap_or_default();
-        let base = shared(cx).borrow().base_url();
-        let Ok(resolved) = base.join(&url) else {
+        let parsed = shared(cx).borrow().parse_url(&url);
+        let Ok(resolved) = parsed else {
             let message = format!(
                 "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '{url}'."
             );

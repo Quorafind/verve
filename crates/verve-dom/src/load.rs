@@ -661,8 +661,14 @@ impl Document {
             Err(error) => self.fail(result.url.as_str(), error.code, &error.description),
             Ok(bytes) => {
                 let url = result.url;
+                // Browsers sniff UTF-8 only for what is not from the network.
+                let local = !net::is_network(url.scheme());
+                let (text, encoding) =
+                    crate::charset::read_document(&bytes, result.mime.as_deref(), local);
                 {
                     let mut state = self.state.borrow_mut();
+                    let document = state.dom.document;
+                    state.dom.set_document_encoding(document, encoding);
                     state
                         .load
                         .events
@@ -671,7 +677,7 @@ impl Document {
                     state.addresses = vec![url.to_string()];
                     state.set_url(url);
                 }
-                self.begin(&net::decoded_text_for(&bytes, result.mime.as_deref(), true));
+                self.begin(&text);
             }
         }
     }

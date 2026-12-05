@@ -113,7 +113,7 @@ fn read(state: &State, node: NodeId) -> Option<Prepared> {
         .filter(|s| !s.trim().is_empty());
     let resolved = src
         .as_ref()
-        .and_then(|s| state.base_url().join(s.trim()).ok());
+        .and_then(|s| state.parse_url(s.trim_ascii()).ok());
     let has = |name: &str| state.dom.get_attr(node, name).is_some();
     Some(Prepared {
         kind,
@@ -357,12 +357,17 @@ fn push(
 /// A classic script's source has come, or has not.
 pub(super) fn fetched(doc: &Document, node: NodeId, result: LoadResult) {
     let mut state = doc.state.borrow_mut();
+    // Without a byte order mark or a `charset` in its type, the script is in the encoding its
+    // element's `charset` names, or else its document's.
+    let fallback = (state.dom.get_attr(node, "charset"))
+        .and_then(|label| crate::charset::labelled(&label))
+        .unwrap_or_else(|| state.dom.encoding_of(node));
     let Some(script) = state.load.scripts.iter_mut().find(|s| s.node == node) else {
         return;
     };
     match result.body {
         Ok(bytes) if result.status < 400 => {
-            script.text = net::decoded_text_for(&bytes, result.mime.as_deref(), false);
+            script.text = crate::charset::read_script(&bytes, result.mime.as_deref(), fallback);
             script.status = Status::Ready;
         }
         _ => script.status = Status::Failed,

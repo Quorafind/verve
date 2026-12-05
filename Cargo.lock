@@ -7404,6 +7404,7 @@ dependencies = [
  "boa_gc",
  "brotli",
  "brotli-decompressor",
+ "encoding_rs",
  "flate2",
  "fontdb",
  "image",

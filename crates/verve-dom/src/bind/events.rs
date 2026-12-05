@@ -1052,8 +1052,7 @@ fn follow_link(context: &mut Context, link: NodeId) -> JsResult<()> {
     let href = read_dom(context, |dom| dom.get_attr(link, "href")).unwrap_or_default();
     let resolved = shared(context)
         .borrow()
-        .url
-        .join(&href)
+        .parse_url(&href)
         .map(|u| u.to_string())
         .unwrap_or(href);
     let target = read_dom(context, |dom| dom.get_attr(link, "target")).unwrap_or_default();

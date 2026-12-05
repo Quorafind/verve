@@ -123,6 +123,8 @@ pub struct Dom {
     pub(crate) watch_attrs: bool,
     /// The numbers of the attributes an `Attr` was taken of.
     attr_ids: attr_ids::AttrIds,
+    /// The encodings the documents were read in: see [`Dom::document_encoding`].
+    pub(crate) encodings: crate::charset::DocumentEncodings,
     /// How many elements have each `id` and `name`: see [`Dom::may_be_named`].
     named_values: named_values::NamedValues,
     /// Trees in no tree: candidates for reclaiming.
@@ -213,6 +215,7 @@ impl Dom {
             attr_log: Vec::new(),
             watch_attrs: false,
             attr_ids: attr_ids::AttrIds::default(),
+            encodings: Default::default(),
             named_values: named_values::NamedValues::default(),
             relinked: Vec::new(),
             mutations: Vec::new(),

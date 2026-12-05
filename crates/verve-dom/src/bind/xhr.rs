@@ -149,8 +149,7 @@ const XHR_METHODS: &[Method] = &[
         let url = arg_text(args, 1, cx)?;
         let resolved = shared(cx)
             .borrow()
-            .base_url()
-            .join(&url)
+            .parse_url(&url)
             .map(|u| u.to_string())
             .unwrap_or(url);
         set(&hidden, "method", js_text(&method), cx)?;

@@ -119,18 +119,22 @@ pub(crate) fn navigate(context: &mut Context, iframes: &[NodeId]) {
                 state.dom.get_attr(iframe, "srcdoc"),
                 state.dom.get_attr(iframe, "src"),
             ) {
-                (Some(srcdoc), _) => Some(srcdoc),
+                // A `srcdoc` is text already, UTF-8; a blob's bytes say what they are in.
+                (Some(srcdoc), _) => Some((srcdoc, encoding_rs::UTF_8)),
                 (None, Some(src)) if src.trim_start().starts_with("blob:") => {
                     verve::blob::object_url_bytes(src.trim(), context)
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .map(|bytes| crate::charset::read_document(&bytes, None, true))
                 }
                 _ => None,
             }
         };
-        let Some(markup) = markup else { continue };
+        let Some((markup, encoding)) = markup else {
+            continue;
+        };
         let state = shared(context);
         let mut state = state.borrow_mut();
-        state.dom.load_iframe_document(iframe, &markup);
+        let doc = state.dom.load_iframe_document(iframe, &markup);
+        state.dom.set_document_encoding(doc, encoding);
         if !state.pending_iframe_loads.contains(&iframe) {
             state.pending_iframe_loads.push(iframe);
         }

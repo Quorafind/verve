@@ -28,6 +28,14 @@ fn document_of(this: &JsValue, context: &Context) -> NodeId {
     })
 }
 
+/// `characterSet`, `charset` and `inputEncoding`: the encoding the document was read in.
+fn character_set(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let doc = document_of(this, context);
+    Ok(js_text(read_dom(context, |dom| {
+        dom.document_encoding(doc).name()
+    })))
+}
+
 /// `document.open()` of a document that is not the window's: what it held is taken out, and
 /// a parser of its own reads what is written to it from now on.
 fn open_document(context: &mut Context, doc: NodeId) {
@@ -737,9 +745,9 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         Some(|_, _, _| Ok(js_text("CSS1Compat"))),
         None,
     ),
-    ("characterSet", Some(|_, _, _| Ok(js_text("UTF-8"))), None),
-    ("charset", Some(|_, _, _| Ok(js_text("UTF-8"))), None),
-    ("inputEncoding", Some(|_, _, _| Ok(js_text("UTF-8"))), None),
+    ("characterSet", Some(character_set), None),
+    ("charset", Some(character_set), None),
+    ("inputEncoding", Some(character_set), None),
     (
         "contentType",
         Some(|_, _, _| Ok(js_text("text/html"))),

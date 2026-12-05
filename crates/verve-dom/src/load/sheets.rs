@@ -6,6 +6,7 @@ use boa_engine::Context;
 use url::Url;
 
 use super::{Destination, Document, LoadResult, Wait, net};
+use crate::charset::read_style_sheet;
 use crate::css::{MediaQuery, Sheet};
 use crate::dom::NodeId;
 use crate::state::{SheetOwner, SheetRecord, State, shared};
@@ -22,8 +23,8 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
             .to_ascii_lowercase();
         let tokens: Vec<&str> = rel.split_whitespace().collect();
         let href = state.dom.get_attr(node, "href").unwrap_or_default();
-        let url = state.base_url().join(href.trim()).ok();
-        let url = url.filter(|_| !href.trim().is_empty());
+        let url = state.parse_url(href.trim_ascii()).ok();
+        let url = url.filter(|_| !href.trim_ascii().is_empty());
         let media = state.dom.get_attr(node, "media").unwrap_or_default();
         let sheet = tokens.contains(&"stylesheet")
             && !tokens.contains(&"alternate")
@@ -92,7 +93,8 @@ pub(super) fn fetched(doc: &Document, node: NodeId, blocking: bool, result: Load
             && ok
             && state.dom.is_connected(node)
         {
-            let text = net::decoded_text_for(bytes, result.mime.as_deref(), false);
+            let environment = state.dom.encoding_of(node);
+            let text = read_style_sheet(bytes, result.mime.as_deref(), environment);
             let tree = state.dom.root_of(node);
             let sheet = Sheet::parse(&text).with_base(result.url.clone());
             let owner = SheetOwner::Link(node);
@@ -159,7 +161,8 @@ fn take_import(
     if result.status >= 400 || !linked {
         return;
     }
-    let text = net::decoded_text_for(bytes, result.mime.as_deref(), false);
+    let environment = state.dom.encoding_of(node);
+    let text = read_style_sheet(bytes, result.mime.as_deref(), environment);
     let tree = state.dom.root_of(node);
     let sheet = Sheet::parse(&text).with_base(result.url.clone());
     let owner = SheetOwner::Import(node, rank.clone());
