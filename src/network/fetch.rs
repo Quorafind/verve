@@ -72,10 +72,19 @@ pub struct InternalFetch {
     pub resource_type: ResourceType,
     /// The origin of the page that makes it.
     pub initiator: Option<String>,
-    /// The origin of the web page whose script makes it (`null` for an opaque one): with one,
-    /// the same-origin policy holds (`docs/cors.md`). `None` for Node's `fetch`, a host's own
-    /// requests and a page without web security.
-    pub client: Option<String>,
+    /// The web page whose script or document makes it: with one, the same-origin policy holds
+    /// (`docs/cors.md`). `None` for Node's `fetch`, a host's own requests and a page without
+    /// web security.
+    pub client: Option<PageClient>,
+}
+
+/// The web page a request is made for.
+#[derive(Clone, Debug)]
+pub struct PageClient {
+    /// Its origin, written (`null` for an opaque one).
+    pub origin: String,
+    /// What asks, as the console names it: `fetch`, `XMLHttpRequest`, `script`, `font`...
+    pub what: &'static str,
 }
 
 impl InternalFetch {
@@ -190,9 +199,15 @@ fn begin(
         "error" => Redirect::Error,
         _ => Redirect::Follow,
     };
-    let cors = (how.client.as_deref()).map(|origin| {
+    let cors = how.client.as_ref().map(|client| {
         let follow = redirect == Redirect::Follow;
-        Cors::new(origin, &outgoing.mode, &outgoing.credentials, follow)
+        Cors::new(
+            &client.origin,
+            &outgoing.mode,
+            &outgoing.credentials,
+            follow,
+        )
+        .asked_by(client.what)
     });
     let fetch = JsObject::from_proto_and_data_in(
         None,

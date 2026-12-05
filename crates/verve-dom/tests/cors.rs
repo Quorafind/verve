@@ -1,5 +1,6 @@
-//! A page's `fetch` and `XMLHttpRequest` under the same-origin policy (`docs/cors.md`), against a
-//! server on the loopback that answers each path its own way.
+//! A page's `fetch`, `XMLHttpRequest` and the loads the standard makes `cors` under the
+//! same-origin policy (`docs/cors.md`), against a server on the loopback that answers each path
+//! its own way.
 
 mod common;
 
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{Page, on_page};
-use verve_dom::Options;
+use verve_dom::{LoadRequest, LoadResult, Loader, Options};
 
 /// Two other origins on the server's port: every name under it is the loopback.
 const OTHER: &str = "cors.verve-test.invalid";
@@ -67,14 +68,21 @@ fn serve() -> u16 {
                         "/plain" => ("200 OK", "x-hidden: 1\r\nset-cookie: a=b\r\n".to_owned(), "secret".to_owned()),
                         "/open" => ("200 OK", "access-control-allow-origin: *\r\nx-hidden: 1\r\nx-shown: 2\r\naccess-control-expose-headers: X-Shown\r\n".to_owned(), "open".to_owned()),
                         "/origin" => ("200 OK", "access-control-allow-origin: *\r\n".to_owned(), origin),
+                        "/open.js" => ("200 OK", "access-control-allow-origin: *\r\n".to_owned(), "out.push('ran open')".to_owned()),
+                        "/closed.js" => ("200 OK", String::new(), "out.push('ran closed')".to_owned()),
                         _ => ("404 Not Found", String::new(), String::new()),
                     },
                 }
                 };
+                let kind = if target.ends_with(".js") {
+                    "text/javascript"
+                } else {
+                    "text/plain"
+                };
                 let mut stream = stream;
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -95,11 +103,43 @@ fn page_at(port: u16, web_security: bool) -> Page {
     page
 }
 
+/// A loader that answers no scheme itself: every load of the page goes through `fetch`.
+struct ThroughFetch;
+
+impl Loader for ThroughFetch {
+    fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
+        done(LoadResult::failed(request.url, -2, "ERR_FAILED"));
+    }
+
+    fn handles(&self, _scheme: &str) -> bool {
+        false
+    }
+}
+
+/// A page at `http://127.0.0.1:<port>/page` that loads what it names, through `fetch`.
+fn loading_page_at(port: u16) -> Page {
+    verve::map_host(OTHER, Ipv4Addr::LOCALHOST.into());
+    let url = format!("http://127.0.0.1:{port}/page");
+    let mut page = Page::new(Options {
+        url: url.clone(),
+        loader: Some(Box::new(ThroughFetch)),
+        ..Options::default()
+    });
+    page.runtime.set_permissions(verve::Permissions::all());
+    page.document.load_html(
+        &mut page.runtime,
+        &url,
+        "<!doctype html><title>cors</title>",
+    );
+    page
+}
+
 /// Runs the page until `done` holds, then answers `JSON.stringify(out)`.
 fn outcome(page: &mut Page, count: usize) -> Vec<String> {
     for _ in 0..500 {
         page.settle();
         page.runtime.run_network_until(None);
+        page.document.pump_loads(&mut page.runtime);
         if page.eval(&format!("out.length >= {count}")) == "true" {
             break;
         }
@@ -195,6 +235,51 @@ fn a_request_that_is_not_simple_is_asked_about_first_and_the_answer_is_kept() {
             console.contains(
                 "Method PUT is not allowed by Access-Control-Allow-Methods in preflight response."
             ),
+            "{console}"
+        );
+    });
+}
+
+#[test]
+fn a_module_or_a_crossorigin_script_of_another_origin_runs_only_as_cors_allows() {
+    on_page(|| {
+        let port = serve();
+        let mut page = loading_page_at(port);
+        page.eval(&format!(
+            r#"
+            globalThis.out = [];
+            const a = 'http://a.{OTHER}:{port}';
+            const add = (label, src, how) => {{
+                const script = document.createElement('script');
+                how(script);
+                script.onload = () => out.push(label + ' load');
+                script.onerror = () => out.push(label + ' error');
+                script.src = a + src;
+                document.head.appendChild(script);
+            }};
+            add('module-open', '/open.js', s => s.type = 'module');
+            add('module-closed', '/closed.js', s => s.type = 'module');
+            add('classic-cors', '/closed.js', s => s.crossOrigin = 'anonymous');
+            add('classic', '/closed.js', () => {{}});
+            "#
+        ));
+        assert_eq!(
+            outcome(&mut page, 6),
+            [
+                "classic load",
+                "classic-cors error",
+                "module-closed error",
+                "module-open load",
+                "ran closed",
+                "ran open"
+            ]
+        );
+        let console = page.console();
+        assert!(
+            console.contains(&format!(
+                "Access to script at 'http://a.{OTHER}:{port}/closed.js' from origin \
+                 'http://127.0.0.1:{port}' has been blocked by CORS policy"
+            )),
             "{console}"
         );
     });

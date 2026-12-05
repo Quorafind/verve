@@ -64,7 +64,12 @@ fn copy_canvas_id(store: &mut CanvasStore, id: CanvasId) -> Option<Source> {
 fn image_source(state: &mut State, node: NodeId) -> Option<Source> {
     let url = state.images.nodes.get(&node)?.url.clone()?;
     state.images.natural(&url)?;
-    let tainted = state.images.is_tainted(&url);
+    // An image of another origin taints the canvas, unless this element asked for it with
+    // `crossorigin` and the server allowed it: the same bytes drawn from an element without
+    // the attribute still taint.
+    let allowed =
+        state.images.cors.contains(&url) && state.dom.get_attr(node, "crossorigin").is_some();
+    let tainted = state.images.is_tainted(&url) && !allowed;
     let pixmap = state.images.pixmap(&url)?;
     Some(Source { pixmap, tainted })
 }

@@ -31,7 +31,7 @@ use crate::WakeSlot;
 mod custom;
 pub(crate) mod gate;
 
-pub use crate::network::fetch::{InternalFetch, fetch_internal};
+pub use crate::network::fetch::{InternalFetch, PageClient, fetch_internal};
 pub(crate) use custom::begin as begin_custom;
 pub(crate) use gate::Gate;
 
@@ -440,8 +440,8 @@ pub(crate) type ResponseThen = Box<dyn FnOnce(Option<ResponseDecision>, &mut Con
 #[derive(Default)]
 pub(crate) struct State {
     pub net: Option<Rc<dyn BrowserNet>>,
-    /// The origin of the page whose script is calling `fetch` now ([`as_page`]).
-    page: Option<String>,
+    /// The page whose script or document is calling `fetch` now ([`as_page`]).
+    page: Option<PageClient>,
     inbox: Option<Arc<Inbox>>,
     waiting: HashMap<u64, Waiting>,
     pub custom: HashMap<u64, custom::Custom>,
@@ -468,15 +468,21 @@ fn inbox(cx: &Context) -> Arc<Inbox> {
 }
 
 /// Runs `f`, in which the realm's `fetch` sends what it is asked for as a request of the web
-/// page whose origin is `origin` (written, `null` for an opaque one): the same-origin policy
-/// holds for it (`docs/cors.md`). A host's DOM calls the page's `fetch` this way, and whatever
-/// stands in the global's place (the host's own `fetch`) is still the one called.
-pub fn as_page<R>(cx: &mut Context, origin: &str, f: impl FnOnce(&mut Context) -> R) -> R {
-    let before = crate::shared(cx)
-        .browser
-        .borrow_mut()
-        .page
-        .replace(origin.to_owned());
+/// page whose origin is `origin` (written, `null` for an opaque one), made by `what` (`fetch`,
+/// `XMLHttpRequest`, `script`... as the console names it): the same-origin policy holds for it
+/// (`docs/cors.md`). A host's DOM calls the page's `fetch` this way, and whatever stands in the
+/// global's place (the host's own `fetch`) is still the one called.
+pub fn as_page<R>(
+    cx: &mut Context,
+    origin: &str,
+    what: &'static str,
+    f: impl FnOnce(&mut Context) -> R,
+) -> R {
+    let client = PageClient {
+        origin: origin.to_owned(),
+        what,
+    };
+    let before = crate::shared(cx).browser.borrow_mut().page.replace(client);
     let result = f(cx);
     crate::shared(cx).browser.borrow_mut().page = before;
     result
@@ -484,7 +490,7 @@ pub fn as_page<R>(cx: &mut Context, origin: &str, f: impl FnOnce(&mut Context) -
 
 /// The page the `fetch` called now is sent for ([`as_page`]). Taken: whatever that `fetch` runs
 /// (a getter of its init, a DOM load it starts) fetches as itself.
-pub(crate) fn page_client(cx: &Context) -> Option<String> {
+pub(crate) fn page_client(cx: &Context) -> Option<PageClient> {
     crate::shared(cx).browser.borrow_mut().page.take()
 }
 

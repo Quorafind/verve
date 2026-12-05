@@ -1,6 +1,6 @@
 # CORS: the same-origin policy for what a page fetches
 
-Status: 2026-12-06. Steps 1 and 2 done; the steps below are in order of work.
+Status: 2026-12-06. Steps 1 to 3 done; the steps below are in order of work.
 
 ## Where we are
 
@@ -80,6 +80,30 @@ A refusal names the method or header that was not allowed, or the answer's statu
 `cors/` 141 → 231 of 414 subtests, `fetch/api/` 1419 → 1538, `xhr/` 553 → 568: 2113 → 2337
 (`wpt-results/cors-cors2`). Not done: the preflight sends no `Referer`, and an `XMLHttpRequest`
 with upload listeners is not forced to preflight (the standard's use-CORS-preflight flag).
+
+## Where step 3 left it
+
+A load says how it may cross origins (`verve_dom::CorsMode` on `LoadRequest`): `NoCors`, read
+whole as before, or `Cors`, which `load/net.rs` sends through the realm's `fetch` inside
+`as_page` with `mode: "cors"` and the origin of the document of the element that asked. A module
+script (its imports too) and a font are always `cors`; a classic `<script>` and an `<img>` are
+when they have `crossorigin` (`use-credentials` includes credentials). A refused load fails as a
+network error does: the element hears `error`, the module graph fails, the face does not load.
+The console names what asked (`Access to script at ...`, `font`, `image`), as Chromium's does.
+
+An image is still marked tainted by its origin when it arrives; drawn from an `<img
+crossorigin>` whose `cors` fetch the server allowed, it does not taint the canvas, while the same
+bytes drawn from an element without the attribute still do.
+
+Left for later:
+- the errors of a classic script of another origin fetched `no-cors` are not muted (`Script
+  error.`), which needs Boa to remember each function's script;
+- `<link rel=stylesheet crossorigin>`, `<video crossorigin>`, CSS's `cross-origin()` modifier, the
+  `cssRules` of a sheet of another origin (`SecurityError`), workers' scripts;
+- an image fetched once without `cors` is not fetched again for a later `<img crossorigin>`, so
+  it stays tainted (Chromium keeps the two apart);
+- an inline module in a frame that imports another module: the frame's `load` does not wait for
+  its graph (`module/crossorigin.html`'s imported cases log nothing, with or without CORS).
 
 ## Order of work
 
