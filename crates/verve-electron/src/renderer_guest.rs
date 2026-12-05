@@ -109,7 +109,8 @@ impl RendererGuest {
             hub.protocol_calls(),
             network.session,
             network.privileged.clone(),
-        );
+        )
+        .with_web_security(prefs.web_security);
         let media: Box<dyn MediaBackend> = Box::new(Unsupported::new());
         let document = verve_dom::install(
             &mut runtime,
@@ -129,6 +130,9 @@ impl RendererGuest {
                 // Electron's default autoplay policy is `no-user-gesture-required`.
                 autoplay_policy: AutoplayPolicy::AllowAll,
                 media_can_play: Some(media.capability_checker()),
+                // `webSecurity: false`: the page's frames reach into each other whatever their
+                // origins.
+                web_security: prefs.web_security,
                 ..Options::default()
             },
         )
