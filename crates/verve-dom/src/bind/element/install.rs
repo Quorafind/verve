@@ -332,7 +332,7 @@ fn install_document_classes(context: &mut Context) -> JsResult<()> {
         "HTMLStyleElement",
         "HTMLElement",
         &[],
-        crate::bind::platform::STYLE_ELEMENT_ACCESSORS,
+        crate::bind::cssom::STYLE_ELEMENT_ACCESSORS,
         &[
             ("media", "media", Reflect::Text),
             ("disabled", "disabled", Reflect::Flag),
@@ -554,14 +554,7 @@ const EXTRA_ACCESSORS: &[(&str, &[Accessor])] = &[
     ),
     (
         "HTMLLinkElement",
-        &[(
-            "sheet",
-            Some(
-                (|_, _, _| Ok(JsValue::null()))
-                    as boa_engine::native_function::NativeFunctionPointer,
-            ),
-            None,
-        )],
+        crate::bind::cssom::LINK_ELEMENT_ACCESSORS,
     ),
     ("HTMLSlotElement", &[]),
 ];

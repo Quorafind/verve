@@ -18,12 +18,12 @@ pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 
 use super::cascade::{Computed, Style, starting_style_of};
 use super::easing::Easing;
-use super::interpolate::{can_interpolate, interpolate};
+use super::interpolate::{can_interpolate, interpolate_property};
 use super::sheet::{Declaration, declarations};
 use super::shorthand::expansion;
 use super::styler::Styler;
 use super::syntax::{matching_brace, split_outside};
-use super::values::{initial_value, substitute};
+use super::values::{initial_value, is_inherited, substitute};
 use crate::dom::{Dom, NodeId};
 
 /// Which way the iterations of an animation run.
@@ -238,9 +238,15 @@ impl Keyframes {
 
     /// The same keyframes with every `var()` in them read in the style of the element they run
     /// on; a value that cannot be is left out, as an invalid declaration is.
-    pub(crate) fn in_context(self: &Arc<Self>, base: &Style) -> Arc<Self> {
+    pub(crate) fn in_context(self: &Arc<Self>, base: &Style, parent: Option<&Style>) -> Arc<Self> {
         let varied = |d: &Declaration| d.value.contains("var(");
-        if !self.frames.iter().flat_map(|f| &f.declarations).any(varied) {
+        let keyword = |d: &Declaration| css_wide(&d.value).is_some();
+        if !self
+            .frames
+            .iter()
+            .flat_map(|f| &f.declarations)
+            .any(|d| varied(d) || keyword(d))
+        {
             return self.clone();
         }
         let custom: HashMap<String, String> = base
@@ -254,6 +260,20 @@ impl Keyframes {
                 if varied(declaration) {
                     declaration.value =
                         substitute(&declaration.value, &custom, 0).unwrap_or_default();
+                }
+                // `initial`, `inherit` and `unset` are the values they stand for on this
+                // element: the initial value, or the parent's.
+                if let Some(word) = css_wide(&declaration.value) {
+                    let name = declaration.name.as_str();
+                    let inherit = word == "inherit" || (word == "unset" && is_inherited(name));
+                    let from_parent = parent.filter(|_| inherit).and_then(|p| p.get(name));
+                    let resolved = from_parent
+                        .map(String::as_str)
+                        .or_else(|| initial_value(name, None));
+                    // A keyword no value stands for here is kept, and moves as a word does.
+                    if let Some(resolved) = resolved {
+                        declaration.value = resolved.to_owned();
+                    }
                 }
             }
             frame.declarations.retain(|d| !d.value.is_empty());
@@ -291,10 +311,18 @@ impl Keyframes {
                     stops.push((1., under, interval));
                 }
             }
-            out.insert(property.to_owned(), sample(&stops, t));
+            out.insert(property.to_owned(), sample(property, &stops, t));
         }
         out
     }
+}
+
+/// The CSS-wide keyword `value` is, in lower case: `initial`, `inherit` or `unset`.
+fn css_wide(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    ["initial", "inherit", "unset"]
+        .into_iter()
+        .find(|word| value.eq_ignore_ascii_case(word))
 }
 
 /// `property` of `style`, or its initial value when the style says nothing of it: a style holds
@@ -346,7 +374,7 @@ fn offset(text: &str) -> Option<f32> {
     }
 }
 
-fn sample(stops: &[(f32, &str, &Easing)], t: f32) -> String {
+fn sample(property: &str, stops: &[(f32, &str, &Easing)], t: f32) -> String {
     if t <= 0. {
         return stops[0].1.to_owned();
     }
@@ -359,7 +387,11 @@ fn sample(stops: &[(f32, &str, &Easing)], t: f32) -> String {
             } else {
                 easing.at((t - from_offset) / span)
             };
-            return interpolate(from, to, along);
+            // A custom property is a stream of tokens, which switches at the half.
+            if property.starts_with("--") {
+                return if along < 0.5 { from } else { to }.to_owned();
+            }
+            return interpolate_property(property, from, to, along);
         }
     }
     stops.last().map_or_else(String::new, |s| s.1.to_owned())
@@ -499,8 +531,10 @@ impl Running {
                 let mut style = Style::new();
                 let value = if *allow_discrete && !can_interpolate(from, to) {
                     discrete_transition_value(property, from, to, progress)
+                } else if property.starts_with("--") {
+                    if progress < 0.5 { from } else { to }.clone()
                 } else {
-                    interpolate(from, to, progress)
+                    interpolate_property(property, from, to, progress)
                 };
                 style.insert(property.clone(), value);
                 Some(style)
@@ -749,7 +783,7 @@ impl AnimationStore {
         base: Arc<Style>,
         timing: Timing,
     ) -> u32 {
-        let keyframes = keyframes.in_context(&base);
+        let keyframes = keyframes.in_context(&base, None);
         self.push(node, Drives::Script { keyframes }, timing, base)
     }
 
@@ -1023,6 +1057,7 @@ impl AnimationStore {
         styler: &Styler,
         (before, after): (&HashMap<NodeId, Option<Arc<Style>>>, &Computed),
         nodes: &[NodeId],
+        parent: &dyn Fn(NodeId) -> Option<Arc<Style>>,
     ) {
         for node in nodes {
             self.examined += 1;
@@ -1036,7 +1071,7 @@ impl AnimationStore {
                 &base,
                 before.get(node).and_then(Option::as_deref),
             );
-            self.restart_animations(styler, *node, &base);
+            self.restart_animations(styler, *node, &base, parent(*node).as_deref());
         }
     }
 
@@ -1161,7 +1196,13 @@ impl AnimationStore {
         }
     }
 
-    fn restart_animations(&mut self, styler: &Styler, node: NodeId, base: &Arc<Style>) {
+    fn restart_animations(
+        &mut self,
+        styler: &Styler,
+        node: NodeId,
+        base: &Arc<Style>,
+        parent: Option<&Style>,
+    ) {
         let has_running = self
             .running
             .iter()
@@ -1208,7 +1249,7 @@ impl AnimationStore {
                     let Some(keyframes) = styler.keyframes(&name) else {
                         continue;
                     };
-                    let keyframes = keyframes.in_context(base);
+                    let keyframes = keyframes.in_context(base, parent);
                     if timeline.is_some() {
                         if timing.duration <= 0. {
                             timing.duration = 1000.;

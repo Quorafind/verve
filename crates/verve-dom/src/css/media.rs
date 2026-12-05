@@ -1,7 +1,8 @@
 //! `@media` and `matchMedia`: what the viewport and the window's preferences answer.
 
-use super::calc::length;
+use super::calc::length_calc;
 use super::syntax::split_outside;
+use super::values::ROOT_FONT_SIZE;
 
 /// A media query, as `@media` and `matchMedia` give it.
 #[derive(Clone, Debug, PartialEq)]
@@ -118,7 +119,7 @@ fn feature_matches(feature: &str, env: &Environment) -> bool {
         Some((name, value)) => (name.trim(), Some(value.trim())),
         None => (feature.trim(), None),
     };
-    let width = |v: Option<&str>| v.and_then(media_length);
+    let width = |v: Option<&str>| v.and_then(|v| media_length(v, env));
     match (name, value) {
         ("min-width", v) => width(v).is_none_or(|w| env.width >= w),
         ("max-width", v) => width(v).is_none_or(|w| env.width <= w),
@@ -158,9 +159,9 @@ fn range_matches(feature: &str, env: &Environment) -> bool {
     };
     match (terms.as_slice(), ops.as_slice()) {
         ([lhs, rhs], [op]) => {
-            if let (Some(have), Some(val)) = (metric(lhs), media_length(rhs)) {
+            if let (Some(have), Some(val)) = (metric(lhs), media_length(rhs, env)) {
                 compare_range(have, op, val)
-            } else if let (Some(val), Some(have)) = (media_length(lhs), metric(rhs)) {
+            } else if let (Some(val), Some(have)) = (media_length(lhs, env), metric(rhs)) {
                 compare_range(val, op, have)
             } else {
                 false
@@ -173,7 +174,7 @@ fn range_matches(feature: &str, env: &Environment) -> bool {
                 return false;
             }
             let (Some(a), Some(have), Some(b)) =
-                (media_length(lhs), metric(name), media_length(rhs))
+                (media_length(lhs, env), metric(name), media_length(rhs, env))
             else {
                 return false;
             };
@@ -222,8 +223,16 @@ fn compare_range(a: f32, op: &str, b: f32) -> bool {
     }
 }
 
-fn media_length(text: &str) -> Option<f32> {
-    length(text, 16.)
+/// A length in a media query: font-relative units against the initial font size, viewport
+/// units against the viewport `env` describes.
+fn media_length(text: &str, env: &Environment) -> Option<f32> {
+    let length = length_calc(text, 16., ROOT_FONT_SIZE, env)?;
+    (length.percent == 0.).then_some(length.px)
+}
+
+/// A length in a container query, whose viewport units are the default viewport's.
+fn container_length(text: &str) -> Option<f32> {
+    media_length(text, &Environment::default())
 }
 
 fn resolution(text: &str) -> Option<f32> {
@@ -376,20 +385,24 @@ fn container_feature_matches(feature: &str, width: f32, height: Option<f32>) -> 
         None => (lower.trim(), None),
     };
     match (name, value) {
-        ("min-width" | "min-inline-size", Some(v)) => media_length(v).is_some_and(|w| width >= w),
-        ("max-width" | "max-inline-size", Some(v)) => media_length(v).is_some_and(|w| width <= w),
+        ("min-width" | "min-inline-size", Some(v)) => {
+            container_length(v).is_some_and(|w| width >= w)
+        }
+        ("max-width" | "max-inline-size", Some(v)) => {
+            container_length(v).is_some_and(|w| width <= w)
+        }
         ("width" | "inline-size", Some(v)) => {
-            media_length(v).is_some_and(|w| (width - w).abs() < 0.01)
+            container_length(v).is_some_and(|w| (width - w).abs() < 0.01)
         }
         ("width" | "inline-size", None) => width > 0.,
         ("min-height" | "min-block-size", Some(v)) => height
-            .zip(media_length(v))
+            .zip(container_length(v))
             .is_some_and(|(h, target)| h >= target),
         ("max-height" | "max-block-size", Some(v)) => height
-            .zip(media_length(v))
+            .zip(container_length(v))
             .is_some_and(|(h, target)| h <= target),
         ("height" | "block-size", Some(v)) => height
-            .zip(media_length(v))
+            .zip(container_length(v))
             .is_some_and(|(h, target)| (h - target).abs() < 0.01),
         ("height" | "block-size", None) => height.is_some_and(|h| h > 0.),
         ("orientation", Some(v)) => height.is_some_and(|h| (v == "landscape") == (width >= h)),
@@ -415,9 +428,9 @@ fn container_range_matches(feature: &str, width: f32, height: Option<f32>) -> bo
     };
     match (terms.as_slice(), ops.as_slice()) {
         ([lhs, rhs], [op]) => {
-            if let (Some(have), Some(val)) = (metric(lhs), media_length(rhs)) {
+            if let (Some(have), Some(val)) = (metric(lhs), container_length(rhs)) {
                 compare_range(have, op, val)
-            } else if let (Some(val), Some(have)) = (media_length(lhs), metric(rhs)) {
+            } else if let (Some(val), Some(have)) = (container_length(lhs), metric(rhs)) {
                 compare_range(val, op, have)
             } else {
                 false
@@ -430,7 +443,7 @@ fn container_range_matches(feature: &str, width: f32, height: Option<f32>) -> bo
                 return false;
             }
             let (Some(a), Some(have), Some(b)) =
-                (media_length(lhs), metric(name), media_length(rhs))
+                (container_length(lhs), metric(name), container_length(rhs))
             else {
                 return false;
             };

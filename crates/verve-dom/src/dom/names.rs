@@ -3,7 +3,7 @@
 /// `color: red; padding: 4px !important` as pairs, and the names declared `!important`.
 pub fn parse_style(text: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut important = Vec::new();
-    let pairs = crate::css::declarations(text)
+    let pairs = crate::cssom::split_declarations(text)
         .into_iter()
         .map(|d| {
             if d.important {

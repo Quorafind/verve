@@ -56,8 +56,10 @@ mod boxes;
 mod calc;
 mod cascade;
 mod color;
+pub(crate) mod color_value;
 mod counters;
 mod easing;
+mod grammar;
 mod hints;
 mod interpolate;
 mod layer;
@@ -71,6 +73,7 @@ mod pseudo;
 mod reach;
 mod scope;
 mod selector;
+mod serialize;
 mod sheet;
 mod shorthand;
 mod style;
@@ -90,12 +93,18 @@ pub use calc::{LengthCalc, angle, length, length_calc, number};
 pub(crate) use cascade::style_of_part;
 pub use cascade::{Computed, Origin, Refreshed, Style, style_of};
 pub use color::{color, color_with};
+pub(crate) use color_value::checked as checked_color;
 pub(crate) use easing::Easing;
+pub(crate) use grammar::checked as checked_grammar;
 pub(crate) use logical::computed as logical_computed;
 pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;
 pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
 pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
+pub(crate) use serialize::{
+    box_sides, computed as computed_text, sides_text, specified as specified_text,
+};
+pub(crate) use sheet::valid_float_value;
 pub use sheet::{Declaration, FontFaceRule, Sheet, declarations, split_rules};
 pub use styler::Styler;
 pub(crate) use syntax::family_names;
@@ -263,7 +272,7 @@ mod tests {
         assert_eq!(computed.get(child, "width"), Some("100px"));
         assert_eq!(
             computed.get(child, "background-color"),
-            Some("rgb(128, 0, 0)")
+            Some("color(srgb 0.5 0 0)")
         );
         assert_eq!(computed.get(child, "margin-top"), Some("12px"));
         assert_eq!(computed.get(child, "padding-left"), Some("8px"));

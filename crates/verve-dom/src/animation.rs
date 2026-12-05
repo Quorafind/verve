@@ -31,9 +31,12 @@ pub(crate) fn restyle(
     restyled: &[NodeId],
 ) -> Vec<NodeId> {
     let was_empty = state.animations.is_empty();
+    let dom = &state.dom;
+    let cascaded: &Computed = computed;
+    let parent = |node: NodeId| dom.parent(node).and_then(|p| cascaded.cascaded(p));
     state
         .animations
-        .restart(&state.dom, styler, (before, computed), restyled);
+        .restart(dom, styler, (before, cascaded), restyled, &parent);
     // The embedder is asked for a frame when there is something to move, or to tell: what a
     // restyle cancelled is told on the next frame.
     let wanted = (was_empty && !state.animations.is_empty()) || state.animations.has_events();

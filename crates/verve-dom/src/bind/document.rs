@@ -709,14 +709,14 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "styleSheets",
-        Some(|_, _, cx| super::platform::style_sheets(cx)),
+        Some(|_, _, cx| super::cssom::style_sheets(cx)),
         None,
     ),
     (
         "adoptedStyleSheets",
-        Some(|this, _, cx| super::platform::adopted_sheets(node_of(this)?, cx)),
+        Some(|this, _, cx| super::cssom::adopted_sheets(node_of(this)?, cx)),
         Some(|this, args, cx| {
-            super::platform::set_adopted_sheets(node_of(this)?, "Document", &arg(args, 0), cx)
+            super::cssom::set_adopted_sheets(node_of(this)?, "Document", &arg(args, 0), cx)
         }),
     ),
     (

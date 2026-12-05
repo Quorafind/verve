@@ -245,7 +245,11 @@ fn canonical_property(prop: &str) -> &str {
         .unwrap_or(prop)
 }
 
-fn is_known_property(prop: &str) -> bool {
+/// Whether the engine knows `prop`, a lower-case CSS property name: it has an initial value, is
+/// inherited, is a shorthand or a logical property, or is on the list. A `-webkit-` alias is
+/// known as the property it stands for.
+pub(crate) fn is_known_property(prop: &str) -> bool {
+    let prop = canonical_property(prop);
     if is_inherited(prop)
         || initial_value(prop, None).is_some()
         || expansion(prop).is_some()
@@ -259,6 +263,9 @@ fn is_known_property(prop: &str) -> bool {
 fn value_supported(prop: &str, val: &str) -> bool {
     if val.contains("anchor-size(") || val.contains("view(") {
         return false;
+    }
+    if let Some(checked) = super::color_value::checked(prop, val) {
+        return checked.is_some();
     }
     match prop {
         "display" => matches!(
@@ -295,20 +302,31 @@ fn value_supported(prop: &str, val: &str) -> bool {
                 "visible" | "hidden" | "clip" | "scroll" | "auto" | "overlay"
             )
         }),
-        "grid-template-columns" | "grid-template-rows" => {
-            !val.split_whitespace().any(|w| w == "masonry")
+        // Grids this engine does not lay out are not supported, whatever the grammar says.
+        "grid-template-columns" | "grid-template-rows"
+            if val.split_whitespace().any(|w| w == "masonry") =>
+        {
+            false
         }
-        "mix-blend-mode" | "background-blend-mode" => valid_blend_modes(val),
-        "container-type" => matches!(val, "normal" | "size" | "inline-size"),
-        "background-clip" => val.split(',').all(|part| {
-            matches!(
-                part.trim(),
-                "border-box" | "padding-box" | "content-box" | "text"
-            )
-        }),
-        "opacity" => valid_opacity(val),
-        "z-index" => valid_z_index(val),
-        "accent-color" | "caret-color" => val == "auto" || color::color(val).is_some(),
+        "mix-blend-mode" | "background-blend-mode" => {
+            valid_blend_modes(val) && grammar_allows(prop, val)
+        }
+        "container-type" => {
+            matches!(val, "normal" | "size" | "inline-size") && grammar_allows(prop, val)
+        }
+        "background-clip" => {
+            val.split(',').all(|part| {
+                matches!(
+                    part.trim(),
+                    "border-box" | "padding-box" | "content-box" | "text"
+                )
+            }) && grammar_allows(prop, val)
+        }
+        "opacity" => valid_opacity(val) && grammar_allows(prop, val),
+        "z-index" => valid_z_index(val) && grammar_allows(prop, val),
+        "accent-color" | "caret-color" => {
+            (val == "auto" || color::color(val).is_some()) && grammar_allows(prop, val)
+        }
         "color"
         | "background-color"
         | "border-top-color"
@@ -317,9 +335,15 @@ fn value_supported(prop: &str, val: &str) -> bool {
         | "border-left-color"
         | "outline-color"
         | "text-decoration-color"
-        | "column-rule-color" => color::color(val).is_some(),
-        _ => true,
+        | "column-rule-color" => color::color(val).is_some() && grammar_allows(prop, val),
+        // A value its property's grammar does not take is not supported either.
+        _ => grammar_allows(prop, val),
     }
+}
+
+/// Whether the grammar of `prop` takes `val`, or has no say on it.
+fn grammar_allows(prop: &str, val: &str) -> bool {
+    super::grammar::checked(prop, val) != Some(false)
 }
 
 fn valid_blend_modes(val: &str) -> bool {

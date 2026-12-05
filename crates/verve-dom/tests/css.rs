@@ -63,6 +63,31 @@ fn review_variables_cycles_fallback_and_expansion_limit() {
 }
 
 #[test]
+fn a_computed_style_has_the_properties_the_engine_knows_and_no_others() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+            (() => {
+                const div = document.createElement('div');
+                div.style.color = 'red';
+                document.body.appendChild(div);
+                const cs = getComputedStyle(div);
+                const names = ['color', 'grid-template-columns', 'gridTemplateColumns', 'cssFloat',
+                    'getPropertyValue', 'length', 'cssText', 'toString', 'no-such-property',
+                    'noSuchProperty', '--custom', ''];
+                const out = names.map(name => (name in cs) ? 1 : 0).join('');
+                return [out, 0 in cs, cs.length + 1 in cs, cs[0] === cs.item(0)].join('|');
+            })()
+        "#
+            ),
+            "111111110000|true|false|true"
+        );
+    });
+}
+
+#[test]
 fn the_font_shorthand_opens_into_its_longhands_after_var() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -245,6 +270,14 @@ fn hover_from_the_pointer_and_media_from_the_viewport_restyle() {
         let update = page.document.update();
         assert_eq!(update.snapshot.style(main, "font-size"), Some("12px"));
         assert_eq!(page.eval("heard.join(',') + ' ' + innerWidth"), "true 500");
+        // Viewport units in a query are of this viewport.
+        assert_eq!(
+            page.eval(
+                "['(width: 100vw)', '(width: 100vi)', '(max-width: 60vw)', '(height: 100vb)'] \
+                 .map((q) => matchMedia(q).matches).join()"
+            ),
+            "true,true,false,true"
+        );
         // A sheet added later restyles what it matches.
         page.eval("const s = document.createElement('style'); s.textContent = '#para { text-decoration: underline }'; document.head.append(s)");
         let update = page.document.update();

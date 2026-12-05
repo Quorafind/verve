@@ -79,6 +79,11 @@ pub(super) fn fetched(doc: &Document, node: NodeId, blocking: bool, result: Load
             let tree = state.dom.root_of(node);
             let sheet = Sheet::parse(&text).with_base(result.url.clone());
             let owner = SheetOwner::Link(node);
+            state.sheets.retain(|r| r.owner != owner);
+            state.cssom.release_element(node);
+            state
+                .link_sources
+                .insert(node, (text.clone(), result.url.clone()));
             state.sheets.push(SheetRecord { owner, sheet, tree });
             // Where its element is in the page, not when it came.
             state.order_sheets();

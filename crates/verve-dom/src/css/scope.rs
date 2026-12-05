@@ -235,7 +235,10 @@ impl Parser<'_> {
         if self.peek() != Some('(') {
             match PseudoElement::from_name(&name) {
                 Some(part) => out.element = Some(part),
-                None => out.foreign = true,
+                // One the specs name, or a vendor's, that this engine has no part for matches
+                // nothing; any other makes the selector no selector.
+                None if known_foreign(&name) => out.foreign = true,
+                None => return Err(self.error()),
             }
             return Ok(());
         }
@@ -255,13 +258,51 @@ impl Parser<'_> {
                 self.close()?;
                 out.pseudo.push(Pseudo::Slotted(list));
             }
-            _ => {
+            "highlight"
+            | "picker"
+            | "scroll-button"
+            | "cue"
+            | "cue-region"
+            | "view-transition-group"
+            | "view-transition-image-pair"
+            | "view-transition-old"
+            | "view-transition-new" => {
                 self.skip_arguments()?;
                 out.foreign = true;
             }
+            other if other.starts_with("-webkit-") || other.starts_with("-moz-") => {
+                self.skip_arguments()?;
+                out.foreign = true;
+            }
+            _ => return Err(self.error()),
         }
         Ok(())
     }
+}
+
+/// A pseudo-element without arguments that some spec names, or a vendor's (`-webkit-…`,
+/// `-moz-…`), which this engine draws no part for.
+fn known_foreign(name: &str) -> bool {
+    name.starts_with("-webkit-")
+        || name.starts_with("-moz-")
+        || matches!(
+            name,
+            "file-selector-button"
+                | "target-text"
+                | "spelling-error"
+                | "grammar-error"
+                | "search-text"
+                | "cue"
+                | "cue-region"
+                | "details-content"
+                | "checkmark"
+                | "picker-icon"
+                | "scroll-marker"
+                | "scroll-marker-group"
+                | "column"
+                | "view-transition"
+                | "first-line-inherit"
+        )
 }
 
 /// What the rules say about an element and the parts of it that are pseudo-elements, and

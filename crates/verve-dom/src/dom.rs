@@ -554,7 +554,7 @@ impl Dom {
             .iter()
             .copied()
             .filter(|id| self.exists(*id) && self.is_connected(*id))
-            .map(|id| (id, self.text_content(id)))
+            .map(|id| (id, self.child_text(id)))
             .collect();
         let order: std::collections::HashMap<NodeId, usize> = self
             .subtree(self.document)
@@ -1327,7 +1327,11 @@ mod tests {
         assert_eq!(dom.get(input).unwrap().style_value("color"), Some("red"));
         assert_eq!(
             dom.get_attr(input, "style").as_deref(),
-            Some("display: none; color: red !important;")
+            Some("display: none; color: red !important")
+        );
+        assert_eq!(
+            dom.style_text(input),
+            "display: none; color: red !important;"
         );
         assert_eq!(css_name("backgroundColor"), "background-color");
         assert_eq!(css_name("webkitTransform"), "-webkit-transform");

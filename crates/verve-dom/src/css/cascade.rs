@@ -1409,7 +1409,11 @@ fn resolve_variables(style: &mut Style, inherited: &Style) {
             let mut opened = Style::new();
             expand(&mut opened, &key, &value);
             for (longhand, text) in opened {
-                if longhand == key || style.contains_key(&pending(&longhand)) {
+                // A longhand is the shorthand's to set when it marked it last.
+                let marked = style
+                    .get(&pending(&longhand))
+                    .is_some_and(|owner| owner.is_empty() || *owner == key);
+                if longhand == key || marked {
                     style.insert(longhand, text);
                 }
             }

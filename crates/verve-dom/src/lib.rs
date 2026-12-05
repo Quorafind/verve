@@ -32,6 +32,7 @@ mod clipboard;
 mod controls;
 mod cookies;
 pub mod css;
+mod cssom;
 mod disabled;
 pub mod dom;
 mod drag;

@@ -23,8 +23,8 @@ fn keyframes_open_shorthands_and_move_on_by_their_own_easing() {
     let mut base = Style::new();
     base.insert("background-color".into(), "red".into());
     let style = keyframes.style_at(&base, 0.4, &Easing::Linear);
-    // The first frame's `steps(2)` holds red until the half, and the shorthand is gone.
-    assert_eq!(style["background-color"], "red");
+    // The first frame's `steps(2)` holds red (computed) until the half, and the shorthand is gone.
+    assert_eq!(style["background-color"], "rgb(255, 0, 0)");
     assert!(!style.contains_key("animation-timing-function") && !style.contains_key("background"));
 }
 

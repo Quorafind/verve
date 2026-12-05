@@ -1,6 +1,6 @@
 //! A node's attributes, classes and inline style: written, read and logged for the observers.
 
-use super::{AttrChange, Dom, Mutation, Namespace, Node, NodeId, parse_style};
+use super::{AttrChange, Dom, Mutation, Namespace, NodeId, parse_style};
 use crate::field::Draft;
 
 impl Dom {
@@ -24,11 +24,10 @@ impl Dom {
         let mut saw_inherit = false;
         match name.as_str() {
             "class" => {
-                let classes: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+                // The text as written, and the classes it names: split at ASCII whitespace only.
                 let data = node.element_mut();
-                data.set_classes_vec(classes);
-                // An empty `class=""` is an attribute still.
-                data.upsert_attr("class", "");
+                data.set_classes_vec(class_words(value).map(str::to_owned).collect());
+                data.upsert_attr("class", value);
             }
             "style" => {
                 let (style, important) = parse_style(value);
@@ -37,7 +36,8 @@ impl Dom {
                     .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
                 let data = node.element_mut();
                 data.set_style_vecs(style, important);
-                data.upsert_attr("style", "");
+                // The attribute keeps its text as written; the declarations are what it says.
+                data.upsert_attr("style", value);
             }
             "value" if node.draft().is_some() => {
                 // The default value: what the field shows until something is typed or set.
@@ -153,7 +153,7 @@ impl Dom {
         });
     }
 
-    /// The attribute as `getAttribute` answers it, `class` and `style` included.
+    /// The attribute as `getAttribute` answers it.
     pub fn get_attr(&self, id: NodeId, name: &str) -> Option<String> {
         let node = self.get(id)?;
         let lower;
@@ -163,11 +163,7 @@ impl Dom {
         } else {
             name
         };
-        match name {
-            "class" => node.attr("class").map(|_| node.classes_joined()),
-            "style" => node.attr("style").map(|_| style_text(node)),
-            other => node.attr(other).map(str::to_owned),
-        }
+        node.attr(name).map(str::to_owned)
     }
 
     /// Sets the element's cryptographic nonce, leaving its `nonce` attribute as it is.
@@ -175,19 +171,29 @@ impl Dom {
         self.nonces.insert(id, nonce.to_owned());
     }
 
-    /// Every attribute, `class` and `style` as their text, in the order they were set.
+    /// Every attribute, in the order they were set.
     pub fn attributes(&self, id: NodeId) -> Vec<(String, String)> {
         let Some(node) = self.get(id) else {
             return Vec::new();
         };
         node.attrs()
             .iter()
-            .map(|(key, value)| match key.as_ref() {
-                "class" => (key.to_string(), node.classes_joined()),
-                "style" => (key.to_string(), style_text(node)),
-                _ => (key.to_string(), value.to_string()),
-            })
+            .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect()
+    }
+
+    /// The inline declarations as `style.cssText` writes them.
+    pub fn style_text(&self, id: NodeId) -> String {
+        self.get(id)
+            .map(|node| written_style(node.style(), node.important()))
+            .unwrap_or_default()
+    }
+
+    /// `style.cssText = text`: the declarations `text` holds, the attribute set to them as
+    /// CSSOM writes them.
+    pub fn set_style_text(&mut self, id: NodeId, text: &str) {
+        let (style, important) = parse_style(text);
+        self.set_attr(id, "style", &written_style(&style, &important));
     }
 
     /// Changes the classes with `f`, as one change to the `class` attribute.
@@ -196,15 +202,17 @@ impl Dom {
         let Some(node) = self.node_mut(id) else {
             return;
         };
-        let before: Vec<String> = node.classes().iter().map(|c| c.to_string()).collect();
-        let mut after = before.clone();
-        f(&mut after);
-        if after == before && node.attr("class").is_some() {
+        let mut classes: Vec<String> = node.classes().iter().map(|c| c.to_string()).collect();
+        f(&mut classes);
+        // DOMTokenList's update steps: the attribute is written as the classes say, even when
+        // they are as they were; an element with no attribute and no classes is left alone.
+        if node.attr("class").is_none() && classes.is_empty() {
             return;
         }
+        let text = classes.join(" ");
         let data = node.element_mut();
-        data.set_classes_vec(after);
-        data.upsert_attr("class", "");
+        data.set_classes_vec(classes);
+        data.upsert_attr("class", &text);
         self.mark(id);
         self.record(Mutation::Attributes {
             target: id,
@@ -264,7 +272,9 @@ impl Dom {
             node.element_mut()
                 .set_style_prop(property, value, important);
         }
-        node.element_mut().upsert_attr("style", "");
+        // A change through the CSSOM writes the attribute anew.
+        let written = written_style(node.style(), node.important());
+        node.element_mut().upsert_attr("style", &written);
         if value.trim().eq_ignore_ascii_case("inherit") {
             self.inline_inherit = true;
         }
@@ -278,11 +288,17 @@ impl Dom {
 }
 
 /// The inline style as `style="…"` writes it.
-fn style_text(node: &Node) -> String {
-    node.style()
+fn written_style<K, V, I>(style: &[(K, V)], important: &[I]) -> String
+where
+    K: AsRef<str>,
+    V: AsRef<str>,
+    I: AsRef<str>,
+{
+    style
         .iter()
         .map(|(k, v)| {
-            if node.has_important(k) {
+            let (k, v) = (k.as_ref(), v.as_ref());
+            if important.iter().any(|i| i.as_ref() == k) {
                 format!("{k}: {v} !important;")
             } else {
                 format!("{k}: {v};")

@@ -1,0 +1,621 @@
+//! Property values checked against the grammars the CSS specifications give them.
+//!
+//! A grammar is written in the specifications' value definition syntax (CSS Values 4 § 2):
+//! `auto | <length-percentage [0,∞]>`, `<'margin-top'>{1,4}`, `[ a || b ] && c`, `<time>#`.
+//! [`checked`] tokenizes a value into component values and asks whether the property's grammar
+//! takes all of them, the way a browser drops a declaration it cannot parse.
+//!
+//! It is lenient where it cannot be sure: a value with `var()`, `env()` or `attr()` in it waits
+//! for computed-value time; a CSS-wide keyword is always taken; a mathematical function whose
+//! type cannot be worked out here passes for any numeric type; and a property with no grammar in
+//! [`PROPERTIES`] takes anything.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use super::calc::{Metrics, math_text_with_vars};
+use super::media::Environment;
+
+mod components;
+mod definition;
+mod productions;
+use components::{Token, tokens};
+use definition::{Node, parse_grammar};
+use productions::{PRODUCTIONS, PROPERTIES};
+
+// ─── Matching ───────────────────────────────────────────────────────────────────────────────
+
+/// What a mathematical function comes to, as far as types go.
+#[derive(Clone, Copy, PartialEq)]
+enum MathType {
+    Number,
+    Length,
+    Percent,
+    LengthPercent,
+    Angle,
+    Time,
+    /// Not worked out here (a container unit, an anchor): taken for any numeric type.
+    Unknown,
+    /// No value at all (a `calc-mix()` of nothing, or of values of two types): no type takes it.
+    Invalid,
+}
+
+const MATH_FUNCTIONS: &[&str] = &[
+    "calc",
+    "min",
+    "max",
+    "clamp",
+    "round",
+    "mod",
+    "rem",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "pow",
+    "sqrt",
+    "hypot",
+    "log",
+    "exp",
+    "abs",
+    "sign",
+    "anchor",
+    "anchor-size",
+    "calc-size",
+    "calc-mix",
+    "progress",
+    "random",
+    "sibling-index",
+    "sibling-count",
+];
+
+fn math_type(name: &str, text: &str) -> Option<MathType> {
+    if !MATH_FUNCTIONS.contains(&name) {
+        return None;
+    }
+    if name == "calc-mix" {
+        return Some(calc_mix_type(text).unwrap_or(MathType::Invalid));
+    }
+    if !matches!(
+        name,
+        "calc"
+            | "min"
+            | "max"
+            | "clamp"
+            | "round"
+            | "mod"
+            | "rem"
+            | "abs"
+            | "sign"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "pow"
+            | "sqrt"
+            | "hypot"
+            | "log"
+            | "exp"
+            | "progress"
+    ) {
+        return Some(MathType::Unknown);
+    }
+    let Some(out) = math_text_with_vars(
+        text,
+        Metrics::from_fonts(16., 16.),
+        &Environment::default(),
+        &[],
+    ) else {
+        return Some(MathType::Unknown);
+    };
+    let out = out.trim();
+    if out.contains('(') {
+        // Kept as a function: a percentage of what layout has not said, or a unit the
+        // reader leaves alone.
+        return Some(if out.contains('%') || out.contains("px") {
+            MathType::LengthPercent
+        } else {
+            MathType::Unknown
+        });
+    }
+    Some(if out.ends_with("px") {
+        // A sum of percentages that comes to nothing is written `0px`, and is still a
+        // percentage.
+        if text.contains('%') && !has_length_unit(text) {
+            MathType::Percent
+        } else {
+            MathType::Length
+        }
+    } else if out.ends_with('%') {
+        MathType::Percent
+    } else if out.ends_with("deg") {
+        MathType::Angle
+    } else if out.ends_with('s') {
+        MathType::Time
+    } else {
+        MathType::Number
+    })
+}
+
+/// The type of `calc-mix( [ <value> <percentage [0,100]>? ]# )`: two values or more, all of
+/// one type (a length and a percentage come to a length-percentage).
+fn calc_mix_type(text: &str) -> Option<MathType> {
+    let inner = text.get(text.find('(')? + 1..)?.strip_suffix(')')?;
+    let items = super::syntax::split_outside(inner, ',');
+    if items.len() < 2 {
+        return None;
+    }
+    let mut kind = MathType::Unknown;
+    for item in &items {
+        let words = super::syntax::css_words(item.trim());
+        let (value, weight): (&[&str], Option<&str>) = match words.as_slice() {
+            [] => return None,
+            [_] => (&words[..], None),
+            [rest @ .., last] => (rest, Some(*last)),
+        };
+        if let Some(weight) = weight {
+            // A literal weight is a percentage in 0..100; one a math function works out is
+            // clamped to that when it is computed.
+            match word_type(weight) {
+                MathType::Percent | MathType::Unknown if weight.contains('(') => {}
+                MathType::Percent => {
+                    let v: f64 = weight.strip_suffix('%')?.parse().ok()?;
+                    (0. ..=100.).contains(&v).then_some(())?;
+                }
+                _ => return None,
+            }
+        }
+        let this = match value {
+            [one] => word_type(one),
+            _ => MathType::Unknown,
+        };
+        kind = match (kind, this) {
+            (_, MathType::Invalid) => return None,
+            (MathType::Unknown, other) | (other, MathType::Unknown) => other,
+            (a, b) if a == b => a,
+            (
+                MathType::Length | MathType::Percent | MathType::LengthPercent,
+                MathType::Length | MathType::Percent | MathType::LengthPercent,
+            ) => MathType::LengthPercent,
+            _ => return None,
+        };
+    }
+    Some(kind)
+}
+
+/// The type of one value word: a number, a dimension, a percentage, or a math function.
+fn word_type(word: &str) -> MathType {
+    if let Some(open) = word.find('(') {
+        let name = word[..open].to_ascii_lowercase();
+        return math_type(&name, word).unwrap_or(MathType::Unknown);
+    }
+    let bytes = word.as_bytes();
+    let mut at = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let digits = at;
+    while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'.') {
+        at += 1;
+    }
+    if at == digits {
+        return MathType::Invalid;
+    }
+    if at + 1 < bytes.len()
+        && matches!(bytes[at], b'e' | b'E')
+        && (bytes[at + 1].is_ascii_digit() || matches!(bytes[at + 1], b'+' | b'-'))
+    {
+        at += 2;
+        while at < bytes.len() && bytes[at].is_ascii_digit() {
+            at += 1;
+        }
+    }
+    let unit = word[at..].to_ascii_lowercase();
+    match unit.as_str() {
+        "" => MathType::Number,
+        "%" => MathType::Percent,
+        u if LENGTH_UNITS.contains(&u) => MathType::Length,
+        u if ANGLE_UNITS.contains(&u) => MathType::Angle,
+        u if TIME_UNITS.contains(&u) => MathType::Time,
+        _ => MathType::Unknown,
+    }
+}
+
+/// Whether `text` has a number with a length unit in it.
+fn has_length_unit(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_digit() || (at > 0 && bytes[at - 1].is_ascii_alphabetic()) {
+            at += 1;
+            continue;
+        }
+        while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'.') {
+            at += 1;
+        }
+        let start = at;
+        while at < bytes.len() && bytes[at].is_ascii_alphabetic() {
+            at += 1;
+        }
+        if LENGTH_UNITS.contains(&text[start..at].to_ascii_lowercase().as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+const LENGTH_UNITS: &[&str] = &[
+    "px", "cm", "mm", "q", "in", "pc", "pt", "em", "rem", "ex", "rex", "cap", "rcap", "ch", "rch",
+    "ic", "ric", "lh", "rlh", "vw", "vh", "vi", "vb", "vmin", "vmax", "svw", "svh", "svi", "svb",
+    "svmin", "svmax", "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax", "dvw", "dvh", "dvi", "dvb",
+    "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
+];
+const ANGLE_UNITS: &[&str] = &["deg", "grad", "rad", "turn"];
+const TIME_UNITS: &[&str] = &["s", "ms"];
+const RESOLUTION_UNITS: &[&str] = &["dpi", "dpcm", "dppx", "x"];
+const CSS_WIDE: &[&str] = &[
+    "initial",
+    "inherit",
+    "unset",
+    "revert",
+    "revert-layer",
+    "default",
+];
+
+/// Whether one token is of the basic type `name`, its literal value in `range`. `None` for a
+/// name that is no basic type (a production of [`PRODUCTIONS`]).
+fn basic(name: &str, token: &Token, range: Option<(f64, f64)>) -> Option<bool> {
+    let within = |v: f64| range.is_none_or(|(low, high)| v >= low && v <= high);
+    let math = match token {
+        Token::Function(f, _, text) => math_type(f, text),
+        _ => None,
+    };
+    let math_is =
+        |kinds: &[MathType]| math.is_some_and(|m| m == MathType::Unknown || kinds.contains(&m));
+    Some(match name {
+        "length" => match token {
+            Token::Dimension(v, unit) => LENGTH_UNITS.contains(&unit.as_str()) && within(*v),
+            Token::Number(v, _) => *v == 0.,
+            _ => math_is(&[MathType::Length]),
+        },
+        "percentage" => match token {
+            Token::Percent(v) => within(*v),
+            _ => math_is(&[MathType::Percent]),
+        },
+        "length-percentage" => match token {
+            Token::Dimension(v, unit) => LENGTH_UNITS.contains(&unit.as_str()) && within(*v),
+            Token::Percent(v) => within(*v),
+            Token::Number(v, _) => *v == 0.,
+            _ => math_is(&[MathType::Length, MathType::Percent, MathType::LengthPercent]),
+        },
+        "number" => match token {
+            Token::Number(v, _) => within(*v),
+            _ => math_is(&[MathType::Number]),
+        },
+        "integer" => match token {
+            Token::Number(v, true) => within(*v),
+            _ => math_is(&[MathType::Number]),
+        },
+        "number-percentage" => match token {
+            Token::Number(v, _) => within(*v),
+            Token::Percent(v) => within(*v),
+            _ => math_is(&[MathType::Number, MathType::Percent]),
+        },
+        "zero" => matches!(token, Token::Number(v, _) if *v == 0.),
+        "angle" => match token {
+            Token::Dimension(v, unit) => ANGLE_UNITS.contains(&unit.as_str()) && within(*v),
+            _ => math_is(&[MathType::Angle]),
+        },
+        "angle-percentage" => match token {
+            Token::Dimension(_, unit) => ANGLE_UNITS.contains(&unit.as_str()),
+            Token::Percent(_) => true,
+            _ => math_is(&[MathType::Angle, MathType::Percent]),
+        },
+        "time" => match token {
+            Token::Dimension(v, unit) => TIME_UNITS.contains(&unit.as_str()) && within(*v),
+            _ => math_is(&[MathType::Time]),
+        },
+        "resolution" => match token {
+            Token::Dimension(v, unit) => RESOLUTION_UNITS.contains(&unit.as_str()) && within(*v),
+            _ => false,
+        },
+        "flex" => matches!(token, Token::Dimension(v, unit) if unit == "fr" && within(*v)),
+        "string" => matches!(token, Token::String(_)),
+        "url" => {
+            matches!(token, Token::Url) || matches!(token, Token::Function(f, _, _) if f == "src")
+        }
+        "ident" => matches!(token, Token::Ident(_)),
+        "custom-ident" => {
+            matches!(token, Token::Ident(word) if !CSS_WIDE.contains(&word.as_str()))
+        }
+        "dashed-ident" => matches!(token, Token::Ident(word) if word.starts_with("--")),
+        "grid-ident" => grid_ident(token),
+        // A property's name, which `none` is not.
+        "property-ident" => matches!(token, Token::Ident(word)
+            if !CSS_WIDE.contains(&word.as_str()) && word != "none"),
+        "color" => color(token),
+        "image" => image(token),
+        "line-names" => match token {
+            Token::Block('[', inner) => inner.iter().all(|t| {
+                matches!(t, Token::Ident(word)
+                    if !CSS_WIDE.contains(&word.as_str()) && word != "span" && word != "auto")
+            }),
+            _ => false,
+        },
+        "opentype-tag" => matches!(token, Token::String(tag)
+            if tag.chars().count() == 4 && tag.chars().all(|c| (' '..='~').contains(&c))),
+        _ => return None,
+    })
+}
+
+/// Whether a token is a colour, as CSS Color has them.
+fn color(token: &Token) -> bool {
+    let text = match token {
+        Token::Ident(word) => word.clone(),
+        Token::Hash(hex) => format!("#{hex}"),
+        Token::Function(_, _, text) => text.clone(),
+        _ => return false,
+    };
+    super::color_value::parse(&text).is_some()
+}
+
+const IMAGE_FUNCTIONS: &[&str] = &[
+    "image",
+    "image-set",
+    "-webkit-image-set",
+    "cross-fade",
+    "-webkit-cross-fade",
+    "element",
+    "-moz-element",
+    "paint",
+    "src",
+    "linear-gradient",
+    "radial-gradient",
+    "conic-gradient",
+    "repeating-linear-gradient",
+    "repeating-radial-gradient",
+    "repeating-conic-gradient",
+    "-webkit-linear-gradient",
+    "-webkit-radial-gradient",
+    "-webkit-repeating-linear-gradient",
+    "-webkit-repeating-radial-gradient",
+    "-webkit-gradient",
+    "-moz-linear-gradient",
+    "-moz-radial-gradient",
+    "-o-linear-gradient",
+    "light-dark",
+];
+
+fn image(token: &Token) -> bool {
+    match token {
+        Token::Url => true,
+        Token::Function(name, args, _) => {
+            IMAGE_FUNCTIONS.contains(&name.as_str()) && !args.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// What the grammar names: a production's grammar or a property's, parsed once.
+fn grammar_of(name: &str, property: bool) -> Option<&'static Node> {
+    static PARSED: OnceLock<HashMap<String, Node>> = OnceLock::new();
+    let parsed = PARSED.get_or_init(|| {
+        let mut out = HashMap::new();
+        for (name, text) in PRODUCTIONS {
+            out.insert(format!("<{name}>"), parse_grammar(text));
+        }
+        for (name, text) in PROPERTIES {
+            out.insert((*name).to_owned(), parse_grammar(text));
+        }
+        out
+    });
+    if property {
+        parsed.get(name)
+    } else {
+        parsed.get(&format!("<{name}>"))
+    }
+}
+
+/// Every position the grammar can take the tokens from `at` up to.
+fn ends(node: &Node, tokens: &[Token], at: usize) -> Vec<usize> {
+    let mut out = match node {
+        Node::Keyword(word) => match tokens.get(at) {
+            Some(Token::Ident(found)) if found == word => vec![at + 1],
+            _ => Vec::new(),
+        },
+        Node::Literal(c) => match (tokens.get(at), c) {
+            (Some(Token::Comma), ',') => vec![at + 1],
+            (Some(Token::Delim(d)), c) if d == c => vec![at + 1],
+            _ => Vec::new(),
+        },
+        // Any tokens at all, one or more: what a function this checks no further takes.
+        Node::Type(name, _) if name == "any-value" => (at + 1..=tokens.len()).collect(),
+        Node::Type(name, range) => match tokens.get(at).map(|t| basic(name, t, *range)) {
+            Some(Some(true)) => vec![at + 1],
+            Some(Some(false)) => Vec::new(),
+            _ => match grammar_of(name, false) {
+                Some(grammar) => ends(grammar, tokens, at),
+                None => Vec::new(),
+            },
+        },
+        Node::Property(name) => match grammar_of(name, true) {
+            Some(grammar) => ends(grammar, tokens, at),
+            None => Vec::new(),
+        },
+        Node::Function(name, inner) => match tokens.get(at) {
+            Some(Token::Function(found, args, _)) if found == name => {
+                if ends(inner, args, 0).contains(&args.len()) {
+                    vec![at + 1]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        },
+        Node::Sequence(items) => {
+            let mut positions = vec![at];
+            for item in items {
+                let mut next = Vec::new();
+                for position in positions {
+                    next.extend(ends(item, tokens, position));
+                }
+                next.sort_unstable();
+                next.dedup();
+                positions = next;
+                if positions.is_empty() {
+                    break;
+                }
+            }
+            positions
+        }
+        Node::One(items) => items
+            .iter()
+            .flat_map(|item| ends(item, tokens, at))
+            .collect(),
+        Node::Any(items) => {
+            let mut out = Vec::new();
+            unordered(
+                items,
+                tokens,
+                at,
+                &mut vec![false; items.len()],
+                false,
+                &mut out,
+            );
+            out
+        }
+        Node::All(items) => {
+            let mut out = Vec::new();
+            unordered(
+                items,
+                tokens,
+                at,
+                &mut vec![false; items.len()],
+                true,
+                &mut out,
+            );
+            out
+        }
+        Node::Repeat {
+            node,
+            min,
+            max,
+            comma,
+        } => {
+            let mut out = Vec::new();
+            if *min == 0 {
+                out.push(at);
+            }
+            let mut frontier = vec![at];
+            let mut count = 0;
+            while !frontier.is_empty() && count < *max && count < tokens.len() + 1 {
+                let mut next = Vec::new();
+                for position in &frontier {
+                    let start = if *comma && count > 0 {
+                        match tokens.get(*position) {
+                            Some(Token::Comma) => position + 1,
+                            _ => continue,
+                        }
+                    } else {
+                        *position
+                    };
+                    for end in ends(node, tokens, start) {
+                        // An empty match does not move on, and is not counted again.
+                        if end > *position {
+                            next.push(end);
+                        }
+                    }
+                }
+                next.sort_unstable();
+                next.dedup();
+                count += 1;
+                if count >= *min {
+                    out.extend(&next);
+                }
+                frontier = next;
+            }
+            out
+        }
+        Node::Required(node) => ends(node, tokens, at)
+            .into_iter()
+            .filter(|end| *end > at)
+            .collect(),
+    };
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `&&` and `||`: the items in any order, each once; all of them when `all`.
+fn unordered(
+    items: &[Node],
+    tokens: &[Token],
+    at: usize,
+    used: &mut Vec<bool>,
+    all: bool,
+    out: &mut Vec<usize>,
+) {
+    for index in 0..items.len() {
+        if used[index] {
+            continue;
+        }
+        for end in ends(&items[index], tokens, at) {
+            used[index] = true;
+            let done = used.iter().all(|u| *u);
+            if !all || done {
+                out.push(end);
+            }
+            if !done && end > at {
+                unordered(items, tokens, end, used, all, out);
+            } else if !done && all {
+                // An item that took nothing still counts as there.
+                unordered(items, tokens, end, used, all, out);
+            }
+            used[index] = false;
+        }
+    }
+}
+
+/// Whether `value` is one `property` takes: `Some(true)` or `Some(false)`, and `None` when the
+/// property has no grammar here (or the value cannot be judged before computed-value time).
+pub(crate) fn checked(property: &str, value: &str) -> Option<bool> {
+    let grammar = grammar_of(property, true)?;
+    let lower = value.trim().to_ascii_lowercase();
+    // An empty value removes the declaration; that is not for the grammar to refuse.
+    if lower.is_empty() {
+        return None;
+    }
+    // Substitution functions are read at computed-value time, and only then is there a value
+    // to judge.
+    const SUBSTITUTED: &[&str] = &[
+        "var(",
+        "env(",
+        "attr(",
+        "random-item(",
+        "if(",
+        "inherit(",
+        "ident(",
+    ];
+    if SUBSTITUTED.iter().any(|f| lower.contains(f)) {
+        return None;
+    }
+    if CSS_WIDE[..5].contains(&lower.as_str()) {
+        return Some(true);
+    }
+    let Some(tokens) = tokens(value.trim()) else {
+        return Some(false);
+    };
+    Some(ends(grammar, &tokens, 0).contains(&tokens.len()))
+}
+
+/// The identifiers a grid line may be named: not `span` nor `auto`.
+fn grid_ident(token: &Token) -> bool {
+    matches!(token, Token::Ident(word)
+        if !CSS_WIDE.contains(&word.as_str()) && word != "span" && word != "auto")
+}
+
+#[cfg(test)]
+mod tests;
