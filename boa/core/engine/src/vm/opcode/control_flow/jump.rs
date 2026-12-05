@@ -24,6 +24,44 @@ impl Operation for Jump {
     const COST: u8 = 1;
 }
 
+/// `JumpLoop` implements the Opcode Operation for `Opcode::JumpLoop`.
+///
+/// Operation:
+///  - Loop back-edge jump combining loop-iteration-limit enforcement, tiering budget deduction,
+///    and periodic GC/interrupt safepoint polling.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpLoop;
+
+impl JumpLoop {
+    #[inline(always)]
+    pub(crate) fn operation(address: Address, context: &mut Context) -> JsResult<()> {
+        let target = u32::from(address);
+        let max = context.vm.runtime_limits.loop_iteration_limit();
+        let frame = context.vm.frame_mut();
+        let prev = frame.loop_iteration_count;
+        if prev > max {
+            return Err(crate::error::RuntimeLimitError::LoopIteration.into());
+        }
+        frame.loop_iteration_count = prev.wrapping_add(1);
+        let back_dist = frame.pc.saturating_sub(target).max(1) as i32;
+        frame.pc = target;
+
+        let remaining = context.vm.tiering_budget.get() - back_dist;
+        if remaining <= 0 {
+            context.tiering_safepoint()?;
+        } else {
+            context.vm.tiering_budget.set(remaining);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for JumpLoop {
+    const NAME: &'static str = "JumpLoop";
+    const INSTRUCTION: &'static str = "INST - JumpLoop";
+    const COST: u8 = 2;
+}
+
 // `JumpIfTrue` implements the Opcode Operation for `Opcode::JumpIfTrue`
 ///
 /// Operation:

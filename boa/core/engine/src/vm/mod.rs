@@ -4,8 +4,6 @@
 //! This module will provide an instruction set for the AST to use, various traits,
 //! plus an interpreter to execute those instructions
 
-#[cfg(feature = "trace")]
-use crate::sys::time::Instant;
 use crate::{
     Context, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue, Module,
     builtins::promise::{PromiseCapability, ResolvingFunctions},
@@ -14,14 +12,12 @@ use crate::{
     object::shape::{WeakShape, slot::Slot},
     realm::Realm,
     script::{HeapScript, Script},
-    vm::opcode::{OPCODE_HANDLERS, OPCODE_HANDLERS_BUDGET},
-    vm::shadow_stack::ErrorStack,
 };
 use boa_heap::Trace;
 #[allow(unused_imports)]
 pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
 use shadow_stack::ShadowStack;
-use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
+use std::{cell::Cell, path::Path};
 
 pub use options::{DeoptStress, GcZeal, HeapOptions, HeapOptionsGuard, TierMode};
 pub use runtime_limits::RuntimeLimits;
@@ -51,6 +47,7 @@ mod code_block;
 mod completion_record;
 pub(crate) mod frame;
 mod inline_cache;
+mod interp;
 pub(crate) mod options;
 mod runtime_limits;
 pub(crate) mod sfi;
@@ -131,6 +128,12 @@ pub struct Vm {
 
     /// Explicit [`boa_heap`] roots held on the VM stack during incremental J1 migration.
     pub(crate) heap_roots: Vec<boa_heap::CellPtr>,
+
+    /// Remaining bytecode-byte budget before invoking [`Context::tiering_safepoint`].
+    pub(crate) tiering_budget: Cell<i32>,
+
+    /// Total number of tiering safepoints triggered on this VM (diagnostic / testing counter).
+    pub(crate) safepoint_count: Cell<u64>,
 
     /// The JIT's runtime options.
     #[cfg(feature = "jit")]
@@ -255,6 +258,8 @@ impl Vm {
             native_stack_base: 0,
             shadow_stack: ShadowStack::default(),
             heap_roots: Vec::new(),
+            tiering_budget: Cell::new(interp::INITIAL_TIERING_BUDGET),
+            safepoint_count: Cell::new(0),
             #[cfg(feature = "jit")]
             jit_options: JitOptions::from_env(),
             #[cfg(feature = "trace")]
@@ -532,365 +537,8 @@ impl Vm {
         self.take_return_value_raw().into_js_value()
     }
 }
-#[allow(clippy::print_stdout)]
-#[cfg(feature = "trace")]
-impl Context {
-    const COLUMN_WIDTH: usize = 26;
-    const TIME_COLUMN_WIDTH: usize = Self::COLUMN_WIDTH / 2;
-    const OPCODE_COLUMN_WIDTH: usize = Self::COLUMN_WIDTH;
-    const OPERAND_COLUMN_WIDTH: usize = Self::COLUMN_WIDTH;
-    const NUMBER_OF_COLUMNS: usize = 4;
-
-    pub(crate) fn trace_call_frame(&self) {
-        let frame = self.vm.frame();
-        let msg = if self.vm.frames.is_empty() {
-            " VM Start ".to_string()
-        } else {
-            format!(
-                " Call Frame '{}'{} ",
-                frame.code_block().name().to_std_string_escaped(),
-                if frame.code_block().name().is_empty() {
-                    format!(" [anon#{}]", frame.code_block().debug_id)
-                } else {
-                    String::new()
-                }
-            )
-        };
-
-        // Only print a functions compiled output if it has not been printed already
-        if !frame.code_block.traced.get() {
-            println!("{}", frame.code_block());
-            frame.code_block.traced.set(true);
-        }
-        println!(
-            "{msg:-^width$}",
-            width = Self::COLUMN_WIDTH * Self::NUMBER_OF_COLUMNS - 10
-        );
-        println!(
-            "{:<TIME_COLUMN_WIDTH$} {:<OPCODE_COLUMN_WIDTH$} {:<OPERAND_COLUMN_WIDTH$} Stack\n",
-            "Time",
-            "Opcode",
-            "Operands",
-            TIME_COLUMN_WIDTH = Self::TIME_COLUMN_WIDTH,
-            OPCODE_COLUMN_WIDTH = Self::OPCODE_COLUMN_WIDTH,
-            OPERAND_COLUMN_WIDTH = Self::OPERAND_COLUMN_WIDTH,
-        );
-    }
-
-    fn trace_execute_instruction<F>(
-        &mut self,
-        f: F,
-        opcode: Opcode,
-    ) -> ControlFlow<CompletionRecord>
-    where
-        F: FnOnce(&mut Context, Opcode) -> ControlFlow<CompletionRecord>,
-    {
-        if self.vm.current_frame != Some(self.vm.frame()) {
-            println!();
-            self.trace_call_frame();
-            self.vm.current_frame = Some(self.vm.frame());
-        }
-        let frame = self.vm.frame();
-        let (instruction, _) = frame
-            .code_block
-            .bytecode
-            .next_instruction(frame.pc as usize);
-        let operands = self
-            .vm
-            .frame()
-            .code_block()
-            .instruction_operands(&instruction);
-
-        let instant = Instant::now();
-        let result = self.execute_instruction(f, opcode);
-        let duration = instant.elapsed();
-
-        let stack = self
-            .vm
-            .stack
-            .display_trace(self.vm.frame(), self.vm.frames.len() - 1);
-
-        println!(
-            "{:<TIME_COLUMN_WIDTH$} {:<OPCODE_COLUMN_WIDTH$} {operands:<OPERAND_COLUMN_WIDTH$} {stack}",
-            format!("{}μs", duration.as_micros()),
-            opcode.as_str().to_string(),
-            TIME_COLUMN_WIDTH = Self::TIME_COLUMN_WIDTH,
-            OPCODE_COLUMN_WIDTH = Self::OPCODE_COLUMN_WIDTH,
-            OPERAND_COLUMN_WIDTH = Self::OPERAND_COLUMN_WIDTH,
-        );
-
-        result
-    }
-}
 
 impl Context {
-    fn execute_instruction<F>(&mut self, f: F, opcode: Opcode) -> ControlFlow<CompletionRecord>
-    where
-        F: FnOnce(&mut Context, Opcode) -> ControlFlow<CompletionRecord>,
-    {
-        f(self, opcode)
-    }
-
-    fn execute_one<F>(&mut self, f: F, opcode: Opcode) -> ControlFlow<CompletionRecord>
-    where
-        F: FnOnce(&mut Context, Opcode) -> ControlFlow<CompletionRecord>,
-    {
-        #[cfg(feature = "fuzz")]
-        {
-            use crate::error::EngineError;
-            if self.instructions_remaining == 0 {
-                return ControlFlow::Break(CompletionRecord::Throw(
-                    EngineError::NoInstructionsRemain.into(),
-                ));
-            }
-            self.instructions_remaining -= 1;
-        }
-
-        #[cfg(feature = "trace")]
-        if self.vm.trace || self.vm.frame().code_block.traceable() {
-            self.trace_execute_instruction(f, opcode)
-        } else {
-            self.execute_instruction(f, opcode)
-        }
-
-        #[cfg(not(feature = "trace"))]
-        self.execute_instruction(f, opcode)
-    }
-
-    fn handle_error(&mut self, mut err: JsError) -> ControlFlow<CompletionRecord> {
-        // Capture the backtrace early, before any exception handler check,
-        // so that errors caught by internal handlers (e.g. async module
-        // evaluation) still carry source position information.
-        if err.backtrace.is_none() {
-            err.backtrace = Some(
-                self.vm
-                    .shadow_stack
-                    .take(self.vm.runtime_limits.backtrace_limit(), self.vm.frame().pc),
-            );
-        }
-
-        // If we hit the execution step limit, bubble up the error to the
-        // (Rust) caller instead of trying to handle as an exception.
-        if !err.is_catchable() {
-            let mut frame = None;
-            let mut env_fp = self.vm.frame().environments.len();
-            loop {
-                if self.vm.frame().exit_early() {
-                    break;
-                }
-
-                env_fp = self.vm.frame().env_fp as usize;
-
-                let Some(f) = self.vm.pop_frame() else {
-                    break;
-                };
-                frame = Some(f);
-            }
-            self.vm.frame_mut().environments.truncate(env_fp);
-            if let Some(frame) = frame {
-                self.vm.stack.truncate_to_frame(&frame);
-            }
-            return ControlFlow::Break(CompletionRecord::Throw(err));
-        }
-
-        if let Some(native) = err.as_native_mut()
-            && let ErrorStack::Position(position) = &mut native.stack.0
-        {
-            let backtrace = self.vm.shadow_stack.take_and_push(
-                self.vm.runtime_limits.backtrace_limit(),
-                self.vm.frame().pc,
-                position.clone(),
-            );
-            native.stack.0 = ErrorStack::Backtrace(backtrace);
-        }
-
-        // Note: -1 because we increment after fetching the opcode.
-        let pc = self.vm.frame().pc.saturating_sub(1);
-        if self.vm.handle_exception_at(pc) {
-            self.vm.pending_exception = Some(err);
-            return ControlFlow::Continue(());
-        }
-
-        // Inject realm before crossing the function boundary
-        let err = err.inject_realm(self.realm().clone());
-
-        self.vm.pending_exception = Some(err);
-        self.handle_throw()
-    }
-
-    fn handle_return(&mut self) -> ControlFlow<CompletionRecord> {
-        let exit_early = self.vm.frame().exit_early();
-        let frame = self.vm.frames.last().expect("frame must exist");
-        self.vm.stack.truncate_to_frame(frame);
-
-        let result = self.vm.take_return_value_raw();
-        if exit_early {
-            return ControlFlow::Break(CompletionRecord::Return(result.into_js_value()));
-        }
-
-        self.vm.stack.push_raw(result);
-        self.vm.pop_frame().expect("frame must exist");
-        ControlFlow::Continue(())
-    }
-
-    fn handle_yield(&mut self) -> ControlFlow<CompletionRecord> {
-        let result = self.vm.take_return_value_raw();
-        if self.vm.frame().exit_early() {
-            return ControlFlow::Break(CompletionRecord::Normal(result.into_js_value()));
-        }
-
-        self.vm.stack.push_raw(result);
-        self.vm.pop_frame().expect("frame must exist");
-        ControlFlow::Continue(())
-    }
-
-    fn handle_throw(&mut self) -> ControlFlow<CompletionRecord> {
-        if self
-            .vm
-            .pending_exception
-            .as_ref()
-            .is_some_and(|err| err.backtrace.is_none())
-        {
-            let pc = self.vm.frames.last().expect("frame must exist").pc;
-            let limit = self.vm.runtime_limits.backtrace_limit();
-            let backtrace = self.vm.shadow_stack.take(limit, pc);
-            self.vm
-                .pending_exception
-                .as_mut()
-                .expect("pending exception must exist")
-                .backtrace = Some(backtrace);
-        }
-
-        let mut env_fp = self.vm.frame().env_fp;
-        if self.vm.frame().exit_early() {
-            self.vm.frame_mut().environments.truncate(env_fp as usize);
-            let frame = self.vm.frames.last().expect("frame must exist");
-            self.vm.stack.truncate_to_frame(frame);
-            return ControlFlow::Break(CompletionRecord::Throw(
-                self.vm
-                    .pending_exception
-                    .take()
-                    .expect("Err must exist for a CompletionType::Throw"),
-            ));
-        }
-
-        let mut frame = self.vm.pop_frame().expect("frame must exist");
-
-        loop {
-            env_fp = self.vm.frame().env_fp;
-            let pc = self.vm.frame().pc;
-            let exit_early = self.vm.frame().exit_early();
-
-            if self.vm.handle_exception_at(pc) {
-                return ControlFlow::Continue(());
-            }
-
-            if exit_early {
-                return ControlFlow::Break(CompletionRecord::Throw(
-                    self.vm
-                        .pending_exception
-                        .take()
-                        .expect("Err must exist for a CompletionType::Throw"),
-                ));
-            }
-
-            let Some(f) = self.vm.pop_frame() else {
-                break;
-            };
-            frame = f;
-        }
-        self.vm.frame_mut().environments.truncate(env_fp as usize);
-        self.vm.stack.truncate_to_frame(&frame);
-        ControlFlow::Continue(())
-    }
-
-    /// Runs the current frame to completion, yielding to the caller each time `budget`
-    /// "clock cycles" have passed.
-    #[allow(clippy::future_not_send)]
-    pub(crate) async fn run_async_with_budget(&mut self, budget: u32) -> CompletionRecord {
-        let mut runtime_budget: u32 = budget;
-
-        while let Some(byte) = self
-            .vm
-            .frame()
-            .code_block
-            .bytecode
-            .bytes
-            .get(self.vm.frame().pc as usize)
-        {
-            let opcode = Opcode::decode(*byte);
-
-            match self.execute_one(
-                |context, opcode| {
-                    let frame = context.vm.frame();
-                    let pc = frame.pc as usize;
-
-                    OPCODE_HANDLERS_BUDGET[opcode as usize](context, pc, &mut runtime_budget)
-                },
-                opcode,
-            ) {
-                ControlFlow::Continue(()) => {
-                    if self.heap.should_collect() {
-                        let _ = self.collect_heap_auto();
-                    }
-                }
-                ControlFlow::Break(value) => return value,
-            }
-
-            if runtime_budget == 0 {
-                runtime_budget = budget;
-                yield_now().await;
-            }
-        }
-
-        CompletionRecord::Throw(JsError::from_native(JsNativeError::error()))
-    }
-
-    pub(crate) fn run(&mut self) -> CompletionRecord {
-        // The outermost run is where the native stack a script takes is counted from, and
-        // samples asked for before it are not its own.
-        if self.vm.run_depth == 0 {
-            self.vm.native_stack_base = native_stack_position();
-            self.drop_idle_samples();
-        }
-        self.vm.run_depth += 1;
-        let record = self.run_loop();
-        self.vm.run_depth -= 1;
-        record
-    }
-
-    fn run_loop(&mut self) -> CompletionRecord {
-        while let Some(byte) = self
-            .vm
-            .frame()
-            .code_block
-            .bytecode
-            .bytes
-            .get(self.vm.frame().pc as usize)
-        {
-            let opcode = Opcode::decode(*byte);
-
-            match self.execute_one(
-                |context, opcode| {
-                    let frame = context.vm.frame();
-                    let pc = frame.pc as usize;
-
-                    OPCODE_HANDLERS[opcode as usize](context, pc)
-                },
-                opcode,
-            ) {
-                ControlFlow::Continue(()) => {
-                    if self.heap.should_collect() {
-                        let _ = self.collect_heap_auto();
-                    }
-                }
-                ControlFlow::Break(value) => return value,
-            }
-        }
-
-        CompletionRecord::Throw(JsError::from_native(JsNativeError::error()))
-    }
-
     /// A safe point: throws, uncatchably, when the host has asked for what is running to stop —
     /// and clears the request, so what runs next runs — and takes the sample of the stack a
     /// profiler asked for. Nothing asked costs one relaxed load.
@@ -968,25 +616,4 @@ impl Context {
 pub(crate) fn native_stack_position() -> usize {
     let marker = 0u8;
     std::hint::black_box(&raw const marker) as usize
-}
-
-/// Yields once to the executor.
-fn yield_now() -> impl Future<Output = ()> {
-    struct YieldNow(bool);
-
-    impl Future for YieldNow {
-        type Output = ();
-
-        fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> task::Poll<Self::Output> {
-            if self.0 {
-                task::Poll::Ready(())
-            } else {
-                self.0 = true;
-                cx.waker().wake_by_ref();
-                task::Poll::Pending
-            }
-        }
-    }
-
-    YieldNow(false)
 }

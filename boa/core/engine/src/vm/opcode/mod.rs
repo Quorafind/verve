@@ -199,6 +199,16 @@ impl BytecodeEmitter {
         self.bytes[pos + 4] = bytes[3];
     }
 
+    /// Patches a jump at `label` to `patch`, upgrading a backward `Jump` into a `JumpLoop` so
+    /// backward `continue` edges also enforce loop iteration limits, tiering budgets, and safepoints.
+    pub(crate) fn patch_jump_as_loop(&mut self, label: Address, patch: Address) {
+        let pos = u32::from(label) as usize;
+        if patch < label && self.bytes[pos] == Opcode::Jump.encode() {
+            self.bytes[pos] = Opcode::JumpLoop.encode();
+        }
+        self.patch_jump(label, patch);
+    }
+
     /// Patch the jump instruction at the given label with jump table addresses.
     pub(crate) fn patch_jump_table(&mut self, label: Address, patch: &[Address]) {
         let length_offset = u32::from(label) as usize + 1;
@@ -441,54 +451,50 @@ macro_rules! generate_opcodes {
             )*
         }
 
-        type OpcodeHandler = fn(&mut Context, usize) -> ControlFlow<CompletionRecord>;
-
-        pub(crate) const OPCODE_HANDLERS: [OpcodeHandler; 256] = {
-            [
+        /// Dispatches a single bytecode instruction via direct match table (eliminating the
+        /// legacy 256-entry indirect function-pointer table so hot operations inline into T0).
+        #[inline(always)]
+        #[allow(unused_parens)]
+        pub(crate) fn dispatch_opcode(
+            context: &mut Context,
+            opcode: Opcode,
+            pc: usize,
+        ) -> ControlFlow<CompletionRecord> {
+            match opcode {
                 $(
-                    pastey::paste! { [<handle_ $Variant:snake>] },
+                    Opcode::$Variant => {
+                        let bytes = &context.vm.frame().code_block.bytecode.bytes;
+                        let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
+                        context.vm.frame_mut().pc = next_pc as u32;
+                        let result = $Variant::operation(args, context);
+                        IntoCompletionRecord::into_completion_record(result, context)
+                    }
                 )*
-            ]
-        };
+            }
+        }
 
-        type OpcodeHandlerBudget = fn(&mut Context, usize, &mut u32) -> ControlFlow<CompletionRecord>;
-
-        pub(crate) const OPCODE_HANDLERS_BUDGET: [OpcodeHandlerBudget; 256] = {
-            [
+        /// Budgeted bytecode dispatch for `run_async_with_budget`.
+        #[inline(always)]
+        #[allow(unused_parens)]
+        pub(crate) fn dispatch_opcode_budget(
+            context: &mut Context,
+            opcode: Opcode,
+            pc: usize,
+            budget: &mut u32,
+        ) -> ControlFlow<CompletionRecord> {
+            match opcode {
                 $(
-                    pastey::paste! { [<handle_ $Variant:snake _budget>] },
+                    Opcode::$Variant => {
+                        *budget = budget.saturating_sub(u32::from($Variant::COST));
+                        let bytes = &context.vm.frame().code_block.bytecode.bytes;
+                        let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
+                        context.vm.frame_mut().pc = next_pc as u32;
+                        let result = $Variant::operation(args, context);
+                        IntoCompletionRecord::into_completion_record(result, context)
+                    }
                 )*
-            ]
-        };
-
-        $(
-            pastey::paste! {
-                #[inline(always)]
-                #[allow(unused_parens)]
-                fn [<handle_ $Variant:snake>](context: &mut Context, pc: usize) -> ControlFlow<CompletionRecord> {
-                    let bytes = &context.vm.frame().code_block.bytecode.bytes;
-                    let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
-                    context.vm.frame_mut().pc = next_pc as u32;
-                    let result = $Variant::operation(args, context);
-                    IntoCompletionRecord::into_completion_record(result, context)
-                }
             }
-        )*
-
-        $(
-            pastey::paste! {
-                #[inline(always)]
-                #[allow(unused_parens)]
-                fn [<handle_ $Variant:snake _budget>](context: &mut Context, pc: usize, budget: &mut u32) -> ControlFlow<CompletionRecord> {
-                    *budget = budget.saturating_sub(u32::from($Variant::COST));
-                    let bytes = &context.vm.frame().code_block.bytecode.bytes;
-                    let (args, next_pc) = <($($($FieldType),*)?)>::decode(bytes, pc + 1);
-                    context.vm.frame_mut().pc = next_pc as u32;
-                    let result = $Variant::operation(args, context);
-                    IntoCompletionRecord::into_completion_record(result, context)
-                }
-            }
-        )*
+        }
 
         $(
             $(
@@ -2323,12 +2329,23 @@ generate_opcodes! {
     Reserved51 => Reserved,
     /// Reserved [`Opcode`].
     Reserved52 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved53 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved54 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved55 => Reserved,
+    /// Value-stack-free register-range construct call (`new func(args_start..+argument_count)`).
+    ConstructReg {
+        dst: RegisterOperand,
+        func: RegisterOperand,
+        args_start: RegisterOperand,
+        argument_count: IndexOperand,
+    },
+    /// Value-stack-free register-range function call (`func.call(this, args_start..+argument_count)`).
+    CallReg {
+        dst: RegisterOperand,
+        this: RegisterOperand,
+        func: RegisterOperand,
+        args_start: RegisterOperand,
+        argument_count: IndexOperand,
+    },
+    /// Loop back-edge jump enforcing iteration limit, tiering budget deduction, and safepoints.
+    JumpLoop { address: Address },
     /// Allocates an ordinary object at the pre-built shape of `object_literals[index]`.
     StoreObjectLiteral { dst: RegisterOperand, index: IndexOperand },
     /// Writes `value` directly into in-object slot `index` of `object`.

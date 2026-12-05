@@ -134,7 +134,7 @@ impl JumpRecord {
         // If there are no actions left, finalize the jump record.
         match self.kind {
             JumpRecordKind::Break => compiler.patch_jump(self.label),
-            JumpRecordKind::Continue => compiler.patch_jump_with_target(self.label, start_address),
+            JumpRecordKind::Continue => compiler.patch_jump_as_loop(self.label, start_address),
             JumpRecordKind::Return {
                 return_value_on_stack,
             } => {

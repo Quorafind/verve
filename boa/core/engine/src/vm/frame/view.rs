@@ -923,6 +923,67 @@ impl JsStack {
         self.set_len(new_len);
     }
 
+    /// Pushes `[this, func, args_start..args_start+argc]` directly from the caller frame's
+    /// register slots onto the stack in one commit check without allocating `RawGlobalSlot`s.
+    #[inline]
+    pub(crate) fn push_call_slots_from_regs(
+        &mut self,
+        rp: usize,
+        this_reg: usize,
+        func_reg: usize,
+        args_start: usize,
+        argc: usize,
+    ) {
+        let len = self.len();
+        let new_len = len + 2 + argc;
+        debug_assert!(rp + this_reg < len && rp + func_reg < len && rp + args_start + argc <= len);
+        self.ensure_committed(new_len);
+        // SAFETY: `this_reg`, `func_reg`, and `args_start..args_start+argc` lie in initialized
+        // `[0..len)` and `[len..new_len)` is committed uninitialized writable memory.
+        unsafe {
+            let base = self.base.as_ptr();
+            let dst = base.add(len);
+            dst.write((*base.add(rp + this_reg)).clone());
+            dst.add(1).write((*base.add(rp + func_reg)).clone());
+            let args_src = base.add(rp + args_start);
+            for i in 0..argc {
+                dst.add(2 + i).write((*args_src.add(i)).clone());
+            }
+        }
+        self.set_len(new_len);
+    }
+
+    /// Pushes `[undefined, func, args_start..args_start+argc, func]` (with trailing `new.target`)
+    /// directly from the caller frame's register slots in one commit check.
+    #[inline]
+    pub(crate) fn push_construct_slots_from_regs(
+        &mut self,
+        rp: usize,
+        func_reg: usize,
+        args_start: usize,
+        argc: usize,
+    ) {
+        let len = self.len();
+        let new_len = len + 3 + argc;
+        debug_assert!(rp + func_reg < len && rp + args_start + argc <= len);
+        self.ensure_committed(new_len);
+        // SAFETY: `func_reg` and `args_start..args_start+argc` lie in initialized `[0..len)`
+        // and `[len..new_len)` is committed uninitialized writable memory.
+        unsafe {
+            let base = self.base.as_ptr();
+            let dst = base.add(len);
+            let func_val = (*base.add(rp + func_reg)).clone();
+            dst.write(TracedValue::undefined());
+            dst.add(1).write(func_val.clone());
+            let args_src = base.add(rp + args_start);
+            for i in 0..argc {
+                dst.add(2 + i).write((*args_src.add(i)).clone());
+            }
+            dst.add(2 + argc).write(func_val);
+        }
+        self.set_len(new_len);
+    }
+
     /// Returns the raw slot `n` positions below the top of the stack (`0` is top).
     #[inline]
     #[must_use]

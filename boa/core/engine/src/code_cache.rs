@@ -77,7 +77,7 @@ use crate::{
 
 const MAGIC: [u8; 4] = *b"BOAC";
 /// The layout of what is written down; changed whenever it changes.
-const FORMAT: u32 = 6;
+const FORMAT: u32 = 7;
 /// More registers than a frame of real code has, so a count beyond it is refused.
 const MAX_REGISTERS: u32 = 1 << 20;
 
@@ -2370,6 +2370,7 @@ fn verify_bytecode(bytes: &[u8], register_count: u32) -> Read<Verified> {
             return Err("a reserved opcode");
         }
         let mut operand_err: Option<Refused> = None;
+        let mut last_reg: Option<u32> = None;
         let (decoded, next) = Bytecode::check_instruction_in(bytes, pc, &mut |operand| {
             if operand_err.is_some() {
                 return;
@@ -2379,12 +2380,22 @@ fn verify_bytecode(bytes: &[u8], register_count: u32) -> Read<Verified> {
                     if register >= register_count {
                         operand_err = Some("a register outside the frame");
                     }
+                    last_reg = Some(register);
                 }
                 Operand::Address(address) => targets.push(address),
                 Operand::Index { field, value } => match operand_use(opcode, field) {
                     Some(Use::Index(table)) => indices.push((table, value)),
                     Some(Use::Register) if value >= register_count => {
                         operand_err = Some("a register outside the frame");
+                    }
+                    Some(Use::Plain)
+                        if matches!(opcode, Opcode::CallReg | Opcode::ConstructReg)
+                            && field == "argument_count" =>
+                    {
+                        let end = last_reg.and_then(|start| start.checked_add(value));
+                        if end.is_none_or(|end| end > register_count) {
+                            operand_err = Some("call argument register range outside the frame");
+                        }
                     }
                     Some(Use::Plain | Use::Register) => {}
                     None => operand_err = Some("an operand the verifier does not know"),

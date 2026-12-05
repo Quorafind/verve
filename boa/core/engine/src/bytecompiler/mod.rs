@@ -1442,6 +1442,10 @@ impl<'ctx> ByteCompiler<'ctx> {
         self.bytecode.patch_jump(label.index, target);
     }
 
+    pub(crate) fn patch_jump_as_loop(&mut self, label: Label, target: Address) {
+        self.bytecode.patch_jump_as_loop(label.index, target);
+    }
+
     fn patch_jump(&mut self, label: Label) {
         let target = self.next_opcode_location();
         self.patch_jump_with_target(label, target);
@@ -2161,13 +2165,13 @@ impl<'ctx> ByteCompiler<'ctx> {
                 );
             }
             OptionalOperationKind::Call { args } => {
-                self.push_from_register(this);
-                self.push_from_register(value);
-
                 let args = &**args;
                 let contains_spread = args.iter().any(|arg| matches!(arg, Expression::Spread(_)));
 
                 if contains_spread {
+                    self.push_from_register(this);
+                    self.push_from_register(value);
+
                     let array = self.register_allocator.alloc();
                     let array_op = array.variable();
 
@@ -2191,14 +2195,23 @@ impl<'ctx> ByteCompiler<'ctx> {
                     self.register_allocator.dealloc(array);
 
                     self.bytecode.emit_call_spread();
+                    self.pop_into_register(value);
                 } else {
-                    for arg in args {
-                        self.compile_expr_to_stack(arg);
+                    let arg_regs = self.register_allocator.alloc_range(args.len());
+                    for (i, arg) in args.iter().enumerate() {
+                        let reg = arg_regs.reg(i as u32);
+                        self.compile_expr(arg, &reg);
                     }
-                    self.bytecode.emit_call((args.len() as u32).into());
+                    self.bytecode.emit_call_reg(
+                        value.variable(),
+                        this.variable(),
+                        value.variable(),
+                        arg_regs.start_operand(),
+                        (args.len() as u32).into(),
+                    );
+                    self.register_allocator.dealloc_range(arg_regs);
                 }
 
-                self.pop_into_register(value);
                 self.bytecode.emit_store_undefined(this.variable());
             }
         }
@@ -2679,6 +2692,20 @@ impl<'ctx> ByteCompiler<'ctx> {
             Callable::New(new) => (new.call(), CallKind::New),
         };
 
+        let contains_spread = call
+            .args()
+            .iter()
+            .any(|arg| matches!(arg, Expression::Spread(_)));
+        let is_direct_eval = kind == CallKind::Call
+            && matches!(call.function().flatten(), Expression::Identifier(ident) if ident.sym() == Sym::EVAL);
+        if !contains_spread
+            && !is_direct_eval
+            && matches!(dst, CallResultDest::Register(_) | CallResultDest::Discard)
+        {
+            self.compile_call_reg(call, kind == CallKind::New, dst);
+            return;
+        }
+
         match call.function().flatten() {
             Expression::PropertyAccess(access) if kind == CallKind::Call => {
                 let this = self.register_allocator.alloc();
@@ -2801,6 +2828,84 @@ impl<'ctx> ByteCompiler<'ctx> {
             CallResultDest::Register(dst) => compiler.pop_into_register(dst),
             CallResultDest::Discard => compiler.bytecode.emit_pop(),
             CallResultDest::Stack => {} // leave result on stack
+        }
+    }
+
+    /// Compiles a non-spread, non-direct-eval `Call` or `New` directly into value-stack-free
+    /// `CallReg` / `ConstructReg` using contiguous temporary argument registers.
+    fn compile_call_reg(&mut self, call: &Call, is_new: bool, dst: CallResultDest<'_>) {
+        let dst_op = match dst {
+            CallResultDest::Register(reg) => reg.variable(),
+            CallResultDest::Discard => CallFrame::DISCARD_RET.into(),
+            CallResultDest::Stack => unreachable!("compile_call_reg only handles Register/Discard"),
+        };
+        let (this_reg, func_reg) = match call.function().flatten() {
+            Expression::PropertyAccess(access) if !is_new => {
+                let this = self.register_allocator.alloc();
+                let func = self.register_allocator.alloc();
+                self.compile_access_preserve_this(access, &this, &func);
+                (Some(this), func)
+            }
+            Expression::Optional(opt) if !is_new => {
+                let this = self.register_allocator.alloc();
+                let func = self.register_allocator.alloc();
+                self.compile_optional_preserve_this(opt, &this, &func);
+                (Some(this), func)
+            }
+            Expression::Identifier(ident) if !is_new && self.in_with => {
+                let name = self.resolve_identifier_expect(*ident);
+                let binding = self.lexical_scope.get_identifier_reference(name);
+                let index = match self.get_binding(&binding) {
+                    BindingKind::Global(index) | BindingKind::Stack(index) => index,
+                    BindingKind::Local(_) => unreachable!("with binding cannot be local"),
+                };
+                let this = self.register_allocator.alloc();
+                self.bytecode
+                    .emit_this_for_object_environment_name(this.variable(), index.into());
+                let func = self.register_allocator.alloc();
+                self.compile_expr(call.function().flatten(), &func);
+                (Some(this), func)
+            }
+            expr => {
+                let func = self.register_allocator.alloc();
+                self.compile_expr(expr, &func);
+                (None, func)
+            }
+        };
+
+        let mut compiler = self.position_guard(call);
+        let args = call.args();
+        let arg_regs = compiler.register_allocator.alloc_range(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let reg = arg_regs.reg(i as u32);
+            compiler.compile_expr(arg, &reg);
+        }
+
+        if is_new {
+            compiler.bytecode.emit_construct_reg(
+                dst_op,
+                func_reg.variable(),
+                arg_regs.start_operand(),
+                (args.len() as u32).into(),
+            );
+        } else {
+            let this_op = this_reg.as_ref().map_or_else(
+                || CallFrame::undefined_register().variable(),
+                Register::variable,
+            );
+            compiler.bytecode.emit_call_reg(
+                dst_op,
+                this_op,
+                func_reg.variable(),
+                arg_regs.start_operand(),
+                (args.len() as u32).into(),
+            );
+        }
+
+        compiler.register_allocator.dealloc_range(arg_regs);
+        compiler.register_allocator.dealloc(func_reg);
+        if let Some(this) = this_reg {
+            compiler.register_allocator.dealloc(this);
         }
     }
 

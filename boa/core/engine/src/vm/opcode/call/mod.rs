@@ -217,6 +217,64 @@ impl Operation for Call {
     const COST: u8 = 3;
 }
 
+/// `CallReg` implements the value-stack-free register-range call operation for `Opcode::CallReg`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallReg;
+
+impl CallReg {
+    #[inline(always)]
+    pub(super) fn operation(
+        (dst, this, func, args_start, argument_count): (
+            RegisterOperand,
+            RegisterOperand,
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let Some(object) = context.vm.get_register_slot(func.into()).as_object() else {
+            return Err(Call::handle_not_callable());
+        };
+        let argc = usize::from(argument_count);
+        let rp = context.vm.frame().rp as usize;
+        let saved_top = context.vm.stack.len();
+        let saved_frames = context.vm.frames.len();
+        context.vm.stack.push_call_slots_from_regs(
+            rp,
+            this.into(),
+            func.into(),
+            args_start.into(),
+            argc,
+        );
+        let complete = match object.__call__(argc).resolve(context) {
+            Ok(complete) => complete,
+            Err(err) => {
+                if context.vm.frames.len() == saved_frames {
+                    context.vm.stack.truncate(saved_top);
+                }
+                return Err(err);
+            }
+        };
+        let dst_idx = u32::from(dst);
+        if complete {
+            let result = context.vm.stack.pop_raw();
+            if dst_idx != crate::vm::CallFrame::DISCARD_RET {
+                context.vm.set_register_raw(dst_idx as usize, result);
+            }
+        } else {
+            context.vm.frame_mut().ret_dst = dst_idx;
+        }
+        Ok(())
+    }
+}
+
+impl Operation for CallReg {
+    const NAME: &'static str = "CallReg";
+    const INSTRUCTION: &'static str = "INST - CallReg";
+    const COST: u8 = 3;
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CallSpread;
 
