@@ -91,7 +91,7 @@ pub use controls::media_controls::{
     MEDIA_THUMB_RADIUS, MediaBarHit, MediaBarLayout, VIDEO_BAR_HEIGHT,
 };
 pub use controls::select_keys::TypeAhead;
-pub use cookies::CookieBackend;
+pub use cookies::{CookieBackend, cookie_expires};
 pub use css::{Computed, Environment, Style};
 pub use dom::{Direction, RangeData, RangeError};
 pub use dom::{Dom, Namespace, Node, NodeId, NodeKind};

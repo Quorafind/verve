@@ -45,6 +45,7 @@ use crate::native::{
 };
 use crate::streams::{error_value, pending, reject, resolve, when};
 
+mod cookies;
 mod policy;
 
 use policy::{blocked, cors_redirect, preflight_of, preflighted};
@@ -147,6 +148,16 @@ struct Hop {
     decoders: Vec<Decoder>,
     /// The same-origin policy, for a page's request.
     cors: Option<Cors>,
+    /// Its credentials mode is `omit`.
+    omit: bool,
+}
+
+impl Hop {
+    /// Whether this hop carries cookies and keeps those its response sets: a page's request as
+    /// its policy says, any other unless its mode is `omit`, a preflight never.
+    fn credentials(&self) -> bool {
+        !self.preflight && self.cors.as_ref().map_or(!self.omit, Cors::credentials)
+    }
 }
 #[derive(Trace, JsData)]
 struct Fetch {
@@ -232,6 +243,7 @@ fn begin(
                 paused: false,
                 decoders: Vec::new(),
                 cors,
+                omit: outgoing.credentials == "omit",
             },
             gate: how.net.map(|net| Gate {
                 net,
@@ -298,6 +310,7 @@ fn request_head(
         resource_type,
         referrer: String::new(),
         initiator,
+        credentials: outgoing.credentials != "omit",
     }
 }
 
@@ -437,12 +450,17 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
         let wire = wire_list(&asked, "OPTIONS", None, agent.as_deref());
         return dispatch(fetch, wire, cx);
     }
+    let credentials = with(fetch, |f| f.hop.credentials());
+    if credentials {
+        cookies::attach(&url, &mut headers, cx);
+    }
     let wire = wire_list(&headers, &method, body.as_deref(), agent.as_deref());
     // A request the host watches waits for its say before it is sent.
     let watch = with(fetch, |f| {
         let gate = f.gate.as_mut()?;
         gate.head.url = url.to_string();
         gate.head.method = method;
+        gate.head.credentials = credentials;
         gate.head.headers = wire.clone();
         gate.response = None;
         Some((Rc::clone(&gate.net), gate.head.clone()))
@@ -830,6 +848,7 @@ fn proceed(
     head: ResponseHead,
     cx: &mut Context,
 ) -> JsResult<()> {
+    cookies::keep(fetch, &head, cx);
     let refused = with(fetch, |f| {
         let cors = f.hop.cors.as_ref()?;
         cors.check(&f.hop.url, &head.headers).err()

@@ -42,6 +42,8 @@ pub(crate) struct Cors {
     mode: Mode,
     /// Credentials are included (`credentials: "include"`, `withCredentials`).
     include: bool,
+    /// They never are (`credentials: "omit"`).
+    omit: bool,
     /// Its redirect mode is `follow`.
     follow: bool,
     /// What asks, as the console names it.
@@ -78,6 +80,7 @@ impl Cors {
                 _ => Mode::Cors,
             },
             include: credentials == "include",
+            omit: credentials == "omit",
             follow,
             what: "fetch",
             tainting: Tainting::Basic,
@@ -88,6 +91,13 @@ impl Cors {
     pub fn asked_by(mut self, what: &'static str) -> Self {
         self.what = what;
         self
+    }
+
+    /// Whether this hop carries cookies and keeps the ones its response sets (the standard's
+    /// includeCredentials): in `include` mode, or in `same-origin` mode while the request has
+    /// not left the page's origin.
+    pub fn credentials(&self) -> bool {
+        self.include || (!self.omit && self.tainting == Tainting::Basic)
     }
 
     /// The request's origin as it is sent: `null` once a redirect tainted it.
