@@ -240,6 +240,7 @@ pub(super) struct SigCache {
     pub(super) rt: HashMap<usize, SigRef>,
     pub(super) deopt: Option<SigRef>,
     pub(super) wb: Option<SigRef>,
+    pub(super) self_call: Option<SigRef>,
 }
 
 pub(super) struct PendingDeopt {

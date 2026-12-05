@@ -56,6 +56,11 @@ impl Lowerer<'_, '_> {
             Op::GuardObject(v) => self.lower_guard_tag(*v, OBJECT_TAG, req_fs(fs)?)?,
             Op::GuardBounds(i, l) => self.lower_guard_bounds(*i, *l, req_fs(fs)?)?,
             Op::GuardNotHole(v) => self.lower_guard_not_hole(*v, req_fs(fs)?)?,
+            Op::GuardNotRc(v) => self.lower_guard_not_rc(*v, req_fs(fs)?)?,
+            Op::GuardDenseArray(o) => self.lower_guard_dense_array(*o, req_fs(fs)?)?,
+            Op::GuardDenseStore(o, e, v) => {
+                self.lower_guard_dense_store(*o, *e, *v, req_fs(fs)?)?
+            }
             Op::GuardFunction(c, e) => self.lower_guard_function(*c, *e, req_fs(fs)?)?,
             Op::GuardValidity(c) => self.lower_guard_validity(*c, req_fs(fs)?)?,
             Op::GuardProtector(p) => self.lower_guard_protector(*p, req_fs(fs)?)?,
@@ -82,9 +87,17 @@ impl Lowerer<'_, '_> {
             Op::StoreField(o, k, off, v, wb) => self.lower_store_field(*o, *k, *off, *v, *wb)?,
             Op::LoadElement(o, i) => Some(self.lower_load_element(*o, *i)?),
             Op::StoreElement(o, i, v, wb) => self.lower_store_element(*o, *i, *v, *wb)?,
-            Op::LoadTypedElement(o, i, k) => Some(self.lower_load_typed_element(*o, *i, *k)?),
-            Op::StoreTypedElement(o, i, v, k) => self.lower_store_typed_element(*o, *i, *v, *k)?,
+            Op::LoadTypedElement(o, i, k) => Some(self.lower_load_typed_element(*o, *i, *k, true)?),
+            Op::StoreTypedElement(o, i, v, k) => {
+                self.lower_store_typed_element(*o, *i, *v, *k, true)?
+            }
+            Op::LoadTypedData(o, k) => Some(self.lower_load_typed_data(*o, *k, req_fs(fs)?)?),
+            Op::LoadTypedRaw(p, i, k) => Some(self.lower_load_typed_element(*p, *i, *k, false)?),
+            Op::StoreTypedRaw(p, i, v, k) => {
+                self.lower_store_typed_element(*p, *i, *v, *k, false)?
+            }
             Op::Allocate(s, w) => Some(self.lower_allocate(*s, *w, req_fs(fs)?)?),
+            Op::CallSelf(a) => Some(self.lower_call_self(a, req_fs(fs)?)?),
             Op::CallJs(t, r, a) => Some(self.lower_call_js(*t, *r, a, req_fs(fs)?)?),
             Op::CallRuntime(f, a) => Some(self.lower_call_runtime(*f, a, req_fs(fs)?)?),
             Op::CallNative(b, r, a) => Some(self.lower_call_native(*b, *r, a, req_fs(fs)?)?),
@@ -315,16 +328,24 @@ impl Lowerer<'_, '_> {
         match op {
             IntrinsicOp::MathAbsF64(v)
             | IntrinsicOp::MathSqrtF64(v)
-            | IntrinsicOp::MathFloorF64(v) => {
+            | IntrinsicOp::MathFloorF64(v)
+            | IntrinsicOp::MathCeilF64(v) => {
                 let x = self.clif_val(v)?;
                 Ok(match op {
                     IntrinsicOp::MathAbsF64(_) => self.b.ins().fabs(x),
                     IntrinsicOp::MathSqrtF64(_) => self.b.ins().sqrt(x),
                     IntrinsicOp::MathFloorF64(_) => self.b.ins().floor(x),
-                    IntrinsicOp::ArrayLength(_)
-                    | IntrinsicOp::StringLength(_)
-                    | IntrinsicOp::StringConcat(_, _) => unreachable!(),
+                    IntrinsicOp::MathCeilF64(_) => self.b.ins().ceil(x),
+                    _ => unreachable!(),
                 })
+            }
+            IntrinsicOp::MathImulI32(a, b) => {
+                let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
+                Ok(self.b.ins().imul(x, y))
+            }
+            IntrinsicOp::MathClz32I32(v) => {
+                let x = self.clif_val(v)?;
+                Ok(self.b.ins().clz(x))
             }
             IntrinsicOp::ArrayLength(o) => {
                 let ptr = self.untag_pointer(self.clif_val(o)?);

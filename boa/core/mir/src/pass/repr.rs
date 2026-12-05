@@ -48,7 +48,15 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         Op::GuardString(v) => ReprOp::TypeGuard(v, TypeSet::STRING),
         Op::GuardObject(v) => ReprOp::TypeGuard(v, TypeSet::OBJECT),
         Op::GuardNotHole(v) => ReprOp::TypeGuard(v, TypeSet::ANY_JS),
-        Op::GuardShape(v, _) | Op::GuardFunction(v, _) => {
+        Op::GuardNotRc(v) => ReprOp::TypeGuard(
+            v,
+            TypeSet::UNDEFINED
+                .union(TypeSet::NULL)
+                .union(TypeSet::BOOL)
+                .union(TypeSet::NUMBER)
+                .union(TypeSet::OBJECT),
+        ),
+        Op::GuardShape(v, _) | Op::GuardDenseArray(v) | Op::GuardFunction(v, _) => {
             ReprOp::NarrowOnlyGuard(v, TypeSet::OBJECT)
         }
         Op::UnboxInt32(v) => ReprOp::UnboxI32(v),
@@ -60,6 +68,7 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::Param(_)
         | Op::LoadFrameReg(_)
         | Op::GuardBounds(_, _)
+        | Op::GuardDenseStore(_, _, _)
         | Op::GuardValidity(_)
         | Op::GuardProtector(_)
         | Op::Int32ToFloat64(_)
@@ -82,7 +91,11 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::StoreElement(_, _, _, _)
         | Op::LoadTypedElement(_, _, _)
         | Op::StoreTypedElement(_, _, _, _)
+        | Op::LoadTypedData(_, _)
+        | Op::LoadTypedRaw(_, _, _)
+        | Op::StoreTypedRaw(_, _, _, _)
         | Op::Allocate(_, _)
+        | Op::CallSelf(_)
         | Op::CallJs(_, _, _)
         | Op::CallRuntime(_, _)
         | Op::CallNative(_, _, _)

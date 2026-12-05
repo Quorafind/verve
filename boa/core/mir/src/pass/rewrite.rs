@@ -47,6 +47,8 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::GuardString(v)
         | Op::GuardObject(v)
         | Op::GuardNotHole(v)
+        | Op::GuardNotRc(v)
+        | Op::GuardDenseArray(v)
         | Op::GuardFunction(v, _)
         | Op::UnboxInt32(v)
         | Op::UnboxFloat64(v)
@@ -54,7 +56,8 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::BoxFloat64(v)
         | Op::Int32ToFloat64(v)
         | Op::TruncateToInt32(v)
-        | Op::LoadField(v, _, _, _) => *v = map(*v),
+        | Op::LoadField(v, _, _, _)
+        | Op::LoadTypedData(v, _) => *v = map(*v),
         Op::GuardBounds(a, b)
         | Op::AddI32(a, b, _)
         | Op::SubI32(a, b, _)
@@ -71,10 +74,15 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::CmpTaggedIdentity(a, b)
         | Op::StoreField(a, _, _, b, _)
         | Op::LoadElement(a, b)
-        | Op::LoadTypedElement(a, b, _) => (*a, *b) = (map(*a), map(*b)),
-        Op::StoreElement(a, b, c, _) | Op::StoreTypedElement(a, b, c, _) => {
+        | Op::LoadTypedElement(a, b, _)
+        | Op::LoadTypedRaw(a, b, _) => (*a, *b) = (map(*a), map(*b)),
+        Op::GuardDenseStore(a, b, c)
+        | Op::StoreElement(a, b, c, _)
+        | Op::StoreTypedElement(a, b, c, _)
+        | Op::StoreTypedRaw(a, b, c, _) => {
             (*a, *b, *c) = (map(*a), map(*b), map(*c));
         }
+        Op::CallSelf(args) | Op::CallRuntime(_, args) => map_slice(args, map),
         Op::CallJs(target, recv, args) => {
             match target {
                 CallTarget::Dynamic(v) => *v = map(*v),
@@ -83,7 +91,6 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
             *recv = map(*recv);
             map_slice(args, map);
         }
-        Op::CallRuntime(_, args) => map_slice(args, map),
         Op::CallNative(_, recv, args) => {
             *recv = map(*recv);
             map_slice(args, map);
@@ -92,9 +99,13 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
             IntrinsicOp::MathAbsF64(v)
             | IntrinsicOp::MathSqrtF64(v)
             | IntrinsicOp::MathFloorF64(v)
+            | IntrinsicOp::MathCeilF64(v)
+            | IntrinsicOp::MathClz32I32(v)
             | IntrinsicOp::ArrayLength(v)
             | IntrinsicOp::StringLength(v) => *v = map(*v),
-            IntrinsicOp::StringConcat(a, b) => (*a, *b) = (map(*a), map(*b)),
+            IntrinsicOp::StringConcat(a, b) | IntrinsicOp::MathImulI32(a, b) => {
+                (*a, *b) = (map(*a), map(*b));
+            }
         },
     }
 }

@@ -524,6 +524,11 @@ pub(crate) const SHAPE_INSTANCE_TYPE_OFFSET: usize = offset_of!(ShapeCell, insta
 pub(crate) const SHAPE_ELEMENTS_KIND_OFFSET: usize = offset_of!(ShapeCell, elements_kind);
 
 const _: () = {
+    assert!(SHAPE_INSTANCE_TYPE_OFFSET == boa_jit_abi::SHAPE_INSTANCE_TYPE_OFFSET);
+    assert!(SHAPE_ELEMENTS_KIND_OFFSET == boa_jit_abi::SHAPE_ELEMENTS_KIND_OFFSET);
+};
+
+const _: () = {
     assert!(offset_of!(ShapeCell, header) == 0);
     assert!(offset_of!(ShapeCell, instance_kind) == SHAPE_INSTANCE_KIND_OFFSET);
     assert!(align_of::<ShapeCell>() == CELL_ALIGN);

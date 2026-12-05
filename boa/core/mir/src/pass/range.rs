@@ -446,7 +446,7 @@ impl RangeAnalyzer {
         if let Op::BitOpI32(bo, a, b) = *op {
             return (None, eval_bit_range(bo, self.get(a), self.get(b)));
         }
-        if let Op::LoadTypedElement(_, _, kind) = *op {
+        if let Op::LoadTypedElement(_, _, kind) | Op::LoadTypedRaw(_, _, kind) = *op {
             use TypedArrayKind as K;
             let r = match kind {
                 K::Int8 => IntRange::new(-128, 127),

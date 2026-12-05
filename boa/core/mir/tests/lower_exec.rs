@@ -907,3 +907,74 @@ fn exec_opt_equiv_intra_block_forwarding_and_dse_memory_side_effects() {
     assert_eq!(mem_u, mem_o);
     assert_eq!(mem_o[1], a2);
 }
+
+#[test]
+fn exec_call_self_fib_and_guard_not_rc() {
+    reset_tls();
+    // Build recursive fib(n) using Op::CallSelf.
+    let mut b = FuncBuilder::new();
+    let (base_bb, rec_bb) = (b.create_block(), b.create_block());
+    let p0 = b.emit_val(Op::Param(0), None);
+    let fs = b.create_frame_state(FrameState {
+        function: FunctionRef::new(0),
+        bytecode_offset: 0,
+        outer: None,
+        this: FsValue::Undefined,
+        args: vec![FsValue::Value(p0)],
+        registers: vec![],
+        context: FsValue::Undefined,
+        after_call: None,
+    });
+    b.emit_void(Op::GuardNotRc(p0), Some(fs));
+    b.emit_void(Op::GuardInt32(p0), Some(fs));
+    let n = b.emit_val(Op::UnboxInt32(p0), None);
+    let two = b.emit_val(Op::Const(ConstVal::Int32(2)), None);
+    let is_base = b.emit_val(Op::CmpI32(IntCmp::Lt, n, two), None);
+    b.terminate(Terminator::Branch {
+        cond: is_base,
+        then_target: base_bb,
+        then_args: vec![],
+        else_target: rec_bb,
+        else_args: vec![],
+    });
+
+    b.switch_to_block(base_bb);
+    b.terminate(Terminator::Return(p0));
+
+    b.switch_to_block(rec_bb);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let n1 = b.emit_val(Op::SubI32(n, one, OnOverflow::Deopt), Some(fs));
+    let n2 = b.emit_val(Op::SubI32(n, two, OnOverflow::Deopt), Some(fs));
+    let bn1 = b.emit_val(Op::BoxInt32(n1), None);
+    let bn2 = b.emit_val(Op::BoxInt32(n2), None);
+    let r1 = b.emit_val(Op::CallSelf(vec![bn1]), Some(fs));
+    let r2 = b.emit_val(Op::CallSelf(vec![bn2]), Some(fs));
+    b.emit_void(Op::GuardInt32(r1), Some(fs));
+    b.emit_void(Op::GuardInt32(r2), Some(fs));
+    let u1 = b.emit_val(Op::UnboxInt32(r1), None);
+    let u2 = b.emit_val(Op::UnboxInt32(r2), None);
+    let sum = b.emit_val(Op::AddI32(u1, u2, OnOverflow::Deopt), Some(fs));
+    let boxed = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(boxed));
+
+    let mut func = b.finish();
+    boa_mir::pass::run_default_pipeline(&mut func).expect("pipeline");
+    let out = lower_and_compile(&func, &LowerOptions::default()).expect("compile fib");
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+    let table = make_runtime_table();
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        self_entry: exec.ptr as usize,
+        ..JitContext::default()
+    };
+
+    let (st, ret) = exec.call(&mut jcx, &[RawValue::from_i32(15).to_bits()]);
+    assert_eq!(st, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ret).as_i32(), Some(610));
+    assert_eq!(jcx.self_depth, 0);
+
+    // String tag triggers GuardNotRc deopt.
+    let str_val = RawValue::from_string_addr(0x0000_0010_0000).unwrap();
+    let (st_rc, _) = exec.call(&mut jcx, &[str_val.to_bits()]);
+    assert_eq!(st_rc, Status::Deopt as u32);
+}

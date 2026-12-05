@@ -116,6 +116,12 @@ pub const ELEMENTS_FLAGS_OFFSET: usize = 12;
 pub const ELEMENTS_DATA_OFFSET: usize = 16;
 /// Byte offset of `ShapeCell::instance_kind` (`&'static CellKind`).
 pub const SHAPE_INSTANCE_KIND_OFFSET: usize = 8;
+/// Byte offset of `ShapeCell::instance_type` (`InstanceType` / `u8`).
+pub const SHAPE_INSTANCE_TYPE_OFFSET: usize = 76;
+/// Byte offset of `ShapeCell::elements_kind` (`ElementsKind` / `u8`).
+pub const SHAPE_ELEMENTS_KIND_OFFSET: usize = 77;
+/// Maximum native self-recursion depth before T2 `CallSelf` deoptimizes to T1.
+pub const MAX_T2_SELF_RECURSION: u32 = 512;
 
 /// Byte offset of `FunctionObjectCell::sfi` (`Cell<RawValue>`).
 pub const FUNCTION_SFI_OFFSET: usize = 32;
@@ -810,6 +816,10 @@ pub struct JitContext {
     pub pending_exception: u8,
     /// Non-zero when an interrupt, GC safepoint, or termination was requested.
     pub interrupt_flag: u8,
+    /// Current native self-recursion depth for T2 `Op::CallSelf`.
+    pub self_depth: u32,
+    /// Native entry pointer of the active T2 `OptCode` for direct `Op::CallSelf` recursion.
+    pub self_entry: usize,
 }
 
 /// Fixed byte offsets of [`JitContext`] and [`Bump`] fields checked at compile time.
@@ -846,6 +856,10 @@ pub mod jit_context_offsets {
     pub const PENDING_EXCEPTION: usize = offset_of!(JitContext, pending_exception);
     /// Byte offset of `JitContext::interrupt_flag`.
     pub const INTERRUPT_FLAG: usize = offset_of!(JitContext, interrupt_flag);
+    /// Byte offset of `JitContext::self_depth`.
+    pub const SELF_DEPTH: usize = offset_of!(JitContext, self_depth);
+    /// Byte offset of `JitContext::self_entry`.
+    pub const SELF_ENTRY: usize = offset_of!(JitContext, self_entry);
 }
 
 const _: () = {
