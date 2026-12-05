@@ -167,20 +167,24 @@ pub(crate) fn try_enter_osr(context: &mut Context) -> Option<ControlFlow<Complet
 
     if let Some(opt_cell) = FeedbackVector::osr_code(fb_cell) {
         // SAFETY: `opt_cell` is live in `FeedbackVector::osr_code`.
-        let (valid, matches_pc) = unsafe {
+        let (valid, existing_pc) = unsafe {
             let opt = OptCode::from_cell(opt_cell);
-            (!opt.is_invalidated(), opt.osr_pc == Some(loop_pc))
+            (!opt.is_invalidated(), opt.osr_pc)
         };
         if valid {
-            if matches_pc {
+            if existing_pc == Some(loop_pc) {
                 context.vm.baseline.record_entry();
                 return runtime::execute_osr_frame(context, opt_cell);
             }
-            // Keep the already-compiled OSR loop intact instead of ping-ponging across nested or
-            // sibling loop headers and exhausting `MAX_OPT_ATTEMPTS` before whole-function T2.
-            return None;
+            // Monotonic PC rule: never replace a compiled inner loop with an enclosing outer
+            // header (`loop_pc < existing_pc`, preventing OSR ping-pong), while still allowing
+            // sequential sibling loops later in the function (`loop_pc > existing_pc`) to OSR.
+            if existing_pc.is_some_and(|pc| loop_pc < pc) {
+                return None;
+            }
+        } else {
+            FeedbackVector::set_osr_code(fb_cell, None);
         }
-        FeedbackVector::set_osr_code(fb_cell, None);
     }
 
     let flags = FeedbackVector::flags(fb_cell);

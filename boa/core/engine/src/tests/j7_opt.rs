@@ -1347,8 +1347,25 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
             weird.lastIndex = { valueOf() { gets++; return 1; } };
             const weirdHit = weird.exec("zabz");
 
+            // 5. Sequential multi-loop single-invocation OSR (like bench.js `typed`):
+            // second loop at higher PC must replace first loop's OSR entry cleanly.
+            function seqOsrTyped() {
+                const a = new Float64Array(2000);
+                for (let i = 0; i < a.length; i++) a[i] = i * 0.5;
+                let acc = 0;
+                for (let r = 0; r < 3; r++) {
+                    for (let i = 0; i < a.length; i++) {
+                        a[i] = a[i] * 1.0001 + 1;
+                        acc += a[i];
+                    }
+                }
+                return Math.round(acc);
+            }
+            const seqRes = seqOsrTyped();
+
             globalThis.__o4_typedLoop = typedLoop;
             globalThis.__o4_tokenizeLoop = tokenizeLoop;
+            globalThis.__o4_seqOsrTyped = seqOsrTyped;
 
             return [
                 Math.round(typedSum * 100),
@@ -1356,6 +1373,7 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
                 tokRes,
                 weirdHit ? weirdHit[0] + "@" + weirdHit.index : "null",
                 gets,
+                seqRes,
             ].join("|");
         })()
     "#;
@@ -1369,8 +1387,8 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
     let got_def = def.eval(Source::from_bytes(script)).expect("def o4 eval");
     assert_eq!(got_def, expected);
 
-    // Verify `typedLoop` has T2 OptCode and `tokenizeLoop` compiled to T2 (entry or OSR).
-    for name in ["__o4_typedLoop", "__o4_tokenizeLoop"] {
+    // Verify `typedLoop`, `tokenizeLoop`, and sequential-loop `seqOsrTyped` compiled to T2/OSR.
+    for name in ["__o4_typedLoop", "__o4_tokenizeLoop", "__o4_seqOsrTyped"] {
         let f = def
             .global_object()
             .get(crate::JsString::from(name), &mut def)
