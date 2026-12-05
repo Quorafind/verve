@@ -21,14 +21,45 @@
 //!   them.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use crate::dom::{Dom, NodeId};
 use crate::{Document, Key, Pointer, ScrollRequest};
+
+/// The option a `<select>` was last found to have chosen, and the [`Dom`] revision it was found
+/// at: matching `:checked`, `selectedOptions` and the layout ask it for each of a select's
+/// options, which would walk them all each time. Every change that can choose another option
+/// marks a node and so moves the revision. A copy of the [`Dom`] starts without it, since a
+/// copy changed apart from the original reaches the same revisions with other contents.
+#[derive(Debug, Default)]
+pub(crate) struct ChosenHint(Mutex<Option<(NodeId, u64, Option<NodeId>)>>);
+
+impl Clone for ChosenHint {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
 
 impl Dom {
     /// The option a `<select>` has chosen. Only a drop-down shows its first option when nothing
     /// is chosen: a list box has no choice until a person or a `selected` attribute makes one.
     pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
+        let hint = self.chosen_hint.0.lock().ok().and_then(|hint| *hint);
+        if let Some((seen, revision, chosen)) = hint
+            && seen == select
+            && revision == self.revision
+        {
+            return chosen;
+        }
+        let chosen = self.find_selected_option(select);
+        if let Ok(mut hint) = self.chosen_hint.0.lock() {
+            *hint = Some((select, self.revision, chosen));
+        }
+        chosen
+    }
+
+    /// [`Dom::selected_option`], found from the options as they are.
+    fn find_selected_option(&self, select: NodeId) -> Option<NodeId> {
         let options = self.options(select);
         match self.get(select)?.selected() {
             Some(usize::MAX) => None,
