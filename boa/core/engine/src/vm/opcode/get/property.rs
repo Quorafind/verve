@@ -1,147 +1,208 @@
+use boa_jit_abi::FeedbackIcState;
 use boa_string::StaticJsStrings;
 
 use crate::{
-    Context, JsResult, JsValue,
+    Context, JsObject, JsResult, JsValue,
     builtins::typed_array::object::{
         typed_array_element_get_shortcut, typed_array_length_guard, typed_array_length_read,
     },
     js_string,
     object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
-    vm::opcode::{IndexOperand, Operation, RegisterOperand, nullish_base_error},
+    vm::{
+        cache_ir::{
+            IcKind, attach_get_keyed, attach_get_length, attach_get_named, run_ic_chain_get,
+            try_megamorphic_get,
+        },
+        feedback::FeedbackVector,
+        opcode::{IndexOperand, Operation, RegisterOperand, nullish_base_error},
+    },
 };
 
+#[inline(always)]
+fn same_receiver(object: &JsValue, receiver: &JsValue) -> bool {
+    match (object.as_object(), receiver.as_object()) {
+        (Some(a), Some(b)) => JsObject::equals(&a, &b),
+        (None, None) => std::ptr::eq(object, receiver),
+        _ => false,
+    }
+}
+
 fn get_by_name<const LENGTH: bool>(
-    (dst, object, receiver, index): (RegisterOperand, &JsValue, &JsValue, IndexOperand),
+    (dst, object, receiver, index, fb_slot): (
+        RegisterOperand,
+        &JsValue,
+        &JsValue,
+        IndexOperand,
+        IndexOperand,
+    ),
     context: &mut Context,
 ) -> JsResult<()> {
-    if LENGTH {
-        if let Some(object) = object.as_object()
-            && object.is_array()
+    let slot_idx = u32::from(fb_slot);
+    let can_cache = same_receiver(object, receiver);
+
+    if can_cache && let Some(fb) = context.vm.frame().feedback.get() {
+        let state = FeedbackVector::ic_state(fb, slot_idx);
+        if state == FeedbackIcState::Megamorphic {
+            let name = context.vm.frame().code_block().ic[usize::from(index)].clone();
+            if let Some(v) = try_megamorphic_get(object, &name, context) {
+                context.vm.set_register(dst.into(), v);
+                return Ok(());
+            }
+        } else if state != FeedbackIcState::Uninitialized
+            && let Some(v) = run_ic_chain_get(fb, slot_idx, object, None, context)?
         {
-            let value = object.borrow().properties().storage[0].clone();
-            context.vm.set_register(dst.into(), value);
+            context.vm.set_register(dst.into(), v);
+            return Ok(());
+        }
+    }
+
+    if LENGTH {
+        if let Some(obj) = object.as_object()
+            && obj.is_array()
+        {
+            if can_cache && let Some(fb) = context.vm.frame().feedback.get() {
+                attach_get_length(fb, slot_idx, object, context);
+            }
+            context
+                .vm
+                .set_register(dst.into(), JsValue::new(obj.array_length()));
             return Ok(());
         } else if let Some(string) = object.as_string() {
-            // NOTE: Since we’re using the prototype returned directly by `base_class()`,
-            //       we need to handle string primitives separately due to the
-            //       string exotic internal methods.
+            if can_cache && let Some(fb) = context.vm.frame().feedback.get() {
+                attach_get_length(fb, slot_idx, object, context);
+            }
             context
                 .vm
                 .set_register(dst.into(), (string.len() as u32).into());
             return Ok(());
-        } else if let Some(object) = object.as_object()
-            && typed_array_length_guard(&object)
-            && let Some(value) = typed_array_length_read(&object)
+        } else if let Some(obj) = object.as_object()
+            && typed_array_length_guard(&obj, context)
+            && let Some(value) = typed_array_length_read(&obj)
         {
+            if can_cache && let Some(fb) = context.vm.frame().feedback.get() {
+                attach_get_length(fb, slot_idx, object, context);
+            }
             context.vm.set_register(dst.into(), value);
             return Ok(());
         }
     }
 
-    // OPTIMIZATION:
-    //    Instead of calling `to_object()`, which creates a temporary wrapper object for primitive
-    //    values (e.g., numbers, strings, booleans) just to query their prototype chain.
-    //
-    //    To prevent the creation of a temporary JsObject, we directly retrieve the prototype that
-    //    `to_object()` would produce, such as `Number.prototype`, `String.prototype`, etc.
     if object.is_null_or_undefined() {
-        let name = context.vm.frame().code_block().ic[usize::from(index)]
-            .name
-            .clone();
+        let name = context.vm.frame().code_block().ic[usize::from(index)].clone();
         return Err(nullish_base_error(object, Some(&name.into()), false));
     }
-    let object = object.base_class(context)?;
 
-    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
-    let object_borrowed = object.borrow();
-    if let Some((slot, mut result)) =
-        ic.get(object_borrowed.shape(), object_borrowed.properties(), false)
+    let is_real_object = object.is_object();
+    let base_obj = object.base_class(context)?;
+    let name = context.vm.frame().code_block().ic[usize::from(index)].clone();
+    let key: PropertyKey = name.clone().into();
+
+    let prop_ctx = &mut InternalMethodPropertyContext::new(context);
+    let result = base_obj.__get__(&key, receiver.clone(), prop_ctx)?;
+
+    let prop_slot = *prop_ctx.slot();
+    if can_cache
+        && is_real_object
+        && prop_slot.is_cacheable()
+        && let Some(fb) = prop_ctx.vm.frame().feedback.get()
     {
-        drop(object_borrowed);
-        if slot.attributes.has_get() && result.is_object() {
-            result =
-                result
-                    .as_object()
-                    .expect("should contain getter")
-                    .call(receiver, &[], context)?;
-        }
-        context.vm.set_register(dst.into(), result);
-        return Ok(());
+        attach_get_named(
+            fb,
+            slot_idx,
+            IcKind::GetNamed,
+            &name,
+            &base_obj,
+            prop_slot,
+            prop_ctx,
+        );
     }
 
-    drop(object_borrowed);
-
-    let key: PropertyKey = ic.name.clone().into();
-
-    let context = &mut InternalMethodPropertyContext::new(context);
-    let result = object.__get__(&key, receiver.clone(), context)?;
-
-    // Cache the property.
-    let slot = *context.slot();
-    if slot.is_cacheable() {
-        let ic = &context.vm.frame().code_block.ic[usize::from(index)];
-        let object_borrowed = object.borrow();
-        let shape = object_borrowed.shape();
-        ic.set(shape, slot);
-    }
-
-    context.vm.set_register(dst.into(), result);
+    prop_ctx.vm.set_register(dst.into(), result);
     Ok(())
 }
 
 fn get_by_value<const PUSH_KEY: bool>(
-    (dst, key, receiver, object): (
+    (dst, key, receiver, object, fb_slot): (
         RegisterOperand,
         RegisterOperand,
         RegisterOperand,
         RegisterOperand,
+        IndexOperand,
     ),
     context: &mut Context,
 ) -> JsResult<()> {
-    let key_value = context.vm.get_register(key.into()).clone();
-    let base = context.vm.get_register(object.into()).clone();
+    let key_value = context.vm.get_register(key.into());
+    let base = context.vm.get_register(object.into());
+    let receiver_val = context.vm.get_register(receiver.into());
+    let slot_idx = u32::from(fb_slot);
+    let can_cache = same_receiver(&base, &receiver_val);
+
+    if can_cache
+        && let Some(idx_i32) = key_value.as_i32().filter(|&i| i >= 0)
+        && let Some(fb) = context.vm.frame().feedback.get()
+        && FeedbackVector::ic_state(fb, slot_idx) != FeedbackIcState::Uninitialized
+        && let Some(val) = run_ic_chain_get(fb, slot_idx, &base, Some(&key_value), context)?
+    {
+        if PUSH_KEY {
+            context
+                .vm
+                .set_register(key.into(), js_string!(idx_i32 as u32).into());
+        }
+        context.vm.set_register(dst.into(), val);
+        return Ok(());
+    }
+
     if base.is_null_or_undefined() {
         return Err(nullish_base_error(&base, Some(&key_value), false));
     }
-    let object = base.base_class(context)?;
-    let key_value = key_value.to_property_key(context)?;
+    let object_ref = base.base_class(context)?;
+    let key_prop = key_value.to_property_key(context)?;
 
-    // Fast Path
-    //
-    // NOTE: Since we’re using the prototype returned directly by `base_class()`,
-    //       we need to handle string primitives separately due to the
-    //       string exotic internal methods.
-    match &key_value {
+    match &key_prop {
         PropertyKey::Index(index) => {
-            if object.is_array() {
-                let object_borrowed = object.borrow();
-                if let Some(element) = object_borrowed.properties().get_dense_property(index.get())
-                {
-                    if PUSH_KEY {
-                        context.vm.set_register(key.into(), key_value.into());
+            if object_ref.is_array() {
+                let element = object_ref
+                    .borrow()
+                    .properties()
+                    .get_dense_property(index.get());
+                if let Some(element) = element {
+                    if can_cache
+                        && key_value.as_i32().is_some_and(|i| i >= 0)
+                        && let Some(fb) = context.vm.frame().feedback.get()
+                    {
+                        attach_get_keyed(fb, slot_idx, &base, true, false, context);
                     }
-
+                    if PUSH_KEY {
+                        context.vm.set_register(key.into(), key_prop.into());
+                    }
                     context.vm.set_register(dst.into(), element);
                     return Ok(());
                 }
-            } else if let Some(value) = typed_array_element_get_shortcut(&object, index.get()) {
-                #[cfg(feature = "jit")]
-                context.vm.frame().code_block.jit.note_typed_element();
+            } else if let Some(value) = typed_array_element_get_shortcut(&object_ref, index.get()) {
+                if can_cache
+                    && key_value.as_i32().is_some_and(|i| i >= 0)
+                    && let Some(fb) = context.vm.frame().feedback.get()
+                {
+                    attach_get_keyed(fb, slot_idx, &base, false, true, context);
+                }
                 if PUSH_KEY {
-                    context.vm.set_register(key.into(), key_value.into());
+                    context.vm.set_register(key.into(), key_prop.into());
                 }
                 context.vm.set_register(dst.into(), value);
                 return Ok(());
             } else if let Some(string) = base.as_string() {
                 let value = string
                     .code_unit_at(index.get() as usize)
-                    .map_or_else(JsValue::undefined, |char| {
-                        js_string!([char].as_slice()).into()
-                    });
-
+                    .map_or_else(JsValue::undefined, |ch| js_string!([ch].as_slice()).into());
+                if can_cache
+                    && key_value.as_i32().is_some_and(|i| i >= 0)
+                    && let Some(fb) = context.vm.frame().feedback.get()
+                {
+                    attach_get_keyed(fb, slot_idx, &base, false, false, context);
+                }
                 if PUSH_KEY {
-                    context.vm.set_register(key.into(), key_value.into());
+                    context.vm.set_register(key.into(), key_prop.into());
                 }
                 context.vm.set_register(dst.into(), value);
                 return Ok(());
@@ -150,9 +211,8 @@ fn get_by_value<const PUSH_KEY: bool>(
         PropertyKey::String(string) if *string == StaticJsStrings::LENGTH => {
             if let Some(string) = base.as_string() {
                 let value = string.len().into();
-
                 if PUSH_KEY {
-                    context.vm.set_register(key.into(), key_value.into());
+                    context.vm.set_register(key.into(), key_prop.into());
                 }
                 context.vm.set_register(dst.into(), value);
                 return Ok(());
@@ -161,17 +221,14 @@ fn get_by_value<const PUSH_KEY: bool>(
         _ => {}
     }
 
-    let receiver = context.vm.get_register(receiver.into());
-
-    // Slow path:
-    let result = object.__get__(
-        &key_value,
-        receiver.clone(),
+    let result = object_ref.__get__(
+        &key_prop,
+        receiver_val,
         &mut InternalMethodPropertyContext::new(context),
     )?;
 
     if PUSH_KEY {
-        context.vm.set_register(key.into(), key_value.into());
+        context.vm.set_register(key.into(), key_prop.into());
     }
     context.vm.set_register(dst.into(), result);
     Ok(())
@@ -183,11 +240,11 @@ pub(crate) struct GetLengthProperty;
 impl GetLengthProperty {
     #[inline(always)]
     pub(crate) fn operation(
-        (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
+        (dst, object, index, slot): (RegisterOperand, RegisterOperand, IndexOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
-        get_by_name::<true>((dst, &object, &object, index), context)
+        let object = context.vm.get_register(object.into());
+        get_by_name::<true>((dst, &object, &object, index, slot), context)
     }
 }
 
@@ -197,21 +254,18 @@ impl Operation for GetLengthProperty {
     const COST: u8 = 4;
 }
 
-/// `GetPropertyByName` implements the Opcode Operation for `Opcode::GetPropertyByName`
-///
-/// Operation:
-///  - Get a property by name from an object.
+/// `GetPropertyByName` implements the Opcode Operation for `Opcode::GetPropertyByName`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GetPropertyByName;
 
 impl GetPropertyByName {
     #[inline(always)]
     pub(crate) fn operation(
-        (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
+        (dst, object, index, slot): (RegisterOperand, RegisterOperand, IndexOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
-        get_by_name::<false>((dst, &object, &object, index), context)
+        let object = context.vm.get_register(object.into());
+        get_by_name::<false>((dst, &object, &object, index, slot), context)
     }
 }
 
@@ -221,27 +275,25 @@ impl Operation for GetPropertyByName {
     const COST: u8 = 4;
 }
 
-/// `GetPropertyByNameWithThis` implements the Opcode Operation for `Opcode::GetPropertyByNameWithThis`
-///
-/// Operation:
-///  - Get a property by name from an object with this.
+/// `GetPropertyByNameWithThis` implements the Opcode Operation for `Opcode::GetPropertyByNameWithThis`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GetPropertyByNameWithThis;
 
 impl GetPropertyByNameWithThis {
     #[inline(always)]
     pub(crate) fn operation(
-        (dst, receiver, value, index): (
+        (dst, receiver, value, index, slot): (
             RegisterOperand,
             RegisterOperand,
             RegisterOperand,
             IndexOperand,
+            IndexOperand,
         ),
         context: &mut Context,
     ) -> JsResult<()> {
-        let receiver = context.vm.get_register(receiver.into()).clone();
-        let object = context.vm.get_register(value.into()).clone();
-        get_by_name::<false>((dst, &object, &receiver, index), context)
+        let receiver = context.vm.get_register(receiver.into());
+        let object = context.vm.get_register(value.into());
+        get_by_name::<false>((dst, &object, &receiver, index, slot), context)
     }
 }
 
@@ -251,10 +303,7 @@ impl Operation for GetPropertyByNameWithThis {
     const COST: u8 = 4;
 }
 
-/// `GetPropertyByValue` implements the Opcode Operation for `Opcode::GetPropertyByValue`
-///
-/// Operation:
-///  - Get a property by value from an object and store it in dst.
+/// `GetPropertyByValue` implements the Opcode Operation for `Opcode::GetPropertyByValue`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GetPropertyByValue;
 
@@ -266,6 +315,7 @@ impl GetPropertyByValue {
             RegisterOperand,
             RegisterOperand,
             RegisterOperand,
+            IndexOperand,
         ),
         context: &mut Context,
     ) -> JsResult<()> {
@@ -279,10 +329,7 @@ impl Operation for GetPropertyByValue {
     const COST: u8 = 4;
 }
 
-/// `GetPropertyByValuePush` implements the Opcode Operation for `Opcode::GetPropertyByValuePush`
-///
-/// Operation:
-///  - Get a property by value from an object and store the key and value in registers.
+/// `GetPropertyByValuePush` implements the Opcode Operation for `Opcode::GetPropertyByValuePush`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GetPropertyByValuePush;
 
@@ -294,6 +341,7 @@ impl GetPropertyByValuePush {
             RegisterOperand,
             RegisterOperand,
             RegisterOperand,
+            IndexOperand,
         ),
         context: &mut Context,
     ) -> JsResult<()> {

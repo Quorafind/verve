@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    heap::HeapVal,
     js_string,
     native_function::NativeFunctionPointer,
     object::{
@@ -141,7 +142,8 @@ fn with_proto(context: &mut Context, class: &str) -> JsResult<JsObject> {
     if let Some(namespace) = namespace.as_object()
         && let Some(class) = namespace.get(JsString::from(class), context)?.as_object()
     {
-        made.set_prototype(class.get(js_string!("prototype"), context)?.as_object());
+        let proto = class.get(js_string!("prototype"), context)?.as_object();
+        made.set_prototype_in(proto, context.heap_mut());
     }
     Ok(made)
 }
@@ -299,13 +301,14 @@ fn export_function(
         funcs.len() - 1
     } as u32;
     let length = func.ty(store).params().len();
+    let realm = context.realm().clone();
     let function: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure(move |_, args, cx| call_export(wasm_id, index, args, cx)),
     )
     .name(JsString::from(index.to_string()))
     .length(length)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     hidden(&function, js_string!("__wasm"), wasm_id, context)?;
     hidden(&function, js_string!("__func"), index, context)?;
@@ -824,8 +827,9 @@ const NAMESPACE: &[(&str, usize, NativeFunctionPointer)] = &[
 /// `compileStreaming` and `instantiateStreaming`: the response's bytes, once it has them.
 fn streaming(args: &[JsValue], context: &mut Context, instantiating: bool) -> JsResult<JsValue> {
     let source = JsPromise::resolve(arg(args, 0), context)?;
+    let realm = context.realm().clone();
     let read = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(|_, args, cx| {
             let response = arg(args, 0);
             let read = response
@@ -840,12 +844,12 @@ fn streaming(args: &[JsValue], context: &mut Context, instantiating: bool) -> Js
             }
         }),
     )
-    .build();
+    .build_in(context.heap_mut());
     let bytes = source.then(Some(read), None, context)?;
     let next = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |_, args, (imports, instantiating): &(JsValue, bool), cx| {
+            |_, args, (imports, instantiating): &(HeapVal, bool), cx| {
                 let namespace = cx.global_object().get(js_string!("WebAssembly"), cx)?;
                 let name = if *instantiating {
                     js_string!("instantiate")
@@ -853,12 +857,12 @@ fn streaming(args: &[JsValue], context: &mut Context, instantiating: bool) -> Js
                     js_string!("compile")
                 };
                 let f = namespace.as_object().expect("WebAssembly").get(name, cx)?;
-                crate::call(cx, &f, &namespace, &[arg(args, 0), imports.clone()])
+                crate::call(cx, &f, &namespace, &[arg(args, 0), imports.to_js_value()])
             },
-            (arg(args, 1), instantiating),
+            (HeapVal::from(arg(args, 1)), instantiating),
         ),
     )
-    .build();
+    .build_in(context.heap_mut());
     Ok(bytes.then(Some(next), None, context)?.into())
 }
 
@@ -1225,7 +1229,8 @@ fn make_error(
         .transpose()?
         && let Some(class) = class.as_object()
     {
-        error.set_prototype(class.get(js_string!("prototype"), context)?.as_object());
+        let proto = class.get(js_string!("prototype"), context)?.as_object();
+        error.set_prototype_in(proto, context.heap_mut());
     }
     Ok(error.into())
 }

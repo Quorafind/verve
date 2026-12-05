@@ -2,6 +2,7 @@ use crate::{
     JsString, SpannedSourceText,
     builtins::function::ThisMode,
     bytecompiler::ByteCompiler,
+    heap::HeapBox,
     js_string,
     vm::{
         CodeBlock, CodeBlockFlags, LazyCode,
@@ -9,11 +10,71 @@ use crate::{
     },
 };
 use boa_ast::{
+    Expression, Statement, StatementList, StatementListItem,
+    expression::{
+        access::{PropertyAccess, PropertyAccessField},
+        operator::assign::{AssignOp, AssignTarget},
+    },
     function::{FormalParameterList, FunctionBody},
     scope::{FunctionScopes, Scope},
 };
-use boa_gc::Gc;
-use boa_interner::Interner;
+use boa_interner::{Interner, Sym};
+use rustc_hash::FxHashSet;
+
+/// Collects distinct `this.<ident> = ...` names in `stmts` without entering nested functions/classes.
+pub(crate) fn collect_this_property_assignments(stmts: &StatementList, seen: &mut FxHashSet<Sym>) {
+    fn walk(stmt: &Statement, seen: &mut FxHashSet<Sym>) {
+        let recur = collect_this_property_assignments;
+        match stmt {
+            Statement::Expression(Expression::Assign(a)) if a.op() == AssignOp::Assign => {
+                if let AssignTarget::Access(PropertyAccess::Simple(acc)) = a.lhs()
+                    && matches!(acc.target(), Expression::This(_))
+                    && let PropertyAccessField::Const(id) = acc.field()
+                {
+                    seen.insert(id.sym());
+                }
+            }
+            Statement::Block(b) => recur(b.statement_list(), seen),
+            Statement::If(i) => {
+                walk(i.body(), seen);
+                if let Some(e) = i.else_node() {
+                    walk(e, seen);
+                }
+            }
+            Statement::Try(t) => {
+                recur(t.block().statement_list(), seen);
+                if let Some(c) = t.catch() {
+                    recur(c.block().statement_list(), seen);
+                }
+                if let Some(f) = t.finally() {
+                    recur(f.block().statement_list(), seen);
+                }
+            }
+            Statement::Switch(s) => {
+                s.cases().iter().for_each(|c| recur(c.body(), seen));
+                if let Some(d) = s.default() {
+                    recur(d, seen);
+                }
+            }
+            Statement::WhileLoop(l) => walk(l.body(), seen),
+            Statement::DoWhileLoop(l) => walk(l.body(), seen),
+            Statement::ForLoop(l) => walk(l.body(), seen),
+            Statement::ForInLoop(l) => walk(l.body(), seen),
+            Statement::ForOfLoop(l) => walk(l.body(), seen),
+            Statement::Labelled(l) => {
+                if let boa_ast::statement::LabelledItem::Statement(s) = l.item() {
+                    walk(s, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+    for item in stmts.statements() {
+        if let StatementListItem::Statement(stmt) = item {
+            walk(stmt, seen);
+        }
+    }
+}
 
 /// `FunctionCompiler` is used to compile AST functions to bytecode.
 #[derive(Debug, Clone)]
@@ -59,7 +120,12 @@ impl PendingFunction {
 
     /// Compiles the body, as [`FunctionCompiler::compile`] does for a function it compiles at
     /// once. The functions nested in it are compiled lazily too, unless `eager`.
-    pub(crate) fn compile(self, eager: bool, interner: &mut Interner) -> Gc<CodeBlock> {
+    pub(crate) fn compile(
+        self,
+        eager: bool,
+        interner: &mut Interner,
+        heap: &mut boa_heap::Heap,
+    ) -> HeapBox<CodeBlock> {
         let Self {
             compiler,
             parameters,
@@ -79,6 +145,7 @@ impl PendingFunction {
             contains_direct_eval,
             !eager,
             interner,
+            heap,
         )
     }
 }
@@ -188,17 +255,21 @@ impl FunctionCompiler {
         scopes: &FunctionScopes,
         contains_direct_eval: bool,
         interner: &mut Interner,
-    ) -> Gc<CodeBlock> {
+        heap: &mut boa_heap::Heap,
+    ) -> HeapBox<CodeBlock> {
         if self.lazy {
-            return Gc::new(self.stub(
-                parameters,
-                body,
-                variable_environment,
-                lexical_environment,
-                scopes,
-                contains_direct_eval,
-                interner,
-            ));
+            return HeapBox::new_in(
+                self.stub(
+                    parameters,
+                    body,
+                    variable_environment,
+                    lexical_environment,
+                    scopes,
+                    contains_direct_eval,
+                    interner,
+                ),
+                heap,
+            );
         }
         self.compile_now(
             parameters,
@@ -209,7 +280,17 @@ impl FunctionCompiler {
             contains_direct_eval,
             false,
             interner,
+            heap,
         )
+    }
+
+    fn ctor_expected_properties(&self, body: &FunctionBody) -> u16 {
+        if self.arrow || self.method || self.r#async || self.generator {
+            return 0;
+        }
+        let mut seen = FxHashSet::default();
+        collect_this_property_assignments(body.statement_list(), &mut seen);
+        seen.len().min(usize::from(u16::MAX)) as u16
     }
 
     /// The code block of a function whose body is compiled when it is first called.
@@ -226,6 +307,7 @@ impl FunctionCompiler {
     ) -> CodeBlock {
         let strict = self.strict || body.strict();
         let mut code = CodeBlock::new(self.name.clone(), parameters.length(), strict);
+        code.expected_properties = self.ctor_expected_properties(body);
         let mut flags = code.flags.get();
         flags.set(CodeBlockFlags::IS_ASYNC, self.r#async);
         flags.set(CodeBlockFlags::IS_GENERATOR, self.generator);
@@ -271,10 +353,12 @@ impl FunctionCompiler {
         contains_direct_eval: bool,
         lazy_nested: bool,
         interner: &mut Interner,
-    ) -> Gc<CodeBlock> {
+        heap: &mut boa_heap::Heap,
+    ) -> HeapBox<CodeBlock> {
         self.strict = self.strict || body.strict();
 
         let length = parameters.length();
+        let expected_properties = self.ctor_expected_properties(body);
 
         let mut compiler = ByteCompiler::new(
             self.name,
@@ -285,12 +369,14 @@ impl FunctionCompiler {
             self.r#async,
             self.generator,
             interner,
+            heap,
             self.in_with,
             self.spanned_source_text,
             self.source_path,
         );
 
         compiler.length = length;
+        compiler.expected_properties = expected_properties;
         compiler.lazy_functions = lazy_nested && !contains_direct_eval;
         compiler.code_block_flags.set(
             CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,
@@ -377,6 +463,6 @@ impl FunctionCompiler {
 
         let code = compiler.finish();
 
-        Gc::new(code)
+        HeapBox::new_in(code, heap)
     }
 }

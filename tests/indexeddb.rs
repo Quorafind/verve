@@ -172,8 +172,52 @@ fn an_interface_prototype_names_its_constructor() {
     assert_eq!(
         js(
             &mut rt,
-            "['IDBDatabase', 'IDBRequest', 'IDBKeyRange'].every((n) => globalThis[n].prototype.constructor === globalThis[n])"
+            "['IDBFactory', 'IDBVersionChangeEvent', 'IDBDatabase', 'IDBRequest', 'IDBKeyRange'].every((n) => globalThis[n].prototype.constructor === globalThis[n])"
         ),
         "true"
     );
+    assert_eq!(js(&mut rt, "indexedDB instanceof IDBFactory"), "true");
+    assert_eq!(
+        js(
+            &mut rt,
+            "(() => { try { new IDBFactory(); return 'ok'; } catch (e) { return e.name; } })()"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        js(
+            &mut rt,
+            "const ev = new IDBVersionChangeEvent('upgradeneeded', { oldVersion: 1, newVersion: 2 });
+             [ev instanceof IDBVersionChangeEvent, ev instanceof Event, ev.type, ev.oldVersion, ev.newVersion].join()"
+        ),
+        "true,true,upgradeneeded,1,2"
+    );
+    assert_eq!(
+        js(
+            &mut rt,
+            "const ev2 = new IDBVersionChangeEvent('versionchange');
+             [ev2.oldVersion, ev2.newVersion === null].join()"
+        ),
+        "0,true"
+    );
+}
+
+/// `upgradeneeded` is an `IDBVersionChangeEvent`, whose `target` is an accessor: the request is
+/// its target all the same, as libraries read `e.target.result` there.
+#[test]
+fn an_upgrade_event_targets_its_request() {
+    let mut rt = Runtime::with_clock(|| 0.);
+    js(&mut rt, PRELUDE);
+    js(
+        &mut rt,
+        r#"
+        const r = indexedDB.open('targets', 1);
+        r.onupgradeneeded = (e) => {
+            out.push(e instanceof IDBVersionChangeEvent, e.target === r, e.currentTarget === r);
+            e.target.result.createObjectStore('s');
+        };
+        r.onsuccess = (e) => out.push(e.target === r, [...e.target.result.objectStoreNames].join());
+        "#,
+    );
+    assert_eq!(outcome(&mut rt), r#"[true,true,true,true,"s"]"#);
 }

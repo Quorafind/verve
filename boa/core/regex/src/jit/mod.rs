@@ -1,0 +1,324 @@
+//! x86-64 JIT-compiled regular expression runner with prefiltering and VM fallback.
+
+#![forbid(unsafe_code)]
+
+pub(crate) mod abi;
+pub(crate) mod compile;
+#[cfg(test)]
+mod tests;
+
+use std::rc::Rc;
+
+use boa_masm::exec::{ExecRegion, LiveCode};
+
+use crate::trampoline;
+use crate::vm::{Input, find_pf};
+use crate::{CompiledRegex, DEFAULT_MAX_STEPS, Flags, Match, RegexError};
+
+use abi::{JitMatchState, JitStatus};
+use compile::{ElemWidth, can_jit, compile_program};
+
+const DEFAULT_BT_CAP: usize = 512;
+const INLINE_SLOTS: usize = 16;
+
+impl CompiledRegex {
+    /// Returns `true` if this regex lies within the x86-64 JIT-compilable bytecode subset.
+    #[must_use]
+    pub fn can_jit(&self) -> bool {
+        can_jit(self.program())
+    }
+
+    /// Compiles Latin-1 and UTF-16 x86-64 machine code for this regex under `live`.
+    ///
+    /// Returns `None` if the pattern is outside the JIT subset, the host architecture is not
+    /// x86-64, or `live`'s executable memory budget is exhausted.
+    #[must_use]
+    pub fn compile_jit(&self, live: &Rc<LiveCode>) -> Option<JitRegex> {
+        let prog = self.program();
+        let latin1 = compile_program(prog, ElemWidth::Latin1, live)?;
+        let utf16 = compile_program(prog, ElemWidth::Utf16, live)?;
+        Some(JitRegex {
+            fallback: self.clone(),
+            latin1,
+            utf16,
+        })
+    }
+}
+
+/// W^X native x86-64 regular expression matcher with transparent R1 VM fallback.
+#[derive(Debug)]
+pub struct JitRegex {
+    fallback: CompiledRegex,
+    latin1: ExecRegion,
+    utf16: ExecRegion,
+}
+
+impl JitRegex {
+    /// Returns the emitted x86-64 machine-code size in bytes for Latin-1 matching.
+    #[must_use]
+    pub const fn code_len_latin1(&self) -> usize {
+        self.latin1.code_len()
+    }
+
+    /// Returns the emitted x86-64 machine-code size in bytes for UTF-16 matching.
+    #[must_use]
+    pub const fn code_len_utf16(&self) -> usize {
+        self.utf16.code_len()
+    }
+
+    /// Returns `true` if platform unwind metadata is registered on both executable regions.
+    #[must_use]
+    pub const fn has_unwind(&self) -> bool {
+        self.latin1.has_unwind() && self.utf16.has_unwind()
+    }
+
+    /// Finds the first match in a Latin-1 buffer at or after `start`.
+    #[must_use]
+    pub fn find_latin1(&self, input: &[u8], start: usize) -> Option<Match> {
+        self.find_latin1_with_limit(input, start, DEFAULT_MAX_STEPS)
+            .unwrap_or(None)
+    }
+
+    /// Finds the first match in a UTF-16 buffer at or after `start`.
+    #[must_use]
+    pub fn find_utf16(&self, input: &[u16], start: usize) -> Option<Match> {
+        self.find_utf16_with_limit(input, start, DEFAULT_MAX_STEPS)
+            .unwrap_or(None)
+    }
+
+    /// Finds the first match in a `&str` at or after UTF-16 code-unit offset `start_utf16`.
+    #[must_use]
+    pub fn find_str(&self, input: &str, start_utf16: usize) -> Option<Match> {
+        if input.is_ascii() {
+            return self.find_latin1(input.as_bytes(), start_utf16);
+        }
+        let units: Vec<u16> = input.encode_utf16().collect();
+        self.find_utf16(&units, start_utf16)
+    }
+
+    /// Finds the first Latin-1 match with an explicit backtracking step budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegexError::StepLimitExceeded`] if execution exceeds `max_steps`.
+    pub fn find_latin1_with_limit(
+        &self,
+        input: &[u8],
+        start: usize,
+        max_steps: u64,
+    ) -> Result<Option<Match>, RegexError> {
+        self.search_with_bt_cap(input, start, max_steps, DEFAULT_BT_CAP)
+            .0
+    }
+
+    /// Finds the first UTF-16 match with an explicit backtracking step budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegexError::StepLimitExceeded`] if execution exceeds `max_steps`.
+    pub fn find_utf16_with_limit(
+        &self,
+        input: &[u16],
+        start: usize,
+        max_steps: u64,
+    ) -> Result<Option<Match>, RegexError> {
+        self.search_with_bt_cap(input, start, max_steps, DEFAULT_BT_CAP)
+            .0
+    }
+
+    /// Collects all non-overlapping matches across a Latin-1 buffer.
+    #[must_use]
+    pub fn find_all_latin1(&self, input: &[u8]) -> Vec<Match> {
+        self.find_all(input)
+    }
+
+    /// Collects all non-overlapping matches across a UTF-16 buffer.
+    #[must_use]
+    pub fn find_all_utf16(&self, input: &[u16]) -> Vec<Match> {
+        self.find_all(input)
+    }
+
+    /// Returns `true` if `input` (Latin-1) matches anywhere from offset `0`.
+    #[must_use]
+    pub fn is_match_latin1(&self, input: &[u8]) -> bool {
+        self.find_latin1(input, 0).is_some()
+    }
+
+    /// Returns `true` if `input` (UTF-16) matches anywhere from offset `0`.
+    #[must_use]
+    pub fn is_match_utf16(&self, input: &[u16]) -> bool {
+        self.find_utf16(input, 0).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_latin1_with_bt_cap(
+        &self,
+        input: &[u8],
+        start: usize,
+        max_steps: u64,
+        bt_cap: usize,
+    ) -> (Result<Option<Match>, RegexError>, bool) {
+        self.search_with_bt_cap(input, start, max_steps, bt_cap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_utf16_with_bt_cap(
+        &self,
+        input: &[u16],
+        start: usize,
+        max_steps: u64,
+        bt_cap: usize,
+    ) -> (Result<Option<Match>, RegexError>, bool) {
+        self.search_with_bt_cap(input, start, max_steps, bt_cap)
+    }
+
+    fn find_all<I: JitInput + ?Sized>(&self, input: &I) -> Vec<Match> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        let uni = self.fallback.flags().contains(Flags::UNICODE);
+        while let Ok(Some(m)) = self
+            .search_with_bt_cap(input, pos, DEFAULT_MAX_STEPS, DEFAULT_BT_CAP)
+            .0
+        {
+            let (s, e) = m.range;
+            out.push(m);
+            if s < e {
+                pos = e;
+            } else if e < input.len() {
+                pos = input.advance(e, uni);
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn search_with_bt_cap<I: JitInput + ?Sized>(
+        &self,
+        input: &I,
+        start: usize,
+        max_steps: u64,
+        bt_cap: usize,
+    ) -> (Result<Option<Match>, RegexError>, bool) {
+        let prog = self.fallback.program();
+        let region = I::region(self);
+        let sticky = prog.flags.contains(Flags::STICKY);
+        let uni = prog.flags.contains(Flags::UNICODE);
+        let cap_slots = usize::from(prog.capture_count) * 2;
+        let mark_count = usize::from(prog.mark_count);
+
+        let mut captures = Scratch::<i64, INLINE_SLOTS>::new(cap_slots, -1);
+        let mut marks = Scratch::<i64, INLINE_SLOTS>::new(mark_count, 0);
+        let mut bt_stack = Scratch::<u64, DEFAULT_BT_CAP>::new(bt_cap, 0);
+
+        let mut steps_left = max_steps;
+        let mut pos = start;
+        while let Some(cand) = find_pf(input, pos, &prog.prefilter, sticky, uni) {
+            let cap_slice = captures.as_mut_slice();
+            let mark_slice = marks.as_mut_slice();
+            let bt_slice = bt_stack.as_mut_slice();
+            cap_slice.fill(-1);
+            mark_slice.fill(0);
+
+            let mut state = JitMatchState {
+                input_ptr: input.raw_ptr(),
+                input_len: input.len(),
+                start_pos: cand,
+                match_start: cand,
+                match_end: cand,
+                captures_ptr: cap_slice.as_mut_ptr(),
+                capture_slots: cap_slice.len(),
+                bt_stack_ptr: bt_slice.as_mut_ptr(),
+                bt_cap: bt_slice.len(),
+                bt_sp: 0,
+                marks_ptr: mark_slice.as_mut_ptr(),
+                mark_count: mark_slice.len(),
+                steps_left,
+                status: JitStatus::NoMatch as u32,
+            };
+
+            let status = trampoline::invoke(region, &mut state);
+            steps_left = state.steps_left;
+            match status {
+                JitStatus::Matched => {
+                    return (Ok(Some(build_match(&state, cap_slice))), false);
+                }
+                JitStatus::NoMatch => {
+                    if sticky {
+                        break;
+                    }
+                    pos = input.advance(cand, uni);
+                }
+                JitStatus::StepLimit => {
+                    return (Err(RegexError::StepLimitExceeded), false);
+                }
+                JitStatus::StackOverflow => {
+                    return (self.fallback.search(input, cand, steps_left), true);
+                }
+            }
+        }
+        (Ok(None), false)
+    }
+}
+
+fn build_match(state: &JitMatchState, cap_slice: &[i64]) -> Match {
+    let captures = cap_slice
+        .chunks_exact(2)
+        .map(|pair| {
+            let s = usize::try_from(pair[0]).ok()?;
+            let e = usize::try_from(pair[1]).ok()?;
+            Some((s, e))
+        })
+        .collect();
+    Match {
+        range: (state.match_start, state.match_end),
+        captures,
+    }
+}
+
+trait JitInput: Input {
+    fn raw_ptr(&self) -> *const u8;
+    fn region(jit: &JitRegex) -> &ExecRegion;
+}
+
+impl JitInput for [u8] {
+    fn raw_ptr(&self) -> *const u8 {
+        self.as_ptr()
+    }
+
+    fn region(jit: &JitRegex) -> &ExecRegion {
+        &jit.latin1
+    }
+}
+
+impl JitInput for [u16] {
+    fn raw_ptr(&self) -> *const u8 {
+        self.as_ptr().cast()
+    }
+
+    fn region(jit: &JitRegex) -> &ExecRegion {
+        &jit.utf16
+    }
+}
+
+enum Scratch<T: Copy, const N: usize> {
+    Inline([T; N], usize),
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> Scratch<T, N> {
+    fn new(len: usize, init: T) -> Self {
+        if len <= N {
+            Self::Inline([init; N], len)
+        } else {
+            Self::Heap(vec![init; len])
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline(buf, len) => &mut buf[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}

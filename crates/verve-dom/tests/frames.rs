@@ -602,7 +602,7 @@ fn an_embedder_hears_each_frame_made_sent_loaded_refused_and_gone() {
     let (loaded, removed, worlds) = on_page(move || {
         let mut page = open(served, |_| ());
         let loaded = frame_events(&page);
-        let mut worlds = |page: &mut Page| {
+        let worlds = |page: &mut Page| {
             (1..=3)
                 .map(|frame| {
                     page.document

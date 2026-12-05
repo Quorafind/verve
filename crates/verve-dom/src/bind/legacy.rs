@@ -15,10 +15,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace,
-    object::LegacyPlatformObject, property::PropertyDescriptor,
+    Context, JsData, JsObject, JsResult, JsString, JsValue, object::LegacyPlatformObject,
+    property::PropertyDescriptor,
 };
-use verve::dom_events::{host_target, host_target_beside, keep, kept, legacy_host_target};
+use boa_heap::Trace;
+use verve::dom_events::{host_target_beside_in, host_target_in, keep, kept, legacy_host_target_in};
 
 use super::live::property_name;
 use super::node::{read_dom, wrap};
@@ -45,17 +46,23 @@ pub(super) fn node_object(
             _ => Shape::Plain,
         })
     });
+    let heap = context.heap_mut();
     match shape {
         Some(Shape::Document) => {
-            let object = legacy_host_target::<DocumentProperties>(prototype, host, sibling);
+            let object =
+                legacy_host_target_in::<DocumentProperties>(prototype, host, sibling, heap);
             give_location(&object, context);
             object
         }
-        Some(Shape::Form) => legacy_host_target::<FormProperties>(prototype, host, sibling),
-        Some(Shape::Select) => legacy_host_target::<SelectProperties>(prototype, host, sibling),
+        Some(Shape::Form) => {
+            legacy_host_target_in::<FormProperties>(prototype, host, sibling, heap)
+        }
+        Some(Shape::Select) => {
+            legacy_host_target_in::<SelectProperties>(prototype, host, sibling, heap)
+        }
         Some(Shape::Plain) | None => match sibling {
-            Some(sibling) => host_target_beside(prototype, host, sibling),
-            None => host_target(prototype, host),
+            Some(sibling) => host_target_beside_in(prototype, host, sibling, heap),
+            None => host_target_in(prototype, host, heap),
         },
     }
 }
@@ -72,7 +79,7 @@ enum Shape {
 fn give_location(object: &JsObject, context: &mut Context) {
     let get = verve::native::function(context, "get location", 0, super::document::location_get);
     let set = verve::native::function(context, "set location", 1, super::document::location_set);
-    object.insert_property(
+    object.insert_property_in(
         JsString::from("location"),
         PropertyDescriptor::builder()
             .get(get)
@@ -80,6 +87,7 @@ fn give_location(object: &JsObject, context: &mut Context) {
             .enumerable(true)
             .configurable(false)
             .build(),
+        context.heap_mut(),
     );
 }
 
@@ -93,21 +101,21 @@ type Found = (u64, HashMap<Box<str>, Rc<Vec<NodeId>>>);
 
 /// What a document's or a form's object keeps with it: what names were found to name, until the
 /// tree changes, and a form's past names map.
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default, Trace, JsData)]
 struct Kept {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     found: RefCell<Found>,
     /// A form's past names map: the control each name last answered, oldest first.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     past: RefCell<Vec<(String, NodeId)>>,
 }
 
 /// What `object` keeps, made the first time it is asked for.
-fn kept_of(object: &JsObject) -> JsObject {
+fn kept_of(object: &JsObject, context: &mut Context) -> JsObject {
     if let Some(found) = kept(object, "named properties") {
         return found;
     }
-    let made = JsObject::from_proto_and_data(None, Kept::default());
+    let made = JsObject::from_proto_and_data_in(None, Kept::default(), context.heap_mut());
     keep(object, "named properties", made.clone());
     made
 }
@@ -116,10 +124,10 @@ fn kept_of(object: &JsObject) -> JsObject {
 fn cached(
     object: &JsObject,
     name: &str,
-    context: &Context,
+    context: &mut Context,
     find: impl FnOnce(&Dom) -> Vec<NodeId>,
 ) -> Rc<Vec<NodeId>> {
-    let holder = kept_of(object);
+    let holder = kept_of(object, context);
     let Some(kept) = holder.downcast_ref::<Kept>() else {
         return Rc::new(read_dom(context, find));
     };
@@ -208,7 +216,7 @@ fn document_named(dom: &Dom, doc: NodeId, name: &str) -> Vec<NodeId> {
 struct DocumentProperties;
 
 impl DocumentProperties {
-    fn named(object: &JsObject, name: &JsString, context: &Context) -> Rc<Vec<NodeId>> {
+    fn named(object: &JsObject, name: &JsString, context: &mut Context) -> Rc<Vec<NodeId>> {
         let (Some(doc), Some(name)) = (node(object), property_name(name)) else {
             return Rc::default();
         };
@@ -342,7 +350,7 @@ impl FormProperties {
         object: &JsObject,
         form: NodeId,
         name: &str,
-        context: &Context,
+        context: &mut Context,
     ) -> Rc<Vec<NodeId>> {
         if !read_dom(context, |dom| dom.may_be_named(name)) {
             return Rc::default();
@@ -364,8 +372,8 @@ impl FormProperties {
         past.iter().find(|(n, _)| n == name).map(|(_, id)| *id)
     }
 
-    fn remember(object: &JsObject, name: &str, id: NodeId) {
-        let holder = kept_of(object);
+    fn remember(object: &JsObject, name: &str, id: NodeId, context: &mut Context) {
+        let holder = kept_of(object, context);
         if let Some(kept) = holder.downcast_ref::<Kept>() {
             let mut past = kept.past.borrow_mut();
             past.retain(|(n, _)| n != name);
@@ -404,7 +412,7 @@ impl LegacyPlatformObject for FormProperties {
         match candidates.as_slice() {
             [] => Ok(Self::past(object, form, &name, context).map(|id| wrap(context, id))),
             [one] => {
-                Self::remember(object, &name, *one);
+                Self::remember(object, &name, *one, context);
                 Ok(Some(wrap(context, *one)))
             }
             _ => Ok(Some(super::live::radio_node_list(context, move |dom| {
@@ -426,7 +434,7 @@ impl LegacyPlatformObject for FormProperties {
             return Ok(Vec::new());
         };
         let past = {
-            let holder = kept_of(object);
+            let holder = kept_of(object, context);
             holder
                 .downcast_ref::<Kept>()
                 .map(|kept| kept.past.borrow().clone())

@@ -15,6 +15,7 @@ use crate::{
     context::intrinsics::Intrinsics,
     error::JsNativeError,
     error::PanicError,
+    heap::TracedValue,
     js_string,
     object::{CONSTRUCTOR, JsObject},
     property::Attribute,
@@ -22,14 +23,14 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
     value::JsValue,
-    vm::{CallFrame, CallFrameFlags, CompletionRecord, GeneratorResumeKind, Stack},
+    vm::{CallFrame, CallFrameFlags, CompletionRecord, GeneratorResumeKind},
 };
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::Trace;
 
 use super::{BuiltInBuilder, IntrinsicObject};
 
 /// Indicates the state of a generator.
-#[derive(Debug, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) enum GeneratorState {
     SuspendedStart {
         /// The `[[GeneratorContext]]` internal slot.
@@ -43,56 +44,91 @@ pub(crate) enum GeneratorState {
     Completed,
 }
 
-// Need to manually implement, since `Trace` adds a `Drop` impl which disallows destructuring.
-unsafe impl Trace for GeneratorState {
-    custom_trace!(this, mark, {
-        match &this {
-            Self::SuspendedStart { context } | Self::SuspendedYield { context } => mark(context),
-            Self::Executing | Self::Completed => {}
-        }
-    });
-}
-
-/// Holds all information that a generator needs to continue it's execution.
+/// Holds the suspended single-frame snapshot that a generator or async function needs to resume.
 ///
-/// All of the fields must be changed with those that are currently present in the
-/// context/vm before the generator execution starts/resumes and after it has ended/yielded.
-#[derive(Debug, Trace, Finalize)]
+/// Suspending drains the current frame's `[fp..top]` slots out of the fixed-address `JsStack` into
+/// `saved_values`, which is traced directly by moving GC (no `#[boa_heap(ignore)]`). Resuming
+/// appends the snapshot on top of the active `JsStack` without replacing or cloning the stack.
+#[derive(Debug, Trace)]
 pub(crate) struct GeneratorContext {
-    pub(crate) stack: Stack,
+    pub(crate) saved_values: Vec<TracedValue>,
     pub(crate) call_frame: Option<CallFrame>,
 }
 
 impl GeneratorContext {
-    /// Creates a new `GeneratorContext` from the current `Context` state.
+    /// Creates a suspended `GeneratorContext` by draining the current frame off `context.vm.stack`.
     pub(crate) fn from_current(context: &mut Context, async_generator: Option<JsObject>) -> Self {
-        // The live frame may hold handles lent by its callee, which this split-off stack is
-        // about to take with it: it counts them now (the clone below does as well).
+        // The live frame may hold handles lent by its callee, which this snapshot is about to
+        // detach from the live call stack: count them now.
         context.vm.frame_mut().own_handles();
         let mut frame = context.vm.frame().clone();
 
-        // Split the stack at fp. The split-off portion starts at what was fp,
-        // so adjust rp and fp to be relative to the new base.
-        let mut stack = context.vm.stack.split_off_frame(&frame);
+        let mut saved_values = context.vm.stack.drain_from(frame.fp as usize);
         frame.rp -= frame.fp;
         frame.fp = 0;
 
-        // NOTE: Since we get a pre-built call frame with stack, and we reuse them.
-        //       So we don't need to push the registers in subsequent calls.
+        // Pre-built call frame and registers are restored verbatim on resume.
         frame.flags |= CallFrameFlags::REGISTERS_ALREADY_PUSHED;
 
         if let Some(async_generator) = async_generator {
-            stack.set_register(
-                &frame,
-                CallFrame::ASYNC_GENERATOR_OBJECT_REGISTER_INDEX,
-                async_generator.into(),
-            );
+            let reg_idx = frame.rp as usize + CallFrame::ASYNC_GENERATOR_OBJECT_REGISTER_INDEX;
+            saved_values[reg_idx] = TracedValue::from_js_value(async_generator.into());
         }
 
         Self {
+            saved_values,
             call_frame: Some(frame),
-            stack,
         }
+    }
+
+    /// Creates a non-destructive single-frame snapshot of the current frame (used by `await_native`).
+    pub(crate) fn snapshot_current(context: &mut Context) -> Self {
+        context.vm.frame_mut().own_handles();
+        let mut frame = context.vm.frame().clone();
+        let saved_values = context.vm.stack.snapshot_from(frame.fp as usize);
+        frame.rp -= frame.fp;
+        frame.fp = 0;
+        frame.flags |= CallFrameFlags::REGISTERS_ALREADY_PUSHED;
+        Self {
+            saved_values,
+            call_frame: Some(frame),
+        }
+    }
+
+    /// Runs `f` with this suspended frame temporarily restored on top of `context.vm.stack`,
+    /// always popping and re-capturing the frame afterwards even if `f` returns an error.
+    pub(crate) fn with_resumed_frame<R>(
+        &mut self,
+        context: &mut Context,
+        exit_early: bool,
+        f: impl FnOnce(&mut Context) -> R,
+    ) -> Result<R, PanicError> {
+        let Some(mut frame) = self.call_frame.take() else {
+            return Err(PanicError::new("should have a call frame"));
+        };
+        let base = context.vm.stack.len();
+        let rel_rp = frame.rp;
+        let saved = std::mem::take(&mut self.saved_values);
+        context.vm.stack.extend_from_vec(saved);
+
+        frame.fp = base as u32;
+        frame.rp = (base as u32) + rel_rp;
+        context.vm.push_frame(frame);
+        if exit_early {
+            context.vm.frame_mut().set_exit_early(true);
+        }
+
+        let result = f(context);
+
+        let mut popped = context
+            .vm
+            .pop_frame()
+            .expect("resumed generator frame must exist");
+        self.saved_values = context.vm.stack.drain_from(base);
+        popped.rp -= popped.fp;
+        popped.fp = 0;
+        self.call_frame = Some(popped);
+        Ok(result)
     }
 
     /// Resumes execution with `GeneratorContext` as the current execution context.
@@ -102,30 +138,16 @@ impl GeneratorContext {
         resume_kind: GeneratorResumeKind,
         context: &mut Context,
     ) -> CompletionRecord {
-        std::mem::swap(&mut context.vm.stack, &mut self.stack);
-        let Some(frame) = self.call_frame.take() else {
-            return CompletionRecord::Throw(PanicError::new("should have a call frame").into());
-        };
-        let fp = frame.fp;
-        let rp = frame.rp;
-        context.vm.push_frame(frame);
-
-        let frame = context.vm.frame_mut();
-        frame.fp = fp;
-        frame.rp = rp;
-        frame.set_exit_early(true);
-
-        if let Some(value) = value {
-            context.vm.stack.push(value);
+        match self.with_resumed_frame(context, true, |context| {
+            if let Some(value) = value {
+                context.vm.stack.push(value);
+            }
+            context.vm.stack.push(resume_kind);
+            context.run()
+        }) {
+            Ok(result) => result,
+            Err(err) => CompletionRecord::Throw(err.into()),
         }
-        context.vm.stack.push(resume_kind);
-
-        let result = context.run();
-
-        std::mem::swap(&mut context.vm.stack, &mut self.stack);
-        self.call_frame = context.vm.pop_frame();
-        assert!(self.call_frame.is_some());
-        result
     }
 
     /// Returns the async generator object, if the function that this [`GeneratorContext`] is from an async generator, [`None`] otherwise.
@@ -139,8 +161,8 @@ impl GeneratorContext {
         }
 
         let val = self
-            .stack
-            .get_register(frame, CallFrame::ASYNC_GENERATOR_OBJECT_REGISTER_INDEX)
+            .saved_values
+            .get(frame.rp as usize + CallFrame::ASYNC_GENERATOR_OBJECT_REGISTER_INDEX)
             .js_expect("registers must have an async generator object")?;
 
         Ok(val.as_object())
@@ -148,15 +170,15 @@ impl GeneratorContext {
 }
 
 /// The internal representation of a `Generator` object.
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub struct Generator {
     /// The `[[GeneratorState]]` internal slot.
     pub(crate) state: GeneratorState,
 }
 
 impl IntrinsicObject for Generator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 1)
             .static_method(Self::r#return, js_string!("return"), 1)

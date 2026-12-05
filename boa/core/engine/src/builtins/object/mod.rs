@@ -22,6 +22,7 @@ use crate::{
     Context, JsArgs, JsData, JsExpect, JsResult, JsString,
     builtins::{BuiltInObject, iterable::IteratorHint, map},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapObj,
     js_error, js_string,
     native_function::NativeFunction,
     object::{
@@ -34,7 +35,7 @@ use crate::{
     symbol::JsSymbol,
     value::JsValue,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_macros::js_str;
 use tap::{Conv, Pipe};
 
@@ -43,22 +44,22 @@ pub(crate) mod for_in_iterator;
 mod tests;
 
 /// An ordinary Javascript `Object`.
-#[derive(Debug, Default, Clone, Copy, Trace, Finalize, JsData)]
-#[boa_gc(empty_trace)]
+#[derive(Debug, Default, Clone, Copy, Trace, JsData)]
+#[boa_heap(empty)]
 pub struct OrdinaryObject;
 
 impl IntrinsicObject for OrdinaryObject {
-    fn init(realm: &Realm) {
-        let legacy_proto_getter = BuiltInBuilder::callable(realm, Self::legacy_proto_getter)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let legacy_proto_getter = BuiltInBuilder::callable(realm, heap, Self::legacy_proto_getter)
             .name(js_string!("get __proto__"))
             .build();
 
-        let legacy_setter_proto = BuiltInBuilder::callable(realm, Self::legacy_proto_setter)
+        let legacy_setter_proto = BuiltInBuilder::callable(realm, heap, Self::legacy_proto_setter)
             .name(js_string!("set __proto__"))
             .length(1)
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .inherits(None)
             .accessor(
                 js_string!("__proto__"),
@@ -171,10 +172,11 @@ impl BuiltInConstructor for OrdinaryObject {
             //     a. Return ? OrdinaryCreateFromConstructor(NewTarget, "%Object.prototype%").
             let prototype =
                 get_prototype_from_constructor(new_target, StandardConstructors::object, context)?;
-            let object = JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            let object = JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 prototype,
                 OrdinaryObject,
+                &mut context.heap,
             );
             return Ok(object.into());
         }
@@ -183,7 +185,8 @@ impl BuiltInConstructor for OrdinaryObject {
 
         // 2. If value is undefined or null, return OrdinaryObjectCreate(%Object.prototype%).
         if value.is_null_or_undefined() {
-            Ok(JsObject::with_object_proto(context.intrinsics()).into())
+            let proto = context.intrinsics().constructors().object().prototype();
+            Ok(JsObject::with_object_proto_in(proto, &mut context.heap).into())
         } else {
             // 3. Return ! ToObject(value).
             value.to_object(context).map(JsValue::from)
@@ -456,10 +459,11 @@ impl OrdinaryObject {
 
         let obj = match prototype.variant() {
             JsVariant::Object(_) | JsVariant::Null => {
-                JsObject::from_proto_and_data_with_shared_shape(
-                    context.root_shape(),
+                JsObject::from_proto_and_data_with_shared_shape_in(
+                    &context.root_shape,
                     prototype.as_object(),
                     OrdinaryObject,
+                    &mut context.heap,
                 )
                 .upcast()
             }
@@ -532,7 +536,8 @@ impl OrdinaryObject {
             obj.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
 
         // 3. Let descriptors be OrdinaryObjectCreate(%Object.prototype%).
-        let descriptors = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let descriptors = JsObject::with_object_proto_in(proto, &mut context.heap);
 
         // 4. For each element key of ownKeys, do
         for key in own_keys {
@@ -573,7 +578,8 @@ impl OrdinaryObject {
 
         // 2. Let obj be ! OrdinaryObjectCreate(%Object.prototype%).
         // 3. Assert: obj is an extensible ordinary object with no own properties.
-        let obj = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let obj = JsObject::with_object_proto_in(proto, &mut context.heap);
 
         // 4. If Desc has a [[Value]] field, then
         if let Some(value) = desc.value() {
@@ -1308,14 +1314,15 @@ impl OrdinaryObject {
 
         // 2. Let obj be ! OrdinaryObjectCreate(%Object.prototype%).
         // 3. Assert: obj is an extensible ordinary object with no own properties.
-        let obj = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let obj = JsObject::with_object_proto_in(proto, &mut context.heap);
 
         // 4. Let closure be a new Abstract Closure with parameters (key, value) that captures
         // obj and performs the following steps when called:
         let closure = FunctionObjectBuilder::new(
-            context.realm(),
+            context.vm.realm(),
             NativeFunction::from_copy_closure_with_captures(
-                |_, args, obj, context| {
+                |_, args, obj: &HeapObj, context| {
                     let key = args.get_or_undefined(0);
                     let value = args.get_or_undefined(1);
 
@@ -1323,17 +1330,21 @@ impl OrdinaryObject {
                     let property_key = key.to_property_key(context)?;
 
                     // b. Perform ! CreateDataPropertyOrThrow(obj, propertyKey, value).
-                    obj.create_data_property_or_throw(property_key, value.clone(), context)?;
+                    obj.to_js_object().create_data_property_or_throw(
+                        property_key,
+                        value.clone(),
+                        context,
+                    )?;
 
                     // c. Return undefined.
                     Ok(JsValue::undefined())
                 },
-                obj.clone(),
+                HeapObj::from_js_object(obj.clone()),
             ),
         );
 
         // 5. Let adder be ! CreateBuiltinFunction(closure, 2, "", « »).
-        let adder = closure.length(2).name("").build();
+        let adder = closure.length(2).name("").build_in(&mut context.heap);
 
         // 6. Return ? AddEntriesFromIterable(obj, iterable, adder).
         map::add_entries_from_iterable(&obj, iterable, &adder, context)
@@ -1422,7 +1433,7 @@ impl OrdinaryObject {
         }
 
         // 2. Let obj be OrdinaryObjectCreate(null).
-        let obj = JsObject::with_null_proto();
+        let obj = JsObject::with_null_proto_in(&mut context.heap);
 
         // 3. For each Record { [[Key]], [[Elements]] } g of groups, do
         for (key, elements) in groups {

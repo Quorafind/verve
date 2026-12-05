@@ -1,0 +1,17 @@
+error: heap-traced types must not hold rooted handles (`Global`); use `Member<T>`, `HeapValue`, or `WeakMember<T>` instead
+  --> tests/ui/trace_reject_nested_global.rs:18:24
+   |
+18 |     opt_global: Option<Global<Node>>,
+   |                        ^^^^^^
+
+error: heap-traced types must not hold rooted handles (`JsObject`); use `Member<T>`, `HeapValue`, or `WeakMember<T>` instead
+  --> tests/ui/trace_reject_nested_global.rs:19:18
+   |
+19 |     vec_obj: Vec<JsObject>,
+   |                  ^^^^^^^^
+
+error: heap-traced types must not hold rooted handles (`GlobalValue`); use `Member<T>`, `HeapValue`, or `WeakMember<T>` instead
+  --> tests/ui/trace_reject_nested_global.rs:21:25
+   |
+21 |     ignored_global_val: GlobalValue,
+   |                         ^^^^^^^^^^^

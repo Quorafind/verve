@@ -243,11 +243,12 @@ fn uint8(context: &mut Context, bytes: Vec<u8>) -> JsResult<JsValue> {
 /// The object a constructor makes: on `new_target`'s prototype, so `TextDecoder.prototype.decode`
 /// is the method an instance has, and a subclass's methods are found.
 fn instance_of(new_target: &JsValue, context: &mut Context) -> JsResult<JsObject> {
-    let object = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let object = JsObject::with_object_proto_in(proto, context.heap_mut());
     if let Some(target) = new_target.as_object()
         && let Some(prototype) = target.get(js_string!("prototype"), context)?.as_object()
     {
-        object.set_prototype(Some(prototype));
+        object.set_prototype_in(Some(prototype), context.heap_mut());
     }
     Ok(object)
 }
@@ -296,7 +297,8 @@ fn encoder_methods(context: &mut Context, prototype: &JsObject) -> JsResult<()> 
             }
             read += c.len_utf16();
         }
-        let out = JsObject::with_object_proto(cx.intrinsics());
+        let proto = cx.intrinsics().constructors().object().prototype();
+        let out = JsObject::with_object_proto_in(proto, cx.heap_mut());
         out.set(js_string!("read"), read, false, cx)?;
         out.set(js_string!("written"), written, false, cx)?;
         Ok(out.into())
@@ -311,7 +313,8 @@ fn with_prototype(
     constructor: &JsObject,
     methods: fn(&mut Context, &JsObject) -> JsResult<()>,
 ) -> JsResult<()> {
-    let prototype = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let prototype = JsObject::with_object_proto_in(proto, context.heap_mut());
     methods(context, &prototype)?;
     prototype.define_property_or_throw(
         js_string!("constructor"),

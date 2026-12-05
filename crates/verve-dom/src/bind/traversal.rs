@@ -8,7 +8,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, js_string};
+use boa_engine::heap::HeapVal;
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
+use boa_heap::Trace;
 use verve::native::{self, arg, type_error};
 
 use super::node::{read_dom, wrap};
@@ -25,24 +27,24 @@ const FILTER_SKIP: u16 = 3;
 #[derive(Trace, JsData)]
 struct Walk {
     /// The root's object, held so that the tree under it stays.
-    root: JsValue,
-    filter: JsValue,
+    root: HeapVal,
+    filter: HeapVal,
     /// A walker's current node's object; an iterator keeps its place in the arena instead.
-    current: JsValue,
-    #[unsafe_ignore_trace]
+    current: HeapVal,
+    #[boa_heap(ignore)]
     root_id: NodeId,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     what: u32,
     /// Set while the filter runs: walking again from inside it is an error.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     active: bool,
     /// An iterator's slot in the arena's table, and where it gives it back.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     slot: Option<(u32, Arc<Mutex<Vec<u32>>>)>,
 }
 
-impl Finalize for Walk {
-    fn finalize(&self) {
+impl Drop for Walk {
+    fn drop(&mut self) {
         if let Some((slot, queue)) = &self.slot
             && let Ok(mut queue) = queue.lock()
         {
@@ -133,13 +135,13 @@ pub fn create(args: &[JsValue], context: &mut Context, walker: bool) -> JsResult
         (slot, state.dom.iterator_queue())
     });
     let walk = Walk {
-        current: if walker {
+        current: HeapVal::from_js_value(if walker {
             root.clone()
         } else {
             JsValue::undefined()
-        },
-        root,
-        filter,
+        }),
+        root: HeapVal::from_js_value(root),
+        filter: HeapVal::from_js_value(filter),
         root_id,
         what,
         active: false,
@@ -147,7 +149,7 @@ pub fn create(args: &[JsValue], context: &mut Context, walker: bool) -> JsResult
     };
     let class = if walker { "TreeWalker" } else { "NodeIterator" };
     let prototype = class_prototype(context, class);
-    Ok(JsObject::from_proto_and_data(prototype, walk).into())
+    Ok(JsObject::from_proto_and_data_in(prototype, walk, context.heap_mut()).into())
 }
 
 fn object_of(this: &JsValue) -> JsResult<JsObject> {
@@ -192,7 +194,7 @@ fn filter(object: &JsObject, context: &mut Context, id: NodeId) -> JsResult<u16>
         let walk = object
             .downcast_ref::<Walk>()
             .ok_or_else(|| type_error("Illegal invocation"))?;
-        (walk.what, walk.filter.clone(), walk.active)
+        (walk.what, walk.filter.to_js_value(), walk.active)
     };
     if active {
         return Err(dom_error(
@@ -241,7 +243,7 @@ const ITERATOR_METHODS: &[Method] = &[
 const ITERATOR_ACCESSORS: &[Accessor] = &[
     (
         "root",
-        Some(|this, _, _| read(this, |w| w.root.clone())),
+        Some(|this, _, _| read(this, |w| w.root.to_js_value())),
         None,
     ),
     (
@@ -264,7 +266,7 @@ const ITERATOR_ACCESSORS: &[Accessor] = &[
     ),
     (
         "filter",
-        Some(|this, _, _| read(this, |w| w.filter.clone())),
+        Some(|this, _, _| read(this, |w| w.filter.to_js_value())),
         None,
     ),
 ];
@@ -367,7 +369,7 @@ const WALKER_METHODS: &[Method] = &[
 const WALKER_ACCESSORS: &[Accessor] = &[
     (
         "root",
-        Some(|this, _, _| read(this, |w| w.root.clone())),
+        Some(|this, _, _| read(this, |w| w.root.to_js_value())),
         None,
     ),
     (
@@ -377,12 +379,12 @@ const WALKER_ACCESSORS: &[Accessor] = &[
     ),
     (
         "filter",
-        Some(|this, _, _| read(this, |w| w.filter.clone())),
+        Some(|this, _, _| read(this, |w| w.filter.to_js_value())),
         None,
     ),
     (
         "currentNode",
-        Some(|this, _, _| read(this, |w| w.current.clone())),
+        Some(|this, _, _| read(this, |w| w.current.to_js_value())),
         Some(|this, args, _| {
             let node = arg(args, 0);
             node_of(&node).map_err(|_| {
@@ -390,7 +392,9 @@ const WALKER_ACCESSORS: &[Accessor] = &[
                     "Failed to set the 'currentNode' property on 'TreeWalker': The provided value is not of type 'Node'.",
                 )
             })?;
-            write(&object_of(this)?, |w| w.current = node);
+            write(&object_of(this)?, |w| {
+                w.current = HeapVal::from_js_value(node)
+            });
             Ok(JsValue::undefined())
         }),
     ),
@@ -403,13 +407,13 @@ fn current_of(object: &JsObject) -> JsResult<(NodeId, NodeId)> {
     if walk.slot.is_some() {
         return Err(type_error("Illegal invocation: not a TreeWalker"));
     }
-    Ok((node_of(&walk.current)?, walk.root_id))
+    Ok((node_of(&walk.current.to_js_value())?, walk.root_id))
 }
 
 /// Makes `id` the walker's current node and answers it.
 fn land(object: &JsObject, context: &mut Context, id: NodeId) -> JsResult<JsValue> {
     let node = wrap(context, id);
-    write(object, |w| w.current = node.clone());
+    write(object, |w| w.current = HeapVal::from_js_value(node.clone()));
     Ok(node)
 }
 

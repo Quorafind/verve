@@ -42,11 +42,12 @@ use std::{
 use crate::{
     JsBigInt, JsStr, JsString, SourceText, SpannedSourceText,
     builtins::function::{ThisMode, arguments::MappedArguments},
+    heap::HeapBox,
     js_string,
     vm::{
-        CallFrame, CodeBlock, CodeBlockFlags, Constant, GeneratorResumeKind, GlobalFunctionBinding,
-        Handler, InlineCache,
-        opcode::{Address, BindingOpcode, BytecodeEmitter, RegisterOperand},
+        ArrayLiteralSite, CallFrame, CodeBlock, CodeBlockFlags, Constant, GeneratorResumeKind,
+        GlobalFunctionBinding, Handler, ObjectLiteralSite,
+        opcode::{Address, BindingOpcode, BytecodeEmitter, IndexOperand, RegisterOperand},
         source_info::{SourceInfo, SourceMap, SourceMapBuilder, SourcePath},
     },
 };
@@ -76,7 +77,6 @@ use boa_ast::{
     property::MethodDefinitionKind,
     scope::{BindingLocator, BindingLocatorError, FunctionScopes, IdentifierReference, Scope},
 };
-use boa_gc::Gc;
 use boa_interner::{Interner, Sym};
 use boa_macros::js_str;
 use boa_string::StaticJsStrings;
@@ -563,7 +563,11 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) current_open_environments_count: u32,
     code_block_flags: CodeBlockFlags,
     handlers: ThinVec<Handler>,
-    pub(crate) ic: Vec<InlineCache>,
+    pub(crate) ic: Vec<JsString>,
+    pub(crate) expected_properties: u16,
+    pub(crate) object_literals: Vec<ObjectLiteralSite>,
+    pub(crate) array_literals: Vec<ArrayLiteralSite>,
+    pub(crate) feedback: crate::vm::feedback::FeedbackMetadataBuilder,
     literals_map: FxHashMap<Literal, u32>,
     names_map: FxHashMap<Sym, u32>,
     bindings_map: FxHashMap<BindingLocator, u32>,
@@ -587,6 +591,7 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) emitted_mapped_arguments_object_opcode: bool,
 
     pub(crate) interner: &'ctx mut Interner,
+    pub(crate) heap: &'ctx mut boa_heap::Heap,
     spanned_source_text: SpannedSourceText,
 
     pub(crate) global_lexs: Vec<u32>,
@@ -643,6 +648,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         is_async: bool,
         is_generator: bool,
         interner: &'ctx mut Interner,
+        heap: &'ctx mut boa_heap::Heap,
         in_with: bool,
         spanned_source_text: SpannedSourceText,
         source_path: SourcePath,
@@ -703,6 +709,10 @@ impl<'ctx> ByteCompiler<'ctx> {
             code_block_flags,
             handlers: ThinVec::default(),
             ic: Vec::default(),
+            expected_properties: 0,
+            object_literals: Vec::default(),
+            array_literals: Vec::default(),
+            feedback: crate::vm::feedback::FeedbackMetadataBuilder::default(),
 
             literals_map: FxHashMap::default(),
             names_map: FxHashMap::default(),
@@ -714,6 +724,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             variable_scope,
             lexical_scope,
             interner,
+            heap,
             spanned_source_text,
             source_path,
 
@@ -855,7 +866,7 @@ impl<'ctx> ByteCompiler<'ctx> {
 
     #[inline]
     #[must_use]
-    pub(crate) fn push_function_to_constants(&mut self, function: Gc<CodeBlock>) -> u32 {
+    pub(crate) fn push_function_to_constants(&mut self, function: HeapBox<CodeBlock>) -> u32 {
         let index = self.constants.len() as u32;
         self.constants.push(Constant::Function(function));
         index
@@ -926,9 +937,18 @@ impl<'ctx> ByteCompiler<'ctx> {
             .pop_source_position(start_pc.as_u32());
     }
 
+    #[inline]
+    pub(crate) fn alloc_feedback_slot(
+        &mut self,
+        kind: boa_jit_abi::FeedbackSlotKind,
+    ) -> IndexOperand {
+        self.feedback.alloc_slot(kind).into()
+    }
+
     pub(crate) fn emit_get_function(&mut self, dst: &Register, index: u32) {
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Closure);
         self.bytecode
-            .emit_get_function(dst.variable(), index.into());
+            .emit_get_function(dst.variable(), index.into(), slot);
     }
 
     fn pop_into_register(&mut self, dst: &Register) {
@@ -953,11 +973,13 @@ impl<'ctx> ByteCompiler<'ctx> {
                 BindingAccessOpcode::GetName => {
                     let ic_index = self.ic.len() as u32;
                     let name = self.bindings[*index as usize].name().clone();
-                    self.ic.push(InlineCache::new(name));
+                    self.ic.push(name);
+                    let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
                     self.bytecode.emit_get_name_global(
                         value.variable(),
                         (*index).into(),
                         ic_index.into(),
+                        slot,
                     );
                 }
                 BindingAccessOpcode::GetLocator => self.bytecode.emit_get_locator((*index).into()),
@@ -1055,7 +1077,8 @@ impl<'ctx> ByteCompiler<'ctx> {
         let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
             unreachable!("there should be a string at index")
         };
-        self.ic.push(InlineCache::new(name.clone()));
+        self.ic.push(name.clone());
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
 
         if let Some(receiver) = receiver {
             self.bytecode.emit_get_property_by_name_with_this(
@@ -1063,18 +1086,21 @@ impl<'ctx> ByteCompiler<'ctx> {
                 receiver.variable(),
                 value.variable(),
                 ic_index.into(),
+                slot,
             );
         } else if name == &StaticJsStrings::LENGTH {
             self.bytecode.emit_get_length_property(
                 dst.variable(),
                 value.variable(),
                 ic_index.into(),
+                slot,
             );
         } else {
             self.bytecode.emit_get_property_by_name(
                 dst.variable(),
                 value.variable(),
                 ic_index.into(),
+                slot,
             );
         }
     }
@@ -1092,7 +1118,8 @@ impl<'ctx> ByteCompiler<'ctx> {
         let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
             unreachable!("there should be a string at index")
         };
-        self.ic.push(InlineCache::new(name.clone()));
+        self.ic.push(name.clone());
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
 
         if let Some(receiver) = receiver {
             self.bytecode.emit_set_property_by_name_with_this(
@@ -1100,14 +1127,67 @@ impl<'ctx> ByteCompiler<'ctx> {
                 receiver.variable(),
                 object.variable(),
                 ic_index.into(),
+                slot,
             );
         } else {
             self.bytecode.emit_set_property_by_name(
                 value.variable(),
                 object.variable(),
                 ic_index.into(),
+                slot,
             );
         }
+    }
+
+    pub(crate) fn emit_get_property_by_value(
+        &mut self,
+        dst: &Register,
+        key: &Register,
+        receiver: &Register,
+        object: &Register,
+    ) {
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
+        self.bytecode.emit_get_property_by_value(
+            dst.variable(),
+            key.variable(),
+            receiver.variable(),
+            object.variable(),
+            slot,
+        );
+    }
+
+    pub(crate) fn emit_get_property_by_value_push(
+        &mut self,
+        dst: &Register,
+        key: &Register,
+        receiver: &Register,
+        object: &Register,
+    ) {
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
+        self.bytecode.emit_get_property_by_value_push(
+            dst.variable(),
+            key.variable(),
+            receiver.variable(),
+            object.variable(),
+            slot,
+        );
+    }
+
+    pub(crate) fn emit_set_property_by_value(
+        &mut self,
+        value: &Register,
+        key: &Register,
+        receiver: &Register,
+        object: &Register,
+    ) {
+        let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Ic);
+        self.bytecode.emit_set_property_by_value(
+            value.variable(),
+            key.variable(),
+            receiver.variable(),
+            object.variable(),
+            slot,
+        );
     }
 
     fn emit_type_error(&mut self, message: &str) {
@@ -1367,8 +1447,13 @@ impl<'ctx> ByteCompiler<'ctx> {
     ) -> Option<Label> {
         use crate::vm::opcode::BytecodeEmitter;
 
-        let emit_fn: fn(&mut BytecodeEmitter, Address, RegisterOperand, RegisterOperand) = match op
-        {
+        let emit_fn: fn(
+            &mut BytecodeEmitter,
+            Address,
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+        ) = match op {
             RelationalOp::LessThan => BytecodeEmitter::emit_jump_if_not_less_than,
             RelationalOp::LessThanOrEqual => BytecodeEmitter::emit_jump_if_not_less_than_or_equal,
             RelationalOp::GreaterThan => BytecodeEmitter::emit_jump_if_not_greater_than,
@@ -1382,22 +1467,26 @@ impl<'ctx> ByteCompiler<'ctx> {
             Some(h) if h.is_rhs => {
                 let rhs = h.register.variable();
                 self.compile_expr_operand(binary.lhs(), |compiler, lhs| {
+                    let slot = compiler.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
                     label_index = compiler.next_opcode_location();
-                    emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs);
+                    emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs, slot);
                 });
             }
             Some(h) => {
                 let lhs = h.register.variable();
                 self.compile_expr_operand(binary.rhs(), |compiler, rhs| {
+                    let slot = compiler.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
                     label_index = compiler.next_opcode_location();
-                    emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs);
+                    emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs, slot);
                 });
             }
             None => {
                 self.compile_expr_operand(binary.lhs(), |compiler, lhs| {
                     compiler.compile_expr_operand(binary.rhs(), |compiler, rhs| {
+                        let slot =
+                            compiler.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Compare);
                         label_index = compiler.next_opcode_location();
-                        emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs);
+                        emit_fn(&mut compiler.bytecode, Self::DUMMY_ADDRESS, lhs, rhs, slot);
                     });
                 });
             }
@@ -1462,6 +1551,10 @@ impl<'ctx> ByteCompiler<'ctx> {
     #[track_caller]
     pub(crate) fn patch_jump_with_target(&mut self, label: Label, target: Address) {
         self.bytecode.patch_jump(label.index, target);
+    }
+
+    pub(crate) fn patch_jump_as_loop(&mut self, label: Label, target: Address) {
+        self.bytecode.patch_jump_as_loop(label.index, target);
     }
 
     fn patch_jump(&mut self, label: Label) {
@@ -1536,12 +1629,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                         PropertyAccessField::Expr(expr) => {
                             let key = compiler.register_allocator.alloc();
                             compiler.compile_expr(expr, &key);
-                            compiler.bytecode.emit_get_property_by_value(
-                                dst.variable(),
-                                key.variable(),
-                                object.variable(),
-                                object.variable(),
-                            );
+                            compiler.emit_get_property_by_value(dst, &key, &object, &object);
                             compiler.register_allocator.dealloc(key);
                         }
                     }
@@ -1579,12 +1667,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                         PropertyAccessField::Expr(expr) => {
                             let key = compiler.register_allocator.alloc();
                             compiler.compile_expr(expr, &key);
-                            compiler.bytecode.emit_get_property_by_value(
-                                dst.variable(),
-                                key.variable(),
-                                receiver.variable(),
-                                value.variable(),
-                            );
+                            compiler.emit_get_property_by_value(dst, &key, &receiver, &value);
                             compiler.register_allocator.dealloc(key);
                         }
                     }
@@ -1651,12 +1734,7 @@ impl<'ctx> ByteCompiler<'ctx> {
 
                         let value = expr_fn(self);
 
-                        self.bytecode.emit_set_property_by_value(
-                            value.variable(),
-                            key.variable(),
-                            object.variable(),
-                            object.variable(),
-                        );
+                        self.emit_set_property_by_value(value, &key, &object, &object);
 
                         self.register_allocator.dealloc(object);
                         self.register_allocator.dealloc(key);
@@ -1701,12 +1779,7 @@ impl<'ctx> ByteCompiler<'ctx> {
 
                         let value = expr_fn(self);
 
-                        self.bytecode.emit_set_property_by_value(
-                            value.variable(),
-                            key.variable(),
-                            receiver.variable(),
-                            object.variable(),
-                        );
+                        self.emit_set_property_by_value(value, &key, &receiver, &object);
 
                         self.register_allocator.dealloc(key);
                         self.register_allocator.dealloc(receiver);
@@ -1918,12 +1991,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                     PropertyAccessField::Expr(field) => {
                         let key = self.register_allocator.alloc();
                         self.compile_expr(field, &key);
-                        self.bytecode.emit_get_property_by_value(
-                            dst.variable(),
-                            key.variable(),
-                            this.variable(),
-                            this.variable(),
-                        );
+                        self.emit_get_property_by_value(dst, &key, this, this);
                         self.register_allocator.dealloc(key);
                     }
                 }
@@ -1946,12 +2014,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                     PropertyAccessField::Expr(expr) => {
                         let key = self.register_allocator.alloc();
                         self.compile_expr(expr, &key);
-                        self.bytecode.emit_get_property_by_value(
-                            dst.variable(),
-                            key.variable(),
-                            this.variable(),
-                            object.variable(),
-                        );
+                        self.emit_get_property_by_value(dst, &key, this, &object);
                         self.register_allocator.dealloc(key);
                     }
                 }
@@ -2160,12 +2223,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                     PropertyAccessField::Expr(expr) => {
                         let key = compiler.register_allocator.alloc();
                         compiler.compile_expr(expr, &key);
-                        compiler.bytecode.emit_get_property_by_value(
-                            value.variable(),
-                            key.variable(),
-                            value.variable(),
-                            value.variable(),
-                        );
+                        compiler.emit_get_property_by_value(value, &key, value, value);
                         compiler.register_allocator.dealloc(key);
                     }
                 }
@@ -2183,13 +2241,13 @@ impl<'ctx> ByteCompiler<'ctx> {
                 );
             }
             OptionalOperationKind::Call { args } => {
-                self.push_from_register(this);
-                self.push_from_register(value);
-
                 let args = &**args;
                 let contains_spread = args.iter().any(|arg| matches!(arg, Expression::Spread(_)));
 
                 if contains_spread {
+                    self.push_from_register(this);
+                    self.push_from_register(value);
+
                     let array = self.register_allocator.alloc();
                     let array_op = array.variable();
 
@@ -2213,14 +2271,25 @@ impl<'ctx> ByteCompiler<'ctx> {
                     self.register_allocator.dealloc(array);
 
                     self.bytecode.emit_call_spread();
+                    self.pop_into_register(value);
                 } else {
-                    for arg in args {
-                        self.compile_expr_to_stack(arg);
+                    let arg_regs = self.register_allocator.alloc_range(args.len());
+                    for (i, arg) in args.iter().enumerate() {
+                        let reg = arg_regs.reg(i as u32);
+                        self.compile_expr(arg, &reg);
                     }
-                    self.bytecode.emit_call((args.len() as u32).into());
+                    let slot = self.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Call);
+                    self.bytecode.emit_call_reg(
+                        value.variable(),
+                        this.variable(),
+                        value.variable(),
+                        arg_regs.start_operand(),
+                        (args.len() as u32).into(),
+                        slot,
+                    );
+                    self.register_allocator.dealloc_range(arg_regs);
                 }
 
-                self.pop_into_register(value);
                 self.bytecode.emit_store_undefined(this.variable());
             }
         }
@@ -2544,6 +2613,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 scopes,
                 function.contains_direct_eval,
                 self.interner,
+                self.heap,
             );
 
         self.push_function_to_constants(code)
@@ -2626,6 +2696,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 scopes,
                 function.contains_direct_eval,
                 self.interner,
+                self.heap,
             );
 
         let index = self.push_function_to_constants(code);
@@ -2677,6 +2748,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 scopes,
                 function.contains_direct_eval,
                 self.interner,
+                self.heap,
             );
 
         let index = self.push_function_to_constants(code);
@@ -2697,6 +2769,31 @@ impl<'ctx> ByteCompiler<'ctx> {
             Callable::Call(call) => (call, CallKind::Call),
             Callable::New(new) => (new.call(), CallKind::New),
         };
+
+        let contains_spread = call
+            .args()
+            .iter()
+            .any(|arg| matches!(arg, Expression::Spread(_)));
+        let is_direct_eval = kind == CallKind::Call
+            && matches!(call.function().flatten(), Expression::Identifier(ident) if ident.sym() == Sym::EVAL);
+        if !contains_spread && !is_direct_eval {
+            match dst {
+                CallResultDest::Register(_) | CallResultDest::Discard => {
+                    self.compile_call_reg(call, kind == CallKind::New, dst);
+                }
+                CallResultDest::Stack => {
+                    let tmp = self.register_allocator.alloc();
+                    self.compile_call_reg(
+                        call,
+                        kind == CallKind::New,
+                        CallResultDest::Register(&tmp),
+                    );
+                    self.push_from_register(&tmp);
+                    self.register_allocator.dealloc(tmp);
+                }
+            }
+            return;
+        }
 
         match call.function().flatten() {
             Expression::PropertyAccess(access) if kind == CallKind::Call => {
@@ -2823,6 +2920,87 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
     }
 
+    /// Compiles a non-spread, non-direct-eval `Call` or `New` directly into value-stack-free
+    /// `CallReg` / `ConstructReg` using contiguous temporary argument registers.
+    fn compile_call_reg(&mut self, call: &Call, is_new: bool, dst: CallResultDest<'_>) {
+        let dst_op = match dst {
+            CallResultDest::Register(reg) => reg.variable(),
+            CallResultDest::Discard => CallFrame::DISCARD_RET.into(),
+            CallResultDest::Stack => unreachable!("compile_call_reg only handles Register/Discard"),
+        };
+        let (this_reg, func_reg) = match call.function().flatten() {
+            Expression::PropertyAccess(access) if !is_new => {
+                let this = self.register_allocator.alloc();
+                let func = self.register_allocator.alloc();
+                self.compile_access_preserve_this(access, &this, &func);
+                (Some(this), func)
+            }
+            Expression::Optional(opt) if !is_new => {
+                let this = self.register_allocator.alloc();
+                let func = self.register_allocator.alloc();
+                self.compile_optional_preserve_this(opt, &this, &func);
+                (Some(this), func)
+            }
+            Expression::Identifier(ident) if !is_new && self.in_with => {
+                let name = self.resolve_identifier_expect(*ident);
+                let binding = self.lexical_scope.get_identifier_reference(name);
+                let index = match self.get_binding(&binding) {
+                    BindingKind::Global(index) | BindingKind::Stack(index) => index,
+                    BindingKind::Local(_) => unreachable!("with binding cannot be local"),
+                };
+                let this = self.register_allocator.alloc();
+                self.bytecode
+                    .emit_this_for_object_environment_name(this.variable(), index.into());
+                let func = self.register_allocator.alloc();
+                self.compile_expr(call.function().flatten(), &func);
+                (Some(this), func)
+            }
+            expr => {
+                let func = self.register_allocator.alloc();
+                self.compile_expr(expr, &func);
+                (None, func)
+            }
+        };
+
+        let mut compiler = self.position_guard(call);
+        let args = call.args();
+        let arg_regs = compiler.register_allocator.alloc_range(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let reg = arg_regs.reg(i as u32);
+            compiler.compile_expr(arg, &reg);
+        }
+
+        let slot = compiler.alloc_feedback_slot(boa_jit_abi::FeedbackSlotKind::Call);
+        if is_new {
+            compiler.bytecode.emit_construct_reg(
+                dst_op,
+                func_reg.variable(),
+                arg_regs.start_operand(),
+                (args.len() as u32).into(),
+                slot,
+            );
+        } else {
+            let this_op = this_reg.as_ref().map_or_else(
+                || CallFrame::undefined_register().variable(),
+                Register::variable,
+            );
+            compiler.bytecode.emit_call_reg(
+                dst_op,
+                this_op,
+                func_reg.variable(),
+                arg_regs.start_operand(),
+                (args.len() as u32).into(),
+                slot,
+            );
+        }
+
+        compiler.register_allocator.dealloc_range(arg_regs);
+        compiler.register_allocator.dealloc(func_reg);
+        if let Some(this) = this_reg {
+            compiler.register_allocator.dealloc(this);
+        }
+    }
+
     /// Finish compiling code with the [`ByteCompiler`] and return the generated [`CodeBlock`].
     #[inline]
     #[must_use]
@@ -2850,7 +3028,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 if let Constant::Function(code) = constant
                     && code.is_lazy()
                 {
-                    *code = CodeBlock::compiled_eagerly(code, self.interner);
+                    *code = CodeBlock::compiled_eagerly(code, self.interner, self.heap);
                 }
             }
         }
@@ -2869,6 +3047,9 @@ impl<'ctx> ByteCompiler<'ctx> {
             handlers: self.handlers,
             flags: Cell::new(self.code_block_flags),
             ic: self.ic.into_boxed_slice(),
+            expected_properties: self.expected_properties,
+            object_literals: self.object_literals.into_boxed_slice(),
+            array_literals: self.array_literals.into_boxed_slice(),
             source_info: SourceInfo::new(
                 SourceMap::new(source_map_entries, self.source_path),
                 self.function_name,
@@ -2880,9 +3061,9 @@ impl<'ctx> ByteCompiler<'ctx> {
             debug_id: CodeBlock::get_next_codeblock_id(),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
-            #[cfg(feature = "jit")]
-            jit: crate::vm::jit::JitSlot::default(),
             lazy: None,
+            sfi: crate::heap::HeapOptCell::none(),
+            feedback_metadata: self.feedback.build(),
         }
     }
 

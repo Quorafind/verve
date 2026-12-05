@@ -11,11 +11,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use boa_engine::heap::HeapObj;
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue, Trace,
+    Context, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue,
     object::builtins::JsProxyBuilder,
     property::{PropertyDescriptor, PropertyKey},
 };
+use boa_heap::Trace;
 use verve::native::arg;
 
 use super::node::{read_dom, wrap};
@@ -35,13 +37,13 @@ enum Named {
 }
 
 /// The hidden target of the names' `Proxy`: what it found, and `Reflect.get` as it was.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct WindowNames {
-    reflect_get: JsObject,
+    reflect_get: HeapObj,
     /// The document of the window whose names these are: the window's own, or a frame's.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     document: NodeId,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     found: RefCell<Found>,
 }
 
@@ -63,11 +65,11 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         .and_then(|get| get.as_object())
         .ok_or_else(|| boa_engine::JsNativeError::typ().with_message("no Reflect.get"))?;
     let names = WindowNames {
-        reflect_get,
+        reflect_get: HeapObj::from(reflect_get),
         document: super::frames::window_document(context),
         found: RefCell::default(),
     };
-    let target = JsObject::from_proto_and_data(parent, names);
+    let target = JsObject::from_proto_and_data_in(parent, names, context.heap_mut());
     target.define_property_or_throw(
         JsSymbol::to_string_tag(),
         PropertyDescriptor::builder()
@@ -81,7 +83,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         .get(trap_get)
         .has(trap_has)
         .build(context)?;
-    window.set_prototype(Some(proxy.into()));
+    window.set_prototype_in(Some(proxy.into()), context.heap_mut());
     Ok(())
 }
 
@@ -104,7 +106,7 @@ fn trap_get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
     }
     let reflect_get = target
         .downcast_ref::<WindowNames>()
-        .map(|names| names.reflect_get.clone())
+        .map(|names| names.reflect_get.to_js_object())
         .ok_or_else(|| boa_engine::JsNativeError::typ().with_message("no names"))?;
     reflect_get.call(
         &JsValue::undefined(),

@@ -8,7 +8,7 @@ use boa_engine::{
     Context, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
     native_function::NativeFunctionPointer, property::PropertyDescriptor,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding};
 
 use crate::native::{arg, function, text_of, type_error};
@@ -111,8 +111,8 @@ impl TextDecoding {
 }
 
 /// A `TextDecoder`'s state, or a `TextDecoderStream`'s.
-#[derive(Trace, Finalize, JsData)]
-pub(crate) struct DecoderState(#[unsafe_ignore_trace] pub(crate) RefCell<TextDecoding>);
+#[derive(Trace, JsData)]
+pub(crate) struct DecoderState(#[boa_heap(ignore)] pub(crate) RefCell<TextDecoding>);
 
 /// The decoder `label` and `options` (`fatal`, `ignoreBOM`) describe, for `class`'s
 /// constructor: a `RangeError` when the label names no encoding a decoder has.
@@ -161,7 +161,8 @@ pub(super) fn construct_decoder(
     };
     let prototype =
         prototype.unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
-    Ok(JsObject::from_proto_and_data(prototype, DecoderState(RefCell::new(decoding))).into())
+    let state = DecoderState(RefCell::new(decoding));
+    Ok(JsObject::from_proto_and_data_in(prototype, state, context.heap_mut()).into())
 }
 
 /// Runs `f` on the decoder `this` is, or answers a `TypeError` naming `what`.

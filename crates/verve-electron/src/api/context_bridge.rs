@@ -9,15 +9,17 @@ use std::collections::HashMap;
 
 use boa_engine::builtins::error::Error as ErrorData;
 use boa_engine::builtins::object::OrdinaryObject;
+use boa_engine::heap::HeapObj;
 use boa_engine::object::builtins::{
     JsArray, JsFunction, JsPromise, JsProxy, JsTypedArray, JsWeakMap, JsWeakSet,
 };
 use boa_engine::object::{FunctionObjectBuilder, IntegrityLevel};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::{
-    Context, Finalize, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Source, Trace, js_string,
+    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Source,
+    js_string,
 };
+use boa_heap::Trace;
 use verve::clone::Cloned;
 use verve::native::{self, arg};
 use verve::{MAIN_WORLD, WorldId, current_world, in_realm, in_world, world_realm};
@@ -163,12 +165,12 @@ fn proxies(context: &mut Context) -> JsWeakMap {
 }
 
 /// What a bridged function calls: the function, and the worlds the call goes between.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Crossing {
-    original: JsObject,
-    #[unsafe_ignore_trace]
+    original: HeapObj,
+    #[boa_heap(ignore)]
     from: WorldId,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     to: WorldId,
 }
 
@@ -197,7 +199,6 @@ pub(crate) fn bridge_value(
         walk.value(value, cx)
     })
 }
-
 struct Walk {
     from: WorldId,
     to: WorldId,
@@ -289,7 +290,8 @@ impl Walk {
     /// An object, as a plain one of the world it goes to: its own enumerable properties, string
     /// and symbol keyed, getters read, the prototype left behind.
     fn plain(&mut self, source: &JsObject, context: &mut Context) -> JsResult<JsValue> {
-        let copy = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let copy = JsObject::with_object_proto_in(proto, context.heap_mut());
         self.seen.insert(source.clone(), copy.clone());
         for key in source.own_property_keys(context)? {
             if !self.read(context, |cx| is_enumerable(source, &key, cx))? {
@@ -426,12 +428,13 @@ fn proxy_function(
         }
         return proxy_function(&source, world, to, context);
     }
+    let realm = context.realm().clone();
     let proxy = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
             |_, args, crossing: &Crossing, context| call_across(crossing, args, context),
             Crossing {
-                original: original.clone(),
+                original: HeapObj::from_js_object(original.clone()),
                 from,
                 to,
             },
@@ -439,7 +442,7 @@ fn proxy_function(
     )
     .name(js_string!(""))
     .length(0)
-    .build();
+    .build_in(context.heap_mut());
     let record = JsArray::from_iter([original.clone().into(), JsValue::from(from)], context);
     proxies(context).set(&proxy, record.into(), context)?;
     Ok(proxy.into())
@@ -467,6 +470,7 @@ fn call_across(crossing: &Crossing, args: &[JsValue], context: &mut Context) -> 
     }
     let called = crossing
         .original
+        .to_js_object()
         .call(&JsValue::undefined(), &converted, context);
     match called {
         Ok(result) => bridge_value(&result, from, to, context).map_err(|error| {
@@ -503,15 +507,16 @@ fn proxy_promise(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let (promise, resolvers) = JsPromise::new_pending(context);
-    let settlers: (JsObject, JsObject) = (
-        resolvers.resolve.clone().into(),
-        resolvers.reject.clone().into(),
+    let settlers: (HeapObj, HeapObj) = (
+        HeapObj::from_js_object(resolvers.resolve.clone().into()),
+        HeapObj::from_js_object(resolvers.reject.clone().into()),
     );
     let settle = |resolve: bool, context: &mut Context| -> JsResult<JsFunction> {
+        let realm = context.realm().clone();
         let function = FunctionObjectBuilder::new(
-            context.realm(),
+            &realm,
             NativeFunction::from_copy_closure_with_captures(
-                move |_, args, (on_resolve, on_reject): &(JsObject, JsObject), context| {
+                move |_, args, (on_resolve, on_reject): &(HeapObj, HeapObj), context| {
                     let value = arg(args, 0);
                     let crossed = if resolve {
                         bridge_value(&value, from, to, context)
@@ -523,12 +528,14 @@ fn proxy_promise(
                         Ok(value) => (on_resolve, value),
                         Err(reason) => (on_reject, reason),
                     };
-                    settler.call(&JsValue::undefined(), &[outcome], context)
+                    settler
+                        .to_js_object()
+                        .call(&JsValue::undefined(), &[outcome], context)
                 },
                 settlers.clone(),
             ),
         )
-        .build();
+        .build_in(context.heap_mut());
         JsFunction::from_object(function.into()).ok_or_else(|| native::error("not a function"))
     };
     let (on_value, on_reason) = (settle(true, context)?, settle(false, context)?);
@@ -539,7 +546,7 @@ fn proxy_promise(
     // engine's own constructor.
     in_world(context, from, |cx| -> JsResult<()> {
         let (relay, resolvers) = JsPromise::new_pending(cx);
-        let plain = JsObject::with_null_proto();
+        let plain = JsObject::with_null_proto_in(cx.heap_mut());
         JsObject::from(relay.clone()).create_data_property_or_throw(
             js_string!("constructor"),
             plain,

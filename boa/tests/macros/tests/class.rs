@@ -1,23 +1,19 @@
 //! Test for the class proc-macro.
 #![allow(unused_crate_dependencies)]
 
-use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsString, JsValue, Source, Trace, boa_class, js_string,
-};
-
-#[derive(Clone, Trace, Finalize, JsData)]
+use boa_engine::{Context, JsData, JsObject, JsString, JsValue, Source, boa_class, js_string};
+use boa_heap::Trace;
+#[derive(Clone, Trace, JsData)]
 enum AnimalType {
     Cat,
     Dog,
     Other,
 }
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct Animal {
     ty: AnimalType,
     age: i32,
 }
-
 #[boa_class]
 impl Animal {
     #[boa(constructor)]
@@ -71,12 +67,10 @@ impl Animal {
         }
     }
 }
-
-#[derive(Clone, Default, Trace, Finalize, JsData)]
+#[derive(Clone, Default, Trace, JsData)]
 struct Pair {
     value: i32,
 }
-
 #[boa_class]
 impl Pair {
     #[boa(constructor)]
@@ -114,7 +108,6 @@ const ASSERT_DECL: &str = r"
       }
     }
 ";
-
 #[test]
 fn boa_class() {
     let mut context = Context::default();
@@ -150,7 +143,6 @@ fn boa_class() {
         ))
         .expect("Could not evaluate script");
 }
-
 #[test]
 fn boa_class_symbol_methods() {
     let mut context = Context::default();

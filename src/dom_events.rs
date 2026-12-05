@@ -11,7 +11,7 @@
 //! capturing listeners first, then the rest, as at the target in a page.
 //!
 //! A host with a document builds its tree on these classes rather than beside them: its nodes
-//! are targets made by [`host_target`], [`hooks::set_event_parent`] tells a dispatch what each one is
+//! are targets made by [`host_target_in`], [`hooks::set_event_parent`] tells a dispatch what each one is
 //! in — so an event is captured down that path, heard at its target and bubbles back up, as in a
 //! page — and [`install_window_target`] makes the global object the target at the top of it.
 //! The runtime's own targets — `AbortSignal`, `MessagePort`, `WebSocket` — are the same classes,
@@ -21,19 +21,21 @@
 
 use std::cell::Cell;
 
+use boa_engine::heap::{Heap, HeapBox, HeapObj, HeapRefCell, HeapVal};
 use boa_engine::{
-    Context, Finalize, JsData, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue,
-    NativeFunction, Trace, js_string,
+    Context, JsData, JsError, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction,
+    js_string,
     native_function::NativeFunctionPointer,
     object::FunctionObjectBuilder,
     property::{Attribute, PropertyDescriptor},
 };
-use boa_gc::{Gc, GcRefCell};
+use boa_heap::Trace;
 
 mod abort;
 mod hooks;
 mod host;
 mod host_event;
+mod invoke;
 mod window;
 mod worlds;
 
@@ -42,7 +44,9 @@ pub(crate) use host_event::{address_event, finish_event};
 use abort::{SIGNAL_ACCESSORS, SIGNAL_METHODS, SIGNAL_STATICS};
 pub(crate) use abort::{abort, iterate, new_signal};
 pub use hooks::{EventParent, EventScope, is_composed, set_event_parent, set_event_scope};
-pub use host::{hold, host_id, host_target, host_target_beside, keep, kept, legacy_host_target};
+pub use host::{
+    hold, host_id, host_target_beside_in, host_target_in, keep, kept, legacy_host_target_in,
+};
 pub use window::{install_window_target, set_window_proxies};
 pub use worlds::{Counterpart, set_world_counterpart};
 
@@ -52,10 +56,10 @@ use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, text_o
 
 /// One listener added to a target. Shared between the target's list and a dispatch going on,
 /// so one taken off mid-dispatch is not called after.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Listener {
     kind: String,
-    callback: JsValue,
+    callback: HeapVal,
     capture: bool,
     once: bool,
     passive: bool,
@@ -67,23 +71,23 @@ pub(crate) struct Listener {
 }
 
 /// What a target is, beyond its listeners.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) enum Kind {
     Plain,
     Signal {
         aborted: bool,
-        reason: JsValue,
+        reason: HeapVal,
         /// The listeners added with this signal: taken off their targets when it aborts.
-        removals: Vec<(JsObject, Gc<Listener>)>,
+        removals: Vec<(HeapObj, HeapBox<Listener>)>,
         /// The signals `AbortSignal.any` made from this one.
-        dependents: Vec<JsObject>,
+        dependents: Vec<HeapObj>,
     },
     Port {
-        other: Option<JsObject>,
+        other: Option<HeapObj>,
         started: bool,
         closed: bool,
         /// Messages that came before the port was started.
-        queue: Vec<(JsValue, JsValue)>,
+        queue: Vec<(HeapVal, HeapVal)>,
     },
     Channel {
         name: String,
@@ -100,28 +104,27 @@ pub(crate) enum Kind {
     /// script holds any part of stays whole.
     Host {
         id: u64,
-        held: Vec<JsObject>,
+        held: Vec<HeapObj>,
         /// The objects `[SameObject]` attributes answer, by attribute (see [`kept`]).
         kept: Vec<host::Kept>,
     },
 }
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct TargetData {
     /// The listeners, in the order they were added; the list a node's objects in other worlds
     /// share.
-    listeners: Gc<GcRefCell<Vec<Gc<Listener>>>>,
+    listeners: HeapBox<HeapRefCell<Vec<HeapBox<Listener>>>>,
     /// The `on…` attributes set, by event type.
-    handlers: GcRefCell<Vec<(String, JsValue)>>,
-    pub(crate) kind: GcRefCell<Kind>,
+    handlers: HeapRefCell<Vec<(String, HeapVal)>>,
+    pub(crate) kind: HeapRefCell<Kind>,
 }
 
 impl TargetData {
-    pub(crate) fn new(kind: Kind) -> Self {
+    pub(crate) fn new(kind: Kind, heap: &mut Heap) -> Self {
         TargetData {
-            listeners: Gc::new(GcRefCell::new(Vec::new())),
-            handlers: GcRefCell::new(Vec::new()),
-            kind: GcRefCell::new(kind),
+            listeners: HeapBox::new_in(HeapRefCell::new(Vec::new()), heap),
+            handlers: HeapRefCell::new(Vec::new()),
+            kind: HeapRefCell::new(kind),
         }
     }
 
@@ -129,13 +132,12 @@ impl TargetData {
     pub(crate) fn sharing(&self, kind: Kind) -> Self {
         TargetData {
             listeners: self.listeners.clone(),
-            handlers: GcRefCell::new(Vec::new()),
-            kind: GcRefCell::new(kind),
+            handlers: HeapRefCell::new(Vec::new()),
+            kind: HeapRefCell::new(kind),
         }
     }
 }
-
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct EventState {
     kind: String,
     bubbles: bool,
@@ -144,8 +146,8 @@ struct EventState {
     canceled: bool,
     stop: bool,
     stop_now: bool,
-    target: JsValue,
-    current: JsValue,
+    target: HeapVal,
+    current: HeapVal,
     phase: u8,
     time: f64,
     dispatching: bool,
@@ -154,46 +156,44 @@ struct EventState {
     /// Dispatched by the host for something a person did, not by a script.
     trusted: bool,
     /// The targets the event goes through while it is dispatched, target first.
-    path: Vec<JsValue>,
+    path: Vec<HeapVal>,
     /// What an event derived from `Event` adds: `detail`, `data`, `code`…
-    fields: Vec<(String, JsValue)>,
+    fields: Vec<(String, HeapVal)>,
 }
-
-#[derive(Trace, Finalize, JsData)]
-struct EventData(GcRefCell<EventState>);
-
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
+struct EventData(HeapRefCell<EventState>);
+#[derive(Trace, JsData)]
 pub(crate) struct DomExceptionData {
     pub(crate) name: String,
     pub(crate) message: String,
 }
 
 /// The realm's own classes, held apart from the globals the host may replace.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Dom {
-    pub(crate) event_target: JsObject,
-    pub(crate) event: JsObject,
-    pub(crate) custom_event: JsObject,
-    pub(crate) message_event: JsObject,
-    pub(crate) error_event: JsObject,
-    pub(crate) close_event: JsObject,
-    pub(crate) progress_event: JsObject,
-    pub(crate) rejection_event: JsObject,
-    pub(crate) dom_exception: JsObject,
-    pub(crate) abort_controller: JsObject,
-    pub(crate) abort_signal: JsObject,
-    pub(crate) abort_signal_proto: JsObject,
+    pub(crate) event_target: HeapObj,
+    pub(crate) event: HeapObj,
+    pub(crate) custom_event: HeapObj,
+    pub(crate) message_event: HeapObj,
+    pub(crate) error_event: HeapObj,
+    pub(crate) close_event: HeapObj,
+    pub(crate) progress_event: HeapObj,
+    pub(crate) rejection_event: HeapObj,
+    pub(crate) dom_exception: HeapObj,
+    pub(crate) abort_controller: HeapObj,
+    pub(crate) abort_signal: HeapObj,
+    pub(crate) abort_signal_proto: HeapObj,
     /// What `crate::messaging` adds: `MessageChannel`, `MessagePort`, `BroadcastChannel`,
     /// `WebSocket`, and the open broadcast channels.
     pub(crate) messaging: crate::messaging::Messaging,
 }
 
 /// The classes of the running world, made the first time any of them is needed.
-pub(crate) fn dom(context: &mut Context) -> JsResult<Gc<Dom>> {
-    if let Some(dom) = crate::world::realm_data::<Gc<Dom>>(context) {
+pub(crate) fn dom(context: &mut Context) -> JsResult<HeapBox<Dom>> {
+    if let Some(dom) = crate::world::realm_data::<HeapBox<Dom>>(context) {
         return Ok(dom);
     }
-    let dom = Gc::new(make_classes(context)?);
+    let dom = HeapBox::new_in(make_classes(context)?, context.heap_mut());
     crate::world::set_realm_data(context, dom.clone());
     Ok(dom)
 }
@@ -203,14 +203,13 @@ pub(crate) fn dom(context: &mut Context) -> JsResult<Gc<Dom>> {
 /// What a web class's constructor does with the prototype the object is to have (the
 /// subclass's, under `extends`) and the arguments: makes the object.
 pub type Make = fn(&JsObject, &[JsValue], &mut Context) -> JsResult<JsObject>;
-
 #[derive(Clone, Copy)]
 struct MakeBox(Make, &'static str);
 
-impl Finalize for MakeBox {}
 // SAFETY: a function pointer and a static string hold no garbage-collected value.
-unsafe impl Trace for MakeBox {
-    boa_gc::empty_trace!();
+impl Trace for MakeBox {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// A class as the web has them: constructed only with `new`, made by `make` on the prototype
@@ -226,12 +225,13 @@ pub fn web_class(
 ) -> JsResult<(JsObject, JsObject)> {
     let prototype = object(context);
     if let Some((_, parent_proto)) = parent {
-        prototype.set_prototype(Some(parent_proto.clone()));
+        prototype.set_prototype_in(Some(parent_proto.clone()), context.heap_mut());
     }
+    let realm = context.realm().clone();
     let constructor: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |this, args, (prototype, make): &(JsObject, MakeBox), context| {
+            |this, args, (prototype, make): &(HeapObj, MakeBox), context| {
                 let Some(new_target) = this.as_object() else {
                     return Err(type_error(format!(
                         "Failed to construct '{}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
@@ -239,19 +239,19 @@ pub fn web_class(
                     )));
                 };
                 let own = new_target.get(js_string!("prototype"), context)?;
-                let own = own.as_object().unwrap_or_else(|| prototype.clone());
+                let own = own.as_object().unwrap_or_else(|| prototype.to_js_object());
                 Ok((make.0)(&own, args, context)?.into())
             },
-            (prototype.clone(), MakeBox(make, name)),
+            (HeapObj::from(prototype.clone()), MakeBox(make, name)),
         ),
     )
     .name(JsString::from(name))
     .length(length)
     .constructor(true)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     if let Some((parent, _)) = parent {
-        constructor.set_prototype(Some(parent.clone()));
+        constructor.set_prototype_in(Some(parent.clone()), context.heap_mut());
     }
     crate::native::methods(context, &prototype, methods)?;
     crate::native::accessors(context, &prototype, accessors)?;
@@ -310,10 +310,12 @@ fn make_classes(context: &mut Context) -> JsResult<Dom> {
         context,
         "EventTarget",
         0,
-        |prototype, _, _| {
-            Ok(JsObject::from_proto_and_data(
+        |prototype, _, cx| {
+            let data = TargetData::new(Kind::Plain, cx.heap_mut());
+            Ok(JsObject::from_proto_and_data_in(
                 prototype.clone(),
-                TargetData::new(Kind::Plain),
+                data,
+                cx.heap_mut(),
             ))
         },
         None,
@@ -541,7 +543,7 @@ fn make_classes(context: &mut Context) -> JsResult<Dom> {
         0,
         |prototype, _, cx| {
             let controller = object(cx);
-            controller.set_prototype(Some(prototype.clone()));
+            controller.set_prototype_in(Some(prototype.clone()), cx.heap_mut());
             let signal = new_signal(cx)?;
             hidden(&controller, js_string!("__signal"), signal, cx)?;
             Ok(controller)
@@ -556,19 +558,20 @@ fn make_classes(context: &mut Context) -> JsResult<Dom> {
         &[("signal", |this, _, cx| get(this, "__signal", cx), None)],
     )?;
     let messaging = crate::messaging::make_classes(context, &event_target, &event_target_proto)?;
+    let o = HeapObj::from;
     Ok(Dom {
-        event_target,
-        event,
-        custom_event,
-        message_event,
-        error_event,
-        close_event,
-        progress_event,
-        rejection_event,
-        dom_exception,
-        abort_controller,
-        abort_signal,
-        abort_signal_proto,
+        event_target: o(event_target),
+        event: o(event),
+        custom_event: o(custom_event),
+        message_event: o(message_event),
+        error_event: o(error_event),
+        close_event: o(close_event),
+        progress_event: o(progress_event),
+        rejection_event: o(rejection_event),
+        dom_exception: o(dom_exception),
+        abort_controller: o(abort_controller),
+        abort_signal: o(abort_signal),
+        abort_signal_proto: o(abort_signal_proto),
         messaging,
     })
 }
@@ -597,14 +600,12 @@ fn make_event(
     let mut own = Vec::with_capacity(fields.len());
     for (name, default) in fields {
         let given = get(&init, name, context)?;
-        own.push((
-            (*name).to_owned(),
-            if given.is_undefined() {
-                default.clone()
-            } else {
-                given
-            },
-        ));
+        let val = if given.is_undefined() {
+            default
+        } else {
+            &given
+        };
+        own.push(((*name).to_owned(), HeapVal::from(val.clone())));
     }
     let state = EventState {
         kind,
@@ -614,8 +615,8 @@ fn make_event(
         canceled: false,
         stop: false,
         stop_now: false,
-        target: JsValue::null(),
-        current: JsValue::null(),
+        target: HeapVal::null(),
+        current: HeapVal::null(),
         phase: 0,
         time: crate::now(context),
         dispatching: false,
@@ -624,9 +625,11 @@ fn make_event(
         path: Vec::new(),
         fields: own,
     };
-    Ok(JsObject::from_proto_and_data(
+    let data = EventData(HeapRefCell::new(state));
+    Ok(JsObject::from_proto_and_data_in(
         prototype.clone(),
-        EventData(GcRefCell::new(state)),
+        data,
+        context.heap_mut(),
     ))
 }
 
@@ -635,7 +638,7 @@ fn with_event<R>(this: &JsValue, f: impl FnOnce(&mut EventState) -> R) -> JsResu
         .as_object()
         .ok_or_else(|| type_error("Illegal invocation"))?;
     let data = object
-        .downcast_ref::<EventData>()
+        .downcast_mut::<EventData>()
         .ok_or_else(|| type_error("Illegal invocation"))?;
     let mut state = data.0.borrow_mut();
     Ok(f(&mut state))
@@ -647,12 +650,13 @@ fn field(this: &JsValue, name: &str) -> JsResult<JsValue> {
             .fields
             .iter()
             .find(|(n, _)| n == name)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.to_js_value())
             .unwrap_or_default()
     })
 }
 
 fn set_field(state: &mut EventState, name: &str, value: JsValue) {
+    let value = HeapVal::from(value);
     match state.fields.iter_mut().find(|(n, _)| n == name) {
         Some(slot) => slot.1 = value,
         None => state.fields.push((name.to_owned(), value)),
@@ -684,7 +688,10 @@ const EVENT_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("composedPath", 0, |this, _, cx| {
         let (items, current) = with_event(this, |s| {
             if s.dispatching {
-                (s.path.clone(), s.current.clone())
+                (
+                    s.path.iter().map(HeapVal::to_js_value).collect(),
+                    s.current.to_js_value(),
+                )
             } else {
                 (Vec::new(), JsValue::null())
             }
@@ -736,17 +743,17 @@ const EVENT_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPoin
     ),
     (
         "target",
-        |this, _, _| with_event(this, |s| s.target.clone()),
+        |this, _, _| with_event(this, |s| s.target.to_js_value()),
         None,
     ),
     (
         "srcElement",
-        |this, _, _| with_event(this, |s| s.target.clone()),
+        |this, _, _| with_event(this, |s| s.target.to_js_value()),
         None,
     ),
     (
         "currentTarget",
-        |this, _, _| with_event(this, |s| s.current.clone()),
+        |this, _, _| with_event(this, |s| s.current.to_js_value()),
         None,
     ),
     (
@@ -788,7 +795,7 @@ const EVENT_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPoin
 
 /// An `Event` of the realm's own class: what the runtime's targets fire.
 pub(crate) fn new_event(context: &mut Context, kind: &str) -> JsResult<JsObject> {
-    let class = dom(context)?.event.clone();
+    let class = dom(context)?.event.to_js_object();
     class.construct(&[js_text(kind)], None, context)
 }
 
@@ -823,11 +830,11 @@ fn holder(this: &JsValue, context: &Context) -> Option<JsObject> {
 /// [`with_target`], for a `this` that may be the window.
 fn with_holder<R>(
     this: &JsValue,
-    context: &Context,
-    f: impl FnOnce(&TargetData) -> R,
+    context: &mut Context,
+    f: impl FnOnce(&TargetData, &mut Context) -> R,
 ) -> JsResult<R> {
     let object = holder(this, context).ok_or_else(|| type_error("Illegal invocation"))?;
-    with_target(&object.into(), f)
+    with_target(&object.into(), |data| f(data, context))
 }
 
 /// Runs `f` with the state of the target `this`; a `TypeError` when it is not one.
@@ -836,7 +843,7 @@ pub(crate) fn with_target<R>(this: &JsValue, f: impl FnOnce(&TargetData) -> R) -
         .as_object()
         .ok_or_else(|| type_error("Illegal invocation"))?;
     let data = object
-        .downcast_ref::<TargetData>()
+        .downcast_mut::<TargetData>()
         .ok_or_else(|| type_error("Illegal invocation"))?;
     Ok(f(&data))
 }
@@ -875,30 +882,33 @@ fn add_listener(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
         return Ok(JsValue::undefined());
     }
     let world = crate::world::current_world(context);
-    let cx: &Context = context;
-    let listener = with_holder(this, cx, |data| {
+    let listener = with_holder(this, context, |data, cx| {
         let mut listeners = data.listeners.borrow_mut();
         let present = listeners.iter().any(|l| {
             !l.handler
                 && l.kind == kind
                 && l.capture == capture
-                && l.callback == callback
+                && l.callback.equals_js_value(&callback)
                 && worlds::same_objects(cx, l.world, world)
         });
         if present {
             return None;
         }
-        let listener = Gc::new(Listener {
-            kind,
-            callback,
-            capture,
-            once,
-            passive,
-            handler: false,
-            removed: Cell::new(false),
-            world,
-        });
+        let listener = HeapBox::new_in(
+            Listener {
+                kind,
+                callback: HeapVal::from(callback),
+                capture,
+                once,
+                passive,
+                handler: false,
+                removed: Cell::new(false),
+                world,
+            },
+            cx.heap_mut(),
+        );
         listeners.push(listener.clone());
+        data.listeners.mark_dirty();
         Some(listener)
     })?;
     let Some(listener) = listener else {
@@ -915,35 +925,33 @@ fn add_listener(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
 fn follow_signal(
     signal: &JsObject,
     target: JsObject,
-    listener: Gc<Listener>,
+    listener: HeapBox<Listener>,
     context: &mut Context,
 ) -> JsResult<()> {
-    if let Some(data) = signal.downcast_ref::<TargetData>()
+    if let Some(data) = signal.downcast_mut::<TargetData>()
         && let Kind::Signal { removals, .. } = &mut *data.kind.borrow_mut()
     {
-        removals.push((target, listener));
+        removals.push((HeapObj::from(target), listener));
         return Ok(());
     }
     // A signal of some other kind: heard as anything with `addEventListener` is.
+    let cap = (
+        HeapObj::from(target),
+        JsString::from(listener.kind.as_str()),
+        listener.callback.clone(),
+        listener.capture,
+    );
     let remove = closure(
         context,
         "",
         0,
-        |_, _, (target, kind, callback, capture): &(JsObject, JsString, JsValue, bool), cx| {
+        |_, _, (target, kind, callback, capture): &(HeapObj, JsString, HeapVal, bool), cx| {
             let options = object(cx);
             options.set(js_string!("capture"), *capture, false, cx)?;
-            remove_listener(
-                &target.clone().into(),
-                &[kind.clone().into(), callback.clone(), options.into()],
-                cx,
-            )
+            let args = [kind.clone().into(), callback.to_js_value(), options.into()];
+            remove_listener(&target.to_js_object().into(), &args, cx)
         },
-        (
-            target,
-            JsString::from(listener.kind.as_str()),
-            listener.callback.clone(),
-            listener.capture,
-        ),
+        cap,
     );
     let once = object(context);
     once.set(js_string!("once"), true, false, context)?;
@@ -961,13 +969,12 @@ fn remove_listener(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let callback = arg(args, 1);
     let (capture, ..) = listener_options(&arg(args, 2), context)?;
     let world = crate::world::current_world(context);
-    let cx: &Context = context;
-    with_holder(this, cx, |data| {
+    with_holder(this, context, |data, cx| {
         data.listeners.borrow_mut().retain(|l| {
             let same = !l.handler
                 && l.kind == kind
                 && l.capture == capture
-                && l.callback == callback
+                && l.callback.equals_js_value(&callback)
                 && worlds::same_objects(cx, l.world, world);
             if same {
                 l.removed.set(true);
@@ -978,12 +985,12 @@ fn remove_listener(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     Ok(JsValue::undefined())
 }
 
-fn take_off(target: &JsObject, listener: &Gc<Listener>) {
+fn take_off(target: &JsObject, listener: &HeapBox<Listener>) {
     listener.removed.set(true);
     if let Some(data) = target.downcast_ref::<TargetData>() {
         data.listeners
             .borrow_mut()
-            .retain(|l| !Gc::ptr_eq(l, listener));
+            .retain(|l| !HeapBox::ptr_eq(l, listener));
     }
 }
 
@@ -1009,13 +1016,13 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
         // state its own.
         let kind = text_of(&event.get(js_string!("type"), context)?, context)?;
         if let Some(holder) = holder(target, context) {
-            invoke_listeners(&holder, target, &kind, event, None, false, context)?;
+            invoke::invoke_listeners(&holder, target, &kind, event, None, false, context)?;
         }
         return Ok(!get(&event.clone().into(), "defaultPrevented", context)?.to_boolean());
     }
     let path = hooks::path_of(target, event, context)?;
     let (kind, bubbles) = {
-        let data = event.downcast_ref::<EventData>().expect("an event");
+        let data = event.downcast_mut::<EventData>().expect("an event");
         let mut state = data.0.borrow_mut();
         if state.dispatching {
             drop(state);
@@ -1026,8 +1033,8 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
             ));
         }
         state.dispatching = true;
-        state.target = target.clone();
-        state.path = path.clone();
+        state.target = HeapVal::from(target.clone());
+        state.path = path.iter().cloned().map(HeapVal::from).collect();
         state.stop = false;
         state.stop_now = false;
         (state.kind.clone(), state.bubbles)
@@ -1052,15 +1059,15 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
         };
         hooks::apply(context, scope.as_ref(), this, target, event);
         {
-            let data = event.downcast_ref::<EventData>().expect("an event");
+            let data = event.downcast_mut::<EventData>().expect("an event");
             let mut state = data.0.borrow_mut();
             if state.stop {
                 break;
             }
-            state.current = this.clone();
+            state.current = HeapVal::from(this.clone());
             state.phase = phase;
         }
-        match invoke_listeners(&holder, this, &kind, event, capture, true, context) {
+        match invoke::invoke_listeners(&holder, this, &kind, event, capture, true, context) {
             Ok(false) => {}
             Ok(true) => break,
             Err(error) => {
@@ -1072,151 +1079,13 @@ pub fn dispatch_value(target: &JsValue, event: &JsObject, context: &mut Context)
     let data = event.downcast_ref::<EventData>().expect("an event");
     let mut state = data.0.borrow_mut();
     state.dispatching = false;
-    state.current = JsValue::null();
+    state.current = HeapVal::null();
     state.phase = 0;
     state.stop = false;
     state.stop_now = false;
     state.path.clear();
     outcome?;
     Ok(!state.canceled)
-}
-
-/// The listeners for `kind` on `holder` (the object `this` keeps its listeners on) called with
-/// `event`: only the capturing ones or only the others when `capture` says, both — capturing
-/// first — at the target. Answers whether `stopImmediatePropagation` was called.
-fn invoke_listeners(
-    holder: &JsObject,
-    this: &JsValue,
-    kind: &str,
-    event: &JsObject,
-    capture: Option<bool>,
-    ours: bool,
-    context: &mut Context,
-) -> JsResult<bool> {
-    let listeners: Vec<Gc<Listener>> = match holder.downcast_ref::<TargetData>() {
-        Some(data) => data
-            .listeners
-            .borrow()
-            .iter()
-            .filter(|l| l.kind == kind && capture.is_none_or(|c| c == l.capture))
-            .cloned()
-            .collect(),
-        None => return Ok(false),
-    };
-    if listeners.is_empty() {
-        return Ok(false);
-    }
-    let world = crate::world::current_world(context);
-    for pass in [true, false] {
-        for listener in listeners.iter().filter(|l| l.capture == pass) {
-            if listener.removed.get() {
-                continue;
-            }
-            if listener.once {
-                take_off(holder, listener);
-            }
-            if ours {
-                let data = event.downcast_ref::<EventData>().expect("an event");
-                data.0.borrow_mut().passive = listener.passive;
-            }
-            let outcome = if ours && !worlds::same_objects(context, listener.world, world) {
-                worlds::call_in_world(listener, this, kind, event, context)
-            } else {
-                call_listener(listener, holder, this, kind, event, context)
-            };
-            match outcome {
-                Err(error) => crate::report(context, &error),
-                // An `async` listener that fails says so, as one that throws does.
-                Ok(value) => report_rejection(context, &value),
-            }
-            if ours {
-                let data = event.downcast_ref::<EventData>().expect("an event");
-                let mut state = data.0.borrow_mut();
-                state.passive = false;
-                if state.stop_now {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// `listener` called with `event` as the target `this` hears it, `holder` keeping its listeners.
-fn call_listener(
-    listener: &Listener,
-    holder: &JsObject,
-    this: &JsValue,
-    kind: &str,
-    event: &JsObject,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    if listener.handler {
-        call_handler(holder, this, kind, event, context)
-    } else if listener.callback.is_callable() {
-        crate::call(context, &listener.callback, this, &[event.clone().into()])
-    } else {
-        // An object with `handleEvent`, called on that object.
-        match get(&listener.callback, "handleEvent", context) {
-            Ok(handle) if handle.is_callable() => crate::call(
-                context,
-                &handle,
-                &listener.callback,
-                &[event.clone().into()],
-            ),
-            Ok(_) => Err(type_error("The listener's handleEvent is not a function")),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-/// When `value` is a promise, its rejection reported as an uncaught error.
-fn report_rejection(context: &mut Context, value: &JsValue) {
-    let Some(object) = value.as_object() else {
-        return;
-    };
-    let Ok(promise) = boa_engine::object::builtins::JsPromise::from_object(object.clone()) else {
-        return;
-    };
-    let report = crate::native::function(context, "report", 1, |_, args, cx| {
-        crate::report(cx, &JsError::from_opaque(arg(args, 0)));
-        Ok(JsValue::undefined())
-    });
-    let _ = promise.then(
-        None,
-        Some(boa_engine::object::builtins::JsFunction::from_object(report).expect("a function")),
-        context,
-    );
-}
-
-/// An `on…` attribute's turn in a dispatch: its value now called, a `false` it answers
-/// cancelling the event — for `beforeunload`, any answer but `null` or `undefined`.
-fn call_handler(
-    holder: &JsObject,
-    this: &JsValue,
-    kind: &str,
-    event: &JsObject,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let handler = match holder.downcast_ref::<TargetData>() {
-        Some(data) => data
-            .handlers
-            .borrow()
-            .iter()
-            .find(|(k, _)| k == kind)
-            .map(|(_, h)| h.clone()),
-        None => None,
-    };
-    let Some(handler) = handler.filter(JsValue::is_callable) else {
-        return Ok(JsValue::undefined());
-    };
-    let answer = crate::call(context, &handler, this, &[event.clone().into()])?;
-    let cancelled = answer == JsValue::from(false)
-        || (kind == "beforeunload" && !answer.is_null_or_undefined());
-    if cancelled && let Some(data) = event.downcast_ref::<EventData>() {
-        cancel(&mut data.0.borrow_mut());
-    }
-    Ok(answer)
 }
 
 /// The `on…` attribute for `kind` on `target`.
@@ -1229,7 +1098,7 @@ fn handler_in(data: &TargetData, kind: &str) -> JsValue {
     handlers
         .iter()
         .find(|(k, _)| k == kind)
-        .map(|(_, h)| h.clone())
+        .map(|(_, h)| h.to_js_value())
         .unwrap_or(JsValue::null())
 }
 
@@ -1238,33 +1107,45 @@ pub(crate) fn set_handler(
     target: &JsValue,
     kind: &str,
     value: JsValue,
-    context: &Context,
+    context: &mut Context,
 ) -> JsResult<()> {
     let world = crate::world::current_world(context);
-    with_target(target, |data| set_handler_in(data, kind, value, world))
+    with_target(target, |data| {
+        set_handler_in(data, kind, value, world, context.heap_mut())
+    })
 }
 
-fn set_handler_in(data: &TargetData, kind: &str, value: JsValue, world: crate::WorldId) {
-    let value = if value.is_callable() {
+fn set_handler_in(
+    data: &TargetData,
+    kind: &str,
+    value: JsValue,
+    world: crate::WorldId,
+    heap: &mut Heap,
+) {
+    let value = HeapVal::from(if value.is_callable() {
         value
     } else {
         JsValue::null()
-    };
+    });
     let mut handlers = data.handlers.borrow_mut();
     match handlers.iter_mut().find(|(k, _)| k == kind) {
         Some(slot) => slot.1 = value,
         None => {
             handlers.push((kind.to_owned(), value));
-            data.listeners.borrow_mut().push(Gc::new(Listener {
+            let entry = Listener {
                 kind: kind.to_owned(),
-                callback: JsValue::undefined(),
+                callback: HeapVal::undefined(),
                 capture: false,
                 once: false,
                 passive: false,
                 handler: true,
                 removed: Cell::new(false),
                 world,
-            }));
+            };
+            data.listeners
+                .borrow_mut()
+                .push(HeapBox::new_in(entry, heap));
+            data.listeners.mark_dirty();
         }
     }
 }
@@ -1283,7 +1164,7 @@ pub fn handler_accessors(
             &format!("get on{kind}"),
             0,
             |this, _, kind: &JsString, cx| {
-                with_holder(this, cx, |data| {
+                with_holder(this, cx, |data, _| {
                     handler_in(data, &kind.to_std_string_escaped())
                 })
             },
@@ -1295,8 +1176,14 @@ pub fn handler_accessors(
             1,
             |this, args, kind: &JsString, cx| {
                 let world = crate::world::current_world(cx);
-                with_holder(this, cx, |data| {
-                    set_handler_in(data, &kind.to_std_string_escaped(), arg(args, 0), world)
+                with_holder(this, cx, |data, inner| {
+                    set_handler_in(
+                        data,
+                        &kind.to_std_string_escaped(),
+                        arg(args, 0),
+                        world,
+                        inner.heap_mut(),
+                    )
                 })?;
                 Ok(JsValue::undefined())
             },
@@ -1353,16 +1240,15 @@ pub fn classes(context: &mut Context) -> JsResult<Classes> {
             .as_object()
             .ok_or_else(|| type_error("a class without a prototype"))
     };
+    let (et, ev, ce) = (
+        dom.event_target.to_js_object(),
+        dom.event.to_js_object(),
+        dom.custom_event.to_js_object(),
+    );
     Ok(Classes {
-        event_target: (
-            dom.event_target.clone(),
-            prototype(&dom.event_target, context)?,
-        ),
-        event: (dom.event.clone(), prototype(&dom.event, context)?),
-        custom_event: (
-            dom.custom_event.clone(),
-            prototype(&dom.custom_event, context)?,
-        ),
+        event_target: (et.clone(), prototype(&et, context)?),
+        event: (ev.clone(), prototype(&ev, context)?),
+        custom_event: (ce.clone(), prototype(&ce, context)?),
     })
 }
 
@@ -1382,10 +1268,11 @@ pub fn define_event_class(
     // The constructor `web_class` made calls a plain `Make`, which carries nothing; this class's
     // fields are on its constructor instead, read when it makes an event.
     let fields_list = FieldList(fields);
+    let realm = context.realm().clone();
     let make = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |this, args, (prototype, fields, name): &(JsObject, FieldList, JsString), context| {
+            |this, args, (prototype, fields, name): &(HeapObj, FieldList, JsString), context| {
                 let Some(new_target) = this.as_object() else {
                     return Err(type_error(format!(
                         "Failed to construct '{}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
@@ -1393,7 +1280,7 @@ pub fn define_event_class(
                     )));
                 };
                 let own = new_target.get(js_string!("prototype"), context)?;
-                let own = own.as_object().unwrap_or_else(|| prototype.clone());
+                let own = own.as_object().unwrap_or_else(|| prototype.to_js_object());
                 let defaults: Vec<(&str, JsValue)> = fields
                     .0
                     .iter()
@@ -1401,15 +1288,15 @@ pub fn define_event_class(
                     .collect();
                 Ok(make_event(&own, args, &defaults, context)?.into())
             },
-            (prototype.clone(), fields_list, JsString::from(name)),
+            (HeapObj::from(prototype.clone()), fields_list, JsString::from(name)),
         ),
     )
     .name(JsString::from(name))
     .length(1)
     .constructor(true)
-    .build();
+    .build_in(context.heap_mut());
     let constructor_object: JsObject = make.into();
-    constructor_object.set_prototype(Some(parent.0.clone()));
+    constructor_object.set_prototype_in(Some(parent.0.clone()), context.heap_mut());
     constructor_object.define_property_or_throw(
         js_string!("prototype"),
         PropertyDescriptor::builder()
@@ -1467,14 +1354,13 @@ impl FieldDefault {
         }
     }
 }
-
 #[derive(Clone, Copy)]
 struct FieldList(&'static [(&'static str, FieldDefault)]);
 
-impl Finalize for FieldList {}
 // SAFETY: static names and plain values hold no garbage-collected value.
-unsafe impl Trace for FieldList {
-    boa_gc::empty_trace!();
+impl Trace for FieldList {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// A field of an event made by one of the realm's event classes (`detail`, `clientX`…).
@@ -1500,6 +1386,15 @@ pub fn event_type(event: &JsValue) -> JsResult<String> {
 /// Marks an event the host is about to dispatch for something a person did: `isTrusted`.
 pub fn set_trusted(event: &JsValue, trusted: bool) -> JsResult<()> {
     with_event(event, |state| state.trusted = trusted)
+}
+
+/// Points an event the host calls listeners with itself, not through [`dispatch_value`], at
+/// `target`: its `target` and `currentTarget`, which are accessors a property write cannot set.
+pub(crate) fn set_targets(event: &JsValue, target: &JsValue) -> JsResult<()> {
+    with_event(event, |state| {
+        state.target = HeapVal::from_js_value(target.clone());
+        state.current = HeapVal::from_js_value(target.clone());
+    })
 }
 
 /// Whether a listener called `preventDefault` on `event` (when it could).
@@ -1667,13 +1562,11 @@ fn make_dom_exception(
     } else {
         (text_of(&options, context)?, None)
     };
-    let exception = JsObject::from_proto_and_data(
-        prototype.clone(),
-        DomExceptionData {
-            name: name.clone(),
-            message: message.clone(),
-        },
-    );
+    let data = DomExceptionData {
+        name: name.clone(),
+        message: message.clone(),
+    };
+    let exception = JsObject::from_proto_and_data_in(prototype.clone(), data, context.heap_mut());
     // A stack, as an `Error` made here has.
     let error = context.intrinsics().constructors().error().constructor();
     let made = error.construct(&[js_text(&message)], None, context)?;
@@ -1690,8 +1583,11 @@ fn make_dom_exception(
 /// A `DOMException` of the realm's own class.
 pub(crate) fn dom_exception(context: &mut Context, message: &str, name: &str) -> JsValue {
     let made = dom(context).and_then(|dom| {
-        dom.dom_exception
-            .construct(&[js_text(message), js_text(name)], None, context)
+        dom.dom_exception.to_js_object().construct(
+            &[js_text(message), js_text(name)],
+            None,
+            context,
+        )
     });
     match made {
         Ok(exception) => exception.into(),
@@ -1706,30 +1602,26 @@ pub(crate) fn dom_exception_error(context: &mut Context, message: &str, name: &s
 
 // ─── Installing them ────────────────────────────────────────────────────────────────────────
 
+fn dom_of(cx: &mut Context, pick: fn(&Dom) -> &HeapObj) -> JsResult<JsValue> {
+    Ok(pick(dom(cx)?.as_ref()).to_js_object().into())
+}
+
 /// The globals, each made the first time it is read.
 pub(crate) fn install(context: &mut Context) -> JsResult<()> {
     let globals: &[(&str, crate::native::GlobalMaker)] = &[
-        ("EventTarget", |cx| Ok(dom(cx)?.event_target.clone().into())),
-        ("Event", |cx| Ok(dom(cx)?.event.clone().into())),
-        ("CustomEvent", |cx| Ok(dom(cx)?.custom_event.clone().into())),
-        ("MessageEvent", |cx| {
-            Ok(dom(cx)?.message_event.clone().into())
-        }),
-        ("ErrorEvent", |cx| Ok(dom(cx)?.error_event.clone().into())),
-        ("CloseEvent", |cx| Ok(dom(cx)?.close_event.clone().into())),
-        ("ProgressEvent", |cx| {
-            Ok(dom(cx)?.progress_event.clone().into())
-        }),
+        ("EventTarget", |cx| dom_of(cx, |d| &d.event_target)),
+        ("Event", |cx| dom_of(cx, |d| &d.event)),
+        ("CustomEvent", |cx| dom_of(cx, |d| &d.custom_event)),
+        ("MessageEvent", |cx| dom_of(cx, |d| &d.message_event)),
+        ("ErrorEvent", |cx| dom_of(cx, |d| &d.error_event)),
+        ("CloseEvent", |cx| dom_of(cx, |d| &d.close_event)),
+        ("ProgressEvent", |cx| dom_of(cx, |d| &d.progress_event)),
         ("PromiseRejectionEvent", |cx| {
-            Ok(dom(cx)?.rejection_event.clone().into())
+            dom_of(cx, |d| &d.rejection_event)
         }),
-        ("DOMException", |cx| {
-            Ok(dom(cx)?.dom_exception.clone().into())
-        }),
-        ("AbortController", |cx| {
-            Ok(dom(cx)?.abort_controller.clone().into())
-        }),
-        ("AbortSignal", |cx| Ok(dom(cx)?.abort_signal.clone().into())),
+        ("DOMException", |cx| dom_of(cx, |d| &d.dom_exception)),
+        ("AbortController", |cx| dom_of(cx, |d| &d.abort_controller)),
+        ("AbortSignal", |cx| dom_of(cx, |d| &d.abort_signal)),
     ];
     for (name, make) in globals {
         crate::native::lazy_global(context, name, *make)?;

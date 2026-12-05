@@ -1,0 +1,299 @@
+//! Zero-frame direct native invocation of pure read-only T2 callbacks from Rust builtins
+//! (`Array.prototype.{sort,map,filter,reduce,forEach}`) (JIT v2 J8).
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
+use core::ptr;
+
+use boa_heap::{CellPtr, RawValue};
+use boa_jit_abi::{JitContext, MAX_T2_SELF_RECURSION, RuntimeFn, Status, feedback_flags};
+
+use crate::Context;
+use crate::heap::TracedValue;
+use crate::object::JsObject;
+use crate::object::cell::{
+    cell_function_direct_info, cell_function_feedback_cell, cell_is_function,
+};
+use crate::value::{JsValue, JsVariant};
+use crate::vm::feedback::{FeedbackCell, FeedbackVector};
+use crate::vm::options::{DeoptStress, TierMode};
+
+use super::code::OptCode;
+use super::emit_mem::{ARGS_BUF_LEN, ENV_PARAM_IDX};
+use super::graph::MAX_T2_ARGS;
+use super::runtime::{
+    MAX_DEOPT_SLOTS, T2EntryFn, T2ExecCtx, build_runtime_table, dependencies_intact,
+};
+
+#[derive(Clone, Copy)]
+struct DirectTarget {
+    entry_ptr: *const u8,
+    const_pool_ptr: usize,
+    inv_ptr: usize,
+    env_bits: u64,
+    max_args: usize,
+    global_env_len: Option<usize>,
+    uses_env_chain: bool,
+    gc_epoch: u64,
+}
+
+struct OptMeta {
+    entry_ptr: *const u8,
+    const_pool_ptr: usize,
+    inv_ptr: usize,
+    max_args: usize,
+    env_idx: Option<u32>,
+    uses_env_chain: bool,
+    global_env_len: Option<usize>,
+}
+
+/// Converts a non-refcounted [`JsValue`] (`Int32`/`Float64`/`Bool`/`Undefined`/`Null`/`Object`)
+/// into a [`RawValue`] without touching refcounts or triggering GC.
+#[inline]
+pub(crate) fn js_value_to_raw_fast(value: &JsValue) -> Option<RawValue> {
+    match value.variant() {
+        JsVariant::Undefined => Some(RawValue::UNDEFINED),
+        JsVariant::Null => Some(RawValue::NULL),
+        JsVariant::Boolean(b) => Some(RawValue::from_bool(b)),
+        JsVariant::Integer32(i) => Some(RawValue::from_i32(i)),
+        JsVariant::Float64(f) => Some(RawValue::from_f64(f)),
+        JsVariant::Object(o) => o.cell_ptr().to_raw_value(),
+        JsVariant::String(_) | JsVariant::Symbol(_) | JsVariant::BigInt(_) => None,
+    }
+}
+
+/// Reusable zero-frame direct caller for a pure read-only T2-compiled JS callback.
+///
+/// Tracks `heap.stats().collections` so any intervening moving GC refreshes cached pointers from
+/// the rooted [`JsObject`] handle before invoking the native entry point.
+pub(crate) struct DirectT2Callback {
+    callback: JsObject,
+    target: Option<DirectTarget>,
+    table: [*const u8; RuntimeFn::COUNT],
+    deopt_buf: [u64; MAX_DEOPT_SLOTS],
+    disabled: bool,
+}
+
+impl DirectT2Callback {
+    /// Wraps `callback` for lazy direct T2 invocation once its `OptCode` is compiled and ready.
+    #[inline]
+    pub(crate) fn new(callback: JsObject) -> Self {
+        Self {
+            callback,
+            target: None,
+            table: build_runtime_table(),
+            deopt_buf: [0u64; MAX_DEOPT_SLOTS],
+            disabled: false,
+        }
+    }
+
+    /// Invokes the callback directly in T2 machine code and returns the raw NaN-boxed result.
+    ///
+    /// Returns `None` if the callback is not yet compiled to pure read-only T2, invalidated, or
+    /// deoptimized; callers fall back seamlessly to standard `JsObject::call` with zero duplicate
+    /// side effects (enforced by `OptCode::is_pure_read_only`).
+    #[inline]
+    pub(crate) fn try_call_raw_bits(
+        &mut self,
+        args: &[RawValue],
+        context: &mut Context,
+    ) -> Option<RawValue> {
+        if self.disabled {
+            return None;
+        }
+        let target = self.ensure_target(context)?;
+        if !fast_guard_intact(context, target) {
+            self.target = None;
+            return None;
+        }
+        let Some(raw) = invoke_direct(target, args, &self.table, &mut self.deopt_buf, context)
+        else {
+            self.target = None;
+            self.disabled = true;
+            return None;
+        };
+        Some(raw)
+    }
+
+    /// Invokes the callback directly in T2 machine code and converts the result to [`JsValue`].
+    #[inline]
+    pub(crate) fn try_call_raw(
+        &mut self,
+        args: &[RawValue],
+        context: &mut Context,
+    ) -> Option<JsValue> {
+        let raw = self.try_call_raw_bits(args, context)?;
+        Some(TracedValue::clone_from_raw(raw).to_js_value())
+    }
+
+    #[inline]
+    fn ensure_target(&mut self, context: &Context) -> Option<DirectTarget> {
+        if let Some(t) = self.target
+            && context.heap.stats().collections == t.gc_epoch
+        {
+            return Some(t);
+        }
+        self.refresh(context)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh(&mut self, context: &Context) -> Option<DirectTarget> {
+        let opts = context.vm.jit_options;
+        if !opts.enabled
+            || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
+            || opts.deopt_stress != DeoptStress::Off
+            || context.vm.baseline.is_unavailable()
+            || context.vm.requests.is_some()
+            || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+            || context.vm.frames.is_empty()
+        {
+            self.disabled = true;
+            return None;
+        }
+
+        let cb_cell = self.callback.cell_ptr();
+        if !cell_is_function(cb_cell) {
+            self.disabled = true;
+            return None;
+        }
+        let Some(fc) = cell_function_feedback_cell(cb_cell) else {
+            self.disabled = true;
+            return None;
+        };
+        let fb = FeedbackCell::from_cell(fc).vector()?;
+        let flags = FeedbackVector::flags(fb);
+        if (flags & (feedback_flags::T2_FAILED | feedback_flags::NO_SPECULATION)) != 0 {
+            self.disabled = true;
+            return None;
+        }
+        let opt_cell = FeedbackVector::optimized_code(fb)?;
+        let Some(meta) = load_pure_opt_meta(opt_cell, context) else {
+            self.disabled = true;
+            return None;
+        };
+        let Some((fn_global, env_clean, env_bits)) =
+            cell_function_direct_info(cb_cell, meta.env_idx)
+        else {
+            self.disabled = true;
+            return None;
+        };
+        let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+        if fn_global != cur_global
+            || ((meta.uses_env_chain || meta.global_env_len.is_some()) && !env_clean)
+        {
+            self.disabled = true;
+            return None;
+        }
+
+        let target = DirectTarget {
+            entry_ptr: meta.entry_ptr,
+            const_pool_ptr: meta.const_pool_ptr,
+            inv_ptr: meta.inv_ptr,
+            env_bits,
+            max_args: meta.max_args,
+            global_env_len: meta.global_env_len,
+            uses_env_chain: meta.uses_env_chain,
+            gc_epoch: context.heap.stats().collections,
+        };
+        self.target = Some(target);
+        Some(target)
+    }
+}
+
+fn load_pure_opt_meta(opt_cell: CellPtr, context: &Context) -> Option<OptMeta> {
+    // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`; read-only check never GCs.
+    unsafe {
+        let opt = OptCode::from_cell(opt_cell);
+        if !opt.is_pure_read_only || opt.uses_this || opt.osr_pc.is_some() || opt.is_invalidated() {
+            return None;
+        }
+        if !dependencies_intact(context, &opt.dependencies) {
+            opt.invalidate();
+            return None;
+        }
+        Some(OptMeta {
+            entry_ptr: opt.entry_ptr(),
+            const_pool_ptr: opt.const_pool_ptr(),
+            inv_ptr: opt.invalidated_ptr(),
+            max_args: opt.max_arg_count as usize,
+            env_idx: opt.env_stack_idx,
+            uses_env_chain: opt.uses_env_chain,
+            global_env_len: opt.global_env_len,
+        })
+    }
+}
+
+#[inline]
+fn fast_guard_intact(context: &Context, target: DirectTarget) -> bool {
+    // SAFETY: `target.inv_ptr` points to the heap-allocated `Box<Cell<u8>>` owned by `OptCode`,
+    // guaranteed alive while `target.gc_epoch == context.heap.stats().collections`.
+    if unsafe { *(target.inv_ptr as *const u8) } != 0 {
+        return false;
+    }
+    if target.uses_env_chain || target.global_env_len.is_some() {
+        let env = context.vm.frame().realm.environment();
+        if env.poisoned() {
+            return false;
+        }
+        if let Some(expected_len) = target.global_env_len
+            && env
+                .kind()
+                .as_global()
+                .is_none_or(|g| g.bindings().borrow().len() != expected_len)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn invoke_direct(
+    target: DirectTarget,
+    args: &[RawValue],
+    table: &[*const u8; RuntimeFn::COUNT],
+    deopt_buf: &mut [u64; MAX_DEOPT_SLOTS],
+    context: &mut Context,
+) -> Option<RawValue> {
+    let avail = context
+        .runtime_limits()
+        .recursion_limit()
+        .saturating_sub(context.vm.frames.len());
+    if avail <= usize::from(super::inline::MAX_INLINE_DEPTH) {
+        return None;
+    }
+    let init_self_depth =
+        MAX_T2_SELF_RECURSION.saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
+
+    let mut args_buf = [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN];
+    let copy_len = args.len().min(target.max_args.min(MAX_T2_ARGS as usize));
+    for (dst, src) in args_buf[..copy_len].iter_mut().zip(&args[..copy_len]) {
+        *dst = src.to_bits();
+    }
+    args_buf[usize::from(ENV_PARAM_IDX)] = target.env_bits;
+
+    let mut exec_ctx = T2ExecCtx {
+        jcx: JitContext {
+            side_table_base: 1,
+            runtime_table: table.as_ptr() as usize,
+            deopt_buf: deopt_buf.as_mut_ptr() as usize,
+            const_pool: target.const_pool_ptr,
+            code_invalidated: target.inv_ptr,
+            self_depth: init_self_depth,
+            self_entry: target.entry_ptr as usize,
+            ..JitContext::default()
+        },
+        context: ptr::from_mut(context),
+        last_deopt_id: u32::MAX,
+    };
+
+    let mut out_ret = RawValue::UNDEFINED.to_bits();
+    // SAFETY: `target.entry_ptr` points to verified Cranelift machine code matching `T2EntryFn`;
+    // `exec_ctx`, `args_buf`, and `out_ret` remain live for the duration of the call.
+    let status = unsafe {
+        let func: T2EntryFn = core::mem::transmute(target.entry_ptr);
+        func(&raw mut exec_ctx.jcx, args_buf.as_ptr(), &raw mut out_ret)
+    };
+    (status == Status::Ok as u32).then(|| RawValue::from_bits(out_ret))
+}

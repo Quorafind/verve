@@ -14,37 +14,54 @@ use crate::{
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    heap::HeapObj,
     js_string,
     object::JsObject,
     property::{Attribute, PropertyNameKind},
     realm::Realm,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use std::{cell::Cell, rc::Rc};
 
+use boa_heap::Trace;
+
+type JsOrderedMap = OrderedMap<JsValue>;
 #[derive(Debug, Trace)]
-struct MapIteratorLock(Option<JsObject<OrderedMap<JsValue>>>);
+struct MapIteratorLock {
+    map: Option<HeapObj<JsOrderedMap>>,
+    #[boa_heap(ignore)]
+    lock: Option<Rc<Cell<u32>>>,
+}
 
 impl MapIteratorLock {
     fn new(js_object: JsObject<OrderedMap<JsValue>>) -> Self {
-        js_object.borrow_mut().data_mut().lock();
-        Self(Some(js_object))
+        let lock = js_object.borrow().data().lock_handle();
+        lock.set(lock.get() + 1);
+        Self {
+            map: Some(HeapObj::from_js_object(js_object)),
+            lock: Some(lock),
+        }
     }
 
-    /// The lock is taken out of the iterator at the end of the map, so dropping it as a plain value
-    /// cannot reach `Finalize`; releasing it here keeps the count right. An iterator that is
-    /// abandoned half-way is finalized instead.
+    /// Releases the lock at normal iterator exhaustion and compacts tombstones if unlocked.
     fn release(mut self) {
-        if let Some(js_object) = self.0.take() {
-            js_object.borrow_mut().data_mut().unlock();
+        if let Some(lock) = self.lock.take() {
+            let next = lock.get().saturating_sub(1);
+            lock.set(next);
+            if next == 0
+                && let Some(js_object) = self.map.take()
+            {
+                js_object.borrow_mut().data_mut().drop_tombstones();
+            }
         }
     }
 }
 
-impl Finalize for MapIteratorLock {
-    fn finalize(&self) {
-        if let Some(js_object) = &self.0 {
-            js_object.borrow_mut().data_mut().unlock();
+impl Drop for MapIteratorLock {
+    fn drop(&mut self) {
+        // Only touch the shared `Rc<Cell<u32>>` so GC drop order can never UAF the map cell.
+        if let Some(lock) = self.lock.take() {
+            lock.set(lock.get().saturating_sub(1));
         }
     }
 }
@@ -55,17 +72,17 @@ impl Finalize for MapIteratorLock {
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-map-iterator-objects
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct MapIterator {
     iterated_map: Option<MapIteratorLock>,
     next_index: usize,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     iteration_kind: PropertyNameKind,
 }
 
 impl IntrinsicObject for MapIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_property(
@@ -100,10 +117,11 @@ impl MapIterator {
             next_index: 0,
             iteration_kind: kind,
         };
-        let map_iterator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let map_iterator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().objects().iterator_prototypes().map(),
             iter,
+            &mut context.heap,
         );
         map_iterator.into()
     }
@@ -140,14 +158,12 @@ impl MapIterator {
 
         if let Some(obj) = map_iterator.iterated_map.take() {
             let e = {
-                let entries = obj.0.as_ref().expect("a taken lock is still held here");
+                let entries = obj.map.as_ref().expect("a taken lock is still held here");
                 let mut entries = entries.borrow_mut();
                 let entries = entries.data_mut();
                 let len = entries.full_len();
                 loop {
-                    let element = entries
-                        .get_index(map_iterator.next_index)
-                        .map(|(v, k)| (v.clone(), k.clone()));
+                    let element = entries.get_index(map_iterator.next_index);
                     map_iterator.next_index += 1;
                     if element.is_some() || map_iterator.next_index >= len {
                         break element;

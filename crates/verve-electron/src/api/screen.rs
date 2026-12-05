@@ -41,7 +41,8 @@ pub(crate) fn make(context: &mut Context) -> JsResult<JsValue> {
             ("dipToScreenRect", 2, |_, a, cx| convert_rect(a, cx, true)),
         ],
     )?;
-    let known = Known(RefCell::new(shared(context).hub.displays()));
+    // `require('electron')` may come before the shell's first report: only a getter waits for it.
+    let known = Known(RefCell::new(shared(context).hub.reported_displays()));
     context.insert_data(known);
     context.insert_data(Screen(screen.clone()));
     Ok(screen.into())

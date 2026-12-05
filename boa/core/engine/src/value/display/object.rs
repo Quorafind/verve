@@ -39,10 +39,11 @@ fn print_obj_value_props(
     let mut keys: Vec<_> = obj
         .borrow()
         .properties()
-        .index_property_keys()
+        .index_property_keys_vec()
+        .into_iter()
         .map(PropertyKey::from)
         .collect();
-    keys.extend(obj.borrow().properties().shape.keys());
+    keys.extend(obj.borrow().shape().keys());
 
     let mut first = true;
     for key in keys {
@@ -85,7 +86,7 @@ pub(super) fn log_object_to_internal(
 ) -> fmt::Result {
     if let Some(v) = data.as_object() {
         // The in-memory address of the current object
-        let addr = std::ptr::from_ref(v.as_ref()).addr();
+        let addr = v.cell_ptr().addr();
 
         // We need not continue if this object has already been
         // printed up the current chain
@@ -164,7 +165,7 @@ pub(super) fn log_plain_object_compact(
     print_internals: bool,
     encounters: &mut HashSet<usize>,
 ) -> fmt::Result {
-    let addr = std::ptr::from_ref(obj.as_ref()).addr();
+    let addr = obj.cell_ptr().addr();
     if encounters.contains(&addr) {
         return f.write_str("[Circular *]");
     }
@@ -173,10 +174,11 @@ pub(super) fn log_plain_object_compact(
     let mut keys: Vec<_> = obj
         .borrow()
         .properties()
-        .index_property_keys()
+        .index_property_keys_vec()
+        .into_iter()
         .map(PropertyKey::from)
         .collect();
-    keys.extend(obj.borrow().properties().shape.keys());
+    keys.extend(obj.borrow().shape().keys());
 
     if keys.is_empty() {
         encounters.remove(&addr);

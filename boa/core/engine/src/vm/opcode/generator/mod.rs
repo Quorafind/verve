@@ -36,12 +36,13 @@ impl Generator {
             .and_then(|v| v.as_object())
             .unwrap_or_else(|| context.intrinsics().objects().generator());
 
-        let generator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let generator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             proto,
             NativeGenerator {
                 state: GeneratorState::Completed,
             },
+            &mut context.heap,
         );
 
         let gen_ctx = GeneratorContext::from_current(context, None);
@@ -82,14 +83,15 @@ impl AsyncGenerator {
             .and_then(|v| v.as_object())
             .unwrap_or_else(|| context.intrinsics().objects().async_generator());
 
-        let generator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let generator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             proto,
             NativeAsyncGenerator {
                 state: AsyncGeneratorState::SuspendedStart,
                 context: None,
                 queue: VecDeque::new(),
             },
+            &mut context.heap,
         );
 
         let gen_ctx = GeneratorContext::from_current(context, Some(generator.clone().upcast()));

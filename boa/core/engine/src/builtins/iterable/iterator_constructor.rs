@@ -26,7 +26,7 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::{iterator_helper::IteratorHelper, wrap_for_valid_iterator::WrapForValidIterator};
 
@@ -36,13 +36,13 @@ use super::{iterator_helper::IteratorHelper, wrap_for_valid_iterator::WrapForVal
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-iterator-constructor
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub(crate) struct IteratorConstructor;
 
 impl IntrinsicObject for IteratorConstructor {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let iterator_prototype = realm.intrinsics().constructors().iterator().prototype();
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .inherits(Some(iterator_prototype.clone()))
             // Static methods
             .static_method(Self::from, js_string!("from"), 1)
@@ -100,10 +100,11 @@ impl BuiltInConstructor for IteratorConstructor {
             get_prototype_from_constructor(new_target, StandardConstructors::iterator, context)?;
 
         // Create an ordinary object (Iterator instances have no internal data slots).
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             OrdinaryObject,
+            &mut context.heap,
         )
         .upcast()
         .into())
@@ -140,16 +141,17 @@ impl IteratorConstructor {
         // 4. Let wrapper be OrdinaryObjectCreate(%WrapForValidIteratorPrototype%, « [[Iterated]] »).
         // 5. Set wrapper.[[Iterated]] to iteratorRecord.
         // 6. Return wrapper.
-        let wrapper = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let wrapper = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context
                 .intrinsics()
                 .objects()
                 .iterator_prototypes()
                 .wrap_for_valid_iterator(),
             WrapForValidIterator {
-                iterated: iterator_record,
+                iterated: iterator_record.into_stored(),
             },
+            &mut context.heap,
         );
 
         Ok(wrapper.into())
@@ -179,10 +181,10 @@ impl IteratorConstructor {
             )?;
 
             // d. Append the Record { [[OpenMethod]]: method, [[Iterable]]: item } to iterables.
-            iterables.push_back(IterableRecord {
-                iterable: item,
-                open_method: JsFunction::from_object_unchecked(method),
-            });
+            iterables.push_back(IterableRecord::new(
+                item,
+                JsFunction::from_object_unchecked(method),
+            ));
         }
 
         // 3. Let closure be a new Abstract Closure with no parameters that captures iterables

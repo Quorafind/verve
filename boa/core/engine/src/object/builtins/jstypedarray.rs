@@ -7,16 +7,18 @@ use crate::{
         typed_array::{BuiltinTypedArray, TypedArray, TypedArrayKind},
     },
     error::JsNativeError,
-    object::{JsArrayBuffer, JsFunction, JsObject, JsSharedArrayBuffer},
+    object::{
+        JsArrayBuffer, JsFunction, JsObject, JsSharedArrayBuffer,
+        cell::{cell_is_typed_array, cell_typed_array_ref},
+    },
     value::{IntoOrUndefined, TryFromJs},
 };
-use boa_gc::{Finalize, Trace};
 use std::ops::Deref;
 use std::sync::atomic::Ordering;
 
 /// `JsTypedArray` provides a wrapper for Boa's implementation of the ECMAScript `TypedArray`
 /// builtin object.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsTypedArray {
     inner: JsObject,
 }
@@ -43,9 +45,8 @@ impl JsTypedArray {
     #[inline]
     #[must_use]
     pub fn kind(&self) -> Option<TypedArrayKind> {
-        self.inner
-            .downcast_ref::<TypedArray>()
-            .map(|arr| arr.kind())
+        let cell = self.inner.cell_ptr();
+        cell_is_typed_array(cell).then(|| cell_typed_array_ref(cell).kind)
     }
 
     /// Get the length of the array.
@@ -673,12 +674,16 @@ impl JsTypedArray {
     /// # Examples
     ///
     /// ```
-    /// # use boa_gc::{Gc, GcRefCell};
+    /// # use std::{cell::RefCell, rc::Rc};
+    /// # use boa_heap::Trace;
     /// # use boa_engine::{JsResult, object::{builtins::JsUint8Array, FunctionObjectBuilder}, NativeFunction, JsValue, Context};
     /// # fn main() -> JsResult<()> {
+    /// #[derive(Clone, Trace)]
+    /// struct Sum(#[boa_heap(ignore)] Rc<RefCell<u8>>);
+    ///
     /// let context = &mut Context::default();
     /// let array = JsUint8Array::from_iter(vec![1, 2, 3, 4, 5], context)?;
-    /// let num_to_modify = Gc::new(GcRefCell::new(0u8));
+    /// let num_to_modify = Sum(Rc::new(RefCell::new(0u8)));
     ///
     /// let js_function = FunctionObjectBuilder::new(
     ///     context.realm(),
@@ -690,16 +695,16 @@ impl JsTypedArray {
     ///                 .unwrap_or_default()
     ///                 .to_uint8(inner_context)
     ///                 .expect("error at number conversion");
-    ///             *captures.borrow_mut() += element;
+    ///             *captures.0.borrow_mut() += element;
     ///             Ok(JsValue::undefined())
     ///         },
-    ///         Gc::clone(&num_to_modify),
+    ///         num_to_modify.clone(),
     ///     ),
     /// )
     /// .build();
     ///
     /// array.for_each(js_function, None, context);
-    /// let borrow = *num_to_modify.borrow();
+    /// let borrow = *num_to_modify.0.borrow();
     /// assert_eq!(borrow, 15u8);
     ///
     /// # Ok(())
@@ -987,7 +992,7 @@ macro_rules! JsTypedArrayType {
             "` provides a wrapper for Boa's implementation of the ECMAScript `",
             stringify!($constructor_function) ,"` builtin object."
         )]
-        #[derive(Debug, Clone, Trace, Finalize)]
+        #[derive(Debug, Clone)]
         pub struct $name {
             inner: JsTypedArray,
         }
@@ -998,11 +1003,8 @@ macro_rules! JsTypedArrayType {
             )]
             #[inline]
             pub fn from_object(object: JsObject) -> JsResult<Self> {
-                let is_kind = if let Some(int) = object.downcast_ref::<TypedArray>() {
-                    int.kind() == $kind
-                } else {
-                    false
-                };
+                let cell = object.cell_ptr();
+                let is_kind = cell_is_typed_array(cell) && cell_typed_array_ref(cell).kind == $kind;
                 if is_kind {
                     Ok(Self {
                         inner: JsTypedArray {
@@ -1344,7 +1346,6 @@ pub fn js_typed_array_from_kind(
         }
     }
 }
-
 #[test]
 fn typed_iterators_uint8() {
     let context = &mut Context::default();
@@ -1354,7 +1355,6 @@ fn typed_iterators_uint8() {
     let vec2 = array.iter(context).collect::<Vec<_>>();
     assert_eq!(vec, vec2);
 }
-
 #[test]
 fn uint8_array_to_vec_roundtrip() {
     let context = &mut Context::default();
@@ -1363,7 +1363,6 @@ fn uint8_array_to_vec_roundtrip() {
     let bytes = array.to_vec(context).unwrap();
     assert_eq!(bytes, data);
 }
-
 #[test]
 fn typed_iterators_uint32() {
     let context = &mut Context::default();
@@ -1373,7 +1372,6 @@ fn typed_iterators_uint32() {
     let vec2 = array.iter(context).collect::<Vec<_>>();
     assert_eq!(vec, vec2);
 }
-
 #[test]
 fn typed_iterators_f32() {
     let context = &mut Context::default();
@@ -1383,7 +1381,6 @@ fn typed_iterators_f32() {
     let vec2 = array.iter(context).collect::<Vec<_>>();
     assert_eq!(vec, vec2);
 }
-
 #[test]
 fn typed_array_to_string() {
     let context = &mut Context::default();
@@ -1394,7 +1391,6 @@ fn typed_array_to_string() {
         crate::js_string!("1,2,3")
     );
 }
-
 #[test]
 fn typed_array_entries() {
     let context = &mut Context::default();
@@ -1433,7 +1429,6 @@ fn typed_array_entries() {
     }
     assert_eq!(entries_vec.len(), 2);
 }
-
 #[test]
 fn typed_array_keys() {
     let context = &mut Context::default();
@@ -1472,7 +1467,6 @@ fn typed_array_keys() {
     }
     assert_eq!(keys_vec, vec![JsValue::new(0), JsValue::new(1)]);
 }
-
 #[test]
 fn typed_array_values() {
     let context = &mut Context::default();
@@ -1511,7 +1505,6 @@ fn typed_array_values() {
     }
     assert_eq!(values_vec, vec![JsValue::new(1), JsValue::new(2)]);
 }
-
 #[test]
 fn typed_array_iterator() {
     let context = &mut Context::default();
@@ -1549,7 +1542,6 @@ fn typed_array_iterator() {
     }
     assert_eq!(values_vec, vec![JsValue::new(1), JsValue::new(2)]);
 }
-
 #[test]
 fn typed_array_to_reversed() {
     let context = &mut Context::default();
@@ -1567,7 +1559,6 @@ fn typed_array_to_reversed() {
     assert_eq!(array.at(1i64, context).unwrap(), JsValue::new(1));
     assert_eq!(array.at(2i64, context).unwrap(), JsValue::new(2));
 }
-
 #[test]
 fn typed_array_to_sorted() {
     let context = &mut Context::default();
@@ -1585,7 +1576,6 @@ fn typed_array_to_sorted() {
     assert_eq!(array.at(1i64, context).unwrap(), JsValue::new(1));
     assert_eq!(array.at(2i64, context).unwrap(), JsValue::new(2));
 }
-
 #[test]
 fn typed_array_to_locale_string() {
     let context = &mut Context::default();

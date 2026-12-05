@@ -18,7 +18,6 @@
 mod table;
 #[cfg(test)]
 pub(crate) mod tests;
-
 pub use table::TableData;
 
 use boa_engine::JsVariant;
@@ -30,7 +29,7 @@ use boa_engine::{
     object::{JsObject, ObjectInitializer},
     value::{JsValue, Numeric},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use comfy_table::{Cell, Table};
 use rustc_hash::FxHashMap;
 use std::{
@@ -137,7 +136,7 @@ pub trait Logger: Trace {
 /// Implements the [`Logger`] trait and output errors to stderr and all
 /// the others to stdout. Will add indentation based on the number of
 /// groups.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Copy, Clone, Trace)]
 pub struct DefaultLogger;
 
 impl Logger for DefaultLogger {
@@ -165,7 +164,7 @@ impl Logger for DefaultLogger {
 }
 
 /// A logger that drops all logging. Useful for testing.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Copy, Clone, Trace)]
 pub struct NullLogger;
 
 impl Logger for NullLogger {
@@ -283,7 +282,7 @@ fn formatter(data: &[JsValue], context: &mut Context) -> JsResult<String> {
 /// The current state of the console, passed to the logger backend.
 /// This should not be copied or cloned. References are only valid
 /// for the current logging call.
-#[derive(Debug, Default, Trace, Finalize)]
+#[derive(Debug, Default, Trace)]
 pub struct ConsoleState {
     /// The map of console counters, used in `console.count()`.
     count_map: FxHashMap<JsString, u32>,
@@ -324,7 +323,7 @@ impl ConsoleState {
 }
 
 /// This is the internal console object state.
-#[derive(Debug, Default, Trace, Finalize, JsData)]
+#[derive(Debug, Default, Trace, JsData)]
 pub struct Console {
     state: ConsoleState,
 }
@@ -385,117 +384,120 @@ impl Console {
         let state = Rc::new(RefCell::new(Self::default()));
         let logger = Rc::new(logger);
 
-        ObjectInitializer::with_native_data_and_proto(
-            Self::default(),
-            JsObject::with_object_proto(context.realm().intrinsics()),
-            context,
-        )
-        .property(
-            JsSymbol::to_string_tag(),
-            Self::NAME,
-            Attribute::CONFIGURABLE,
-        )
-        .function(
-            console_method(Self::assert, state.clone(), logger.clone()),
-            js_string!("assert"),
-            0,
-        )
-        .function(
-            console_method_mut(Self::clear, state.clone(), logger.clone()),
-            js_string!("clear"),
-            0,
-        )
-        .function(
-            console_method(Self::debug, state.clone(), logger.clone()),
-            js_string!("debug"),
-            0,
-        )
-        .function(
-            console_method(Self::error, state.clone(), logger.clone()),
-            js_string!("error"),
-            0,
-        )
-        .function(
-            console_method(Self::error, state.clone(), logger.clone()),
-            js_string!("exception"),
-            0,
-        )
-        .function(
-            console_method(Self::info, state.clone(), logger.clone()),
-            js_string!("info"),
-            0,
-        )
-        .function(
-            console_method(Self::log, state.clone(), logger.clone()),
-            js_string!("log"),
-            0,
-        )
-        .function(
-            console_method(Self::trace, state.clone(), logger.clone()),
-            js_string!("trace"),
-            0,
-        )
-        .function(
-            console_method(Self::warn, state.clone(), logger.clone()),
-            js_string!("warn"),
-            0,
-        )
-        .function(
-            console_method_mut(Self::count, state.clone(), logger.clone()),
-            js_string!("count"),
-            0,
-        )
-        .function(
-            console_method_mut(Self::count_reset, state.clone(), logger.clone()),
-            js_string!("countReset"),
-            0,
-        )
-        .function(
-            console_method_mut(Self::group, state.clone(), logger.clone()),
-            js_string!("group"),
-            0,
-        )
-        .function(
-            console_method_mut(Self::group_collapsed, state.clone(), logger.clone()),
-            js_string!("groupCollapsed"),
-            0,
-        )
-        .function(
-            console_method_mut(Self::group_end, state.clone(), logger.clone()),
-            js_string!("groupEnd"),
-            0,
-        )
-        .function(
-            console_method_mut(Self::time, state.clone(), logger.clone()),
-            js_string!("time"),
-            0,
-        )
-        .function(
-            console_method(Self::time_log, state.clone(), logger.clone()),
-            js_string!("timeLog"),
-            0,
-        )
-        .function(
-            console_method_mut(Self::time_end, state.clone(), logger.clone()),
-            js_string!("timeEnd"),
-            0,
-        )
-        .function(
-            console_method(Self::dir, state.clone(), logger.clone()),
-            js_string!("dir"),
-            0,
-        )
-        .function(
-            console_method(Self::dir, state.clone(), logger.clone()),
-            js_string!("dirxml"),
-            0,
-        )
-        .function(
-            console_method(Self::table, state, logger.clone()),
-            js_string!("table"),
-            0,
-        )
-        .build()
+        let proto = context
+            .realm()
+            .intrinsics()
+            .constructors()
+            .object()
+            .prototype();
+        let console_proto = JsObject::with_object_proto_in(proto, context.heap_mut());
+        ObjectInitializer::with_native_data_and_proto(Self::default(), console_proto, context)
+            .property(
+                JsSymbol::to_string_tag(),
+                Self::NAME,
+                Attribute::CONFIGURABLE,
+            )
+            .function(
+                console_method(Self::assert, state.clone(), logger.clone()),
+                js_string!("assert"),
+                0,
+            )
+            .function(
+                console_method_mut(Self::clear, state.clone(), logger.clone()),
+                js_string!("clear"),
+                0,
+            )
+            .function(
+                console_method(Self::debug, state.clone(), logger.clone()),
+                js_string!("debug"),
+                0,
+            )
+            .function(
+                console_method(Self::error, state.clone(), logger.clone()),
+                js_string!("error"),
+                0,
+            )
+            .function(
+                console_method(Self::error, state.clone(), logger.clone()),
+                js_string!("exception"),
+                0,
+            )
+            .function(
+                console_method(Self::info, state.clone(), logger.clone()),
+                js_string!("info"),
+                0,
+            )
+            .function(
+                console_method(Self::log, state.clone(), logger.clone()),
+                js_string!("log"),
+                0,
+            )
+            .function(
+                console_method(Self::trace, state.clone(), logger.clone()),
+                js_string!("trace"),
+                0,
+            )
+            .function(
+                console_method(Self::warn, state.clone(), logger.clone()),
+                js_string!("warn"),
+                0,
+            )
+            .function(
+                console_method_mut(Self::count, state.clone(), logger.clone()),
+                js_string!("count"),
+                0,
+            )
+            .function(
+                console_method_mut(Self::count_reset, state.clone(), logger.clone()),
+                js_string!("countReset"),
+                0,
+            )
+            .function(
+                console_method_mut(Self::group, state.clone(), logger.clone()),
+                js_string!("group"),
+                0,
+            )
+            .function(
+                console_method_mut(Self::group_collapsed, state.clone(), logger.clone()),
+                js_string!("groupCollapsed"),
+                0,
+            )
+            .function(
+                console_method_mut(Self::group_end, state.clone(), logger.clone()),
+                js_string!("groupEnd"),
+                0,
+            )
+            .function(
+                console_method_mut(Self::time, state.clone(), logger.clone()),
+                js_string!("time"),
+                0,
+            )
+            .function(
+                console_method(Self::time_log, state.clone(), logger.clone()),
+                js_string!("timeLog"),
+                0,
+            )
+            .function(
+                console_method_mut(Self::time_end, state.clone(), logger.clone()),
+                js_string!("timeEnd"),
+                0,
+            )
+            .function(
+                console_method(Self::dir, state.clone(), logger.clone()),
+                js_string!("dir"),
+                0,
+            )
+            .function(
+                console_method(Self::dir, state.clone(), logger.clone()),
+                js_string!("dirxml"),
+                0,
+            )
+            .function(
+                console_method(Self::table, state, logger.clone()),
+                js_string!("table"),
+                0,
+            )
+            .build()
     }
 
     /// Initializes the `console` built-in object.

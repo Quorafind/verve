@@ -127,7 +127,7 @@ impl SuperCall {
             .vm
             .stack
             .calling_convention_get_function(argument_count.into())
-            .clone();
+            .to_js_value();
 
         let Some(super_constructor) = super_constructor.as_constructor() else {
             return Err(JsNativeError::typ()
@@ -268,9 +268,12 @@ impl SuperCallDerived {
 
         context.vm.stack.push(JsValue::undefined());
         context.vm.stack.push(super_constructor.clone());
-        for argument in Vec::from(context.vm.stack.get_arguments(context.vm.frame())) {
-            context.vm.stack.push(argument.clone());
-        }
+        let args = context
+            .vm
+            .stack
+            .get_arguments_raw(context.vm.frame())
+            .to_vec();
+        context.vm.stack.extend_from_vec(args);
         context.vm.stack.push(new_target);
 
         super_constructor
@@ -308,17 +311,19 @@ impl BindThisValue {
             .clone();
 
         // 7. Let thisER be GetThisEnvironment().
-        let this_env = {
+        let this_env_box = {
             let frame = context.vm.frame();
             frame
                 .environments
-                .get_this_environment(frame.realm.environment())
-                .as_function()
-                .js_expect("super call must be in function environment")?
+                .get_this_environment_box(frame.realm.environment())
         };
+        let this_env = this_env_box
+            .kind()
+            .as_function()
+            .js_expect("super call must be in function environment")?;
 
         // 8. Perform ? thisER.BindThisValue(result).
-        this_env.bind_this_value(result.clone())?;
+        crate::environments::DeclarativeEnvironment::bind_this_value(this_env_box, result.clone())?;
 
         // 9. Let F be thisER.[[FunctionObject]].
         // SKIP: 10. Assert: F is an ECMAScript function object.

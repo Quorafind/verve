@@ -126,11 +126,11 @@ use crate::{
 ///
 /// [Well-Known Intrinsic Object]: https://tc39.es/ecma262/#sec-well-known-intrinsic-objects
 pub(crate) trait IntrinsicObject {
-    /// Initializes the intrinsic object.
+    /// Initializes the intrinsic object in `heap`.
     ///
     /// This is where the methods, properties, static methods and the constructor of a built-in must
     /// be initialized to be accessible from ECMAScript.
-    fn init(realm: &Realm);
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap);
 
     /// Gets the intrinsic object.
     fn get(intrinsics: &Intrinsics) -> JsObject;
@@ -242,114 +242,117 @@ impl Realm {
     /// Abstract operation [`CreateIntrinsics ( realmRec )`][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-createintrinsics
-    pub(crate) fn initialize(&self) {
-        BuiltInFunctionObject::init(self);
-        OrdinaryObject::init(self);
-        Iterator::init(self);
-        AsyncIterator::init(self);
-        AsyncFromSyncIterator::init(self);
-        IteratorConstructor::init(self);
-        WrapForValidIterator::init(self);
-        IteratorHelper::init(self);
-        Math::init(self);
-        Json::init(self);
-        Array::init(self);
-        ArrayIterator::init(self);
-        Proxy::init(self);
-        ArrayBuffer::init(self);
-        SharedArrayBuffer::init(self);
-        BigInt::init(self);
-        Boolean::init(self);
-        Date::init(self);
-        DataView::init(self);
-        Map::init(self);
-        MapIterator::init(self);
-        IsFinite::init(self);
-        IsNaN::init(self);
-        ParseInt::init(self);
-        ParseFloat::init(self);
-        Number::init(self);
-        Eval::init(self);
-        Set::init(self);
-        SetIterator::init(self);
-        String::init(self);
-        StringIterator::init(self);
-        RegExp::init(self);
-        RegExpStringIterator::init(self);
-        BuiltinTypedArray::init(self);
-        Int8Array::init(self);
-        Uint8Array::init(self);
-        Uint8ClampedArray::init(self);
-        Int16Array::init(self);
-        Uint16Array::init(self);
-        Int32Array::init(self);
-        Uint32Array::init(self);
-        BigInt64Array::init(self);
-        BigUint64Array::init(self);
+    pub(crate) fn initialize(&self, heap: &mut boa_heap::Heap) {
+        BuiltInFunctionObject::init(self, heap);
+        OrdinaryObject::init(self, heap);
+        Iterator::init(self, heap);
+        AsyncIterator::init(self, heap);
+        AsyncFromSyncIterator::init(self, heap);
+        IteratorConstructor::init(self, heap);
+        WrapForValidIterator::init(self, heap);
+        IteratorHelper::init(self, heap);
+        Math::init(self, heap);
+        Json::init(self, heap);
+        Array::init(self, heap);
+        ArrayIterator::init(self, heap);
+        Proxy::init(self, heap);
+        ArrayBuffer::init(self, heap);
+        SharedArrayBuffer::init(self, heap);
+        BigInt::init(self, heap);
+        Boolean::init(self, heap);
+        Date::init(self, heap);
+        DataView::init(self, heap);
+        Map::init(self, heap);
+        MapIterator::init(self, heap);
+        IsFinite::init(self, heap);
+        IsNaN::init(self, heap);
+        ParseInt::init(self, heap);
+        ParseFloat::init(self, heap);
+        Number::init(self, heap);
+        Eval::init(self, heap);
+        Set::init(self, heap);
+        SetIterator::init(self, heap);
+        String::init(self, heap);
+        StringIterator::init(self, heap);
+        RegExp::init(self, heap);
+        RegExpStringIterator::init(self, heap);
+        BuiltinTypedArray::init(self, heap);
+        Int8Array::init(self, heap);
+        Uint8Array::init(self, heap);
+        Uint8ClampedArray::init(self, heap);
+        Int16Array::init(self, heap);
+        Uint16Array::init(self, heap);
+        Int32Array::init(self, heap);
+        Uint32Array::init(self, heap);
+        BigInt64Array::init(self, heap);
+        BigUint64Array::init(self, heap);
         #[cfg(feature = "float16")]
-        typed_array::Float16Array::init(self);
-        Float32Array::init(self);
-        Float64Array::init(self);
-        Symbol::init(self);
-        Error::init(self);
-        RangeError::init(self);
-        ReferenceError::init(self);
-        TypeError::init(self);
-        ThrowTypeError::init(self);
-        SyntaxError::init(self);
-        EvalError::init(self);
-        UriError::init(self);
-        AggregateError::init(self);
-        Reflect::init(self);
-        Generator::init(self);
-        GeneratorFunction::init(self);
-        Promise::init(self);
-        AsyncFunction::init(self);
-        AsyncGenerator::init(self);
-        AsyncGeneratorFunction::init(self);
-        EncodeUri::init(self);
-        EncodeUriComponent::init(self);
-        DecodeUri::init(self);
-        DecodeUriComponent::init(self);
-        WeakRef::init(self);
-        WeakMap::init(self);
-        WeakSet::init(self);
-        Atomics::init(self);
-        FinalizationRegistry::init(self);
+        typed_array::Float16Array::init(self, heap);
+        Float32Array::init(self, heap);
+        Float64Array::init(self, heap);
+        Symbol::init(self, heap);
+        Error::init(self, heap);
+        RangeError::init(self, heap);
+        ReferenceError::init(self, heap);
+        TypeError::init(self, heap);
+        ThrowTypeError::init(self, heap);
+        SyntaxError::init(self, heap);
+        EvalError::init(self, heap);
+        UriError::init(self, heap);
+        AggregateError::init(self, heap);
+        Reflect::init(self, heap);
+        Generator::init(self, heap);
+        GeneratorFunction::init(self, heap);
+        Promise::init(self, heap);
+        AsyncFunction::init(self, heap);
+        AsyncGenerator::init(self, heap);
+        AsyncGeneratorFunction::init(self, heap);
+        EncodeUri::init(self, heap);
+        EncodeUriComponent::init(self, heap);
+        DecodeUri::init(self, heap);
+        DecodeUriComponent::init(self, heap);
+        WeakRef::init(self, heap);
+        WeakMap::init(self, heap);
+        WeakSet::init(self, heap);
+        Atomics::init(self, heap);
+        FinalizationRegistry::init(self, heap);
 
         #[cfg(feature = "annex-b")]
         {
-            escape::Escape::init(self);
-            escape::Unescape::init(self);
+            escape::Escape::init(self, heap);
+            escape::Unescape::init(self, heap);
         }
 
         #[cfg(feature = "intl")]
         {
-            intl::Intl::init(self);
-            intl::Collator::init(self);
-            intl::ListFormat::init(self);
-            intl::Locale::init(self);
-            intl::DateTimeFormat::init(self);
-            intl::Segmenter::init(self);
-            intl::segmenter::Segments::init(self);
-            intl::segmenter::SegmentIterator::init(self);
-            intl::PluralRules::init(self);
-            intl::NumberFormat::init(self);
+            intl::Intl::init(self, heap);
+            intl::Collator::init(self, heap);
+            intl::ListFormat::init(self, heap);
+            intl::Locale::init(self, heap);
+            intl::DateTimeFormat::init(self, heap);
+            intl::Segmenter::init(self, heap);
+            intl::segmenter::Segments::init(self, heap);
+            intl::segmenter::SegmentIterator::init(self, heap);
+            intl::PluralRules::init(self, heap);
+            intl::NumberFormat::init(self, heap);
         }
 
         #[cfg(feature = "temporal")]
         {
-            temporal::Temporal::init(self);
-            temporal::Now::init(self);
-            temporal::Instant::init(self);
-            temporal::Duration::init(self);
-            temporal::PlainDate::init(self);
-            temporal::PlainTime::init(self);
-            temporal::PlainDateTime::init(self);
-            temporal::PlainMonthDay::init(self);
-            temporal::PlainYearMonth::init(self);
-            temporal::ZonedDateTime::init(self);
+            temporal::Temporal::init(self, heap);
+            temporal::Now::init(self, heap);
+            temporal::Instant::init(self, heap);
+            temporal::Duration::init(self, heap);
+            temporal::PlainDate::init(self, heap);
+            temporal::PlainTime::init(self, heap);
+            temporal::PlainDateTime::init(self, heap);
+            temporal::PlainMonthDay::init(self, heap);
+            temporal::PlainYearMonth::init(self, heap);
+            temporal::ZonedDateTime::init(self, heap);
         }
+
+        // Arm global protector watches only after every intrinsic and template is initialized.
+        crate::object::protectors::arm_watched_intrinsics(self.intrinsics(), heap);
     }
 }
 

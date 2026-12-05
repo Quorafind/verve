@@ -25,7 +25,8 @@ use crate::{
     symbol::JsSymbol,
     value::{JsValue, Numeric},
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
+use boa_jit_abi::ElementsKind;
 
 mod builtin;
 mod element;
@@ -47,12 +48,12 @@ impl<T: TypedArrayMarker> IntrinsicObject for T {
         Self::STANDARD_CONSTRUCTOR(intrinsics.constructors()).constructor()
     }
 
-    fn init(realm: &Realm) {
-        let get_species = BuiltInBuilder::callable(realm, BuiltinTypedArray::get_species)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_species = BuiltInBuilder::callable(realm, heap, BuiltinTypedArray::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .prototype(
                 realm
                     .intrinsics()
@@ -314,7 +315,6 @@ impl TypedArrayMarker for BigUint64Array {
 #[derive(Debug, Copy, Clone)]
 #[cfg(feature = "float16")]
 pub struct Float16Array;
-
 #[cfg(feature = "float16")]
 impl TypedArrayMarker for Float16Array {
     type Element = Float16;
@@ -350,37 +350,60 @@ pub(crate) enum ContentType {
 }
 
 /// List of all typed array kinds.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Trace, Finalize)]
-#[boa_gc(empty_trace)]
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Trace)]
+#[boa_heap(empty)]
 pub enum TypedArrayKind {
     /// 8-bit signed integers.
-    Int8,
+    Int8 = 0,
     /// 8-bit unsigned integers.
-    Uint8,
+    Uint8 = 1,
     /// 8-bit unsigned integers clamped to 0–255.
-    Uint8Clamped,
+    Uint8Clamped = 2,
     /// 16-bit signed integers.
-    Int16,
+    Int16 = 3,
     /// 16-bit unsigned integers.
-    Uint16,
+    Uint16 = 4,
     /// 32-bit signed integers.
-    Int32,
+    Int32 = 5,
     /// 32-bit unsigned integers.
-    Uint32,
+    Uint32 = 6,
     /// 64-bit signed integers in the platform byte order.
-    BigInt64,
+    BigInt64 = 7,
     /// 64-bit unsigned integers in the platform byte order.
-    BigUint64,
+    BigUint64 = 8,
     /// 16-bit floating point numbers in the platform byte order.
     #[cfg(feature = "float16")]
-    Float16,
+    Float16 = 9,
     /// 32-bit floating point numbers in the platform byte order.
-    Float32,
+    Float32 = 10,
     /// 64-bit floating point numbers in the platform byte order.
-    Float64,
+    Float64 = 11,
 }
 
+const _: () = assert!(size_of::<TypedArrayKind>() == 1);
+
 impl TypedArrayKind {
+    /// Maps this `TypedArrayKind` to its corresponding JIT v2 [`ElementsKind`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn to_elements_kind(self) -> ElementsKind {
+        match self {
+            Self::Int8 => ElementsKind::TypedInt8,
+            Self::Uint8 => ElementsKind::TypedUint8,
+            Self::Uint8Clamped => ElementsKind::TypedUint8Clamped,
+            Self::Int16 => ElementsKind::TypedInt16,
+            Self::Uint16 => ElementsKind::TypedUint16,
+            Self::Int32 => ElementsKind::TypedInt32,
+            Self::Uint32 => ElementsKind::TypedUint32,
+            Self::BigInt64 => ElementsKind::TypedBigInt64,
+            Self::BigUint64 => ElementsKind::TypedBigUint64,
+            #[cfg(feature = "float16")]
+            Self::Float16 => ElementsKind::TypedFloat16,
+            Self::Float32 => ElementsKind::TypedFloat32,
+            Self::Float64 => ElementsKind::TypedFloat64,
+        }
+    }
     /// Gets the name of this `TypedArrayKind` as a `JsString`.
     pub(crate) const fn js_name(self) -> JsString {
         match self {
@@ -715,7 +738,6 @@ impl From<u64> for TypedArrayElement {
         Self::BigUint64(value)
     }
 }
-
 #[cfg(feature = "float16")]
 impl From<Float16> for TypedArrayElement {
     fn from(value: Float16) -> Self {
@@ -755,6 +777,5 @@ impl From<TypedArrayElement> for JsValue {
         .into()
     }
 }
-
 #[cfg(test)]
 mod tests;

@@ -1,10 +1,11 @@
 //! DOM 地址解析与传输分离；真正的请求仍经过安装前的 Verve fetch 和权限链。
 
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::{
     Context, JsObject, JsResult, JsValue, js_string, object::builtins::JsProxyBuilder,
     property::Attribute,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use verve::native::{self, arg, closure, get, js_text, list_of, text_of, type_error};
 
 use crate::state::shared;
@@ -22,7 +23,6 @@ fn response_url_getter(context: &mut Context) -> Option<boa_engine::JsValue> {
         .ok()?;
     get(&descriptor, "get", context).ok()
 }
-
 pub fn install(context: &mut Context) -> JsResult<()> {
     let global = context.global_object();
     let original = global.get(js_string!("fetch"), context)?;
@@ -38,8 +38,8 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         shared(context).borrow_mut().load.original_response_url = response_url_getter(context);
     }
     let captures = Captures {
-        original,
-        request,
+        original: HeapObj::from_js_object(original),
+        request: HeapVal::from_js_value(request),
         xhr: false,
     };
     let fetch = closure(context, "fetch", 0, page_fetch, captures.clone());
@@ -100,10 +100,10 @@ fn install_request_proxy(context: &mut Context) -> JsResult<JsValue> {
 }
 
 /// What the page's `fetch` (and the `XMLHttpRequest` that asks through its twin) keeps.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct Captures {
-    original: JsObject,
-    request: JsValue,
+    original: HeapObj,
+    request: HeapVal,
     /// Asked by `XMLHttpRequest`, which `supportFetchAPI` does not limit.
     xhr: bool,
 }
@@ -127,7 +127,8 @@ fn fetch_of(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let input = arg(args, 0);
-    let is_request = input.is_object() && input.instance_of(&captures.request, context)?;
+    let is_request =
+        input.is_object() && input.instance_of(&captures.request.to_js_value(), context)?;
     let address = if is_request {
         text_of(&get(&input, "url", context)?, context)?
     } else {
@@ -162,7 +163,7 @@ fn fetch_of(
             sent[0] = js_text(url.as_str());
         }
     }
-    captures.original.call(this, &sent, context)
+    captures.original.to_js_object().call(this, &sent, context)
 }
 
 /// Whether a page with no origin (a document of a non-standard custom scheme) asks `url`, a

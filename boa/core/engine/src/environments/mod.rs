@@ -24,8 +24,10 @@
 //!
 //! [spec]: https://tc39.es/ecma262/#sec-environment-records
 
+pub(crate) mod context_cell;
 mod runtime;
 
+pub(crate) use context_cell::ContextCellHandle;
 pub(crate) use runtime::{
     DeclarativeEnvironment, Environment, EnvironmentStack, FunctionSlots, PrivateEnvironment,
     SavedEnvironments, ThisBindingStatus,

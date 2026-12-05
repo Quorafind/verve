@@ -19,13 +19,14 @@ use crate::{
     builtins::{BuiltInObject, array},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
+    heap::{HeapObj, HeapRefCell},
     js_string,
     native_function::NativeFunction,
     object::{
         JsData, JsFunction, JsObject, JsPrototype,
         internal_methods::{
             CallValue, InternalMethodPropertyContext, InternalObjectMethods,
-            ORDINARY_INTERNAL_METHODS, is_compatible_property_descriptor,
+            ORDINARY_INTERNAL_METHODS_BASE, is_compatible_property_descriptor,
         },
         shape::slot::SlotAttributes,
     },
@@ -34,13 +35,21 @@ use crate::{
     string::StaticJsStrings,
     value::Type,
 };
-use boa_gc::{Finalize, GcRefCell, Trace};
+use boa_heap::Trace;
 use rustc_hash::FxHashSet;
 /// Javascript `Proxy` object.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub struct Proxy {
     // (target, handler)
-    data: Option<(JsObject, JsObject)>,
+    data: Option<(HeapObj, HeapObj)>,
+}
+
+impl Proxy {
+    /// Returns the underlying target object if this proxy has not been revoked.
+    #[must_use]
+    pub(crate) fn target(&self) -> Option<JsObject> {
+        self.data.as_ref().map(|(target, _)| target.to_js_object())
+    }
 }
 
 impl JsData for Proxy {
@@ -58,7 +67,7 @@ impl JsData for Proxy {
             __set__: proxy_exotic_set,
             __delete__: proxy_exotic_delete,
             __own_property_keys__: proxy_exotic_own_property_keys,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         static CALLABLE: InternalObjectMethods = InternalObjectMethods {
@@ -87,8 +96,8 @@ impl JsData for Proxy {
 }
 
 impl IntrinsicObject for Proxy {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(Self::revocable, js_string!("revocable"), 2)
             .build_without_prototype();
     }
@@ -136,7 +145,10 @@ impl BuiltInConstructor for Proxy {
 impl Proxy {
     pub(crate) fn new(target: JsObject, handler: JsObject) -> Self {
         Self {
-            data: Some((target, handler)),
+            data: Some((
+                HeapObj::from_js_object(target),
+                HeapObj::from_js_object(handler),
+            )),
         }
     }
 
@@ -144,11 +156,14 @@ impl Proxy {
     ///
     /// It returns the (target, handler) of the proxy.
     pub(crate) fn try_data(&self) -> JsResult<(JsObject, JsObject)> {
-        self.data.clone().ok_or_else(|| {
-            JsNativeError::typ()
-                .with_message("Proxy object has empty handler and target")
-                .into()
-        })
+        self.data
+            .as_ref()
+            .map(|(target, handler)| (target.to_js_object(), handler.to_js_object()))
+            .ok_or_else(|| {
+                JsNativeError::typ()
+                    .with_message("Proxy object has empty handler and target")
+                    .into()
+            })
     }
 
     // `10.5.14 ProxyCreate ( target, handler )`
@@ -180,10 +195,11 @@ impl Proxy {
         // i. Set P.[[Construct]] as specified in 10.5.13.
         // 6. Set P.[[ProxyTarget]] to target.
         // 7. Set P.[[ProxyHandler]] to handler.
-        let p = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let p = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().constructors().object().prototype(),
             Self::new(target.clone(), handler.clone()),
+            &mut context.heap,
         )
         .upcast();
 
@@ -213,9 +229,9 @@ impl Proxy {
                 // h. Return undefined.
                 Ok(JsValue::undefined())
             },
-            GcRefCell::new(Some(proxy)),
+            HeapRefCell::new(Some(HeapObj::from_js_object(proxy))),
         )
-        .to_js_function(context.realm())
+        .to_js_function_in(context.vm.realm(), &mut context.heap)
     }
 
     /// `28.2.2.1 Proxy.revocable ( target, handler )`
@@ -232,7 +248,8 @@ impl Proxy {
         let revoker = Self::revoker(p.clone(), context);
 
         // 5. Let result be ! OrdinaryObjectCreate(%Object.prototype%).
-        let result = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let result = JsObject::with_object_proto_in(proto, &mut context.heap);
 
         // 6. Perform ! CreateDataPropertyOrThrow(result, "proxy", p).
         result
@@ -1243,6 +1260,5 @@ fn proxy_exotic_construct(
     context.vm.stack.push(new_obj);
     Ok(CallValue::Complete)
 }
-
 #[cfg(test)]
 mod tests;

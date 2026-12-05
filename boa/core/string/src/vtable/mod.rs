@@ -6,6 +6,9 @@ use std::ptr::NonNull;
 mod sequence;
 pub(crate) use sequence::SequenceString;
 
+pub(crate) mod external;
+pub(crate) use external::ExternalString;
+
 pub(crate) mod rope;
 pub(crate) use rope::RopeString;
 

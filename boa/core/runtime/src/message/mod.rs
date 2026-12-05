@@ -7,18 +7,17 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage
 
 use crate::store::JsValueStore;
+use boa_engine::heap::HeapVal;
 use boa_engine::realm::Realm;
 use boa_engine::value::TryFromJs;
 use boa_engine::{
-    Context, Finalize, JsData, JsResult, JsString, JsValue, NativeObject, Trace, boa_module,
-    js_error,
+    Context, JsData, JsResult, JsString, JsValue, NativeObject, boa_module, js_error,
 };
+use boa_heap::Trace;
 use std::rc::Rc;
-
+pub mod senders;
 #[cfg(test)]
 mod tests;
-
-pub mod senders;
 
 /// A sender of a message. When registering the [`postMessage`][post_message]
 /// API, one must also register an implementation of this trait in the context.
@@ -58,8 +57,8 @@ pub trait MessageSender: NativeObject {
 /// A reference counted pointer to a `MessageSender` implementation. This is so we
 /// can add this to the context, but we need to be able to an `Rc<>` structure to
 /// make API calls.
-#[derive(Debug, Trace, Finalize, JsData)]
-struct MessageSenderRc<T: MessageSender>(#[unsafe_ignore_trace] Rc<T>);
+#[derive(Debug, Trace, JsData)]
+struct MessageSenderRc<T: MessageSender>(#[boa_heap(ignore)] Rc<T>);
 
 impl<T: MessageSender> Clone for MessageSenderRc<T> {
     fn clone(&self) -> Self {
@@ -67,10 +66,16 @@ impl<T: MessageSender> Clone for MessageSenderRc<T> {
     }
 }
 
+fn opt_heap_vals_from_js(value: &JsValue, context: &mut Context) -> JsResult<Option<Vec<HeapVal>>> {
+    Ok(Option::<Vec<JsValue>>::try_from_js(value, context)?
+        .map(|items| items.into_iter().map(HeapVal::from_js_value).collect()))
+}
+
 /// Options that can be passed as the second argument to `postMessage`.
-#[derive(Debug, Default, TryFromJs, Trace, Finalize)]
+#[derive(Debug, Default, TryFromJs, Trace)]
 pub struct PostMessageOptions {
-    transfer: Option<Vec<JsValue>>,
+    #[boa(from_js_with = "opt_heap_vals_from_js")]
+    transfer: Option<Vec<HeapVal>>,
     target_origin: Option<JsString>,
 }
 
@@ -101,6 +106,7 @@ fn get_sender<T: MessageSender>(context: &mut Context) -> JsResult<Rc<T>> {
 pub mod js_module {
     use crate::message::{MessageSender, PostMessageOptions, get_sender};
     use crate::store::JsValueStore;
+    use boa_engine::heap::HeapVal;
     use boa_engine::value::TryFromJs;
     use boa_engine::{Context, JsValue};
     use boa_engine::{JsResult, js_error};
@@ -125,7 +131,11 @@ pub mod js_module {
         {
             if let Ok(options) = PostMessageOptions::try_from_js(&target_origin_or_options, context)
             {
-                (options.target_origin.clone(), options.transfer.clone())
+                let transfer = options
+                    .transfer
+                    .as_ref()
+                    .map(|items| items.iter().map(HeapVal::to_js_value).collect());
+                (options.target_origin.clone(), transfer)
             } else if let Some(target_origin) = target_origin_or_options.as_string() {
                 (Some(target_origin), transfer)
             } else {
@@ -140,7 +150,6 @@ pub mod js_module {
         sender.send(message, target_origin)
     }
 }
-
 #[doc(inline)]
 pub use js_module::post_message;
 

@@ -4,19 +4,19 @@ use boa_engine::{
     Context, JsArgs, JsData, JsError, JsNativeError, JsString, JsValue, Source,
     native_function::NativeFunction,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 /// Custom host-defined struct that has some state, and can be shared between JavaScript and rust.
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default, Trace, JsData)]
 struct CustomHostDefinedStruct {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     counter: usize,
 }
 
 /// Custom host-defined struct that has some state, and can be shared between JavaScript and rust.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct AnotherCustomHostDefinedStruct {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     counter: usize,
 }
 
@@ -27,9 +27,9 @@ impl AnotherCustomHostDefinedStruct {
 }
 
 /// Custom host-defined struct that tracks the number of calls to the `getRealmValue` and `setRealmValue` functions.
-#[derive(Default, Trace, Finalize, JsData)]
+#[derive(Default, Trace, JsData)]
 struct HostDefinedMetrics {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     counter: usize,
 }
 

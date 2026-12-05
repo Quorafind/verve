@@ -2,24 +2,20 @@
 #![allow(unused_crate_dependencies)]
 
 use boa_engine::module::MapModuleLoader;
-use boa_engine::{
-    Context, Finalize, JsData, JsString, Module, Source, Trace, boa_class, boa_module, js_string,
-};
+use boa_engine::{Context, JsData, JsString, Module, Source, boa_class, boa_module, js_string};
+use boa_heap::Trace;
 use std::rc::Rc;
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 enum AnimalType {
     Cat,
     Dog,
     Other,
 }
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct Animal {
     ty: AnimalType,
     age: i32,
 }
-
 #[boa_class]
 impl Animal {
     #[boa(constructor)]
@@ -47,7 +43,6 @@ impl Animal {
         }
     }
 }
-
 #[boa_module]
 mod hello {
     use boa_engine::{JsString, js_string};
@@ -71,7 +66,6 @@ const ASSERT_DECL: &str = r"
       }
     }
 ";
-
 #[test]
 fn boa_module() {
     let module_loader = Rc::new(MapModuleLoader::new());

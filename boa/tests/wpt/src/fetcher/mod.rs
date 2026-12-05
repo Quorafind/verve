@@ -1,4 +1,5 @@
-use boa_engine::{js_error, Context, Finalize, JsData, JsError, JsResult, Trace};
+use boa_engine::{js_error, Context, JsData, JsError, JsResult};
+use boa_heap::Trace;
 use boa_runtime::fetch::request::JsRequest;
 use boa_runtime::fetch::response::JsResponse;
 use boa_runtime::fetch::BlockingReqwestFetcher;
@@ -13,14 +14,14 @@ use url::Url;
 /// resolve URLs relative to it as a base.
 ///
 // TODO: Look into what NodeJS or other browserless runtimes do for WPT tests.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 pub struct WptFetcher {
     wpt_server: String,
     wpt_root: PathBuf,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     current_file: Rc<RefCell<Option<PathBuf>>>,
 
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     inner: Rc<BlockingReqwestFetcher>,
 }
 

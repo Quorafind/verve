@@ -6,6 +6,7 @@
 //! Electron; the ones Verve does not do say so with `ERR_NOT_SUPPORTED`, as the conventions
 //! ask (`README.md`, "v1 明确不做").
 
+use boa_engine::heap::HeapObj;
 use boa_engine::native_function::NativeFunctionPointer;
 use boa_engine::object::builtins::{JsFunction, JsPromise};
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue};
@@ -147,16 +148,16 @@ fn refuse_print(context: &mut Context, callback: JsObject) -> JsResult<()> {
         context,
         "",
         0,
-        |_, _, callback: &JsObject, cx| {
+        |_, _, callback: &HeapObj, cx| {
             let failure = [false.into(), js_text("Printing is not supported by Verve")];
             verve::call(
                 cx,
-                &callback.clone().into(),
+                &callback.to_js_object().into(),
                 &JsValue::undefined(),
                 &failure,
             )
         },
-        callback,
+        HeapObj::from_js_object(callback),
     );
     let later = JsFunction::from_object(refuse).expect("a closure is a function");
     JsPromise::resolve(JsValue::undefined(), context)?.then(Some(later), None, context)?;

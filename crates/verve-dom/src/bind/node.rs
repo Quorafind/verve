@@ -270,8 +270,8 @@ fn link(context: &mut Context, mut id: NodeId, object: &JsObject) {
         let Some(parent_object) = existing.or_else(|| make_wrapper(context, parent)) else {
             break;
         };
-        verve::dom_events::hold(&object, |held| held.push(parent_object.clone()));
-        verve::dom_events::hold(&parent_object, |held| held.push(object.clone()));
+        verve::dom_events::hold(&object, |held| held.push(parent_object.clone().into()));
+        verve::dom_events::hold(&parent_object, |held| held.push(object.clone().into()));
         shared(context)
             .borrow_mut()
             .links
@@ -327,7 +327,9 @@ fn relink_world(context: &mut Context, moved: Vec<NodeId>) {
         if let Some(old) = old {
             removed.entry(old).or_default().insert(object.clone());
             if let Some(old_object) = existing_wrapper(context, old) {
-                verve::dom_events::hold(&object, |held| held.retain(|o| o != &old_object));
+                verve::dom_events::hold(&object, |held| {
+                    held.retain(|o| !o.equals_js_object(&old_object));
+                });
             }
         }
         due.push((id, object));
@@ -335,7 +337,9 @@ fn relink_world(context: &mut Context, moved: Vec<NodeId>) {
     // 同一父节点的 JS 保活边也一次删除，否则批量 DOM 搬移仍会退化成平方级。
     for (parent, removed) in removed {
         if let Some(object) = existing_wrapper(context, parent) {
-            verve::dom_events::hold(&object, |held| held.retain(|o| !removed.contains(o)));
+            verve::dom_events::hold(&object, |held| {
+                held.retain(|o| !removed.contains(&o.to_js_object()));
+            });
         }
     }
     for (id, object) in due {

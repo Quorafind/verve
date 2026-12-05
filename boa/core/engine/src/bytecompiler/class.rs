@@ -1,6 +1,11 @@
-use super::{BindingAccessOpcode, ByteCompiler, FunctionSpec, Literal, Register, ToJsString};
+use super::{
+    BindingAccessOpcode, ByteCompiler, FunctionSpec, Literal, Register, ToJsString,
+    function::collect_this_property_assignments,
+};
 use crate::{
-    SpannedSourceText, js_string,
+    SpannedSourceText,
+    heap::HeapBox,
+    js_string,
     vm::{CodeBlock, CodeBlockFlags, opcode::BindingOpcode},
 };
 use boa_ast::{
@@ -13,18 +18,18 @@ use boa_ast::{
     property::{MethodDefinitionKind, PropertyName},
     scope::Scope,
 };
-use boa_gc::Gc;
 use boa_interner::Sym;
+use rustc_hash::FxHashSet;
 use thin_vec::ThinVec;
 
 // Static class elements that are initialized at a later time in the class creation.
 enum StaticElement {
     // A static class block with it's function code.
-    StaticBlock(Gc<CodeBlock>),
+    StaticBlock(HeapBox<CodeBlock>),
 
     // A static class field with it's function code, an optional name index and the information if the function is an anonymous function.
     StaticField {
-        code: Gc<CodeBlock>,
+        code: HeapBox<CodeBlock>,
         name_index: StaticFieldName,
         is_anonymous_function: bool,
     },
@@ -107,6 +112,7 @@ impl ByteCompiler<'_> {
             false,
             false,
             self.interner,
+            self.heap,
             self.in_with,
             spanned_source_text,
             self.source_path.clone(),
@@ -171,8 +177,26 @@ impl ByteCompiler<'_> {
             CodeBlockFlags::IS_DERIVED_CONSTRUCTOR,
             class.super_ref.is_some(),
         );
+        let (mut seen, mut computed) = (FxHashSet::default(), 0usize);
+        for element in class.elements {
+            if let ClassElement::FieldDefinition(field) = element {
+                match field.name() {
+                    PropertyName::Literal(ident) => {
+                        seen.insert(ident.sym());
+                    }
+                    PropertyName::Computed(_) => computed += 1,
+                }
+            }
+        }
+        if let Some(expr) = &class.constructor {
+            collect_this_property_assignments(expr.body().statement_list(), &mut seen);
+        }
+        compiler.expected_properties = seen
+            .len()
+            .saturating_add(computed)
+            .min(usize::from(u16::MAX)) as u16;
 
-        let code = Gc::new(compiler.finish());
+        let code = HeapBox::new_in(compiler.finish(), self.heap);
         let index = self.push_function_to_constants(code);
 
         let class_register = self.register_allocator.alloc();
@@ -433,6 +457,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -460,7 +485,7 @@ impl ByteCompiler<'_> {
 
                     field_compiler.code_block_flags |= CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
 
-                    let code = Gc::new(field_compiler.finish());
+                    let code = HeapBox::new_in(field_compiler.finish(), self.heap);
                     let index = self.push_function_to_constants(code);
 
                     let dst = self.register_allocator.alloc();
@@ -485,6 +510,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -507,7 +533,7 @@ impl ByteCompiler<'_> {
 
                     field_compiler.code_block_flags |= CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
 
-                    let code = Gc::new(field_compiler.finish());
+                    let code = HeapBox::new_in(field_compiler.finish(), self.heap);
                     let index = self.push_function_to_constants(code);
                     let dst = self.register_allocator.alloc();
                     self.emit_get_function(&dst, index);
@@ -538,6 +564,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -564,7 +591,7 @@ impl ByteCompiler<'_> {
                     field_compiler.code_block_flags |= CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
 
                     let code = field_compiler.finish();
-                    let code = Gc::new(code);
+                    let code = HeapBox::new_in(code, self.heap);
 
                     static_elements.push(StaticElement::StaticField {
                         code,
@@ -583,6 +610,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -609,7 +637,7 @@ impl ByteCompiler<'_> {
                     field_compiler.code_block_flags |= CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
 
                     let code = field_compiler.finish();
-                    let code = Gc::new(code);
+                    let code = HeapBox::new_in(code, self.heap);
 
                     static_elements.push(StaticElement::StaticField {
                         code,
@@ -627,6 +655,7 @@ impl ByteCompiler<'_> {
                         false,
                         false,
                         self.interner,
+                        self.heap,
                         self.in_with,
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
@@ -653,7 +682,7 @@ impl ByteCompiler<'_> {
                         );
                     }
 
-                    let code = Gc::new(compiler.finish());
+                    let code = HeapBox::new_in(compiler.finish(), self.heap);
                     static_elements.push(StaticElement::StaticBlock(code));
                 }
             }

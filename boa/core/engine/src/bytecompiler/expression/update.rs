@@ -161,12 +161,7 @@ impl ByteCompiler<'_> {
                             let key = compiler.register_allocator.alloc();
                             compiler.compile_expr(expr, &key);
 
-                            compiler.bytecode.emit_get_property_by_value_push(
-                                dst.variable(),
-                                key.variable(),
-                                object.variable(),
-                                object.variable(),
-                            );
+                            compiler.emit_get_property_by_value_push(dst, &key, &object, &object);
 
                             let value = compiler.register_allocator.alloc();
                             if increment {
@@ -175,12 +170,7 @@ impl ByteCompiler<'_> {
                                 compiler.bytecode.emit_dec(value.variable(), dst.variable());
                             }
 
-                            compiler.bytecode.emit_set_property_by_value(
-                                value.variable(),
-                                key.variable(),
-                                object.variable(),
-                                object.variable(),
-                            );
+                            compiler.emit_set_property_by_value(&value, &key, &object, &object);
 
                             if !post {
                                 compiler
@@ -271,23 +261,13 @@ impl ByteCompiler<'_> {
                         let key = compiler.register_allocator.alloc();
                         compiler.compile_expr(expr, &key);
 
-                        compiler.bytecode.emit_get_property_by_value(
-                            dst.variable(),
-                            key.variable(),
-                            receiver.variable(),
-                            object.variable(),
-                        );
+                        compiler.emit_get_property_by_value(dst, &key, &receiver, &object);
                         if increment {
                             compiler.bytecode.emit_inc(dst.variable(), dst.variable());
                         } else {
                             compiler.bytecode.emit_dec(dst.variable(), dst.variable());
                         }
-                        compiler.bytecode.emit_set_property_by_value(
-                            dst.variable(),
-                            key.variable(),
-                            receiver.variable(),
-                            object.variable(),
-                        );
+                        compiler.emit_set_property_by_value(dst, &key, &receiver, &object);
 
                         compiler.register_allocator.dealloc(receiver);
                         compiler.register_allocator.dealloc(object);

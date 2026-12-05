@@ -17,7 +17,7 @@ use crate::{
     string::StaticJsStrings,
     value::IntoOrUndefined,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use icu_calendar::AnyCalendarKind;
 use temporal_rs::{
@@ -44,8 +44,8 @@ use super::{
 /// [spec]: https://tc39.es/proposal-temporal/#sec-temporal-plainyearmonth-objects
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainYearMonth
 /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainYearMonth.html
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
-#[boa_gc(unsafe_empty_trace)]
+#[derive(Debug, Clone, Trace, JsData)]
+#[boa_heap(empty)]
 pub struct PlainYearMonth {
     pub(crate) inner: InnerYearMonth,
 }
@@ -61,48 +61,48 @@ impl BuiltInObject for PlainYearMonth {
 }
 
 impl IntrinsicObject for PlainYearMonth {
-    fn init(realm: &Realm) {
-        let get_calendar_id = BuiltInBuilder::callable(realm, Self::get_calendar_id)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_calendar_id = BuiltInBuilder::callable(realm, heap, Self::get_calendar_id)
             .name(js_string!("get calendarId"))
             .build();
 
-        let get_era_year = BuiltInBuilder::callable(realm, Self::get_era_year)
+        let get_era_year = BuiltInBuilder::callable(realm, heap, Self::get_era_year)
             .name(js_string!("get eraYear"))
             .build();
 
-        let get_era = BuiltInBuilder::callable(realm, Self::get_era)
+        let get_era = BuiltInBuilder::callable(realm, heap, Self::get_era)
             .name(js_string!("get era"))
             .build();
 
-        let get_year = BuiltInBuilder::callable(realm, Self::get_year)
+        let get_year = BuiltInBuilder::callable(realm, heap, Self::get_year)
             .name(js_string!("get year"))
             .build();
 
-        let get_month = BuiltInBuilder::callable(realm, Self::get_month)
+        let get_month = BuiltInBuilder::callable(realm, heap, Self::get_month)
             .name(js_string!("get month"))
             .build();
 
-        let get_month_code = BuiltInBuilder::callable(realm, Self::get_month_code)
+        let get_month_code = BuiltInBuilder::callable(realm, heap, Self::get_month_code)
             .name(js_string!("get monthCode"))
             .build();
 
-        let get_days_in_month = BuiltInBuilder::callable(realm, Self::get_days_in_month)
+        let get_days_in_month = BuiltInBuilder::callable(realm, heap, Self::get_days_in_month)
             .name(js_string!("get daysInMonth"))
             .build();
 
-        let get_days_in_year = BuiltInBuilder::callable(realm, Self::get_days_in_year)
+        let get_days_in_year = BuiltInBuilder::callable(realm, heap, Self::get_days_in_year)
             .name(js_string!("get daysInYear"))
             .build();
 
-        let get_months_in_year = BuiltInBuilder::callable(realm, Self::get_months_in_year)
+        let get_months_in_year = BuiltInBuilder::callable(realm, heap, Self::get_months_in_year)
             .name(js_string!("get monthsInYear"))
             .build();
 
-        let get_in_leap_year = BuiltInBuilder::callable(realm, Self::get_in_leap_year)
+        let get_in_leap_year = BuiltInBuilder::callable(realm, heap, Self::get_in_leap_year)
             .name(js_string!("get inLeapYear"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .property(
                 JsSymbol::to_string_tag(),
                 StaticJsStrings::PLAIN_YM_TAG,
@@ -571,7 +571,7 @@ impl PlainYearMonth {
                 .into());
         }
         // 8. Let resolvedOptions be ? GetOptionsObject(options).
-        let resolved_options = get_options_object(args.get_or_undefined(1))?;
+        let resolved_options = get_options_object(args.get_or_undefined(1), context)?;
         // 9. Let overflow be ? GetTemporalOverflowOption(resolvedOptions).
         let overflow = get_option::<Overflow>(&resolved_options, js_string!("overflow"), context)?
             .unwrap_or_default();
@@ -594,7 +594,7 @@ impl PlainYearMonth {
     /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainYearMonth.html#method.add
     fn add(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         let duration_like = args.get_or_undefined(0);
-        let options = get_options_object(args.get_or_undefined(1))?;
+        let options = get_options_object(args.get_or_undefined(1), context)?;
 
         add_or_subtract_duration(true, this, duration_like, &options, context)
     }
@@ -612,7 +612,7 @@ impl PlainYearMonth {
     /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainYearMonth.html#method.subtract
     fn subtract(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         let duration_like = args.get_or_undefined(0);
-        let options = get_options_object(args.get_or_undefined(1))?;
+        let options = get_options_object(args.get_or_undefined(1), context)?;
 
         add_or_subtract_duration(false, this, duration_like, &options, context)
     }
@@ -645,7 +645,7 @@ impl PlainYearMonth {
                 .into());
         }
 
-        let resolved_options = get_options_object(args.get_or_undefined(1))?;
+        let resolved_options = get_options_object(args.get_or_undefined(1), context)?;
         // TODO: Disallowed units must be rejected in `temporal_rs`.
         let settings = get_difference_settings(&resolved_options, context)?;
         let result = year_month.inner.until(&other, settings)?;
@@ -680,7 +680,7 @@ impl PlainYearMonth {
                 .into());
         }
 
-        let resolved_options = get_options_object(args.get_or_undefined(1))?;
+        let resolved_options = get_options_object(args.get_or_undefined(1), context)?;
         // TODO: Disallowed units must be rejected in `temporal_rs`.
         let settings = get_difference_settings(&resolved_options, context)?;
         let result = year_month.inner.since(&other, settings)?;
@@ -735,7 +735,7 @@ impl PlainYearMonth {
             })?;
 
         // 3. Set options to ? NormalizeOptionsObject(options).
-        let options = get_options_object(args.get_or_undefined(0))?;
+        let options = get_options_object(args.get_or_undefined(0), context)?;
         // 4. Let showCalendar be ? ToShowCalendarOption(options).
         // Get calendarName from the options object
         let show_calendar =
@@ -875,7 +875,7 @@ fn to_temporal_year_month(
         // a. If item has an [[InitializedTemporalYearMonth]] internal slot, then
         if let Some(ym) = obj.downcast_ref::<PlainYearMonth>() {
             // i. Let resolvedOptions be ? GetOptionsObject(options).
-            let resolved_options = get_options_object(&options)?;
+            let resolved_options = get_options_object(&options, context)?;
             // ii. Perform ? GetTemporalOverflowOption(resolvedOptions).
             let _overflow =
                 get_option::<Overflow>(&resolved_options, js_string!("overflow"), context)?
@@ -887,7 +887,7 @@ fn to_temporal_year_month(
         // c. Let fields be ? PrepareCalendarFields(calendar, item, « year, month, month-code », «», «»).
         let partial = to_partial_year_month(&obj, context)?;
         // d. Let resolvedOptions be ? GetOptionsObject(options).
-        let resolved_options = get_options_object(&options)?;
+        let resolved_options = get_options_object(&options, context)?;
         // e. Let overflow be ? GetTemporalOverflowOption(resolvedOptions).
         let overflow = get_option::<Overflow>(&resolved_options, js_string!("overflow"), context)?;
         // f. Let isoDate be ? CalendarYearMonthFromFields(calendar, fields, overflow).
@@ -908,7 +908,7 @@ fn to_temporal_year_month(
     // 6. If calendar is empty, set calendar to "iso8601".
     // 7. Set calendar to ? CanonicalizeCalendar(calendar).
     // 8. Let resolvedOptions be ? GetOptionsObject(options).
-    let resolved_options = get_options_object(&options)?;
+    let resolved_options = get_options_object(&options, context)?;
     // 9. Perform ? GetTemporalOverflowOption(resolvedOptions).
     let _overflow = get_option::<Overflow>(&resolved_options, js_string!("overflow"), context)?
         .unwrap_or(Overflow::Constrain);
@@ -956,7 +956,7 @@ pub(crate) fn create_temporal_year_month(
     // 7. Set object.[[Calendar]] to calendar.
     // 8. Set object.[[ISODay]] to referenceISODay.
 
-    let obj = JsObject::from_proto_and_data(proto, PlainYearMonth::new(ym));
+    let obj = JsObject::from_proto_and_data_in(proto, PlainYearMonth::new(ym), &mut context.heap);
 
     // 9. Return object.
     Ok(obj.into())

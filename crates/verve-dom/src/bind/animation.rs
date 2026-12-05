@@ -71,8 +71,9 @@ fn id_of(this: &JsValue) -> JsResult<u32> {
 /// Gives `promise` a handler that does nothing, so that its rejection is not reported as one
 /// nobody handled. The promise `catch` returns is of no use to anyone, so it is dropped.
 fn mark_handled(promise: &JsPromise, context: &mut Context) {
+    let realm = context.realm().clone();
     let ignore = NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()))
-        .to_js_function(context.realm());
+        .to_js_function_in(&realm, context.heap_mut());
     let _ = promise.catch(ignore, context);
 }
 
@@ -108,7 +109,8 @@ fn object_of(context: &mut Context, id: u32) -> JsObject {
             }
         });
     let prototype = crate::state::class_prototype(context, class);
-    let object = verve::dom_events::host_target(prototype, TAG | u64::from(id));
+    let object =
+        verve::dom_events::host_target_in(prototype, TAG | u64::from(id), context.heap_mut());
     let finished = pending(context);
     shared(context).borrow_mut().animation_records.insert(
         id,

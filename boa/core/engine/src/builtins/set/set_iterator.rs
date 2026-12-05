@@ -11,37 +11,52 @@ use crate::{
     builtins::{Array, BuiltInBuilder, IntrinsicObject, JsValue, iterable::step_to_result_object},
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    heap::HeapObj,
     js_string,
     object::JsObject,
     property::{Attribute, PropertyNameKind},
     realm::Realm,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use std::{cell::Cell, rc::Rc};
 
+use boa_heap::Trace;
 #[derive(Debug, Trace)]
-struct SetIteratorLock(Option<JsObject<OrderedSet>>);
+struct SetIteratorLock {
+    set: Option<HeapObj<OrderedSet>>,
+    #[boa_heap(ignore)]
+    lock: Option<Rc<Cell<u32>>>,
+}
 
 impl SetIteratorLock {
     fn new(js_object: JsObject<OrderedSet>) -> Self {
-        js_object.borrow_mut().data_mut().lock();
-        Self(Some(js_object))
+        let lock = js_object.borrow().data().lock_handle();
+        lock.set(lock.get() + 1);
+        Self {
+            set: Some(HeapObj::from_js_object(js_object)),
+            lock: Some(lock),
+        }
     }
 
-    /// The lock is taken out of the iterator at the end of the set, so dropping it as a plain value
-    /// cannot reach `Finalize`; releasing it here keeps the count right. An iterator that is
-    /// abandoned half-way is finalized instead.
+    /// Releases the lock at normal iterator exhaustion and compacts tombstones if unlocked.
     fn release(mut self) {
-        if let Some(js_object) = self.0.take() {
-            js_object.borrow_mut().data_mut().unlock();
+        if let Some(lock) = self.lock.take() {
+            let next = lock.get().saturating_sub(1);
+            lock.set(next);
+            if next == 0
+                && let Some(js_object) = self.set.take()
+            {
+                js_object.borrow_mut().data_mut().drop_tombstones();
+            }
         }
     }
 }
 
-impl Finalize for SetIteratorLock {
-    fn finalize(&self) {
-        if let Some(js_object) = &self.0 {
-            js_object.borrow_mut().data_mut().unlock();
+impl Drop for SetIteratorLock {
+    fn drop(&mut self) {
+        // Only touch the shared `Rc<Cell<u32>>` so GC drop order can never UAF the set cell.
+        if let Some(lock) = self.lock.take() {
+            lock.set(lock.get().saturating_sub(1));
         }
     }
 }
@@ -52,17 +67,17 @@ impl Finalize for SetIteratorLock {
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-set-iterator-objects
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct SetIterator {
     iterated_set: Option<SetIteratorLock>,
     next_index: usize,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     iteration_kind: PropertyNameKind,
 }
 
 impl IntrinsicObject for SetIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_property(
@@ -90,16 +105,17 @@ impl SetIterator {
     pub(crate) fn create_set_iterator(
         set: JsObject<OrderedSet>,
         kind: PropertyNameKind,
-        context: &Context,
+        context: &mut Context,
     ) -> JsValue {
-        let set_iterator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let set_iterator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             context.intrinsics().objects().iterator_prototypes().set(),
             Self {
                 iterated_set: Some(SetIteratorLock::new(set)),
                 next_index: 0,
                 iteration_kind: kind,
             },
+            &mut context.heap,
         );
         set_iterator.into()
     }
@@ -131,7 +147,7 @@ impl SetIterator {
 
         if let Some(obj) = set_iterator.iterated_set.take() {
             let e = {
-                let entries = obj.0.as_ref().expect("a taken lock is still held here");
+                let entries = obj.set.as_ref().expect("a taken lock is still held here");
                 let mut entries = entries.borrow_mut();
                 let entries = entries.data_mut();
                 let len = entries.full_len();
@@ -139,7 +155,7 @@ impl SetIterator {
                     let element = entries.get_index(set_iterator.next_index);
                     set_iterator.next_index += 1;
                     if element.is_some() || set_iterator.next_index >= len {
-                        break element.cloned();
+                        break element;
                     }
                 }
             };

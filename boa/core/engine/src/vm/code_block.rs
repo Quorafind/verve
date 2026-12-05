@@ -9,25 +9,33 @@ use crate::{
         function::{OrdinaryFunction, ThisMode},
     },
     bytecompiler::PendingFunction,
-    object::JsObject,
+    heap::{HeapBox, HeapOptCell, HeapRefCell, TracedValue},
+    object::{JsObject, shape::WeakShape},
 };
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
+use boa_heap::{
+    CellPtr, Heap, Trace, WeakSlot, managed_payload_ref, mark_dirty_cell, weak_slot_ref,
+};
 use boa_interner::Interner;
+use boa_jit_abi::ElementsKind;
 use itertools::Itertools;
-use std::{cell::Cell, fmt::Display, fmt::Write as _};
+use std::{
+    cell::{Cell, RefCell},
+    fmt::Display,
+    fmt::Write as _,
+};
 use thin_vec::ThinVec;
 
 use super::{
-    InlineCache,
     opcode::{Address, Bytecode, Instruction, InstructionIterator},
+    sfi::{SharedFunctionInfo, function_kind_from_code_block, sfi_flags_from_code_block},
     source_info::{SourceInfo, SourceMap, SourcePath},
 };
 
 bitflags! {
     /// Flags for [`CodeBlock`].
-    #[derive(Clone, Copy, Debug, Finalize)]
+    #[derive(Clone, Copy, Debug)]
     pub(crate) struct CodeBlockFlags: u16 {
         /// Is this function in strict mode.
         const STRICT = 0b0000_0001;
@@ -68,8 +76,9 @@ impl CodeBlockFlags {
 }
 
 // SAFETY: Nothing in CodeBlockFlags needs tracing, so this is safe.
-unsafe impl Trace for CodeBlockFlags {
-    empty_trace!();
+impl Trace for CodeBlockFlags {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// This represents a range in the code that handles exception throws.
@@ -97,22 +106,21 @@ impl Handler {
         pc < self.end.as_u32() && pc >= self.start.as_u32()
     }
 }
-
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub(crate) enum Constant {
     /// Property field names and private names `[[description]]`s.
     String(JsString),
-    Function(Gc<CodeBlock>),
-    BigInt(#[unsafe_ignore_trace] JsBigInt),
+    Function(HeapBox<CodeBlock>),
+    BigInt(#[boa_heap(ignore)] JsBigInt),
 
     /// Declarative or function scope.
     // Safety: Nothing in `Scope` needs tracing, so this is safe.
-    Scope(#[unsafe_ignore_trace] Scope),
+    Scope(#[boa_heap(ignore)] Scope),
 }
 
 /// Binding information about a global function.
-#[derive(Copy, Clone, Debug, Trace, Finalize)]
-#[boa_gc(empty_trace)]
+#[derive(Copy, Clone, Debug, Trace)]
+#[boa_heap(empty)]
 pub(crate) struct GlobalFunctionBinding {
     /// The index of the global function's name in the constants array.
     pub(crate) name_index: u32,
@@ -120,14 +128,133 @@ pub(crate) struct GlobalFunctionBinding {
     pub(crate) function_index: u32,
 }
 
+/// Weak `(ShapeCell, proto)` cache shared by object/array literal sites across realms.
+#[derive(Debug, Default)]
+pub(crate) struct LiteralShapeCache(RefCell<Option<(WeakShape, WeakSlot)>>);
+
+impl LiteralShapeCache {
+    pub(crate) fn get(&self, proto: CellPtr) -> Option<CellPtr> {
+        let g = self.0.borrow();
+        let (s, p) = g.as_ref()?;
+        (p.get() == Some(proto)).then(|| s.upgrade_cell()).flatten()
+    }
+
+    pub(crate) fn set(&self, shape: CellPtr, proto: CellPtr) {
+        *self.0.borrow_mut() = Some((WeakShape::from_cell_ptr(shape), WeakSlot::new(Some(proto))));
+    }
+}
+
+impl Clone for LiteralShapeCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Trace for LiteralShapeCache {
+    fn trace(&self, visitor: &mut boa_heap::Visitor) {
+        visitor.note_weak_container();
+        if let Some((ref s, ref p)) = *self.0.borrow() {
+            s.trace(visitor);
+            visitor.visit_weak_slot(weak_slot_ref(p));
+        }
+    }
+}
+
+/// Pre-built shape site for a plain named object literal (`1 <= keys.len() <= 64`).
+#[derive(Debug, Clone, Trace)]
+pub(crate) struct ObjectLiteralSite {
+    pub(crate) keys: Box<[JsString]>,
+    pub(crate) cached_shape: LiteralShapeCache,
+}
+
+impl ObjectLiteralSite {
+    pub(crate) fn new(keys: Box<[JsString]>) -> Self {
+        Self {
+            keys,
+            cached_shape: LiteralShapeCache::default(),
+        }
+    }
+}
+
+/// Compile-time constant element stored inside an [`ArrayLiteralSite`].
+#[derive(Debug, Clone)]
+pub(crate) enum ArrayLiteralElement {
+    Hole,
+    Int32(i32),
+    Float64(f64),
+    Bool(bool),
+    Null,
+    Undefined,
+    String(JsString),
+}
+
+impl ArrayLiteralElement {
+    pub(crate) fn to_traced_value(&self) -> TracedValue {
+        match self {
+            Self::Hole => TracedValue::hole(),
+            Self::Int32(i) => TracedValue::from_i32(*i),
+            Self::Float64(f) => TracedValue::from_f64(*f),
+            Self::Bool(b) => TracedValue::from_bool(*b),
+            Self::Null => TracedValue::null(),
+            Self::Undefined => TracedValue::undefined(),
+            Self::String(s) => TracedValue::from_string(s.clone()),
+        }
+    }
+}
+
+/// Copy-on-write constant array literal template site (`1 <= elements.len() <= 1024`).
+#[derive(Debug, Clone, Trace)]
+pub(crate) struct ArrayLiteralSite {
+    #[boa_heap(ignore)]
+    pub(crate) elements: Box<[ArrayLiteralElement]>,
+    #[boa_heap(ignore)]
+    pub(crate) elements_kind: ElementsKind,
+    pub(crate) elements_template: HeapOptCell,
+    pub(crate) cached_shape: LiteralShapeCache,
+}
+
+impl ArrayLiteralSite {
+    pub(crate) fn new(elements: Box<[ArrayLiteralElement]>) -> Self {
+        let hole = elements
+            .iter()
+            .any(|e| matches!(e, ArrayLiteralElement::Hole));
+        let any = elements.iter().any(|e| {
+            !matches!(
+                e,
+                ArrayLiteralElement::Hole
+                    | ArrayLiteralElement::Int32(_)
+                    | ArrayLiteralElement::Float64(_)
+            )
+        });
+        let float = !any
+            && elements
+                .iter()
+                .any(|e| matches!(e, ArrayLiteralElement::Float64(_)));
+        let elements_kind = match (any, float, hole) {
+            (true, _, true) => ElementsKind::HoleyAny,
+            (true, _, false) => ElementsKind::PackedAny,
+            (false, true, true) => ElementsKind::HoleyNumber,
+            (false, true, false) => ElementsKind::PackedNumber,
+            (false, false, true) => ElementsKind::HoleyInt32,
+            (false, false, false) => ElementsKind::PackedInt32,
+        };
+        Self {
+            elements,
+            elements_kind,
+            elements_template: HeapOptCell::none(),
+            cached_shape: LiteralShapeCache::default(),
+        }
+    }
+}
+
 /// The internal representation of a JavaScript function.
 ///
 /// A `CodeBlock` is generated for each function compiled by the
 /// [`ByteCompiler`](crate::bytecompiler::ByteCompiler). It stores the bytecode and the other
 /// attributes of the function.
-#[derive(Clone, Debug, Trace, Finalize)]
+#[derive(Clone, Debug, Trace)]
 pub struct CodeBlock {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) flags: Cell<CodeBlockFlags>,
 
     /// The number of arguments expected.
@@ -141,25 +268,34 @@ pub struct CodeBlock {
     pub(crate) this_mode: ThisMode,
 
     /// Used for constructing a `MappedArguments` object.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) mapped_arguments_binding_indices: ThinVec<Option<u32>>,
 
     /// Bytecode
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) bytecode: Bytecode,
 
     pub(crate) constants: ThinVec<Constant>,
 
     /// Locators for all bindings in the codeblock.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) bindings: Box<[BindingLocator]>,
 
     /// Exception [`Handler`]s.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) handlers: ThinVec<Handler>,
 
-    /// inline caching
-    pub(crate) ic: Box<[InlineCache]>,
+    /// Property names referenced by inline-cache sites.
+    pub(crate) ic: Box<[JsString]>,
+
+    /// Static estimate of own properties assigned on `this` (or public class fields) for slack tracking.
+    pub(crate) expected_properties: u16,
+
+    /// Pre-built object literal sites referenced by `Opcode::StoreObjectLiteral`.
+    pub(crate) object_literals: Box<[ObjectLiteralSite]>,
+
+    /// Copy-on-write constant array literal sites referenced by `Opcode::StoreArrayLiteral`.
+    pub(crate) array_literals: Box<[ArrayLiteralSite]>,
 
     /// Bytecode to source code mapping.
     pub(crate) source_info: SourceInfo,
@@ -172,30 +308,32 @@ pub struct CodeBlock {
     pub(crate) debug_id: u64,
 
     #[cfg(feature = "trace")]
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     pub(crate) traced: Cell<bool>,
-
-    /// How hot the code is, and its compiled code once it is.
-    #[cfg(feature = "jit")]
-    #[unsafe_ignore_trace]
-    pub(crate) jit: super::jit::JitSlot,
 
     /// For a function whose body is compiled when it is first called: what that needs, then
     /// the compiled code. Such a code block has no bytecode of its own and never runs; its
     /// function objects run the compiled one. `None` for code compiled at once.
     pub(crate) lazy: Option<Box<LazyCode>>,
+
+    /// Lazily allocated [`SharedFunctionInfo`] cell shared by all closures of this `CodeBlock`.
+    pub(crate) sfi: HeapOptCell,
+
+    /// Feedback slot kinds registered by the bytecode compiler (JIT v2 J5-1).
+    #[boa_heap(ignore)]
+    pub(crate) feedback_metadata: super::feedback::FeedbackMetadata,
 }
 
 /// The body of a function that is compiled when the function is first called (see
 /// `FunctionCompiler::lazy`), or read back from a code cache then: pending until then, the
 /// code after.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct LazyCode {
     // Safety: nothing pending needs tracing: a syntax tree, scopes, strings and bytes hold no
     // `Gc`.
-    #[unsafe_ignore_trace]
-    pending: std::cell::RefCell<Option<Pending>>,
-    compiled: GcRefCell<Option<Gc<CodeBlock>>>,
+    #[boa_heap(ignore)]
+    pending: RefCell<Option<Pending>>,
+    compiled: HeapRefCell<Option<HeapBox<CodeBlock>>>,
 }
 
 /// Where a pending function's code comes from.
@@ -210,8 +348,8 @@ enum Pending {
 impl LazyCode {
     pub(crate) fn new(pending: PendingFunction) -> Self {
         Self {
-            pending: std::cell::RefCell::new(Some(Pending::Ast(Box::new(pending)))),
-            compiled: GcRefCell::new(None),
+            pending: RefCell::new(Some(Pending::Ast(Box::new(pending)))),
+            compiled: HeapRefCell::new(None),
         }
     }
 
@@ -221,13 +359,13 @@ impl LazyCode {
         index: usize,
     ) -> Self {
         Self {
-            pending: std::cell::RefCell::new(Some(Pending::Cached(module, index))),
-            compiled: GcRefCell::new(None),
+            pending: RefCell::new(Some(Pending::Cached(module, index))),
+            compiled: HeapRefCell::new(None),
         }
     }
 
     /// The compiled code, if the function has been compiled.
-    pub(crate) fn get(&self) -> Option<Gc<CodeBlock>> {
+    pub(crate) fn get(&self) -> Option<HeapBox<CodeBlock>> {
         self.compiled.borrow().clone()
     }
 
@@ -237,10 +375,11 @@ impl LazyCode {
     /// through what it should not have, a code block that cannot be read back.
     fn compile(
         &self,
-        stub: &CodeBlock,
+        stub: &HeapBox<CodeBlock>,
         eager: bool,
         interner: &mut Interner,
-    ) -> Result<Gc<CodeBlock>, &'static str> {
+        heap: &mut Heap,
+    ) -> Result<HeapBox<CodeBlock>, &'static str> {
         if let Some(code) = self.get() {
             return Ok(code);
         }
@@ -260,14 +399,20 @@ impl LazyCode {
                 .ok_or("a function's code is being made already")?
         };
         let code = match pending {
-            Pending::Ast(function) => function.compile(eager, interner),
-            Pending::Cached(module, index) => Gc::new(module.code(index)?),
+            Pending::Ast(function) => function.compile(eager, interner, heap),
+            Pending::Cached(module, index) => HeapBox::new_in(module.code(index, heap)?, heap),
         };
         debug_assert!(
             stub.agrees_with(&code),
             "a lazily compiled function must be what its stub said it would be"
         );
         *self.compiled.borrow_mut() = Some(code.clone());
+        stub.mark_dirty();
+        if let Some(sfi_cell) = stub.sfi.get() {
+            let live_sfi = SharedFunctionInfo::update_compiled(sfi_cell, &code, heap);
+            code.sfi.set(live_sfi);
+            code.mark_dirty();
+        }
         Ok(code)
     }
 }
@@ -291,6 +436,9 @@ impl CodeBlock {
             parameter_length: 0,
             handlers: ThinVec::default(),
             ic: Box::default(),
+            expected_properties: 0,
+            object_literals: Box::default(),
+            array_literals: Box::default(),
             source_info: SourceInfo::new(
                 SourceMap::new(Box::default(), SourcePath::None),
                 name,
@@ -302,10 +450,55 @@ impl CodeBlock {
             debug_id: CodeBlock::get_next_codeblock_id(),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
-            #[cfg(feature = "jit")]
-            jit: super::jit::JitSlot::default(),
             lazy: None,
+            sfi: HeapOptCell::none(),
+            feedback_metadata: super::feedback::FeedbackMetadata::default(),
         }
+    }
+
+    /// Returns this `CodeBlock`'s cached [`SharedFunctionInfo`] cell, allocating and attaching
+    /// one lazily on first use so every closure of this function literal shares the same SFI.
+    #[must_use]
+    pub(crate) fn shared_function_info(&self, owner_cell: CellPtr, heap: &mut Heap) -> CellPtr {
+        if let Some(sfi) = self.sfi.get() {
+            return sfi;
+        }
+        let length = u16::try_from(self.length).unwrap_or(u16::MAX);
+        let formal_count = u16::try_from(self.parameter_length).unwrap_or(u16::MAX);
+        let expected_properties = self.expected_properties;
+        let kind = function_kind_from_code_block(self);
+        let flags = sfi_flags_from_code_block(self);
+        let owner_root = crate::object::shape::v2::TempRoot::new(owner_cell);
+        let sfi_cell = SharedFunctionInfo::alloc_in(
+            owner_root.cell_ptr(),
+            length,
+            formal_count,
+            expected_properties,
+            kind,
+            flags,
+            heap,
+        );
+        let sfi_root = crate::object::shape::v2::TempRoot::new(sfi_cell);
+        if !self.is_lazy() {
+            let meta_cell = self.feedback_metadata.alloc_cell_in(heap);
+            SharedFunctionInfo::set_feedback_metadata(sfi_root.cell_ptr(), meta_cell);
+        }
+        let live_sfi = sfi_root.cell_ptr();
+        let live_owner = owner_root.cell_ptr();
+        // SAFETY: `live_owner` is the rooted `ManagedCell<CodeBlock>` for `self`.
+        unsafe { managed_payload_ref::<Self>(live_owner) }
+            .sfi
+            .set(live_sfi);
+        mark_dirty_cell(live_owner);
+        live_sfi
+    }
+
+    /// Resolves or lazily allocates the [`SharedFunctionInfo`] for a `ManagedCell<CodeBlock>`.
+    #[must_use]
+    pub(crate) fn shared_function_info_for_cell(owner_cell: CellPtr, heap: &mut Heap) -> CellPtr {
+        // SAFETY: Caller guarantees `owner_cell` is a live `ManagedCell<CodeBlock>`.
+        let code = unsafe { managed_payload_ref::<Self>(owner_cell) };
+        code.shared_function_info(owner_cell, heap)
     }
 
     /// Whether this is the code block of a function whose body is compiled when it is first
@@ -319,22 +512,27 @@ impl CodeBlock {
     /// compiling it now if it has not been. An error, saying why, if it must be compiled and
     /// cannot be: see `LazyCode::compile`.
     pub(crate) fn compiled(
-        code: &Gc<Self>,
+        code: &HeapBox<Self>,
         interner: &mut Interner,
-    ) -> Result<Gc<Self>, &'static str> {
+        heap: &mut Heap,
+    ) -> Result<HeapBox<Self>, &'static str> {
         match &code.lazy {
             None => Ok(code.clone()),
-            Some(lazy) => lazy.compile(code, false, interner),
+            Some(lazy) => lazy.compile(code, false, interner, heap),
         }
     }
 
     /// Like [`CodeBlock::compiled`], with the functions nested in the body compiled at once
     /// too; for code being compiled with the interner it was parsed with, so it always can be.
-    pub(crate) fn compiled_eagerly(code: &Gc<Self>, interner: &mut Interner) -> Gc<Self> {
+    pub(crate) fn compiled_eagerly(
+        code: &HeapBox<Self>,
+        interner: &mut Interner,
+        heap: &mut Heap,
+    ) -> HeapBox<Self> {
         match &code.lazy {
             None => code.clone(),
             Some(lazy) => lazy
-                .compile(code, true, interner)
+                .compile(code, true, interner, heap)
                 .expect("nested functions are compiled with their own interner"),
         }
     }
@@ -342,7 +540,7 @@ impl CodeBlock {
     /// The code that runs for this function without compiling anything: this code block, the
     /// body compiled from it, or the code block read back from a code cache for it, which is
     /// made now if it is not yet. `None` for a function still to compile from its syntax tree.
-    pub(crate) fn read_back(code: &Gc<Self>) -> Option<Gc<Self>> {
+    pub(crate) fn read_back(code: &HeapBox<Self>, heap: &mut Heap) -> Option<HeapBox<Self>> {
         let Some(lazy) = &code.lazy else {
             return Some(code.clone());
         };
@@ -353,11 +551,12 @@ impl CodeBlock {
             return None;
         }
         // Reading back needs no interner: a cached code block holds its strings itself.
-        lazy.compile(code, false, &mut Interner::default()).ok()
+        lazy.compile(code, false, &mut Interner::default(), heap)
+            .ok()
     }
 
     /// This code block, or the body compiled from it if it has been compiled: never compiles.
-    pub(crate) fn resolved(code: &Gc<Self>) -> Gc<Self> {
+    pub(crate) fn resolved(code: &HeapBox<Self>) -> HeapBox<Self> {
         code.lazy
             .as_ref()
             .and_then(|lazy| lazy.get())
@@ -378,6 +577,7 @@ impl CodeBlock {
             && self.length == code.length
             && self.parameter_length == code.parameter_length
             && self.this_mode == code.this_mode
+            && self.expected_properties == code.expected_properties
             && self.name() == code.name()
             && code.lazy.is_none()
     }
@@ -499,13 +699,13 @@ impl CodeBlock {
         panic!("expected string constant at index {index}")
     }
 
-    /// Get the function ([`Gc<CodeBlock>`]) constant from the [`CodeBlock`].
+    /// Get the function ([`HeapBox<CodeBlock>`]) constant from the [`CodeBlock`].
     ///
     /// # Panics
     ///
     /// If the type of the [`Constant`] is not [`Constant::Function`].
     /// Or `index` is greater or equal to length of `constants`.
-    pub(crate) fn constant_function(&self, index: usize) -> Gc<Self> {
+    pub(crate) fn constant_function(&self, index: usize) -> HeapBox<Self> {
         if let Some(Constant::Function(value)) = self.constants.get(index) {
             return value.clone();
         }
@@ -571,28 +771,129 @@ impl CodeBlock {
             | Instruction::CreateUnmappedArgumentsObject { dst }
             | Instruction::RestParameterInit { dst }
             | Instruction::StoreNewArray { dst } => format!("dst:{dst}"),
-            Instruction::Add { lhs, rhs, dst }
-            | Instruction::Sub { lhs, rhs, dst }
-            | Instruction::Div { lhs, rhs, dst }
-            | Instruction::Mul { lhs, rhs, dst }
-            | Instruction::Mod { lhs, rhs, dst }
-            | Instruction::Pow { lhs, rhs, dst }
-            | Instruction::ShiftRight { lhs, rhs, dst }
-            | Instruction::ShiftLeft { lhs, rhs, dst }
-            | Instruction::UnsignedShiftRight { lhs, rhs, dst }
-            | Instruction::BitOr { lhs, rhs, dst }
-            | Instruction::BitAnd { lhs, rhs, dst }
-            | Instruction::BitXor { lhs, rhs, dst }
-            | Instruction::In { lhs, rhs, dst }
-            | Instruction::Eq { lhs, rhs, dst }
-            | Instruction::StrictEq { lhs, rhs, dst }
-            | Instruction::NotEq { lhs, rhs, dst }
-            | Instruction::StrictNotEq { lhs, rhs, dst }
-            | Instruction::GreaterThan { lhs, rhs, dst }
-            | Instruction::GreaterThanOrEq { lhs, rhs, dst }
-            | Instruction::LessThan { lhs, rhs, dst }
-            | Instruction::LessThanOrEq { lhs, rhs, dst }
-            | Instruction::InstanceOf { lhs, rhs, dst } => {
+            Instruction::Add {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Sub {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Div {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Mul {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Mod {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Pow {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::ShiftRight {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::ShiftLeft {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::UnsignedShiftRight {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::BitOr {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::BitAnd {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::BitXor {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::Eq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::StrictEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::NotEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::StrictNotEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::GreaterThan {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::GreaterThanOrEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::LessThan {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            }
+            | Instruction::LessThanOrEq {
+                lhs,
+                rhs,
+                dst,
+                slot,
+            } => {
+                format!("lhs:{lhs}, rhs:{rhs}, dst:{dst}, fb:{slot}")
+            }
+            Instruction::In { lhs, rhs, dst } | Instruction::InstanceOf { lhs, rhs, dst } => {
                 format!("lhs:{lhs}, rhs:{rhs}, dst:{dst}")
             }
             Instruction::InPrivate { dst, index, rhs } => {
@@ -635,10 +936,21 @@ impl CodeBlock {
                 format!("value:{value}, dst:{dst}")
             }
             Instruction::StoreLiteral { index, dst }
+            | Instruction::StoreObjectLiteral { index, dst }
+            | Instruction::StoreArrayLiteral { index, dst }
             | Instruction::ThisForObjectEnvironmentName { index, dst }
-            | Instruction::GetFunction { index, dst }
             | Instruction::GetArgument { index, dst } => {
                 format!("index:{index}, dst:{dst}")
+            }
+            Instruction::GetFunction { index, dst, slot } => {
+                format!("index:{index}, dst:{dst}, fb:{slot}")
+            }
+            Instruction::InitInObjectSlot {
+                object,
+                value,
+                index,
+            } => {
+                format!("object:{object}, value:{value}, slot:{index}")
             }
             Instruction::ThrowNewTypeError { message }
             | Instruction::ThrowNewReferenceError { message } => format!("message:{message}"),
@@ -649,7 +961,28 @@ impl CodeBlock {
             } => {
                 format!("pattern:{pattern_index}, flags:{flags_index}, dst:{dst}")
             }
-            Instruction::Jump { address } => format!("address:{address}"),
+            Instruction::Jump { address } | Instruction::JumpLoop { address } => {
+                format!("address:{address}")
+            }
+            Instruction::CallReg {
+                dst,
+                this,
+                func,
+                args_start,
+                argument_count,
+                slot,
+            } => {
+                format!(
+                    "dst:{dst}, this:{this}, func:{func}, args:{args_start}+{argument_count}, fb:{slot}"
+                )
+            }
+            Instruction::ConstructReg {
+                dst,
+                func,
+                args_start,
+                argument_count,
+                slot,
+            } => format!("dst:{dst}, func:{func}, args:{args_start}+{argument_count}, fb:{slot}"),
             Instruction::JumpIfTrue { address, value }
             | Instruction::JumpIfFalse { address, value }
             | Instruction::JumpIfNotUndefined { address, value }
@@ -659,11 +992,33 @@ impl CodeBlock {
             | Instruction::Coalesce { address, value } => {
                 format!("value:{value}, address:{address}")
             }
-            Instruction::JumpIfNotLessThan { address, lhs, rhs }
-            | Instruction::JumpIfNotLessThanOrEqual { address, lhs, rhs }
-            | Instruction::JumpIfNotGreaterThan { address, lhs, rhs }
-            | Instruction::JumpIfNotGreaterThanOrEqual { address, lhs, rhs }
-            | Instruction::JumpIfNotEqual { address, lhs, rhs } => {
+            Instruction::JumpIfNotLessThan {
+                address,
+                lhs,
+                rhs,
+                slot,
+            }
+            | Instruction::JumpIfNotLessThanOrEqual {
+                address,
+                lhs,
+                rhs,
+                slot,
+            }
+            | Instruction::JumpIfNotGreaterThan {
+                address,
+                lhs,
+                rhs,
+                slot,
+            }
+            | Instruction::JumpIfNotGreaterThanOrEqual {
+                address,
+                lhs,
+                rhs,
+                slot,
+            } => {
+                format!("lhs:{lhs}, rhs:{rhs}, address:{address}, fb:{slot}")
+            }
+            Instruction::JumpIfNotEqual { address, lhs, rhs } => {
                 format!("lhs:{lhs}, rhs:{rhs}, address:{address}")
             }
             Instruction::Case {
@@ -706,8 +1061,11 @@ impl CodeBlock {
                 dst,
                 binding_index,
                 ic_index,
+                slot,
             } => {
-                format!("dst:{dst}, binding_index:{binding_index}, ic_index:{ic_index}")
+                format!(
+                    "dst:{dst}, binding_index:{binding_index}, ic_index:{ic_index}, slot:{slot}"
+                )
             }
             Instruction::DefineOwnPropertyByName {
                 object,
@@ -822,62 +1180,72 @@ impl CodeBlock {
                 dst,
                 value,
                 ic_index,
+                slot,
             }
             | Instruction::GetPropertyByName {
                 dst,
                 value,
                 ic_index,
+                slot,
             } => {
-                let ic = &self.ic[u32::from(*ic_index) as usize];
-                format!("dst:{dst}, value:{value}, ic:{ic}")
+                let ic = self.ic[u32::from(*ic_index) as usize].display_escaped();
+                format!("dst:{dst}, value:{value}, ic:{ic}, slot:{slot}")
             }
             Instruction::GetPropertyByNameWithThis {
                 dst,
                 receiver,
                 value,
                 ic_index,
+                slot,
             } => {
-                let ic = &self.ic[u32::from(*ic_index) as usize];
-                format!("dst:{dst}, receiver:{receiver}, value:{value}, ic:{ic}")
+                let ic = self.ic[u32::from(*ic_index) as usize].display_escaped();
+                format!("dst:{dst}, receiver:{receiver}, value:{value}, ic:{ic}, slot:{slot}")
             }
             Instruction::SetPropertyByName {
                 value,
                 object,
                 ic_index,
+                slot,
             } => {
-                let ic = &self.ic[u32::from(*ic_index) as usize];
-                format!("object:{object}, value:{value}, ic:{ic}")
+                let ic = self.ic[u32::from(*ic_index) as usize].display_escaped();
+                format!("object:{object}, value:{value}, ic:{ic}, slot:{slot}")
             }
             Instruction::SetPropertyByNameWithThis {
                 value,
                 receiver,
                 object,
                 ic_index,
+                slot,
             } => {
-                let ic = &self.ic[u32::from(*ic_index) as usize];
-                format!("object:{object}, receiver:{receiver}, value:{value}, ic:{ic}")
+                let ic = self.ic[u32::from(*ic_index) as usize].display_escaped();
+                format!("object:{object}, receiver:{receiver}, value:{value}, ic:{ic}, slot:{slot}")
             }
             Instruction::GetPropertyByValue {
                 dst,
                 key,
                 receiver,
                 object,
+                slot,
             }
             | Instruction::GetPropertyByValuePush {
                 dst,
                 key,
                 receiver,
                 object,
+                slot,
             } => {
-                format!("dst:{dst}, object:{object}, receiver:{receiver}, key:{key}")
+                format!("dst:{dst}, object:{object}, receiver:{receiver}, key:{key}, slot:{slot}")
             }
             Instruction::SetPropertyByValue {
                 value,
                 key,
                 receiver,
                 object,
+                slot,
             } => {
-                format!("object:{object}, receiver:{receiver}, key:{key}, value:{value}")
+                format!(
+                    "object:{object}, receiver:{receiver}, key:{key}, value:{value}, slot:{slot}"
+                )
             }
             Instruction::DefineOwnPropertyByValue { value, key, object }
             | Instruction::DefineClassStaticMethodByValue { value, key, object }
@@ -1104,13 +1472,7 @@ impl CodeBlock {
             | Instruction::Reserved49
             | Instruction::Reserved50
             | Instruction::Reserved51
-            | Instruction::Reserved52
-            | Instruction::Reserved53
-            | Instruction::Reserved54
-            | Instruction::Reserved55
-            | Instruction::Reserved56
-            | Instruction::Reserved57
-            | Instruction::Reserved58 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved52 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }
@@ -1269,7 +1631,7 @@ impl Display for CodeBlock {
 ///
 /// This is slower than direct object template construction that is done in [`create_function_object_fast`].
 pub(crate) fn create_function_object(
-    code: Gc<CodeBlock>,
+    code: HeapBox<CodeBlock>,
     prototype: JsObject,
     context: &mut Context,
 ) -> JsObject {
@@ -1293,50 +1655,73 @@ pub(crate) fn create_function_object(
         context.realm().clone(),
     );
 
-    let templates = context.intrinsics().templates();
-
     let (mut template, storage, constructor_prototype) = if is_generator {
-        let prototype = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
-            if is_async {
-                context.intrinsics().objects().async_generator()
-            } else {
-                context.intrinsics().objects().generator()
-            },
+        let gen_proto = if is_async {
+            context.intrinsics().objects().async_generator()
+        } else {
+            context.intrinsics().objects().generator()
+        };
+        let prototype = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            gen_proto,
             OrdinaryObject,
+            &mut context.heap,
         );
 
         (
-            templates.function_with_prototype_without_proto().clone(),
+            context
+                .intrinsics()
+                .templates()
+                .function_with_prototype_without_proto()
+                .clone(),
             vec![length, name, prototype.into()],
             None,
         )
     } else if is_async {
         (
-            templates.function_without_proto().clone(),
+            context
+                .intrinsics()
+                .templates()
+                .function_without_proto()
+                .clone(),
             vec![length, name],
             None,
         )
     } else {
-        let constructor_prototype = templates
+        let constructor_prototype = context
+            .vm
+            .realm()
+            .intrinsics()
+            .templates()
             .function_prototype()
-            .create(OrdinaryObject, vec![JsValue::undefined()]);
+            .create_in(
+                OrdinaryObject,
+                vec![JsValue::undefined()],
+                &mut context.heap,
+            );
 
-        let template = templates.function_with_prototype_without_proto();
+        let template = context
+            .intrinsics()
+            .templates()
+            .function_with_prototype_without_proto()
+            .clone();
 
         (
-            template.clone(),
+            template,
             vec![length, name, constructor_prototype.clone().into()],
             Some(constructor_prototype),
         )
     };
 
-    template.set_prototype(prototype);
+    template.set_prototype(prototype, &mut context.heap);
 
-    let constructor = template.create(function, storage);
+    let constructor = template.create_in(function, storage, &mut context.heap);
 
     if let Some(constructor_prototype) = &constructor_prototype {
-        constructor_prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
+        constructor_prototype
+            .borrow_mut()
+            .properties_mut()
+            .set_slot_value(0, constructor.clone().into());
     }
     constructor
 }
@@ -1346,7 +1731,10 @@ pub(crate) fn create_function_object(
 /// This is preferred over [`create_function_object`] if prototype is [`None`],
 /// because it constructs the function from a pre-initialized object template,
 /// with all the properties and prototype set.
-pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Context) -> JsObject {
+pub(crate) fn create_function_object_fast(
+    code: HeapBox<CodeBlock>,
+    context: &mut Context,
+) -> JsObject {
     // Once a function's body is compiled, its new function objects start with that code.
     let code = if code.is_lazy() {
         CodeBlock::resolved(&code)
@@ -1369,48 +1757,83 @@ pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Con
     );
 
     if is_generator {
-        let prototype = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
-            if is_async {
-                context.intrinsics().objects().async_generator()
-            } else {
-                context.intrinsics().objects().generator()
-            },
+        let gen_proto = if is_async {
+            context.intrinsics().objects().async_generator()
+        } else {
+            context.intrinsics().objects().generator()
+        };
+        let prototype = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            gen_proto,
             OrdinaryObject,
+            &mut context.heap,
         );
         let template = if is_async {
-            context.intrinsics().templates().async_generator_function()
+            context
+                .vm
+                .realm()
+                .intrinsics()
+                .templates()
+                .async_generator_function()
         } else {
-            context.intrinsics().templates().generator_function()
+            context
+                .vm
+                .realm()
+                .intrinsics()
+                .templates()
+                .generator_function()
         };
 
-        template.create(function, vec![length, name, prototype.into()])
+        template.create_in(
+            function,
+            vec![length, name, prototype.into()],
+            &mut context.heap,
+        )
     } else if is_async {
         context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .async_function()
-            .create(function, vec![length, name])
+            .create_in(function, vec![length, name], &mut context.heap)
     } else if !has_prototype_property {
         context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .function()
-            .create(function, vec![length, name])
+            .create_in(function, vec![length, name], &mut context.heap)
     } else {
         let prototype = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .function_prototype()
-            .create(OrdinaryObject, vec![JsValue::undefined()]);
+            .create_in(
+                OrdinaryObject,
+                vec![JsValue::undefined()],
+                &mut context.heap,
+            );
 
         let constructor = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .function_with_prototype()
-            .create(function, vec![length, name, prototype.clone().into()]);
+            .create_in(
+                function,
+                vec![length, name, prototype.clone().into()],
+                &mut context.heap,
+            );
 
-        prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
+        prototype
+            .borrow_mut()
+            .properties_mut()
+            .set_slot_value(0, constructor.clone().into());
 
         constructor
     }

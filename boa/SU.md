@@ -6,6 +6,49 @@ always agree with one another.
 
 ## What it carries
 
+- `boa_string`, `vtable/external.rs`, `lib.rs`: a sixth string kind, `JsStringKind::External`,
+  backed by externally owned Latin-1 (`JsString::from_external_latin1`) or UTF-16
+  (`JsString::from_external_utf16`) buffers with a drop hook fired once the last reference goes
+  away, so Node-API's `node_api_create_external_string_{latin1,utf16}` can expose zero-copy
+  external strings (`copied = false`) without re-entering JS during GC sweeps.
+
+- `boa_engine`, `builtins/finalization_registry`, `context/mod.rs`: each `FinalizationRegistry`
+  registers a weak entry plus dirty atomic flag with `Context`, and
+  `Context::run_finalization_registries()` synchronously runs pending cleanup callbacks without
+  requiring a persistent async `FutureGroup` per registry (while preserving existing
+  `SimpleJobExecutor` async job behavior).
+
+- `boa_engine`, `object/operations.rs`, `builtins/proxy/mod.rs`, `vm/opcode/set/property.rs`,
+  `vm/opcode/delete/mod.rs`: strict-mode property write/delete failures format V8-compatible
+  `TypeError` messages on the cold failure path (`Cannot add property ..., object is not
+  extensible`, `Cannot set property ... of #<...> which has only a getter`, `Cannot assign to read
+  only property '...' of object '#<...>'`, `Cannot delete property '...' of #<...>`) without
+  invoking user code, unwrapping `Proxy::target()` to recover proxied class constructor names.
+
+- `boa_engine`, `builtins/error/stack.rs`, `context/mod.rs`: `Context::capture_call_sites(limit)`
+  exposes `CallSiteInfo` entries from the shadow stack for host APIs such as `util.getCallSites()`.
+
+- `boa_engine`, `builtins/array_buffer`, `object/builtins/jsarraybuffer`: `ArrayBuffer` supports
+  externally owned backing memory (`JsArrayBuffer::from_external`) alongside its owned
+  `AlignedVec<u8>`, so hosts such as Node-API (`napi_create_external_arraybuffer` /
+  `napi_create_external_buffer`) can expose zero-copy native buffers to JavaScript without
+  re-entering JS during GC sweeps; `detach()` and `transfer()` copy out external bytes instead of
+  reallocating or freeing the host's pointer.
+
+- `boa_engine`, `object/operations`: `JsObject::delete_property` is the object's `[[Delete]]`
+  for a key, answering `false` for a property that cannot be deleted where
+  `delete_property_or_throw` throws — Node-API's `napi_delete_property` reports that outcome
+  rather than throwing.
+
+- `boa_engine`, `symbol`: `JsSymbol::downgrade` makes a `WeakJsSymbol`, which does not keep the
+  symbol alive and gives it back (`upgrade`) while something else still holds it; a well-known
+  symbol, or one in the `Symbol.for` registry, is always held. Node-API's references hold a
+  symbol weakly when their count drops to 0, as V8's `CanBeHeldWeakly` allows.
+
+- `boa_engine`, `object/builtins/jsarraybuffer`: `JsArrayBuffer::is_external` tells a buffer over
+  the host's memory (`from_external`, not detached since). Node marks Node-API external buffers
+  untransferable, so Su's `structuredClone`/`postMessage` refuse to transfer them.
+
 - `boa_engine`, `module`, `vm/opcode/call`: `ModuleLoader::prepare_import` runs before a
   dynamic import enters the job queue, so hosts can capture a blob URL before JavaScript revokes
   it. A preparation error rejects the import promise. `Module::load_link_evaluate_sync` loads

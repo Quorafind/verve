@@ -59,6 +59,39 @@ impl Register {
     }
 }
 
+/// Contiguous slice of temporary registers `[start .. start + count)` allocated for register-range
+/// calls. Must be released through [`RegisterAllocator::dealloc_range`].
+#[derive(Debug)]
+pub(crate) struct RegRange {
+    start: u32,
+    count: u32,
+}
+
+impl RegRange {
+    /// Returns the starting register operand (or register 0 when empty).
+    #[inline]
+    pub(crate) fn start_operand(&self) -> RegisterOperand {
+        self.start.into()
+    }
+
+    /// Returns a borrowed non-owning [`Register`] handle for offset `offset < self.count`.
+    #[inline]
+    pub(crate) fn reg(&self, offset: u32) -> Register {
+        debug_assert!(offset < self.count);
+        // Persistent flag suppresses `Drop` check because `RegRange` owns deallocation.
+        Register::persistent(self.start + offset)
+    }
+}
+
+impl Drop for RegRange {
+    fn drop(&mut self) {
+        if self.count == 0 || std::thread::panicking() {
+            return;
+        }
+        unreachable!("forgot to deallocate a register range!");
+    }
+}
+
 impl Drop for Register {
     /// This method should never be called.
     /// It is used to detect when a register has not been deallocated.
@@ -79,6 +112,10 @@ impl Drop for Register {
 #[derive(Debug, Default)]
 pub(crate) struct RegisterAllocator {
     registers: Vec<RegisterEntry>,
+    /// High-water mark of allocated register count. `dealloc_range` may shrink `registers`
+    /// back down so subsequent range calls reuse the same slots, while `finish()` must still
+    /// report the maximum slot index ever emitted into bytecode.
+    high_water: u32,
     /// The registers not in use, lowest first. Every local binding of a function holds a
     /// persistent register, so finding a free one by scanning `registers` made compiling a
     /// function with thousands of them (a bundle's top level) quadratic.
@@ -102,6 +139,7 @@ impl RegisterAllocator {
 
         let index = self.registers.len() as u32;
         self.registers.push(RegisterEntry { flags });
+        self.high_water = self.high_water.max(self.registers.len() as u32);
 
         Register { index, flags }
     }
@@ -139,6 +177,51 @@ impl RegisterAllocator {
         forget(reg);
     }
 
+    /// Allocates `count` strictly contiguous temporary registers `[start .. start + count)`.
+    pub(crate) fn alloc_range(&mut self, count: usize) -> RegRange {
+        if count == 0 {
+            return RegRange { start: 0, count: 0 };
+        }
+        let start = self.registers.len() as u32;
+        let flags = RegisterFlags::USED;
+        self.registers.reserve(count);
+        for _ in 0..count {
+            self.registers.push(RegisterEntry { flags });
+        }
+        self.high_water = self.high_water.max(self.registers.len() as u32);
+        RegRange {
+            start,
+            count: count as u32,
+        }
+    }
+
+    /// Releases a contiguous [`RegRange`] allocated by [`Self::alloc_range`].
+    #[track_caller]
+    pub(crate) fn dealloc_range(&mut self, range: RegRange) {
+        if range.count == 0 {
+            forget(range);
+            return;
+        }
+        let start = range.start as usize;
+        let end = start + range.count as usize;
+        for idx in start..end {
+            let entry = &mut self.registers[idx];
+            assert!(
+                entry.flags.is_used() && !entry.flags.is_persistent(),
+                "Cannot deallocate invalid range register {idx}"
+            );
+            entry.flags.set(RegisterFlags::USED, false);
+        }
+        if end == self.registers.len() {
+            self.registers.truncate(start);
+        } else {
+            for idx in start..end {
+                self.free.push(Reverse(idx as u32));
+            }
+        }
+        forget(range);
+    }
+
     pub(crate) fn finish(self) -> u32 {
         for register in &self.registers {
             debug_assert!(
@@ -147,6 +230,6 @@ impl RegisterAllocator {
             );
         }
 
-        self.registers.len() as u32
+        self.high_water.max(self.registers.len() as u32)
     }
 }

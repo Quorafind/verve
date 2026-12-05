@@ -348,8 +348,8 @@ pub fn attach_shadow(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     let root_object = object.as_object().expect("a shadow root");
     // The host keeps its root alive, and the root its host.
     if let Some(host_object) = this.as_object() {
-        verve::dom_events::hold(&host_object, |held| held.push(root_object.clone()));
-        verve::dom_events::hold(&root_object, |held| held.push(host_object.clone()));
+        verve::dom_events::hold(&host_object, |held| held.push(root_object.clone().into()));
+        verve::dom_events::hold(&root_object, |held| held.push(host_object.clone().into()));
     }
     Ok(object)
 }
@@ -589,12 +589,13 @@ fn element_constructor(
     make: boa_engine::native_function::NativeFunctionPointer,
 ) -> JsResult<()> {
     let prototype = crate::state::class_prototype(context, class);
+    let realm = context.realm().clone();
     let constructor: JsObject =
-        FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(make))
+        FunctionObjectBuilder::new(&realm, NativeFunction::from_fn_ptr(make))
             .name(JsString::from(name))
             .length(0)
             .constructor(true)
-            .build()
+            .build_in(context.heap_mut())
             .into();
     constructor.define_property_or_throw(
         js_string!("prototype"),
@@ -693,7 +694,7 @@ fn install_nodes_and_registry(context: &mut Context) -> JsResult<()> {
         true,
     )?;
     let array_prototype = context.intrinsics().constructors().array().prototype();
-    map.set_prototype(Some(array_prototype));
+    map.set_prototype_in(Some(array_prototype), context.heap_mut());
     simple_class(
         context,
         "ShadowRoot",

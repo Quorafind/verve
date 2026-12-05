@@ -8,7 +8,6 @@ use crate::{
     object::{FunctionObjectBuilder, JsObject},
     value::TryFromJs,
 };
-use boa_gc::{Finalize, Trace};
 
 /// `JsProxy` provides a wrapper for Boa's implementation of the ECMAScript `Proxy` object
 ///
@@ -22,7 +21,7 @@ use boa_gc::{Finalize, Trace};
 /// [get]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy/Proxy/get
 /// [delete]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy/Proxy/deleteProperty
 /// [proxy]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsProxy {
     inner: JsObject,
 }
@@ -40,8 +39,20 @@ impl JsProxy {
     /// a proxy reads them from it at each operation.
     #[must_use]
     pub fn from_target_and_handler(target: JsObject, handler: JsObject) -> Self {
+        crate::object::with_fallback_heap(|heap| {
+            Self::from_target_and_handler_in(target, handler, heap)
+        })
+    }
+
+    /// Creates a proxy of `target` in `heap` whose traps are `handler`'s, without a [`Context`].
+    #[must_use]
+    pub fn from_target_and_handler_in(
+        target: JsObject,
+        handler: JsObject,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
         Self {
-            inner: JsObject::from_proto_and_data(None, Proxy::new(target, handler)),
+            inner: JsObject::from_proto_and_data_in(None, Proxy::new(target, handler), heap),
         }
     }
 
@@ -106,7 +117,7 @@ impl TryFromJs for JsProxy {
 ///
 /// [proxy]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy
 /// [revocable]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy/revocable
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug)]
 pub struct JsRevocableProxy {
     proxy: JsProxy,
     revoker: JsFunction,
@@ -406,140 +417,48 @@ impl JsProxyBuilder {
     /// [`JsObject`] in case there's a need to manipulate the returned object
     /// inside Rust code.
     pub fn build(self, context: &mut Context) -> JsResult<JsProxy> {
-        let handler = JsObject::with_object_proto(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let handler = JsObject::with_object_proto_in(proto.clone(), &mut context.heap);
 
-        if let Some(apply) = self.apply {
-            let f = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(apply))
-                .length(3)
-                .build();
-            handler
-                .create_data_property_or_throw(js_string!("apply"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(construct) = self.construct {
-            let f =
-                FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(construct))
-                    .length(3)
-                    .build();
-            handler
-                .create_data_property_or_throw(js_string!("construct"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(define_property) = self.define_property {
-            let f = FunctionObjectBuilder::new(
-                context.realm(),
-                NativeFunction::from_fn_ptr(define_property),
-            )
-            .length(3)
-            .build();
-            handler
-                .create_data_property_or_throw(js_string!("defineProperty"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(delete_property) = self.delete_property {
-            let f = FunctionObjectBuilder::new(
-                context.realm(),
-                NativeFunction::from_fn_ptr(delete_property),
-            )
-            .length(2)
-            .build();
-            handler
-                .create_data_property_or_throw(js_string!("deleteProperty"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(get) = self.get {
-            let f = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(get))
-                .length(3)
-                .build();
-            handler
-                .create_data_property_or_throw(js_string!("get"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(get_own_property_descriptor) = self.get_own_property_descriptor {
-            let f = FunctionObjectBuilder::new(
-                context.realm(),
-                NativeFunction::from_fn_ptr(get_own_property_descriptor),
-            )
-            .length(2)
-            .build();
-            handler
-                .create_data_property_or_throw(js_string!("getOwnPropertyDescriptor"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(get_prototype_of) = self.get_prototype_of {
-            let f = FunctionObjectBuilder::new(
-                context.realm(),
-                NativeFunction::from_fn_ptr(get_prototype_of),
-            )
-            .length(1)
-            .build();
-            handler
-                .create_data_property_or_throw(js_string!("getPrototypeOf"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(has) = self.has {
-            let f = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(has))
-                .length(2)
-                .build();
-            handler
-                .create_data_property_or_throw(js_string!("has"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(is_extensible) = self.is_extensible {
-            let f = FunctionObjectBuilder::new(
-                context.realm(),
-                NativeFunction::from_fn_ptr(is_extensible),
-            )
-            .length(1)
-            .build();
-            handler
-                .create_data_property_or_throw(js_string!("isExtensible"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(own_keys) = self.own_keys {
-            let f =
-                FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(own_keys))
-                    .length(1)
-                    .build();
-            handler
-                .create_data_property_or_throw(js_string!("ownKeys"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(prevent_extensions) = self.prevent_extensions {
-            let f = FunctionObjectBuilder::new(
-                context.realm(),
-                NativeFunction::from_fn_ptr(prevent_extensions),
-            )
-            .length(1)
-            .build();
-            handler
-                .create_data_property_or_throw(js_string!("preventExtensions"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(set) = self.set {
-            let f = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(set))
-                .length(4)
-                .build();
-            handler
-                .create_data_property_or_throw(js_string!("set"), f, context)
-                .js_expect("new object should be writable")?;
-        }
-        if let Some(set_prototype_of) = self.set_prototype_of {
-            let f = FunctionObjectBuilder::new(
-                context.realm(),
-                NativeFunction::from_fn_ptr(set_prototype_of),
-            )
-            .length(2)
-            .build();
-            handler
-                .create_data_property_or_throw(js_string!("setPrototypeOf"), f, context)
-                .js_expect("new object should be writable")?;
+        let traps: [(&str, usize, Option<NativeFunctionPointer>); 13] = [
+            ("apply", 3, self.apply),
+            ("construct", 3, self.construct),
+            ("defineProperty", 3, self.define_property),
+            ("deleteProperty", 2, self.delete_property),
+            ("get", 3, self.get),
+            (
+                "getOwnPropertyDescriptor",
+                2,
+                self.get_own_property_descriptor,
+            ),
+            ("getPrototypeOf", 1, self.get_prototype_of),
+            ("has", 2, self.has),
+            ("isExtensible", 1, self.is_extensible),
+            ("ownKeys", 1, self.own_keys),
+            ("preventExtensions", 1, self.prevent_extensions),
+            ("set", 4, self.set),
+            ("setPrototypeOf", 2, self.set_prototype_of),
+        ];
+
+        for (name, len, trap) in traps {
+            if let Some(trap) = trap {
+                let f = FunctionObjectBuilder::new(
+                    context.vm.realm(),
+                    NativeFunction::from_fn_ptr(trap),
+                )
+                .length(len)
+                .build_in(&mut context.heap);
+                handler
+                    .create_data_property_or_throw(js_string!(name), f, context)
+                    .js_expect("new object should be writable")?;
+            }
         }
 
-        let proxy = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
-            context.intrinsics().constructors().object().prototype(),
+        let proxy = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            proto,
             Proxy::new(self.target, handler),
+            &mut context.heap,
         )
         .upcast();
 

@@ -124,13 +124,12 @@ pub fn register_js262(handles: WorkerHandles, console: bool, context: &mut Conte
         .build();
 
     #[cfg(feature = "annex-b")]
-    js262
-        .create_data_property_or_throw(
-            js_string!("IsHTMLDDA"),
-            JsObject::from_proto_and_data(None, IsHTMLDDA),
-            context,
-        )
-        .expect("the IsHTMLDDA property must be definable");
+    {
+        let is_html_dda = JsObject::from_proto_and_data_in(None, IsHTMLDDA, context.heap_mut());
+        js262
+            .create_data_property_or_throw(js_string!("IsHTMLDDA"), is_html_dda, context)
+            .expect("the IsHTMLDDA property must be definable");
+    }
 
     context
         .register_global_property(
@@ -201,8 +200,8 @@ fn eval_script(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
 /// Must throw an exception if no capability exists. This is necessary for testing the
 /// semantics of any feature that relies on garbage collection, e.g. the `WeakRef` API.
 #[allow(clippy::unnecessary_wraps)]
-fn gc(_this: &JsValue, _: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    boa_gc::force_collect();
+fn gc(_this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    context.collect_gc();
     Ok(JsValue::undefined())
 }
 

@@ -6,9 +6,9 @@ use std::rc::Rc;
 use dynify::dynify;
 use rustc_hash::FxHashMap;
 
-use boa_gc::GcRefCell;
 use boa_parser::Source;
 
+use crate::heap::HeapRefCell;
 use crate::script::Script;
 use crate::{
     Context, JsError, JsNativeError, JsResult, JsString, js_error, js_string, object::JsObject,
@@ -330,7 +330,7 @@ impl ModuleCacheKey {
 #[derive(Debug)]
 pub struct SimpleModuleLoader {
     root: PathBuf,
-    module_map: GcRefCell<FxHashMap<ModuleCacheKey, Module>>,
+    module_map: HeapRefCell<FxHashMap<ModuleCacheKey, Module>>,
 }
 
 impl SimpleModuleLoader {
@@ -349,7 +349,7 @@ impl SimpleModuleLoader {
         })?;
         Ok(Self {
             root: absolute,
-            module_map: GcRefCell::default(),
+            module_map: HeapRefCell::default(),
         })
     }
 

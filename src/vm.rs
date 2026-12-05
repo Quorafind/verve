@@ -42,17 +42,18 @@ use boa_engine::{
     Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Script, Source,
     context::intrinsics::Intrinsics,
     error::{EngineError, RuntimeLimitError},
+    heap::{HeapRefCell, HeapVal},
     js_string,
     module::{ModuleRequest, Referrer},
     native_function::NativeFunctionPointer,
     object::builtins::{JsProxy, JsWeakMap},
     realm::Realm,
 };
-use boa_gc::{Finalize, GcRefCell, Trace};
+use boa_heap::Trace;
 
 use crate::native::{
-    ClassSpec, arg, arg_text, array, class, closure, coded_error, coded_error_value, exports, get,
-    hidden, invoke, js_text, list_of, object, settled, text_of,
+    ClassSpec, arg, arg_text, array, class, coded_error, exports, get, hidden, invoke, js_text,
+    list_of, object, settled, text_of,
 };
 use crate::world::in_realm;
 
@@ -64,29 +65,33 @@ thread_local! {
     static NEXT_GLOBAL: RefCell<Option<JsObject>> = const { RefCell::new(None) };
 }
 
-/// The engine's `create_global_object` hook: an ordinary object — or, for a context's realm, a
+/// The engine's `create_global_object_in` hook: an ordinary object — or, for a context's realm, a
 /// proxy over one, whose handler is empty while the realm installs its builtins.
-pub(crate) fn global_object(intrinsics: &Intrinsics) -> JsObject {
-    let global = JsObject::with_object_proto(intrinsics);
+pub(crate) fn global_object(
+    intrinsics: &Intrinsics,
+    heap: &mut boa_engine::heap::Heap,
+) -> JsObject {
+    let global =
+        JsObject::with_object_proto_in(intrinsics.constructors().object().prototype(), heap);
     match NEXT_GLOBAL.with(|next| next.borrow_mut().take()) {
-        Some(handler) => JsProxy::from_target_and_handler(global, handler).into(),
+        Some(handler) => JsProxy::from_target_and_handler_in(global, handler, heap).into(),
         None => global,
     }
 }
 
 /// What a context's realm keeps of its options, in its `[[HostDefined]]`.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct Contextified {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     strings: bool,
     #[cfg(feature = "wasm")]
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     wasm: bool,
     /// Set while `compileFunction` compiles in the realm: the ban is on the context's code.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     compiling: Cell<bool>,
     /// `importModuleDynamically`: the context's, or the last script's run in it.
-    import: GcRefCell<JsValue>,
+    import: HeapRefCell<HeapVal>,
 }
 
 fn contextified<R>(realm: &Realm, f: impl FnOnce(&Contextified) -> R) -> Option<R> {
@@ -123,8 +128,8 @@ pub(crate) fn guard_import(
         Referrer::Realm(realm) => realm.clone(),
         Referrer::Script(script) => script.realm().clone(),
     };
-    let callback = contextified(&realm, |c| c.import.borrow().clone())
-        .or_else(|| contextified(context.realm(), |c| c.import.borrow().clone()));
+    let callback = contextified(&realm, |c| c.import.borrow().to_js_value())
+        .or_else(|| contextified(context.realm(), |c| c.import.borrow().to_js_value()));
     let Some(callback) = callback else {
         return Ok(());
     };
@@ -224,7 +229,7 @@ pub(crate) struct DisabledProto(pub(crate) &'static str);
 struct Contexts(JsWeakMap);
 
 /// The record a context's object is mapped to.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct ContextRealm(Realm);
 
 fn contexts(context: &mut Context) -> JsWeakMap {
@@ -304,7 +309,7 @@ fn create_context(
     if let Some(realm) = realm_of(&sandbox.clone().into(), context)? {
         return Ok(realm);
     }
-    let handler = JsObject::with_null_proto();
+    let handler = JsObject::with_null_proto_in(context.heap_mut());
     NEXT_GLOBAL.with(|next| next.replace(Some(handler.clone())));
     let made = context.create_realm();
     NEXT_GLOBAL.with(|next| next.take());
@@ -330,9 +335,10 @@ fn create_context(
         #[cfg(feature = "wasm")]
         wasm: options.wasm,
         compiling: Cell::new(false),
-        import: GcRefCell::new(options.import),
+        import: HeapRefCell::new(HeapVal::from_js_value(options.import)),
     });
-    let record = JsObject::from_proto_and_data(None, ContextRealm(realm.clone()));
+    let record =
+        JsObject::from_proto_and_data_in(None, ContextRealm(realm.clone()), context.heap_mut());
     contexts(context).set(sandbox, record.into(), context)?;
     Ok(realm)
 }
@@ -531,8 +537,10 @@ fn run_script_in(
 ) -> JsResult<JsValue> {
     let (code, filename) = script_code(this, context)?;
     let import = get(this, "__import", context)?;
-    if !import.is_undefined() {
-        contextified(realm, |c| *c.import.borrow_mut() = import);
+    if !import.is_undefined()
+        && let Some(c) = realm.host_defined_mut().get::<Contextified>()
+    {
+        *c.import.borrow_mut() = HeapVal::from_js_value(import);
     }
     let timeout = timeout_of(options, context)?;
     run_in_realm(&code, &filename, realm, timeout, context)
@@ -793,128 +801,6 @@ pub(crate) fn v8_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         ],
     )?;
     module.set(js_string!("startupSnapshot"), startup, false, context)?;
-    Ok(module.into())
-}
-
-// ─── worker_threads ─────────────────────────────────────────────────────────────────────────
-
-/// `setEnvironmentData`'s values, for the realm.
-struct EnvironmentData(JsObject);
-
-fn environment_data(context: &mut Context) -> JsResult<JsObject> {
-    if let Some(data) = context.get_data::<EnvironmentData>() {
-        return Ok(data.0.clone());
-    }
-    let map = crate::native::construct_global(context, "Map", &[])?;
-    context.insert_data(EnvironmentData(map.clone()));
-    Ok(map)
-}
-
-fn worker_init(this: &JsObject, _: &[JsValue], context: &mut Context) -> JsResult<()> {
-    // Refused as Node refuses it without `--allow-worker`, before anything is started.
-    crate::permission::worker(context)?;
-    let emitter = crate::modules::node_module(context, "events")?;
-    crate::call(context, &emitter, &this.clone().into(), &[])?;
-    this.set(js_string!("threadId"), -1, false, context)?;
-    let error = coded_error_value(
-        context,
-        "worker_threads.Worker cannot start a thread here: use the web's Worker",
-        "ERR_WORKER_INIT_FAILED",
-    );
-    let fire = closure(
-        context,
-        "",
-        0,
-        |_, _, (worker, error): &(JsObject, JsValue), cx| {
-            let worker: JsValue = worker.clone().into();
-            if invoke(&worker, "listenerCount", &[js_text("error")], cx)?.to_number(cx)? > 0. {
-                invoke(&worker, "emit", &[js_text("error"), error.clone()], cx)?;
-            }
-            invoke(&worker, "emit", &[js_text("exit"), 1.into()], cx)?;
-            Ok(JsValue::undefined())
-        },
-        (this.clone(), error),
-    );
-    crate::microtask(context, fire.into(), Vec::new());
-    Ok(())
-}
-
-pub(crate) fn worker_threads_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
-    let module = object(context);
-    module.set(js_string!("isMainThread"), true, false, context)?;
-    module.set(js_string!("parentPort"), JsValue::null(), false, context)?;
-    module.set(js_string!("workerData"), JsValue::null(), false, context)?;
-    module.set(js_string!("threadId"), 0, false, context)?;
-    module.set(js_string!("isInternalThread"), false, false, context)?;
-    let limits = object(context);
-    module.set(js_string!("resourceLimits"), limits, false, context)?;
-    let share = boa_engine::JsSymbol::new(Some(js_string!("nodejs.worker_threads.SHARE_ENV")))
-        .map_or(JsValue::undefined(), JsValue::from);
-    module.set(js_string!("SHARE_ENV"), share, false, context)?;
-    for name in ["MessageChannel", "MessagePort", "BroadcastChannel"] {
-        let global = crate::native::global(context, name)?;
-        module.set(JsString::from(name), global, false, context)?;
-    }
-    let emitter = crate::modules::node_module(context, "events")?.as_object();
-    let (worker, _) = class(
-        context,
-        ClassSpec {
-            name: "Worker",
-            length: 2,
-            parent: emitter.as_ref(),
-            init: worker_init,
-            methods: &[
-                ("postMessage", 2, |_, _, _| Ok(JsValue::undefined())),
-                ("terminate", 0, |_, _, cx| settled(Ok(1.into()), cx)),
-                ("ref", 0, |this, _, _| Ok(this.clone())),
-                ("unref", 0, |this, _, _| Ok(this.clone())),
-                ("getHeapSnapshot", 0, |_, _, cx| {
-                    settled(
-                        Err(coded_error(
-                            cx,
-                            "The worker is not running",
-                            "ERR_WORKER_NOT_RUNNING",
-                        )),
-                        cx,
-                    )
-                }),
-            ],
-            ..ClassSpec::default()
-        },
-    )?;
-    module.set(js_string!("Worker"), worker, false, context)?;
-    exports(
-        context,
-        &module,
-        &[
-            (
-                "markAsUntransferable",
-                1,
-                |_, _, _| Ok(JsValue::undefined()),
-            ),
-            ("isMarkedAsUntransferable", 1, |_, _, _| Ok(false.into())),
-            ("markAsUncloneable", 1, |_, _, _| Ok(JsValue::undefined())),
-            ("moveMessagePortToContext", 2, |_, args, _| Ok(arg(args, 0))),
-            (
-                "receiveMessageOnPort",
-                1,
-                |_, _, _| Ok(JsValue::undefined()),
-            ),
-            ("getEnvironmentData", 1, |_, args, cx| {
-                let map = environment_data(cx)?;
-                invoke(&map.into(), "get", &[arg(args, 0)], cx)
-            }),
-            ("setEnvironmentData", 2, |_, args, cx| {
-                let map: JsValue = environment_data(cx)?.into();
-                if arg(args, 1).is_undefined() {
-                    invoke(&map, "delete", &[arg(args, 0)], cx)?;
-                } else {
-                    invoke(&map, "set", &[arg(args, 0), arg(args, 1)], cx)?;
-                }
-                Ok(JsValue::undefined())
-            }),
-        ],
-    )?;
     Ok(module.into())
 }
 

@@ -7,7 +7,6 @@ use num_integer::Integer;
 use num_traits::ToPrimitive;
 use std::{ops::Sub, sync::LazyLock};
 
-use boa_gc::{Finalize, Trace};
 #[doc(inline)]
 pub use boa_macros::TryFromJs;
 pub use boa_macros::TryIntoJs;
@@ -41,8 +40,8 @@ use crate::{
 mod conversions;
 pub(crate) mod display;
 mod equality;
-mod hash;
-mod inner;
+pub(crate) mod hash;
+pub(crate) mod inner;
 mod integer;
 mod operations;
 mod r#type;
@@ -114,31 +113,11 @@ pub use boa_macros::js_value;
 /// let value = JsValue::new(3);
 /// assert_eq!(value.to_string(&mut context), Ok(js_string!("3")));
 /// ```
-#[derive(Finalize, Debug, Clone, Trace)]
+#[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct JsValue(inner::InnerValue);
 
 impl JsValue {
-    /// The value's 64 bits, as the JIT's compiled code reads them.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn raw_bits(&self) -> u64 {
-        self.0.raw_bits()
-    }
-
-    /// A value from its 64 bits, as the JIT's compiled code writes them.
-    ///
-    /// # Safety
-    ///
-    /// `bits` must be a value that holds no pointer: a number, a boolean, `null` or
-    /// `undefined`.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) const unsafe fn from_raw_bits(bits: u64) -> Self {
-        // SAFETY: the caller's.
-        Self(unsafe { inner::InnerValue::from_raw_bits(bits) })
-    }
-
     /// Create a new [`JsValue`] from an inner value.
     #[inline]
     const fn from_inner(inner: inner::InnerValue) -> Self {
@@ -348,13 +327,6 @@ impl JsValue {
     #[inline]
     pub(crate) fn with_object<R>(&self, f: impl FnOnce(&JsObject) -> R) -> Option<R> {
         self.0.with_object(f)
-    }
-
-    /// The value as an `int32`, if it is stored as one (a number stored as an `f64` is not).
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn as_integer32(&self) -> Option<i32> {
-        self.0.as_integer32()
     }
 
     /// Consumes the value and return the inner object if it was an object.
@@ -1035,38 +1007,50 @@ impl JsValue {
                 .with_message("cannot convert 'null' or 'undefined' to object")
                 .into()),
             JsVariant::Boolean(boolean) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .boolean()
-                .create(boolean, Vec::default())),
+                .create_in(boolean, Vec::default(), &mut context.heap)),
             JsVariant::Integer32(integer) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .number()
-                .create(f64::from(integer), Vec::default())),
+                .create_in(f64::from(integer), Vec::default(), &mut context.heap)),
             JsVariant::Float64(rational) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .number()
-                .create(rational, Vec::default())),
+                .create_in(rational, Vec::default(), &mut context.heap)),
             JsVariant::String(string) => {
                 let len = string.len();
                 Ok(context
+                    .vm
+                    .realm()
                     .intrinsics()
                     .templates()
                     .string()
-                    .create(string, vec![len.into()]))
+                    .create_in(string, vec![len.into()], &mut context.heap))
             }
             JsVariant::Symbol(symbol) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .symbol()
-                .create(symbol, Vec::default())),
+                .create_in(symbol, Vec::default(), &mut context.heap)),
             JsVariant::BigInt(bigint) => Ok(context
+                .vm
+                .realm()
                 .intrinsics()
                 .templates()
                 .bigint()
-                .create(bigint, Vec::default())),
+                .create_in(bigint, Vec::default(), &mut context.heap)),
             JsVariant::Object(jsobject) => Ok(jsobject),
         }
     }

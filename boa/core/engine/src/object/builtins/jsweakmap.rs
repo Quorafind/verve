@@ -1,8 +1,6 @@
 //! A Rust API wrapper for the `WeakMap` Builtin ECMAScript Object
 use std::ops::Deref;
 
-use boa_gc::{Finalize, Trace};
-
 use crate::{
     Context, JsResult, JsValue,
     builtins::weak_map::{NativeWeakMap, WeakMap},
@@ -12,7 +10,7 @@ use crate::{
 };
 
 /// `JsWeakMap` provides a wrapper for Boa's implementation of the ECMAScript `WeakMap` object.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsWeakMap {
     inner: JsObject,
 }
@@ -27,10 +25,11 @@ impl JsWeakMap {
     #[inline]
     pub fn new(context: &mut Context) -> Self {
         Self {
-            inner: JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            inner: JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 context.intrinsics().constructors().weak_map().prototype(),
                 NativeWeakMap::new(),
+                &mut context.heap,
             )
             .upcast(),
         }

@@ -1,6 +1,6 @@
 use std::fmt::{self, Display};
 
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_string::JsString;
 use thin_vec::ThinVec;
 
@@ -8,11 +8,10 @@ use super::{
     Lent,
     source_info::{NativeSourceInfo, SourceInfo},
 };
-
-#[derive(Debug, Default, Clone, Trace, Finalize)]
+#[derive(Debug, Default, Clone, Trace)]
 pub(crate) struct Backtrace {
     // SAFETY: Nothing in `ShadowEntry` requires trace, so this is safe.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     stack: ThinVec<ShadowEntry>,
 }
 
@@ -21,11 +20,10 @@ impl Backtrace {
         self.stack.iter()
     }
 }
-
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) enum ErrorStack {
-    Position(#[unsafe_ignore_trace] ShadowEntry),
-    Backtrace(#[unsafe_ignore_trace] Backtrace),
+    Position(#[boa_heap(ignore)] ShadowEntry),
+    Backtrace(#[boa_heap(ignore)] Backtrace),
 }
 
 impl ErrorStack {
@@ -47,7 +45,6 @@ impl ErrorStack {
         matches!(self, Self::Backtrace(_))
     }
 }
-
 #[derive(Debug)]
 pub(crate) enum ShadowEntry {
     Native {
@@ -157,7 +154,6 @@ impl Display for DisplayShadowEntry<'_> {
         Ok(())
     }
 }
-
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ShadowStack {
     stack: ThinVec<ShadowEntry>,

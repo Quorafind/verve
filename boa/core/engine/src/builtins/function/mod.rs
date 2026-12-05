@@ -20,21 +20,35 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     environments::{EnvironmentStack, FunctionSlots, PrivateEnvironment, ThisBindingStatus},
     error::JsNativeError,
+    heap::{HeapBox, HeapObj, HeapVal},
     js_error, js_string,
     native_function::NativeFunctionObject,
     object::{
         JsData, JsFunction, JsObject, PrivateElement, PrivateName, Ref,
-        internal_methods::{
-            CallValue, InternalMethodCallContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
-            get_prototype_from_constructor,
+        cell::{
+            ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND, alloc_ordinary_cell_in,
+            cell_function_feedback_cell, cell_function_home_object, cell_function_initial_shape,
+            cell_function_set_feedback_cell, cell_function_set_home_object,
+            cell_function_set_initial_shape, cell_function_sfi,
         },
+        cell_to_js_object,
+        internal_methods::{
+            CallValue, InternalMethodCallContext, InternalObjectMethods,
+            ORDINARY_INTERNAL_METHODS_BASE, get_prototype_from_constructor,
+        },
+        shape::v2::ShapeCell,
     },
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
     string::StaticJsStrings,
     symbol::JsSymbol,
     value::IntegerOrInfinity,
-    vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, Lent},
+    vm::{
+        ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock, HeapActiveRunnable, Lent,
+        SharedFunctionInfo,
+        feedback::{FeedbackCell, FeedbackVector},
+        interp::INITIAL_TIERING_BUDGET,
+    },
 };
 use boa_ast::{
     Position, Span, Spanned, StatementList,
@@ -45,8 +59,9 @@ use boa_ast::{
     },
     scope::BindingLocatorScope,
 };
-use boa_gc::{self, Finalize, Gc, Trace, custom_trace};
+use boa_heap::{CellPtr, Trace};
 use boa_interner::Sym;
+use boa_jit_abi::{ElementsKind, InstanceType, ObjectFlags};
 use boa_macros::js_str;
 use boa_parser::{Parser, Source};
 use thin_vec::ThinVec;
@@ -55,9 +70,7 @@ use super::Proxy;
 
 pub(crate) mod arguments;
 mod bound;
-
 pub use bound::BoundFunction;
-
 #[cfg(test)]
 mod tests;
 
@@ -67,7 +80,7 @@ mod tests;
 ///  - [ECMAScript specification][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-ecmascript-function-objects
-#[derive(Debug, Trace, Finalize, PartialEq, Eq, Clone)]
+#[derive(Debug, Trace, PartialEq, Eq, Copy, Clone)]
 pub enum ThisMode {
     /// The `this` value refers to the `this` value of a lexically enclosing function.
     Lexical,
@@ -135,7 +148,7 @@ impl ConstructorKind {
 ///  - [ECMAScript specification][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-classfielddefinition-record-specification-type
-#[derive(Clone, Debug, Finalize)]
+#[derive(Clone, Debug)]
 pub enum ClassFieldDefinition {
     /// A class field definition with a `string` or `symbol` as a name.
     Public(PropertyKey, JsFunction, Option<PropertyKey>),
@@ -144,18 +157,112 @@ pub enum ClassFieldDefinition {
     Private(PrivateName, JsFunction),
 }
 
-unsafe impl Trace for ClassFieldDefinition {
-    custom_trace! {this, mark, {
-        match this {
-            Self::Public(_key, func, _) => {
-                mark(func);
-            }
-            Self::Private(_, func) => {
-                mark(func);
-            }
-        }
-    }}
+/// In-heap storage representation for `OrdinaryFunction::fields`.
+#[derive(Clone, Debug, Trace)]
+enum StoredClassFieldDefinition {
+    Public(
+        #[boa_heap(ignore)] PropertyKey,
+        HeapObj,
+        #[boa_heap(ignore)] Option<PropertyKey>,
+    ),
+    Private(#[boa_heap(ignore)] PrivateName, HeapObj),
 }
+
+impl StoredClassFieldDefinition {
+    fn to_class_field_definition(&self) -> ClassFieldDefinition {
+        match self {
+            Self::Public(key, func, name) => ClassFieldDefinition::Public(
+                key.clone(),
+                JsFunction::from_object_unchecked(func.to_js_object()),
+                name.clone(),
+            ),
+            Self::Private(name, func) => ClassFieldDefinition::Private(
+                name.clone(),
+                JsFunction::from_object_unchecked(func.to_js_object()),
+            ),
+        }
+    }
+}
+
+/// In-heap storage representation for `OrdinaryFunction::private_methods`.
+#[derive(Clone, Debug, Trace)]
+enum StoredPrivateElement {
+    Field(HeapVal),
+    Method(HeapObj),
+    Accessor {
+        getter: Option<HeapObj>,
+        setter: Option<HeapObj>,
+    },
+}
+
+impl StoredPrivateElement {
+    fn from_private_element(element: PrivateElement) -> Self {
+        match element {
+            PrivateElement::Field(value) => Self::Field(HeapVal::from_js_value(value)),
+            PrivateElement::Method(method) => Self::Method(HeapObj::from_js_object(method)),
+            PrivateElement::Accessor { getter, setter } => Self::Accessor {
+                getter: getter.map(HeapObj::from_js_object),
+                setter: setter.map(HeapObj::from_js_object),
+            },
+        }
+    }
+
+    fn to_private_element(&self) -> PrivateElement {
+        match self {
+            Self::Field(value) => PrivateElement::Field(value.to_js_value()),
+            Self::Method(method) => PrivateElement::Method(method.to_js_object()),
+            Self::Accessor { getter, setter } => PrivateElement::Accessor {
+                getter: getter.as_ref().map(HeapObj::to_js_object),
+                setter: setter.as_ref().map(HeapObj::to_js_object),
+            },
+        }
+    }
+}
+
+/// Borrowed view over `OrdinaryFunction`'s stored class fields.
+pub(crate) struct ClassFieldList<'a>(&'a [StoredClassFieldDefinition]);
+
+impl ClassFieldList<'_> {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<ClassFieldDefinition> {
+        self.0
+            .iter()
+            .map(StoredClassFieldDefinition::to_class_field_definition)
+            .collect()
+    }
+}
+
+/// Borrowed view over `OrdinaryFunction`'s stored private methods.
+pub(crate) struct PrivateMethodList<'a>(&'a [(PrivateName, StoredPrivateElement)]);
+
+impl PrivateMethodList<'_> {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<(PrivateName, PrivateElement)> {
+        self.0
+            .iter()
+            .map(|(name, element)| (name.clone(), element.to_private_element()))
+            .collect()
+    }
+}
+
+/// Internal method table for non-constructor ECMAScript ordinary functions.
+pub(crate) static FUNCTION_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: function_call,
+    ..ORDINARY_INTERNAL_METHODS_BASE
+};
+
+/// Internal method table for constructor ECMAScript ordinary functions.
+pub(crate) static CONSTRUCTOR_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: function_call,
+    __construct__: function_construct,
+    ..ORDINARY_INTERNAL_METHODS_BASE
+};
 
 /// Boa representation of a JavaScript Function Object.
 ///
@@ -163,54 +270,45 @@ unsafe impl Trace for ClassFieldDefinition {
 /// (AST Node).
 ///
 /// <https://tc39.es/ecma262/#sec-ecmascript-function-objects>
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct OrdinaryFunction {
     /// The code block containing the compiled function.
-    pub(crate) code: Gc<CodeBlock>,
+    pub(crate) code: HeapBox<CodeBlock>,
 
     /// The `[[Environment]]` internal slot.
     pub(crate) environments: EnvironmentStack,
 
-    /// The `[[HomeObject]]` internal slot.
-    pub(crate) home_object: Option<JsObject>,
-
     /// The `[[ScriptOrModule]]` internal slot.
-    pub(crate) script_or_module: Option<ActiveRunnable>,
+    pub(crate) script_or_module: Option<HeapActiveRunnable>,
 
     /// The [`Realm`] the function is defined in.
     pub(crate) realm: Realm,
 
     /// The `[[Fields]]` internal slot.
-    fields: ThinVec<ClassFieldDefinition>,
+    fields: ThinVec<StoredClassFieldDefinition>,
 
     /// The `[[PrivateMethods]]` internal slot.
-    private_methods: ThinVec<(PrivateName, PrivateElement)>,
+    private_methods: ThinVec<(PrivateName, StoredPrivateElement)>,
+
+    /// Enclosing [`FunctionObjectCell`](crate::object::cell::FunctionObjectCell) refreshed on
+    /// borrow so flat prefix fields (`home_object`) can be accessed without aliasing `data`.
+    #[boa_heap(ignore)]
+    owner: std::cell::Cell<Option<CellPtr>>,
 }
 
 impl JsData for OrdinaryFunction {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
-            __call__: function_call,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
-            __call__: function_call,
-            __construct__: function_construct,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
         if self.code.has_prototype_property() {
-            &CONSTRUCTOR_METHODS
+            &CONSTRUCTOR_INTERNAL_METHODS
         } else {
-            &FUNCTION_METHODS
+            &FUNCTION_INTERNAL_METHODS
         }
     }
 }
 
 impl OrdinaryFunction {
     pub(crate) fn new(
-        code: Gc<CodeBlock>,
+        code: HeapBox<CodeBlock>,
         environments: EnvironmentStack,
         script_or_module: Option<ActiveRunnable>,
         realm: Realm,
@@ -218,12 +316,30 @@ impl OrdinaryFunction {
         Self {
             code,
             environments,
-            home_object: None,
-            script_or_module,
+            script_or_module: script_or_module.map(|r| r.to_heap()),
             realm,
             fields: ThinVec::default(),
             private_methods: ThinVec::default(),
+            owner: std::cell::Cell::new(None),
         }
+    }
+
+    /// Refreshes the cached owning `FunctionObjectCell` pointer for the current no-GC borrow.
+    #[inline]
+    pub(crate) fn set_owner(&self, cell: CellPtr) {
+        self.owner.set(Some(cell));
+    }
+
+    /// Returns the codeblock handle of the function.
+    #[must_use]
+    pub(crate) const fn code(&self) -> &HeapBox<CodeBlock> {
+        &self.code
+    }
+
+    /// Returns the boxed codeblock handle of the function.
+    #[must_use]
+    pub(crate) const fn code_boxed(&self) -> &HeapBox<CodeBlock> {
+        &self.code
     }
 
     /// Returns the codeblock of the function.
@@ -233,7 +349,7 @@ impl OrdinaryFunction {
     }
 
     /// Push a private environment to the function.
-    pub(crate) fn push_private_environment(&mut self, environment: Gc<PrivateEnvironment>) {
+    pub(crate) fn push_private_environment(&mut self, environment: HeapBox<PrivateEnvironment>) {
         self.environments.push_private(environment);
     }
 
@@ -247,19 +363,22 @@ impl OrdinaryFunction {
         self.code.in_class_field_initializer()
     }
 
-    /// Returns a reference to the function `[[HomeObject]]` slot if present.
-    pub(crate) const fn get_home_object(&self) -> Option<&JsObject> {
-        self.home_object.as_ref()
+    /// Returns the function `[[HomeObject]]` slot if present.
+    pub(crate) fn get_home_object(&self) -> Option<JsObject> {
+        self.owner.get().and_then(cell_function_home_object)
     }
 
-    ///  Sets the `[[HomeObject]]` slot if present.
+    /// Sets the `[[HomeObject]]` slot on the owning `FunctionObjectCell`.
+    #[expect(clippy::needless_pass_by_value)]
     pub(crate) fn set_home_object(&mut self, object: JsObject) {
-        self.home_object = Some(object);
+        if let Some(owner) = self.owner.get() {
+            cell_function_set_home_object(owner, &object);
+        }
     }
 
     /// Returns the values of the `[[Fields]]` internal slot.
-    pub(crate) fn get_fields(&self) -> &[ClassFieldDefinition] {
-        &self.fields
+    pub(crate) fn get_fields(&self) -> ClassFieldList<'_> {
+        ClassFieldList(&self.fields)
     }
 
     /// Pushes a value to the `[[Fields]]` internal slot if present.
@@ -269,23 +388,30 @@ impl OrdinaryFunction {
         value: JsFunction,
         function_name: Option<PropertyKey>,
     ) {
-        self.fields
-            .push(ClassFieldDefinition::Public(key, value, function_name));
+        self.fields.push(StoredClassFieldDefinition::Public(
+            key,
+            HeapObj::from_js_object(value.into()),
+            function_name,
+        ));
     }
 
     /// Pushes a private value to the `[[Fields]]` internal slot if present.
     pub(crate) fn push_field_private(&mut self, name: PrivateName, value: JsFunction) {
-        self.fields.push(ClassFieldDefinition::Private(name, value));
+        self.fields.push(StoredClassFieldDefinition::Private(
+            name,
+            HeapObj::from_js_object(value.into()),
+        ));
     }
 
     /// Returns the values of the `[[PrivateMethods]]` internal slot.
-    pub(crate) fn get_private_methods(&self) -> &[(PrivateName, PrivateElement)] {
-        &self.private_methods
+    pub(crate) fn get_private_methods(&self) -> PrivateMethodList<'_> {
+        PrivateMethodList(&self.private_methods)
     }
 
     /// Pushes a private method to the `[[PrivateMethods]]` internal slot if present.
     pub(crate) fn push_private_method(&mut self, name: PrivateName, method: PrivateElement) {
-        self.private_methods.push((name, method));
+        self.private_methods
+            .push((name, StoredPrivateElement::from_private_element(method)));
     }
 
     /// Gets the `Realm` from where this function originates.
@@ -305,15 +431,15 @@ impl OrdinaryFunction {
 pub struct BuiltInFunctionObject;
 
 impl IntrinsicObject for BuiltInFunctionObject {
-    fn init(realm: &Realm) {
-        let has_instance = BuiltInBuilder::callable(realm, Self::has_instance)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let has_instance = BuiltInBuilder::callable(realm, heap, Self::has_instance)
             .name(js_string!("[Symbol.hasInstance]"))
             .length(1)
             .build();
 
         let throw_type_error = realm.intrinsics().objects().throw_type_error();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .method(Self::apply, js_string!("apply"), 2)
             .method(Self::bind, js_string!("bind"), 1)
             .method(Self::call, js_string!("call"), 1)
@@ -335,12 +461,15 @@ impl IntrinsicObject for BuiltInFunctionObject {
 
         let prototype = realm.intrinsics().constructors().function().prototype();
 
-        BuiltInBuilder::callable_with_object(realm, prototype.clone(), Self::prototype)
+        BuiltInBuilder::callable_with_object(realm, heap, prototype.clone(), Self::prototype)
             .name(js_string!())
             .length(0)
             .build();
 
-        prototype.set_prototype(Some(realm.intrinsics().constructors().object().prototype()));
+        prototype.set_prototype_in(
+            Some(realm.intrinsics().constructors().object().prototype()),
+            heap,
+        );
     }
 
     fn get(intrinsics: &Intrinsics) -> JsObject {
@@ -690,6 +819,8 @@ impl BuiltInFunctionObject {
             Some(span),
         );
 
+        let realm_scope = context.realm().scope().clone();
+        let (interner, heap) = context.interner_and_heap_mut();
         let code = FunctionCompiler::new(spanned_source_text)
             .name(js_string!("anonymous"))
             .generator(generator)
@@ -699,11 +830,12 @@ impl BuiltInFunctionObject {
             .compile(
                 function.parameters(),
                 function.body(),
-                context.realm().scope().clone(),
-                context.realm().scope().clone(),
+                realm_scope.clone(),
+                realm_scope,
                 function.scopes(),
                 function.contains_direct_eval(),
-                context.interner_mut(),
+                interner,
+                heap,
             );
 
         let saved = context.vm.frame_mut().environments.pop_to_global();
@@ -758,15 +890,14 @@ impl BuiltInFunctionObject {
             if len <= 8 {
                 let mut stack = [const { JsValue::undefined() }; 8];
                 crate::builtins::array::fast::copy_dense_into_slice(
-                    &borrowed.properties().indexed_properties,
+                    borrowed.properties(),
                     &mut stack[..len],
                 );
                 drop(borrowed);
                 return func.call(this_arg, &stack[..len], context);
             }
-            let arg_list = crate::builtins::array::fast::copy_dense_to_vec(
-                &borrowed.properties().indexed_properties,
-            );
+            let arg_list =
+                crate::builtins::array::fast::copy_dense_to_vec(borrowed.properties(), len);
             drop(borrowed);
             return func.call(this_arg, &arg_list, context);
         }
@@ -1041,7 +1172,8 @@ fn compile_lazy_function<'a>(
     let code = function.code.clone();
     let realm = function.realm().clone();
     drop(function);
-    let compiled = CodeBlock::compiled(&code, context.interner_mut()).map_err(|reason| {
+    let (interner, heap) = context.interner_and_heap_mut();
+    let compiled = CodeBlock::compiled(&code, interner, heap).map_err(|reason| {
         JsNativeError::typ()
             .with_message(reason)
             .with_realm(realm.clone())
@@ -1050,7 +1182,12 @@ fn compile_lazy_function<'a>(
     // parsed since declared, before that script has run and made room for it: make room.
     realm.resize_global_env();
     if let Some(mut function) = function_object.downcast_mut::<OrdinaryFunction>() {
-        function.code = compiled;
+        function.code = compiled.clone();
+    }
+    if let Some(sfi_cell) = cell_function_sfi(function_object.cell_ptr()) {
+        let live_sfi = SharedFunctionInfo::update_compiled(sfi_cell, &compiled, &mut context.heap);
+        compiled.sfi.set(live_sfi);
+        compiled.mark_dirty();
     }
     Ok(function_object
         .downcast_ref::<OrdinaryFunction>()
@@ -1115,9 +1252,9 @@ pub(crate) fn function_call(
 /// or module and its realm. The code, the script or module and the realm are lent by the function
 /// and the environments are lent too, until the frame first pushes or pops one.
 pub(crate) type FunctionParts = (
-    Lent<Gc<CodeBlock>>,
+    Lent<HeapBox<CodeBlock>>,
     Lent<EnvironmentStack>,
-    Lent<Option<ActiveRunnable>>,
+    Lent<Option<HeapActiveRunnable>>,
     Lent<Realm>,
 );
 
@@ -1144,7 +1281,7 @@ pub(crate) unsafe fn lend_function_parts(function: &OrdinaryFunction) -> Functio
     // SAFETY: as the caller promises.
     unsafe {
         (
-            Lent::lend(&function.code),
+            Lent::lend(function.code()),
             Lent::lend(&function.environments),
             Lent::lend(&function.script_or_module),
             Lent::lend(&function.realm),
@@ -1182,8 +1319,7 @@ pub(crate) fn callee_parts<'a>(
         .vm
         .stack
         .nth_from_top(trailing + argument_count - 1)
-        .and_then(|callee| callee.with_object(|callee| callee == function_object))
-        .unwrap_or(false);
+        .is_some_and(|callee| callee.equals_object(function_object));
     if in_slot {
         // SAFETY: the slot holds the function, as just checked.
         Ok(unsafe { lend_function_parts(&function) })
@@ -1209,6 +1345,7 @@ pub(crate) fn enter_ordinary_function(
 
     // `push_frame` has set the return value to `undefined`.
     context.vm.push_frame(frame);
+    attach_function_feedback(function_object, context);
 
     let lexical_this_mode = context.vm.frame().code_block.this_mode == ThisMode::Lexical;
     if !lexical_this_mode {
@@ -1239,7 +1376,9 @@ pub(crate) fn enter_ordinary_function(
     if has_binding_identifier {
         let frame = context.vm.frame_mut();
         let global = frame.realm.environment();
-        let index = frame.environments.push_lexical(1, global);
+        let index = frame
+            .environments
+            .push_lexical(1, global, &mut context.heap);
         frame.environments.put_lexical_value(
             BindingLocatorScope::Stack(index),
             0,
@@ -1262,6 +1401,7 @@ pub(crate) fn enter_ordinary_function(
             scope,
             FunctionSlots::new(this, function_object.clone(), None),
             global,
+            &mut context.heap,
         );
     }
 
@@ -1279,39 +1419,112 @@ fn own_prototype_object(new_target: &JsValue, context: &mut Context) -> Option<J
     }
     let function = function.borrow();
     let properties = function.properties();
+    let shape = properties.shape();
     let cached = context
         .vm
         .construct_prototype_slot
         .as_ref()
-        .filter(|(shape, _)| shape.points_to(&properties.shape))
+        .filter(|(cached_shape, _)| cached_shape.points_to(shape))
         .map(|(_, slot)| *slot);
     let slot = if let Some(slot) = cached {
         slot
     } else {
-        let slot = properties
-            .shape
-            .lookup(&PropertyKey::String(crate::object::PROTOTYPE))?;
+        let slot = shape.lookup(&PropertyKey::String(crate::object::PROTOTYPE))?;
         if slot.attributes.is_accessor_descriptor() {
             return None;
         }
         // A unique shape keeps its identity as properties come and go: not cacheable.
-        if !properties.shape.is_unique() {
-            context.vm.construct_prototype_slot = Some(((&properties.shape).into(), slot));
+        if !shape.is_unique() {
+            context.vm.construct_prototype_slot = Some((shape.into(), slot));
         }
         slot
     };
-    properties.storage[slot.index as usize].as_object()
+    properties.get_slot_value(slot.index).as_object()
+}
+
+/// Allocates a constructor `this` using `new.target`'s slack-tracked `initial_shape` when available.
+fn allocate_constructor_this(
+    base_expected_properties: u16,
+    new_target: &JsValue,
+    this_function_object: &JsObject,
+    prototype: JsObject,
+    context: &mut Context,
+) -> JsObject {
+    let target_info = new_target.as_object().and_then(|target_obj| {
+        let func = target_obj.downcast_ref::<OrdinaryFunction>()?;
+        let proto_ptr = prototype.cell_ptr();
+        let expected = if target_obj == *this_function_object {
+            func.code.expected_properties
+        } else {
+            func.code
+                .expected_properties
+                .saturating_add(base_expected_properties)
+        };
+        let existing = cell_function_initial_shape(target_obj.cell_ptr()).filter(|&s| {
+            // SAFETY: `s` is kept live by `FunctionObjectCell::initial_shape`.
+            unsafe { ShapeCell::from_cell(s) }.prototype_ptr() == Some(proto_ptr)
+        });
+        drop(func);
+        Some((target_obj, existing, expected))
+    });
+    let Some((target_obj, cached_shape, expected_props)) = target_info else {
+        return JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            prototype,
+            OrdinaryObject,
+            &mut context.heap,
+        )
+        .upcast();
+    };
+    let shape_ptr = if let Some(s) = cached_shape {
+        // SAFETY: `s` is live on the mutator thread.
+        let sc = unsafe { ShapeCell::from_cell(s) };
+        let next = sc.construction_counter.get().saturating_sub(1);
+        if sc.construction_counter.get() > 0 {
+            sc.construction_counter.set(next);
+            if next == 0 {
+                ShapeCell::finish_slack_tracking(s);
+            }
+        }
+        s
+    } else {
+        let cap = (u32::from(expected_props) + 8).clamp(4, 64) as u16;
+        let s = ShapeCell::root_in(
+            &ORDINARY_OBJECT_CELL_KIND,
+            InstanceType::Ordinary,
+            ElementsKind::Empty,
+            ORDINARY_INOBJECT_START_WORDS,
+            cap,
+            Some(prototype.cell_ptr()),
+            &mut context.heap,
+        );
+        // SAFETY: `s` was just allocated on the mutator thread (`7 -> 6` counts first construction).
+        unsafe { ShapeCell::from_cell(s) }
+            .construction_counter
+            .set(6);
+        let target_cell = target_obj.cell_ptr();
+        if target_obj.is::<OrdinaryFunction>() {
+            cell_function_set_initial_shape(target_cell, s);
+        }
+        s
+    };
+    cell_to_js_object(alloc_ordinary_cell_in(
+        shape_ptr,
+        ObjectFlags::EMPTY,
+        &mut context.heap,
+    ))
 }
 
 /// The `this` of a construct call of `this_function_object` with `new_target`: the new object of
 /// a base constructor, or none for a derived one, which gets it from `super()`.
 fn construct_this(
-    code: &CodeBlock,
+    is_derived: bool,
+    base_expected_properties: u16,
     new_target: &JsValue,
     this_function_object: &JsObject,
     context: &mut Context,
 ) -> JsResult<Option<JsObject>> {
-    Ok(if code.is_derived_constructor() {
+    Ok(if is_derived {
         None
     } else {
         // If the prototype of the constructor is not an object, then use the default object
@@ -1324,12 +1537,13 @@ fn construct_this(
                 get_prototype_from_constructor(new_target, StandardConstructors::object, context)?
             }
         };
-        let this = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let this = allocate_constructor_this(
+            base_expected_properties,
+            new_target,
+            this_function_object,
             prototype,
-            OrdinaryObject,
-        )
-        .upcast();
+            context,
+        );
 
         this.initialize_instance_elements(this_function_object, context)?;
 
@@ -1353,7 +1567,9 @@ fn push_construct_scopes(
     if has_binding_identifier {
         let frame = context.vm.frame_mut();
         let global = frame.realm.environment();
-        let index = frame.environments.push_lexical(1, global);
+        let index = frame
+            .environments
+            .push_lexical(1, global, &mut context.heap);
         frame.environments.put_lexical_value(
             BindingLocatorScope::Stack(index),
             0,
@@ -1382,6 +1598,7 @@ fn push_construct_scopes(
                 ),
             ),
             global,
+            &mut context.heap,
         );
     }
     Ok(())
@@ -1409,20 +1626,40 @@ fn function_construct(
         "only ordinary functions can be constructed"
     );
 
+    let function = if function.code.is_lazy() {
+        compile_lazy_function(this_function_object, function, context.context())?
+    } else {
+        function
+    };
+    let is_derived = function.code.is_derived_constructor();
+    let expected_properties = function.code.expected_properties;
+    drop(function);
+
     // The new target is on top of the callee's arguments.
+    let new_target = context.vm.stack.pop();
+
+    // `construct_this` may execute arbitrary JS (e.g. `newTarget.prototype` getters or class field
+    // initializers) and trigger a moving GC, so borrow `FunctionParts` only after it returns.
+    let this = construct_this(
+        is_derived,
+        expected_properties,
+        &new_target,
+        this_function_object,
+        context,
+    )?;
+
+    let function = this_function_object
+        .downcast_ref::<OrdinaryFunction>()
+        .js_expect("not a function")?;
     let (code, environments, script_or_module, realm) = callee_parts(
         this_function_object,
         function,
-        2,
+        1,
         argument_count,
         context.context(),
     )?;
 
     let env_fp = environments.len() as u32;
-
-    let new_target = context.vm.stack.pop();
-
-    let this = construct_this(&code, &new_target, this_function_object, context)?;
 
     let mut frame = CallFrame::with_handles(code, script_or_module, environments, realm)
         .with_argument_count(argument_count as u32)
@@ -1445,6 +1682,7 @@ fn function_construct(
     }
 
     context.vm.push_frame(frame);
+    attach_function_feedback(this_function_object, context.context());
 
     push_construct_scopes(this_function_object, &new_target, this.as_ref(), context)?;
 
@@ -1455,4 +1693,34 @@ fn function_construct(
     );
 
     Ok(CallValue::Ready)
+}
+
+/// Ensures `function_object` owns a `FeedbackCell` with a matching `FeedbackVector`, binds it to
+/// the newly pushed current frame, and increments the vector's invocation counter.
+fn attach_function_feedback(function_object: &JsObject, context: &mut Context) {
+    let target_cell = function_object.cell_ptr();
+    let feedback_cell = if let Some(existing) = cell_function_feedback_cell(target_cell) {
+        existing
+    } else {
+        let allocated = FeedbackCell::alloc_in(&mut context.heap);
+        cell_function_set_feedback_cell(function_object.cell_ptr(), allocated);
+        allocated
+    };
+    let expected_slots = context.vm.frame().code_block.feedback_metadata.len();
+    let existing_vec = FeedbackCell::from_cell(feedback_cell)
+        .vector()
+        .filter(|&v| FeedbackVector::slot_count(v) as usize == expected_slots);
+    let vec_cell = if let Some(v) = existing_vec {
+        v
+    } else {
+        let fc_root = crate::object::shape::v2::TempRoot::new(feedback_cell);
+        let sfi = cell_function_sfi(function_object.cell_ptr());
+        let metadata = context.vm.frame().code_block.feedback_metadata.clone();
+        let allocated =
+            FeedbackVector::alloc_in(sfi, &metadata, INITIAL_TIERING_BUDGET, &mut context.heap);
+        FeedbackCell::set_vector(fc_root.cell_ptr(), allocated);
+        allocated
+    };
+    FeedbackVector::increment_invocations(vec_cell);
+    context.vm.frame_mut().feedback.set(vec_cell);
 }

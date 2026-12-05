@@ -7,17 +7,17 @@ use boa_engine::{
     native_function::NativeFunction,
     property::Attribute,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_runtime::Console;
 
 // We create a new struct that is going to represent a person.
 //
-// We derive `Debug`, `Trace` and `Finalize`, it automatically implements `NativeObject`
+// We derive `Debug`, `Trace` and `JsData`, it automatically implements `NativeObject`
 // so we can pass it as an object in Javascript.
 //
 // The fields of the struct are not accessible by Javascript unless we create accessors for them.
 /// Represents a `Person` object.
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 struct Person {
     /// The name of the person.
     name: JsString,

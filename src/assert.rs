@@ -8,6 +8,7 @@
 
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    heap::HeapVal,
     js_string,
     native_function::NativeFunctionPointer,
     object::{
@@ -684,11 +685,13 @@ fn rejects(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
         Err(error) => return Ok(JsPromise::reject(error, context)?.into()),
     };
     let (expected, message) = expected_and_message(args);
+    let captured = (HeapVal::from(expected), HeapVal::from(message));
     let fulfilled = closure(
         context,
         "",
         1,
-        |_, _, (expected, message): &(JsValue, JsValue), cx| {
+        |_, _, (expected, message): &(HeapVal, HeapVal), cx| {
+            let message = &message.to_js_value();
             let mut generated = "Missing expected rejection".to_owned();
             if message.is_string() {
                 generated.push_str(&format!(": {}", crate::print(message)));
@@ -700,21 +703,27 @@ fn rejects(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
                 &JsValue::undefined(),
                 generated,
                 JsValue::undefined(),
-                expected.clone(),
+                expected.to_js_value(),
                 "rejects",
             ))
         },
-        (expected.clone(), message.clone()),
+        captured.clone(),
     );
     let rejected = closure(
         context,
         "",
         1,
-        |_, args, (expected, message): &(JsValue, JsValue), cx| {
-            check_thrown(&arg(args, 0), expected, message, "rejects", cx)?;
+        |_, args, (expected, message): &(HeapVal, HeapVal), cx| {
+            check_thrown(
+                &arg(args, 0),
+                &expected.to_js_value(),
+                &message.to_js_value(),
+                "rejects",
+                cx,
+            )?;
             Ok(JsValue::undefined())
         },
-        (expected, message),
+        captured,
     );
     Ok(promise
         .then(
@@ -736,7 +745,8 @@ fn does_not_reject(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
         context,
         "",
         1,
-        |_, args, (expected, message): &(JsValue, JsValue), cx| {
+        |_, args, (expected, message): &(HeapVal, HeapVal), cx| {
+            let message = &message.to_js_value();
             let thrown = arg(args, 0);
             let described = described(&thrown, cx)?;
             let mut generated = "Got unwanted rejection".to_owned();
@@ -751,11 +761,11 @@ fn does_not_reject(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
                 &JsValue::undefined(),
                 generated,
                 thrown,
-                expected.clone(),
+                expected.to_js_value(),
                 "doesNotReject",
             ))
         },
-        (expected, message),
+        (HeapVal::from(expected), HeapVal::from(message)),
     );
     Ok(promise
         .then(
@@ -819,22 +829,23 @@ fn construct_assertion_error(
 }
 
 fn assertion_error(context: &mut Context) -> JsResult<JsObject> {
+    let realm = context.realm().clone();
     let class: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_fn_ptr(construct_assertion_error),
     )
     .name(js_string!("AssertionError"))
     .length(1)
     .constructor(true)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     let (error_prototype, error_constructor) = {
         let error = context.intrinsics().constructors().error();
         (error.prototype(), error.constructor())
     };
     let prototype = object(context);
-    prototype.set_prototype(Some(error_prototype));
-    class.set_prototype(Some(error_constructor));
+    prototype.set_prototype_in(Some(error_prototype), context.heap_mut());
+    class.set_prototype_in(Some(error_constructor), context.heap_mut());
     hidden(
         &prototype,
         js_string!("constructor"),

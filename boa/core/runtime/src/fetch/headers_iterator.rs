@@ -7,10 +7,10 @@
 
 use boa_engine::{
     Context, JsData, JsResult, JsString, JsValue, boa_class,
-    builtins::iterable::create_iter_result_object, error::JsNativeError, interop::JsClass,
-    object::JsObject, object::builtins::JsArray,
+    builtins::iterable::create_iter_result_object, error::JsNativeError, heap::HeapObj,
+    interop::JsClass, object::JsObject, object::builtins::JsArray,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use super::headers::JsHeaders;
 
@@ -32,14 +32,13 @@ pub(crate) enum IterationKind {
 ///  - [Fetch specification][spec]
 ///
 /// [spec]: https://fetch.spec.whatwg.org/#headers-class
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct HeadersIterator {
-    iterated_headers: JsObject<JsHeaders>,
+    iterated_headers: HeapObj<JsHeaders>,
     next_index: usize,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     iteration_kind: IterationKind,
 }
-
 #[boa_class(rename = "Headers Iterator")]
 impl HeadersIterator {
     /// Prevent direct construction — `HeadersIterator` instances are only
@@ -105,7 +104,7 @@ impl HeadersIterator {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         let iter = Self {
-            iterated_headers: headers,
+            iterated_headers: HeapObj::from_js_object(headers),
             next_index: 0,
             iteration_kind: kind,
         };
@@ -116,7 +115,7 @@ impl HeadersIterator {
             .ok_or_else(|| boa_engine::js_error!(Error: "Headers Iterator not registered"))?
             .prototype();
 
-        let headers_iterator = JsObject::from_proto_and_data(proto, iter);
+        let headers_iterator = JsObject::from_proto_and_data_in(proto, iter, context.heap_mut());
         Ok(headers_iterator.into())
     }
 }

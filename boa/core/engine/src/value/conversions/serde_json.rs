@@ -66,16 +66,19 @@ impl JsValue {
                 Ok(Array::create_array_from_list(arr, context).into())
             }
             Value::Object(obj) => {
-                let js_obj = JsObject::with_object_proto(context.intrinsics());
+                let proto = context.intrinsics().constructors().object().prototype();
+                let js_obj = JsObject::with_object_proto_in(proto, &mut context.heap);
                 for (key, value) in obj {
                     let property = PropertyDescriptor::builder()
                         .value(Self::from_json(value, context)?)
                         .writable(true)
                         .enumerable(true)
                         .configurable(true);
-                    js_obj
-                        .borrow_mut()
-                        .insert(js_string!(key.clone()), property);
+                    js_obj.borrow_mut().insert_in(
+                        js_string!(key.clone()),
+                        property,
+                        &mut context.heap,
+                    );
                 }
 
                 Ok(js_obj.into())
@@ -170,7 +173,7 @@ impl JsValue {
                 } else {
                     let mut map = Map::new();
 
-                    for index in obj.borrow().properties().index_property_keys() {
+                    for index in obj.borrow().properties().index_property_keys_vec() {
                         let key = index.to_string();
                         let value = value_by_prop_key(index.into(), context)?;
                         if let Some(value) = value {
@@ -178,7 +181,7 @@ impl JsValue {
                         }
                     }
 
-                    for property_key in obj.borrow().properties().shape.keys() {
+                    for property_key in obj.borrow().shape().keys() {
                         let key = match &property_key {
                             PropertyKey::String(string) => string.to_std_string_escaped(),
                             PropertyKey::Index(i) => i.get().to_string(),

@@ -663,3 +663,101 @@ what the rest is are in `docs/jit.md` "Results (P84 ...)". Micro-probes (compile
 `pinst.get()` 163.4 -> 120.4 / 218.4 -> 173.7, `bound()` 104.0 -> 100.5 / 121.2 -> 112.5, `forEach(zero)` 96.7 -> 90.9 / 95.2 -> 90.0. `error.stack` and `Error.captureStackTrace`
 output of a 21 KB script is byte-identical between the base and the branch, interpreted and forced. Release `verve.exe` grows from 26,787,328 to 26,838,016 bytes (+50,688, +0.19 %), release `electron` from 32,781,312 to 32,833,024 (+51,712, +0.16 %). After review the lend is taken only when the frame's function slot holds the callee (one pointer comparison; a proxy or bound function forwarding to its target gets owned handles): `zero()` 73.2 -> 66.4, `fib` JIT 237 -> 209, `oo` 617 -> 543 in an alternating round at load 15-30 %.
 Details in `packages/P84-call-frame.md`.
+
+### J0-1: classic JS benchmark suite baseline (JIT v2)
+
+Baseline for the five classic programs added in `scripts/js-bench/classic.js` (`run.sh --classic --runs 5`, median (best), ms) on branch `jit-v2/main` (from `main` `2a5ab8139`). Verve built with `cargo build --release --bin verve --no-default-features --features wasm,jit` (24,991,232 bytes), `--no-code-cache`, against Node v22.21.1. Machine CPU load (five 1 s samples via `Get-Counter '\Processor(_Total)\% Processor Time'`): 5.9–12.2 % before (median 10.3 %), 5.6–11.4 % after (median 7.1 %).
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.0 (9.8) | 1311.9 (1290.0) | 3360.8 (3327.3) | 131× | 336× |
+| `deltablue` | 5.9 (5.7) | 1069.9 (1049.6) | 1469.2 (1465.5) | 181× | 249× |
+| `raytrace` | 5.9 (5.6) | 656.1 (648.8) | 937.1 (921.6) | 111× | 159× |
+| `navierstokes` | 3.7 (3.6) | 95.4 (93.4) | 259.0 (252.8) | 26× | 70× |
+| `splay` | 7.8 (7.1) | 162.4 (150.6) | 188.6 (177.6) | 21× | 24× |
+
+P60 smoke check (`run.sh --only template --runs 2`): Node 0.2 (0.1), Verve JIT 1.1 (0.9), Verve interp 0.9 (0.9). Details in `packages/J0-1-js-benchmarks.md`.
+
+### J1-z2: `boa_heap` full cutover and `boa_gc` removal (Phase J1 complete)
+
+Classic suite (`run.sh --classic --runs 3`, median (best), ms) on branch `jit-v2/main` after removing `boa_gc` completely and migrating all types to `#[derive(boa_heap::Trace)]`. Verve built with `cargo build --release --bin verve --no-default-features --features wasm,jit` (25,222,656 bytes), `--no-code-cache`, against Node v22.21.1. Note: generational minor GC (`J2`), inline object slots / holey elements (`J3`), raw-value `JsStack` (`J4`), CacheIR (`J5`), T1 (`J6`), and T2 (`J7`) are not yet enabled; old Cranelift baseline runs in cutover fallback mode for pointer accesses.
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.4 (10.4) | 2457.1 (2453.6) | 4364.1 (4353.1) | 236× | 420× |
+| `deltablue` | 5.9 (5.8) | 1743.6 (1738.1) | 2332.2 (2319.3) | 296× | 395× |
+| `raytrace` | 5.5 (5.5) | 904.5 (901.1) | 1442.5 (1439.3) | 164× | 262× |
+| `navierstokes` | 3.7 (3.5) | 120.3 (119.7) | 410.1 (409.3) | 33× | 111× |
+| `splay` | 7.2 (7.2) | 197.9 (196.5) | 278.4 (273.8) | 27× | 39× |
+
+Compared to J1-12 (before `boa_gc` removal and `GcTraced` elimination), removing the synthetic `Finalize` `Drop` impls and `boa_gc::Tracer` bridge immediately recovered 10–19 % interpreter throughput and 4–10 % JIT throughput across all five programs (`richards` interp 5353.8 -> 4364.1 ms, `navierstokes` interp 503.4 -> 410.1 ms, `splay` interp 308.5 -> 278.4 ms). Details in `packages/J1-z2-remove-boa-gc.md`.
+
+### J2: generational write barriers, sticky minor GC, survivor evacuation, and O(1) `GlobalSlab` (Phase J2 complete)
+
+Classic suite (`run.sh --classic --runs 5`, median (best), ms) on branch `jit-v2/main` after enabling `heap.set_generational(true)`, zero-`&Heap` Immix `mark_dirty_cell` write barriers, minor GC `root_visitor` survivor relocation, and O(1) 4 KiB-aligned `SlotChunk` free-queue recycling. Verve built with `cargo build --release --bin verve --no-default-features --features wasm,jit` (25,425,920 bytes), `--no-code-cache`, against Node v22.21.1.
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.1 (9.9) | 2603.8 (2592.1) | 4600.4 (4572.5) | 258× | 455× |
+| `deltablue` | 5.8 (5.3) | 1848.7 (1843.9) | 2503.3 (2497.2) | 319× | 432× |
+| `raytrace` | 5.7 (5.5) | 964.6 (956.6) | 1499.8 (1489.5) | 169× | 263× |
+| `navierstokes` | 3.8 (3.8) | 125.5 (122.8) | 434.1 (431.7) | 33× | 114× |
+| `splay` | 7.3 (7.1) | 175.9 (174.8) | 285.1 (271.8) | 24× | 39× |
+
+On allocation- and GC-heavy `splay`, sticky minor GC + survivor evacuation cut JIT runtime by **11.1 %** vs J1-z2 (`197.9 -> 175.9 ms`, **−14.2 %** vs J1-12 `205.0 ms`), closing within 8 % of pre-v2 Boa despite still carrying transitional `RawGlobalSlot` VM stack handles and baseline pointer fallback. Compute-bound suites pay a small ~5 % per-`borrow_mut` barrier check until J3 (in-object slots without `RefCell`) and J4 (raw-value `JsStack`). Details in `packages/J2-generational-and-moving-enablement.md`.
+
+### J3: flat fixed-layout object cells, `ElementsCell`, `ValidityCell`/protectors, slack tracking, and literal templates (Phase J3 complete)
+
+Classic suite (`run.sh --classic --runs 5`, median (best), ms) on branch `jit-v2/main` after completing all five Phase J3 packages (`J3-A1` through `J3-D`: 64B variable-size `OrdinaryObjectCell`, 40B `ArrayObjectCell` + dense/COW `ElementsCell`, 64B `TypedArrayObjectCell`/`DataViewObjectCell`, flat-prefix `ArrayBufferObjectCell`, 16B `ValidityCell` + per-realm `ProtectorCell`, in-heap `NameDictionaryCell`, constructor slack tracking, pre-built object/COW array literal templates, zero-drop fixed-layout `ObjectGuard`, plus `boa_heap` hot-path `#[inline]` / `debug_assert!` cleanup). Verve built with `cargo build --release --bin verve --no-default-features --features wasm,jit` (25,536,512 bytes), `--no-code-cache`, against Node v22.21.1. Note: legacy Cranelift `vm/jit/` property/element fast paths remain disabled in helper fallback mode until removed in `J4-1` and replaced by CacheIR (`J5`), T1 (`J6`), and T2 (`J7`).
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.1 (10.0) | 2504.8 (2352.6) | 4248.4 (4149.1) | 248× | 421× |
+| `deltablue` | 5.8 (5.6) | 1133.4 (1117.4) | 1645.3 (1624.8) | 195× | 284× |
+| `raytrace` | 5.9 (5.8) | 819.1 (804.9) | 1151.9 (1148.2) | 139× | 195× |
+| `navierstokes` | 3.8 (3.7) | 104.2 (102.4) | 327.0 (320.8) | 27× | 86× |
+| `splay` | 8.3 (7.6) | 89.3 (88.7) | 155.8 (154.4) | 11× | 19× |
+
+Every classic benchmark improved substantially over Phase J2 in both modes: interpreter time dropped by **−45.4 %** on `splay` (`285.1 -> 155.8 ms`, already **17.4 % faster than pre-v2 Boa `188.6 ms`**), **−34.3 %** on `deltablue` (`2503.3 -> 1645.3 ms`), **−24.7 %** on `navierstokes` (`434.1 -> 327.0 ms`), **−23.2 %** on `raytrace` (`1499.8 -> 1151.9 ms`), and **−7.7 %** on `richards` (`4600.4 -> 4248.4 ms`). On `splay`, JIT mode reached **89.3 ms** (**−49.2 %** vs J2 `175.9 ms`, **1.82× faster** than pre-v2 Boa `162.4 ms`, 11× of Node v22.21.1). Details in `packages/J3-D-binary-builtins-slack-and-literals.md`.
+
+### JIT v2 (J0–J8 + `boa_regex`): full tiered T0 / T1 / T2+OSR engine
+
+Full end-to-end release benchmark pass on branch `jit-v2/main` after completing all JIT v2 phases (`J0`–`J8`: moving Immix generational GC, flat fixed-layout cells, raw-value `JsStack`, `FeedbackVector` + `CacheIR`, T1 single-pass `boa_masm` template JIT, T2 SSA `boa_mir` optimizing compiler with monomorphic inlining & nested-loop OSR, zero-frame `DirectT2Callback` dense `Array.prototype.{sort,map,filter,reduce}` fast paths, and `boa_regex` R1–R3 Latin-1/native-JIT regex engine).
+
+Build & conditions: `cargo build --release --bin verve --no-default-features --features wasm,jit` (**26,387,968 bytes**, **−450,048 bytes / −1.68 %** smaller than pre-v2 P84 `26,838,016 bytes`, +851,456 bytes over J3 `25,536,512 bytes`), `--no-code-cache`, `--runs 5`, median (best) ms, against Node v22.21.1. Machine CPU load (`Get-Counter '\Processor(_Total)\% Processor Time'`, five 1 s samples): 7.0–11.2 % before (median 9.2 %), 11.5–19.0 % after (median 16.3 %).
+
+Classic suite (`run.sh --classic --runs 5`):
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.0 (9.9) | 2456.9 (2450.6) | 4508.5 (4454.0) | 246× | 451× |
+| `deltablue` | 5.8 (5.4) | 1491.2 (1484.8) | 1972.0 (1952.6) | 257× | 340× |
+| `raytrace` | 5.8 (5.6) | 1139.1 (1120.9) | 1593.0 (1561.7) | 196× | 275× |
+| `navierstokes` | 4.1 (3.8) | 69.4 (67.8) | 552.4 (544.0) | 17× | 135× |
+| `splay` | 8.1 (7.5) | 156.9 (153.5) | 192.7 (185.9) | 19× | 24× |
+
+P60 throughput suite (`run.sh --runs 5`):
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `fib` | 5.5 (5.3) | 17.6 (17.1) | 577.6 (571.4) | 3.2× | 105× |
+| `alloc` | 8.9 (8.5) | 450.1 (436.3) | 309.8 (300.5) | 51× | 35× |
+| `concat` | 0.7 (0.6) | 3.6 (3.6) | 4.3 (4.1) | 5.1× | 6.1× |
+| `splitjoin` | 2.6 (2.5) | 22.5 (21.1) | 17.7 (17.4) | 8.7× | 6.8× |
+| `regex` | 1.7 (1.7) | 13.7 (13.4) | 14.5 (14.1) | 8.1× | 8.5× |
+| `json` | 160.9 (148.4) | 1111.0 (1092.6) | 1052.4 (1031.0) | 6.9× | 6.5× |
+| `sort` | 166.8 (162.7) | 518.6 (517.8) | 3835.4 (3713.3) | 3.1× | 23× |
+| `mapset` | 5.5 (4.9) | 34.4 (32.9) | 36.3 (36.0) | 6.3× | 6.6× |
+| `oo` | 2.9 (2.8) | 1091.7 (1063.5) | 1185.5 (1159.3) | 376× | 409× |
+| `typed` | 4.5 (4.3) | 35.3 (33.2) | 2394.7 (2380.9) | 7.8× | 532× |
+| `vdom` | 4.1 (3.7) | 79.9 (79.2) | 81.2 (79.3) | 19× | 20× |
+| `tokenize` | 2.5 (2.5) | 178.2 (175.8) | 188.7 (188.1) | 71× | 75× |
+| `template` | 0.1 (0.1) | 0.8 (0.8) | 1.0 (0.9) | 8.0× | 10× |
+| `closure` | 17.9 (17.8) | 183.8 (182.9) | 658.1 (650.2) | 10× | 37× |
+
+Scaling probes (`run.sh --scaling`, 44 probes): **42 / 44 linear** (3.4×–4.7×, including `concat` at `4.0×` JIT / `3.9×` interp, `json-parse` at `4.0×`, `json-stringify-longstring` at `3.8×`, and all regex/string/Map/Set/dict probes); **1 / 44 suspicious** (`split-char-unicode`, `0.3 -> 1.5 ms` interp `5.0×` / `0.3 -> 1.7 ms` JIT `5.7×`, at the 0.3 ms timing floor, best `0.3 -> 1.3 ms = 4.3×`); **1 / 44 super-linear** (`array-shift`, `n = 50000`, `28,608.4 ms` JIT / `28,856.4 ms` interp, because `numbers(count)` creates a `HoleyInt32` array that currently misses `shift_dense_in`'s `is_packed()` guard and falls back to the spec loop — tracked for follow-up).
+
+Key takeaways vs pre-v2 Boa (P60 / P76 / P84 / J0-1) and Node v22.21.1 (V8):
+- **10 of 14 P60 throughput tests now land within 3.1×–10× of V8**: `sort` (**3.1×**, 518.6 ms vs P76 2,238.8 ms = **4.3× faster**), `fib` (**3.2×**, 17.6 ms vs P84 216.1 ms = **12.3× faster**), `concat` (**5.1×**, 3.6 ms), `mapset` (**6.3×**, 34.4 ms), `json` (**6.9×**, 1,111.0 ms), `typed` (**7.8×**, 35.3 ms vs P76 211.0 ms = **6.0× faster**, **98.8× faster** than P60 baseline 3,487.4 ms), `template` (**8.0×**, 0.8 ms), `regex` (**8.1×**, 13.7 ms vs P76 22.4 ms = **1.64× faster**, **35.7× faster** than P60 baseline), `splitjoin` (**8.7×**, 22.5 ms), and `closure` (**10×**, 183.8 ms vs P84 442.7 ms = **2.4× faster**).
+- On Classic, `navierstokes` reaches **69.4 ms** (**17× of V8**, **1.37× faster** than pre-v2 J0-1 Cranelift JIT `95.4 ms`, **8.0× faster** than T0 interpreter `552.4 ms`) via T2 OSR nested 2D grid loops; `splay` reaches **156.9 ms** (**19× of V8**, slightly ahead of pre-v2 J0-1 `162.4 ms`).
+- Remaining gap to V8 is concentrated in allocation-heavy and polymorphic OOP workloads (`oo` 376×, `richards` 246×, `deltablue` 257×, `raytrace` 196×, `alloc` 51×, `tokenize` 71×), where functions stay on T1 due to uninlined `CallJs`/polymorphic ICs, object/class `ConstructReg` allocation still calling into Rust, and per-token `RegExp.prototype.exec` wrapper allocation.

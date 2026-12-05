@@ -23,8 +23,9 @@
 /// The Boa this runtime is built on, for a host defining natives of its own in it: the same
 /// crates, at the same version, so the values it makes are this runtime's.
 pub use boa_engine;
-pub use boa_gc;
+pub use boa_heap;
 
+mod addon;
 pub mod alloc_tag;
 mod assert;
 pub mod blob;
@@ -46,6 +47,7 @@ mod crypto;
 /// AES-GCM and AES-CBC on bytes, for formats an embedder keeps compatible with Chromium's (`safeStorage`).
 pub use crypto::primitives as crypto_primitives;
 pub mod dom_events;
+mod domain;
 mod embed;
 pub mod encoding;
 mod esm;
@@ -59,6 +61,7 @@ mod import_map;
 mod indexeddb;
 mod intl;
 pub mod isolate;
+mod jobs;
 pub mod js_profile;
 pub mod messaging;
 mod module_hooks;
@@ -78,6 +81,7 @@ mod process;
 mod querystring;
 pub use querystring::query_string;
 mod readline;
+mod report;
 mod sockets;
 mod stream;
 mod streams;
@@ -98,6 +102,7 @@ mod vm;
 mod wasm;
 mod web;
 mod worker;
+mod worker_threads;
 mod world;
 mod zlib;
 
@@ -138,15 +143,13 @@ pub use world::{
 };
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use boa_engine::{
-    Context, JsError, JsNativeError, JsObject, JsResult, JsValue, Source,
-    context::ContextBuilder,
-    job::{Job, JobExecutor, PromiseJob},
-    js_string,
+    Context, JsError, JsNativeError, JsObject, JsResult, JsValue, Source, context::ContextBuilder,
+    job::PromiseJob, js_string,
 };
 
 thread_local! {
@@ -263,6 +266,12 @@ struct Shared {
     browser: RefCell<browser_net::State>,
     fs_io: RefCell<fs::async_io::State>,
     workers: RefCell<Vec<worker::WorkerSlot>>,
+    node_workers: RefCell<Vec<worker_threads::NodeWorkerSlot>>,
+    node_worker_self: RefCell<Option<Rc<worker_threads::NodeWorkerSelf>>>,
+    /// Whether `--expose-gc` is active in this realm (inherited by `worker_threads.Worker`).
+    expose_gc: Cell<bool>,
+    /// Microtask and `process.nextTick` scheduler shared with Boa's `JobExecutor`.
+    jobs: Rc<jobs::Microtasks>,
     /// What the host says of the document and its origin, and how it fetches a worker's script.
     worker_host: RefCell<Option<WorkerHost>>,
     /// Whether the workers this realm starts have Node: see [`Runtime::set_workers_node`].
@@ -274,6 +283,9 @@ struct Shared {
     /// WebAssembly's modules and instances.
     #[cfg(feature = "wasm")]
     wasm: RefCell<wasm::WasmState>,
+    /// Native `.node` addons (N-API) loaded in this realm.
+    #[cfg(feature = "napi")]
+    addon: addon::AddonState,
     /// Who to wake when the network or a worker has something for this realm.
     wake: std::sync::Arc<WakeSlot>,
     /// Set when this realm is a process of its own (`verve run`): see `process::Profile`.
@@ -292,84 +304,6 @@ struct Shared {
     /// The `Buffer` class the runtime made, which its own streams, files and network make
     /// buffers with whatever the global `Buffer` is later: see [`native::buffer_class`].
     buffer_class: RefCell<Option<JsObject>>,
-}
-
-/// The microtask queue: promise reactions, `queueMicrotask`, `process.nextTick`.
-#[derive(Default)]
-struct Microtasks {
-    queue: RefCell<VecDeque<PromiseJob>>,
-    generic: RefCell<VecDeque<boa_engine::job::GenericJob>>,
-    asynchronous: RefCell<VecDeque<boa_engine::job::NativeAsyncJob>>,
-}
-
-impl JobExecutor for Microtasks {
-    fn enqueue_job(self: Rc<Self>, job: Job, context: &mut Context) {
-        match job {
-            // Carrying the `AsyncLocalStorage` stores set as it was queued.
-            Job::PromiseJob(job) => self
-                .queue
-                .borrow_mut()
-                .push_back(hooks::carry(job, context)),
-            Job::GenericJob(job) => self.generic.borrow_mut().push_back(job),
-            // The native module loader returns Ready. TLA is continued by promise reactions,
-            // never by waiting for a host timer while a job holds the context.
-            Job::AsyncJob(job) => self.asynchronous.borrow_mut().push_back(job),
-            // Timers are this runtime's own; finalization jobs do not keep a realm alive.
-            _ => {}
-        }
-    }
-
-    fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
-        loop {
-            let next = self.queue.borrow_mut().pop_front();
-            if let Some(job) = next {
-                if let Err(error) = job.call(context) {
-                    report(context, &error);
-                }
-                continue;
-            }
-            let next = self.generic.borrow_mut().pop_front();
-            match next {
-                Some(job) => {
-                    if let Err(error) = job.call(context) {
-                        report(context, &error);
-                    }
-                }
-                None => {
-                    let next = self.asynchronous.borrow_mut().pop_front();
-                    let Some(job) = next else {
-                        // The turn's microtasks are done: what it left rejected and unhandled
-                        // is told now, and a listener's own microtasks run before the turn ends.
-                        if hooks::report_rejections(context) {
-                            continue;
-                        }
-                        return Ok(());
-                    };
-                    let context = RefCell::new(&mut *context);
-                    let polled = {
-                        let mut future = std::pin::pin!(job.call(&context));
-                        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
-                        std::future::Future::poll(future.as_mut(), &mut task)
-                    };
-                    // Release any context borrow held by the future before reporting errors.
-                    match polled {
-                        std::task::Poll::Ready(Ok(_)) => {}
-                        std::task::Poll::Ready(Err(error)) => {
-                            report(&mut context.borrow_mut(), &error)
-                        }
-                        std::task::Poll::Pending => {
-                            // Runtime installs no asynchronous source loader. It must not
-                            // block an embedder's tick on an externally supplied future.
-                            let error = JsNativeError::error()
-                                .with_message("A native module job unexpectedly suspended")
-                                .into();
-                            report(&mut context.borrow_mut(), &error);
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// The runtime: one JavaScript realm, its module loader, its timers and its console.
@@ -500,11 +434,11 @@ impl Runtime {
 
     /// A runtime on a clock of the host's choosing — a test's, which only moves when told to.
     pub fn with_clock(clock: impl Fn() -> Millis + 'static) -> Self {
-        let microtasks = Rc::new(Microtasks::default());
+        let microtasks = Rc::new(jobs::Microtasks::default());
         let esm = Rc::new(esm::Loader::default());
         let mut context = ContextBuilder::new()
             .host_hooks(Rc::new(hooks::Hooks))
-            .job_executor(microtasks)
+            .job_executor(microtasks.clone())
             .module_loader(esm.clone())
             .build()
             .expect("a Boa context builds");
@@ -516,7 +450,7 @@ impl Runtime {
                 .set_native_stack_limit(stack / 2);
         }
         #[cfg(feature = "jit")]
-        jit_from_env(&mut context);
+        embed::jit_from_env(&mut context);
         // A whole test suite can run with a code cache: see the `code-cache-env` feature.
         #[cfg(feature = "code-cache-env")]
         let code_cache = std::env::var_os("VERVE_CODE_CACHE")
@@ -539,13 +473,14 @@ impl Runtime {
                 "0" | "off" | "false" | "no"
             )
         }));
+        let module_cache = JsObject::with_null_proto_in(context.heap_mut());
         context.insert_data(Rc::new(Shared {
             clock: Box::new(clock),
             next_timer: Cell::new(1),
             timers: RefCell::new(BTreeMap::new()),
             builtins: RefCell::new(HashMap::new()),
             families: RefCell::new(Vec::new()),
-            module_cache: JsObject::with_null_proto(),
+            module_cache,
             esm,
             called_on: RefCell::new(None),
             cwd: RefCell::new(
@@ -567,12 +502,18 @@ impl Runtime {
             browser: RefCell::default(),
             fs_io: RefCell::default(),
             workers: RefCell::new(Vec::new()),
+            node_workers: RefCell::new(Vec::new()),
+            node_worker_self: RefCell::new(None),
+            expose_gc: Cell::new(false),
+            jobs: microtasks,
             worker_host: RefCell::new(None),
             workers_node: std::cell::Cell::new(true),
             port: RefCell::new(None),
             idb: RefCell::new(indexeddb::IdbState::default()),
             #[cfg(feature = "wasm")]
             wasm: RefCell::new(wasm::WasmState::default()),
+            #[cfg(feature = "napi")]
+            addon: addon::AddonState::default(),
             wake: std::sync::Arc::default(),
             profile: RefCell::new(None),
             process: RefCell::new(ProcessInfo::default()),
@@ -736,6 +677,11 @@ impl Runtime {
         &mut self.context
     }
 
+    /// Snapshot of this runtime's garbage-collected heap statistics.
+    pub fn heap_stats(&self) -> boa_engine::heap::HeapStats {
+        self.context.heap_stats()
+    }
+
     /// Makes `require` answer every module whose name starts with `prefix` with what `make`
     /// makes for that name — once for each name.
     pub fn define_builtin_family(&mut self, prefix: &str, make: ModuleMaker) {
@@ -895,7 +841,10 @@ impl Runtime {
     pub fn run_workers(&mut self) -> bool {
         let busy = network::poll(&mut self.context, None) > 0;
         let busy = worker::run_workers(&mut self.context, None) || busy;
+        let busy = worker_threads::poll(&mut self.context) || busy;
         let busy = messaging::poll(&mut self.context) || busy;
+        let busy = addon::poll(&mut self.context) || busy;
+        let busy = hooks::drain_destroys(&mut self.context) || busy;
         self.run_microtasks();
         busy
     }
@@ -905,7 +854,10 @@ impl Runtime {
     pub fn run_workers_until(&mut self, deadline: std::time::Instant) -> bool {
         let busy = network::poll(&mut self.context, Some(deadline)) > 0;
         let busy = worker::run_workers(&mut self.context, Some(deadline)) || busy;
+        let busy = worker_threads::poll(&mut self.context) || busy;
         let busy = messaging::poll(&mut self.context) || busy;
+        let busy = addon::poll(&mut self.context) || busy;
+        let busy = hooks::drain_destroys(&mut self.context) || busy;
         self.run_microtasks();
         busy
     }
@@ -959,8 +911,16 @@ impl Runtime {
         let woken = state.wake.is_set();
         // A worker's, on this realm's clock.
         let worker = worker::next_due(&self.context, woken).map(|wait| self.now() + wait);
+        let worker = if worker_threads::has_pending(&self.context) {
+            Some(self.now())
+        } else {
+            worker
+        };
         let looking = network::active(&self.context) && (!woken || network::queued(&self.context))
-            || !woken && messaging::active(&self.context);
+            || !woken
+                && (messaging::active(&self.context)
+                    || addon::has_active(&self.context)
+                    || worker_threads::alive(&self.context));
         let own = if looking {
             Some(own.map_or(self.now() + 1., |due| due.min(self.now() + 1.)))
         } else {
@@ -995,6 +955,11 @@ impl Runtime {
     fn run_timers(&mut self, deadline: Option<std::time::Instant>, only_free: bool) -> usize {
         let _timed = timing::span(timing::Account::Timers);
         network::poll(&mut self.context, deadline);
+        // Drain N-API GC finalizers and async_hooks destroy events before `setImmediate`/timers so
+        // `test_async_context/test-gcable*` and `test_make_callback/test-async-hooks` observe them.
+        if addon::poll(&mut self.context) | hooks::drain_destroys(&mut self.context) {
+            self.run_microtasks();
+        }
         let now = self.now();
         let state = shared(&self.context);
         let mut due: Vec<(Millis, u32)> = state
@@ -1093,7 +1058,7 @@ impl Runtime {
 
     /// Runs the collector, so what nothing holds any more is gone.
     pub fn collect_garbage(&mut self) {
-        boa_gc::force_collect();
+        self.context.collect_gc();
     }
 }
 
@@ -1159,6 +1124,9 @@ pub(crate) fn console_line_at(
 /// An error nobody caught, written where an uncaught error goes: the console.
 pub fn report(context: &mut Context, error: &JsError) {
     if vm::interrupted(error) {
+        return;
+    }
+    if domain::handle_error(context, error) {
         return;
     }
     if shared(context).profile.borrow().is_some() {
@@ -1268,6 +1236,17 @@ pub(crate) fn microtask(context: &mut Context, callback: JsValue, args: Vec<JsVa
     );
 }
 
+pub(crate) fn next_tick(context: &mut Context, callback: JsValue, args: Vec<JsValue>) {
+    let jobs = shared(context).jobs.clone();
+    jobs.push_next_tick(
+        PromiseJob::new(move |context| {
+            call(context, &callback, &JsValue::undefined(), &args)?;
+            Ok(JsValue::undefined())
+        }),
+        context,
+    );
+}
+
 /// A console line, written as Node's console writes it (`util.format`): `%s` and the rest
 /// filled in, objects as `util.inspect` shows them. A value whose own inspect function throws
 /// is written plainly rather than lose the line.
@@ -1346,25 +1325,6 @@ fn clear_timer_native(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
         clear_timer(context, id as u32);
     }
     Ok(JsValue::undefined())
-}
-
-/// `VERVE_JIT=0` switches the JIT off, `VERVE_JIT_THRESHOLD=<n>` sets its compile threshold, and
-/// `VERVE_JIT_BACKGROUND=0` compiles inline. Boa's `BOA_JIT*` variables apply first.
-#[cfg(feature = "jit")]
-fn jit_from_env(context: &mut Context) {
-    let options = context.jit_options_mut();
-    if let Ok(value) = std::env::var("VERVE_JIT") {
-        options.enabled = !matches!(value.trim(), "0" | "off" | "false" | "no");
-    }
-    if let Some(threshold) = std::env::var("VERVE_JIT_THRESHOLD")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-    {
-        options.threshold = threshold;
-    }
-    if let Ok(value) = std::env::var("VERVE_JIT_BACKGROUND") {
-        options.background = !matches!(value.trim(), "0" | "off" | "false" | "no");
-    }
 }
 
 #[cfg(test)]
@@ -1453,7 +1413,7 @@ mod tests {
              queueMicrotask(() => done.push('m')); process.nextTick(x => done.push(x), 't');",
         )
         .unwrap();
-        assert_eq!(print(&rt.eval("done.join(',')").unwrap()), "1,m,t,2");
+        assert_eq!(print(&rt.eval("done.join(',')").unwrap()), "t,1,m,2");
     }
 
     #[test]

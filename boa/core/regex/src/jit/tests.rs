@@ -1,0 +1,409 @@
+//! Differential, benchmark, protection, and memory-lifecycle unit tests for the x86-64 regex JIT.
+
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+use boa_masm::exec::{CodeLimits, LiveCode};
+
+use crate::{CompiledRegex, DEFAULT_MAX_STEPS, Flags, RegexError};
+
+fn to_utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn assert_diff_case(
+    live: &Rc<LiveCode>,
+    pattern: &str,
+    flags: Flags,
+    text: &str,
+    starts: &[usize],
+) {
+    let vm = CompiledRegex::compile(pattern, flags).unwrap();
+    assert!(vm.can_jit(), "expected can_jit() == true for /{pattern}/");
+    let Some(jit) = vm.compile_jit(live) else {
+        #[cfg(target_arch = "x86_64")]
+        panic!("expected compile_jit().is_some() on x86-64 for /{pattern}/");
+        #[cfg(not(target_arch = "x86_64"))]
+        return;
+    };
+    assert!(jit.code_len_latin1() > 0);
+    assert!(jit.code_len_utf16() > 0);
+
+    let utf16 = to_utf16(text);
+    let is_latin1 = text.chars().all(|c| u32::from(c) <= 0xFF);
+    let latin1: Vec<u8> = if is_latin1 {
+        text.chars().map(|c| c as u8).collect()
+    } else {
+        Vec::new()
+    };
+
+    for &start in starts {
+        assert_eq!(
+            jit.find_utf16(&utf16, start),
+            vm.find_utf16(&utf16, start),
+            "utf16 mismatch for /{pattern}/ at start={start} on {text:?}"
+        );
+        assert_eq!(
+            jit.find_str(text, start),
+            vm.find_str(text, start),
+            "find_str mismatch for /{pattern}/ at start={start} on {text:?}"
+        );
+        if is_latin1 {
+            assert_eq!(
+                jit.find_latin1(&latin1, start),
+                vm.find_latin1(&latin1, start),
+                "latin1 mismatch for /{pattern}/ at start={start} on {text:?}"
+            );
+        }
+    }
+
+    assert_eq!(
+        jit.is_match_utf16(&utf16),
+        vm.is_match_utf16(&utf16, 0),
+        "is_match_utf16 mismatch for /{pattern}/"
+    );
+    assert_eq!(
+        jit.find_all_utf16(&utf16),
+        vm.find_all_utf16(&utf16),
+        "find_all_utf16 mismatch for /{pattern}/"
+    );
+    if is_latin1 {
+        assert_eq!(
+            jit.is_match_latin1(&latin1),
+            vm.is_match_latin1(&latin1, 0),
+            "is_match_latin1 mismatch for /{pattern}/"
+        );
+        assert_eq!(
+            jit.find_all_latin1(&latin1),
+            vm.find_all_latin1(&latin1),
+            "find_all_latin1 mismatch for /{pattern}/"
+        );
+    }
+}
+
+#[test]
+fn jit_vs_vm_differential_core_matrix() {
+    let live = Rc::new(LiveCode::unlimited());
+    let cases: &[(&str, Flags, &str, &[usize])] = &[
+        (
+            "hello",
+            Flags::empty(),
+            "xxhelloyyhello",
+            &[0, 2, 3, 14, 20],
+        ),
+        ("", Flags::empty(), "ab", &[0, 1, 2]),
+        ("abc", Flags::IGNORE_CASE, "zzAbC123", &[0, 2, 3]),
+        ("a+", Flags::IGNORE_CASE, "xxAaAaB", &[0, 2]),
+        (r"\s+foo", Flags::IGNORE_CASE, "  \t\nFOO", &[0, 1]),
+        (r"\D+\d+", Flags::IGNORE_CASE, "abc123", &[0]),
+        ("^hello$", Flags::empty(), "hello", &[0, 1]),
+        ("^foo$", Flags::MULTILINE, "bar\nfoo\rbaz", &[0, 4]),
+        ("^foo$", Flags::MULTILINE, "a\u{2028}foo\u{2029}b", &[0, 2]),
+        (
+            "a.b",
+            Flags::empty(),
+            "a\nb a\rb a\u{2028}b axb",
+            &[0, 4, 8],
+        ),
+        ("a.b", Flags::DOT_ALL, "a\nb a\u{2029}b", &[0, 4]),
+        (".*x", Flags::empty(), "abc\ndefxghix", &[0, 4]),
+        (".*x", Flags::DOT_ALL, "abc\ndefxghix", &[0]),
+        (r"\bcat\b", Flags::empty(), "scatter cat! cat", &[0, 8, 12]),
+        (r"\Bcat\B", Flags::empty(), "cat scatter", &[0, 5]),
+        (r"\b", Flags::empty(), "", &[0]),
+        (r"\B", Flags::empty(), "", &[0]),
+        (r"[\b\-a-c\d]+", Flags::empty(), "\x08-a9z", &[0]),
+        ("[]", Flags::empty(), "abc", &[0]),
+        ("[^]", Flags::empty(), "\n", &[0]),
+        ("[^a-z]+", Flags::empty(), "ab123\u{00E9}cd", &[0, 2]),
+        (
+            r"[\u4e00-\u9fff]+",
+            Flags::empty(),
+            "abc你好世界123",
+            &[0, 3],
+        ),
+        (
+            "[\u{00C0}-\u{00FF}]+",
+            Flags::empty(),
+            "ab\u{00E9}\u{00F1}cd",
+            &[0],
+        ),
+    ];
+    for &(pat, flags, text, starts) in cases {
+        assert_diff_case(&live, pat, flags, text, starts);
+    }
+    assert_eq!(live.live_bytes(), 0);
+}
+
+#[test]
+fn jit_vs_vm_differential_alternation_quantifiers_captures_and_sticky() {
+    let live = Rc::new(LiveCode::unlimited());
+    let cases: &[(&str, Flags, &str, &[usize])] = &[
+        ("a|ab", Flags::empty(), "ab", &[0]),
+        ("((a)|(ab))((c)|(bc))", Flags::empty(), "abc", &[0]),
+        ("(z)((a+)?(b+)?(c))*", Flags::empty(), "zaacbbbcac", &[0]),
+        ("(?:(a)|(b))+", Flags::empty(), "abba", &[0]),
+        ("a+?", Flags::empty(), "aaaa", &[0]),
+        ("<.*?>", Flags::empty(), "<a><b>", &[0]),
+        ("a{2,4}?", Flags::empty(), "aaaaa", &[0]),
+        ("a{2,4}", Flags::empty(), "aaaaa", &[0]),
+        ("a{0}b", Flags::empty(), "b", &[0]),
+        ("(?:a*)*", Flags::empty(), "aa", &[0]),
+        ("(?:)+", Flags::empty(), "abc", &[0]),
+        ("(a*)*a", Flags::empty(), "aa", &[0]),
+        ("a*", Flags::GLOBAL, "aba", &[0, 1, 2, 3]),
+        ("abc", Flags::STICKY, "xxabc", &[0, 1, 2, 3]),
+        (
+            "k0|k1|k2|k3|k4|k5|k6|k7|k8|k9",
+            Flags::empty(),
+            "zzk7yy",
+            &[0, 2],
+        ),
+        (
+            "([a-z]+)-([0-9]+)|([a-z]+)",
+            Flags::empty(),
+            "foo-42 bar",
+            &[0, 7],
+        ),
+    ];
+    for &(pat, flags, text, starts) in cases {
+        assert_diff_case(&live, pat, flags, text, starts);
+    }
+    assert_eq!(live.live_bytes(), 0);
+}
+
+#[test]
+fn bench_js_token_pattern_jit_matches_vm_and_node_v22_golden() {
+    // Frozen output from Node v22.21.1 running scripts/js-bench/bench.js TOKEN_PATTERN.
+    const TOKEN_PATTERN: &str = r#"//[^\n]*|\s+|[A-Za-z_$][\w$]*|\d+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|===|!==|=>|&&|\|\||[+\-*/%<>=!?:;,.(){}\[\]]"#;
+    let live = Rc::new(LiveCode::unlimited());
+    let vm = CompiledRegex::compile(TOKEN_PATTERN, Flags::STICKY).unwrap();
+    assert!(vm.can_jit());
+    let Some(jit) = vm.compile_jit(&live) else {
+        #[cfg(target_arch = "x86_64")]
+        panic!("TOKEN_PATTERN must compile to x86-64 JIT");
+        #[cfg(not(target_arch = "x86_64"))]
+        return;
+    };
+
+    let mut sample = String::new();
+    let mut i = 0usize;
+    while sample.len() < 500 {
+        let _ = write!(
+            sample,
+            "function name{i}(a, b) {{ const x = a + {i}; // note {i}\n  return x * b + '{i}'; }}\n"
+        );
+        i += 1;
+    }
+    assert_eq!(sample.len(), 518);
+
+    let bytes = sample.as_bytes();
+    let utf16 = to_utf16(&sample);
+    let mut ranges = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let vm_m = vm.find_latin1(bytes, pos);
+        let jit_l1 = jit.find_latin1(bytes, pos);
+        let jit_u16 = jit.find_utf16(&utf16, pos);
+        assert_eq!(jit_l1, vm_m, "latin1 mismatch at pos={pos}");
+        assert_eq!(jit_u16, vm_m, "utf16 mismatch at pos={pos}");
+        if let Some(m) = jit_l1 {
+            ranges.push(m.range);
+            pos = m.range.1;
+        } else {
+            pos += 1;
+        }
+    }
+
+    assert_eq!(ranges.len(), 294);
+    assert_eq!(
+        &ranges[..12],
+        &[
+            (0, 8),
+            (8, 9),
+            (9, 14),
+            (14, 15),
+            (15, 16),
+            (16, 17),
+            (17, 18),
+            (18, 19),
+            (19, 20),
+            (20, 21),
+            (21, 22),
+            (22, 23)
+        ]
+    );
+    assert_eq!(
+        &ranges[ranges.len() - 8..],
+        &[
+            (508, 509),
+            (509, 510),
+            (510, 511),
+            (511, 514),
+            (514, 515),
+            (515, 516),
+            (516, 517),
+            (517, 518)
+        ]
+    );
+    drop(jit);
+    assert_eq!(live.live_bytes(), 0);
+}
+
+#[test]
+fn bench_js_regex_email_and_date_jit_match_vm_and_node_v22_golden() {
+    // Frozen output from Node v22.21.1 running scripts/js-bench/bench.js regex benchmark patterns.
+    let live = Rc::new(LiveCode::unlimited());
+    let mut text = String::new();
+    for i in 0..20usize {
+        let _ = writeln!(text, "foo{i} bar@example.com baz 2024-01-{}", (i % 28) + 1);
+    }
+    assert_eq!(text.len(), 721);
+    let utf16 = to_utf16(&text);
+
+    let email_vm = CompiledRegex::compile(r"(\w+)@(\w+)\.com", Flags::GLOBAL).unwrap();
+    let date_vm = CompiledRegex::compile(r"\d{4}-\d\d-\d+", Flags::GLOBAL).unwrap();
+    assert!(email_vm.can_jit() && date_vm.can_jit());
+    let Some(email_jit) = email_vm.compile_jit(&live) else {
+        #[cfg(target_arch = "x86_64")]
+        panic!("email regex must compile to x86-64 JIT");
+        #[cfg(not(target_arch = "x86_64"))]
+        return;
+    };
+    let date_jit = date_vm.compile_jit(&live).unwrap();
+
+    let emails_l1 = email_jit.find_all_latin1(text.as_bytes());
+    let emails_u16 = email_jit.find_all_utf16(&utf16);
+    assert_eq!(emails_l1, email_vm.find_all_latin1(text.as_bytes()));
+    assert_eq!(emails_u16, emails_l1);
+    assert_eq!(emails_l1.len(), 20);
+    assert_eq!(emails_l1[0].range, (5, 20));
+    assert_eq!(emails_l1[0].group(1).map(|r| &text[r.0..r.1]), Some("bar"));
+    assert_eq!(
+        emails_l1[0].group(2).map(|r| &text[r.0..r.1]),
+        Some("example")
+    );
+    assert_eq!(emails_l1[19].range, (690, 705));
+
+    let dates_l1 = date_jit.find_all_latin1(text.as_bytes());
+    let dates_u16 = date_jit.find_all_utf16(&utf16);
+    assert_eq!(dates_l1, date_vm.find_all_latin1(text.as_bytes()));
+    assert_eq!(dates_u16, dates_l1);
+    assert_eq!(dates_l1.len(), 20);
+    assert_eq!(dates_l1[0].range, (25, 34));
+    assert_eq!(dates_l1[19].range, (710, 720));
+
+    let replaced_len = text.len()
+        - dates_l1
+            .iter()
+            .map(|m| m.range.1 - m.range.0)
+            .sum::<usize>()
+        + dates_l1.len();
+    assert_eq!(replaced_len, 550);
+}
+
+#[test]
+fn step_limit_catastrophic_backtracking_and_stack_overflow_fallback() {
+    let live = Rc::new(LiveCode::unlimited());
+    let evil_vm = CompiledRegex::compile("(a+)+b", Flags::empty()).unwrap();
+    let Some(evil_jit) = evil_vm.compile_jit(&live) else {
+        #[cfg(target_arch = "x86_64")]
+        panic!("(a+)+b must compile to x86-64 JIT");
+        #[cfg(not(target_arch = "x86_64"))]
+        return;
+    };
+    let input = format!("{}c", "a".repeat(30));
+    let input_u16 = to_utf16(&input);
+    assert_eq!(
+        evil_jit
+            .find_latin1_with_limit(input.as_bytes(), 0, 10_000)
+            .unwrap_err(),
+        RegexError::StepLimitExceeded
+    );
+    assert_eq!(
+        evil_jit
+            .find_utf16_with_limit(&input_u16, 0, 10_000)
+            .unwrap_err(),
+        RegexError::StepLimitExceeded
+    );
+    assert_eq!(
+        evil_jit.find_latin1_with_limit(b"aab", 0, 0).unwrap_err(),
+        RegexError::StepLimitExceeded
+    );
+
+    // Tiny backtrack buffer forces StackOverflow and transparent R1 VM fallback.
+    let nested_vm = CompiledRegex::compile("(z)((a+)?(b+)?(c))*", Flags::empty()).unwrap();
+    let nested_jit = nested_vm.compile_jit(&live).unwrap();
+    let sample = "zaacbbbcac";
+    let expected = nested_vm.find_latin1(sample.as_bytes(), 0);
+    for tiny_cap in [0usize, 3, 6] {
+        let (res_l1, fell_back_l1) =
+            nested_jit.find_latin1_with_bt_cap(sample.as_bytes(), 0, DEFAULT_MAX_STEPS, tiny_cap);
+        assert!(
+            fell_back_l1,
+            "expected StackOverflow fallback for bt_cap={tiny_cap}"
+        );
+        assert_eq!(res_l1.unwrap(), expected);
+
+        let (res_u16, fell_back_u16) =
+            nested_jit.find_utf16_with_bt_cap(&to_utf16(sample), 0, DEFAULT_MAX_STEPS, tiny_cap);
+        assert!(
+            fell_back_u16,
+            "expected UTF-16 StackOverflow fallback for bt_cap={tiny_cap}"
+        );
+        assert_eq!(res_u16.unwrap(), expected);
+    }
+}
+
+#[test]
+fn unsupported_patterns_budget_limits_and_unwind_lifecycle() {
+    let live = Rc::new(LiveCode::unlimited());
+    let ineligible = [
+        (r"(\w+)-\1", Flags::empty()),
+        (r"foo(?=bar)", Flags::empty()),
+        (r"(?<=ab)c", Flags::empty()),
+        (r"^\u{1F600}.$", Flags::UNICODE),
+        ("abc", Flags::UNICODE),
+        ("héllo", Flags::IGNORE_CASE),
+        ("[é]", Flags::IGNORE_CASE),
+    ];
+    for (pat, flags) in ineligible {
+        let re = CompiledRegex::compile(pat, flags).unwrap();
+        assert!(!re.can_jit(), "expected can_jit() == false for /{pat}/");
+        assert!(re.compile_jit(&live).is_none());
+    }
+    assert_eq!(live.live_bytes(), 0);
+
+    // Exhausted CodeLimits gracefully returns None without leaking any mapped pages.
+    let zero_live = Rc::new(LiveCode::new(CodeLimits {
+        max_live_bytes: 0,
+        max_total_bytes: 0,
+    }));
+    let simple = CompiledRegex::compile(r"\w+@\w+\.com", Flags::empty()).unwrap();
+    assert!(simple.compile_jit(&zero_live).is_none());
+    assert_eq!(zero_live.live_bytes(), 0);
+
+    // Budget sufficient for at most one page fails on the second width and rolls back cleanly.
+    let one_page_live = Rc::new(LiveCode::new(CodeLimits {
+        max_live_bytes: 4096,
+        max_total_bytes: 4096,
+    }));
+    assert!(simple.compile_jit(&one_page_live).is_none());
+    assert_eq!(one_page_live.live_bytes(), 0);
+
+    // Unwind registration on Windows x64 and complete reclamation on drop.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let jit = simple.compile_jit(&live).unwrap();
+        assert!(live.live_bytes() > 0);
+        #[cfg(target_os = "windows")]
+        assert!(
+            jit.has_unwind(),
+            "Windows x64 ExecRegion must register UnwindSpec"
+        );
+        assert!(jit.is_match_latin1(b"hi@boa.com"));
+        drop(jit);
+        assert_eq!(live.live_bytes(), 0);
+        assert_eq!(live.regions(), 0);
+    }
+}

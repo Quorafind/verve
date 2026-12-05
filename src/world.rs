@@ -11,7 +11,8 @@ use std::cell::RefCell;
 
 use boa_engine::object::JsData;
 use boa_engine::realm::Realm;
-use boa_engine::{Context, Finalize, JsObject, JsResult, Trace};
+use boa_engine::{Context, JsObject, JsResult};
+use boa_heap::Trace;
 
 use crate::{Runtime, globals};
 
@@ -27,7 +28,7 @@ struct Worlds(RefCell<Vec<Option<(Realm, JsObject)>>>);
 
 /// What a realm keeps of the host's. The collector traces into it, so the handles inside are
 /// the realm's own and not roots: a realm that kept them as roots would never be freed.
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub(crate) struct Held<T: Trace + 'static>(pub T);
 
 impl<T: Trace + 'static> JsData for Held<T> {}
@@ -184,8 +185,8 @@ fn make_world_with(context: &mut Context, global_this: Option<JsObject>) -> JsRe
 
 /// What marks a frame's world: its window is one of its own, and the page's node objects are
 /// its as much as the first world's. Keeps the frame's `WindowProxy`, its global `this`.
-#[derive(Clone, Trace, Finalize)]
-struct FrameRealm(JsObject);
+#[derive(Clone, Trace)]
+struct FrameRealm(boa_engine::heap::HeapObj);
 
 /// Makes a world for a frame's document, as [`make_world`] does, but one of the page's own
 /// realms rather than an isolated world beside it: its window keeps listeners of its own, and an
@@ -201,7 +202,7 @@ pub fn make_frame_world(context: &mut Context, window_proxy: JsObject) -> JsResu
     if let Some(realm) = world_realm(context, world) {
         realm
             .host_defined_mut()
-            .insert(Held(FrameRealm(window_proxy)));
+            .insert(Held(FrameRealm(window_proxy.into())));
     }
     Ok(world)
 }
@@ -210,7 +211,7 @@ pub fn make_frame_world(context: &mut Context, window_proxy: JsObject) -> JsResu
 /// its window. `None` for any other world.
 pub fn window_proxy_of(context: &Context, world: WorldId) -> Option<JsObject> {
     let realm = world_realm(context, world)?;
-    realm_data_of::<FrameRealm>(&realm).map(|frame| frame.0.clone())
+    realm_data_of::<FrameRealm>(&realm).map(|frame| frame.0.to_js_object())
 }
 
 /// Whether `world` is a frame's, made by [`make_frame_world`].

@@ -1,8 +1,6 @@
 //! A Rust API wrapper for the `Set` Builtin ECMAScript Object
 use std::ops::Deref;
 
-use boa_gc::{Finalize, Trace};
-
 use crate::{
     Context, JsResult, JsValue,
     builtins::{
@@ -15,7 +13,7 @@ use crate::{
 };
 
 /// `JsSet` provides a wrapper for Boa's implementation of the ECMAScript `Set` object.
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsSet {
     inner: JsObject<OrderedSet>,
 }
@@ -28,10 +26,11 @@ impl JsSet {
     #[inline]
     pub fn new(context: &mut Context) -> Self {
         Self {
-            inner: JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            inner: JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 context.intrinsics().constructors().set().prototype(),
                 OrderedSet::new(),
+                &mut context.heap,
             ),
         }
     }
@@ -178,10 +177,11 @@ impl JsSet {
         }
 
         Self {
-            inner: JsObject::from_proto_and_data_with_shared_shape(
-                context.root_shape(),
+            inner: JsObject::from_proto_and_data_with_shared_shape_in(
+                &context.root_shape,
                 context.intrinsics().constructors().set().prototype(),
                 set,
+                &mut context.heap,
             ),
         }
     }

@@ -12,6 +12,7 @@ use std::{cell::Cell, fmt::Write};
 use crate::{
     Context, JsArgs, JsData, JsNativeError, JsResult, JsString, JsValue,
     builtins::function::OrdinaryFunction,
+    heap::{HeapBox, HeapRefCell, HeapVal},
     js_string,
     native_function::NativeFunction,
     object::{FunctionObjectBuilder, JsObject, ObjectInitializer, builtins::JsArray},
@@ -22,7 +23,7 @@ use crate::{
     },
 };
 use boa_ast::Position;
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_heap::Trace;
 
 use super::Error;
 
@@ -66,16 +67,16 @@ pub(super) fn function_identity(function: &JsValue) -> Option<crate::vm::source_
     let function = function.downcast_ref::<OrdinaryFunction>()?;
     // A function compiled when first called runs its compiled code, so its frames are those.
     Some(
-        crate::vm::CodeBlock::resolved(&function.code)
+        crate::vm::CodeBlock::resolved(function.code_boxed())
             .source_info
             .clone(),
     )
 }
 
 /// One frame of a stack, as V8 shows and describes it.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 // SAFETY: Nothing in `CallSite` needs tracing, so this is safe.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub(super) struct CallSite {
     function_name: Option<JsString>,
     file_name: Option<JsString>,
@@ -151,6 +152,35 @@ impl CallSite {
     }
 }
 
+/// Plain data of a captured call site for host APIs such as `util.getCallSites`.
+#[derive(Debug, Clone)]
+pub struct CallSiteInfo {
+    /// Function name, if any.
+    pub function_name: Option<JsString>,
+    /// Source file or script name, if any.
+    pub file_name: Option<JsString>,
+    /// 1-based line number, if known.
+    pub line: Option<u32>,
+    /// 1-based column number, if known.
+    pub column: Option<u32>,
+    /// Whether this frame is a native function.
+    pub native: bool,
+}
+
+/// Captures up to `limit` call sites from the shadow stack, newest first.
+pub(crate) fn capture_call_site_infos(context: &Context, limit: usize) -> Vec<CallSiteInfo> {
+    let backtrace = context.vm.shadow_stack.capture(limit, None);
+    call_sites(&backtrace)
+        .map(|site| CallSiteInfo {
+            function_name: site.function_name,
+            file_name: site.file_name,
+            line: site.line,
+            column: site.column,
+            native: site.native,
+        })
+        .collect()
+}
+
 /// The call sites of `backtrace`, newest first.
 fn call_sites(backtrace: &Backtrace) -> impl Iterator<Item = CallSite> + '_ {
     backtrace.iter().rev().filter_map(CallSite::from_entry)
@@ -171,10 +201,11 @@ pub(super) fn format_stack(
         let prototype = call_site_prototype(context);
         let sites = call_sites(backtrace)
             .map(|site| {
-                JsObject::from_proto_and_data_with_shared_shape(
-                    context.root_shape(),
+                JsObject::from_proto_and_data_with_shared_shape_in(
+                    &context.root_shape,
                     prototype.clone(),
                     site,
+                    &mut context.heap,
                 )
                 .upcast()
                 .into()
@@ -209,10 +240,10 @@ pub(super) fn capture_stack_trace(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    #[derive(Trace, Finalize)]
+    #[derive(Trace)]
     struct Captured {
         backtrace: Backtrace,
-        formatted: GcRefCell<Option<JsValue>>,
+        formatted: HeapRefCell<Option<HeapVal>>,
     }
 
     let Some(target) = args.get_or_undefined(0).as_object() else {
@@ -227,31 +258,35 @@ pub(super) fn capture_stack_trace(
 
     // The stack is formatted when first read, as in V8, so a `message` or `name` set after the
     // capture is in its first line.
-    let captured = Gc::new(Captured {
-        backtrace,
-        formatted: GcRefCell::new(None),
-    });
+    let captured = HeapBox::new_in(
+        Captured {
+            backtrace,
+            formatted: HeapRefCell::new(None),
+        },
+        &mut context.heap,
+    );
     let get = FunctionObjectBuilder::new(
-        context.realm(),
+        context.vm.realm(),
         NativeFunction::from_copy_closure_with_captures(
-            |this, _, captured: &Gc<Captured>, context| {
+            |this, _, captured: &HeapBox<Captured>, context| {
                 if let Some(value) = captured.formatted.borrow().as_ref() {
-                    return Ok(value.clone());
+                    return Ok(value.to_js_value());
                 }
                 let Some(this) = this.as_object() else {
                     return Ok(JsValue::undefined());
                 };
                 let value = format_stack(&this, &captured.backtrace, context)?;
-                *captured.formatted.borrow_mut() = Some(value.clone());
+                *captured.formatted.borrow_mut() = Some(HeapVal::from_js_value(value.clone()));
+                captured.mark_dirty();
                 Ok(value)
             },
             captured,
         ),
     )
     .name(js_string!("stack"))
-    .build();
+    .build_in(&mut context.heap);
     let set = FunctionObjectBuilder::new(
-        context.realm(),
+        context.vm.realm(),
         NativeFunction::from_fn_ptr(|this, args, context| {
             if let Some(this) = this.as_object() {
                 this.define_property_or_throw(
@@ -269,7 +304,7 @@ pub(super) fn capture_stack_trace(
     )
     .name(js_string!("stack"))
     .length(1)
-    .build();
+    .build_in(&mut context.heap);
 
     target.define_property_or_throw(
         js_string!("stack"),

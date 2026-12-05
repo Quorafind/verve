@@ -1,7 +1,8 @@
 use std::ops::ControlFlow;
 
-use boa_gc::{Finalize, Gc, Trace};
+use boa_heap::Trace;
 
+use super::DeferredBox;
 use crate::{Context, JsError, JsResult, JsValue, vm::CompletionRecord};
 
 /// Utility trait to make it easy to break from a coroutine using the `?` operator.
@@ -36,8 +37,7 @@ pub(crate) type CoroutineState = ControlFlow<JsResult<()>, JsValue>;
 trait TraceableCoroutine: Trace {
     fn call(&self, completion: CompletionRecord, context: &mut Context) -> CoroutineState;
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Coroutine<F, T>
 where
     F: Fn(CompletionRecord, &T, &mut Context) -> CoroutineState,
@@ -46,7 +46,7 @@ where
     // SAFETY: `NativeCoroutine`'s safe API ensures only `Copy` closures are stored; its unsafe API,
     // on the other hand, explains the invariants to hold in order for this to be safe, shifting
     // the responsibility to the caller.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     f: F,
     captures: T,
 }
@@ -70,9 +70,9 @@ where
 /// to use. All other closures can also be stored in a `NativeCoroutine`, albeit by using an `unsafe`
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub(crate) struct NativeCoroutine {
-    inner: Gc<dyn TraceableCoroutine>,
+    inner: DeferredBox<dyn TraceableCoroutine>,
 }
 
 impl std::fmt::Debug for NativeCoroutine {
@@ -105,19 +105,19 @@ impl NativeCoroutine {
         F: Fn(CompletionRecord, &T, &mut Context) -> CoroutineState + 'static,
         T: Trace + 'static,
     {
-        // Hopefully, this unsafe operation will be replaced by the `CoerceUnsized` API in the
-        // future: https://github.com/rust-lang/rust/issues/18598
-        let ptr = Gc::into_raw(Gc::new(Coroutine {
+        let boxed: Box<dyn TraceableCoroutine> = Box::new(Coroutine {
             f: closure,
             captures,
-        }));
-        // SAFETY: The pointer returned by `into_raw` is only used to coerce to a trait object,
-        // meaning this is safe.
-        unsafe {
-            Self {
-                inner: Gc::from_raw(ptr),
-            }
+        });
+        Self {
+            inner: DeferredBox::pending(boxed),
         }
+    }
+
+    /// Materializes a pending coroutine into `heap` as a fixed-size [`HeapBox`].
+    #[inline]
+    pub(crate) fn materialize_in(&mut self, heap: &mut boa_heap::Heap) {
+        self.inner.materialize_in(heap);
     }
 
     /// Calls this `NativeCoroutine`, forwarding the arguments to the corresponding function.
@@ -127,6 +127,7 @@ impl NativeCoroutine {
         completion: CompletionRecord,
         context: &mut Context,
     ) -> CoroutineState {
-        self.inner.call(completion, context)
+        self.inner
+            .call_rooted(|inner| inner.call(completion, context))
     }
 }

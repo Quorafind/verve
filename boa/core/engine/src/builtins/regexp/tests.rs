@@ -366,8 +366,8 @@ fn one_pattern_scans_two_latin1_subjects_in_turn() {
     ]);
 }
 
-/// The widened Latin-1 subject is kept for the matches that follow within one scan and dropped at
-/// its end, so a single `test` on a big file does not leave a copy of it resident.
+/// The widened Latin-1 subject is kept for the matches that follow within one `regress` scan and
+/// dropped at its end, while `boa_regex` (`Fast`) scans Latin-1 directly without ever widening.
 #[test]
 fn a_scan_keeps_the_widened_subject_only_while_it_runs() {
     fn widened(_: &mut crate::Context) -> bool {
@@ -375,25 +375,37 @@ fn a_scan_keeps_the_widened_subject_only_while_it_runs() {
     }
 
     run_test_actions([
-        // Short Latin-1 subjects (<= STACK_WIDEN_MAX) widen on the stack without populating WIDENED.
-        TestAction::run("const shortRe = /a/g; const shortSubject = 'aXaY';"),
+        // Fast-backend regexes scan long Latin-1 subjects directly without populating WIDENED.
+        TestAction::run("const fastRe = /a/g; const subject = 'a' + 'X'.repeat(200) + 'aY';"),
+        TestAction::assert("fastRe.exec(subject) !== null && fastRe.lastIndex === 1"),
+        TestAction::inspect_context(|context| {
+            assert!(
+                !widened(context),
+                "fast backend scans Latin-1 without widening"
+            );
+        }),
+        TestAction::assert("fastRe.exec(subject) !== null && fastRe.lastIndex === 202"),
+        TestAction::assert("fastRe.exec(subject) === null"),
+        TestAction::inspect_context(|context| {
+            assert!(!widened(context), "fast backend never populates WIDENED");
+        }),
+        // Short Latin-1 subjects (<= STACK_WIDEN_MAX) on `regress` widen on the stack.
+        TestAction::run("const shortRe = /(?<ch>a)/g; const shortSubject = 'aXaY';"),
         TestAction::assert("shortRe.exec(shortSubject) !== null && shortRe.lastIndex === 1"),
         TestAction::inspect_context(|context| {
             assert!(!widened(context), "short Latin-1 widens on the stack");
         }),
-        // Longer Latin-1 subjects keep the widening while a global scan is in progress and drop it at the end.
-        TestAction::run("const re = /a/g; const subject = 'a' + 'X'.repeat(200) + 'aY';"),
-        // A global search that matched comes back for the next match, so it keeps the widening.
+        // Longer Latin-1 subjects on `regress` keep the widening during a global scan and drop it at the end.
+        TestAction::run("const re = /(?<ch>a)/g;"),
         TestAction::assert("re.exec(subject) !== null && re.lastIndex === 1"),
         TestAction::inspect_context(|context| assert!(widened(context), "a running scan keeps it")),
-        // The failure that ends the scan drops it.
         TestAction::assert("re.exec(subject) !== null && re.lastIndex === 202"),
         TestAction::assert("re.exec(subject) === null"),
         TestAction::inspect_context(|context| {
             assert!(!widened(context), "a finished scan drops it");
         }),
-        // A search that is neither global nor sticky has one match, and drops it there.
-        TestAction::assert("/a/.test(subject)"),
+        // A non-global, non-sticky `regress` search has one match and drops the widening immediately.
+        TestAction::assert("/(?<ch>a)/.test(subject)"),
         TestAction::inspect_context(|context| {
             assert!(!widened(context), "a single search drops it");
         }),
@@ -742,6 +754,242 @@ fn regexp_fast_paths_match_spec_and_deopt_on_tampering() {
                 })()
             "#},
             js_str!("foo-bar-baz|3:3:true,3:6:true|a:1@0;b:_@2;|x=1y=2|[a|1][b|]|stop"),
+        ),
+    ]);
+}
+
+#[test]
+fn dual_backend_routing_and_lazy_r2_jit() {
+    use boa_parser::lexer::regex::RegExpFlags;
+
+    use super::matcher::CompiledMatcher;
+
+    let fast_jit_cases: &[(&str, RegExpFlags)] = &[
+        (
+            r#"//[^\n]*|\s+|[A-Za-z_$][\w$]*|\d+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|===|!==|=>|&&|\|\||[+\-*/%<>=!?:;,.(){}\[\]]"#,
+            RegExpFlags::STICKY,
+        ),
+        (r"(\w+)@(\w+)\.com", RegExpFlags::GLOBAL),
+        (r"\d{4}-\d\d-\d+", RegExpFlags::GLOBAL),
+        (
+            r"https?://[\w.-]+(?:/[^\s]*)?",
+            RegExpFlags::GLOBAL | RegExpFlags::IGNORE_CASE,
+        ),
+        (r"[\u4e00-\u9fff]+", RegExpFlags::GLOBAL),
+        (r"^foo$", RegExpFlags::MULTILINE),
+        (r"a.b", RegExpFlags::DOT_ALL | RegExpFlags::HAS_INDICES),
+    ];
+
+    for &(pat, flags) in fast_jit_cases {
+        let matcher = CompiledMatcher::compile(&js_string!(pat), flags).unwrap();
+        assert!(matcher.is_fast(), "expected Fast backend for /{pat}/");
+        assert!(matcher.can_jit(), "expected can_jit() == true for /{pat}/");
+        assert!(!matcher.has_jit(), "JIT must stay lazy before 2nd hit");
+
+        let subject = js_string!("foo bar@example.com 2024-01-19 https://a.b/c 你好 a\nb");
+        let sticky = flags.contains(RegExpFlags::STICKY);
+        drop(matcher.find_next(&subject, 0, sticky, false, false));
+        assert!(!matcher.has_jit(), "JIT must not trigger on 1st hit");
+
+        drop(matcher.find_next(&subject, 0, sticky, false, false));
+        #[cfg(target_arch = "x86_64")]
+        assert!(
+            matcher.has_jit(),
+            "expected lazy R2 x86-64 JIT on 2nd hit for /{pat}/"
+        );
+    }
+
+    let regress_cases: &[(&str, RegExpFlags)] = &[
+        (r"[a-z]", RegExpFlags::UNICODE),
+        (r"[a-z]", RegExpFlags::UNICODE_SETS),
+        (r"(?<name>\w+)", RegExpFlags::empty()),
+        (r"(?<=foo)bar", RegExpFlags::empty()),
+        (r"(\w+)-\1", RegExpFlags::empty()),
+        (r"[\1]", RegExpFlags::empty()),
+        (r"\u{41}", RegExpFlags::empty()),
+        (r"[é]", RegExpFlags::IGNORE_CASE),
+        (r"[\u00E0-\u02FF]", RegExpFlags::IGNORE_CASE),
+        (r"[\d-a]", RegExpFlags::empty()),
+        (r"\p{Letter}", RegExpFlags::UNICODE),
+        (r"\k<x>", RegExpFlags::empty()),
+    ];
+
+    for &(pat, flags) in regress_cases {
+        let matcher = CompiledMatcher::compile(&js_string!(pat), flags).unwrap();
+        assert!(
+            !matcher.is_fast(),
+            "expected Regress fallback for /{pat}/ ({flags:?})"
+        );
+    }
+}
+
+#[test]
+fn fast_backend_ecmascript_edge_cases() {
+    run_test_actions([
+        // `^` anchor with non-zero start must match index 0 or line start, never `start`.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const r = /^a/g;
+                    r.lastIndex = 1;
+                    const first = r.exec('ba');
+                    const rm = /^a/my;
+                    rm.lastIndex = 2;
+                    const second = rm.exec('x\na');
+                    return `${first}:${second ? second.index : 'null'}`;
+                })()
+            "#},
+            js_str!("null:2"),
+        ),
+        // Non-Unicode `i` over ASCII must NOT match Kelvin sign (U+212A) or long s (U+017F);
+        // Unicode `iu`, octal escapes, and non-ASCII case ranges fall back to `regress`.
+        TestAction::assert_eq(
+            indoc! {r#"
+                [
+                    /k/i.test('\u212A'),
+                    /s/i.test('\u017F'),
+                    /k/iu.test('\u212A'),
+                    /s/iu.test('\u017F'),
+                    /[\1]/.test('\x01'),
+                    /[\1]/.test('1'),
+                    /[\u00E0-\u02FF]/i.test('\u00C0'),
+                ].join(',')
+            "#},
+            js_str!("false,false,true,true,true,false,true"),
+        ),
+        // Sticky boundary at and past input.len() plus repeated JIT calls.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const r = /[a-z]+/y;
+                    const s = 'ab cd';
+                    const out = [];
+                    for (const idx of [0, 2, 3, 5, 99]) {
+                        r.lastIndex = idx;
+                        const m = r.exec(s);
+                        out.push(`${m ? m[0] : 'null'}@${r.lastIndex}`);
+                    }
+                    return out.join('|');
+                })()
+            "#},
+            js_str!("ab@2|null@0|cd@5|null@0|null@0"),
+        ),
+    ]);
+}
+
+#[test]
+fn search_split_match_all_fast_paths_and_protector_deopt() {
+    run_test_actions([
+        // @@search: preserves lastIndex (including non-integer / throwing valueOf), respects sticky,
+        // rejects non-writable non-zero lastIndex, and deopts on RegExp.prototype.exec override.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const out = [];
+                    const r = /foo/g;
+                    r.lastIndex = 99;
+                    out.push('xxfoo'.search(r), r.lastIndex);
+                    const badIdx = { valueOf() { throw new Error('must not coerce'); } };
+                    r.lastIndex = badIdx;
+                    out.push('xxfoo'.search(r), r.lastIndex === badIdx);
+                    out.push('ab'.search(/b/y), 'ba'.search(/b/y));
+                    const nw = /a/;
+                    Object.defineProperty(nw, 'lastIndex', { value: 5, writable: false });
+                    let threw = false;
+                    try { 'a'.search(nw); } catch (e) { threw = e instanceof TypeError; }
+                    out.push(threw);
+                    const origExec = RegExp.prototype.exec;
+                    RegExp.prototype.exec = function() { return { index: 42 }; };
+                    out.push('abc'.search(/z/));
+                    RegExp.prototype.exec = origExec;
+                    return out.join('|');
+                })()
+            "#},
+            js_str!("2|99|2|true|-1|0|true|42"),
+        ),
+        // @@split: empty subject, empty matches, end anchor, sticky flag, limit=0, captures,
+        // Symbol.species override, exec override, and limit.valueOf() mutating RegExp.prototype.exec.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const out = [];
+                    out.push(JSON.stringify(''.split(/a/)));
+                    out.push(JSON.stringify(''.split(/(?:)/)));
+                    out.push(JSON.stringify('ab'.split(/(?:)/)));
+                    out.push(JSON.stringify('a'.split(/$/)));
+                    out.push(JSON.stringify('a,b,c'.split(/,/y)));
+                    out.push(JSON.stringify('a,b,c'.split(/,/, 0)));
+                    out.push(JSON.stringify('a1b2'.split(/(\d)/, 3)));
+                    const origExec = RegExp.prototype.exec;
+                    let limitReads = 0;
+                    let customCalls = 0;
+                    const sneakyLimit = {
+                        valueOf() {
+                            limitReads++;
+                            RegExp.prototype.exec = function() {
+                                customCalls++;
+                                return null;
+                            };
+                            return 2;
+                        }
+                    };
+                    out.push(JSON.stringify('a,b'.split(/,/, sneakyLimit)), limitReads, customCalls > 0);
+                    RegExp.prototype.exec = origExec;
+                    return out.join('|');
+                })()
+            "#},
+            js_str!(r#"[""]|[]|["a","b"]|["a"]|["a","b","c"]|[]|["a","1","b"]|["a,b"]|1|true"#),
+        ),
+        // @@split deopts when RegExp[Symbol.species] is customized.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const origSpecies = Object.getOwnPropertyDescriptor(RegExp, Symbol.species);
+                    let speciesHit = 0;
+                    Object.defineProperty(RegExp, Symbol.species, {
+                        get() {
+                            speciesHit++;
+                            return RegExp;
+                        },
+                        configurable: true,
+                    });
+                    const res = 'a,b'.split(/,/).join('-');
+                    Object.defineProperty(RegExp, Symbol.species, origSpecies);
+                    return `${res}:${speciesHit}`;
+                })()
+            "#},
+            js_str!("a-b:1"),
+        ),
+        // @@matchAll + RegExpStringIterator fast path: global, non-global, empty match advance,
+        // indices, original lastIndex preservation, Symbol.species deopt, and post-creation exec override.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (() => {
+                    const out = [];
+                    const re = /(\w+)@(\w+)\.com/dg;
+                    re.lastIndex = 0;
+                    const found = [...'a@b.com c@d.com'.matchAll(re)];
+                    out.push(found.length, found[0][1], found[1][2], found[1].indices[0].join(','), re.lastIndex);
+                    const empty = [...'ab'.matchAll(/(?:)/g)].map((m) => m.index);
+                    out.push(empty.join(','));
+                    const nonGlobal = [.../a/[Symbol.matchAll]('aaa')].map((m) => m.index);
+                    out.push(nonGlobal.join(','));
+                    // Mutating RegExp.prototype.exec after iterator creation must be observed on next().
+                    const it = 'aa'.matchAll(/a/g);
+                    const first = it.next().value[0];
+                    const origExec = RegExp.prototype.exec;
+                    let patched = 0;
+                    RegExp.prototype.exec = function(s) {
+                        patched++;
+                        return origExec.call(this, s);
+                    };
+                    const second = it.next().value[0];
+                    RegExp.prototype.exec = origExec;
+                    out.push(first, second, patched);
+                    return out.join('|');
+                })()
+            "#},
+            js_str!("2|a|d|8,15|0|0,1,2|0|a|a|1"),
         ),
     ]);
 }

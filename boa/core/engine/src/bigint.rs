@@ -1,7 +1,7 @@
 //! Boa's implementation of ECMAScript's bigint primitive type.
 
 use crate::{JsData, JsResult, JsString, builtins::Number, error::JsNativeError};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use num_bigint::Sign;
 use num_integer::Integer;
 use num_traits::{FromPrimitive, One, ToPrimitive, Zero, pow::Pow};
@@ -14,7 +14,6 @@ use std::{
 
 /// The raw bigint type.
 pub type RawBigInt = num_bigint::BigInt;
-
 #[cfg(feature = "deser")]
 use serde::{Deserialize, Serialize};
 
@@ -24,9 +23,9 @@ use serde::{Deserialize, Serialize};
     reason = "unsafe methods do not add invariants that need to be held"
 )]
 #[cfg_attr(feature = "deser", derive(Serialize, Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Trace, JsData)]
 // Safety: `JsBigInt` doesn't contain any traceable types.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub struct JsBigInt {
     inner: Rc<RawBigInt>,
 }

@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace, empty_trace};
+use boa_heap::{Trace, Visitor};
 use boa_macros::static_syms;
 use core::num::NonZeroUsize;
 
@@ -13,15 +13,14 @@ use core::num::NonZeroUsize;
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[allow(clippy::unsafe_derive_deserialize)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Finalize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sym {
     value: NonZeroUsize,
 }
 
-// SAFETY: `NonZeroUsize` is a constrained `usize`, and all primitive types don't need to be traced
-// by the garbage collector.
-unsafe impl Trace for Sym {
-    empty_trace!();
+impl Trace for Sym {
+    #[inline]
+    fn trace(&self, _visitor: &mut Visitor) {}
 }
 
 impl Sym {

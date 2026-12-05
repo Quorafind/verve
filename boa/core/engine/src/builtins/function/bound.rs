@@ -1,21 +1,23 @@
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
 use crate::{
     Context, JsExpect, JsObject, JsResult, JsValue,
+    heap::{HeapObj, HeapVal},
     object::{
         JsData,
         internal_methods::{
-            CallValue, InternalMethodCallContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
+            CallValue, InternalMethodCallContext, InternalObjectMethods,
+            ORDINARY_INTERNAL_METHODS_BASE,
         },
     },
 };
 
 /// Binds a `Function Object` when `bind` is called.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct BoundFunction {
-    target_function: JsObject,
-    this: JsValue,
-    args: Vec<JsValue>,
+    target_function: HeapObj,
+    this: HeapVal,
+    args: Vec<HeapVal>,
 }
 
 impl JsData for BoundFunction {
@@ -23,12 +25,12 @@ impl JsData for BoundFunction {
         static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
             __call__: bound_function_exotic_call,
             __construct__: bound_function_exotic_construct,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
             __call__: bound_function_exotic_call,
-            ..ORDINARY_INTERNAL_METHODS
+            ..ORDINARY_INTERNAL_METHODS_BASE
         };
 
         if self.target_function.is_constructor() {
@@ -65,34 +67,35 @@ impl BoundFunction {
         // 8. Set obj.[[BoundThis]] to boundThis.
         // 9. Set obj.[[BoundArguments]] to boundArgs.
         // 10. Return obj.
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             proto,
             Self {
-                target_function,
-                this,
-                args,
+                target_function: HeapObj::from_js_object(target_function),
+                this: HeapVal::from_js_value(this),
+                args: args.into_iter().map(HeapVal::from_js_value).collect(),
             },
+            &mut context.heap,
         )
         .upcast())
     }
 
-    /// Get a reference to the bound function's this.
+    /// Get the bound function's `this` value.
     #[must_use]
-    pub const fn this(&self) -> &JsValue {
-        &self.this
+    pub fn this(&self) -> JsValue {
+        self.this.to_js_value()
     }
 
-    /// Get a reference to the bound function's target function.
+    /// Get the bound function's target function.
     #[must_use]
-    pub const fn target_function(&self) -> &JsObject {
-        &self.target_function
+    pub fn target_function(&self) -> JsObject {
+        self.target_function.to_js_object()
     }
 
-    /// Get a reference to the bound function's args.
+    /// Get the bound function's args.
     #[must_use]
-    pub fn args(&self) -> &[JsValue] {
-        self.args.as_slice()
+    pub fn args(&self) -> Vec<JsValue> {
+        self.args.iter().map(HeapVal::to_js_value).collect()
     }
 }
 
@@ -124,7 +127,7 @@ fn bound_function_exotic_call(
     context
         .vm
         .stack
-        .calling_convention_set_this(argument_count, bound_this.clone());
+        .calling_convention_set_this(argument_count, bound_this);
 
     // 3. Let boundArgs be F.[[BoundArguments]].
     let bound_args = bound_function.args();
@@ -133,7 +136,7 @@ fn bound_function_exotic_call(
     context
         .vm
         .stack
-        .calling_convention_insert_arguments(argument_count, bound_args);
+        .calling_convention_insert_arguments(argument_count, &bound_args);
 
     // 5. Return ? Call(target, boundThis, args).
     Ok(target.__call__(bound_args.len() + argument_count))
@@ -171,7 +174,7 @@ fn bound_function_exotic_construct(
     context
         .vm
         .stack
-        .calling_convention_insert_arguments(argument_count, bound_args);
+        .calling_convention_insert_arguments(argument_count, &bound_args);
 
     // 5. If SameValue(F, newTarget) is true, set newTarget to target.
     let function_object: JsValue = function_object.clone().into();

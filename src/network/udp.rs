@@ -351,12 +351,8 @@ pub(crate) fn install(module: &JsObject, cx: &mut Context) -> JsResult<()> {
                 }
                 target.set(js_string!("type"), kind, false, cx)?;
                 hidden(target, js_string!("__udp"), true, cx)?;
-                hidden(
-                    target,
-                    js_string!("__udpCallbacks"),
-                    JsObject::with_null_proto(),
-                    cx,
-                )?;
+                let callbacks = JsObject::with_null_proto_in(cx.heap_mut());
+                hidden(target, js_string!("__udpCallbacks"), callbacks, cx)?;
                 if let Some(cb) = args.iter().rev().find(|v| v.is_callable()) {
                     invoke(
                         &target.clone().into(),

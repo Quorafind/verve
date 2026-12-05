@@ -2,7 +2,9 @@
 //! `checkValidity()`, `reportValidity()` and `setCustomValidity()` on the form controls, and
 //! the checks of a whole form, over [`crate::controls::validation`].
 
-use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, js_string};
+use boa_engine::heap::HeapVal;
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
+use boa_heap::Trace;
 use verve::native::{self, arg_text, js_text, type_error};
 
 use super::node::{read_dom, with_dom};
@@ -23,9 +25,9 @@ const CONTROLS: &[&str] = &[
 ];
 
 /// A `ValidityState`: the states of its control, read each time they are asked for.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 struct States {
-    control: JsValue,
+    control: HeapVal,
 }
 
 pub fn install(context: &mut Context) -> JsResult<()> {
@@ -112,7 +114,7 @@ const STATE_ACCESSORS: &[Accessor] = &[
 fn state(this: &JsValue, context: &mut Context, name: &str) -> JsResult<JsValue> {
     let control = this
         .as_object()
-        .and_then(|o| o.downcast_ref::<States>().map(|s| s.control.clone()))
+        .and_then(|o| o.downcast_ref::<States>().map(|s| s.control.to_js_value()))
         .ok_or_else(|| type_error("Illegal invocation"))?;
     let id = node_of(&control)?;
     Ok(validity_of(context, id).get(name).unwrap_or(false).into())
@@ -154,9 +156,9 @@ const CONTROL_ACCESSORS: &[Accessor] = &[
             node_of(this)?;
             let prototype = class_prototype(cx, "ValidityState");
             let states = States {
-                control: this.clone(),
+                control: HeapVal::from_js_value(this.clone()),
             };
-            Ok(JsObject::from_proto_and_data(prototype, states).into())
+            Ok(JsObject::from_proto_and_data_in(prototype, states, cx.heap_mut()).into())
         }),
         None,
     ),

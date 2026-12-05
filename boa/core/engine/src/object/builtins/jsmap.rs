@@ -12,7 +12,6 @@ use crate::{
     value::TryFromJs,
 };
 
-use boa_gc::{Finalize, Trace};
 use std::ops::Deref;
 
 /// `JsMap` provides a wrapper for Boa's implementation of the ECMAScript `Map` object.
@@ -74,7 +73,7 @@ use std::ops::Deref;
 /// # Ok(())
 /// }
 /// ```
-#[derive(Debug, Clone, Trace, Finalize)]
+#[derive(Debug, Clone)]
 pub struct JsMap {
     inner: JsObject,
 }
@@ -197,10 +196,11 @@ impl JsMap {
         let prototype = context.intrinsics().constructors().map().prototype();
 
         // Create a default map object with [[MapData]] as a new empty list
-        JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             <OrderedMap<JsValue>>::new(),
+            &mut context.heap,
         )
         .upcast()
     }

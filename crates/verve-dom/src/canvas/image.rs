@@ -307,6 +307,10 @@ pub struct ImageStore {
     /// `load` (for [`Status::Loaded`]) and `error` (for [`Status::Broken`]) events owed to
     /// elements, queued by `img::flush_events`.
     pub events: Vec<(NodeId, Status)>,
+    /// The objects of elements whose image is loading, kept until their event has fired: an
+    /// `<img>` that only its loader knows of (`new Image()` given a `src` and an `onload`)
+    /// must not be collected, with its listeners, before it hears how the load went.
+    pub kept: HashMap<NodeId, boa_engine::JsObject>,
 }
 
 impl ImageStore {

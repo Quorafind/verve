@@ -1,57 +1,38 @@
 //! Boa's implementation of ECMAScript's `FinalizationRegistry` object.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     slice,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use boa_gc::{Ephemeron, Finalize, Gc, Trace, WeakGc};
+use boa_heap::Trace;
 
 use crate::{
     Context, JsArgs, JsData, JsObject, JsResult, JsSymbol, JsValue, JsVariant,
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
-    job::{Job, JobCallback, NativeAsyncJob},
+    heap::{FinalizationToken, HeapVal, HeapWeakObj},
+    job::{Job, JobCallback, NativeAsyncJob, StoredJobCallback},
     js_error, js_string,
-    object::{
-        ErasedVTableObject, JsFunction, VTableObject,
-        internal_methods::get_prototype_from_constructor,
-    },
+    object::{JsFunction, WeakJsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
 };
 
 use super::{BuiltInConstructor, BuiltInObject, IntrinsicObject, builder::BuiltInBuilder};
-
 #[cfg(test)]
 mod tests;
 
-/// On GG collection, sends a message to a [`FinalizationRegistry`] indicating that it needs to
-/// be collected.
+/// A cell tracked by a [`FinalizationRegistry`].
 #[derive(Trace)]
-struct CleanupSignaler(#[unsafe_ignore_trace] Cell<Option<async_channel::WeakSender<()>>>);
-
-impl Finalize for CleanupSignaler {
-    fn finalize(&self) {
-        if let Some(sender) = self.0.take()
-            && let Some(sender) = sender.upgrade()
-        {
-            // We don't need to handle errors:
-            // - If the channel is full, the `FinalizationRegistry` has already
-            //   been enqueued for cleanup.
-            // - If the channel is closed, the `FinalizationRegistry` was
-            //   GC'd, so we don't need to worry about cleanups.
-            let _ = sender.try_send(());
-        }
-    }
-}
-
-///  A cell tracked by a [`FinalizationRegistry`].
-#[derive(Trace, Finalize)]
 pub(crate) struct RegistryCell {
-    target: Ephemeron<ErasedVTableObject, CleanupSignaler>,
-    held_value: JsValue,
-    unregister_token: Option<WeakGc<ErasedVTableObject>>,
+    target: HeapWeakObj,
+    held_value: HeapVal,
+    unregister_token: Option<HeapWeakObj>,
 }
 
 /// Boa's implementation of ECMAScript's [`FinalizationRegistry`] builtin object.
@@ -60,12 +41,15 @@ pub(crate) struct RegistryCell {
 /// when a value registered with the registry has been reclaimed (garbage-collected).
 ///
 /// [`FinalizationRegistry`]: https://tc39.es/ecma262/#sec-finalization-registry-objects
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(crate) struct FinalizationRegistry {
+    registry_id: u64,
     realm: Realm,
-    callback: JobCallback,
-    #[unsafe_ignore_trace]
-    cleanup_notifier: async_channel::Sender<()>,
+    callback: StoredJobCallback,
+    #[boa_heap(ignore)]
+    _cleanup_notifier: async_channel::Sender<()>,
+    #[boa_heap(ignore)]
+    cleanup_dirty: Arc<AtomicBool>,
     cells: Vec<RegistryCell>,
 }
 
@@ -74,8 +58,8 @@ impl IntrinsicObject for FinalizationRegistry {
         Self::STANDARD_CONSTRUCTOR(intrinsics.constructors()).constructor()
     }
 
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .property(
                 JsSymbol::to_string_tag(),
                 js_string!("FinalizationRegistry"),
@@ -141,28 +125,42 @@ impl BuiltInConstructor for FinalizationRegistry {
         let realm = context.vm.frame().realm.clone();
 
         // 6. Set finalizationRegistry.[[CleanupCallback]] to HostMakeJobCallback(cleanupCallback).
-        let callback = context.host_hooks().make_job_callback(callback, context);
+        let callback = StoredJobCallback::from_job_callback(
+            context.host_hooks().make_job_callback(callback, context),
+        );
 
         // 7. Set finalizationRegistry.[[Cells]] to a new empty List.
         let cells = Vec::new();
 
         let (sender, receiver) = async_channel::bounded(1);
+        let cleanup_dirty = Arc::new(AtomicBool::new(false));
+        let weak_notifier = sender.downgrade();
+        let registry_id = context.next_finalization_registry_id();
 
-        let registry = JsObject::new_unique(
+        let registry = JsObject::new_unique_in(
             prototype,
             FinalizationRegistry {
+                registry_id,
                 realm,
                 callback,
                 cells,
-                cleanup_notifier: sender,
+                _cleanup_notifier: sender,
+                cleanup_dirty: Arc::clone(&cleanup_dirty),
             },
+            &mut context.heap,
         );
 
-        let weak_registry = WeakGc::new(registry.inner());
+        let weak_registry = registry.downgrade();
+        context.register_finalization_registry(
+            registry_id,
+            weak_registry.clone(),
+            cleanup_dirty,
+            weak_notifier,
+        );
 
         {
             async fn inner_cleanup(
-                weak_registry: WeakGc<VTableObject<FinalizationRegistry>>,
+                weak_registry: WeakJsObject<FinalizationRegistry>,
                 receiver: async_channel::Receiver<()>,
                 context: &RefCell<&mut Context>,
             ) -> JsResult<JsValue> {
@@ -170,7 +168,7 @@ impl BuiltInConstructor for FinalizationRegistry {
                     return Ok(JsValue::undefined());
                 };
 
-                let Some(registry) = weak_registry.upgrade().map(JsObject::from_inner) else {
+                let Some(registry) = weak_registry.upgrade() else {
                     return Ok(JsValue::undefined());
                 };
 
@@ -199,7 +197,7 @@ impl FinalizationRegistry {
     /// [`FinalizationRegistry.prototype.register ( target, heldValue [ , unregisterToken ] )`][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/sec-finalization-registry.prototype.register
-    fn register(this: &JsValue, args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
+    fn register(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let finalizationRegistry be the this value.
         // 2. Perform ? RequireInternalSlot(finalizationRegistry, [[Cells]]).
         let this = this.as_object();
@@ -251,7 +249,7 @@ impl FinalizationRegistry {
         //
         // TODO: support Symbols
         let unregister_token = match unregister_token.variant() {
-            JsVariant::Object(obj) => Some(WeakGc::new(obj.inner())),
+            JsVariant::Object(obj) => Some(HeapWeakObj::from_js_object(&obj)),
             // b. Set unregisterToken to empty.
             JsVariant::Undefined => None,
             // a. If unregisterToken is not undefined, throw a TypeError exception.
@@ -265,18 +263,18 @@ impl FinalizationRegistry {
 
         // 6. Let cell be the Record { [[WeakRefTarget]]: target, [[HeldValue]]: heldValue, [[UnregisterToken]]: unregisterToken }.
         let cell = RegistryCell {
-            target: Ephemeron::new(
-                target_obj.inner(),
-                CleanupSignaler(Cell::new(Some(
-                    registry.cleanup_notifier.clone().downgrade(),
-                ))),
-            ),
-            held_value: held_value.clone(),
+            target: HeapWeakObj::from_js_object(&target_obj),
+            held_value: HeapVal::from_js_value(held_value.clone()),
             unregister_token,
         };
 
+        let registry_id = registry.registry_id;
         // 7. Append cell to finalizationRegistry.[[Cells]].
         registry.cells.push(cell);
+        drop(registry);
+        context
+            .heap
+            .register_finalization(target_obj.cell_ptr(), FinalizationToken(registry_id));
 
         // 8. Return undefined.
         Ok(JsValue::undefined())
@@ -308,16 +306,12 @@ impl FinalizationRegistry {
         // 3. Return false.
         //
         // TODO: support Symbols
-        let unregister_token = args.get_or_undefined(0).as_object();
-        let unregister_token = unregister_token
-            .as_ref()
-            .map(JsObject::inner)
-            .ok_or_else(|| {
-                js_error!(
-                    TypeError: "FinalizationRegistry.prototype.unregister: \
-                                `unregisterToken` must be an Object or a Symbol.",
-                )
-            })?;
+        let unregister_token = args.get_or_undefined(0).as_object().ok_or_else(|| {
+            js_error!(
+                TypeError: "FinalizationRegistry.prototype.unregister: \
+                            `unregisterToken` must be an Object or a Symbol.",
+            )
+        })?;
 
         // 4. Let removed be false.
         let mut removed = false;
@@ -328,15 +322,10 @@ impl FinalizationRegistry {
 
             // a. If cell.[[UnregisterToken]] is not empty and SameValue(cell.[[UnregisterToken]], unregisterToken) is true, then
             if let Some(tok) = cell.unregister_token.as_ref()
-                && let Some(tok) = tok.upgrade()
-                && Gc::ptr_eq(&tok, unregister_token)
+                && tok.points_to_js_object(&unregister_token)
             {
                 // i. Remove cell from finalizationRegistry.[[Cells]].
-                let cell = registry.cells.swap_remove(i);
-                let _key = cell.target.key();
-                // TODO: it might be better to add a special ref for the value that
-                // also preserves the original key instead.
-                cell.target.value().and_then(|v| v.0.take());
+                drop(registry.cells.swap_remove(i));
 
                 // ii. Set removed to true.
                 removed = true;
@@ -363,6 +352,10 @@ impl FinalizationRegistry {
         obj: &JsObject<FinalizationRegistry>,
         context: &mut Context,
     ) -> JsResult<()> {
+        obj.borrow()
+            .data()
+            .cleanup_dirty
+            .store(false, Ordering::Release);
         // 1. Assert: finalizationRegistry has [[Cells]] and [[CleanupCallback]] internal slots.
         // let obj = obj.borrow_mut();
         // let registry = obj.data_mut();
@@ -370,8 +363,12 @@ impl FinalizationRegistry {
         // 2. Let callback be finalizationRegistry.[[CleanupCallback]].
         let callback = std::mem::replace(
             &mut obj.borrow_mut().data_mut().callback,
-            JobCallback::new(context.intrinsics().objects().throw_type_error(), ()),
-        );
+            StoredJobCallback::from_job_callback(JobCallback::new(
+                context.intrinsics().objects().throw_type_error(),
+                (),
+            )),
+        )
+        .into_job_callback();
 
         let mut i = 0;
         let result = loop {
@@ -379,17 +376,18 @@ impl FinalizationRegistry {
                 break Ok(());
             }
             // 3. While finalizationRegistry.[[Cells]] contains a Record cell such that cell.[[WeakRefTarget]] is empty, an implementation may perform the following steps:
-            if obj.borrow().data().cells[i].target.has_value() {
+            if obj.borrow().data().cells[i].target.is_alive() {
                 i += 1;
             } else {
                 // a. Choose any such cell.
                 // b. Remove cell from finalizationRegistry.[[Cells]].
                 let cell = obj.borrow_mut().data_mut().cells.swap_remove(i);
                 // c. Perform ? HostCallJobCallback(callback, undefined, « cell.[[HeldValue]] »).
+                let held_value = cell.held_value.to_js_value();
                 let result = context.host_hooks().call_job_callback(
                     &callback,
                     &JsValue::undefined(),
-                    slice::from_ref(&cell.held_value),
+                    slice::from_ref(&held_value),
                     context,
                 );
 
@@ -399,7 +397,7 @@ impl FinalizationRegistry {
             }
         };
 
-        obj.borrow_mut().data_mut().callback = callback;
+        obj.borrow_mut().data_mut().callback = StoredJobCallback::from_job_callback(callback);
 
         // 4. Return unused.
         result

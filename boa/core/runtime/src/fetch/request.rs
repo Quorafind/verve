@@ -5,30 +5,40 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/Request
 use super::HttpRequest;
 use super::headers::JsHeaders;
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::value::{Convert, TryFromJs};
-use boa_engine::{
-    Finalize, JsData, JsObject, JsResult, JsString, JsValue, Trace, boa_class, js_error,
-};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsString, JsValue, boa_class, js_error};
+use boa_heap::Trace;
 use either::Either;
 use std::mem;
+
+fn opt_heap_val_from_js(value: &JsValue, context: &mut Context) -> JsResult<Option<HeapVal>> {
+    Ok(Option::<JsValue>::try_from_js(value, context)?.map(HeapVal::from_js_value))
+}
+
+fn opt_heap_obj_from_js(value: &JsValue, context: &mut Context) -> JsResult<Option<HeapObj>> {
+    Ok(Option::<JsObject>::try_from_js(value, context)?.map(HeapObj::from_js_object))
+}
 
 /// A [RequestInit][mdn] object. This is a JavaScript object (not a
 /// class) that can be used as options for creating a [`JsRequest`].
 ///
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/RequestInit
 // TODO: This class does not contain all fields that are defined in the spec.
-#[derive(Debug, Clone, TryFromJs, Trace, Finalize)]
+#[derive(Debug, Clone, TryFromJs, Trace)]
 pub struct RequestInit {
-    body: Option<JsValue>,
+    #[boa(from_js_with = "opt_heap_val_from_js")]
+    body: Option<HeapVal>,
     headers: Option<JsHeaders>,
     method: Option<Convert<JsString>>,
-    signal: Option<JsObject>,
+    #[boa(from_js_with = "opt_heap_obj_from_js")]
+    signal: Option<HeapObj>,
 }
 
 impl RequestInit {
     /// Takes the abort signal from the options, if present.
     pub fn take_signal(&mut self) -> Option<JsObject> {
-        self.signal.take()
+        self.signal.take().map(HeapObj::into_js_object)
     }
 
     /// Create an [`http::request::Builder`] object and return both the
@@ -110,11 +120,11 @@ impl RequestInit {
 /// The `Request` interface of the [Fetch API][mdn] represents a resource request.
 ///
 /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API
-#[derive(Clone, Debug, JsData, Trace, Finalize)]
+#[derive(Clone, Debug, JsData, Trace)]
 pub struct JsRequest {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     inner: HttpRequest<Vec<u8>>,
-    signal: Option<JsObject>,
+    signal: Option<HeapObj>,
 }
 
 impl JsRequest {
@@ -126,7 +136,7 @@ impl JsRequest {
     /// Split this request into its HTTP request and abort signal.
     fn into_parts(mut self) -> (HttpRequest<Vec<u8>>, Option<JsObject>) {
         let request = mem::replace(&mut self.inner, HttpRequest::new(Vec::new()));
-        let signal = self.signal.take();
+        let signal = self.signal.take().map(HeapObj::into_js_object);
         (request, signal)
     }
 
@@ -137,7 +147,7 @@ impl JsRequest {
 
     /// Get the abort signal associated with this request, if any.
     pub(crate) fn signal(&self) -> Option<JsObject> {
-        self.signal.clone()
+        self.signal.as_ref().map(HeapObj::to_js_object)
     }
 
     /// Get the URI of the request.
@@ -171,13 +181,16 @@ impl JsRequest {
         };
 
         if let Some(mut options) = options {
-            let signal = options.take_signal().or(signal);
+            let signal = options
+                .take_signal()
+                .or(signal)
+                .map(HeapObj::from_js_object);
             let inner = options.into_request_builder(Some(request))?;
             Ok(Self { inner, signal })
         } else {
             Ok(Self {
                 inner: request,
-                signal,
+                signal: signal.map(HeapObj::from_js_object),
             })
         }
     }
@@ -191,7 +204,6 @@ impl From<HttpRequest<Vec<u8>>> for JsRequest {
         }
     }
 }
-
 #[boa_class(rename = "Request")]
 #[boa(rename_all = "camelCase")]
 impl JsRequest {

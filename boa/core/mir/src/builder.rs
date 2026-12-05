@@ -1,0 +1,127 @@
+//! Ergonomic SSA graph builder for constructing [`Func`] instances.
+
+use crate::index::{AllocId, BlockId, FsId, IndexVec, InstId, ValueId};
+use crate::ir::{
+    Block, Def, DeoptReason, FrameState, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData,
+    VirtualObject,
+};
+
+/// Stateful builder for constructing block-parameter SSA [`Func`] graphs.
+#[derive(Debug)]
+pub struct FuncBuilder(Func, BlockId);
+impl Default for FuncBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl FuncBuilder {
+    /// Creates a new builder with entry block `bb0` selected as the insertion point.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut b = Self(
+            Func {
+                blocks: IndexVec::new(),
+                insts: IndexVec::new(),
+                values: IndexVec::new(),
+                frame_states: IndexVec::new(),
+                allocations: IndexVec::new(),
+                entry: BlockId::new(0),
+                osr_entry: None,
+            },
+            BlockId::new(0),
+        );
+        b.create_block();
+        b
+    }
+    /// Returns the entry [`BlockId`].
+    #[must_use]
+    pub const fn entry_block(&self) -> BlockId {
+        self.0.entry
+    }
+    /// Allocates a new basic block without changing the current insertion point.
+    pub fn create_block(&mut self) -> BlockId {
+        self.0.blocks.push(Block {
+            params: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::Deopt {
+                fs: FsId::new(u32::MAX),
+                reason: DeoptReason::Unreached,
+            },
+        })
+    }
+    /// Switches the insertion point to `block`.
+    pub fn switch_to_block(&mut self, block: BlockId) {
+        self.1 = block;
+    }
+    /// Marks `block` as the OSR entry for the loop header at `bytecode_offset`.
+    pub fn set_osr_entry(&mut self, block: BlockId, bytecode_offset: u32) {
+        self.0.osr_entry = Some((block, bytecode_offset));
+    }
+    /// Appends a new SSA block parameter to `block` and returns its [`ValueId`].
+    ///
+    /// # Panics
+    /// Panics if `block` exceeds `u16::MAX` parameters.
+    pub fn add_block_param(&mut self, block: BlockId, repr: Repr, ty: TypeSet) -> ValueId {
+        let idx = u16::try_from(self.0.blocks[block].params.len()).expect("param overflow");
+        let val = self.0.values.push(ValueData {
+            repr,
+            ty,
+            def: Def::Param(block, idx),
+        });
+        self.0.blocks[block].params.push(val);
+        val
+    }
+    /// Registers a [`FrameState`] and returns its [`FsId`].
+    pub fn create_frame_state(&mut self, state: FrameState) -> FsId {
+        self.0.frame_states.push(state)
+    }
+    /// Registers a [`VirtualObject`] description and returns its [`AllocId`].
+    pub fn create_virtual_object(&mut self, obj: VirtualObject) -> AllocId {
+        self.0.allocations.push(obj)
+    }
+    /// Emits `op` into the current block, creating a result [`ValueData`] when `op` returns one.
+    pub fn emit(&mut self, op: Op, fs: Option<FsId>) -> (InstId, Option<ValueId>) {
+        let (sig, ty) = (op.expected_signature(), op.default_type());
+        let id = self.0.insts.push(Inst {
+            op,
+            result: None,
+            fs,
+        });
+        let res = sig.result.map(|repr| {
+            let v = self.0.values.push(ValueData {
+                repr,
+                ty,
+                def: Def::Inst(id),
+            });
+            self.0.insts[id].result = Some(v);
+            v
+        });
+        self.0.blocks[self.1].insts.push(id);
+        (id, res)
+    }
+    /// Emits a value-producing `op` and returns its [`ValueId`].
+    ///
+    /// # Panics
+    /// Panics if `op` produces no result.
+    pub fn emit_val(&mut self, op: Op, fs: Option<FsId>) -> ValueId {
+        self.emit(op, fs).1.expect("op has no result")
+    }
+    /// Emits a void `op` (guard or store) and returns its [`InstId`].
+    ///
+    /// # Panics
+    /// Panics if `op` produces a result value.
+    pub fn emit_void(&mut self, op: Op, fs: Option<FsId>) -> InstId {
+        let (id, val) = self.emit(op, fs);
+        assert!(val.is_none(), "op produces a result");
+        id
+    }
+    /// Sets the [`Terminator`] of the current block.
+    pub fn terminate(&mut self, term: Terminator) {
+        self.0.blocks[self.1].term = term;
+    }
+    /// Consumes the builder and returns the constructed [`Func`].
+    #[must_use]
+    pub fn finish(self) -> Func {
+        self.0
+    }
+}

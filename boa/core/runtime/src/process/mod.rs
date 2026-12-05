@@ -6,7 +6,6 @@
 //!  - [Node.js documentation][node]  
 //!  
 //! [node]: https://nodejs.org/api/process.html  
-
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -14,7 +13,7 @@ use boa_engine::{
     Context, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue, js_error, js_string,
     native_function::NativeFunction, object::ObjectInitializer, property::Attribute,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use std::rc::Rc;
 
 /// A trait that can be used to forward process provider to an implementation.  
@@ -33,7 +32,7 @@ pub trait ProcessProvider: Trace {
 ///  
 /// Implements the [`ProcessProvider`] trait. Outputs the process properties'
 /// values on the basis of std.  
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Copy, Clone, Trace)]
 pub struct StdProcessProvider;
 
 impl ProcessProvider for StdProcessProvider {
@@ -50,7 +49,7 @@ impl ProcessProvider for StdProcessProvider {
 }
 
 /// Boa's implementation of Node.js' `process` object.  
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Copy, Clone, Trace, JsData)]
 pub struct Process;
 
 impl Process {
@@ -82,7 +81,8 @@ impl Process {
 
         let provider = Rc::new(provider);
 
-        let env = JsObject::default(context.intrinsics());
+        let proto = context.intrinsics().constructors().object().prototype();
+        let env = JsObject::with_object_proto_in(proto, context.heap_mut());
         for (key, value) in provider.env() {
             env.set(key, JsValue::from(value), false, context)?;
         }

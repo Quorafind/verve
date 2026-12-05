@@ -21,15 +21,10 @@ impl CreateForInIterator {
         let object = object.to_object(context)?;
         let iterator = ForInIterator::create_for_in_iterator(object, context);
 
-        context
-            .vm
-            .frame_mut()
-            .iterators
-            .push(IteratorRecord::with_stepper(
-                iterator,
-                JsValue::undefined(),
-                Stepper::ForIn,
-            ));
+        context.vm.frame_mut().iterators.push(
+            IteratorRecord::with_stepper(iterator, JsValue::undefined(), Stepper::ForIn)
+                .into_stored(),
+        );
 
         Ok(())
     }

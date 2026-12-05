@@ -17,9 +17,9 @@ use crate::{
     object::JsObject,
     realm::Realm,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 
-use super::IteratorRecord;
+use super::StoredIteratorRecord;
 
 /// The internal representation of a `WrapForValidIterator` object.
 ///
@@ -27,15 +27,15 @@ use super::IteratorRecord;
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-wrapforvaliditeratorprototype-object
-#[derive(Debug, Finalize, Trace, JsData)]
+#[derive(Debug, Trace, JsData)]
 pub(crate) struct WrapForValidIterator {
     /// `[[Iterated]]` — the iterator record this wrapper delegates to.
-    pub(crate) iterated: IteratorRecord,
+    pub(crate) iterated: StoredIteratorRecord,
 }
 
 impl IntrinsicObject for WrapForValidIterator {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::with_intrinsic::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::with_intrinsic::<Self>(realm, heap)
             .prototype(realm.intrinsics().constructors().iterator().prototype())
             .static_method(Self::next, js_string!("next"), 0)
             .static_method(Self::r#return, js_string!("return"), 0)
@@ -68,15 +68,15 @@ impl WrapForValidIterator {
             JsNativeError::typ().with_message("WrapForValidIterator method called on non-object")
         })?;
 
-        let wrapper = object.downcast_mut::<Self>().ok_or_else(|| {
+        let wrapper = object.downcast_ref::<Self>().ok_or_else(|| {
             JsNativeError::typ()
                 .with_message("WrapForValidIterator method called on incompatible object")
         })?;
 
         // 3. Let iteratorRecord be O.[[Iterated]].
         // 4. Return ? Call(iteratorRecord.[[NextMethod]], iteratorRecord.[[Iterator]]).
-        let next_method = wrapper.iterated.next_method().clone();
-        let iterator = wrapper.iterated.iterator().clone();
+        let next_method = wrapper.iterated.next_method();
+        let iterator = wrapper.iterated.iterator();
         drop(wrapper);
 
         next_method.call(&iterator.into(), &[], context)
@@ -99,13 +99,13 @@ impl WrapForValidIterator {
             JsNativeError::typ().with_message("WrapForValidIterator method called on non-object")
         })?;
 
-        let wrapper = object.downcast_mut::<Self>().ok_or_else(|| {
+        let wrapper = object.downcast_ref::<Self>().ok_or_else(|| {
             JsNativeError::typ()
                 .with_message("WrapForValidIterator method called on incompatible object")
         })?;
 
         // 3. Let iterator be O.[[Iterated]].[[Iterator]].
-        let iterator = wrapper.iterated.iterator().clone();
+        let iterator = wrapper.iterated.iterator();
         drop(wrapper);
 
         // 4. Assert: iterator is an Object.

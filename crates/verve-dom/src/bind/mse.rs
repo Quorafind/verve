@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{Context, JsObject, JsResult, JsSymbol, JsValue, js_string};
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use verve::native::{
     self, arg, arg_text, closure, function, get, illegal_constructor, js_text, type_error,
 };
@@ -125,7 +125,8 @@ fn require_sbl(this: &JsValue) -> JsResult<(u32, bool)> {
 fn make_sbl(context: &mut Context, source_id: u32, active: bool) -> JsResult<JsObject> {
     let prototype = crate::state::class_prototype(context, "SourceBufferList");
     let flag = if active { SBL_ACTIVE_BIT } else { 0 };
-    let object = verve::dom_events::host_target(prototype, SBL_TAG | flag | u64::from(source_id));
+    let id = SBL_TAG | flag | u64::from(source_id);
+    let object = verve::dom_events::host_target_in(prototype, id, context.heap_mut());
     native::hidden(&object, js_string!("__sbl_len"), 0, context)?;
     Ok(object)
 }
@@ -165,7 +166,8 @@ fn construct_media_source(
 ) -> JsResult<JsValue> {
     let prototype = prototype_of_target(new_target, context)?;
     let id = shared(context).borrow_mut().mse.alloc_id();
-    let object = verve::dom_events::host_target(prototype, MS_TAG | u64::from(id));
+    let object =
+        verve::dom_events::host_target_in(prototype, MS_TAG | u64::from(id), context.heap_mut());
     let sbl = make_sbl(context, id, false)?;
     let active_sbl = make_sbl(context, id, true)?;
     shared(context).borrow_mut().mse.sources.insert(
@@ -344,7 +346,8 @@ fn ms_add_source_buffer(this: &JsValue, args: &[JsValue], cx: &mut Context) -> J
         let state = shared(cx);
         let mut state = state.borrow_mut();
         let buffer_id = state.mse.alloc_id();
-        let sb_obj = verve::dom_events::host_target(prototype, SB_TAG | u64::from(buffer_id));
+        let host = SB_TAG | u64::from(buffer_id);
+        let sb_obj = verve::dom_events::host_target_in(prototype, host, cx.heap_mut());
         state.mse.buffers.insert(
             buffer_id,
             SourceBufferRecord {
@@ -1012,9 +1015,9 @@ fn sbl_iterator(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsV
 
 // ─── URL.createObjectURL / revokeObjectURL 包装 ──────────────────────────────────────────────
 
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 struct UrlCaptures {
-    original: JsObject,
+    original: boa_engine::heap::HeapObj,
 }
 
 fn install_url_wrapper(context: &mut Context) -> JsResult<()> {
@@ -1032,7 +1035,7 @@ fn install_url_wrapper(context: &mut Context) -> JsResult<()> {
             1,
             wrapped_create_object_url,
             UrlCaptures {
-                original: orig_create,
+                original: orig_create.into(),
             },
         );
         url_obj.define_property_or_throw(
@@ -1055,7 +1058,7 @@ fn install_url_wrapper(context: &mut Context) -> JsResult<()> {
             1,
             wrapped_revoke_object_url,
             UrlCaptures {
-                original: orig_revoke,
+                original: orig_revoke.into(),
             },
         );
         url_obj.define_property_or_throw(
@@ -1087,7 +1090,7 @@ fn wrapped_create_object_url(
             .create_object_url(&origin, source_id, obj);
         return Ok(js_text(&url));
     }
-    captures.original.call(this, args, context)
+    captures.original.to_js_object().call(this, args, context)
 }
 
 fn wrapped_revoke_object_url(
@@ -1098,7 +1101,7 @@ fn wrapped_revoke_object_url(
 ) -> JsResult<JsValue> {
     let url = arg_text(args, 0, context)?;
     shared(context).borrow_mut().mse.revoke_object_url(&url);
-    captures.original.call(this, args, context)
+    captures.original.to_js_object().call(this, args, context)
 }
 
 fn current_origin(context: &mut Context) -> String {

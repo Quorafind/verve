@@ -10,8 +10,9 @@
 use std::sync::OnceLock;
 
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, object::builtins::JsDate,
+    Context, JsData, JsObject, JsResult, JsValue, heap::HeapObj, object::builtins::JsDate,
 };
+use boa_heap::Trace;
 
 use super::{
     Accessors, Methods, bound, data_of, joined, option_bool, option_number, option_str, options_of,
@@ -468,7 +469,6 @@ fn offset_at(zone: &Zone, t: f64, context: &mut Context) -> JsResult<(i32, bool)
 }
 
 // ─── Options ────────────────────────────────────────────────────────────────────────────────
-
 #[derive(Clone, Debug, Default)]
 struct Fields {
     weekday: Option<String>,
@@ -483,7 +483,6 @@ struct Fields {
     fractional: Option<usize>,
     zone_name: Option<String>,
 }
-
 #[derive(Clone, Debug)]
 pub(crate) struct DateOptions {
     locale: String,
@@ -494,10 +493,9 @@ pub(crate) struct DateOptions {
     date_style: Option<String>,
     time_style: Option<String>,
 }
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct DateFormatData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     options: DateOptions,
 }
 
@@ -934,19 +932,23 @@ pub(crate) fn make(
         Defaults::Date,
         context,
     )?;
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype.clone(),
         DateFormatData { options },
+        context.heap_mut(),
     ))
 }
 
 fn date_format(
     _: &JsValue,
     args: &[JsValue],
-    format: &JsObject,
+    format: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let data: DateFormatData = data_of(&format.clone().into(), "DateTimeFormat.prototype.format")?;
+    let data: DateFormatData = data_of(
+        &format.to_js_object().into(),
+        "DateTimeFormat.prototype.format",
+    )?;
     let t = time_of(&arg(args, 0), context)?;
     Ok(js_text(&joined(&format_parts(&data.options, t, context)?)))
 }
@@ -1080,7 +1082,6 @@ pub(crate) fn to_locale(
     let options = date_options(&arg(args, 0), &arg(args, 1), defaults, defaults, context)?;
     Ok(js_text(&joined(&format_parts(&options, t, context)?)))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

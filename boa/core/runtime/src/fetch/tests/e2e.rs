@@ -1,7 +1,8 @@
 use crate::fetch::request::JsRequest;
 use crate::fetch::response::JsResponse;
 use crate::test::{TestAction, run_test_actions};
-use boa_engine::{Context, Finalize, JsData, JsError, JsResult, JsString, Trace, js_error, js_str};
+use boa_engine::{Context, JsData, JsError, JsResult, JsString, js_error, js_str};
+use boa_heap::Trace;
 use http::Response;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -9,7 +10,7 @@ use std::rc::Rc;
 use url::Url;
 
 /// This is a special end-to-end fetcher that processes requests.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[derive(Debug, Clone, Trace, JsData)]
 struct E2eFetcher;
 
 impl E2eFetcher {
@@ -65,7 +66,6 @@ fn await_response(ctx: &mut Context) {
     let response = ctx.global_object().get(js_str!("response"), ctx).unwrap();
     response.as_promise().unwrap().await_blocking(ctx).unwrap();
 }
-
 #[test]
 fn custom_header() {
     run_test_actions([

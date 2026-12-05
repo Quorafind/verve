@@ -125,6 +125,12 @@ impl Tree {
                 out.push(TAG_ARRAY_BUFFER);
                 write_bytes(out, bytes)?;
             }
+            Self::SharedArrayBuffer(_) | Self::SharedView { .. } => {
+                return Err(CloneBytesError::UnknownTag {
+                    tag: 0xff,
+                    at: out.len(),
+                });
+            }
             Self::View { kind, bytes } => {
                 out.push(TAG_VIEW);
                 out.push(kind.number());

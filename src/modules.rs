@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use boa_engine::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, Module, Source,
-    js_string, object::builtins::JsArray, script::Script,
+    heap::HeapVal, js_string, object::builtins::JsArray, script::Script,
 };
 
 use crate::fs::sys;
@@ -190,6 +190,7 @@ const RESOLVE_EXTS: &[&str] = &[
     "js",
     "json",
     "cjs",
+    "node",
     #[cfg(feature = "typescript")]
     "ts",
     #[cfg(feature = "typescript")]
@@ -200,6 +201,7 @@ const INDEX_FILES: &[&str] = &[
     "index.js",
     "index.json",
     "index.cjs",
+    "index.node",
     #[cfg(feature = "typescript")]
     "index.ts",
     #[cfg(feature = "typescript")]
@@ -378,13 +380,15 @@ pub(crate) fn load_file(
         return get(&cached, "exports", context);
     }
     if path.extension().is_some_and(|ext| ext == "node") {
-        // What Node says under `--no-addons`: there is no native code to load
-        // here, and a package that falls back from its addon checks this code.
-        return Err(crate::native::coded_error(
-            context,
-            "Cannot load native addon because loading addons is disabled.",
-            "ERR_DLOPEN_DISABLED",
-        ));
+        let module = module_object(context, path, parent)?;
+        let exports = module
+            .get(js_string!("exports"), context)?
+            .as_object()
+            .unwrap_or_else(|| object(context));
+        crate::addon::load_addon(context, path, &module, &exports, 0)?;
+        module.set(js_string!("loaded"), true, false, context)?;
+        cache(context).set(key, module.clone(), false, context)?;
+        return module.get(js_string!("exports"), context);
     }
     crate::permission::read(context, path)?;
     let view = View::of(context);
@@ -459,7 +463,7 @@ pub(crate) fn format(path: &Path, source: &str, context: &mut Context) -> JsResu
         Some(false) => return Ok(Format::CommonJs(None)),
         None => {}
     }
-    match crate::code_cache_load::script(&wrapper(source), &source_path_of(&clean(path)), context) {
+    match crate::code_cache_load::script(&wrapper(source), &clean(path), context) {
         Ok(script) => {
             crate::timing::keep_compiled(&clean(path));
             Ok(Format::CommonJs(Some(script)))
@@ -469,13 +473,6 @@ pub(crate) fn format(path: &Path, source: &str, context: &mut Context) -> JsResu
         }
         Err(_) => Ok(Format::CommonJs(None)),
     }
-}
-
-/// The path a module's code is compiled against: its URL, as Node names it.
-fn source_path_of(path: &Path) -> PathBuf {
-    crate::esm_resolve::file_url(path)
-        .map(|url| PathBuf::from(url.as_str()))
-        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The CJS side of a synchronous CJS -> ESM -> CJS cycle cannot expose partial exports.
@@ -521,7 +518,7 @@ fn module_object(
     let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
     let module = object(context);
     if let Ok(prototype) = module_prototype(context) {
-        module.set_prototype(Some(prototype));
+        module.set_prototype_in(Some(prototype), context.heap_mut());
     }
     let exports = object(context);
     module.set(js_string!("id"), path_text(path), false, context)?;
@@ -586,11 +583,7 @@ pub(crate) fn run_module_with(
             script.evaluate(context)?
         }
         None => {
-            let script = crate::code_cache_load::script(
-                &wrapper(source),
-                &source_path_of(filename),
-                context,
-            )?;
+            let script = crate::code_cache_load::script(&wrapper(source), filename, context)?;
             if let Some(timed) = timed.as_mut() {
                 timed.compiled_last();
             }
@@ -669,14 +662,14 @@ pub(crate) fn require_function(
 ) -> JsResult<JsValue> {
     let folder = &clean(folder);
     let captured = (
-        path_text(folder),
-        module.map_or(JsValue::undefined(), JsValue::from),
+        HeapVal::from(path_text(folder)),
+        HeapVal::from(module.map_or(JsValue::undefined(), JsValue::from)),
     );
     let require = closure(
         context,
         "require",
         1,
-        |_, args, (folder, module): &(JsValue, JsValue), context| {
+        |_, args, (folder, module): &(HeapVal, HeapVal), context| {
             let name = arg(args, 0);
             if !name.is_string() {
                 return Err(crate::native::coded_error(
@@ -698,7 +691,7 @@ pub(crate) fn require_function(
             }
             require(
                 context,
-                &folder_of(folder),
+                &folder_of(&folder.to_js_value()),
                 &name,
                 module.as_object().as_ref(),
             )
@@ -709,10 +702,10 @@ pub(crate) fn require_function(
         context,
         "resolve",
         2,
-        |_, args, (folder, _): &(JsValue, JsValue), context| {
+        |_, args, (folder, _): &(HeapVal, HeapVal), context| {
             let name = arg_text(args, 0, context)?;
             // `{ paths: [...] }`: the folders to resolve from instead of the module's own.
-            let mut folders = vec![folder_of(folder)];
+            let mut folders = vec![folder_of(&folder.to_js_value())];
             if let Some(paths) = get(&arg(args, 1), "paths", context)?.as_object() {
                 folders = crate::native::list_of(&paths.into(), context)?
                     .iter()
@@ -735,12 +728,15 @@ pub(crate) fn require_function(
         context,
         "paths",
         1,
-        |_, args, (folder, _): &(JsValue, JsValue), context| {
+        |_, args, (folder, _): &(HeapVal, HeapVal), context| {
             let name = arg_text(args, 0, context)?;
             if is_builtin(context, &name) && !is_path(&name) {
                 return Ok(JsValue::null());
             }
-            Ok(array(context, lookup_paths(&folder_of(folder))))
+            Ok(array(
+                context,
+                lookup_paths(&folder_of(&folder.to_js_value())),
+            ))
         },
         captured,
     );

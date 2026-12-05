@@ -14,7 +14,9 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace};
+use boa_engine::heap::HeapObj;
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue};
+use boa_heap::Trace;
 
 pub(super) use classes::install;
 pub(in crate::bind) use classes::{set_length, set_option};
@@ -36,18 +38,18 @@ enum Nodes {
 }
 
 /// What a collection object holds.
-#[derive(Trace, Finalize, JsData)]
+#[derive(Trace, JsData)]
 pub(super) struct Collection {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     nodes: Nodes,
     /// What the collection is of, when it passes calls on to it: an `HTMLOptionsCollection`'s
     /// `<select>`.
-    owner: Option<JsObject>,
+    owner: Option<HeapObj>,
     /// The objects it keeps alive, and with them their nodes, which the arena frees once no
     /// object is left for a tree out of the document: a static list's nodes' objects (a
     /// mutation record's removed nodes may be held by nothing else), and the object of the
     /// node a live one is of.
-    held: Vec<JsObject>,
+    held: Vec<HeapObj>,
 }
 
 impl Collection {
@@ -99,12 +101,13 @@ fn make(context: &mut Context, kind: Kind, nodes: Nodes, owner: Option<JsObject>
     let held = match &nodes {
         Nodes::Fixed(ids) => ids
             .iter()
-            .filter_map(|id| wrap(context, *id).as_object())
+            .filter_map(|id| wrap(context, *id).as_object().map(HeapObj::from))
             .collect(),
         Nodes::Live { .. } => Vec::new(),
     };
+    let owner = owner.map(HeapObj::from);
     let data = Collection { nodes, owner, held };
-    kinds::collection_object(kind, prototype, data).into()
+    kinds::collection_object(kind, prototype, data, context.heap_mut()).into()
 }
 
 fn live(query: Query) -> Nodes {
@@ -234,7 +237,7 @@ pub fn same_object(
     let made = make(context)?;
     if let Some(object) = made.as_object() {
         if let Some(mut collection) = object.downcast_mut::<Collection>() {
-            collection.held.push(owner.clone());
+            collection.held.push(HeapObj::from(owner.clone()));
         }
         verve::dom_events::keep(&owner, key, object);
     }

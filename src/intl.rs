@@ -20,13 +20,14 @@ mod number;
 
 use std::cmp::Ordering;
 
+use boa_engine::heap::HeapObj;
 use boa_engine::{
-    Context, Finalize, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction,
-    Trace, js_string,
+    Context, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction, js_string,
     native_function::NativeFunctionPointer,
     object::FunctionObjectBuilder,
     property::{Attribute, PropertyDescriptor},
 };
+use boa_heap::Trace;
 
 use crate::native::{
     arg, arg_text, array, get, hidden, js_text, list_of, object, range_error, text_of, type_error,
@@ -322,14 +323,25 @@ pub(crate) type Accessors = &'static [(
     NativeFunctionPointer,
     Option<NativeFunctionPointer>,
 )];
-
 #[derive(Clone, Copy)]
 struct MakeBox(Make);
 
-impl Finalize for MakeBox {}
 // SAFETY: a function pointer holds no garbage-collected value.
-unsafe impl Trace for MakeBox {
-    boa_gc::empty_trace!();
+impl Trace for MakeBox {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
+}
+
+fn intl_object<T: boa_engine::object::NativeObject>(
+    proto: &JsObject,
+    data: T,
+    cx: &mut Context,
+) -> JsResult<JsObject> {
+    Ok(JsObject::from_proto_and_data_in(
+        proto.clone(),
+        data,
+        cx.heap_mut(),
+    ))
 }
 
 /// An `Intl` class: callable with or without `new` (as `Intl.DateTimeFormat()` is), with
@@ -343,26 +355,27 @@ fn intl_class(
     accessors: Accessors,
 ) -> JsResult<JsObject> {
     let prototype = object(context);
+    let realm = context.realm().clone();
     let constructor: JsObject = FunctionObjectBuilder::new(
-        context.realm(),
+        &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |this, args, (prototype, make): &(JsObject, MakeBox), context| {
+            |this, args, (prototype, make): &(HeapObj, MakeBox), context| {
                 let own = match this.as_object() {
                     Some(new_target) => new_target
                         .get(js_string!("prototype"), context)?
                         .as_object(),
                     None => None,
                 };
-                let own = own.unwrap_or_else(|| prototype.clone());
+                let own = own.unwrap_or_else(|| prototype.to_js_object());
                 Ok((make.0)(&own, args, context)?.into())
             },
-            (prototype.clone(), MakeBox(make)),
+            (HeapObj::from(prototype.clone()), MakeBox(make)),
         ),
     )
     .name(JsString::from(name))
     .length(length)
     .constructor(true)
-    .build()
+    .build_in(context.heap_mut())
     .into();
     crate::native::methods(context, &prototype, methods)?;
     crate::native::accessors(context, &prototype, accessors)?;
@@ -446,7 +459,7 @@ pub(crate) fn joined(parts: &[(&str, String)]) -> String {
 pub(crate) fn bound(
     this: &JsValue,
     key: &str,
-    f: fn(&JsValue, &[JsValue], &JsObject, &mut Context) -> JsResult<JsValue>,
+    f: fn(&JsValue, &[JsValue], &HeapObj, &mut Context) -> JsResult<JsValue>,
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let object = this
@@ -456,14 +469,13 @@ pub(crate) fn bound(
     if object.has_own_property(slot.clone(), context)? {
         return object.get(slot, context);
     }
-    let function = crate::native::closure(context, "", 1, f, object.clone());
+    let function = crate::native::closure(context, "", 1, f, HeapObj::from(object.clone()));
     hidden(&object, slot, function.clone(), context)?;
     Ok(function.into())
 }
 
 // ─── Collator ───────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct CollatorData {
     locale: String,
     usage: String,
@@ -646,26 +658,27 @@ fn make_collator(
     )?
     .unwrap_or_else(|| "variant".into());
     let ignore_punctuation = option_bool(&options, "ignorePunctuation", context)?.unwrap_or(false);
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        CollatorData {
-            locale: tag.base_name(),
-            usage,
-            sensitivity,
-            ignore_punctuation,
-            numeric,
-            case_first,
-        },
-    ))
+    let data = CollatorData {
+        locale: tag.base_name(),
+        usage,
+        sensitivity,
+        ignore_punctuation,
+        numeric,
+        case_first,
+    };
+    intl_object(prototype, data, context)
 }
 
 fn collator_compare(
     _: &JsValue,
     args: &[JsValue],
-    collator: &JsObject,
+    collator: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let data: CollatorData = data_of(&collator.clone().into(), "Collator.prototype.compare")?;
+    let data: CollatorData = data_of(
+        &collator.to_js_object().into(),
+        "Collator.prototype.compare",
+    )?;
     let a = arg_text(args, 0, context)?;
     let b = arg_text(args, 1, context)?;
     let order = collate_with(
@@ -702,12 +715,11 @@ const COLLATOR_ACCESSORS: Accessors = &[(
 )];
 
 // ─── PluralRules ────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct PluralData {
     locale: String,
     ordinal: bool,
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     digits: number::Digits,
 }
 
@@ -748,14 +760,12 @@ fn make_plural_rules(
     let kind = option_str(&options, "type", &["cardinal", "ordinal"], context)?
         .unwrap_or_else(|| "cardinal".into());
     let digits = number::digit_options(&options, 0, 3, context)?;
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        PluralData {
-            locale: tag.base_name(),
-            ordinal: kind == "ordinal",
-            digits,
-        },
-    ))
+    let data = PluralData {
+        locale: tag.base_name(),
+        ordinal: kind == "ordinal",
+        digits,
+    };
+    intl_object(prototype, data, context)
 }
 
 const PLURAL_METHODS: Methods = &[
@@ -794,8 +804,7 @@ const PLURAL_METHODS: Methods = &[
 ];
 
 // ─── RelativeTimeFormat ─────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct RelativeData {
     locale: String,
     style: String,
@@ -911,14 +920,12 @@ fn make_relative(
         .unwrap_or_else(|| "long".into());
     let numeric = option_str(&options, "numeric", &["always", "auto"], context)?
         .unwrap_or_else(|| "always".into());
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        RelativeData {
-            locale: tag.base_name(),
-            style,
-            numeric,
-        },
-    ))
+    let data = RelativeData {
+        locale: tag.base_name(),
+        style,
+        numeric,
+    };
+    intl_object(prototype, data, context)
 }
 
 fn relative_args(
@@ -967,8 +974,7 @@ const RELATIVE_METHODS: Methods = &[
 ];
 
 // ─── ListFormat ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct ListData {
     locale: String,
     kind: String,
@@ -1037,14 +1043,12 @@ fn make_list_format(
     .unwrap_or_else(|| "conjunction".into());
     let style = option_str(&options, "style", &["long", "short", "narrow"], context)?
         .unwrap_or_else(|| "long".into());
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        ListData {
-            locale: tag.base_name(),
-            kind,
-            style,
-        },
-    ))
+    let data = ListData {
+        locale: tag.base_name(),
+        kind,
+        style,
+    };
+    intl_object(prototype, data, context)
 }
 
 const LIST_METHODS: Methods = &[
@@ -1072,8 +1076,7 @@ const LIST_METHODS: Methods = &[
 ];
 
 // ─── DisplayNames ───────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct DisplayData {
     locale: String,
     style: String,
@@ -1348,15 +1351,13 @@ fn make_display_names(
         .ok_or_else(|| type_error("Intl.DisplayNames: the type option is required"))?;
     let fallback = option_str(&options, "fallback", &["code", "none"], context)?
         .unwrap_or_else(|| "code".into());
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        DisplayData {
-            locale: tag.base_name(),
-            style,
-            kind,
-            fallback,
-        },
-    ))
+    let data = DisplayData {
+        locale: tag.base_name(),
+        style,
+        kind,
+        fallback,
+    };
+    intl_object(prototype, data, context)
 }
 
 const DISPLAY_METHODS: Methods = &[
@@ -1380,10 +1381,9 @@ const DISPLAY_METHODS: Methods = &[
 ];
 
 // ─── Locale ─────────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct LocaleData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     tag: Tag,
 }
 
@@ -1477,22 +1477,20 @@ fn make_locale(
         tag.unicode.push((key.to_owned(), value));
     }
     tag.unicode.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        LocaleData { tag },
-    ))
+    intl_object(prototype, LocaleData { tag }, context)
 }
 
 fn locale_tag(this: &JsValue) -> JsResult<Tag> {
     Ok(data_of::<LocaleData>(this, "Locale")?.tag.clone())
 }
 
-fn new_locale(this: &JsValue, tag: Tag) -> JsResult<JsValue> {
+fn new_locale(this: &JsValue, tag: Tag, context: &mut Context) -> JsResult<JsValue> {
     let prototype = this
         .as_object()
         .and_then(|o| o.prototype())
         .ok_or_else(|| type_error("not an Intl.Locale"))?;
-    Ok(JsObject::from_proto_and_data(prototype, LocaleData { tag }).into())
+    let data = LocaleData { tag };
+    Ok(JsObject::from_proto_and_data_in(prototype, data, context.heap_mut()).into())
 }
 
 /// `weekInfo`: the week as the region counts it — Monday first, except where Sunday is.
@@ -1537,14 +1535,14 @@ const LOCALE_METHODS: Methods = &[
     ("toJSON", 0, |this, _, _| {
         Ok(js_text(&locale_tag(this)?.to_string()))
     }),
-    ("maximize", 0, |this, _, _| {
+    ("maximize", 0, |this, _, cx| {
         let mut tag = locale_tag(this)?;
         let (script, region) = likely(&tag.language);
         tag.script.get_or_insert_with(|| script.to_owned());
         tag.region.get_or_insert_with(|| region.to_owned());
-        new_locale(this, tag)
+        new_locale(this, tag, cx)
     }),
-    ("minimize", 0, |this, _, _| {
+    ("minimize", 0, |this, _, cx| {
         let mut tag = locale_tag(this)?;
         let (script, region) = likely(&tag.language);
         if tag.script.as_deref() == Some(script) {
@@ -1553,7 +1551,7 @@ const LOCALE_METHODS: Methods = &[
         if tag.region.as_deref() == Some(region) {
             tag.region = None;
         }
-        new_locale(this, tag)
+        new_locale(this, tag, cx)
     }),
     ("getWeekInfo", 0, |this, _, cx| {
         week_info(&locale_tag(this)?, cx)
@@ -1655,8 +1653,7 @@ const LOCALE_ACCESSORS: Accessors = &[
 ];
 
 // ─── Segmenter ──────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct SegmenterData {
     locale: String,
     granularity: String,
@@ -1723,13 +1720,11 @@ fn make_segmenter(
         context,
     )?
     .unwrap_or_else(|| "grapheme".into());
-    Ok(JsObject::from_proto_and_data(
-        prototype.clone(),
-        SegmenterData {
-            locale: tag.base_name(),
-            granularity,
-        },
-    ))
+    let data = SegmenterData {
+        locale: tag.base_name(),
+        granularity,
+    };
+    intl_object(prototype, data, context)
 }
 
 /// `segmenter.segment(text)`: the segments, iterable, with `containing(index)`.
@@ -1846,19 +1841,14 @@ fn route_prototypes(context: &mut Context) -> JsResult<()> {
             let a = text_of(this, cx)?;
             let b = arg_text(args, 0, cx)?;
             let collator = make_collator(&object(cx), &[arg(args, 1), arg(args, 2)], cx)?;
-            collator_compare(
-                &JsValue::undefined(),
-                &[js_text(&a), js_text(&b)],
-                &collator,
-                cx,
-            )
+            let pair = [js_text(&a), js_text(&b)];
+            collator_compare(&JsValue::undefined(), &pair, &HeapObj::from(collator), cx)
         })],
     )?;
     Ok(())
 }
 
 // ─── Installing it ──────────────────────────────────────────────────────────────────────────
-
 pub fn install(context: &mut Context) -> JsResult<()> {
     let intl = object(context);
     let classes: [(&str, usize, Make, Methods, Accessors); 9] = [
@@ -1946,7 +1936,6 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     )?;
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

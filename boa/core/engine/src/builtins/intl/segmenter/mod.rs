@@ -14,7 +14,7 @@ use crate::{
     realm::Realm,
     string::StaticJsStrings,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
 use boa_string::JsStrVariant;
 use icu_collator::provider::CollationDiacriticsV1;
 use icu_locale::Locale;
@@ -35,15 +35,13 @@ use super::{
     locale::{canonicalize_locale_list, filter_locales, resolve_locale},
     options::IntlOptions,
 };
-
-#[derive(Debug, Trace, Finalize, JsData)]
+#[derive(Debug, Trace, JsData)]
 // SAFETY: `Segmenter` doesn't contain any traceable data.
-#[boa_gc(unsafe_empty_trace)]
+#[boa_heap(empty)]
 pub(crate) struct Segmenter {
     locale: Locale,
     native: NativeSegmenter,
 }
-
 #[derive(Debug)]
 pub(crate) enum NativeSegmenter {
     Grapheme(Box<GraphemeClusterSegmenter>),
@@ -103,8 +101,8 @@ impl Service for Segmenter {
 }
 
 impl IntrinsicObject for Segmenter {
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(
                 Self::supported_locales_of,
                 js_string!("supportedLocalesOf"),
@@ -155,7 +153,7 @@ impl BuiltInConstructor for Segmenter {
         let requested_locales = canonicalize_locale_list(locales, context)?;
 
         // 5. Set options to ? GetOptionsObject(options).
-        let options = get_options_object(options)?;
+        let options = get_options_object(options, context)?;
 
         // 6. Let opt be a new Record.
         // 7. Let matcher be ? GetOption(options, "localeMatcher", string, « "lookup", "best fit" », "best fit").
@@ -214,8 +212,12 @@ impl BuiltInConstructor for Segmenter {
         let proto =
             get_prototype_from_constructor(new_target, StandardConstructors::segmenter, context)?;
 
-        let segmenter =
-            JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), proto, segmenter);
+        let segmenter = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            proto,
+            segmenter,
+            &mut context.heap,
+        );
 
         // 14. Return segmenter.
         Ok(segmenter.into())

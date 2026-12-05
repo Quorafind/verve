@@ -6,7 +6,6 @@ use crate::{
     value::TryFromJs,
 };
 
-use boa_gc::{Finalize, Trace};
 use std::ops::Deref;
 
 /// `JsDataView` provides a wrapper for Boa's implementation of the ECMAScript `DataView` object
@@ -29,8 +28,7 @@ use std::ops::Deref;
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Clone)]
 pub struct JsDataView {
     inner: JsObject<DataView>,
 }
@@ -134,17 +132,18 @@ impl JsDataView {
                 .into());
         }
 
-        let obj = JsObject::new(
-            context.root_shape(),
+        let obj = JsObject::new_in(
+            &context.root_shape,
             prototype,
             DataView {
                 // 15. Set O.[[ViewedArrayBuffer]] to buffer.
-                viewed_array_buffer: BufferObject::Buffer(buffer.into()),
+                viewed_array_buffer: BufferObject::from_buffer(buffer.into()),
                 // 16. Set O.[[ByteLength]] to viewByteLength.
                 byte_length: view_byte_len,
                 // 17. Set O.[[ByteOffset]] to offset.
                 byte_offset: offset,
             },
+            &mut context.heap,
         );
 
         // 18. Return O.

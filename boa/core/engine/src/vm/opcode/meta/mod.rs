@@ -22,7 +22,7 @@ impl NewTarget {
                 .environments
                 .get_this_environment(frame.realm.environment())
                 .as_function()
-                .and_then(|env| env.slots().new_target().cloned())
+                .and_then(|env| env.slots().new_target())
         } {
             new_target.into()
         } else {
@@ -68,25 +68,21 @@ impl ImportMeta {
         // 4. If importMeta is empty, then
         // 5. Else,
         //     a. Assert: importMeta is an Object.
-        let import_meta = src
-            .import_meta()
-            .borrow_mut()
-            .get_or_insert_with(|| {
-                // a. Set importMeta to OrdinaryObjectCreate(null).
-                let import_meta = JsObject::with_null_proto();
+        let import_meta = src.get_or_init_import_meta(&module, || {
+            // a. Set importMeta to OrdinaryObjectCreate(null).
+            let import_meta = JsObject::with_null_proto_in(&mut context.heap);
 
-                // b. Let importMetaValues be HostGetImportMetaProperties(module).
-                // c. For each Record { [[Key]], [[Value]] } p of importMetaValues, do
-                //     i. Perform ! CreateDataPropertyOrThrow(importMeta, p.[[Key]], p.[[Value]]).
-                // d. Perform HostFinalizeImportMeta(importMeta, module).
-                context
-                    .module_loader()
-                    .init_import_meta(&import_meta, &module, context);
+            // b. Let importMetaValues be HostGetImportMetaProperties(module).
+            // c. For each Record { [[Key]], [[Value]] } p of importMetaValues, do
+            //     i. Perform ! CreateDataPropertyOrThrow(importMeta, p.[[Key]], p.[[Value]]).
+            // d. Perform HostFinalizeImportMeta(importMeta, module).
+            context
+                .module_loader()
+                .init_import_meta(&import_meta, &module, context);
 
-                // e. Set module.[[ImportMeta]] to importMeta.
-                import_meta
-            })
-            .clone();
+            // e. Set module.[[ImportMeta]] to importMeta.
+            import_meta
+        });
 
         //     b. Return importMeta.
         //     f. Return importMeta.

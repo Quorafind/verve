@@ -6,7 +6,8 @@
 //! currency, unit), notations (standard, scientific, engineering, compact), digit options,
 //! grouping and sign display are all here; the words and symbols are English's.
 
-use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace, js_string};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, heap::HeapObj, js_string};
+use boa_heap::Trace;
 
 use super::{
     Accessors, Methods, bound, data_of, joined, option, option_number, option_str, options_of,
@@ -559,7 +560,6 @@ fn unit_text(id: &str, display: &str, one: bool) -> (String, bool) {
 }
 
 // ─── NumberFormat ───────────────────────────────────────────────────────────────────────────
-
 #[derive(Clone, Debug)]
 pub(crate) struct NumberOptions {
     locale: String,
@@ -575,10 +575,9 @@ pub(crate) struct NumberOptions {
     grouping: String,
     digits: Digits,
 }
-
-#[derive(Clone, Trace, Finalize, JsData)]
+#[derive(Clone, Trace, JsData)]
 struct NumberFormatData {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     options: NumberOptions,
 }
 
@@ -931,9 +930,10 @@ pub(crate) fn make(
     context: &mut Context,
 ) -> JsResult<JsObject> {
     let options = number_options(&arg(args, 0), &arg(args, 1), context)?;
-    Ok(JsObject::from_proto_and_data(
+    Ok(JsObject::from_proto_and_data_in(
         prototype.clone(),
         NumberFormatData { options },
+        context.heap_mut(),
     ))
 }
 
@@ -949,10 +949,13 @@ fn format_value(
 fn number_format(
     _: &JsValue,
     args: &[JsValue],
-    format: &JsObject,
+    format: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let data: NumberFormatData = data_of(&format.clone().into(), "NumberFormat.prototype.format")?;
+    let data: NumberFormatData = data_of(
+        &format.to_js_object().into(),
+        "NumberFormat.prototype.format",
+    )?;
     let parts = format_value(&data.options, &arg(args, 0), context)?;
     Ok(js_text(&joined(&parts)))
 }
@@ -1089,7 +1092,6 @@ pub(crate) fn to_locale(
     let parts = format_value(&options, &value, context)?;
     Ok(js_text(&joined(&parts)))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,10 +11,9 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub(crate) mod shared;
-pub(crate) mod utils;
-
 #[cfg(test)]
 mod tests;
+pub(crate) mod utils;
 
 use std::ops::{Deref, DerefMut};
 
@@ -28,13 +27,23 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
-    object::{JsObject, internal_methods::get_prototype_from_constructor},
+    object::{
+        JsObject, Ref, RefMut,
+        cell::{
+            cell_array_buffer_detach_key, cell_array_buffer_ref, cell_array_buffer_write_flat,
+            cell_is_array_buffer,
+        },
+        internal_methods::get_prototype_from_constructor,
+    },
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, GcRef, GcRefMut, Trace};
+use boa_heap::{CellPtr, Trace};
+use boa_jit_abi::{
+    ARRAY_BUFFER_FLAG_DETACHED, ARRAY_BUFFER_FLAG_EXTERNAL, ARRAY_BUFFER_FLAG_RESIZABLE, ValueTag,
+};
 
 use self::utils::{SliceRef, SliceRefMut};
 
@@ -45,7 +54,6 @@ use super::{
 /// `Vec`, but aligned to a 64-bit memory address.
 pub type AlignedVec<T> = AVec<T, ConstAlign<64>>;
 pub(crate) type AlignedBox<T> = ABox<T, ConstAlign<64>>;
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BufferRef<B, S> {
     Buffer(B),
@@ -84,7 +92,6 @@ where
         }
     }
 }
-
 #[derive(Debug)]
 pub(crate) enum BufferRefMut<B, S> {
     Buffer(B),
@@ -122,13 +129,17 @@ where
     }
 }
 
-/// A `JsObject` containing a bytes buffer as its inner data.
-#[derive(Debug, Clone, Trace, Finalize)]
-#[boa_gc(unsafe_no_drop)]
+/// A rooted reference to a bytes buffer object (`ArrayBuffer` or `SharedArrayBuffer`).
+///
+/// Heap-allocated views (`TypedArrayObjectCell` and `DataViewObjectCell`) store raw
+/// `Cell<RawValue>` slots directly and reconstruct `BufferObject` only on the Rust stack.
+#[derive(Debug, Clone)]
 pub(crate) enum BufferObject {
     Buffer(JsObject<ArrayBuffer>),
     SharedBuffer(JsObject<SharedArrayBuffer>),
 }
+
+const _: () = assert!(size_of::<BufferObject>() == 16);
 
 impl From<BufferObject> for JsObject {
     fn from(value: BufferObject) -> Self {
@@ -146,17 +157,44 @@ impl From<BufferObject> for JsValue {
 }
 
 impl BufferObject {
+    /// Wraps an [`ArrayBuffer`] object into a [`BufferObject`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_buffer(buffer: JsObject<ArrayBuffer>) -> Self {
+        Self::Buffer(buffer)
+    }
+
+    /// Wraps a [`SharedArrayBuffer`] object into a [`BufferObject`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_shared_buffer(buffer: JsObject<SharedArrayBuffer>) -> Self {
+        Self::SharedBuffer(buffer)
+    }
+
+    /// Returns the underlying live [`CellPtr`] of this buffer object.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cell_ptr(&self) -> CellPtr {
+        match self {
+            Self::Buffer(buf) => buf.cell_ptr(),
+            Self::SharedBuffer(buf) => buf.cell_ptr(),
+        }
+    }
+
+    /// Returns `true` if this buffer is a `SharedArrayBuffer`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_shared(&self) -> bool {
+        matches!(self, Self::SharedBuffer(_))
+    }
+
     /// Gets the buffer data of the object.
     #[inline]
     #[must_use]
-    pub(crate) fn as_buffer(
-        &self,
-    ) -> BufferRef<GcRef<'_, ArrayBuffer>, GcRef<'_, SharedArrayBuffer>> {
+    pub(crate) fn as_buffer(&self) -> BufferRef<Ref<'_, ArrayBuffer>, Ref<'_, SharedArrayBuffer>> {
         match self {
-            Self::Buffer(buf) => BufferRef::Buffer(GcRef::map(buf.borrow(), |o| o.data())),
-            Self::SharedBuffer(buf) => {
-                BufferRef::SharedBuffer(GcRef::map(buf.borrow(), |o| o.data()))
-            }
+            Self::Buffer(buf) => BufferRef::Buffer(buf.borrow_data()),
+            Self::SharedBuffer(buf) => BufferRef::SharedBuffer(buf.borrow_data()),
         }
     }
 
@@ -165,14 +203,10 @@ impl BufferObject {
     #[track_caller]
     pub(crate) fn as_buffer_mut(
         &self,
-    ) -> BufferRefMut<GcRefMut<'_, ArrayBuffer>, GcRefMut<'_, SharedArrayBuffer>> {
+    ) -> BufferRefMut<RefMut<'_, ArrayBuffer>, RefMut<'_, SharedArrayBuffer>> {
         match self {
-            Self::Buffer(buf) => {
-                BufferRefMut::Buffer(GcRefMut::map(buf.borrow_mut(), |o| o.data_mut()))
-            }
-            Self::SharedBuffer(buf) => {
-                BufferRefMut::SharedBuffer(GcRefMut::map(buf.borrow_mut(), |o| o.data_mut()))
-            }
+            Self::Buffer(buf) => BufferRefMut::Buffer(buf.borrow_data_mut()),
+            Self::SharedBuffer(buf) => BufferRefMut::SharedBuffer(buf.borrow_data_mut()),
         }
     }
 
@@ -197,74 +231,200 @@ impl BufferObject {
     }
 }
 
-/// The internal representation of an `ArrayBuffer` object.
-#[derive(Debug, Clone, Trace, Finalize, JsData)]
+/// Backing byte storage of an [`ArrayBuffer`].
+#[derive(Debug, Clone)]
+pub(crate) enum BufferData {
+    Owned(AlignedVec<u8>),
+    /// Externally owned memory managed by the host (e.g. Node-API external buffers).
+    /// Lifetime and deallocation remain the host's responsibility; dropping does not free `ptr`.
+    External {
+        ptr: *mut u8,
+        len: usize,
+    },
+}
+
+impl BufferData {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(vec) => vec.len(),
+            Self::External { len, .. } => *len,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(vec) => vec.as_slice(),
+            Self::External { ptr, len } => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: caller of `ArrayBuffer::from_external` guarantees `[ptr, ptr + len)`
+                    // remains valid for reads while this `ArrayBuffer` is live and non-detached.
+                    unsafe { std::slice::from_raw_parts(*ptr, *len) }
+                }
+            }
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Owned(vec) => vec.as_mut_slice(),
+            Self::External { ptr, len } => {
+                if *len == 0 {
+                    &mut []
+                } else {
+                    // SAFETY: caller of `ArrayBuffer::from_external` guarantees `[ptr, ptr + len)`
+                    // remains valid for reads/writes on the JS thread while live and non-detached.
+                    unsafe { std::slice::from_raw_parts_mut(*ptr, *len) }
+                }
+            }
+        }
+    }
+
+    fn into_owned(self) -> AlignedVec<u8> {
+        match self {
+            Self::Owned(vec) => vec,
+            Self::External { ptr, len } => {
+                if len == 0 {
+                    AlignedVec::new(0)
+                } else {
+                    // SAFETY: caller of `ArrayBuffer::from_external` guarantees `[ptr, ptr + len)`
+                    // is readable while live and non-detached.
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    AlignedVec::from_slice(0, slice)
+                }
+            }
+        }
+    }
+}
+
+/// The internal representation of an `ArrayBuffer` object (stored inline inside `ArrayBufferObjectCell`).
+#[derive(Debug, JsData)]
 pub struct ArrayBuffer {
-    /// The `[[ArrayBufferData]]` internal slot.
-    #[unsafe_ignore_trace]
-    data: Option<AlignedVec<u8>>,
-
-    /// The `[[ArrayBufferMaxByteLength]]` internal slot.
+    data: Option<BufferData>,
     max_byte_len: Option<u64>,
+    init_detach_key: JsValue,
+    owner: Option<CellPtr>,
+}
 
-    /// The `[[ArrayBufferDetachKey]]` internal slot.
-    detach_key: JsValue,
+impl Clone for ArrayBuffer {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            max_byte_len: self.max_byte_len,
+            init_detach_key: self.init_detach_key.clone(),
+            owner: None,
+        }
+    }
+}
+
+impl Trace for ArrayBuffer {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 impl ArrayBuffer {
     pub(crate) fn from_data(data: AlignedVec<u8>, detach_key: JsValue) -> Self {
         Self {
-            data: Some(data),
+            data: Some(BufferData::Owned(data)),
             max_byte_len: None,
-            detach_key,
+            init_detach_key: detach_key,
+            owner: None,
+        }
+    }
+
+    /// Creates a fixed-length `ArrayBuffer` backed directly by externally owned memory.
+    ///
+    /// # Safety
+    /// If `len > 0`, `ptr` must be non-null and point to a valid, mutable allocation of at least
+    /// `len` bytes that outlives the returned `ArrayBuffer` (or until it is detached).
+    pub(crate) unsafe fn from_external(ptr: *mut u8, len: usize, detach_key: JsValue) -> Self {
+        Self {
+            data: Some(BufferData::External { ptr, len }),
+            max_byte_len: None,
+            init_detach_key: detach_key,
+            owner: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_init_detach_key(&mut self) -> JsValue {
+        std::mem::take(&mut self.init_detach_key)
+    }
+
+    #[inline]
+    pub(crate) fn set_owner(&mut self, owner: CellPtr) {
+        self.owner = Some(owner);
+    }
+
+    #[inline]
+    pub(crate) fn compute_flat_fields(&mut self) -> (*mut u8, usize, u64, u32) {
+        let (max_len, mut flags) = self
+            .max_byte_len
+            .map_or((u64::MAX, 0), |m| (m, ARRAY_BUFFER_FLAG_RESIZABLE));
+        let (ptr, len) = match &mut self.data {
+            None => {
+                flags |= ARRAY_BUFFER_FLAG_DETACHED;
+                (std::ptr::null_mut(), 0)
+            }
+            Some(BufferData::Owned(vec)) => (vec.as_mut_ptr(), vec.len()),
+            Some(BufferData::External { ptr, len }) => {
+                flags |= ARRAY_BUFFER_FLAG_EXTERNAL;
+                (*ptr, *len)
+            }
+        };
+        (ptr, len, max_len, flags)
+    }
+
+    fn sync_flat_fields(&mut self) {
+        if let Some(owner) = self.owner {
+            let (ptr, len, max_len, flags) = self.compute_flat_fields();
+            cell_array_buffer_write_flat(owner, ptr, len, max_len, flags);
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.data.as_ref().map_or(0, AlignedVec::len)
+        self.data.as_ref().map_or(0, BufferData::len)
     }
 
     pub(crate) fn bytes(&self) -> Option<&[u8]> {
-        self.data.as_deref()
+        self.data.as_ref().map(BufferData::as_slice)
     }
 
     pub(crate) fn bytes_mut(&mut self) -> Option<&mut [u8]> {
-        self.data.as_deref_mut()
+        self.data.as_mut().map(BufferData::as_mut_slice)
     }
 
     pub(crate) fn vec_mut(&mut self) -> Option<&mut AlignedVec<u8>> {
-        self.data.as_mut()
+        match self.data.as_mut()? {
+            BufferData::Owned(vec) => Some(vec),
+            BufferData::External { .. } => None,
+        }
     }
 
     /// Sets the maximum byte length of the buffer, returning the previous value if present.
     pub(crate) fn set_max_byte_length(&mut self, max_byte_len: u64) -> Option<u64> {
-        self.max_byte_len.replace(max_byte_len)
+        let prev = self.max_byte_len.replace(max_byte_len);
+        self.sync_flat_fields();
+        prev
     }
 
     /// Gets the inner bytes of the buffer without accessing the current atomic length.
     #[track_caller]
     pub(crate) fn bytes_with_len(&self, len: usize) -> Option<&[u8]> {
-        if let Some(s) = self.data.as_deref() {
-            Some(&s[..len])
-        } else {
-            None
-        }
+        self.bytes().map(|s| &s[..len])
     }
 
     /// Gets the mutable inner bytes of the buffer without accessing the current atomic length.
     #[track_caller]
     pub(crate) fn bytes_with_len_mut(&mut self, len: usize) -> Option<&mut [u8]> {
-        if let Some(s) = self.data.as_deref_mut() {
-            Some(&mut s[..len])
-        } else {
-            None
-        }
+        self.bytes_mut().map(|s| &mut s[..len])
     }
 
     /// Gets the underlying vector for this buffer.
     #[must_use]
     pub fn data(&self) -> Option<&[u8]> {
-        self.data.as_deref()
+        self.bytes()
     }
 
     /// Resizes the buffer to the new size, clamped to the maximum byte length if present.
@@ -290,6 +450,7 @@ impl ArrayBuffer {
         }
 
         buf.resize(new_byte_length as usize, 0);
+        self.sync_flat_fields();
         Ok(())
     }
 
@@ -300,13 +461,21 @@ impl ArrayBuffer {
     ///
     /// Throws an error if the provided detach key is invalid.
     pub fn detach(&mut self, key: &JsValue) -> JsResult<Option<AlignedVec<u8>>> {
-        if !JsValue::same_value(&self.detach_key, key) {
+        let matches = match self.owner {
+            Some(owner) => {
+                JsValue::same_value(&cell_array_buffer_detach_key(owner).to_js_value(), key)
+            }
+            None => JsValue::same_value(&self.init_detach_key, key),
+        };
+        if !matches {
             return Err(JsNativeError::typ()
                 .with_message("Cannot detach array buffer with different key")
                 .into());
         }
 
-        Ok(self.data.take())
+        let detached = self.data.take().map(BufferData::into_owned);
+        self.sync_flat_fields();
+        Ok(detached)
     }
 
     /// `IsDetachedBuffer ( arrayBuffer )`
@@ -327,30 +496,30 @@ impl ArrayBuffer {
 }
 
 impl IntrinsicObject for ArrayBuffer {
-    fn init(realm: &Realm) {
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
         let flag_attributes = Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE;
 
-        let get_species = BuiltInBuilder::callable(realm, Self::get_species)
+        let get_species = BuiltInBuilder::callable(realm, heap, Self::get_species)
             .name(js_string!("get [Symbol.species]"))
             .build();
 
-        let get_byte_length = BuiltInBuilder::callable(realm, Self::get_byte_length)
+        let get_byte_length = BuiltInBuilder::callable(realm, heap, Self::get_byte_length)
             .name(js_string!("get byteLength"))
             .build();
 
-        let get_resizable = BuiltInBuilder::callable(realm, Self::get_resizable)
+        let get_resizable = BuiltInBuilder::callable(realm, heap, Self::get_resizable)
             .name(js_string!("get resizable"))
             .build();
 
-        let get_max_byte_length = BuiltInBuilder::callable(realm, Self::get_max_byte_length)
+        let get_max_byte_length = BuiltInBuilder::callable(realm, heap, Self::get_max_byte_length)
             .name(js_string!("get maxByteLength"))
             .build();
 
-        let get_detached = BuiltInBuilder::callable(realm, Self::get_detached)
+        let get_detached = BuiltInBuilder::callable(realm, heap, Self::get_detached)
             .name(js_string!("get detached"))
             .build();
 
-        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_accessor(
                 JsSymbol::species(),
                 Some(get_species),
@@ -480,115 +649,81 @@ impl ArrayBuffer {
         Ok(this.clone())
     }
 
+    #[inline]
+    fn require_cell<'a>(
+        this: &JsValue,
+        msg: &'static str,
+    ) -> JsResult<&'a crate::object::cell::ArrayBufferObjectCell> {
+        let obj = this
+            .as_object()
+            .filter(|o| cell_is_array_buffer(o.cell_ptr()))
+            .ok_or_else(|| JsNativeError::typ().with_message(msg))?;
+        Ok(cell_array_buffer_ref(obj.cell_ptr()))
+    }
+
     /// `get ArrayBuffer.prototype.byteLength`
-    ///
-    /// More information:
-    ///  - [ECMAScript reference][spec]
-    ///
-    /// [spec]: https://tc39.es/ecma262/#sec-get-arraybuffer.prototype.bytelength
     pub(crate) fn get_byte_length(
         this: &JsValue,
         _args: &[JsValue],
         _: &mut Context,
     ) -> JsResult<JsValue> {
-        // 1. Let O be the this value.
-        // 2. Perform ? RequireInternalSlot(O, [[ArrayBufferData]]).
-        // 3. If IsSharedArrayBuffer(O) is true, throw a TypeError exception.
-        let object = this.as_object();
-        let buf = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
-            .ok_or_else(|| {
-                JsNativeError::typ()
-                    .with_message("get ArrayBuffer.prototype.byteLength called with invalid `this`")
-            })?;
-
-        // 4. If IsDetachedBuffer(O) is true, return +0𝔽.
-        // 5. Let length be O.[[ArrayBufferByteLength]].
-        // 6. Return 𝔽(length).
-        Ok(buf.len().into())
+        let ab = Self::require_cell(
+            this,
+            "get ArrayBuffer.prototype.byteLength called with invalid `this`",
+        )?;
+        Ok(ab.byte_length.get().into())
     }
 
-    /// [`get ArrayBuffer.prototype.maxByteLength`][spec].
-    ///
-    /// [spec]: https://tc39.es/ecma262/#sec-get-arraybuffer.prototype.maxbytelength
+    /// `get ArrayBuffer.prototype.maxByteLength`
     pub(crate) fn get_max_byte_length(
         this: &JsValue,
         _args: &[JsValue],
         _context: &mut Context,
     ) -> JsResult<JsValue> {
-        // 1. Let O be the this value.
-        // 2. Perform ? RequireInternalSlot(O, [[ArrayBufferData]]).
-        // 3. If IsSharedArrayBuffer(O) is true, throw a TypeError exception.
-        let object = this.as_object();
-        let buf = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
-            .ok_or_else(|| {
-                JsNativeError::typ().with_message(
-                    "get ArrayBuffer.prototype.maxByteLength called with invalid `this`",
-                )
-            })?;
-
-        // 4. If IsDetachedBuffer(O) is true, return +0𝔽.
-        let Some(data) = buf.bytes() else {
+        let ab = Self::require_cell(
+            this,
+            "get ArrayBuffer.prototype.maxByteLength called with invalid `this`",
+        )?;
+        let flags = ab.ab_flags.get();
+        if (flags & ARRAY_BUFFER_FLAG_DETACHED) != 0 {
             return Ok(JsValue::from(0));
+        }
+        let max_len = if (flags & ARRAY_BUFFER_FLAG_RESIZABLE) != 0 {
+            ab.max_byte_length.get()
+        } else {
+            ab.byte_length.get() as u64
         };
-
-        // 5. If IsFixedLengthArrayBuffer(O) is true, then
-        //     a. Let length be O.[[ArrayBufferByteLength]].
-        // 6. Else,
-        //     a. Let length be O.[[ArrayBufferMaxByteLength]].
-        // 7. Return 𝔽(length).
-        Ok(buf.max_byte_len.unwrap_or(data.len() as u64).into())
+        Ok(max_len.into())
     }
 
-    /// [`get ArrayBuffer.prototype.resizable`][spec].
-    ///
-    /// [spec]: https://tc39.es/ecma262/#sec-get-arraybuffer.prototype.resizable
+    /// `get ArrayBuffer.prototype.resizable`
     pub(crate) fn get_resizable(
         this: &JsValue,
         _args: &[JsValue],
         _context: &mut Context,
     ) -> JsResult<JsValue> {
-        // 1. Let O be the this value.
-        // 2. Perform ? RequireInternalSlot(O, [[ArrayBufferData]]).
-        // 3. If IsSharedArrayBuffer(O) is true, throw a TypeError exception.
-        let object = this.as_object();
-        let buf = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
-            .ok_or_else(|| {
-                JsNativeError::typ()
-                    .with_message("get ArrayBuffer.prototype.resizable called with invalid `this`")
-            })?;
-
-        // 4. If IsFixedLengthArrayBuffer(O) is false, return true; otherwise return false.
-        Ok(JsValue::from(!buf.is_fixed_len()))
+        let ab = Self::require_cell(
+            this,
+            "get ArrayBuffer.prototype.resizable called with invalid `this`",
+        )?;
+        Ok(JsValue::from(
+            (ab.ab_flags.get() & ARRAY_BUFFER_FLAG_RESIZABLE) != 0,
+        ))
     }
 
-    /// [`get ArrayBuffer.prototype.detached`][spec].
-    ///
-    /// [spec]: https://tc39.es/proposal-arraybuffer-transfer/#sec-get-arraybuffer.prototype.detached
+    /// `get ArrayBuffer.prototype.detached`
     fn get_detached(
         this: &JsValue,
         _args: &[JsValue],
         _context: &mut Context,
     ) -> JsResult<JsValue> {
-        // 1. Let O be the this value.
-        // 2. Perform ? RequireInternalSlot(O, [[ArrayBufferData]]).
-        // 3. If IsSharedArrayBuffer(O) is true, throw a TypeError exception.
-        let object = this.as_object();
-        let buf = object
-            .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
-            .ok_or_else(|| {
-                JsNativeError::typ()
-                    .with_message("get ArrayBuffer.prototype.detached called with invalid `this`")
-            })?;
-
-        // 4. Return IsDetachedBuffer(O).
-        Ok(buf.is_detached().into())
+        let ab = Self::require_cell(
+            this,
+            "get ArrayBuffer.prototype.detached called with invalid `this`",
+        )?;
+        Ok(JsValue::from(
+            (ab.ab_flags.get() & ARRAY_BUFFER_FLAG_DETACHED) != 0,
+        ))
     }
 
     /// [`ArrayBuffer.prototype.resize ( newLength )`][spec].
@@ -784,7 +919,14 @@ impl ArrayBuffer {
         };
 
         // 5. If IsDetachedBuffer(arrayBuffer) is true, throw a TypeError exception.
-        let Some(mut bytes) = buf.borrow_mut().data_mut().data.take() else {
+        let taken = {
+            let mut g = buf.borrow_mut();
+            let ab = g.data_mut();
+            let taken = ab.data.take();
+            ab.sync_flat_fields();
+            taken
+        };
+        let Some(taken) = taken else {
             return Err(JsNativeError::typ()
                 .with_message("cannot transfer a detached buffer")
                 .into());
@@ -802,8 +944,10 @@ impl ArrayBuffer {
             .filter(|_| !TO_FIXED_LENGTH);
 
         // 8. If arrayBuffer.[[ArrayBufferDetachKey]] is not undefined, throw a TypeError exception.
-        if !buf.borrow().data().detach_key.is_undefined() {
-            buf.borrow_mut().data_mut().data = Some(bytes);
+        if cell_array_buffer_detach_key(buf.cell_ptr()).raw().tag() != ValueTag::Undefined {
+            let mut g = buf.borrow_mut();
+            g.data_mut().data = Some(taken);
+            g.data_mut().sync_flat_fields();
             return Err(JsNativeError::typ()
                 .with_message("cannot transfer a buffer with a detach key")
                 .into());
@@ -821,13 +965,18 @@ impl ArrayBuffer {
         //     observable. Implementations may implement this method as a zero-copy move or a realloc.
         // 15. Perform ! DetachArrayBuffer(arrayBuffer).
         // 16. Return newBuffer.
-        if let Some(new_max_len) = new_max_len {
-            if new_len > new_max_len {
-                buf.borrow_mut().data_mut().data = Some(bytes);
-                return Err(JsNativeError::range()
-                    .with_message("`length` cannot be bigger than `maxByteLength`")
-                    .into());
-            }
+        if let Some(new_max_len) = new_max_len
+            && new_len > new_max_len
+        {
+            let mut g = buf.borrow_mut();
+            g.data_mut().data = Some(taken);
+            g.data_mut().sync_flat_fields();
+            return Err(JsNativeError::range()
+                .with_message("`length` cannot be bigger than `maxByteLength`")
+                .into());
+        }
+        let mut bytes = taken.into_owned();
+        if new_max_len.is_some() {
             // Should only truncate without reallocating.
             bytes.resize(new_len as usize, 0);
         } else {
@@ -843,14 +992,16 @@ impl ArrayBuffer {
             .array_buffer()
             .prototype();
 
-        Ok(JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        Ok(JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             ArrayBuffer {
-                data: Some(bytes),
+                data: Some(BufferData::Owned(bytes)),
                 max_byte_len: new_max_len,
-                detach_key: JsValue::undefined(),
+                init_detach_key: JsValue::undefined(),
+                owner: None,
             },
+            &mut context.heap,
         )
         .into())
     }
@@ -894,18 +1045,20 @@ impl ArrayBuffer {
         //        throw if, for example, virtual memory cannot be reserved up front.
         let block = create_byte_data_block(byte_len, max_byte_len, context)?;
 
-        let obj = JsObject::new(
-            context.root_shape(),
+        let obj = JsObject::new_in(
+            &context.root_shape,
             prototype,
             Self {
                 // 6. Set obj.[[ArrayBufferData]] to block.
                 // 7. Set obj.[[ArrayBufferByteLength]] to byteLength.
-                data: Some(block),
+                data: Some(BufferData::Owned(block)),
                 // 8. If allocatingResizableBuffer is true, then
                 //    c. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
                 max_byte_len,
-                detach_key: JsValue::undefined(),
+                init_detach_key: JsValue::undefined(),
+                owner: None,
             },
+            &mut context.heap,
         );
 
         // 9. Return obj.

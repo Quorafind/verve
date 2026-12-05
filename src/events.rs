@@ -11,7 +11,9 @@
 //! `getEventListeners`, `setMaxListeners`, `addAbortListener`, `listenerCount`.
 
 use boa_engine::{
-    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue, js_string,
+    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
+    heap::{HeapObj, HeapVal},
+    js_string,
     native_function::NativeFunctionPointer,
     object::builtins::{JsArray, JsPromise},
     property::PropertyKey,
@@ -68,7 +70,7 @@ fn events_of(target: &JsObject, context: &mut Context) -> JsResult<JsObject> {
     if let Some(events) = events.as_object() {
         return Ok(events);
     }
-    let events = JsObject::with_null_proto();
+    let events = JsObject::with_null_proto_in(context.heap_mut());
     target.set(js_string!("_events"), events.clone(), false, context)?;
     target.set(js_string!("_eventsCount"), 0, false, context)?;
     Ok(events)
@@ -262,9 +264,10 @@ fn warn_leak(
 fn once_call(
     _: &JsValue,
     args: &[JsValue],
-    state: &JsObject,
+    state: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let state = &state.to_js_object();
     if state.get(js_string!("fired"), context)?.to_boolean() {
         return Ok(JsValue::undefined());
     }
@@ -289,7 +292,13 @@ fn once_wrapper(
     state.set(js_string!("target"), this.clone(), false, context)?;
     state.set(js_string!("type"), name.clone(), false, context)?;
     state.set(js_string!("listener"), listener.clone(), false, context)?;
-    let wrapper = closure(context, "bound onceWrapper", 0, once_call, state.clone());
+    let wrapper = closure(
+        context,
+        "bound onceWrapper",
+        0,
+        once_call,
+        HeapObj::from(state.clone()),
+    );
     wrapper.set(js_string!("listener"), listener.clone(), false, context)?;
     state.set(js_string!("wrapFn"), wrapper.clone(), false, context)?;
     Ok(wrapper.into())
@@ -378,12 +387,8 @@ fn forget_event(
 ) -> JsResult<()> {
     let count = count_of(target, context)? - 1.;
     if count <= 0. {
-        target.set(
-            js_string!("_events"),
-            JsObject::with_null_proto(),
-            false,
-            context,
-        )?;
+        let empty = JsObject::with_null_proto_in(context.heap_mut());
+        target.set(js_string!("_events"), empty, false, context)?;
         target.set(js_string!("_eventsCount"), 0, false, context)?;
     } else {
         events.delete_property_or_throw(key, context)?;
@@ -408,12 +413,8 @@ fn remove_all_listeners(
     // Nobody listening for `removeListener`: nothing to announce, so simply forgotten.
     if !events.has_own_property(js_string!("removeListener"), context)? {
         if args.is_empty() || name.is_undefined() {
-            target.set(
-                js_string!("_events"),
-                JsObject::with_null_proto(),
-                false,
-                context,
-            )?;
+            let empty = JsObject::with_null_proto_in(context.heap_mut());
+            target.set(js_string!("_events"), empty, false, context)?;
             target.set(js_string!("_eventsCount"), 0, false, context)?;
         } else {
             let key = name.to_property_key(context)?;
@@ -432,12 +433,8 @@ fn remove_all_listeners(
             remove_all_listeners(this, &[JsValue::from(key)], context)?;
         }
         remove_all_listeners(this, &[js_text("removeListener")], context)?;
-        target.set(
-            js_string!("_events"),
-            JsObject::with_null_proto(),
-            false,
-            context,
-        )?;
+        let empty = JsObject::with_null_proto_in(context.heap_mut());
+        target.set(js_string!("_events"), empty, false, context)?;
         target.set(js_string!("_eventsCount"), 0, false, context)?;
         return Ok(this.clone());
     }
@@ -614,12 +611,8 @@ fn init_emitter(target: &JsObject, args: &[JsValue], context: &mut Context) -> J
         None => JsValue::undefined(),
     };
     if events.is_undefined() || events == inherited {
-        target.set(
-            js_string!("_events"),
-            JsObject::with_null_proto(),
-            false,
-            context,
-        )?;
+        let empty = JsObject::with_null_proto_in(context.heap_mut());
+        target.set(js_string!("_events"), empty, false, context)?;
         target.set(js_string!("_eventsCount"), 0, false, context)?;
     }
     let max = target.get(js_string!("_maxListeners"), context)?;
@@ -690,13 +683,14 @@ fn static_once(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         context,
         "resolver",
         0,
-        |_, args, state, cx| {
+        |_, args, state: &HeapObj, cx| {
+            let state = &state.to_js_object();
             once_settle(state, cx)?;
             let value = array(cx, args.to_vec());
             let resolve = state.get(js_string!("resolve"), cx)?;
             crate::call(cx, &resolve, &JsValue::undefined(), &[value])
         },
-        state.clone(),
+        HeapObj::from(state.clone()),
     );
     state.set(js_string!("resolver"), resolver.clone(), false, context)?;
     if is_event_target(&emitter, context)? {
@@ -718,12 +712,13 @@ fn static_once(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
                 context,
                 "errorListener",
                 1,
-                |_, args, state, cx| {
+                |_, args, state: &HeapObj, cx| {
+                    let state = &state.to_js_object();
                     once_settle(state, cx)?;
                     let reject = state.get(js_string!("reject"), cx)?;
                     crate::call(cx, &reject, &JsValue::undefined(), &[arg(args, 0)])
                 },
-                state.clone(),
+                HeapObj::from(state.clone()),
             );
             state.set(
                 js_string!("errorListener"),
@@ -744,7 +739,8 @@ fn static_once(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
             context,
             "abortListener",
             0,
-            |_, _, state, cx| {
+            |_, _, state: &HeapObj, cx| {
+                let state = &state.to_js_object();
                 once_settle(state, cx)?;
                 let signal = state.get(js_string!("signal"), cx)?;
                 let reason = get(&signal, "reason", cx)?;
@@ -752,7 +748,7 @@ fn static_once(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
                 let reject = state.get(js_string!("reject"), cx)?;
                 crate::call(cx, &reject, &JsValue::undefined(), &[error])
             },
-            state.clone(),
+            HeapObj::from(state.clone()),
         );
         state.set(
             js_string!("abortListener"),
@@ -822,7 +818,8 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         context,
         "eventHandler",
         0,
-        |_, args, state, cx| {
+        |_, args, state: &HeapObj, cx| {
+            let state = &state.to_js_object();
             let value = if is_event_target(&state.get(js_string!("emitter"), cx)?, cx)? {
                 arg(args, 0)
             } else {
@@ -839,7 +836,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
             }
             Ok(JsValue::undefined())
         },
-        state.clone(),
+        HeapObj::from(state.clone()),
     );
     state.set(js_string!("listener"), listener.clone(), false, context)?;
     let target_is_dom = is_event_target(&emitter, context)?;
@@ -860,7 +857,8 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
                 context,
                 "errorHandler",
                 1,
-                |_, args, state, cx| {
+                |_, args, state: &HeapObj, cx| {
+                    let state = &state.to_js_object();
                     on_iterator_stop(state, cx)?;
                     match take_pending(state, cx)? {
                         Some((_, reject)) => {
@@ -872,7 +870,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
                     }
                     Ok(JsValue::undefined())
                 },
-                state.clone(),
+                HeapObj::from(state.clone()),
             );
             state.set(
                 js_string!("errorListener"),
@@ -894,11 +892,11 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
                 context,
                 "closeHandler",
                 0,
-                |_, _, state, cx| {
-                    iterator_return(state, cx)?;
+                |_, _, state: &HeapObj, cx| {
+                    iterator_return(&state.to_js_object(), cx)?;
                     Ok(JsValue::undefined())
                 },
-                state.clone(),
+                HeapObj::from(state.clone()),
             );
             state.set(
                 js_string!("closeListener"),
@@ -930,7 +928,8 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
                 context,
                 "abortListener",
                 0,
-                |_, _, state, cx| {
+                |_, _, state: &HeapObj, cx| {
+                    let state = &state.to_js_object();
                     let signal = state.get(js_string!("signal"), cx)?;
                     let reason = get(&signal, "reason", cx)?;
                     let error = abort_error(cx, reason);
@@ -945,7 +944,7 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
                     }
                     Ok(JsValue::undefined())
                 },
-                state.clone(),
+                HeapObj::from(state.clone()),
             );
             state.set(
                 js_string!("abortListener"),
@@ -967,7 +966,8 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
         context,
         "next",
         0,
-        |_, _, state, cx| {
+        |_, _, state: &HeapObj, cx| {
+            let state = &state.to_js_object();
             let queue = state.get(js_string!("queue"), cx)?;
             if get(&queue, "length", cx)?.to_number(cx)? > 0. {
                 let value = invoke(&queue, "shift", &[], cx)?;
@@ -989,29 +989,30 @@ fn static_on(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
             invoke(&state.get(js_string!("pending"), cx)?, "push", &[pair], cx)?;
             Ok(promise.into())
         },
-        state.clone(),
+        HeapObj::from(state.clone()),
     );
     let finish = closure(
         context,
         "return",
         0,
-        |_, _, state, cx| {
-            iterator_return(state, cx)?;
+        |_, _, state: &HeapObj, cx| {
+            iterator_return(&state.to_js_object(), cx)?;
             let result = iterator_result(JsValue::undefined(), true, cx)?;
             Ok(JsPromise::resolve(result, cx)?.into())
         },
-        state.clone(),
+        HeapObj::from(state.clone()),
     );
     let throw = closure(
         context,
         "throw",
         1,
-        |_, args, state, cx| {
+        |_, args, state: &HeapObj, cx| {
+            let state = &state.to_js_object();
             on_iterator_stop(state, cx)?;
             state.set(js_string!("finished"), true, false, cx)?;
             Ok(JsPromise::reject(JsError::from_opaque(arg(args, 0)), cx)?.into())
         },
-        state.clone(),
+        HeapObj::from(state.clone()),
     );
     let itself = crate::native::function(context, "[Symbol.asyncIterator]", 0, |this, _, _| {
         Ok(this.clone())
@@ -1146,24 +1147,23 @@ const STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
         }
         // A disposable: `[Symbol.dispose]()` takes the listener off.
         let disposable = object(cx);
-        let pair = array(cx, vec![signal, listener]);
         let dispose = closure(
             cx,
             "dispose",
             0,
-            |_, _, pair, cx| {
-                let pair = list_of(pair, cx)?;
-                if get(&pair[0], "removeEventListener", cx)?.is_callable() {
+            |_, _, (signal, listener): &(HeapVal, HeapVal), cx| {
+                let signal = signal.to_js_value();
+                if get(&signal, "removeEventListener", cx)?.is_callable() {
                     invoke(
-                        &pair[0],
+                        &signal,
                         "removeEventListener",
-                        &[js_text("abort"), pair[1].clone()],
+                        &[js_text("abort"), listener.to_js_value()],
                         cx,
                     )?;
                 }
                 Ok(JsValue::undefined())
             },
-            pair,
+            (HeapVal::from(signal), HeapVal::from(listener)),
         );
         let symbol = get(&crate::native::global(cx, "Symbol")?, "dispose", cx)?;
         if let Some(symbol) = symbol.as_symbol() {

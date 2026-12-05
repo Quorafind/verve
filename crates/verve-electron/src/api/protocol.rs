@@ -35,10 +35,10 @@ pub(crate) enum HandlerKind {
     Http,
 }
 
-impl boa_gc::Finalize for HandlerKind {}
 // SAFETY: a plain enum holds no garbage-collected value.
-unsafe impl boa_gc::Trace for HandlerKind {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for HandlerKind {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// One scheme's handler.

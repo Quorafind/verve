@@ -46,6 +46,28 @@ pub(crate) enum Command {
     UdpOption(Id, String, String, String),
     /// The parent's end of a child process's pipe, to be polled like a socket.
     Pipe(Id, crate::child_process::Io, crate::child_process::Flow),
+    /// Writes bytes along with an ancillary file descriptor over a Unix IPC socketpair.
+    #[cfg(unix)]
+    PipeWriteWithFd(Id, Vec<u8>, std::os::fd::OwnedFd),
+    /// Exports a live TCP socket or listener for IPC handle transfer.
+    ExportHandle {
+        id: Id,
+        target_pid: u32,
+        keep_open: bool,
+        reply: mpsc::SyncSender<
+            Result<
+                (
+                    crate::child_process::HandleKind,
+                    crate::child_process::ExportedHandle,
+                ),
+                String,
+            >,
+        >,
+    },
+    /// Registers an already-connected TCP stream transferred over IPC.
+    ImportSocket(Id, TcpStream),
+    /// Registers an already-listening TCP listener transferred over IPC.
+    ImportListener(Id, TcpListener),
     /// A child process to report on when it ends.
     Track(Id, crate::child_process::Process),
     /// Signal a tracked child process.
@@ -62,6 +84,8 @@ pub(crate) enum Event {
     Listening(SocketAddr),
     Accepted(Id, SocketAddr, SocketAddr),
     Data(Vec<u8>),
+    #[cfg(unix)]
+    DataWithFds(Vec<u8>, Vec<std::os::fd::OwnedFd>),
     Written(usize),
     Finished,
     End,
@@ -120,6 +144,8 @@ impl Output {
     pub(crate) fn send(&self, event: (Id, Event)) -> Result<(), ()> {
         let n = match &event.1 {
             Event::Data(bytes) | Event::Datagram(bytes, _) => bytes.len(),
+            #[cfg(unix)]
+            Event::DataWithFds(bytes, _) => bytes.len(),
             _ => 0,
         };
         self.counters
@@ -640,8 +666,57 @@ fn run(
                 Command::Stop => return,
                 // Taken by `pipes` above; only a name here for the match to be whole.
                 Command::Pipe(..) | Command::Track(..) | Command::Kill(..) => {}
+                #[cfg(unix)]
+                Command::PipeWriteWithFd(..) => {}
                 #[cfg(windows)]
                 Command::Reap => {}
+                Command::ExportHandle {
+                    id,
+                    target_pid,
+                    keep_open,
+                    reply,
+                } => {
+                    let res = if let Some(c) = sockets.get_mut(&id) {
+                        let exported =
+                            crate::child_process::handle::export_stream(&c.socket, target_pid);
+                        if exported.is_ok() && !keep_open {
+                            c.credit = false;
+                        }
+                        exported.map(|h| (crate::child_process::HandleKind::TcpSocket, h))
+                    } else if let Some(l) = listeners.get_mut(&id) {
+                        let exported =
+                            crate::child_process::handle::export_listener(&l.socket, target_pid);
+                        if exported.is_ok() && !keep_open && l.registered {
+                            let _ = poll.registry().deregister(&mut l.socket);
+                            l.registered = false;
+                        }
+                        exported.map(|h| (crate::child_process::HandleKind::TcpServer, h))
+                    } else {
+                        Err("handle is not an active TCP socket or server".to_owned())
+                    };
+                    let _ = reply.send(res);
+                }
+                Command::ImportSocket(id, stream) => {
+                    sockets.insert(id, Connection::new(stream, false));
+                }
+                Command::ImportListener(id, mut socket) => {
+                    match poll.registry().register(
+                        &mut socket,
+                        Token(id as usize),
+                        Interest::READABLE,
+                    ) {
+                        Ok(()) => {
+                            listeners.insert(
+                                id,
+                                Listener {
+                                    socket,
+                                    registered: true,
+                                },
+                            );
+                        }
+                        Err(e) => error(&out, id, e),
+                    }
+                }
                 Command::Proxies(list) => proxies = list,
                 Command::Connect(..) | Command::ConnectVia(..) => {
                     let (id, host, port, family, tunnel) = match command {

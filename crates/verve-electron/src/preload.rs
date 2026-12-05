@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use boa_engine::heap::{HeapObj, HeapVal};
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, Source, js_string};
 use verve::native::{self, arg};
 use verve::vfs::Overlay;
@@ -103,7 +104,10 @@ pub(crate) fn node_in_realm(prefs: &WebPreferences) -> bool {
 /// the disk. (Its own `file:` scripts are the document's to load, by `set_local_modules`.)
 pub(crate) fn permissions_for(prefs: &WebPreferences) -> verve::Permissions {
     if node_in_realm(prefs) {
-        return verve::Permissions::all();
+        return verve::Permissions {
+            addon: true,
+            ..verve::Permissions::all()
+        };
     }
     verve::Permissions {
         outbound: vec![verve::NetworkRule {
@@ -507,10 +511,12 @@ fn world_globals(setup: &Setup, context: &mut Context) -> JsResult<Vec<JsValue>>
 /// `process` as a sandboxed preload has it: what the platform and the page are, and a few
 /// functions about the process.
 fn sandbox_process(context: &mut Context, full: &JsObject) -> JsResult<JsObject> {
-    let limited = JsObject::with_object_proto(context.intrinsics());
+    let proto = context.intrinsics().constructors().object().prototype();
+    let limited = JsObject::with_object_proto_in(proto, context.heap_mut());
     // The running world's own `EventEmitter` is what it extends: the page's, if `full` were asked.
     let emitter = verve::events::emitter_class(context)?;
-    limited.set_prototype(emitter.get(js_string!("prototype"), context)?.as_object());
+    let proto = emitter.get(js_string!("prototype"), context)?.as_object();
+    limited.set_prototype_in(proto, context.heap_mut());
     for name in [
         "type",
         "platform",
@@ -610,7 +616,7 @@ fn require_through(context: &mut Context, node: JsValue, sandboxed: bool) -> JsR
         context,
         "require",
         1,
-        |_, args, (node, sandboxed): &(JsValue, bool), cx| {
+        |_, args, (node, sandboxed): &(HeapVal, bool), cx| {
             let name = native::text_of(&arg(args, 0), cx)?;
             if matches!(
                 name.as_str(),
@@ -625,9 +631,9 @@ fn require_through(context: &mut Context, node: JsValue, sandboxed: bool) -> JsR
             if *sandboxed && !SANDBOX_MODULES.contains(&name.as_str()) {
                 return Err(native::error(format!("module not found: {name}")));
             }
-            verve::call(cx, node, &JsValue::undefined(), args)
+            verve::call(cx, &node.to_js_value(), &JsValue::undefined(), args)
         },
-        (node.clone(), sandboxed),
+        (HeapVal::from_js_value(node.clone()), sandboxed),
     );
     if let (Some(inner), false) = (node.as_object(), sandboxed) {
         for key in ["resolve", "cache"] {
@@ -700,23 +706,26 @@ pub(crate) fn split_require(
     app: &JsValue,
     cwd: &JsValue,
 ) -> JsResult<JsValue> {
-    fn pick(spec: &JsValue, pair: &(JsObject, JsObject), cx: &mut Context) -> JsResult<JsObject> {
+    fn pick(spec: &JsValue, pair: &(HeapObj, HeapObj), cx: &mut Context) -> JsResult<JsObject> {
         let spec = native::text_of(spec, cx)?;
         Ok(if is_path_request(&spec) {
-            pair.1.clone()
+            pair.1.to_js_object()
         } else {
-            pair.0.clone()
+            pair.0.to_js_object()
         })
     }
     let (Some(app), Some(cwd)) = (app.as_object(), cwd.as_object()) else {
         return Ok(app.clone());
     };
-    let pair = (app.clone(), cwd.clone());
+    let pair = (
+        HeapObj::from_js_object(app.clone()),
+        HeapObj::from_js_object(cwd.clone()),
+    );
     let require = native::closure(
         context,
         "require",
         1,
-        |_, args, pair: &(JsObject, JsObject), cx| {
+        |_, args, pair: &(HeapObj, HeapObj), cx| {
             let target = pick(&arg(args, 0), pair, cx)?;
             target.call(&JsValue::undefined(), args, cx)
         },
@@ -726,7 +735,7 @@ pub(crate) fn split_require(
         context,
         "resolve",
         1,
-        |_, args, pair: &(JsObject, JsObject), cx| {
+        |_, args, pair: &(HeapObj, HeapObj), cx| {
             let target = pick(&arg(args, 0), pair, cx)?;
             let resolve = target.get(js_string!("resolve"), cx)?;
             verve::call(cx, &resolve, &JsValue::undefined(), args)
@@ -827,6 +836,7 @@ mod tests {
             let granted = permissions_for(&page);
             assert_eq!(granted.fs_read != none, disk, "{page:?}");
             assert_eq!(granted.fs_write != none, disk, "{page:?}");
+            assert_eq!(granted.addon, disk, "{page:?}");
         }
         assert!(!page_has_node(&prefs(true, true, false, false)));
         assert!(page_has_node(&prefs(true, false, false, false)));

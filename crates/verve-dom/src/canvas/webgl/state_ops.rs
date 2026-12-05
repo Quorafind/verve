@@ -282,10 +282,10 @@ fn forward_method(
         context,
         name,
         0,
-        |_, args, (target, method): &(JsValue, &'static str), cx| {
-            crate::bind::call_method(target, method, args, cx)
+        |_, args, (target, method): &(boa_engine::heap::HeapVal, &'static str), cx| {
+            crate::bind::call_method(&target.to_js_value(), method, args, cx)
         },
-        (target, method),
+        (boa_engine::heap::HeapVal::from_js_value(target), method),
     )
 }
 
@@ -437,7 +437,7 @@ fn get_parameter(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     })
 }
 
-fn wrap_opt_obj(context: &Context, id: u32, class: &str, kind: Kind) -> JsValue {
+fn wrap_opt_obj(context: &mut Context, id: u32, class: &str, kind: Kind) -> JsValue {
     if id == 0 {
         JsValue::null()
     } else {

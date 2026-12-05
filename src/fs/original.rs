@@ -19,11 +19,10 @@ pub(crate) struct Export {
     pub(super) original: bool,
 }
 
-impl boa_gc::Finalize for Export {}
-
 // SAFETY: a function pointer and a bool hold no garbage-collected value.
-unsafe impl boa_gc::Trace for Export {
-    boa_gc::empty_trace!();
+impl boa_heap::Trace for Export {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// The export `name` of `fs`: `original`'s reads the disk alone.

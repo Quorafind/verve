@@ -20,8 +20,8 @@ use crate::{
     vm::source_info::NativeSourceInfo,
 };
 
-pub(crate) mod immutable_prototype;
 pub(crate) mod host_exotic;
+pub(crate) mod immutable_prototype;
 pub(crate) mod legacy_platform;
 pub(crate) mod string;
 
@@ -45,6 +45,12 @@ impl<'ctx> InternalMethodPropertyContext<'ctx> {
     #[inline]
     pub(crate) fn slot(&mut self) -> &mut Slot {
         &mut self.slot
+    }
+
+    /// Splits borrows of the inline-cache [`Slot`] and the context's [`boa_heap::Heap`].
+    #[inline]
+    pub(crate) fn slot_and_heap_mut(&mut self) -> (&mut Slot, &mut boa_heap::Heap) {
+        (&mut self.slot, &mut self.context.heap)
     }
 }
 
@@ -376,7 +382,8 @@ impl JsObject {
 /// Then, reference this static in the creation phase of an `ObjectData`.
 ///
 /// E.g. `ObjectData::string`
-pub(crate) const ORDINARY_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+/// Base initializer for exotic `InternalObjectMethods` tables via struct update syntax.
+pub(crate) const ORDINARY_INTERNAL_METHODS_BASE: InternalObjectMethods = InternalObjectMethods {
     __get_prototype_of__: ordinary_get_prototype_of,
     __set_prototype_of__: ordinary_set_prototype_of,
     __is_extensible__: ordinary_is_extensible,
@@ -392,6 +399,9 @@ pub(crate) const ORDINARY_INTERNAL_METHODS: InternalObjectMethods = InternalObje
     __call__: non_existent_call,
     __construct__: non_existent_construct,
 };
+
+/// Single-address static vtable for ordinary JS objects (`ptr::eq` safe).
+pub(crate) static ORDINARY_INTERNAL_METHODS: InternalObjectMethods = ORDINARY_INTERNAL_METHODS_BASE;
 
 /// The internal representation of the internal methods of a `JsObject`.
 ///
@@ -534,7 +544,7 @@ pub(crate) fn ordinary_get_prototype_of(
 pub(crate) fn ordinary_set_prototype_of(
     obj: &JsObject,
     val: JsPrototype,
-    _: &mut Context,
+    context: &mut Context,
 ) -> JsResult<bool> {
     // 1. Assert: Either Type(V) is Object or Type(V) is Null.
     // 2. Let current be O.[[Prototype]].
@@ -575,7 +585,7 @@ pub(crate) fn ordinary_set_prototype_of(
     }
 
     // 9. Set O.[[Prototype]] to V.
-    obj.set_prototype(val);
+    obj.set_prototype_in(val, &mut context.heap);
 
     // 10. Return true.
     Ok(true)
@@ -590,7 +600,7 @@ pub(crate) fn ordinary_set_prototype_of(
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn ordinary_is_extensible(obj: &JsObject, _context: &mut Context) -> JsResult<bool> {
     // 1. Return O.[[Extensible]].
-    Ok(obj.borrow().extensible)
+    Ok(obj.borrow().extensible())
 }
 
 /// Abstract operation `OrdinaryPreventExtensions`.
@@ -605,7 +615,7 @@ pub(crate) fn ordinary_prevent_extensions(
     _context: &mut Context,
 ) -> JsResult<bool> {
     // 1. Set O.[[Extensible]] to false.
-    obj.borrow_mut().extensible = false;
+    obj.borrow_mut().set_extensible(false);
 
     // 2. Return true.
     Ok(true)
@@ -637,7 +647,7 @@ pub(crate) fn ordinary_get_own_property(
     // 7. Set D.[[Enumerable]] to the value of X's [[Enumerable]] attribute.
     // 8. Set D.[[Configurable]] to the value of X's [[Configurable]] attribute.
     // 9. Return D.
-    Ok(obj.borrow().properties.get_with_slot(key, context.slot()))
+    Ok(obj.borrow().properties().get_with_slot(key, context.slot()))
 }
 
 /// Abstract operation `OrdinaryDefineOwnProperty`.
@@ -659,12 +669,13 @@ pub(crate) fn ordinary_define_own_property(
     let extensible = obj.__is_extensible__(context)?;
 
     // 3. Return ValidateAndApplyPropertyDescriptor(O, P, extensible, Desc, current).
+    let (slot, heap) = context.slot_and_heap_mut();
     Ok(validate_and_apply_property_descriptor(
-        Some((obj, key)),
+        Some((obj, key, heap)),
         extensible,
         desc,
         current,
-        context.slot(),
+        slot,
     ))
 }
 
@@ -687,7 +698,7 @@ pub(crate) fn ordinary_has_property(
         ORDINARY_INTERNAL_METHODS.__get_own_property__,
     ) {
         obj.borrow()
-            .properties
+            .properties()
             .contains_key_with_slot(key, context.slot())
     } else {
         obj.__get_own_property__(key, context)?.is_some()
@@ -698,7 +709,6 @@ pub(crate) fn ordinary_has_property(
         // 4. Let parent be ? O.[[GetPrototypeOf]]().
         let parent = obj.__get_prototype_of__(context)?;
 
-        context.slot().set_not_cacheable_if_already_prototype();
         context.slot().attributes |= SlotAttributes::PROTOTYPE;
 
         parent
@@ -728,7 +738,6 @@ pub(crate) fn ordinary_get(
         None => {
             // a. Let parent be ? O.[[GetPrototypeOf]]().
             if let Some(parent) = obj.__get_prototype_of__(context)? {
-                context.slot().set_not_cacheable_if_already_prototype();
                 context.slot().attributes |= SlotAttributes::PROTOTYPE;
 
                 // c. Return ? parent.[[Get]](P, Receiver).
@@ -781,7 +790,6 @@ pub(crate) fn ordinary_try_get(
         None => {
             // a. Let parent be ? O.[[GetPrototypeOf]]().
             if let Some(parent) = obj.__get_prototype_of__(context)? {
-                context.slot().set_not_cacheable_if_already_prototype();
                 context.slot().attributes |= SlotAttributes::PROTOTYPE;
 
                 // c. Return ? parent.[[Get]](P, Receiver).
@@ -857,7 +865,6 @@ pub(crate) fn ordinary_set_with_own_descriptor(
     // a. Let parent be ? O.[[GetPrototypeOf]]().
     // b. If parent is not null, then
     else if let Some(parent) = obj.__get_prototype_of__(context)? {
-        context.slot().set_not_cacheable_if_already_prototype();
         context.slot().attributes |= SlotAttributes::PROTOTYPE;
 
         // i. Return ? parent.[[Set]](P, V, Receiver).
@@ -972,7 +979,7 @@ pub(crate) fn ordinary_delete(
             // 4. If desc.[[Configurable]] is true, then
             Some(desc) if desc.expect_configurable() => {
                 // a. Remove the own property with name P from O.
-                obj.borrow_mut().remove(key);
+                obj.borrow_mut().remove_in(key, &mut context.heap);
                 // b. Return true.
                 true
             }
@@ -999,7 +1006,7 @@ pub(crate) fn ordinary_own_property_keys(
     let mut keys = Vec::new();
 
     let ordered_indexes = {
-        let mut indexes: Vec<_> = obj.borrow().properties.index_property_keys().collect();
+        let mut indexes = obj.borrow().properties().index_property_keys_vec();
         indexes.sort_unstable();
         indexes
     };
@@ -1013,7 +1020,7 @@ pub(crate) fn ordinary_own_property_keys(
     //
     // 4. For each own property key P of O such that Type(P) is Symbol, in ascending chronological order of property creation, do
     //     a. Add P as the last element of keys.
-    keys.extend(obj.borrow().properties.shape.keys());
+    keys.extend(obj.borrow().shape().keys());
 
     // 5. Return keys.
     Ok(keys)
@@ -1041,7 +1048,7 @@ pub(crate) fn is_compatible_property_descriptor(
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-validateandapplypropertydescriptor
 pub(crate) fn validate_and_apply_property_descriptor(
-    obj_and_key: Option<(&JsObject, &PropertyKey)>,
+    obj_and_key: Option<(&JsObject, &PropertyKey, &mut boa_heap::Heap)>,
     extensible: bool,
     desc: PropertyDescriptor,
     current: Option<PropertyDescriptor>,
@@ -1058,8 +1065,8 @@ pub(crate) fn validate_and_apply_property_descriptor(
 
         // b. Assert: extensible is true.
 
-        if let Some((obj, key)) = obj_and_key {
-            obj.borrow_mut().properties.insert_with_slot(
+        if let Some((obj, key, heap)) = obj_and_key {
+            obj.borrow_mut().properties_mut().insert_with_slot(
                 key,
                 // c. If IsGenericDescriptor(Desc) is true or IsDataDescriptor(Desc) is true, then
                 if desc.is_generic_descriptor() || desc.is_data_descriptor() {
@@ -1082,6 +1089,7 @@ pub(crate) fn validate_and_apply_property_descriptor(
                     desc.into_accessor_defaulted()
                 },
                 slot,
+                heap,
             );
         }
 
@@ -1174,13 +1182,13 @@ pub(crate) fn validate_and_apply_property_descriptor(
     }
 
     // 9. If O is not undefined, then
-    if let Some((obj, key)) = obj_and_key {
+    if let Some((obj, key, heap)) = obj_and_key {
         // a. For each field of Desc that is present, set the corresponding attribute of the
         // property named P of object O to the value of the field.
         current.fill_with(desc);
         obj.borrow_mut()
-            .properties
-            .insert_with_slot(key, current, slot);
+            .properties_mut()
+            .insert_with_slot(key, current, slot, heap);
         slot.attributes |= SlotAttributes::FOUND;
     }
 

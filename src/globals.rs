@@ -141,7 +141,11 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
         );
     }
     let console = console.build();
-    context.register_global_property(js_string!("console"), console, Attribute::all())?;
+    context.register_global_property(
+        js_string!("console"),
+        console,
+        Attribute::WRITABLE | Attribute::CONFIGURABLE,
+    )?;
 
     intl::install(context)?;
     encoding::install(context)?;

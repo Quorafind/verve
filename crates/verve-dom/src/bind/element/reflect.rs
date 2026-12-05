@@ -76,10 +76,10 @@ impl Enumerated {
 #[derive(Clone)]
 struct Reflected(JsString, Reflect);
 
-impl boa_gc::Finalize for Reflected {}
-// SAFETY: a string and a plain enum of numbers and static data hold no garbage-collected value.
-unsafe impl boa_gc::Trace for Reflected {
-    boa_gc::empty_trace!();
+// A string and a plain enum of numbers and static data hold no value of the heap.
+impl boa_heap::Trace for Reflected {
+    #[inline]
+    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
 }
 
 /// Puts a property on `prototype` for each `(property, attribute, how)` it does not have yet:

@@ -8,26 +8,66 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/WeakMap
 
 use crate::{
-    Context, JsArgs, JsResult, JsString, JsValue,
+    Context, JsArgs, JsData, JsResult, JsString, JsValue,
     builtins::{
         BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
         map::add_entries_from_iterable,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::{HeapWeakMap, TracedValue},
     js_error, js_string,
-    object::{ErasedVTableObject, JsObject, internal_methods::get_prototype_from_constructor},
+    object::{JsObject, TracedWeakMap, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, Trace};
+use boa_heap::Trace;
+#[derive(Debug, Trace, JsData)]
+pub(crate) struct NativeWeakMap(TracedWeakMap);
 
-pub(crate) type NativeWeakMap = boa_gc::WeakMap<ErasedVTableObject, JsValue>;
+impl NativeWeakMap {
+    pub(crate) fn new() -> Self {
+        Self(TracedWeakMap(HeapWeakMap::with_value_drop(
+            TracedValue::release_raw,
+        )))
+    }
 
-#[derive(Debug, Trace, Finalize)]
+    fn get(&self, key: &JsObject) -> Option<JsValue> {
+        self.0
+            .0
+            .get_hashed(key.cell_ptr(), key.identity_hash())
+            .map(|raw| TracedValue::clone_from_raw(raw).to_js_value())
+    }
+
+    fn contains_key(&self, key: &JsObject) -> bool {
+        self.0
+            .0
+            .contains_key_hashed(key.cell_ptr(), key.identity_hash())
+    }
+
+    fn insert(&mut self, key: &JsObject, value: JsValue) {
+        let raw = TracedValue::from_js_value(value).into_raw_forget();
+        if let Some(prev) = self
+            .0
+            .0
+            .insert_hashed(key.cell_ptr(), key.identity_hash(), raw)
+        {
+            TracedValue::release_raw(prev);
+        }
+    }
+
+    fn remove(&mut self, key: &JsObject) -> bool {
+        if let Some(prev) = self.0.0.remove_hashed(key.cell_ptr(), key.identity_hash()) {
+            TracedValue::release_raw(prev);
+            true
+        } else {
+            false
+        }
+    }
+}
+#[derive(Debug, Trace)]
 pub(crate) struct WeakMap;
-
 #[cfg(test)]
 mod tests;
 
@@ -36,8 +76,8 @@ impl IntrinsicObject for WeakMap {
         Self::STANDARD_CONSTRUCTOR(intrinsics.constructors()).constructor()
     }
 
-    fn init(realm: &Realm) {
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .property(
                 JsSymbol::to_string_tag(),
                 Self::NAME,
@@ -94,10 +134,11 @@ impl BuiltInConstructor for WeakMap {
         // 3. Set map.[[WeakMapData]] to a new empty List.
         let prototype =
             get_prototype_from_constructor(new_target, StandardConstructors::weak_map, context)?;
-        let map = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let map = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             NativeWeakMap::new(),
+            &mut context.heap,
         )
         .upcast();
 
@@ -157,7 +198,7 @@ impl WeakMap {
         // ii. Set p.[[Value]] to empty.
         // iii. Return true.
         // 6. Return false.
-        Ok(map.remove(key.inner()).into())
+        Ok(map.remove(&key).into())
     }
 
     /// `WeakMap.prototype.get ( key )`
@@ -193,13 +234,7 @@ impl WeakMap {
         // 5. For each Record { [[Key]], [[Value]] } p of entries, do
         // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
         // 6. Return undefined.
-        if let Some(entry) = map.get(key.inner())
-            && let Some(val) = entry.value()
-        {
-            Ok(val.clone())
-        } else {
-            Ok(JsValue::undefined())
-        }
+        Ok(map.get(&key).unwrap_or_default())
     }
 
     /// `WeakMap.prototype.has ( key )`
@@ -235,7 +270,7 @@ impl WeakMap {
         // 5. For each Record { [[Key]], [[Value]] } p of entries, do
         // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return true.
         // 6. Return false.
-        Ok(map.contains_key(key.inner()).into())
+        Ok(map.contains_key(&key).into())
     }
 
     /// `WeakMap.prototype.set ( key, value )`
@@ -278,7 +313,7 @@ impl WeakMap {
         // ii. Return M.
         // 6. Let p be the Record { [[Key]]: key, [[Value]]: value }.
         // 7. Append p to entries.
-        map.insert(key.inner(), args.get_or_undefined(1).clone());
+        map.insert(&key, args.get_or_undefined(1).clone());
 
         // 8. Return M.
         Ok(this.clone())
@@ -324,18 +359,14 @@ impl WeakMap {
         };
 
         // 4. For each Record { [[Key]], [[Value]] } p of M.[[WeakMapData]]
-        if let Some(existing) = map.borrow().data().get(key.inner())
-            && let Some(value) = existing.value()
-        {
+        if let Some(existing) = map.borrow().data().get(&key) {
             // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
-            return Ok(value.clone());
+            return Ok(existing);
         }
 
         // 5-6. Insert the new record with provided value and return it.
         let value = args.get_or_undefined(1).clone();
-        map.borrow_mut()
-            .data_mut()
-            .insert(key.inner(), value.clone());
+        map.borrow_mut().data_mut().insert(&key, value.clone());
         Ok(value)
     }
 
@@ -386,11 +417,9 @@ impl WeakMap {
         };
 
         // 5. For each Record { [[Key]], [[Value]] } p of M.[[WeakMapData]]
-        if let Some(existing) = map.borrow().data().get(key_obj.inner())
-            && let Some(value) = existing.value()
-        {
+        if let Some(existing) = map.borrow().data().get(&key_obj) {
             // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
-            return Ok(value.clone());
+            return Ok(existing);
         }
 
         // 6. Let value be ? Call(callback, undefined, « key »).
@@ -402,9 +431,7 @@ impl WeakMap {
         )?;
 
         // 8-10. Insert or update the entry and return value.
-        map.borrow_mut()
-            .data_mut()
-            .insert(key_obj.inner(), value.clone());
+        map.borrow_mut().data_mut().insert(&key_obj, value.clone());
         Ok(value)
     }
 }

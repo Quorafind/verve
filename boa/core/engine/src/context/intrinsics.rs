@@ -1,27 +1,30 @@
 //! Data structures that contain intrinsic objects and constructors.
 
-use boa_gc::{Finalize, Trace};
-
-use crate::{
-    JsSymbol,
-    builtins::{Array, OrdinaryObject, iterable::IteratorPrototypes, uri::UriFunctions},
-    js_string,
-    object::{
-        CONSTRUCTOR, JsFunction, JsObject, Object, PROTOTYPE,
-        internal_methods::immutable_prototype::IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
-        shape::{RootShape, shared_shape::template::ObjectTemplate},
-    },
-    property::{Attribute, PropertyKey},
-};
+use boa_heap::Trace;
 
 #[cfg(feature = "intl")]
 use crate::builtins::intl::Intl;
+use crate::{
+    JsSymbol,
+    builtins::{Array, iterable::IteratorPrototypes, uri::UriFunctions},
+    heap::HeapObj,
+    js_string,
+    object::{
+        CONSTRUCTOR, JsFunction, JsObject, PROTOTYPE,
+        protectors::Protectors,
+        shape::{
+            RootShape, Shape, shared_shape::template::ObjectTemplate, slot::SlotAttributes,
+            v2::ShapeCell,
+        },
+    },
+    property::{Attribute, PropertyKey},
+};
 
 /// The intrinsic objects and constructors.
 ///
 /// `Intrinsics` is internally stored using a `Gc`, which makes it cheapily cloneable
 /// for multiple references to the same set of intrinsic objects.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct Intrinsics {
     /// Cached standard constructors
     pub(super) constructors: StandardConstructors,
@@ -29,6 +32,8 @@ pub struct Intrinsics {
     pub(super) objects: IntrinsicObjects,
     /// Cached object templates.
     pub(super) templates: ObjectTemplates,
+    /// Per-realm global protector cells.
+    pub(super) protectors: Protectors,
 }
 
 impl Intrinsics {
@@ -39,14 +44,17 @@ impl Intrinsics {
     /// To initialize all the intrinsics with their spec properties, see [`Realm::initialize`].
     ///
     /// [`Realm::initialize`]: crate::realm::Realm::initialize
-    pub(crate) fn uninit(root_shape: &RootShape) -> Option<Self> {
-        let constructors = StandardConstructors::default();
-        let templates = ObjectTemplates::new(root_shape, &constructors);
+    pub(crate) fn uninit(root_shape: &RootShape, heap: &mut boa_heap::Heap) -> Option<Self> {
+        let constructors = StandardConstructors::uninit(heap);
+        let templates = ObjectTemplates::new(root_shape, &constructors, heap);
+        let objects = IntrinsicObjects::uninit(heap)?;
+        let protectors = Protectors::new_in(heap);
 
         Some(Self {
             constructors,
-            objects: IntrinsicObjects::uninit()?,
+            objects,
             templates,
+            protectors,
         })
     }
 
@@ -67,38 +75,48 @@ impl Intrinsics {
     pub(crate) const fn templates(&self) -> &ObjectTemplates {
         &self.templates
     }
+
+    /// Returns this realm's global protector cells.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn protectors(&self) -> &Protectors {
+        &self.protectors
+    }
 }
 
 /// Stores a constructor (such as `Object`) and its corresponding prototype.
-#[derive(Debug, Trace, Finalize, Clone)]
+#[derive(Debug, Trace, Clone)]
 pub struct StandardConstructor {
-    constructor: JsFunction,
-    prototype: JsObject,
-}
-
-impl Default for StandardConstructor {
-    fn default() -> Self {
-        Self {
-            constructor: JsFunction::empty_intrinsic_function(true),
-            prototype: JsObject::with_null_proto(),
-        }
-    }
+    constructor: HeapObj,
+    prototype: HeapObj,
 }
 
 impl StandardConstructor {
-    /// Creates a new `StandardConstructor` from the constructor and the prototype.
-    pub(crate) fn new(constructor: JsFunction, prototype: JsObject) -> Self {
+    /// Creates an uninitialized `StandardConstructor` in `heap`.
+    pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
         Self {
-            constructor,
-            prototype,
+            constructor: HeapObj::from_js_object(
+                JsFunction::empty_intrinsic_function_in(true, heap).into(),
+            ),
+            prototype: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
         }
     }
 
-    /// Build a constructor with a defined prototype.
-    fn with_prototype(prototype: JsObject) -> Self {
+    /// Creates a new `StandardConstructor` from the constructor and the prototype.
+    pub(crate) fn new(constructor: JsFunction, prototype: JsObject) -> Self {
         Self {
-            constructor: JsFunction::empty_intrinsic_function(true),
-            prototype,
+            constructor: HeapObj::from_js_object(constructor.into()),
+            prototype: HeapObj::from_js_object(prototype),
+        }
+    }
+
+    /// Build a constructor with a defined prototype in `heap`.
+    fn with_prototype(prototype: JsObject, heap: &mut boa_heap::Heap) -> Self {
+        Self {
+            constructor: HeapObj::from_js_object(
+                JsFunction::empty_intrinsic_function_in(true, heap).into(),
+            ),
+            prototype: HeapObj::from_js_object(prototype),
         }
     }
 
@@ -108,7 +126,7 @@ impl StandardConstructor {
     #[inline]
     #[must_use]
     pub fn prototype(&self) -> JsObject {
-        self.prototype.clone()
+        self.prototype.to_js_object()
     }
 
     /// Return the constructor object.
@@ -117,12 +135,12 @@ impl StandardConstructor {
     #[inline]
     #[must_use]
     pub fn constructor(&self) -> JsObject {
-        self.constructor.clone().into()
+        self.constructor.to_js_object()
     }
 }
 
 /// Cached core standard constructors.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct StandardConstructors {
     object: StandardConstructor,
     proxy: StandardConstructor,
@@ -206,100 +224,98 @@ pub struct StandardConstructors {
     calendar: StandardConstructor,
 }
 
-impl Default for StandardConstructors {
-    fn default() -> Self {
+impl StandardConstructors {
+    /// Creates an uninitialized set of standard constructors in `heap`.
+    pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Self {
+        let obj_proto = JsObject::with_immutable_proto_in(heap);
+        let arr_proto = JsObject::from_proto_and_data_in(None, Array, heap);
+        let num_proto = JsObject::from_proto_and_data_in(None, 0.0, heap);
+        let bool_proto = JsObject::from_proto_and_data_in(None, false, heap);
+        let str_proto = JsObject::from_proto_and_data_in(None, js_string!(), heap);
         Self {
-            object: StandardConstructor::with_prototype(JsObject::from_object_and_vtable(
-                Object::<OrdinaryObject>::default(),
-                &IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
-            )),
-            async_generator_function: StandardConstructor::default(),
-            proxy: StandardConstructor::default(),
-            date: StandardConstructor::default(),
-            function: StandardConstructor {
-                constructor: JsFunction::empty_intrinsic_function(true),
-                prototype: JsFunction::empty_intrinsic_function(false).into(),
-            },
-            async_function: StandardConstructor::default(),
-            generator_function: StandardConstructor::default(),
-            array: StandardConstructor::with_prototype(JsObject::from_proto_and_data(None, Array)),
-            bigint: StandardConstructor::default(),
-            number: StandardConstructor::with_prototype(JsObject::from_proto_and_data(None, 0.0)),
-            boolean: StandardConstructor::with_prototype(JsObject::from_proto_and_data(
-                None, false,
-            )),
-            string: StandardConstructor::with_prototype(JsObject::from_proto_and_data(
-                None,
-                js_string!(),
-            )),
-            regexp: StandardConstructor::default(),
-            symbol: StandardConstructor::default(),
-            error: StandardConstructor::default(),
-            type_error: StandardConstructor::default(),
-            reference_error: StandardConstructor::default(),
-            range_error: StandardConstructor::default(),
-            syntax_error: StandardConstructor::default(),
-            eval_error: StandardConstructor::default(),
-            uri_error: StandardConstructor::default(),
-            aggregate_error: StandardConstructor::default(),
-            map: StandardConstructor::default(),
-            set: StandardConstructor::default(),
-            typed_array: StandardConstructor::default(),
-            typed_int8_array: StandardConstructor::default(),
-            typed_uint8_array: StandardConstructor::default(),
-            typed_uint8clamped_array: StandardConstructor::default(),
-            typed_int16_array: StandardConstructor::default(),
-            typed_uint16_array: StandardConstructor::default(),
-            typed_int32_array: StandardConstructor::default(),
-            typed_uint32_array: StandardConstructor::default(),
-            typed_bigint64_array: StandardConstructor::default(),
-            typed_biguint64_array: StandardConstructor::default(),
+            object: StandardConstructor::with_prototype(obj_proto, heap),
+            async_generator_function: StandardConstructor::uninit(heap),
+            proxy: StandardConstructor::uninit(heap),
+            date: StandardConstructor::uninit(heap),
+            function: StandardConstructor::with_prototype(
+                JsFunction::empty_intrinsic_function_in(false, heap).into(),
+                heap,
+            ),
+            async_function: StandardConstructor::uninit(heap),
+            generator_function: StandardConstructor::uninit(heap),
+            array: StandardConstructor::with_prototype(arr_proto, heap),
+            bigint: StandardConstructor::uninit(heap),
+            number: StandardConstructor::with_prototype(num_proto, heap),
+            boolean: StandardConstructor::with_prototype(bool_proto, heap),
+            string: StandardConstructor::with_prototype(str_proto, heap),
+            regexp: StandardConstructor::uninit(heap),
+            symbol: StandardConstructor::uninit(heap),
+            error: StandardConstructor::uninit(heap),
+            type_error: StandardConstructor::uninit(heap),
+            reference_error: StandardConstructor::uninit(heap),
+            range_error: StandardConstructor::uninit(heap),
+            syntax_error: StandardConstructor::uninit(heap),
+            eval_error: StandardConstructor::uninit(heap),
+            uri_error: StandardConstructor::uninit(heap),
+            aggregate_error: StandardConstructor::uninit(heap),
+            map: StandardConstructor::uninit(heap),
+            set: StandardConstructor::uninit(heap),
+            typed_array: StandardConstructor::uninit(heap),
+            typed_int8_array: StandardConstructor::uninit(heap),
+            typed_uint8_array: StandardConstructor::uninit(heap),
+            typed_uint8clamped_array: StandardConstructor::uninit(heap),
+            typed_int16_array: StandardConstructor::uninit(heap),
+            typed_uint16_array: StandardConstructor::uninit(heap),
+            typed_int32_array: StandardConstructor::uninit(heap),
+            typed_uint32_array: StandardConstructor::uninit(heap),
+            typed_bigint64_array: StandardConstructor::uninit(heap),
+            typed_biguint64_array: StandardConstructor::uninit(heap),
             #[cfg(feature = "float16")]
-            typed_float16_array: StandardConstructor::default(),
-            typed_float32_array: StandardConstructor::default(),
-            typed_float64_array: StandardConstructor::default(),
-            array_buffer: StandardConstructor::default(),
-            shared_array_buffer: StandardConstructor::default(),
-            data_view: StandardConstructor::default(),
-            date_time_format: StandardConstructor::default(),
-            promise: StandardConstructor::default(),
-            weak_ref: StandardConstructor::default(),
-            weak_map: StandardConstructor::default(),
-            weak_set: StandardConstructor::default(),
-            iterator: StandardConstructor::default(),
-            finalization_registry: StandardConstructor::default(),
+            typed_float16_array: StandardConstructor::uninit(heap),
+            typed_float32_array: StandardConstructor::uninit(heap),
+            typed_float64_array: StandardConstructor::uninit(heap),
+            array_buffer: StandardConstructor::uninit(heap),
+            shared_array_buffer: StandardConstructor::uninit(heap),
+            data_view: StandardConstructor::uninit(heap),
+            date_time_format: StandardConstructor::uninit(heap),
+            promise: StandardConstructor::uninit(heap),
+            weak_ref: StandardConstructor::uninit(heap),
+            weak_map: StandardConstructor::uninit(heap),
+            weak_set: StandardConstructor::uninit(heap),
+            iterator: StandardConstructor::uninit(heap),
+            finalization_registry: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            collator: StandardConstructor::default(),
+            collator: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            list_format: StandardConstructor::default(),
+            list_format: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            locale: StandardConstructor::default(),
+            locale: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            segmenter: StandardConstructor::default(),
+            segmenter: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            plural_rules: StandardConstructor::default(),
+            plural_rules: StandardConstructor::uninit(heap),
             #[cfg(feature = "intl")]
-            number_format: StandardConstructor::default(),
+            number_format: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            instant: StandardConstructor::default(),
+            instant: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_date_time: StandardConstructor::default(),
+            plain_date_time: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_date: StandardConstructor::default(),
+            plain_date: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_time: StandardConstructor::default(),
+            plain_time: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_year_month: StandardConstructor::default(),
+            plain_year_month: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            plain_month_day: StandardConstructor::default(),
+            plain_month_day: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            time_zone: StandardConstructor::default(),
+            time_zone: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            duration: StandardConstructor::default(),
+            duration: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            zoned_date_time: StandardConstructor::default(),
+            zoned_date_time: StandardConstructor::uninit(heap),
             #[cfg(feature = "temporal")]
-            calendar: StandardConstructor::default(),
+            calendar: StandardConstructor::uninit(heap),
         }
     }
 }
@@ -1080,79 +1096,79 @@ impl StandardConstructors {
 }
 
 /// Cached intrinsic objects
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub struct IntrinsicObjects {
     /// [`%Reflect%`](https://tc39.es/ecma262/#sec-reflect)
-    reflect: JsObject,
+    reflect: HeapObj,
 
     /// [`%Math%`](https://tc39.es/ecma262/#sec-math)
-    math: JsObject,
+    math: HeapObj,
 
     /// [`%JSON%`](https://tc39.es/ecma262/#sec-json)
-    json: JsObject,
+    json: HeapObj,
 
     /// [`%ThrowTypeError%`](https://tc39.es/ecma262/#sec-%throwtypeerror%)
-    throw_type_error: JsFunction,
+    throw_type_error: HeapObj,
 
     /// [`%Array.prototype.values%`](https://tc39.es/ecma262/#sec-array.prototype.values)
-    array_prototype_values: JsFunction,
+    array_prototype_values: HeapObj,
 
     /// [`%Array.prototype.toString%`](https://tc39.es/ecma262/#sec-array.prototype.tostring)
-    array_prototype_to_string: JsFunction,
+    array_prototype_to_string: HeapObj,
 
     /// Cached iterator prototypes.
     iterator_prototypes: IteratorPrototypes,
 
     /// [`%GeneratorFunction.prototype.prototype%`](https://tc39.es/ecma262/#sec-properties-of-generator-prototype)
-    generator: JsObject,
+    generator: HeapObj,
 
     /// [`%AsyncGeneratorFunction.prototype.prototype%`](https://tc39.es/ecma262/#sec-properties-of-asyncgenerator-prototype)
-    async_generator: JsObject,
+    async_generator: HeapObj,
 
     /// [`%Atomics%`](https://tc39.es/ecma262/#sec-atomics)
-    atomics: JsObject,
+    atomics: HeapObj,
 
     /// [`%eval%`](https://tc39.es/ecma262/#sec-eval-x)
-    eval: JsFunction,
+    eval: HeapObj,
 
     /// URI related functions
     uri_functions: UriFunctions,
 
     /// [`%isFinite%`](https://tc39.es/ecma262/#sec-isfinite-number)
-    is_finite: JsFunction,
+    is_finite: HeapObj,
 
     /// [`%isNaN%`](https://tc39.es/ecma262/#sec-isnan-number)
-    is_nan: JsFunction,
+    is_nan: HeapObj,
 
     /// [`%parseFloat%`](https://tc39.es/ecma262/#sec-parsefloat-string)
-    parse_float: JsFunction,
+    parse_float: HeapObj,
 
     /// [`%parseInt%`](https://tc39.es/ecma262/#sec-parseint-string-radix)
-    parse_int: JsFunction,
+    parse_int: HeapObj,
 
     /// [`%escape%`](https://tc39.es/ecma262/#sec-escape-string)
     #[cfg(feature = "annex-b")]
-    escape: JsFunction,
+    escape: HeapObj,
 
     /// [`%unescape%`](https://tc39.es/ecma262/#sec-unescape-string)
     #[cfg(feature = "annex-b")]
-    unescape: JsFunction,
+    unescape: HeapObj,
 
     /// [`%Intl%`](https://tc39.es/ecma402/#intl-object)
     #[cfg(feature = "intl")]
-    intl: JsObject<Intl>,
+    intl: HeapObj<Intl>,
 
     /// [`%SegmentsPrototype%`](https://tc39.es/ecma402/#sec-%segmentsprototype%-object)
     #[cfg(feature = "intl")]
-    segments_prototype: JsObject,
+    segments_prototype: HeapObj,
 
     /// [`%Temporal%`](https://tc39.es/proposal-temporal/#sec-temporal-objects)
     #[cfg(feature = "temporal")]
-    temporal: JsObject,
+    temporal: HeapObj,
 
     /// [`%Temporal.Now%`](https://tc39.es/proposal-temporal/#sec-temporal-now-object)
     #[cfg(feature = "temporal")]
-    now: JsObject,
+    now: HeapObj,
 }
 
 impl IntrinsicObjects {
@@ -1164,36 +1180,41 @@ impl IntrinsicObjects {
     ///
     /// [`Realm::initialize`]: crate::realm::Realm::initialize
     #[allow(clippy::unnecessary_wraps)]
-    pub(crate) fn uninit() -> Option<Self> {
+    pub(crate) fn uninit(heap: &mut boa_heap::Heap) -> Option<Self> {
+        let empty_fn = |heap: &mut boa_heap::Heap| {
+            HeapObj::from_js_object(JsFunction::empty_intrinsic_function_in(false, heap).into())
+        };
+        let empty_obj =
+            |heap: &mut boa_heap::Heap| HeapObj::from_js_object(JsObject::with_null_proto_in(heap));
         Some(Self {
-            reflect: JsObject::with_null_proto(),
-            math: JsObject::with_null_proto(),
-            json: JsObject::with_null_proto(),
-            throw_type_error: JsFunction::empty_intrinsic_function(false),
-            array_prototype_values: JsFunction::empty_intrinsic_function(false),
-            array_prototype_to_string: JsFunction::empty_intrinsic_function(false),
-            iterator_prototypes: IteratorPrototypes::default(),
-            generator: JsObject::with_null_proto(),
-            async_generator: JsObject::with_null_proto(),
-            atomics: JsObject::with_null_proto(),
-            eval: JsFunction::empty_intrinsic_function(false),
-            uri_functions: UriFunctions::default(),
-            is_finite: JsFunction::empty_intrinsic_function(false),
-            is_nan: JsFunction::empty_intrinsic_function(false),
-            parse_float: JsFunction::empty_intrinsic_function(false),
-            parse_int: JsFunction::empty_intrinsic_function(false),
+            reflect: empty_obj(heap),
+            math: empty_obj(heap),
+            json: empty_obj(heap),
+            throw_type_error: empty_fn(heap),
+            array_prototype_values: empty_fn(heap),
+            array_prototype_to_string: empty_fn(heap),
+            iterator_prototypes: IteratorPrototypes::uninit(heap),
+            generator: empty_obj(heap),
+            async_generator: empty_obj(heap),
+            atomics: empty_obj(heap),
+            eval: empty_fn(heap),
+            uri_functions: UriFunctions::uninit(heap),
+            is_finite: empty_fn(heap),
+            is_nan: empty_fn(heap),
+            parse_float: empty_fn(heap),
+            parse_int: empty_fn(heap),
             #[cfg(feature = "annex-b")]
-            escape: JsFunction::empty_intrinsic_function(false),
+            escape: empty_fn(heap),
             #[cfg(feature = "annex-b")]
-            unescape: JsFunction::empty_intrinsic_function(false),
+            unescape: empty_fn(heap),
             #[cfg(feature = "intl")]
-            intl: JsObject::new_unique(None, Intl::new()?),
+            intl: HeapObj::from_js_object(JsObject::new_unique_in(None, Intl::new()?, heap)),
             #[cfg(feature = "intl")]
-            segments_prototype: JsObject::with_null_proto(),
+            segments_prototype: empty_obj(heap),
             #[cfg(feature = "temporal")]
-            temporal: JsObject::with_null_proto(),
+            temporal: empty_obj(heap),
             #[cfg(feature = "temporal")]
-            now: JsObject::with_null_proto(),
+            now: empty_obj(heap),
         })
     }
 
@@ -1203,7 +1224,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn throw_type_error(&self) -> JsFunction {
-        self.throw_type_error.clone()
+        JsFunction::from_object_unchecked(self.throw_type_error.to_js_object())
     }
 
     /// Gets the [`%Array.prototype.values%`][spec] intrinsic function.
@@ -1212,7 +1233,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn array_prototype_values(&self) -> JsFunction {
-        self.array_prototype_values.clone()
+        JsFunction::from_object_unchecked(self.array_prototype_values.to_js_object())
     }
 
     /// Gets the [`%Array.prototype.toString%`][spec] intrinsic function.
@@ -1221,7 +1242,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn array_prototype_to_string(&self) -> JsFunction {
-        self.array_prototype_to_string.clone()
+        JsFunction::from_object_unchecked(self.array_prototype_to_string.to_js_object())
     }
 
     /// Gets the cached iterator prototypes.
@@ -1237,7 +1258,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn generator(&self) -> JsObject {
-        self.generator.clone()
+        self.generator.to_js_object()
     }
 
     /// Gets the [`%AsyncGeneratorFunction.prototype.prototype%`][spec] intrinsic object.
@@ -1246,7 +1267,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn async_generator(&self) -> JsObject {
-        self.async_generator.clone()
+        self.async_generator.to_js_object()
     }
 
     /// Gets the [`%Atomics%`][spec] intrinsic object.
@@ -1255,7 +1276,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn atomics(&self) -> JsObject {
-        self.atomics.clone()
+        self.atomics.to_js_object()
     }
 
     /// Gets the [`%eval%`][spec] intrinsic function.
@@ -1264,7 +1285,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn eval(&self) -> JsFunction {
-        self.eval.clone()
+        JsFunction::from_object_unchecked(self.eval.to_js_object())
     }
 
     /// Gets the URI intrinsic functions.
@@ -1280,7 +1301,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn reflect(&self) -> JsObject {
-        self.reflect.clone()
+        self.reflect.to_js_object()
     }
 
     /// Gets the [`%Math%`][spec] intrinsic object.
@@ -1289,7 +1310,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn math(&self) -> JsObject {
-        self.math.clone()
+        self.math.to_js_object()
     }
 
     /// Gets the [`%JSON%`][spec] intrinsic object.
@@ -1298,7 +1319,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn json(&self) -> JsObject {
-        self.json.clone()
+        self.json.to_js_object()
     }
 
     /// Gets the [`%isFinite%`][spec] intrinsic function.
@@ -1307,7 +1328,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn is_finite(&self) -> JsFunction {
-        self.is_finite.clone()
+        JsFunction::from_object_unchecked(self.is_finite.to_js_object())
     }
 
     /// Gets the [`%isNaN%`][spec] intrinsic function.
@@ -1316,7 +1337,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn is_nan(&self) -> JsFunction {
-        self.is_nan.clone()
+        JsFunction::from_object_unchecked(self.is_nan.to_js_object())
     }
 
     /// Gets the [`%parseFloat%`][spec] intrinsic function.
@@ -1325,7 +1346,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn parse_float(&self) -> JsFunction {
-        self.parse_float.clone()
+        JsFunction::from_object_unchecked(self.parse_float.to_js_object())
     }
 
     /// Gets the [`%parseInt%`][spec] intrinsic function.
@@ -1334,7 +1355,7 @@ impl IntrinsicObjects {
     #[inline]
     #[must_use]
     pub fn parse_int(&self) -> JsFunction {
-        self.parse_int.clone()
+        JsFunction::from_object_unchecked(self.parse_int.to_js_object())
     }
 
     /// Gets the [`%escape%`][spec] intrinsic function.
@@ -1344,7 +1365,7 @@ impl IntrinsicObjects {
     #[cfg(feature = "annex-b")]
     #[inline]
     pub fn escape(&self) -> JsFunction {
-        self.escape.clone()
+        JsFunction::from_object_unchecked(self.escape.to_js_object())
     }
 
     /// Gets the [`%unescape%`][spec] intrinsic function.
@@ -1354,7 +1375,7 @@ impl IntrinsicObjects {
     #[cfg(feature = "annex-b")]
     #[inline]
     pub fn unescape(&self) -> JsFunction {
-        self.unescape.clone()
+        JsFunction::from_object_unchecked(self.unescape.to_js_object())
     }
 
     /// Gets the [`%Intl%`][spec] intrinsic object.
@@ -1364,7 +1385,7 @@ impl IntrinsicObjects {
     #[cfg(feature = "intl")]
     #[inline]
     pub fn intl(&self) -> JsObject<Intl> {
-        self.intl.clone()
+        self.intl.to_js_object()
     }
 
     /// Gets the [`%SegmentsPrototype%`][spec] intrinsic object.
@@ -1373,7 +1394,7 @@ impl IntrinsicObjects {
     #[must_use]
     #[cfg(feature = "intl")]
     pub fn segments_prototype(&self) -> JsObject {
-        self.segments_prototype.clone()
+        self.segments_prototype.to_js_object()
     }
 
     /// Gets the [`%Temporal%`][spec] intrinsic object.
@@ -1383,7 +1404,7 @@ impl IntrinsicObjects {
     #[must_use]
     #[inline]
     pub fn temporal(&self) -> JsObject {
-        self.temporal.clone()
+        self.temporal.to_js_object()
     }
 
     /// Gets the [`%Temporal.Now%`][spec] intrinsic object.
@@ -1393,12 +1414,12 @@ impl IntrinsicObjects {
     #[must_use]
     #[inline]
     pub fn now(&self) -> JsObject {
-        self.now.clone()
+        self.now.to_js_object()
     }
 }
 
 /// Contains commonly used [`ObjectTemplate`]s.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Trace)]
 pub(crate) struct ObjectTemplates {
     iterator_result: ObjectTemplate,
     ordinary_object: ObjectTemplate,
@@ -1419,6 +1440,7 @@ pub(crate) struct ObjectTemplates {
     function_prototype: ObjectTemplate,
 
     function: ObjectTemplate,
+    native_function: ObjectTemplate,
     async_function: ObjectTemplate,
     generator_function: ObjectTemplate,
     async_generator_function: ObjectTemplate,
@@ -1433,171 +1455,319 @@ pub(crate) struct ObjectTemplates {
     wait_async: ObjectTemplate,
 }
 
-impl ObjectTemplates {
-    pub(crate) fn new(root_shape: &RootShape, constructors: &StandardConstructors) -> Self {
-        let root_shape = root_shape.shape();
+/// Rooted stack helper used while constructing [`ObjectTemplates`] so shapes stay live across GC.
+#[derive(Clone)]
+struct RootedTemplate(Shape);
 
-        // pre-initialize used shapes.
-        let ordinary_object =
-            ObjectTemplate::with_prototype(root_shape, constructors.object().prototype());
-        let mut array = ObjectTemplate::new(root_shape);
-        let length_property_key: PropertyKey = js_string!("length").into();
-        array.property(
-            length_property_key.clone(),
-            Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
+impl RootedTemplate {
+    fn from_root(root: &crate::object::shape::HeapShape) -> Self {
+        Self(Shape::from_cell_ptr(root.cell_ptr()))
+    }
+
+    fn with_prototype(
+        root: &crate::object::shape::HeapShape,
+        prototype: &JsObject,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
+        let mut t = Self::from_root(root);
+        t.set_prototype(prototype, heap);
+        t
+    }
+
+    fn set_prototype(&mut self, prototype: &JsObject, heap: &mut boa_heap::Heap) -> &mut Self {
+        let next = ShapeCell::transition_change_prototype_in(
+            self.0.cell_ptr(),
+            Some(prototype.cell_ptr()),
+            heap,
         );
-        array.set_prototype(constructors.array().prototype());
+        self.0 = Shape::from_cell_ptr(next);
+        self
+    }
 
-        let number = ObjectTemplate::with_prototype(root_shape, constructors.number().prototype());
-        let symbol = ObjectTemplate::with_prototype(root_shape, constructors.symbol().prototype());
-        let bigint = ObjectTemplate::with_prototype(root_shape, constructors.bigint().prototype());
-        let boolean =
-            ObjectTemplate::with_prototype(root_shape, constructors.boolean().prototype());
-        let mut string = ObjectTemplate::new(root_shape);
-        string.property(
-            length_property_key.clone(),
-            Attribute::READONLY | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
-        );
-        string.set_prototype(constructors.string().prototype());
+    fn property(
+        &mut self,
+        key: PropertyKey,
+        attribute: Attribute,
+        heap: &mut boa_heap::Heap,
+    ) -> &mut Self {
+        let attrs = SlotAttributes::from_bits_truncate(attribute.bits());
+        let next = ShapeCell::transition_add_property_in(self.0.cell_ptr(), key, attrs, heap);
+        self.0 = Shape::from_cell_ptr(next);
+        self
+    }
 
-        let mut regexp_without_proto = ObjectTemplate::new(root_shape);
-        regexp_without_proto.property(js_string!("lastIndex").into(), Attribute::WRITABLE);
+    fn accessor(
+        &mut self,
+        key: PropertyKey,
+        get: bool,
+        set: bool,
+        attribute: Attribute,
+        heap: &mut boa_heap::Heap,
+    ) -> &mut Self {
+        let mut attrs = SlotAttributes::from_bits_truncate(attribute.bits());
+        attrs.set(SlotAttributes::GET, get);
+        attrs.set(SlotAttributes::SET, set);
+        let next = ShapeCell::transition_add_property_in(self.0.cell_ptr(), key, attrs, heap);
+        self.0 = Shape::from_cell_ptr(next);
+        self
+    }
 
-        let mut regexp = regexp_without_proto.clone();
-        regexp.set_prototype(constructors.regexp().prototype());
+    fn finish(&self) -> ObjectTemplate {
+        ObjectTemplate::from_shape(&self.0)
+    }
+}
 
-        let name_property_key: PropertyKey = js_string!("name").into();
-        let mut function = ObjectTemplate::new(root_shape);
-        function.property(
-            length_property_key.clone(),
-            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
-        );
-        function.property(
-            name_property_key,
-            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
-        );
+struct OrdinaryTemplates {
+    ordinary_object: RootedTemplate,
+    function_prototype: RootedTemplate,
+    iterator_result: RootedTemplate,
+    with_resolvers: RootedTemplate,
+    wait_async: RootedTemplate,
+}
 
-        let function_without_proto = function.clone();
-        let mut async_function = function.clone();
-        let mut function_with_prototype = function.clone();
+fn build_ordinary_templates(
+    root_shape: &RootShape,
+    constructors: &StandardConstructors,
+    heap: &mut boa_heap::Heap,
+) -> OrdinaryTemplates {
+    let ordinary_root = root_shape.ordinary();
+    let ordinary_object =
+        RootedTemplate::with_prototype(ordinary_root, &constructors.object().prototype(), heap);
 
-        function_with_prototype.property(
-            PROTOTYPE.into(),
-            Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
-        );
-        let mut generator_function = function_with_prototype.clone();
-        let mut async_generator_function = function_with_prototype.clone();
+    let mut function_prototype = ordinary_object.clone();
+    function_prototype.property(
+        CONSTRUCTOR.into(),
+        Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+        heap,
+    );
 
-        let function_with_prototype_without_proto = function_with_prototype.clone();
-
-        function.set_prototype(constructors.function().prototype());
-        function_with_prototype.set_prototype(constructors.function().prototype());
-        async_function.set_prototype(constructors.async_function().prototype());
-        generator_function.set_prototype(constructors.generator_function().prototype());
-        async_generator_function.set_prototype(constructors.async_generator_function().prototype());
-
-        let mut function_prototype = ordinary_object.clone();
-        function_prototype.property(
-            CONSTRUCTOR.into(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
-        );
-
-        let mut unmapped_arguments = ordinary_object.clone();
-
-        // 4. Perform DefinePropertyOrThrow(obj, "length", PropertyDescriptor { [[Value]]: 𝔽(len),
-        // [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true }).
-        unmapped_arguments.property(
-            length_property_key,
-            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
-        );
-
-        // 7. Perform ! DefinePropertyOrThrow(obj, @@iterator, PropertyDescriptor {
-        // [[Value]]: %Array.prototype.values%, [[Writable]]: true, [[Enumerable]]: false,
-        // [[Configurable]]: true }).
-        unmapped_arguments.property(
-            JsSymbol::iterator().into(),
-            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
-        );
-
-        let mut mapped_arguments = unmapped_arguments.clone();
-
-        // 8. Perform ! DefinePropertyOrThrow(obj, "callee", PropertyDescriptor {
-        // [[Get]]: %ThrowTypeError%, [[Set]]: %ThrowTypeError%, [[Enumerable]]: false,
-        // [[Configurable]]: false }).
-        unmapped_arguments.accessor(
-            js_string!("callee").into(),
-            true,
-            true,
-            Attribute::NON_ENUMERABLE | Attribute::PERMANENT,
-        );
-
-        // 21. Perform ! DefinePropertyOrThrow(obj, "callee", PropertyDescriptor {
-        // [[Value]]: func, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true }).
-        mapped_arguments.property(
-            js_string!("callee").into(),
-            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
-        );
-
-        let mut iterator_result = ordinary_object.clone();
-        iterator_result.property(
+    let mut iterator_result = ordinary_object.clone();
+    iterator_result
+        .property(
             js_string!("value").into(),
             Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        );
-        iterator_result.property(
+            heap,
+        )
+        .property(
             js_string!("done").into(),
             Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+            heap,
         );
 
-        let mut namespace = ObjectTemplate::new(root_shape);
-        namespace.property(JsSymbol::to_string_tag().into(), Attribute::empty());
+    let mut with_resolvers = ordinary_object.clone();
+    with_resolvers
+        .property(js_string!("promise").into(), Attribute::all(), heap)
+        .property(js_string!("resolve").into(), Attribute::all(), heap)
+        .property(js_string!("reject").into(), Attribute::all(), heap);
 
-        let with_resolvers = {
-            let mut with_resolvers = ordinary_object.clone();
+    let mut wait_async = ordinary_object.clone();
+    wait_async
+        .property(js_string!("async").into(), Attribute::all(), heap)
+        .property(js_string!("value").into(), Attribute::all(), heap);
 
-            with_resolvers
-                // 4. Perform ! CreateDataPropertyOrThrow(obj, "promise", promiseCapability.[[Promise]]).
-                .property(js_string!("promise").into(), Attribute::all())
-                // 5. Perform ! CreateDataPropertyOrThrow(obj, "resolve", promiseCapability.[[Resolve]]).
-                .property(js_string!("resolve").into(), Attribute::all())
-                // 6. Perform ! CreateDataPropertyOrThrow(obj, "reject", promiseCapability.[[Reject]]).
-                .property(js_string!("reject").into(), Attribute::all());
+    OrdinaryTemplates {
+        ordinary_object,
+        function_prototype,
+        iterator_result,
+        with_resolvers,
+        wait_async,
+    }
+}
 
-            with_resolvers
-        };
+struct FunctionTemplates {
+    function: RootedTemplate,
+    native_function: RootedTemplate,
+    function_without_proto: RootedTemplate,
+    async_function: RootedTemplate,
+    function_with_prototype: RootedTemplate,
+    generator_function: RootedTemplate,
+    async_generator_function: RootedTemplate,
+    function_with_prototype_without_proto: RootedTemplate,
+}
 
-        let wait_async = {
-            let mut obj = ordinary_object.clone();
+fn build_function_templates(
+    root_shape: &RootShape,
+    constructors: &StandardConstructors,
+    length_key: &PropertyKey,
+    heap: &mut boa_heap::Heap,
+) -> FunctionTemplates {
+    let function_root = root_shape.function();
+    let mut function = RootedTemplate::from_root(function_root);
+    function
+        .property(
+            length_key.clone(),
+            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+            heap,
+        )
+        .property(
+            js_string!("name").into(),
+            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+            heap,
+        );
 
-            obj.property(js_string!("async").into(), Attribute::all())
-                .property(js_string!("value").into(), Attribute::all());
+    let function_without_proto = function.clone();
+    let mut async_function = function.clone();
+    let mut function_with_prototype = function.clone();
+    function_with_prototype.property(
+        PROTOTYPE.into(),
+        Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
+        heap,
+    );
+    let mut generator_function = function_with_prototype.clone();
+    let mut async_generator_function = function_with_prototype.clone();
+    let function_with_prototype_without_proto = function_with_prototype.clone();
 
-            obj
-        };
+    function.set_prototype(&constructors.function().prototype(), heap);
+    function_with_prototype.set_prototype(&constructors.function().prototype(), heap);
+    async_function.set_prototype(&constructors.async_function().prototype(), heap);
+    generator_function.set_prototype(&constructors.generator_function().prototype(), heap);
+    async_generator_function
+        .set_prototype(&constructors.async_generator_function().prototype(), heap);
+
+    // Native/builtin callable objects stay on `NativeObjectCell`, never `FunctionObjectCell`.
+    let mut native_function = RootedTemplate::from_root(root_shape.native());
+    native_function
+        .property(
+            length_key.clone(),
+            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+            heap,
+        )
+        .property(
+            js_string!("name").into(),
+            Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
+            heap,
+        )
+        .set_prototype(&constructors.function().prototype(), heap);
+
+    FunctionTemplates {
+        function,
+        native_function,
+        function_without_proto,
+        async_function,
+        function_with_prototype,
+        generator_function,
+        async_generator_function,
+        function_with_prototype_without_proto,
+    }
+}
+
+struct ArgumentsTemplates {
+    unmapped: RootedTemplate,
+    mapped: RootedTemplate,
+}
+
+fn build_arguments_templates(
+    root_shape: &RootShape,
+    constructors: &StandardConstructors,
+    length_key: PropertyKey,
+    heap: &mut boa_heap::Heap,
+) -> ArgumentsTemplates {
+    // Both UnmappedArguments and MappedArguments are NativeObjectCells, so they must derive
+    // from `root_shape.native()` (never `ordinary_object`) to keep instance kinds matching.
+    let mut unmapped = RootedTemplate::with_prototype(
+        root_shape.native(),
+        &constructors.object().prototype(),
+        heap,
+    );
+    unmapped
+        .property(
+            length_key,
+            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            heap,
+        )
+        .property(
+            JsSymbol::iterator().into(),
+            Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            heap,
+        );
+    let mut mapped = unmapped.clone();
+    unmapped.accessor(
+        js_string!("callee").into(),
+        true,
+        true,
+        Attribute::NON_ENUMERABLE | Attribute::PERMANENT,
+        heap,
+    );
+    mapped.property(
+        js_string!("callee").into(),
+        Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+        heap,
+    );
+    ArgumentsTemplates { unmapped, mapped }
+}
+
+impl ObjectTemplates {
+    pub(crate) fn new(
+        root_shape: &RootShape,
+        constructors: &StandardConstructors,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
+        let ord = build_ordinary_templates(root_shape, constructors, heap);
+        let native_root = root_shape.native();
+        let length_key: PropertyKey = js_string!("length").into();
+
+        let array = RootedTemplate::with_prototype(
+            root_shape.array(),
+            &constructors.array().prototype(),
+            heap,
+        );
+
+        let number =
+            RootedTemplate::with_prototype(native_root, &constructors.number().prototype(), heap);
+        let symbol =
+            RootedTemplate::with_prototype(native_root, &constructors.symbol().prototype(), heap);
+        let bigint =
+            RootedTemplate::with_prototype(native_root, &constructors.bigint().prototype(), heap);
+        let boolean =
+            RootedTemplate::with_prototype(native_root, &constructors.boolean().prototype(), heap);
+
+        let mut string = RootedTemplate::from_root(native_root);
+        string
+            .property(
+                length_key.clone(),
+                Attribute::READONLY | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
+                heap,
+            )
+            .set_prototype(&constructors.string().prototype(), heap);
+
+        let mut regexp_without_proto = RootedTemplate::from_root(native_root);
+        regexp_without_proto.property(js_string!("lastIndex").into(), Attribute::WRITABLE, heap);
+        let mut regexp = regexp_without_proto.clone();
+        regexp.set_prototype(&constructors.regexp().prototype(), heap);
+
+        let fns = build_function_templates(root_shape, constructors, &length_key, heap);
+        let args = build_arguments_templates(root_shape, constructors, length_key, heap);
+
+        let mut namespace = RootedTemplate::from_root(native_root);
+        namespace.property(JsSymbol::to_string_tag().into(), Attribute::empty(), heap);
 
         Self {
-            iterator_result,
-            ordinary_object,
-            array,
-            number,
-            string,
-            symbol,
-            bigint,
-            boolean,
-            regexp,
-            regexp_without_proto,
-            unmapped_arguments,
-            mapped_arguments,
-            function_with_prototype,
-            function_prototype,
-            function,
-            async_function,
-            generator_function,
-            async_generator_function,
-            function_without_proto,
-            function_with_prototype_without_proto,
-            namespace,
-            with_resolvers,
-            wait_async,
+            iterator_result: ord.iterator_result.finish(),
+            ordinary_object: ord.ordinary_object.finish(),
+            array: array.finish(),
+            number: number.finish(),
+            string: string.finish(),
+            symbol: symbol.finish(),
+            bigint: bigint.finish(),
+            boolean: boolean.finish(),
+            regexp: regexp.finish(),
+            regexp_without_proto: regexp_without_proto.finish(),
+            unmapped_arguments: args.unmapped.finish(),
+            mapped_arguments: args.mapped.finish(),
+            function_with_prototype: fns.function_with_prototype.finish(),
+            function_prototype: ord.function_prototype.finish(),
+            function: fns.function.finish(),
+            native_function: fns.native_function.finish(),
+            async_function: fns.async_function.finish(),
+            generator_function: fns.generator_function.finish(),
+            async_generator_function: fns.async_generator_function.finish(),
+            function_without_proto: fns.function_without_proto.finish(),
+            function_with_prototype_without_proto: fns
+                .function_with_prototype_without_proto
+                .finish(),
+            namespace: namespace.finish(),
+            with_resolvers: ord.with_resolvers.finish(),
+            wait_async: ord.wait_async.finish(),
         }
     }
 
@@ -1621,12 +1791,11 @@ impl ObjectTemplates {
         &self.ordinary_object
     }
 
-    /// Cached array object template.
+    /// Cached array object template (`ArrayObjectCell`, inline `"length"`).
     ///
     /// Transitions:
     ///
-    /// 1. `"length"`: (`WRITABLE`, `PERMANENT`,`NON_ENUMERABLE`)
-    /// 2. `__proto__`: `Array.prototype`
+    /// 1. `__proto__`: `Array.prototype`
     pub(crate) const fn array(&self) -> &ObjectTemplate {
         &self.array
     }
@@ -1751,6 +1920,17 @@ impl ObjectTemplates {
     /// 3. `__proto__`: `Function.prototype`
     pub(crate) const fn function(&self) -> &ObjectTemplate {
         &self.function
+    }
+
+    /// Cached native/builtin function object property template (`NativeObjectCell`).
+    ///
+    /// Transitions:
+    ///
+    /// 1. `"length"`: (`READONLY`, `NON_ENUMERABLE`, `CONFIGURABLE`)
+    /// 2. `"name"`: (`READONLY`, `NON_ENUMERABLE`, `CONFIGURABLE`)
+    /// 3. `__proto__`: `Function.prototype`
+    pub(crate) const fn native_function(&self) -> &ObjectTemplate {
+        &self.native_function
     }
 
     /// Cached function object property template.

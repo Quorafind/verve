@@ -1,4 +1,4 @@
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::{Trace, Visitor};
 use icu_collator::{
     CollatorPreferences,
     options::{AlternateHandling, MaxVariable},
@@ -15,12 +15,10 @@ use crate::{
         options::get_option,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapObj,
     js_string,
     native_function::NativeFunction,
-    object::{
-        FunctionObjectBuilder, JsFunction, JsObject,
-        internal_methods::get_prototype_from_constructor,
-    },
+    object::{FunctionObjectBuilder, JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
@@ -39,7 +37,7 @@ mod options;
 mod tests;
 pub(crate) use options::*;
 
-#[derive(Debug, Finalize, JsData)]
+#[derive(Debug, JsData)]
 #[allow(clippy::struct_field_names)]
 pub(crate) struct Collator {
     locale: Locale,
@@ -50,12 +48,14 @@ pub(crate) struct Collator {
     sensitivity: Sensitivity,
     ignore_punctuation: bool,
     collator: icu_collator::Collator,
-    bound_compare: Option<JsFunction>,
+    bound_compare: Option<HeapObj>,
 }
 
-// SAFETY: only `bound_compare` is a traceable object.
-unsafe impl Trace for Collator {
-    custom_trace!(this, mark, mark(&this.bound_compare));
+impl Trace for Collator {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        self.bound_compare.trace(visitor);
+    }
 }
 
 impl Collator {
@@ -72,12 +72,12 @@ impl Service for Collator {
 }
 
 impl IntrinsicObject for Collator {
-    fn init(realm: &Realm) {
-        let compare = BuiltInBuilder::callable(realm, Self::compare)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let compare = BuiltInBuilder::callable(realm, heap, Self::compare)
             .name(js_string!("get compare"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(
                 Self::supported_locales_of,
                 js_string!("supportedLocalesOf"),
@@ -276,8 +276,8 @@ impl BuiltInConstructor for Collator {
 
         let prototype =
             get_prototype_from_constructor(new_target, StandardConstructors::collator, context)?;
-        let collator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let collator = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             Self {
                 locale,
@@ -292,6 +292,7 @@ impl BuiltInConstructor for Collator {
                 collator,
                 bound_compare: None,
             },
+            &mut context.heap,
         );
 
         // 31. Return collator.
@@ -352,15 +353,15 @@ impl Collator {
         //     a. Let F be a new built-in function object as defined in 10.3.3.1.
         //     b. Set F.[[Collator]] to collator.
         //     c. Set collator.[[BoundCompare]] to F.
-        let bound_compare = if let Some(f) = collator.bound_compare.clone() {
-            f
+        let bound_compare = if let Some(f) = collator.bound_compare.as_ref() {
+            f.to_js_object()
         } else {
             let bound_compare = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 // 10.3.3.1. Collator Compare Functions
                 // https://tc39.es/ecma402/#sec-collator-compare-functions
                 NativeFunction::from_copy_closure_with_captures(
-                    |_, args, collator, context| {
+                    |_, args, collator: &HeapObj, context| {
                         // 1. Let collator be F.[[Collator]].
                         // 2. Assert: Type(collator) is Object and collator has an [[InitializedCollator]] internal slot.
                         // 3. If x is not provided, let x be undefined.
@@ -390,13 +391,14 @@ impl Collator {
 
                         Ok(result.into())
                     },
-                    collator_obj,
+                    HeapObj::from_js_object(collator_obj),
                 ),
             )
             .length(2)
-            .build();
+            .build_in(&mut context.heap);
 
-            collator.bound_compare = Some(bound_compare.clone());
+            let bound_compare: JsObject = bound_compare.into();
+            collator.bound_compare = Some(HeapObj::from_js_object(bound_compare.clone()));
             bound_compare
         };
 
@@ -428,10 +430,12 @@ impl Collator {
 
         // 3. Let options be OrdinaryObjectCreate(%Object.prototype%).
         let options = context
+            .vm
+            .realm()
             .intrinsics()
             .templates()
             .ordinary_object()
-            .create(OrdinaryObject, vec![]);
+            .create_in(OrdinaryObject, vec![], &mut context.heap);
 
         // 4. For each row of Table 4, except the header row, in table order, do
         //     a. Let p be the Property value of the current row.

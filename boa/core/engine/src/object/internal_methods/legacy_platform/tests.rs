@@ -77,13 +77,21 @@ impl LegacyPlatformObject for Overriding {
 }
 
 fn install(context: &mut Context) {
-    let prototype = JsObject::with_object_proto(context.intrinsics());
+    let object_prototype = context.intrinsics().constructors().object().prototype();
+    let prototype = JsObject::with_object_proto_in(object_prototype, context.heap_mut());
     prototype
         .set(js_string!("bar"), js_string!("proto bar"), false, context)
         .expect("a fresh object takes a property");
-    let plain = JsObject::from_proto_and_data_legacy_platform::<Plain, _, _>(prototype.clone(), ());
-    let overriding =
-        JsObject::from_proto_and_data_legacy_platform::<Overriding, _, _>(prototype, ());
+    let plain = JsObject::from_proto_and_data_legacy_platform_in::<Plain, _, _>(
+        prototype.clone(),
+        (),
+        context.heap_mut(),
+    );
+    let overriding = JsObject::from_proto_and_data_legacy_platform_in::<Overriding, _, _>(
+        prototype,
+        (),
+        context.heap_mut(),
+    );
     context
         .register_global_property(js_string!("o"), plain, Attribute::all())
         .expect("o is new");

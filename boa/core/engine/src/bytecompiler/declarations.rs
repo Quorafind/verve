@@ -541,6 +541,7 @@ impl ByteCompiler<'_> {
                     &scopes,
                     contains_direct_eval,
                     self.interner,
+                    self.heap,
                 );
 
             // Ensures global functions are printed when generating the global flowgraph.
@@ -819,6 +820,7 @@ impl ByteCompiler<'_> {
                     &scopes,
                     contains_direct_eval,
                     self.interner,
+                    self.heap,
                 );
 
             // b. Let fo be InstantiateFunctionObject of f with arguments lexEnv and privateEnv.

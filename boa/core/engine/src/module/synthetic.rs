@@ -1,5 +1,5 @@
 use boa_ast::scope::Scope;
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_heap::Trace;
 use rustc_hash::FxHashSet;
 
 use super::{BindingName, ResolveExportError, ResolvedBinding};
@@ -9,7 +9,9 @@ use crate::{
     bytecompiler::ByteCompiler,
     class::{Class, ClassBuilder},
     environments::{DeclarativeEnvironment, EnvironmentStack},
+    heap::{HeapBox, HeapObj, HeapRefCell},
     js_string,
+    native_function::DeferredBox,
     object::JsPromise,
     vm::{ActiveRunnable, CallFrame, CodeBlock, source_info::SourcePath},
 };
@@ -17,8 +19,7 @@ use crate::{
 trait TraceableCallback: Trace {
     fn call(&self, module: &SyntheticModule, context: &mut Context) -> JsResult<()>;
 }
-
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 struct Callback<F, T>
 where
     F: Fn(&SyntheticModule, &T, &mut Context) -> JsResult<()>,
@@ -27,7 +28,7 @@ where
     // SAFETY: `SyntheticModuleInitializer`'s safe API ensures only `Copy` closures are stored; its unsafe API,
     // on the other hand, explains the invariants to hold in order for this to be safe, shifting
     // the responsibility to the caller.
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     f: F,
     captures: T,
 }
@@ -51,9 +52,9 @@ where
 /// to use. All other closures can also be stored in a `NativeFunction`, albeit by using an `unsafe`
 /// API, but note that passing closures implicitly capturing traceable types could cause
 /// **Undefined Behaviour**.
-#[derive(Clone, Trace, Finalize)]
+#[derive(Clone, Trace)]
 pub struct SyntheticModuleInitializer {
-    inner: Gc<dyn TraceableCallback>,
+    inner: DeferredBox<dyn TraceableCallback>,
 }
 
 impl std::fmt::Debug for SyntheticModuleInitializer {
@@ -117,42 +118,40 @@ impl SyntheticModuleInitializer {
         F: Fn(&SyntheticModule, &T, &mut Context) -> JsResult<()> + 'static,
         T: Trace + 'static,
     {
-        // Hopefully, this unsafe operation will be replaced by the `CoerceUnsized` API in the
-        // future: https://github.com/rust-lang/rust/issues/18598
-        let ptr = Gc::into_raw(Gc::new(Callback {
+        let boxed: Box<dyn TraceableCallback> = Box::new(Callback {
             f: closure,
             captures,
-        }));
-
-        // SAFETY: The pointer returned by `into_raw` is only used to coerce to a trait object,
-        // meaning this is safe.
-        unsafe {
-            Self {
-                inner: Gc::from_raw(ptr),
-            }
+        });
+        Self {
+            inner: DeferredBox::pending(boxed),
         }
+    }
+
+    /// Materializes a pending callback into `heap` as a fixed-size [`HeapBox`].
+    #[inline]
+    pub(crate) fn materialize_in(&mut self, heap: &mut boa_heap::Heap) {
+        self.inner.materialize_in(heap);
     }
 
     /// Calls this `SyntheticModuleInitializer`, forwarding the arguments to the corresponding function.
     #[inline]
     pub(crate) fn call(&self, module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
-        self.inner.call(module, context)
+        self.inner.as_inner().call(module, context)
     }
 }
 
 /// Current status of a [`SyntheticModule`].
-#[derive(Debug, Trace, Finalize, Default)]
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Trace, Default)]
 enum ModuleStatus {
     #[default]
     Unlinked,
     Linked {
-        environment: Gc<DeclarativeEnvironment>,
-        eval_context: (EnvironmentStack, Gc<CodeBlock>),
+        environment: HeapBox<DeclarativeEnvironment>,
+        eval_context: (EnvironmentStack, HeapBox<CodeBlock>),
     },
     Evaluated {
-        environment: Gc<DeclarativeEnvironment>,
-        promise: JsPromise,
+        environment: HeapBox<DeclarativeEnvironment>,
+        promise: HeapObj,
     },
 }
 
@@ -170,12 +169,12 @@ impl ModuleStatus {
 /// ECMAScript's [**Synthetic Module Records**][spec].
 ///
 /// [spec]: https://tc39.es/proposal-json-modules/#sec-synthetic-module-records
-#[derive(Trace, Finalize)]
+#[derive(Trace)]
 pub struct SyntheticModule {
-    #[unsafe_ignore_trace]
+    #[boa_heap(ignore)]
     export_names: FxHashSet<JsString>,
     eval_steps: SyntheticModuleInitializer,
-    state: GcRefCell<ModuleStatus>,
+    state: HeapRefCell<ModuleStatus>,
 }
 
 impl std::fmt::Debug for SyntheticModule {
@@ -217,7 +216,7 @@ impl SyntheticModule {
                     export_name.to_std_string_escaped()
                 ))
             })?;
-        env.set(locator.binding_index(), export_value);
+        DeclarativeEnvironment::set(&env, locator.binding_index(), export_value);
 
         Ok(())
     }
@@ -249,7 +248,7 @@ impl SyntheticModule {
         Self {
             export_names: names,
             eval_steps,
-            state: GcRefCell::default(),
+            state: HeapRefCell::default(),
         }
     }
 
@@ -281,7 +280,7 @@ impl SyntheticModule {
         if self.export_names.contains(export_name) {
             // 2. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: exportName }.
             Ok(ResolvedBinding {
-                module: module_self.clone(),
+                module: module_self.to_heap(),
                 binding_name: BindingName::Name(export_name.clone()),
             })
         } else {
@@ -308,6 +307,7 @@ impl SyntheticModule {
 
         // TODO: A bit of a hack to be able to pass the currently active runnable without an
         // available codeblock to execute.
+        let (interner, heap) = context.interner_and_heap_mut();
         let compiler = ByteCompiler::new(
             js_string!("<synthetic>"),
             true,
@@ -316,7 +316,8 @@ impl SyntheticModule {
             module_scope.clone(),
             false,
             false,
-            context.interner_mut(),
+            interner,
+            heap,
             false,
             // A synthetic module does not contain `SourceText`
             SpannedSourceText::new_empty(),
@@ -335,10 +336,10 @@ impl SyntheticModule {
 
         module_scope.escape_all_bindings();
 
-        let cb = Gc::new(compiler.finish());
+        let cb = HeapBox::new_in(compiler.finish(), &mut context.heap);
 
         let mut envs = EnvironmentStack::new();
-        envs.push_module(module_scope);
+        envs.push_module(module_scope, &mut context.heap);
 
         for locator in exports {
             //     b. Perform ! env.InitializeBinding(exportName, undefined).
@@ -361,6 +362,7 @@ impl SyntheticModule {
                 environment: env,
                 eval_context: (envs, cb),
             });
+        module_self.mark_dirty();
 
         // 5. Return unused.
     }
@@ -389,7 +391,9 @@ impl SyntheticModule {
                 return Ok(promise);
             }
             ModuleStatus::Linked { eval_context, .. } => eval_context.clone(),
-            ModuleStatus::Evaluated { promise, .. } => return Ok(promise.clone()),
+            ModuleStatus::Evaluated { promise, .. } => {
+                return JsPromise::from_object(promise.to_js_object());
+            }
         };
         // 1. Let moduleContext be a new ECMAScript code execution context.
 
@@ -441,16 +445,17 @@ impl SyntheticModule {
         self.state.borrow_mut().transition(|state| match state {
             ModuleStatus::Linked { environment, .. } => ModuleStatus::Evaluated {
                 environment,
-                promise: promise.clone(),
+                promise: HeapObj::from_js_object(promise.clone().into()),
             },
             _ => unreachable!("checks above ensure the module is linked"),
         });
+        module_self.mark_dirty();
 
         // 16. Return pc.[[Promise]].
         Ok(promise)
     }
 
-    pub(crate) fn environment(&self) -> Option<Gc<DeclarativeEnvironment>> {
+    pub(crate) fn environment(&self) -> Option<HeapBox<DeclarativeEnvironment>> {
         match &*self.state.borrow() {
             ModuleStatus::Unlinked => None,
             ModuleStatus::Linked { environment, .. }

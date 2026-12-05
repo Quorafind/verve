@@ -1,14 +1,77 @@
-use crate::bytecompiler::{Access, ByteCompiler, FunctionSpec, MethodKind, Register};
+use crate::{
+    JsString,
+    bytecompiler::{Access, ByteCompiler, FunctionSpec, MethodKind, Register, ToJsString},
+    property::PropertyKey,
+};
 use boa_ast::{
     Expression,
     expression::literal::{ObjectLiteral, PropertyDefinition},
     property::{MethodDefinitionKind, PropertyName},
 };
 use boa_interner::Sym;
+use rustc_hash::FxHashSet;
 use thin_vec::ThinVec;
 
+/// Maximum number of own named properties eligible for pre-built object literal fast path.
+const MAX_FAST_OBJECT_LITERAL_PROPS: usize = 64;
+
 impl ByteCompiler<'_> {
+    fn try_extract_fast_object_keys(&self, literal: &ObjectLiteral) -> Option<Box<[JsString]>> {
+        let props = literal.properties();
+        if props.is_empty() || props.len() > MAX_FAST_OBJECT_LITERAL_PROPS {
+            return None;
+        }
+        let mut seen = FxHashSet::default();
+        props
+            .iter()
+            .map(|p| {
+                let sym = match p {
+                    PropertyDefinition::IdentifierReference(id) => id.sym(),
+                    PropertyDefinition::Property(PropertyName::Literal(n), _)
+                        if *n != Sym::__PROTO__ || self.json_parse =>
+                    {
+                        n.sym()
+                    }
+                    _ => return None,
+                };
+                let key = sym.to_js_string(self.interner());
+                (!matches!(PropertyKey::from(key.clone()), PropertyKey::Index(_))
+                    && seen.insert(key.clone()))
+                .then_some(key)
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Vec::into_boxed_slice)
+    }
+
     pub(crate) fn compile_object_literal(&mut self, literal: &ObjectLiteral, dst: &Register) {
+        if let Some(keys) = self.try_extract_fast_object_keys(literal) {
+            let site_idx = u32::try_from(self.object_literals.len()).expect("object literal count");
+            self.object_literals
+                .push(crate::vm::ObjectLiteralSite::new(keys));
+            self.bytecode
+                .emit_store_object_literal(dst.variable(), site_idx.into());
+            for (slot, prop) in literal.properties().iter().enumerate() {
+                let value = self.register_allocator.alloc();
+                match prop {
+                    PropertyDefinition::IdentifierReference(id) => {
+                        self.access_get(Access::Variable { name: *id }, &value);
+                    }
+                    PropertyDefinition::Property(PropertyName::Literal(_), expr) => {
+                        self.compile_expr(expr, &value);
+                    }
+                    _ => unreachable!("verified by try_extract_fast_object_keys"),
+                }
+                let slot = u32::try_from(slot).expect("fast literal slot fits in u32");
+                self.bytecode.emit_init_in_object_slot(
+                    dst.variable(),
+                    value.variable(),
+                    slot.into(),
+                );
+                self.register_allocator.dealloc(value);
+            }
+            return;
+        }
+
         self.bytecode.emit_store_empty_object(dst.variable());
 
         for property in literal.properties() {

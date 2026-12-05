@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_heap::{Trace, Visitor};
 use fixed_decimal::{Decimal, FloatPrecision, SignDisplay};
 use icu_decimal::{
     CompactDecimalFormatter, DecimalFormatter, DecimalFormatterPreferences, FormattedDecimal,
@@ -28,10 +28,10 @@ use crate::{
         options::get_option,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+    heap::HeapObj,
     js_string,
     object::{
-        FunctionObjectBuilder, JsFunction, ObjectInitializer,
-        internal_methods::get_prototype_from_constructor,
+        FunctionObjectBuilder, ObjectInitializer, internal_methods::get_prototype_from_constructor,
     },
     property::{Attribute, PropertyDescriptor},
     realm::Realm,
@@ -110,8 +110,7 @@ impl Formatter {
     }
 }
 
-#[derive(Debug, Finalize, JsData)]
-// Safety: `NumberFormat` only contains non-traceable types.
+#[derive(Debug, JsData)]
 pub(crate) struct NumberFormat {
     locale: Locale,
     formatter: Formatter,
@@ -120,17 +119,14 @@ pub(crate) struct NumberFormat {
     digit_options: DigitFormatOptions,
     use_grouping: GroupingStrategy,
     sign_display: SignDisplay,
-    bound_format: Option<JsFunction>,
+    bound_format: Option<HeapObj>,
 }
 
-// SAFETY: the implementation correctly traces the only field
-// that needs tracing.
-unsafe impl Trace for NumberFormat {
-    custom_trace!(this, mark, {
-        if let Some(f) = &this.bound_format {
-            mark(f);
-        }
-    });
+impl Trace for NumberFormat {
+    #[inline]
+    fn trace(&self, visitor: &mut Visitor) {
+        self.bound_format.trace(visitor);
+    }
 }
 
 impl NumberFormat {
@@ -162,12 +158,12 @@ impl Service for NumberFormat {
 }
 
 impl IntrinsicObject for NumberFormat {
-    fn init(realm: &Realm) {
-        let get_format = BuiltInBuilder::callable(realm, Self::get_format)
+    fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
+        let get_format = BuiltInBuilder::callable(realm, heap, Self::get_format)
             .name(js_string!("get format"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm, heap)
             .static_method(
                 Self::supported_locales_of,
                 js_string!("supportedLocalesOf"),
@@ -241,10 +237,11 @@ impl BuiltInConstructor for NumberFormat {
 
         let number_format = Self::new(locales, options, context)?;
 
-        let number_format = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
+        let number_format = JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
             prototype,
             number_format,
+            &mut context.heap,
         );
 
         // 31. Return unused.
@@ -596,19 +593,19 @@ impl NumberFormat {
         let nf_clone = nf.clone();
         let mut nf = nf.borrow_mut();
 
-        let bound_format = if let Some(f) = nf.data_mut().bound_format.clone() {
-            f
+        let bound_format = if let Some(f) = nf.data_mut().bound_format.as_ref() {
+            f.to_js_object()
         } else {
             // 4. If nf.[[BoundFormat]] is undefined, then
             //     a. Let F be a new built-in function object as defined in Number Format Functions (15.5.2).
             //     b. Set F.[[NumberFormat]] to nf.
             //     c. Set nf.[[BoundFormat]] to F.
             let bound_format = FunctionObjectBuilder::new(
-                context.realm(),
+                context.vm.realm(),
                 // Number Format Functions
                 // <https://tc39.es/ecma402/#sec-number-format-functions>
                 NativeFunction::from_copy_closure_with_captures(
-                    |_, args, nf, context| {
+                    |_, args, nf: &HeapObj<Self>, context| {
                         // 1. Let nf be F.[[NumberFormat]].
                         // 2. Assert: Type(nf) is Object and nf has an [[InitializedNumberFormat]] internal slot.
 
@@ -621,13 +618,14 @@ impl NumberFormat {
                         // 5. Return FormatNumeric(nf, x).
                         Ok(js_string!(nf.borrow().data().format(&mut x).write_to_string()).into())
                     },
-                    nf_clone,
+                    HeapObj::from_js_object(nf_clone),
                 ),
             )
             .length(2)
-            .build();
+            .build_in(&mut context.heap);
 
-            nf.data_mut().bound_format = Some(bound_format.clone());
+            let bound_format: JsObject = bound_format.into();
+            nf.data_mut().bound_format = Some(HeapObj::from_js_object(bound_format.clone()));
             bound_format
         };
 
