@@ -848,7 +848,22 @@ impl CodeBlock {
             } => {
                 format!("pattern:{pattern_index}, flags:{flags_index}, dst:{dst}")
             }
-            Instruction::Jump { address } => format!("address:{address}"),
+            Instruction::Jump { address } | Instruction::JumpLoop { address } => {
+                format!("address:{address}")
+            }
+            Instruction::CallReg {
+                dst,
+                this,
+                func,
+                args_start,
+                argument_count,
+            } => format!("dst:{dst}, this:{this}, func:{func}, args:{args_start}+{argument_count}"),
+            Instruction::ConstructReg {
+                dst,
+                func,
+                args_start,
+                argument_count,
+            } => format!("dst:{dst}, func:{func}, args:{args_start}+{argument_count}"),
             Instruction::JumpIfTrue { address, value }
             | Instruction::JumpIfFalse { address, value }
             | Instruction::JumpIfNotUndefined { address, value }
@@ -1303,10 +1318,7 @@ impl CodeBlock {
             | Instruction::Reserved49
             | Instruction::Reserved50
             | Instruction::Reserved51
-            | Instruction::Reserved52
-            | Instruction::Reserved53
-            | Instruction::Reserved54
-            | Instruction::Reserved55 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved52 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

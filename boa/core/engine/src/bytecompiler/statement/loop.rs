@@ -124,8 +124,6 @@ impl ByteCompiler<'_> {
             }
         }
 
-        self.bytecode.emit_increment_loop_iteration();
-
         if let Some(final_expr) = for_loop.final_expr() {
             self.compile_expr_for_side_effects(final_expr);
         }
@@ -138,7 +136,7 @@ impl ByteCompiler<'_> {
 
         self.compile_stmt(for_loop.body(), use_expr, true);
 
-        self.bytecode.emit_jump(start_address);
+        self.bytecode.emit_jump_loop(start_address);
 
         if let Some(exit) = exit {
             self.patch_jump(exit);
@@ -185,7 +183,6 @@ impl ByteCompiler<'_> {
 
         let start_address = self.next_opcode_location();
         self.push_loop_control_info_for_of_in_loop(label, start_address, use_expr);
-        self.bytecode.emit_increment_loop_iteration();
 
         self.bytecode.emit_iterator_next();
 
@@ -253,7 +250,7 @@ impl ByteCompiler<'_> {
         self.compile_stmt(for_in_loop.body(), use_expr, true);
         self.pop_declarative_scope(outer_scope);
 
-        self.bytecode.emit_jump(start_address);
+        self.bytecode.emit_jump_loop(start_address);
 
         self.patch_jump(exit);
         self.pop_loop_control_info();
@@ -287,7 +284,6 @@ impl ByteCompiler<'_> {
         } else {
             self.push_loop_control_info_for_of_in_loop(label, start_address, use_expr);
         }
-        self.bytecode.emit_increment_loop_iteration();
 
         self.bytecode.emit_iterator_next();
         if for_of_loop.r#await() {
@@ -416,7 +412,7 @@ impl ByteCompiler<'_> {
         }
 
         self.pop_declarative_scope(outer_scope);
-        self.bytecode.emit_jump(start_address);
+        self.bytecode.emit_jump_loop(start_address);
 
         self.patch_jump(exit);
         self.pop_loop_control_info();
@@ -467,14 +463,13 @@ impl ByteCompiler<'_> {
         let hoisted = self.try_hoist_loop_condition(Some(while_loop.condition()));
 
         let start_address = self.next_opcode_location();
-        self.bytecode.emit_increment_loop_iteration();
         self.push_loop_control_info(label, start_address, use_expr);
 
         let exit = self.compile_condition_and_branch(while_loop.condition(), hoisted.as_ref());
 
         self.compile_stmt(while_loop.body(), use_expr, true);
 
-        self.bytecode.emit_jump(start_address);
+        self.bytecode.emit_jump_loop(start_address);
 
         self.patch_jump(exit);
         self.pop_loop_control_info();
@@ -500,7 +495,6 @@ impl ByteCompiler<'_> {
         self.push_loop_control_info(label, start_address, use_expr);
 
         let condition_label_address = self.next_opcode_location();
-        self.bytecode.emit_increment_loop_iteration();
 
         let exit = self.compile_condition_and_branch(do_while_loop.cond(), hoisted.as_ref());
 
@@ -508,7 +502,7 @@ impl ByteCompiler<'_> {
 
         self.compile_stmt(do_while_loop.body(), use_expr, true);
 
-        self.bytecode.emit_jump(condition_label_address);
+        self.bytecode.emit_jump_loop(condition_label_address);
         self.patch_jump(exit);
 
         self.pop_loop_control_info();

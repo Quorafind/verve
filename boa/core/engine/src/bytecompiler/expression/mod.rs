@@ -283,7 +283,7 @@ impl ByteCompiler<'_> {
                     self.pop_into_register(&resume_kind);
                     self.pop_into_register(dst);
                 }
-                self.bytecode.emit_jump(start_address);
+                self.bytecode.emit_jump_loop(start_address);
 
                 self.register_allocator.dealloc(resume_kind);
                 self.register_allocator.dealloc(is_return);

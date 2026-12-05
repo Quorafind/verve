@@ -87,6 +87,11 @@ pub struct CallFrame {
     // SAFETY: Nothing in `CallFrameFlags` requires tracing, so this is safe.
     #[boa_heap(ignore)]
     pub(crate) flags: CallFrameFlags,
+
+    /// Caller destination register for register-range calls (`0` = discard, `u32::MAX` = legacy
+    /// value-stack return convention).
+    #[boa_heap(ignore)]
+    pub(crate) ret_dst: u32,
 }
 
 const _: () = {
@@ -110,6 +115,7 @@ impl Clone for CallFrame {
             environments: self.environments.duplicate(),
             realm: self.realm.duplicate(),
             flags: self.flags,
+            ret_dst: self.ret_dst,
         }
     }
 }
@@ -132,7 +138,9 @@ impl CallFrame {
         CallFrameLocation {
             function_name: source_info.function_name().clone(),
             path: source_info.map().path().clone(),
-            position: source_info.map().find(self.pc),
+            // `self.pc` points past the currently executing instruction, so offset by -1
+            // to stay inside its half-open `[start, end)` source map range.
+            position: source_info.map().find(self.pc.saturating_sub(1)),
         }
     }
 }
@@ -140,6 +148,10 @@ impl CallFrame {
 /// ---- `CallFrame` creation methods ----
 impl CallFrame {
     pub(crate) const FUNCTION_PROLOGUE: u32 = 2;
+    /// Sentinel `ret_dst` indicating that a register-range call discards its return value.
+    pub(crate) const DISCARD_RET: u32 = 0;
+    /// Sentinel `ret_dst` indicating legacy value-stack return convention.
+    pub(crate) const LEGACY_STACK_RET: u32 = u32::MAX;
     pub(crate) const UNDEFINED_REGISTER_INDEX: usize = 0;
     pub(crate) const PROMISE_CAPABILITY_PROMISE_REGISTER_INDEX: usize = 1;
     pub(crate) const PROMISE_CAPABILITY_RESOLVE_REGISTER_INDEX: usize = 2;
@@ -202,6 +214,7 @@ impl CallFrame {
             environments,
             realm,
             flags: CallFrameFlags::empty(),
+            ret_dst: Self::LEGACY_STACK_RET,
         }
     }
 
