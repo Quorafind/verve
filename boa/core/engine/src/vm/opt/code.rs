@@ -9,6 +9,7 @@ use boa_masm::exec::ExecRegion;
 use boa_mir::lower::DeoptLayout;
 use boa_mir::{Dependency, FrameState, VirtualObject};
 
+use crate::heap::HeapOptCell;
 use crate::vm::source_info::SourceInfo;
 
 /// Compiled T2 SSA machine code cell managed by `boa_heap`.
@@ -39,6 +40,8 @@ pub(crate) struct OptCode {
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) osr_pc: Option<u32>,
+    /// Next OSR `OptCode` cell for another loop header PC in the same function (linked list).
+    pub(crate) next_osr: HeapOptCell,
     pub(crate) invalidated: Box<Cell<u8>>,
     /// Heap-boxed source info at a stable address for zero-alloc `ShadowStack` entries in direct T2 calls.
     pub(crate) source_info: Box<SourceInfo>,
@@ -49,6 +52,7 @@ pub(crate) struct OptCode {
 impl Trace for OptCode {
     fn trace(&self, visitor: &mut Visitor) {
         visitor.visit_raw_value_slot(raw_value_slot_ref(&self.realm_global));
+        self.next_osr.trace(visitor);
         for slot in &self.const_pool {
             visitor.visit_raw_value_slot(raw_value_slot_ref(slot));
         }
@@ -92,6 +96,13 @@ impl OptCode {
     #[inline]
     pub(crate) fn invalidate(&self) {
         self.invalidated.set(1);
+    }
+
+    /// Returns the next OSR `OptCode` cell in this function's OSR chain, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn next_osr_cell(&self) -> Option<CellPtr> {
+        self.next_osr.get()
     }
 
     /// Borrows a live `ManagedCell<OptCode>` payload reference.

@@ -28,7 +28,7 @@ use crate::vm::CompletionRecord;
 
 #[cfg(target_arch = "x86_64")]
 use {
-    crate::heap::HeapBox,
+    crate::heap::{HeapBox, HeapOptCell},
     crate::object::shape::v2::TempRoot,
     crate::vm::CodeBlock,
     crate::vm::baseline::code_cell::CodeCell,
@@ -58,6 +58,9 @@ const T2_OSR_TICK_THRESHOLD: u16 = 4;
 /// Maximum T2 compilation attempts per SFI before permanently sticking to T1.
 #[cfg(target_arch = "x86_64")]
 const MAX_OPT_ATTEMPTS: u16 = 10;
+/// Maximum concurrent OSR loop entries cached per function before refusing additional OSR compiles.
+#[cfg(target_arch = "x86_64")]
+const MAX_OSR_ENTRIES: usize = 4;
 /// Extra invocations/ticks allowed for `NeedsFeedback` warmup before bailing out on permanently
 /// un-cacheable IC sites (e.g. unique-shape builtin prototypes).
 #[cfg(target_arch = "x86_64")]
@@ -165,26 +168,43 @@ pub(crate) fn try_enter_osr(context: &mut Context) -> Option<ControlFlow<Complet
     }
     let fb_cell = frame.feedback.get()?;
 
-    if let Some(opt_cell) = FeedbackVector::osr_code(fb_cell) {
-        // SAFETY: `opt_cell` is live in `FeedbackVector::osr_code`.
-        let (valid, existing_pc) = unsafe {
+    let mut valid_entries = 0usize;
+    let mut cur = FeedbackVector::osr_code(fb_cell);
+    let mut new_head = cur;
+    let mut head_pruned = false;
+    let mut seen_valid = false;
+    let mut steps = 0usize;
+    while let Some(opt_cell) = cur {
+        if steps >= MAX_OSR_ENTRIES * 2 {
+            break;
+        }
+        steps += 1;
+        // SAFETY: `opt_cell` is reachable from live `FeedbackVector::osr_code`.
+        let (valid, pc, next) = unsafe {
             let opt = OptCode::from_cell(opt_cell);
-            (!opt.is_invalidated(), opt.osr_pc)
+            (!opt.is_invalidated(), opt.osr_pc, opt.next_osr_cell())
         };
         if valid {
-            if existing_pc == Some(loop_pc) {
+            seen_valid = true;
+            if pc == Some(loop_pc) {
+                if head_pruned {
+                    sync_osr_head(context, fb_cell, new_head);
+                }
                 context.vm.baseline.record_entry();
                 return runtime::execute_osr_frame(context, opt_cell);
             }
-            // Monotonic PC rule: never replace a compiled inner loop with an enclosing outer
-            // header (`loop_pc < existing_pc`, preventing OSR ping-pong), while still allowing
-            // sequential sibling loops later in the function (`loop_pc > existing_pc`) to OSR.
-            if existing_pc.is_some_and(|pc| loop_pc < pc) {
-                return None;
-            }
-        } else {
-            FeedbackVector::set_osr_code(fb_cell, None);
+            valid_entries += 1;
+        } else if !seen_valid {
+            new_head = next;
+            head_pruned = true;
         }
+        cur = next;
+    }
+    if head_pruned {
+        sync_osr_head(context, fb_cell, new_head);
+    }
+    if valid_entries >= MAX_OSR_ENTRIES {
+        return None;
     }
 
     let flags = FeedbackVector::flags(fb_cell);
@@ -200,6 +220,16 @@ pub(crate) fn try_enter_osr(context: &mut Context) -> Option<ControlFlow<Complet
     let opt_cell = compile_and_install_osr(context, fb_cell, loop_pc)?;
     context.vm.baseline.record_entry();
     runtime::execute_osr_frame(context, opt_cell)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn sync_osr_head(context: &Context, fb_cell: CellPtr, new_head: Option<CellPtr>) {
+    FeedbackVector::set_osr_code(fb_cell, new_head);
+    if let Some(sfi) = context.vm.frame().code_block.sfi.get()
+        && let Some(base_code) = SharedFunctionInfo::from_cell(sfi).baseline_code_cell()
+    {
+        CodeCell::set_osr_code(base_code, new_head);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -321,9 +351,41 @@ fn compile_and_install_osr(
         return None;
     };
 
+    // Root the current live OSR chain head across `alloc_opt_code_in_heap` (which may trigger GC).
+    let mut old_head = FeedbackVector::osr_code(fb_root.cell_ptr());
+    let mut skip = 0usize;
+    while let Some(h) = old_head {
+        if skip >= MAX_OSR_ENTRIES * 2 {
+            old_head = None;
+            break;
+        }
+        skip += 1;
+        // SAFETY: `h` is reachable from live `FeedbackVector::osr_code`.
+        let (valid, next) = unsafe {
+            let o = OptCode::from_cell(h);
+            (!o.is_invalidated(), o.next_osr_cell())
+        };
+        if valid {
+            break;
+        }
+        old_head = next;
+    }
+    let old_head_root = old_head.map(TempRoot::new);
+
     let global_cell = context.vm.frame().realm.global_object().cell_ptr();
     let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, global_cell, &mut context.heap);
+    if let Some(prev) = old_head_root {
+        // SAFETY: `opt_ptr` is newly allocated and live; `prev` is rooted across allocation.
+        unsafe { OptCode::from_cell(opt_ptr) }
+            .next_osr
+            .set(prev.cell_ptr());
+        boa_heap::mark_dirty_cell(opt_ptr);
+    }
     FeedbackVector::set_osr_code(fb_root.cell_ptr(), Some(opt_ptr));
+    if let Some(base_code) = SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).baseline_code_cell()
+    {
+        CodeCell::set_osr_code(base_code, Some(opt_ptr));
+    }
     context.vm.baseline.record_compiled(start.elapsed());
     Some(opt_ptr)
 }
@@ -464,6 +526,7 @@ fn lower_mir_to_opt_code(
             env_stack_idx: built.env_stack_idx,
             global_env_len: built.global_env_len,
             osr_pc,
+            next_osr: HeapOptCell::none(),
             invalidated: Box::new(Cell::new(0)),
             source_info: Box::new(cb.source_info.clone()),
             stress_hits: Cell::new(0),

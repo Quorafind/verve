@@ -1071,3 +1071,88 @@ fn trivial_param_and_nested_float_acc_unbox() {
     assert_eq!(count_ops(&func, |op| matches!(op, Op::GuardNumber(_))), 0);
     assert_eq!(count_ops(&func, |op| matches!(op, Op::UnboxFloat64(_))), 0);
 }
+
+#[test]
+fn osr_entry_load_frame_reg_unboxes_int32_and_float64_loop_params() {
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    let (hdr, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+
+    let r_arr = b.emit_val(Op::LoadFrameReg(crate::Reg::new(0)), None);
+    let r_i = b.emit_val(Op::LoadFrameReg(crate::Reg::new(1)), None);
+    let r_sum = b.emit_val(Op::LoadFrameReg(crate::Reg::new(2)), None);
+    b.set_osr_entry(hdr, 24);
+    jump(&mut b, hdr, vec![r_arr, r_i, r_sum]);
+
+    let p_arr = b.add_block_param(hdr, Repr::Tagged, TypeSet::ANY_JS);
+    let p_i = b.add_block_param(hdr, Repr::Tagged, TypeSet::ANY_JS);
+    let p_sum = b.add_block_param(hdr, Repr::Tagged, TypeSet::ANY_JS);
+    b.switch_to_block(hdr);
+    let fs_hdr = b.create_frame_state(FrameState {
+        registers: vec![
+            FsValue::Value(p_arr),
+            FsValue::Value(p_i),
+            FsValue::Value(p_sum),
+        ],
+        ..empty_fs(0, 24)
+    });
+    b.emit_void(Op::GuardInt32(p_i), Some(fs_hdr));
+    let i_u = b.emit_val(Op::UnboxInt32(p_i), None);
+    let len = b.emit_val(Op::LoadTypedLength(p_arr), Some(fs_hdr));
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Lt, i_u, len), None);
+    branch(&mut b, cond, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    let data = b.emit_val(
+        Op::LoadTypedData(p_arr, TypedArrayKind::Float64),
+        Some(fs_hdr),
+    );
+    b.emit_void(Op::GuardBounds(i_u, len), Some(fs_hdr));
+    let elem = b.emit_val(Op::LoadTypedRaw(data, i_u, TypedArrayKind::Float64), None);
+    b.emit_void(Op::GuardNumber(p_sum), Some(fs_hdr));
+    let sum_f = b.emit_val(Op::UnboxFloat64(p_sum), None);
+    let next_sum = b.emit_val(Op::AddF64(sum_f, elem), None);
+    let next_sum_box = b.emit_val(Op::BoxFloat64(next_sum), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let next_i = b.emit_val(Op::AddI32(i_u, one, OnOverflow::Deopt), Some(fs_hdr));
+    let next_i_box = b.emit_val(Op::BoxInt32(next_i), None);
+    jump(&mut b, hdr, vec![p_arr, next_i_box, next_sum_box]);
+
+    b.switch_to_block(exit);
+    b.terminate(Terminator::Return(p_sum));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("osr unbox pipeline must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+
+    // Loop header params `p_i` and `p_sum` are unboxed to Int32 and Float64; guards moved to entry.
+    assert_eq!(
+        count_ops_in(&func, entry, |op| matches!(op, Op::GuardInt32(_))),
+        1
+    );
+    assert_eq!(
+        count_ops_in(&func, entry, |op| matches!(op, Op::GuardNumber(_))),
+        1
+    );
+    assert_eq!(
+        count_ops_in(&func, entry, |op| matches!(op, Op::LoadTypedData(_, _))),
+        1
+    );
+    assert_eq!(
+        count_ops_in(&func, hdr, |op| matches!(op, Op::GuardInt32(_))),
+        0
+    );
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(op, Op::GuardNumber(_))),
+        0
+    );
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(op, Op::BoxInt32(_))),
+        0
+    );
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(op, Op::BoxFloat64(_))),
+        0
+    );
+}

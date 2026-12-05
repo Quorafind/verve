@@ -82,6 +82,19 @@ impl CodeCell {
         }
     }
 
+    /// Strongly anchors the head of the T2 OSR `OptCode` chain to `code_cell`.
+    #[inline]
+    pub(crate) fn set_osr_code(code_cell: CellPtr, opt_cell: Option<CellPtr>) {
+        // SAFETY: Caller passes a live `ManagedCell<CodeCell>`.
+        let cell = unsafe { Self::from_cell(code_cell) };
+        if let Some(opt) = opt_cell {
+            cell.osr_code.set(opt);
+            mark_dirty_cell(code_cell);
+        } else {
+            cell.osr_code.clear();
+        }
+    }
+
     /// Raw entry pointer to byte offset `0` of the executable mapping.
     #[inline]
     #[must_use]
