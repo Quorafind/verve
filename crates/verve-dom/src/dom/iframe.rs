@@ -12,6 +12,9 @@ pub(super) struct Iframes {
     /// The frames whose `src` or `srcdoc` changed since the bindings last looked: each is to
     /// be given the document they now name.
     navigations: Vec<NodeId>,
+    /// The frames whose `<iframe>` left the document since the bindings last looked, with the
+    /// document each showed: their browsing contexts are discarded.
+    pub(super) discarded: Vec<(NodeId, NodeId)>,
 }
 
 impl Iframes {
@@ -143,6 +146,13 @@ impl Dom {
     }
 
     /// The frames to read again, as [`Dom::note_iframe_navigation`] noted them.
+    /// The frames whose `<iframe>` left the document since this was last asked, with the
+    /// document each showed: their browsing contexts are discarded (a frame put back in is a
+    /// browsing context of its own).
+    pub(crate) fn take_discarded_frames(&mut self) -> Vec<(NodeId, NodeId)> {
+        std::mem::take(&mut self.iframes.discarded)
+    }
+
     pub(crate) fn take_iframe_navigations(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.iframes.navigations)
     }

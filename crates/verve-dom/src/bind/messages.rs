@@ -3,16 +3,16 @@
 //! that posts is the realm that called it (`Context::caller_realm`). The message is copied at
 //! once in the realm it goes to and heard there as a task of its own: its `origin` is the
 //! poster's document's origin, its `source` the poster's window as the window posted to sees it
-//! (the object its `contentWindow`, its `parent` or its own `window` is). A `targetOrigin` other
+//! (the object its `contentWindow`, its `parent` or its own `window` is: a frame's `WindowProxy`,
+//! see `window_proxy`). A `targetOrigin` other
 //! than `*` is checked when the message arrives, against the origin the window has then: a
 //! message meant for another origin is dropped, and the console names both origins.
 
 use boa_engine::{Context, Finalize, JsObject, JsResult, JsValue, Trace};
+use verve::WorldId;
 use verve::native::{arg, closure, get, text_of};
-use verve::{MAIN_WORLD, WorldId};
 
 use super::dom_error;
-use super::node::read_dom;
 use crate::dom::NodeId;
 use crate::state::shared;
 
@@ -33,35 +33,23 @@ fn sender_world(context: &Context) -> WorldId {
     verve::caller_world(context)
 }
 
-/// A frame's document, kept by a function made for it.
-#[derive(Clone, Trace, Finalize)]
-struct Frame(#[unsafe_ignore_trace] NodeId);
-
-/// The `postMessage` of the stand-in window of a frame of another origin: what is posted goes to
-/// the frame's own window.
-pub(crate) fn forwarder(context: &mut Context, doc: NodeId) -> JsObject {
-    closure(context, "postMessage", 2, forward, Frame(doc))
-}
-
-fn forward(
-    _: &JsValue,
-    args: &[JsValue],
-    frame: &Frame,
+/// `postMessage` of a window of another origin, called through its `WindowProxy`: posted to the
+/// window of `target`, by the realm that called. A frame whose realm was never made, or that is
+/// gone, has no listener to hear it, but what is posted is still read.
+pub(super) fn post_across(
     context: &mut Context,
-) -> JsResult<JsValue> {
+    target: Option<WorldId>,
+    args: &[JsValue],
+) -> JsResult<()> {
     let sender = sender_world(context);
-    // A frame whose realm was never made has no listener to hear it.
-    let target = shared(context).borrow().load.frames.world_of(frame.0);
-    let shown = read_dom(context, |dom| dom.iframe_host(frame.0).is_some());
     match target {
-        Some(target) if shown => post(context, target, sender, args)?,
-        // What the frame then shows is still to answer for what is posted to it.
-        _ => {
+        Some(target) => post(context, target, sender, args),
+        None => {
             let (wanted, _) = options(args, context)?;
             check_origin(context, &wanted)?;
+            Ok(())
         }
     }
-    Ok(JsValue::undefined())
 }
 
 /// What is posted, on its way: the copy of the message, who posted it, and the origin it is for
@@ -88,7 +76,7 @@ fn post(context: &mut Context, target: WorldId, sender: WorldId, args: &[JsValue
         Some(wanted) if wanted == "/" => Some(origin.clone()),
         wanted => wanted,
     };
-    let source = seen_window(context, from, to)?;
+    let source = super::window_proxy::seen_by(context, to, from);
     let message = arg(args, 0);
     verve::in_world(context, target, |context| {
         let (data, ports) = verve::messaging::window_message(&message, &transfer, context)?;
@@ -154,26 +142,6 @@ fn window_document(context: &Context, world: WorldId) -> NodeId {
         .frames
         .document_of_world(world)
         .unwrap_or(state.dom.document)
-}
-
-/// The window of the document `from` as the code of the window of `to` sees it: its own global
-/// object, for the window's document and for a document of `to`'s origin; for a frame of another
-/// origin, what its `<iframe>`'s `contentWindow` is.
-fn seen_window(context: &mut Context, from: NodeId, to: NodeId) -> JsResult<JsValue> {
-    let (main, reach, world) = {
-        let state = shared(context);
-        let state = state.borrow();
-        (
-            from == state.dom.document,
-            state.same_origin_documents(from, to),
-            state.load.frames.world_of(from),
-        )
-    };
-    let world = if main { Some(MAIN_WORLD) } else { world };
-    if let Some(world) = world.filter(|_| main || reach) {
-        return Ok(verve::world_global(context, world).map_or(JsValue::null(), JsValue::from));
-    }
-    super::iframe::window_for_iframe_doc(from, context)
 }
 
 /// Hears what was posted, unless it was meant for an origin the window does not have.

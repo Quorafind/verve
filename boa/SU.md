@@ -838,3 +838,16 @@ Rebase onto the next release tag when Su moves to it, and drop what upstream has
   realm clears it for its time, so a native function called from a native one of its own realm
   answers its own. One `Option` moved in and out per native call. Verve's `verve-dom` uses it for
   the `source` and `origin` of a message one window posts to another.
+- `boa_engine`, `object/internal_methods/host_exotic.rs`, `object/mod.rs`, `realm.rs`,
+  `context/mod.rs` (frames): host exotic objects and a realm's own global `this`. A host
+  describes a kind of object with the `HostExotic` trait and makes one with
+  `JsObject::from_proto_and_data_host_exotic::<H, _, _>(prototype, data)`: a vtable per `H`, made
+  at compile time as `LegacyPlatformObject`'s is. For each property operation the host first names
+  an object to forward it to (`HostExotic::forward_to`); Boa runs that object's own internal method
+  (a getter or setter of it sees that object as `this` when the receiver was the exotic object),
+  else the host's own method answers. `[[SetPrototypeOf]]`, `[[IsExtensible]]` and
+  `[[PreventExtensions]]` are always the host's. Unlike a `Proxy`, no invariant is checked against
+  a target, and no lookup on such an object is inline cached. `Context::create_realm_with_this`
+  makes a realm whose global `this` (top-level `this`, `globalThis`, a sloppy function's `this`) is
+  an object the host made before the realm (`Realm::create` is `create_with_this(.., None)`).
+  `verve-dom` uses both for HTML's `WindowProxy` (`bind/window_proxy.rs`).

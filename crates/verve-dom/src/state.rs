@@ -259,8 +259,13 @@ pub struct State {
     pub slots: Slots,
     pub custom: Registry,
     pub template_contents: HashMap<NodeId, NodeId>,
-    /// Cached same-origin `contentWindow` objects for hosted `about:blank` iframe subdocuments.
-    pub iframe_windows: HashMap<NodeId, JsObject>,
+    /// The `WindowProxy` of each browsing context code was handed (`bind::window_proxy`).
+    pub(crate) window_proxies: HashMap<crate::bind::window_proxy::Browsing, JsObject>,
+    /// The `Location` of each browsing context, as code of another origin holds it.
+    pub(crate) location_proxies: HashMap<crate::bind::window_proxy::Browsing, JsObject>,
+    /// The functions made for the properties of a window of another origin, so that code of an
+    /// origin is handed the same one each time.
+    pub(crate) cross_origin_functions: HashMap<crate::bind::window_proxy::CrossKey, JsObject>,
     /// Blank `<iframe>` elements awaiting their initial `about:blank` `load` event.
     pub pending_iframe_loads: Vec<NodeId>,
     pub iframe_load_queued: bool,
@@ -401,7 +406,9 @@ impl State {
             slots: Default::default(),
             custom: Default::default(),
             template_contents: HashMap::new(),
-            iframe_windows: HashMap::new(),
+            window_proxies: HashMap::new(),
+            location_proxies: HashMap::new(),
+            cross_origin_functions: HashMap::new(),
             pending_iframe_loads: Vec::new(),
             iframe_load_queued: false,
             open_documents: HashMap::new(),
@@ -896,7 +903,15 @@ impl State {
         self.load.forget(gone);
         self.template_contents
             .retain(|t, f| !gone.contains(t) && !gone.contains(f));
-        self.iframe_windows.retain(|doc, _| !gone.contains(doc));
+        let kept = |browsing: &crate::bind::window_proxy::Browsing| {
+            !browsing
+                .iframe()
+                .is_some_and(|iframe| gone.contains(&iframe))
+        };
+        self.window_proxies.retain(|browsing, _| kept(browsing));
+        self.location_proxies.retain(|browsing, _| kept(browsing));
+        self.cross_origin_functions
+            .retain(|(_, browsing, doc, _, _), _| kept(browsing) && !gone.contains(doc));
         self.pending_iframe_loads.retain(|id| !gone.contains(id));
         self.open_documents.retain(|doc, _| !gone.contains(doc));
         if self.fullscreen.is_some_and(|id| gone.contains(&id)) {

@@ -1203,6 +1203,7 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
     )?;
     extend_prototype(context, &window, FRAME_FUNCTIONS, &[])?;
     verve::dom_events::install_window_target(context)?;
+    verve::dom_events::set_window_proxies(context, super::window_proxy::window_of_proxy);
     let global = context.global_object();
     global.set_prototype(Some(window));
     super::named::install(context)?;

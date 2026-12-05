@@ -46,6 +46,7 @@ pub mod template;
 pub mod traversal;
 pub mod validation;
 pub mod window;
+pub(crate) mod window_proxy;
 pub mod xhr;
 
 use boa_engine::{

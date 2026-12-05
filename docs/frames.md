@@ -1,8 +1,9 @@
 # Frames: a realm per frame, and the origin boundary
 
-Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 to 4 below are done
+Status: 2026-12-05. Frames load their documents since 21d1a569a; steps 1 to 5 below are done
 (`crates/verve-dom/src/bind/frames.rs`, `crates/verve-dom/src/load/frame_parse.rs`,
-`crates/verve-dom/src/bind/messages.rs`), the rest is design.
+`crates/verve-dom/src/bind/messages.rs`, `crates/verve-dom/src/bind/window_proxy.rs`), the rest is
+design.
 
 ## Where we are
 
@@ -115,8 +116,37 @@ show no loss.
    when sandboxed, `file://` for local pages as Chromium writes it), `source` the poster's window
    as the receiver sees it: the same object as its `contentWindow`, `parent` or `window`. A
    message meant for another origin is dropped when it arrives, and the console names both
-   origins. A frame of another origin is still the stand-in window until step 5; its `postMessage`
-   forwards to the frame's realm. `self.origin` is the document's origin now (not its URL's).
-5. The cross-origin `WindowProxy` and `Location`, with their `SecurityError`.
+   origins. `self.origin` is the document's origin now (not its URL's).
+5. The cross-origin `WindowProxy` and `Location`, with their `SecurityError`. Done
+   (`bind/window_proxy.rs`, on a Boa patch for host exotic objects, `HostExotic`, and one for a
+   realm's global `this`, `Context::create_realm_with_this`). A frame has one `WindowProxy` for as
+   long as its `<iframe>` stays in the document, whatever the frame shows: `contentWindow`,
+   `frames[i]`, `window[i]`, `document.defaultView`, a message's `source`, and inside the frame
+   `window`, `self`, `frames`, `globalThis` and the global `this`. An event heard at a frame's window
+   has the proxy as its `target`, `currentTarget` and `this`. Code of the origin of the document the
+   frame shows has every operation forwarded to its window (the forwarding is found again for each
+   operation, nothing is inline cached), so a `contentWindow` taken from the initial `about:blank`
+   reaches the document the frame went to. Code of another origin gets HTML's cross-origin
+   properties alone: `window`, `self`, `frames`, `length`, `top`, `parent`, `opener`, `closed`,
+   `close`, `focus`, `blur`, `postMessage`, the frame's frames by index and by name, and `location`
+   (a cross-origin `Location`: `href` can be set, `replace` called; both send the frame elsewhere,
+   but never the window: a frame of another origin may not navigate the page, the console says
+   so). The functions handed out are the same object each time the same realm asks while the same
+   document is shown; `then`, `@@toStringTag`, `@@hasInstance` and `@@isConcatSpreadable` read as
+   `undefined`. Anything else throws a `SecurityError` naming both origins and what crosses
+   ("Blocked a frame with origin "http://a" from accessing a cross-origin frame with origin
+   "http://b": reading 'document' is not allowed across origins. ... post it a message, and listen
+   for its answer."). The window's own browsing context has a proxy too, handed to code of a frame
+   of another origin as its `parent` and `top`; code of the window's origin gets the window
+   itself. `contentDocument`, `document.location` and `defaultView` are judged against the running
+   window's origin, not the top window's. An `<iframe>` that leaves the document discards its
+   browsing context: its proxy keeps standing for the last window (code of its origin still reads
+   its `document`; `closed` is `true`, `parent` and `top` are `null`), and the `<iframe>` put back
+   gets a new one. A frame's `parent`, `top`, `frameElement`, `name` and `closed` ask the window's
+   own document, not the running world.
+   Not done: the window of the initial `about:blank` is not reused for the same-origin document
+   the frame goes to first (HTML reuses it, so `location` and expandos survive); code still
+   running in a discarded window's realm is taken for the top window's (`verve::current_world`
+   finds no world for it), so its `location` reads the top window's address.
 6. `X-Frame-Options` and `frame-ancestors`, with a document that says why.
 7. Electron: `webSecurity: false`, frames in `webFrameMain`.
