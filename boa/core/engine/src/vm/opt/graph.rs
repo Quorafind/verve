@@ -23,9 +23,9 @@ use crate::vm::opcode::{Address, Bytecode, IndexOperand, Instruction, RegisterOp
 use super::emit_mem::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
 
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
-const MAX_T2_REGISTERS: u32 = 64;
+pub(super) const MAX_T2_REGISTERS: u32 = 64;
 /// Maximum bytecode length compiled by T2.
-const MAX_T2_BYTECODE_LEN: usize = 4096;
+pub(super) const MAX_T2_BYTECODE_LEN: usize = 4096;
 /// Maximum formal argument index copied into the stack argument buffer for T2 calls (`0..14`).
 pub(crate) const MAX_T2_ARGS: u32 = 14;
 
@@ -243,7 +243,7 @@ pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u
     Some((decoded, leaders, max_args, pure_for_self_call))
 }
 
-const fn is_supported_instr(instr: &Instruction) -> bool {
+pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
     as_num_bin(instr).is_some()
         || as_bit_op(instr).is_some()
         || as_cmp_op(instr).is_some()
@@ -297,7 +297,7 @@ const fn is_supported_instr(instr: &Instruction) -> bool {
         )
 }
 
-fn branch_target(instr: &Instruction) -> Option<u32> {
+pub(super) fn branch_target(instr: &Instruction) -> Option<u32> {
     match *instr {
         Instruction::Jump { address }
         | Instruction::JumpLoop { address }
@@ -404,6 +404,45 @@ impl GraphCtx {
             pc_to_block,
             block_params,
             state: init_state,
+            state_ty: vec![TypeSet::ANY_JS; slot_count],
+            params,
+            this_param,
+            env_param,
+            vstack: Vec::new(),
+            inline_depth: 0,
+            inline_caller_fs: None,
+            inline_return_bb: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_osr_parts(
+        b: FuncBuilder,
+        reg_count: usize,
+        max_arg_count: u32,
+        snap: OptSnapshot,
+        pc_to_block: FxHashMap<u32, BlockId>,
+        block_params: FxHashMap<BlockId, Vec<ValueId>>,
+        state: Vec<ValueId>,
+        params: Vec<ValueId>,
+        this_param: ValueId,
+        env_param: ValueId,
+    ) -> Self {
+        let slot_count = reg_count + 1;
+        Self {
+            b,
+            reg_count,
+            max_arg_count,
+            pure_for_self_call: false,
+            uses_this: false,
+            uses_env_chain: false,
+            env_stack_idx: None,
+            global_env_len: None,
+            snap,
+            consts: HeapConstPool::default(),
+            pc_to_block,
+            block_params,
+            state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             params,
             this_param,
@@ -523,7 +562,7 @@ impl GraphCtx {
         self.c_val(ConstVal::Float64(x.to_bits()))
     }
 
-    fn emit_instr(
+    pub(super) fn emit_instr(
         &mut self,
         instr: &Instruction,
         pc: u32,

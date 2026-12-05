@@ -156,7 +156,14 @@ pub(crate) extern "C" fn rt_exec_opcode(
     let opcode = Opcode::decode(byte);
     context.vm.frame_mut().pc = pc;
 
-    let flow = dispatch_opcode(context, opcode, pc as usize);
+    let mut flow = dispatch_opcode(context, opcode, pc as usize);
+    if opcode == Opcode::JumpLoop
+        && matches!(flow, ControlFlow::Continue(()))
+        && context.vm.frames.len() == depth
+        && let Some(osr_flow) = crate::vm::opt::try_enter_osr(context)
+    {
+        flow = osr_flow;
+    }
     finish_helper_flow(rctx, context, depth, expected_next_pc, flow)
 }
 

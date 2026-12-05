@@ -423,3 +423,86 @@ fn t2_deopt_stress_first_and_random_match_t0() {
         assert_eq!(got, expected, "deopt stress {stress:?} mismatch");
     }
 }
+
+#[test]
+fn t2_osr_enters_hot_top_level_and_function_loops_with_exact_deopt() {
+    let script = r#"
+        function singleShotLoop(n, triggerOverflow) {
+            const arr = new Float64Array(32);
+            for (let k = 0; k < 32; k++) arr[k] = k + 0.5;
+            let acc = 0;
+            let bump = 1;
+            for (let i = 0; i < n; i++) {
+                if (triggerOverflow && i === 12000) {
+                    acc = 2147483640;
+                    bump = 100;
+                }
+                acc = acc + bump;
+                arr[i & 31] = arr[i & 31] + 0.25;
+            }
+            return acc + arr[0] + arr[31];
+        }
+        const a = singleShotLoop(20000, false);
+        const b = singleShotLoop(20000, true);
+        const buf = new Int32Array(16);
+        let topSum = 0;
+        for (let i = 0; i < 30000; i++) {
+            buf[i & 15] = (buf[i & 15] + i) | 0;
+            topSum = (topSum + buf[i & 15]) | 0;
+        }
+        [a, b, topSum].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 osr eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default osr eval");
+    assert_eq!(got_def, expected);
+
+    let pure_script = r#"
+        function hotOnce(n) {
+            const ta = new Float64Array(16);
+            let s = 0.0;
+            for (let i = 0; i < n; i++) {
+                ta[i & 15] = i * 0.5;
+                s += ta[i & 15];
+            }
+            return s;
+        }
+        hotOnce(40000)
+    "#;
+    let r_def = def
+        .eval(Source::from_bytes(pure_script))
+        .expect("hotOnce default");
+    let r_t0 = t0
+        .eval(Source::from_bytes(pure_script))
+        .expect("hotOnce t0");
+    assert_eq!(r_def, r_t0);
+    let hf = def
+        .global_object()
+        .get(crate::JsString::from("hotOnce"), &mut def)
+        .expect("hotOnce");
+    let hobj = hf.as_object().expect("hotOnce obj");
+    let hfb = crate::object::cell::cell_function_feedback_cell(hobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("hotOnce fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(hfb).is_some(),
+        "hotOnce should install live T2 OSR OptCode on a single call (fb flags={:#x})",
+        crate::vm::feedback::FeedbackVector::flags(hfb)
+    );
+
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    let got_gc = gc_ctx
+        .eval(Source::from_bytes(script))
+        .expect("gc osr eval");
+    assert_eq!(got_gc, expected);
+}

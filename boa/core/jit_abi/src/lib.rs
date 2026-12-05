@@ -300,6 +300,8 @@ pub mod feedback_flags {
     pub const NO_SPECULATION: u16 = 1 << 2;
     /// T2 OSR compilation job is queued or active.
     pub const OSR_QUEUED: u16 = 1 << 3;
+    /// T2 OSR compilation failed permanently for this vector.
+    pub const OSR_FAILED: u16 = 1 << 4;
 }
 
 /// Call feedback polymorphism state stored in `FeedbackSlotEntry::bits` for `Call` slots.
