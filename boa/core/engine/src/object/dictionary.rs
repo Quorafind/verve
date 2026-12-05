@@ -50,6 +50,10 @@ struct NameDictEntry {
     attributes: Cell<u32>,
 }
 
+/// Byte offset of `NameDictionaryHeader::version` (`Cell<u32>`).
+#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const NAME_DICT_VERSION_OFFSET: usize = offset_of!(NameDictionaryHeader, version);
+
 const _: () = {
     assert!(
         size_of::<NameDictionaryHeader>() == HEADER_SIZE
@@ -58,8 +62,13 @@ const _: () = {
     assert!(
         offset_of!(NameDictionaryHeader, bucket_cap) == 8
             && offset_of!(NameDictionaryHeader, entry_cap) == 12
+            && NAME_DICT_VERSION_OFFSET == 24
     );
-    assert!(size_of::<NameDictEntry>() == 24 && align_of::<NameDictEntry>() == CELL_ALIGN);
+    assert!(
+        size_of::<NameDictEntry>() == 24
+            && align_of::<NameDictEntry>() == CELL_ALIGN
+            && offset_of!(NameDictEntry, value) == 8
+    );
 };
 
 fn dict_byte_size(bcap: u32, ecap: u32) -> Option<usize> {
@@ -280,6 +289,22 @@ impl NameDictionary {
             }
             slot = (slot + 1) & mask;
         }
+    }
+
+    /// Returns `(version, value_byte_offset)` for a live own data property in this dictionary,
+    /// enabling T2 JIT to read dictionary properties directly after guarding `(dict, version)`.
+    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn jit_data_slot_layout(self, key: &PropertyKey) -> Option<(u32, u32)> {
+        let slot = self.lookup(key)?;
+        if slot.attributes.is_accessor_descriptor() {
+            return None;
+        }
+        let hdr = self.hdr();
+        let entry_off = HEADER_SIZE
+            .checked_add((hdr.bucket_cap as usize).checked_mul(4)?)?
+            .checked_add((slot.index as usize).checked_mul(size_of::<NameDictEntry>())?)?
+            .checked_add(offset_of!(NameDictEntry, value))?;
+        Some((hdr.version.get(), u32::try_from(entry_off).ok()?))
     }
 
     pub(crate) fn lookup(self, key: &PropertyKey) -> Option<Slot> {

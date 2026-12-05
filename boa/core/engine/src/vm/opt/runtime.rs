@@ -7,12 +7,14 @@ use std::ops::ControlFlow;
 use std::ptr;
 
 use boa_heap::{CellPtr, RawValue};
-use boa_jit_abi::{JitContext, RuntimeFn, Status, feedback_flags};
+use boa_jit_abi::{HOLE_BITS, JitContext, RuntimeFn, Status, feedback_flags};
 use boa_mir::lower::DeoptLayout;
-use boa_mir::{ConstVal, FrameState, FsValue, Repr};
+use boa_mir::{ConstVal, Dependency, FrameState, FsValue, Repr};
 
 use crate::Context;
+use crate::environments::Environment;
 use crate::heap::TracedValue;
+use crate::object::protectors::ProtectorKind;
 use crate::object::shape::v2::TempRoot;
 use crate::vm::CompletionRecord;
 use crate::vm::baseline::code_cell::CodeCell;
@@ -20,6 +22,7 @@ use crate::vm::feedback::FeedbackVector;
 use crate::vm::sfi::SharedFunctionInfo;
 
 use super::code::OptCode;
+use super::emit_mem::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 use super::graph::MAX_T2_ARGS;
 
 /// Maximum number of deoptimization buffer slots supported per exit point.
@@ -56,11 +59,85 @@ extern "C" fn rt_t2_write_barrier(_jcx: *mut JitContext, owner_bits: u64, val_bi
     }
 }
 
+extern "C" fn rt_t2_get_global_decl(jcx: *mut JitContext, idx_bits: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx`; read-only access never triggers GC.
+    let context = unsafe { &*(*jcx.cast::<T2ExecCtx>()).context };
+    let Some(idx_i32) = RawValue::from_bits(idx_bits).as_i32() else {
+        return HOLE_BITS;
+    };
+    let Ok(idx) = u32::try_from(idx_i32) else {
+        return HOLE_BITS;
+    };
+    let env = context.vm.frame().realm.environment();
+    if env.poisoned() {
+        return HOLE_BITS;
+    }
+    env.get(idx)
+        .map_or(HOLE_BITS, |v| TracedValue::from_js_value(v).to_bits())
+}
+
 fn build_runtime_table() -> [*const u8; RuntimeFn::COUNT] {
     let mut table = [ptr::null::<u8>(); RuntimeFn::COUNT];
     table[RuntimeFn::Deoptimize.index()] = rt_t2_deoptimize as *const u8;
     table[RuntimeFn::WriteBarrier.index()] = rt_t2_write_barrier as *const u8;
+    table[RuntimeFn::GetNamedGeneric.index()] = rt_t2_get_global_decl as *const u8;
     table
+}
+
+fn dependencies_intact(context: &Context, deps: &[Dependency]) -> bool {
+    let protectors = context.protectors();
+    for &dep in deps {
+        if let Dependency::Protector(pid) = dep {
+            let kind = match pid.raw() {
+                0 => ProtectorKind::NoElements,
+                1 => ProtectorKind::ArraySpecies,
+                2 => ProtectorKind::ArrayIterator,
+                3 => ProtectorKind::TypedArrayLength,
+                4 => ProtectorKind::RegExpExec,
+                5 => ProtectorKind::StringIterator,
+                6 => ProtectorKind::MapIterator,
+                7 => ProtectorKind::SetIterator,
+                8 => ProtectorKind::PromiseThen,
+                9 => ProtectorKind::PromiseResolve,
+                _ => return false,
+            };
+            if !protectors.is_intact(kind) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn env_chain_intact(
+    context: &Context,
+    uses_env_chain: bool,
+    global_env_len: Option<usize>,
+) -> (bool, bool) {
+    if uses_env_chain || global_env_len.is_some() {
+        let global = context.vm.frame().realm.environment();
+        let clean = !global.poisoned()
+            && context
+                .vm
+                .frame()
+                .environments
+                .current_declarative_ref(global)
+                .is_some_and(|env| !env.with() && !env.poisoned());
+        if !clean {
+            return (false, false);
+        }
+    }
+    if let Some(expected_len) = global_env_len {
+        let env = context.vm.frame().realm.environment();
+        let intact = env
+            .kind()
+            .as_global()
+            .is_some_and(|g| g.bindings().borrow().len() == expected_len);
+        if !intact {
+            return (false, true);
+        }
+    }
+    (true, false)
 }
 
 /// Executes the active top JS frame in compiled T2 machine code.
@@ -74,9 +151,20 @@ pub(crate) fn execute_opt_frame(
 ) -> Option<ControlFlow<CompletionRecord>> {
     let opt_root = TempRoot::new(opt_cell);
     // SAFETY: `opt_root` keeps `ManagedCell<OptCode>` rooted; no GC runs during pure T2 execution.
-    let (entry_ptr, const_pool_ptr, inv_ptr, max_args) = unsafe {
+    let (entry_ptr, const_pool_ptr, inv_ptr, max_args, uses_this, env_idx) = unsafe {
         let opt = OptCode::from_cell(opt_root.cell_ptr());
         if opt.is_invalidated() {
+            return None;
+        }
+        if !dependencies_intact(context, &opt.dependencies) {
+            opt.invalidate();
+            return None;
+        }
+        let (ok, invalidate) = env_chain_intact(context, opt.uses_env_chain, opt.global_env_len);
+        if !ok {
+            if invalidate {
+                opt.invalidate();
+            }
             return None;
         }
         (
@@ -84,17 +172,14 @@ pub(crate) fn execute_opt_frame(
             opt.const_pool_ptr(),
             opt.invalidated_ptr(),
             opt.max_arg_count as usize,
+            opt.uses_this,
+            opt.env_stack_idx,
         )
     };
 
-    let mut args_buf = [RawValue::UNDEFINED.to_bits(); MAX_T2_ARGS as usize];
-    {
-        let frame = context.vm.frame();
-        let raw_args = context.vm.stack.get_arguments_raw(frame);
-        let copy_len = raw_args.len().min(max_args.min(args_buf.len()));
-        for (dst, src) in args_buf[..copy_len].iter_mut().zip(&raw_args[..copy_len]) {
-            *dst = src.to_bits();
-        }
+    let mut args_buf = [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN];
+    if !populate_t2_args(context, &mut args_buf, max_args, uses_this, env_idx) {
+        return None;
     }
 
     let table = build_runtime_table();
@@ -106,6 +191,8 @@ pub(crate) fn execute_opt_frame(
             deopt_buf: deopt_buf.as_mut_ptr() as usize,
             const_pool: const_pool_ptr,
             code_invalidated: inv_ptr,
+            self_depth: 0,
+            self_entry: entry_ptr as usize,
             ..JitContext::default()
         },
         context: ptr::from_mut(context),
@@ -137,6 +224,47 @@ pub(crate) fn execute_opt_frame(
         }
         _ => Some(context.handle_throw()),
     }
+}
+
+fn populate_t2_args(
+    context: &Context,
+    args_buf: &mut [u64; ARGS_BUF_LEN],
+    max_args: usize,
+    uses_this: bool,
+    env_idx: Option<u32>,
+) -> bool {
+    let frame = context.vm.frame();
+    if uses_this {
+        if !frame.has_this_value_cached() {
+            return false;
+        }
+        args_buf[usize::from(THIS_PARAM_IDX)] =
+            context.vm.stack.get_slot(frame.this_index()).to_bits();
+    }
+    if let Some(idx) = env_idx {
+        let Some(env) = frame.environments.get(idx as usize) else {
+            return false;
+        };
+        let Environment::Declarative(decl) = env else {
+            return false;
+        };
+        if decl.poisoned() {
+            return false;
+        }
+        let Some(ctx_cell) = decl.context_cell() else {
+            return false;
+        };
+        let Some(raw) = ctx_cell.to_raw_value() else {
+            return false;
+        };
+        args_buf[usize::from(ENV_PARAM_IDX)] = raw.to_bits();
+    }
+    let raw_args = context.vm.stack.get_arguments_raw(frame);
+    let copy_len = raw_args.len().min(max_args.min(MAX_T2_ARGS as usize));
+    for (dst, src) in args_buf[..copy_len].iter_mut().zip(&raw_args[..copy_len]) {
+        *dst = src.to_bits();
+    }
+    true
 }
 
 fn handle_t2_deopt(

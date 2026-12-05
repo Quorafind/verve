@@ -6,6 +6,8 @@
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod code;
 #[cfg(target_arch = "x86_64")]
+mod emit_mem;
+#[cfg(target_arch = "x86_64")]
 mod graph;
 #[cfg(target_arch = "x86_64")]
 mod runtime;
@@ -130,28 +132,45 @@ fn compile_and_install_t2(
     let fb_root = TempRoot::new(fb_cell);
     let base_root = TempRoot::new(base_code_cell);
 
-    // Ensure SFI exists so deopt/attempt counters are tracked across invocations.
+    // Ensure SFI exists before capturing raw `CellPtr`s into `built.consts` (zero GC afterward).
     let sfi_cell = CodeBlock::shared_function_info_for_cell(cb_cell, &mut context.heap);
     let sfi_root = TempRoot::new(sfi_cell);
+
+    let start = Instant::now();
+    let cb = context.vm.frame().code_block.clone();
+    let mut built = match graph::build_mir_from_bytecode(context, &cb, Some(fb_root.cell_ptr())) {
+        Ok(b) => b,
+        Err(graph::BuildFailure::NeedsFeedback) => return None,
+        Err(graph::BuildFailure::Unsupported) => {
+            FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+            return None;
+        }
+    };
 
     if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
         return None;
     }
 
-    let start = Instant::now();
-    let cb = context.vm.frame().code_block.clone();
-    let Some(mut built) = graph::build_mir_from_bytecode(&cb, Some(fb_root.cell_ptr())) else {
-        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
-        return None;
-    };
-    let Some(opt) = lower_mir_to_opt_code(&mut built, &cb, context) else {
+    let Some((opt, const_cells)) = lower_mir_to_opt_code(&mut built, &cb, context) else {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
         return None;
     };
 
+    // Root every constant-pool heap cell across `HeapBox::new_in` so moving GC updates them live.
+    let const_roots: Vec<TempRoot> = const_cells.into_iter().map(TempRoot::new).collect();
     let boxed = HeapBox::new_in(opt, &mut context.heap);
     let opt_ptr = boxed.cell_ptr();
+    // SAFETY: `opt_ptr` is newly allocated and rooted via `boxed`; every `const_roots[i]` is live.
+    unsafe {
+        let opt_ref = OptCode::from_cell(opt_ptr);
+        for (slot, root) in opt_ref.const_pool.iter().zip(&const_roots) {
+            if let Some(raw) = root.cell_ptr().to_raw_value() {
+                slot.set(raw);
+            }
+        }
+    }
+    boa_heap::mark_dirty_cell(opt_ptr);
     FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
     CodeCell::set_opt_code(base_root.cell_ptr(), Some(opt_ptr));
     SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
@@ -164,7 +183,7 @@ fn lower_mir_to_opt_code(
     built: &mut graph::BuiltMir,
     cb: &CodeBlock,
     context: &Context,
-) -> Option<OptCode> {
+) -> Option<(OptCode, Vec<CellPtr>)> {
     run_default_pipeline(&mut built.func).ok()?;
     let lower_opts = LowerOptions {
         verify_mir: cfg!(debug_assertions),
@@ -175,10 +194,11 @@ fn lower_mir_to_opt_code(
     let live = Rc::clone(context.vm.baseline.live_code());
     let region = ExecRegion::new(&output.compiled.code, &live, None).ok()?;
 
-    let const_pool: Box<[Cell<RawValue>]> = output
-        .compiled
-        .constants
-        .iter()
+    let mut const_cells = Vec::with_capacity(output.compiled.constants.len());
+    for &href in &output.compiled.constants {
+        const_cells.push(built.consts.resolve(href)?);
+    }
+    let const_pool: Box<[Cell<RawValue>]> = (0..const_cells.len())
         .map(|_| Cell::new(RawValue::UNDEFINED))
         .collect();
     let frame_states: Box<[_]> = built
@@ -187,25 +207,36 @@ fn lower_mir_to_opt_code(
         .iter_enumerated()
         .map(|(_, fs)| fs.clone())
         .collect();
-    Some(OptCode {
-        region,
-        const_pool,
-        deopt_layouts: output.deopt_layouts.into_boxed_slice(),
-        frame_states,
-        register_count: cb.register_count,
-        max_arg_count: built.max_arg_count,
-        osr_pc: None,
-        invalidated: Box::new(Cell::new(0)),
-        dependencies: output.compiled.dependencies.into_boxed_slice(),
-    })
+    Some((
+        OptCode {
+            region,
+            const_pool,
+            deopt_layouts: output.deopt_layouts.into_boxed_slice(),
+            frame_states,
+            register_count: cb.register_count,
+            max_arg_count: built.max_arg_count,
+            uses_this: built.uses_this,
+            uses_env_chain: built.uses_env_chain,
+            env_stack_idx: built.env_stack_idx,
+            global_env_len: built.global_env_len,
+            osr_pc: None,
+            invalidated: Box::new(Cell::new(0)),
+            dependencies: output.compiled.dependencies.into_boxed_slice(),
+        },
+        const_cells,
+    ))
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) fn diagnose_code_block(cb: &CodeBlock) -> Result<usize, String> {
+pub(crate) fn diagnose_code_block(
+    context: &Context,
+    cb: &CodeBlock,
+    fb_cell: Option<CellPtr>,
+) -> Result<usize, String> {
     let bc = crate::vm::opcode::Bytecode {
         bytes: cb.bytecode.bytes.clone(),
     };
-    let mut built = graph::build_mir_from_bytecode(cb, None).ok_or_else(|| {
+    let mut built = graph::build_mir_from_bytecode(context, cb, fb_cell).map_err(|reason| {
         let mut ops = Vec::new();
         let mut pc = 0usize;
         while pc < cb.bytecode.bytes.len() {
@@ -215,7 +246,8 @@ pub(crate) fn diagnose_code_block(cb: &CodeBlock) -> Result<usize, String> {
             pc = next;
         }
         format!(
-            "graph rejected (regs={}, handlers={}, ops={ops:?})",
+            "graph rejected (needs_fb={}, regs={}, handlers={}, ops={ops:?})",
+            reason == graph::BuildFailure::NeedsFeedback,
             cb.register_count,
             cb.handlers.len()
         )

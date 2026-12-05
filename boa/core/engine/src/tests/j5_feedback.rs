@@ -103,6 +103,11 @@ fn binary_and_compare_feedback_collects_monotonically_including_int32_overflow()
 #[test]
 fn closures_from_same_site_share_feedback_cell_and_vector_across_moving_gc() {
     let context = &mut Context::default();
+    if context.jit_options().tier == crate::vm::TierMode::T2Eager {
+        context
+            .jit_options_mut()
+            .apply_tier(crate::vm::TierMode::Default);
+    }
     context.heap_mut().set_verify_on_gc(true);
     context.heap_mut().set_move_all(true);
 

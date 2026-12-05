@@ -262,7 +262,7 @@ impl SetPropertyByValue {
                             && key_val.as_i32().is_some_and(|i| i >= 0)
                             && let Some(fb) = context.vm.frame().feedback.get()
                         {
-                            attach_set_keyed(fb, slot_idx, true, false, context);
+                            attach_set_keyed(fb, slot_idx, &object, true, false, context);
                         }
                         return Ok(());
                     }
@@ -276,7 +276,7 @@ impl SetPropertyByValue {
                         && key_val.as_i32().is_some_and(|i| i >= 0)
                         && let Some(fb) = context.vm.frame().feedback.get()
                     {
-                        attach_set_keyed(fb, slot_idx, false, true, context);
+                        attach_set_keyed(fb, slot_idx, &object, false, true, context);
                     }
                     return result;
                 }
