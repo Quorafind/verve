@@ -166,6 +166,7 @@ fn respond(id: u64, head: ResponseHead, cx: &mut Context) -> JsResult<()> {
     };
     let response = crate::fetch::fetched_response(
         Fetched {
+            kind: "basic",
             status: head.status,
             status_text: head.status_text,
             headers: head.headers,

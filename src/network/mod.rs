@@ -1,6 +1,7 @@
 //! Permissioned networking. The realm owns only queues and weak references; all system I/O
 //! belongs to one lazy reactor and two DNS workers. A host beat never waits for either.
 
+pub(crate) mod cors;
 pub(crate) mod dns;
 pub(crate) mod fetch;
 pub(crate) mod http;

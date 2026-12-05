@@ -1,0 +1,157 @@
+//! A page's `fetch` and `XMLHttpRequest` under the same-origin policy (`docs/cors.md`), against a
+//! server on the loopback that answers each path its own way.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, TcpListener};
+
+use common::{Page, on_page};
+use verve_dom::Options;
+
+/// Two other origins on the server's port: every name under it is the loopback.
+const OTHER: &str = "cors.verve-test.invalid";
+
+/// Serves on the loopback, forever: `/plain` answers without CORS, `/open` allows any origin
+/// and exposes `x-shown`, `/origin` answers the request's `Origin`, `/to?<url>` redirects there.
+fn serve() -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback port");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap_or_default();
+                let mut origin = "none".to_owned();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or_default() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("origin")
+                    {
+                        origin = value.trim().to_owned();
+                    }
+                }
+                let target = first.split(' ').nth(1).unwrap_or("/").to_owned();
+                let (status, headers, body) = match target.split_once('?') {
+                    Some(("/to", to)) => ("302 Found", format!("location: {to}\r\naccess-control-allow-origin: *\r\n"), String::new()),
+                    _ => match target.as_str() {
+                        "/plain" => ("200 OK", "x-hidden: 1\r\nset-cookie: a=b\r\n".to_owned(), "secret".to_owned()),
+                        "/open" => ("200 OK", "access-control-allow-origin: *\r\nx-hidden: 1\r\nx-shown: 2\r\naccess-control-expose-headers: X-Shown\r\n".to_owned(), "open".to_owned()),
+                        "/origin" => ("200 OK", "access-control-allow-origin: *\r\n".to_owned(), origin),
+                        _ => ("404 Not Found", String::new(), String::new()),
+                    },
+                };
+                let mut stream = stream;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    port
+}
+
+/// A page at `http://127.0.0.1:<port>/page` that may reach the network.
+fn page_at(port: u16, web_security: bool) -> Page {
+    verve::map_host(OTHER, Ipv4Addr::LOCALHOST.into());
+    let mut page = Page::new(Options {
+        url: format!("http://127.0.0.1:{port}/page"),
+        web_security,
+        ..Options::default()
+    });
+    page.runtime.set_permissions(verve::Permissions::all());
+    page
+}
+
+/// Runs the page until `done` holds, then answers `JSON.stringify(out)`.
+fn outcome(page: &mut Page, count: usize) -> Vec<String> {
+    for _ in 0..500 {
+        page.settle();
+        page.runtime.run_network_until(None);
+        if page.eval(&format!("out.length >= {count}")) == "true" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut out: Vec<String> = serde_json::from_str(&page.eval("JSON.stringify(out)")).unwrap();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_page_reads_another_origin_only_as_cors_allows() {
+    on_page(|| {
+        let port = serve();
+        let mut page = page_at(port, true);
+        page.eval(&format!(
+            r#"
+            globalThis.out = [];
+            const same = 'http://127.0.0.1:{port}', a = 'http://a.{OTHER}:{port}', b = 'http://b.{OTHER}:{port}';
+            const show = async (label, r) => out.push([label, r.type, r.status, r.url === '' ? 'no url' : 'url',
+                r.headers.get('x-hidden'), r.headers.get('x-shown'), r.headers.get('set-cookie'), await r.text()].join(' '));
+            const fail = (label) => (e) => out.push(label + ' ' + e.name + ': ' + e.message);
+            fetch(a + '/plain').then(r => show('plain', r), fail('plain'));
+            fetch(a + '/open').then(r => show('open', r), fail('open'));
+            fetch(a + '/plain', {{mode: 'no-cors'}}).then(r => show('no-cors', r), fail('no-cors'));
+            fetch(a + '/open', {{mode: 'same-origin'}}).then(r => show('same-mode', r), fail('same-mode'));
+            fetch(same + '/plain').then(r => show('same', r), fail('same'));
+            // From the page's origin to another, the origin stays; from another to a third, it is null.
+            fetch(same + '/to?' + a + '/origin').then(r => show('kept', r), fail('kept'));
+            fetch(a + '/to?' + b + '/origin').then(r => show('tainted', r), fail('tainted'));
+            for (const path of ['/plain', '/open']) {{
+                const xhr = new XMLHttpRequest();
+                xhr.onload = () => out.push('xhr ' + path + ' load ' + xhr.status + ' ' + xhr.responseText);
+                xhr.onerror = () => out.push('xhr ' + path + ' error ' + xhr.status);
+                xhr.open('GET', a + path);
+                xhr.send();
+            }}
+            "#
+        ));
+        let out = outcome(&mut page, 9);
+        assert_eq!(
+            out,
+            [
+                format!("kept cors 200 url    http://127.0.0.1:{port}"),
+                "no-cors opaque 0 no url    ".to_owned(),
+                "open cors 200 url  2  open".to_owned(),
+                "plain TypeError: Failed to fetch".to_owned(),
+                "same basic 200 url 1   secret".to_owned(),
+                "same-mode TypeError: Failed to fetch".to_owned(),
+                "tainted cors 200 url    null".to_owned(),
+                "xhr /open load 200 open".to_owned(),
+                "xhr /plain error 0".to_owned(),
+            ]
+        );
+        let console = page.console();
+        assert!(
+            console.contains(&format!(
+                "Access to fetch at 'http://a.{OTHER}:{port}/plain' from origin \
+                 'http://127.0.0.1:{port}' has been blocked by CORS policy: No \
+                 'Access-Control-Allow-Origin' header"
+            )),
+            "{console}"
+        );
+    });
+}
+
+#[test]
+fn without_web_security_a_page_reads_any_origin() {
+    on_page(|| {
+        let port = serve();
+        let mut page = page_at(port, false);
+        page.eval(&format!(
+            r#"
+            globalThis.out = [];
+            fetch('http://a.{OTHER}:{port}/plain').then(async r => out.push(r.type + ' ' + await r.text()),
+                e => out.push(e.message));
+            "#
+        ));
+        assert_eq!(outcome(&mut page, 1), ["basic secret"]);
+    });
+}
