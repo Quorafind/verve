@@ -28,6 +28,12 @@ fn document_of(this: &JsValue, context: &Context) -> NodeId {
     })
 }
 
+/// `Document.prototype.URL` and `documentURI`: the address of the document, a frame's its own.
+fn document_url(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let doc = node_of(this)?;
+    Ok(js_text(shared(context).borrow().document_url(doc).as_str()))
+}
+
 /// `characterSet`, `charset` and `inputEncoding`: the encoding the document was read in.
 fn character_set(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let doc = document_of(this, context);
@@ -656,16 +662,8 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
             Ok(JsValue::undefined())
         }),
     ),
-    (
-        "URL",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.as_str()))),
-        None,
-    ),
-    (
-        "documentURI",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.as_str()))),
-        None,
-    ),
+    ("URL", Some(document_url), None),
+    ("documentURI", Some(document_url), None),
     (
         "domain",
         Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.host_str().unwrap_or("")))),

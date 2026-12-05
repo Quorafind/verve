@@ -18,12 +18,16 @@ use verve::ImportMap;
 use crate::html::{Step, StreamParser};
 use crate::{Document, FontFaceId, FontOutcome, Request};
 
+mod frames;
 mod handlers;
 mod modules;
 mod net;
 mod script;
 mod sheets;
 
+pub(crate) use frames::go as frame_go;
+pub(crate) use frames::navigate as navigate_frame;
+pub(crate) use frames::shown as frame_shown;
 pub(crate) use handlers::attribute;
 pub(crate) use net::{allows_fetch, claims, fetch_response, forwards, is_network, navigable};
 pub(crate) use script::{connected, install, write};
@@ -68,6 +72,8 @@ pub struct LoadRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
     Document,
+    /// A frame's document (Fetch's `iframe`).
+    Frame,
     Script,
     Module,
     Style,
@@ -156,6 +162,8 @@ type Inbox = Rc<RefCell<Vec<(u64, LoadResult)>>>;
 /// What a request in flight is for.
 pub(crate) enum Wait {
     Document,
+    /// The document of an `<iframe>`, on the navigation numbered.
+    Frame(crate::dom::NodeId, u64),
     Script(crate::dom::NodeId),
     Module {
         script: crate::dom::NodeId,
@@ -284,6 +292,7 @@ impl Load {
         self.link_events.retain(|node, _| !gone.contains(node));
         self.pending.retain(|node, _| !gone.contains(node));
         self.failed_graphs.retain(|node| !gone.contains(node));
+        self.frames.forget(gone);
     }
 }
 
@@ -344,6 +353,7 @@ pub(crate) struct Load {
     /// The modules each module script's graph still waits for.
     pending: HashMap<crate::dom::NodeId, HashSet<String>>,
     failed_graphs: HashSet<crate::dom::NodeId>,
+    pub(crate) frames: frames::Frames,
     pub import_map: Option<ImportMap>,
     /// Where each module that was redirected ended up, by the address it was asked for at.
     pub redirects: HashMap<String, Url>,
@@ -621,6 +631,9 @@ impl Document {
     fn arrived(&self, runtime: &mut verve::Runtime, wait: Wait, result: LoadResult) {
         match wait {
             Wait::Document => self.document_arrived(result),
+            Wait::Frame(iframe, navigation) => {
+                frames::fetched(runtime.context(), iframe, navigation, result)
+            }
             Wait::Script(node) => script::fetched(self, node, result),
             Wait::Module { script, url } => modules::fetched(self, runtime, script, &url, result),
             Wait::Sheet(node, blocking) => sheets::fetched(self, node, blocking, result),
@@ -661,10 +674,14 @@ impl Document {
             Err(error) => self.fail(result.url.as_str(), error.code, &error.description),
             Ok(bytes) => {
                 let url = result.url;
-                // Browsers sniff UTF-8 only for what is not from the network.
-                let local = !net::is_network(url.scheme());
-                let (text, encoding) =
-                    crate::charset::read_document(&bytes, result.mime.as_deref(), local);
+                let mime = result.mime.as_deref();
+                // Text and pictures are shown as Chromium shows them; what it would save is read
+                // as markup still.
+                let kind = match frames::Kind::of(mime) {
+                    frames::Kind::Other => frames::Kind::Html,
+                    kind => kind,
+                };
+                let (text, encoding) = frames::markup_of(kind, &bytes, mime, &url, None);
                 {
                     let mut state = self.state.borrow_mut();
                     let document = state.dom.document;

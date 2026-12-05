@@ -45,9 +45,10 @@ type Handler = (NodeId, String, String, bool);
 fn handler_of(state: &State, node: NodeId, name: &str) -> Option<Handler> {
     let element = state.dom.get(node).filter(|n| n.is_element())?;
     // Not a template's content, and not a document of the page's own making (`DOMParser`,
-    // `createHTMLDocument`): their markup is inert, and `<body onfocus>` there must not
-    // reach the window.
-    let foreign = state.dom.document_of(node).is_some() && !state.dom.is_connected(node);
+    // `createHTMLDocument`) or a frame's: their markup is inert here, and `<body onfocus>` there
+    // must not reach the window.
+    let foreign = (state.dom.document_of(node).is_some() && !state.dom.is_connected(node))
+        || !state.dom.in_window_document(node);
     let content = state
         .template_contents
         .values()

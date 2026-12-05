@@ -114,7 +114,10 @@ fn send(
     loader: Option<std::rc::Rc<dyn super::Loader>>,
 ) {
     let scheme = request.url.scheme().to_owned();
-    let document = request.destination == Destination::Document;
+    let document = matches!(
+        request.destination,
+        Destination::Document | Destination::Frame
+    );
     let claimed = loader
         .as_ref()
         .is_some_and(|l| l.handles(&scheme) || !is_network(&scheme));

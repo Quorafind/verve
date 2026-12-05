@@ -64,6 +64,25 @@ impl Dom {
         self.iframes.host_of_doc(doc)
     }
 
+    /// The document `id` is in, a shadow tree's being its host's; the window's for a node in
+    /// none.
+    pub fn node_document(&self, id: NodeId) -> NodeId {
+        let mut at = id;
+        loop {
+            let root = self.root_of(at);
+            match self.shadow_host(root) {
+                Some(host) => at = host,
+                None => return self.document_of(root).unwrap_or(self.document),
+            }
+        }
+    }
+
+    /// Whether `id` belongs to the window's document rather than to a frame's: the window's
+    /// scripts are the only ones that run.
+    pub fn in_window_document(&self, id: NodeId) -> bool {
+        self.node_document(id) == self.document
+    }
+
     /// Whether `id` is the root element (`<html>`) directly inside an iframe subdocument.
     pub fn is_iframe_document_root(&self, id: NodeId) -> bool {
         self.parent(id)

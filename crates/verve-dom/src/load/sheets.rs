@@ -23,7 +23,7 @@ pub(super) fn discover(context: &mut Context, node: NodeId) {
             .to_ascii_lowercase();
         let tokens: Vec<&str> = rel.split_whitespace().collect();
         let href = state.dom.get_attr(node, "href").unwrap_or_default();
-        let url = state.parse_url(href.trim_ascii()).ok();
+        let url = state.parse_url_for(node, href.trim_ascii()).ok();
         let url = url.filter(|_| !href.trim_ascii().is_empty());
         let media = state.dom.get_attr(node, "media").unwrap_or_default();
         let sheet = tokens.contains(&"stylesheet")
