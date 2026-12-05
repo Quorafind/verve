@@ -7,7 +7,9 @@ use core::cell::Cell;
 use boa_heap::{CellPtr, RawValue, Trace, Visitor, managed_payload_ref, raw_value_slot_ref};
 use boa_masm::exec::ExecRegion;
 use boa_mir::lower::DeoptLayout;
-use boa_mir::{Dependency, FrameState};
+use boa_mir::{Dependency, FrameState, VirtualObject};
+
+use crate::vm::source_info::SourceInfo;
 
 /// Compiled T2 SSA machine code cell managed by `boa_heap`.
 ///
@@ -23,6 +25,7 @@ pub(crate) struct OptCode {
     pub(crate) realm_global: Cell<RawValue>,
     pub(crate) deopt_layouts: Box<[DeoptLayout]>,
     pub(crate) frame_states: Box<[FrameState]>,
+    pub(crate) allocations: Box<[VirtualObject]>,
     /// Sorted `(return_code_offset, stack_slot_offsets_from_caller_sp)` Cranelift GC safepoints.
     pub(crate) safepoints: Box<[(u32, Box<[u32]>)]>,
     pub(crate) register_count: u32,
@@ -32,10 +35,13 @@ pub(crate) struct OptCode {
     pub(crate) is_pure_read_only: bool,
     pub(crate) is_strict: bool,
     pub(crate) direct_call_ok: bool,
+    pub(crate) has_alloc: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) osr_pc: Option<u32>,
     pub(crate) invalidated: Box<Cell<u8>>,
+    /// Heap-boxed source info at a stable address for zero-alloc `ShadowStack` entries in direct T2 calls.
+    pub(crate) source_info: Box<SourceInfo>,
     pub(crate) stress_hits: Cell<u32>,
     pub(crate) dependencies: Box<[Dependency]>,
 }

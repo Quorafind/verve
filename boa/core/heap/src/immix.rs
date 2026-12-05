@@ -502,6 +502,44 @@ impl ImmixSpace {
         ptr
     }
 
+    pub(crate) fn commit_jit_bump(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        assert!(
+            start == self.bump.cursor && end <= self.bump.limit,
+            "JIT bump range [{start:#x}, {end:#x}) outside active window [{:#x}, {:#x})",
+            self.bump.cursor,
+            self.bump.limit,
+        );
+        let base = start & BLOCK_MASK;
+        assert_eq!(
+            base,
+            (end - 1) & BLOCK_MASK,
+            "JIT bump crossed block boundary"
+        );
+        let id = BlockAddr(base);
+        let b = self.blocks.get_mut(&id).expect("active immix block");
+        let mut addr = start;
+        while addr < end {
+            let cell = CellPtr::from_addr(addr).expect("aligned JIT cell");
+            let cell_ref = cell.as_cell_ref();
+            let size = cell_ref.byte_size();
+            assert!(
+                size >= CELL_ALIGN && size.is_multiple_of(CELL_ALIGN) && addr + size <= end,
+                "invalid JIT cell size {size} at {addr:#x} (end {end:#x})",
+            );
+            let fin = cell_ref.kind().finalize.is_some();
+            b.side.record_alloc(addr - base, size, fin);
+            addr += size;
+        }
+        if !b.has_young {
+            b.has_young = true;
+            self.young_blocks.push(id);
+        }
+        self.bump.cursor = end;
+    }
+
     pub(crate) fn side_at(&self, addr: usize) -> Option<(&BlockSideTable, usize)> {
         let base = addr
             .is_multiple_of(CELL_ALIGN)

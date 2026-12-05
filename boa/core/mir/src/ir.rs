@@ -389,6 +389,8 @@ pub struct VirtualObject {
     pub shape: HeapRef,
     /// Total object size in machine words.
     pub words: u16,
+    /// Byte offset of each tracked fixed field in `fields` (parallel to `fields`).
+    pub field_offsets: Vec<u32>,
     /// Field values written into the materialized object's slots in order.
     pub fields: Vec<FsValue>,
 }

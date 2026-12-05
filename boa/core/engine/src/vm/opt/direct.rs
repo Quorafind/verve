@@ -81,7 +81,7 @@ impl DirectT2Callback {
         Self {
             callback,
             target: None,
-            table: build_runtime_table(ptr::null()),
+            table: build_runtime_table(ptr::null(), ptr::null()),
             deopt_buf: [0u64; MAX_DEOPT_SLOTS],
             disabled: false,
         }
@@ -286,6 +286,7 @@ fn invoke_direct(
         },
         context: ptr::from_mut(context),
         opt_cell: 0,
+        bump_start: 0,
         safepoint_ret_pc: 0,
         safepoint_caller_sp: 0,
         last_deopt_id: u32::MAX,

@@ -1029,6 +1029,48 @@ impl Heap {
         self.immix.bump
     }
 
+    /// Returns a fast-path [`Bump`] window safe for inline JIT nursery allocation,
+    /// truncated so inline allocations cannot bypass the GC budget or zeal triggers.
+    #[must_use]
+    pub fn jit_bump_window(&self) -> Bump {
+        if self.in_gc.get() || self.zeal_every.is_some() || self.should_collect() {
+            return Bump::default();
+        }
+        let mut bump = self.immix.bump;
+        if bump.cursor >= bump.limit {
+            return Bump::default();
+        }
+        let rem = if self.is_generational() {
+            self.young_budget
+                .saturating_sub(self.stats.young_allocated_bytes)
+        } else {
+            self.next_gc_threshold.saturating_sub(self.stats.live_bytes)
+        };
+        bump.limit = bump.limit.min(bump.cursor.saturating_add(rem));
+        if bump.cursor >= bump.limit {
+            return Bump::default();
+        }
+        bump
+    }
+
+    /// Commits objects inline-allocated by JIT code in `[start, end)` into `ImmixSpace`
+    /// side tables and heap statistics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `[start, end)` is outside the active `ImmixSpace` bump window or contains
+    /// malformed cells.
+    pub fn commit_jit_bump(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        self.immix.commit_jit_bump(start, end);
+        let bytes = end - start;
+        self.stats.allocated_bytes += bytes;
+        self.stats.live_bytes += bytes;
+        self.stats.young_allocated_bytes += bytes;
+    }
+
     /// Returns `true` when young-generation allocations reached the adaptive minor GC budget.
     #[must_use]
     pub const fn should_collect_minor(&self) -> bool {

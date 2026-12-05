@@ -20,6 +20,7 @@ use crate::object::cell::{cell_header, cell_shape_ptr};
 use crate::object::dictionary::{NAME_DICT_VERSION_OFFSET, NameDictionary};
 use crate::object::protectors::ProtectorKind;
 use crate::object::shape::ShapeView;
+use crate::object::shape::v2::ShapeCell;
 use crate::property::PropertyKey;
 use crate::vm::CodeBlock;
 use crate::vm::cache_ir::{CacheIrStub, FastStub, IcKind};
@@ -28,7 +29,9 @@ use crate::vm::opcode::{IndexOperand, RegisterOperand};
 use boa_ast::scope::BindingLocatorScope;
 
 use super::graph::{BuildFailure, GraphCtx};
-use super::inline::{InlineCallee, snapshot_inline_callee};
+use super::inline::{
+    CtorSnap, InlineCallee, InlineOutcome, snapshot_inline_callee, snapshot_inline_ctor,
+};
 
 /// Parameter index reserved in `args_buf` for the single captured `ContextCell` pointer.
 pub(crate) const ENV_PARAM_IDX: u16 = 14;
@@ -144,6 +147,9 @@ pub(crate) struct DictSlot {
     pub(crate) value_offset: u32,
 }
 
+/// Pre-validated `(ShapeCell, instance_words)` pair for inline ordinary object allocation.
+pub(crate) type AllocShape = (CellPtr, u16);
+
 /// Compile-time snapshot of live feedback, realm objects, and binding metadata (zero GC).
 pub(crate) struct OptSnapshot {
     pub(crate) fb_bits: Vec<u8>,
@@ -156,7 +162,10 @@ pub(crate) struct OptSnapshot {
     pub(crate) self_fn: Option<CellPtr>,
     pub(crate) math_fns: Vec<(MathIntrinsic, CellPtr)>,
     pub(crate) bindings: Vec<BindingMeta>,
+    pub(crate) empty_obj_shape: Option<AllocShape>,
+    pub(crate) object_literal_shapes: Vec<Option<AllocShape>>,
     pub(crate) inline_callees: FxHashMap<usize, InlineCallee>,
+    pub(crate) inline_ctors: FxHashMap<usize, CtorSnap>,
 }
 
 impl OptSnapshot {
@@ -206,6 +215,9 @@ impl OptSnapshot {
         let math_dict_slots = snapshot_dict_slots(code, math_cell);
         let inline_callees =
             snapshot_inline_callees(context, &call_entries, self_fn, global_object, depth);
+        let inline_ctors =
+            snapshot_inline_ctors(context, &call_entries, self_fn, global_object, depth);
+        let (empty_obj_shape, object_literal_shapes) = snapshot_object_shapes(context, code);
         Self {
             fb_bits,
             ic_entries,
@@ -217,7 +229,10 @@ impl OptSnapshot {
             self_fn,
             math_fns: snapshot_math_fns(context),
             bindings,
+            empty_obj_shape,
+            object_literal_shapes,
             inline_callees,
+            inline_ctors,
         }
     }
 }
@@ -261,6 +276,70 @@ fn snapshot_inline_callees(
         }
     }
     map
+}
+
+fn snapshot_inline_ctors(
+    context: &Context,
+    call_entries: &[(u8, Option<CellPtr>)],
+    self_fn: Option<CellPtr>,
+    global_object: CellPtr,
+    depth: u8,
+) -> FxHashMap<usize, CtorSnap> {
+    let mut map = FxHashMap::default();
+    for &(cstate, ctarget) in call_entries {
+        if cstate != call_state::MONOMORPHIC_FN {
+            continue;
+        }
+        let Some(target) = ctarget else {
+            continue;
+        };
+        if self_fn == Some(target) || map.contains_key(&target.addr()) {
+            continue;
+        }
+        let snap = snapshot_inline_ctor(context, target, global_object, depth);
+        if !matches!(snap, CtorSnap::Unsupported) {
+            map.insert(target.addr(), snap);
+        }
+    }
+    map
+}
+
+fn snapshot_ordinary_shape(shape: CellPtr) -> Option<AllocShape> {
+    // SAFETY: `shape` is a live `ShapeCell` under no-GC.
+    let sc = unsafe { ShapeCell::from_cell(shape) };
+    let words = sc.instance_words.get();
+    (sc.is_ordinary_kind() && !sc.is_dictionary() && !sc.is_exclusive() && words >= 4)
+        .then_some((shape, words))
+}
+
+fn snapshot_object_shapes(
+    context: &Context,
+    code: &CodeBlock,
+) -> (Option<AllocShape>, Vec<Option<AllocShape>>) {
+    let empty_shape = snapshot_ordinary_shape(
+        context
+            .intrinsics()
+            .templates()
+            .ordinary_object()
+            .shape()
+            .cell_ptr(),
+    );
+    let obj_proto = context
+        .intrinsics()
+        .constructors()
+        .object()
+        .prototype()
+        .cell_ptr();
+    let literal_shapes = code
+        .object_literals
+        .iter()
+        .map(|lit| {
+            lit.cached_shape
+                .get(obj_proto)
+                .and_then(snapshot_ordinary_shape)
+        })
+        .collect();
+    (empty_shape, literal_shapes)
 }
 
 fn snapshot_dict_slots(code: &CodeBlock, obj_cell: CellPtr) -> Vec<Option<DictSlot>> {
@@ -800,6 +879,20 @@ impl GraphCtx {
         slot: IndexOperand,
         pc: u32,
     ) -> Result<bool, BuildFailure> {
+        if let Some(slot_index) = self
+            .ctor_store_slots
+            .as_ref()
+            .and_then(|m| m.get(&pc).copied())
+        {
+            let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+            let (obj, val) = (self.reg_val(object), self.reg_val(value));
+            let off = fixed_slot_off(slot_index)?;
+            self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+            let wb = self.may_be_object(value);
+            self.b
+                .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+            return Ok(false);
+        }
         self.is_pure_read_only = false;
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
@@ -1137,8 +1230,10 @@ impl GraphCtx {
             }
 
             // Fast path 3: monomorphic small ordinary JS callee inlining.
-            if self.try_emit_inlined_call(dst, this_reg, func, target_cell, (start, argc), fs)? {
-                return Ok(false);
+            match self.try_emit_inlined_call(dst, this_reg, func, target_cell, (start, argc), fs)? {
+                InlineOutcome::Continued => return Ok(false),
+                InlineOutcome::Terminated => return Ok(true),
+                InlineOutcome::NotInlined => {}
             }
         }
 
@@ -1162,6 +1257,112 @@ impl GraphCtx {
         );
         self.set_reg(dst, ret, TypeSet::ANY_JS);
         Ok(false)
+    }
+
+    pub(super) fn emit_store_empty_object(
+        &mut self,
+        dst: RegisterOperand,
+        pc: u32,
+    ) -> Result<(), BuildFailure> {
+        let (shape, words) = self.snap.empty_obj_shape.ok_or(BuildFailure::Unsupported)?;
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let sref = self.consts.intern(shape);
+        let obj = self.b.emit_val(Op::Allocate(sref, words), Some(fs));
+        self.set_reg(dst, obj, TypeSet::OBJECT);
+        Ok(())
+    }
+
+    pub(super) fn emit_store_object_literal(
+        &mut self,
+        dst: RegisterOperand,
+        index: IndexOperand,
+        pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        let Some((shape, words)) = self
+            .snap
+            .object_literal_shapes
+            .get(usize::from(index))
+            .copied()
+            .flatten()
+        else {
+            return self.emit_cold_unreached_or_needs_fb(pc);
+        };
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let sref = self.consts.intern(shape);
+        let obj = self.b.emit_val(Op::Allocate(sref, words), Some(fs));
+        self.set_reg(dst, obj, TypeSet::OBJECT);
+        Ok(false)
+    }
+
+    pub(super) fn emit_init_in_object_slot(
+        &mut self,
+        object: RegisterOperand,
+        value: RegisterOperand,
+        index: IndexOperand,
+        pc: u32,
+    ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let (obj, val) = (self.reg_val(object), self.reg_val(value));
+        let off = fixed_slot_off(u32::from(index))?;
+        self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+        let wb = self.may_be_object(value);
+        self.b
+            .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+        Ok(())
+    }
+
+    pub(super) fn emit_construct_reg(
+        &mut self,
+        dst: RegisterOperand,
+        func: RegisterOperand,
+        args_start: RegisterOperand,
+        argument_count: IndexOperand,
+        slot: IndexOperand,
+        pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        let (cstate, ctarget) = self
+            .snap
+            .call_entries
+            .get(usize::from(slot))
+            .copied()
+            .unwrap_or((call_state::UNINITIALIZED, None));
+        if cstate == call_state::UNINITIALIZED {
+            return self.emit_cold_unreached_or_needs_fb(pc);
+        }
+        let argc = usize::from(argument_count);
+        let start = usize::from(args_start);
+        if start + argc > self.reg_count {
+            return Err(BuildFailure::Unsupported);
+        }
+        if cstate == call_state::MONOMORPHIC_FN
+            && let Some(target_cell) = ctarget
+        {
+            if matches!(
+                self.snap.inline_ctors.get(&target_cell.addr()),
+                Some(CtorSnap::WarmingUp)
+            ) {
+                return self.emit_cold_unreached_or_needs_fb(pc);
+            }
+            let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+            self.is_pure_read_only = false;
+            match self.try_emit_inlined_construct(dst, func, target_cell, (start, argc), fs)? {
+                InlineOutcome::Continued => return Ok(false),
+                InlineOutcome::Terminated => return Ok(true),
+                InlineOutcome::NotInlined => {}
+            }
+        }
+        if self.can_soft_deopt_cold() {
+            let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+            self.b.terminate(Terminator::Deopt {
+                fs,
+                reason: DeoptReason::Unreached,
+            });
+            return Ok(true);
+        }
+        Err(BuildFailure::Unsupported)
     }
 
     fn emit_cold_unreached_or_needs_fb(&mut self, pc: u32) -> Result<bool, BuildFailure> {
@@ -1233,7 +1434,7 @@ impl GraphCtx {
         Ok(())
     }
 
-    fn emit_load_dynamic_slot(
+    pub(super) fn emit_load_dynamic_slot(
         &mut self,
         obj: ValueId,
         dynamic_index: u32,

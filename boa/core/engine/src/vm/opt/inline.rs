@@ -9,7 +9,7 @@
 
 use boa_ast::scope::BindingLocatorScope;
 use boa_heap::{CellPtr, RawValue};
-use boa_jit_abi::{CONTEXT_FLAG_POISONED, CONTEXT_FLAGS_OFFSET, call_state};
+use boa_jit_abi::{CONTEXT_FLAG_POISONED, CONTEXT_FLAGS_OFFSET, OBJECT_SLOTS_OFFSET, call_state};
 use boa_mir::{
     BitOp, BlockId, ConstVal, DeoptReason, FieldKind, FsId, IntCmp, Op, Repr, Terminator, TypeSet,
     ValueId,
@@ -19,13 +19,21 @@ use rustc_hash::FxHashMap;
 use crate::Context;
 use crate::builtins::function::ThisMode;
 use crate::object::cell::{
-    cell_function_direct_info, cell_function_feedback_cell, cell_function_inline_info,
+    cell_function_ctor_info, cell_function_direct_info, cell_function_feedback_cell,
+    cell_function_initial_shape, cell_function_inline_info, cell_header, cell_shape_ptr,
 };
+use crate::object::dictionary::{NAME_DICT_VERSION_OFFSET, NameDictionary};
+use crate::object::prototype::existing_valid_cell;
+use crate::object::shape::slot::SlotAttributes;
+use crate::object::shape::v2::{PropertyKind, ShapeCell, SlotLocation};
+use crate::object::slots::SlotArray;
+use crate::property::PropertyKey;
+use crate::vm::CodeBlock;
 use crate::vm::feedback::FeedbackCell;
 use crate::vm::opcode::{Instruction, RegisterOperand};
 
 use super::emit_mem::{IcPlan, MonoIc, OptSnapshot};
-use super::graph::{BuildFailure, DecodedInst, GraphCtx, scan_and_validate};
+use super::graph::{BuildFailure, DecodedInst, GraphCtx, branch_target, scan_and_validate};
 
 /// Maximum nested inlining depth.
 pub(super) const MAX_INLINE_DEPTH: u8 = 3;
@@ -33,6 +41,62 @@ pub(super) const MAX_INLINE_DEPTH: u8 = 3;
 const MAX_INLINE_BYTECODE_LEN: usize = 320;
 /// Maximum callee virtual registers eligible for inlining.
 const MAX_INLINE_REGISTERS: u32 = 24;
+
+/// Outcome of attempting to inline a call or constructor at the current MIR site.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InlineOutcome {
+    /// Target was not eligible for inlining; emit general fallback or decline.
+    NotInlined,
+    /// Target was inlined and control continues in the current MIR block.
+    Continued,
+    /// Target was inlined in-place and terminated the current block via `Deopt`.
+    Terminated,
+}
+
+/// Single prototype-chain node guard used when no shared `ValidityCell` exists yet.
+#[derive(Clone, Copy)]
+pub(super) enum ProtoNodeGuard {
+    Shape {
+        proto: CellPtr,
+        shape: CellPtr,
+    },
+    Dict {
+        proto: CellPtr,
+        shape: CellPtr,
+        dict: CellPtr,
+        version: u32,
+    },
+}
+
+/// Runtime guard validating that no prototype in the constructor's chain gained a conflicting setter.
+#[derive(Clone)]
+pub(super) enum ProtoChainGuard {
+    Validity(CellPtr),
+    Chain(Vec<ProtoNodeGuard>),
+}
+
+/// Zero-GC snapshot of a verified monomorphic base constructor eligible for T2 inlining.
+pub(super) struct InlineCtor {
+    pub(super) reg_count: usize,
+    pub(super) max_arg_count: u32,
+    pub(super) env_cell: Option<CellPtr>,
+    pub(super) ctor_shape: CellPtr,
+    pub(super) proto_dyn_idx: u32,
+    pub(super) expected_proto: CellPtr,
+    pub(super) proto_guard: ProtoChainGuard,
+    pub(super) final_shape: CellPtr,
+    pub(super) final_words: u16,
+    pub(super) store_slots: FxHashMap<u32, u32>,
+    pub(super) decoded: Vec<DecodedInst>,
+    pub(super) snap: Box<OptSnapshot>,
+}
+
+/// Snapshot classification for a monomorphic constructor target.
+pub(super) enum CtorSnap {
+    Ready(InlineCtor),
+    WarmingUp,
+    Unsupported,
+}
 
 /// Zero-GC snapshot of a verified monomorphic callee eligible for T2 inlining.
 pub(super) struct InlineCallee {
@@ -129,8 +193,485 @@ pub(super) fn snapshot_inline_callee(
     })
 }
 
-/// Pre-checks that every IC and `CallReg` inside a candidate inline callee has ready feedback so
-/// inlining never aborts the enclosing caller's T2 compilation mid-way.
+/// Captures a zero-GC [`CtorSnap`] if `target_cell` is a small, same-realm, single-block
+/// ordinary/base-class constructor whose `this.<prop> = ...` transition chain is warmed up.
+pub(super) fn snapshot_inline_ctor(
+    context: &Context,
+    target_cell: CellPtr,
+    caller_global: CellPtr,
+    depth: u8,
+) -> CtorSnap {
+    if depth >= MAX_INLINE_DEPTH {
+        return CtorSnap::Unsupported;
+    }
+    let Some((code, target_global, env_clean)) = cell_function_ctor_info(target_cell) else {
+        return CtorSnap::Unsupported;
+    };
+    if target_global != caller_global || !env_clean || !code.handlers.is_empty() {
+        return CtorSnap::Unsupported;
+    }
+    let bytes = &code.bytecode.bytes;
+    if bytes.is_empty()
+        || bytes.len() > MAX_INLINE_BYTECODE_LEN
+        || code.register_count > MAX_INLINE_REGISTERS
+    {
+        return CtorSnap::Unsupported;
+    }
+
+    let mut single_env_idx: Option<u32> = None;
+    for b in &code.bindings {
+        if let BindingLocatorScope::Stack(env_idx) = b.scope() {
+            if let Some(prev) = single_env_idx
+                && prev != env_idx
+            {
+                return CtorSnap::Unsupported;
+            }
+            single_env_idx = Some(env_idx);
+        }
+    }
+    let env_cell = if let Some(idx) = single_env_idx {
+        let Some((_, direct_clean, env_bits)) = cell_function_direct_info(target_cell, Some(idx))
+        else {
+            return CtorSnap::Unsupported;
+        };
+        if !direct_clean {
+            return CtorSnap::Unsupported;
+        }
+        let Some(addr) = RawValue::from_bits(env_bits).as_pointer_addr() else {
+            return CtorSnap::Unsupported;
+        };
+        let Some(c) = CellPtr::from_addr(addr) else {
+            return CtorSnap::Unsupported;
+        };
+        Some(c)
+    } else {
+        None
+    };
+
+    let Some((decoded, _leaders, max_arg_count, _)) = scan_and_validate(bytes) else {
+        return CtorSnap::Unsupported;
+    };
+    if decoded.iter().any(|d| branch_target(&d.instr).is_some()) {
+        return CtorSnap::Unsupported;
+    }
+
+    let Some(init_shape) = cell_function_initial_shape(target_cell) else {
+        return CtorSnap::WarmingUp;
+    };
+    // SAFETY: `init_shape` is a live `ShapeCell` referenced by `target_cell` under no-GC.
+    let init_sc = unsafe { ShapeCell::from_cell(init_shape) };
+    if !init_sc.is_ordinary_kind()
+        || init_sc.is_dictionary()
+        || init_sc.is_exclusive()
+        || init_sc.property_count.get() != 0
+    {
+        return CtorSnap::Unsupported;
+    }
+    if init_sc.construction_counter.get() > 0 {
+        return CtorSnap::WarmingUp;
+    }
+    let Some(expected_proto) = init_sc.prototype_ptr() else {
+        return CtorSnap::Unsupported;
+    };
+
+    // Locate `target_cell.prototype` in out-of-object `SlotArray` and verify it still equals `expected_proto`.
+    let ctor_shape = cell_shape_ptr(target_cell);
+    // SAFETY: `ctor_shape` is a live `ShapeCell` under no-GC.
+    let ctor_sc = unsafe { ShapeCell::from_cell(ctor_shape) };
+    if ctor_sc.is_dictionary() {
+        return CtorSnap::Unsupported;
+    }
+    let proto_key = PropertyKey::String(crate::js_string!("prototype"));
+    let Some(proto_details) = ctor_sc.lookup(&proto_key) else {
+        return CtorSnap::Unsupported;
+    };
+    if proto_details.kind != PropertyKind::Data {
+        return CtorSnap::Unsupported;
+    }
+    let SlotLocation::OutOfObject(proto_dyn_idx) = proto_details.location else {
+        return CtorSnap::Unsupported;
+    };
+    let Some(slots_arr) = SlotArray::from_raw_value(cell_header(target_cell).slots.get()) else {
+        return CtorSnap::Unsupported;
+    };
+    if proto_dyn_idx >= slots_arr.used()
+        || RawValue::from_bits(slots_arr.get(proto_dyn_idx).to_bits()).as_pointer_addr()
+            != Some(expected_proto.addr())
+    {
+        return CtorSnap::Unsupported;
+    }
+
+    let (final_shape, final_words, store_slots, added_keys) =
+        match analyze_ctor_body(&code, &decoded, init_shape) {
+            CtorBodyPlan::Ready(plan) => plan,
+            CtorBodyPlan::WarmingUp => return CtorSnap::WarmingUp,
+            CtorBodyPlan::Unsupported => return CtorSnap::Unsupported,
+        };
+
+    let Some(proto_guard) = snapshot_proto_chain_guard(expected_proto, &added_keys) else {
+        return CtorSnap::Unsupported;
+    };
+
+    let fb_cell = cell_function_feedback_cell(target_cell)
+        .and_then(|fc| FeedbackCell::from_cell(fc).vector());
+    let snap = OptSnapshot::capture_with_depth(context, &code, fb_cell, depth + 1);
+    if !ctor_snapshot_ready(&decoded, &snap, &store_slots) {
+        return CtorSnap::Unsupported;
+    }
+
+    CtorSnap::Ready(InlineCtor {
+        reg_count: code.register_count as usize,
+        max_arg_count,
+        env_cell,
+        ctor_shape,
+        proto_dyn_idx,
+        expected_proto,
+        proto_guard,
+        final_shape,
+        final_words,
+        store_slots,
+        decoded,
+        snap: Box::new(snap),
+    })
+}
+
+enum CtorBodyPlan {
+    Ready((CellPtr, u16, FxHashMap<u32, u32>, Vec<PropertyKey>)),
+    WarmingUp,
+    Unsupported,
+}
+
+fn analyze_ctor_body(
+    code: &CodeBlock,
+    decoded: &[DecodedInst],
+    init_shape: CellPtr,
+) -> CtorBodyPlan {
+    let reg_count = code.register_count as usize;
+    let mut reg_is_this = vec![false; reg_count];
+    let mut reg_is_undef = vec![false; reg_count];
+    let mut vstack_flags: Vec<(bool, bool)> = Vec::new();
+    let mut cur_shape = init_shape;
+    let mut store_slots: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut added_keys: Vec<PropertyKey> = Vec::new();
+    let default_attrs =
+        SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+
+    for item in decoded {
+        match item.instr {
+            Instruction::This { dst } => {
+                let d = usize::from(dst);
+                reg_is_this[d] = true;
+                reg_is_undef[d] = false;
+            }
+            Instruction::StoreUndefined { dst } => {
+                let d = usize::from(dst);
+                reg_is_this[d] = false;
+                reg_is_undef[d] = true;
+            }
+            Instruction::Move { dst, src } => {
+                let (d, s) = (usize::from(dst), usize::from(src));
+                reg_is_this[d] = reg_is_this[s];
+                reg_is_undef[d] = reg_is_undef[s];
+            }
+            Instruction::PushFromRegister { src } => {
+                let s = usize::from(src);
+                vstack_flags.push((reg_is_this[s], reg_is_undef[s]));
+            }
+            Instruction::PopIntoRegister { dst } => {
+                let Some((is_this, is_undef)) = vstack_flags.pop() else {
+                    return CtorBodyPlan::Unsupported;
+                };
+                let d = usize::from(dst);
+                reg_is_this[d] = is_this;
+                reg_is_undef[d] = is_undef;
+            }
+            Instruction::Pop => {
+                if vstack_flags.pop().is_none() {
+                    return CtorBodyPlan::Unsupported;
+                }
+            }
+            Instruction::SetPropertyByName {
+                value,
+                object,
+                ic_index,
+                ..
+            } => {
+                if !reg_is_this[usize::from(object)] || reg_is_this[usize::from(value)] {
+                    return CtorBodyPlan::Unsupported;
+                }
+                let Some(name) = code.ic.get(usize::from(ic_index)) else {
+                    return CtorBodyPlan::Unsupported;
+                };
+                let key = PropertyKey::String(name.clone());
+                // SAFETY: `cur_shape` is a live `ShapeCell` under no-GC.
+                let sc = unsafe { ShapeCell::from_cell(cur_shape) };
+                if let Some(existing) = sc.lookup(&key) {
+                    if existing.kind != PropertyKind::Data || !existing.attributes.writable() {
+                        return CtorBodyPlan::Unsupported;
+                    }
+                    let SlotLocation::InObject(slot_idx) = existing.location else {
+                        return CtorBodyPlan::Unsupported;
+                    };
+                    store_slots.insert(item.pc, u32::from(slot_idx));
+                } else {
+                    let Some(next_shape) =
+                        sc.lookup_add_property_transition(key.clone(), default_attrs)
+                    else {
+                        return CtorBodyPlan::WarmingUp;
+                    };
+                    // SAFETY: `next_shape` is a live `ShapeCell` under no-GC.
+                    let next_sc = unsafe { ShapeCell::from_cell(next_shape) };
+                    if !next_sc.is_ordinary_kind()
+                        || next_sc.is_dictionary()
+                        || next_sc.is_exclusive()
+                    {
+                        return CtorBodyPlan::Unsupported;
+                    }
+                    let Some(details) = next_sc.lookup(&key) else {
+                        return CtorBodyPlan::Unsupported;
+                    };
+                    let SlotLocation::InObject(slot_idx) = details.location else {
+                        return CtorBodyPlan::Unsupported;
+                    };
+                    store_slots.insert(item.pc, u32::from(slot_idx));
+                    added_keys.push(key);
+                    cur_shape = next_shape;
+                }
+            }
+            Instruction::SetAccumulator { src } => {
+                // Allow implicit `return undefined;` emitted at every constructor tail;
+                // decline explicit `return expr;` which might return an arbitrary object.
+                if !reg_is_undef[usize::from(src)] {
+                    return CtorBodyPlan::Unsupported;
+                }
+            }
+            Instruction::CheckReturn | Instruction::Return => {}
+            Instruction::SetRegisterFromAccumulator { .. }
+            | Instruction::SetPropertyByValue { .. }
+            | Instruction::CallReg { .. }
+            | Instruction::ConstructReg { .. }
+            | Instruction::StoreEmptyObject { .. }
+            | Instruction::StoreObjectLiteral { .. }
+            | Instruction::InitInObjectSlot { .. } => return CtorBodyPlan::Unsupported,
+            ref other => {
+                if !check_ctor_pure_op(other, &mut reg_is_this, &mut reg_is_undef) {
+                    return CtorBodyPlan::Unsupported;
+                }
+            }
+        }
+    }
+    if !vstack_flags.is_empty() {
+        return CtorBodyPlan::Unsupported;
+    }
+    // SAFETY: `cur_shape` is a live `ShapeCell` under no-GC.
+    let final_words = unsafe { ShapeCell::from_cell(cur_shape) }
+        .instance_words
+        .get();
+    if final_words < 4 {
+        return CtorBodyPlan::Unsupported;
+    }
+    CtorBodyPlan::Ready((cur_shape, final_words, store_slots, added_keys))
+}
+
+fn check_ctor_pure_op(
+    instr: &Instruction,
+    reg_is_this: &mut [bool],
+    reg_is_undef: &mut [bool],
+) -> bool {
+    let clear_dst = |r: RegisterOperand, rt: &mut [bool], ru: &mut [bool]| {
+        let d = usize::from(r);
+        rt[d] = false;
+        ru[d] = false;
+    };
+    match *instr {
+        Instruction::StoreNull { dst }
+        | Instruction::StoreTrue { dst }
+        | Instruction::StoreFalse { dst }
+        | Instruction::StoreZero { dst }
+        | Instruction::StoreOne { dst }
+        | Instruction::StoreInt8 { dst, .. }
+        | Instruction::StoreInt16 { dst, .. }
+        | Instruction::StoreInt32 { dst, .. }
+        | Instruction::StoreFloat { dst, .. }
+        | Instruction::StoreDouble { dst, .. }
+        | Instruction::GetArgument { dst, .. }
+        | Instruction::GetName { dst, .. }
+        | Instruction::GetNameGlobal { dst, .. } => {
+            clear_dst(dst, reg_is_this, reg_is_undef);
+            true
+        }
+        Instruction::GetPropertyByName { dst, value, .. }
+        | Instruction::GetLengthProperty { dst, value, .. } => {
+            if reg_is_this[usize::from(value)] {
+                return false;
+            }
+            clear_dst(dst, reg_is_this, reg_is_undef);
+            true
+        }
+        Instruction::GetPropertyByValue {
+            dst,
+            key,
+            receiver,
+            object,
+            ..
+        } => {
+            if reg_is_this[usize::from(key)]
+                || reg_is_this[usize::from(receiver)]
+                || reg_is_this[usize::from(object)]
+            {
+                return false;
+            }
+            clear_dst(dst, reg_is_this, reg_is_undef);
+            true
+        }
+        Instruction::Add { dst, lhs, rhs, .. }
+        | Instruction::Sub { dst, lhs, rhs, .. }
+        | Instruction::Mul { dst, lhs, rhs, .. }
+        | Instruction::Div { dst, lhs, rhs, .. }
+        | Instruction::Mod { dst, lhs, rhs, .. }
+        | Instruction::BitAnd { dst, lhs, rhs, .. }
+        | Instruction::BitOr { dst, lhs, rhs, .. }
+        | Instruction::BitXor { dst, lhs, rhs, .. }
+        | Instruction::ShiftLeft { dst, lhs, rhs, .. }
+        | Instruction::ShiftRight { dst, lhs, rhs, .. }
+        | Instruction::UnsignedShiftRight { dst, lhs, rhs, .. }
+        | Instruction::LessThan { dst, lhs, rhs, .. }
+        | Instruction::LessThanOrEq { dst, lhs, rhs, .. }
+        | Instruction::GreaterThan { dst, lhs, rhs, .. }
+        | Instruction::GreaterThanOrEq { dst, lhs, rhs, .. }
+        | Instruction::StrictEq { dst, lhs, rhs, .. }
+        | Instruction::StrictNotEq { dst, lhs, rhs, .. }
+        | Instruction::Eq { dst, lhs, rhs, .. }
+        | Instruction::NotEq { dst, lhs, rhs, .. } => {
+            if reg_is_this[usize::from(lhs)] || reg_is_this[usize::from(rhs)] {
+                return false;
+            }
+            clear_dst(dst, reg_is_this, reg_is_undef);
+            true
+        }
+        Instruction::Inc { dst, src } | Instruction::Dec { dst, src } => {
+            if reg_is_this[usize::from(src)] {
+                return false;
+            }
+            clear_dst(dst, reg_is_this, reg_is_undef);
+            true
+        }
+        Instruction::Neg { value }
+        | Instruction::BitNot { value }
+        | Instruction::LogicalNot { value } => {
+            if reg_is_this[usize::from(value)] {
+                return false;
+            }
+            clear_dst(value, reg_is_this, reg_is_undef);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Verifies that no prototype in `expected_proto`'s chain defines any key in `added_keys`
+/// (preventing missed setters or non-writable inherited properties) and returns a runtime guard.
+fn snapshot_proto_chain_guard(
+    expected_proto: CellPtr,
+    added_keys: &[PropertyKey],
+) -> Option<ProtoChainGuard> {
+    if added_keys.is_empty() {
+        return Some(ProtoChainGuard::Chain(Vec::new()));
+    }
+    let existing_vc = existing_valid_cell(expected_proto);
+    let mut nodes = Vec::new();
+    let mut cur = Some(expected_proto);
+    let mut hops = 0usize;
+    while let Some(proto) = cur {
+        hops += 1;
+        if hops > 8 {
+            return None;
+        }
+        let shape = cell_shape_ptr(proto);
+        // SAFETY: `shape` is a live `ShapeCell` under no-GC.
+        let sc = unsafe { ShapeCell::from_cell(shape) };
+        if sc.is_dictionary() {
+            for key in added_keys {
+                if sc.lookup_slot(key).is_some() {
+                    return None;
+                }
+            }
+            if existing_vc.is_none() {
+                let dict = cell_header(proto).slots_ptr()?;
+                if sc.descriptors_ptr() != Some(dict) {
+                    return None;
+                }
+                let version = NameDictionary::from_cell(dict).version();
+                nodes.push(ProtoNodeGuard::Dict {
+                    proto,
+                    shape,
+                    dict,
+                    version,
+                });
+            }
+        } else {
+            for key in added_keys {
+                if sc.lookup(key).is_some() {
+                    return None;
+                }
+            }
+            if existing_vc.is_none() {
+                nodes.push(ProtoNodeGuard::Shape { proto, shape });
+            }
+        }
+        cur = sc.prototype_ptr();
+    }
+    if let Some(vc) = existing_vc {
+        Some(ProtoChainGuard::Validity(vc))
+    } else {
+        Some(ProtoChainGuard::Chain(nodes))
+    }
+}
+
+fn ctor_snapshot_ready(
+    decoded: &[DecodedInst],
+    snap: &OptSnapshot,
+    store_slots: &FxHashMap<u32, u32>,
+) -> bool {
+    for item in decoded {
+        match item.instr {
+            Instruction::SetPropertyByName { .. } if store_slots.contains_key(&item.pc) => {}
+            Instruction::GetPropertyByName { ic_index, slot, .. }
+            | Instruction::GetLengthProperty { ic_index, slot, .. } => {
+                let plan = snap.ic_entries.get(usize::from(slot));
+                let ready = match plan {
+                    Some(IcPlan::Poly(v)) => !v.is_empty(),
+                    Some(IcPlan::Mono(MonoIc::Uninitialized)) => snap
+                        .math_dict_slots
+                        .get(usize::from(ic_index))
+                        .copied()
+                        .flatten()
+                        .is_some(),
+                    Some(IcPlan::Mono(MonoIc::Unsupported)) | None => false,
+                    Some(IcPlan::Mono(_)) => true,
+                };
+                if !ready {
+                    return false;
+                }
+            }
+            Instruction::GetPropertyByValue { slot, .. } => {
+                let ready = match snap.ic_entries.get(usize::from(slot)) {
+                    Some(IcPlan::Poly(v)) => !v.is_empty(),
+                    Some(IcPlan::Mono(MonoIc::Uninitialized | MonoIc::Unsupported)) | None => false,
+                    Some(IcPlan::Mono(_)) => true,
+                };
+                if !ready {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Pre-checks that every IC, `CallReg`, `ConstructReg`, and object literal inside a candidate
+/// inline callee has ready feedback so inlining never aborts the enclosing caller mid-way.
 fn callee_snapshot_ready(decoded: &[DecodedInst], snap: &OptSnapshot) -> bool {
     for item in decoded {
         match item.instr {
@@ -145,6 +686,30 @@ fn callee_snapshot_ready(decoded: &[DecodedInst], snap: &OptSnapshot) -> bool {
                 if !is_math && !snap.inline_callees.contains_key(&target.addr()) {
                     return false;
                 }
+            }
+            Instruction::ConstructReg { slot, .. } => {
+                let Some(&(cstate, Some(target))) = snap.call_entries.get(usize::from(slot)) else {
+                    return false;
+                };
+                if cstate != call_state::MONOMORPHIC_FN {
+                    return false;
+                }
+                if !matches!(
+                    snap.inline_ctors.get(&target.addr()),
+                    Some(CtorSnap::Ready(_))
+                ) {
+                    return false;
+                }
+            }
+            Instruction::StoreObjectLiteral { index, .. }
+                if snap
+                    .object_literal_shapes
+                    .get(usize::from(index))
+                    .copied()
+                    .flatten()
+                    .is_none() =>
+            {
+                return false;
             }
             Instruction::GetPropertyByName { ic_index, slot, .. }
             | Instruction::GetLengthProperty { ic_index, slot, .. } => {
@@ -260,6 +825,10 @@ struct SavedCallerFrame {
     inline_depth: u8,
     inline_caller_fs: Option<FsId>,
     inline_return_bb: Option<BlockId>,
+    inline_in_place: bool,
+    inline_ret_val: Option<ValueId>,
+    inline_is_ctor: bool,
+    ctor_store_slots: Option<FxHashMap<u32, u32>>,
 }
 
 impl GraphCtx {
@@ -273,12 +842,12 @@ impl GraphCtx {
         target_cell: CellPtr,
         arg_span: (usize, usize),
         fs: FsId,
-    ) -> Result<bool, BuildFailure> {
+    ) -> Result<InlineOutcome, BuildFailure> {
         if self.inline_depth >= MAX_INLINE_DEPTH || !self.vstack.is_empty() {
-            return Ok(false);
+            return Ok(InlineOutcome::NotInlined);
         }
         let Some(callee) = self.snap.inline_callees.remove(&target_cell.addr()) else {
-            return Ok(false);
+            return Ok(InlineOutcome::NotInlined);
         };
 
         let (args_start, argc) = arg_span;
@@ -290,28 +859,40 @@ impl GraphCtx {
         if callee.uses_this && !callee.strict {
             self.b.emit_void(Op::GuardObject(this_val), Some(fs));
         }
-        let callee_env_val = if let Some(env_cell) = callee.env_cell {
-            let eref = self.consts.intern(env_cell);
-            let ev = self.c_val(ConstVal::Heap(eref));
-            #[allow(clippy::cast_possible_truncation)]
-            let flags = self.b.emit_val(
-                Op::LoadField(
-                    ev,
-                    FieldKind::Context,
-                    CONTEXT_FLAGS_OFFSET as u32,
-                    Repr::Int32,
-                ),
-                None,
+        let callee_env_val = self.emit_inline_env_guard(callee.env_cell, fs);
+
+        let is_in_place = !callee
+            .decoded
+            .iter()
+            .any(|d| branch_target(&d.instr).is_some());
+        let (reg_count, max_arg_count) = (callee.reg_count, callee.max_arg_count);
+
+        if is_in_place {
+            let (params, init_state) =
+                self.prepare_in_place_args(reg_count, max_arg_count, args_start, argc);
+            let saved = self.enter_inline_in_place(
+                (reg_count, max_arg_count),
+                *callee.snap,
+                (params, init_state),
+                (this_val, callee_env_val, fs, false, None),
             );
-            let mask = self.c_i32(CONTEXT_FLAG_POISONED.cast_signed());
-            let masked = self.b.emit_val(Op::BitOpI32(BitOp::And, flags, mask), None);
-            let zero = self.c_i32(0);
-            let clean = self.b.emit_val(Op::CmpI32(IntCmp::Eq, masked, zero), None);
-            self.emit_deopt_if_false(clean, fs, DeoptReason::Invalidated);
-            ev
-        } else {
-            self.c_val(ConstVal::Undefined)
-        };
+            let res = self.emit_in_place_body(&callee.decoded);
+            let ret_opt = self.inline_ret_val;
+            let callee_snap = self.exit_inline_frame(saved);
+            self.snap.inline_callees.insert(
+                target_cell.addr(),
+                InlineCallee {
+                    snap: Box::new(callee_snap),
+                    ..callee
+                },
+            );
+            res?;
+            let Some(ret_val) = ret_opt else {
+                return Ok(InlineOutcome::Terminated);
+            };
+            self.set_reg(dst, ret_val, TypeSet::ANY_JS);
+            return Ok(InlineOutcome::Continued);
+        }
 
         let ret_bb = self.b.create_block();
         let ret_val = self
@@ -323,7 +904,6 @@ impl GraphCtx {
             args: cfg.init_state.clone(),
         });
 
-        let (reg_count, max_arg_count) = (callee.reg_count, callee.max_arg_count);
         let saved = self.enter_inline_frame(
             (reg_count, max_arg_count),
             *callee.snap,
@@ -343,7 +923,243 @@ impl GraphCtx {
         res?;
         self.b.switch_to_block(ret_bb);
         self.set_reg(dst, ret_val, TypeSet::ANY_JS);
-        Ok(true)
+        Ok(InlineOutcome::Continued)
+    }
+
+    /// Attempts to inline a monomorphic base constructor (`new Ctor(...)`) directly into the
+    /// current MIR block, emitting `Op::Allocate(final_shape, final_words)` plus unchecked
+    /// fixed-slot stores so escape analysis (SRA) can scalarize non-escaping instances.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_emit_inlined_construct(
+        &mut self,
+        dst: RegisterOperand,
+        func: RegisterOperand,
+        target_cell: CellPtr,
+        arg_span: (usize, usize),
+        fs: FsId,
+    ) -> Result<InlineOutcome, BuildFailure> {
+        if self.inline_depth >= MAX_INLINE_DEPTH || !self.vstack.is_empty() {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        let Some(CtorSnap::Ready(ctor)) = self.snap.inline_ctors.remove(&target_cell.addr()) else {
+            return Ok(InlineOutcome::NotInlined);
+        };
+
+        let (args_start, argc) = arg_span;
+        let callee_val = self.reg_val(func);
+        let fref = self.consts.intern(target_cell);
+        self.b
+            .emit_void(Op::GuardFunction(callee_val, fref), Some(fs));
+
+        // Guard `Ctor.prototype === expected_proto` (handles `Foo.prototype = ...` mutations).
+        let ctor_sref = self.consts.intern(ctor.ctor_shape);
+        self.b
+            .emit_void(Op::GuardShape(callee_val, ctor_sref), Some(fs));
+        let proto_val = self.emit_load_dynamic_slot(callee_val, ctor.proto_dyn_idx, fs)?;
+        let exp_proto_ref = self.consts.intern(ctor.expected_proto);
+        let exp_proto_val = self.c_val(ConstVal::Heap(exp_proto_ref));
+        let same_proto = self
+            .b
+            .emit_val(Op::CmpTaggedIdentity(proto_val, exp_proto_val), None);
+        self.emit_deopt_if_false(same_proto, fs, DeoptReason::ShapeMismatch);
+
+        // Guard that no prototype in the chain gained a conflicting setter or readonly property.
+        match &ctor.proto_guard {
+            ProtoChainGuard::Validity(vc) => {
+                let vref = self.consts.intern(*vc);
+                self.b.emit_void(Op::GuardValidity(vref), Some(fs));
+            }
+            ProtoChainGuard::Chain(nodes) => {
+                for &node in nodes {
+                    match node {
+                        ProtoNodeGuard::Shape { proto, shape } => {
+                            let pref = self.consts.intern(proto);
+                            let sref = self.consts.intern(shape);
+                            let pval = self.c_val(ConstVal::Heap(pref));
+                            self.b.emit_void(Op::GuardShape(pval, sref), Some(fs));
+                        }
+                        ProtoNodeGuard::Dict {
+                            proto,
+                            shape,
+                            dict,
+                            version,
+                        } => {
+                            let pref = self.consts.intern(proto);
+                            let sref = self.consts.intern(shape);
+                            let dref = self.consts.intern(dict);
+                            let pval = self.c_val(ConstVal::Heap(pref));
+                            self.b.emit_void(Op::GuardShape(pval, sref), Some(fs));
+                            #[allow(clippy::cast_possible_truncation)]
+                            let actual_dict = self.b.emit_val(
+                                Op::LoadField(
+                                    pval,
+                                    FieldKind::Fixed,
+                                    OBJECT_SLOTS_OFFSET as u32,
+                                    Repr::Tagged,
+                                ),
+                                None,
+                            );
+                            let exp_dict = self.c_val(ConstVal::Heap(dref));
+                            let same_dict = self
+                                .b
+                                .emit_val(Op::CmpTaggedIdentity(actual_dict, exp_dict), None);
+                            self.emit_deopt_if_false(same_dict, fs, DeoptReason::ShapeMismatch);
+                            #[allow(clippy::cast_possible_truncation)]
+                            let cur_ver = self.b.emit_val(
+                                Op::LoadField(
+                                    actual_dict,
+                                    FieldKind::Fixed,
+                                    NAME_DICT_VERSION_OFFSET as u32,
+                                    Repr::Int32,
+                                ),
+                                None,
+                            );
+                            let exp_ver = self.c_i32(version.cast_signed());
+                            let ver_ok = self
+                                .b
+                                .emit_val(Op::CmpI32(IntCmp::Eq, cur_ver, exp_ver), None);
+                            self.emit_deopt_if_false(ver_ok, fs, DeoptReason::ShapeMismatch);
+                        }
+                    }
+                }
+            }
+        }
+
+        let callee_env_val = self.emit_inline_env_guard(ctor.env_cell, fs);
+
+        // Allocate the new instance at its warmed-up `final_shape` in the nursery TLAB.
+        let final_sref = self.consts.intern(ctor.final_shape);
+        let new_obj = self
+            .b
+            .emit_val(Op::Allocate(final_sref, ctor.final_words), Some(fs));
+
+        let (reg_count, max_arg_count) = (ctor.reg_count, ctor.max_arg_count);
+        let (params, init_state) =
+            self.prepare_in_place_args(reg_count, max_arg_count, args_start, argc);
+        let store_slots = ctor.store_slots;
+        let saved = self.enter_inline_in_place(
+            (reg_count, max_arg_count),
+            *ctor.snap,
+            (params, init_state),
+            (new_obj, callee_env_val, fs, true, Some(store_slots)),
+        );
+        let res = self.emit_in_place_body(&ctor.decoded);
+        let ret_opt = self.inline_ret_val;
+        let recovered_slots = self.ctor_store_slots.take().unwrap_or_default();
+        let ctor_snap = self.exit_inline_frame(saved);
+
+        self.snap.inline_ctors.insert(
+            target_cell.addr(),
+            CtorSnap::Ready(InlineCtor {
+                store_slots: recovered_slots,
+                snap: Box::new(ctor_snap),
+                ..ctor
+            }),
+        );
+        res?;
+        let Some(ret_val) = ret_opt else {
+            return Ok(InlineOutcome::Terminated);
+        };
+        self.set_reg(dst, ret_val, TypeSet::OBJECT);
+        Ok(InlineOutcome::Continued)
+    }
+
+    fn emit_inline_env_guard(&mut self, env_cell: Option<CellPtr>, fs: FsId) -> ValueId {
+        if let Some(cell) = env_cell {
+            let eref = self.consts.intern(cell);
+            let ev = self.c_val(ConstVal::Heap(eref));
+            #[allow(clippy::cast_possible_truncation)]
+            let flags = self.b.emit_val(
+                Op::LoadField(
+                    ev,
+                    FieldKind::Context,
+                    CONTEXT_FLAGS_OFFSET as u32,
+                    Repr::Int32,
+                ),
+                None,
+            );
+            let mask = self.c_i32(CONTEXT_FLAG_POISONED.cast_signed());
+            let masked = self.b.emit_val(Op::BitOpI32(BitOp::And, flags, mask), None);
+            let zero = self.c_i32(0);
+            let clean = self.b.emit_val(Op::CmpI32(IntCmp::Eq, masked, zero), None);
+            self.emit_deopt_if_false(clean, fs, DeoptReason::Invalidated);
+            ev
+        } else {
+            self.c_val(ConstVal::Undefined)
+        }
+    }
+
+    fn prepare_in_place_args(
+        &mut self,
+        reg_count: usize,
+        max_arg_count: u32,
+        args_start: usize,
+        argc: usize,
+    ) -> (Vec<ValueId>, Vec<ValueId>) {
+        let undef = self.c_val(ConstVal::Undefined);
+        let mut params = Vec::with_capacity(max_arg_count as usize);
+        for i in 0..max_arg_count as usize {
+            params.push(if i < argc {
+                self.state[args_start + i]
+            } else {
+                undef
+            });
+        }
+        (params, vec![undef; reg_count + 1])
+    }
+
+    fn emit_in_place_body(&mut self, decoded: &[DecodedInst]) -> Result<(), BuildFailure> {
+        let mut terminated = false;
+        for item in decoded {
+            if terminated {
+                break;
+            }
+            terminated = self.emit_instr(&item.instr, item.pc, item.next_pc)?;
+        }
+        if !self.vstack.is_empty() {
+            return Err(BuildFailure::Unsupported);
+        }
+        if !terminated {
+            self.terminate_return();
+        }
+        Ok(())
+    }
+
+    fn enter_inline_in_place(
+        &mut self,
+        counts: (usize, u32),
+        callee_snap: OptSnapshot,
+        args: (Vec<ValueId>, Vec<ValueId>),
+        ctx: (ValueId, ValueId, FsId, bool, Option<FxHashMap<u32, u32>>),
+    ) -> SavedCallerFrame {
+        let (reg_count, max_arg_count) = counts;
+        let (params, init_state) = args;
+        let (this_val, env_val, fs, is_ctor, store_slots) = ctx;
+        let slot_count = reg_count + 1;
+        let saved = SavedCallerFrame {
+            reg_count: core::mem::replace(&mut self.reg_count, reg_count),
+            max_arg_count: core::mem::replace(&mut self.max_arg_count, max_arg_count),
+            pure_for_self_call: core::mem::replace(&mut self.pure_for_self_call, false),
+            pc_to_block: core::mem::take(&mut self.pc_to_block),
+            block_params: core::mem::take(&mut self.block_params),
+            state: core::mem::replace(&mut self.state, init_state),
+            state_ty: core::mem::replace(&mut self.state_ty, vec![TypeSet::ANY_JS; slot_count]),
+            params: core::mem::replace(&mut self.params, params),
+            this_param: core::mem::replace(&mut self.this_param, this_val),
+            env_param: core::mem::replace(&mut self.env_param, env_val),
+            env_stack_idx: self.env_stack_idx,
+            vstack: core::mem::take(&mut self.vstack),
+            snap: core::mem::replace(&mut self.snap, callee_snap),
+            inline_depth: self.inline_depth,
+            inline_caller_fs: self.inline_caller_fs.replace(fs),
+            inline_return_bb: self.inline_return_bb.take(),
+            inline_in_place: core::mem::replace(&mut self.inline_in_place, true),
+            inline_ret_val: self.inline_ret_val.take(),
+            inline_is_ctor: core::mem::replace(&mut self.inline_is_ctor, is_ctor),
+            ctor_store_slots: core::mem::replace(&mut self.ctor_store_slots, store_slots),
+        };
+        self.inline_depth = saved.inline_depth + 1;
+        saved
     }
 
     fn prepare_callee_cfg(
@@ -408,6 +1224,10 @@ impl GraphCtx {
             inline_depth: self.inline_depth,
             inline_caller_fs: self.inline_caller_fs.replace(fs),
             inline_return_bb: self.inline_return_bb.replace(ret_bb),
+            inline_in_place: core::mem::replace(&mut self.inline_in_place, false),
+            inline_ret_val: self.inline_ret_val.take(),
+            inline_is_ctor: core::mem::replace(&mut self.inline_is_ctor, false),
+            ctor_store_slots: self.ctor_store_slots.take(),
         };
         self.inline_depth = saved.inline_depth + 1;
         saved
@@ -415,6 +1235,10 @@ impl GraphCtx {
 
     fn exit_inline_frame(&mut self, saved: SavedCallerFrame) -> OptSnapshot {
         let callee_snap = core::mem::replace(&mut self.snap, saved.snap);
+        self.ctor_store_slots = saved.ctor_store_slots;
+        self.inline_is_ctor = saved.inline_is_ctor;
+        self.inline_ret_val = saved.inline_ret_val;
+        self.inline_in_place = saved.inline_in_place;
         self.inline_return_bb = saved.inline_return_bb;
         self.inline_caller_fs = saved.inline_caller_fs;
         self.inline_depth = saved.inline_depth;

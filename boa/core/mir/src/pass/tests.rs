@@ -556,11 +556,13 @@ fn dce_preserves_side_effects_frame_states_and_virtual_objects() {
     let inner_alloc = b.create_virtual_object(VirtualObject {
         shape: HeapRef::new(2),
         words: 2,
+        field_offsets: vec![32],
         fields: vec![FsValue::Value(kept_in_vobj)],
     });
     let outer_alloc = b.create_virtual_object(VirtualObject {
         shape: HeapRef::new(3),
         words: 2,
+        field_offsets: vec![32],
         fields: vec![FsValue::Materialize(inner_alloc)],
     });
     let outer_fs = b.create_frame_state(FrameState {

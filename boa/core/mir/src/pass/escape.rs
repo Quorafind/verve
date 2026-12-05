@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::effects::AliasSet;
 use crate::index::{BlockId, FsId, HeapRef, Idx, InstId, ValueId};
-use crate::ir::{FieldKind, FsValue, Func, Op, Repr, Terminator, VirtualObject};
+use crate::ir::{ConstVal, FieldKind, FsValue, Func, Op, Repr, Terminator, VirtualObject};
 use crate::pass::PassStats;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
 use crate::verify::DomTree;
@@ -26,6 +26,7 @@ enum SraOp {
     LoadFixed(u32, Repr),
     StoreFixed(u32, ValueId),
     MatchingGuardShape,
+    TestShape(bool),
     Escaping,
 }
 
@@ -39,6 +40,7 @@ struct EscapeInfo {
 struct SraPlan {
     remove: HashSet<InstId>,
     repls: HashMap<ValueId, ValueId>,
+    rewrites: Vec<(InstId, Op)>,
     patches: Vec<FsPatch>,
 }
 
@@ -74,6 +76,14 @@ impl AllocCand {
             && s == self.shape
         {
             SraOp::MatchingGuardShape
+        } else if let Op::GuardObject(o) | Op::GuardNotRc(o) = *op
+            && o == self.obj
+        {
+            SraOp::MatchingGuardShape
+        } else if let Op::TestShape(o, s) = *op
+            && o == self.obj
+        {
+            SraOp::TestShape(s == self.shape)
         } else {
             SraOp::Escaping
         }
@@ -103,7 +113,9 @@ impl AllocCand {
                 inst.op.visit_operands(|v| hits |= v == self.obj);
                 if hits {
                     match self.classify(&inst.op) {
-                        SraOp::LoadFixed(_, _) | SraOp::MatchingGuardShape => used_here = true,
+                        SraOp::LoadFixed(_, _)
+                        | SraOp::MatchingGuardShape
+                        | SraOp::TestShape(_) => used_here = true,
                         SraOp::StoreFixed(off, _) => {
                             used_here = true;
                             stores.insert(bid);
@@ -163,6 +175,7 @@ impl AllocCand {
         let mut plan = SraPlan {
             remove: HashSet::from([self.alloc_iid]),
             repls: HashMap::new(),
+            rewrites: Vec::new(),
             patches: Vec::new(),
         };
         let mut slots = BTreeMap::new();
@@ -252,6 +265,10 @@ impl AllocCand {
                 SraOp::MatchingGuardShape => {
                     plan.remove.insert(iid);
                 }
+                SraOp::TestShape(matched) => {
+                    plan.rewrites
+                        .push((iid, Op::Const(ConstVal::Bool(matched))));
+                }
                 SraOp::Escaping => {
                     if let Some(fs_id) = inst.fs {
                         push_fs(Ok(iid), fs_id, slots);
@@ -299,7 +316,7 @@ fn run_scalar_replacement(func: &mut Func) -> PassStats {
         if let Some(info) = cand.analyze(func, &dom, &in_edges)
             && let Some(plan) = cand.plan_sra(func, &children, &info)
         {
-            commit_sra(func, cand, plan, &mut stats);
+            commit_sra(func, cand, &info.offsets, plan, &mut stats);
         }
     }
     if stats.eliminated > 0 {
@@ -308,11 +325,18 @@ fn run_scalar_replacement(func: &mut Func) -> PassStats {
     stats
 }
 
-fn commit_sra(func: &mut Func, cand: AllocCand, plan: SraPlan, stats: &mut PassStats) {
+fn commit_sra(
+    func: &mut Func,
+    cand: AllocCand,
+    field_offsets: &[u32],
+    plan: SraPlan,
+    stats: &mut PassStats,
+) {
     for (site, orig_fs, fields) in plan.patches {
         let aid = func.allocations.push(VirtualObject {
             shape: cand.shape,
             words: cand.words,
+            field_offsets: field_offsets.to_vec(),
             fields,
         });
         let new_fs = clone_fs_replacing(func, orig_fs, cand.obj, FsValue::Materialize(aid));
@@ -324,6 +348,10 @@ fn commit_sra(func: &mut Func, cand: AllocCand, plan: SraPlan, stats: &mut PassS
                 }
             }
         }
+        stats.simplified += 1;
+    }
+    for (iid, op) in plan.rewrites {
+        func.insts[iid].op = op;
         stats.simplified += 1;
     }
     replace_uses(func, &plan.repls);
