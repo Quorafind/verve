@@ -22,7 +22,9 @@ use crate::vm::opcode::{Instruction, RegisterOperand};
 
 use super::code_cell::{CodeCell, CodeKind};
 use super::emit_ops::{ArithOp, BitOp, CmpOp};
-use super::runtime::{rt_exec_opcode, rt_move_slot, rt_store_non_rc_slot};
+use super::runtime::{
+    rt_call_reg_fast, rt_exec_opcode, rt_move_slot, rt_return, rt_store_non_rc_slot,
+};
 use super::trampoline::{RCTX_FB_PTR_OFFSET, RCTX_JS_FP_OFFSET, T1_FRAME_BYTES, t1_unwind_spec};
 
 /// Upper 16-bit tag of the first external reference-counted leaf (`STRING_TAG = 0x7FFD`).
@@ -475,6 +477,18 @@ impl BaselineCompiler {
             } => {
                 self.emit_ic_set_keyed(value, key, receiver, object, slot, (pc, next_pc));
             }
+            Instruction::GetArgument { index, dst } => {
+                self.emit_get_argument(index, dst, pc, next_pc);
+            }
+            Instruction::SetAccumulator { src } => {
+                self.emit_set_accumulator(src, pc, next_pc);
+            }
+            Instruction::SetRegisterFromAccumulator { dst } => {
+                self.emit_get_accumulator(dst, pc, next_pc);
+            }
+            Instruction::CheckReturn => self.emit_check_return(pc, next_pc),
+            Instruction::Return => self.emit_direct_helper(rt_return, pc, next_pc),
+            Instruction::CallReg { .. } => self.emit_direct_helper(rt_call_reg_fast, pc, next_pc),
             _ => self.emit_rt_exec_opcode(pc, next_pc),
         }
     }
@@ -540,12 +554,21 @@ impl BaselineCompiler {
     /// On `Continue (0)`, reloads `R14 (FB)` and `R13 (JS_FP)` and falls through; otherwise jumps
     /// to `epilogue`.
     pub(crate) fn emit_rt_exec_opcode(&mut self, pc: u32, next_pc: u32) {
+        self.emit_direct_helper(rt_exec_opcode, pc, next_pc);
+    }
+
+    fn emit_direct_helper(
+        &mut self,
+        helper: extern "C" fn(*mut super::trampoline::T1RuntimeCtx, u32, u32) -> u32,
+        pc: u32,
+        next_pc: u32,
+    ) {
         let epilogue = self.epilogue;
         let asm = self.masm.asm_mut();
         asm.mov_rr(X64Regs::ARG0, REG_RCTX);
         asm.mov32_ri(X64Regs::ARG1, pc);
         asm.mov32_ri(X64Regs::ARG2, next_pc);
-        asm.mov_ri64(Gpr::Rax, rt_exec_opcode as *const () as usize as u64);
+        asm.mov_ri64(Gpr::Rax, helper as *const () as usize as u64);
         asm.call_r(Gpr::Rax);
         asm.test32_rr(Gpr::Rax, Gpr::Rax);
         asm.jcc(Cond::Ne, epilogue);

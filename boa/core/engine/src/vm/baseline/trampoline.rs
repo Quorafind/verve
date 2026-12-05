@@ -46,6 +46,16 @@ pub(crate) struct T1RuntimeCtx {
     pub(crate) jump_pc: u32,
     /// Non-zero when a custom `loop_iteration_limit` or `BOA_GC_ZEAL` is active (`offset 36`).
     pub(crate) loop_limit_active: u8,
+    /// Non-zero when the current JS frame is a constructor invocation (`offset 37`).
+    pub(crate) is_construct: u8,
+    /// Pointer to `context.vm.return_value` raw slot (`offset 40`).
+    pub(crate) ret_val_ptr: *mut u64,
+    /// Pointer to the current frame's first argument slot (`offset 48`).
+    pub(crate) args_ptr: *const u64,
+    /// Number of arguments passed to the current frame (`offset 56`).
+    pub(crate) argc: u32,
+    /// Current native T1-to-T1 inline call nesting depth (`offset 60`).
+    pub(crate) native_depth: u32,
     /// Optional [`CompletionRecord`] populated when returning [`T1Exit::Break`].
     pub(crate) completion: Option<CompletionRecord>,
 }
@@ -57,6 +67,14 @@ pub(crate) const RCTX_FB_PTR_OFFSET: i32 = offset_of!(T1RuntimeCtx, fb_ptr) as i
 pub(crate) const RCTX_JS_FP_OFFSET: i32 = offset_of!(T1RuntimeCtx, js_fp) as i32;
 /// Byte offset of `T1RuntimeCtx::loop_limit_active` checked by inline `JumpLoop`.
 pub(crate) const RCTX_LOOP_LIMIT_OFFSET: i32 = offset_of!(T1RuntimeCtx, loop_limit_active) as i32;
+/// Byte offset of `T1RuntimeCtx::is_construct` checked by inline `CheckReturn`.
+pub(crate) const RCTX_IS_CONSTRUCT_OFFSET: i32 = offset_of!(T1RuntimeCtx, is_construct) as i32;
+/// Byte offset of `T1RuntimeCtx::ret_val_ptr` used by inline accumulator instructions.
+pub(crate) const RCTX_RET_VAL_PTR_OFFSET: i32 = offset_of!(T1RuntimeCtx, ret_val_ptr) as i32;
+/// Byte offset of `T1RuntimeCtx::args_ptr` used by inline `GetArgument`.
+pub(crate) const RCTX_ARGS_PTR_OFFSET: i32 = offset_of!(T1RuntimeCtx, args_ptr) as i32;
+/// Byte offset of `T1RuntimeCtx::argc` used by inline `GetArgument`.
+pub(crate) const RCTX_ARGC_OFFSET: i32 = offset_of!(T1RuntimeCtx, argc) as i32;
 
 const _: () = {
     assert!(offset_of!(T1RuntimeCtx, context) == 0);
@@ -65,6 +83,11 @@ const _: () = {
     assert!(offset_of!(T1RuntimeCtx, frame_depth) == 24);
     assert!(offset_of!(T1RuntimeCtx, jump_pc) == 32);
     assert!(offset_of!(T1RuntimeCtx, loop_limit_active) == 36);
+    assert!(offset_of!(T1RuntimeCtx, is_construct) == 37);
+    assert!(offset_of!(T1RuntimeCtx, ret_val_ptr) == 40);
+    assert!(offset_of!(T1RuntimeCtx, args_ptr) == 48);
+    assert!(offset_of!(T1RuntimeCtx, argc) == 56);
+    assert!(offset_of!(T1RuntimeCtx, native_depth) == 60);
 };
 
 /// Signature of the single generated x86-64 entry trampoline.

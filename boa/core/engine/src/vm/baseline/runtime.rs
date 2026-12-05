@@ -18,6 +18,10 @@ use crate::vm::opcode::{Opcode, dispatch_opcode};
 use boa_jit_abi::RawValue;
 
 use super::trampoline::{T1Exit, T1RuntimeCtx};
+use super::try_enter_t1_at_depth;
+
+/// Maximum native T1-to-T1 inline call depth before yielding to the flat O(1) trampoline loop.
+const MAX_T1_INLINE_DEPTH: u32 = 48;
 
 /// Write-barrier helper called from compiled T1 `CacheIR` store stubs when writing a heap object
 /// pointer into an existing cell (`OrdinaryObjectCell`, `SlotArrayCell`, or `ElementsCell`).
@@ -60,7 +64,7 @@ pub(crate) extern "C" fn rt_move_slot(rctx_ptr: *mut T1RuntimeCtx, dst: u32, src
     context.vm.set_register_raw(dst as usize, val);
 }
 
-/// Refreshes `rctx.fb_ptr` and `rctx.js_fp` from the active top frame after any helper call.
+/// Refreshes `rctx.fb_ptr`, `rctx.js_fp`, and argument slice fields from the active top frame.
 #[inline]
 fn refresh_frame_ptrs(rctx: &mut T1RuntimeCtx, context: &Context) {
     let Some(frame) = context.vm.frames.last() else {
@@ -72,6 +76,64 @@ fn refresh_frame_ptrs(rctx: &mut T1RuntimeCtx, context: &Context) {
         .get()
         .map_or(core::ptr::null_mut(), CellPtr::as_ptr);
     rctx.js_fp = context.vm.stack.slot_raw_ptr(frame.rp as usize);
+    let arg_range = frame.arguments_range();
+    rctx.args_ptr = if arg_range.is_empty() {
+        core::ptr::null()
+    } else {
+        context.vm.stack.slot_raw_ptr(arg_range.start).cast_const()
+    };
+    rctx.argc = arg_range.len() as u32;
+    rctx.is_construct = u8::from(frame.construct());
+}
+
+/// Fast-path `Return` helper bypassing opcode decoding and the full bytecode switch.
+pub(crate) extern "C" fn rt_return(
+    rctx_ptr: *mut T1RuntimeCtx,
+    pc: u32,
+    expected_next_pc: u32,
+) -> u32 {
+    // SAFETY: T1 guarantees `rctx_ptr` and `rctx.context` point to the live active `Context`.
+    let (rctx, context) = unsafe {
+        let rctx = &mut *rctx_ptr;
+        let context = &mut *rctx.context;
+        (rctx, context)
+    };
+    let depth = rctx.frame_depth;
+    context.vm.frame_mut().pc = pc;
+    let flow = context.handle_return();
+    finish_helper_flow(rctx, context, depth, expected_next_pc, flow)
+}
+
+/// Fast-path `CallReg` helper that invokes hot callee T1 frames directly on the native stack up
+/// to `MAX_T1_INLINE_DEPTH` before gracefully falling back to the flat `O(1)` loop.
+pub(crate) extern "C" fn rt_call_reg_fast(
+    rctx_ptr: *mut T1RuntimeCtx,
+    pc: u32,
+    expected_next_pc: u32,
+) -> u32 {
+    // SAFETY: T1 guarantees `rctx_ptr` and `rctx.context` point to the live active `Context`.
+    let (rctx, context) = unsafe {
+        let rctx = &mut *rctx_ptr;
+        let context = &mut *rctx.context;
+        (rctx, context)
+    };
+
+    let depth = rctx.frame_depth;
+    debug_assert_eq!(context.vm.frames.len(), depth);
+
+    let byte = context.vm.frame().code_block.bytecode.bytes[pc as usize];
+    let opcode = Opcode::decode(byte);
+    context.vm.frame_mut().pc = pc;
+
+    let mut flow = dispatch_opcode(context, opcode, pc as usize);
+    if matches!(flow, ControlFlow::Continue(()))
+        && context.vm.frames.len() == depth + 1
+        && rctx.native_depth < MAX_T1_INLINE_DEPTH
+        && let Some(nested) = try_enter_t1_at_depth(context, rctx.native_depth + 1)
+    {
+        flow = nested;
+    }
+    finish_helper_flow(rctx, context, depth, expected_next_pc, flow)
 }
 
 /// Executes any single bytecode instruction at `pc` using the canonical T0 dispatcher.

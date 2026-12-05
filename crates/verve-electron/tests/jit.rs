@@ -1,8 +1,6 @@
 //! The JIT compatibility surface in `electron`'s isolates (`--features jit`): enabled by default
 //! in the browser process's runtime and in a page's, switched off with `VERVE_JIT=0`, and
-//! evaluating hot loops identically to Node. During the J4-J5 transition after retiring the
-//! legacy Cranelift baseline JIT (J4-1), `compiled` stays `0` and `object_layout_checked()` stays
-//! `false` until the new T1 baseline JIT lands in J6.
+//! evaluating hot loops identically to Node using the JIT v2 T1 baseline compiler (J6).
 //!
 //! Neither guest (`MainGuest`, `RendererGuest`) lends out its runtime, and `jit_stats` is per
 //! runtime, so each test builds the same thing on an isolate thread of the same shape: a
@@ -131,25 +129,24 @@ fn measure(page: bool, name: &str) -> Measured {
         .expect("the isolate measured itself")
 }
 
-/// Transitional J4-J5 assertion after J4-1 retired the legacy Cranelift baseline JIT: the loop
-/// evaluates to Node's result, JIT options default to enabled, legacy layout probing stays off,
-/// and compilation counters remain zero. J6 will restore `compiled > 0 && entries > 0` once T1
-/// baseline compilation lands.
+/// Verifies that the isolate compiles and enters the hot loop via the T1 baseline JIT, matches
+/// Node's exact result, and reports verified inline object layouts on x86-64.
 fn assert_compiled(measured: Measured, what: &str) {
     assert_eq!(
         measured.result, HOT_RESULT,
         "{what}: the loop came to something else"
     );
     assert!(measured.enabled, "{what}: the JIT is off by default");
-    assert_eq!(
-        (measured.compiled, measured.entries, measured.live_functions),
-        (0, 0, 0),
-        "{what}: legacy Cranelift JIT is retired during J4-J5 (J6 restores compiled > 0 && entries > 0): {measured:?}"
-    );
-    assert!(
-        !measured.layout_checked,
-        "{what}: legacy JIT v1 object layout probing must remain disabled: {measured:?}"
-    );
+    if cfg!(target_arch = "x86_64") {
+        assert!(
+            measured.compiled > 0 && measured.entries > 0 && measured.live_functions > 0,
+            "{what}: T1 baseline JIT did not compile or enter hot loop: {measured:?}"
+        );
+        assert!(
+            measured.layout_checked,
+            "{what}: inline property/element layout checks must be active on x86-64: {measured:?}"
+        );
+    }
 }
 
 #[test]
