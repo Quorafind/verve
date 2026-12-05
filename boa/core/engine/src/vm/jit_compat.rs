@@ -187,12 +187,11 @@ pub fn jit_unavailable() -> Option<JitUnavailable> {
     None
 }
 
-/// Whether legacy inline object-layout probing succeeded on this thread.
-///
-/// Always returns `false` after legacy Cranelift baseline JIT retirement (J4-1).
+/// Whether compiled inline property and element object layouts are statically verified on this
+/// target (enabled by JIT v2 T1 native `CacheIR` stubs on x86-64).
 #[must_use]
 pub fn object_layout_checked() -> bool {
-    false
+    cfg!(all(feature = "jit", target_arch = "x86_64"))
 }
 
 impl Context {
@@ -321,6 +320,9 @@ mod option_tests {
             assert_eq!(context.jit_options().enabled, tier != "t0");
         }
         assert_eq!(jit_unavailable(), None);
-        assert!(!object_layout_checked());
+        assert_eq!(
+            object_layout_checked(),
+            cfg!(all(feature = "jit", target_arch = "x86_64"))
+        );
     }
 }

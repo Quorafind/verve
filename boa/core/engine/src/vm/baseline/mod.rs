@@ -151,6 +151,15 @@ pub(crate) fn try_enter_t1(_context: &mut Context) -> Option<ControlFlow<Complet
 /// Returns `None` when the frame should remain in T0.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn try_enter_t1(context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
+    try_enter_t1_at_depth(context, 0)
+}
+
+/// Attempts to enter T1 for the active top frame at the given native inline call depth.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_enter_t1_at_depth(
+    context: &mut Context,
+    native_depth: u32,
+) -> Option<ControlFlow<CompletionRecord>> {
     let opts = context.vm.jit_options;
     if !opts.enabled || opts.tier == TierMode::T0 || context.vm.baseline.unavailable.is_some() {
         return None;
@@ -165,7 +174,7 @@ pub(crate) fn try_enter_t1(context: &mut Context) -> Option<ControlFlow<Completi
     }
 
     let code_cell_ptr = ensure_frame_baseline_code(context, &opts)?;
-    Some(execute_t1_frame(context, code_cell_ptr))
+    Some(execute_t1_frame(context, code_cell_ptr, native_depth))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -236,21 +245,29 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
 fn execute_t1_frame(
     context: &mut Context,
     code_cell_ptr: CellPtr,
+    native_depth: u32,
 ) -> ControlFlow<CompletionRecord> {
     let code_root = TempRoot::new(code_cell_ptr);
     let frame_depth = context.vm.frames.len();
     context.vm.baseline.entries += 1;
 
     loop {
-        let pc = context.vm.frame().pc;
-        let rp = context.vm.frame().rp as usize;
-        let js_fp = context.vm.stack.slot_raw_ptr(rp);
-        let fb_ptr = context
-            .vm
-            .frame()
+        let frame = context.vm.frame();
+        let pc = frame.pc;
+        let rp = frame.rp as usize;
+        let is_construct = u8::from(frame.construct());
+        let arg_range = frame.arguments_range();
+        let fb_ptr = frame
             .feedback
             .get()
             .map_or(core::ptr::null_mut(), CellPtr::as_ptr);
+        let js_fp = context.vm.stack.slot_raw_ptr(rp);
+        let args_ptr = if arg_range.is_empty() {
+            core::ptr::null()
+        } else {
+            context.vm.stack.slot_raw_ptr(arg_range.start).cast_const()
+        };
+        let argc = arg_range.len() as u32;
 
         // SAFETY: `code_root` roots `ManagedCell<CodeCell>` across any GC in this loop.
         let (entry_ptr, resume_ptr) = unsafe {
@@ -271,6 +288,7 @@ fn execute_t1_frame(
             context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
                 || context.heap.zeal().is_some(),
         );
+        let ret_val_ptr = (&raw mut context.vm.return_value).cast::<u64>();
         let mut rctx = T1RuntimeCtx {
             context: core::ptr::from_mut(context),
             fb_ptr,
@@ -278,6 +296,11 @@ fn execute_t1_frame(
             frame_depth,
             jump_pc: 0,
             loop_limit_active,
+            is_construct,
+            ret_val_ptr,
+            args_ptr,
+            argc,
+            native_depth,
             completion: None,
         };
 

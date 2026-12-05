@@ -620,4 +620,124 @@ impl BaselineCompiler {
         asm.jmp(target);
         let _ = self.masm.bind(done);
     }
+
+    /// Emits inline `GetArgument { index, dst }` reading non-RC arguments directly from
+    /// `rctx.args_ptr`, or storing `undefined` when `index >= rctx.argc`.
+    pub(crate) fn emit_get_argument(
+        &mut self,
+        index: IndexOperand,
+        dst: RegisterOperand,
+        pc: u32,
+        next_pc: u32,
+    ) {
+        let idx = u32::from(index);
+        let Some(byte_disp) = idx.checked_mul(8).and_then(|v| i32::try_from(v).ok()) else {
+            self.emit_rt_exec_opcode(pc, next_pc);
+            return;
+        };
+        let done = self.masm.new_label();
+        let slow = self.push_slow_opcode(pc, next_pc, done);
+        let out_of_bounds = self.masm.new_label();
+        let store = self.masm.new_label();
+
+        let asm = self.masm.asm_mut();
+        asm.mov32_rm(
+            Gpr::R10,
+            Mem::disp(
+                super::compiler::REG_RCTX,
+                super::trampoline::RCTX_ARGC_OFFSET,
+            ),
+        );
+        asm.cmp32_ri(Gpr::R10, idx.cast_signed());
+        asm.jcc(Cond::Be, out_of_bounds);
+        asm.mov_rm(
+            Gpr::R10,
+            Mem::disp(
+                super::compiler::REG_RCTX,
+                super::trampoline::RCTX_ARGS_PTR_OFFSET,
+            ),
+        );
+        asm.mov_rm(Gpr::Rax, Mem::disp(Gpr::R10, byte_disp));
+        // Fall back if the copied argument is an external RC leaf (`String`/`Symbol`/`BigInt`).
+        asm.mov_rr(Gpr::R11, Gpr::Rax);
+        asm.shr_imm(Gpr::R11, 48);
+        asm.sub32_ri(Gpr::R11, super::compiler::EXTERNAL_RC_TAG_BASE);
+        asm.cmp32_ri(Gpr::R11, super::compiler::EXTERNAL_RC_TAG_SPAN);
+        asm.jcc(Cond::Be, slow);
+        asm.jmp(store);
+
+        let _ = self.masm.bind(out_of_bounds);
+        self.masm.load_imm64(Gpr::Rax, UNDEFINED_BITS);
+        let _ = self.masm.bind(store);
+        self.emit_store_non_rc_rax(dst);
+        let _ = self.masm.bind(done);
+    }
+
+    /// Emits inline `SetAccumulator { src }` writing non-RC values straight to `vm.return_value`.
+    pub(crate) fn emit_set_accumulator(&mut self, src: RegisterOperand, pc: u32, next_pc: u32) {
+        let done = self.masm.new_label();
+        let slow = self.push_slow_opcode(pc, next_pc, done);
+        let asm = self.masm.asm_mut();
+        asm.mov_rm(Gpr::Rax, reg_mem(src));
+        asm.mov_rr(Gpr::R11, Gpr::Rax);
+        asm.shr_imm(Gpr::R11, 48);
+        asm.sub32_ri(Gpr::R11, super::compiler::EXTERNAL_RC_TAG_BASE);
+        asm.cmp32_ri(Gpr::R11, super::compiler::EXTERNAL_RC_TAG_SPAN);
+        asm.jcc(Cond::Be, slow);
+
+        asm.mov_rm(
+            Gpr::R10,
+            Mem::disp(
+                super::compiler::REG_RCTX,
+                super::trampoline::RCTX_RET_VAL_PTR_OFFSET,
+            ),
+        );
+        asm.mov_rm(Gpr::Rdx, Mem::base(Gpr::R10));
+        asm.mov_rr(Gpr::R11, Gpr::Rdx);
+        asm.shr_imm(Gpr::R11, 48);
+        asm.sub32_ri(Gpr::R11, super::compiler::EXTERNAL_RC_TAG_BASE);
+        asm.cmp32_ri(Gpr::R11, super::compiler::EXTERNAL_RC_TAG_SPAN);
+        asm.jcc(Cond::Be, slow);
+        asm.mov_mr(Mem::base(Gpr::R10), Gpr::Rax);
+        let _ = self.masm.bind(done);
+    }
+
+    /// Emits inline `SetRegisterFromAccumulator { dst }` for non-RC return values.
+    pub(crate) fn emit_get_accumulator(&mut self, dst: RegisterOperand, pc: u32, next_pc: u32) {
+        let done = self.masm.new_label();
+        let slow = self.push_slow_opcode(pc, next_pc, done);
+        let asm = self.masm.asm_mut();
+        asm.mov_rm(
+            Gpr::R10,
+            Mem::disp(
+                super::compiler::REG_RCTX,
+                super::trampoline::RCTX_RET_VAL_PTR_OFFSET,
+            ),
+        );
+        asm.mov_rm(Gpr::Rax, Mem::base(Gpr::R10));
+        asm.mov_rr(Gpr::R11, Gpr::Rax);
+        asm.shr_imm(Gpr::R11, 48);
+        asm.sub32_ri(Gpr::R11, super::compiler::EXTERNAL_RC_TAG_BASE);
+        asm.cmp32_ri(Gpr::R11, super::compiler::EXTERNAL_RC_TAG_SPAN);
+        asm.jcc(Cond::Be, slow);
+        self.emit_store_non_rc_rax(dst);
+        let _ = self.masm.bind(done);
+    }
+
+    /// Emits inline `CheckReturn` skipping the helper completely for non-constructor frames.
+    pub(crate) fn emit_check_return(&mut self, pc: u32, next_pc: u32) {
+        let done = self.masm.new_label();
+        let slow = self.push_slow_opcode(pc, next_pc, done);
+        let asm = self.masm.asm_mut();
+        asm.movzx_rm8(
+            Gpr::R10,
+            Mem::disp(
+                super::compiler::REG_RCTX,
+                super::trampoline::RCTX_IS_CONSTRUCT_OFFSET,
+            ),
+        );
+        asm.test32_rr(Gpr::R10, Gpr::R10);
+        asm.jcc(Cond::Ne, slow);
+        let _ = self.masm.bind(done);
+    }
 }
