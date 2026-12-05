@@ -28,6 +28,12 @@ use crate::streams::{
     web_class, when,
 };
 
+mod wire;
+
+pub(crate) use wire::{
+    Fetched, FetchedBody, Outgoing, OutgoingBody, fetched_response, outgoing, read_stream,
+};
+
 // ─── The classes, made once ─────────────────────────────────────────────────────────────────
 #[derive(Trace)]
 pub(crate) struct Classes {
@@ -819,6 +825,12 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
             *slot = text_of(&value, context)?;
         }
     }
+    if fields.mode == "no-cors" && !matches!(fields.method.as_str(), "GET" | "HEAD" | "POST") {
+        return Err(type_error(format!(
+            "Failed to construct 'Request': '{}' is unsupported in no-cors mode.",
+            fields.method
+        )));
+    }
     let keepalive = get(&init, "keepalive", context)?;
     if !keepalive.is_undefined() {
         fields.keepalive = keepalive.to_boolean();
@@ -1587,105 +1599,8 @@ fn parse_form(kind: &str, bytes: &[u8], context: &mut Context) -> JsResult<JsObj
     ))
 }
 
-// ─── What `fetch` takes and gives ───────────────────────────────────────────────────────────
-
-/// A request as `fetch` sends it: `new Request(input, init)` made and taken apart, its body
-/// taken (the request is used up, as one handed to `fetch` is).
-pub(crate) struct Outgoing {
-    pub url: String,
-    pub method: String,
-    pub redirect: String,
-    pub headers: Vec<(String, String)>,
-    pub body: OutgoingBody,
-    pub signal: JsValue,
-}
-
-/// An outgoing body: bytes already, or a stream still to read.
-pub(crate) enum OutgoingBody {
-    None,
-    Bytes(Vec<u8>),
-    Stream(JsObject),
-}
-
-/// `fetch(input, init)`'s request, checked as `new Request(input, init)` checks it.
-pub(crate) fn outgoing(
-    input: &JsValue,
-    init: &JsValue,
-    context: &mut Context,
-) -> JsResult<Outgoing> {
-    let class = classes(context)?.request.to_js_object();
-    let request = class.construct(&[input.clone(), init.clone()], None, context)?;
-    let body = with_body(&request, |body, used| {
-        if *used || matches!(body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object())) {
-            return Err(type_error("Body is unusable: Body has already been read"));
-        }
-        let taken = std::mem::replace(body, Body::Empty);
-        *used = !matches!(taken, Body::Empty);
-        Ok(match &taken {
-            Body::Empty => OutgoingBody::None,
-            Body::Bytes(bytes) => OutgoingBody::Bytes(bytes.clone()),
-            Body::Stream(stream) => OutgoingBody::Stream(stream.to_js_object()),
-        })
-    })
-    .expect("a body")?;
-    let r = request.downcast_ref::<Request>().expect("a Request");
-    Ok(Outgoing {
-        url: r.fields.url.clone(),
-        method: r.fields.method.clone(),
-        redirect: r.fields.redirect.clone(),
-        headers: headers_list(&r.headers.to_js_object()),
-        body,
-        signal: r.signal.to_js_value(),
-    })
-}
-
 fn is_disturbed_or_locked(stream: &JsObject) -> bool {
     crate::streams::is_disturbed(stream) || crate::streams::is_locked(stream)
-}
-
-/// Every chunk of `stream`, read and joined: a promise of a `Uint8Array`.
-pub(crate) fn read_stream(stream: &JsObject, context: &mut Context) -> JsResult<JsValue> {
-    read_all(context, stream)
-}
-
-/// A response that came from somewhere: the network, a `data:` or a `blob:` address. Its
-/// headers are immutable, as a fetched response's are; `body` is `None` for a null body.
-pub(crate) struct Fetched {
-    pub status: u16,
-    pub status_text: String,
-    pub headers: Vec<(String, String)>,
-    pub url: String,
-    pub redirected: bool,
-    pub body: Option<FetchedBody>,
-}
-
-pub(crate) enum FetchedBody {
-    Bytes(Vec<u8>),
-    Stream(JsObject),
-}
-
-pub(crate) fn fetched_response(fetched: Fetched, cx: &mut Context) -> JsResult<JsObject> {
-    let proto = classes(cx)?.response_proto.to_js_object();
-    let headers = new_headers(cx, fetched.headers, true)?;
-    let data = Response {
-        body: match fetched.body {
-            None => Body::Empty,
-            Some(FetchedBody::Bytes(bytes)) => Body::Bytes(bytes),
-            Some(FetchedBody::Stream(stream)) => Body::Stream(HeapObj::from(stream)),
-        },
-        used: false,
-        headers: HeapObj::from(headers),
-        status: fetched.status,
-        status_text: fetched.status_text,
-        kind: "basic",
-        url: fetched.url,
-        redirected: fetched.redirected,
-    };
-    Ok(JsObject::from_proto_and_data_in(
-        Some(proto),
-        data,
-        cx.heap_mut(),
-    ))
 }
 
 // ─── Installing them ────────────────────────────────────────────────────────────────────────

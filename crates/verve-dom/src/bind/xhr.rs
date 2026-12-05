@@ -184,6 +184,13 @@ const XHR_METHODS: &[Method] = &[
         }
         let init = native::object(cx);
         set(&init, "method", method.clone(), cx)?;
+        // A request to another origin sends credentials only when `withCredentials` says so.
+        let credentials = if get(this, "withCredentials", cx)?.to_boolean() {
+            "include"
+        } else {
+            "same-origin"
+        };
+        set(&init, "credentials", js_text(credentials), cx)?;
         let headers = hidden.get(js_string!("headers"), cx)?;
         set(&init, "headers", headers, cx)?;
         let body = arg(args, 0);

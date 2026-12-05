@@ -716,13 +716,15 @@ fn a_proxy_the_test_started_sees_the_requests_of_the_page_and_of_the_main_proces
     let contents = contents_of(&app);
     // The proxy's own address is reached by the page's load of `/page`: the loopback is direct.
     assert_eq!(paths(&direct), ["/page"]);
+    // The page may not read another origin that sends no CORS headers: `no-cors` still sends.
     let page = app.run_page(
         contents,
-        "const a = await fetch('http://proxied.test/from-page'); const b = await fetch('/direct');
-         return [a.status, b.status];",
+        "const a = await fetch('http://proxied.test/from-page', { mode: 'no-cors' });
+         const b = await fetch('/direct');
+         return [a.type, b.status];",
         TIMEOUT,
     );
-    assert_eq!(page["value"], json!([200, 200]));
+    assert_eq!(page["value"], json!(["opaque", 200]));
     app.eval_main("net.fetch('http://proxied.test/from-main').then((r) => r.text()).then((t) => { globalThis.main_body = t; }); 1");
     assert!(app.run_until(
         |app| app.eval_main("typeof main_body") == r#""string""#,

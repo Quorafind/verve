@@ -440,6 +440,8 @@ pub(crate) type ResponseThen = Box<dyn FnOnce(Option<ResponseDecision>, &mut Con
 #[derive(Default)]
 pub(crate) struct State {
     pub net: Option<Rc<dyn BrowserNet>>,
+    /// The origin of the page whose script is calling `fetch` now ([`as_page`]).
+    page: Option<String>,
     inbox: Option<Arc<Inbox>>,
     waiting: HashMap<u64, Waiting>,
     pub custom: HashMap<u64, custom::Custom>,
@@ -463,6 +465,27 @@ fn inbox(cx: &Context) -> Arc<Inbox> {
             wake: Arc::clone(wake),
         })
     }))
+}
+
+/// Runs `f`, in which the realm's `fetch` sends what it is asked for as a request of the web
+/// page whose origin is `origin` (written, `null` for an opaque one): the same-origin policy
+/// holds for it (`docs/cors.md`). A host's DOM calls the page's `fetch` this way, and whatever
+/// stands in the global's place (the host's own `fetch`) is still the one called.
+pub fn as_page<R>(cx: &mut Context, origin: &str, f: impl FnOnce(&mut Context) -> R) -> R {
+    let before = crate::shared(cx)
+        .browser
+        .borrow_mut()
+        .page
+        .replace(origin.to_owned());
+    let result = f(cx);
+    crate::shared(cx).browser.borrow_mut().page = before;
+    result
+}
+
+/// The page the `fetch` called now is sent for ([`as_page`]). Taken: whatever that `fetch` runs
+/// (a getter of its init, a DOM load it starts) fetches as itself.
+pub(crate) fn page_client(cx: &Context) -> Option<String> {
+    crate::shared(cx).browser.borrow_mut().page.take()
 }
 
 /// The hook the realm's own `fetch` goes through.

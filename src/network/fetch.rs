@@ -34,6 +34,7 @@ use boa_heap::Trace;
 use std::io::Write;
 use std::rc::Rc;
 
+use super::cors::{Cors, Tainting};
 use crate::browser_net::{
     BrowserNet, Decision, Gate, NetError, NetEvent, RequestHead, ResourceType, ResponseDecision,
     ResponseHead, Route, fresh_id, gate,
@@ -67,6 +68,10 @@ pub struct InternalFetch {
     pub resource_type: ResourceType,
     /// The origin of the page that makes it.
     pub initiator: Option<String>,
+    /// The origin of the web page whose script makes it (`null` for an opaque one): with one,
+    /// the same-origin policy holds (`docs/cors.md`). `None` for Node's `fetch`, a host's own
+    /// requests and a page without web security.
+    pub client: Option<String>,
 }
 
 impl InternalFetch {
@@ -76,6 +81,7 @@ impl InternalFetch {
             net: crate::browser_net::runtime_net(cx),
             resource_type: ResourceType::Xhr,
             initiator: None,
+            client: crate::browser_net::page_client(cx),
         }
     }
 }
@@ -119,6 +125,8 @@ struct Hop {
     /// The message is paused because the body's queue is full.
     paused: bool,
     decoders: Vec<Decoder>,
+    /// The same-origin policy, for a page's request.
+    cors: Option<Cors>,
 }
 #[derive(Trace, JsData)]
 struct Fetch {
@@ -171,6 +179,10 @@ fn begin(
         "error" => Redirect::Error,
         _ => Redirect::Follow,
     };
+    let cors = (how.client.as_deref()).map(|origin| {
+        let follow = redirect == Redirect::Follow;
+        Cors::new(origin, &outgoing.mode, &outgoing.credentials, follow)
+    });
     let fetch = JsObject::from_proto_and_data_in(
         None,
         Fetch {
@@ -190,6 +202,7 @@ fn begin(
                 done: false,
                 paused: false,
                 decoders: Vec::new(),
+                cors,
             },
             gate: how.net.map(|net| Gate {
                 net,
@@ -310,6 +323,7 @@ fn answer(
             }
             let response = crate::fetch::fetched_response(
                 Fetched {
+                    kind: "basic",
                     status: 200,
                     status_text: "OK".into(),
                     headers,
@@ -339,7 +353,20 @@ fn send(fetch: &JsObject, cx: &mut Context) {
 }
 
 fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
-    let (url, method, headers, body, hop) = with(fetch, |f| {
+    let policy = with(fetch, |f| {
+        let hop = &mut f.hop;
+        let cors = hop.cors.as_mut()?;
+        Some(cors.enter(&hop.url).map(|()| cors.clone()))
+    });
+    let cors = match policy {
+        Some(Err(message)) => {
+            blocked(fetch, &message, cx);
+            return Ok(());
+        }
+        Some(Ok(cors)) => Some(cors),
+        None => None,
+    };
+    let (url, method, mut headers, body, hop) = with(fetch, |f| {
         (
             f.hop.url.clone(),
             f.hop.method.clone(),
@@ -348,6 +375,9 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
             f.hop.redirects,
         )
     });
+    if let Some(cors) = &cors {
+        cors.outgoing(&method, &mut headers);
+    }
     let https = url.scheme() == "https";
     let host = url
         .host_str()
@@ -755,6 +785,15 @@ fn proceed(
     head: ResponseHead,
     cx: &mut Context,
 ) -> JsResult<()> {
+    let refused = with(fetch, |f| {
+        let cors = f.hop.cors.as_ref()?;
+        cors.check(&f.hop.url, &head.headers).err()
+    });
+    if let Some(refusal) = refused {
+        drain(message, cx)?;
+        blocked(fetch, &refusal, cx);
+        return Ok(());
+    }
     let location = head
         .headers
         .iter()
@@ -773,6 +812,10 @@ fn proceed(
             }
             Redirect::Follow => {
                 drain(message, cx)?;
+                if let Some(refusal) = cors_redirect(fetch, &location) {
+                    blocked(fetch, &refusal, cx);
+                    return Ok(());
+                }
                 match follow(fetch, head.status, &location) {
                     Ok(()) => {
                         let to = with(fetch, |f| f.hop.url.to_string());
@@ -857,14 +900,43 @@ fn respond(
         headers,
     } = head.clone();
     watch(fetch, cx, |gate| gate.started(head));
-    let (method, mut url, redirects) = with(fetch, |f| {
-        (f.hop.method.clone(), f.hop.url.clone(), f.hop.redirects)
+    let (method, mut url, redirects, cors, manual) = with(fetch, |f| {
+        (
+            f.hop.method.clone(),
+            f.hop.url.clone(),
+            f.hop.redirects,
+            f.hop.cors.clone(),
+            f.hop.redirect == Redirect::Manual,
+        )
     });
     url.set_fragment(None);
-    let null_body = method == "HEAD" || matches!(status, 101 | 103 | 204 | 205 | 304);
+    let redirect = manual
+        && matches!(status, 301 | 302 | 303 | 307 | 308)
+        && headers.iter().any(|(n, _)| n == "location");
+    let kind = match &cors {
+        None => "basic",
+        Some(_) if redirect => "opaqueredirect",
+        Some(cors) => match cors.tainting {
+            Tainting::Basic => "basic",
+            Tainting::Cors => "cors",
+            Tainting::Opaque => "opaque",
+        },
+    };
+    // An opaque response, or an opaque redirect, shows the page nothing.
+    let hidden = matches!(kind, "opaque" | "opaqueredirect");
+    let (status, status_text, headers) = match &cors {
+        _ if hidden => (0, String::new(), Vec::new()),
+        Some(cors) => (status, status_text, cors.visible_headers(headers)),
+        None => (status, status_text, headers),
+    };
+    let null_body = hidden || method == "HEAD" || matches!(status, 101 | 103 | 204 | 205 | 304);
     let body = if null_body {
         drain(message, cx)?;
         finish(fetch, cx)?;
+        if hidden {
+            // Nobody reads an opaque body: its connection closes rather than read it through.
+            teardown(fetch, cx)?;
+        }
         watch(fetch, cx, Gate::completed);
         None
     } else {
@@ -910,11 +982,16 @@ fn respond(
     };
     let response = crate::fetch::fetched_response(
         Fetched {
+            kind,
             status,
             status_text,
             headers,
-            url: url.to_string(),
-            redirected: redirects > 0,
+            url: if kind == "opaque" {
+                String::new()
+            } else {
+                url.to_string()
+            },
+            redirected: redirects > 0 && kind != "opaque",
             body,
         },
         cx,
@@ -1161,6 +1238,32 @@ fn undici_cause(error: JsValue, cx: &mut Context) -> JsResult<JsValue> {
     super::tcp::put(&cause, "name", js_text("RequestAbortedError"), cx)?;
     super::tcp::put(&cause, "cause", error, cx)?;
     Ok(cause)
+}
+
+/// The same-origin policy refused the request: the console says why, as Chromium's does, and
+/// the page gets only what Chromium's gets, `TypeError: Failed to fetch`.
+fn blocked(fetch: &JsObject, message: &str, cx: &mut Context) {
+    if with(fetch, |f| f.hop.done) {
+        return;
+    }
+    let console = crate::native::global(cx, "console").unwrap_or_default();
+    let _ = invoke(&console, "error", &[js_text(message)], cx);
+    watch(fetch, cx, |gate| gate.failed(NetError::from_code(-2)));
+    let reason = crate::native::construct_global(cx, "TypeError", &[js_text("Failed to fetch")])
+        .map(JsValue::from)
+        .unwrap_or_default();
+    end_with(fetch, reason, cx);
+}
+
+/// Whether the same-origin policy lets the request follow a redirect to `location`: the
+/// console's message when it does not.
+fn cors_redirect(fetch: &JsObject, location: &str) -> Option<String> {
+    with(fetch, |f| {
+        let hop = &mut f.hop;
+        let next = hop.url.join(location).ok()?;
+        let cors = hop.cors.as_mut()?;
+        cors.redirect(&hop.url, &next).err()
+    })
 }
 
 /// `TypeError: fetch failed`, as undici rejects with for any network error.

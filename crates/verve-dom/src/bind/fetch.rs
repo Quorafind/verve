@@ -163,7 +163,23 @@ fn fetch_of(
             sent[0] = js_text(url.as_str());
         }
     }
-    captures.original.to_js_object().call(this, &sent, context)
+    let original = captures.original.to_js_object();
+    // The page's own request: the same-origin policy holds for it (`docs/cors.md`).
+    match page_origin(context) {
+        Some(origin) => {
+            verve::browser_net::as_page(context, &origin, |cx| original.call(this, &sent, cx))
+        }
+        None => original.call(this, &sent, context),
+    }
+}
+
+/// The origin a page's request goes from: the running window's document's, as the origin
+/// header writes it. `None` without web security, where every request goes as it is.
+fn page_origin(context: &Context) -> Option<String> {
+    let doc = super::frames::window_document(context);
+    let state = shared(context);
+    let state = state.borrow();
+    (!state.universal_access).then(|| state.document_origin(doc))
 }
 
 /// Whether a page with no origin (a document of a non-standard custom scheme) asks `url`, a
