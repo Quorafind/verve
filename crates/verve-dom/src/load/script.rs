@@ -129,19 +129,28 @@ fn read(state: &State, node: NodeId) -> Option<Prepared> {
 /// of no script type is not started after all, as HTML's "prepare the script element" returns
 /// before it marks it: text or a type given later make it run.
 pub(super) fn parsed(doc: &Document, runtime: &mut verve::Runtime, node: NodeId) {
-    let prepared = {
+    let (prepared, main) = {
         let mut state = doc.state.borrow_mut();
+        // Those of a sandboxed frame stay as they are: started, never run.
+        if !state.runs_scripts(node) {
+            return;
+        }
         let prepared = read(&state, node);
         let empty = state.dom.get_attr(node, "src").is_none()
             && prepared.as_ref().is_none_or(|p| p.text.is_empty());
         if prepared.is_none() || empty {
             state.dom.unmark_started(node);
         }
-        prepared.filter(|_| !empty)
+        let main = state.dom.node_document(node) == state.dom.document;
+        (prepared.filter(|_| !empty), main)
     };
     let Some(prepared) = prepared else { return };
     if prepared.kind == Kind::ImportMap {
-        return import_map(doc, runtime, &prepared.text);
+        // A frame's import map would be its realm's own: frames keep none yet.
+        if main {
+            import_map(doc, runtime, &prepared.text);
+        }
+        return;
     }
     schedule(runtime.context(), node, prepared, true);
     // HTML's "clean up after running script": the microtasks of a script the parser ran are done
@@ -296,7 +305,7 @@ fn schedule(context: &mut Context, node: NodeId, prepared: Prepared, parser: boo
             let keep = kept(false, &prepared.text);
             return run_classic(context, node, &prepared.text, &name, false, keep);
         }
-        if !module && parser && shared(context).borrow().load.blocking_sheets == 0 {
+        if !module && parser && sheets_waited_for(context, node) == 0 {
             // The parser runs an inline script where it stands.
             let name = inline_name(context, node);
             let keep = kept(false, &prepared.text);
@@ -338,6 +347,18 @@ fn schedule(context: &mut Context, node: NodeId, prepared: Prepared, parser: boo
     }
 }
 
+/// The sheets still coming that a script of `node`'s document waits for: the window's
+/// document's; a frame's scripts wait for none.
+fn sheets_waited_for(context: &Context, node: NodeId) -> usize {
+    let state = shared(context);
+    let state = state.borrow();
+    if state.dom.node_document(node) == state.dom.document {
+        state.load.blocking_sheets
+    } else {
+        0
+    }
+}
+
 fn push(
     context: &mut Context,
     node: NodeId,
@@ -347,14 +368,19 @@ fn push(
     text: String,
     status: Status,
 ) {
-    shared(context).borrow_mut().load.scripts.push(Script {
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    let home = state.dom.node_document(node);
+    state.load.scripts.push(Script {
         node,
+        home,
         flow,
         module,
         url,
         text,
         status,
     });
+    drop(state);
     if module {
         modules::begin(context, node);
     }
@@ -455,13 +481,22 @@ fn run_classic(
     let (before, writing, point) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
+        let state = &mut *state;
+        let main = state.dom.document;
         let load = &mut state.load;
         let before = load.current_script.replace(node);
-        let writing = load.writing;
-        load.writing |= parser;
-        let point = match load.parser.as_mut() {
-            Some(reader) if parser => Some(reader.enter_script()),
-            _ => None,
+        // The parser of the script's own document, the window's or a frame's.
+        let (writing, point) = match load.reading(home, main) {
+            Some((reader, writing)) => {
+                let was = *writing;
+                *writing |= parser;
+                let point = match reader.as_mut() {
+                    Some(reader) if parser => Some(reader.enter_script()),
+                    _ => None,
+                };
+                (Some(was), point)
+            }
+            None => (None, None),
         };
         (before, writing, point)
     };
@@ -483,10 +518,16 @@ fn run_classic(
     {
         let state = shared(context);
         let mut state = state.borrow_mut();
+        let state = &mut *state;
+        let main = state.dom.document;
         state.load.current_script = before;
-        state.load.writing = writing;
-        if let (Some(point), Some(reader)) = (point, state.load.parser.as_mut()) {
-            reader.leave_script(point);
+        if let Some((reader, now)) = state.load.reading(home, main) {
+            if let Some(writing) = writing {
+                *now = writing;
+            }
+            if let (Some(point), Some(reader)) = (point, reader.as_mut()) {
+                reader.leave_script(point);
+            }
         }
     }
     if let Err(error) = result {
@@ -616,23 +657,32 @@ fn async_set(
 /// What `document.write` makes of `markup`. While a parser-inserted script runs, it is read at
 /// the insertion point, and the scripts in it run before the call returns. From a script that
 /// does not hold the parser (`async`, `defer`, a module) it is ignored, as Chromium ignores it,
-/// and so it is from a timer while the page is read. Answers whether the page was being read.
-pub(crate) fn write(context: &mut Context, markup: &str) -> bool {
+/// and so it is from a timer while the page is read. So it is for a frame's document, which its
+/// own parser reads. Answers whether `doc` was being read.
+pub(crate) fn write(context: &mut Context, doc: NodeId, markup: &str) -> bool {
     let state = shared(context);
     let writing = {
         let mut state = state.borrow_mut();
+        let state = &mut *state;
         let apart = state.load.apart;
-        if !state.load.active || (state.load.parser.is_none() && !apart) {
+        let main = state.dom.document;
+        if !state.load.active {
             return false;
         }
-        let writing = state.load.writing && !apart;
-        if let (true, Some(parser)) = (writing, state.load.parser.as_mut()) {
+        let Some((parser, writing)) = state.load.reading(doc, main) else {
+            return false;
+        };
+        if parser.is_none() && !apart {
+            return false;
+        }
+        let writing = *writing && !apart;
+        if let (true, Some(parser)) = (writing, parser.as_mut()) {
             parser.insert(markup);
         }
         writing
     };
     if writing {
-        write_now(context);
+        write_now(context, doc);
     } else {
         let message = "Failed to execute 'write' on 'Document': It isn't possible to write into a document from an asynchronously-loaded external script unless it is explicitly opened.";
         verve::console_line(context, verve::Level::Warn, message.to_owned());
@@ -640,22 +690,34 @@ pub(crate) fn write(context: &mut Context, markup: &str) -> bool {
     true
 }
 
-/// Reads what was written, up to a script that has to be waited for.
-fn write_now(context: &mut Context) {
+/// Reads what was written to `doc`, up to a script that has to be waited for.
+fn write_now(context: &mut Context, doc: NodeId) {
     loop {
-        let waits = {
+        let parser = {
             let state = shared(context);
-            let state = state.borrow();
-            state.load.scripts.iter().any(|s| s.flow == Flow::Blocking)
+            let mut state = state.borrow_mut();
+            let state = &mut *state;
+            let main = state.dom.document;
+            let waits =
+                (state.load.scripts.iter()).any(|s| s.flow == Flow::Blocking && s.home == doc);
+            match state.load.reading(doc, main) {
+                Some((parser, _)) if !waits => parser.take(),
+                _ => None,
+            }
         };
-        if waits {
-            return;
-        }
-        let Some(mut parser) = shared(context).borrow_mut().load.parser.take() else {
+        let Some(mut parser) = parser else {
             return;
         };
         let step = with_dom(context, |dom| parser.step_inserted(dom));
-        shared(context).borrow_mut().load.parser = Some(parser);
+        {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            let state = &mut *state;
+            let main = state.dom.document;
+            if let Some((reader, _)) = state.load.reading(doc, main) {
+                *reader = Some(parser);
+            }
+        }
         let Step::Script(node) = step else { return };
         let prepared = read(&shared(context).borrow(), node);
         if let Some(prepared) = prepared.filter(|p| p.kind != Kind::ImportMap) {

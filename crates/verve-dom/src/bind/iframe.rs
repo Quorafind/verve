@@ -138,11 +138,16 @@ pub(crate) fn navigate(context: &mut Context, iframes: &[NodeId]) {
             crate::load::navigate_frame(context, iframe);
             continue;
         };
-        let doc = {
+        let url = url::Url::parse(&url).ok();
+        let (doc, reads) =
+            crate::load::begin_frame(context, iframe, &markup, encoding, url.clone());
+        if let Some(url) = url {
+            crate::load::frame_shown(context, iframe, doc, url);
+        }
+        // A frame's own parser fires its `load` once it is in; one read at once hears it soon.
+        if !reads {
             let state = shared(context);
             let mut state = state.borrow_mut();
-            let doc = state.dom.load_iframe_document(iframe, &markup);
-            state.dom.set_document_encoding(doc, encoding);
             if !state.pending_iframe_loads.contains(&iframe) {
                 state.pending_iframe_loads.push(iframe);
             }
@@ -150,10 +155,6 @@ pub(crate) fn navigate(context: &mut Context, iframes: &[NodeId]) {
                 state.iframe_load_queued = true;
                 queued = true;
             }
-            doc
-        };
-        if let Ok(url) = url::Url::parse(&url) {
-            crate::load::frame_shown(context, iframe, doc, url);
         }
     }
     if queued {
