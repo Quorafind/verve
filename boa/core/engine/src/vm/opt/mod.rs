@@ -171,13 +171,16 @@ pub(crate) fn try_enter_osr(context: &mut Context) -> Option<ControlFlow<Complet
             let opt = OptCode::from_cell(opt_cell);
             (!opt.is_invalidated(), opt.osr_pc == Some(loop_pc))
         };
-        if valid && matches_pc {
-            context.vm.baseline.record_entry();
-            return runtime::execute_osr_frame(context, opt_cell);
+        if valid {
+            if matches_pc {
+                context.vm.baseline.record_entry();
+                return runtime::execute_osr_frame(context, opt_cell);
+            }
+            // Keep the already-compiled OSR loop intact instead of ping-ponging across nested or
+            // sibling loop headers and exhausting `MAX_OPT_ATTEMPTS` before whole-function T2.
+            return None;
         }
-        if !valid {
-            FeedbackVector::set_osr_code(fb_cell, None);
-        }
+        FeedbackVector::set_osr_code(fb_cell, None);
     }
 
     let flags = FeedbackVector::flags(fb_cell);

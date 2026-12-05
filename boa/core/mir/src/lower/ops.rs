@@ -16,8 +16,8 @@ use super::{LowerError, Lowerer, ValRes};
 
 /// Byte offset of `ArrayObject::length` (`u32`) after the 4-word `ObjectHeader`.
 const ARRAY_LENGTH_OFFSET: i32 = 32;
-/// Byte offset of a string cell's `length` (`u32`) after its 1-word header.
-const STRING_LENGTH_OFFSET: i32 = 8;
+/// Byte offset of `JsStringVTable::len` (`usize`) from a raw `JsString` pointer (5 fn ptrs = 40).
+const STRING_LENGTH_OFFSET: i32 = 40;
 
 #[derive(Clone, Copy)]
 enum I32Bin {
@@ -94,6 +94,7 @@ impl Lowerer<'_, '_> {
                 self.lower_store_typed_element(*o, *i, *v, *k, true)?
             }
             Op::LoadTypedData(o, k) => Some(self.lower_load_typed_data(*o, *k, req_fs(fs)?)?),
+            Op::LoadTypedLength(o) => Some(self.lower_load_typed_length(*o, req_fs(fs)?)?),
             Op::LoadTypedRaw(p, i, k) => Some(self.lower_load_typed_element(*p, *i, *k, false)?),
             Op::StoreTypedRaw(p, i, v, k) => {
                 self.lower_store_typed_element(*p, *i, *v, *k, false)?

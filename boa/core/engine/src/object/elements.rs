@@ -155,6 +155,21 @@ impl Elements {
         }))
     }
 
+    /// Allocates a single-element packed `ElementsCell` holding `value`.
+    #[must_use]
+    pub(crate) fn from_single_in(value: JsValue, heap: &mut Heap) -> Self {
+        let elems = Self::alloc_in(1, heap);
+        // SAFETY: `elems` was just allocated with capacity 1 and no GC runs here.
+        let slots = unsafe { elements_slice(elems.0) };
+        let traced = TracedValue::from_js_value(value);
+        let is_obj = traced.is_object();
+        drop(slots[0].replace(traced));
+        if is_obj {
+            mark_dirty_cell(elems.0);
+        }
+        elems
+    }
+
     /// Allocates a tightly sized packed `ElementsCell` from `values` and returns its exact
     /// monotonic [`ElementsKind`]. Returns `(None, ElementsKind::Empty)` when `values` is empty.
     #[must_use]

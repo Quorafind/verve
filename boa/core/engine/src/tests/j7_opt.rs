@@ -1278,3 +1278,290 @@ fn o3_nursery_alloc_sra_ctor_inline_and_deopt_materialization() {
         .expect("stress o3 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
+    let script = r#"
+        (function () {
+            // 1. Nested Float64Array loop (LICM preheader FS synthesis + LoadTypedLength + forwarding).
+            function typedLoop(f) {
+                let s = 0.0;
+                for (let r = 0; r < 4; r++) {
+                    for (let i = 0; i < f.length; i++) {
+                        f[i] = f[i] * 1.0001 + 1.0;
+                        s += f[i];
+                    }
+                }
+                return s;
+            }
+            const f = new Float64Array(64);
+            for (let i = 0; i < f.length; i++) f[i] = i * 0.5;
+            let typedSum = 0.0;
+            for (let k = 0; k < 1100; k++) {
+                f[0] = k * 0.25;
+                typedSum = typedLoop(f);
+            }
+
+            // 2. Narrow Uint8Array truncation must NOT be mis-forwarded.
+            function uint8Roundtrip(u, x) {
+                let acc = 0;
+                for (let i = 0; i < u.length; i++) {
+                    u[i] = x + i;
+                    acc += u[i];
+                }
+                return acc;
+            }
+            const u = new Uint8Array(16);
+            let u8Sum = 0;
+            for (let k = 0; k < 1100; k++) u8Sum = uint8Roundtrip(u, 250);
+
+            // 3. String.length + RegExp.prototype.exec sticky tokenizer (OSR + T2 direct exec).
+            const RE = /\/\/[^\n]*|\s+|[A-Za-z_$][\w$]*|\d+|'(?:[^'\\]|\\.)*'|[+\-*/=();,{}]/y;
+            function tokenizeLoop(text) {
+                let count = 0;
+                let pos = 0;
+                let singleCharHits = 0;
+                while (pos < text.length) {
+                    RE.lastIndex = pos;
+                    const m = RE.exec(text);
+                    if (m === null) {
+                        pos++;
+                        continue;
+                    }
+                    if (m[0].length === 1) singleCharHits++;
+                    pos = RE.lastIndex;
+                    count++;
+                }
+                return count * 10000 + singleCharHits;
+            }
+            let src = "";
+            for (let i = 0; i < 60; i++) {
+                src += "function f" + i + "(a, b) { return a + b + " + i + "; } // c" + i + "\n";
+            }
+            let tokRes = 0;
+            for (let r = 0; r < 15; r++) tokRes = tokenizeLoop(src);
+
+            // 4. Side-effectful ToLength(lastIndex) edge case on RegExp.exec.
+            const weird = /ab/g;
+            let gets = 0;
+            weird.lastIndex = { valueOf() { gets++; return 1; } };
+            const weirdHit = weird.exec("zabz");
+
+            globalThis.__o4_typedLoop = typedLoop;
+            globalThis.__o4_tokenizeLoop = tokenizeLoop;
+
+            return [
+                Math.round(typedSum * 100),
+                u8Sum,
+                tokRes,
+                weirdHit ? weirdHit[0] + "@" + weirdHit.index : "null",
+                gets,
+            ].join("|");
+        })()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o4 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o4 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify `typedLoop` has T2 OptCode and `tokenizeLoop` compiled to T2 (entry or OSR).
+    for name in ["__o4_typedLoop", "__o4_tokenizeLoop"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let has_t2 = crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some()
+            || crate::vm::feedback::FeedbackVector::osr_code(fb).is_some();
+        let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+        assert!(
+            has_t2,
+            "{name} must compile to T2/OSR (inv={}, ticks={}, flags={:#x}, diag={diag:?})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+            crate::vm::feedback::FeedbackVector::profiler_ticks(fb),
+            crate::vm::feedback::FeedbackVector::flags(fb),
+        );
+    }
+
+    // T2Eager mode.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager o4 eval");
+    assert_eq!(got_eager, expected);
+
+    // Moving GC + Heap Verify + GC Zeal stress.
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    gc_ctx.heap_mut().set_zeal(Some(50));
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o4 eval");
+    assert_eq!(got_gc, expected);
+
+    // DeoptStress::First mode.
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o4 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o4_navierstokes_multi_loop_osr_and_float_bitop_t2() {
+    let script = r#"
+        (function () {
+            class FluidSolver {
+                constructor(n) {
+                    this.n = n; this.row = n + 2; const size = this.row * this.row;
+                    this.size = size; this.dt = 0.1; this.iterations = 4;
+                    this.u = new Float64Array(size); this.v = new Float64Array(size);
+                    this.uPrev = new Float64Array(size); this.vPrev = new Float64Array(size);
+                    this.dens = new Float64Array(size); this.densPrev = new Float64Array(size);
+                    for (let i = 0; i < size; i++) {
+                        this.u[i] = (i % 7) * 0.1;
+                        this.v[i] = (i % 5) * 0.1;
+                        this.densPrev[i] = (i % 11) * 0.05;
+                    }
+                }
+                setBnd(b, x) {
+                    const n = this.n, row = this.row;
+                    for (let i = 1; i <= n; i++) {
+                        x[i] = b === 2 ? -x[i + row] : x[i + row];
+                        x[i + (n + 1) * row] = b === 2 ? -x[i + n * row] : x[i + n * row];
+                        x[i * row] = b === 1 ? -x[1 + i * row] : x[1 + i * row];
+                        x[n + 1 + i * row] = b === 1 ? -x[n + i * row] : x[n + i * row];
+                    }
+                    x[0] = 0.5 * (x[1] + x[row]);
+                    x[(n + 1) * row] = 0.5 * (x[1 + (n + 1) * row] + x[n * row]);
+                    x[n + 1] = 0.5 * (x[n] + x[n + 1 + row]);
+                    x[n + 1 + (n + 1) * row] = 0.5 * (x[n + (n + 1) * row] + x[n + 1 + n * row]);
+                }
+                linSolve(b, x, x0, a, c) {
+                    const n = this.n, row = this.row, invC = 1.0 / c, iters = this.iterations;
+                    for (let k = 0; k < iters; k++) {
+                        for (let j = 1; j <= n; j++) {
+                            let idx = j * row + 1;
+                            for (let i = 1; i <= n; i++) {
+                                x[idx] = (x0[idx] + a * (x[idx - 1] + x[idx + 1] + x[idx - row] + x[idx + row])) * invC;
+                                idx++;
+                            }
+                        }
+                        this.setBnd(b, x);
+                    }
+                }
+                advect(b, d, d0, u, v, dt) {
+                    const n = this.n, row = this.row, dt0 = dt * n, limit = n + 0.5;
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            let x = i - dt0 * u[idx], y = j - dt0 * v[idx];
+                            if (x < 0.5) x = 0.5; else if (x > limit) x = limit;
+                            if (y < 0.5) y = 0.5; else if (y > limit) y = limit;
+                            const i0 = x | 0, i1 = i0 + 1, j0 = y | 0, j1 = j0 + 1;
+                            const s1 = x - i0, s0 = 1.0 - s1, t1 = y - j0, t0 = 1.0 - t1;
+                            const base0 = j0 * row, base1 = j1 * row;
+                            d[idx] = s0 * (t0 * d0[base0 + i0] + t1 * d0[base1 + i0]) + s1 * (t0 * d0[base0 + i1] + t1 * d0[base1 + i1]);
+                            idx++;
+                        }
+                    }
+                    this.setBnd(b, d);
+                }
+                project(u, v, p, div) {
+                    const n = this.n, row = this.row, h = -0.5 / n;
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            div[idx] = h * (u[idx + 1] - u[idx - 1] + v[idx + row] - v[idx - row]);
+                            p[idx] = 0.0;
+                            idx++;
+                        }
+                    }
+                    this.setBnd(0, div); this.setBnd(0, p);
+                    this.linSolve(0, p, div, 1.0, 4.0);
+                    const halfN = 0.5 * n;
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            u[idx] -= halfN * (p[idx + 1] - p[idx - 1]);
+                            v[idx] -= halfN * (p[idx + row] - p[idx - row]);
+                            idx++;
+                        }
+                    }
+                    this.setBnd(1, u); this.setBnd(2, v);
+                }
+            }
+            const s = new FluidSolver(12);
+            for (let k = 0; k < 25; k++) {
+                s.linSolve(1, s.u, s.uPrev, 0.02, 1.08);
+                s.project(s.u, s.v, s.uPrev, s.vPrev);
+                s.advect(0, s.dens, s.densPrev, s.u, s.v, 0.1);
+            }
+            // Edge cases for float bitwise ToInt32: huge float, NaN, negative fractional.
+            function floatOrZero(v) { return v | 0; }
+            let edgeAcc = 0;
+            for (let i = 0; i < 60; i++) edgeAcc += floatOrZero(i * 1.75 - 10.25);
+            const hugeBit = floatOrZero(1e20) + floatOrZero(NaN) + floatOrZero(3e9);
+
+            globalThis.__ns_linSolve = FluidSolver.prototype.linSolve;
+            globalThis.__ns_project = FluidSolver.prototype.project;
+            globalThis.__ns_advect = FluidSolver.prototype.advect;
+            globalThis.__ns_setBnd = FluidSolver.prototype.setBnd;
+
+            let sum = 0;
+            for (let i = 0; i < s.size; i++) sum += s.u[i] + s.v[i] + s.dens[i];
+            return Math.round(sum * 1e6) + "|" + edgeAcc + "|" + hugeBit;
+        })()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 ns eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def ns eval");
+    assert_eq!(got_def, expected);
+
+    for name in [
+        "__ns_linSolve",
+        "__ns_project",
+        "__ns_advect",
+        "__ns_setBnd",
+    ] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must have live T2 OptCode (inv={}, ticks={}, flags={:#x})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+            crate::vm::feedback::FeedbackVector::profiler_ticks(fb),
+            crate::vm::feedback::FeedbackVector::flags(fb),
+        );
+    }
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager ns eval");
+    assert_eq!(got_eager, expected);
+}

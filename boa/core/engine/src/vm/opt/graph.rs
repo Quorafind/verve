@@ -12,7 +12,7 @@ use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{compare_bits, type_bits};
 use boa_mir::{
     BitOp, BlockId, ConstVal, DeoptReason, FloatCmp, FrameState, FsId, FsValue, Func, FuncBuilder,
-    FunctionRef, IntCmp, OnOverflow, Op, Reg, Repr, Terminator, TypeSet, ValueId,
+    FunctionRef, IntCmp, IntrinsicOp, OnOverflow, Op, Reg, Repr, Terminator, TypeSet, ValueId,
 };
 use rustc_hash::FxHashMap;
 
@@ -404,6 +404,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::GetLengthProperty { .. }
                 | Instruction::SetPropertyByName { .. }
                 | Instruction::GetPropertyByValue { .. }
+                | Instruction::GetPropertyByValuePush { .. }
                 | Instruction::SetPropertyByValue { .. }
                 | Instruction::StoreEmptyObject { .. }
                 | Instruction::StoreObjectLiteral { .. }
@@ -644,6 +645,13 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         Instruction::SetPropertyByName { value, object, .. }
         | Instruction::InitInObjectSlot { object, value, .. } => (rb(value) | rb(object), 0),
         Instruction::GetPropertyByValue {
+            dst,
+            key,
+            receiver,
+            object,
+            ..
+        }
+        | Instruction::GetPropertyByValuePush {
             dst,
             key,
             receiver,
@@ -1206,6 +1214,13 @@ impl GraphCtx {
                 receiver,
                 object,
                 slot,
+            }
+            | Instruction::GetPropertyByValuePush {
+                dst,
+                key,
+                receiver,
+                object,
+                slot,
             } => self.emit_get_keyed(dst, key, receiver, object, slot, pc),
             Instruction::SetPropertyByValue {
                 value,
@@ -1295,8 +1310,8 @@ impl GraphCtx {
         if let Some((op, ops)) = as_num_bin(instr) {
             return self.emit_num_bin(op, ops, pc);
         }
-        if let Some((op, (dst, lhs, rhs, _))) = as_bit_op(instr) {
-            self.emit_bit(op, dst, lhs, rhs, pc)?;
+        if let Some((op, ops)) = as_bit_op(instr) {
+            self.emit_bit(op, ops, pc)?;
             return Some(false);
         }
         match *instr {
@@ -1420,16 +1435,38 @@ impl GraphCtx {
         Some(false)
     }
 
-    fn emit_bit(
+    fn guard_to_i32_for_bit(
         &mut self,
-        op: BitOp,
-        dst: RegisterOperand,
-        lhs: RegisterOperand,
-        rhs: RegisterOperand,
-        pc: u32,
-    ) -> Option<()> {
+        reg: RegisterOperand,
+        allow_float: bool,
+        fs: FsId,
+    ) -> ValueId {
+        if allow_float && self.state_ty[usize::from(reg)] != TypeSet::INT32 {
+            let f = self.guard_unbox_f64(reg, fs);
+            let abs_f = self
+                .b
+                .emit_val(Op::Intrinsic(IntrinsicOp::MathAbsF64(f)), None);
+            // `2^52`: strictly inside exact `i64` truncation (`TruncateToInt32`) range; NaN / Inf /
+            // huge floats compare false and deoptimize to T1/T0 for full ECMA-262 `ToInt32`.
+            let limit = self.c_f64(4_503_599_627_370_496.0);
+            let in_range = self
+                .b
+                .emit_val(Op::CmpF64(FloatCmp::Lt, abs_f, limit), None);
+            self.emit_deopt_if_false(in_range, fs, DeoptReason::Overflow);
+            return self.b.emit_val(Op::TruncateToInt32(f), None);
+        }
+        self.guard_unbox_i32(reg, fs)
+    }
+
+    fn emit_bit(&mut self, op: BitOp, ops: BinOperands, pc: u32) -> Option<()> {
+        let (dst, lhs, rhs, slot) = ops;
         let fs = self.frame_state(pc)?;
-        let (a, b) = (self.guard_unbox_i32(lhs, fs), self.guard_unbox_i32(rhs, fs));
+        let bits = self.slot_bits(slot);
+        let allow_float = (bits & (type_bits::DOUBLE | type_bits::INT32_OVERFLOWED)) != 0
+            || self.state_ty[usize::from(lhs)] == TypeSet::DOUBLE
+            || self.state_ty[usize::from(rhs)] == TypeSet::DOUBLE;
+        let a = self.guard_to_i32_for_bit(lhs, allow_float, fs);
+        let b = self.guard_to_i32_for_bit(rhs, allow_float, fs);
         let res = self.b.emit_val(Op::BitOpI32(op, a, b), None);
         if matches!(op, BitOp::Ushr) {
             let zero = self.c_i32(0);

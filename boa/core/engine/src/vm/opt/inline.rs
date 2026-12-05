@@ -654,7 +654,8 @@ fn ctor_snapshot_ready(
                     return false;
                 }
             }
-            Instruction::GetPropertyByValue { slot, .. } => {
+            Instruction::GetPropertyByValue { slot, .. }
+            | Instruction::GetPropertyByValuePush { slot, .. } => {
                 let ready = match snap.ic_entries.get(usize::from(slot)) {
                     Some(IcPlan::Poly(v)) => !v.is_empty(),
                     Some(IcPlan::Mono(MonoIc::Uninitialized | MonoIc::Unsupported)) | None => false,
@@ -731,6 +732,7 @@ fn callee_snapshot_ready(decoded: &[DecodedInst], snap: &OptSnapshot) -> bool {
             }
             Instruction::SetPropertyByName { slot, .. }
             | Instruction::GetPropertyByValue { slot, .. }
+            | Instruction::GetPropertyByValuePush { slot, .. }
             | Instruction::SetPropertyByValue { slot, .. } => {
                 let ready = match snap.ic_entries.get(usize::from(slot)) {
                     Some(IcPlan::Poly(v)) => !v.is_empty(),
