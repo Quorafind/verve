@@ -202,6 +202,7 @@ impl DirectT2Callback {
         let exec_ctx = T2ExecCtx {
             jcx: JitContext {
                 side_table_base: 1,
+                block_mask: boa_jit_abi::IMMIX_BLOCK_MASK,
                 runtime_table: self.table.as_ptr() as usize,
                 deopt_buf: self.deopt_buf.as_mut_ptr() as usize,
                 const_pool: target.const_pool_ptr,
@@ -421,6 +422,7 @@ fn invoke_direct(
     let mut exec_ctx = T2ExecCtx {
         jcx: JitContext {
             side_table_base: 1,
+            block_mask: boa_jit_abi::IMMIX_BLOCK_MASK,
             runtime_table: table.as_ptr() as usize,
             deopt_buf: deopt_buf.as_mut_ptr() as usize,
             const_pool: target.const_pool_ptr,

@@ -1320,9 +1320,9 @@ impl GraphCtx {
             Instruction::SetPropertyByName {
                 value,
                 object,
+                ic_index,
                 slot,
-                ..
-            } => self.emit_set_named(value, object, slot, pc, next_pc),
+            } => self.emit_set_named(value, object, ic_index, slot, pc, next_pc),
             Instruction::GetPropertyByValue {
                 dst,
                 key,
@@ -1625,6 +1625,41 @@ impl GraphCtx {
         if matches!(op, BitOp::Ushr) {
             let zero = self.c_i32(0);
             let fits_i32 = self.b.emit_val(Op::CmpI32(IntCmp::Ge, res, zero), None);
+            if allow_float {
+                let (i32_bb, f64_bb, merge_bb) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                let out_param = self.b.add_block_param(
+                    merge_bb,
+                    Repr::Tagged,
+                    TypeSet::INT32.union(TypeSet::DOUBLE),
+                );
+                self.b.terminate(Terminator::Branch {
+                    cond: fits_i32,
+                    then_target: i32_bb,
+                    then_args: Vec::new(),
+                    else_target: f64_bb,
+                    else_args: Vec::new(),
+                });
+                self.b.switch_to_block(i32_bb);
+                let boxed_int = self.b.emit_val(Op::BoxInt32(res), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![boxed_int],
+                });
+                self.b.switch_to_block(f64_bb);
+                let as_f64 = self.b.emit_val(Op::Uint32ToFloat64(res), None);
+                let boxed_float = self.b.emit_val(Op::BoxFloat64(as_f64), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![boxed_float],
+                });
+                self.b.switch_to_block(merge_bb);
+                self.set_reg(dst, out_param, TypeSet::INT32.union(TypeSet::DOUBLE));
+                return Some(());
+            }
             self.emit_deopt_if_false(fits_i32, fs, DeoptReason::Overflow);
         }
         self.box_set_i32(dst, res);

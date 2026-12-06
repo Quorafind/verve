@@ -275,6 +275,7 @@ fn compile_and_install_t2(
     let sfi_root = TempRoot::new(sfi_cell);
     let global_env = context.vm.frame().realm.environment().clone();
     DeclarativeEnvironment::ensure_global_const_validities(&global_env, &mut context.heap);
+    ensure_frame_stack_const_validities(context);
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();
@@ -334,6 +335,7 @@ fn compile_and_install_osr(
     let sfi_root = TempRoot::new(sfi_cell);
     let global_env = context.vm.frame().realm.environment().clone();
     DeclarativeEnvironment::ensure_global_const_validities(&global_env, &mut context.heap);
+    ensure_frame_stack_const_validities(context);
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();
@@ -411,6 +413,24 @@ fn compile_and_install_osr(
     }
     context.vm.baseline.record_compiled(start.elapsed());
     Some(opt_ptr)
+}
+
+fn ensure_frame_stack_const_validities(context: &mut Context) {
+    let mut fn_envs = Vec::new();
+    {
+        let envs = &context.vm.frame().environments;
+        for idx in 0..envs.len() {
+            if let Some(decl) = envs.get(idx).and_then(|e| e.as_declarative())
+                && !decl.poisoned()
+                && decl.kind().as_function().is_some()
+            {
+                fn_envs.push(decl.clone());
+            }
+        }
+    }
+    for decl in fn_envs {
+        DeclarativeEnvironment::ensure_function_const_validities(&decl, &mut context.heap);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

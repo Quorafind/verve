@@ -75,6 +75,8 @@ pub(crate) struct BaselineEngine {
     #[cfg(target_arch = "x86_64")]
     t2_regexp_bool_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
+    t2_set_array_length_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
     t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
     #[cfg(target_arch = "x86_64")]
     ic_stubs: IcStubCache,
@@ -114,6 +116,8 @@ impl BaselineEngine {
             t2_set_keyed_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_regexp_bool_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_set_array_length_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_runtime_table: None,
             #[cfg(target_arch = "x86_64")]
@@ -261,6 +265,12 @@ impl BaselineEngine {
                 &mut self.t2_regexp_bool_trampoline,
                 live,
                 T2SafepointTrampoline::new_regexp_exec_bool,
+                unavail,
+            ),
+            set_array_length: ensure(
+                &mut self.t2_set_array_length_trampoline,
+                live,
+                T2SafepointTrampoline::new_set_array_length,
                 unavail,
             ),
         }
