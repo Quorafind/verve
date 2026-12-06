@@ -1225,13 +1225,15 @@ impl Array {
                 continue;
             }
             match raw.tag() {
-                boa_heap::ValueTag::String => {
-                    let addr = raw.as_pointer_addr()?;
-                    let ptr = std::ptr::NonNull::new(std::ptr::with_exposed_provenance_mut(addr))?;
-                    // SAFETY: `raw` is a live `STRING_TAG` element inside borrowed `o`.
-                    let s = unsafe { core::mem::ManuallyDrop::new(JsString::from_raw(ptr)) };
-                    est_len = est_len.saturating_add(s.len());
-                    if matches!(s.as_str().variant(), JsStrVariant::Utf16(_)) {
+                boa_heap::ValueTag::String | boa_heap::ValueTag::HeapString => {
+                    // SAFETY: `raw` is a live string element inside borrowed `o` under no-GC.
+                    let (slen, utf16) = unsafe {
+                        crate::object::string_cell::with_raw_js_str(raw, |s| {
+                            (s.len(), matches!(s.variant(), JsStrVariant::Utf16(_)))
+                        })?
+                    };
+                    est_len = est_len.saturating_add(slen);
+                    if utf16 {
                         is_utf16 = true;
                     }
                 }
@@ -1267,14 +1269,14 @@ impl Array {
                     continue;
                 }
                 match raw.tag() {
-                    boa_heap::ValueTag::String => {
-                        let addr = raw.as_pointer_addr()?;
-                        let ptr =
-                            std::ptr::NonNull::new(std::ptr::with_exposed_provenance_mut(addr))?;
-                        // SAFETY: `raw` is a live `STRING_TAG` element inside borrowed `o`.
-                        let s = unsafe { core::mem::ManuallyDrop::new(JsString::from_raw(ptr)) };
-                        if let JsStrVariant::Latin1(b) = s.as_str().variant() {
-                            out.extend_from_slice(b);
+                    boa_heap::ValueTag::String | boa_heap::ValueTag::HeapString => {
+                        // SAFETY: `raw` is a live string element inside borrowed `o` under no-GC.
+                        unsafe {
+                            crate::object::string_cell::with_raw_js_str(raw, |s| {
+                                if let JsStrVariant::Latin1(b) = s.variant() {
+                                    out.extend_from_slice(b);
+                                }
+                            })?;
                         }
                     }
                     boa_heap::ValueTag::Int32 => {
@@ -1318,12 +1320,13 @@ impl Array {
                 continue;
             }
             match raw.tag() {
-                boa_heap::ValueTag::String => {
-                    let addr = raw.as_pointer_addr()?;
-                    let ptr = std::ptr::NonNull::new(std::ptr::with_exposed_provenance_mut(addr))?;
-                    // SAFETY: `raw` is a live `STRING_TAG` element inside borrowed `o`.
-                    let s = unsafe { core::mem::ManuallyDrop::new(JsString::from_raw(ptr)) };
-                    push_str(&mut out, s.as_str());
+                boa_heap::ValueTag::String | boa_heap::ValueTag::HeapString => {
+                    // SAFETY: `raw` is a live string element inside borrowed `o` under no-GC.
+                    unsafe {
+                        crate::object::string_cell::with_raw_js_str(raw, |s| {
+                            push_str(&mut out, s);
+                        })?;
+                    }
                 }
                 boa_heap::ValueTag::Int32 => {
                     if let Some(n) = raw.as_i32() {

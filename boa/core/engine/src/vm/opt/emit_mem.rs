@@ -735,7 +735,33 @@ impl GraphCtx {
                 return Ok(false);
             }
             if self.state_ty[usize::from(value)] == TypeSet::STRING {
+                let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
+                let (fast_bb, slow_bb, merge_bb) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                self.b.terminate(Terminator::Branch {
+                    cond: not_rc,
+                    then_target: fast_bb,
+                    then_args: Vec::new(),
+                    else_target: slow_bb,
+                    else_args: Vec::new(),
+                });
+                self.b.switch_to_block(fast_bb);
+                self.b
+                    .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: Vec::new(),
+                });
+                self.b.switch_to_block(slow_bb);
                 self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: Vec::new(),
+                });
+                self.b.switch_to_block(merge_bb);
                 return Ok(false);
             }
             self.b.emit_void(Op::GuardNotRc(val), Some(fs));
@@ -843,10 +869,6 @@ impl GraphCtx {
             return Ok(());
         }
         let _ = next_pc;
-        if self.state_ty[usize::from(val_reg)] == TypeSet::STRING {
-            self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
-            return Ok(());
-        }
         let old = self.b.emit_val(
             Op::LoadField(obj, FieldKind::Fixed, off, Repr::Tagged),
             None,
@@ -1230,10 +1252,6 @@ impl GraphCtx {
             return Ok(());
         }
         let _ = next_pc;
-        if self.state_ty[usize::from(value)] == TypeSet::STRING {
-            self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
-            return Ok(());
-        }
         let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
         let (fast_bb, slow_bb, merge_bb) = (
             self.b.create_block(),
@@ -1316,7 +1334,7 @@ impl GraphCtx {
 
     pub(super) fn may_be_object(&self, reg: RegisterOperand) -> bool {
         let ty = self.state_ty[usize::from(reg)];
-        ty.contains(TypeSet::OBJECT)
+        ty.intersects(TypeSet::OBJECT | TypeSet::STRING)
     }
 
     pub(super) fn may_be_rc(&self, reg: RegisterOperand) -> bool {

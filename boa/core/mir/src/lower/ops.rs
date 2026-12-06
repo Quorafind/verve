@@ -1,8 +1,8 @@
 //! Lowering of scalar MIR operations: constants, conversions, arithmetic, comparisons, and intrinsics.
 
 use boa_jit_abi::{
-    CANONICAL_NAN, HOLE_BITS, INT32_TAG, NULL_BITS, OBJECT_TAG, POINTER_MASK, RuntimeFn,
-    STRING_TAG, TAG_MASK, UNDEFINED_BITS,
+    CANONICAL_NAN, HEAP_STRING_TAG, HOLE_BITS, INT32_TAG, NULL_BITS, OBJECT_TAG, POINTER_MASK,
+    RuntimeFn, STRING_CELL_LEN_OFFSET, TAG_MASK, UNDEFINED_BITS,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
@@ -14,7 +14,7 @@ use crate::ir::{
     BitOp, ConstVal, DeoptReason, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op, TypeSet,
 };
 
-use super::{LowerError, Lowerer, ValRes};
+use super::{LowerError, Lowerer, ValRes, jcx_offset};
 
 /// Byte offset of `ArrayObject::length` (`u32`) after the 4-word `ObjectHeader`.
 const ARRAY_LENGTH_OFFSET: i32 = 32;
@@ -61,7 +61,7 @@ impl Lowerer<'_, '_> {
             Op::ToBool(v) => Some(self.lower_to_bool(*v, req_fs(fs)?)?),
             Op::GuardInt32(v) => self.lower_guard_tag(*v, INT32_TAG, req_fs(fs)?)?,
             Op::GuardNumber(v) => self.lower_guard_number(*v, req_fs(fs)?)?,
-            Op::GuardString(v) => self.lower_guard_tag(*v, STRING_TAG, req_fs(fs)?)?,
+            Op::GuardString(v) => self.lower_guard_string(*v, req_fs(fs)?)?,
             Op::GuardObject(v) => self.lower_guard_tag(*v, OBJECT_TAG, req_fs(fs)?)?,
             Op::GuardBounds(i, l) => self.lower_guard_bounds(*i, *l, req_fs(fs)?)?,
             Op::GuardNotHole(v) => self.lower_guard_not_hole(*v, req_fs(fs)?)?,
@@ -388,8 +388,30 @@ impl Lowerer<'_, '_> {
                 Ok(len)
             }
             IntrinsicOp::StringLength(s) => {
-                let ptr = self.untag_pointer(self.clif_val(s)?);
-                Ok(self.load_t(I32, ptr, STRING_LENGTH_OFFSET))
+                let raw = self.clif_val(s)?;
+                let ptr = self.untag_pointer(raw);
+                let top16 = self.b.ins().ushr_imm_s(raw, 48);
+                #[allow(clippy::cast_possible_truncation)]
+                let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
+                let is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, top16, hs_hi);
+                let (hs_bb, ext_bb, done_bb) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                self.b.append_block_param(done_bb, I32);
+                self.b.ins().brif(is_hs, hs_bb, &[], ext_bb, &[]);
+
+                self.b.switch_to_block(hs_bb);
+                let hs_len = self.load_t(I32, ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
+                self.b.ins().jump(done_bb, &[BlockArg::Value(hs_len)]);
+
+                self.b.switch_to_block(ext_bb);
+                let ext_len = self.load_t(I32, ptr, STRING_LENGTH_OFFSET);
+                self.b.ins().jump(done_bb, &[BlockArg::Value(ext_len)]);
+
+                self.b.switch_to_block(done_bb);
+                Ok(self.b.block_params(done_bb)[0])
             }
             IntrinsicOp::StringConcat(a, b) => {
                 self.lower_call_runtime(RuntimeFn::AddGeneric, &[a, b], req_fs(fs)?)

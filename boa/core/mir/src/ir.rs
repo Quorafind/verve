@@ -143,7 +143,7 @@ impl TypeSet {
             ValueTag::Undefined => Self::UNDEFINED,
             ValueTag::Hole => Self::HOLE,
             ValueTag::Object => Self::OBJECT,
-            ValueTag::String => Self::STRING,
+            ValueTag::String | ValueTag::HeapString => Self::STRING,
             ValueTag::Symbol => Self::SYMBOL,
             ValueTag::BigInt => Self::BIGINT,
         }

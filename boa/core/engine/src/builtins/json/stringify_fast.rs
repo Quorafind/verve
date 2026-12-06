@@ -311,14 +311,14 @@ impl FastSerializer {
                 self.buf.push_ascii_bytes(b"null");
                 Ok(())
             }
-            ValueTag::String => {
-                let addr = raw.as_pointer_addr().ok_or(FastError::Fallback)?;
-                let ptr = std::ptr::NonNull::new(std::ptr::with_exposed_provenance_mut(addr))
-                    .ok_or(FastError::Fallback)?;
-                // SAFETY: `raw` is a live `STRING_TAG` value read under no-GC.
-                let s = unsafe { core::mem::ManuallyDrop::new(JsString::from_raw(ptr)) };
-                self.buf.write_quoted_str(s.as_str());
-                Ok(())
+            ValueTag::String | ValueTag::HeapString => {
+                // SAFETY: `raw` is a live string cell/leaf read under no-GC.
+                let ok = unsafe {
+                    crate::object::string_cell::with_raw_js_str(raw, |s| {
+                        self.buf.write_quoted_str(s);
+                    })
+                };
+                ok.ok_or(FastError::Fallback)
             }
             ValueTag::Object => {
                 let cell = cell_ptr_from_raw_value(raw).ok_or(FastError::Fallback)?;

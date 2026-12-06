@@ -177,7 +177,7 @@ impl SlotArray {
 
     #[inline]
     pub(crate) fn set(self, idx: u32, val: TracedValue) {
-        let is_obj = val.is_object();
+        let is_gc = val.is_gc_cell();
         // SAFETY: `self.0` is a live, non-forwarded `SlotArrayCell` while no GC runs.
         let hdr = unsafe { cell_prefix_ref::<SlotArrayHeader>(self.0) };
         // SAFETY: Same live cell; `TracedValue` mutates through `Cell`.
@@ -186,7 +186,7 @@ impl SlotArray {
         if idx + 1 > hdr.used.get() {
             hdr.used.set(idx + 1);
         }
-        if is_obj {
+        if is_gc {
             mark_dirty_cell(self.0);
         }
     }

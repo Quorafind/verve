@@ -40,6 +40,9 @@ pub(crate) struct OptCode {
     pub(crate) uses_this: bool,
     pub(crate) uses_env_chain: bool,
     pub(crate) is_pure_read_only: bool,
+    /// True when the function performs no heap writes/calls/side effects beyond pure nursery
+    /// string concatenation (`AddGeneric`/`ConcatSlice`), eligible for TLAB-backed `DirectT2Batch`.
+    pub(crate) is_pure_alloc_string: bool,
     pub(crate) is_strict: bool,
     pub(crate) direct_call_ok: bool,
     pub(crate) has_alloc: bool,

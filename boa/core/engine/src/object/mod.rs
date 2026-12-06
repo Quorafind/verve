@@ -39,6 +39,7 @@ pub(crate) mod internal_methods;
 pub(crate) mod protectors;
 pub(crate) mod prototype;
 pub(crate) mod slots;
+pub(crate) mod string_cell;
 
 pub mod builtins;
 mod datatypes;

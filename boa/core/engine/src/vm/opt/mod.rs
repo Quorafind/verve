@@ -569,11 +569,36 @@ fn lower_mir_to_opt_code(
         .collect();
     safepoints.sort_unstable_by_key(|(pc, _)| *pc);
     let is_strict = cb.strict();
-    let has_alloc = built
-        .func
-        .insts
-        .iter_enumerated()
-        .any(|(_, inst)| matches!(inst.op, boa_mir::Op::Allocate(_, _)));
+    let mut has_obj_alloc = false;
+    let mut has_str_concat = false;
+    let mut has_other_side_effect = false;
+    for (_, inst) in built.func.insts.iter_enumerated() {
+        match &inst.op {
+            boa_mir::Op::Allocate(_, _) => has_obj_alloc = true,
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::AddGeneric | boa_jit_abi::RuntimeFn::ConcatSlice,
+                _,
+            ) => has_str_concat = true,
+            boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::StringAppendOwned, _) => {
+                has_str_concat = true;
+                has_other_side_effect = true;
+            }
+            boa_mir::Op::CallRuntime(_, _)
+            | boa_mir::Op::CallJs(_, _, _)
+            | boa_mir::Op::CallNative(_, _, _)
+            | boa_mir::Op::StoreField(_, _, _, _, _)
+            | boa_mir::Op::StoreFieldRc(_, _, _)
+            | boa_mir::Op::StoreElement(_, _, _, _)
+            | boa_mir::Op::StoreTypedElement(_, _, _, _)
+            | boa_mir::Op::StoreTypedRaw(_, _, _, _) => has_other_side_effect = true,
+            _ => {}
+        }
+    }
+    let has_alloc = has_obj_alloc || has_str_concat;
+    let is_pure_read_only =
+        built.is_pure_read_only && !has_obj_alloc && !has_str_concat && !has_other_side_effect;
+    let is_pure_alloc_string =
+        built.is_pure_read_only && has_str_concat && !has_obj_alloc && !has_other_side_effect;
     let direct_call_ok = osr_pc.is_none()
         && cb.is_ordinary()
         && !cb.is_class_constructor()
@@ -597,7 +622,8 @@ fn lower_mir_to_opt_code(
             max_arg_count: built.max_arg_count,
             uses_this: built.uses_this,
             uses_env_chain: built.uses_env_chain,
-            is_pure_read_only: built.is_pure_read_only,
+            is_pure_read_only,
+            is_pure_alloc_string,
             is_strict,
             direct_call_ok,
             has_alloc,

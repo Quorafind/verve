@@ -3,9 +3,10 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
+use core::cell::Cell;
 use core::ptr;
 
-use boa_heap::{CellPtr, RawValue};
+use boa_heap::{Bump, CellPtr, RawValue};
 use boa_jit_abi::{JitContext, MAX_T2_SELF_RECURSION, RuntimeFn, Status, feedback_flags};
 
 use crate::Context;
@@ -19,6 +20,7 @@ use crate::vm::options::{DeoptStress, TierMode};
 
 use super::code::OptCode;
 use super::graph::MAX_T2_ARGS;
+use super::helpers::{rt_direct_add_generic, rt_direct_concat_slice};
 use super::runtime::{
     MAX_DEOPT_SLOTS, T2EntryFn, T2ExecCtx, T2Trampolines, build_runtime_table, dependencies_intact,
 };
@@ -33,6 +35,7 @@ struct DirectTarget {
     max_args: usize,
     global_env_len: Option<usize>,
     uses_env_chain: bool,
+    is_alloc_string: bool,
     gc_epoch: u64,
 }
 
@@ -43,6 +46,7 @@ struct OptMeta {
     max_args: usize,
     env_idx: Option<u32>,
     uses_env_chain: bool,
+    is_alloc_string: bool,
     global_env_len: Option<usize>,
 }
 
@@ -78,23 +82,58 @@ pub(crate) struct DirectT2Callback {
     table: [*const u8; RuntimeFn::COUNT],
     deopt_buf: [u64; MAX_DEOPT_SLOTS],
     args_buf: [u64; ARGS_BUF_LEN],
+    direct_deopt_flag: Box<Cell<u8>>,
     deopt_retries: u8,
     rewarm_skip: u8,
     disabled: bool,
 }
 
-/// Tight-loop direct execution session for a verified pure read-only T2 callback.
+/// Tight-loop direct execution session for a verified pure read-only or pure nursery-string-alloc
+/// T2 callback.
 ///
-/// Because `OptCode::is_pure_read_only` forbids heap writes, allocations, GC, and generic calls,
-/// `exec_ctx` and `args_buf` remain valid across arbitrarily many consecutive calls until the
-/// first `Status::Deopt` or loop exit.
+/// Automatically commits any consumed TLAB bump range back to `Heap` on [`Drop`].
 pub(crate) struct DirectT2Batch {
     entry_ptr: *const u8,
     exec_ctx: T2ExecCtx,
     args_buf: [u64; ARGS_BUF_LEN],
+    is_alloc_string: bool,
+    tlab_deopt_ptr: *const Cell<u8>,
+}
+
+impl Drop for DirectT2Batch {
+    #[inline]
+    fn drop(&mut self) {
+        let end = self.exec_ctx.jcx.bump.cursor;
+        if self.exec_ctx.bump_start != 0 && end > self.exec_ctx.bump_start {
+            // SAFETY: `self.exec_ctx.context` remains live for the entire `DirectT2Batch` lifetime
+            // and no other mutable borrow of `context.heap` exists while the batch is active.
+            let context = unsafe { &mut *self.exec_ctx.context };
+            context.heap.commit_jit_bump(self.exec_ctx.bump_start, end);
+        }
+        self.exec_ctx.jcx.bump = Bump::default();
+        self.exec_ctx.bump_start = 0;
+    }
 }
 
 impl DirectT2Batch {
+    /// Returns `true` when this batch allocates nursery `StringCell`s via TLAB.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_alloc_string(&self) -> bool {
+        self.is_alloc_string
+    }
+
+    /// Returns `true` when the last `invoke()` exited because the nursery TLAB block filled up
+    /// (or hit a non-Latin-1/long string), rather than a speculative type deoptimization.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_tlab_exhausted(&self) -> bool {
+        if !self.is_alloc_string || self.tlab_deopt_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `tlab_deopt_ptr` points into `DirectT2Callback::direct_deopt_flag`.
+        unsafe { (*self.tlab_deopt_ptr).get() != 0 }
+    }
     #[inline]
     pub(crate) fn call_2(&mut self, a: RawValue, b: RawValue) -> Option<RawValue> {
         self.args_buf[0] = a.to_bits();
@@ -147,12 +186,16 @@ impl DirectT2Callback {
     /// Wraps `callback` for lazy direct T2 invocation once its `OptCode` is compiled and ready.
     #[inline]
     pub(crate) fn new(callback: JsObject) -> Self {
+        let mut table = build_runtime_table(T2Trampolines::null());
+        table[RuntimeFn::AddGeneric.index()] = rt_direct_add_generic as *const u8;
+        table[RuntimeFn::ConcatSlice.index()] = rt_direct_concat_slice as *const u8;
         Self {
             callback,
             target: None,
-            table: build_runtime_table(T2Trampolines::null()),
+            table,
             deopt_buf: [0u64; MAX_DEOPT_SLOTS],
             args_buf: [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN],
+            direct_deopt_flag: Box::new(Cell::new(0)),
             deopt_retries: 0,
             rewarm_skip: 0,
             disabled: false,
@@ -172,10 +215,28 @@ impl DirectT2Callback {
         }
     }
 
-    /// Prepares a tight-loop [`DirectT2Batch`] when `callback` is currently compiled to a valid
-    /// pure read-only T2 function.
+    /// Prepares a tight-loop [`DirectT2Batch`] for a pure read-only T2 callback.
     #[inline]
     pub(crate) fn begin_batch(&mut self, context: &mut Context) -> Option<DirectT2Batch> {
+        self.begin_batch_inner(context, false)
+    }
+
+    /// Prepares a tight-loop [`DirectT2Batch`] also accepting pure nursery-string-allocating
+    /// callbacks (e.g. template literals in `Array.prototype.map`).
+    #[inline]
+    pub(crate) fn begin_batch_with_alloc(
+        &mut self,
+        context: &mut Context,
+    ) -> Option<DirectT2Batch> {
+        self.begin_batch_inner(context, true)
+    }
+
+    #[inline]
+    fn begin_batch_inner(
+        &mut self,
+        context: &mut Context,
+        allow_alloc_string: bool,
+    ) -> Option<DirectT2Batch> {
         if self.disabled {
             return None;
         }
@@ -184,6 +245,9 @@ impl DirectT2Callback {
             return None;
         }
         let target = self.ensure_target(context)?;
+        if target.is_alloc_string && !allow_alloc_string {
+            return None;
+        }
         if !fast_guard_intact(context, target) {
             self.target = None;
             return None;
@@ -199,21 +263,38 @@ impl DirectT2Callback {
             .saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
         let mut args_buf = [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN];
         args_buf[usize::from(ENV_PARAM_IDX)] = target.env_bits;
+        let (bump, bump_start, inv_ptr, tlab_deopt_ptr) = if target.is_alloc_string {
+            let bump = context.heap.jit_bump_window();
+            if bump.cursor == 0 || bump.limit <= bump.cursor {
+                return None;
+            }
+            self.direct_deopt_flag.set(0);
+            let flag_ptr = ptr::from_ref(self.direct_deopt_flag.as_ref());
+            (
+                bump,
+                bump.cursor,
+                self.direct_deopt_flag.as_ptr() as usize,
+                flag_ptr,
+            )
+        } else {
+            (Bump::default(), 0, target.inv_ptr, ptr::null())
+        };
         let exec_ctx = T2ExecCtx {
             jcx: JitContext {
+                bump,
                 side_table_base: 1,
                 block_mask: boa_jit_abi::IMMIX_BLOCK_MASK,
                 runtime_table: self.table.as_ptr() as usize,
                 deopt_buf: self.deopt_buf.as_mut_ptr() as usize,
                 const_pool: target.const_pool_ptr,
-                code_invalidated: target.inv_ptr,
+                code_invalidated: inv_ptr,
                 self_depth: init_self_depth,
                 self_entry: target.entry_ptr as usize,
                 ..JitContext::default()
             },
             context: ptr::from_mut(context),
             opt_cell: 0,
-            bump_start: 0,
+            bump_start,
             safepoint_ret_pc: 0,
             safepoint_caller_sp: 0,
             last_deopt_id: u32::MAX,
@@ -224,6 +305,8 @@ impl DirectT2Callback {
             entry_ptr: target.entry_ptr,
             exec_ctx,
             args_buf,
+            is_alloc_string: target.is_alloc_string,
+            tlab_deopt_ptr,
         })
     }
 
@@ -246,6 +329,9 @@ impl DirectT2Callback {
             return None;
         }
         let target = self.ensure_target(context)?;
+        if target.is_alloc_string {
+            return None;
+        }
         if !fast_guard_intact(context, target) {
             self.target = None;
             return None;
@@ -332,6 +418,7 @@ impl DirectT2Callback {
             max_args: meta.max_args,
             global_env_len: meta.global_env_len,
             uses_env_chain: meta.uses_env_chain,
+            is_alloc_string: meta.is_alloc_string,
             gc_epoch: context.heap.stats().collections,
         };
         self.target = Some(target);
@@ -343,11 +430,9 @@ fn load_pure_opt_meta(opt_cell: CellPtr, context: &Context) -> Option<OptMeta> {
     // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`; read-only check never GCs.
     unsafe {
         let opt = OptCode::from_cell(opt_cell);
-        if !opt.is_pure_read_only
-            || opt.has_alloc
-            || opt.uses_this
-            || opt.osr_pc.is_some()
-            || opt.is_invalidated()
+        let pure_ro = opt.is_pure_read_only && !opt.has_alloc;
+        let pure_str = opt.is_pure_alloc_string;
+        if (!pure_ro && !pure_str) || opt.uses_this || opt.osr_pc.is_some() || opt.is_invalidated()
         {
             return None;
         }
@@ -362,6 +447,7 @@ fn load_pure_opt_meta(opt_cell: CellPtr, context: &Context) -> Option<OptMeta> {
             max_args: opt.max_arg_count as usize,
             env_idx: opt.env_stack_idx,
             uses_env_chain: opt.uses_env_chain,
+            is_alloc_string: pure_str,
             global_env_len: opt.global_env_len,
         })
     }

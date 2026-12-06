@@ -349,12 +349,12 @@ pub(crate) fn evacuate_immix_cells(
 
 fn relocate_raw_value_cell(slot: &Cell<RawValue>) {
     let raw = slot.get();
-    if let Some(old) = CellPtr::from_object_raw_value(raw)
+    if let Some(old) = CellPtr::from_gc_raw_value(raw)
         && let Some(new_ptr) = read_forwarding(old)
     {
         slot.set(
             new_ptr
-                .to_raw_value()
+                .to_relocated_raw_value(raw)
                 .expect("relocated cell fits in 48-bit aligned RawValue"),
         );
     }
@@ -362,12 +362,13 @@ fn relocate_raw_value_cell(slot: &Cell<RawValue>) {
 
 pub(crate) fn relocate_visitor_slots(visitor: &Visitor) {
     for slot in &visitor.value_slots {
-        if let Some(old) = CellPtr::from_object_raw_value(slot.get())
+        let raw = slot.get();
+        if let Some(old) = CellPtr::from_gc_raw_value(raw)
             && let Some(new_ptr) = read_forwarding(old)
         {
             slot.set(
                 new_ptr
-                    .to_raw_value()
+                    .to_relocated_raw_value(raw)
                     .expect("relocated cell fits in 48-bit aligned RawValue"),
             );
         }
@@ -397,10 +398,10 @@ pub(crate) fn relocate_visitor_slots(visitor: &Visitor) {
         {
             k.update(new_ptr);
         }
-        if let Some(old) = CellPtr::from_object_raw_value(v.get())
+        if let Some(old) = CellPtr::from_gc_raw_value(v.get())
             && let Some(new_ptr) = read_forwarding(old)
         {
-            v.update_object(new_ptr);
+            v.update_gc_cell(new_ptr);
         }
     }
 }

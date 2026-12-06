@@ -279,11 +279,11 @@ impl ContextCellHandle {
     #[track_caller]
     pub(crate) fn set_raw(&self, idx: u32, val: TracedValue) {
         let cell = self.cell_ptr();
-        let is_obj = val.is_object();
+        let is_gc = val.is_gc_cell();
         // SAFETY: `cell` is a live, non-forwarded `ContextCell` while no GC runs.
         let slots = unsafe { context_slots(cell) };
         drop(slots[idx as usize].replace(val));
-        if is_obj {
+        if is_gc {
             mark_dirty_cell(cell);
         }
     }

@@ -17,9 +17,12 @@ use core::mem::{ManuallyDrop, align_of, size_of};
 
 use boa_heap::{
     CellPtr, Gc, Heap, HeapCell, NoGc, RawValue, Trace, Value, ValueTag, Visitor,
-    cell_ptr_from_raw_value, raw_value_slot_ref,
+    cell_ptr_from_raw_value, heap_string_ptr_from_raw_value, raw_value_slot_ref,
 };
 
+use crate::object::string_cell::{
+    raw_strings_equal, raw_to_js_string, string_cell_len, string_cell_to_js_string,
+};
 use crate::object::{ErasedObjectData, cell_to_js_object};
 use crate::value::inner::{
     clone_bigint_leaf, clone_string_leaf, clone_symbol_leaf, pack_bigint_leaf, pack_string_leaf,
@@ -106,6 +109,16 @@ impl TracedValue {
         ))
     }
 
+    /// Creates a `TracedValue` holding a bare in-heap `StringCell` under `HEAP_STRING_TAG`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_heap_string(cell: CellPtr) -> Self {
+        Self(Cell::new(
+            cell.to_heap_string_raw_value()
+                .expect("live StringCell fits in 48-bit aligned RawValue"),
+        ))
+    }
+
     /// Creates a `TracedValue` from an unrooted [`Value<'_>`] (scalar or bare heap object).
     ///
     /// # Panics
@@ -171,6 +184,10 @@ impl TracedValue {
             ValueTag::String => {
                 clone_string_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
             }
+            ValueTag::HeapString => heap_string_ptr_from_raw_value(raw)
+                .map_or_else(JsValue::undefined, |cell| {
+                    JsValue::new(string_cell_to_js_string(cell))
+                }),
             ValueTag::Symbol => {
                 clone_symbol_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
             }
@@ -199,6 +216,10 @@ impl TracedValue {
             ValueTag::String => {
                 unpack_string_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
             }
+            ValueTag::HeapString => heap_string_ptr_from_raw_value(raw)
+                .map_or_else(JsValue::undefined, |cell| {
+                    JsValue::new(string_cell_to_js_string(cell))
+                }),
             ValueTag::Symbol => {
                 unpack_symbol_leaf(raw).map_or_else(JsValue::undefined, JsValue::new)
             }
@@ -298,6 +319,9 @@ impl TracedValue {
             }
             ValueTag::Symbol => true,
             ValueTag::String => self.as_string().is_some_and(|s| !s.is_empty()),
+            ValueTag::HeapString => {
+                heap_string_ptr_from_raw_value(raw).is_some_and(|cell| string_cell_len(cell) != 0)
+            }
             ValueTag::BigInt => self.as_bigint().is_some_and(|b| !b.is_zero()),
             ValueTag::Object => {
                 #[cfg(feature = "annex-b")]
@@ -333,8 +357,8 @@ impl TracedValue {
             | (ValueTag::Object, ValueTag::Object)
             | (ValueTag::Symbol, ValueTag::Symbol) => lhs.to_bits() == rhs.to_bits(),
             (ValueTag::Null, ValueTag::Null) | (ValueTag::Undefined, ValueTag::Undefined) => true,
-            (ValueTag::String, ValueTag::String) => {
-                lhs.to_bits() == rhs.to_bits() || self.as_string() == other.as_string()
+            (ValueTag::String | ValueTag::HeapString, ValueTag::String | ValueTag::HeapString) => {
+                raw_strings_equal(lhs, rhs)
             }
             (ValueTag::BigInt, ValueTag::BigInt) => {
                 lhs.to_bits() == rhs.to_bits() || self.as_bigint() == other.as_bigint()
@@ -362,6 +386,14 @@ impl TracedValue {
     #[must_use]
     pub fn is_object(&self) -> bool {
         self.0.get().is_object()
+    }
+
+    /// Returns `true` if this slot holds any GC-managed cell pointer (`OBJECT_TAG` or
+    /// `HEAP_STRING_TAG`) that requires generational write barriers on container stores.
+    #[inline]
+    #[must_use]
+    pub fn is_gc_cell(&self) -> bool {
+        self.0.get().is_gc_cell()
     }
 
     /// Returns `true` if this slot holds an external RC leaf (`String`, `Symbol`, or `BigInt`).
@@ -399,11 +431,12 @@ impl TracedValue {
         self.0.get().as_bool()
     }
 
-    /// Clones out the stored [`JsString`] if this slot holds a string leaf.
+    /// Clones/materializes the stored [`JsString`] if this slot holds a string (`STRING_TAG` or
+    /// `HEAP_STRING_TAG`).
     #[inline]
     #[must_use]
     pub fn as_string(&self) -> Option<JsString> {
-        clone_string_leaf(self.0.get())
+        raw_to_js_string(self.0.get())
     }
 
     /// Clones out the stored [`JsSymbol`] if this slot holds a symbol leaf.
@@ -454,10 +487,9 @@ impl TracedValue {
             "TracedValue owner wrong Heap"
         );
         let new_raw = value.0.get();
-        if new_raw.is_object() {
-            let target = Value::from_raw_checked(new_raw, heap.no_gc())
-                .and_then(Value::as_cell_ptr)
-                .expect("TracedValue object target must be live in Heap");
+        if new_raw.is_gc_cell() {
+            let target = boa_heap::gc_cell_ptr_from_raw_value(new_raw)
+                .expect("TracedValue GC cell target must be valid");
             assert!(heap.is_live(target), "TracedValue target wrong Heap");
         }
         let _ = ManuallyDrop::new(value);
@@ -529,7 +561,9 @@ impl PartialEq for TracedValue {
             return true;
         }
         match (lhs.tag(), rhs.tag()) {
-            (ValueTag::String, ValueTag::String) => self.as_string() == other.as_string(),
+            (ValueTag::String | ValueTag::HeapString, ValueTag::String | ValueTag::HeapString) => {
+                raw_strings_equal(lhs, rhs)
+            }
             (ValueTag::Symbol, ValueTag::Symbol) => self.as_symbol() == other.as_symbol(),
             (ValueTag::BigInt, ValueTag::BigInt) => self.as_bigint() == other.as_bigint(),
             _ => false,
@@ -542,7 +576,7 @@ impl Eq for TracedValue {}
 impl fmt::Debug for TracedValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.tag() {
-            ValueTag::String => f
+            ValueTag::String | ValueTag::HeapString => f
                 .debug_tuple("TracedValue::String")
                 .field(&self.as_string())
                 .finish(),

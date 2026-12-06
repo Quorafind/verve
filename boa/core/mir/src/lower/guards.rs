@@ -3,11 +3,12 @@
 use boa_jit_abi::{
     ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAG_DETACHED, ARRAY_BUFFER_FLAG_RESIZABLE,
     ARRAY_BUFFER_FLAGS_OFFSET, ARRAY_FLAGS_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET,
-    HEAP_SHAPE_BIT, HOLE_BITS, InstanceType, NULL_BITS, OBJECT_ELEMENTS_OFFSET,
+    HEAP_SHAPE_BIT, HEAP_STRING_TAG, HOLE_BITS, InstanceType, NULL_BITS, OBJECT_ELEMENTS_OFFSET,
     OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags, RuntimeFn,
-    SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, TAG_MASK,
-    TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET,
-    TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET, UNDEFINED_BITS, jit_context_offsets,
+    SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG,
+    TAG_MASK, TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET,
+    TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET,
+    UNDEFINED_BITS, jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
@@ -56,12 +57,38 @@ impl Lowerer<'_, '_> {
         Ok(None)
     }
 
-    /// Checks whether `val` is `Int32` or `Float64` (non-numeric tags occupy `top16 in 0x7FFA..=0x7FFF`).
+    /// Checks whether `top16` represents an IEEE-754 `Float64` or `Int32` (non-numeric tags occupy
+    /// `0x7FF7` (`HeapString`) and `0x7FFA..=0x7FFF`).
+    fn is_number_top16(&mut self, top16: Value) -> Value {
+        #[allow(clippy::cast_possible_truncation)]
+        let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
+        let diff = self.b.ins().iadd_imm_s(top16, -0x7FFA);
+        let not_high = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, diff, 5);
+        let not_hs = self.b.ins().icmp_imm_s(IntCC::NotEqual, top16, hs_hi);
+        self.b.ins().band(not_high, not_hs)
+    }
+
+    /// Checks whether `val` is any string (`STRING_TAG` or `HEAP_STRING_TAG`).
+    pub(super) fn lower_guard_string(&mut self, val: ValueId, fs: FsId) -> OptVal {
+        let v = self.clif_val(val)?;
+        let top16 = self.b.ins().ushr_imm_s(v, 48);
+        #[allow(clippy::cast_possible_truncation)]
+        let (str_hi, hs_hi) = (
+            i64::from((STRING_TAG >> 48) as u16),
+            i64::from((HEAP_STRING_TAG >> 48) as u16),
+        );
+        let is_ext = self.b.ins().icmp_imm_s(IntCC::Equal, top16, str_hi);
+        let is_heap = self.b.ins().icmp_imm_s(IntCC::Equal, top16, hs_hi);
+        let ok = self.b.ins().bor(is_ext, is_heap);
+        self.emit_guard_check(ok, fs, DeoptReason::TypeMismatch)?;
+        Ok(None)
+    }
+
+    /// Checks whether `val` is `Int32` or `Float64`.
     pub(super) fn lower_guard_number(&mut self, val: ValueId, fs: FsId) -> OptVal {
         let v = self.clif_val(val)?;
         let top16 = self.b.ins().ushr_imm_s(v, 48);
-        let diff = self.b.ins().iadd_imm_s(top16, -0x7FFA);
-        let ok = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, diff, 5);
+        let ok = self.is_number_top16(top16);
         self.emit_guard_check(ok, fs, DeoptReason::TypeMismatch)?;
         Ok(None)
     }
@@ -195,11 +222,7 @@ impl Lowerer<'_, '_> {
         self.b.ins().brif(is_double, chk_num, &[], chk_i32, &[]);
 
         self.b.switch_to_block(chk_num);
-        let ndiff = self.b.ins().iadd_imm_s(top16, -0x7FFA);
-        let is_num = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThan, ndiff, 5);
+        let is_num = self.is_number_top16(top16);
         self.b.ins().jump(done_bb, &[BlockArg::Value(is_num)]);
 
         self.b.switch_to_block(chk_i32);
@@ -298,11 +321,7 @@ impl Lowerer<'_, '_> {
         self.b.ins().brif(is_double, chk_num, &[], chk_i32, &[]);
 
         self.b.switch_to_block(chk_num);
-        let ndiff = self.b.ins().iadd_imm_s(top16, -0x7FFA);
-        let is_num = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThan, ndiff, 5);
+        let is_num = self.is_number_top16(top16);
         self.b.ins().brif(is_num, cont_bb, &[], deopt_bb, &[]);
 
         self.b.switch_to_block(chk_i32);
@@ -385,6 +404,18 @@ impl Lowerer<'_, '_> {
         #[allow(clippy::cast_possible_truncation)]
         let tag_hi = i64::from((OBJECT_TAG >> 48) as u16);
         self.b.ins().icmp_imm_s(IntCC::Equal, top16, tag_hi)
+    }
+
+    pub(super) fn is_gc_cell_tag(&mut self, v: Value) -> Value {
+        let top16 = self.b.ins().ushr_imm_s(v, 48);
+        #[allow(clippy::cast_possible_truncation)]
+        let (obj_hi, hs_hi) = (
+            i64::from((OBJECT_TAG >> 48) as u16),
+            i64::from((HEAP_STRING_TAG >> 48) as u16),
+        );
+        let is_obj = self.b.ins().icmp_imm_s(IntCC::Equal, top16, obj_hi);
+        let is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, top16, hs_hi);
+        self.b.ins().bor(is_obj, is_hs)
     }
 
     pub(super) fn lower_guard_bounds(&mut self, idx: ValueId, len: ValueId, fs: FsId) -> OptVal {
@@ -547,6 +578,20 @@ impl Lowerer<'_, '_> {
             .brif(is_sym, done_bb, &[BlockArg::Value(one_i8)], chk_rc, &[]);
 
         self.b.switch_to_block(chk_rc);
+        // Handle HeapString (`0x7FF7`) inline by testing `len != 0`.
+        #[allow(clippy::cast_possible_truncation)]
+        let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
+        let is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, top16, hs_hi);
+        let (do_hs, chk_ext_rc) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(is_hs, do_hs, &[], chk_ext_rc, &[]);
+
+        self.b.switch_to_block(do_hs);
+        let hs_ptr = self.untag_pointer(v);
+        let hs_len = self.load_t(I32, hs_ptr, jcx_offset(STRING_CELL_LEN_OFFSET));
+        let hs_nz = self.b.ins().icmp_imm_s(IntCC::NotEqual, hs_len, 0);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(hs_nz)]);
+
+        self.b.switch_to_block(chk_ext_rc);
         // Reject String (0x7FFD) and BigInt (0x7FFF); all remaining top16 values are IEEE-754 f64.
         let rc_diff = self.b.ins().iadd_imm_s(top16, -0x7FFD);
         let is_float = self

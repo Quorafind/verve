@@ -278,7 +278,9 @@ impl HeapVal {
                 .0
                 .as_f64()
                 .is_some_and(|a| Number::same_value_zero(a, b)),
-            (ValueTag::String, JsVariant::String(b)) => self.0.as_string().as_ref() == Some(&b),
+            (ValueTag::String | ValueTag::HeapString, JsVariant::String(b)) => {
+                crate::object::string_cell::raw_eq_js_str(self.0.raw(), b.as_str())
+            }
             (ValueTag::Symbol, JsVariant::Symbol(b)) => self.0.as_symbol().as_ref() == Some(&b),
             (ValueTag::BigInt, JsVariant::BigInt(b)) => self
                 .0
@@ -360,7 +362,9 @@ impl PartialEq for HeapVal {
                 .as_f64()
                 .zip(other.0.as_f64())
                 .is_some_and(|(a, b)| Number::same_value_zero(a, b)),
-            (ValueTag::String, ValueTag::String) => self.0.as_string() == other.0.as_string(),
+            (ValueTag::String | ValueTag::HeapString, ValueTag::String | ValueTag::HeapString) => {
+                crate::object::string_cell::raw_strings_equal(lhs, rhs)
+            }
             (ValueTag::Symbol, ValueTag::Symbol) => self.0.as_symbol() == other.0.as_symbol(),
             (ValueTag::BigInt, ValueTag::BigInt) => self
                 .0
@@ -382,10 +386,8 @@ impl Hash for HeapVal {
             ValueTag::Bool => self.0.as_bool().unwrap_or(false).hash(state),
             ValueTag::Int32 => hash_number(f64::from(self.0.as_i32().unwrap_or(0)), state),
             ValueTag::Float64 => hash_number(self.0.as_f64().unwrap_or(f64::NAN), state),
-            ValueTag::String => {
-                if let Some(s) = self.0.as_string() {
-                    s.hash(state);
-                }
+            ValueTag::String | ValueTag::HeapString => {
+                crate::object::string_cell::raw_hash_js_str(self.0.raw(), state);
             }
             ValueTag::Symbol => {
                 if let Some(s) = self.0.as_symbol() {

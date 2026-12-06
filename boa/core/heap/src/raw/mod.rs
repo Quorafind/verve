@@ -262,6 +262,22 @@ impl CellPtr {
         RawValue::from_object_addr(self.addr())
     }
 
+    /// Encodes this cell address as a NaN-boxed [`RawValue`] in-heap `StringCell` pointer.
+    #[inline]
+    #[must_use]
+    pub fn to_heap_string_raw_value(self) -> Option<RawValue> {
+        RawValue::from_heap_string_addr(self.addr())
+    }
+
+    /// Encodes this cell address as a NaN-boxed [`RawValue`] preserving the original GC tag
+    /// (`OBJECT_TAG` or `HEAP_STRING_TAG`) of `original`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn to_relocated_raw_value(self, original: RawValue) -> Option<RawValue> {
+        let tag_bits = original.to_bits() & boa_jit_abi::TAG_MASK;
+        RawValue::from_gc_tagged_addr(tag_bits, self.addr())
+    }
+
     /// Returns `true` if this live, non-forwarded cell is a [`ManagedCell<T>`].
     ///
     /// Uses [`CellKind::type_id`] as a cross-CGU fallback so type checks do not rely on static
@@ -289,6 +305,22 @@ impl CellPtr {
     #[inline]
     pub(crate) fn from_object_raw_value(raw: RawValue) -> Option<Self> {
         raw.is_object()
+            .then(|| raw.as_pointer_addr())
+            .flatten()
+            .and_then(Self::from_addr)
+    }
+
+    #[inline]
+    pub(crate) fn from_gc_raw_value(raw: RawValue) -> Option<Self> {
+        raw.is_gc_cell()
+            .then(|| raw.as_pointer_addr())
+            .flatten()
+            .and_then(Self::from_addr)
+    }
+
+    #[inline]
+    pub(crate) fn from_heap_string_raw_value(raw: RawValue) -> Option<Self> {
+        raw.is_heap_string()
             .then(|| raw.as_pointer_addr())
             .flatten()
             .and_then(Self::from_addr)
@@ -535,9 +567,10 @@ impl EphemeronValueSlotRef {
         unsafe { self.0.as_ref().set(RawValue::HOLE) }
     }
 
-    pub(crate) fn update_object(self, new_ptr: CellPtr) {
+    pub(crate) fn update_gc_cell(self, new_ptr: CellPtr) {
+        let old_raw = self.get();
         let raw = new_ptr
-            .to_raw_value()
+            .to_relocated_raw_value(old_raw)
             .expect("relocated cell fits in 48-bit aligned RawValue");
         // SAFETY: Same validity invariant as `get`; single-threaded interior mutability via `Cell`.
         unsafe { self.0.as_ref().set(raw) }
@@ -903,6 +936,20 @@ pub fn register_cell_finalizer(cell: CellPtr) {
 #[must_use]
 pub fn cell_ptr_from_raw_value(raw: RawValue) -> Option<CellPtr> {
     CellPtr::from_object_raw_value(raw)
+}
+
+/// Decodes a NaN-boxed in-heap `StringCell` [`RawValue`] (`HEAP_STRING_TAG`) into a [`CellPtr`].
+#[inline]
+#[must_use]
+pub fn heap_string_ptr_from_raw_value(raw: RawValue) -> Option<CellPtr> {
+    CellPtr::from_heap_string_raw_value(raw)
+}
+
+/// Decodes any GC-managed [`RawValue`] (`OBJECT_TAG` or `HEAP_STRING_TAG`) into a [`CellPtr`].
+#[inline]
+#[must_use]
+pub fn gc_cell_ptr_from_raw_value(raw: RawValue) -> Option<CellPtr> {
+    CellPtr::from_gc_raw_value(raw)
 }
 
 /// Extracts the [`CellPtr`] stored inside `slot` if it holds a valid object [`RawValue`].
