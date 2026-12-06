@@ -16,6 +16,10 @@ use super::{LowerError, Lowerer, ValRes};
 
 /// Byte offset of `ArrayObject::length` (`u32`) after the 4-word `ObjectHeader`.
 const ARRAY_LENGTH_OFFSET: i32 = 32;
+/// Byte offset of `ArrayObject::array_flags` (`u32`) immediately after `length`.
+const ARRAY_FLAGS_OFFSET: i32 = 36;
+/// Writable-length bit stored in `ArrayObject::array_flags`.
+const ARRAY_LENGTH_WRITABLE: i64 = 1;
 /// Byte offset of `JsStringVTable::len` (`usize`) from a raw `JsString` pointer (5 fn ptrs = 40).
 const STRING_LENGTH_OFFSET: i32 = 40;
 
@@ -59,10 +63,13 @@ impl Lowerer<'_, '_> {
             Op::GuardBounds(i, l) => self.lower_guard_bounds(*i, *l, req_fs(fs)?)?,
             Op::GuardNotHole(v) => self.lower_guard_not_hole(*v, req_fs(fs)?)?,
             Op::GuardNotRc(v) => self.lower_guard_not_rc(*v, req_fs(fs)?)?,
+            Op::TestNotRc(v) => Some(self.lower_test_not_rc(*v)?),
             Op::GuardDenseArray(o) => self.lower_guard_dense_array(*o, req_fs(fs)?)?,
+            Op::TestDenseArray(o, p) => Some(self.lower_test_dense_array(*o, *p)?),
             Op::GuardDenseStore(o, e, v) => {
                 self.lower_guard_dense_store(*o, *e, *v, req_fs(fs)?)?
             }
+            Op::TestDenseStore(o, e, v) => Some(self.lower_test_dense_store(*o, *e, *v)?),
             Op::GuardFunction(c, e) => self.lower_guard_function(*c, *e, req_fs(fs)?)?,
             Op::GuardValidity(c) => self.lower_guard_validity(*c, req_fs(fs)?)?,
             Op::GuardProtector(p) => self.lower_guard_protector(*p, req_fs(fs)?)?,
@@ -355,6 +362,20 @@ impl Lowerer<'_, '_> {
             IntrinsicOp::ArrayLength(o) => {
                 let ptr = self.untag_pointer(self.clif_val(o)?);
                 Ok(self.load_t(I32, ptr, ARRAY_LENGTH_OFFSET))
+            }
+            IntrinsicOp::SetArrayLength(o, new_len) => {
+                let ptr = self.untag_pointer(self.clif_val(o)?);
+                let len = self.clif_val(new_len)?;
+                self.store_t(len, ptr, ARRAY_LENGTH_OFFSET);
+                Ok(len)
+            }
+            IntrinsicOp::InitArrayHeader(o, init_len) => {
+                let ptr = self.untag_pointer(self.clif_val(o)?);
+                let len = self.clif_val(init_len)?;
+                let writable = self.b.ins().iconst(I32, ARRAY_LENGTH_WRITABLE);
+                self.store_t(len, ptr, ARRAY_LENGTH_OFFSET);
+                self.store_t(writable, ptr, ARRAY_FLAGS_OFFSET);
+                Ok(len)
             }
             IntrinsicOp::StringLength(s) => {
                 let ptr = self.untag_pointer(self.clif_val(s)?);

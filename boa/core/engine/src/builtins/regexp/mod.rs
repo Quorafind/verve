@@ -1215,6 +1215,67 @@ impl RegExp {
         Self::build_match_array(input, &match_value, has_indices, context).map(Some)
     }
 
+    /// Like [`Self::abstract_builtin_exec`], but returns only whether a match occurred, updating
+    /// `lastIndex` identically without allocating the match result array or capture substrings.
+    pub(crate) fn abstract_builtin_exec_bool(
+        this: JsObject<RegExp>,
+        input: &JsString,
+        context: &mut Context,
+    ) -> JsResult<bool> {
+        let (matcher, flags) = {
+            let rx_ref = this.borrow();
+            let data = rx_ref.data();
+            (Rc::clone(&data.matcher), data.flags)
+        };
+        let this = this.upcast();
+
+        let length = input.len() as u64;
+        let fast_last_index = read_template_last_index(&this, context);
+        let mut last_index = if let Some(idx) = fast_last_index {
+            idx as u64
+        } else {
+            this.get(js_string!("lastIndex"), context)?
+                .to_length(context)?
+        };
+
+        let global = flags.contains(RegExpFlags::GLOBAL);
+        let sticky = flags.contains(RegExpFlags::STICKY);
+
+        if !global && !sticky {
+            last_index = 0;
+        }
+
+        let full_unicode =
+            flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+
+        if last_index > length {
+            let _widened = ReleaseWidened::unless(sticky);
+            if global || sticky {
+                set_last_index(&this, 0, fast_last_index.is_some(), context)?;
+            }
+            return Ok(false);
+        }
+
+        let Some(match_value) = matcher.find_next(
+            input,
+            last_index as usize,
+            sticky,
+            full_unicode,
+            global || sticky,
+        ) else {
+            if global || sticky {
+                set_last_index(&this, 0, fast_last_index.is_some(), context)?;
+            }
+            return Ok(false);
+        };
+
+        if global || sticky {
+            set_last_index(&this, match_value.end(), fast_last_index.is_some(), context)?;
+        }
+
+        Ok(true)
+    }
+
     /// Builds the ECMAScript match result Array (`22.2.7.2` steps 17-35) from `match_value`.
     fn build_match_array(
         input: &JsString,

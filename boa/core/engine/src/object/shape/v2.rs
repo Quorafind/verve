@@ -531,6 +531,7 @@ const _: () = {
 const _: () = {
     assert!(offset_of!(ShapeCell, header) == 0);
     assert!(offset_of!(ShapeCell, instance_kind) == SHAPE_INSTANCE_KIND_OFFSET);
+    assert!(offset_of!(ShapeCell, prototype) == 16);
     assert!(align_of::<ShapeCell>() == CELL_ALIGN);
     assert!(size_of::<ShapeCell>().is_multiple_of(CELL_ALIGN));
 };

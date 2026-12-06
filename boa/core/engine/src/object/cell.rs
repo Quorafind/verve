@@ -1173,7 +1173,7 @@ pub(crate) fn alloc_array_cell_in(
     length: u32,
     heap: &mut Heap,
 ) -> CellPtr {
-    heap.alloc_heap_shaped_raw(shape, size_of::<ArrayObjectCell>(), |base| {
+    heap.alloc_heap_shaped_raw_lazy_fin(shape, size_of::<ArrayObjectCell>(), |base| {
         // SAFETY: `base` is 8-byte aligned and writable for 40 bytes at verified ABI offsets.
         unsafe {
             ObjectHeader::init_fields_raw(base, RawValue::NULL, RawValue::NULL, flags);

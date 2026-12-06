@@ -511,7 +511,10 @@ fn analyze_ctor_body(
             | Instruction::ConstructReg { .. }
             | Instruction::StoreEmptyObject { .. }
             | Instruction::StoreObjectLiteral { .. }
-            | Instruction::InitInObjectSlot { .. } => return CtorBodyPlan::Unsupported,
+            | Instruction::InitInObjectSlot { .. }
+            | Instruction::StoreNewArray { .. }
+            | Instruction::StoreArrayLiteral { .. }
+            | Instruction::PushValueToArray { .. } => return CtorBodyPlan::Unsupported,
             ref other => {
                 if !check_ctor_pure_op(
                     other,
@@ -584,6 +587,7 @@ fn check_ctor_pure_op(
         | Instruction::StoreInt32 { dst, .. }
         | Instruction::StoreFloat { dst, .. }
         | Instruction::StoreDouble { dst, .. }
+        | Instruction::StoreLiteral { dst, .. }
         | Instruction::GetArgument { dst, .. }
         | Instruction::GetName { dst, .. }
         | Instruction::GetNameGlobal { dst, .. } => clear_dst(dst, reg_is_this, reg_is_undef),
@@ -704,6 +708,15 @@ fn ctor_snapshot_ready(
 ) -> bool {
     for item in decoded {
         match item.instr {
+            Instruction::StoreLiteral { index, .. }
+                if snap
+                    .string_literals
+                    .get(usize::from(index))
+                    .and_then(|o| o.as_ref())
+                    .is_none() =>
+            {
+                return false;
+            }
             Instruction::SetPropertyByName { .. } if store_slots.contains_key(&item.pc) => {}
             Instruction::GetPropertyByName { ic_index, slot, .. }
             | Instruction::GetLengthProperty { ic_index, slot, .. } => {
@@ -938,6 +951,29 @@ fn callee_snapshot_ready(
                 {
                     return false;
                 }
+                Instruction::StoreLiteral { index, .. }
+                    if snap
+                        .string_literals
+                        .get(usize::from(index))
+                        .and_then(|o| o.as_ref())
+                        .is_none() =>
+                {
+                    return false;
+                }
+                Instruction::StoreNewArray { .. } if snap.empty_array_shape.is_none() => {
+                    return false;
+                }
+                Instruction::StoreArrayLiteral { index, .. }
+                    if snap
+                        .array_literals
+                        .get(usize::from(index))
+                        .copied()
+                        .flatten()
+                        .is_none()
+                        && !allow_cold_deopt =>
+                {
+                    return false;
+                }
                 Instruction::GetPropertyByName { ic_index, slot, .. }
                 | Instruction::GetLengthProperty { ic_index, slot, .. } => {
                     let ready = match snap.ic_entries.get(usize::from(slot)) {
@@ -1058,6 +1094,7 @@ struct SavedCallerFrame {
     reg_count: usize,
     max_arg_count: u32,
     pure_for_self_call: bool,
+    cur_strict: bool,
     warm_for_cold_deopt: bool,
     cur_block_is_header: bool,
     pc_to_block: FxHashMap<u32, BlockId>,
@@ -1264,9 +1301,10 @@ impl GraphCtx {
                 .decoded
                 .iter()
                 .any(|d| branch_target(&d.instr).is_some());
-        let (reg_count, max_arg_count, callee_warm) = (
+        let (reg_count, max_arg_count, callee_strict, callee_warm) = (
             callee.reg_count,
             callee.max_arg_count,
+            callee.strict,
             callee.warm_for_cold_deopt,
         );
         let inline_frame = InlineFrame::Call {
@@ -1286,6 +1324,7 @@ impl GraphCtx {
                 (params, init_state),
                 (this_val, callee_env_val, inline_frame, false, None),
             );
+            self.cur_strict = callee_strict;
             self.warm_for_cold_deopt |= callee_warm;
             let res = self.emit_in_place_body(&callee.decoded);
             let ret_opt = self.inline_ret_val;
@@ -1320,6 +1359,7 @@ impl GraphCtx {
             cfg,
             (this_val, callee_env_val, inline_frame, ret_bb, false, None),
         );
+        self.cur_strict = callee_strict;
         self.warm_for_cold_deopt |= callee_warm;
         let res = self.emit_blocks_in(&callee.decoded, &callee.all_leaders, &callee.reachable);
         let (callee_snap, callee_live) = self.exit_inline_frame(saved);
@@ -1567,11 +1607,12 @@ impl GraphCtx {
 
     fn emit_in_place_body(&mut self, decoded: &[DecodedInst]) -> Result<(), BuildFailure> {
         let mut terminated = false;
-        for item in decoded {
+        for (idx, item) in decoded.iter().enumerate() {
             if terminated {
                 break;
             }
-            terminated = self.emit_instr(&item.instr, item.pc, item.next_pc)?;
+            terminated =
+                self.emit_instr(&item.instr, item.pc, item.next_pc, &decoded[idx + 1..])?;
         }
         if !self.vstack.is_empty() {
             return Err(BuildFailure::Unsupported);
@@ -1604,6 +1645,7 @@ impl GraphCtx {
             reg_count: core::mem::replace(&mut self.reg_count, reg_count),
             max_arg_count: core::mem::replace(&mut self.max_arg_count, max_arg_count),
             pure_for_self_call: core::mem::replace(&mut self.pure_for_self_call, false),
+            cur_strict: self.cur_strict,
             warm_for_cold_deopt: self.warm_for_cold_deopt,
             cur_block_is_header: core::mem::replace(&mut self.cur_block_is_header, true),
             pc_to_block: core::mem::take(&mut self.pc_to_block),
@@ -1684,6 +1726,7 @@ impl GraphCtx {
             reg_count: core::mem::replace(&mut self.reg_count, reg_count),
             max_arg_count: core::mem::replace(&mut self.max_arg_count, max_arg_count),
             pure_for_self_call: core::mem::replace(&mut self.pure_for_self_call, false),
+            cur_strict: self.cur_strict,
             warm_for_cold_deopt: self.warm_for_cold_deopt,
             cur_block_is_header: core::mem::replace(&mut self.cur_block_is_header, true),
             pc_to_block: core::mem::replace(&mut self.pc_to_block, cfg.pc_map),
@@ -1735,6 +1778,7 @@ impl GraphCtx {
         self.pc_to_block = saved.pc_to_block;
         self.cur_block_is_header = saved.cur_block_is_header;
         self.warm_for_cold_deopt = saved.warm_for_cold_deopt;
+        self.cur_strict = saved.cur_strict;
         self.pure_for_self_call = saved.pure_for_self_call;
         self.max_arg_count = saved.max_arg_count;
         self.reg_count = saved.reg_count;

@@ -5,10 +5,113 @@ use boa_heap::{Trace, Visitor};
 use indexmap::{Equivalent, IndexMap};
 use std::{
     cell::Cell,
+    collections::hash_map::RandomState,
     fmt::Debug,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     rc::Rc,
 };
+
+/// Fast seeded Fx-style hasher with `SplitMix` finalizer for `SwissTable` H2 entropy.
+#[derive(Clone, Debug)]
+pub(crate) struct FastMapHasher(u64);
+
+impl FastMapHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastMapHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.mix(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.mix(u64::from(word));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.mix(u64::from(word));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+}
+
+/// Per-collection randomly seeded [`BuildHasher`] producing [`FastMapHasher`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastMapBuildHasher {
+    seed: u64,
+}
+
+impl Default for FastMapBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        thread_local! {
+            static NEXT_SEED: Cell<u64> = Cell::new(RandomState::new().hash_one(0u64));
+        }
+        let seed = NEXT_SEED.with(|s| {
+            let next = s.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+            s.set(next);
+            next
+        });
+        Self { seed }
+    }
+}
+
+impl BuildHasher for FastMapBuildHasher {
+    type Hasher = FastMapHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastMapHasher(self.seed)
+    }
+}
 
 /// Maps a logical map value type `V` to its in-heap storage slot inside [`OrderedMap`].
 pub trait MapValue: Sized {
@@ -109,8 +212,8 @@ impl Equivalent<MapKey> for JsValue {
 /// A structure wrapping `indexmap::IndexMap`.
 #[derive(JsData)]
 pub struct OrderedMap<V: MapValue> {
-    map: IndexMap<MapKey, Option<V::Slot>>,
-    lock: Rc<Cell<u32>>,
+    map: IndexMap<MapKey, Option<V::Slot>, FastMapBuildHasher>,
+    lock: Option<Rc<Cell<u32>>>,
     empty_count: usize,
 }
 
@@ -125,7 +228,7 @@ where
         // and a locked map never compacts.
         Self {
             map: self.map.clone(),
-            lock: Rc::new(Cell::new(0)),
+            lock: None,
             empty_count: self.empty_count,
         }
     }
@@ -165,8 +268,8 @@ impl<V: MapValue> OrderedMap<V> {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            map: IndexMap::new(),
-            lock: Rc::new(Cell::new(0)),
+            map: IndexMap::with_hasher(FastMapBuildHasher::default()),
+            lock: None,
             empty_count: 0,
         }
     }
@@ -175,8 +278,8 @@ impl<V: MapValue> OrderedMap<V> {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            map: IndexMap::with_capacity(capacity),
-            lock: Rc::new(Cell::new(0)),
+            map: IndexMap::with_capacity_and_hasher(capacity, FastMapBuildHasher::default()),
+            lock: None,
             empty_count: 0,
         }
     }
@@ -235,16 +338,18 @@ impl<V: MapValue> OrderedMap<V> {
     ///
     /// Computes in **O(1)** time (amortized average).
     pub fn remove(&mut self, key: &JsValue) -> Option<V> {
-        if !self.map.contains_key(key) {
-            return None;
-        }
+        let idx = self.map.get_index_of(key)?;
 
         // `shift_remove` moves every entry after the removed one, which made deleting half the
         // keys of a map quadratic. A tombstone leaves a hole instead, O(1); the iterators skip
         // it, so the order they see is the same.
         self.map.insert(MapKey::Empty(self.empty_count), None);
         self.empty_count += 1;
-        let value = self.map.swap_remove(key).flatten().map(V::from_slot);
+        let value = self
+            .map
+            .swap_remove_index(idx)
+            .and_then(|(_, v)| v)
+            .map(V::from_slot);
         self.compact();
         value
     }
@@ -257,7 +362,7 @@ impl<V: MapValue> OrderedMap<V> {
     /// replaces every entry with a tombstone: the iterator keeps counting from where it was and
     /// goes on to see entries inserted after the `clear()`.
     pub fn clear(&mut self) {
-        if self.lock.get() == 0 {
+        if self.lock_count() == 0 {
             self.map.clear();
             self.map.shrink_to_fit();
             self.empty_count = 0;
@@ -265,7 +370,7 @@ impl<V: MapValue> OrderedMap<V> {
         }
 
         let len = self.map.len();
-        self.map = IndexMap::with_capacity(len);
+        self.map = IndexMap::with_capacity_and_hasher(len, FastMapBuildHasher::default());
         for index in 0..len {
             self.map.insert(MapKey::Empty(index), None);
         }
@@ -313,23 +418,34 @@ impl<V: MapValue> OrderedMap<V> {
         self.map.contains_key(key)
     }
 
+    #[inline]
+    fn lock_count(&self) -> u32 {
+        self.lock.as_ref().map_or(0, |l| l.get())
+    }
+
     /// Returns a shared handle to this map's iterator lock counter for safe `Drop` without
     /// borrowing the map during GC finalization.
-    pub(crate) fn lock_handle(&self) -> Rc<Cell<u32>> {
-        Rc::clone(&self.lock)
+    pub(crate) fn lock_handle(&mut self) -> Rc<Cell<u32>> {
+        Rc::clone(self.lock.get_or_insert_with(|| Rc::new(Cell::new(0))))
     }
 
     /// Increases the lock counter.
     ///
     /// This allows objects to be removed from the map during iteration without affecting the indexes until the iteration has completed.
     pub(crate) fn lock(&mut self) {
-        self.lock.set(self.lock.get() + 1);
+        let lock = self.lock.get_or_insert_with(|| Rc::new(Cell::new(0)));
+        lock.set(lock.get() + 1);
     }
 
     /// Decreases the lock counter and, if 0, removes all empty entries.
     pub(crate) fn unlock(&mut self) {
-        let next = self.lock.get().saturating_sub(1);
-        self.lock.set(next);
+        let next = if let Some(lock) = &self.lock {
+            let n = lock.get().saturating_sub(1);
+            lock.set(n);
+            n
+        } else {
+            0
+        };
         if next == 0 {
             self.drop_tombstones();
         }
@@ -343,7 +459,7 @@ impl<V: MapValue> OrderedMap<V> {
     /// releases it in `next`, which is what lets a `for…of` or an `Array.from` be followed by
     /// deletions that compact.
     fn compact(&mut self) {
-        if self.lock.get() == 0 && self.empty_count * 2 > self.map.len() {
+        if self.lock_count() == 0 && self.empty_count * 2 > self.map.len() {
             self.drop_tombstones();
         }
     }

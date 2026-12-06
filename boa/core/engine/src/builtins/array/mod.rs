@@ -1009,6 +1009,14 @@ impl Array {
             .fill_dense_range_in(start_u32, end_u32, value, &mut context.heap)
     }
 
+    /// `pop` from a [plain dense array](Self::plain_dense_array).
+    fn pop_dense(o: &JsObject, context: &mut Context) -> Option<JsValue> {
+        let (mut object, _len) = Self::plain_dense_array(o, context)?;
+        object
+            .properties_mut()
+            .pop_dense_array_in(&mut context.heap)
+    }
+
     /// `Array.prototype.pop()`
     ///
     /// The last element of the array is removed from the array and returned.
@@ -1022,6 +1030,9 @@ impl Array {
     pub(crate) fn pop(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let O be ? ToObject(this value).
         let o = this.to_object(context)?;
+        if let Some(element) = Self::pop_dense(&o, context) {
+            return Ok(element);
+        }
         // 2. Let len be ? LengthOfArrayLike(O).
         let len = o.length_of_array_like(context)?;
         // 3. If len = 0, then

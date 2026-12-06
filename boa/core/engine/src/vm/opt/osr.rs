@@ -67,6 +67,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
     let mut ctx = build_osr_ctx(
         code.register_count as usize,
         max_arg_count,
+        code.strict(),
         snap,
         &reachable,
         loop_header_pc,
@@ -90,6 +91,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
         consts: ctx.consts,
+        string_consts: ctx.string_consts,
     })
 }
 
@@ -224,9 +226,11 @@ fn collect_osr_region(
     Some((visited.into_iter().collect(), max_args))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_osr_ctx(
     reg_count: usize,
     max_arg_count: u32,
+    is_strict: bool,
     snap: OptSnapshot,
     reachable_leaders: &[u32],
     loop_header_pc: u32,
@@ -277,6 +281,7 @@ fn build_osr_ctx(
         b,
         reg_count,
         max_arg_count,
+        is_strict,
         snap,
         pc_to_block,
         block_params,
@@ -307,7 +312,7 @@ fn emit_osr_blocks(
 
         let (insts, next_leader) = block_slice(decoded, all_leaders, leader_pc);
         let mut terminated = false;
-        for item in insts {
+        for (idx, item) in insts.iter().enumerate() {
             if terminated {
                 break;
             }
@@ -333,7 +338,15 @@ fn emit_osr_blocks(
                 terminated = true;
                 break;
             }
-            match ctx.emit_instr(&item.instr, item.pc, item.next_pc) {
+            let saved_warm = ctx.warm_for_cold_deopt;
+            if in_tail {
+                // Force uninitialized tail ICs to return `NeedsFeedback` so they emit
+                // `DeoptReason::Unreached` instead of `GuardFail` (preserving `osr_code` on exit).
+                ctx.warm_for_cold_deopt = false;
+            }
+            let emit_res = ctx.emit_instr(&item.instr, item.pc, item.next_pc, &insts[idx + 1..]);
+            ctx.warm_for_cold_deopt = saved_warm;
+            match emit_res {
                 Ok(done) => terminated = done,
                 Err(BuildFailure::Unsupported | BuildFailure::NeedsFeedback)
                     if in_tail && ctx.vstack.is_empty() =>

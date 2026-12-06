@@ -238,8 +238,17 @@ fn should_compile_t2(fb_cell: CellPtr, tier: TierMode) -> bool {
     if tier == TierMode::T2Eager {
         return true;
     }
-    FeedbackVector::invocation_count(fb_cell) >= T2_INVOCATION_THRESHOLD
-        || FeedbackVector::profiler_ticks(fb_cell) >= T2_TICK_THRESHOLD
+    let invocs = FeedbackVector::invocation_count(fb_cell);
+    if invocs >= T2_INVOCATION_THRESHOLD {
+        return true;
+    }
+    if FeedbackVector::profiler_ticks(fb_cell) < T2_TICK_THRESHOLD {
+        return false;
+    }
+    // When hot loops are already covered by OSR T2 code, avoid paying a second synchronous
+    // full-function compile on the very next call purely from leftover loop ticks; upgrade to
+    // whole-function T2 once the function itself is invoked repeatedly.
+    FeedbackVector::osr_code(fb_cell).is_none() || invocs >= 3
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -527,6 +536,7 @@ fn lower_mir_to_opt_code(
         OptCode {
             region,
             const_pool,
+            string_consts: built.string_consts.drain(..).collect(),
             realm_global: Cell::new(RawValue::UNDEFINED),
             deopt_layouts: output.deopt_layouts.into_boxed_slice(),
             frame_states,

@@ -157,43 +157,24 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
                 || c_raw(consts, v).is_some_and(|r| r.tag() == ValueTag::Object),
         ),
         Op::GuardNotHole(v) => guard(is_const_not_hole(consts.get(&v))),
-        Op::GuardNotRc(v) => guard(
-            matches!(consts.get(&v), Some(ConstVal::Heap(_)))
-                || c_raw(consts, v).is_some_and(|r| {
-                    !matches!(
-                        r.tag(),
-                        ValueTag::String | ValueTag::Symbol | ValueTag::BigInt
-                    )
-                }),
-        ),
+        Op::GuardNotRc(v) => guard(is_const_not_rc(consts.get(&v)).unwrap_or(false)),
+        Op::TestNotRc(v) => opt(is_const_not_rc(consts.get(&v)).map(ConstVal::Bool)),
         Op::GuardFunction(v, expected) => {
             guard(matches!(consts.get(&v), Some(ConstVal::Heap(h)) if *h == expected))
         }
         Op::GuardBounds(i, l) => guard(ip(i, l).is_some_and(|(x, len)| x >= 0 && x < len)),
-        Op::Const(_)
-        | Op::Param(_)
-        | Op::LoadFrameReg(_)
-        | Op::GuardShape(_, _)
-        | Op::TestShape(_, _)
-        | Op::GuardDenseArray(_)
-        | Op::GuardDenseStore(_, _, _)
-        | Op::GuardValidity(_)
-        | Op::GuardProtector(_)
-        | Op::LoadField(_, _, _, _)
-        | Op::StoreField(_, _, _, _, _)
-        | Op::LoadElement(_, _)
-        | Op::StoreElement(_, _, _, _)
-        | Op::LoadTypedElement(_, _, _)
-        | Op::StoreTypedElement(_, _, _, _)
-        | Op::LoadTypedData(_, _)
-        | Op::LoadTypedLength(_)
-        | Op::LoadTypedRaw(_, _, _)
-        | Op::StoreTypedRaw(_, _, _, _)
-        | Op::Allocate(_, _)
-        | Op::CallSelf(_)
-        | Op::CallJs(_, _, _)
-        | Op::CallRuntime(_, _)
-        | Op::CallNative(_, _, _) => FoldOutcome::Unchanged,
+        _ => FoldOutcome::Unchanged,
+    }
+}
+
+const fn is_const_not_rc(val: Option<&ConstVal>) -> Option<bool> {
+    match val {
+        None => None,
+        Some(ConstVal::Raw(raw)) => Some(!matches!(
+            raw.tag(),
+            ValueTag::String | ValueTag::Symbol | ValueTag::BigInt
+        )),
+        Some(_) => Some(true),
     }
 }
 
@@ -341,6 +322,8 @@ fn fold_intrinsic(iop: IntrinsicOp, consts: &HashMap<ValueId, ConstVal>) -> Opti
         IntrinsicOp::MathImulI32(_, _)
         | IntrinsicOp::MathClz32I32(_)
         | IntrinsicOp::ArrayLength(_)
+        | IntrinsicOp::SetArrayLength(_, _)
+        | IntrinsicOp::InitArrayHeader(_, _)
         | IntrinsicOp::StringLength(_)
         | IntrinsicOp::StringConcat(_, _) => {
             return None;

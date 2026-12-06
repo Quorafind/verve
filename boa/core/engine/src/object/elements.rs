@@ -383,6 +383,23 @@ impl Elements {
         }
     }
 
+    /// Removes slot `idx` (replacing it with [`RawValue::HOLE`]) and returns its value if non-hole.
+    /// Caller must ensure `!self.is_cow()`.
+    #[inline]
+    pub(crate) fn take_slot(self, idx: u32) -> Option<JsValue> {
+        debug_assert!(!self.is_cow());
+        // SAFETY: `self.0` is a live, non-forwarded `ElementsCell` while no GC runs.
+        let slots = unsafe { elements_slice(self.0) };
+        let slot = slots.get(idx as usize)?;
+        if slot.is_hole() {
+            return None;
+        }
+        let prev = slot.replace(TracedValue::hole());
+        let val = prev.to_js_value();
+        drop(prev);
+        Some(val)
+    }
+
     /// Truncates `[new_len..capacity)` to [`RawValue::HOLE`], releasing any tail RC leaves.
     /// Caller must ensure `!self.is_cow()`.
     pub(crate) fn truncate(self, new_len: u32) {

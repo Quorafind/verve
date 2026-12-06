@@ -1,10 +1,11 @@
 //! Lowering of MIR guards, field/element memory operations, write barriers, and inline allocation.
 
 use boa_jit_abi::{
-    ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAG_DETACHED, ARRAY_BUFFER_FLAGS_OFFSET,
-    ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET, HEAP_SHAPE_BIT, HOLE_BITS, InstanceType,
-    NULL_BITS, OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG,
-    ObjectFlags, RuntimeFn, SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, TAG_MASK,
+    ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAG_DETACHED, ARRAY_BUFFER_FLAG_RESIZABLE,
+    ARRAY_BUFFER_FLAGS_OFFSET, ARRAY_FLAGS_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET,
+    HEAP_SHAPE_BIT, HOLE_BITS, InstanceType, NULL_BITS, OBJECT_ELEMENTS_OFFSET,
+    OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags, RuntimeFn,
+    SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, TAG_MASK,
     TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET,
     TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET, UNDEFINED_BITS, jit_context_offsets,
 };
@@ -21,6 +22,8 @@ use super::{LowerError, Lowerer, OptVal, ValRes, jcx_offset, repr_to_clif};
 
 /// Byte offset of `ObjectHeader::slots` (`Member<SlotArray>`) in an object cell.
 const OBJECT_SLOTS_OFFSET: i32 = 8;
+/// Byte offset of `ShapeCell::prototype` (`Cell<RawValue>`) verified in `shape/v2.rs`.
+const SHAPE_PROTOTYPE_OFFSET: i32 = 16;
 /// Byte offset of `ElementsCell` data payload (`ELEMENTS_DATA_OFFSET`).
 const ELEMENTS_DATA_I32: i32 = 16;
 const _: () = assert!(ELEMENTS_DATA_OFFSET == 16);
@@ -71,13 +74,144 @@ impl Lowerer<'_, '_> {
     }
 
     /// Checks that `val` is not an external refcounted leaf (`String`/`Symbol`/`BigInt` = `0x7FFD..=0x7FFF`).
-    pub(super) fn lower_guard_not_rc(&mut self, val: ValueId, fs: FsId) -> OptVal {
+    pub(super) fn lower_test_not_rc(&mut self, val: ValueId) -> ValRes {
         let v = self.clif_val(val)?;
         let top16 = self.b.ins().ushr_imm_s(v, 48);
         let diff = self.b.ins().iadd_imm_s(top16, -0x7FFD);
-        let ok = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, diff, 2);
+        Ok(self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, diff, 2))
+    }
+
+    /// Checks that `val` is not an external refcounted leaf (`String`/`Symbol`/`BigInt` = `0x7FFD..=0x7FFF`).
+    pub(super) fn lower_guard_not_rc(&mut self, val: ValueId, fs: FsId) -> OptVal {
+        let ok = self.lower_test_not_rc(val)?;
         self.emit_guard_check(ok, fs, DeoptReason::TypeMismatch)?;
         Ok(None)
+    }
+
+    pub(super) fn lower_test_dense_array(&mut self, obj: ValueId, proto_ref: HeapRef) -> ValRes {
+        let v = self.clif_val(obj)?;
+        let expected_proto = self.load_heap_ref(proto_ref)?;
+        let (chk_shape, false_bb, done_bb) = (
+            self.b.create_block(),
+            self.cold_block(),
+            self.b.create_block(),
+        );
+        self.b.append_block_param(done_bb, I8);
+        let is_obj = self.is_object_tag(v);
+        self.b.ins().brif(is_obj, chk_shape, &[], false_bb, &[]);
+
+        self.b.switch_to_block(chk_shape);
+        let ptr = self.untag_pointer(v);
+        let raw_hdr = self.load_t(I64, ptr, 0);
+        let shape = self.b.ins().band_imm_s(raw_hdr, -8);
+        let itype = self.load_t(I8, shape, jcx_offset(SHAPE_INSTANCE_TYPE_OFFSET));
+        let is_arr =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, itype, i64::from(InstanceType::Array as u8));
+        let ekind = self.load_t(I8, shape, jcx_offset(SHAPE_ELEMENTS_KIND_OFFSET));
+        let ekind32 = self.b.ins().uextend(I32, ekind);
+        let shifted = self.b.ins().iadd_imm_s(ekind32, -1);
+        let is_dense = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, shifted, 5);
+        let proto = self.load_t(I64, shape, SHAPE_PROTOTYPE_OFFSET);
+        let proto_ok = self.b.ins().icmp(IntCC::Equal, proto, expected_proto);
+        let ok1 = self.b.ins().band(is_arr, is_dense);
+        let ok = self.b.ins().band(ok1, proto_ok);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(ok)]);
+
+        self.b.switch_to_block(false_bb);
+        let z = self.b.ins().iconst(I8, 0);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(z)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
+    }
+
+    pub(super) fn lower_test_dense_store(
+        &mut self,
+        obj: ValueId,
+        elems: ValueId,
+        val: ValueId,
+    ) -> ValRes {
+        let (ov, ev, vv) = (
+            self.clif_val(obj)?,
+            self.clif_val(elems)?,
+            self.clif_val(val)?,
+        );
+        let (chk_kind, non_tagged, chk_num, chk_i32, false_bb, done_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.cold_block(),
+            self.b.create_block(),
+        );
+        self.b.append_block_param(done_bb, I8);
+        let (optr, eptr) = (self.untag_pointer(ov), self.untag_pointer(ev));
+        let oflags = self.load_t(I32, optr, jcx_offset(OBJECT_FLAGS_OFFSET));
+        let aflags = self.load_t(I32, optr, jcx_offset(ARRAY_FLAGS_OFFSET));
+        let eflags = self.load_t(I32, eptr, jcx_offset(ELEMENTS_FLAGS_OFFSET));
+        let bad_o = self.b.ins().band_imm_s(oflags, FORBIDDEN_STORE_FLAGS);
+        let bad_e = self.b.ins().band_imm_s(eflags, 1);
+        let bad_any = self.b.ins().bor(bad_o, bad_e);
+        let flags_ok = self.b.ins().icmp_imm_s(IntCC::Equal, bad_any, 0);
+        let len_writable = self.b.ins().band_imm_s(aflags, 1);
+        let len_ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, len_writable, 0);
+        let top16 = self.b.ins().ushr_imm_s(vv, 48);
+        let rc_diff = self.b.ins().iadd_imm_s(top16, -0x7FFD);
+        let not_rc = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, rc_diff, 2);
+        let pre1 = self.b.ins().band(flags_ok, len_ok);
+        let pre_ok = self.b.ins().band(pre1, not_rc);
+        self.b.ins().brif(pre_ok, chk_kind, &[], false_bb, &[]);
+
+        self.b.switch_to_block(chk_kind);
+        let raw_hdr = self.load_t(I64, optr, 0);
+        let shape = self.b.ins().band_imm_s(raw_hdr, -8);
+        let ek_raw = self.load_t(I8, shape, jcx_offset(SHAPE_ELEMENTS_KIND_OFFSET));
+        let ek = self.b.ins().uextend(I32, ek_raw);
+        let k = self.b.ins().iadd_imm_s(ek, -1);
+        let is_tagged = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, k, 4);
+        let is_double = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, k, 2);
+        let true_bb = self.b.create_block();
+        self.b.ins().brif(is_tagged, true_bb, &[], non_tagged, &[]);
+
+        self.b.switch_to_block(true_bb);
+        let one = self.b.ins().iconst(I8, 1);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(one)]);
+
+        self.b.switch_to_block(non_tagged);
+        self.b.ins().brif(is_double, chk_num, &[], chk_i32, &[]);
+
+        self.b.switch_to_block(chk_num);
+        let ndiff = self.b.ins().iadd_imm_s(top16, -0x7FFA);
+        let is_num = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, ndiff, 5);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(is_num)]);
+
+        self.b.switch_to_block(chk_i32);
+        let is_i32 = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FF9);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(is_i32)]);
+
+        self.b.switch_to_block(false_bb);
+        let zero = self.b.ins().iconst(I8, 0);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(zero)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
     }
 
     pub(super) fn lower_guard_dense_array(&mut self, obj: ValueId, fs: FsId) -> OptVal {
@@ -98,11 +232,10 @@ impl Lowerer<'_, '_> {
                 .icmp_imm_s(IntCC::Equal, itype, i64::from(InstanceType::Array as u8));
         let ekind = self.load_t(I8, shape, jcx_offset(SHAPE_ELEMENTS_KIND_OFFSET));
         let ekind32 = self.b.ins().uextend(I32, ekind);
-        let shifted = self.b.ins().iadd_imm_s(ekind32, -1);
         let is_dense = self
             .b
             .ins()
-            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, shifted, 5);
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, ekind32, 6);
         let ok = self.b.ins().band(is_arr, is_dense);
         self.b.ins().brif(ok, cont_bb, &[], deopt_bb, &[]);
         self.b.switch_to_block(cont_bb);
@@ -222,11 +355,11 @@ impl Lowerer<'_, '_> {
         self.b.switch_to_block(chk_buf);
         let buf_ptr = self.untag_pointer(buf_raw);
         let ab_flags = self.load_t(I32, buf_ptr, jcx_offset(ARRAY_BUFFER_FLAGS_OFFSET));
-        let detached = self
-            .b
-            .ins()
-            .band_imm_s(ab_flags, i64::from(ARRAY_BUFFER_FLAG_DETACHED));
-        let live_buf = self.b.ins().icmp_imm_s(IntCC::Equal, detached, 0);
+        let bad_buf = self.b.ins().band_imm_s(
+            ab_flags,
+            i64::from(ARRAY_BUFFER_FLAG_DETACHED | ARRAY_BUFFER_FLAG_RESIZABLE),
+        );
+        let live_buf = self.b.ins().icmp_imm_s(IntCC::Equal, bad_buf, 0);
         self.b.ins().brif(live_buf, cont_bb, &[], deopt_bb, &[]);
 
         self.b.switch_to_block(cont_bb);

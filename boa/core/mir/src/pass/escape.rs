@@ -87,6 +87,10 @@ impl AllocCand {
             && o == self.obj
         {
             SraOp::TestShape(s == self.shape)
+        } else if let Op::TestNotRc(o) = *op
+            && o == self.obj
+        {
+            SraOp::TestShape(true)
         } else {
             SraOp::Escaping
         }

@@ -21,7 +21,7 @@ use super::code::OptCode;
 use super::emit_mem::{ARGS_BUF_LEN, ENV_PARAM_IDX};
 use super::graph::MAX_T2_ARGS;
 use super::runtime::{
-    MAX_DEOPT_SLOTS, T2EntryFn, T2ExecCtx, build_runtime_table, dependencies_intact,
+    MAX_DEOPT_SLOTS, T2EntryFn, T2ExecCtx, T2Trampolines, build_runtime_table, dependencies_intact,
 };
 
 #[derive(Clone, Copy)]
@@ -150,7 +150,7 @@ impl DirectT2Callback {
         Self {
             callback,
             target: None,
-            table: build_runtime_table(ptr::null(), ptr::null(), ptr::null()),
+            table: build_runtime_table(T2Trampolines::null()),
             deopt_buf: [0u64; MAX_DEOPT_SLOTS],
             args_buf: [RawValue::UNDEFINED.to_bits(); ARGS_BUF_LEN],
             deopt_retries: 0,
@@ -217,7 +217,7 @@ impl DirectT2Callback {
             safepoint_caller_sp: 0,
             last_deopt_id: u32::MAX,
             rc_pin_spill: false,
-            rc_pin_pool: Vec::new(),
+            rc_pin_base: 0,
         };
         Some(DirectT2Batch {
             entry_ptr: target.entry_ptr,
@@ -436,7 +436,7 @@ fn invoke_direct(
         safepoint_caller_sp: 0,
         last_deopt_id: u32::MAX,
         rc_pin_spill: false,
-        rc_pin_pool: Vec::new(),
+        rc_pin_base: 0,
     };
 
     let mut out_ret = RawValue::UNDEFINED.to_bits();

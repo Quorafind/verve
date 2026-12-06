@@ -9,17 +9,25 @@ use crate::{
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
-    heap::{HeapObj, HeapVal},
+    heap::{HeapObj, HeapVal, TracedValue},
     js_string,
     native_function::{
         CoroutineBranch, CoroutineState, NativeFunctionObject, NativeFunctionPointer,
     },
-    object::JsObject,
+    object::{
+        JsObject,
+        cell::{cell_array_length, cell_header, cell_shape_ptr},
+        elements::Elements,
+        protectors::ProtectorKind,
+        shape::v2::ShapeCell,
+    },
+    property::PropertyNameKind,
     realm::Realm,
     symbol::JsSymbol,
     vm::CompletionRecord,
 };
 use boa_heap::Trace;
+use boa_jit_abi::ElementsKind;
 
 mod async_from_sync_iterator;
 mod entry_destructuring;
@@ -96,6 +104,9 @@ pub struct IteratorPrototypes {
 
     /// The `%WrapForValidIteratorPrototype%` prototype object.
     wrap_for_valid_iterator: HeapObj,
+
+    /// The original `%ArrayIteratorPrototype%.next` function, saved for lazy materialization.
+    array_next: TracedValue,
 }
 
 impl IteratorPrototypes {
@@ -114,7 +125,20 @@ impl IteratorPrototypes {
             segment: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
             iterator_helper: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
             wrap_for_valid_iterator: HeapObj::from_js_object(JsObject::with_null_proto_in(heap)),
+            array_next: TracedValue::undefined(),
         }
+    }
+
+    /// Saves the original `%ArrayIteratorPrototype%.next` function during realm init.
+    pub(crate) fn set_array_next(&self, next: JsValue) {
+        drop(self.array_next.replace(TracedValue::from_js_value(next)));
+    }
+
+    /// Returns the original `%ArrayIteratorPrototype%.next` function.
+    #[inline]
+    #[must_use]
+    pub(crate) fn array_next(&self) -> JsValue {
+        self.array_next.to_js_value()
     }
     /// Returns the `ArrayIteratorPrototype` object.
     #[inline]
@@ -640,13 +664,102 @@ pub(crate) struct StoredIteratorRecord {
     last_result: StoredLastResult,
     #[boa_heap(ignore)]
     stepper: Option<Stepper>,
+    /// When `Some(idx)`, this record iterates a plain `Array` stored directly in `iterator`
+    /// without allocating an `ArrayIterator` object unless materialized.
+    #[boa_heap(ignore)]
+    inline_array_index: Option<u64>,
 }
 
 impl StoredIteratorRecord {
+    /// Creates an allocation-free inline iterator record if `value` is a plain `Array` of the
+    /// current realm with intact `ArrayIterator` protector and no own named/symbol properties.
+    #[inline]
+    pub(crate) fn try_new_inline_array(value: &JsValue, context: &Context) -> Option<Self> {
+        if !context.protectors().is_intact(ProtectorKind::ArrayIterator) {
+            return None;
+        }
+        let obj = value.as_object()?;
+        if !obj.is_array() {
+            return None;
+        }
+        let expected_proto = context.intrinsics().constructors().array().prototype();
+        let ptr = obj.cell_ptr();
+        // SAFETY: `ptr` is a live `ArrayObjectCell` and no GC runs during this check.
+        let shape = unsafe { ShapeCell::from_cell(cell_shape_ptr(ptr)) };
+        if shape.prototype_ptr() != Some(expected_proto.cell_ptr()) || shape.property_count() != 0 {
+            return None;
+        }
+        Some(Self {
+            iterator: HeapObj::from_js_object(obj),
+            next_method: HeapVal::from_js_value(JsValue::undefined()),
+            done: false,
+            last_result: StoredLastResult::Value(HeapVal::from_js_value(JsValue::undefined())),
+            stepper: None,
+            inline_array_index: Some(0),
+        })
+    }
+
+    /// Returns `true` if this record uses the allocation-free inline array iteration fast path.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_inline_array(&self) -> bool {
+        self.inline_array_index.is_some()
+    }
+
+    /// Advances an inline array iterator in place on the dense/empty fast path.
+    ///
+    /// Returns `None` if the step completed (including exhaustion), or `Some((array, index))`
+    /// if the caller must perform `array.get(index, context)` outside the frame borrow.
+    #[inline]
+    pub(crate) fn try_advance_inline_array_fast(
+        &mut self,
+        expected_proto_ptr: boa_heap::CellPtr,
+        no_elements_intact: bool,
+    ) -> Option<(JsObject, u64)> {
+        let Some(idx) = self.inline_array_index else {
+            unreachable!("try_advance_inline_array_fast called on non-inline iterator");
+        };
+        if self.done {
+            self.last_result =
+                StoredLastResult::Value(HeapVal::from_js_value(JsValue::undefined()));
+            return None;
+        }
+        let ptr = self.iterator.cell_ptr();
+        let len = u64::from(cell_array_length(ptr));
+        if idx >= len {
+            self.done = true;
+            self.last_result =
+                StoredLastResult::Value(HeapVal::from_js_value(JsValue::undefined()));
+            return None;
+        }
+        self.inline_array_index = Some(idx + 1);
+        // SAFETY: `ptr` is a live `ArrayObjectCell` and no GC runs during this read.
+        let shape = unsafe { ShapeCell::from_cell(cell_shape_ptr(ptr)) };
+        if shape.elements_kind != ElementsKind::Dictionary {
+            if let Some(elems) = Elements::from_raw_value(cell_header(ptr).elements_raw())
+                && idx < u64::from(elems.capacity())
+                && let Some(val) = elems.get_js_value(idx as u32)
+            {
+                self.last_result = StoredLastResult::Value(HeapVal::from_js_value(val));
+                return None;
+            }
+            if no_elements_intact && shape.prototype_ptr() == Some(expected_proto_ptr) {
+                self.last_result =
+                    StoredLastResult::Value(HeapVal::from_js_value(JsValue::undefined()));
+                return None;
+            }
+        }
+        Some((self.iterator.to_js_object(), idx))
+    }
+
     /// Upgrades this in-heap record into a stack-safe rooted [`IteratorRecord`].
     #[inline]
     #[must_use]
     pub(crate) fn to_rooted(&self) -> IteratorRecord {
+        debug_assert!(
+            self.inline_array_index.is_none(),
+            "inline array record must be materialized with Context"
+        );
         IteratorRecord {
             iterator: self.iterator.to_js_object(),
             next_method: self.next_method.to_js_value(),
@@ -660,6 +773,10 @@ impl StoredIteratorRecord {
     #[inline]
     #[must_use]
     pub(crate) fn into_rooted(self) -> IteratorRecord {
+        debug_assert!(
+            self.inline_array_index.is_none(),
+            "inline array record must be materialized with Context"
+        );
         IteratorRecord {
             iterator: self.iterator.into_js_object(),
             next_method: self.next_method.into_js_value(),
@@ -667,6 +784,34 @@ impl StoredIteratorRecord {
             last_result: self.last_result.into_rooted(),
             stepper: self.stepper,
         }
+    }
+
+    /// Consumes this in-heap record into a rooted [`IteratorRecord`], lazily materializing an
+    /// `ArrayIterator` if this record used the inline array fast path.
+    #[inline]
+    pub(crate) fn into_rooted_with_context(self, context: &mut Context) -> IteratorRecord {
+        if let Some(idx) = self.inline_array_index {
+            let iter_obj = ArrayIterator::create_array_iterator_at(
+                self.iterator.into_js_object(),
+                PropertyNameKind::Value,
+                idx,
+                self.done,
+                context,
+            );
+            let next_method = context
+                .intrinsics()
+                .objects()
+                .iterator_prototypes()
+                .array_next();
+            return IteratorRecord {
+                iterator: iter_obj,
+                next_method,
+                done: self.done,
+                last_result: self.last_result.into_rooted(),
+                stepper: Some(Stepper::Array),
+            };
+        }
+        self.into_rooted()
     }
 
     /// Returns a rooted handle to `[[Iterator]]`.
@@ -779,6 +924,7 @@ impl IteratorRecord {
             done: self.done,
             last_result: self.last_result.to_stored(),
             stepper: self.stepper,
+            inline_array_index: None,
         }
     }
 
@@ -792,6 +938,7 @@ impl IteratorRecord {
             done: self.done,
             last_result: self.last_result.into_stored(),
             stepper: self.stepper,
+            inline_array_index: None,
         }
     }
 

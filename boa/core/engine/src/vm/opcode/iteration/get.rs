@@ -1,6 +1,6 @@
 use crate::{
     Context, JsResult,
-    builtins::iterable::IteratorHint,
+    builtins::iterable::{IteratorHint, StoredIteratorRecord},
     vm::opcode::{Operation, RegisterOperand},
 };
 
@@ -14,7 +14,11 @@ pub(crate) struct GetIterator;
 impl GetIterator {
     #[inline(always)]
     pub(crate) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
-        let value = context.vm.get_register(value.into()).clone();
+        let value = context.vm.get_register(value.into());
+        if let Some(inline_record) = StoredIteratorRecord::try_new_inline_array(&value, context) {
+            context.vm.frame_mut().iterators.push(inline_record);
+            return Ok(());
+        }
         let iterator = value.get_iterator(IteratorHint::Sync, context)?;
         context
             .vm
