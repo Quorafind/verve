@@ -220,6 +220,11 @@ impl DescriptorArrayData {
     pub(crate) fn snapshot_prefix(&self, count: u32) -> Vec<DescriptorEntry> {
         self.entries.borrow()[..count as usize].to_vec()
     }
+
+    #[inline]
+    pub(crate) fn borrow_entries(&self, count: u32) -> core::cell::Ref<'_, [DescriptorEntry]> {
+        core::cell::Ref::map(self.entries.borrow(), |v| &v[..count as usize])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

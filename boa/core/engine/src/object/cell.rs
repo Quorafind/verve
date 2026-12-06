@@ -533,7 +533,7 @@ pub(crate) fn cell_shape_ptr(cell: CellPtr) -> CellPtr {
 }
 
 #[inline]
-fn cell_shape<'a>(cell: CellPtr) -> &'a ShapeCell {
+pub(crate) fn cell_shape<'a>(cell: CellPtr) -> &'a ShapeCell {
     // SAFETY: `cell_shape_ptr` is a live `ShapeCell` on the mutator thread.
     unsafe { ShapeCell::from_cell(cell_shape_ptr(cell)) }
 }

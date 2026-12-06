@@ -996,3 +996,37 @@ fn f64_to_exponential_with_precision(n: f64, prec: usize) -> JsString {
     }
     js_string!(res)
 }
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+/// Formats an `i32` in base 10 directly into a 12-byte stack buffer with zero heap allocation.
+#[inline]
+pub(crate) fn format_i32_bytes(n: i32, buf: &mut [u8; 12]) -> &[u8] {
+    let mut v = n.unsigned_abs();
+    let mut pos = buf.len();
+    while v >= 100 {
+        let rem = ((v % 100) as usize) * 2;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (v as u8);
+    }
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
