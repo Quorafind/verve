@@ -107,7 +107,7 @@ impl Cors {
         if self.tainting != Tainting::Cors {
             return None;
         }
-        let simple = is_simple_method(method);
+        let simple = is_simple_method(method) && !self.forced;
         let names = unsafe_header_names(headers);
         if simple && names.is_empty() {
             return None;

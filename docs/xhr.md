@@ -1,0 +1,162 @@
+# XMLHttpRequest to the standard
+
+Status: 2026-12-06. Step 1 done; the steps below are in order of work. Follows `docs/cors.md` and
+`docs/cookies.md`.
+
+## Where we are
+
+A page's `XMLHttpRequest` (`crates/verve-dom/src/bind/xhr.rs`, 430 lines) is a thin wrapper
+around the page's `fetch` (the twin that `bind/fetch.rs` keeps for it, `Load::dom_xhr_fetch`).
+It keeps its state as properties of a hidden object, and it has these gaps:
+
+- `open()` checks nothing. A bogus or forbidden method passes, `xUnIcOrN` is upper-cased, a bad
+  URL is kept as text. A second `open()` fires `readystatechange` again. An ongoing request is
+  not stopped, so its late answer lands on the next one (`xhr/responseurl-after-abort`).
+- `setRequestHeader()` checks neither the state nor the name and value. It keeps repeated names
+  as separate pairs.
+- `open(…, false)` is sent as an asynchronous request: `send()` returns at once with
+  `readyState` 1.
+- The body is read whole before anything is said. There is one `readystatechange` for
+  `LOADING` and one `progress`, both at the end. `progress`, `load` and `loadend` carry no
+  `loaded`/`total`. `upload` hears nothing, and `timeout` is ignored.
+- `abort()` fires its events in any state, never stops the fetch, and leaves `readyState` 0
+  where the standard says 4 (then 0 only for a finished request).
+- The body is passed to `fetch` as given. A `Document` is not serialized, and the
+  `Content-Type` charset rules are not applied.
+- `responseText` is decoded as UTF-8 whatever the charset. `responseXML` parses any text as
+  HTML. `overrideMimeType()` does nothing. Reading `responseText` with another `responseType`
+  does not throw.
+- `getAllResponseHeaders()` is in `fetch`'s order and case, not sorted and lower-cased.
+  `status`/`statusText` of a failed request are not reset.
+
+In the web-platform-tests (`wpt-results/cors-base-e2accab`) `xhr/` passes 572 of 1261
+subtests:
+
+- 339 of the 689 failures are in the 120 files that use a synchronous request.
+- The 108 `.any.worker.html` files run nothing: a page's `Worker` takes only `blob:` and
+  `data:` scripts.
+
+## What changes
+
+`XMLHttpRequest` becomes a module (`bind/xhr/`): the state machine, the request, the response,
+and the synchronous wait. Its state is a Rust struct on the object (`JsData`), not hidden
+properties: the state, the send/upload-complete/upload-listener/timed-out/synchronous flags,
+the method, URL, author headers, the response, received bytes, and the fetch generation.
+
+It still asks through the page's `fetch` twin. That keeps every policy a page's request has
+today: the loader's claims and forwarded schemes, CORS and `corsEnabled`, the cookie jar, the
+host's `webRequest`, and the guards on forbidden headers. It takes the `Response` apart for
+what the standard's own fetch would hand an `XMLHttpRequest`:
+
+- status, status text, URL and headers, already filtered for a CORS response;
+- the body, read chunk by chunk through its reader;
+- an `AbortController` to stop the fetch on `abort()`, on a new `open()`, and on timeout.
+
+What a page sees follows the XMLHttpRequest Living Standard and Chromium's messages. Electron's
+renderer is Chromium, so an Electron page sees the same; where the two might differ (a custom
+scheme, a sync request answered by `protocol.handle`), Electron 39.8.10 is probed first.
+
+## Where step 1 left it
+
+`bind/xhr/` holds the request: `mod.rs` (state, attributes, `open()`, `setRequestHeader()`,
+`overrideMimeType()`), `send.rs` (`send()`, `abort()`, the fetch's callbacks, timeout, the
+request error steps), `response.rs` (headers, decoding, the typed response) and `mime.rs` (the
+MIME Sniffing standard's parser, Fetch's "extract a MIME type"). It asks through
+`bind::fetch::xhr_fetch`, which replaced the `fetch` twin (`Load::dom_xhr_fetch` is gone).
+
+Where Chromium and the standard differ, Chromium is followed, as the tests are:
+
+- `readystatechange` fires for each chunk while loading; `progress` at most every 50 ms.
+- The end fires the `progress` that was held back, never the same `loaded` twice.
+- A listener that opens or aborts the request in `readystatechange` (`DONE`) takes `load`
+  and `loadend` away.
+- An `upload` listener forces a preflight only for a request with a body.
+
+The kernel gained a few things:
+
+- `PageClient::preflight`, `as_page_with` and `Cors::forced` (the use-CORS-preflight flag).
+- `verve::xhr_body` (a body's bytes and type as `fetch` extracts them).
+- `verve::forbidden_request_header`.
+- `fetch` sends its method in the case `Request` left it: Node's `http` upper-cases every
+  method, `fetch` passes `__exactMethod`.
+
+`responseXML` of an XML type is checked with `roxmltree` first: what it refuses as not
+well-formed is `null`; what it accepts is built by `DOMParser`'s parser.
+
+An error a listener throws reaches the console but not `window.onerror`: that is so for every
+event a DOM fires from Rust, not only XHR's (`xhr/thrown-error-in-events`).
+
+## Order of work
+
+1. **The asynchronous request, to the standard.**
+   - `open()`: the method is a token (else `SyntaxError`); `CONNECT`/`TRACE`/`TRACK` throw
+     `SecurityError`; only the standard's six methods are upper-cased. The URL parses against
+     the document's base (else `SyntaxError`). A synchronous request in a window takes no
+     `timeout` and no `responseType` (`InvalidAccessError`). The fetch under way is stopped.
+     `readystatechange` fires only when the state was not `OPENED`.
+   - `setRequestHeader()`: the state and the send flag; the name a token and the value a
+     header value once trimmed (else `SyntaxError`); forbidden names dropped quietly; a
+     repeated name joined with `, `.
+   - `timeout`, `responseType`, `withCredentials` and `overrideMimeType()` with their state
+     checks.
+   - `send(body)`: no body for `GET`/`HEAD`. A `Document` is serialized. A string, a
+     `Document`, `Blob`, `BufferSource`, `FormData` or `URLSearchParams` gets the standard's
+     `Content-Type`, and an author's `charset` is rewritten to `UTF-8` for a string or
+     `Document` body.
+   - The events: `loadstart`; on `upload` (only once a listener is there) `loadstart`, then
+     `progress`/`load`/`loadend` when the request body is sent; `readystatechange` for
+     `HEADERS_RECEIVED`; `LOADING` and `progress` per chunk at most every 50 ms; at the end
+     `progress`, `readystatechange`, `load`, `loadend`. Every `ProgressEvent` carries
+     `loaded`, `total` and `lengthComputable`. `error`, `abort` and `timeout` take the
+     standard's request error steps.
+   - The response: `status`/`statusText`/`responseURL` of a network error are 0 and empty.
+     `responseText` is decoded by the override MIME type's or the response's charset, with
+     a BOM first and UTF-8 last. `response` is the type asked for: `json` parsed from UTF-8,
+     else `null`; `blob` with the final MIME type; `document` only for HTML and XML types,
+     through `DOMParser`. Reading `responseText` or `responseXML` under another type throws
+     `InvalidStateError`.
+   - `getAllResponseHeaders()` lower-cased, sorted, and combined; `getResponseHeader()`
+     combined with `, `.
+
+2. **Synchronous requests.** The runtime gets a nested pump for one piece of work
+   (`verve::network`): it delivers only what is started inside it.
+   - It takes the sockets, lookups and host tickets made after it began; everything else
+     waits, in its order, for the next ordinary beat.
+   - It runs only the microtasks queued inside it. The page's own are set aside and put back
+     first.
+   - It runs no timers and no other task. It sleeps on the reactor and the host's queue
+     between beats.
+   - `send()` of a synchronous request waits in it for the fetch to end. It fires only
+     `readystatechange` (`DONE`), `load` and `loadend` (no `progress`), and throws
+     `NetworkError` for a failure.
+   - Checked against Electron 39.8.10 for a scheme `protocol.handle` answers: the main
+     process answers on its own thread, so the wait ends.
+
+3. **The fetch gaps the tests show through XHR.**
+   - A `data:` response carries only `Content-Type`.
+   - A `blob:` request honours `Range` (206, `Content-Range`).
+   - A response whose header value holds a NUL or a bare CR/LF is a network error.
+   - `open()`'s user and password go with the request as the standard's URL credentials:
+     Chromium's behaviour is probed first.
+   - Request header names go on the wire in the case they were given, and the browser's own
+     in Chromium's (`User-Agent`, `Content-Length`, `Cookie`). The `User-Agent` is the page's
+     `navigator.userAgent`. The kernel lower-cases them all today, and sends `Verve`.
+   - Response header values are byte strings (each byte a code point), as Chromium reads
+     them; the kernel decodes them as UTF-8.
+   - A response whose lines end in a bare LF, or whose head ends with the connection, is
+     read (the `.asis` resources of `xhr/`).
+   - A kept-alive connection that answered a chunked response serves the next request; the
+     second request on it fails today, for `fetch` as for XHR
+     (`xhr/split-byte-order-mark`).
+
+Each step is measured on the `cors` and `loads` sets against the latest baseline, and kept only
+if nothing is lost.
+
+## Left out
+
+- `XMLHttpRequest` in workers: a page's `Worker` cannot load an `http(s)` script yet, which
+  is a separate gap.
+- Real XML documents for `responseXML`: `DOMParser` builds an XML type's document with the
+  HTML parser; that is the DOM's to fix, and the XHR side only passes the type.
+- Upload progress finer than the whole body: the request body goes in one write, so `upload`
+  hears one `progress` at its end.

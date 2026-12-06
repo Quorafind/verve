@@ -444,9 +444,6 @@ pub(crate) struct Load {
     /// The document's own `fetch` (which asks the loader for the addresses it answers), as it was
     /// installed: what `XMLHttpRequest` asks through, whatever the page does to `window.fetch`.
     pub dom_fetch: Option<boa_engine::JsValue>,
-    /// [`Load::dom_fetch`] for `XMLHttpRequest`, which unlike `fetch()` may use every scheme the
-    /// loader forwards.
-    pub dom_xhr_fetch: Option<boa_engine::JsValue>,
     pub module_scripts_started: usize,
     pub phase: Phase,
     painted: bool,

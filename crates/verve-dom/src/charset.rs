@@ -150,6 +150,12 @@ fn at_charset(bytes: &[u8]) -> Option<&'static Encoding> {
     })
 }
 
+/// The encoding a `<meta>` in the first 1024 bytes of an HTML document names (HTML's
+/// prescan), if any.
+pub(crate) fn prescan_bytes(bytes: &[u8]) -> Option<&'static Encoding> {
+    prescan::prescan(&bytes[..bytes.len().min(1024)])
+}
+
 /// The encoding a label names, as an element's `charset` or a form's `accept-charset` gives it.
 pub(crate) fn labelled(label: &str) -> Option<&'static Encoding> {
     Encoding::for_label(label.as_bytes())

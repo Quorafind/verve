@@ -7440,6 +7440,7 @@ dependencies = [
  "flate2",
  "fontdb",
  "image",
+ "roxmltree 0.21.2",
  "rustybuzz",
  "serde_json",
  "skrifa 0.36.0",
