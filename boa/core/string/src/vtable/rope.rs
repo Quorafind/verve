@@ -228,6 +228,135 @@ impl RopeString {
         Some(Self::with_state(state, len, latin1))
     }
 
+    /// Creates a buffered `RopeString` directly from `left` + short `rhs` bytes/units without
+    /// creating an intermediate `Unflattened` node.
+    pub(crate) fn new_appended(left: JsString, rhs: JsStr<'_>, len: usize) -> JsString {
+        if let Some(appended) = rhs.as_latin1()
+            && is_latin1(&left)
+        {
+            let mut bytes = Vec::with_capacity(BUFFER_START_CAPACITY.max(appended.len()));
+            bytes.extend_from_slice(appended);
+            return Self::with_state(
+                RopeState::Appended {
+                    left,
+                    buffer: Rc::new(RefCell::new(bytes)),
+                },
+                len,
+                true,
+            );
+        }
+        let mut units = Vec::with_capacity(BUFFER_START_CAPACITY.max(rhs.len()));
+        push_units(&mut units, rhs);
+        Self::with_state(
+            RopeState::AppendedWide {
+                left,
+                buffer: Rc::new(RefCell::new(units)),
+            },
+            len,
+            false,
+        )
+    }
+
+    /// Appends `rhs` onto a uniquely-owned `RopeString` (`refcount == 1`) in place, updating
+    /// `vtable.len` without allocating a new `RopeString` node or cloning `left`/`buffer`.
+    ///
+    /// Returns `Ok(mutated_lhs)` on hit (preserving the exact pointer identity), or `Err(lhs)`
+    /// untouched when `lhs` is shared, not a `Rope`, or cannot be extended in place.
+    pub(crate) fn try_append_str_in_place(
+        lhs: JsString,
+        rhs: JsStr<'_>,
+        new_len: usize,
+    ) -> Result<JsString, JsString> {
+        if rhs.len() > MAX_BUFFERED_LEN * 4
+            || lhs.kind() != JsStringKind::Rope
+            || lhs.refcount() != Some(1)
+        {
+            return Err(lhs);
+        }
+        let raw_ptr = lhs.into_raw();
+        // SAFETY: `lhs` is uniquely owned (`refcount == 1`) and `kind == Rope`; no other handle or
+        // borrow can observe `rope` while we hold `raw_ptr` exclusively.
+        let rope: &mut RopeString = unsafe { &mut *raw_ptr.as_ptr().cast::<RopeString>() };
+        let state = rope.state.get_mut();
+        let old_len = rope.vtable.len;
+        let updated = match state {
+            RopeState::Appended { left, buffer } if Rc::strong_count(buffer) == 1 => {
+                let tail = old_len - left.len();
+                if let Some(appended) = rhs.as_latin1() {
+                    let mut bytes = buffer.borrow_mut();
+                    if bytes.len() == tail {
+                        bytes.extend_from_slice(appended);
+                        true
+                    } else {
+                        false
+                    }
+                } else if tail <= MAX_WIDEN_LEN {
+                    let bytes = buffer.borrow();
+                    let mut units =
+                        Vec::with_capacity(BUFFER_START_CAPACITY.max(tail * 2 + rhs.len()));
+                    units.extend(bytes[..tail].iter().map(|&b| u16::from(b)));
+                    drop(bytes);
+                    push_units(&mut units, rhs);
+                    let prev_left = left.clone();
+                    *state = RopeState::AppendedWide {
+                        left: prev_left,
+                        buffer: Rc::new(RefCell::new(units)),
+                    };
+                    rope.latin1 = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            RopeState::AppendedWide { left, buffer } if Rc::strong_count(buffer) == 1 => {
+                let tail = old_len - left.len();
+                let mut units = buffer.borrow_mut();
+                if units.len() == tail {
+                    push_units(&mut units, rhs);
+                    true
+                } else {
+                    false
+                }
+            }
+            RopeState::Unflattened { left, right } if right.len() <= MAX_BUFFERED_LEN => {
+                let right_str = right.as_str();
+                let prev_left = left.clone();
+                if rope.latin1
+                    && let (Some(r), Some(appended)) = (right_str.as_latin1(), rhs.as_latin1())
+                {
+                    let mut bytes =
+                        Vec::with_capacity(BUFFER_START_CAPACITY.max(r.len() + appended.len()));
+                    bytes.extend_from_slice(r);
+                    bytes.extend_from_slice(appended);
+                    *state = RopeState::Appended {
+                        left: prev_left,
+                        buffer: Rc::new(RefCell::new(bytes)),
+                    };
+                } else {
+                    let mut units =
+                        Vec::with_capacity(BUFFER_START_CAPACITY.max(right_str.len() + rhs.len()));
+                    push_units(&mut units, right_str);
+                    push_units(&mut units, rhs);
+                    *state = RopeState::AppendedWide {
+                        left: prev_left,
+                        buffer: Rc::new(RefCell::new(units)),
+                    };
+                    rope.latin1 = false;
+                }
+                true
+            }
+            _ => false,
+        };
+        if updated {
+            rope.vtable.len = new_len;
+            // SAFETY: `raw_ptr` came from `lhs.into_raw()` and still has refcount 1.
+            Ok(unsafe { JsString::from_raw(raw_ptr) })
+        } else {
+            // SAFETY: `raw_ptr` came from `lhs.into_raw()` and was not modified.
+            Err(unsafe { JsString::from_raw(raw_ptr) })
+        }
+    }
+
     /// The flat string of `string` if it is a rope that has been flattened.
     pub(crate) fn flat_of(string: &JsString) -> Option<&JsString> {
         if string.kind() != JsStringKind::Rope {

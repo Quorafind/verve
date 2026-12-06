@@ -1,8 +1,13 @@
-//! Implements a map type that preserves insertion order.
+//! Implements a map type that preserves insertion order with zero-alloc empty state,
+//! single-probe tombstone removal, and zero-copy `RawValue` access.
 
-use crate::{JsData, JsValue, heap::HeapVal, object::JsObject};
+use crate::{
+    JsData, JsValue,
+    heap::{HeapVal, RawValue, ValueTag, hash_raw_value, raw_same_value_zero},
+    object::JsObject,
+};
 use boa_heap::{Trace, Visitor};
-use indexmap::{Equivalent, IndexMap};
+use hashbrown::HashTable;
 use std::{
     cell::Cell,
     collections::hash_map::RandomState,
@@ -113,6 +118,33 @@ impl BuildHasher for FastMapBuildHasher {
     }
 }
 
+impl FastMapBuildHasher {
+    #[inline]
+    pub(crate) fn hash_raw(self, raw: RawValue) -> u64 {
+        let mut h = FastMapHasher(self.seed);
+        hash_raw_value(raw, &mut h);
+        h.finish()
+    }
+
+    #[inline]
+    pub(crate) fn hash_js_value(self, value: &JsValue) -> u64 {
+        let mut h = FastMapHasher(self.seed);
+        value.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// Canonicalizes a raw collection key per ECMAScript `CanonicalizeKeyedCollectionKey` (`-0` -> `+0`).
+#[inline]
+#[must_use]
+pub(crate) fn canonicalize_raw_key(raw: RawValue) -> RawValue {
+    if raw.tag() == ValueTag::Float64 && raw.as_f64() == Some(0.0) {
+        RawValue::from_i32(0)
+    } else {
+        raw
+    }
+}
+
 /// Maps a logical map value type `V` to its in-heap storage slot inside [`OrderedMap`].
 pub trait MapValue: Sized {
     /// Underlying storage slot stored in the map.
@@ -165,6 +197,7 @@ impl MapValue for HeapVal {
         slot.clone()
     }
 }
+
 #[cfg(test)]
 impl MapValue for i32 {
     type Slot = Self;
@@ -184,35 +217,16 @@ impl MapValue for i32 {
         *slot
     }
 }
-#[derive(PartialEq, Eq, Clone, Debug)]
-pub(crate) enum MapKey {
-    Key(HeapVal),
-    Empty(usize), // Necessary to ensure empty keys are still unique.
-}
 
-// This ensures that a MapKey::Key(value) hashes to the same as value. The derived PartialEq implementation still holds.
-impl Hash for MapKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            Self::Key(v) => v.hash(state),
-            Self::Empty(e) => e.hash(state),
-        }
-    }
-}
-
-impl Equivalent<MapKey> for JsValue {
-    fn equivalent(&self, key: &MapKey) -> bool {
-        match key {
-            MapKey::Key(v) => v.equals_js_value(self),
-            MapKey::Empty(_) => false,
-        }
-    }
-}
-
-/// A structure wrapping `indexmap::IndexMap`.
+/// Insertion-ordered hash map backed by `hashbrown::HashTable<usize>` + dense `Vec<Option<Entry>>`.
+///
+/// Empty maps perform zero heap allocations; removals leave in-place `None` tombstones in
+/// `entries` without occupying hash buckets.
 #[derive(JsData)]
 pub struct OrderedMap<V: MapValue> {
-    map: IndexMap<MapKey, Option<V::Slot>, FastMapBuildHasher>,
+    table: HashTable<usize>,
+    entries: Vec<Option<(HeapVal, V::Slot)>>,
+    hasher: FastMapBuildHasher,
     lock: Option<Rc<Cell<u32>>>,
     empty_count: usize,
 }
@@ -223,11 +237,11 @@ where
 {
     fn clone(&self) -> Self {
         // The lock counts the iterators of the map this copy was taken from; it says nothing about
-        // the copy, which nobody iterates yet. Carrying it over left the copy — `Set.prototype
-        // .difference` and its siblings copy a set that may be being iterated — locked for good,
-        // and a locked map never compacts.
+        // the copy, which nobody iterates yet. Carrying it over left the copy locked for good.
         Self {
-            map: self.map.clone(),
+            table: self.table.clone(),
+            entries: self.entries.clone(),
+            hasher: self.hasher,
             lock: None,
             empty_count: self.empty_count,
         }
@@ -239,11 +253,9 @@ where
     V::Slot: Trace,
 {
     fn trace(&self, visitor: &mut Visitor) {
-        for (k, v) in &self.map {
-            if let MapKey::Key(key) = k {
-                key.trace(visitor);
-            }
-            v.trace(visitor);
+        for (key, val) in self.entries.iter().flatten() {
+            key.trace(visitor);
+            val.trace(visitor);
         }
     }
 }
@@ -253,7 +265,10 @@ where
     V::Slot: Debug,
 {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
-        self.map.fmt(formatter)
+        formatter
+            .debug_map()
+            .entries(self.entries.iter().flatten().map(|(k, v)| (k, v)))
+            .finish()
     }
 }
 
@@ -264,11 +279,13 @@ impl<V: MapValue> Default for OrderedMap<V> {
 }
 
 impl<V: MapValue> OrderedMap<V> {
-    /// Creates a new empty `OrderedMap`.
+    /// Creates a new empty `OrderedMap` with zero heap allocations.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            map: IndexMap::with_hasher(FastMapBuildHasher::default()),
+            table: HashTable::new(),
+            entries: Vec::new(),
+            hasher: FastMapBuildHasher::default(),
             lock: None,
             empty_count: 0,
         }
@@ -278,7 +295,9 @@ impl<V: MapValue> OrderedMap<V> {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            map: IndexMap::with_capacity_and_hasher(capacity, FastMapBuildHasher::default()),
+            table: HashTable::with_capacity(capacity),
+            entries: Vec::with_capacity(capacity),
+            hasher: FastMapBuildHasher::default(),
             lock: None,
             empty_count: 0,
         }
@@ -289,7 +308,7 @@ impl<V: MapValue> OrderedMap<V> {
     /// Computes in **O(1)** time.
     #[must_use]
     pub fn full_len(&self) -> usize {
-        self.map.len()
+        self.entries.len()
     }
 
     /// Gets the number of key-value pairs in the map, not including empty values.
@@ -297,7 +316,7 @@ impl<V: MapValue> OrderedMap<V> {
     /// Computes in **O(1)** time.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.map.len() - self.empty_count
+        self.entries.len() - self.empty_count
     }
 
     /// Returns true if the map contains no elements.
@@ -310,112 +329,122 @@ impl<V: MapValue> OrderedMap<V> {
 
     /// Insert a key-value pair in the map.
     ///
-    /// If an equivalent key already exists in the map: the key remains and
-    /// retains in its place in the order, its corresponding value is updated
-    /// with `value` and the older value is returned inside `Some(_)`.
-    ///
-    /// If no equivalent key existed in the map: the new key-value pair is
-    /// inserted, last in order, and `None` is returned.
-    ///
     /// Computes in **O(1)** time (amortized average).
     pub fn insert(&mut self, key: JsValue, value: V) -> Option<V> {
-        self.map
-            .insert(
-                MapKey::Key(HeapVal::from_js_value(key)),
-                Some(value.into_slot()),
-            )
-            .flatten()
-            .map(V::from_slot)
+        let hash = self.hasher.hash_js_value(&key);
+        let entries = &self.entries;
+        if let Some(&idx) = self.table.find(hash, |&i| {
+            entries[i]
+                .as_ref()
+                .is_some_and(|(k, _)| k.equals_js_value(&key))
+        }) && let Some((_, slot)) = &mut self.entries[idx]
+        {
+            let prev = std::mem::replace(slot, value.into_slot());
+            return Some(V::from_slot(prev));
+        }
+        let new_idx = self.entries.len();
+        self.entries
+            .push(Some((HeapVal::from_js_value(key), value.into_slot())));
+        let hasher = self.hasher;
+        let entries = &self.entries;
+        self.table.insert_unique(hash, new_idx, |&i| {
+            entries[i]
+                .as_ref()
+                .map_or(0, |(k, _)| hasher.hash_raw(k.raw()))
+        });
+        None
     }
 
-    /// Remove the key-value pair equivalent to `key` and return
-    /// its value.
+    /// Remove the key-value pair equivalent to `key` and return its value.
     ///
-    /// The pair is replaced by a tombstone, so the entries after it keep their place in the
-    /// order; [`full_len`][Self::full_len] counts the tombstones, [`len`][Self::len] does not.
-    ///
-    /// Return `None` if `key` is not in map.
-    ///
-    /// Computes in **O(1)** time (amortized average).
+    /// Computes in **O(1)** time (single hash probe, amortized average).
     pub fn remove(&mut self, key: &JsValue) -> Option<V> {
-        let idx = self.map.get_index_of(key)?;
-
-        // `shift_remove` moves every entry after the removed one, which made deleting half the
-        // keys of a map quadratic. A tombstone leaves a hole instead, O(1); the iterators skip
-        // it, so the order they see is the same.
-        self.map.insert(MapKey::Empty(self.empty_count), None);
+        if self.table.is_empty() {
+            return None;
+        }
+        let hash = self.hasher.hash_js_value(key);
+        let entries = &self.entries;
+        let entry = self
+            .table
+            .find_entry(hash, |&i| {
+                entries[i]
+                    .as_ref()
+                    .is_some_and(|(k, _)| k.equals_js_value(key))
+            })
+            .ok()?;
+        let (idx, _) = entry.remove();
+        let removed = self.entries[idx].take().map(|(_, v)| V::from_slot(v));
         self.empty_count += 1;
-        let value = self
-            .map
-            .swap_remove_index(idx)
-            .and_then(|(_, v)| v)
-            .map(V::from_slot);
         self.compact();
-        value
+        removed
     }
 
-    /// Removes all elements from the map and resets the counter of
-    /// empty entries.
-    ///
-    /// An iterator holds the lock and reads entries by index, and the specification only empties
-    /// each entry's key and value rather than removing it, so a locked map keeps the length and
-    /// replaces every entry with a tombstone: the iterator keeps counting from where it was and
-    /// goes on to see entries inserted after the `clear()`.
+    /// Removes all elements from the map and resets the counter of empty entries.
     pub fn clear(&mut self) {
+        self.table.clear();
         if self.lock_count() == 0 {
-            self.map.clear();
-            self.map.shrink_to_fit();
+            self.entries.clear();
+            self.entries.shrink_to_fit();
             self.empty_count = 0;
             return;
         }
 
-        let len = self.map.len();
-        self.map = IndexMap::with_capacity_and_hasher(len, FastMapBuildHasher::default());
-        for index in 0..len {
-            self.map.insert(MapKey::Empty(index), None);
+        for slot in &mut self.entries {
+            *slot = None;
         }
-        self.empty_count = len;
+        self.empty_count = self.entries.len();
     }
 
-    /// Return the value stored for `key`, if it is present,
-    /// else `None`.
+    /// Return the value stored for `key`, if it is present, else `None`.
     ///
     /// Computes in **O(1)** time (average).
+    #[must_use]
     pub fn get(&self, key: &JsValue) -> Option<V> {
-        self.map.get(key).and_then(Option::as_ref).map(V::to_value)
+        if self.table.is_empty() {
+            return None;
+        }
+        let hash = self.hasher.hash_js_value(key);
+        let &idx = self.table.find(hash, |&i| {
+            self.entries[i]
+                .as_ref()
+                .is_some_and(|(k, _)| k.equals_js_value(key))
+        })?;
+        self.entries[idx].as_ref().map(|(_, v)| V::to_value(v))
     }
 
     /// Get a key-value pair by index.
     ///
     /// Valid indices are `0 <= index < self.full_len()`.
-    ///
-    /// Computes in O(1) time.
     #[must_use]
     pub fn get_index(&self, index: usize) -> Option<(JsValue, V)> {
-        if let (MapKey::Key(key), Some(value)) = self.map.get_index(index)? {
-            Some((key.to_js_value(), V::to_value(value)))
-        } else {
-            None
-        }
+        self.entries
+            .get(index)?
+            .as_ref()
+            .map(|(k, v)| (k.to_js_value(), V::to_value(v)))
     }
 
-    /// Return an iterator over the key-value pairs of the map, in their order
+    /// Return an iterator over the key-value pairs of the map, in their order.
     pub fn iter(&self) -> impl Iterator<Item = (JsValue, V)> {
-        self.map.iter().filter_map(|o| {
-            if let (MapKey::Key(key), Some(value)) = o {
-                Some((key.to_js_value(), V::to_value(value)))
-            } else {
-                None
-            }
-        })
+        self.entries
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.to_js_value(), V::to_value(v)))
     }
 
     /// Return `true` if an equivalent to `key` exists in the map.
-    ///
-    /// Computes in **O(1)** time (average).
     #[must_use]
     pub fn contains_key(&self, key: &JsValue) -> bool {
-        self.map.contains_key(key)
+        if self.table.is_empty() {
+            return false;
+        }
+        let hash = self.hasher.hash_js_value(key);
+        self.table
+            .find(hash, |&i| {
+                self.entries[i]
+                    .as_ref()
+                    .is_some_and(|(k, _)| k.equals_js_value(key))
+            })
+            .is_some()
     }
 
     #[inline]
@@ -430,8 +459,6 @@ impl<V: MapValue> OrderedMap<V> {
     }
 
     /// Increases the lock counter.
-    ///
-    /// This allows objects to be removed from the map during iteration without affecting the indexes until the iteration has completed.
     pub(crate) fn lock(&mut self) {
         let lock = self.lock.get_or_insert_with(|| Rc::new(Cell::new(0)));
         lock.set(lock.get() + 1);
@@ -451,22 +478,122 @@ impl<V: MapValue> OrderedMap<V> {
         }
     }
 
-    /// Removes the tombstones once they outnumber the entries that are left.
-    ///
-    /// Compaction is O(n) and halves the map, so it is paid for by the deletions that filled the
-    /// tombstones — amortized O(1) per `remove`. An iterator reads entries by index and holds the
-    /// lock, so the compaction waits for it to be released; an iterator that runs to its end
-    /// releases it in `next`, which is what lets a `for…of` or an `Array.from` be followed by
-    /// deletions that compact.
+    /// Removes tombstones once they outnumber live entries (amortized O(1) per `remove`).
     fn compact(&mut self) {
-        if self.lock_count() == 0 && self.empty_count * 2 > self.map.len() {
+        if self.lock_count() == 0 && self.empty_count * 2 > self.entries.len() {
             self.drop_tombstones();
         }
     }
 
     pub(crate) fn drop_tombstones(&mut self) {
-        self.map.retain(|k, _| matches!(k, MapKey::Key(_)));
+        if self.empty_count == 0 {
+            return;
+        }
+        self.entries.retain(Option::is_some);
         self.empty_count = 0;
+        self.table.clear();
+        let hasher = self.hasher;
+        let entries = &self.entries;
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some((k, _)) = entry {
+                let h = hasher.hash_raw(k.raw());
+                self.table.insert_unique(h, idx, |&i| {
+                    entries[i]
+                        .as_ref()
+                        .map_or(0, |(ek, _)| hasher.hash_raw(ek.raw()))
+                });
+            }
+        }
+    }
+}
+
+impl OrderedMap<JsValue> {
+    /// Zero-copy raw lookup without boxing `JsValue` or materializing `StringCell`s.
+    #[inline]
+    #[must_use]
+    pub(crate) fn get_raw(&self, key: RawValue) -> Option<RawValue> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let key = canonicalize_raw_key(key);
+        let hash = self.hasher.hash_raw(key);
+        let &idx = self.table.find(hash, |&i| {
+            self.entries[i]
+                .as_ref()
+                .is_some_and(|(k, _)| raw_same_value_zero(k.raw(), key))
+        })?;
+        self.entries[idx].as_ref().map(|(_, v)| v.raw())
+    }
+
+    /// Zero-copy raw membership test without boxing `JsValue` or materializing `StringCell`s.
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains_raw(&self, key: RawValue) -> bool {
+        if self.table.is_empty() {
+            return false;
+        }
+        let key = canonicalize_raw_key(key);
+        let hash = self.hasher.hash_raw(key);
+        self.table
+            .find(hash, |&i| {
+                self.entries[i]
+                    .as_ref()
+                    .is_some_and(|(k, _)| raw_same_value_zero(k.raw(), key))
+            })
+            .is_some()
+    }
+
+    /// Zero-copy raw insert/update without boxing `JsValue` or materializing `StringCell`s.
+    #[inline]
+    pub(crate) fn insert_raw(&mut self, key: RawValue, value: RawValue) {
+        let key = canonicalize_raw_key(key);
+        let hash = self.hasher.hash_raw(key);
+        let entries = &self.entries;
+        if let Some(&idx) = self.table.find(hash, |&i| {
+            entries[i]
+                .as_ref()
+                .is_some_and(|(k, _)| raw_same_value_zero(k.raw(), key))
+        }) {
+            if let Some((_, slot)) = &mut self.entries[idx] {
+                *slot = HeapVal::clone_from_raw(value);
+            }
+            return;
+        }
+        let new_idx = self.entries.len();
+        self.entries.push(Some((
+            HeapVal::clone_from_raw(key),
+            HeapVal::clone_from_raw(value),
+        )));
+        let hasher = self.hasher;
+        let entries = &self.entries;
+        self.table.insert_unique(hash, new_idx, |&i| {
+            entries[i]
+                .as_ref()
+                .map_or(0, |(k, _)| hasher.hash_raw(k.raw()))
+        });
+    }
+
+    /// Zero-copy raw deletion (single hash probe, in-place tombstone).
+    #[inline]
+    pub(crate) fn remove_raw(&mut self, key: RawValue) -> bool {
+        if self.table.is_empty() {
+            return false;
+        }
+        let key = canonicalize_raw_key(key);
+        let hash = self.hasher.hash_raw(key);
+        let entries = &self.entries;
+        let Ok(entry) = self.table.find_entry(hash, |&i| {
+            entries[i]
+                .as_ref()
+                .is_some_and(|(k, _)| raw_same_value_zero(k.raw(), key))
+        }) else {
+            return false;
+        };
+        let (idx, _) = entry.remove();
+        self.entries[idx] = None;
+        self.empty_count += 1;
+        self.compact();
+        true
     }
 }
 

@@ -33,6 +33,30 @@ impl GraphCtx {
         next_pc: u32,
         block_tail: &[DecodedInst],
     ) -> Result<bool, BuildFailure> {
+        let argc = usize::from(argument_count);
+        let start = usize::from(args_start);
+        if start + argc > self.reg_count {
+            return Err(BuildFailure::Unsupported);
+        }
+
+        // Fast path 0: single-pass fused polymorphic `ProtoLoad + CallReg` dispatch (`TestShape`
+        // directly drives inlining + GVN receiver-shape propagation into each inlined body).
+        if let Some(pending) = self.pending_poly_method.take() {
+            if pending.dst == usize::from(func) && pending.recv_reg == usize::from(this_reg) {
+                match self.try_emit_fused_poly_method_call(
+                    dst,
+                    pending,
+                    (start, argc),
+                    (pc, next_pc),
+                )? {
+                    InlineOutcome::Continued => return Ok(false),
+                    InlineOutcome::Terminated => return Ok(true),
+                    InlineOutcome::NotInlined => return Err(BuildFailure::Unsupported),
+                }
+            }
+            return Err(BuildFailure::Unsupported);
+        }
+
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (cstate, ctarget) = self
             .snap
@@ -42,11 +66,6 @@ impl GraphCtx {
             .unwrap_or((call_state::UNINITIALIZED, None));
         if cstate == call_state::UNINITIALIZED {
             return self.emit_cold_unreached_or_needs_fb(pc);
-        }
-        let argc = usize::from(argument_count);
-        let start = usize::from(args_start);
-        if start + argc > self.reg_count {
-            return Err(BuildFailure::Unsupported);
         }
 
         if cstate == call_state::MONOMORPHIC_FN
@@ -108,6 +127,22 @@ impl GraphCtx {
                     Some(after_fs),
                 );
                 self.set_reg(dst, ret, TypeSet::ANY_JS);
+                return Ok(false);
+            }
+
+            // Fast path 1e: thin zero-copy `Map.prototype.{get,set,has,delete}` and
+            // `Set.prototype.{add,has,delete}` helpers (no `CallFrame`, no `StringCell` copy).
+            if !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                && self.try_emit_collection_method(
+                    dst,
+                    this_reg,
+                    func,
+                    target_cell,
+                    (start, argc),
+                    fs,
+                    next_pc,
+                )?
+            {
                 return Ok(false);
             }
 
@@ -663,6 +698,30 @@ impl GraphCtx {
         if cstate == call_state::MONOMORPHIC_FN
             && let Some(target_cell) = ctarget
         {
+            if argc == 0
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                && (self.snap.map_ctor_fn == Some(target_cell)
+                    || self.snap.set_ctor_fn == Some(target_cell))
+            {
+                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                self.is_pure_read_only = false;
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let rt_fn = if self.snap.map_ctor_fn == Some(target_cell) {
+                    RuntimeFn::NewMap
+                } else {
+                    RuntimeFn::NewSet
+                };
+                let ret = self
+                    .b
+                    .emit_val(Op::CallRuntime(rt_fn, Vec::new()), Some(after_fs));
+                self.set_reg(dst, ret, TypeSet::OBJECT);
+                return Ok(false);
+            }
             if matches!(
                 self.snap.inline_ctors.get(&target_cell.addr()),
                 Some(CtorSnap::WarmingUp)
@@ -673,7 +732,14 @@ impl GraphCtx {
             } else {
                 let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
                 self.is_pure_read_only = false;
-                match self.try_emit_inlined_construct(dst, func, target_cell, (start, argc), fs)? {
+                match self.try_emit_inlined_construct(
+                    dst,
+                    func,
+                    target_cell,
+                    (start, argc),
+                    (pc, next_pc),
+                    fs,
+                )? {
                     InlineOutcome::Continued => return Ok(false),
                     InlineOutcome::Terminated => return Ok(true),
                     InlineOutcome::NotInlined => {}
@@ -699,6 +765,65 @@ impl GraphCtx {
         );
         self.set_reg(dst, ret, TypeSet::OBJECT);
         Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_collection_method(
+        &mut self,
+        dst: RegisterOperand,
+        this_reg: RegisterOperand,
+        func: RegisterOperand,
+        target_cell: CellPtr,
+        arg_span: (usize, usize),
+        fs: boa_mir::FsId,
+        next_pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        let (rt_fn, needs_two_args, res_ty) = if self.snap.map_get_fn == Some(target_cell) {
+            (RuntimeFn::MapGet, false, TypeSet::ANY_JS)
+        } else if self.snap.map_set_fn == Some(target_cell) {
+            (RuntimeFn::MapSet, true, TypeSet::OBJECT)
+        } else if self.snap.map_has_fn == Some(target_cell) {
+            (RuntimeFn::MapHas, false, TypeSet::BOOL)
+        } else if self.snap.map_delete_fn == Some(target_cell) {
+            (RuntimeFn::MapDelete, false, TypeSet::BOOL)
+        } else if self.snap.set_add_fn == Some(target_cell) {
+            (RuntimeFn::SetAdd, false, TypeSet::OBJECT)
+        } else if self.snap.set_has_fn == Some(target_cell) {
+            (RuntimeFn::SetHas, false, TypeSet::BOOL)
+        } else if self.snap.set_delete_fn == Some(target_cell) {
+            (RuntimeFn::SetDelete, false, TypeSet::BOOL)
+        } else {
+            return Ok(false);
+        };
+        let (start, argc) = arg_span;
+        self.is_pure_read_only = false;
+        let callee = self.reg_val(func);
+        let fref = self.consts.intern(target_cell);
+        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let recv = self.reg_val(this_reg);
+        let first_val = if argc >= 1 {
+            self.state[start]
+        } else {
+            self.c_val(ConstVal::Undefined)
+        };
+        let rt_args = if needs_two_args {
+            let second_val = if argc >= 2 {
+                self.state[start + 1]
+            } else {
+                self.c_val(ConstVal::Undefined)
+            };
+            vec![recv, first_val, second_val]
+        } else {
+            vec![recv, first_val]
+        };
+        let ret = self
+            .b
+            .emit_val(Op::CallRuntime(rt_fn, rt_args), Some(after_fs));
+        self.set_reg(dst, ret, res_ty);
+        Ok(true)
     }
 
     fn emit_math_intrinsic(

@@ -10,7 +10,9 @@ use crate::ir::{
     VirtualObject,
 };
 use crate::pass::PassStats;
+use crate::pass::dce::dce;
 use crate::pass::loop_sra::run_loop_phi_sra_once;
+use crate::pass::merge_sra::run_merge_phi_sra_once;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
 use crate::verify::DomTree;
 
@@ -56,13 +58,19 @@ pub fn escape_and_forward(func: &mut Func) -> PassStats {
         return PassStats::default();
     }
     let mut sra = PassStats::default();
-    for _ in 0..4 {
+    for _ in 0..6 {
         let single = run_scalar_replacement(func);
+        let merge_phi = run_merge_phi_sra_once(func);
         let loop_phi = run_loop_phi_sra_once(func);
-        sra.simplified += single.simplified + loop_phi.simplified;
-        sra.eliminated += single.eliminated + loop_phi.eliminated;
-        if !single.is_changed() && !loop_phi.is_changed() {
+        sra.simplified += single.simplified + merge_phi.simplified + loop_phi.simplified;
+        sra.eliminated += single.eliminated + merge_phi.eliminated + loop_phi.eliminated;
+        if !single.is_changed() && !merge_phi.is_changed() && !loop_phi.is_changed() {
             break;
+        }
+        if merge_phi.is_changed() || loop_phi.is_changed() {
+            // Drop unused scalarized field phis immediately so nested allocations (e.g. `Vec3`
+            // stored inside an eliminated `HitInfo`) become dead and scalar-replaceable next round.
+            let _ = dce(func);
         }
     }
     let dom = DomTree::compute(func);

@@ -4,7 +4,7 @@
 
 use crate::char_class::{MAX_CP, canonicalize};
 use crate::compiler::{
-    AtomKind, Res, apply_quant, emit, emit_shifted, merge_lit, prefilter_at, to_u32,
+    AtomKind, Res, apply_quant, emit, emit_shifted, extract_prefilter, merge_lit, to_u32,
 };
 use crate::ir::{ClassId, GroupId, Inst, LookaroundKind as Lk, Pc, Program, SubProgramId};
 use crate::{CharClass, Flags, RegexError};
@@ -25,7 +25,7 @@ pub(crate) fn compile_source(src: &str, flags: Flags) -> Res<Program> {
         return Err(err(p.pos, "unmatched closing parenthesis"));
     }
     p.emit(Inst::Match)?;
-    p.prog.prefilter = prefilter_at(&p.prog, Pc(0), 0);
+    p.prog.prefilter = extract_prefilter(&p.prog);
     Ok(p.prog)
 }
 

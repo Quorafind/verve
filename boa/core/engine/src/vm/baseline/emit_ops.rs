@@ -21,6 +21,7 @@ use super::compiler::{BaselineCompiler, REG_FB, reg_mem};
 
 const INT32_HI: i32 = (INT32_TAG >> 48) as i32;
 const BOOL_HI: i32 = (BOOLEAN_TAG >> 48) as i32;
+const HEAP_STRING_HI: i32 = (boa_jit_abi::HEAP_STRING_TAG >> 48) as i32;
 /// `0x7FF9..=0x7FFF` are the 7 non-float NaN-boxing tag upper-16-bit prefixes.
 const NON_FLOAT_TAG_BASE: i32 = INT32_HI;
 const NON_FLOAT_TAG_SPAN: i32 = 6;
@@ -119,6 +120,8 @@ impl BaselineCompiler {
         asm.shr_imm(scratch, 48);
         asm.cmp32_ri(scratch, INT32_HI);
         asm.jcc(Cond::E, is_int);
+        asm.cmp32_ri(scratch, HEAP_STRING_HI);
+        asm.jcc(Cond::E, slow);
         // Any upper-16-bit tag in `0x7FF9..=0x7FFF` is non-float; everything else is IEEE-754 f64.
         asm.sub32_ri(scratch, NON_FLOAT_TAG_BASE);
         asm.cmp32_ri(scratch, NON_FLOAT_TAG_SPAN);

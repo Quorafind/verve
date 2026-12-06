@@ -7,19 +7,45 @@
 //! [`JsonNode`] tree beside the values: the text of every primitive, the members of every
 //! container.
 
+use boa_jit_abi::{ElementsKind, ObjectFlags};
 use rustc_hash::FxHashMap;
 
 use crate::{
     Context, JsError, JsNativeError, JsResult, JsString, JsValue,
-    builtins::Array,
-    object::JsObject,
-    string::{JsStr, JsStrVariant},
+    builtins::{Array, OrdinaryObject},
+    heap::TracedValue,
+    object::{
+        JsObject,
+        cell::{alloc_ordinary_cell_in, cell_set_inobject},
+        cell_to_js_object,
+        elements::Elements,
+        shape::{
+            Shape,
+            slot::SlotAttributes,
+            v2::{ShapeCell, TempRoot},
+        },
+        string_cell::{MAX_HEAP_STRING_BYTES, alloc_traced_latin1_in},
+    },
+    property::PropertyKey,
+    string::{JsStr, JsStrVariant, StaticJsStrings},
 };
 
 /// A text at most this long is quoted whole by an `Unexpected token` message.
 const QUOTE_WHOLE: usize = 20;
 /// Code units quoted before a token in a longer text.
 const QUOTE_BEFORE: usize = 10;
+/// Maximum number of cached unescaped Latin-1 object keys per `JSON.parse` call.
+const MAX_KEY_CACHE: usize = 256;
+/// Maximum byte length of a Latin-1 key eligible for `key_cache`.
+const MAX_CACHED_KEY_LEN: usize = 64;
+/// Maximum number of properties eligible for direct shared-shape in-object allocation.
+const MAX_FAST_OBJECT_PROPS: usize = 64;
+/// Maximum number of recent object key-layout shapes cached per `JSON.parse` call.
+const MAX_SHAPE_CACHE: usize = 8;
+/// Default writable/enumerable/configurable attributes for JSON data properties.
+const JSON_PROP_ATTRS: SlotAttributes = SlotAttributes::WRITABLE
+    .union(SlotAttributes::ENUMERABLE)
+    .union(SlotAttributes::CONFIGURABLE);
 
 /// The code units of a text, in the Latin-1 or UTF-16 form it is stored as.
 struct Units<'a> {
@@ -27,6 +53,7 @@ struct Units<'a> {
 }
 
 impl<'a> Units<'a> {
+    #[inline]
     fn len(&self) -> usize {
         match self.inner {
             JsStrVariant::Latin1(bytes) => bytes.len(),
@@ -34,6 +61,15 @@ impl<'a> Units<'a> {
         }
     }
 
+    #[inline]
+    fn as_latin1(&self) -> Option<&'a [u8]> {
+        match self.inner {
+            JsStrVariant::Latin1(bytes) => Some(bytes),
+            JsStrVariant::Utf16(_) => None,
+        }
+    }
+
+    #[inline]
     fn at(&self, index: usize) -> u16 {
         match self.inner {
             JsStrVariant::Latin1(bytes) => u16::from(bytes[index]),
@@ -41,6 +77,7 @@ impl<'a> Units<'a> {
         }
     }
 
+    #[inline]
     fn slice(&self, start: usize, end: usize) -> JsStr<'a> {
         match self.inner {
             JsStrVariant::Latin1(bytes) => JsStr::latin1(&bytes[start..end]),
@@ -88,15 +125,44 @@ impl JsonNode {
     }
 }
 
+/// A parsed JSON value prior to container materialization.
+///
+/// On the non-reviver fast path, short unescaped Latin-1 strings (`2..=MAX_HEAP_STRING_BYTES`) are
+/// kept as zero-copy slices borrowing the rooted JSON input until written directly into a nursery
+/// `StringCell` inside an object slot or dense array element — avoiding external `malloc`/`free`
+/// and GC finalizer registration while remaining 100% Moving-GC safe.
+enum ParsedVal<'a> {
+    Js(JsValue),
+    ShortLatin1(&'a [u8]),
+}
+
+impl ParsedVal<'_> {
+    #[inline]
+    fn into_js_value(self) -> JsValue {
+        match self {
+            Self::Js(v) => v,
+            Self::ShortLatin1(slice) => JsString::from(JsStr::latin1(slice)).into(),
+        }
+    }
+
+    #[inline]
+    fn into_traced_in(self, heap: &mut boa_heap::Heap) -> TracedValue {
+        match self {
+            Self::Js(v) => TracedValue::from_js_value(v),
+            Self::ShortLatin1(slice) => alloc_traced_latin1_in(slice, heap),
+        }
+    }
+}
+
 /// A container whose members are still being read. `nodes` stays empty unless the reader keeps
 /// the tree.
-enum Container {
+enum Container<'a> {
     Array {
-        elements: Vec<JsValue>,
+        elements: Vec<ParsedVal<'a>>,
         nodes: Vec<JsonNode>,
     },
     Object {
-        object: JsObject,
+        props: Vec<(JsString, ParsedVal<'a>)>,
         /// The key of the member being read, once it has been read and its value has not.
         key: Option<JsString>,
         nodes: FxHashMap<JsString, JsonNode>,
@@ -108,6 +174,11 @@ pub(super) struct Reader<'a> {
     pos: usize,
     /// Whether a [`JsonNode`] tree is kept beside the values.
     keep_nodes: bool,
+    /// Reuses `JsString` allocations for repeated unescaped Latin-1 property keys.
+    key_cache: FxHashMap<&'a [u8], JsString>,
+    /// Small ring cache mapping recently seen object key layouts to their shared [`Shape`].
+    shape_cache: Vec<(Vec<JsString>, Shape)>,
+    shape_cache_next: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -118,6 +189,9 @@ impl<'a> Reader<'a> {
             },
             pos: 0,
             keep_nodes: false,
+            key_cache: FxHashMap::default(),
+            shape_cache: Vec::new(),
+            shape_cache_next: 0,
         }
     }
 
@@ -138,7 +212,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_nodes(&mut self, context: &mut Context) -> JsResult<(JsValue, Option<JsonNode>)> {
-        let mut stack: Vec<Container> = Vec::new();
+        let mut stack: Vec<Container<'a>> = Vec::new();
 
         loop {
             self.skip_whitespace();
@@ -148,18 +222,16 @@ impl<'a> Reader<'a> {
             let mut value = match self.peek() {
                 Some(unit) if unit == u16::from(b'{') => {
                     self.pos += 1;
-                    let proto = context.intrinsics().constructors().object().prototype();
-                    let object = JsObject::with_object_proto_in(proto, &mut context.heap);
                     if self.peek_after_whitespace() == Some(u16::from(b'}')) {
                         self.pos += 1;
                         node = self
                             .keep_nodes
                             .then(|| JsonNode::Object(FxHashMap::default()));
-                        object.into()
+                        ParsedVal::Js(Self::new_empty_ordinary_object(context).into())
                     } else {
                         let key = self.read_key()?;
                         stack.push(Container::Object {
-                            object,
+                            props: Vec::with_capacity(8),
                             key: Some(key),
                             nodes: FxHashMap::default(),
                         });
@@ -171,7 +243,7 @@ impl<'a> Reader<'a> {
                     if self.peek_after_whitespace() == Some(u16::from(b']')) {
                         self.pos += 1;
                         node = self.keep_nodes.then(|| JsonNode::Array(Vec::new()));
-                        Array::create_array_from_list(Vec::new(), context).into()
+                        ParsedVal::Js(Array::create_array_from_list(Vec::new(), context).into())
                     } else {
                         stack.push(Container::Array {
                             elements: Vec::new(),
@@ -180,29 +252,33 @@ impl<'a> Reader<'a> {
                         continue;
                     }
                 }
-                Some(unit) if unit == u16::from(b'"') => self.read_string()?.into(),
+                Some(unit) if unit == u16::from(b'"') => self.read_value_string()?,
                 Some(unit) if unit == u16::from(b't') => {
                     self.read_literal(b"true")?;
-                    true.into()
+                    ParsedVal::Js(true.into())
                 }
                 Some(unit) if unit == u16::from(b'f') => {
                     self.read_literal(b"false")?;
-                    false.into()
+                    ParsedVal::Js(false.into())
                 }
                 Some(unit) if unit == u16::from(b'n') => {
                     self.read_literal(b"null")?;
-                    JsValue::null()
+                    ParsedVal::Js(JsValue::null())
                 }
-                Some(unit) if unit == u16::from(b'-') || is_digit(unit) => self.read_number()?,
+                Some(unit) if unit == u16::from(b'-') || is_digit(unit) => {
+                    ParsedVal::Js(self.read_number()?)
+                }
                 Some(_) => return Err(self.unexpected_token()),
                 None => return Err(Self::end_of_input()),
             };
             // Whatever is not a container is a primitive, read from `start` to here.
             if self.keep_nodes && node.is_none() {
+                let js_val = value.into_js_value();
                 node = Some(JsonNode::Primitive {
                     source: self.input.slice(start, self.pos).into(),
-                    value: value.clone(),
+                    value: js_val.clone(),
                 });
+                value = ParsedVal::Js(js_val);
             }
 
             // The value is complete: give it to the container it belongs to, and close every
@@ -213,7 +289,7 @@ impl<'a> Reader<'a> {
                     if self.pos != self.input.len() {
                         return Err(self.at("Unexpected non-whitespace character after JSON"));
                     }
-                    return Ok((value, node));
+                    return Ok((value.into_js_value(), node));
                 };
 
                 match container {
@@ -221,12 +297,12 @@ impl<'a> Reader<'a> {
                         elements.push(value);
                         nodes.extend(node.take());
                     }
-                    Container::Object { object, key, nodes } => {
+                    Container::Object { props, key, nodes } => {
                         let key = key.take().expect("a member's key is read before its value");
                         if let Some(node) = node.take() {
                             nodes.insert(key.clone(), node);
                         }
-                        object.create_data_property(key, value, context)?;
+                        props.push((key, value));
                     }
                 }
 
@@ -253,15 +329,15 @@ impl<'a> Reader<'a> {
                             unreachable!("an array closes only an array")
                         };
                         node = self.keep_nodes.then_some(JsonNode::Array(nodes));
-                        value = Array::create_array_from_list(elements, context).into();
+                        value = ParsedVal::Js(Self::build_array(elements, context).into());
                     }
                     Some(unit) if unit == u16::from(b'}') && !is_array => {
                         self.pos += 1;
-                        let Some(Container::Object { object, nodes, .. }) = stack.pop() else {
+                        let Some(Container::Object { props, nodes, .. }) = stack.pop() else {
                             unreachable!("an object closes only an object")
                         };
                         node = self.keep_nodes.then_some(JsonNode::Object(nodes));
-                        value = object.into();
+                        value = ParsedVal::Js(self.build_object(props, context)?.into());
                     }
                     _ => return Err(self.at(separator)),
                 }
@@ -269,9 +345,209 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn build_array(elements: Vec<ParsedVal<'a>>, context: &mut Context) -> JsObject {
+        if elements.is_empty() {
+            return Array::create_array_from_list(Vec::new(), context);
+        }
+        if !elements
+            .iter()
+            .any(|v| matches!(v, ParsedVal::ShortLatin1(_)))
+        {
+            return Array::create_array_from_list(
+                elements.into_iter().map(ParsedVal::into_js_value),
+                context,
+            );
+        }
+        let len = u32::try_from(elements.len()).expect("JSON array length fits in u32");
+        let elems = Elements::alloc_in(len, &mut context.heap);
+        let elem_root = TempRoot::new(elems.cell_ptr());
+        for (i, val) in elements.into_iter().enumerate() {
+            let traced = val.into_traced_in(&mut context.heap);
+            #[allow(clippy::cast_possible_truncation)]
+            Elements::from_cell(elem_root.cell_ptr()).set_raw(i as u32, traced);
+        }
+        let live_elems = Elements::from_cell(elem_root.cell_ptr());
+        context
+            .vm
+            .realm()
+            .intrinsics()
+            .templates()
+            .array()
+            .create_array_in(
+                len,
+                Some(live_elems),
+                ElementsKind::PackedAny,
+                &mut context.heap,
+            )
+    }
+
+    #[inline]
+    fn new_empty_ordinary_object(context: &mut Context) -> JsObject {
+        context
+            .vm
+            .realm()
+            .intrinsics()
+            .templates()
+            .ordinary_object()
+            .create_in(OrdinaryObject, Vec::default(), &mut context.heap)
+    }
+
+    /// Materializes a JSON object onto a shared [`ShapeCell`] with direct in-object slot writes
+    /// when all keys are distinct non-index strings within the fast-object property limit, falling
+    /// back to standard `CreateDataProperty` on a shared-shape empty object otherwise.
+    fn build_object(
+        &mut self,
+        props: Vec<(JsString, ParsedVal<'a>)>,
+        context: &mut Context,
+    ) -> JsResult<JsObject> {
+        let len = props.len();
+        if len == 0 {
+            return Ok(Self::new_empty_ordinary_object(context));
+        }
+
+        if len <= MAX_FAST_OBJECT_PROPS {
+            if let Some(shape_ptr) = self.lookup_cached_shape(&props) {
+                return Ok(Self::alloc_fast_object(shape_ptr, props, context));
+            }
+            if let Some(shape_ptr) = self.try_build_shared_shape(&props, context) {
+                return Ok(Self::alloc_fast_object(shape_ptr, props, context));
+            }
+        }
+
+        let object = Self::new_empty_ordinary_object(context);
+        for (key, val) in props {
+            object.create_data_property(key, val.into_js_value(), context)?;
+        }
+        Ok(object)
+    }
+
+    fn lookup_cached_shape(
+        &self,
+        props: &[(JsString, ParsedVal<'a>)],
+    ) -> Option<boa_heap::CellPtr> {
+        let len = props.len();
+        for (keys, shape) in &self.shape_cache {
+            if keys.len() == len
+                && keys
+                    .iter()
+                    .zip(props.iter())
+                    .all(|(cached, (key, _))| cached == key)
+            {
+                let ptr = shape.cell_ptr();
+                // SAFETY: `shape` is a rooted `Shape` handle holding a live `ShapeCell`.
+                let cap = usize::from(unsafe { ShapeCell::from_cell(ptr) }.inobject_capacity.get());
+                if cap >= len {
+                    return Some(ptr);
+                }
+            }
+        }
+        None
+    }
+
+    fn try_build_shared_shape(
+        &mut self,
+        props: &[(JsString, ParsedVal<'a>)],
+        context: &mut Context,
+    ) -> Option<boa_heap::CellPtr> {
+        let len = props.len();
+        let cap = u16::try_from(len).ok()?;
+
+        // Reject array-index keys (e.g. `"0"`) and, for small objects, quickly reject duplicates
+        // before touching the shared shape transition tree.
+        for (i, (key, _)) in props.iter().enumerate() {
+            if !matches!(PropertyKey::from(key.clone()), PropertyKey::String(_)) {
+                return None;
+            }
+            if len <= 8 && props[..i].iter().any(|(prev, _)| prev == key) {
+                return None;
+            }
+        }
+
+        let mut shape = context
+            .vm
+            .realm()
+            .ordinary_literal_root(cap, &mut context.heap);
+        for (key, _) in props {
+            let prop_key = PropertyKey::String(key.clone());
+            // SAFETY: `shape` is a live shared `ShapeCell` under no-GC.
+            let sc = unsafe { ShapeCell::from_cell(shape) };
+            if sc.is_exclusive()
+                || sc.lookup(&prop_key).is_some()
+                || sc.exceeds_branch_limit(true, &prop_key, JSON_PROP_ATTRS)
+            {
+                return None;
+            }
+            shape = ShapeCell::transition_add_property_in(
+                shape,
+                prop_key,
+                JSON_PROP_ATTRS,
+                &mut context.heap,
+            );
+        }
+
+        // SAFETY: `shape` is the live resulting `ShapeCell`.
+        let final_cap = usize::from(
+            unsafe { ShapeCell::from_cell(shape) }
+                .inobject_capacity
+                .get(),
+        );
+        if final_cap < len {
+            return None;
+        }
+
+        let entry = (
+            props.iter().map(|(k, _)| k.clone()).collect(),
+            Shape::from_cell_ptr(shape),
+        );
+        if self.shape_cache.len() < MAX_SHAPE_CACHE {
+            self.shape_cache.push(entry);
+        } else {
+            self.shape_cache[self.shape_cache_next] = entry;
+            self.shape_cache_next = (self.shape_cache_next + 1) % MAX_SHAPE_CACHE;
+        }
+        Some(shape)
+    }
+
+    #[inline]
+    fn alloc_fast_object(
+        shape: boa_heap::CellPtr,
+        props: Vec<(JsString, ParsedVal<'a>)>,
+        context: &mut Context,
+    ) -> JsObject {
+        let has_deferred_strings = props
+            .iter()
+            .any(|(_, val)| matches!(val, ParsedVal::ShortLatin1(_)));
+        let cell = alloc_ordinary_cell_in(shape, ObjectFlags::EMPTY, &mut context.heap);
+        if !has_deferred_strings {
+            for (i, (_, val)) in props.into_iter().enumerate() {
+                cell_set_inobject(cell, i, TracedValue::from_js_value(val.into_js_value()));
+            }
+            return cell_to_js_object::<OrdinaryObject>(cell).upcast();
+        }
+        let obj_root = TempRoot::new(cell);
+        for (i, (_, val)) in props.into_iter().enumerate() {
+            let traced = val.into_traced_in(&mut context.heap);
+            cell_set_inobject(obj_root.cell_ptr(), i, traced);
+        }
+        cell_to_js_object::<OrdinaryObject>(obj_root.cell_ptr()).upcast()
+    }
+
     /// Reads a member's key and the colon after it.
     fn read_key(&mut self) -> JsResult<JsString> {
         self.skip_whitespace();
+
+        if let Some(bytes) = self.input.as_latin1() {
+            if bytes.get(self.pos).copied() != Some(b'"') {
+                return Err(self.at("Expected double-quoted property name in JSON"));
+            }
+            let key = self.read_latin1_string_cached(bytes)?;
+            self.skip_whitespace_latin1(bytes);
+            if bytes.get(self.pos).copied() != Some(b':') {
+                return Err(self.at("Expected ':' after property name in JSON"));
+            }
+            self.pos += 1;
+            return Ok(key);
+        }
 
         if self.peek() != Some(u16::from(b'"')) {
             return Err(self.at("Expected double-quoted property name in JSON"));
@@ -287,7 +563,86 @@ impl<'a> Reader<'a> {
         Ok(key)
     }
 
+    /// Fast path for reading an object property key from a Latin-1 JSON input, caching repeated
+    /// unescaped keys to avoid allocating fresh `JsString`s for homogeneous JSON objects.
+    fn read_latin1_string_cached(&mut self, bytes: &'a [u8]) -> JsResult<JsString> {
+        self.pos += 1;
+        let start = self.pos;
+        let len = bytes.len();
+
+        while self.pos < len {
+            let b = bytes[self.pos];
+            if b == b'"' {
+                let slice = &bytes[start..self.pos];
+                self.pos += 1;
+                if slice.len() <= MAX_CACHED_KEY_LEN {
+                    if let Some(cached) = self.key_cache.get(slice) {
+                        return Ok(cached.clone());
+                    }
+                    let s = JsString::from(JsStr::latin1(slice));
+                    if self.key_cache.len() < MAX_KEY_CACHE {
+                        self.key_cache.insert(slice, s.clone());
+                    }
+                    return Ok(s);
+                }
+                return Ok(JsStr::latin1(slice).into());
+            }
+            if b == b'\\' {
+                return self.finish_escaped_latin1_string(bytes, start);
+            }
+            if b < 0x20 {
+                return Err(self.at("Bad control character in string literal in JSON"));
+            }
+            self.pos += 1;
+        }
+
+        Err(self.at("Unterminated string in JSON"))
+    }
+
+    /// Reads a JSON string value, deferring unescaped short Latin-1 slices on the non-reviver fast
+    /// path so they materialize directly into zero-finalizer nursery `StringCell`s.
+    #[inline]
+    fn read_value_string(&mut self) -> JsResult<ParsedVal<'a>> {
+        if !self.keep_nodes
+            && let Some(bytes) = self.input.as_latin1()
+        {
+            self.pos += 1;
+            let start = self.pos;
+            let len = bytes.len();
+
+            while self.pos < len {
+                let b = bytes[self.pos];
+                if b == b'"' {
+                    let slice = &bytes[start..self.pos];
+                    self.pos += 1;
+                    return Ok(match slice.len() {
+                        0 => ParsedVal::Js(StaticJsStrings::EMPTY_STRING.into()),
+                        1 => ParsedVal::Js(StaticJsStrings::latin1_char(slice[0]).into()),
+                        n if n <= MAX_HEAP_STRING_BYTES => ParsedVal::ShortLatin1(slice),
+                        _ => ParsedVal::Js(JsString::from(JsStr::latin1(slice)).into()),
+                    });
+                }
+                if b == b'\\' {
+                    return Ok(ParsedVal::Js(
+                        self.finish_escaped_latin1_string(bytes, start)?.into(),
+                    ));
+                }
+                if b < 0x20 {
+                    return Err(self.at("Bad control character in string literal in JSON"));
+                }
+                self.pos += 1;
+            }
+
+            return Err(self.at("Unterminated string in JSON"));
+        }
+        Ok(ParsedVal::Js(self.read_string()?.into()))
+    }
+
     fn read_string(&mut self) -> JsResult<JsString> {
+        if let Some(bytes) = self.input.as_latin1() {
+            return self.read_latin1_string(bytes);
+        }
+
         self.pos += 1;
         let start = self.pos;
 
@@ -327,6 +682,80 @@ impl<'a> Reader<'a> {
                 _ => {
                     units.push(unit);
                     self.pos += 1;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn read_latin1_string(&mut self, bytes: &'a [u8]) -> JsResult<JsString> {
+        self.pos += 1;
+        let start = self.pos;
+        let len = bytes.len();
+
+        while self.pos < len {
+            let b = bytes[self.pos];
+            if b == b'"' {
+                let end = self.pos;
+                self.pos += 1;
+                return Ok(JsStr::latin1(&bytes[start..end]).into());
+            }
+            if b == b'\\' {
+                return self.finish_escaped_latin1_string(bytes, start);
+            }
+            if b < 0x20 {
+                return Err(self.at("Bad control character in string literal in JSON"));
+            }
+            self.pos += 1;
+        }
+
+        Err(self.at("Unterminated string in JSON"))
+    }
+
+    /// Finishes reading a Latin-1 JSON string starting at `start` when a backslash has been
+    /// encountered at `self.pos`. Keeps output Latin-1 unless a `\uXXXX` escape produces `> 0xFF`.
+    fn finish_escaped_latin1_string(
+        &mut self,
+        bytes: &'a [u8],
+        start: usize,
+    ) -> JsResult<JsString> {
+        let len = bytes.len();
+        let mut latin1 = Vec::with_capacity((self.pos - start) + 16);
+        latin1.extend_from_slice(&bytes[start..self.pos]);
+        let mut utf16: Option<Vec<u16>> = None;
+
+        loop {
+            if self.pos >= len {
+                return Err(self.at("Unterminated string in JSON"));
+            }
+            let b = bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(match utf16 {
+                    Some(units) => JsString::from(&units[..]),
+                    None => JsStr::latin1(&latin1).into(),
+                });
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let escaped = self.read_escape()?;
+                if let Some(ref mut units) = utf16 {
+                    units.push(escaped);
+                } else if let Ok(byte) = u8::try_from(escaped) {
+                    latin1.push(byte);
+                } else {
+                    let mut units: Vec<u16> = latin1.iter().copied().map(u16::from).collect();
+                    units.push(escaped);
+                    utf16 = Some(units);
+                }
+            } else if b < 0x20 {
+                return Err(self.at("Bad control character in string literal in JSON"));
+            } else {
+                self.pos += 1;
+                if let Some(ref mut units) = utf16 {
+                    units.push(u16::from(b));
+                } else {
+                    latin1.push(b);
                 }
             }
         }
@@ -373,7 +802,12 @@ impl<'a> Reader<'a> {
     }
 
     fn read_number(&mut self) -> JsResult<JsValue> {
+        if let Some(bytes) = self.input.as_latin1() {
+            return self.read_latin1_number(bytes);
+        }
+
         let start = self.pos;
+        let mut is_float = false;
 
         if self.peek() == Some(u16::from(b'-')) {
             self.pos += 1;
@@ -394,6 +828,7 @@ impl<'a> Reader<'a> {
         }
 
         if self.peek() == Some(u16::from(b'.')) {
+            is_float = true;
             self.pos += 1;
             if !self.peek().is_some_and(is_digit) {
                 return Err(self.at("Unterminated fractional number in JSON"));
@@ -402,6 +837,7 @@ impl<'a> Reader<'a> {
         }
 
         if matches!(self.peek(), Some(unit) if unit == u16::from(b'e') || unit == u16::from(b'E')) {
+            is_float = true;
             self.pos += 1;
             if matches!(self.peek(), Some(unit) if unit == u16::from(b'+') || unit == u16::from(b'-'))
             {
@@ -413,32 +849,109 @@ impl<'a> Reader<'a> {
             self.skip_digits();
         }
 
-        let digits: Vec<u8> = self
-            .input
-            .units(start, self.pos)
-            .into_iter()
-            .map(|unit| u8::try_from(unit).expect("the number grammar is ASCII"))
-            .collect();
-        let digits = std::str::from_utf8(&digits).expect("the number grammar is ASCII");
-
-        // A text of digits that fits an `i32` is an integer value, as the number literal of a
-        // script is, so that what is read back out (`to_json`, the JIT's integer paths) sees an
-        // integer rather than a float that happens to be whole. `-0` stays a float.
-        if !digits.contains(['.', 'e', 'E'])
-            && digits != "-0"
-            && let Ok(integer) = digits.parse::<i32>()
-        {
-            return Ok(JsValue::from(integer));
+        let len = self.pos - start;
+        let mut stack_buf = [0u8; 64];
+        if len <= stack_buf.len() {
+            for (dst, idx) in stack_buf[..len].iter_mut().zip(start..self.pos) {
+                *dst = u8::try_from(self.input.at(idx)).expect("the number grammar is ASCII");
+            }
+            return Ok(parse_ascii_number(&stack_buf[..len], is_float));
         }
 
-        Ok(JsValue::from(
-            digits
-                .parse::<f64>()
-                .expect("the number grammar is a valid float"),
-        ))
+        let digits: Vec<u8> = (start..self.pos)
+            .map(|idx| u8::try_from(self.input.at(idx)).expect("the number grammar is ASCII"))
+            .collect();
+        Ok(parse_ascii_number(&digits, is_float))
+    }
+
+    #[inline]
+    fn read_latin1_number(&mut self, bytes: &'a [u8]) -> JsResult<JsValue> {
+        let start = self.pos;
+        let len = bytes.len();
+        let mut is_neg = false;
+        let mut is_float = false;
+
+        if self.pos < len && bytes[self.pos] == b'-' {
+            is_neg = true;
+            self.pos += 1;
+            if self.pos >= len || !bytes[self.pos].is_ascii_digit() {
+                return Err(self.at("No number after minus sign in JSON"));
+            }
+        }
+
+        let mut acc: u64 = 0;
+        let mut int_digits: usize = 0;
+        if self.pos < len && bytes[self.pos] == b'0' {
+            self.pos += 1;
+            int_digits = 1;
+            if self.pos < len && bytes[self.pos].is_ascii_digit() {
+                return Err(self.at("Unexpected number in JSON"));
+            }
+        } else if self.pos < len && bytes[self.pos].is_ascii_digit() {
+            while self.pos < len {
+                let b = bytes[self.pos];
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                if int_digits < 11 {
+                    acc = acc * 10 + u64::from(b - b'0');
+                    int_digits += 1;
+                }
+                self.pos += 1;
+            }
+        } else {
+            return Err(self.unexpected_token());
+        }
+
+        if self.pos < len && bytes[self.pos] == b'.' {
+            is_float = true;
+            self.pos += 1;
+            if self.pos >= len || !bytes[self.pos].is_ascii_digit() {
+                return Err(self.at("Unterminated fractional number in JSON"));
+            }
+            while self.pos < len && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+
+        if self.pos < len && (bytes[self.pos] == b'e' || bytes[self.pos] == b'E') {
+            is_float = true;
+            self.pos += 1;
+            if self.pos < len && (bytes[self.pos] == b'+' || bytes[self.pos] == b'-') {
+                self.pos += 1;
+            }
+            if self.pos >= len || !bytes[self.pos].is_ascii_digit() {
+                return Err(self.at("Exponent part is missing a number in JSON"));
+            }
+            while self.pos < len && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+
+        if !is_float && int_digits <= 10 {
+            if !is_neg {
+                if let Ok(i) = i32::try_from(acc) {
+                    return Ok(JsValue::from(i));
+                }
+            } else if acc == 0 {
+                return Ok(JsValue::from(-0.0_f64));
+            } else if let Ok(i) = i32::try_from(-i64::try_from(acc).expect("10 digits fit in i64"))
+            {
+                return Ok(JsValue::from(i));
+            }
+        }
+
+        Ok(parse_ascii_float(&bytes[start..self.pos]))
     }
 
     fn read_literal(&mut self, literal: &[u8]) -> JsResult<()> {
+        if let Some(bytes) = self.input.as_latin1()
+            && bytes.get(self.pos..self.pos + literal.len()) == Some(literal)
+        {
+            self.pos += literal.len();
+            return Ok(());
+        }
+
         for expected in literal {
             match self.peek() {
                 Some(unit) if unit == u16::from(*expected) => self.pos += 1,
@@ -456,7 +969,23 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[inline]
+    fn skip_whitespace_latin1(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        while self.pos < len {
+            match bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    #[inline]
     fn skip_whitespace(&mut self) {
+        if let Some(bytes) = self.input.as_latin1() {
+            self.skip_whitespace_latin1(bytes);
+            return;
+        }
         while self.peek().is_some_and(is_whitespace) {
             self.pos += 1;
         }
@@ -467,6 +996,7 @@ impl<'a> Reader<'a> {
         self.peek()
     }
 
+    #[inline]
     fn peek(&self) -> Option<u16> {
         (self.pos < self.input.len()).then(|| self.input.at(self.pos))
     }
@@ -550,10 +1080,50 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Parses a validated JSON ASCII number slice into an `i32` (matching script literals, except
+/// `-0` which remains `-0.0`) or `f64` without heap allocation.
+#[inline]
+fn parse_ascii_number(bytes: &[u8], is_float: bool) -> JsValue {
+    if !is_float && bytes != b"-0" && bytes.len() <= 11 {
+        let (neg, digits) = match bytes.first() {
+            Some(b'-') => (true, &bytes[1..]),
+            _ => (false, bytes),
+        };
+        if digits.len() <= 10 {
+            let mut acc: u64 = 0;
+            for &b in digits {
+                acc = acc * 10 + u64::from(b - b'0');
+            }
+            if !neg {
+                if let Ok(i) = i32::try_from(acc) {
+                    return JsValue::from(i);
+                }
+            } else if let Ok(i) = i32::try_from(-i64::try_from(acc).expect("10 digits fit in i64"))
+            {
+                return JsValue::from(i);
+            }
+        }
+    }
+    parse_ascii_float(bytes)
+}
+
+#[inline]
+fn parse_ascii_float(bytes: &[u8]) -> JsValue {
+    let f = fast_float2::parse::<f64, _>(bytes).unwrap_or_else(|_| {
+        std::str::from_utf8(bytes)
+            .expect("the number grammar is ASCII")
+            .parse::<f64>()
+            .expect("the number grammar is a valid float")
+    });
+    JsValue::from(f)
+}
+
+#[inline]
 fn is_digit(unit: u16) -> bool {
     (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
 }
 
+#[inline]
 fn is_whitespace(unit: u16) -> bool {
     unit == u16::from(b' ')
         || unit == u16::from(b'\t')

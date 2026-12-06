@@ -1408,6 +1408,37 @@ pub(crate) fn enter_ordinary_function(
     Ok(())
 }
 
+/// Pushes an already-initialized constructor frame during T2 deoptimization, marking it with
+/// `CONSTRUCT | THIS_VALUE_CACHED` and binding `this_obj` into any derived function scope.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) fn enter_inlined_construct_frame(
+    context: &mut Context,
+    function_object: &JsObject,
+    this_obj: &JsObject,
+    (code, environments, script_or_module, realm): FunctionParts,
+    argument_count: usize,
+) -> JsResult<()> {
+    let env_fp = environments.len() as u32;
+    let frame = CallFrame::with_handles(code, script_or_module, environments, realm)
+        .with_argument_count(argument_count as u32)
+        .with_env_fp(env_fp)
+        .with_flags(CallFrameFlags::CONSTRUCT | CallFrameFlags::THIS_VALUE_CACHED);
+
+    context.vm.push_frame(frame);
+    attach_function_feedback(function_object, context);
+    push_construct_scopes(
+        function_object,
+        &function_object.clone().into(),
+        Some(this_obj),
+        context,
+    )?;
+    context.vm.stack.set_this(
+        context.vm.frames.last().js_expect("frame must exist")?,
+        this_obj.clone().into(),
+    );
+    Ok(())
+}
+
 /// The `prototype` of an ordinary function when it is an own data property holding an object:
 /// what `Get(newTarget, "prototype")` answers for such a function, read without the generic
 /// `[[Get]]`. Anything else (a proxy, an accessor, a missing or non-object value) is `None`, and

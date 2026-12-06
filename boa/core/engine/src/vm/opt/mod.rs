@@ -14,6 +14,8 @@ mod emit_call;
 #[cfg(target_arch = "x86_64")]
 mod emit_mem;
 #[cfg(target_arch = "x86_64")]
+mod for_of;
+#[cfg(target_arch = "x86_64")]
 mod graph;
 #[cfg(target_arch = "x86_64")]
 mod helpers;
@@ -250,13 +252,13 @@ fn should_compile_t2(fb_cell: CellPtr, tier: TierMode) -> bool {
     if invocs >= T2_INVOCATION_THRESHOLD {
         return true;
     }
-    if FeedbackVector::profiler_ticks(fb_cell) < T2_TICK_THRESHOLD {
-        return false;
+    let ticks = FeedbackVector::profiler_ticks(fb_cell);
+    if ticks >= T2_TICK_THRESHOLD {
+        return FeedbackVector::osr_code(fb_cell).is_none() || invocs >= 3;
     }
-    // When hot loops are already covered by OSR T2 code, avoid paying a second synchronous
-    // full-function compile on the very next call purely from leftover loop ticks; upgrade to
-    // whole-function T2 once the function itself is invoked repeatedly.
-    FeedbackVector::osr_code(fb_cell).is_none() || invocs >= 3
+    // Upgrade repeatedly-called loop-hot functions to whole-function T2 instead of repeatedly
+    // entering OSR and deoptimizing at outer loop tails containing calls.
+    ticks >= T2_OSR_TICK_THRESHOLD && invocs >= 3
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -275,12 +277,17 @@ fn compile_and_install_t2(
     let sfi_root = TempRoot::new(sfi_cell);
     let global_env = context.vm.frame().realm.environment().clone();
     DeclarativeEnvironment::ensure_global_const_validities(&global_env, &mut context.heap);
+    ensure_frame_stack_const_validities(context);
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();
-    let warm_for_cold_deopt = context.vm.jit_options.tier != TierMode::T2Eager
-        && (FeedbackVector::invocation_count(fb_root.cell_ptr()) >= T2_INVOCATION_THRESHOLD + 8
-            || FeedbackVector::profiler_ticks(fb_root.cell_ptr()) >= T2_TICK_THRESHOLD + 4);
+    let invocs = FeedbackVector::invocation_count(fb_root.cell_ptr());
+    let ticks = FeedbackVector::profiler_ticks(fb_root.cell_ptr());
+    let warm_for_cold_deopt = if context.vm.jit_options.tier == TierMode::T2Eager {
+        invocs >= 8 || ticks >= T2_OSR_TICK_THRESHOLD
+    } else {
+        invocs >= T2_INVOCATION_THRESHOLD + 4 || ticks >= T2_OSR_TICK_THRESHOLD + 2
+    };
     let mut built = match graph::build_mir_from_bytecode(
         context,
         &cb,
@@ -289,9 +296,7 @@ fn compile_and_install_t2(
     ) {
         Ok(b) => b,
         Err(graph::BuildFailure::NeedsFeedback) => {
-            if context.vm.jit_options.tier != TierMode::T2Eager
-                && FeedbackVector::invocation_count(fb_root.cell_ptr()) >= MAX_NEEDS_FB_INVOCATIONS
-            {
+            if invocs >= MAX_NEEDS_FB_INVOCATIONS {
                 FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
             }
             return None;
@@ -313,7 +318,13 @@ fn compile_and_install_t2(
     };
 
     let global_cell = context.vm.frame().realm.global_object().cell_ptr();
-    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, global_cell, &mut context.heap);
+    let opt_ptr = alloc_opt_code_in_heap(
+        opt,
+        const_cells,
+        global_cell,
+        built.expected_fn,
+        &mut context.heap,
+    );
     FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
     CodeCell::set_opt_code(base_root.cell_ptr(), Some(opt_ptr));
     SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
@@ -334,6 +345,7 @@ fn compile_and_install_osr(
     let sfi_root = TempRoot::new(sfi_cell);
     let global_env = context.vm.frame().realm.environment().clone();
     DeclarativeEnvironment::ensure_global_const_validities(&global_env, &mut context.heap);
+    ensure_frame_stack_const_validities(context);
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();
@@ -396,7 +408,13 @@ fn compile_and_install_osr(
     let old_head_root = old_head.map(TempRoot::new);
 
     let global_cell = context.vm.frame().realm.global_object().cell_ptr();
-    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, global_cell, &mut context.heap);
+    let opt_ptr = alloc_opt_code_in_heap(
+        opt,
+        const_cells,
+        global_cell,
+        built.expected_fn,
+        &mut context.heap,
+    );
     if let Some(prev) = old_head_root {
         // SAFETY: `opt_ptr` is newly allocated and live; `prev` is rooted across allocation.
         unsafe { OptCode::from_cell(opt_ptr) }
@@ -413,15 +431,35 @@ fn compile_and_install_osr(
     Some(opt_ptr)
 }
 
+fn ensure_frame_stack_const_validities(context: &mut Context) {
+    let mut fn_envs = Vec::new();
+    {
+        let envs = &context.vm.frame().environments;
+        for idx in 0..envs.len() {
+            if let Some(decl) = envs.get(idx).and_then(|e| e.as_declarative())
+                && !decl.poisoned()
+                && decl.kind().as_function().is_some()
+            {
+                fn_envs.push(decl.clone());
+            }
+        }
+    }
+    for decl in fn_envs {
+        DeclarativeEnvironment::ensure_function_const_validities(&decl, &mut context.heap);
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 fn alloc_opt_code_in_heap(
     opt: OptCode,
     const_cells: Vec<CellPtr>,
     global_cell: CellPtr,
+    expected_fn: Option<CellPtr>,
     heap: &mut boa_heap::Heap,
 ) -> CellPtr {
     // Root every constant-pool heap cell across `HeapBox::new_in` so moving GC updates them live.
     let global_root = TempRoot::new(global_cell);
+    let expected_fn_root = expected_fn.map(TempRoot::new);
     let const_roots: Vec<TempRoot> = const_cells.into_iter().map(TempRoot::new).collect();
     let boxed = HeapBox::new_in(opt, heap);
     let opt_ptr = boxed.cell_ptr();
@@ -430,6 +468,11 @@ fn alloc_opt_code_in_heap(
         let opt_ref = OptCode::from_cell(opt_ptr);
         if let Some(raw) = global_root.cell_ptr().to_raw_value() {
             opt_ref.realm_global.set(raw);
+        }
+        if let Some(fn_root) = expected_fn_root
+            && let Some(raw) = fn_root.cell_ptr().to_raw_value()
+        {
+            opt_ref.expected_fn.set(raw);
         }
         for (slot, root) in opt_ref.const_pool.iter().zip(&const_roots) {
             if let Some(raw) = root.cell_ptr().to_raw_value() {
@@ -530,18 +573,68 @@ fn lower_mir_to_opt_code(
         .collect();
     safepoints.sort_unstable_by_key(|(pc, _)| *pc);
     let is_strict = cb.strict();
-    let has_alloc = built
-        .func
-        .insts
-        .iter_enumerated()
-        .any(|(_, inst)| matches!(inst.op, boa_mir::Op::Allocate(_, _)));
+    let mut has_obj_alloc = false;
+    let mut has_str_concat = false;
+    let mut has_other_side_effect = false;
+    let mut may_gc = false;
+    for (_, inst) in built.func.insts.iter_enumerated() {
+        match &inst.op {
+            boa_mir::Op::Allocate(_, _) => {
+                has_obj_alloc = true;
+                may_gc = true;
+            }
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::AddGeneric | boa_jit_abi::RuntimeFn::ConcatSlice,
+                _,
+            ) => {
+                has_str_concat = true;
+                may_gc = true;
+            }
+            boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::StringAppendOwned, _) => {
+                has_str_concat = true;
+                has_other_side_effect = true;
+                may_gc = true;
+            }
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::WriteBarrier
+                | boa_jit_abi::RuntimeFn::Deoptimize
+                | boa_jit_abi::RuntimeFn::StrictEq,
+                _,
+            ) => {}
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::MapGet
+                | boa_jit_abi::RuntimeFn::MapHas
+                | boa_jit_abi::RuntimeFn::MapDelete
+                | boa_jit_abi::RuntimeFn::SetHas
+                | boa_jit_abi::RuntimeFn::SetDelete,
+                _,
+            )
+            | boa_mir::Op::StoreField(_, _, _, _, _)
+            | boa_mir::Op::StoreFieldRc(_, _, _)
+            | boa_mir::Op::StoreElement(_, _, _, _)
+            | boa_mir::Op::StoreTypedElement(_, _, _, _)
+            | boa_mir::Op::StoreTypedRaw(_, _, _, _) => has_other_side_effect = true,
+            boa_mir::Op::CallRuntime(_, _)
+            | boa_mir::Op::CallJs(_, _, _)
+            | boa_mir::Op::CallNative(_, _, _) => {
+                has_other_side_effect = true;
+                may_gc = true;
+            }
+            _ => {}
+        }
+    }
+    let has_alloc = has_obj_alloc || has_str_concat;
+    let is_pure_read_only =
+        built.is_pure_read_only && !has_obj_alloc && !has_str_concat && !has_other_side_effect;
+    let is_pure_alloc_string =
+        built.is_pure_read_only && has_str_concat && !has_obj_alloc && !has_other_side_effect;
     let direct_call_ok = osr_pc.is_none()
         && cb.is_ordinary()
         && !cb.is_class_constructor()
         && !cb.is_derived_constructor()
         && !cb.in_class_field_initializer()
         && !cb.has_binding_identifier()
-        && !cb.has_function_scope()
+        && (!cb.has_function_scope() || !built.uses_env_chain)
         && !(built.uses_this && cb.this_mode == crate::builtins::function::ThisMode::Lexical);
     Some((
         OptCode {
@@ -549,6 +642,9 @@ fn lower_mir_to_opt_code(
             const_pool,
             string_consts: built.string_consts.drain(..).collect(),
             realm_global: Cell::new(RawValue::UNDEFINED),
+            expected_fn: Cell::new(RawValue::NULL),
+            cached_env_fn: Cell::new(RawValue::NULL),
+            cached_env_ctx: Cell::new(RawValue::UNDEFINED),
             deopt_layouts: output.deopt_layouts.into_boxed_slice(),
             frame_states,
             allocations,
@@ -557,10 +653,13 @@ fn lower_mir_to_opt_code(
             max_arg_count: built.max_arg_count,
             uses_this: built.uses_this,
             uses_env_chain: built.uses_env_chain,
-            is_pure_read_only: built.is_pure_read_only,
+            is_pure_read_only,
+            is_pure_alloc_string,
             is_strict,
             direct_call_ok,
             has_alloc,
+            may_gc,
+            has_for_of_handlers: built.has_for_of_handlers,
             env_stack_idx: built.env_stack_idx,
             global_env_len: built.global_env_len,
             osr_pc,
@@ -572,6 +671,22 @@ fn lower_mir_to_opt_code(
         },
         const_cells,
     ))
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn debug_optimized_mir(
+    context: &Context,
+    cb: &CodeBlock,
+    fb_cell: Option<CellPtr>,
+) -> Result<boa_mir::Func, String> {
+    let mut built = graph::build_mir_from_bytecode(context, cb, fb_cell, true).map_err(|r| {
+        format!(
+            "build failed: needs_fb={}",
+            r == graph::BuildFailure::NeedsFeedback
+        )
+    })?;
+    run_default_pipeline(&mut built.func).map_err(|e| format!("pipeline error: {e:?}"))?;
+    Ok(built.func)
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

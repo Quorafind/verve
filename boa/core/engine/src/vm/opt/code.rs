@@ -28,6 +28,11 @@ pub(crate) struct OptCode {
     pub(crate) string_consts: Box<[JsString]>,
     /// Realm global object cell traced by moving GC for O(1) same-realm checks in direct T2 calls.
     pub(crate) realm_global: Cell<RawValue>,
+    /// Optional function-object identity pinned by `GetFunctionObject` (`super.method()`), or `NULL`.
+    pub(crate) expected_fn: Cell<RawValue>,
+    /// Monomorphic `(callee_fn, env_ctx)` cache for direct T2 calls to avoid `RefCell` borrows.
+    pub(crate) cached_env_fn: Cell<RawValue>,
+    pub(crate) cached_env_ctx: Cell<RawValue>,
     pub(crate) deopt_layouts: Box<[DeoptLayout]>,
     pub(crate) frame_states: Box<[FrameState]>,
     pub(crate) allocations: Box<[VirtualObject]>,
@@ -38,9 +43,17 @@ pub(crate) struct OptCode {
     pub(crate) uses_this: bool,
     pub(crate) uses_env_chain: bool,
     pub(crate) is_pure_read_only: bool,
+    /// True when the function performs no heap writes/calls/side effects beyond pure nursery
+    /// string concatenation (`AddGeneric`/`ConcatSlice`), eligible for TLAB-backed `DirectT2Batch`.
+    pub(crate) is_pure_alloc_string: bool,
     pub(crate) is_strict: bool,
     pub(crate) direct_call_ok: bool,
     pub(crate) has_alloc: bool,
+    /// True when the function contains any instruction that may allocate or trigger GC
+    /// (`Op::Allocate`, `CallJs`, `CallNative`, or any GC-capable `CallRuntime`).
+    pub(crate) may_gc: bool,
+    /// True when the compiled function contains lowered synchronous array `for-of` handlers.
+    pub(crate) has_for_of_handlers: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) osr_pc: Option<u32>,
@@ -56,6 +69,9 @@ pub(crate) struct OptCode {
 impl Trace for OptCode {
     fn trace(&self, visitor: &mut Visitor) {
         visitor.visit_raw_value_slot(raw_value_slot_ref(&self.realm_global));
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.expected_fn));
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.cached_env_fn));
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.cached_env_ctx));
         self.next_osr.trace(visitor);
         for slot in &self.const_pool {
             visitor.visit_raw_value_slot(raw_value_slot_ref(slot));

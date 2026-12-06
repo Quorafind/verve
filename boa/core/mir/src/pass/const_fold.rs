@@ -146,6 +146,9 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         Op::Int32ToFloat64(v) => {
             opt(c_i32(consts, v).map(|n| ConstVal::Float64(f64::from(n).to_bits())))
         }
+        Op::Uint32ToFloat64(v) => {
+            opt(c_i32(consts, v).map(|n| ConstVal::Float64(f64::from(n.cast_unsigned()).to_bits())))
+        }
         Op::TruncateToInt32(v) => opt(c_f64(consts, v).map(|f| ConstVal::Int32(js_to_int32(f)))),
         Op::Intrinsic(iop) => opt(fold_intrinsic(iop, consts)),
         Op::ToBool(v) => opt(consts.get(&v).and_then(|&c| fold_to_bool(c))),

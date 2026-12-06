@@ -194,9 +194,22 @@ impl Assembler<X64> {
         emit_rr(self, true, &[0x63], dst.code(), src.code(), false);
     }
 
+    /// Emits `movsxd dst, dword ptr [src]` (sign-extending 32-bit memory load to 64 bits).
+    pub fn movsxd_rm(&mut self, dst: Gpr, src: Mem) {
+        emit_rm(self, true, &[0x63], dst.code(), src, false);
+    }
+
     /// Emits `lea dst, [src]` (64-bit load effective address).
     pub fn lea(&mut self, dst: Gpr, src: Mem) {
         emit_rm(self, true, &[0x8D], dst.code(), src, false);
+    }
+
+    /// Emits `lea dst, [rip + rel32]` targeting `label`.
+    pub fn lea_rip(&mut self, dst: Gpr, target: Label) {
+        Rex::EMPTY.with_w(true).with_r(dst.needs_rex()).emit(self);
+        self.emit_u8(0x8D);
+        self.emit_u8((dst.low3() << 3) | 0b101);
+        self.emit_rel32(target);
     }
 
     /// Emits `push src` (64-bit stack push).

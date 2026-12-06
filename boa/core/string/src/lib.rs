@@ -665,6 +665,20 @@ impl JsString {
                 }
             }
         }
+        // Short Latin-1 slices (2..=16 bytes) are smaller and faster as inline `SequenceString`
+        // than an 80-byte `Box<SliceString>` pinning a large parent string with extra RC churn.
+        if len <= 16
+            && let JsStrVariant::Latin1(bytes) = data.as_str().variant()
+        {
+            // SAFETY: `start < end <= data.len()`.
+            let sub = unsafe { bytes.get_unchecked(start..end) };
+            let seq = SequenceString::<Latin1>::allocate(len);
+            // SAFETY: `seq` was freshly allocated for `len` bytes and is uniquely owned.
+            unsafe {
+                ptr::copy_nonoverlapping(sub.as_ptr(), (*seq.as_ptr()).data().cast_mut(), len);
+            }
+            return Self { ptr: seq.cast() };
+        }
         // SAFETY: Same invariant as above.
         let slice = Box::new(unsafe { SliceString::new(data, start, end) });
 
@@ -748,6 +762,93 @@ impl JsString {
             .unwrap_or_else(|| RopeString::new(x.clone(), y.clone(), len))
     }
 
+    /// Attempts to append `rhs` onto a uniquely-owned `Rope` (`refcount == 1`) in place,
+    /// preserving the exact underlying pointer identity on `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(self)` untouched when `self` is shared, not a `Rope`, or cannot be extended
+    /// in place.
+    #[inline]
+    pub fn try_append_str_in_place(self, rhs: JsStr<'_>) -> Result<Self, Self> {
+        if rhs.is_empty() {
+            return Ok(self);
+        }
+        let Some(len) = self.len().checked_add(rhs.len()) else {
+            alloc_overflow()
+        };
+        RopeString::try_append_str_in_place(self, rhs, len)
+    }
+
+    /// Creates a buffered `Rope` directly from `left` + short `rhs` without an intermediate
+    /// unflattened node, so subsequent unique appends mutate the tail buffer in place.
+    #[inline]
+    #[must_use]
+    pub fn new_appended_rope(left: Self, rhs: JsStr<'_>) -> Self {
+        if rhs.is_empty() {
+            return left;
+        }
+        if left.is_empty() {
+            return Self::from(rhs);
+        }
+        let Some(len) = left.len().checked_add(rhs.len()) else {
+            alloc_overflow()
+        };
+        RopeString::new_appended(left, rhs, len)
+    }
+
+    /// Consumes `x` and appends `rhs`, mutating a uniquely-owned `Rope` buffer in place when
+    /// possible (`refcount == 1`), avoiding both `RopeString` node allocation and `Rc` cloning.
+    #[inline]
+    #[must_use]
+    pub fn concat_str_owned(x: Self, rhs: JsStr<'_>) -> Self {
+        if rhs.is_empty() {
+            return x;
+        }
+        if x.is_empty() {
+            return Self::from(rhs);
+        }
+        let Some(len) = x.len().checked_add(rhs.len()) else {
+            alloc_overflow()
+        };
+        match RopeString::try_append_str_in_place(x, rhs, len) {
+            Ok(mutated) => mutated,
+            Err(x) => {
+                if len >= 64 && rhs.len() <= 256 {
+                    return RopeString::new_appended(x, rhs, len);
+                }
+                if len < ROPE_MIN_LEN {
+                    return Self::concat(x.as_str(), rhs);
+                }
+                let y = Self::from(rhs);
+                RopeString::append_short(&x, &y, len).unwrap_or_else(|| RopeString::new(x, y, len))
+            }
+        }
+    }
+
+    /// Consumes `x` and appends `y`, mutating a uniquely-owned `Rope` buffer in place when
+    /// possible (`refcount == 1`).
+    #[inline]
+    #[must_use]
+    pub fn concat_lazy_owned(x: Self, y: &Self) -> Self {
+        if y.is_empty() {
+            return x;
+        }
+        if x.is_empty() {
+            return y.clone();
+        }
+        let Some(len) = x.len().checked_add(y.len()) else {
+            alloc_overflow()
+        };
+        if y.len() <= 256 && y.kind() != JsStringKind::Rope {
+            return Self::concat_str_owned(x, y.as_str());
+        }
+        if len < ROPE_MIN_LEN {
+            return Self::concat(x.as_str(), y.as_str());
+        }
+        RopeString::append_short(&x, y, len).unwrap_or_else(|| RopeString::new(x, y.clone(), len))
+    }
+
     /// Creates the concatenation of `x` and the decimal digits of `n`, as `x + n` is in
     /// JavaScript, without building a string for `n` when the result is short.
     #[inline]
@@ -803,6 +904,18 @@ impl JsString {
             }
             full_count = sum;
         }
+        if full_count == 0 {
+            return StaticJsStrings::EMPTY_STRING;
+        }
+        if full_count == 1 && latin1_encoding {
+            for string in strings {
+                if let Some(bytes) = string.as_latin1()
+                    && let Some(&b) = bytes.first()
+                {
+                    return StaticJsStrings::latin1_char(b);
+                }
+            }
+        }
 
         let (ptr, data_offset) = if latin1_encoding {
             let p = SequenceString::<Latin1>::allocate(full_count);
@@ -812,55 +925,51 @@ impl JsString {
             (p.cast::<u8>(), size_of::<SequenceString<Utf16>>())
         };
 
-        let string = {
-            // SAFETY: `allocate_*_seq` guarantees that `ptr` is a valid pointer to a sequence string.
-            let mut data = unsafe {
-                let seq_ptr = ptr.as_ptr();
-                seq_ptr.add(data_offset)
-            };
-            for &string in strings {
-                // SAFETY:
-                // The sum of all `count` for each `string` equals `full_count`, and since we're
-                // iteratively writing each of them to `data`, `copy_non_overlapping` always stays
-                // in-bounds for `count` reads of each string and `full_count` writes to `data`.
-                //
-                // Each `string` must be properly aligned to be a valid slice, and `data` must be
-                // properly aligned by `allocate_seq`.
-                //
-                // `allocate_seq` must return a valid pointer to newly allocated memory, meaning
-                // `ptr` and all `string`s should never overlap.
-                unsafe {
-                    // NOTE: The alignment is checked when we allocate the array.
-                    #[allow(clippy::cast_ptr_alignment)]
-                    match (latin1_encoding, string.variant()) {
-                        (true, JsStrVariant::Latin1(s)) => {
-                            let count = s.len();
-                            ptr::copy_nonoverlapping(s.as_ptr(), data.cast::<u8>(), count);
-                            data = data.cast::<u8>().add(count).cast::<u8>();
+        // SAFETY: `allocate_*_seq` guarantees that `ptr` is a valid pointer to a sequence string.
+        let mut data = unsafe {
+            let seq_ptr = ptr.as_ptr();
+            seq_ptr.add(data_offset)
+        };
+        for &string in strings {
+            // SAFETY:
+            // The sum of all `count` for each `string` equals `full_count`, and since we're
+            // iteratively writing each of them to `data`, `copy_non_overlapping` always stays
+            // in-bounds for `count` reads of each string and `full_count` writes to `data`.
+            //
+            // Each `string` must be properly aligned to be a valid slice, and `data` must be
+            // properly aligned by `allocate_seq`.
+            //
+            // `allocate_seq` must return a valid pointer to newly allocated memory, meaning
+            // `ptr` and all `string`s should never overlap.
+            unsafe {
+                // NOTE: The alignment is checked when we allocate the array.
+                #[allow(clippy::cast_ptr_alignment)]
+                match (latin1_encoding, string.variant()) {
+                    (true, JsStrVariant::Latin1(s)) => {
+                        let count = s.len();
+                        ptr::copy_nonoverlapping(s.as_ptr(), data.cast::<u8>(), count);
+                        data = data.cast::<u8>().add(count).cast::<u8>();
+                    }
+                    (false, JsStrVariant::Latin1(s)) => {
+                        let count = s.len();
+                        for (i, byte) in s.iter().enumerate() {
+                            *data.cast::<u16>().add(i) = u16::from(*byte);
                         }
-                        (false, JsStrVariant::Latin1(s)) => {
-                            let count = s.len();
-                            for (i, byte) in s.iter().enumerate() {
-                                *data.cast::<u16>().add(i) = u16::from(*byte);
-                            }
-                            data = data.cast::<u16>().add(count).cast::<u8>();
-                        }
-                        (false, JsStrVariant::Utf16(s)) => {
-                            let count = s.len();
-                            ptr::copy_nonoverlapping(s.as_ptr(), data.cast::<u16>(), count);
-                            data = data.cast::<u16>().add(count).cast::<u8>();
-                        }
-                        (true, JsStrVariant::Utf16(_)) => {
-                            unreachable!("Already checked that it's latin1 encoding")
-                        }
+                        data = data.cast::<u16>().add(count).cast::<u8>();
+                    }
+                    (false, JsStrVariant::Utf16(s)) => {
+                        let count = s.len();
+                        ptr::copy_nonoverlapping(s.as_ptr(), data.cast::<u16>(), count);
+                        data = data.cast::<u16>().add(count).cast::<u8>();
+                    }
+                    (true, JsStrVariant::Utf16(_)) => {
+                        unreachable!("Already checked that it's latin1 encoding")
                     }
                 }
             }
+        }
 
-            Self { ptr: ptr.cast() }
-        };
-
-        StaticJsStrings::get_string(&string.as_str()).unwrap_or(string)
+        Self { ptr: ptr.cast() }
     }
 
     /// Creates a new [`JsString`] from `data`, without checking if the string is in the interner.

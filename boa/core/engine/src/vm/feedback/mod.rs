@@ -20,7 +20,7 @@ pub(crate) const fn classify_binary_raw(raw: RawValue) -> u8 {
     match raw.tag() {
         ValueTag::Int32 => type_bits::INT32,
         ValueTag::Float64 => type_bits::DOUBLE,
-        ValueTag::String => type_bits::STRING,
+        ValueTag::String | ValueTag::HeapString => type_bits::STRING,
         ValueTag::BigInt => type_bits::BIGINT,
         ValueTag::Bool
         | ValueTag::Null
@@ -38,7 +38,7 @@ pub(crate) const fn classify_compare_raw(raw: RawValue) -> u8 {
     match raw.tag() {
         ValueTag::Int32 => compare_bits::INT32,
         ValueTag::Float64 => compare_bits::NUMBER,
-        ValueTag::String => compare_bits::STRING,
+        ValueTag::String | ValueTag::HeapString => compare_bits::STRING,
         ValueTag::Symbol => compare_bits::SYMBOL,
         ValueTag::Object => compare_bits::RECEIVER,
         ValueTag::Null | ValueTag::Undefined => compare_bits::NULLISH,

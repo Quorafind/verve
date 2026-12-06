@@ -5,7 +5,8 @@ use crate::{
     builtins::{
         Array, BuiltInBuilder, IntrinsicObject, array::array_iterator::ArrayIterator,
         map::map_iterator::MapIterator, object::for_in_iterator::ForInIterator,
-        set::set_iterator::SetIterator, string::string_iterator::StringIterator,
+        regexp::regexp_string_iterator::RegExpStringIterator, set::set_iterator::SetIterator,
+        string::string_iterator::StringIterator,
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
@@ -298,6 +299,7 @@ pub(crate) enum Stepper {
     Map,
     Set,
     String,
+    RegExpString,
     ForIn,
 }
 
@@ -330,6 +332,8 @@ impl Stepper {
             Some(Self::Set)
         } else if is(StringIterator::next) {
             Some(Self::String)
+        } else if is(RegExpStringIterator::next) {
+            Some(Self::RegExpString)
         } else {
             None
         }
@@ -350,6 +354,7 @@ impl Stepper {
             Self::Map => MapIterator::advance(iterator, second),
             Self::Set => SetIterator::advance(iterator, context),
             Self::String => StringIterator::advance(iterator, context),
+            Self::RegExpString => RegExpStringIterator::advance(iterator, context),
             Self::ForIn => ForInIterator::advance(iterator, context),
         }
     }
@@ -699,6 +704,20 @@ impl StoredIteratorRecord {
         })
     }
 
+    /// Restores an inline array iterator at `next_index` during T2 deoptimization.
+    #[inline]
+    #[must_use]
+    pub(crate) fn new_inline_array_at(array: JsObject, next_index: u64) -> Self {
+        Self {
+            iterator: HeapObj::from_js_object(array),
+            next_method: HeapVal::from_js_value(JsValue::undefined()),
+            done: false,
+            last_result: StoredLastResult::Value(HeapVal::from_js_value(JsValue::undefined())),
+            stepper: None,
+            inline_array_index: Some(next_index),
+        }
+    }
+
     /// Returns `true` if this record uses the allocation-free inline array iteration fast path.
     #[inline]
     #[must_use]
@@ -863,6 +882,23 @@ impl StoredIteratorRecord {
             }
             StoredLastResult::Object(_) => None,
         }
+    }
+
+    /// Returns the raw `CellPtr` of the underlying iterator object without allocating a `GlobalSlot`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn iterator_cell_ptr(&self) -> boa_heap::CellPtr {
+        self.iterator.cell_ptr()
+    }
+
+    /// Records the outcome of a zero-`GlobalSlot` built-in cell stepper advance in place.
+    #[inline]
+    pub(crate) fn finish_unboxed_cell_step(&mut self, cell: Option<boa_heap::CellPtr>) {
+        self.done = cell.is_none();
+        self.last_result = StoredLastResult::Value(match cell {
+            Some(ptr) => HeapVal::from_cell_ptr(ptr),
+            None => HeapVal::undefined(),
+        });
     }
 
     /// Records the outcome of a built-in stepper advance in place without invoking JS.

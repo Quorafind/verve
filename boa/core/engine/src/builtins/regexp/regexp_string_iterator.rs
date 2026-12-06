@@ -125,16 +125,49 @@ impl RegExpStringIterator {
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("`this` is not a RegExpStringIterator")
             })?;
+        match Self::advance(&object, context)? {
+            Some(value) => Ok(create_iter_result_object(value, false, context)),
+            None => Ok(create_iter_result_object(
+                JsValue::undefined(),
+                true,
+                context,
+            )),
+        }
+    }
+
+    pub(super) fn fast_step_fields(&self) -> Option<(boa_heap::CellPtr, &JsString, bool, bool)> {
+        if self.completed {
+            return None;
+        }
+        Some((
+            self.matcher.cell_ptr(),
+            &self.string,
+            self.global,
+            self.unicode,
+        ))
+    }
+
+    pub(super) const fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    pub(super) const fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+
+    /// Advances `object` by one match without allocating an `{ value, done }` result object.
+    pub(crate) fn advance(object: &JsObject, context: &mut Context) -> JsResult<Option<JsValue>> {
+        if !object.is::<Self>() {
+            return Err(JsNativeError::typ()
+                .with_message("`this` is not a RegExpStringIterator")
+                .into());
+        }
         let (matcher, string, global, unicode) = {
             let iterator = object
                 .downcast_ref::<Self>()
                 .expect("already checked that the object was a RegExpStringIterator");
             if iterator.completed {
-                return Ok(create_iter_result_object(
-                    JsValue::undefined(),
-                    true,
-                    context,
-                ));
+                return Ok(None);
             }
             (
                 iterator.matcher.to_js_object(),
@@ -144,8 +177,8 @@ impl RegExpStringIterator {
             )
         };
         // The closure is a generator in the specification: an abrupt completion ends it.
-        Self::step(&object, &matcher, &string, global, unicode, context).inspect_err(|_| {
-            Self::complete(&object);
+        Self::step(object, &matcher, &string, global, unicode, context).inspect_err(|_| {
+            Self::complete(object);
         })
     }
 
@@ -164,7 +197,7 @@ impl RegExpStringIterator {
         global: bool,
         unicode: bool,
         context: &mut Context,
-    ) -> JsResult<JsValue> {
+    ) -> JsResult<Option<JsValue>> {
         // Fast path: unmodified RegExp instance under an intact `RegExpExec` protector.
         if let Some((result, done)) =
             RegExp::try_fast_iterator_step(matcher, string, global, unicode, context)?
@@ -172,10 +205,7 @@ impl RegExpStringIterator {
             if done {
                 Self::complete(object);
             }
-            return Ok(match result {
-                Some(m) => create_iter_result_object(m.into(), false, context),
-                None => create_iter_result_object(JsValue::undefined(), true, context),
-            });
+            return Ok(result.map(Into::into));
         }
 
         // TODO: This is the code that should be created as a closure in create_regexp_string_iterator.
@@ -189,7 +219,7 @@ impl RegExpStringIterator {
                 // 1. Perform ? Yield(match).
                 // 2. Return undefined.
                 Self::complete(object);
-                return Ok(create_iter_result_object(m.into(), false, context));
+                return Ok(Some(m.into()));
             }
 
             // iv. Let matchStr be ? ToString(? Get(match, "0")).
@@ -210,15 +240,11 @@ impl RegExpStringIterator {
             }
 
             // vi. Perform ? Yield(match).
-            Ok(create_iter_result_object(m.into(), false, context))
+            Ok(Some(m.into()))
         } else {
             // ii. If match is null, return undefined.
             Self::complete(object);
-            Ok(create_iter_result_object(
-                JsValue::undefined(),
-                true,
-                context,
-            ))
+            Ok(None)
         }
     }
 }

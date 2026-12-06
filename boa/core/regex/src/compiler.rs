@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::char_class::ascii_char_bits;
+use crate::char_class::{ascii_bit, ascii_char_bits};
 use crate::ir::{ClassId, GroupId, Inst, MarkId, Pc, Prefilter, Program};
 use crate::{Flags, RegexError};
 
@@ -125,16 +125,26 @@ pub(crate) fn apply_quant(
     if extra == Some(0) {
         return Ok(());
     }
-    let mark = MarkId(p.mark_count);
-    p.mark_count = p.mark_count.checked_add(1).ok_or(RegexError::TooComplex)?;
+    let needs_mark = body_can_match_empty(&body, base);
+    let mark = if needs_mark {
+        let m = MarkId(p.mark_count);
+        p.mark_count = p.mark_count.checked_add(1).ok_or(RegexError::TooComplex)?;
+        Some(m)
+    } else {
+        None
+    };
     let mut splits = Vec::new();
     for _ in 0..extra.unwrap_or(1) {
         let sp = Pc(to_u32(out.len())?);
         emit(out, Inst::Jump(Pc(0)))?;
         splits.push(sp);
-        emit(out, Inst::SetMark(mark))?;
+        if let Some(m) = mark {
+            emit(out, Inst::SetMark(m))?;
+        }
         emit_b(out)?;
-        emit(out, Inst::CheckProgress(mark))?;
+        if let Some(m) = mark {
+            emit(out, Inst::CheckProgress(m))?;
+        }
         if extra.is_none() {
             emit(out, Inst::Jump(sp))?;
         }
@@ -147,6 +157,50 @@ pub(crate) fn apply_quant(
     }
     Ok(())
 }
+fn body_can_match_empty(body: &[Inst], base: u32) -> bool {
+    let end = body.len();
+    let mut visited = vec![false; end];
+    let mut stack = vec![0usize];
+    while let Some(idx) = stack.pop() {
+        if idx >= end {
+            return true;
+        }
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        match body[idx] {
+            Inst::MatchChar(_)
+            | Inst::MatchCharNoCase(_)
+            | Inst::MatchAny { .. }
+            | Inst::MatchClass(_) => {}
+            Inst::MatchLiteral { len, .. } if len > 0 => {}
+            Inst::RepeatCharGreedy { min, .. }
+            | Inst::RepeatClassGreedy { min, .. }
+            | Inst::RepeatAnyGreedy { min, .. }
+                if min > 0 => {}
+            Inst::Jump(t) => {
+                if let Some(rel) = t.0.checked_sub(base) {
+                    stack.push(rel as usize);
+                } else {
+                    return true;
+                }
+            }
+            Inst::Split { first, second } => {
+                for t in [first, second] {
+                    if let Some(rel) = t.0.checked_sub(base) {
+                        stack.push(rel as usize);
+                    } else {
+                        return true;
+                    }
+                }
+            }
+            _ => stack.push(idx + 1),
+        }
+    }
+    false
+}
+
 fn lit_pf(cps: &[u32], ic: bool, uni: bool) -> Prefilter {
     if ic {
         return match cps.first() {
@@ -174,7 +228,7 @@ fn merge_pf(lhs: Prefilter, rhs: Prefilter) -> Prefilter {
             .first()
             .filter(|&&u| u < 128)
             .map(|&u| ascii_char_bits(u32::from(u), false)),
-        Prefilter::None | Prefilter::StartAnchor => None,
+        Prefilter::None | Prefilter::StartAnchor | Prefilter::InnerByteAfterClass { .. } => None,
     };
     match (lhs, rhs) {
         (Prefilter::StartAnchor, Prefilter::StartAnchor) => Prefilter::StartAnchor,
@@ -232,4 +286,73 @@ pub(crate) fn prefilter_at(p: &Program, pc: Pc, depth: u8) -> Prefilter {
         | Inst::RepeatAnyGreedy { .. }
         | Inst::Backref { .. } => Prefilter::None,
     }
+}
+
+/// Computes the strongest compile-time prefilter for `p`, upgrading broad start-class
+/// bitmaps to an interior exact-byte prefilter (e.g. `(\w+)@` or `\d{4}-`) when provably exact.
+pub(crate) fn extract_prefilter(p: &Program) -> Prefilter {
+    let base = prefilter_at(p, Pc(0), 0);
+    if matches!(base, Prefilter::StartAnchor | Prefilter::LiteralPrefix(_)) {
+        return base;
+    }
+    extract_inner_byte_pf(p).unwrap_or(base)
+}
+
+fn skip_zero_width(p: &Program, mut pc: usize) -> Option<usize> {
+    for _ in 0..16 {
+        let &inst = p.instructions.get(pc)?;
+        match inst {
+            Inst::SaveStart(_)
+            | Inst::SaveEnd(_)
+            | Inst::ClearCaptures { .. }
+            | Inst::SetMark(_)
+            | Inst::CheckProgress(_)
+            | Inst::AnchorStart { multiline: true }
+            | Inst::WordBoundary { .. } => pc += 1,
+            Inst::Jump(t) => pc = t.0 as usize,
+            _ => return Some(pc),
+        }
+    }
+    None
+}
+
+fn extract_inner_byte_pf(p: &Program) -> Option<Prefilter> {
+    let pc0 = skip_zero_width(p, 0)?;
+    let Inst::RepeatClassGreedy { class, min, max } = *p.instructions.get(pc0)? else {
+        return None;
+    };
+    if min == 0 {
+        return None;
+    }
+    let class_bits = p.classes.get(class.0 as usize)?.ascii_only_bitmap()?;
+    let pc1 = skip_zero_width(p, pc0 + 1)?;
+    let (cp, ignore_case) = match *p.instructions.get(pc1)? {
+        Inst::MatchChar(ch) => (ch, false),
+        Inst::MatchCharNoCase(ch) => (ch, true),
+        Inst::MatchLiteral {
+            offset,
+            len,
+            ignore_case,
+        } if len > 0 => (*p.literals.get(offset as usize)?, ignore_case),
+        Inst::RepeatCharGreedy {
+            ch,
+            min: 1..,
+            ignore_case,
+            ..
+        } => (ch, ignore_case),
+        _ => return None,
+    };
+    let byte = u8::try_from(cp).ok().filter(|&b| b < 128)?;
+    if ignore_case && byte.is_ascii_alphabetic() {
+        return None;
+    }
+    if ascii_bit(class_bits, u32::from(byte)) && max.is_none() {
+        return None;
+    }
+    Some(Prefilter::InnerByteAfterClass {
+        byte,
+        class_bits,
+        min_len: min,
+        max_len: max,
+    })
 }

@@ -533,7 +533,7 @@ pub(crate) fn cell_shape_ptr(cell: CellPtr) -> CellPtr {
 }
 
 #[inline]
-fn cell_shape<'a>(cell: CellPtr) -> &'a ShapeCell {
+pub(crate) fn cell_shape<'a>(cell: CellPtr) -> &'a ShapeCell {
     // SAFETY: `cell_shape_ptr` is a live `ShapeCell` on the mutator thread.
     unsafe { ShapeCell::from_cell(cell_shape_ptr(cell)) }
 }
@@ -742,6 +742,15 @@ pub(crate) fn cell_function_set_initial_shape(cell: CellPtr, shape: CellPtr) {
 }
 #[inline]
 #[must_use]
+pub(crate) fn cell_function_home_object_ptr(cell: CellPtr) -> Option<CellPtr> {
+    if !cell_is_function(cell) {
+        return None;
+    }
+    // SAFETY: `FUNCTION_HOME_OBJECT_OFFSET` (`+72`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_opt_ptr(cell, FUNCTION_HOME_OBJECT_OFFSET) }
+}
+#[inline]
+#[must_use]
 pub(crate) fn cell_function_home_object(cell: CellPtr) -> Option<JsObject> {
     // SAFETY: `FUNCTION_HOME_OBJECT_OFFSET` (`+72`) is a `Cell<RawValue>` prefix field.
     unsafe { cell_function_opt_ptr(cell, FUNCTION_HOME_OBJECT_OFFSET) }.map(cell_to_js_object)
@@ -777,14 +786,14 @@ pub(crate) fn cell_function_inline_info(
     Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
 }
 
-/// Returns `(resolved_code, realm_global_cell, env_clean)` for an ordinary base constructor
-/// without class fields or private methods, without allocating or triggering GC.
+/// Returns `(resolved_code, realm_global_cell, env_clean, is_derived)` for an ordinary/class
+/// constructor without class fields or private methods, without allocating or triggering GC.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_function_ctor_info(
     cell: CellPtr,
-) -> Option<(crate::heap::HeapBox<CodeBlock>, CellPtr, bool)> {
+) -> Option<(crate::heap::HeapBox<CodeBlock>, CellPtr, bool, bool)> {
     if !cell_is_function(cell) {
         return None;
     }
@@ -796,7 +805,6 @@ pub(crate) fn cell_function_ctor_info(
     if resolved.is_lazy()
         || !resolved.has_prototype_property()
         || !resolved.is_ordinary()
-        || resolved.is_derived_constructor()
         || resolved.in_class_field_initializer()
     {
         return None;
@@ -807,7 +815,29 @@ pub(crate) fn cell_function_ctor_info(
             .environments
             .current_declarative_ref(global_env)
             .is_some_and(|env| !env.with() && !env.poisoned());
-    Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
+    let is_derived = resolved.is_derived_constructor();
+    Some((
+        resolved,
+        data.realm.global_object().cell_ptr(),
+        env_clean,
+        is_derived,
+    ))
+}
+
+/// Returns `(ctor_shape, super_ctor_cell)` for a derived class constructor whose `[[Prototype]]`
+/// directly points to another JS function object, without allocating or triggering GC.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_ctor_super_ptr(cell: CellPtr) -> Option<(CellPtr, CellPtr)> {
+    let shape = cell_shape_ptr(cell);
+    // SAFETY: `shape` is a live `ShapeCell` under no-GC.
+    let sc = unsafe { ShapeCell::from_cell(shape) };
+    if sc.is_dictionary() {
+        return None;
+    }
+    let proto = sc.prototype_ptr()?;
+    cell_is_function(proto).then_some((shape, proto))
 }
 
 /// Returns `(realm_global_cell, env_clean, env_ctx_bits)` for a direct pure-T2 callback call
@@ -1053,10 +1083,10 @@ pub(crate) fn cell_get_inobject_raw(cell: CellPtr, idx: usize) -> Option<RawValu
 
 #[inline]
 pub(crate) fn cell_set_inobject(cell: CellPtr, idx: usize, val: TracedValue) {
-    let is_obj = val.is_object();
-    let is_rc = val.is_external_leaf();
+    let needs_wb = val.is_gc_cell();
+    let is_rc = val.needs_rc_finalizer();
     drop(cell_ordinary_slot_ref(cell, idx).replace(val));
-    if is_obj {
+    if needs_wb {
         mark_dirty_cell(cell);
     } else if is_rc {
         let hdr = cell_header(cell);

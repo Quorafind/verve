@@ -198,7 +198,7 @@ impl VerifyCtx<'_> {
             }
             for slot in &rv.value_slots {
                 let raw = slot.get();
-                if raw.is_object() {
+                if raw.is_gc_cell() {
                     match raw.as_pointer_addr() {
                         Some(addr) if self.heap.space_of_addr(addr).is_some() => {}
                         Some(addr) => self.errors.push(VerifyError::InvalidRoot(addr)),
@@ -216,7 +216,7 @@ impl VerifyCtx<'_> {
         }
         let mut check_slot = |slot: &Cell<RawValue>| {
             let raw = slot.get();
-            if raw.is_object() {
+            if raw.is_gc_cell() {
                 match raw.as_pointer_addr() {
                     Some(addr) if self.heap.space_of_addr(addr).is_some() => {}
                     Some(addr) => self.errors.push(VerifyError::InvalidRoot(addr)),
@@ -355,7 +355,7 @@ impl VerifyCtx<'_> {
             .for_each(|c| check(c.addr()));
         for &(_, val_slot, _) in &self.visitor.ephemeron_value_slots {
             let val = val_slot.get();
-            if val.is_object() {
+            if val.is_gc_cell() {
                 check(val.as_pointer_addr().unwrap_or(0));
             }
         }

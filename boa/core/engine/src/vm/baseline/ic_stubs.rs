@@ -40,6 +40,7 @@ const SAVED_R8_OFFSET: i32 = 32;
 const REGS_BASE_OFFSET: i32 = 40;
 
 const OBJ_TAG_HI: i32 = 0x7FFC;
+const HEAP_STRING_TAG_HI: i32 = 0x7FF7;
 const INT32_TAG_HI: i32 = 0x7FF9;
 const NON_NUMBER_TAG_BASE: i32 = 0x7FFA;
 const NON_NUMBER_TAG_SPAN: i32 = 5;
@@ -725,14 +726,20 @@ fn emit_branch_if_rc(masm: &mut X64MacroAssembler, reg: Gpr, scratch: Gpr, miss:
     asm.jcc(Cond::Be, miss);
 }
 
-/// Calls `rt_mark_dirty_cell(owner)` if `val` holds an `OBJECT_TAG` heap pointer, restoring `R8`.
+/// Calls `rt_mark_dirty_cell(owner)` if `val` holds any GC-managed cell pointer (`OBJECT_TAG` or
+/// `HEAP_STRING_TAG`), restoring `R8`.
 fn emit_write_barrier_if_object(masm: &mut X64MacroAssembler, owner: Gpr, val: Gpr) {
+    let do_wb = masm.new_label();
     let skip = masm.new_label();
     let asm = masm.asm_mut();
     asm.mov_rr(Gpr::R10, val);
     asm.shr_imm(Gpr::R10, 48);
     asm.cmp32_ri(Gpr::R10, OBJ_TAG_HI);
+    asm.jcc(Cond::E, do_wb);
+    asm.cmp32_ri(Gpr::R10, HEAP_STRING_TAG_HI);
     asm.jcc(Cond::Ne, skip);
+    let _ = masm.bind(do_wb);
+    let asm = masm.asm_mut();
     asm.mov_rr(X64Regs::ARG0, owner);
     asm.mov_ri64(Gpr::R10, rt_mark_dirty_cell as *const () as usize as u64);
     asm.call_r(Gpr::R10);
@@ -859,6 +866,8 @@ fn emit_store_dense_element(
 
     let _ = masm.bind(check_num);
     let asm = masm.asm_mut();
+    asm.cmp32_ri(Gpr::R11, HEAP_STRING_TAG_HI);
+    asm.jcc(Cond::E, miss);
     asm.sub32_ri(Gpr::R11, NON_NUMBER_TAG_BASE);
     asm.cmp32_ri(Gpr::R11, NON_NUMBER_TAG_SPAN);
     asm.jcc(Cond::Be, miss);

@@ -1479,3 +1479,248 @@ fn o8_range_descending_loop_and_affine_bounds_elimination() {
         "descending loop decrement `i - 1` must downgrade to Wrap"
     );
 }
+
+#[test]
+fn o15_merge_phi_sra_eliminates_nullable_chained_hitinfo_and_nested_vec3() {
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    let (s_hit, s_miss, s_ret) = (b.create_block(), b.create_block(), b.create_block());
+    let (p_hit, p_miss, p_ret) = (b.create_block(), b.create_block(), b.create_block());
+    let (merge_bb, check_bb, ret_true, ret_false) = (
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+        b.create_block(),
+    );
+
+    b.switch_to_block(entry);
+    let sel = b.emit_val(Op::Param(0), None);
+    let dist_arg = b.emit_val(Op::Param(1), None);
+    let limit_arg = b.emit_val(Op::Param(2), None);
+    let fs0 = b.create_frame_state(FrameState {
+        args: vec![
+            FsValue::Value(sel),
+            FsValue::Value(dist_arg),
+            FsValue::Value(limit_arg),
+        ],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardInt32(sel), Some(fs0));
+    let sel_i = b.emit_val(Op::UnboxInt32(sel), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let two = b.emit_val(Op::Const(ConstVal::Int32(2)), None);
+    let null_v = b.emit_val(Op::Const(ConstVal::Null), None);
+    let hit_shape = HeapRef::new(11);
+    let vec_shape = HeapRef::new(12);
+
+    let is_sphere = b.emit_val(Op::CmpI32(IntCmp::Lt, sel_i, two), None);
+    let sphere_branch = b.create_block();
+    let plane_branch = b.create_block();
+    branch(
+        &mut b,
+        is_sphere,
+        sphere_branch,
+        vec![],
+        plane_branch,
+        vec![],
+    );
+
+    b.switch_to_block(sphere_branch);
+    let s_ok = b.emit_val(Op::CmpI32(IntCmp::Eq, sel_i, zero), None);
+    branch(&mut b, s_ok, s_hit, vec![], s_miss, vec![]);
+
+    b.switch_to_block(s_hit);
+    let pt_s = b.emit_val(Op::Allocate(vec_shape, 5), Some(fs0));
+    b.emit_void(
+        Op::StoreField(pt_s, FieldKind::Fixed, 32, dist_arg, false),
+        None,
+    );
+    let hit_s = b.emit_val(Op::Allocate(hit_shape, 6), Some(fs0));
+    b.emit_void(
+        Op::StoreField(hit_s, FieldKind::Fixed, 32, dist_arg, false),
+        None,
+    );
+    b.emit_void(
+        Op::StoreField(hit_s, FieldKind::Fixed, 40, pt_s, false),
+        None,
+    );
+    jump(&mut b, s_ret, vec![hit_s]);
+
+    b.switch_to_block(s_miss);
+    jump(&mut b, s_ret, vec![null_v]);
+
+    let s_res = b.add_block_param(s_ret, Repr::Tagged, TypeSet::ANY_JS);
+    b.switch_to_block(s_ret);
+    jump(&mut b, merge_bb, vec![s_res]);
+
+    b.switch_to_block(plane_branch);
+    let p_ok = b.emit_val(Op::CmpI32(IntCmp::Eq, sel_i, two), None);
+    branch(&mut b, p_ok, p_hit, vec![], p_miss, vec![]);
+
+    b.switch_to_block(p_hit);
+    let pt_p = b.emit_val(Op::Allocate(vec_shape, 5), Some(fs0));
+    b.emit_void(
+        Op::StoreField(pt_p, FieldKind::Fixed, 32, dist_arg, false),
+        None,
+    );
+    let hit_p = b.emit_val(Op::Allocate(hit_shape, 6), Some(fs0));
+    b.emit_void(
+        Op::StoreField(hit_p, FieldKind::Fixed, 32, dist_arg, false),
+        None,
+    );
+    b.emit_void(
+        Op::StoreField(hit_p, FieldKind::Fixed, 40, pt_p, false),
+        None,
+    );
+    jump(&mut b, p_ret, vec![hit_p]);
+
+    b.switch_to_block(p_miss);
+    jump(&mut b, p_ret, vec![null_v]);
+
+    let p_res = b.add_block_param(p_ret, Repr::Tagged, TypeSet::ANY_JS);
+    b.switch_to_block(p_ret);
+    jump(&mut b, merge_bb, vec![p_res]);
+
+    let hit = b.add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+    b.switch_to_block(merge_bb);
+    let is_null = b.emit_val(Op::CmpTaggedIdentity(hit, null_v), None);
+    branch(&mut b, is_null, ret_false, vec![], check_bb, vec![]);
+
+    b.switch_to_block(check_bb);
+    let fs_chk = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(hit)],
+        ..empty_fs(0, 24)
+    });
+    b.emit_void(Op::GuardShape(hit, hit_shape), Some(fs_chk));
+    let d_val = b.emit_val(Op::LoadField(hit, FieldKind::Fixed, 32, Repr::Tagged), None);
+    b.emit_void(Op::GuardInt32(d_val), Some(fs_chk));
+    b.emit_void(Op::GuardInt32(limit_arg), Some(fs_chk));
+    let d_i = b.emit_val(Op::UnboxInt32(d_val), None);
+    let lim_i = b.emit_val(Op::UnboxInt32(limit_arg), None);
+    let closer = b.emit_val(Op::CmpI32(IntCmp::Lt, d_i, lim_i), None);
+    let _ = one;
+    branch(&mut b, closer, ret_true, vec![], ret_false, vec![]);
+
+    b.switch_to_block(ret_true);
+    let t_v = b.emit_val(Op::Const(ConstVal::Raw(boa_jit_abi::RawValue::TRUE)), None);
+    b.terminate(Terminator::Return(t_v));
+
+    b.switch_to_block(ret_false);
+    let f_v = b.emit_val(Op::Const(ConstVal::Raw(boa_jit_abi::RawValue::FALSE)), None);
+    b.terminate(Terminator::Return(f_v));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("nullable merge SRA pipeline must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::Allocate(_, _))),
+        0,
+        "all chained nullable HitInfo and nested Vec3 allocations must be scalar-replaced"
+    );
+    assert!(
+        func.allocations
+            .iter_enumerated()
+            .any(|(_, v)| v.existing.is_some()),
+        "nullable virtual object must retain its `existing` null-tag for deopt materialization"
+    );
+}
+
+#[test]
+fn o15_loop_predication_hoists_secondary_iv_affine_bounds_and_overflow() {
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    let header = b.create_block();
+    let body = b.create_block();
+    let exit = b.create_block();
+
+    b.switch_to_block(entry);
+    let ta = b.emit_val(Op::Param(0), None);
+    let p_n = b.emit_val(Op::Param(1), None);
+    let p_row = b.emit_val(Op::Param(2), None);
+    let p_idx0 = b.emit_val(Op::Param(3), None);
+    let fs0 = b.create_frame_state(FrameState {
+        args: vec![
+            FsValue::Value(ta),
+            FsValue::Value(p_n),
+            FsValue::Value(p_row),
+            FsValue::Value(p_idx0),
+        ],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardInt32(p_n), Some(fs0));
+    b.emit_void(Op::GuardInt32(p_row), Some(fs0));
+    b.emit_void(Op::GuardInt32(p_idx0), Some(fs0));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let row = b.emit_val(Op::UnboxInt32(p_row), None);
+    let idx0 = b.emit_val(Op::UnboxInt32(p_idx0), None);
+    let ptr = b.emit_val(Op::LoadTypedData(ta, TypedArrayKind::Float64), Some(fs0));
+    let len = b.emit_val(Op::LoadTypedLength(ta), Some(fs0));
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let zf = b.emit_val(Op::Const(ConstVal::Float64(0.0f64.to_bits())), None);
+    jump(&mut b, header, vec![one, idx0, zf]);
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let idx = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let acc = b.add_block_param(header, Repr::Float64, TypeSet::DOUBLE);
+    b.switch_to_block(header);
+    let cont = b.emit_val(Op::CmpI32(IntCmp::Le, i, n), None);
+    branch(&mut b, cont, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    let fs_body = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(i), FsValue::Value(idx), FsValue::Value(acc)],
+        ..empty_fs(0, 16)
+    });
+    let im1 = b.emit_val(Op::SubI32(idx, one, OnOverflow::Deopt), Some(fs_body));
+    b.emit_void(Op::GuardBounds(im1, len), Some(fs_body));
+    let v1 = b.emit_val(Op::LoadTypedRaw(ptr, im1, TypedArrayKind::Float64), None);
+
+    let ip1 = b.emit_val(Op::AddI32(idx, one, OnOverflow::Deopt), Some(fs_body));
+    b.emit_void(Op::GuardBounds(ip1, len), Some(fs_body));
+    let v2 = b.emit_val(Op::LoadTypedRaw(ptr, ip1, TypedArrayKind::Float64), None);
+
+    let imr = b.emit_val(Op::SubI32(idx, row, OnOverflow::Deopt), Some(fs_body));
+    b.emit_void(Op::GuardBounds(imr, len), Some(fs_body));
+    let v3 = b.emit_val(Op::LoadTypedRaw(ptr, imr, TypedArrayKind::Float64), None);
+
+    let ipr = b.emit_val(Op::AddI32(idx, row, OnOverflow::Deopt), Some(fs_body));
+    b.emit_void(Op::GuardBounds(ipr, len), Some(fs_body));
+    let v4 = b.emit_val(Op::LoadTypedRaw(ptr, ipr, TypedArrayKind::Float64), None);
+
+    b.emit_void(Op::GuardBounds(idx, len), Some(fs_body));
+    let s1 = b.emit_val(Op::AddF64(v1, v2), None);
+    let s2 = b.emit_val(Op::AddF64(v3, v4), None);
+    let sum = b.emit_val(Op::AddF64(s1, s2), None);
+    b.emit_void(
+        Op::StoreTypedRaw(ptr, idx, sum, TypedArrayKind::Float64),
+        None,
+    );
+    let next_acc = b.emit_val(Op::AddF64(acc, sum), None);
+    let next_idx = b.emit_val(Op::AddI32(idx, one, OnOverflow::Deopt), Some(fs_body));
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Deopt), Some(fs_body));
+    jump(&mut b, header, vec![next_i, next_idx, next_acc]);
+
+    b.switch_to_block(exit);
+    let out = b.emit_val(Op::BoxFloat64(acc), None);
+    b.terminate(Terminator::Return(out));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("loop predication pipeline must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(op, Op::GuardBounds(_, _))),
+        0,
+        "all 5 affine secondary-IV GuardBounds checks must be hoisted out of the loop body"
+    );
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(
+            op,
+            Op::AddI32(_, _, OnOverflow::Deopt) | Op::SubI32(_, _, OnOverflow::Deopt)
+        )),
+        0,
+        "all 6 affine & IV step overflow checks inside the loop body must downgrade to Wrap"
+    );
+}

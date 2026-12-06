@@ -1432,6 +1432,7 @@ impl ContextBuilder {
         let mut heap = boa_heap::Heap::new();
         heap.set_generational(true);
         heap.set_defer_zeal(true);
+        crate::object::string_cell::register_string_cell_shape(&mut heap);
         crate::heap_bridge::sync_heap_options(&heap_options, &mut heap);
 
         let root_shape = RootShape::new_in(&mut heap);

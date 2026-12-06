@@ -14,7 +14,7 @@ use boa_jit_abi::{Bump, CELL_ALIGN, FORWARDING_BIT, HEAP_SHAPE_BIT, RawValue};
 
 use crate::global::{Global, GlobalTable, GlobalValue};
 use crate::handle::{Gc, HeapCell, NoGc, Value};
-use crate::immix::ImmixSpace;
+use crate::immix::{BlockMap, ImmixMarkResult, ImmixSpace};
 use crate::large::LargeSpace;
 use crate::managed::ManagedCell;
 use crate::moving::{
@@ -24,9 +24,10 @@ use crate::moving::{
 };
 use crate::perm::PermSpace;
 use crate::raw::{
-    CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab, LARGE_THRESHOLD,
-    LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule, WeakSlotRef,
-    align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell, read_shape_instance_kind,
+    BLOCK_SIZE, CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab,
+    LARGE_THRESHOLD, LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule,
+    WeakSlotRef, align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell,
+    read_shape_instance_kind,
 };
 use crate::scope::{Local, Scope};
 use crate::stats::{HeapConfig, HeapStats};
@@ -145,10 +146,14 @@ impl Visitor {
         self.readonly_cells.push(cell);
     }
 
-    /// Records a read-only NaN-boxed [`RawValue`]; traces object pointers (`ValueTag::Object`)
-    /// and implicitly pins any traced object for the current collection.
+    /// Records a read-only NaN-boxed [`RawValue`]; traces GC cell pointers (`OBJECT_TAG` and
+    /// `HEAP_STRING_TAG`) and implicitly pins any traced cell for the current collection.
     pub fn visit_raw_value(&mut self, value: RawValue) {
-        if let Some(addr) = value.is_object().then(|| value.as_pointer_addr()).flatten() {
+        if let Some(addr) = value
+            .is_gc_cell()
+            .then(|| value.as_pointer_addr())
+            .flatten()
+        {
             match CellPtr::from_addr(addr) {
                 Some(ptr) => {
                     self.cells.push(ptr);
@@ -161,11 +166,15 @@ impl Visitor {
     }
 
     /// Records a relocatable [`Cell<RawValue>`] slot inside a live heap cell so moving GC can
-    /// update relocated object pointers in place.
+    /// update relocated GC cell pointers in place.
     pub fn visit_raw_value_slot(&mut self, slot: RawValueSlotRef) {
         self.value_slots.push(slot);
         let value = slot.get();
-        if let Some(addr) = value.is_object().then(|| value.as_pointer_addr()).flatten() {
+        if let Some(addr) = value
+            .is_gc_cell()
+            .then(|| value.as_pointer_addr())
+            .flatten()
+        {
             match CellPtr::from_addr(addr) {
                 Some(ptr) => self.cells.push(ptr),
                 None => self.invalid_raw_targets.push(addr),
@@ -216,7 +225,7 @@ impl Visitor {
         self.ephemeron_value_slots.push((key, value, on_drop));
         if let Some(k) = key.get() {
             let raw = value.get();
-            if let Some(addr) = raw.is_object().then(|| raw.as_pointer_addr()).flatten() {
+            if let Some(addr) = raw.is_gc_cell().then(|| raw.as_pointer_addr()).flatten() {
                 match CellPtr::from_addr(addr) {
                     Some(v) => self.ephemerons.push((k, v)),
                     None => self.invalid_raw_targets.push(addr),
@@ -1345,7 +1354,14 @@ impl Heap {
             root_visitor,
         );
 
-        self.immix.sweep_minor(self.config.max_pooled_blocks);
+        let max_pooled = if self.config.max_pooled_blocks > 0 {
+            self.config
+                .max_pooled_blocks
+                .max(self.young_budget / BLOCK_SIZE)
+        } else {
+            0
+        };
+        self.immix.sweep_minor(max_pooled);
         self.large.sweep_minor();
         self.prune_dead_pins();
 
@@ -1410,7 +1426,7 @@ impl Heap {
     fn evacuate_and_relocate_minor(
         &mut self,
         work: &mut MarkWork,
-        young_snaps: &HashMap<crate::immix::BlockAddr, YoungBlockSnapshot>,
+        young_snaps: &BlockMap<YoungBlockSnapshot>,
         scanned_remembered: &[CellPtr],
         root_visitor: Option<&Visitor>,
     ) -> EvacSummary {
@@ -1443,11 +1459,10 @@ impl Heap {
                 relocate_visitor_slots(rv);
             }
             let mut visitor = Visitor::new();
-            let mut visited = HashSet::new();
-            relocate_cell_list(scanned_remembered, &mut visitor, &mut visited);
-            relocate_cell_list(&self.weak_owners, &mut visitor, &mut visited);
-            relocate_cell_list(&work.live_large, &mut visitor, &mut visited);
-            relocate_cell_list(&work.live_immix, &mut visitor, &mut visited);
+            relocate_cell_list(scanned_remembered, &mut visitor);
+            relocate_cell_list(&self.weak_owners, &mut visitor);
+            relocate_cell_list(&work.live_large, &mut visitor);
+            relocate_cell_list(&work.live_immix, &mut visitor);
         }
         summary
     }
@@ -1480,16 +1495,15 @@ impl Heap {
                 relocate_visitor_slots(rv);
             }
             let mut visitor = Visitor::new();
-            let mut visited = HashSet::new();
             let perm_cells: Vec<CellPtr> = self
                 .perm
                 .cells
                 .iter()
                 .filter_map(|&addr| CellPtr::from_addr(addr))
                 .collect();
-            relocate_cell_list(&perm_cells, &mut visitor, &mut visited);
-            relocate_cell_list(&work.live_large, &mut visitor, &mut visited);
-            relocate_cell_list(&work.live_immix, &mut visitor, &mut visited);
+            relocate_cell_list(&perm_cells, &mut visitor);
+            relocate_cell_list(&work.live_large, &mut visitor);
+            relocate_cell_list(&work.live_immix, &mut visitor);
         }
         summary
     }
@@ -1524,7 +1538,7 @@ impl Heap {
             self.mark_cell(cell, work);
         }
         for slot in &root_visitor.value_slots {
-            if let Some(cell) = CellPtr::from_object_raw_value(slot.get()) {
+            if let Some(cell) = CellPtr::from_gc_raw_value(slot.get()) {
                 self.mark_cell(cell, work);
             }
         }
@@ -1537,7 +1551,7 @@ impl Heap {
         }
         let mut handle_roots = Vec::new();
         let mut collect_slot = |slot: &Cell<RawValue>| {
-            if let Some(ptr) = CellPtr::from_object_raw_value(slot.get()) {
+            if let Some(ptr) = CellPtr::from_gc_raw_value(slot.get()) {
                 handle_roots.push(ptr);
             }
         };
@@ -1686,10 +1700,22 @@ impl Heap {
 
     fn mark_cell(&mut self, cell: CellPtr, work: &mut MarkWork) -> bool {
         let addr = cell.addr();
-        if self.perm.cells.contains(&addr) {
-            return false;
+        match self
+            .immix
+            .mark_with_size_status(addr, || cell.as_cell_ref().byte_size())
+        {
+            ImmixMarkResult::MarkedNew(size) => {
+                work.marked_bytes += size;
+                work.live_immix.push(cell);
+                work.stack.push(cell);
+                return true;
+            }
+            ImmixMarkResult::AlreadyMarked => return false,
+            ImmixMarkResult::NotInImmix => {}
         }
-        if let Some(newly) = self.large.mark(addr) {
+        if !self.large.cells.is_empty()
+            && let Some(newly) = self.large.mark(addr)
+        {
             if newly {
                 work.marked_bytes += cell.as_cell_ref().byte_size();
                 work.live_large.push(cell);
@@ -1697,15 +1723,6 @@ impl Heap {
                 return true;
             }
             return false;
-        }
-        if let Some(size) = self
-            .immix
-            .mark_with_size(addr, || cell.as_cell_ref().byte_size())
-        {
-            work.marked_bytes += size;
-            work.live_immix.push(cell);
-            work.stack.push(cell);
-            return true;
         }
         false
     }
