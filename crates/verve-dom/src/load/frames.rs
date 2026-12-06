@@ -14,7 +14,7 @@ use encoding_rs::{Encoding, UTF_8};
 use url::Url;
 
 use super::{Destination, LoadResult, Wait, is_attachment, net};
-use crate::charset::{read_document, read_text};
+use crate::charset::{read_document, read_text, read_xml};
 use crate::dom::NodeId;
 use crate::state::{State, shared};
 
@@ -101,8 +101,10 @@ impl Frames {
 /// What a response is shown as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// Markup, and what the markup parser stands in for: there is no XML parser.
+    /// HTML markup.
     Html,
+    /// XML markup (`application/xml`, `text/xml`, `application/xhtml+xml`, `*+xml`).
+    Xml,
     /// Text shown as it is: `text/plain`, a script, a sheet, JSON.
     Text,
     Image,
@@ -116,26 +118,29 @@ impl Kind {
         let Some(mime) = mime else {
             return Self::Html;
         };
-        let essence = mime
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        let essence = mime_essence(mime);
         match essence.as_str() {
-            "" | "text/html" | "application/xhtml+xml" | "text/xml" | "application/xml" => {
-                Self::Html
-            }
+            "" | "text/html" => Self::Html,
+            "application/xhtml+xml" | "text/xml" | "application/xml" => Self::Xml,
             "application/json"
             | "application/javascript"
             | "application/x-javascript"
             | "application/ecmascript" => Self::Text,
-            essence if essence.ends_with("+xml") => Self::Html,
+            essence if essence.ends_with("+xml") => Self::Xml,
             essence if essence.ends_with("+json") || essence.starts_with("text/") => Self::Text,
             essence if essence.starts_with("image/") => Self::Image,
             _ => Self::Other,
         }
     }
+}
+
+/// The MIME type essence (`type/subtype`, lower-cased, without parameters).
+pub(crate) fn mime_essence(mime: &str) -> String {
+    mime.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// The markup a document of `kind` at `url` is read from, and the encoding it is in. Text goes
@@ -150,6 +155,7 @@ pub(crate) fn markup_of(
     let local = !net::is_network(url.scheme());
     match kind {
         Kind::Html => read_document(bytes, mime, local, parent),
+        Kind::Xml => read_xml(bytes, mime),
         Kind::Text => {
             let (text, encoding) = read_text(bytes, mime, local, parent);
             let mut markup = String::with_capacity(text.len() + 80);
@@ -215,7 +221,13 @@ impl State {
             }
             _ => url,
         };
-        let base = self.dom.query(doc, "base[href]");
+        let base = self.dom.descendants(doc).into_iter().find(|&node| {
+            self.dom.get(node).is_some_and(|n| {
+                n.namespace == crate::dom::Namespace::Html
+                    && n.tag() == Some("base")
+                    && n.attr("href").is_some()
+            })
+        });
         let base = base
             .and_then(|node| self.dom.get_attr(node, "href"))
             .and_then(|href| fallback.join(href.trim_ascii()).ok())
@@ -523,7 +535,7 @@ pub(crate) fn shown(context: &mut Context, iframe: NodeId, doc: NodeId, url: Url
 /// document whose `X-Frame-Options` or `frame-ancestors` refuses the pages the frame is in is not:
 /// the frame shows one that says why, of an opaque origin, and the console says it.
 pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, result: LoadResult) {
-    let (markup, encoding, url, said) = {
+    let (markup, xml_type, encoding, last_modified, url, said) = {
         let state = shared(context);
         let state = state.borrow();
         if !state.dom.is_connected_iframe(iframe)
@@ -554,20 +566,32 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
             Ok(_) => Ok(result.status),
             Err(error) => Err((error.code, error.description.clone())),
         };
-        let (markup, encoding) = match &result.body {
+        let last_modified = result
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
+            .and_then(|(_, value)| crate::cookies::parse_http_date(value))
+            .map(|secs| secs as f64 * 1000.0);
+        let (markup, xml_type, encoding) = match &result.body {
             // What is to be saved, or did not come, shows an empty document.
             Ok(bytes) if !is_attachment(&result.headers) => {
                 let mime = result.mime.as_deref();
+                let kind = Kind::of(mime);
                 // A document that says no encoding is in its parent's, when they share an origin.
                 let parent_doc = state.dom.node_document(iframe);
                 let parent = state
                     .shares_origin(&url, parent_doc)
                     .then(|| state.dom.document_encoding(parent_doc));
-                markup_of(Kind::of(mime), bytes, mime, &url, parent)
+                let (markup, encoding) = markup_of(kind, bytes, mime, &url, parent);
+                let xml_type = (kind == Kind::Xml).then(|| {
+                    mime.map(mime_essence)
+                        .unwrap_or_else(|| "application/xml".into())
+                });
+                (markup, xml_type, encoding)
             }
-            _ => (String::new(), UTF_8),
+            _ => (String::new(), None, UTF_8),
         };
-        (markup, encoding, url, said)
+        (markup, xml_type, encoding, last_modified, url, said)
     };
     let address = url.to_string();
     if let Err((code, description)) = &said {
@@ -576,7 +600,15 @@ pub(super) fn fetched(context: &mut Context, iframe: NodeId, navigation: u64, re
         state.borrow_mut().frame_failed(iframe, failure, &address);
     }
     // Its own parser reads it, and fires its `load` when it is in.
-    let (doc, reads) = super::begin_frame(context, iframe, &markup, encoding, Some(url));
+    let (doc, reads) = match xml_type {
+        Some(content_type) => {
+            super::begin_xml_frame(context, iframe, &markup, &content_type, encoding, Some(url))
+        }
+        None => super::begin_frame(context, iframe, &markup, encoding, Some(url)),
+    };
+    if let Some(ms) = last_modified {
+        shared(context).borrow_mut().last_modified.insert(doc, ms);
+    }
     if let Ok(status) = said {
         let state = shared(context);
         state

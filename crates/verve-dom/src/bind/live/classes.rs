@@ -57,6 +57,11 @@ pub(in crate::bind) fn install(context: &mut Context) -> JsResult<()> {
         class("HTMLCollection", None, COLLECTION_METHODS, LENGTH),
     )?;
     iterates_with(&html_collection, &values, context)?;
+    let (_, html_all_collection) = webidl_class(
+        context,
+        class("HTMLAllCollection", None, COLLECTION_METHODS, LENGTH),
+    )?;
+    iterates_with(&html_all_collection, &values, context)?;
     webidl_class(
         context,
         class(

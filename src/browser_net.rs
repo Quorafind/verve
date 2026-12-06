@@ -464,8 +464,9 @@ pub(crate) fn fresh_id() -> u64 {
 /// The cookies a realm's requests carry: the embedder's jar, which `document.cookie` reads too.
 /// A request that includes credentials gets its `Cookie` header from [`CookieJar::header`]
 /// before the host is asked about it, and each `Set-Cookie` of its response goes to
-/// [`CookieJar::store`] once the host has seen the head (`docs/cookies.md`).
-pub trait CookieJar {
+/// [`CookieJar::store`] once the host has seen the head (`docs/cookies.md`). Shared across the
+/// realm and the workers it starts.
+pub trait CookieJar: Send + Sync {
     /// The `Cookie` header of a request for `url`: the `name=value` pairs of the cookies it
     /// carries, `HttpOnly` ones included, joined with `; `; empty for none.
     fn header(&self, url: &url::Url) -> String;
@@ -505,7 +506,7 @@ pub(crate) type ResponseThen = Box<dyn FnOnce(Option<ResponseDecision>, &mut Con
 pub(crate) struct State {
     pub net: Option<Rc<dyn BrowserNet>>,
     /// The cookies the realm's requests carry.
-    pub jar: Option<Rc<dyn CookieJar>>,
+    pub jar: Option<Arc<dyn CookieJar>>,
     /// The page whose script or document is calling `fetch` now ([`as_page`]).
     page: Option<PageClient>,
     /// The realm is a web page's: its `Request`s and `Response`s guard their headers
@@ -603,7 +604,7 @@ pub(crate) fn page_client(cx: &Context) -> Option<PageClient> {
 }
 
 /// The realm's cookie jar.
-pub(crate) fn cookie_jar(cx: &Context) -> Option<Rc<dyn CookieJar>> {
+pub(crate) fn cookie_jar(cx: &Context) -> Option<Arc<dyn CookieJar>> {
     crate::shared(cx).browser.borrow().jar.clone()
 }
 
@@ -721,9 +722,9 @@ impl crate::Runtime {
         crate::shared(&self.context).browser.borrow_mut().web_page = on;
     }
 
-    /// Gives this realm's requests the cookies of `jar`, as [`CookieJar`] describes; `None`
-    /// sends them without.
-    pub fn set_cookie_jar(&mut self, jar: Option<Rc<dyn CookieJar>>) {
+    /// Gives this realm's requests (and its workers') the cookies of `jar`, as [`CookieJar`]
+    /// describes; `None` sends them without.
+    pub fn set_cookie_jar(&mut self, jar: Option<Arc<dyn CookieJar>>) {
         crate::shared(&self.context).browser.borrow_mut().jar = jar;
     }
 }

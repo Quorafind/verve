@@ -181,15 +181,27 @@ impl Dom {
     /// Puts in `iframe` a new, empty same-origin document (its `html`, `head` and `body`), in
     /// place of what it had, for a parser to read into.
     pub(crate) fn new_iframe_document(&mut self, iframe: NodeId) -> NodeId {
-        self.detach_iframe_document(iframe);
         let (doc, ..) = self.create_html_document();
+        self.attach_iframe_document(iframe, doc);
+        doc
+    }
+
+    /// Puts in `iframe` a new, empty XML document of `content_type` (`XMLDocument`), in place of
+    /// what it had.
+    pub(crate) fn new_iframe_xml_document(&mut self, iframe: NodeId, content_type: &str) -> NodeId {
+        let doc = self.create_xml_document(content_type, false);
+        self.attach_iframe_document(iframe, doc);
+        doc
+    }
+
+    fn attach_iframe_document(&mut self, iframe: NodeId, doc: NodeId) {
+        self.detach_iframe_document(iframe);
         self.roots.remove(&doc);
         self.iframes.docs.insert(iframe, doc);
         self.iframes.hosts.insert(doc, iframe);
         self.set_connected(doc, true);
         self.mark(iframe);
         self.mark(doc);
-        doc
     }
 
     /// Reads the whole of `markup` into the frame's new document `doc` at once, with no parser of

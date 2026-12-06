@@ -77,27 +77,47 @@ pub(crate) fn navigate(context: &mut Context, iframes: &[NodeId]) {
             ) {
                 // A `srcdoc` is text already, UTF-8; a blob's bytes say what they are in, else
                 // are in the encoding of the document that made the blob's URL.
-                (Some(srcdoc), _) => Some((srcdoc, encoding_rs::UTF_8, "about:srcdoc".to_owned())),
+                (Some(srcdoc), _) => {
+                    Some((srcdoc, None, encoding_rs::UTF_8, "about:srcdoc".to_owned()))
+                }
                 (None, Some(src)) if src.trim_ascii_start().starts_with("blob:") => {
                     let src = src.trim_ascii().to_owned();
                     let parent = state.dom.encoding_of(iframe);
-                    verve::blob::object_url_bytes(&src, context).map(|bytes| {
-                        let (markup, encoding) =
-                            crate::charset::read_document(&bytes, None, true, Some(parent));
-                        (markup, encoding, src)
+                    verve::blob::object_url(&src, context).map(|(bytes, mime)| {
+                        let mime_opt = (!mime.is_empty()).then_some(mime.as_str());
+                        if crate::load::is_xml_mime(mime_opt) {
+                            let (markup, encoding) = crate::charset::read_xml(&bytes, mime_opt);
+                            let essence = mime_opt
+                                .map(crate::load::mime_essence)
+                                .unwrap_or_else(|| "application/xml".into());
+                            (markup, Some(essence), encoding, src)
+                        } else {
+                            let (markup, encoding) =
+                                crate::charset::read_document(&bytes, mime_opt, true, Some(parent));
+                            (markup, None, encoding, src)
+                        }
                     })
                 }
                 _ => None,
             }
         };
-        let Some((markup, encoding, url)) = markup else {
+        let Some((markup, xml_type, encoding, url)) = markup else {
             crate::load::navigate_frame(context, iframe);
             continue;
         };
         let address = url.clone();
         let url = url::Url::parse(&url).ok();
-        let (doc, reads) =
-            crate::load::begin_frame(context, iframe, &markup, encoding, url.clone());
+        let (doc, reads) = match xml_type {
+            Some(content_type) => crate::load::begin_xml_frame(
+                context,
+                iframe,
+                &markup,
+                &content_type,
+                encoding,
+                url.clone(),
+            ),
+            None => crate::load::begin_frame(context, iframe, &markup, encoding, url.clone()),
+        };
         if let Some(url) = url {
             crate::load::frame_shown(context, iframe, doc, url);
         }

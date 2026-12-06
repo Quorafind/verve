@@ -7,6 +7,8 @@
 //! its window and then at its `<iframe>`, once its scripts, what its elements asked for and its
 //! own frames are in. The window's `load` waits for its frames'.
 
+use std::collections::VecDeque;
+
 use boa_engine::{Context, JsValue};
 use encoding_rs::Encoding;
 use url::Url;
@@ -24,6 +26,8 @@ pub(crate) struct FrameParse {
     iframe: NodeId,
     /// What reads it, until it is read to its end.
     pub(crate) parser: Option<StreamParser>,
+    /// Scripts parsed from an XML frame document, yielded in document order like `StreamParser`.
+    pending_scripts: VecDeque<NodeId>,
     /// A script the parser stopped at that is not dealt with yet.
     stopped_at: Option<NodeId>,
     /// A parser-inserted script of the document is running, or one it ran: what it writes goes
@@ -68,6 +72,7 @@ pub(crate) fn begin(
             let parse = FrameParse {
                 iframe,
                 parser: Some(parser),
+                pending_scripts: VecDeque::new(),
                 stopped_at: None,
                 writing: false,
                 phase: Phase::Reading,
@@ -80,6 +85,58 @@ pub(crate) fn begin(
         (doc, reads)
     };
     if reads {
+        read_on(context, doc);
+    }
+    (doc, reads)
+}
+
+/// Gives `iframe` a new XML document of `content_type` parsed from `text`, in `encoding`, at
+/// `url`: answers it, and whether its load phases and scripts run through [`FrameParse`].
+pub(crate) fn begin_xml(
+    context: &mut Context,
+    iframe: NodeId,
+    text: &str,
+    content_type: &str,
+    encoding: &'static Encoding,
+    url: Option<Url>,
+) -> (NodeId, bool) {
+    let (doc, reads) = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let doc = state.dom.new_iframe_xml_document(iframe, content_type);
+        state.dom.set_document_encoding(doc, encoding);
+        if let Some(url) = url {
+            state.load.frames.move_to(doc, url);
+        }
+        (doc, state.load.active)
+    };
+    let (templates, scripts) = with_dom(context, |dom| {
+        match crate::xml::read_into(dom, doc, text, reads) {
+            Ok(read) => read,
+            Err(complaint) => {
+                crate::xml::error_into(dom, doc, &complaint);
+                (Vec::new(), Vec::new())
+            }
+        }
+    });
+    for template in templates {
+        crate::bind::template::template_target(context, template);
+    }
+    if reads {
+        let parse = FrameParse {
+            iframe,
+            parser: None,
+            pending_scripts: VecDeque::from(scripts),
+            stopped_at: None,
+            writing: false,
+            phase: Phase::Reading,
+            ready: Ready::Loading,
+        };
+        shared(context)
+            .borrow_mut()
+            .load
+            .frame_parses
+            .insert(doc, parse);
         read_on(context, doc);
     }
     (doc, reads)
@@ -167,7 +224,20 @@ fn read_on(context: &mut Context, doc: NodeId) -> bool {
         let mut state = state.borrow_mut();
         let held = blocked(&state, doc);
         match state.load.frame_parses.get_mut(&doc) {
-            Some(parse) if !held && parse.stopped_at.is_none() => parse.parser.take(),
+            Some(parse) if !held && parse.stopped_at.is_none() => {
+                if let Some(parser) = parse.parser.take() {
+                    Some(parser)
+                } else if parse.phase < Phase::Read {
+                    if let Some(next) = parse.pending_scripts.pop_front() {
+                        parse.stopped_at = Some(next);
+                    } else {
+                        parse.phase = Phase::Read;
+                    }
+                    return true;
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     };

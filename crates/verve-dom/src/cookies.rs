@@ -32,6 +32,11 @@ pub fn cookie_expires(line: &str) -> Option<i64> {
         .and_then(cookie_date)
 }
 
+/// Parses an HTTP date (`Last-Modified`, `Expires`, etc.) in seconds since the Unix epoch.
+pub(crate) fn parse_http_date(text: &str) -> Option<i64> {
+    cookie_date(text.trim())
+}
+
 /// RFC 6265 5.1.1's cookie-date, in seconds since the Unix epoch.
 fn cookie_date(text: &str) -> Option<i64> {
     let delimiter = |c: char| matches!(c, '\t' | '\x20'..='\x2f' | '\x3b'..='\x40' | '\x5b'..='\x60' | '\x7b'..='\x7e');

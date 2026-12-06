@@ -146,7 +146,7 @@ impl WebPageGuest {
     pub fn new_with_media(config: PageConfig, mut media: Box<dyn MediaBackend>) -> Self {
         let mut runtime = build_sandbox_runtime();
         // The page's requests carry the jar's cookies, as `document.cookie` reads them.
-        runtime.set_cookie_jar(Some(std::rc::Rc::new(config.cookies.clone())));
+        runtime.set_cookie_jar(Some(Arc::new(config.cookies.clone())));
         let document = verve_dom::install(
             &mut runtime,
             DomOptions {

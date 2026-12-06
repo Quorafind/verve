@@ -28,12 +28,17 @@ mod net;
 mod script;
 mod sheets;
 
-pub(crate) use frame_parse::{begin as begin_frame, ready_of};
+pub(crate) use frame_parse::{begin as begin_frame, begin_xml as begin_xml_frame, ready_of};
 pub use frame_tree::FrameEvent;
 pub(crate) use frame_tree::FrameNumbers;
 pub(crate) use frames::go as frame_go;
+pub(crate) use frames::mime_essence;
 pub(crate) use frames::navigate as navigate_frame;
 pub(crate) use frames::shown as frame_shown;
+
+pub(crate) fn is_xml_mime(mime: Option<&str>) -> bool {
+    frames::Kind::of(mime) == frames::Kind::Xml
+}
 pub(crate) use handlers::attribute;
 pub(crate) use net::{
     allows_fetch, claims, fetch_now, fetch_response, forwards, is_network, navigable,
@@ -222,8 +227,8 @@ pub(crate) enum Wait {
     Font(FontFaceId),
     /// A page's own `fetch`, answered by the loader: how to resolve and reject it.
     Fetch(JsFunction, JsFunction),
-    /// A worker's script: the runtime's hook hears the text, or why there is none.
-    Worker(verve::WorkerScript),
+    /// A worker's script: the runtime's hook hears the text (and final URL), or why there is none.
+    Worker(verve::WorkerScriptKind, verve::WorkerScript),
     /// A host-initiated fetch (such as media byte-range loading) answered through a Rust callback.
     Callback(Box<dyn FnOnce(LoadResult)>),
 }
@@ -231,7 +236,7 @@ pub(crate) enum Wait {
 impl Wait {
     /// Whether `load` waits for it.
     fn holds_load(&self) -> bool {
-        !matches!(self, Wait::Fetch(..) | Wait::Worker(_) | Wait::Callback(_))
+        !matches!(self, Wait::Fetch(..) | Wait::Worker(..) | Wait::Callback(_))
     }
 
     /// The element it is for, when it is for one.
@@ -268,30 +273,44 @@ pub(crate) fn install_worker_source(runtime: &mut verve::Runtime, state: &crate:
                 |state| state.borrow().schemes.origin_of(url),
             )
         }),
-        source: Rc::new(move |url, script| {
+        source: Rc::new(move |url, kind, script| {
             if let Some(state) = fetch.upgrade() {
-                state.borrow_mut().load.workers.push((url.clone(), script));
+                state
+                    .borrow_mut()
+                    .load
+                    .workers
+                    .push((url.clone(), kind, script));
             }
         }),
     }));
 }
 
-/// What a worker's script fetch comes to: the text, when the answer is a success (a status of
-/// 200 to 299) and its final address, after any redirect, has the document's origin; else why
-/// not. HTML fetches a worker script in same-origin mode.
-fn worker_script(state: &crate::Shared, result: LoadResult) -> Result<String, String> {
+/// What a worker's script fetch comes to: the text and final URL, when the answer is a success
+/// (a status of 200 to 299) and, for `SameOrigin` fetches, its final address after any redirect
+/// has the document's origin; else why not. `Classic` (`importScripts()`) is fetched `no-cors`
+/// and allows cross-origin addresses and redirects.
+fn worker_script(
+    state: &crate::Shared,
+    kind: verve::WorkerScriptKind,
+    result: LoadResult,
+) -> Result<verve::FetchedWorkerScript, String> {
     let bytes = result.body.map_err(|error| error.description)?;
     if !(200..300).contains(&result.status) {
         return Err(format!("HTTP status {}", result.status));
     }
-    let state = state.borrow();
-    if !state.schemes.same_origin(&result.url, &state.url) {
-        return Err(format!(
-            "the script was redirected to {}, which is of another origin",
-            result.url
-        ));
+    if kind == verve::WorkerScriptKind::SameOrigin {
+        let state = state.borrow();
+        if !state.schemes.same_origin(&result.url, &state.url) {
+            return Err(format!(
+                "the script was redirected to {}, which is of another origin",
+                result.url
+            ));
+        }
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(verve::FetchedWorkerScript {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        url: Some(result.url),
+    })
 }
 
 /// How far the page's markup has gone.
@@ -419,8 +438,8 @@ pub(crate) struct Load {
     requested: HashSet<String>,
     /// Sheets to ask for once the state is free of the borrow that found them.
     wanted: Vec<(Url, Wait)>,
-    /// Worker scripts the runtime asked for (`new Worker(url)`), and who hears the answer.
-    pub(crate) workers: Vec<(Url, verve::WorkerScript)>,
+    /// Worker scripts the runtime asked for (`new Worker(url)`, `importScripts`), and who hears.
+    pub(crate) workers: Vec<(Url, verve::WorkerScriptKind, verve::WorkerScript)>,
     /// The modules asked for, so one that several graphs import is fetched once.
     mods: HashMap<String, modules::Mod>,
     /// The module scripts waiting for each module still coming.
@@ -660,12 +679,12 @@ impl Document {
         let wanted = std::mem::take(&mut self.state.borrow_mut().load.wanted);
         let scripts = std::mem::take(&mut self.state.borrow_mut().load.workers);
         let mut did = !wanted.is_empty() || !scripts.is_empty();
-        for (url, script) in scripts {
+        for (url, kind, script) in scripts {
             net::start(
                 runtime.context(),
                 url,
                 Destination::Script,
-                Wait::Worker(script),
+                Wait::Worker(kind, script),
             );
         }
         for (url, wait) in wanted {
@@ -771,7 +790,7 @@ impl Document {
                 _ => self.settle_font(runtime, face, FontOutcome::Failed),
             },
             Wait::Fetch(resolve, reject) => net::answer(runtime, resolve, reject, result),
-            Wait::Worker(script) => script(worker_script(&self.state, result)),
+            Wait::Worker(kind, script) => script(worker_script(&self.state, kind, result)),
             Wait::Callback(done) => done(result),
         }
     }
@@ -798,14 +817,23 @@ impl Document {
                 // Text and pictures are shown as Chromium shows them; what it would save is read
                 // as markup still.
                 let kind = match frames::Kind::of(mime) {
-                    frames::Kind::Other => frames::Kind::Html,
+                    frames::Kind::Other | frames::Kind::Xml => frames::Kind::Html,
                     kind => kind,
                 };
                 let (text, encoding) = frames::markup_of(kind, &bytes, mime, &url, None);
+                let last_modified = result
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
+                    .and_then(|(_, value)| crate::cookies::parse_http_date(value))
+                    .map(|secs| secs as f64 * 1000.0);
                 {
                     let mut state = self.state.borrow_mut();
                     let document = state.dom.document;
                     state.dom.set_document_encoding(document, encoding);
+                    if let Some(ms) = last_modified {
+                        state.last_modified.insert(document, ms);
+                    }
                     state
                         .load
                         .events

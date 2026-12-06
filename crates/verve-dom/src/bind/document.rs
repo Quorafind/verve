@@ -28,6 +28,24 @@ fn document_of(this: &JsValue, context: &Context) -> NodeId {
     })
 }
 
+/// Formats a `Document.prototype.lastModified` string (`MM/DD/YYYY hh:mm:ss` in local time),
+/// using `ms` when the document has an HTTP `Last-Modified` header or current time otherwise.
+fn format_last_modified(ms: Option<f64>, cx: &mut Context) -> JsResult<JsValue> {
+    let date = boa_engine::object::builtins::JsDate::new(cx);
+    if let Some(ms) = ms {
+        date.set_time(ms, cx)?;
+    }
+    let month = date.get_month(cx)?.to_i32(cx)? + 1;
+    let day = date.get_date(cx)?.to_i32(cx)?;
+    let year = date.get_full_year(cx)?.to_i32(cx)?;
+    let hours = date.get_hours(cx)?.to_i32(cx)?;
+    let minutes = date.get_minutes(cx)?.to_i32(cx)?;
+    let seconds = date.get_seconds(cx)?.to_i32(cx)?;
+    Ok(js_text(&format!(
+        "{month:02}/{day:02}/{year:04} {hours:02}:{minutes:02}:{seconds:02}"
+    )))
+}
+
 /// `Document.prototype.URL` and `documentURI`: the address of the document, a frame's its own.
 fn document_url(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let doc = node_of(this)?;
@@ -772,7 +790,13 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
                     })
             });
             Ok(js_text(&title.unwrap_or_else(|| {
-                shared(cx).borrow().title_fallback.clone()
+                let state = shared(cx);
+                let state = state.borrow();
+                if doc == state.dom.document {
+                    state.title_fallback.clone()
+                } else {
+                    String::new()
+                }
             })))
         }),
         Some(|this, args, cx| {
@@ -806,25 +830,48 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ("documentURI", Some(document_url), None),
     (
         "domain",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.host_str().unwrap_or("")))),
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            let state = shared(cx);
+            let state = state.borrow();
+            let url = state.document_url(state.origin_document(doc));
+            Ok(js_text(url.host_str().unwrap_or("")))
+        }),
         Some(|_, _, _| Ok(JsValue::undefined())),
     ),
     ("referrer", Some(|_, _, _| Ok(js_text(""))), None),
     (
+        "lastModified",
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            let ms = shared(cx).borrow().last_modified.get(&doc).copied();
+            format_last_modified(ms, cx)
+        }),
+        None,
+    ),
+    (
         "cookie",
-        Some(|_, _, cx| {
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            if !read_dom(cx, |dom| dom.has_window(doc)) {
+                return Ok(js_text(""));
+            }
             if let Some(jar) = jar_of(cx) {
-                let url = shared(cx).borrow().url.to_string();
+                let url = shared(cx).borrow().document_url(doc).to_string();
                 return Ok(js_text(&jar.get(&url)));
             }
             let global = cx.global_object();
             let jar = global.get(js_string!("__cookies"), cx)?;
             Ok(if jar.is_undefined() { js_text("") } else { jar })
         }),
-        Some(|_, args, cx| {
+        Some(|this, args, cx| {
+            let doc = document_of(this, cx);
             let given = arg_text(args, 0, cx)?;
+            if !read_dom(cx, |dom| dom.has_window(doc)) {
+                return Ok(JsValue::undefined());
+            }
             if let Some(jar) = jar_of(cx) {
-                let url = shared(cx).borrow().url.to_string();
+                let url = shared(cx).borrow().document_url(doc).to_string();
                 jar.set(&url, &given);
                 return Ok(JsValue::undefined());
             }
@@ -1035,6 +1082,19 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     (
         "implementation",
         Some(|_, _, cx| Ok(native_instance(cx, "DOMImplementation", Kind::Plain, 0).into())),
+        None,
+    ),
+    (
+        "all",
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            super::live::all_collection(this, cx, move |dom| {
+                dom.descendants(doc)
+                    .into_iter()
+                    .filter(|n| dom.get(*n).is_some_and(|x| x.is_element()))
+                    .collect()
+            })
+        }),
         None,
     ),
     (
