@@ -291,6 +291,15 @@ pub trait BrowserNet {
         decide.decide(ResponseDecision::Continue(response));
     }
 
+    /// The schemes [`BrowserNet::custom`] answers whose answers a page of another origin may
+    /// read (Electron's `corsEnabled` privilege). Such a request goes as Electron 39.8.10 sends
+    /// it: no `Origin`, no preflight, no `Access-Control-Allow-Origin` asked for. A page's `cors`
+    /// request for another custom scheme of another origin is refused before the host is asked
+    /// ([`cross_scheme_refusal`]); in `no-cors` mode its answer is opaque. The default is none.
+    fn cors_schemes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A request moved or ended. Nothing is awaited.
     fn notify(&self, _event: NetEvent, _cx: &mut Context) {}
 
@@ -440,6 +449,21 @@ pub trait CookieJar {
 
     /// The response to a request for `url` said `Set-Cookie: line`: stored if the jar takes it.
     fn store(&self, url: &url::Url, line: &str);
+}
+
+/// Why a page's `cors` request for a scheme no page of another origin may read is refused, as
+/// the console says it after `has been blocked by CORS policy: `. `cors_schemes` are the custom
+/// ones that may be read ([`BrowserNet::cors_schemes`]). Chromium's list also names its own
+/// `chrome:` schemes, which Verve has not.
+pub fn cross_scheme_refusal(cors_schemes: &[String]) -> String {
+    let mut schemes: Vec<&str> = cors_schemes.iter().map(String::as_str).collect();
+    schemes.extend(["data", "http", "https"]);
+    schemes.sort_unstable();
+    schemes.dedup();
+    format!(
+        "Cross origin requests are only supported for protocol schemes: {}.",
+        schemes.join(", ")
+    )
 }
 
 /// What is waiting for a host's decision.

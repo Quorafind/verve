@@ -59,6 +59,14 @@ pub trait Loader: 'static {
     fn allows_fetch(&self, _scheme: &str) -> bool {
         true
     }
+    /// The schemes [`Loader::forwards`] whose answers a page of another origin may read
+    /// (Electron's `corsEnabled`). A `cors` load (a module script, an element with
+    /// `crossorigin`) of another forwarded scheme of another origin fails before it is asked
+    /// for, as Electron 39.8.10's does; a `cors` load of one of these goes as asked. None by
+    /// default.
+    fn cors_schemes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// What is asked of a [`Loader`].

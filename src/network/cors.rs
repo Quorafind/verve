@@ -51,6 +51,23 @@ pub(crate) struct Cors {
     pub tainting: Tainting,
 }
 
+/// The origin of `url`, written: a custom scheme's address with a host has one as `http`'s
+/// does (an origin a page of a standard custom scheme has too), where the URL standard gives
+/// every scheme it does not know an opaque one.
+fn origin_of(url: &url::Url) -> String {
+    let origin = url.origin();
+    if origin.is_tuple() {
+        return origin.ascii_serialization();
+    }
+    match url.host_str() {
+        Some(host) if !host.is_empty() && url.scheme() != "file" => match url.port() {
+            Some(port) => format!("{}://{host}:{port}", url.scheme()),
+            None => format!("{}://{host}", url.scheme()),
+        },
+        _ => "null".to_owned(),
+    }
+}
+
 /// The response headers a `cors` response always shows.
 const SAFELISTED_RESPONSE: &[&str] = &[
     "cache-control",
@@ -108,7 +125,30 @@ impl Cors {
     /// Whether `url` has the request's origin. An opaque origin (`null`) has no URL's.
     fn same_origin(&self, url: &url::Url) -> bool {
         let origin = self.request_origin();
-        origin != "null" && url.origin().ascii_serialization() == origin
+        origin != "null" && origin_of(url) == origin
+    }
+
+    /// The policy for a request the host answers itself (a custom scheme): whether its answer
+    /// is opaque, or the console's message when it may not go. As Electron 39.8.10 has it, the
+    /// page's own origin reads the answer; another origin reads it whole when the scheme is one
+    /// of `cors_schemes` (`corsEnabled`: no `Origin`, no preflight, no check) and gets an
+    /// opaque answer in `no-cors` mode; any other `cors` request is refused before the host is
+    /// asked.
+    pub fn custom(&mut self, url: &url::Url, cors_schemes: &[String]) -> Result<bool, String> {
+        if self.same_origin(url) {
+            return Ok(false);
+        }
+        match self.mode {
+            Mode::SameOrigin => self.enter(url).map(|()| false),
+            Mode::NoCors => {
+                self.tainting = Tainting::Opaque;
+                Ok(true)
+            }
+            Mode::Cors if cors_schemes.iter().any(|s| s == url.scheme()) => Ok(false),
+            Mode::Cors => {
+                Err(self.blocked(url, &crate::browser_net::cross_scheme_refusal(cors_schemes)))
+            }
+        }
     }
 
     /// The tainting of the hop to `url`, as main fetch decides it before it is sent; the error

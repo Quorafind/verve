@@ -166,10 +166,36 @@ fn send(
         .as_ref()
         .is_some_and(|l| l.handles(&scheme) || !is_network(&scheme));
     match loader.filter(|_| claimed) {
-        Some(loader) => loader.fetch(
-            request,
-            Box::new(move |result| inbox.borrow_mut().push((token, result))),
-        ),
+        Some(loader) => {
+            let mut request = request;
+            if let Some(origin) = origin.filter(|_| loader.forwards(&scheme))
+                && matches!(request.cors, CorsMode::Cors { .. })
+                // An opaque origin (`null`) is no address's, its own scheme's included.
+                && (origin == "null"
+                    || shared(context).borrow().schemes.origin_of(&request.url) != origin)
+            {
+                let allowed = loader.cors_schemes();
+                if !allowed.iter().any(|s| *s == scheme) {
+                    let reason = verve::browser_net::cross_scheme_refusal(&allowed);
+                    let what = asker(request.destination);
+                    let said = format!(
+                        "Access to {what} at '{}' from origin '{origin}' has been blocked by \
+                         CORS policy: {reason}",
+                        request.url
+                    );
+                    verve::console_line(context, verve::Level::Error, said);
+                    let failed = LoadResult::failed(request.url, -2, "ERR_FAILED");
+                    inbox.borrow_mut().push((token, failed));
+                    return;
+                }
+                // Electron sends a `cors` load of another origin with the page's.
+                request.headers.push(("Origin".to_owned(), origin));
+            }
+            loader.fetch(
+                request,
+                Box::new(move |result| inbox.borrow_mut().push((token, result))),
+            );
+        }
         None if is_network(&scheme) => {
             let cors = match (request.cors, origin) {
                 (CorsMode::Cors { credentials }, Some(origin)) => Some(CorsLoad {

@@ -31,15 +31,17 @@ pub(crate) struct Custom {
     /// The promise of the pull the host has not answered yet: the stream asks again only after the
     /// host sent a chunk or an end, so it pulls once for each chunk.
     pulling: Option<ResolvingFunctions>,
+    /// A page's `no-cors` request of another origin: the answer is opaque to it.
+    opaque: bool,
 }
 
-/// Starts the host answering `head`; `body` is read whole first when it is a stream.
+/// Starts the host answering `head`; `body` is read whole first when it is a stream. The answer
+/// settles `resolvers`, unless `signal` aborts first, and is opaque when `opaque` says so.
 pub(crate) fn begin(
     net: Rc<dyn BrowserNet>,
     head: RequestHead,
     body: OutgoingBody,
-    signal: JsValue,
-    resolvers: ResolvingFunctions,
+    (signal, resolvers, opaque): (JsValue, ResolvingFunctions, bool),
     cx: &mut Context,
 ) -> JsResult<()> {
     let id = head.id;
@@ -53,6 +55,7 @@ pub(crate) fn begin(
         on_abort: JsValue::undefined(),
         stream: None,
         pulling: None,
+        opaque,
     };
     crate::shared(cx)
         .browser
@@ -134,18 +137,31 @@ pub(crate) fn heard(id: u64, what: Inbound, cx: &mut Context) {
 
 /// The head is in: the response resolves, its body a stream the host's chunks feed.
 fn respond(id: u64, head: ResponseHead, cx: &mut Context) -> JsResult<()> {
-    let (resolvers, method, url) = {
+    let (resolvers, method, url, opaque) = {
         let shared = crate::shared(cx);
         let mut state = shared.browser.borrow_mut();
         let Some(custom) = state.custom.get_mut(&id) else {
             return Ok(());
         };
+        let opaque = custom.opaque;
         match custom.resolvers.take() {
-            Some(resolvers) => (resolvers, custom.method.clone(), custom.url.clone()),
+            Some(resolvers) => (resolvers, custom.method.clone(), custom.url.clone(), opaque),
             None => return Ok(()),
         }
     };
-    let null_body = method == "HEAD" || matches!(head.status, 101 | 103 | 204 | 205 | 304);
+    // An opaque answer shows the page nothing: no status, no headers, no body, no address.
+    let (head, url) = if opaque {
+        let nothing = ResponseHead {
+            status: 0,
+            status_text: String::new(),
+            headers: Vec::new(),
+        };
+        (nothing, String::new())
+    } else {
+        (head, url)
+    };
+    let null_body =
+        opaque || method == "HEAD" || matches!(head.status, 101 | 103 | 204 | 205 | 304);
     let body = if null_body {
         // Nobody will read a body, so the host is told to let go of the answer.
         if let Some(custom) = remove(id, cx)? {
@@ -166,7 +182,7 @@ fn respond(id: u64, head: ResponseHead, cx: &mut Context) -> JsResult<()> {
     };
     let response = crate::fetch::fetched_response(
         Fetched {
-            kind: "basic",
+            kind: if opaque { "opaque" } else { "basic" },
             status: head.status,
             status_text: head.status_text,
             headers: head.headers,

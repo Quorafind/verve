@@ -22,6 +22,21 @@ pub(super) fn blocked(fetch: &JsObject, message: &str, cx: &mut Context) {
     end_with(fetch, reason, cx);
 }
 
+/// The same-origin policy refused a request before it began (one the host would answer
+/// itself): the console says why, and the page gets `TypeError: Failed to fetch`.
+pub(super) fn refuse(
+    message: &str,
+    resolvers: &boa_engine::builtins::promise::ResolvingFunctions,
+    cx: &mut Context,
+) {
+    let console = crate::native::global(cx, "console").unwrap_or_default();
+    let _ = invoke(&console, "error", &[js_text(message)], cx);
+    let reason = crate::native::construct_global(cx, "TypeError", &[js_text("Failed to fetch")])
+        .map(JsValue::from)
+        .unwrap_or_default();
+    let _ = resolvers.reject.call(&JsValue::undefined(), &[reason], cx);
+}
+
 /// Whether the same-origin policy lets the request follow a redirect to `location`: the
 /// console's message when it does not.
 pub(super) fn cors_redirect(fetch: &JsObject, location: &str) -> Option<String> {

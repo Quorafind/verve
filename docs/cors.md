@@ -1,6 +1,6 @@
 # CORS: the same-origin policy for what a page fetches
 
-Status: 2026-12-06. Steps 1 to 3 done; the steps below are in order of work.
+Status: 2026-12-06. Steps 1 to 4 done.
 
 ## Where we are
 
@@ -105,6 +105,27 @@ Left for later:
 - an inline module in a frame that imports another module: the frame's `load` does not wait for
   its graph (`module/crossorigin.html`'s imported cases log nothing, with or without CORS).
 
+## Where step 4 left it
+
+Probed on Electron 39.8.10 (`E:/verve-test/probe-cors4`, `probe-cors4b`), a page's request for a
+scheme `protocol.handle` answers goes as follows. The page's own origin reads the answer. Another
+origin reads it whole, `basic`, when the scheme was registered `corsEnabled`: the handler gets
+no `Origin` (a module load's does), no preflight, and no `Access-Control-Allow-Origin` is asked
+for. In `no-cors` mode the answer is opaque. Any other `cors` request (a `fetch`, an
+`XMLHttpRequest`, a module script, an element with `crossorigin`) is refused before the handler
+is asked: `Cross origin requests are only supported for protocol schemes: ...`.
+
+The kernel asks `BrowserNet::cors_schemes` and decides in `Cors::custom` before
+`begin_custom`. An opaque answer leaves the page nothing (`browser_net/custom.rs`). A custom
+standard scheme's address now has an origin in the policy, as `pageapp://site`, where the URL
+standard gives such schemes an opaque one. The DOM asks `Loader::cors_schemes` for the loads
+the loader answers (`load/net.rs`). Chromium's list of schemes also names its `chrome:` ones;
+Verve's names `data`, `http`, `https` and the app's.
+
+An `Access-Control-Allow-Origin` that `webRequest.onHeadersReceived` adds was already read by
+the check, which comes after the host's change. Electron does the same, and a test now holds
+it.
+
 ## Order of work
 
 1. A page's `fetch` and `XMLHttpRequest`: the client origin, the modes, `Origin`, the CORS check,
@@ -120,5 +141,4 @@ Left for later:
    `Access-Control-Allow-Origin` that `webRequest.onHeadersReceived` adds (checked after the
    host's change, as Chromium does), checked against Electron 39.8.10 probes.
 
-Left out: cookies on requests (a separate gap: none are sent today), CORB/ORB, Private Network
-Access.
+Left out: CORB/ORB, Private Network Access. Cookies on requests are `docs/cookies.md`.

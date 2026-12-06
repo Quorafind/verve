@@ -213,6 +213,10 @@ impl Loader for ElectronLoader {
         !matches!(scheme, "data" | "file") && self.session.handles(scheme)
     }
 
+    fn cors_schemes(&self) -> Vec<String> {
+        crate::hub::scheme_names(&self.privileged, |p| p.cors_enabled)
+    }
+
     fn allows_fetch(&self, scheme: &str) -> bool {
         let privileged = self.privileged.iter().find(|p| p.scheme == scheme);
         privileged.map_or(
