@@ -55,6 +55,7 @@ impl Dom {
                 self.parser_made.remove(&at);
                 self.nonces.remove(&at);
                 self.doctype_ids.remove(&at);
+                self.forget_xml(at);
                 self.form_links.remove(&at);
                 self.note_slot_input(None);
                 freed.push(at);

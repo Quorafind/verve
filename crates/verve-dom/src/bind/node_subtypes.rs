@@ -77,32 +77,47 @@ pub const PARENT_NODE_METHODS: &[Method] = &[
                 .collect()
         })
     }),
+    // Elements by qualified name: an HTML element's in an HTML document folded to lower case.
     ("getElementsByTagName", 1, |this, args, cx| {
         let id = node_of(this)?;
-        let tag = arg_text(args, 0, cx)?.to_ascii_lowercase();
+        let name = arg_text(args, 0, cx)?;
+        let lower = name.to_ascii_lowercase();
         super::live::collection(cx, move |dom| {
+            let html = dom.in_html_document(id);
+            let named = |n: NodeId, node: &Node| {
+                let wanted = if html && node.namespace == Namespace::Html {
+                    &lower
+                } else {
+                    &name
+                };
+                match (dom.prefix(n), node.namespace) {
+                    (None, Namespace::Svg) => crate::html::local_name(dom, n) == *wanted,
+                    (None, _) => node.tag() == Some(wanted.as_str()),
+                    (Some(_), _) => crate::html::qualified_name(dom, n, false) == *wanted,
+                }
+            };
             dom.descendants(id)
                 .into_iter()
-                .filter(|n| tag == "*" || dom.get(*n).and_then(|n| n.tag()) == Some(tag.as_str()))
+                .filter(|n| {
+                    dom.get(*n)
+                        .filter(|node| node.is_element())
+                        .is_some_and(|node| name == "*" || named(*n, node))
+                })
                 .collect()
         })
     }),
     ("getElementsByTagNameNS", 2, |this, args, cx| {
         let id = node_of(this)?;
-        let namespace = opt_string(args, 0, cx)?;
+        let namespace = opt_string(args, 0, cx)?.filter(|uri| !uri.is_empty());
         let tag = arg_text(args, 1, cx)?;
         super::live::collection(cx, move |dom| {
-            let in_namespace = |n: &Node| {
-                namespace.as_deref() == Some("*") || n.namespace.uri() == namespace.as_deref()
+            let in_namespace = |n: NodeId| {
+                namespace.as_deref() == Some("*") || dom.namespace_uri(n) == namespace.as_deref()
             };
-            // HTML tags are kept lower case; the others as they were written.
-            let named = |n: &Node| {
-                tag == "*"
-                    || n.tag() == Some(tag.as_str())
-                    || (n.namespace == Namespace::Html
-                        && n.tag() == Some(&tag.to_ascii_lowercase()))
+            let named = |n: NodeId| tag == "*" || crate::html::local_name(dom, n) == tag;
+            let wanted = |n: &NodeId| {
+                dom.get(*n).is_some_and(|node| node.is_element()) && in_namespace(*n) && named(*n)
             };
-            let wanted = |id: &NodeId| dom.get(*id).is_some_and(|n| in_namespace(n) && named(n));
             dom.descendants(id).into_iter().filter(wanted).collect()
         })
     }),

@@ -1,6 +1,6 @@
 # XMLHttpRequest to the standard
 
-Status: 2026-12-06. Steps 1 to 6 done; steps 7 and 8 (the rest of `xhr/`) in order of work.
+Status: 2026-12-06. Steps 1 to 7 done; step 8 (workers) is the rest of `xhr/`.
 Follows `docs/cors.md` and `docs/cookies.md`.
 
 ## Where we are
@@ -297,13 +297,33 @@ is set when the page loads after `install`, and a worker has no `importScripts` 
      dispatched at it is no activation here (`constructor-submitter-coordinate`). An unpaired
      surrogate in a name is written as U+FFFD, as the DOM keeps text
      (`constructor-formelement`).
-7. **XML documents.** `responseXML` and `DOMParser` of an XML type build an XML document
-   (the elements, attributes and namespaces `roxmltree` reads; scripts never run), and
-   serializing one writes XML (`<test:test/>`), so a sent XML `Document` goes as
-   `application/xml;charset=UTF-8` (`responsexml-basic`, `abort-during-done`,
-   `responseXML-xml-scripting-support-disabled`, `template-element`,
-   `send-entity-body-document*`, `setrequestheader-content-type`, `send-content-type-string`,
-   `overridemimetype-open-state-force-xml`).
+7. **XML documents.** Done:
+   - A document knows whether it is an HTML document (`dom/xml.rs`): one that is not has a
+     content type (`contentType`) and a class, `XMLDocument` for `createDocument`'s and
+     `Document` for `new Document()`'s, `DOMParser`'s and `responseXML`. An element keeps the
+     case of its name there, and any element may have a prefix and a namespace beyond the
+     four the DOM knew (`prefix`, `namespaceURI`); `tagName` is upper case only for an HTML
+     element in an HTML document.
+   - The XML parser (`xml.rs`, on `roxmltree`) reads `responseXML` and `DOMParser`'s four XML
+     types: elements, attributes, namespace declarations, text, comments, processing
+     instructions. Its scripts are marked already started, so they never run, moved or
+     copied; an XHTML `<template>`'s children are its content. `DOMParser` answers XML that is
+     not well-formed with a document whose root is a `<parsererror>`, and a type that is none
+     of its five with a `TypeError`.
+   - `createDocument` makes an XML document of its namespace's type, with the doctype it is
+     given; `createElement` there keeps the name as given, in no namespace (XHTML's for an
+     XHTML document). `createElementNS` and `createDocument` validate and extract the
+     qualified name as the DOM says now; `getElementsByTagName` matches qualified names and
+     `getElementsByTagNameNS` local names.
+   - XML serialization writes an empty element of another namespace as `<x/>`, a void HTML one
+     as `<br />`, a namespace (or a prefix's) where nothing declares it, and no entity XML
+     lacks; `send()` sends a document that is no HTML document so, as
+     `application/xml;charset=UTF-8`. `document.rootElement` is SVG's.
+   - A document `createDocument` makes in a frame is of the frame's classes: its object is
+     made before the doctype is moved in, whose object would link it to the main window's.
+   - Left: a frame loads an XML file with the HTML parser still, as its scripts must run
+     (`send-entity-body-document`'s windows-1252 XML document); `XMLSerializer` writes an
+     element of an HTML document with no `xmlns`, where Chromium says the HTML namespace.
 8. **Workers.**
    - A browser page's `Worker` fetches its `http(s)` script through the page's loader (the
      worker host is set when a load starts, not only at `install`).

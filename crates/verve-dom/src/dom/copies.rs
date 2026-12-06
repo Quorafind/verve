@@ -88,6 +88,7 @@ impl Dom {
         if let Some(nonce) = self.nonces.get(&id).cloned() {
             self.nonces.insert(copy, nonce);
         }
+        self.copy_xml(id, copy);
         Some(copy)
     }
 }

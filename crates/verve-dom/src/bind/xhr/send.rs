@@ -93,8 +93,7 @@ fn request_body(value: &JsValue, cx: &mut Context) -> JsResult<Body> {
         })
     });
     if let Some(doc) = document {
-        let class = native::global(cx, "XMLDocument")?;
-        let xml = class.is_callable() && value.instance_of(&class, cx)?;
+        let xml = super::super::node::read_dom(cx, |dom| !dom.is_html_document(doc));
         let text = super::super::node::read_dom(cx, |dom| {
             if xml {
                 crate::html::inner_xml(dom, doc)

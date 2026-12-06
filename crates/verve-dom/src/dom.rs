@@ -33,6 +33,7 @@ mod ranges;
 mod reclaim;
 mod shadow;
 mod text;
+mod xml;
 
 pub(crate) use attrs::class_words;
 pub use direction::TextDirection;
@@ -78,6 +79,10 @@ pub struct Dom {
     nonces: HashMap<NodeId, String>,
     /// Each doctype's public and system identifiers, for those that have any.
     doctype_ids: HashMap<NodeId, (String, String)>,
+    /// The documents that are no HTML documents, and what each is: see `xml.rs`.
+    xml_documents: HashMap<NodeId, xml::XmlDocument>,
+    /// The elements with a prefix, or a namespace beyond the four the DOM knows.
+    xml_names: HashMap<NodeId, xml::XmlName>,
     /// The form the parser gave each control it made while a form was open, by the control:
     /// HTML's "parser inserted flag", which keeps a control in `<table><form><tr><td><input>`
     /// the form's though the form is not around it. It lasts until the two are no longer in
@@ -199,6 +204,8 @@ impl Dom {
             parser_made: HashSet::new(),
             nonces: HashMap::new(),
             doctype_ids: HashMap::new(),
+            xml_documents: HashMap::new(),
+            xml_names: HashMap::new(),
             form_links: HashMap::new(),
             html: 0,
             head: 0,
@@ -516,19 +523,7 @@ impl Dom {
     }
 
     pub fn create_element_ns(&mut self, tag: &str, namespace: Namespace) -> NodeId {
-        let lower = tag.to_ascii_lowercase();
-        let style = lower == "style";
-        let interned = atoms::intern_tag(&lower);
-        let mut node = Node::new(NodeKind::Element(interned));
-        node.namespace = namespace;
-        if namespace != Namespace::Html {
-            node.set_draft(None);
-        }
-        let id = self.insert(node);
-        if style {
-            self.styles.insert(id);
-        }
-        id
+        self.create_element_exact(&tag.to_ascii_lowercase(), namespace)
     }
 
     /// Fast parser constructor installing a shared `ElementData` and optional initial
