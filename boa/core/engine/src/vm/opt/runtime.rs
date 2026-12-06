@@ -1990,12 +1990,20 @@ fn resolve_fs_value(
             let Some(vobj) = allocs.get(aid.index()) else {
                 return JsValue::undefined();
             };
-            // Resolve every field value first so `cursor` advances identically to `collect_fs_value`.
+            // Resolve `existing` and every field value first so `cursor` advances identically
+            // to `boa_mir::lower::deopt::collect_fs_value`.
+            let existing_val = vobj.existing.map(|ex| {
+                resolve_fs_value(ex, cursor, slots, allocs, opt_root, mat_cache, context)
+            });
             let mut field_vals = Vec::with_capacity(vobj.fields.len());
             for &field_fv in &vobj.fields {
                 field_vals.push(resolve_fs_value(
                     field_fv, cursor, slots, allocs, opt_root, mat_cache, context,
                 ));
+            }
+            if let Some(ex_obj) = existing_val.as_ref().and_then(JsValue::as_object) {
+                mat_cache.insert(aid, ex_obj.clone());
+                return JsValue::from(ex_obj.clone());
             }
             // Fetch the up-to-date (possibly GC-relocated) shape cell from `OptCode::const_pool`.
             // SAFETY: `opt_root` roots `OptCode` and its traced `const_pool`.

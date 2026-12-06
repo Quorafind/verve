@@ -161,6 +161,9 @@ fn collect_fs_value(
                 .get(aid)
                 .ok_or_else(|| LowerError::Cranelift(format!("invalid allocation {aid}")))?;
             seen_alloc.push(aid);
+            if let Some(ex) = obj.existing {
+                collect_fs_value(func, ex, seen_alloc, out)?;
+            }
             for &field in &obj.fields {
                 collect_fs_value(func, field, seen_alloc, out)?;
             }

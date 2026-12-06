@@ -239,7 +239,18 @@ impl RangeAnalyzer {
                 .filter_map(|(_, vals)| vals.get(idx).copied())
                 .reduce(IntRange::join);
             let next = if has_back {
-                self.infer_iv(func, bid, param, idx, init)
+                if let Some(inc) = self.infer_iv(func, bid, param, idx, init) {
+                    Some(inc)
+                } else if let Some((dec, unique_init)) =
+                    self.infer_dec_iv(func, bid, param, idx, init)
+                {
+                    if let Some(init_v) = unique_init {
+                        self.rels.push(Rel::Le(param, init_v));
+                    }
+                    Some(dec)
+                } else {
+                    None
+                }
             } else {
                 init
             };
@@ -296,6 +307,107 @@ impl RangeAnalyzer {
             }
         }
         saw_back.then(|| IntRange::new(init.min, upper.unwrap_or(IntRange::I32_MAX)))
+    }
+    fn infer_dec_iv(
+        &self,
+        func: &Func,
+        header: BlockId,
+        param: ValueId,
+        idx: usize,
+        init_range: Option<IntRange>,
+    ) -> Option<(IntRange, Option<ValueId>)> {
+        let init = init_range.filter(|r| !r.is_empty())?;
+        let mut unique_init: Option<ValueId> = None;
+        let mut multiple_inits = false;
+        let (mut lower, mut saw_back) = (Some(init.min), false);
+        for (src, args) in &self.in_edges[header.index()] {
+            let &arg = args.get(idx)?;
+            if !self.dom.dominates(header, *src) {
+                match unique_init {
+                    None => unique_init = Some(arg),
+                    Some(prev) if prev == arg => {}
+                    Some(_) => multiple_inits = true,
+                }
+                continue;
+            }
+            saw_back = true;
+            let Def::Inst(iid) = func.values[arg].def else {
+                return None;
+            };
+            let (dec_range, ovf) = match func.insts[iid].op {
+                Op::SubI32(a, b, ovf) if a == param => {
+                    let s = self.const_or_range(func, b);
+                    if s.is_empty() || s.min < 0 {
+                        return None;
+                    }
+                    (s, ovf)
+                }
+                Op::AddI32(a, b, ovf) if a == param || b == param => {
+                    let step_v = if a == param { b } else { a };
+                    let s = self.const_or_range(func, step_v);
+                    if s.is_empty() || s.max > 0 {
+                        return None;
+                    }
+                    (
+                        IntRange::new(s.max.saturating_neg(), s.min.saturating_neg()),
+                        ovf,
+                    )
+                }
+                _ => return None,
+            };
+            let bound = self.header_lower_guard(func, header, *src, param, init, dec_range);
+            match (ovf, bound) {
+                (OnOverflow::Deopt, Some(lo)) => {
+                    let next = max_i64(lo.saturating_sub(dec_range.max), IntRange::I32_MIN);
+                    lower = lower.map(|l| min_i64(l, next));
+                }
+                (OnOverflow::Deopt, None) => lower = None,
+                (OnOverflow::Wrap, Some(lo))
+                    if lo.saturating_sub(dec_range.max) >= IntRange::I32_MIN =>
+                {
+                    lower = lower.map(|l| min_i64(l, lo.saturating_sub(dec_range.max)));
+                }
+                (OnOverflow::Wrap, Some(_) | None) => return None,
+            }
+        }
+        if !saw_back {
+            return None;
+        }
+        let range = IntRange::new(lower.unwrap_or(IntRange::I32_MIN), init.max);
+        let init_sym = if multiple_inits { None } else { unique_init };
+        Some((range, init_sym))
+    }
+    fn header_lower_guard(
+        &self,
+        func: &Func,
+        hdr: BlockId,
+        tail: BlockId,
+        p: ValueId,
+        init: IntRange,
+        dec_range: IntRange,
+    ) -> Option<i64> {
+        let (eff, a, b) = edge_cmp(func, &self.dom, hdr, tail, true)?;
+        let lo = |v| self.const_or_range(func, v).min;
+        let (lhs, rhs, strict) = match eff {
+            IntCmp::Gt => (a, b, true),
+            IntCmp::Ge => (a, b, false),
+            IntCmp::Lt => (b, a, true),
+            IntCmp::Le => (b, a, false),
+            IntCmp::Ne => {
+                let other = if a == p {
+                    b
+                } else if b == p {
+                    a
+                } else {
+                    return None;
+                };
+                let k = i64::from(self.const_or_range(func, other).as_const_i32()?);
+                return (dec_range.min == 1 && dec_range.max == 1 && init.min >= k)
+                    .then(|| k.saturating_add(1));
+            }
+            IntCmp::Eq | IntCmp::Ult | IntCmp::Ule | IntCmp::Ugt | IntCmp::Uge => return None,
+        };
+        (lhs == p).then(|| lo(rhs).saturating_add(i64::from(strict)))
     }
     fn header_upper_guard(
         &self,
@@ -381,7 +493,8 @@ impl RangeAnalyzer {
                 if !ri.is_empty()
                     && !rl.is_empty()
                     && ri.min >= 0
-                    && (ri.max < rl.min || proves_lt(&self.rels, idx, len))
+                    && (ri.max < rl.min
+                        || proves_lt_affine(func, &self.rels, &self.ranges, idx, len))
                 {
                     self.stats.eliminated += 1;
                     continue;
@@ -500,20 +613,133 @@ fn edge_cmp(
     None
 }
 
-fn proves_lt(rels: &[Rel], start: ValueId, target: ValueId) -> bool {
-    let (mut stack, mut vis) = (vec![(start, false)], Vec::new());
-    while let Some((cur, strict)) = stack.pop() {
-        if cur == target && strict {
+/// Extracts an exact non-overflowing affine relation `v == base + offset` when provable.
+fn exact_affine_const(func: &Func, ranges: &[IntRange], v: ValueId) -> Option<(ValueId, i64)> {
+    let Def::Inst(iid) = func.values[v].def else {
+        return None;
+    };
+    let const_i32 = |id: ValueId| -> Option<i64> {
+        if let Def::Inst(ci) = func.values[id].def
+            && let Op::Const(ConstVal::Int32(k)) = func.insts[ci].op
+        {
+            return Some(i64::from(k));
+        }
+        ranges[id.index()].as_const_i32().map(i64::from)
+    };
+    match func.insts[iid].op {
+        Op::AddI32(a, b, ovf) => {
+            let (base, c) = if let Some(k) = const_i32(b) {
+                (a, k)
+            } else if let Some(k) = const_i32(a) {
+                (b, k)
+            } else {
+                return None;
+            };
+            let no_wrap = ovf == OnOverflow::Deopt
+                || ranges[base.index()].add(IntRange::new(c, c)).fits_i32();
+            no_wrap.then_some((base, c))
+        }
+        Op::SubI32(a, b, ovf) => {
+            let k = const_i32(b)?;
+            let no_wrap =
+                ovf == OnOverflow::Deopt || ranges[a.index()].sub(IntRange::new(k, k)).fits_i32();
+            no_wrap.then_some((a, k.saturating_neg()))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a non-negative non-overflowing offset relation `u + min_step <= w`.
+fn exact_non_neg_step(
+    func: &Func,
+    ranges: &[IntRange],
+    v: ValueId,
+) -> Option<(ValueId, ValueId, i64)> {
+    let Def::Inst(iid) = func.values[v].def else {
+        return None;
+    };
+    match func.insts[iid].op {
+        Op::AddI32(a, b, ovf) => {
+            let (ra, rb) = (ranges[a.index()], ranges[b.index()]);
+            let no_wrap = ovf == OnOverflow::Deopt || ra.add(rb).fits_i32();
+            if !no_wrap {
+                return None;
+            }
+            if rb.min >= 0 {
+                Some((a, v, rb.min))
+            } else if ra.min >= 0 {
+                Some((b, v, ra.min))
+            } else {
+                None
+            }
+        }
+        Op::SubI32(a, b, ovf) => {
+            let (ra, rb) = (ranges[a.index()], ranges[b.index()]);
+            let no_wrap = ovf == OnOverflow::Deopt || ra.sub(rb).fits_i32();
+            (no_wrap && rb.min >= 0).then_some((v, a, rb.min))
+        }
+        _ => None,
+    }
+}
+
+/// Proves `start < target` using symbolic inequalities and exact affine integer offsets.
+fn proves_lt_affine(
+    func: &Func,
+    rels: &[Rel],
+    ranges: &[IntRange],
+    start: ValueId,
+    target: ValueId,
+) -> bool {
+    const MAX_DEPTH: u8 = 5;
+    // Collect reverse affine links from values appearing in `rels` so e.g. `base` can step to
+    // `w = base + k` when `Rel::Lt(w, target)` is already recorded.
+    let mut extra_edges: Vec<(ValueId, ValueId, i64)> = Vec::new();
+    for &rel in rels {
+        let (u, v, d) = match rel {
+            Rel::Lt(u, v) => (u, v, 1),
+            Rel::Le(u, v) => (u, v, 0),
+        };
+        extra_edges.push((u, v, d));
+        for node in [u, v] {
+            if let Some((base, c)) = exact_affine_const(func, ranges, node) {
+                extra_edges.push((base, node, c));
+                extra_edges.push((node, base, c.saturating_neg()));
+            } else if let Some(edge) = exact_non_neg_step(func, ranges, node) {
+                extra_edges.push(edge);
+            }
+        }
+    }
+    if let Some((base, c)) = exact_affine_const(func, ranges, target) {
+        extra_edges.push((base, target, c));
+    }
+
+    let mut stack: Vec<(ValueId, i64, u8)> = vec![(start, 0, 0)];
+    let mut best: Vec<(ValueId, i64)> = Vec::new();
+    while let Some((cur, diff, depth)) = stack.pop() {
+        if cur == target && diff >= 1 {
             return true;
         }
-        if !vis.contains(&(cur, strict)) {
-            vis.push((cur, strict));
-            for &rel in rels {
-                match rel {
-                    Rel::Lt(u, v) if u == cur => stack.push((v, true)),
-                    Rel::Le(u, v) if u == cur => stack.push((v, strict)),
-                    Rel::Lt(_, _) | Rel::Le(_, _) => {}
-                }
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        if let Some((_, prev)) = best.iter_mut().find(|(v, _)| *v == cur) {
+            if diff <= *prev {
+                continue;
+            }
+            *prev = diff;
+        } else {
+            best.push((cur, diff));
+        }
+        if let Some((base, c)) = exact_affine_const(func, ranges, cur) {
+            stack.push((base, diff.saturating_sub(c), depth + 1));
+        } else if let Some((u, w, step)) = exact_non_neg_step(func, ranges, cur)
+            && u == cur
+        {
+            stack.push((w, diff.saturating_add(step), depth + 1));
+        }
+        for &(u, v, d) in &extra_edges {
+            if u == cur {
+                stack.push((v, diff.saturating_add(d), depth + 1));
             }
         }
     }

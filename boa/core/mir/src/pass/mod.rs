@@ -6,6 +6,7 @@ pub mod dce;
 pub mod escape;
 pub mod gvn;
 pub mod licm;
+mod loop_sra;
 pub mod range;
 pub mod repr;
 pub mod rewrite;
@@ -123,7 +124,7 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
     check(func)?;
     let gvn_stats = gvn(func);
     check(func)?;
-    let licm_stats = licm(func);
+    let mut licm_stats = licm(func);
     check(func)?;
     let range_stats = range_analysis(func);
     check(func)?;
@@ -137,6 +138,10 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
         let repr2 = propagate_types_and_simplify_boxes(func);
         repr.simplified += repr2.simplified;
         repr.eliminated += repr2.eliminated;
+        check(func)?;
+        let licm2 = licm(func);
+        licm_stats.simplified += licm2.simplified;
+        licm_stats.eliminated += licm2.eliminated;
         check(func)?;
     }
     let const_fold_2 = const_fold(func);

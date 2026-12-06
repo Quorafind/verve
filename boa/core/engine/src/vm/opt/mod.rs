@@ -479,6 +479,9 @@ fn lower_mir_to_opt_code(
     for (_, vobj) in built.func.allocations.iter_enumerated() {
         let mut cloned = vobj.clone();
         cloned.shape = remap_href(cloned.shape)?;
+        if let Some(boa_mir::FsValue::Const(boa_mir::ConstVal::Heap(ref mut h))) = cloned.existing {
+            *h = remap_href(*h)?;
+        }
         for fv in &mut cloned.fields {
             if let boa_mir::FsValue::Const(boa_mir::ConstVal::Heap(ref mut h)) = *fv {
                 *h = remap_href(*h)?;

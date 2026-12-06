@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use crate::index::{BlockId, FsId, FunctionRef, Idx, InstId, ValueId};
-use crate::ir::{Def, FrameState, FsValue, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData};
+use crate::ir::{
+    ConstVal, Def, FrameState, FsValue, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData,
+};
 use crate::pass::PassStats;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
 use crate::verify::DomTree;
@@ -503,7 +505,10 @@ fn collect_unboxable_group(
                 Def::Inst(iid) => match func.insts[iid].op {
                     Op::BoxInt32(_) => saw_int = true,
                     Op::BoxFloat64(_) => saw_float = true,
+                    Op::Const(ConstVal::Raw(raw)) if raw.as_i32().is_some() => saw_int = true,
+                    Op::Const(ConstVal::Raw(raw)) if raw.as_f64().is_some() => saw_float = true,
                     Op::LoadFrameReg(_)
+                    | Op::LoadField(_, crate::ir::FieldKind::Fixed, _, Repr::Tagged)
                         if can_osr && src_bid == func.entry && Some(bid) == osr_hdr =>
                     {
                         saw_osr_load = true;
@@ -609,6 +614,50 @@ fn apply_group_unbox(
     }
 }
 
+fn emit_unboxed_raw_const(
+    f: &mut Func,
+    src_bid: BlockId,
+    fallback: ValueId,
+    raw: boa_jit_abi::RawValue,
+    kind: UnboxKind,
+) -> ValueId {
+    let (const_op, repr, ty) = match kind {
+        UnboxKind::Int32 => {
+            let Some(n) = raw.as_i32() else {
+                return fallback;
+            };
+            (Op::Const(ConstVal::Int32(n)), Repr::Int32, TypeSet::INT32)
+        }
+        UnboxKind::Float64 => {
+            let bits = if let Some(fl) = raw.as_f64() {
+                fl.to_bits()
+            } else if let Some(n) = raw.as_i32() {
+                f64::from(n).to_bits()
+            } else {
+                return fallback;
+            };
+            (
+                Op::Const(ConstVal::Float64(bits)),
+                Repr::Float64,
+                TypeSet::DOUBLE,
+            )
+        }
+    };
+    let cid = f.insts.push(Inst {
+        op: const_op,
+        result: None,
+        fs: None,
+    });
+    let cval = f.values.push(ValueData {
+        repr,
+        ty,
+        def: Def::Inst(cid),
+    });
+    f.insts[cid].result = Some(cval);
+    f.blocks[src_bid].insts.push(cid);
+    cval
+}
+
 fn unwrap_incoming_val(
     f: &mut Func,
     src_bid: BlockId,
@@ -631,6 +680,7 @@ fn unwrap_incoming_val(
     match def_op(f, v).cloned() {
         Some(Op::BoxInt32(x)) if kind == UnboxKind::Int32 => x,
         Some(Op::BoxFloat64(x)) if kind == UnboxKind::Float64 => x,
+        Some(Op::Const(ConstVal::Raw(raw))) => emit_unboxed_raw_const(f, src_bid, v, raw, kind),
         Some(Op::BoxInt32(x)) if kind == UnboxKind::Float64 => {
             // Promote Int32 entry edge losslessly to Float64 at the end of `src_bid`.
             let cvt_iid = f.insts.push(Inst {
@@ -647,7 +697,9 @@ fn unwrap_incoming_val(
             f.blocks[src_bid].insts.push(cvt_iid);
             cvt_val
         }
-        Some(Op::LoadFrameReg(_)) if src_bid == f.entry => {
+        Some(
+            Op::LoadFrameReg(_) | Op::LoadField(_, crate::ir::FieldKind::Fixed, _, Repr::Tagged),
+        ) if src_bid == f.entry => {
             let (guard_op, unbox_op, repr, ty) = match kind {
                 UnboxKind::Int32 => (
                     Op::GuardInt32(v),

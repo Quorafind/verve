@@ -10,7 +10,9 @@ use cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value};
 
 use crate::index::{FsId, InstId, ValueId};
-use crate::ir::{BitOp, ConstVal, DeoptReason, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op};
+use crate::ir::{
+    BitOp, ConstVal, DeoptReason, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op, TypeSet,
+};
 
 use super::{LowerError, Lowerer, ValRes};
 
@@ -148,6 +150,10 @@ impl Lowerer<'_, '_> {
 
     fn lower_unbox_f64(&mut self, v: ValueId) -> ValRes {
         let raw = self.clif_val(v)?;
+        let ty = self.func.values[v].ty;
+        if !ty.is_empty() && ty.difference(TypeSet::DOUBLE).is_empty() {
+            return Ok(self.b.ins().bitcast(F64, MemFlagsData::new(), raw));
+        }
         let (mask, int_tag) = (self.iconst64(TAG_MASK), self.iconst64(INT32_TAG));
         let tag = self.b.ins().band(raw, mask);
         let is_int = self.b.ins().icmp(IntCC::Equal, tag, int_tag);

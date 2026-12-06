@@ -15,7 +15,7 @@ use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Type, Value};
 
 use crate::index::{FsId, HeapRef, ProtectorId, ValueId};
-use crate::ir::{DeoptReason, FieldKind, Repr, TypedArrayKind};
+use crate::ir::{ConstVal, Def, DeoptReason, FieldKind, IntrinsicOp, Op, Repr, TypedArrayKind};
 use crate::snapshot::Dependency;
 
 use super::{LowerError, Lowerer, OptVal, ValRes, jcx_offset, repr_to_clif};
@@ -389,12 +389,25 @@ impl Lowerer<'_, '_> {
 
     pub(super) fn lower_guard_bounds(&mut self, idx: ValueId, len: ValueId, fs: FsId) -> OptVal {
         let (i, l) = (self.clif_val(idx)?, self.clif_val(len)?);
-        let ge0 = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, i, 0);
-        let lt = self.b.ins().icmp(IntCC::SignedLessThan, i, l);
-        let ok = self.b.ins().band(ge0, lt);
+        let len_non_neg = matches!(
+            self.func.values[len].def,
+            Def::Inst(iid)
+                if matches!(
+                    self.func.insts[iid].op,
+                    Op::Intrinsic(IntrinsicOp::ArrayLength(_) | IntrinsicOp::StringLength(_))
+                        | Op::LoadTypedLength(_)
+                ) || matches!(self.func.insts[iid].op, Op::Const(ConstVal::Int32(k)) if k >= 0)
+        );
+        let ok = if len_non_neg {
+            self.b.ins().icmp(IntCC::UnsignedLessThan, i, l)
+        } else {
+            let ge0 = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, i, 0);
+            let lt = self.b.ins().icmp(IntCC::SignedLessThan, i, l);
+            self.b.ins().band(ge0, lt)
+        };
         self.emit_guard_check(ok, fs, DeoptReason::BoundsCheck)?;
         Ok(None)
     }

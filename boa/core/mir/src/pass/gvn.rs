@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
-use crate::effects::AliasSet;
+use crate::effects::{AliasKinds, AliasSet};
 use crate::index::{BlockId, ValueId};
-use crate::ir::{BitOp, FloatCmp, Func, IntCmp, Op};
+use crate::ir::{BitOp, Def, FloatCmp, Func, IntCmp, Op, Terminator};
 use crate::pass::PassStats;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root, rewrite_op_operands};
 use crate::verify::DomTree;
@@ -35,17 +35,32 @@ pub fn gvn(func: &mut Func) -> PassStats {
         return stats;
     }
     let dom = DomTree::compute(func);
-    let (children, pred_count) = build_dom_children_and_preds(func, &dom);
+    let (children, preds, block_writes) = build_dom_cfg_info(func, &dom);
     let mut ctx = GvnState::default();
     let mut stack = vec![DfsEvent::Enter(func.entry)];
     while let Some(event) = stack.pop() {
         match event {
             DfsEvent::Enter(bid) => {
                 let saved_mem = ctx.mem_table.clone();
-                if pred_count[bid.index()] != 1 {
+                let pred_list = &preds[bid.index()];
+                if pred_list.len() > 1 {
+                    if let Some(idom) = dom.idom(bid) {
+                        let path_writes = writes_between(idom, bid, &preds, &block_writes);
+                        if !path_writes.is_empty() {
+                            ctx.mem_table
+                                .retain(|_, e| !e.reads.intersects(&path_writes));
+                        }
+                    } else {
+                        ctx.mem_table.clear();
+                    }
+                } else if pred_list.is_empty() && bid != func.entry {
                     ctx.mem_table.clear();
                 }
-                let added_pure = process_block(func, bid, &mut ctx);
+                let mut added_pure = Vec::new();
+                if pred_list.len() == 1 {
+                    refine_from_branch_pred(func, pred_list[0], bid, &mut ctx, &mut added_pure);
+                }
+                process_block(func, bid, &mut ctx, &mut added_pure);
                 stack.push(DfsEvent::Leave(added_pure, saved_mem));
                 for &child in children[bid.index()].iter().rev() {
                     stack.push(DfsEvent::Enter(child));
@@ -69,25 +84,132 @@ pub fn gvn(func: &mut Func) -> PassStats {
     stats
 }
 
-fn build_dom_children_and_preds(func: &Func, dom: &DomTree) -> (Vec<Vec<BlockId>>, Vec<usize>) {
-    let (mut children, mut preds) = (
-        vec![Vec::new(); func.blocks.len()],
-        vec![0; func.blocks.len()],
+fn build_dom_cfg_info(
+    func: &Func,
+    dom: &DomTree,
+) -> (Vec<Vec<BlockId>>, Vec<Vec<BlockId>>, Vec<AliasSet>) {
+    let n = func.blocks.len();
+    let (mut children, mut preds, mut block_writes) = (
+        vec![Vec::new(); n],
+        vec![Vec::new(); n],
+        vec![AliasSet::NONE; n],
     );
     for &bid in dom.rpo() {
         if let Some(parent) = dom.idom(bid) {
             children[parent.index()].push(bid);
         }
+        let mut writes = AliasSet::NONE;
+        for &iid in &func.blocks[bid].insts {
+            let w = func.insts[iid].op.effects().writes;
+            if !w.is_empty() {
+                writes = writes.union(w);
+            }
+        }
+        block_writes[bid.index()] = writes;
         func.blocks[bid]
             .term
-            .visit_edges(|dst, _| preds[dst.index()] += 1);
+            .visit_edges(|dst, _| preds[dst.index()].push(bid));
     }
-    (children, preds)
+    (children, preds, block_writes)
 }
 
-fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState) -> Vec<Op> {
+fn writes_between(
+    idom: BlockId,
+    bid: BlockId,
+    preds: &[Vec<BlockId>],
+    block_writes: &[AliasSet],
+) -> AliasSet {
+    let mut acc = AliasSet::NONE;
+    let mut visited = vec![false; preds.len()];
+    let mut stack = Vec::new();
+    for &p in &preds[bid.index()] {
+        if p != idom && !visited[p.index()] {
+            visited[p.index()] = true;
+            stack.push(p);
+        }
+    }
+    while let Some(u) = stack.pop() {
+        acc = acc.union(block_writes[u.index()]);
+        if acc.kinds == AliasKinds::ANY {
+            break;
+        }
+        for &q in &preds[u.index()] {
+            if q != idom && !visited[q.index()] {
+                visited[q.index()] = true;
+                stack.push(q);
+            }
+        }
+    }
+    acc
+}
+
+fn insert_pure_if_absent(state: &mut GvnState, added_pure: &mut Vec<Op>, key: Op) {
+    if let std::collections::hash_map::Entry::Vacant(e) = state.pure_table.entry(key.clone()) {
+        e.insert(None);
+        added_pure.push(key);
+    }
+}
+
+fn record_known_object(state: &mut GvnState, added_pure: &mut Vec<Op>, obj: ValueId) {
+    insert_pure_if_absent(state, added_pure, Op::GuardObject(obj));
+    insert_pure_if_absent(state, added_pure, Op::GuardNotRc(obj));
+}
+
+fn refine_from_branch_pred(
+    func: &Func,
+    pred: BlockId,
+    bid: BlockId,
+    state: &mut GvnState,
+    added_pure: &mut Vec<Op>,
+) {
+    let Terminator::Branch {
+        cond,
+        then_target,
+        else_target,
+        ..
+    } = func.blocks[pred].term
+    else {
+        return;
+    };
+    if then_target != bid || then_target == else_target {
+        return;
+    }
+    let root_cond = resolve_root(cond, &state.replacements);
+    let Def::Inst(cid) = func.values[root_cond].def else {
+        return;
+    };
+    let canon = canonicalize_op(&func.insts[cid].op, &state.replacements);
+    match canon {
+        Op::TestShape(obj, shape) if state.mem_table.contains_key(&canon) => {
+            state.mem_table.insert(
+                Op::GuardShape(obj, shape),
+                MemEntry {
+                    result: None,
+                    reads: AliasSet::from_kinds(AliasKinds::GLOBAL),
+                },
+            );
+            record_known_object(state, added_pure, obj);
+        }
+        Op::TestDenseArray(obj, _) if state.mem_table.contains_key(&canon) => {
+            state.mem_table.insert(
+                Op::GuardDenseArray(obj),
+                MemEntry {
+                    result: None,
+                    reads: AliasSet::from_kinds(AliasKinds::GLOBAL),
+                },
+            );
+            record_known_object(state, added_pure, obj);
+        }
+        Op::TestNotRc(v) => {
+            insert_pure_if_absent(state, added_pure, Op::GuardNotRc(v));
+        }
+        _ => {}
+    }
+}
+
+fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState, added_pure: &mut Vec<Op>) {
     let old_insts = func.blocks[bid].insts.clone();
-    let (mut kept, mut added_pure) = (Vec::with_capacity(old_insts.len()), Vec::new());
+    let mut kept = Vec::with_capacity(old_insts.len());
     for iid in old_insts {
         let inst = &func.insts[iid];
         let eff = inst.op.effects();
@@ -96,6 +218,18 @@ fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState) -> Vec<Op>
                 state
                     .mem_table
                     .retain(|_, e| !e.reads.intersects(&eff.writes));
+            }
+            if let Op::Allocate(shape, _) = inst.op
+                && let Some(res) = inst.result
+            {
+                state.mem_table.insert(
+                    Op::GuardShape(res, shape),
+                    MemEntry {
+                        result: None,
+                        reads: AliasSet::from_kinds(AliasKinds::GLOBAL),
+                    },
+                );
+                record_known_object(state, added_pure, res);
             }
             kept.push(iid);
             continue;
@@ -116,6 +250,9 @@ fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState) -> Vec<Op>
             added_pure.push(key);
             kept.push(iid);
         } else {
+            if let Op::GuardShape(obj, _) | Op::GuardDenseArray(obj) = key {
+                record_known_object(state, added_pure, obj);
+            }
             state.mem_table.insert(
                 key,
                 MemEntry {
@@ -127,7 +264,6 @@ fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState) -> Vec<Op>
         }
     }
     func.blocks[bid].insts = kept;
-    added_pure
 }
 
 fn canonicalize_op(op: &Op, replacements: &HashMap<ValueId, ValueId>) -> Op {

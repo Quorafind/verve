@@ -69,7 +69,7 @@ impl LoopState {
                     FsValue::Materialize(aid) if !seen_alloc.contains(&aid) => {
                         seen_alloc.push(aid);
                         if let Some(obj) = func.allocations.get(aid) {
-                            work.extend_from_slice(&obj.fields);
+                            obj.visit_values(|v| work.push(v));
                         }
                     }
                     FsValue::Value(_)
@@ -471,43 +471,50 @@ fn create_preheader(func: &mut Func, header: BlockId, outside_preds: &[BlockId])
     preheader
 }
 
+fn remap_fs_value_subst(func: &mut Func, fv: FsValue, map: &HashMap<ValueId, ValueId>) -> FsValue {
+    match fv {
+        FsValue::Value(v) => FsValue::Value(map.get(&v).copied().unwrap_or(v)),
+        FsValue::Materialize(aid) => {
+            let mut obj = func.allocations[aid].clone();
+            let mut changed = false;
+            if let Some(ex) = obj.existing {
+                let next = remap_fs_value_subst(func, ex, map);
+                if next != ex {
+                    obj.existing = Some(next);
+                    changed = true;
+                }
+            }
+            for i in 0..obj.fields.len() {
+                let cur = obj.fields[i];
+                let next = remap_fs_value_subst(func, cur, map);
+                if next != cur {
+                    obj.fields[i] = next;
+                    changed = true;
+                }
+            }
+            if changed {
+                FsValue::Materialize(func.allocations.push(obj))
+            } else {
+                FsValue::Materialize(aid)
+            }
+        }
+        FsValue::Const(_) | FsValue::Undefined | FsValue::OptimizedOut => fv,
+    }
+}
+
 fn clone_fs_substituting(func: &mut Func, fs_id: FsId, map: &HashMap<ValueId, ValueId>) -> FsId {
     let new_outer = func.frame_states[fs_id]
         .outer
         .map(|o| clone_fs_substituting(func, o, map));
     let mut cloned = func.frame_states[fs_id].clone();
     cloned.outer = new_outer;
-    let mut remap = |fv: &mut FsValue| match *fv {
-        FsValue::Value(v) => {
-            if let Some(&repl) = map.get(&v) {
-                *fv = FsValue::Value(repl);
-            }
-        }
-        FsValue::Materialize(aid) => {
-            let mut obj = func.allocations[aid].clone();
-            let mut changed = false;
-            for f in &mut obj.fields {
-                if let FsValue::Value(v) = *f
-                    && let Some(&repl) = map.get(&v)
-                {
-                    *f = FsValue::Value(repl);
-                    changed = true;
-                }
-            }
-            if changed {
-                let new_aid = func.allocations.push(obj);
-                *fv = FsValue::Materialize(new_aid);
-            }
-        }
-        FsValue::Const(_) | FsValue::Undefined | FsValue::OptimizedOut => {}
-    };
-    remap(&mut cloned.this);
-    remap(&mut cloned.context);
+    cloned.this = remap_fs_value_subst(func, cloned.this, map);
+    cloned.context = remap_fs_value_subst(func, cloned.context, map);
     for a in &mut cloned.args {
-        remap(a);
+        *a = remap_fs_value_subst(func, *a, map);
     }
     for r in &mut cloned.registers {
-        remap(r);
+        *r = remap_fs_value_subst(func, *r, map);
     }
     func.frame_states.push(cloned)
 }

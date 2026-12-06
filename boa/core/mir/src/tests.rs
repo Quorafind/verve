@@ -177,12 +177,14 @@ fn valid_inlined_frame_state_chain_and_materialize() {
         words: 3,
         field_offsets: vec![32, 40],
         fields: vec![FsValue::Value(arg), FsValue::Const(ConstVal::Int32(7))],
+        existing: None,
     });
     let outer_alloc = b.create_virtual_object(VirtualObject {
         shape: HeapRef::new(11),
         words: 2,
         field_offsets: vec![32],
         fields: vec![FsValue::Materialize(inner_alloc)],
+        existing: None,
     });
     let inner_fs = b.create_frame_state(FrameState {
         function: FunctionRef::new(1),
@@ -348,6 +350,7 @@ fn invalid_frame_state_non_dominated_reference() {
         words: 2,
         field_offsets: vec![32],
         fields: vec![FsValue::Value(branch_val)],
+        existing: None,
     });
     let bad_fs = b.create_frame_state(FrameState {
         registers: vec![FsValue::Materialize(alloc)],
@@ -458,12 +461,14 @@ fn invalid_cycles_in_frame_states_and_virtual_objects() {
         words: 2,
         field_offsets: vec![],
         fields: vec![],
+        existing: None,
     });
     let a1 = b.create_virtual_object(VirtualObject {
         shape: HeapRef::new(1),
         words: 2,
         field_offsets: vec![32],
         fields: vec![FsValue::Materialize(a0)],
+        existing: None,
     });
     let p0 = b.emit_val(Op::Param(0), None);
     b.emit_void(Op::GuardInt32(p0), Some(fs1));

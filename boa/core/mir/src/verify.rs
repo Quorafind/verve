@@ -308,9 +308,7 @@ impl Verifier<'_> {
         }
         let mut mark = vec![0u8; f.allocations.len()];
         for (aid, obj) in f.allocations.iter_enumerated() {
-            for &field in &obj.fields {
-                self.check_fs_ref(field);
-            }
+            obj.visit_values(|fv| self.check_fs_ref(fv));
             if mark[aid.index()] == 0 {
                 self.dfs_alloc(aid, &mut mark);
             }
@@ -327,15 +325,19 @@ impl Verifier<'_> {
     fn dfs_alloc(&mut self, cur: AllocId, mark: &mut [u8]) {
         let al = &self.0.allocations;
         mark[cur.index()] = 1;
-        for &field in &al[cur].fields {
-            if let F::Materialize(n) = field
+        let mut nexts = Vec::new();
+        al[cur].visit_values(|fv| {
+            if let F::Materialize(n) = fv
                 && al.get(n).is_some()
             {
-                if mark[n.index()] == 0 {
-                    self.dfs_alloc(n, mark);
-                } else if mark[n.index()] == 1 {
-                    self.2.push(E::VirtualObjectCycle(n));
-                }
+                nexts.push(n);
+            }
+        });
+        for n in nexts {
+            if mark[n.index()] == 0 {
+                self.dfs_alloc(n, mark);
+            } else if mark[n.index()] == 1 {
+                self.2.push(E::VirtualObjectCycle(n));
             }
         }
         mark[cur.index()] = 2;
@@ -400,7 +402,7 @@ impl Verifier<'_> {
                     && let Some(o) = f.allocations.get(a)
                 {
                     sa.push(a);
-                    work.extend_from_slice(&o.fields);
+                    o.visit_values(|v| work.push(v));
                 }
             }
             cur = fs.outer;
