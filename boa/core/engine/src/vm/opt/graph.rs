@@ -179,6 +179,16 @@ pub(crate) fn build_mir_from_bytecode(
     fb_cell: Option<CellPtr>,
     warm_for_cold_deopt: bool,
 ) -> Result<BuiltMir, BuildFailure> {
+    build_mir_from_bytecode_with_self(context, code, fb_cell, warm_for_cold_deopt, None)
+}
+
+pub(crate) fn build_mir_from_bytecode_with_self(
+    context: &mut Context,
+    code: &CodeBlock,
+    fb_cell: Option<CellPtr>,
+    warm_for_cold_deopt: bool,
+    self_fn_override: Option<CellPtr>,
+) -> Result<BuiltMir, BuildFailure> {
     let bytes = &code.bytecode.bytes;
     if bytes.is_empty()
         || bytes.len() > MAX_T2_BYTECODE_LEN
@@ -194,7 +204,15 @@ pub(crate) fn build_mir_from_bytecode(
         &scanned.all_leaders,
         code.register_count as usize,
     );
-    let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);
+    let snap = OptSnapshot::capture_with_depth_and_env(
+        context,
+        code,
+        fb_cell,
+        0,
+        warm_for_cold_deopt,
+        None,
+        self_fn_override,
+    );
     let has_loop = scanned
         .decoded
         .iter()

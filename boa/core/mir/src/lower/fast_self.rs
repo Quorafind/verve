@@ -61,6 +61,12 @@ struct FastSelfPlan {
     simplified_branch: HashMap<BlockId, BlockId>,
 }
 
+/// Returns `true` when `func` is eligible for the dual-entry `CallConv::Fast` self-recursion ABI.
+#[must_use]
+pub fn is_fast_self_eligible(func: &Func) -> bool {
+    analyze(func).is_some()
+}
+
 /// Attempts to compile `func` using the dual-entry `CallConv::Fast` self-recursion ABI.
 ///
 /// Returns `Ok(None)` when `func` is not eligible so the caller falls back to standard lowering.
@@ -279,9 +285,12 @@ fn collect_invariants(
                         skip_inst[iid.index()] = true;
                     }
                 }
-                Op::LoadField(base, FieldKind::Fixed, _, Repr::Tagged | Repr::Int32)
-                    if is_inv[base.index()] =>
-                {
+                Op::LoadField(
+                    base,
+                    FieldKind::Fixed | FieldKind::Context,
+                    _,
+                    Repr::Tagged | Repr::Int32,
+                ) if is_inv[base.index()] => {
                     if !verified_obj[base.index()] && Some(*base) != env_param {
                         return None;
                     }
@@ -582,17 +591,34 @@ fn find_entry_fs(func: &Func, rpo: &[BlockId], real_argc: usize) -> Option<FsId>
         })
     };
 
-    for &iid in &func.blocks[func.entry].insts {
-        if let Some(fs_id) = func.insts[iid].fs
-            && is_valid_entry_fs(fs_id)
-        {
-            return Some(fs_id);
+    // Walk the pure entry chain (`bb0 -> bb1 -> ...` via arg-less `Jump` with only pure
+    // non-branching `Param`/`Const` instructions) to reach the first guard's `FrameState`.
+    let mut cur = func.entry;
+    let mut visited = 0usize;
+    while visited < rpo.len() {
+        visited += 1;
+        for &iid in &func.blocks[cur].insts {
+            if let Some(fs_id) = func.insts[iid].fs
+                && is_valid_entry_fs(fs_id)
+            {
+                return Some(fs_id);
+            }
+            let eff = func.insts[iid].op.effects();
+            if !eff.writes.is_empty() || eff.can_gc || eff.can_throw || eff.can_deopt {
+                break;
+            }
         }
-    }
-    if let Terminator::Deopt { fs, .. } = func.blocks[func.entry].term
-        && is_valid_entry_fs(fs)
-    {
-        return Some(fs);
+        if let Terminator::Deopt { fs, .. } = func.blocks[cur].term
+            && is_valid_entry_fs(fs)
+        {
+            return Some(fs);
+        }
+        match &func.blocks[cur].term {
+            Terminator::Jump { target, args } if args.is_empty() => {
+                cur = *target;
+            }
+            _ => break,
+        }
     }
     for &bid in rpo {
         for &iid in &func.blocks[bid].insts {

@@ -3651,6 +3651,14 @@ fn o17_fast_self_lazy_map_and_generic_for_of_match_all() {
             for (let i = 0; i < 40; i++) s = fib(k);
             return s + fib(1.5);
         }
+        (function () {
+            'use strict';
+            function __o17_cjs_fib(n) {
+                return n < 2 ? n : __o17_cjs_fib(n - 1) + __o17_cjs_fib(n - 2);
+            }
+            for (let i = 0; i < 40; i++) __o17_cjs_fib(16);
+            globalThis.__o17_cjs_fib = __o17_cjs_fib;
+        })();
 
         // 2. Lazy MapObjectCell + T2 inline TLAB `new Map()` (empty & populated + GC survival).
         function __o17_lazy_maps(n) {
@@ -3800,8 +3808,20 @@ fn o17_fast_self_lazy_map_and_generic_for_of_match_all() {
             crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("inline info");
         let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
             .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
-        crate::vm::opt::debug_optimized_mir(ctx, &cb, fb).expect("debug_optimized_mir must succeed")
+        crate::vm::opt::debug_optimized_mir_with_self(ctx, &cb, fb, Some(fobj.cell_ptr()))
+            .expect("debug_optimized_mir_with_self must succeed")
     };
+
+    let fib_mir = inspect(&mut def, "__o17_fib");
+    assert!(
+        boa_mir::lower::is_fast_self_eligible(&fib_mir),
+        "__o17_fib must be eligible for fast_self:\n{fib_mir}"
+    );
+    let cjs_fib_mir = inspect(&mut def, "__o17_cjs_fib");
+    assert!(
+        boa_mir::lower::is_fast_self_eligible(&cjs_fib_mir),
+        "__o17_cjs_fib must be eligible for fast_self:\n{cjs_fib_mir}"
+    );
 
     let map_mir = inspect(&mut def, "__o17_new_map_hot");
     let new_map_calls = map_mir
@@ -4201,7 +4221,8 @@ fn o19_deep_ctor_inline_and_loop_exit_nullable_sra() {
             crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("inline info");
         let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
             .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
-        crate::vm::opt::debug_optimized_mir(ctx, &cb, fb).expect("debug_optimized_mir must succeed")
+        crate::vm::opt::debug_optimized_mir_with_self(ctx, &cb, fb, Some(fobj.cell_ptr()))
+            .expect("debug_optimized_mir_with_self must succeed")
     };
 
     let color_mir = inspect(&mut def, "__o19_accum_color");

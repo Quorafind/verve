@@ -927,7 +927,18 @@ pub(crate) fn debug_optimized_mir(
     cb: &CodeBlock,
     fb_cell: Option<CellPtr>,
 ) -> Result<boa_mir::Func, String> {
-    let mut built = graph::build_mir_from_bytecode(context, cb, fb_cell, true).map_err(|r| {
+    debug_optimized_mir_with_self(context, cb, fb_cell, None)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn debug_optimized_mir_with_self(
+    context: &mut Context,
+    cb: &CodeBlock,
+    fb_cell: Option<CellPtr>,
+    self_fn: Option<CellPtr>,
+) -> Result<boa_mir::Func, String> {
+    let mut built = graph::build_mir_from_bytecode_with_self(context, cb, fb_cell, true, self_fn)
+        .map_err(|r| {
         format!(
             "build failed: needs_fb={}",
             r == graph::BuildFailure::NeedsFeedback
