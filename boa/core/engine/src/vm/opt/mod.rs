@@ -314,7 +314,13 @@ fn compile_and_install_t2(
     };
 
     let global_cell = context.vm.frame().realm.global_object().cell_ptr();
-    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, global_cell, &mut context.heap);
+    let opt_ptr = alloc_opt_code_in_heap(
+        opt,
+        const_cells,
+        global_cell,
+        built.expected_fn,
+        &mut context.heap,
+    );
     FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
     CodeCell::set_opt_code(base_root.cell_ptr(), Some(opt_ptr));
     SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
@@ -398,7 +404,13 @@ fn compile_and_install_osr(
     let old_head_root = old_head.map(TempRoot::new);
 
     let global_cell = context.vm.frame().realm.global_object().cell_ptr();
-    let opt_ptr = alloc_opt_code_in_heap(opt, const_cells, global_cell, &mut context.heap);
+    let opt_ptr = alloc_opt_code_in_heap(
+        opt,
+        const_cells,
+        global_cell,
+        built.expected_fn,
+        &mut context.heap,
+    );
     if let Some(prev) = old_head_root {
         // SAFETY: `opt_ptr` is newly allocated and live; `prev` is rooted across allocation.
         unsafe { OptCode::from_cell(opt_ptr) }
@@ -438,10 +450,12 @@ fn alloc_opt_code_in_heap(
     opt: OptCode,
     const_cells: Vec<CellPtr>,
     global_cell: CellPtr,
+    expected_fn: Option<CellPtr>,
     heap: &mut boa_heap::Heap,
 ) -> CellPtr {
     // Root every constant-pool heap cell across `HeapBox::new_in` so moving GC updates them live.
     let global_root = TempRoot::new(global_cell);
+    let expected_fn_root = expected_fn.map(TempRoot::new);
     let const_roots: Vec<TempRoot> = const_cells.into_iter().map(TempRoot::new).collect();
     let boxed = HeapBox::new_in(opt, heap);
     let opt_ptr = boxed.cell_ptr();
@@ -450,6 +464,11 @@ fn alloc_opt_code_in_heap(
         let opt_ref = OptCode::from_cell(opt_ptr);
         if let Some(raw) = global_root.cell_ptr().to_raw_value() {
             opt_ref.realm_global.set(raw);
+        }
+        if let Some(fn_root) = expected_fn_root
+            && let Some(raw) = fn_root.cell_ptr().to_raw_value()
+        {
+            opt_ref.expected_fn.set(raw);
         }
         for (slot, root) in opt_ref.const_pool.iter().zip(&const_roots) {
             if let Some(raw) = root.cell_ptr().to_raw_value() {
@@ -569,6 +588,7 @@ fn lower_mir_to_opt_code(
             const_pool,
             string_consts: built.string_consts.drain(..).collect(),
             realm_global: Cell::new(RawValue::UNDEFINED),
+            expected_fn: Cell::new(RawValue::NULL),
             deopt_layouts: output.deopt_layouts.into_boxed_slice(),
             frame_states,
             allocations,

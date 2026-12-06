@@ -17,7 +17,7 @@ use crate::vm::{Input, find_pf};
 use crate::{CompiledRegex, DEFAULT_MAX_STEPS, Flags, Match, RegexError};
 
 use abi::{JitMatchState, JitStatus};
-use compile::{ElemWidth, can_jit, compile_program};
+use compile::{ElemWidth, can_jit, compile_program, uses_inline_scan};
 
 const DEFAULT_BT_CAP: usize = 512;
 const INLINE_SLOTS: usize = 16;
@@ -239,6 +239,40 @@ impl JitRegex {
 
         let mut captures = Scratch::<i64, INLINE_SLOTS>::new(cap_slots, -1);
         let mut marks = Scratch::<i64, INLINE_SLOTS>::new(mark_count, 0);
+
+        if uses_inline_scan(prog) {
+            if start > input.len() {
+                return (Ok(None), false);
+            }
+            let cap_slice = captures.as_mut_slice();
+            let mark_slice = marks.as_mut_slice();
+            let mut state = JitMatchState {
+                input_ptr: input.raw_ptr(),
+                input_len: input.len(),
+                start_pos: start,
+                match_start: start,
+                match_end: start,
+                captures_ptr: cap_slice.as_mut_ptr(),
+                capture_slots: cap_slice.len(),
+                bt_stack_ptr: bt_slice.as_mut_ptr(),
+                bt_cap: bt_slice.len(),
+                bt_sp: 0,
+                marks_ptr: mark_slice.as_mut_ptr(),
+                mark_count: mark_slice.len(),
+                steps_left: max_steps,
+                status: JitStatus::NoMatch as u32,
+            };
+            return match trampoline::invoke(region, &mut state) {
+                JitStatus::Matched => (Ok(Some(build_match(&state, cap_slice))), false),
+                JitStatus::NoMatch => (Ok(None), false),
+                JitStatus::StepLimit => (Err(RegexError::StepLimitExceeded), false),
+                JitStatus::StackOverflow => (
+                    self.fallback
+                        .search(input, state.match_start, state.steps_left),
+                    true,
+                ),
+            };
+        }
 
         let mut steps_left = max_steps;
         let mut pos = start;

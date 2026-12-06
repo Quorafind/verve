@@ -5,7 +5,8 @@ use crate::{
     builtins::{
         Array, BuiltInBuilder, IntrinsicObject, array::array_iterator::ArrayIterator,
         map::map_iterator::MapIterator, object::for_in_iterator::ForInIterator,
-        set::set_iterator::SetIterator, string::string_iterator::StringIterator,
+        regexp::regexp_string_iterator::RegExpStringIterator, set::set_iterator::SetIterator,
+        string::string_iterator::StringIterator,
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
@@ -298,6 +299,7 @@ pub(crate) enum Stepper {
     Map,
     Set,
     String,
+    RegExpString,
     ForIn,
 }
 
@@ -330,6 +332,8 @@ impl Stepper {
             Some(Self::Set)
         } else if is(StringIterator::next) {
             Some(Self::String)
+        } else if is(RegExpStringIterator::next) {
+            Some(Self::RegExpString)
         } else {
             None
         }
@@ -350,6 +354,7 @@ impl Stepper {
             Self::Map => MapIterator::advance(iterator, second),
             Self::Set => SetIterator::advance(iterator, context),
             Self::String => StringIterator::advance(iterator, context),
+            Self::RegExpString => RegExpStringIterator::advance(iterator, context),
             Self::ForIn => ForInIterator::advance(iterator, context),
         }
     }

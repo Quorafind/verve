@@ -53,7 +53,7 @@ thread_local! {
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
 mod matcher;
-mod regexp_string_iterator;
+pub(crate) mod regexp_string_iterator;
 #[cfg(test)]
 use matcher::WIDENED;
 use matcher::{CompiledMatcher, RegexMatch, ReleaseWidened};

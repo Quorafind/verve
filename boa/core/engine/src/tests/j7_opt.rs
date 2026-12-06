@@ -2466,3 +2466,201 @@ fn o9_deopt_contagion_ushr_array_length_osr_wb_and_stack_const() {
         .expect("stress o9 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn o11_super_method_ctor_empty_array_and_match_all_stepper() {
+    let script = r#"
+        // 1. Direct and grandparent `super.method()` in T2 + prototype mutation / shadowing /
+        //    multi-closure home-object isolation.
+        class Base {
+            constructor(v) { this.v = v; this.log = 0; }
+            baseStep(k) { this.log += this.v + k; return this.log; }
+            grandStep(k) { this.log += k * 2; return this.log; }
+        }
+        class Mid extends Base {
+            baseStep(k) { return super.baseStep(k) + 1; }
+        }
+        class Sub extends Mid {
+            baseStep(k) { return super.baseStep(k) + 10; }
+            grand(k) { return super.grandStep(k) + 3; }
+        }
+        const sub = new Sub(5);
+        let superSum = 0;
+        for (let i = 0; i < 60; i++) {
+            superSum += sub.baseStep(i) + sub.grand(i);
+        }
+        // Mutating Mid.prototype.baseStep must invalidate T2 dictionary guard cleanly.
+        const origMidStep = Mid.prototype.baseStep;
+        Mid.prototype.baseStep = function(k) { return k * 100; };
+        const afterMut = sub.baseStep(4);
+        Mid.prototype.baseStep = origMidStep;
+        // Shadowing grandparent method on Mid.prototype must invalidate missing_guards cleanly.
+        Mid.prototype.grandStep = function(k) { return k + 777; };
+        const afterShadow = sub.grand(2);
+        delete Mid.prototype.grandStep;
+        // Replacing Sub.prototype's [[Prototype]] must trigger home_shape guard deopt.
+        const altProto = { baseStep(k) { return k + 555; } };
+        Object.setPrototypeOf(Sub.prototype, altProto);
+        const afterSetProto = sub.baseStep(3);
+        Object.setPrototypeOf(Sub.prototype, Mid.prototype);
+        // Re-warm after deliberate deopts so both methods recompile to T2 cleanly (now with
+        // dictionary-mode `Mid.prototype` after `delete`).
+        for (let i = 0; i < 60; i++) {
+            superSum += sub.baseStep(i) + sub.grand(i);
+        }
+        // Also exercise inlining a `super.method()` callee into a hot caller function.
+        function driveSuper(o, n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc += o.baseStep(i) + o.grand(i);
+            }
+            return acc;
+        }
+        let driveSum = 0;
+        for (let i = 0; i < 40; i++) driveSum += driveSuper(sub, 8);
+        globalThis.__o11_driveSuper = driveSuper;
+        // Repeated class expressions share CodeBlock across distinct [[HomeObject]]s.
+        function makePair(delta) {
+            class P { calc(x) { return x + delta; } }
+            class C extends P { calc(x) { return super.calc(x) * 2; } }
+            return new C();
+        }
+        const c1 = makePair(1);
+        const c2 = makePair(10);
+        let isoSum = 0;
+        for (let i = 0; i < 60; i++) {
+            isoSum += c1.calc(i) + c2.calc(i);
+        }
+
+        // 2. Constructor with string arg + empty array `this.list = []` (`StoreNewArray`) inlined in T2.
+        class DBVar {
+            constructor(name, v) {
+                this.name = name;
+                this.value = v;
+                this.constraints = [];
+            }
+        }
+        class DBPlan {
+            constructor() {
+                this.list = [];
+            }
+        }
+        function __o11_buildVars(n) {
+            const plan = new DBPlan();
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const v = new DBVar('v' + i, i);
+                v.constraints.push(i + 1);
+                plan.list.push(v);
+                sum += v.value + v.constraints[0] + v.name.length;
+            }
+            return sum + plan.list.length + plan.list[0].constraints.length;
+        }
+        let ctorSum = 0;
+        for (let i = 0; i < 40; i++) ctorSum += __o11_buildVars(20);
+
+        // 3. `matchAll` via `Stepper::RegExpString` (normal, empty matches, early break, custom exec).
+        const text = 'foo1 bar@example.com baz a_2@test.com end';
+        let emails = '';
+        for (const m of text.matchAll(/(\w+)@(\w+)\.com/g)) {
+            emails += m[1] + ':' + m[2] + '|';
+        }
+        let emptyCount = 0;
+        for (const m of 'ab'.matchAll(/a*/g)) {
+            emptyCount += 1 + m[0].length;
+        }
+        let breakCount = 0;
+        for (const m of '1,2,3,4'.matchAll(/\d/g)) {
+            breakCount += Number(m[0]);
+            if (breakCount >= 3) break;
+        }
+        const customRx = /\d/g;
+        let customHits = 0;
+        customRx.exec = function(s) {
+            customHits++;
+            return customHits === 1 ? ['9'] : null;
+        };
+        let customOut = '';
+        for (const m of '123'.matchAll(customRx)) customOut += m[0];
+
+        globalThis.__o11_sub_baseStep = Sub.prototype.baseStep;
+        globalThis.__o11_sub_grand = Sub.prototype.grand;
+        globalThis.__o11_buildVars = __o11_buildVars;
+
+        [
+            superSum,
+            driveSum,
+            afterMut,
+            afterShadow,
+            afterSetProto,
+            isoSum,
+            ctorSum,
+            emails,
+            emptyCount,
+            breakCount,
+            customHits,
+            customOut,
+        ].join('#');
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o11 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    def.jit_options_mut().threshold = 10;
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o11 eval");
+    assert_eq!(got_def, expected);
+
+    // Hard check: `Sub.prototype.baseStep`, `Sub.prototype.grand`, `driveSuper`, and
+    // `__o11_buildVars` compiled to T2 without bailing out to `T2_FAILED`.
+    for name in [
+        "__o11_sub_baseStep",
+        "__o11_sub_grand",
+        "__o11_driveSuper",
+        "__o11_buildVars",
+    ] {
+        let fval = def
+            .global_object()
+            .get(crate::js_string!(name), &mut def)
+            .expect("global fn");
+        let fobj = fval.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let flags = crate::vm::feedback::FeedbackVector::flags(fb);
+        assert_eq!(
+            flags & boa_jit_abi::feedback_flags::T2_FAILED,
+            0,
+            "{name} must not fail T2 compilation (flags={flags:#x})"
+        );
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must install T2 OptCode (flags={flags:#x}, invocs={})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+        );
+    }
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o11 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o11 eval");
+    assert_eq!(got_stress, expected);
+}

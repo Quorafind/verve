@@ -742,6 +742,15 @@ pub(crate) fn cell_function_set_initial_shape(cell: CellPtr, shape: CellPtr) {
 }
 #[inline]
 #[must_use]
+pub(crate) fn cell_function_home_object_ptr(cell: CellPtr) -> Option<CellPtr> {
+    if !cell_is_function(cell) {
+        return None;
+    }
+    // SAFETY: `FUNCTION_HOME_OBJECT_OFFSET` (`+72`) is a `Cell<RawValue>` prefix field.
+    unsafe { cell_function_opt_ptr(cell, FUNCTION_HOME_OBJECT_OFFSET) }
+}
+#[inline]
+#[must_use]
 pub(crate) fn cell_function_home_object(cell: CellPtr) -> Option<JsObject> {
     // SAFETY: `FUNCTION_HOME_OBJECT_OFFSET` (`+72`) is a `Cell<RawValue>` prefix field.
     unsafe { cell_function_opt_ptr(cell, FUNCTION_HOME_OBJECT_OFFSET) }.map(cell_to_js_object)

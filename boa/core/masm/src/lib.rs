@@ -149,6 +149,20 @@ impl<A: Arch> Assembler<A> {
         self.buf.len()
     }
 
+    /// Returns the bound byte offset of `label`, or `None` if unbound or invalid.
+    #[must_use]
+    pub fn label_offset(&self, label: Label) -> Option<usize> {
+        match self.labels.get(label.index()) {
+            Some(LabelState::Bound(off)) => Some(*off),
+            _ => None,
+        }
+    }
+
+    /// Appends a raw little-endian `i32` (for inline jump tables placed after code).
+    pub fn emit_raw_i32(&mut self, value: i32) {
+        self.emit_i32(value);
+    }
+
     /// Allocates a new unbound [`Label`].
     ///
     /// # Panics
