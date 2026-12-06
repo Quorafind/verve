@@ -125,16 +125,26 @@ pub(crate) fn apply_quant(
     if extra == Some(0) {
         return Ok(());
     }
-    let mark = MarkId(p.mark_count);
-    p.mark_count = p.mark_count.checked_add(1).ok_or(RegexError::TooComplex)?;
+    let needs_mark = body_can_match_empty(&body, base);
+    let mark = if needs_mark {
+        let m = MarkId(p.mark_count);
+        p.mark_count = p.mark_count.checked_add(1).ok_or(RegexError::TooComplex)?;
+        Some(m)
+    } else {
+        None
+    };
     let mut splits = Vec::new();
     for _ in 0..extra.unwrap_or(1) {
         let sp = Pc(to_u32(out.len())?);
         emit(out, Inst::Jump(Pc(0)))?;
         splits.push(sp);
-        emit(out, Inst::SetMark(mark))?;
+        if let Some(m) = mark {
+            emit(out, Inst::SetMark(m))?;
+        }
         emit_b(out)?;
-        emit(out, Inst::CheckProgress(mark))?;
+        if let Some(m) = mark {
+            emit(out, Inst::CheckProgress(m))?;
+        }
         if extra.is_none() {
             emit(out, Inst::Jump(sp))?;
         }
@@ -147,6 +157,50 @@ pub(crate) fn apply_quant(
     }
     Ok(())
 }
+fn body_can_match_empty(body: &[Inst], base: u32) -> bool {
+    let end = body.len();
+    let mut visited = vec![false; end];
+    let mut stack = vec![0usize];
+    while let Some(idx) = stack.pop() {
+        if idx >= end {
+            return true;
+        }
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        match body[idx] {
+            Inst::MatchChar(_)
+            | Inst::MatchCharNoCase(_)
+            | Inst::MatchAny { .. }
+            | Inst::MatchClass(_) => {}
+            Inst::MatchLiteral { len, .. } if len > 0 => {}
+            Inst::RepeatCharGreedy { min, .. }
+            | Inst::RepeatClassGreedy { min, .. }
+            | Inst::RepeatAnyGreedy { min, .. }
+                if min > 0 => {}
+            Inst::Jump(t) => {
+                if let Some(rel) = t.0.checked_sub(base) {
+                    stack.push(rel as usize);
+                } else {
+                    return true;
+                }
+            }
+            Inst::Split { first, second } => {
+                for t in [first, second] {
+                    if let Some(rel) = t.0.checked_sub(base) {
+                        stack.push(rel as usize);
+                    } else {
+                        return true;
+                    }
+                }
+            }
+            _ => stack.push(idx + 1),
+        }
+    }
+    false
+}
+
 fn lit_pf(cps: &[u32], ic: bool, uni: bool) -> Prefilter {
     if ic {
         return match cps.first() {

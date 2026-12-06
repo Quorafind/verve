@@ -20,6 +20,20 @@ pub(crate) const fn uses_inline_scan(program: &Program) -> bool {
         )
 }
 
+/// Returns `true` when `program` compiles with a 128-entry ASCII top-level alternation jump table.
+#[must_use]
+pub(crate) fn has_top_dispatch(program: &Program) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x64_backend::has_top_dispatch(program)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = program;
+        false
+    }
+}
+
 /// Code-unit element width used to monomorphize emitted machine code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ElemWidth {
@@ -158,6 +172,10 @@ mod x64_backend {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct BtId(u32);
+
+    pub(super) fn has_top_dispatch(program: &Program) -> bool {
+        analyze_top_dispatch(program).is_some()
+    }
 
     pub(super) fn compile(
         program: &Program,
@@ -735,6 +753,21 @@ mod x64_backend {
                 (on_match, on_fail)
             };
             let ranges = effective_ranges(cc, self.width);
+            if ranges.is_empty()
+                && let Some((lo, hi)) = single_ascii_range(cc.ascii_bits())
+            {
+                if lo == hi {
+                    self.asm.cmp32_ri(ch, lo.cast_signed());
+                    self.asm.jcc(Cond::E, hit);
+                } else {
+                    self.asm.mov32_rr(Gpr::Rdx, ch);
+                    self.asm.sub32_ri(Gpr::Rdx, lo.cast_signed());
+                    self.asm.cmp32_ri(Gpr::Rdx, (hi - lo).cast_signed());
+                    self.asm.jcc(Cond::Be, hit);
+                }
+                self.asm.jmp(miss);
+                return Ok(());
+            }
             let non_ascii = if ranges.is_empty() {
                 miss
             } else {
@@ -792,9 +825,14 @@ mod x64_backend {
         }
 
         fn emit_repeat_tail(&mut self, idx: usize) -> Result<(), AsmError> {
-            let after = self.asm.new_label();
             self.asm.cmp_rr(POS, Gpr::R8);
             self.asm.jcc(Cond::B, self.lbl_bt);
+            if let Ok(next_pc) = u32::try_from(idx + 1)
+                && is_tail_match(self.prog, Pc(next_pc))
+            {
+                return Ok(());
+            }
+            let after = self.asm.new_label();
             self.asm.jcc(Cond::E, after);
             let target_id = self.bt_id_by_pc[idx + 1].map_or(0, |id| id.0);
             self.bt_reserve(4);
@@ -1043,6 +1081,36 @@ mod x64_backend {
             }
             Ok(())
         }
+    }
+
+    fn is_tail_match(prog: &Program, mut pc: Pc) -> bool {
+        for _ in 0..8 {
+            match prog.instructions.get(pc.0 as usize) {
+                Some(Inst::Match) => return true,
+                Some(&Inst::Jump(t)) => pc = t,
+                Some(Inst::SaveStart(_) | Inst::SaveEnd(_)) => pc = Pc(pc.0 + 1),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn single_ascii_range(bits: [u64; 2]) -> Option<(u32, u32)> {
+        let count = bits[0].count_ones() + bits[1].count_ones();
+        if count == 0 {
+            return None;
+        }
+        let lo = if bits[0] != 0 {
+            bits[0].trailing_zeros()
+        } else {
+            64 + bits[1].trailing_zeros()
+        };
+        let hi = if bits[1] != 0 {
+            64 + bits[1].ilog2()
+        } else {
+            bits[0].ilog2()
+        };
+        (hi - lo + 1 == count).then_some((lo, hi))
     }
 
     fn effective_ranges(cc: &CharClass, width: ElemWidth) -> Vec<(u32, u32)> {

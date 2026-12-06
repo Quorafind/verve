@@ -232,7 +232,6 @@ impl GraphCtx {
         binding_index: IndexOperand,
         pc: u32,
     ) -> Result<(), BuildFailure> {
-        self.uses_env_chain = true;
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let meta = self
             .snap
@@ -257,6 +256,7 @@ impl GraphCtx {
                 Ok(())
             }
             BindingMeta::GlobalDeclarative(slot_idx) => {
+                self.uses_env_chain = true;
                 let idx_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
                 let idx_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(idx_i32)));
                 let val = self.b.emit_val(
@@ -273,6 +273,7 @@ impl GraphCtx {
                 val,
                 validity,
             } => {
+                self.uses_env_chain = true;
                 if self.inline_frame.is_none() {
                     if let Some(prev) = self.env_stack_idx
                         && prev != env_idx
@@ -299,6 +300,7 @@ impl GraphCtx {
                 Ok(())
             }
             BindingMeta::StackDeclarative { env_idx, slot_idx } => {
+                self.uses_env_chain = true;
                 if self.inline_frame.is_none() {
                     if let Some(prev) = self.env_stack_idx
                         && prev != env_idx
@@ -733,12 +735,7 @@ impl GraphCtx {
                 return Ok(false);
             }
             if self.state_ty[usize::from(value)] == TypeSet::STRING {
-                let slot_i32 = i32::try_from(slot_index).map_err(|_| BuildFailure::Unsupported)?;
-                let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
-                let _ = self.b.emit_val(
-                    Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
-                    Some(fs),
-                );
+                self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
                 return Ok(false);
             }
             self.b.emit_void(Op::GuardNotRc(val), Some(fs));
@@ -845,14 +842,9 @@ impl GraphCtx {
                 .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
             return Ok(());
         }
-        let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
-        let slot_i32 = i32::try_from(slot_index).map_err(|_| BuildFailure::Unsupported)?;
+        let _ = next_pc;
         if self.state_ty[usize::from(val_reg)] == TypeSet::STRING {
-            let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
-            let _ = self.b.emit_val(
-                Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
-                Some(post_fs),
-            );
+            self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
             return Ok(());
         }
         let old = self.b.emit_val(
@@ -900,11 +892,7 @@ impl GraphCtx {
             args: Vec::new(),
         });
         self.b.switch_to_block(slow_bb);
-        let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
-        let _ = self.b.emit_val(
-            Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
-            Some(post_fs),
-        );
+        self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
         self.b.terminate(Terminator::Jump {
             target: merge_bb,
             args: Vec::new(),
@@ -1241,14 +1229,9 @@ impl GraphCtx {
                 .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
             return Ok(());
         }
-        let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
-        let slot_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
+        let _ = next_pc;
         if self.state_ty[usize::from(value)] == TypeSet::STRING {
-            let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
-            let _ = self.b.emit_val(
-                Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
-                Some(post_fs),
-            );
+            self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
             return Ok(());
         }
         let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
@@ -1272,11 +1255,7 @@ impl GraphCtx {
             args: Vec::new(),
         });
         self.b.switch_to_block(slow_bb);
-        let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
-        let _ = self.b.emit_val(
-            Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
-            Some(post_fs),
-        );
+        self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
         self.b.terminate(Terminator::Jump {
             target: merge_bb,
             args: Vec::new(),

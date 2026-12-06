@@ -17,7 +17,7 @@ use crate::vm::{Input, find_pf};
 use crate::{CompiledRegex, DEFAULT_MAX_STEPS, Flags, Match, RegexError};
 
 use abi::{JitMatchState, JitStatus};
-use compile::{ElemWidth, can_jit, compile_program, uses_inline_scan};
+use compile::{ElemWidth, can_jit, compile_program, has_top_dispatch, uses_inline_scan};
 
 const DEFAULT_BT_CAP: usize = 512;
 const INLINE_SLOTS: usize = 16;
@@ -48,6 +48,7 @@ impl CompiledRegex {
             fallback: self.clone(),
             latin1,
             utf16,
+            has_top_dispatch: has_top_dispatch(prog),
         })
     }
 }
@@ -58,6 +59,7 @@ pub struct JitRegex {
     fallback: CompiledRegex,
     latin1: ExecRegion,
     utf16: ExecRegion,
+    has_top_dispatch: bool,
 }
 
 impl JitRegex {
@@ -101,6 +103,232 @@ impl JitRegex {
         }
         let units: Vec<u16> = input.encode_utf16().collect();
         self.find_utf16(&units, start_utf16)
+    }
+
+    /// Returns the number of 1-based capturing groups in this pattern.
+    #[inline]
+    #[must_use]
+    pub fn capture_count(&self) -> usize {
+        usize::from(self.fallback.program().capture_count)
+    }
+
+    /// Allocation-free match returning only `(start, end)` using a caller-owned backtracking stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegexError::StepLimitExceeded`] if execution exceeds `max_steps`.
+    #[inline]
+    pub fn find_range_latin1_with_bt(
+        &self,
+        input: &[u8],
+        start: usize,
+        max_steps: u64,
+        bt_buf: &mut Vec<u64>,
+    ) -> Result<Option<(usize, usize)>, RegexError> {
+        self.search_into_with_bt(input, start, max_steps, bt_buf, None)
+    }
+
+    /// Allocation-free UTF-16 match returning only `(start, end)` using a caller-owned stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegexError::StepLimitExceeded`] if execution exceeds `max_steps`.
+    #[inline]
+    pub fn find_range_utf16_with_bt(
+        &self,
+        input: &[u16],
+        start: usize,
+        max_steps: u64,
+        bt_buf: &mut Vec<u64>,
+    ) -> Result<Option<(usize, usize)>, RegexError> {
+        self.search_into_with_bt(input, start, max_steps, bt_buf, None)
+    }
+
+    /// Allocation-free Latin-1 match writing 1-based capture ranges directly into `caps_out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegexError::StepLimitExceeded`] if execution exceeds `max_steps`.
+    #[inline]
+    pub fn find_latin1_into(
+        &self,
+        input: &[u8],
+        start: usize,
+        max_steps: u64,
+        bt_buf: &mut Vec<u64>,
+        caps_out: &mut [Option<(usize, usize)>],
+    ) -> Result<Option<(usize, usize)>, RegexError> {
+        self.search_into_with_bt(input, start, max_steps, bt_buf, Some(caps_out))
+    }
+
+    /// Allocation-free UTF-16 match writing 1-based capture ranges directly into `caps_out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegexError::StepLimitExceeded`] if execution exceeds `max_steps`.
+    #[inline]
+    pub fn find_utf16_into(
+        &self,
+        input: &[u16],
+        start: usize,
+        max_steps: u64,
+        bt_buf: &mut Vec<u64>,
+        caps_out: &mut [Option<(usize, usize)>],
+    ) -> Result<Option<(usize, usize)>, RegexError> {
+        self.search_into_with_bt(input, start, max_steps, bt_buf, Some(caps_out))
+    }
+
+    #[inline]
+    fn make_state<I: JitInput + ?Sized>(
+        input: &I,
+        pos: usize,
+        cap_slice: &mut [i64],
+        mark_slice: &mut [i64],
+        bt_slice: &mut [u64],
+        steps_left: u64,
+    ) -> JitMatchState {
+        JitMatchState {
+            input_ptr: input.raw_ptr(),
+            input_len: input.len(),
+            start_pos: pos,
+            match_start: pos,
+            match_end: pos,
+            captures_ptr: cap_slice.as_mut_ptr(),
+            capture_slots: cap_slice.len(),
+            bt_stack_ptr: bt_slice.as_mut_ptr(),
+            bt_cap: bt_slice.len(),
+            bt_sp: 0,
+            marks_ptr: mark_slice.as_mut_ptr(),
+            mark_count: mark_slice.len(),
+            steps_left,
+            status: JitStatus::NoMatch as u32,
+        }
+    }
+
+    fn fallback_into<I: JitInput + ?Sized>(
+        &self,
+        input: &I,
+        pos: usize,
+        steps_left: u64,
+        caps_out: Option<&mut [Option<(usize, usize)>]>,
+    ) -> Result<Option<(usize, usize)>, RegexError> {
+        let m = self.fallback.search(input, pos, steps_left)?;
+        Ok(m.map(|mv| {
+            if let Some(out) = caps_out {
+                for (dst, src) in out.iter_mut().zip(mv.captures.iter().copied()) {
+                    *dst = src;
+                }
+            }
+            mv.range
+        }))
+    }
+
+    fn search_into_with_bt<I: JitInput + ?Sized>(
+        &self,
+        input: &I,
+        start: usize,
+        max_steps: u64,
+        bt_buf: &mut Vec<u64>,
+        mut caps_out: Option<&mut [Option<(usize, usize)>]>,
+    ) -> Result<Option<(usize, usize)>, RegexError> {
+        if bt_buf.len() < DEFAULT_BT_CAP {
+            bt_buf.resize(DEFAULT_BT_CAP, 0);
+        }
+        let bt_slice = &mut bt_buf[..DEFAULT_BT_CAP];
+        let prog = self.fallback.program();
+        let region = I::region(self);
+        let sticky = prog.flags.contains(Flags::STICKY);
+        let uni = prog.flags.contains(Flags::UNICODE);
+        let cap_slots = usize::from(prog.capture_count) * 2;
+        let mark_count = usize::from(prog.mark_count);
+
+        // Ultra-fast leaf path: sticky + 0 captures + 0 marks + top-level ASCII jump table
+        // (e.g. tokenizers): skip `find_pf`, `Scratch` setup, and capture/mark zeroing.
+        if sticky && cap_slots == 0 && mark_count == 0 && self.has_top_dispatch {
+            if start > input.len() {
+                return Ok(None);
+            }
+            let mut state = Self::make_state(input, start, &mut [], &mut [], bt_slice, max_steps);
+            return match trampoline::invoke(region, &mut state) {
+                JitStatus::Matched => Ok(Some((state.match_start, state.match_end))),
+                JitStatus::NoMatch => Ok(None),
+                JitStatus::StepLimit => Err(RegexError::StepLimitExceeded),
+                JitStatus::StackOverflow => {
+                    self.fallback_into(input, start, state.steps_left, None)
+                }
+            };
+        }
+
+        let mut captures = Scratch::<i64, INLINE_SLOTS>::new(cap_slots, -1);
+        let mut marks = Scratch::<i64, INLINE_SLOTS>::new(mark_count, 0);
+
+        if uses_inline_scan(prog) {
+            if start > input.len() {
+                return Ok(None);
+            }
+            let cap_slice = captures.as_mut_slice();
+            let mut state = Self::make_state(
+                input,
+                start,
+                cap_slice,
+                marks.as_mut_slice(),
+                bt_slice,
+                max_steps,
+            );
+            return match trampoline::invoke(region, &mut state) {
+                JitStatus::Matched => {
+                    if let Some(out) = caps_out.as_deref_mut() {
+                        write_captures(cap_slice, out);
+                    }
+                    Ok(Some((state.match_start, state.match_end)))
+                }
+                JitStatus::NoMatch => Ok(None),
+                JitStatus::StepLimit => Err(RegexError::StepLimitExceeded),
+                JitStatus::StackOverflow => {
+                    self.fallback_into(input, state.match_start, state.steps_left, caps_out)
+                }
+            };
+        }
+
+        let mut steps_left = max_steps;
+        let mut pos = start;
+        while let Some(cand) = if sticky && self.has_top_dispatch {
+            (pos <= input.len()).then_some(pos)
+        } else {
+            find_pf(input, pos, &prog.prefilter, sticky, uni)
+        } {
+            let cap_slice = captures.as_mut_slice();
+            let mark_slice = marks.as_mut_slice();
+            if !cap_slice.is_empty() {
+                cap_slice.fill(-1);
+            }
+            if !mark_slice.is_empty() {
+                mark_slice.fill(0);
+            }
+            let mut state =
+                Self::make_state(input, cand, cap_slice, mark_slice, bt_slice, steps_left);
+            let status = trampoline::invoke(region, &mut state);
+            steps_left = state.steps_left;
+            match status {
+                JitStatus::Matched => {
+                    if let Some(out) = caps_out.as_deref_mut() {
+                        write_captures(cap_slice, out);
+                    }
+                    return Ok(Some((state.match_start, state.match_end)));
+                }
+                JitStatus::NoMatch => {
+                    if sticky {
+                        break;
+                    }
+                    pos = input.advance(cand, uni);
+                }
+                JitStatus::StepLimit => return Err(RegexError::StepLimitExceeded),
+                JitStatus::StackOverflow => {
+                    return self.fallback_into(input, cand, steps_left, caps_out);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Finds the first Latin-1 match with an explicit backtracking step budget.
@@ -324,6 +552,14 @@ impl JitRegex {
             }
         }
         (Ok(None), false)
+    }
+}
+
+fn write_captures(cap_slice: &[i64], out: &mut [Option<(usize, usize)>]) {
+    for (dst, pair) in out.iter_mut().zip(cap_slice.chunks_exact(2)) {
+        *dst = usize::try_from(pair[0])
+            .ok()
+            .zip(usize::try_from(pair[1]).ok());
     }
 }
 

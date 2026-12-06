@@ -14,11 +14,15 @@ use crate::{
     builtins::{BuiltInObject, array::Array, string},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
+    heap::TracedValue,
     js_string,
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
-        CONSTRUCTOR, JsObject, internal_methods::get_prototype_from_constructor,
+        CONSTRUCTOR, JsObject,
+        cell::{cell_header, cell_shape_ptr, cell_try_downcast_mut, cell_try_downcast_ref},
+        internal_methods::get_prototype_from_constructor,
         protectors::ProtectorKind,
+        slots::SlotArray,
     },
     property::Attribute,
     realm::Realm,
@@ -26,7 +30,7 @@ use crate::{
     symbol::JsSymbol,
     value::JsValue,
 };
-use boa_heap::Trace;
+use boa_heap::{CellPtr, Trace};
 use boa_macros::{js_str, utf16};
 use boa_parser::lexer::regex::RegExpFlags;
 use std::cell::RefCell;
@@ -60,6 +64,17 @@ use matcher::{CompiledMatcher, RegexMatch, ReleaseWidened};
 pub(crate) use regexp_string_iterator::RegExpStringIterator;
 #[cfg(test)]
 mod tests;
+
+/// Outcome of [`RegExp::try_fast_iterator_step_cell`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FastIterStep {
+    /// Produced the next match result array cell.
+    Next(CellPtr),
+    /// Iterator completed (`done: true`).
+    Done,
+    /// Caller must run the general `Stepper::RegExpString` path.
+    Fallback,
+}
 
 /// The internal representation of a `RegExp` object.
 #[derive(Debug, Clone, Trace, JsData)]
@@ -1215,6 +1230,163 @@ impl RegExp {
         Self::build_match_array(input, &match_value, has_indices, context).map(Some)
     }
 
+    /// Zero-GC, zero-`RawGlobalSlot`, zero-TLS fast path for boolean-context `RegExp.prototype.exec`
+    /// invoked from T2 (`rt_t2_regexp_exec_bool`).
+    ///
+    /// Returns `Some(matched)` on hit, or `None` when the caller must run the full safepoint path.
+    #[inline]
+    pub(crate) fn try_exec_bool_cell_fast(
+        rx_cell: CellPtr,
+        input: &JsString,
+        context: &mut Context,
+    ) -> Option<bool> {
+        let template_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
+        if cell_shape_ptr(rx_cell) != template_shape {
+            return None;
+        }
+        let slots = SlotArray::from_raw_value(cell_header(rx_cell).slots.get())?;
+        let raw_li = slots.get(0).raw();
+        let last_index = raw_li.as_i32()?.max(0) as usize;
+        let rx_ref = cell_try_downcast_ref::<Self>(rx_cell)?;
+        let flags = rx_ref.flags;
+        let global = flags.contains(RegExpFlags::GLOBAL);
+        let sticky = flags.contains(RegExpFlags::STICKY);
+        let start = if global || sticky { last_index } else { 0 };
+
+        if start > input.len() {
+            drop(rx_ref);
+            if global || sticky {
+                slots.set(0, TracedValue::from_js_value(JsValue::new(0)));
+            }
+            return Some(false);
+        }
+
+        match rx_ref
+            .matcher
+            .find_range_fast(input, start, &mut context.vm.regex_bt_stack)
+        {
+            matcher::FastMatchRange::Matched(_, end) => {
+                drop(rx_ref);
+                if global || sticky {
+                    slots.set(0, TracedValue::from_js_value(JsValue::new(end)));
+                }
+                Some(true)
+            }
+            matcher::FastMatchRange::NoMatch => {
+                drop(rx_ref);
+                if global || sticky {
+                    slots.set(0, TracedValue::from_js_value(JsValue::new(0)));
+                }
+                Some(false)
+            }
+            matcher::FastMatchRange::Fallback => None,
+        }
+    }
+
+    /// Zero-`RawGlobalSlot`, stack-capture-buffer fast path for `RegExpStringIterator` stepping.
+    #[inline]
+    pub(crate) fn try_fast_iterator_step_cell(
+        iter_cell: CellPtr,
+        context: &mut Context,
+    ) -> FastIterStep {
+        if !context.protectors().is_intact(ProtectorKind::RegExpExec) {
+            return FastIterStep::Fallback;
+        }
+        let template_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
+        let mut caps = [None; 16];
+        let (input, global, unicode, rx_global, sticky, start, found, cap_count, slots) = {
+            let Some(iter_ref) = cell_try_downcast_ref::<RegExpStringIterator>(iter_cell) else {
+                return FastIterStep::Fallback;
+            };
+            if iter_ref.is_completed() {
+                return FastIterStep::Done;
+            }
+            let Some((rx_cell, input_ref, global, unicode)) = iter_ref.fast_step_fields() else {
+                return FastIterStep::Fallback;
+            };
+            if cell_shape_ptr(rx_cell) != template_shape {
+                return FastIterStep::Fallback;
+            }
+            let Some(slots) = SlotArray::from_raw_value(cell_header(rx_cell).slots.get()) else {
+                return FastIterStep::Fallback;
+            };
+            let Some(last_index) = slots.get(0).raw().as_i32().map(|v| v.max(0) as usize) else {
+                return FastIterStep::Fallback;
+            };
+            let Some(rx_ref) = cell_try_downcast_ref::<Self>(rx_cell) else {
+                return FastIterStep::Fallback;
+            };
+            let flags = rx_ref.flags;
+            if flags.contains(RegExpFlags::HAS_INDICES) {
+                return FastIterStep::Fallback;
+            }
+            let rx_global = flags.contains(RegExpFlags::GLOBAL);
+            let sticky = flags.contains(RegExpFlags::STICKY);
+            let start = if rx_global || sticky { last_index } else { 0 };
+            let Some((found, cap_count)) = rx_ref.matcher.find_into_fast(
+                input_ref,
+                start,
+                &mut context.vm.regex_bt_stack,
+                &mut caps,
+            ) else {
+                return FastIterStep::Fallback;
+            };
+            let input = if found.is_some() {
+                Some(input_ref.clone())
+            } else {
+                None
+            };
+            (
+                input, global, unicode, rx_global, sticky, start, found, cap_count, slots,
+            )
+        };
+
+        let Some((m_start, m_end)) = found else {
+            if rx_global || sticky {
+                slots.set(0, TracedValue::from_js_value(JsValue::new(0)));
+            }
+            if let Some(mut iter_mut) = cell_try_downcast_mut::<RegExpStringIterator>(iter_cell) {
+                iter_mut.mark_completed();
+            }
+            return FastIterStep::Done;
+        };
+
+        let Some(input) = input else {
+            return FastIterStep::Fallback;
+        };
+        if !global {
+            if rx_global || sticky {
+                slots.set(0, TracedValue::from_js_value(JsValue::new(m_end)));
+            }
+            if let Some(mut iter_mut) = cell_try_downcast_mut::<RegExpStringIterator>(iter_cell) {
+                iter_mut.mark_completed();
+            }
+        } else if m_start == m_end {
+            let this_index = if rx_global || sticky { m_end } else { start };
+            let next_index = advance_string_index(&input, this_index as u64, unicode) as usize;
+            slots.set(0, TracedValue::from_js_value(JsValue::new(next_index)));
+        } else if rx_global || sticky {
+            slots.set(0, TracedValue::from_js_value(JsValue::new(m_end)));
+        }
+
+        let match_shape = context
+            .intrinsics()
+            .templates()
+            .regexp_match_array()
+            .shape()
+            .cell_ptr();
+        let arr_cell =
+            crate::object::shape::shared_shape::template::ObjectTemplate::create_regexp_match_cell_in(
+                match_shape,
+                &input,
+                m_start,
+                m_end,
+                &caps[..cap_count],
+                &mut context.heap,
+            );
+        FastIterStep::Next(arr_cell)
+    }
+
     /// Like [`Self::abstract_builtin_exec`], but returns only whether a match occurred, updating
     /// `lastIndex` identically without allocating the match result array or capture substrings.
     pub(crate) fn abstract_builtin_exec_bool(
@@ -1288,23 +1460,27 @@ impl RegExp {
         let n = match_value.captures_len() as u64;
         debug_assert!(n < (1u64 << 32) - 1);
 
-        if n == 0 && !has_indices && !match_value.has_named_groups() {
+        if n <= 16 && !has_indices && !match_value.has_named_groups() {
             let shape = context
                 .intrinsics()
                 .templates()
                 .regexp_match_array()
                 .shape()
                 .cell_ptr();
-            let matched = input.get_expect(start..end);
-            return Ok(
-                crate::object::shape::shared_shape::template::ObjectTemplate::create_regexp_match_0_in(
+            let mut caps = [None; 16];
+            for (i, slot) in caps.iter_mut().take(n as usize).enumerate() {
+                *slot = match_value.group(i + 1).map(|r| (r.start, r.end));
+            }
+            return Ok(crate::object::cell_to_js_object(
+                crate::object::shape::shared_shape::template::ObjectTemplate::create_regexp_match_cell_in(
                     shape,
-                    matched,
-                    start,
                     input,
+                    start,
+                    end,
+                    &caps[..n as usize],
                     &mut context.heap,
                 ),
-            );
+            ));
         }
 
         let (groups, group_names) = Self::make_groups(input, match_value, has_indices, context)?;

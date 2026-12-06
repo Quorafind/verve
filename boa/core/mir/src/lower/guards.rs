@@ -465,6 +465,10 @@ impl Lowerer<'_, '_> {
     /// and non-host JS objects (`InstanceType < Host`, excluding Annex B `IsHTMLDDA`).
     pub(super) fn lower_to_bool(&mut self, val: ValueId, fs: FsId) -> ValRes {
         let v = self.clif_val(val)?;
+        if self.func.values[val].ty == crate::TypeSet::BOOL {
+            let low1 = self.b.ins().band_imm_s(v, 1);
+            return Ok(self.b.ins().ireduce(I8, low1));
+        }
         let top16 = self.b.ins().ushr_imm_s(v, 48);
         let deopt_bb = self.register_deopt(fs, DeoptReason::TypeMismatch)?;
         let done_bb = self.b.create_block();

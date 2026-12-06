@@ -198,6 +198,39 @@ impl Lowerer<'_, '_> {
         Ok(ret)
     }
 
+    pub(super) fn lower_store_field_rc(
+        &mut self,
+        obj: ValueId,
+        off: u32,
+        val: ValueId,
+    ) -> Result<Option<Value>, LowerError> {
+        #[allow(clippy::cast_possible_truncation)]
+        let base = boa_jit_abi::INOBJECT_SLOTS_OFFSET as u32;
+        let slot_idx = off
+            .checked_sub(base)
+            .filter(|d| d.is_multiple_of(8))
+            .and_then(|d| i32::try_from(d / 8).ok())
+            .ok_or_else(|| {
+                LowerError::Cranelift(format!("StoreFieldRc invalid in-object offset {off}"))
+            })?;
+        let obj_v = self.clif_val(obj)?;
+        let val_v = self.clif_val(val)?;
+        let slot_raw = self.iconst64(boa_jit_abi::RawValue::from_i32(slot_idx).to_bits());
+        let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        let fn_ptr = self.load_t(
+            self.ptr_ty,
+            table,
+            jcx_offset(RuntimeFn::SetNamedGeneric.table_byte_offset()),
+        );
+        let sig_ref = self.runtime_call_sig(3);
+        let _ = self
+            .b
+            .ins()
+            .call_indirect(sig_ref, fn_ptr, &[self.jcx, obj_v, slot_raw, val_v]);
+        self.meta.call_frame_states.push(None);
+        Ok(None)
+    }
+
     pub(super) fn emit_write_barrier(&mut self, owner: Value, value: Value) {
         let is_obj = self.is_object_tag(value);
         let (chk_bb, immix_bb, side_bb, bmp_bb, wb_bb, inv_bb, call_bb, cont_bb) = (

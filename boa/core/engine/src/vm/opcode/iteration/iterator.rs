@@ -185,10 +185,45 @@ impl IteratorNext {
 
         // A built-in iterator is stepped where it sits: nothing in its `next` can reach this
         // frame's iterator stack, so the record need not be taken out and put back.
-        let record = context.vm.frame().iterators.last();
-        if let Some((stepper, iterator)) =
-            record.and_then(|record| Some((record.stepper()?, record.iterator())))
+        if let Some((stepper, iter_cell)) = context
+            .vm
+            .frame()
+            .iterators
+            .last()
+            .and_then(|record| Some((record.stepper()?, record.iterator_cell_ptr())))
         {
+            if matches!(stepper, crate::builtins::iterable::Stepper::RegExpString) {
+                match crate::builtins::RegExp::try_fast_iterator_step_cell(iter_cell, context) {
+                    crate::builtins::regexp::FastIterStep::Next(cell) => {
+                        let record = context
+                            .vm
+                            .frame_mut()
+                            .iterators
+                            .last_mut()
+                            .expect("iterator on the call frame must exist");
+                        record.finish_unboxed_cell_step(Some(cell));
+                        return Ok(());
+                    }
+                    crate::builtins::regexp::FastIterStep::Done => {
+                        let record = context
+                            .vm
+                            .frame_mut()
+                            .iterators
+                            .last_mut()
+                            .expect("iterator on the call frame must exist");
+                        record.finish_unboxed_cell_step(None);
+                        return Ok(());
+                    }
+                    crate::builtins::regexp::FastIterStep::Fallback => {}
+                }
+            }
+            let iterator = context
+                .vm
+                .frame()
+                .iterators
+                .last()
+                .expect("iterator on the call frame must exist")
+                .iterator();
             let mut second = None;
             let step = stepper.advance(&iterator, context, &mut second);
             let record = context

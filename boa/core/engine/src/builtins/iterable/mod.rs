@@ -870,6 +870,23 @@ impl StoredIteratorRecord {
         }
     }
 
+    /// Returns the raw `CellPtr` of the underlying iterator object without allocating a `GlobalSlot`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn iterator_cell_ptr(&self) -> boa_heap::CellPtr {
+        self.iterator.cell_ptr()
+    }
+
+    /// Records the outcome of a zero-`GlobalSlot` built-in cell stepper advance in place.
+    #[inline]
+    pub(crate) fn finish_unboxed_cell_step(&mut self, cell: Option<boa_heap::CellPtr>) {
+        self.done = cell.is_none();
+        self.last_result = StoredLastResult::Value(match cell {
+            Some(ptr) => HeapVal::from_cell_ptr(ptr),
+            None => HeapVal::undefined(),
+        });
+    }
+
     /// Records the outcome of a built-in stepper advance in place without invoking JS.
     pub(crate) fn finish_unboxed_step(
         &mut self,

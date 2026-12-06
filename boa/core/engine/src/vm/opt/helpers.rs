@@ -481,6 +481,26 @@ pub(super) extern "C" fn rt_t2_regexp_exec_bool(
     // SAFETY: `exec.context` points to the live active `Context`.
     let context = unsafe { &mut *exec.context };
 
+    // Fast path: zero GC, zero `T2SafepointGuard`, zero `sync_jit_bump`, zero `RawGlobalSlot`,
+    // and zero TLS borrow when `rx` is an unmodified template `RegExp` on `boa_regex` R2 JIT and
+    // `arg` is a `JsString`.
+    let arg_raw = RawValue::from_bits(arg_bits);
+    if arg_raw.tag() == ValueTag::String
+        && let Some(rx_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(rx_bits))
+        && let Some(addr) = arg_raw.as_pointer_addr()
+        && let Some(str_ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
+    {
+        // SAFETY: `arg_raw` is a live `STRING_TAG` value kept alive by the caller T2 frame.
+        let input = unsafe { ManuallyDrop::new(JsString::from_raw(str_ptr)) };
+        if let Some(matched) = RegExp::try_exec_bool_cell_fast(rx_cell, &input, context) {
+            return if matched {
+                RawValue::TRUE.to_bits()
+            } else {
+                NULL_BITS
+            };
+        }
+    }
+
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
         sync_jit_bump(exec, &mut context.heap);

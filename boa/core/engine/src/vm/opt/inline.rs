@@ -38,14 +38,20 @@ use super::graph::{
 };
 use super::snapshot::{BindingMeta, IcPlan, MonoIc, OptSnapshot};
 
-/// Maximum nested inlining depth.
+/// Maximum nested inlining depth for general callees.
 pub(super) const MAX_INLINE_DEPTH: u8 = 4;
+/// Extra nested inlining depth granted to small loop-free leaf callees (`<= SMALL_LEAF_MAX_LEN`).
+const SMALL_LEAF_EXTRA_DEPTH: u8 = 2;
+/// Hard ceiling on nested inlining depth including small-leaf depth extension.
+pub(super) const MAX_TOTAL_INLINE_DEPTH: u8 = MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH;
+/// Maximum bytecode length for small leaf callees eligible for extra depth and half budget cost.
+const SMALL_LEAF_MAX_LEN: usize = 80;
 /// Maximum callee bytecode size in bytes eligible for inlining.
 const MAX_INLINE_BYTECODE_LEN: usize = 480;
 /// Maximum callee virtual registers eligible for inlining.
 const MAX_INLINE_REGISTERS: u32 = 32;
 /// Total bytecode-byte budget inlined into a single top-level T2 function.
-pub(super) const MAX_TOTAL_INLINE_BYTECODE: usize = 2000;
+pub(super) const MAX_TOTAL_INLINE_BYTECODE: usize = 2500;
 
 /// Outcome of attempting to inline a call or constructor at the current MIR site.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,20 +110,47 @@ pub(super) enum CtorSnap {
     Unsupported,
 }
 
+const CALLEE_FLAG_STRICT: u8 = 1 << 0;
+const CALLEE_FLAG_USES_THIS: u8 = 1 << 1;
+const CALLEE_FLAG_HAS_LOOP: u8 = 1 << 2;
+const CALLEE_FLAG_SMALL_LEAF: u8 = 1 << 3;
+const CALLEE_FLAG_WARM_DEOPT: u8 = 1 << 4;
+
 /// Zero-GC snapshot of a verified ordinary JS callee eligible for T2 multi-frame inlining.
 pub(super) struct InlineCallee {
     pub(super) reg_count: usize,
     pub(super) max_arg_count: u32,
     pub(super) bytecode_len: usize,
-    pub(super) strict: bool,
-    pub(super) uses_this: bool,
-    pub(super) warm_for_cold_deopt: bool,
+    flags: u8,
     pub(super) env_cell: Option<CellPtr>,
     pub(super) decoded: Vec<DecodedInst>,
     pub(super) all_leaders: Vec<u32>,
     pub(super) reachable: Vec<u32>,
     pub(super) live_in: FxHashMap<u32, u128>,
     pub(super) snap: Box<OptSnapshot>,
+}
+
+impl InlineCallee {
+    #[inline]
+    const fn strict(&self) -> bool {
+        (self.flags & CALLEE_FLAG_STRICT) != 0
+    }
+    #[inline]
+    const fn uses_this(&self) -> bool {
+        (self.flags & CALLEE_FLAG_USES_THIS) != 0
+    }
+    #[inline]
+    const fn has_loop(&self) -> bool {
+        (self.flags & CALLEE_FLAG_HAS_LOOP) != 0
+    }
+    #[inline]
+    const fn is_small_leaf(&self) -> bool {
+        (self.flags & CALLEE_FLAG_SMALL_LEAF) != 0
+    }
+    #[inline]
+    const fn warm_for_cold_deopt(&self) -> bool {
+        (self.flags & CALLEE_FLAG_WARM_DEOPT) != 0
+    }
 }
 
 /// Captures a zero-GC [`InlineCallee`] snapshot if `target_cell` is a small, same-realm,
@@ -129,7 +162,7 @@ pub(super) fn snapshot_inline_callee(
     depth: u8,
     warm_for_cold_deopt: bool,
 ) -> Option<InlineCallee> {
-    if depth >= MAX_INLINE_DEPTH {
+    if depth >= MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH {
         return None;
     }
     let (code, target_global, env_clean) = cell_function_inline_info(target_cell)?;
@@ -178,6 +211,27 @@ pub(super) fn snapshot_inline_callee(
     };
 
     let scanned = scan_for_t2(bytes)?;
+    let back_edges = scanned
+        .decoded
+        .iter()
+        .filter(|d| branch_target(&d.instr).is_some_and(|t| t <= d.pc))
+        .count();
+    // Never inline multi-loop compute kernels (e.g. 3-nested `linSolve`); let them compile and
+    // OSR/T2 once on their own instead of duplicating giant CFGs into wrapper callers.
+    if back_edges >= 2 {
+        return None;
+    }
+    let has_loop = back_edges > 0;
+    let has_call = scanned.decoded.iter().any(|d| {
+        matches!(
+            d.instr,
+            Instruction::CallReg { .. } | Instruction::ConstructReg { .. }
+        )
+    });
+    let is_small_leaf = !has_loop && !has_call && bytes.len() <= SMALL_LEAF_MAX_LEN;
+    if !is_small_leaf && depth >= MAX_INLINE_DEPTH {
+        return None;
+    }
     let uses_this = scanned
         .decoded
         .iter()
@@ -219,13 +273,16 @@ pub(super) fn snapshot_inline_callee(
         &scanned.all_leaders,
         code.register_count as usize,
     );
+    let flags = (u8::from(code.strict()) * CALLEE_FLAG_STRICT)
+        | (u8::from(uses_this) * CALLEE_FLAG_USES_THIS)
+        | (u8::from(has_loop) * CALLEE_FLAG_HAS_LOOP)
+        | (u8::from(is_small_leaf) * CALLEE_FLAG_SMALL_LEAF)
+        | (u8::from(callee_warm) * CALLEE_FLAG_WARM_DEOPT);
     Some(InlineCallee {
         reg_count: code.register_count as usize,
         max_arg_count: scanned.max_arg_count,
         bytecode_len: bytes.len(),
-        strict: code.strict(),
-        uses_this,
-        warm_for_cold_deopt: callee_warm,
+        flags,
         env_cell,
         decoded: scanned.decoded,
         all_leaders: scanned.all_leaders,
@@ -1175,6 +1232,7 @@ struct SavedCallerFrame {
     inline_return_bb: Option<BlockId>,
     inline_in_place: bool,
     inline_ret_val: Option<ValueId>,
+    inline_ret_ty: TypeSet,
     inline_is_ctor: bool,
     ctor_store_slots: Option<FxHashMap<u32, u32>>,
 }
@@ -1195,22 +1253,28 @@ impl GraphCtx {
     ) -> Result<InlineOutcome, BuildFailure> {
         let (args_start, argc) = arg_span;
         let (_pc, next_pc) = pc_span;
-        if self.inline_depth >= MAX_INLINE_DEPTH
+        if self.inline_depth >= MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
             || !self.vstack.is_empty()
             || matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
             || self.inline_stack.contains(&target_cell.addr())
         {
             return Ok(InlineOutcome::NotInlined);
         }
-        let Some(bc_len) = self
+        let Some((bc_len, has_loop, is_small_leaf)) = self
             .snap
             .inline_callees
             .get(&target_cell.addr())
-            .map(|c| c.bytecode_len)
+            .map(|c| (c.bytecode_len, c.has_loop(), c.is_small_leaf()))
         else {
             return Ok(InlineOutcome::NotInlined);
         };
-        if bc_len > self.inline_budget {
+        if (!is_small_leaf && self.inline_depth >= MAX_INLINE_DEPTH)
+            || (!self.caller_has_loop && has_loop && bc_len > 100)
+        {
+            return Ok(InlineOutcome::NotInlined);
+        }
+        let cost = if is_small_leaf { bc_len / 2 } else { bc_len };
+        if cost > self.inline_budget {
             return Ok(InlineOutcome::NotInlined);
         }
         let Some(outer_fs) = self.after_call_frame_state(next_pc, dst) else {
@@ -1238,10 +1302,10 @@ impl GraphCtx {
             call_fs,
             outer_fs,
         )?;
-        let Some(ret_val) = ret_opt else {
+        let Some((ret_val, ret_ty)) = ret_opt else {
             return Ok(InlineOutcome::Terminated);
         };
-        self.set_reg(dst, ret_val, TypeSet::ANY_JS);
+        self.set_reg(dst, ret_val, ret_ty);
         Ok(InlineOutcome::Continued)
     }
 
@@ -1260,7 +1324,7 @@ impl GraphCtx {
     ) -> Result<InlineOutcome, BuildFailure> {
         let (args_start, argc) = arg_span;
         let (_pc, next_pc) = pc_span;
-        if self.inline_depth >= MAX_INLINE_DEPTH
+        if self.inline_depth >= MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
             || !self.vstack.is_empty()
             || matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
         {
@@ -1268,18 +1332,35 @@ impl GraphCtx {
         }
         let mut eligible: Vec<CellPtr> = Vec::new();
         let mut needed_budget = 0usize;
+        let mut all_candidates_covered = true;
         for &cand in candidates {
-            if self.inline_stack.contains(&cand.addr())
-                || self.snap.self_fn == Some(cand)
-                || eligible.contains(&cand)
-            {
+            if eligible.contains(&cand) {
                 continue;
             }
-            if let Some(callee) = self.snap.inline_callees.get(&cand.addr())
-                && needed_budget + callee.bytecode_len <= self.inline_budget
-            {
-                needed_budget += callee.bytecode_len;
-                eligible.push(cand);
+            if self.inline_stack.contains(&cand.addr()) || self.snap.self_fn == Some(cand) {
+                all_candidates_covered = false;
+                continue;
+            }
+            if let Some(callee) = self.snap.inline_callees.get(&cand.addr()) {
+                if (!callee.is_small_leaf() && self.inline_depth >= MAX_INLINE_DEPTH)
+                    || (!self.caller_has_loop && callee.has_loop() && callee.bytecode_len > 100)
+                {
+                    all_candidates_covered = false;
+                    continue;
+                }
+                let cost = if callee.is_small_leaf() {
+                    callee.bytecode_len / 2
+                } else {
+                    callee.bytecode_len
+                };
+                if needed_budget + cost <= self.inline_budget {
+                    needed_budget += cost;
+                    eligible.push(cand);
+                } else {
+                    all_candidates_covered = false;
+                }
+            } else {
+                all_candidates_covered = false;
             }
         }
         if eligible.is_empty() {
@@ -1299,6 +1380,7 @@ impl GraphCtx {
         let merged_res = self
             .b
             .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+        let mut merged_ty = TypeSet::empty();
 
         for cand in eligible {
             let Some(callee) = self.snap.inline_callees.remove(&cand.addr()) else {
@@ -1318,7 +1400,7 @@ impl GraphCtx {
                 else_args: Vec::new(),
             });
             self.b.switch_to_block(hit_bb);
-            if let Some(ret_val) = self.emit_inlined_callee_body(
+            if let Some((ret_val, ret_ty)) = self.emit_inlined_callee_body(
                 callee,
                 cand,
                 fref,
@@ -1328,6 +1410,7 @@ impl GraphCtx {
                 call_fs,
                 outer_fs,
             )? {
+                merged_ty = merged_ty.union(ret_ty);
                 self.b.terminate(Terminator::Jump {
                     target: merge_bb,
                     args: vec![ret_val],
@@ -1336,17 +1419,32 @@ impl GraphCtx {
             self.b.switch_to_block(miss_bb);
         }
 
-        // Zero-deopt generic fallback for any unseen 5th+ polymorphic receiver shape.
-        let fallback_ret = self.b.emit_val(
-            Op::CallJs(CallTarget::Dynamic(callee_val), this_val, raw_args),
-            Some(outer_fs),
-        );
-        self.b.terminate(Terminator::Jump {
-            target: merge_bb,
-            args: vec![fallback_ret],
-        });
+        if all_candidates_covered {
+            // Every shape permitted by the preceding polymorphic IC was inlined; an unseen callee
+            // means a prototype slot was mutated, so deoptimize instead of polluting LICM/GVN/SRA
+            // with an unreachable `Op::CallJs` merge edge.
+            self.b.terminate(Terminator::Deopt {
+                fs: call_fs,
+                reason: DeoptReason::GuardFail,
+            });
+        } else {
+            merged_ty = TypeSet::ANY_JS;
+            let fallback_ret = self.b.emit_val(
+                Op::CallJs(CallTarget::Dynamic(callee_val), this_val, raw_args),
+                Some(outer_fs),
+            );
+            self.b.terminate(Terminator::Jump {
+                target: merge_bb,
+                args: vec![fallback_ret],
+            });
+        }
         self.b.switch_to_block(merge_bb);
-        self.set_reg(dst, merged_res, TypeSet::ANY_JS);
+        let final_ty = if merged_ty.is_empty() {
+            TypeSet::ANY_JS
+        } else {
+            merged_ty
+        };
+        self.set_reg(dst, merged_res, final_ty);
         Ok(InlineOutcome::Continued)
     }
 
@@ -1361,9 +1459,14 @@ impl GraphCtx {
         raw_arg_tys: &[TypeSet],
         call_fs: FsId,
         outer_fs: FsId,
-    ) -> Result<Option<ValueId>, BuildFailure> {
-        self.inline_budget = self.inline_budget.saturating_sub(callee.bytecode_len);
-        if callee.uses_this && !callee.strict {
+    ) -> Result<Option<(ValueId, TypeSet)>, BuildFailure> {
+        let budget_cost = if callee.is_small_leaf() {
+            callee.bytecode_len / 2
+        } else {
+            callee.bytecode_len
+        };
+        self.inline_budget = self.inline_budget.saturating_sub(budget_cost);
+        if callee.uses_this() && !callee.strict() {
             self.b.emit_void(Op::GuardObject(this_val), Some(call_fs));
         }
         let callee_env_val = self.emit_inline_env_guard(callee.env_cell, call_fs);
@@ -1376,8 +1479,8 @@ impl GraphCtx {
         let (reg_count, max_arg_count, callee_strict, callee_warm) = (
             callee.reg_count,
             callee.max_arg_count,
-            callee.strict,
-            callee.warm_for_cold_deopt,
+            callee.strict(),
+            callee.warm_for_cold_deopt(),
         );
         let inline_frame = InlineFrame::Call {
             outer_fs,
@@ -1404,6 +1507,11 @@ impl GraphCtx {
             self.warm_for_cold_deopt |= callee_warm;
             let res = self.emit_in_place_body(&callee.decoded);
             let ret_opt = self.inline_ret_val;
+            let ret_ty = if self.inline_ret_ty.is_empty() {
+                TypeSet::ANY_JS
+            } else {
+                self.inline_ret_ty
+            };
             let (callee_snap, callee_live) = self.exit_inline_frame(saved);
             self.inline_stack.pop();
             self.snap.inline_callees.insert(
@@ -1415,7 +1523,7 @@ impl GraphCtx {
                 },
             );
             res?;
-            return Ok(ret_opt);
+            return Ok(ret_opt.map(|v| (v, ret_ty)));
         }
 
         let ret_bb = self.b.create_block();
@@ -1444,6 +1552,11 @@ impl GraphCtx {
         self.cur_strict = callee_strict;
         self.warm_for_cold_deopt |= callee_warm;
         let res = self.emit_blocks_in(&callee.decoded, &callee.all_leaders, &callee.reachable);
+        let ret_ty = if self.inline_ret_ty.is_empty() {
+            TypeSet::ANY_JS
+        } else {
+            self.inline_ret_ty
+        };
         let (callee_snap, callee_live) = self.exit_inline_frame(saved);
         self.inline_stack.pop();
         self.snap.inline_callees.insert(
@@ -1456,7 +1569,7 @@ impl GraphCtx {
         );
         res?;
         self.b.switch_to_block(ret_bb);
-        Ok(Some(ret_val))
+        Ok(Some((ret_val, ret_ty)))
     }
 
     /// Attempts to inline a monomorphic base constructor (`new Ctor(...)`) directly into the
@@ -1762,6 +1875,7 @@ impl GraphCtx {
             inline_return_bb: self.inline_return_bb.take(),
             inline_in_place: core::mem::replace(&mut self.inline_in_place, true),
             inline_ret_val: self.inline_ret_val.take(),
+            inline_ret_ty: core::mem::replace(&mut self.inline_ret_ty, TypeSet::empty()),
             inline_is_ctor: core::mem::replace(&mut self.inline_is_ctor, is_ctor),
             ctor_store_slots: core::mem::replace(&mut self.ctor_store_slots, store_slots),
         };
@@ -1848,6 +1962,7 @@ impl GraphCtx {
             inline_return_bb: self.inline_return_bb.replace(ret_bb),
             inline_in_place: core::mem::replace(&mut self.inline_in_place, false),
             inline_ret_val: self.inline_ret_val.take(),
+            inline_ret_ty: core::mem::replace(&mut self.inline_ret_ty, TypeSet::empty()),
             inline_is_ctor: core::mem::replace(&mut self.inline_is_ctor, is_ctor),
             ctor_store_slots: core::mem::replace(&mut self.ctor_store_slots, store_slots),
         };
@@ -1863,6 +1978,7 @@ impl GraphCtx {
         let callee_live = core::mem::replace(&mut self.live_in, saved.live_in);
         self.ctor_store_slots = saved.ctor_store_slots;
         self.inline_is_ctor = saved.inline_is_ctor;
+        self.inline_ret_ty = saved.inline_ret_ty;
         self.inline_ret_val = saved.inline_ret_val;
         self.inline_in_place = saved.inline_in_place;
         self.inline_return_bb = saved.inline_return_bb;

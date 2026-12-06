@@ -135,6 +135,26 @@ impl RegExpStringIterator {
         }
     }
 
+    pub(super) fn fast_step_fields(&self) -> Option<(boa_heap::CellPtr, &JsString, bool, bool)> {
+        if self.completed {
+            return None;
+        }
+        Some((
+            self.matcher.cell_ptr(),
+            &self.string,
+            self.global,
+            self.unicode,
+        ))
+    }
+
+    pub(super) const fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    pub(super) const fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+
     /// Advances `object` by one match without allocating an `{ value, done }` result object.
     pub(crate) fn advance(object: &JsObject, context: &mut Context) -> JsResult<Option<JsValue>> {
         if !object.is::<Self>() {

@@ -60,6 +60,17 @@ impl Drop for ReleaseWidened {
     }
 }
 
+/// Outcome of [`CompiledMatcher::find_range_fast`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FastMatchRange {
+    /// R2 JIT matched the half-open code-unit range `(start, end)`.
+    Matched(usize, usize),
+    /// R2 JIT definitively reported no match.
+    NoMatch,
+    /// Caller must run the general matcher path (unwarmed VM, `regress`, or step limit).
+    Fallback,
+}
+
 /// Lightweight unified match result produced by either `boa_regex` (`Fast`) or `regress`.
 #[derive(Debug, Clone)]
 pub(super) enum RegexMatch {
@@ -181,6 +192,80 @@ impl CompiledMatcher {
         }
 
         Ok(Self::Regress(regress_re))
+    }
+
+    /// Zero-allocation R2 JIT range search using a caller-owned backtracking stack.
+    #[inline]
+    pub(super) fn find_range_fast(
+        &self,
+        input: &JsString,
+        pos: usize,
+        bt_buf: &mut Vec<u64>,
+    ) -> FastMatchRange {
+        let Self::Fast(fast) = self else {
+            return FastMatchRange::Fallback;
+        };
+        if pos > input.len() {
+            return FastMatchRange::NoMatch;
+        }
+        let Some(jit) = get_or_compile_jit(fast) else {
+            return FastMatchRange::Fallback;
+        };
+        let res = match input.as_str().variant() {
+            JsStrVariant::Latin1(bytes) => {
+                jit.find_range_latin1_with_bt(bytes, pos, DEFAULT_MAX_STEPS, bt_buf)
+            }
+            JsStrVariant::Utf16(units) => {
+                jit.find_range_utf16_with_bt(units, pos, DEFAULT_MAX_STEPS, bt_buf)
+            }
+        };
+        match res {
+            Ok(Some((start, end))) => FastMatchRange::Matched(start, end),
+            Ok(None) => FastMatchRange::NoMatch,
+            Err(_) => FastMatchRange::Fallback,
+        }
+    }
+
+    /// Zero-allocation R2 JIT capture search writing 1-based groups into `caps_out`.
+    ///
+    /// Returns `Some((found_range, capture_count))` when handled directly by `boa_regex` R2 JIT
+    /// with `capture_count <= caps_out.len()`, or `None` to fall back to the general path.
+    #[inline]
+    pub(super) fn find_into_fast(
+        &self,
+        input: &JsString,
+        pos: usize,
+        bt_buf: &mut Vec<u64>,
+        caps_out: &mut [Option<(usize, usize)>],
+    ) -> Option<(Option<(usize, usize)>, usize)> {
+        let Self::Fast(fast) = self else {
+            return None;
+        };
+        let jit = get_or_compile_jit(fast)?;
+        let cap_count = jit.capture_count();
+        if cap_count > caps_out.len() {
+            return None;
+        }
+        if pos > input.len() {
+            return Some((None, cap_count));
+        }
+        let res = match input.as_str().variant() {
+            JsStrVariant::Latin1(bytes) => jit.find_latin1_into(
+                bytes,
+                pos,
+                DEFAULT_MAX_STEPS,
+                bt_buf,
+                &mut caps_out[..cap_count],
+            ),
+            JsStrVariant::Utf16(units) => jit.find_utf16_into(
+                units,
+                pos,
+                DEFAULT_MAX_STEPS,
+                bt_buf,
+                &mut caps_out[..cap_count],
+            ),
+        };
+        res.ok().map(|found| (found, cap_count))
     }
 
     /// Finds the next match at or after `pos`.
@@ -558,7 +643,7 @@ fn replace_literal_loop(
     };
     let s_str = input.as_str();
     let repl_str = replacement.as_str();
-    let mut out = CommonJsStringBuilder::new();
+    let mut out = CommonJsStringBuilder::with_capacity(input.len());
     out.push(s_str.get_expect(0..first.start()));
     out.push(repl_str);
     let mut next_source = first.end();

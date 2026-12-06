@@ -657,7 +657,7 @@ fn try_direct_t2_call(
         .runtime_limits()
         .recursion_limit()
         .saturating_sub(total_depth);
-    if avail <= usize::from(super::inline::MAX_INLINE_DEPTH) + 1 {
+    if avail <= usize::from(super::inline::MAX_TOTAL_INLINE_DEPTH) + 1 {
         return None;
     }
 
@@ -962,7 +962,7 @@ fn validate_opt_launch(context: &Context, opt_cell: CellPtr) -> Option<OptLaunch
         .runtime_limits()
         .recursion_limit()
         .saturating_sub(context.vm.frames.len());
-    if avail <= usize::from(super::inline::MAX_INLINE_DEPTH) {
+    if avail <= usize::from(super::inline::MAX_TOTAL_INLINE_DEPTH) {
         return None;
     }
     // SAFETY: Caller roots `opt_cell` via `TempRoot`; read-only checks never trigger GC.

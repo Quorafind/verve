@@ -171,24 +171,6 @@ impl Elements {
         )
     }
 
-    /// Allocates a single-element packed `ElementsCell` holding `value`.
-    #[must_use]
-    pub(crate) fn from_single_in(value: JsValue, heap: &mut Heap) -> Self {
-        let elems = Self::alloc_in(1, heap);
-        // SAFETY: `elems` was just allocated with capacity 1 and no GC runs here.
-        let slots = unsafe { elements_slice(elems.0) };
-        let traced = TracedValue::from_js_value(value);
-        let is_obj = traced.is_object();
-        let is_rc = traced.is_external_leaf();
-        drop(slots[0].replace(traced));
-        if is_obj {
-            mark_dirty_cell(elems.0);
-        } else if is_rc {
-            note_elements_rc(elems.0);
-        }
-        elems
-    }
-
     /// Allocates a tightly sized packed `ElementsCell` from `values` and returns its exact
     /// monotonic [`ElementsKind`]. Returns `(None, ElementsKind::Empty)` when `values` is empty.
     #[must_use]
@@ -223,21 +205,45 @@ impl Elements {
     }
 
     /// Allocates a tightly sized packed `ElementsCell` directly from unmanaged primitive
-    /// [`RawValue`]s (`Int32`/`Float64`/`Boolean`/`Null`/`Undefined`, no `Object`/RC/hole).
+    /// [`RawValue`]s (`Int32`/`Float64`/`Boolean`/`Null`/`Undefined`, no `Object`/RC/hole),
+    /// copying raw words directly without an intermediate `HOLE` fill pass.
     #[must_use]
     pub(crate) fn from_primitive_raws_in(values: &[RawValue], heap: &mut Heap) -> Option<Self> {
+        const _: () = assert!(size_of::<TracedValue>() == size_of::<RawValue>());
         if values.is_empty() {
             return None;
         }
         let len = u32::try_from(values.len()).expect("dense elements length fits in u32");
-        let elems = Self::alloc_in(len, heap);
-        // SAFETY: `elems` was just allocated with `len` slots and no GC runs while populating it.
-        let slots = unsafe { elements_slice(elems.0) };
-        for (slot, &raw) in slots.iter().zip(values.iter()) {
+        let total = values
+            .len()
+            .checked_mul(size_of::<TracedValue>())
+            .and_then(|n| n.checked_add(ELEMENTS_DATA_OFFSET))
+            .expect("ElementsCell byte size overflow");
+        #[cfg(debug_assertions)]
+        for &raw in values {
             debug_assert!(!raw.is_object() && !raw.is_hole());
-            drop(slot.replace(TracedValue::clone_from_raw(raw)));
         }
-        Some(elems)
+        Some(Self(heap.alloc_dynamic_raw_lazy_fin(
+            &ELEMENTS_CELL_SHAPE,
+            total,
+            |base| {
+                // SAFETY: `base` is 8-byte aligned and writable for `total` bytes; every element
+                // in `values` is an unmanaged non-RC primitive `RawValue` with identical layout
+                // to `TracedValue` (`#[repr(transparent)]` around `Cell<RawValue>`).
+                #[allow(clippy::cast_ptr_alignment)]
+                unsafe {
+                    base.add(ELEMENTS_CAPACITY_OFFSET).cast::<u32>().write(len);
+                    base.add(ELEMENTS_FLAGS_OFFSET)
+                        .cast::<Cell<u32>>()
+                        .write(Cell::new(ElementsFlags::empty().bits()));
+                    core::ptr::copy_nonoverlapping(
+                        values.as_ptr(),
+                        base.add(ELEMENTS_DATA_OFFSET).cast::<RawValue>(),
+                        values.len(),
+                    );
+                }
+            },
+        )))
     }
 
     /// Overwrites `[0..values.len())` of a writable non-COW `ElementsCell` with unmanaged

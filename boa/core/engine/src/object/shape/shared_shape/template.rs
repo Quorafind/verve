@@ -220,38 +220,62 @@ impl ObjectTemplate {
         cell_to_js_object(obj_cell)
     }
 
-    /// Specialized zero-capture `RegExp` match array constructor (`[matched]` with named slots
-    /// `index`, `input`, `groups = undefined`), avoiding `ObjectTemplate` cloning and `ThinVec`.
+    /// Specialized `RegExp` match array constructor (`[matched, cap1, ...]` with named slots
+    /// `index`, `input`, `groups = undefined`), returning a raw `CellPtr` with zero `ThinVec` or
+    /// `RawGlobalSlot` overhead and full Moving-GC safety.
     #[must_use]
-    pub(crate) fn create_regexp_match_0_in(
+    pub(crate) fn create_regexp_match_cell_in(
         shape: CellPtr,
-        matched: JsString,
-        start: usize,
         input: &JsString,
+        start: usize,
+        end: usize,
+        caps: &[Option<(usize, usize)>],
         heap: &mut Heap,
-    ) -> JsObject {
-        let elems = Elements::from_single_in(JsValue::from(matched), heap);
+    ) -> CellPtr {
+        let len = u32::try_from(caps.len() + 1).expect("regexp match length fits in u32");
+        let shape_root = TempRoot::new(shape);
+        let elems = Elements::alloc_in(len, heap);
+        // SAFETY: `elems` was just allocated with `len` slots and no GC runs while populating it.
+        elems.set_raw(
+            0,
+            TracedValue::from_js_value(input.get_expect(start..end).into()),
+        );
+        for (i, cap) in caps.iter().copied().enumerate() {
+            if let Some((cs, ce)) = cap {
+                #[allow(clippy::cast_possible_truncation)]
+                elems.set_raw(
+                    i as u32 + 1,
+                    TracedValue::from_js_value(input.get_expect(cs..ce).into()),
+                );
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                elems.set_raw(i as u32 + 1, TracedValue::undefined());
+            }
+        }
+        let elem_root = TempRoot::new(elems.cell_ptr());
+
         let slot_arr = SlotArray::alloc_in(3, heap);
         slot_arr.set(0, TracedValue::from_js_value(JsValue::from(start)));
         slot_arr.set(1, TracedValue::from_js_value(JsValue::from(input.clone())));
         slot_arr.set(2, TracedValue::undefined());
+        let slot_root = TempRoot::new(slot_arr.cell_ptr());
 
-        let obj_cell = alloc_array_cell_in(shape, ObjectFlags::EMPTY, 1, heap);
+        let obj_cell = alloc_array_cell_in(shape_root.cell_ptr(), ObjectFlags::EMPTY, len, heap);
         cell_header(obj_cell).set_elements(
             obj_cell,
-            elems
+            elem_root
                 .cell_ptr()
                 .to_raw_value()
                 .expect("ElementsCell fits in RawValue"),
         );
         cell_header(obj_cell).set_slots(
             obj_cell,
-            slot_arr
+            slot_root
                 .cell_ptr()
                 .to_raw_value()
                 .expect("SlotArrayCell fits in RawValue"),
         );
-        cell_to_js_object(obj_cell)
+        obj_cell
     }
 }
 
