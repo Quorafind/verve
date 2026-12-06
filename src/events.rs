@@ -287,7 +287,7 @@ fn once_wrapper(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     check_listener(listener, context)?;
-    let state = object(context);
+    let state = JsObject::with_null_proto_in(context.heap_mut());
     state.set(js_string!("fired"), false, false, context)?;
     state.set(js_string!("target"), this.clone(), false, context)?;
     state.set(js_string!("type"), name.clone(), false, context)?;

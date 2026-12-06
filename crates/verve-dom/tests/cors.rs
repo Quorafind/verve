@@ -33,19 +33,24 @@ fn serve() -> u16 {
                 reader.read_line(&mut first).unwrap_or_default();
                 let mut origin = "none".to_owned();
                 let mut cookie = "none".to_owned();
+                let mut echoed = String::new();
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or_default() == 0 || line == "\r\n" {
                         break;
                     }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("origin")
-                    {
-                        origin = value.trim().to_owned();
-                    } else if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("cookie")
-                    {
-                        cookie = value.trim().to_owned();
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("origin") {
+                            origin = value.trim().to_owned();
+                        } else if name.eq_ignore_ascii_case("cookie") {
+                            cookie = value.trim().to_owned();
+                        } else if name.to_ascii_lowercase().starts_with("val") {
+                            let val = value.trim_matches([' ', '\t', '\r', '\n']);
+                            echoed.push_str(&format!(
+                                "x-request-{}: {val}\r\n",
+                                name.to_ascii_lowercase()
+                            ));
+                        }
                     }
                 }
                 let target = first.split(' ').nth(1).unwrap_or("/").to_owned();
@@ -81,6 +86,8 @@ fn serve() -> u16 {
                         "/cookie" => ("200 OK", credentialed, cookie),
                         "/open.js" => ("200 OK", "access-control-allow-origin: *\r\n".to_owned(), "out.push('ran open')".to_owned()),
                         "/closed.js" => ("200 OK", String::new(), "out.push('ran closed')".to_owned()),
+                        "/echo-headers" => ("200 OK", format!("{open}{echoed}"), String::new()),
+                        "/redir-no-loc" => ("302 Found", open, String::new()),
                         _ => ("404 Not Found", String::new(), String::new()),
                     },
                 }
@@ -462,6 +469,74 @@ fn a_worker_request_shares_its_pages_cookie_jar() {
 }
 
 #[test]
+fn bad_ports_are_blocked_and_stream_creation_ignores_object_prototype() {
+    on_page(|| {
+        let port = serve();
+        let mut page = page_at(port, true);
+        page.eval(&format!(
+            r#"
+            globalThis.out = [];
+            (async () => {{
+              for (const bad of [0, 22, 6667, 10080]) {{
+                try {{
+                  await fetch(`http://127.0.0.1:${{bad}}/x`, {{ mode: 'no-cors' }});
+                  out.push('allowed-' + bad);
+                }} catch (e) {{
+                  out.push(e.name + '-' + bad);
+                }}
+              }}
+              try {{
+                await fetch('http://127.0.0.1:{port}/to?http://127.0.0.1:25/x');
+                out.push('redirect-allowed');
+              }} catch (e) {{
+                out.push('redirect-' + e.name);
+              }}
+              for (const prop of ['start', 'type', 'size', 'highWaterMark']) {{
+                Object.defineProperty(Object.prototype, prop, {{
+                  get() {{ throw new Error('touched ' + prop); }},
+                  configurable: true,
+                }});
+                try {{
+                  const r = await fetch('http://127.0.0.1:{port}/open');
+                  const text = await r.text();
+                  const reqText = await new Request('http://127.0.0.1:{port}/open', {{ method: 'POST', body: 'hi' }}).text();
+                  const respText = await new Response('bye').text();
+                  const emptyResp = await new Response().text();
+                  const emptyReq = await new Request('http://127.0.0.1:{port}/open').text();
+                  out.push(prop + ':' + text + ':' + reqText + ':' + respText + ':' + emptyResp.length + ':' + emptyReq.length);
+                }} finally {{
+                  delete Object.prototype[prop];
+                }}
+              }}
+              Object.prototype.start = c => c.error(new Error('polluted start'));
+              try {{
+                const text = await (await fetch('http://127.0.0.1:{port}/open')).text();
+                out.push('start-fn:' + text);
+              }} finally {{
+                delete Object.prototype.start;
+              }}
+            }})();
+            "#
+        ));
+        assert_eq!(
+            outcome(&mut page, 10),
+            [
+                "TypeError-0",
+                "TypeError-10080",
+                "TypeError-22",
+                "TypeError-6667",
+                "highWaterMark:open:hi:bye:0:0",
+                "redirect-TypeError",
+                "size:open:hi:bye:0:0",
+                "start-fn:open",
+                "start:open:hi:bye:0:0",
+                "type:open:hi:bye:0:0",
+            ]
+        );
+    });
+}
+
+#[test]
 fn a_page_may_not_set_what_only_the_browser_sets_nor_read_set_cookie() {
     on_page(|| {
         let port = serve();
@@ -492,6 +567,105 @@ fn a_page_may_not_set_what_only_the_browser_sets_nor_read_set_cookie() {
                 "response x-a",
                 "sent none",
                 "xhr InvalidStateError",
+            ]
+        );
+    });
+}
+
+#[test]
+fn fetch_and_xhr_preserve_control_char_header_values_and_strip_whitespace() {
+    on_page(|| {
+        let port = serve();
+        let mut page = page_at(port, true);
+        page.eval(&format!(
+            r#"
+            globalThis.out = [];
+            (async () => {{
+              const url = 'http://127.0.0.1:{port}/echo-headers';
+              const r = await fetch(url, {{
+                headers: {{ val1: '\x01', val2: 'x\x1f', val3: '\n', val4: '\rx\t' }}
+              }});
+              out.push('fetch:' + [1, 2, 3, 4].map(i => encodeURI(r.headers.get('x-request-val' + i))).join(','));
+              const xhr = new XMLHttpRequest();
+              xhr.open('POST', url);
+              xhr.setRequestHeader('val1', '\x01');
+              xhr.setRequestHeader('val2', 'x\x1f');
+              xhr.setRequestHeader('val3', '\r');
+              xhr.setRequestHeader('val4', ' x\n');
+              xhr.onload = () => {{
+                out.push('xhr:' + [1, 2, 3, 4].map(i => encodeURI(xhr.getResponseHeader('x-request-val' + i))).join(','));
+              }};
+              xhr.send();
+            }})();
+            "#
+        ));
+        assert_eq!(
+            outcome(&mut page, 2),
+            ["fetch:%01,x%1F,,x", "xhr:%01,x%1F,,x",]
+        );
+    });
+}
+
+#[test]
+fn manual_redirect_without_location_is_opaque_and_204_trailing_bytes_do_not_poison_pool() {
+    on_page(|| {
+        let port = serve();
+        // A tiny keep-alive server that sends illegal trailing bytes on 204 responses, as WPT status.py does.
+        let ka_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ka_port = ka_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in ka_listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut first = String::new();
+                        if reader.read_line(&mut first).unwrap_or_default() == 0 {
+                            break;
+                        }
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or_default() == 0
+                                || line == "\r\n"
+                            {
+                                break;
+                            }
+                        }
+                        if write!(
+                            stream,
+                            "HTTP/1.1 204 No Content\r\naccess-control-allow-origin: *\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\n\r\nhello-world"
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let mut page = page_at(port, true);
+        page.eval(&format!(
+            r#"
+            globalThis.out = [];
+            (async () => {{
+              const m = await fetch('http://127.0.0.1:{port}/redir-no-loc', {{ redirect: 'manual' }});
+              out.push('manual:' + m.type + ':' + m.status);
+              const f = await fetch('http://127.0.0.1:{port}/redir-no-loc', {{ redirect: 'follow' }});
+              out.push('follow:' + f.type + ':' + f.status);
+              for (const method of ['GET', 'POST', 'OPTIONS']) {{
+                const r = await fetch('http://127.0.0.1:{ka_port}/204', {{ method }});
+                out.push(method + ':' + r.status + ':' + (r.body === null) + ':' + (await r.text()).length);
+              }}
+            }})();
+            "#
+        ));
+        assert_eq!(
+            outcome(&mut page, 5),
+            [
+                "GET:204:true:0",
+                "OPTIONS:204:true:0",
+                "POST:204:true:0",
+                "follow:basic:302",
+                "manual:opaqueredirect:0",
             ]
         );
     });

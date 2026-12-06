@@ -11,7 +11,7 @@ use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 
 use super::{BrowserNet, Inbound, NetError, RequestHead, Responder, ResponseHead};
 use crate::fetch::{Fetched, FetchedBody, OutgoingBody};
-use crate::native::{closure, get, invoke, js_text, object};
+use crate::native::{closure, get, invoke, js_text};
 use crate::network::fetch::{plain_error, type_error_with_cause};
 use crate::streams::{error_value, reject, resolve, source_close, source_enqueue, source_error};
 
@@ -169,7 +169,7 @@ fn respond(id: u64, head: ResponseHead, cx: &mut Context) -> JsResult<()> {
         }
         None
     } else {
-        let source = object(cx);
+        let source = JsObject::with_null_proto_in(cx.heap_mut());
         let pull = closure(cx, "pull", 1, pull_body, id);
         let cancel = closure(cx, "cancel", 1, cancel_body, id);
         source.set(js_string!("pull"), pull, false, cx)?;

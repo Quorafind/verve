@@ -206,10 +206,17 @@ fn begin(
     how: InternalFetch,
     cx: &mut Context,
 ) -> JsResult<()> {
-    let outgoing = crate::fetch::outgoing(input, init, cx)?;
+    let allow_credentials = how
+        .client
+        .as_ref()
+        .is_some_and(|c| c.what == "XMLHttpRequest");
+    let outgoing = crate::fetch::outgoing(input, init, allow_credentials, cx)?;
     let signal = outgoing.signal.clone();
     if get(&signal, "aborted", cx)?.to_boolean() {
         let reason = get(&signal, "reason", cx)?;
+        if let OutgoingBody::Stream(stream) = &outgoing.body {
+            let _ = crate::streams::cancel_stream(cx, stream, reason.clone());
+        }
         reject(resolvers, reason, cx);
         return Ok(());
     }
@@ -385,6 +392,13 @@ fn send(fetch: &JsObject, cx: &mut Context) {
 }
 
 fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
+    if with(fetch, |f| {
+        f.hop.cors.is_some() && policy::is_bad_port(&f.hop.url)
+    }) {
+        let url = with(fetch, |f| f.hop.url.clone());
+        blocked(fetch, &format!("Fetch to '{url}' blocked: unsafe port"), cx);
+        return Ok(());
+    }
     let policy = with(fetch, |f| {
         let hop = &mut f.hop;
         let cors = hop.cors.as_mut()?;
@@ -576,7 +590,7 @@ fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> 
         .unwrap_or(if https { 443 } else { 80 });
     let module = crate::modules::node_module(cx, if https { "https" } else { "http" })?;
     let agent = agent::agent(&module, cx)?;
-    let options = object(cx);
+    let options = JsObject::with_null_proto_in(cx.heap_mut());
     let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
     let headers = with(fetch, |f| agent::spelled(&wire, f.hop.spelled.as_deref()));
     let headers = header_object(&headers, cx)?;
@@ -587,6 +601,7 @@ fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> 
         ("path", js_text(if path.is_empty() { "/" } else { path })),
         ("method", js_text(&method)),
         ("__exactMethod", true.into()),
+        ("__exactHeaders", true.into()),
         (
             "insecureHTTPParser",
             crate::browser_net::web_page(cx).into(),
@@ -707,7 +722,7 @@ fn wire_list(
 
 /// The headers as the plain object `http.request` takes.
 fn header_object(list: &[(String, String)], cx: &mut Context) -> JsResult<JsObject> {
-    let headers = object(cx);
+    let headers = JsObject::with_null_proto_in(cx.heap_mut());
     for (name, value) in list {
         headers.set(JsString::from(name.as_str()), js_text(value), false, cx)?;
     }
@@ -982,9 +997,7 @@ fn respond(
         )
     });
     url.set_fragment(None);
-    let redirect = manual
-        && matches!(status, 301 | 302 | 303 | 307 | 308)
-        && headers.iter().any(|(n, _)| n == "location");
+    let redirect = manual && matches!(status, 301 | 302 | 303 | 307 | 308);
     let kind = match &cors {
         None => "basic",
         Some(_) if redirect => "opaqueredirect",
@@ -1019,7 +1032,7 @@ fn respond(
             .collect::<Vec<_>>()
             .join(",");
         let decoders = Decoder::chain(&encodings);
-        let source = object(cx);
+        let source = JsObject::with_null_proto_in(cx.heap_mut());
         let pull = closure(
             cx,
             "pull",
