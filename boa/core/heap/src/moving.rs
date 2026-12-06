@@ -12,7 +12,7 @@ use boa_jit_abi::RawValue;
 
 use crate::gc::{FinalizationToken, Visitor};
 use crate::global::GlobalTable;
-use crate::immix::{BlockAddr, ImmixSpace, set_cell_bitmap_bit};
+use crate::immix::{BlockAddr, BlockMap, BlockSet, ImmixSpace, set_cell_bitmap_bit};
 use crate::raw::{
     BITMAP_WORDS, BLOCK_SIZE, CellPtr, GlobalSlab, GlobalSlabPtr, IMMIX_HEADER_BYTES, LINE_SIZE,
     LINES_PER_BLOCK, ScopeArena, read_forwarding, relocate_cell_bytes, relocate_heap_shape_header,
@@ -70,6 +70,10 @@ impl PinTable {
             table: Rc::clone(table),
             bitmap: guard_bitmap,
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub(crate) fn is_pinned(&self, addr: usize) -> bool {
@@ -153,8 +157,11 @@ pub(crate) struct YoungBlockSnapshot {
     young_lines_before: usize,
 }
 
-pub(crate) fn snapshot_young_blocks(immix: &ImmixSpace) -> HashMap<BlockAddr, YoungBlockSnapshot> {
-    let mut out = HashMap::new();
+pub(crate) fn snapshot_young_blocks(immix: &ImmixSpace) -> BlockMap<YoungBlockSnapshot> {
+    let mut out = BlockMap::with_capacity_and_hasher(
+        immix.young_blocks().len(),
+        crate::immix::BlockAddrBuildHasher,
+    );
     for &id in immix.young_blocks() {
         if let Some(block) = immix.blocks.get(&id) {
             out.insert(
@@ -169,7 +176,7 @@ pub(crate) fn snapshot_young_blocks(immix: &ImmixSpace) -> HashMap<BlockAddr, Yo
     out
 }
 
-pub(crate) fn select_full_candidates(immix: &ImmixSpace, move_all: bool) -> HashSet<BlockAddr> {
+pub(crate) fn select_full_candidates(immix: &ImmixSpace, move_all: bool) -> BlockSet {
     if move_all {
         return immix
             .blocks
@@ -205,22 +212,23 @@ pub(crate) fn select_full_candidates(immix: &ImmixSpace, move_all: bool) -> Hash
             .map(|(id, _, _)| id)
             .collect();
     }
-    HashSet::new()
+    BlockSet::default()
 }
 
 pub(crate) fn select_minor_candidates(
     live_young: &[CellPtr],
-    snapshots: &HashMap<BlockAddr, YoungBlockSnapshot>,
+    snapshots: &BlockMap<YoungBlockSnapshot>,
     move_all: bool,
     evacuate_young: bool,
-) -> HashSet<BlockAddr> {
+) -> BlockSet {
     if move_all || evacuate_young {
         return live_young
             .iter()
             .map(|cell| BlockAddr::from_addr(cell.addr()))
             .collect();
     }
-    let mut line_masks: HashMap<BlockAddr, [u64; 2]> = HashMap::new();
+    let mut line_masks: BlockMap<[u64; 2]> =
+        BlockMap::with_capacity_and_hasher(snapshots.len(), crate::immix::BlockAddrBuildHasher);
     for &cell in live_young {
         let id = BlockAddr::from_addr(cell.addr());
         let off = cell.addr() - id.base();
@@ -230,7 +238,7 @@ pub(crate) fn select_minor_candidates(
             mask[line / 64] |= 1u64 << (line % 64);
         }
     }
-    let mut candidates = HashSet::new();
+    let mut candidates = BlockSet::default();
     for (id, mask) in line_masks {
         let Some(&snap) = snapshots.get(&id) else {
             continue;
@@ -288,7 +296,7 @@ pub(crate) fn evacuate_immix_cells(
     immix: &mut ImmixSpace,
     owner_slab: GlobalSlabPtr,
     live_immix: &mut [CellPtr],
-    candidates: &HashSet<BlockAddr>,
+    candidates: &BlockSet,
     unmovable: &HashSet<CellPtr>,
     pin_table: &PinTable,
 ) -> EvacSummary {
@@ -296,16 +304,18 @@ pub(crate) fn evacuate_immix_cells(
         return EvacSummary::default();
     }
     let mut evac = EvacBump::default();
-    let mut touched_sources = HashSet::new();
+    let mut touched_sources = BlockSet::default();
     let mut moved_objects = 0u64;
     let mut moved_bytes = 0usize;
+    let has_unmovable = !unmovable.is_empty();
+    let has_pins = !pin_table.is_empty();
 
     for slot in live_immix.iter_mut() {
         let old = *slot;
         let src_id = BlockAddr::from_addr(old.addr());
         if !candidates.contains(&src_id)
-            || unmovable.contains(&old)
-            || pin_table.is_pinned(old.addr())
+            || (has_unmovable && unmovable.contains(&old))
+            || (has_pins && pin_table.is_pinned(old.addr()))
             || immix
                 .side_at(old.addr())
                 .is_some_and(|(t, o)| t.is_pinned(o))
@@ -349,12 +359,12 @@ pub(crate) fn evacuate_immix_cells(
 
 fn relocate_raw_value_cell(slot: &Cell<RawValue>) {
     let raw = slot.get();
-    if let Some(old) = CellPtr::from_object_raw_value(raw)
+    if let Some(old) = CellPtr::from_gc_raw_value(raw)
         && let Some(new_ptr) = read_forwarding(old)
     {
         slot.set(
             new_ptr
-                .to_raw_value()
+                .to_relocated_raw_value(raw)
                 .expect("relocated cell fits in 48-bit aligned RawValue"),
         );
     }
@@ -362,12 +372,13 @@ fn relocate_raw_value_cell(slot: &Cell<RawValue>) {
 
 pub(crate) fn relocate_visitor_slots(visitor: &Visitor) {
     for slot in &visitor.value_slots {
-        if let Some(old) = CellPtr::from_object_raw_value(slot.get())
+        let raw = slot.get();
+        if let Some(old) = CellPtr::from_gc_raw_value(raw)
             && let Some(new_ptr) = read_forwarding(old)
         {
             slot.set(
                 new_ptr
-                    .to_raw_value()
+                    .to_relocated_raw_value(raw)
                     .expect("relocated cell fits in 48-bit aligned RawValue"),
             );
         }
@@ -397,10 +408,10 @@ pub(crate) fn relocate_visitor_slots(visitor: &Visitor) {
         {
             k.update(new_ptr);
         }
-        if let Some(old) = CellPtr::from_object_raw_value(v.get())
+        if let Some(old) = CellPtr::from_gc_raw_value(v.get())
             && let Some(new_ptr) = read_forwarding(old)
         {
-            v.update_object(new_ptr);
+            v.update_gc_cell(new_ptr);
         }
     }
 }
@@ -431,15 +442,8 @@ pub(crate) fn relocate_root_tables(
     }
 }
 
-pub(crate) fn relocate_cell_list(
-    cells: &[CellPtr],
-    visitor: &mut Visitor,
-    visited: &mut HashSet<CellPtr>,
-) {
+pub(crate) fn relocate_cell_list(cells: &[CellPtr], visitor: &mut Visitor) {
     for &cell in cells {
-        if !visited.insert(cell) {
-            continue;
-        }
         relocate_heap_shape_header(cell);
         visitor.clear(true);
         let r = cell.as_cell_ref();

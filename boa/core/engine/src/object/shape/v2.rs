@@ -220,6 +220,11 @@ impl DescriptorArrayData {
     pub(crate) fn snapshot_prefix(&self, count: u32) -> Vec<DescriptorEntry> {
         self.entries.borrow()[..count as usize].to_vec()
     }
+
+    #[inline]
+    pub(crate) fn borrow_entries(&self, count: u32) -> core::cell::Ref<'_, [DescriptorEntry]> {
+        core::cell::Ref::map(self.entries.borrow(), |v| &v[..count as usize])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1457,7 +1462,6 @@ impl ShapeCell {
             .map_or((0, 0), |p| (p.entry_count(), p.insertions_since_prune))
     }
 
-    #[cfg(test)]
     pub(crate) fn lookup_prototype_transition(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
         self.lookup_prototype_transition_raw(proto)
     }

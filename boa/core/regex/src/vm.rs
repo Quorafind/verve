@@ -199,6 +199,7 @@ pub(crate) trait Input {
     fn step(&self, pos: usize, rev: bool, uni: bool) -> Option<(u32, usize)>;
     fn advance(&self, pos: usize, uni: bool) -> usize;
     fn is_trailing_surrogate_at(&self, pos: usize) -> bool;
+    fn find_ascii_byte(&self, start: usize, needle: u8) -> Option<usize>;
 }
 impl Input for [u8] {
     fn len(&self) -> usize {
@@ -216,6 +217,10 @@ impl Input for [u8] {
     }
     fn is_trailing_surrogate_at(&self, _pos: usize) -> bool {
         false
+    }
+    fn find_ascii_byte(&self, start: usize, needle: u8) -> Option<usize> {
+        let hay = self.get(start..)?;
+        find_byte_swar(hay, needle).map(|rel| start + rel)
     }
 }
 impl Input for [u16] {
@@ -255,6 +260,41 @@ impl Input for [u16] {
             && (0xD800..=0xDBFF).contains(&self[pos - 1])
             && (0xDC00..=0xDFFF).contains(&self[pos])
     }
+    fn find_ascii_byte(&self, start: usize, needle: u8) -> Option<usize> {
+        let target = u16::from(needle);
+        (start..self.len()).find(|&i| self[i] == target)
+    }
+}
+
+#[inline]
+fn find_byte_swar(hay: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0;
+    let splat = u64::from_ne_bytes([needle; 8]);
+    while i + 8 <= hay.len() {
+        let chunk = u64::from_le_bytes([
+            hay[i],
+            hay[i + 1],
+            hay[i + 2],
+            hay[i + 3],
+            hay[i + 4],
+            hay[i + 5],
+            hay[i + 6],
+            hay[i + 7],
+        ]);
+        let x = chunk ^ splat;
+        let has_zero = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if has_zero != 0 {
+            return Some(i + ((has_zero.trailing_zeros() as usize) >> 3));
+        }
+        i += 8;
+    }
+    while i < hay.len() {
+        if hay[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 pub(crate) fn find_pf<I: Input + ?Sized>(
     inp: &I,
@@ -271,8 +311,26 @@ pub(crate) fn find_pf<I: Input + ?Sized>(
         Prefilter::LiteralPrefix(p) => {
             let max = n.checked_sub(p.len())?;
             (!p.is_empty() && pos <= max).then_some(())?;
-            (pos..=if sticky { pos } else { max })
-                .find(|&i| (!uni || !inp.is_trailing_surrogate_at(i)) && pre(p, i))
+            if sticky {
+                return ((!uni || !inp.is_trailing_surrogate_at(pos)) && pre(p, pos))
+                    .then_some(pos);
+            }
+            if let Ok(first) = u8::try_from(p[0])
+                && first < 128
+            {
+                let mut cur = pos;
+                while let Some(hit) = inp.find_ascii_byte(cur, first) {
+                    if hit > max {
+                        return None;
+                    }
+                    if (!uni || !inp.is_trailing_surrogate_at(hit)) && pre(p, hit) {
+                        return Some(hit);
+                    }
+                    cur = hit + 1;
+                }
+                return None;
+            }
+            (pos..=max).find(|&i| (!uni || !inp.is_trailing_surrogate_at(i)) && pre(p, i))
         }
         Prefilter::AsciiStartBitmap(b) => {
             let end = if sticky {
@@ -281,6 +339,30 @@ pub(crate) fn find_pf<I: Input + ?Sized>(
                 n
             };
             (pos..end).find(|&i| ascii_bit(*b, u32::from(inp.unit(i))))
+        }
+        &Prefilter::InnerByteAfterClass {
+            byte,
+            class_bits,
+            min_len,
+            max_len,
+        } => {
+            if sticky {
+                return (pos <= n).then_some(pos);
+            }
+            let min_l = min_len as usize;
+            let mut search_from = pos.checked_add(min_l)?;
+            while let Some(hit) = inp.find_ascii_byte(search_from, byte) {
+                let floor = max_len.map_or(pos, |mx| pos.max(hit.saturating_sub(mx as usize)));
+                let mut left = hit;
+                while left > floor && ascii_bit(class_bits, u32::from(inp.unit(left - 1))) {
+                    left -= 1;
+                }
+                if hit - left >= min_l {
+                    return Some(left);
+                }
+                search_from = hit + 1;
+            }
+            None
         }
     }
 }

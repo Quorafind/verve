@@ -759,6 +759,58 @@ impl BuiltinTypedArray {
         // 17. Set endIndex to min(endIndex, len).
         let end_index = min(end_index, len);
 
+        // Fast path for non-shared ArrayBuffer: convert `value` once and fill raw bytes directly.
+        if start_index < end_index {
+            let (kind, byte_offset, viewed_buf) = {
+                let ta_ref = ta.borrow();
+                let data = ta_ref.data();
+                (
+                    data.kind(),
+                    data.byte_offset() as usize,
+                    data.viewed_array_buffer().clone(),
+                )
+            };
+            if let BufferObject::Buffer(buf) = viewed_buf {
+                use super::TypedArrayElement;
+                let elem = kind.get_element(&value, context)?;
+                let elem_size = kind.element_size() as usize;
+                let mut raw = [0u8; 8];
+                match elem {
+                    TypedArrayElement::Int8(v) => raw[0] = v.cast_unsigned(),
+                    TypedArrayElement::Uint8(v) => raw[0] = v,
+                    TypedArrayElement::Uint8Clamped(v) => raw[0] = v.0,
+                    TypedArrayElement::Int16(v) => raw[..2].copy_from_slice(&v.to_ne_bytes()),
+                    TypedArrayElement::Uint16(v) => raw[..2].copy_from_slice(&v.to_ne_bytes()),
+                    TypedArrayElement::Int32(v) => raw[..4].copy_from_slice(&v.to_ne_bytes()),
+                    TypedArrayElement::Uint32(v) => raw[..4].copy_from_slice(&v.to_ne_bytes()),
+                    TypedArrayElement::BigInt64(v) => raw.copy_from_slice(&v.to_ne_bytes()),
+                    TypedArrayElement::BigUint64(v) => raw.copy_from_slice(&v.to_ne_bytes()),
+                    #[cfg(feature = "float16")]
+                    TypedArrayElement::Float16(v) => {
+                        raw[..2].copy_from_slice(&v.0.to_bits().to_ne_bytes());
+                    }
+                    TypedArrayElement::Float32(v) => raw[..4].copy_from_slice(&v.to_ne_bytes()),
+                    TypedArrayElement::Float64(v) => raw.copy_from_slice(&v.to_ne_bytes()),
+                }
+                if let Some(bytes) = buf.borrow_mut().data_mut().bytes_mut() {
+                    let start_byte = byte_offset + (start_index as usize) * elem_size;
+                    let end_byte = byte_offset + (end_index as usize) * elem_size;
+                    if end_byte <= bytes.len() {
+                        let dst = &mut bytes[start_byte..end_byte];
+                        let pat = &raw[..elem_size];
+                        if pat.iter().all(|&b| b == pat[0]) {
+                            dst.fill(pat[0]);
+                        } else {
+                            for chunk in dst.chunks_exact_mut(elem_size) {
+                                chunk.copy_from_slice(pat);
+                            }
+                        }
+                        return Ok(this.clone());
+                    }
+                }
+            }
+        }
+
         // 18. Let k be startIndex.
         // 19. Repeat, while k < endIndex,
 

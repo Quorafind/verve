@@ -11,10 +11,13 @@
 
 use boa_heap::Trace;
 use boa_jit_abi::{ElementsKind, ObjectFlags};
+use boa_string::JsStrVariant;
 
 use crate::{
     Context, JsArgs, JsExpect, JsResult, JsString,
-    builtins::{BuiltInObject, Number, iterable::if_abrupt_close_iterator},
+    builtins::{
+        BuiltInObject, Number, iterable::if_abrupt_close_iterator, number::format_i32_bytes,
+    },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
@@ -1144,6 +1147,12 @@ impl Array {
             separator.to_string(context)?
         };
 
+        // Fast path: plain dense Array whose elements are all primitive scalars (no getters,
+        // cyclic objects, or custom `toString` calls).
+        if let Some(joined) = Self::try_join_dense(&o, len, &separator, context) {
+            return Ok(joined.into());
+        }
+
         // 5. Let R be the empty String.
         let mut r = Vec::with_capacity(len as usize + len.saturating_sub(1) as usize);
         // 6. Let k be 0.
@@ -1162,11 +1171,191 @@ impl Array {
                 element.to_string(context)?
             };
             // d. Set R to the string-concatenation of R and next.
-            r.push(next.clone());
+            r.push(next);
             // e. Set k to k + 1.
         }
         // 8. Return R.
         Ok(js_string!(&r[..]).into())
+    }
+
+    /// Zero-allocation-per-element single-buffer fast path for `Array.prototype.join` on plain
+    /// dense arrays containing only non-object, non-symbol, non-bigint elements.
+    fn try_join_dense(
+        o: &JsObject,
+        len: u64,
+        separator: &JsString,
+        context: &Context,
+    ) -> Option<JsString> {
+        if len == 0 {
+            return Some(js_string!());
+        }
+        let len_u32 = u32::try_from(len).ok()?;
+        if !o.is_array()
+            || o.is_prototype_or_watched()
+            || !context.protectors().is_intact(ProtectorKind::NoElements)
+        {
+            return None;
+        }
+        let expected_proto = context
+            .intrinsics()
+            .constructors()
+            .array()
+            .prototype()
+            .cell_ptr();
+        let guard = o.borrow();
+        if guard.shape().prototype_ptr() != Some(expected_proto)
+            || guard.properties().is_dictionary_elements()
+        {
+            return None;
+        }
+        let elems = guard.properties().dense_elements();
+        let cap = elems
+            .map_or(0, crate::object::elements::Elements::capacity)
+            .min(len_u32);
+
+        // Pass 1: confirm all present slots are fast primitive scalars and compute exact
+        // output width / encoding when every element is a string or nullish.
+        let mut is_utf16 = matches!(separator.as_str().variant(), JsStrVariant::Utf16(_));
+        let mut est_len = separator
+            .len()
+            .saturating_mul((len_u32 as usize).saturating_sub(1));
+        for k in 0..cap {
+            let raw = elems?.get_raw(k);
+            if raw.is_hole() {
+                continue;
+            }
+            match raw.tag() {
+                boa_heap::ValueTag::String | boa_heap::ValueTag::HeapString => {
+                    // SAFETY: `raw` is a live string element inside borrowed `o` under no-GC.
+                    let (slen, utf16) = unsafe {
+                        crate::object::string_cell::with_raw_js_str(raw, |s| {
+                            (s.len(), matches!(s.variant(), JsStrVariant::Utf16(_)))
+                        })?
+                    };
+                    est_len = est_len.saturating_add(slen);
+                    if utf16 {
+                        is_utf16 = true;
+                    }
+                }
+                boa_heap::ValueTag::Int32 => est_len = est_len.saturating_add(4),
+                boa_heap::ValueTag::Float64 => est_len = est_len.saturating_add(8),
+                boa_heap::ValueTag::Bool => est_len = est_len.saturating_add(5),
+                boa_heap::ValueTag::Null | boa_heap::ValueTag::Undefined => {}
+                boa_heap::ValueTag::Object
+                | boa_heap::ValueTag::Symbol
+                | boa_heap::ValueTag::BigInt
+                | boa_heap::ValueTag::Hole => return None,
+            }
+        }
+
+        let sep_str = separator.as_str();
+        let mut num_buf = [0u8; 12];
+        let mut ryu_buf = ryu_js::Buffer::new();
+        if !is_utf16 {
+            let sep_bytes = match sep_str.variant() {
+                JsStrVariant::Latin1(b) => b,
+                JsStrVariant::Utf16(_) => return None,
+            };
+            let mut out = Vec::<u8>::with_capacity(est_len);
+            for k in 0..len_u32 {
+                if k > 0 && !sep_bytes.is_empty() {
+                    out.extend_from_slice(sep_bytes);
+                }
+                if k >= cap {
+                    continue;
+                }
+                let raw = elems?.get_raw(k);
+                if raw.is_hole() {
+                    continue;
+                }
+                match raw.tag() {
+                    boa_heap::ValueTag::String | boa_heap::ValueTag::HeapString => {
+                        // SAFETY: `raw` is a live string element inside borrowed `o` under no-GC.
+                        unsafe {
+                            crate::object::string_cell::with_raw_js_str(raw, |s| {
+                                if let JsStrVariant::Latin1(b) = s.variant() {
+                                    out.extend_from_slice(b);
+                                }
+                            })?;
+                        }
+                    }
+                    boa_heap::ValueTag::Int32 => {
+                        if let Some(n) = raw.as_i32() {
+                            out.extend_from_slice(format_i32_bytes(n, &mut num_buf));
+                        }
+                    }
+                    boa_heap::ValueTag::Float64 => {
+                        if let Some(f) = raw.as_f64() {
+                            out.extend_from_slice(ryu_buf.format(f).as_bytes());
+                        }
+                    }
+                    boa_heap::ValueTag::Bool => {
+                        out.extend_from_slice(if raw.as_bool().unwrap_or(false) {
+                            b"true"
+                        } else {
+                            b"false"
+                        });
+                    }
+                    boa_heap::ValueTag::Null | boa_heap::ValueTag::Undefined => {}
+                    _ => return None,
+                }
+            }
+            return Some(JsString::from(boa_string::JsStr::latin1(&out)));
+        }
+
+        let mut out = Vec::<u16>::with_capacity(est_len);
+        let push_str = |dst: &mut Vec<u16>, src: boa_string::JsStr<'_>| match src.variant() {
+            JsStrVariant::Latin1(b) => dst.extend(b.iter().map(|&c| u16::from(c))),
+            JsStrVariant::Utf16(u) => dst.extend_from_slice(u),
+        };
+        for k in 0..len_u32 {
+            if k > 0 && !sep_str.is_empty() {
+                push_str(&mut out, sep_str);
+            }
+            if k >= cap {
+                continue;
+            }
+            let raw = elems?.get_raw(k);
+            if raw.is_hole() {
+                continue;
+            }
+            match raw.tag() {
+                boa_heap::ValueTag::String | boa_heap::ValueTag::HeapString => {
+                    // SAFETY: `raw` is a live string element inside borrowed `o` under no-GC.
+                    unsafe {
+                        crate::object::string_cell::with_raw_js_str(raw, |s| {
+                            push_str(&mut out, s);
+                        })?;
+                    }
+                }
+                boa_heap::ValueTag::Int32 => {
+                    if let Some(n) = raw.as_i32() {
+                        out.extend(
+                            format_i32_bytes(n, &mut num_buf)
+                                .iter()
+                                .copied()
+                                .map(u16::from),
+                        );
+                    }
+                }
+                boa_heap::ValueTag::Float64 => {
+                    if let Some(f) = raw.as_f64() {
+                        out.extend(ryu_buf.format(f).bytes().map(u16::from));
+                    }
+                }
+                boa_heap::ValueTag::Bool => {
+                    let b = if raw.as_bool().unwrap_or(false) {
+                        b"true".as_slice()
+                    } else {
+                        b"false".as_slice()
+                    };
+                    out.extend(b.iter().map(|&c| u16::from(c)));
+                }
+                boa_heap::ValueTag::Null | boa_heap::ValueTag::Undefined => {}
+                _ => return None,
+            }
+        }
+        Some(JsString::from(&out[..]))
     }
 
     /// `Array.prototype.toString( separator )`

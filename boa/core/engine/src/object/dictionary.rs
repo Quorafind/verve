@@ -335,12 +335,12 @@ impl NameDictionary {
     }
 
     pub(crate) fn set_value(self, idx: u32, val: TracedValue) -> bool {
-        let is_obj = val.is_object();
+        let is_gc = val.is_gc_cell();
         let Some(e) = self.live_entry(idx) else {
             return false;
         };
         drop(e.value.replace(val));
-        if is_obj {
+        if is_gc {
             mark_dirty_cell(self.0);
         }
         true
@@ -354,7 +354,7 @@ impl NameDictionary {
         attrs: u32,
         value: TracedValue,
     ) -> u32 {
-        let is_obj = value.is_object();
+        let is_gc = value.is_gc_cell();
         // SAFETY: `self.0` is live under no-GC.
         let (hdr, buckets, entries) = unsafe { dict_parts(self.0) };
         let idx = hdr.len.get();
@@ -367,7 +367,7 @@ impl NameDictionary {
         hdr.len.set(idx + 1);
         hdr.live_count.set(hdr.live_count.get() + 1);
         hdr.version.set(hdr.version.get().wrapping_add(1));
-        if is_obj {
+        if is_gc {
             mark_dirty_cell(self.0);
         }
         idx
@@ -431,7 +431,7 @@ impl NameDictionary {
         let (hdr, buckets, entries) = unsafe { dict_parts(dict.0) };
         let (bucket_slot, existing) = Self::probe(buckets, entries, &key, hash);
         if let Some(idx) = existing {
-            let is_obj = value.is_object();
+            let is_gc = value.is_gc_cell();
             let e = &entries[idx as usize];
             let attrs_changed = attrs_from_u32(e.attributes.get()) != attributes;
             e.attributes.set(u32::from(attributes.bits()));
@@ -439,7 +439,7 @@ impl NameDictionary {
             if attrs_changed {
                 hdr.version.set(hdr.version.get().wrapping_add(1));
             }
-            if is_obj {
+            if is_gc {
                 mark_dirty_cell(dict.0);
             }
             return (dict, idx, true, attrs_changed, false);

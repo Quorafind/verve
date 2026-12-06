@@ -6,8 +6,13 @@ use crate::{
     JsNativeError, JsObject, JsResult, JsValue,
     builtins::function::OrdinaryFunction,
     environments::ContextCellHandle,
-    heap::{HeapObj, HeapRefCell, HeapVal},
+    heap::{HeapBox, HeapObj, HeapRefCell, HeapVal},
+    object::prototype::{HeapValidityCell, ValidityCell},
 };
+use boa_heap::RawValue;
+
+use super::DeclarativeEnvironment;
+
 #[derive(Debug, Trace)]
 pub(crate) struct FunctionEnvironment {
     bindings: ContextCellHandle,
@@ -15,6 +20,9 @@ pub(crate) struct FunctionEnvironment {
     deletable_bindings: RefCell<Vec<bool>>,
     #[boa_heap(ignore)]
     deleted_bindings: RefCell<Vec<bool>>,
+    #[boa_heap(ignore)]
+    mutated: RefCell<Vec<bool>>,
+    slot_validities: HeapRefCell<Vec<Option<HeapValidityCell>>>,
     slots: Box<FunctionSlots>,
 
     // Safety: Nothing in `Scope` needs tracing.
@@ -35,6 +43,8 @@ impl FunctionEnvironment {
             bindings: ContextCellHandle::alloc_in(parent, bindings_count, heap),
             deletable_bindings: RefCell::new(vec![false; bindings_count as usize]),
             deleted_bindings: RefCell::new(vec![false; bindings_count as usize]),
+            mutated: RefCell::new(Vec::new()),
+            slot_validities: HeapRefCell::new(Vec::new()),
             slots: Box::new(slots),
             scope,
         }
@@ -56,6 +66,132 @@ impl FunctionEnvironment {
     #[inline]
     pub(crate) fn set_poisoned(&self, poisoned: bool) {
         self.bindings.set_poisoned(poisoned);
+        if poisoned {
+            self.invalidate_all_const_validities();
+        }
+    }
+
+    fn mark_slot_mutated(&self, idx: usize) {
+        let mut mutated = self.mutated.borrow_mut();
+        if mutated.len() <= idx {
+            mutated.resize(idx + 1, false);
+        }
+        mutated[idx] = true;
+        drop(mutated);
+        if let Some(Some(vc)) = self.slot_validities.borrow().get(idx) {
+            vc.invalidate();
+        }
+    }
+
+    fn invalidate_all_const_validities(&self) {
+        let validities = self.slot_validities.borrow();
+        for vc in validities.iter().flatten() {
+            vc.invalidate();
+        }
+    }
+
+    /// Ensures every initialized, never-overwritten slot on this function environment has a live
+    /// [`ValidityCell`] so T2 snapshots can constant-fold immutable CJS/closure bindings.
+    pub(crate) fn ensure_const_validities(
+        owner: &HeapBox<DeclarativeEnvironment>,
+        heap: &mut Heap,
+    ) {
+        if owner.poisoned() {
+            return;
+        }
+        let needed: Vec<usize> = {
+            let Some(func) = owner.kind().as_function() else {
+                return;
+            };
+            if func.bindings.is_poisoned() {
+                return;
+            }
+            let len = func.bindings.len() as usize;
+            let mutated = func.mutated.borrow();
+            let validities = func.slot_validities.borrow();
+            let deleted = func.deleted_bindings.borrow();
+            let mut out = Vec::new();
+            for idx in 0..len {
+                if deleted.get(idx).copied().unwrap_or(false)
+                    || mutated.get(idx).copied().unwrap_or(false)
+                {
+                    continue;
+                }
+                let raw = func.bindings.get_raw(idx as u32);
+                if raw.is_hole() {
+                    continue;
+                }
+                if !validities
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(HeapValidityCell::is_valid)
+                {
+                    out.push(idx);
+                }
+            }
+            out
+        };
+        if needed.is_empty() {
+            return;
+        }
+        let mut touched = false;
+        for idx in needed {
+            let vc = ValidityCell::new_in(heap);
+            if owner.poisoned() {
+                return;
+            }
+            let Some(func) = owner.kind().as_function() else {
+                return;
+            };
+            if func.bindings.is_poisoned()
+                || func.mutated.borrow().get(idx).copied().unwrap_or(false)
+                || func
+                    .deleted_bindings
+                    .borrow()
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let mut validities = func.slot_validities.borrow_mut();
+            if validities.len() <= idx {
+                validities.resize(idx + 1, None);
+            }
+            validities[idx] = Some(HeapValidityCell::from_cell_ptr(vc));
+            touched = true;
+        }
+        if touched {
+            owner.mark_dirty();
+        }
+    }
+
+    /// Zero-GC snapshot of an initialized, never-overwritten function environment slot.
+    pub(crate) fn const_slot_snapshot(&self, index: u32) -> Option<(RawValue, CellPtr)> {
+        if self.bindings.is_poisoned() {
+            return None;
+        }
+        let idx = index as usize;
+        if index >= self.bindings.len()
+            || self.mutated.borrow().get(idx).copied().unwrap_or(false)
+            || self
+                .deleted_bindings
+                .borrow()
+                .get(idx)
+                .copied()
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        let vc = self
+            .slot_validities
+            .borrow()
+            .get(idx)
+            .and_then(Option::as_ref)
+            .filter(|v| v.is_valid())
+            .and_then(HeapValidityCell::cell_ptr)?;
+        let raw = self.bindings.get_raw(index);
+        (!raw.is_hole()).then_some((raw, vc))
     }
 
     /// Gets the slots of this function environment.
@@ -87,13 +223,18 @@ impl FunctionEnvironment {
     #[track_caller]
     #[inline]
     pub(super) fn set(&self, index: u32, value: JsValue) {
+        let was_initialized = !self.bindings.get_raw(index).is_hole();
         self.bindings.set(index, value);
+        if was_initialized {
+            self.mark_slot_mutated(index as usize);
+        }
     }
 
     /// Installs a freshly grown `ContextCell` and marks newly added `eval` bindings deletable.
     pub(super) fn apply_extended_context(&self, new_ctx: CellPtr, new_len: usize) {
         let old_len = self.bindings.len() as usize;
         self.bindings.replace_cell_ptr(new_ctx);
+        self.invalidate_all_const_validities();
 
         let mut deletable_bindings = self.deletable_bindings.borrow_mut();
         deletable_bindings.resize(new_len, false);
@@ -144,6 +285,7 @@ impl FunctionEnvironment {
 
         self.bindings.clear_slot(index as u32);
         self.deleted_bindings.borrow_mut()[index] = true;
+        self.mark_slot_mutated(index);
         true
     }
 

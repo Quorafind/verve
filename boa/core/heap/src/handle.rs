@@ -145,18 +145,18 @@ impl<'g> Value<'g> {
     }
 
     pub(crate) fn from_raw_in_window(raw: RawValue, no_gc: NoGc<'g>) -> Self {
-        if let Some(ptr) = CellPtr::from_object_raw_value(raw) {
-            assert!(no_gc.heap().is_live(ptr), "Value object not live in Heap");
+        if let Some(ptr) = CellPtr::from_gc_raw_value(raw) {
+            assert!(no_gc.heap().is_live(ptr), "Value GC cell not live in Heap");
         }
         Self::from_raw(raw)
     }
 
-    /// Validates and wraps a [`RawValue`] inside the `no_gc` window, returning `None` if an
-    /// object pointer does not point to a live cell in `no_gc`'s heap.
+    /// Validates and wraps a [`RawValue`] inside the `no_gc` window, returning `None` if a
+    /// GC cell pointer does not point to a live cell in `no_gc`'s heap.
     #[must_use]
     pub fn from_raw_checked(raw: RawValue, no_gc: NoGc<'g>) -> Option<Self> {
-        if raw.is_object() {
-            let ptr = CellPtr::from_object_raw_value(raw)?;
+        if raw.is_gc_cell() {
+            let ptr = CellPtr::from_gc_raw_value(raw)?;
             if !no_gc.heap().is_live(ptr) {
                 return None;
             }

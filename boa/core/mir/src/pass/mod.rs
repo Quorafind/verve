@@ -6,7 +6,9 @@ pub mod dce;
 pub mod escape;
 pub mod gvn;
 pub mod licm;
+pub mod loop_pred;
 mod loop_sra;
+mod merge_sra;
 pub mod range;
 pub mod repr;
 pub mod rewrite;
@@ -21,6 +23,7 @@ pub use dce::dce;
 pub use escape::escape_and_forward;
 pub use gvn::gvn;
 pub use licm::licm;
+pub use loop_pred::loop_predication;
 pub use range::{IntRange, range_analysis};
 pub use repr::propagate_types_and_simplify_boxes;
 pub use rewrite::replace_uses;
@@ -126,7 +129,11 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
     check(func)?;
     let mut licm_stats = licm(func);
     check(func)?;
-    let range_stats = range_analysis(func);
+    let pred_stats = loop_predication(func);
+    check(func)?;
+    let mut range_stats = range_analysis(func);
+    range_stats.simplified += pred_stats.simplified;
+    range_stats.eliminated += pred_stats.eliminated;
     check(func)?;
     // Prune dead block parameters (e.g. loop-carried registers dead at loop headers) before
     // escape analysis so non-escaping loop-local allocations qualify for scalar replacement (SRA).

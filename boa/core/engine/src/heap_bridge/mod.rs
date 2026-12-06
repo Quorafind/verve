@@ -27,7 +27,7 @@ pub use boa_heap::{
 };
 pub use facade::{FacadeObject, FacadeValue};
 pub use slots::{HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj};
-pub(crate) use slots::{HeapOptCell, RootedBox};
+pub(crate) use slots::{HeapOptCell, RootedBox, hash_raw_value, raw_same_value_zero};
 pub use traced::TracedValue;
 
 use crate::context::Context;

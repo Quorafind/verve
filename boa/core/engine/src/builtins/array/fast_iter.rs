@@ -52,6 +52,12 @@ impl FastCallback {
 
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
+    fn begin_batch_with_alloc(&mut self, context: &mut Context) -> Option<DirectT2Batch> {
+        self.inner.begin_batch_with_alloc(context)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
     fn note_deopt(&mut self) {
         self.inner.note_deopt();
     }
@@ -188,6 +194,9 @@ const fn is_numeric_elements_kind(kind: ElementsKind) -> bool {
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 enum RawOrJsOut {
     PrimitiveRaws(Vec<RawValue>, ElementsKind),
+    /// Pre-allocated GC-rooted `ElementsCell` storing zero-finalizer `HeapString` and primitive
+    /// outputs directly without intermediate `Vec<JsValue>` or `JsString` copies.
+    HeapElements(crate::object::shape::v2::TempRoot, u32, u32),
     Values(Vec<JsValue>),
 }
 
@@ -197,6 +206,41 @@ impl RawOrJsOut {
         Self::PrimitiveRaws(Vec::with_capacity(cap), ElementsKind::Empty)
     }
 
+    fn is_heap_elements(&self) -> bool {
+        matches!(self, Self::HeapElements(_, _, _))
+    }
+
+    fn ensure_heap_elements(&mut self, total_len: usize, context: &mut Context) {
+        if self.is_heap_elements() {
+            return;
+        }
+        let cap = u32::try_from(total_len).expect("dense array length fits in u32");
+        let elems = Elements::alloc_in(cap, &mut context.heap);
+        let root = crate::object::shape::v2::TempRoot::new(elems.cell_ptr());
+        let prev = core::mem::replace(self, Self::HeapElements(root, 0, cap));
+        let Self::HeapElements(ref r, ref mut written, _) = *self else {
+            unreachable!()
+        };
+        let target = Elements::from_cell(r.cell_ptr());
+        match prev {
+            Self::PrimitiveRaws(raws, _) => {
+                for (i, raw) in raws.into_iter().enumerate() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    target.set_raw(i as u32, TracedValue::from_non_rc_bits(raw.to_bits()));
+                    *written += 1;
+                }
+            }
+            Self::Values(vals) => {
+                for (i, val) in vals.into_iter().enumerate() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    target.set_raw(i as u32, TracedValue::from_js_value(val));
+                    *written += 1;
+                }
+            }
+            Self::HeapElements(_, _, _) => unreachable!(),
+        }
+    }
+
     #[inline]
     fn push_raw(&mut self, raw: RawValue) {
         match self {
@@ -204,7 +248,17 @@ impl RawOrJsOut {
                 *kind = join_primitive_raw_kind(*kind, raw);
                 raws.push(raw);
             }
-            Self::PrimitiveRaws(_, _) => {
+            Self::HeapElements(root, written, cap) if is_non_rc_raw(raw) && *written < *cap => {
+                Elements::from_cell(root.cell_ptr())
+                    .set_raw(*written, TracedValue::from_non_rc_bits(raw.to_bits()));
+                *written += 1;
+            }
+            Self::HeapElements(root, written, cap) if *written < *cap => {
+                Elements::from_cell(root.cell_ptr())
+                    .set_raw(*written, TracedValue::clone_from_raw(raw));
+                *written += 1;
+            }
+            Self::PrimitiveRaws(_, _) | Self::HeapElements(_, _, _) => {
                 let js = TracedValue::clone_from_raw(raw).to_js_value();
                 self.promote_to_values().push(js);
             }
@@ -227,6 +281,14 @@ impl RawOrJsOut {
                 }
                 self.promote_to_values().push(val);
             }
+            Self::HeapElements(root, written, cap) if *written < *cap => {
+                Elements::from_cell(root.cell_ptr())
+                    .set_raw(*written, TracedValue::from_js_value(val));
+                *written += 1;
+            }
+            Self::HeapElements(_, _, _) => {
+                self.promote_to_values().push(val);
+            }
             Self::Values(vals) => vals.push(val),
         }
     }
@@ -238,12 +300,18 @@ impl RawOrJsOut {
                 .iter()
                 .map(|&r| TracedValue::clone_from_raw(r).to_js_value())
                 .collect(),
+            Self::HeapElements(root, written, _) => {
+                let elems = Elements::from_cell(root.cell_ptr());
+                (0..*written)
+                    .map(|i| elems.get_js_value(i).unwrap_or_default())
+                    .collect()
+            }
             Self::Values(vals) => return vals,
         };
         *self = Self::Values(vals);
         match self {
             Self::Values(vals) => vals,
-            Self::PrimitiveRaws(_, _) => unreachable!(),
+            Self::PrimitiveRaws(_, _) | Self::HeapElements(_, _, _) => unreachable!(),
         }
     }
 
@@ -253,6 +321,12 @@ impl RawOrJsOut {
                 .into_iter()
                 .map(|r| TracedValue::clone_from_raw(r).to_js_value())
                 .collect(),
+            Self::HeapElements(root, written, _) => {
+                let elems = Elements::from_cell(root.cell_ptr());
+                (0..written)
+                    .map(|i| elems.get_js_value(i).unwrap_or_default())
+                    .collect()
+            }
             Self::Values(vals) => vals,
         }
     }
@@ -269,6 +343,17 @@ impl RawOrJsOut {
                     .templates()
                     .array()
                     .create_array_in(len, elems, kind, &mut context.heap)
+                    .into()
+            }
+            Self::HeapElements(root, written, _) => {
+                let elems = Some(Elements::from_cell(root.cell_ptr()));
+                context
+                    .vm
+                    .realm()
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .create_array_in(written, elems, ElementsKind::PackedAny, &mut context.heap)
                     .into()
             }
             Self::Values(vals) => Array::create_array_from_list(vals, context).into(),
@@ -402,8 +487,13 @@ impl Array {
             let mut k = 0u64;
             while k < len {
                 if let Some((elems, arr_raw, limit)) = dense_elems_for_batch(o, len, context)
-                    && let Some(mut batch) = fast.begin_batch(context)
+                    && let Some(mut batch) = fast.begin_batch_with_alloc(context)
                 {
+                    if batch.is_alloc_string() && !out.is_heap_elements() {
+                        drop(batch);
+                        out.ensure_heap_elements(dense_len, context);
+                        continue;
+                    }
                     let mut hit_hole = false;
                     while k < limit {
                         #[allow(clippy::cast_possible_truncation)]
@@ -416,12 +506,15 @@ impl Array {
                             break;
                         }
                         let Some(mapped) = batch.call_3(raw, u64_to_raw(k), arr_raw) else {
-                            fast.note_deopt();
+                            if !batch.is_tlab_exhausted() {
+                                fast.note_deopt();
+                            }
                             break;
                         };
                         out.push_raw(mapped);
                         k += 1;
                     }
+                    drop(batch);
                     if hit_hole {
                         return finish_map_slow(
                             o,
@@ -498,7 +591,7 @@ impl Array {
 
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
-            let mut out = RawOrJsOut::with_capacity(0);
+            let mut out = RawOrJsOut::with_capacity((dense_len / 4).clamp(16, 4096));
             let mut fast = FastCallback::new(callback);
             let mut k = 0u64;
             while k < len {

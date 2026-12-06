@@ -59,6 +59,7 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::BoxInt32(v)
         | Op::BoxFloat64(v)
         | Op::Int32ToFloat64(v)
+        | Op::Uint32ToFloat64(v)
         | Op::TruncateToInt32(v)
         | Op::LoadField(v, _, _, _)
         | Op::LoadTypedData(v, _)
@@ -78,6 +79,7 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::CmpF64(_, a, b)
         | Op::CmpTaggedIdentity(a, b)
         | Op::StoreField(a, _, _, b, _)
+        | Op::StoreFieldRc(a, _, b)
         | Op::LoadElement(a, b)
         | Op::LoadTypedElement(a, b, _)
         | Op::LoadTypedRaw(a, b, _) => (*a, *b) = (map(*a), map(*b)),

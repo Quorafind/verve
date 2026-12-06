@@ -40,7 +40,6 @@ pub(crate) fn build_osr_mir_from_bytecode(
         || bytes.is_empty()
         || bytes.len() > MAX_T2_BYTECODE_LEN
         || code.register_count > MAX_T2_REGISTERS
-        || !code.handlers.is_empty()
     {
         return Err(BuildFailure::Unsupported);
     }
@@ -61,6 +60,18 @@ pub(crate) fn build_osr_mir_from_bytecode(
     let (reachable, max_arg_count) =
         collect_osr_region(&decoded, &all_leaders, loop_header_pc, max_backedge_pc)
             .ok_or(BuildFailure::Unsupported)?;
+    if !code.handlers.is_empty()
+        && code.handlers.iter().any(|h| {
+            let h_start = u32::from(h.start);
+            let h_end = u32::from(h.end);
+            reachable.iter().any(|&leader| {
+                let (blk, _) = block_slice(&decoded, &all_leaders, leader);
+                blk.iter().any(|d| d.pc >= h_start && d.pc < h_end)
+            })
+        })
+    {
+        return Err(BuildFailure::Unsupported);
+    }
 
     let live_in = compute_reg_liveness(&decoded, &all_leaders, code.register_count as usize);
     let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);
@@ -73,6 +84,13 @@ pub(crate) fn build_osr_mir_from_bytecode(
         loop_header_pc,
         warm_for_cold_deopt,
         live_in,
+    );
+    ctx.owned_str_append_pcs = super::graph::find_owned_string_append_pcs(
+        &decoded,
+        &all_leaders,
+        code.register_count as usize,
+        &ctx.snap,
+        &ctx.live_in,
     );
     emit_osr_blocks(
         &mut ctx,
@@ -88,8 +106,10 @@ pub(crate) fn build_osr_mir_from_bytecode(
         uses_this: ctx.uses_this,
         uses_env_chain: ctx.uses_env_chain,
         is_pure_read_only: ctx.is_pure_read_only,
+        has_for_of_handlers: false,
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
+        expected_fn: ctx.expected_fn,
         consts: ctx.consts,
         string_consts: ctx.string_consts,
     })
@@ -308,6 +328,11 @@ fn emit_osr_blocks(
         ctx.cur_block_is_header = leader_pc == loop_header_pc;
         ctx.state = ctx.block_params[&bb].clone();
         ctx.state_ty.fill(TypeSet::ANY_JS);
+        for slot in &mut ctx.reg_known_fns {
+            *slot = None;
+        }
+        ctx.pending_poly_method = None;
+        ctx.in_osr_tail = false;
         ctx.vstack.clear();
 
         let (insts, next_leader) = block_slice(decoded, all_leaders, leader_pc);
@@ -327,7 +352,7 @@ fn emit_osr_blocks(
                 || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
                 || unfollowed_tail_loop;
             if force_tail_deopt {
-                if !in_tail {
+                if !in_tail || ctx.pending_poly_method.is_some() {
                     return Err(BuildFailure::Unsupported);
                 }
                 let fs = ctx.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
@@ -339,6 +364,7 @@ fn emit_osr_blocks(
                 break;
             }
             let saved_warm = ctx.warm_for_cold_deopt;
+            ctx.in_osr_tail = in_tail;
             if in_tail {
                 // Force uninitialized tail ICs to return `NeedsFeedback` so they emit
                 // `DeoptReason::Unreached` instead of `GuardFail` (preserving `osr_code` on exit).
@@ -346,10 +372,11 @@ fn emit_osr_blocks(
             }
             let emit_res = ctx.emit_instr(&item.instr, item.pc, item.next_pc, &insts[idx + 1..]);
             ctx.warm_for_cold_deopt = saved_warm;
+            ctx.in_osr_tail = false;
             match emit_res {
                 Ok(done) => terminated = done,
                 Err(BuildFailure::Unsupported | BuildFailure::NeedsFeedback)
-                    if in_tail && ctx.vstack.is_empty() =>
+                    if in_tail && ctx.vstack.is_empty() && ctx.pending_poly_method.is_none() =>
                 {
                     let fs = ctx.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
                     ctx.b.terminate(Terminator::Deopt {
@@ -363,7 +390,7 @@ fn emit_osr_blocks(
             }
         }
 
-        if !ctx.vstack.is_empty() {
+        if !ctx.vstack.is_empty() || ctx.pending_poly_method.is_some() {
             return Err(BuildFailure::Unsupported);
         }
         if !terminated {

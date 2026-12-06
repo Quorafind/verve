@@ -143,7 +143,7 @@ impl TypeSet {
             ValueTag::Undefined => Self::UNDEFINED,
             ValueTag::Hole => Self::HOLE,
             ValueTag::Object => Self::OBJECT,
-            ValueTag::String => Self::STRING,
+            ValueTag::String | ValueTag::HeapString => Self::STRING,
             ValueTag::Symbol => Self::SYMBOL,
             ValueTag::BigInt => Self::BIGINT,
         }
@@ -237,6 +237,7 @@ define_ops! { |f, w|
     BoxInt32(v: ValueId) => (Fx(&[Repr::Int32]), Some(Repr::Tagged)), TypeSet::INT32, Effects::PURE, "NaN-boxes an `Int32`.", f(*v), w.write_str("box.i32").map(|()| true);
     BoxFloat64(v: ValueId) => (Fx(&[Repr::Float64]), Some(Repr::Tagged)), TypeSet::DOUBLE, Effects::PURE, "NaN-boxes a `Float64`.", f(*v), w.write_str("box.f64").map(|()| true);
     Int32ToFloat64(v: ValueId) => (Fx(&[Repr::Int32]), Some(Repr::Float64)), TypeSet::DOUBLE, Effects::PURE, "Converts `Int32` to `Float64`.", f(*v), w.write_str("i32_to_f64").map(|()| true);
+    Uint32ToFloat64(v: ValueId) => (Fx(&[Repr::Int32]), Some(Repr::Float64)), TypeSet::DOUBLE, Effects::PURE, "Converts unsigned `Uint32` bits in `Int32` to `Float64`.", f(*v), w.write_str("u32_to_f64").map(|()| true);
     TruncateToInt32(v: ValueId) => (Fx(&[Repr::Float64]), Some(Repr::Int32)), TypeSet::INT32, Effects::PURE, "Truncates `Float64` to `Int32`.", f(*v), w.write_str("trunc.i32").map(|()| true);
     AddI32(a: ValueId, b: ValueId, o: OnOverflow) => (Fx(&[Repr::Int32, Repr::Int32]), Some(Repr::Int32)), TypeSet::INT32, match *o { OnOverflow::Deopt => Effects::DEOPT, OnOverflow::Wrap => Effects::PURE }, "32-bit signed addition.", { f(*a); f(*b) }, write!(w, "add.i32.{}", match *o { OnOverflow::Deopt => "deopt", OnOverflow::Wrap => "wrap" }).map(|()| true);
     SubI32(a: ValueId, b: ValueId, o: OnOverflow) => (Fx(&[Repr::Int32, Repr::Int32]), Some(Repr::Int32)), TypeSet::INT32, match *o { OnOverflow::Deopt => Effects::DEOPT, OnOverflow::Wrap => Effects::PURE }, "32-bit signed subtraction.", { f(*a); f(*b) }, write!(w, "sub.i32.{}", match *o { OnOverflow::Deopt => "deopt", OnOverflow::Wrap => "wrap" }).map(|()| true);
@@ -253,6 +254,7 @@ define_ops! { |f, w|
     CmpTaggedIdentity(a: ValueId, b: ValueId) => (Fx(&[Repr::Tagged, Repr::Tagged]), Some(Repr::Bool)), TypeSet::BOOL, Effects::PURE, "Bit-identity tagged comparison.", { f(*a); f(*b) }, w.write_str("cmp.id").map(|()| true);
     LoadField(o: ValueId, k: FieldKind, off: u32, r: Repr) => (Fx(&[Repr::Tagged]), Some(*r)), TypeSet::ANY, Effects::read(match *k { FieldKind::Fixed => AliasSet::fixed_slot(*off), FieldKind::Dynamic => AliasSet::from_kinds(AliasKinds::DYNAMIC_SLOT), FieldKind::Context => AliasSet::context_slot(*off) }), "Loads `(obj, kind, offset, repr)`.", f(*o), write!(w, "load.field.{k:?} {o}[{off}]:{r}").map(|()| false);
     StoreField(o: ValueId, k: FieldKind, off: u32, v: ValueId, wb: bool) => (Fx(&[Repr::Tagged, Repr::Tagged]), None), TypeSet::empty(), Effects::write(match *k { FieldKind::Fixed => AliasSet::fixed_slot(*off), FieldKind::Dynamic => AliasSet::from_kinds(AliasKinds::DYNAMIC_SLOT), FieldKind::Context => AliasSet::context_slot(*off) }), "Stores `(obj, kind, offset, value, barrier)`.", { f(*o); f(*v) }, write!(w, "store.field.{k:?}{} {o}[{off}], {v}", if *wb { ".wb" } else { "" }).map(|()| false);
+    StoreFieldRc(o: ValueId, off: u32, v: ValueId) => (Fx(&[Repr::Tagged, Repr::Tagged]), None), TypeSet::empty(), Effects::write(AliasSet::fixed_slot(*off)), "Stores possibly-RC value into fixed in-object slot `(obj, offset, value)` with zero GC.", { f(*o); f(*v) }, write!(w, "store.field.rc {o}[{off}], {v}").map(|()| false);
     LoadElement(o: ValueId, i: ValueId) => (Fx(&[Repr::Tagged, Repr::Int32]), Some(Repr::Tagged)), TypeSet::ANY, Effects::read(AliasSet::from_kinds(AliasKinds::ELEMENTS)), "Loads dense element `(obj, index)`.", { f(*o); f(*i) }, w.write_str("load.elem").map(|()| true);
     StoreElement(o: ValueId, i: ValueId, v: ValueId, wb: bool) => (Fx(&[Repr::Tagged, Repr::Int32, Repr::Tagged]), None), TypeSet::empty(), Effects::write(AliasSet::from_kinds(AliasKinds::ELEMENTS)), "Stores dense element `(obj, index, value, barrier)`.", { f(*o); f(*i); f(*v) }, write!(w, "store.elem{} {o}[{i}], {v}", if *wb { ".wb" } else { "" }).map(|()| false);
     LoadTypedElement(o: ValueId, i: ValueId, k: TypedArrayKind) => (Fx(&[Repr::Tagged, Repr::Int32]), Some(k.repr_and_type().0)), k.repr_and_type().1, Effects::read(AliasSet::from_kinds(AliasKinds::TYPED_DATA)), "Loads typed element `(obj, index, kind)`.", { f(*o); f(*i) }, write!(w, "load.typed.{k:?}").map(|()| true);

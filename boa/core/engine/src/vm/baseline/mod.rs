@@ -75,6 +75,16 @@ pub(crate) struct BaselineEngine {
     #[cfg(target_arch = "x86_64")]
     t2_regexp_bool_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
+    t2_set_array_length_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_concat_slice_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_string_append_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_new_map_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_new_set_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
     t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
     #[cfg(target_arch = "x86_64")]
     ic_stubs: IcStubCache,
@@ -114,6 +124,16 @@ impl BaselineEngine {
             t2_set_keyed_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_regexp_bool_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_set_array_length_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_concat_slice_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_string_append_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_new_map_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_new_set_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_runtime_table: None,
             #[cfg(target_arch = "x86_64")]
@@ -263,6 +283,36 @@ impl BaselineEngine {
                 T2SafepointTrampoline::new_regexp_exec_bool,
                 unavail,
             ),
+            set_array_length: ensure(
+                &mut self.t2_set_array_length_trampoline,
+                live,
+                T2SafepointTrampoline::new_set_array_length,
+                unavail,
+            ),
+            concat_slice: ensure(
+                &mut self.t2_concat_slice_trampoline,
+                live,
+                T2SafepointTrampoline::new_concat_slice,
+                unavail,
+            ),
+            string_append_owned: ensure(
+                &mut self.t2_string_append_trampoline,
+                live,
+                T2SafepointTrampoline::new_string_append_owned,
+                unavail,
+            ),
+            new_map: ensure(
+                &mut self.t2_new_map_trampoline,
+                live,
+                T2SafepointTrampoline::new_map,
+                unavail,
+            ),
+            new_set: ensure(
+                &mut self.t2_new_set_trampoline,
+                live,
+                T2SafepointTrampoline::new_set,
+                unavail,
+            ),
         }
     }
 
@@ -347,7 +397,7 @@ fn should_compile_frame(context: &Context, opts: &JitOptions) -> bool {
     };
     let ticks = u32::from(FeedbackVector::profiler_ticks(fb));
     let invocs = FeedbackVector::invocation_count(fb);
-    let score = invocs.saturating_add(ticks.saturating_mul(32));
+    let score = invocs.saturating_add(ticks.saturating_mul(128));
     score >= opts.threshold
 }
 

@@ -10,14 +10,19 @@ use boa_string::JsString;
 use rustc_hash::FxHashMap;
 
 use crate::Context;
-use crate::builtins::{Array, RegExp};
+use crate::JsValue;
+use crate::builtins::map::ordered_map::OrderedMap;
+use crate::builtins::set::ordered_set::OrderedSet;
+use crate::builtins::typed_array::{TypedArray, TypedArrayKind};
+use crate::builtins::{Array, Map, RegExp, Set};
 use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use crate::object::cell::{
-    cell_get_inobject_raw, cell_header, cell_is_function, cell_shape_ptr, cell_try_downcast_ref,
+    cell_function_home_object_ptr, cell_get_inobject_raw, cell_header, cell_is_function,
+    cell_shape_ptr, cell_try_downcast_ref,
 };
 use crate::object::dictionary::NameDictionary;
 use crate::object::shape::ShapeView;
-use crate::object::shape::v2::ShapeCell;
+use crate::object::shape::v2::{PropertyKind, ShapeCell, SlotLocation};
 use crate::object::slots::SlotArray;
 use crate::property::PropertyKey;
 use crate::vm::cache_ir::{CacheIrStub, FastStub, IcKind};
@@ -144,6 +149,12 @@ pub(crate) enum BindingMeta {
         env_idx: u32,
         slot_idx: u32,
     },
+    StackConst {
+        env_idx: u32,
+        expected_ctx: CellPtr,
+        val: GlobalConstVal,
+        validity: CellPtr,
+    },
     Other,
 }
 
@@ -153,6 +164,47 @@ pub(crate) struct DictSlot {
     pub(crate) dict: CellPtr,
     pub(crate) version: u32,
     pub(crate) value_offset: u32,
+}
+
+/// Intermediate prototype guard `(obj, shape, Option<(dict, version)>)` ensuring a key is absent.
+pub(crate) type ProtoMissingGuard = (CellPtr, CellPtr, Option<(CellPtr, u32)>);
+
+/// Dictionary-mode property inherited from a builtin prototype (1-hop or 2-hop via `mid_guard`).
+#[derive(Clone, Copy)]
+pub(crate) struct ProtoDictEntry {
+    pub(crate) inst_shape: CellPtr,
+    pub(crate) mid_guard: Option<ProtoMissingGuard>,
+    pub(crate) holder_proto: CellPtr,
+    pub(crate) dslot: DictSlot,
+}
+
+/// Backing storage location for a resolved `super.<prop>` data property on its holder.
+#[derive(Clone, Copy)]
+pub(crate) enum SuperSlotLoc {
+    InObject { shape: CellPtr, slot_index: u32 },
+    OutOfObject { shape: CellPtr, dynamic_index: u32 },
+    Dict(DictSlot),
+}
+
+/// Resolved `super.<prop>` data-slot lookup along `[[HomeObject]].[[Prototype]]`'s chain.
+#[derive(Clone)]
+pub(crate) struct SuperPropSlot {
+    /// Intermediate prototype objects between `super_proto` and `holder` (exclusive) guarded
+    /// against property shadowing.
+    pub(crate) missing_guards: Vec<ProtoMissingGuard>,
+    pub(crate) holder: CellPtr,
+    pub(crate) slot: SuperSlotLoc,
+    pub(crate) known_fn: Option<CellPtr>,
+}
+
+/// Compile-time `super` home-object and prototype-chain metadata for class/object methods.
+#[derive(Clone)]
+pub(crate) struct SuperMeta {
+    pub(crate) func: CellPtr,
+    pub(crate) home_obj: CellPtr,
+    pub(crate) home_shape: CellPtr,
+    pub(crate) super_proto: CellPtr,
+    pub(crate) slots: Vec<Option<SuperPropSlot>>,
 }
 
 /// Pre-validated `(ShapeCell, instance_words)` pair for inline ordinary object allocation.
@@ -166,9 +218,7 @@ pub(crate) struct OptSnapshot {
     pub(crate) global_object: CellPtr,
     pub(crate) global_dict_slots: Vec<Option<DictSlot>>,
     pub(crate) math_dict_slots: Vec<Option<DictSlot>>,
-    pub(crate) regexp_shape: CellPtr,
-    pub(crate) regexp_proto: CellPtr,
-    pub(crate) regexp_proto_dict_slots: Vec<Option<DictSlot>>,
+    pub(crate) proto_dict_slots: Vec<Vec<ProtoDictEntry>>,
     pub(crate) array_shapes: Vec<CellPtr>,
     pub(crate) array_proto: CellPtr,
     pub(crate) array_proto_dict_slots: Vec<Option<DictSlot>>,
@@ -178,32 +228,53 @@ pub(crate) struct OptSnapshot {
     pub(crate) array_push_fn: Option<CellPtr>,
     pub(crate) array_pop_fn: Option<CellPtr>,
     pub(crate) regexp_exec_fn: Option<CellPtr>,
+    pub(crate) map_ctor_fn: Option<CellPtr>,
+    pub(crate) set_ctor_fn: Option<CellPtr>,
+    pub(crate) map_get_fn: Option<CellPtr>,
+    pub(crate) map_set_fn: Option<CellPtr>,
+    pub(crate) map_has_fn: Option<CellPtr>,
+    pub(crate) map_delete_fn: Option<CellPtr>,
+    pub(crate) set_add_fn: Option<CellPtr>,
+    pub(crate) set_has_fn: Option<CellPtr>,
+    pub(crate) set_delete_fn: Option<CellPtr>,
     pub(crate) bindings: Vec<BindingMeta>,
     pub(crate) string_literals: Vec<Option<JsString>>,
     pub(crate) empty_obj_shape: Option<AllocShape>,
     pub(crate) object_literal_shapes: Vec<Option<AllocShape>>,
     pub(crate) empty_array_shape: Option<CellPtr>,
     pub(crate) array_literals: Vec<Option<(CellPtr, CellPtr, u32)>>,
+    pub(crate) is_length_ic: Vec<bool>,
+    pub(crate) super_meta: Option<SuperMeta>,
     pub(crate) inline_callees: FxHashMap<usize, InlineCallee>,
     pub(crate) inline_ctors: FxHashMap<usize, CtorSnap>,
 }
 
 impl OptSnapshot {
+    #[inline]
+    pub(crate) fn is_length_ic(&self, ic_index: crate::vm::opcode::IndexOperand) -> bool {
+        self.is_length_ic
+            .get(usize::from(ic_index))
+            .copied()
+            .unwrap_or(false)
+    }
+
     pub(crate) fn capture(
         context: &Context,
         code: &CodeBlock,
         fb_cell: Option<CellPtr>,
         warm_for_cold_deopt: bool,
     ) -> Self {
-        Self::capture_with_depth(context, code, fb_cell, 0, warm_for_cold_deopt)
+        Self::capture_with_depth_and_env(context, code, fb_cell, 0, warm_for_cold_deopt, None, None)
     }
 
-    pub(crate) fn capture_with_depth(
+    pub(crate) fn capture_with_depth_and_env(
         context: &Context,
         code: &CodeBlock,
         fb_cell: Option<CellPtr>,
         depth: u8,
         warm_for_cold_deopt: bool,
+        callee_env_cell: Option<CellPtr>,
+        callee_fn: Option<CellPtr>,
     ) -> Self {
         let mut fb_bits = Vec::new();
         let mut ic_entries = Vec::new();
@@ -222,31 +293,32 @@ impl OptSnapshot {
                 call_entries.push((cstate, ctarget));
             }
         }
-        let self_fn = (depth == 0)
-            .then(|| {
-                context
-                    .vm
-                    .frames
-                    .last()
-                    .filter(|f| f.function_index() < context.vm.stack.len())
-                    .and_then(|f| context.vm.stack.get_function(f))
-                    .map(|o| o.cell_ptr())
-            })
-            .flatten();
-        let bindings = snapshot_bindings(context, code);
+        let self_fn = callee_fn.or_else(|| {
+            (depth == 0)
+                .then(|| {
+                    context
+                        .vm
+                        .frames
+                        .last()
+                        .filter(|f| f.function_index() < context.vm.stack.len())
+                        .and_then(|f| context.vm.stack.get_function(f))
+                        .map(|o| o.cell_ptr())
+                })
+                .flatten()
+        });
+        let super_meta = self_fn.and_then(|f| snapshot_super_meta(code, f));
+        let bindings = snapshot_bindings(context, code, depth, callee_env_cell);
+        let is_length_ic = code
+            .ic
+            .iter()
+            .map(|name| *name == crate::js_str!("length"))
+            .collect();
         let global_object = context.global_object().cell_ptr();
         let (global_dict_slots, global_env_len) =
             snapshot_global_dict_slots(context, code, global_object);
         let math_cell = context.intrinsics().objects().math().cell_ptr();
         let math_dict_slots = snapshot_dict_slots(code, math_cell);
-        let regexp_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
-        let regexp_proto = context
-            .intrinsics()
-            .constructors()
-            .regexp()
-            .prototype()
-            .cell_ptr();
-        let regexp_proto_dict_slots = snapshot_proto_dict_slots(code, regexp_shape, regexp_proto);
+        let proto_dict_slots = snapshot_builtin_proto_dict_slots(context, code);
         let array_base_shape = context.intrinsics().templates().array().shape().cell_ptr();
         let array_proto = context
             .intrinsics()
@@ -260,6 +332,7 @@ impl OptSnapshot {
             context,
             &call_entries,
             &ic_entries,
+            super_meta.as_ref(),
             self_fn,
             global_object,
             depth,
@@ -279,6 +352,10 @@ impl OptSnapshot {
         let string_literals = snapshot_string_literals(code);
         let array_proto_obj = context.intrinsics().constructors().array().prototype();
         let regexp_proto_obj = context.intrinsics().constructors().regexp().prototype();
+        let map_ctor = context.intrinsics().constructors().map();
+        let set_ctor = context.intrinsics().constructors().set();
+        let map_proto_obj = map_ctor.prototype();
+        let set_proto_obj = set_ctor.prototype();
         let array_push_fn = snapshot_builtin_method(&array_proto_obj, "push", Array::push);
         let array_pop_fn = snapshot_builtin_method(&array_proto_obj, "pop", Array::pop);
         let regexp_exec_fn = snapshot_builtin_method(&regexp_proto_obj, "exec", RegExp::exec);
@@ -289,9 +366,7 @@ impl OptSnapshot {
             global_object,
             global_dict_slots,
             math_dict_slots,
-            regexp_shape,
-            regexp_proto,
-            regexp_proto_dict_slots,
+            proto_dict_slots,
             array_shapes,
             array_proto,
             array_proto_dict_slots,
@@ -301,21 +376,38 @@ impl OptSnapshot {
             array_push_fn,
             array_pop_fn,
             regexp_exec_fn,
+            map_ctor_fn: Some(map_ctor.constructor().cell_ptr()),
+            set_ctor_fn: Some(set_ctor.constructor().cell_ptr()),
+            map_get_fn: snapshot_builtin_method(&map_proto_obj, "get", Map::get),
+            map_set_fn: snapshot_builtin_method(&map_proto_obj, "set", Map::set),
+            map_has_fn: snapshot_builtin_method(&map_proto_obj, "has", Map::has),
+            map_delete_fn: snapshot_builtin_method(&map_proto_obj, "delete", Map::delete),
+            set_add_fn: snapshot_builtin_method(&set_proto_obj, "add", Set::add),
+            set_has_fn: snapshot_builtin_method(&set_proto_obj, "has", Set::has),
+            set_delete_fn: snapshot_builtin_method(&set_proto_obj, "delete", Set::delete),
             bindings,
             string_literals,
             empty_obj_shape,
             object_literal_shapes,
             empty_array_shape,
             array_literals,
+            is_length_ic,
+            super_meta,
             inline_callees,
             inline_ctors,
         }
     }
 }
 
-fn snapshot_bindings(context: &Context, code: &CodeBlock) -> Vec<BindingMeta> {
+fn snapshot_bindings(
+    context: &Context,
+    code: &CodeBlock,
+    depth: u8,
+    callee_env_cell: Option<CellPtr>,
+) -> Vec<BindingMeta> {
     let env = context.vm.frame().realm.environment();
     let global_env = (!env.poisoned()).then(|| env.kind().as_global()).flatten();
+    let frame_envs = &context.vm.frame().environments;
     code.bindings
         .iter()
         .map(|b| match b.scope() {
@@ -328,10 +420,35 @@ fn snapshot_bindings(context: &Context, code: &CodeBlock) -> Vec<BindingMeta> {
                 }
                 BindingMeta::GlobalDeclarative(idx)
             }
-            BindingLocatorScope::Stack(env_idx) => BindingMeta::StackDeclarative {
-                env_idx,
-                slot_idx: b.binding_index(),
-            },
+            BindingLocatorScope::Stack(env_idx) => {
+                let slot_idx = b.binding_index();
+                let target_decl = if depth == 0 {
+                    frame_envs
+                        .get(env_idx as usize)
+                        .and_then(|e| e.as_declarative())
+                } else if let Some(target_ctx) = callee_env_cell {
+                    (0..frame_envs.len()).find_map(|i| {
+                        let d = frame_envs.get(i).and_then(|e| e.as_declarative())?;
+                        (d.context_cell() == Some(target_ctx)).then_some(d)
+                    })
+                } else {
+                    None
+                };
+                if let Some(decl) = target_decl
+                    && !decl.poisoned()
+                    && let Some(func_env) = decl.kind().as_function()
+                    && let Some((raw, validity)) = func_env.const_slot_snapshot(slot_idx)
+                    && let Some(val) = global_const_val_from_raw(raw)
+                {
+                    return BindingMeta::StackConst {
+                        env_idx,
+                        expected_ctx: func_env.context_cell(),
+                        val,
+                        validity,
+                    };
+                }
+                BindingMeta::StackDeclarative { env_idx, slot_idx }
+            }
             BindingLocatorScope::GlobalObject => BindingMeta::Other,
         })
         .collect()
@@ -379,10 +496,103 @@ pub(super) fn read_proto_load_fn(
     cell_is_function(cell).then_some(cell)
 }
 
+fn snapshot_super_meta(code: &CodeBlock, func: CellPtr) -> Option<SuperMeta> {
+    let home_obj = cell_function_home_object_ptr(func)?;
+    let home_shape = cell_shape_ptr(home_obj);
+    // SAFETY: `home_shape` is a live `ShapeCell` under no-GC.
+    let super_proto = unsafe { ShapeCell::from_cell(home_shape) }.prototype_ptr()?;
+    let slots = code
+        .ic
+        .iter()
+        .map(|name| resolve_super_prop_slot(super_proto, name))
+        .collect();
+    Some(SuperMeta {
+        func,
+        home_obj,
+        home_shape,
+        super_proto,
+        slots,
+    })
+}
+
+fn resolve_super_prop_slot(super_proto: CellPtr, name: &JsString) -> Option<SuperPropSlot> {
+    let key = PropertyKey::String(name.clone());
+    let mut missing_guards = Vec::new();
+    let mut cur = Some(super_proto);
+    for _ in 0..4 {
+        let obj = cur?;
+        let shape = cell_shape_ptr(obj);
+        // SAFETY: `shape` is a live `ShapeCell` under no-GC.
+        let sc = unsafe { ShapeCell::from_cell(shape) };
+        if sc.is_dictionary() {
+            let dict = cell_header(obj).slots_ptr()?;
+            if sc.descriptors_ptr() != Some(dict) {
+                return None;
+            }
+            let nd = NameDictionary::from_cell(dict);
+            if let Some(found) = nd.lookup(&key) {
+                let (version, value_offset) = nd.jit_data_slot_layout(&key)?;
+                let known_fn = nd
+                    .get_entry(found.index)
+                    .and_then(|(_, tv)| tv.as_cell_ptr())
+                    .filter(|&c| cell_is_function(c));
+                return Some(SuperPropSlot {
+                    missing_guards,
+                    holder: obj,
+                    slot: SuperSlotLoc::Dict(DictSlot {
+                        shape,
+                        dict,
+                        version,
+                        value_offset,
+                    }),
+                    known_fn,
+                });
+            }
+            missing_guards.push((obj, shape, Some((dict, nd.version()))));
+        } else {
+            if let Some(details) = sc.lookup(&key) {
+                if details.kind != PropertyKind::Data {
+                    return None;
+                }
+                let (slot, known_fn) = match details.location {
+                    SlotLocation::InObject(slot_index) => {
+                        let idx = u32::from(slot_index);
+                        (
+                            SuperSlotLoc::InObject {
+                                shape,
+                                slot_index: idx,
+                            },
+                            read_proto_load_fn(obj, idx, true),
+                        )
+                    }
+                    SlotLocation::OutOfObject(dynamic_index) => (
+                        SuperSlotLoc::OutOfObject {
+                            shape,
+                            dynamic_index,
+                        },
+                        read_proto_load_fn(obj, dynamic_index, false),
+                    ),
+                };
+                return Some(SuperPropSlot {
+                    missing_guards,
+                    holder: obj,
+                    slot,
+                    known_fn,
+                });
+            }
+            missing_guards.push((obj, shape, None));
+        }
+        cur = sc.prototype_ptr();
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn snapshot_inline_callees(
     context: &Context,
     call_entries: &[(u8, Option<CellPtr>)],
     ic_entries: &[IcPlan],
+    super_meta: Option<&SuperMeta>,
     self_fn: Option<CellPtr>,
     global_object: CellPtr,
     depth: u8,
@@ -399,6 +609,13 @@ fn snapshot_inline_callees(
             map.insert(target.addr(), callee);
         }
     };
+    if let Some(meta) = super_meta {
+        for slot in meta.slots.iter().flatten() {
+            if let Some(fn_cell) = slot.known_fn {
+                try_add(fn_cell);
+            }
+        }
+    }
     for &(cstate, ctarget) in call_entries {
         if cstate == call_state::MONOMORPHIC_FN
             && let Some(target) = ctarget
@@ -623,8 +840,178 @@ fn snapshot_proto_dict_slots(
         .collect()
 }
 
-/// Snapshots dictionary-mode data properties inherited from `Array.prototype` across all
-/// zero-own-property dense/empty `Array` transition shapes reachable from `array_base_shape`.
+/// Snapshots dictionary-mode data properties inherited from builtin prototypes (`RegExp`, `Map`,
+/// `Set`, and materialized concrete `TypedArray` subclasses via `%TypedArray%.prototype`).
+fn snapshot_builtin_proto_dict_slots(
+    context: &Context,
+    code: &CodeBlock,
+) -> Vec<Vec<ProtoDictEntry>> {
+    let mut pairs: Vec<(CellPtr, CellPtr)> = Vec::with_capacity(3);
+    let rx_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
+    let rx_proto = context
+        .intrinsics()
+        .constructors()
+        .regexp()
+        .prototype()
+        .cell_ptr();
+    pairs.push((rx_shape, rx_proto));
+
+    let map_proto = context
+        .intrinsics()
+        .constructors()
+        .map()
+        .prototype()
+        .cell_ptr();
+    let map_base = context
+        .root_shape
+        .for_type::<OrderedMap<JsValue>>()
+        .cell_ptr();
+    // SAFETY: `map_base` is a live root `ShapeCell` under no-GC.
+    if let Some(map_shape) =
+        unsafe { ShapeCell::from_cell(map_base) }.lookup_prototype_transition(Some(map_proto))
+    {
+        pairs.push((map_shape, map_proto));
+    }
+
+    let set_proto = context
+        .intrinsics()
+        .constructors()
+        .set()
+        .prototype()
+        .cell_ptr();
+    let set_base = context.root_shape.for_type::<OrderedSet>().cell_ptr();
+    // SAFETY: `set_base` is a live root `ShapeCell` under no-GC.
+    if let Some(set_shape) =
+        unsafe { ShapeCell::from_cell(set_base) }.lookup_prototype_transition(Some(set_proto))
+    {
+        pairs.push((set_shape, set_proto));
+    }
+
+    let mut merged: Vec<Vec<ProtoDictEntry>> = vec![Vec::new(); code.ic.len()];
+    for (shape, proto) in pairs {
+        for (idx, dslot_opt) in snapshot_proto_dict_slots(code, shape, proto)
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(dslot) = dslot_opt {
+                merged[idx].push(ProtoDictEntry {
+                    inst_shape: shape,
+                    mid_guard: None,
+                    holder_proto: proto,
+                    dslot,
+                });
+            }
+        }
+    }
+    snapshot_typed_array_proto_dict_slots(context, code, &mut merged);
+    merged
+}
+
+fn snapshot_typed_array_proto_dict_slots(
+    context: &Context,
+    code: &CodeBlock,
+    merged: &mut [Vec<ProtoDictEntry>],
+) {
+    const KINDS: &[TypedArrayKind] = &[
+        TypedArrayKind::Int8,
+        TypedArrayKind::Uint8,
+        TypedArrayKind::Uint8Clamped,
+        TypedArrayKind::Int16,
+        TypedArrayKind::Uint16,
+        TypedArrayKind::Int32,
+        TypedArrayKind::Uint32,
+        TypedArrayKind::BigInt64,
+        TypedArrayKind::BigUint64,
+        #[cfg(feature = "float16")]
+        TypedArrayKind::Float16,
+        TypedArrayKind::Float32,
+        TypedArrayKind::Float64,
+    ];
+    let ctors = context.intrinsics().constructors();
+    let ta_proto = ctors.typed_array().prototype().cell_ptr();
+    let ta_proto_shape = cell_shape_ptr(ta_proto);
+    if !ShapeView::from_cell(ta_proto_shape).is_unique() {
+        return;
+    }
+    let Some(ta_dict) = cell_header(ta_proto).slots_ptr() else {
+        return;
+    };
+    let ta_base = context.root_shape.for_type::<TypedArray>().cell_ptr();
+    let mut ta_slots: Option<Vec<Option<DictSlot>>> = None;
+
+    for &kind in KINDS {
+        let mid_proto = (kind.standard_constructor())(ctors).prototype().cell_ptr();
+        // SAFETY: `ta_base` and `ek_shape` are live `ShapeCell`s under no-GC.
+        let Some(ek_shape) = unsafe { ShapeCell::from_cell(ta_base) }
+            .lookup_elements_kind_transition(kind.to_elements_kind())
+        else {
+            continue;
+        };
+        // SAFETY: `ek_shape` is a live `ShapeCell` under no-GC.
+        let Some(inst_shape) =
+            unsafe { ShapeCell::from_cell(ek_shape) }.lookup_prototype_transition(Some(mid_proto))
+        else {
+            continue;
+        };
+        let inst_view = ShapeView::from_cell(inst_shape);
+        if inst_view.is_unique() || inst_view.prototype_ptr() != Some(mid_proto) {
+            continue;
+        }
+        let mid_shape = cell_shape_ptr(mid_proto);
+        let mid_view = ShapeView::from_cell(mid_shape);
+        if mid_view.prototype_ptr() != Some(ta_proto) {
+            continue;
+        }
+        let mid_dict_opt = if mid_view.is_unique() {
+            let Some(dict) = cell_header(mid_proto).slots_ptr() else {
+                continue;
+            };
+            Some((dict, NameDictionary::from_cell(dict).version()))
+        } else {
+            None
+        };
+
+        let slots = ta_slots.get_or_insert_with(|| {
+            code.ic
+                .iter()
+                .map(|name| {
+                    let key = PropertyKey::String(name.clone());
+                    let (version, value_offset) =
+                        NameDictionary::from_cell(ta_dict).jit_data_slot_layout(&key)?;
+                    Some(DictSlot {
+                        shape: ta_proto_shape,
+                        dict: ta_dict,
+                        version,
+                        value_offset,
+                    })
+                })
+                .collect()
+        });
+        for (idx, (name, dslot_opt)) in code.ic.iter().zip(slots.iter().copied()).enumerate() {
+            let Some(dslot) = dslot_opt else {
+                continue;
+            };
+            let key = PropertyKey::String(name.clone());
+            if inst_view.lookup(&key).is_some() {
+                continue;
+            }
+            let shadowed = match mid_dict_opt {
+                Some((dict, _)) => NameDictionary::from_cell(dict).lookup(&key).is_some(),
+                None => mid_view.lookup(&key).is_some(),
+            };
+            if shadowed {
+                continue;
+            }
+            merged[idx].push(ProtoDictEntry {
+                inst_shape,
+                mid_guard: Some((mid_proto, mid_shape, mid_dict_opt)),
+                holder_proto: ta_proto,
+                dslot,
+            });
+        }
+    }
+}
+
 fn snapshot_array_proto_dict_slots(
     code: &CodeBlock,
     array_base_shape: CellPtr,

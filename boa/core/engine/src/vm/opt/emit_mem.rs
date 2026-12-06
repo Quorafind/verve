@@ -19,12 +19,14 @@ use boa_mir::{
 
 use crate::object::dictionary::NAME_DICT_VERSION_OFFSET;
 use crate::object::protectors::ProtectorKind;
-use crate::vm::opcode::{IndexOperand, RegisterOperand};
+use crate::vm::opcode::{IndexOperand, Instruction, RegisterOperand};
 
-use super::graph::{BuildFailure, GraphCtx, InlineFrame};
+use super::graph::{
+    BuildFailure, DecodedInst, GraphCtx, InlineFrame, PendingPolyMethod, PolyMethodEntry,
+};
 use super::snapshot::{
-    BindingMeta, DictSlot, GlobalConstVal, IcPlan, MonoIc, raw_const_type_set, read_proto_load_fn,
-    u32_off,
+    BindingMeta, DictSlot, GlobalConstVal, IcPlan, MonoIc, ProtoDictEntry, ProtoMissingGuard,
+    SuperSlotLoc, raw_const_type_set, read_proto_load_fn, u32_off,
 };
 
 impl GraphCtx {
@@ -35,13 +37,175 @@ impl GraphCtx {
         self.set_reg(dst, self.this_param, TypeSet::ANY_JS);
     }
 
+    #[inline]
+    fn c_heap(&mut self, cell: CellPtr) -> ValueId {
+        let href = self.consts.intern(cell);
+        self.c_val(ConstVal::Heap(href))
+    }
+
+    pub(super) fn emit_get_function_object(
+        &mut self,
+        dst: RegisterOperand,
+    ) -> Result<(), BuildFailure> {
+        let func = self
+            .snap
+            .super_meta
+            .as_ref()
+            .ok_or(BuildFailure::Unsupported)?
+            .func;
+        if self.inline_frame.is_none() {
+            self.expected_fn = Some(func);
+        }
+        let val = self.c_heap(func);
+        self.set_reg(dst, val, TypeSet::OBJECT);
+        Ok(())
+    }
+
+    pub(super) fn emit_get_home_object(
+        &mut self,
+        reg: RegisterOperand,
+        pc: u32,
+    ) -> Result<(), BuildFailure> {
+        let (func, home_obj) = {
+            let meta = self
+                .snap
+                .super_meta
+                .as_ref()
+                .ok_or(BuildFailure::Unsupported)?;
+            (meta.func, meta.home_obj)
+        };
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let fn_val = self.reg_val(reg);
+        let exp_fn = self.c_heap(func);
+        let same = self.b.emit_val(Op::CmpTaggedIdentity(fn_val, exp_fn), None);
+        self.emit_deopt_if_false(same, fs, DeoptReason::GuardFail);
+        let home_val = self.c_heap(home_obj);
+        self.set_reg(reg, home_val, TypeSet::OBJECT);
+        Ok(())
+    }
+
+    pub(super) fn emit_is_object(
+        &mut self,
+        reg: RegisterOperand,
+        pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        let ty = self.state_ty[usize::from(reg)];
+        if ty == TypeSet::OBJECT {
+            let v = self.c_val(ConstVal::Raw(RawValue::TRUE));
+            self.set_reg(reg, v, TypeSet::BOOL);
+            return Ok(false);
+        }
+        if matches!(
+            ty,
+            TypeSet::INT32
+                | TypeSet::DOUBLE
+                | TypeSet::BOOL
+                | TypeSet::NULL
+                | TypeSet::UNDEFINED
+                | TypeSet::STRING
+        ) {
+            let v = self.c_val(ConstVal::Raw(RawValue::FALSE));
+            self.set_reg(reg, v, TypeSet::BOOL);
+            return Ok(false);
+        }
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        self.b.terminate(Terminator::Deopt {
+            fs,
+            reason: DeoptReason::GuardFail,
+        });
+        Ok(true)
+    }
+
+    pub(super) fn emit_get_prototype(
+        &mut self,
+        reg: RegisterOperand,
+        pc: u32,
+    ) -> Result<(), BuildFailure> {
+        let (home_obj, home_shape, super_proto) = {
+            let meta = self
+                .snap
+                .super_meta
+                .as_ref()
+                .ok_or(BuildFailure::Unsupported)?;
+            (meta.home_obj, meta.home_shape, meta.super_proto)
+        };
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let obj = self.reg_val(reg);
+        let exp_home = self.c_heap(home_obj);
+        let same = self.b.emit_val(Op::CmpTaggedIdentity(obj, exp_home), None);
+        self.emit_deopt_if_false(same, fs, DeoptReason::ShapeMismatch);
+        let sref = self.consts.intern(home_shape);
+        self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
+        let proto_val = self.c_heap(super_proto);
+        self.set_reg(reg, proto_val, TypeSet::OBJECT);
+        Ok(())
+    }
+
+    pub(super) fn emit_get_named_with_this(
+        &mut self,
+        dst: RegisterOperand,
+        value: RegisterOperand,
+        ic_index: IndexOperand,
+        pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        let (super_proto, sslot) = {
+            let meta = self
+                .snap
+                .super_meta
+                .as_ref()
+                .ok_or(BuildFailure::Unsupported)?;
+            let sslot = meta
+                .slots
+                .get(usize::from(ic_index))
+                .and_then(Option::as_ref)
+                .cloned()
+                .ok_or(BuildFailure::Unsupported)?;
+            (meta.super_proto, sslot)
+        };
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let obj = self.reg_val(value);
+        let exp_proto = self.c_heap(super_proto);
+        let same = self.b.emit_val(Op::CmpTaggedIdentity(obj, exp_proto), None);
+        self.emit_deopt_if_false(same, fs, DeoptReason::ShapeMismatch);
+
+        for guard in sslot.missing_guards {
+            self.emit_proto_missing_guard(guard, fs);
+        }
+
+        let holder_val = self.c_heap(sslot.holder);
+        let val = match sslot.slot {
+            SuperSlotLoc::InObject { shape, slot_index } => {
+                let sref = self.consts.intern(shape);
+                self.b.emit_void(Op::GuardShape(holder_val, sref), Some(fs));
+                let off = fixed_slot_off(slot_index)?;
+                self.b.emit_val(
+                    Op::LoadField(holder_val, FieldKind::Fixed, off, Repr::Tagged),
+                    None,
+                )
+            }
+            SuperSlotLoc::OutOfObject {
+                shape,
+                dynamic_index,
+            } => {
+                let sref = self.consts.intern(shape);
+                self.b.emit_void(Op::GuardShape(holder_val, sref), Some(fs));
+                self.emit_load_dynamic_slot(holder_val, dynamic_index, fs)?
+            }
+            SuperSlotLoc::Dict(dslot) => self.emit_dict_slot_load(holder_val, dslot, fs),
+        };
+        self.set_reg(dst, val, TypeSet::ANY_JS);
+        if let Some(known_fn) = sslot.known_fn {
+            self.reg_known_fns[usize::from(dst)] = Some(vec![known_fn]);
+        }
+        Ok(false)
+    }
+
     pub(super) fn emit_get_name(
         &mut self,
         dst: RegisterOperand,
         binding_index: IndexOperand,
         pc: u32,
     ) -> Result<(), BuildFailure> {
-        self.uses_env_chain = true;
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let meta = self
             .snap
@@ -66,6 +230,7 @@ impl GraphCtx {
                 Ok(())
             }
             BindingMeta::GlobalDeclarative(slot_idx) => {
+                self.uses_env_chain = true;
                 let idx_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
                 let idx_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(idx_i32)));
                 let val = self.b.emit_val(
@@ -76,7 +241,40 @@ impl GraphCtx {
                 self.set_reg(dst, val, TypeSet::ANY_JS);
                 Ok(())
             }
+            BindingMeta::StackConst {
+                env_idx,
+                expected_ctx,
+                val,
+                validity,
+            } => {
+                self.uses_env_chain = true;
+                if self.inline_frame.is_none() {
+                    if let Some(prev) = self.env_stack_idx
+                        && prev != env_idx
+                    {
+                        return Err(BuildFailure::Unsupported);
+                    }
+                    self.env_stack_idx = Some(env_idx);
+                }
+                let ctx_ref = self.consts.intern(expected_ctx);
+                self.b
+                    .emit_void(Op::GuardFunction(self.env_param, ctx_ref), Some(fs));
+                let v_ref = self.consts.intern(validity);
+                self.b.emit_void(Op::GuardValidity(v_ref), Some(fs));
+                let (v, ty) = match val {
+                    GlobalConstVal::Raw(raw) => {
+                        (self.c_val(ConstVal::Raw(raw)), raw_const_type_set(raw))
+                    }
+                    GlobalConstVal::Object(cell) => {
+                        let href = self.consts.intern(cell);
+                        (self.c_val(ConstVal::Heap(href)), TypeSet::OBJECT)
+                    }
+                };
+                self.set_reg(dst, v, ty);
+                Ok(())
+            }
             BindingMeta::StackDeclarative { env_idx, slot_idx } => {
+                self.uses_env_chain = true;
                 if self.inline_frame.is_none() {
                     if let Some(prev) = self.env_stack_idx
                         && prev != env_idx
@@ -119,7 +317,7 @@ impl GraphCtx {
                     | MonoIc::ProtoLoad { .. }
             ) | IcPlan::Poly(_)
         ) {
-            return self.emit_get_named_from_val(dst, obj, slot, pc);
+            return self.emit_get_named_from_val(dst, obj, slot, pc, None);
         }
         // Dictionary-mode global object fast path guarded by `(shape, dict_cell, version)` plus
         // entry check on unpoisoned global declarative environment length.
@@ -183,6 +381,130 @@ impl GraphCtx {
         )
     }
 
+    fn emit_proto_missing_guard(&mut self, guard: ProtoMissingGuard, fs: boa_mir::FsId) {
+        let (mid_obj, mid_shape, mid_dict) = guard;
+        let mid_val = self.c_heap(mid_obj);
+        let msref = self.consts.intern(mid_shape);
+        self.b.emit_void(Op::GuardShape(mid_val, msref), Some(fs));
+        if let Some((dict_cell, version)) = mid_dict {
+            let dict = self.b.emit_val(
+                Op::LoadField(
+                    mid_val,
+                    FieldKind::Fixed,
+                    u32_off(OBJECT_SLOTS_OFFSET),
+                    Repr::Tagged,
+                ),
+                None,
+            );
+            let exp_dict = self.c_heap(dict_cell);
+            let same_dict = self.b.emit_val(Op::CmpTaggedIdentity(dict, exp_dict), None);
+            self.emit_deopt_if_false(same_dict, fs, DeoptReason::ShapeMismatch);
+            let ver = self.b.emit_val(
+                Op::LoadField(
+                    dict,
+                    FieldKind::Fixed,
+                    u32_off(NAME_DICT_VERSION_OFFSET),
+                    Repr::Int32,
+                ),
+                None,
+            );
+            let exp_ver = self.c_i32(version.cast_signed());
+            let ver_ok = self.b.emit_val(Op::CmpI32(IntCmp::Eq, ver, exp_ver), None);
+            self.emit_deopt_if_false(ver_ok, fs, DeoptReason::ShapeMismatch);
+        }
+    }
+
+    fn emit_proto_dict_entry_load(&mut self, entry: ProtoDictEntry, fs: boa_mir::FsId) -> ValueId {
+        if let Some(guard) = entry.mid_guard {
+            self.emit_proto_missing_guard(guard, fs);
+        }
+        let proto_ref = self.consts.intern(entry.holder_proto);
+        let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+        self.emit_dict_slot_load(proto_val, entry.dslot, fs)
+    }
+
+    fn emit_proto_dict_candidates(
+        &mut self,
+        dst: RegisterOperand,
+        obj: ValueId,
+        candidates: &[ProtoDictEntry],
+        array_slot: Option<DictSlot>,
+        fs: boa_mir::FsId,
+    ) {
+        if candidates.len() == 1 && array_slot.is_none() {
+            let entry = candidates[0];
+            let sref = self.consts.intern(entry.inst_shape);
+            self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
+            let val = self.emit_proto_dict_entry_load(entry, fs);
+            self.set_reg(dst, val, TypeSet::ANY_JS);
+            return;
+        }
+        let merge_bb = self.b.create_block();
+        let out_val = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+        for (idx, &entry) in candidates.iter().enumerate() {
+            let is_last = array_slot.is_none() && idx + 1 == candidates.len();
+            let sref = self.consts.intern(entry.inst_shape);
+            if is_last {
+                self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
+                let val = self.emit_proto_dict_entry_load(entry, fs);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![val],
+                });
+            } else {
+                let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
+                let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
+                self.b.terminate(Terminator::Branch {
+                    cond,
+                    then_target: hit_bb,
+                    then_args: Vec::new(),
+                    else_target: miss_bb,
+                    else_args: Vec::new(),
+                });
+                self.b.switch_to_block(hit_bb);
+                let val = self.emit_proto_dict_entry_load(entry, fs);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![val],
+                });
+                self.b.switch_to_block(miss_bb);
+            }
+        }
+        if let Some(aslot) = array_slot {
+            let shapes = self.snap.array_shapes.clone();
+            let hit_bb = self.b.create_block();
+            for shape in shapes {
+                let sref = self.consts.intern(shape);
+                let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
+                let miss_bb = self.b.create_block();
+                self.b.terminate(Terminator::Branch {
+                    cond,
+                    then_target: hit_bb,
+                    then_args: Vec::new(),
+                    else_target: miss_bb,
+                    else_args: Vec::new(),
+                });
+                self.b.switch_to_block(miss_bb);
+            }
+            self.b.terminate(Terminator::Deopt {
+                fs,
+                reason: DeoptReason::ShapeMismatch,
+            });
+            self.b.switch_to_block(hit_bb);
+            let proto_ref = self.consts.intern(self.snap.array_proto);
+            let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+            let val = self.emit_dict_slot_load(proto_val, aslot, fs);
+            self.b.terminate(Terminator::Jump {
+                target: merge_bb,
+                args: vec![val],
+            });
+        }
+        self.b.switch_to_block(merge_bb);
+        self.set_reg(dst, out_val, TypeSet::ANY_JS);
+    }
+
     pub(super) fn emit_get_named(
         &mut self,
         dst: RegisterOperand,
@@ -190,6 +512,7 @@ impl GraphCtx {
         ic_index: IndexOperand,
         slot: IndexOperand,
         pc: u32,
+        block_tail: &[DecodedInst],
     ) -> Result<bool, BuildFailure> {
         let obj = self.reg_val(value);
         if matches!(self.ic_plan(slot), IcPlan::Mono(MonoIc::Uninitialized)) {
@@ -205,59 +528,28 @@ impl GraphCtx {
                 self.set_reg(dst, val, TypeSet::ANY_JS);
                 return Ok(false);
             }
-            if let Some(rslot) = self
+            let candidates = self
                 .snap
-                .regexp_proto_dict_slots
+                .proto_dict_slots
                 .get(usize::from(ic_index))
-                .copied()
-                .flatten()
-            {
-                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-                let rx_sref = self.consts.intern(self.snap.regexp_shape);
-                self.b.emit_void(Op::GuardShape(obj, rx_sref), Some(fs));
-                let proto_ref = self.consts.intern(self.snap.regexp_proto);
-                let proto_val = self.c_val(ConstVal::Heap(proto_ref));
-                let val = self.emit_dict_slot_load(proto_val, rslot, fs);
-                self.set_reg(dst, val, TypeSet::ANY_JS);
-                return Ok(false);
-            }
-            if !self.snap.array_shapes.is_empty()
-                && let Some(aslot) = self
-                    .snap
+                .cloned()
+                .unwrap_or_default();
+            let array_slot = if self.snap.array_shapes.is_empty() {
+                None
+            } else {
+                self.snap
                     .array_proto_dict_slots
                     .get(usize::from(ic_index))
                     .copied()
                     .flatten()
-            {
+            };
+            if !candidates.is_empty() || array_slot.is_some() {
                 let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-                let shapes = self.snap.array_shapes.clone();
-                let hit_bb = self.b.create_block();
-                for shape in shapes {
-                    let sref = self.consts.intern(shape);
-                    let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
-                    let miss_bb = self.b.create_block();
-                    self.b.terminate(Terminator::Branch {
-                        cond,
-                        then_target: hit_bb,
-                        then_args: Vec::new(),
-                        else_target: miss_bb,
-                        else_args: Vec::new(),
-                    });
-                    self.b.switch_to_block(miss_bb);
-                }
-                self.b.terminate(Terminator::Deopt {
-                    fs,
-                    reason: DeoptReason::ShapeMismatch,
-                });
-                self.b.switch_to_block(hit_bb);
-                let proto_ref = self.consts.intern(self.snap.array_proto);
-                let proto_val = self.c_val(ConstVal::Heap(proto_ref));
-                let val = self.emit_dict_slot_load(proto_val, aslot, fs);
-                self.set_reg(dst, val, TypeSet::ANY_JS);
+                self.emit_proto_dict_candidates(dst, obj, &candidates, array_slot, fs);
                 return Ok(false);
             }
         }
-        self.emit_get_named_from_val(dst, obj, slot, pc)
+        self.emit_get_named_from_val(dst, obj, slot, pc, Some((usize::from(value), block_tail)))
     }
 
     fn emit_get_named_from_val(
@@ -266,6 +558,7 @@ impl GraphCtx {
         obj: ValueId,
         slot: IndexOperand,
         pc: u32,
+        fuse_ctx: Option<(usize, &[DecodedInst])>,
     ) -> Result<bool, BuildFailure> {
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         match self.ic_plan(slot) {
@@ -324,19 +617,68 @@ impl GraphCtx {
                 Ok(false)
             }
             IcPlan::Poly(entries) => {
+                // Single-pass fused dispatch: when every polymorphic entry is a `ProtoLoad`
+                // resolving to a JS method and the same basic block immediately invokes it as
+                // `recv.method(args...)` after pure argument moves (with `dst` dead afterward),
+                // defer emission until `CallReg` so one `TestShape` chain drives both method
+                // devirtualization and GVN receiver-shape propagation into each inlined body.
+                let mut fused_entries: Option<Vec<PolyMethodEntry>> = if self.vstack.is_empty()
+                    && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.pending_poly_method.is_none()
+                    && !self.in_osr_tail
+                {
+                    Some(Vec::with_capacity(entries.len()))
+                } else {
+                    None
+                };
                 let mut poly_fns: Vec<CellPtr> = Vec::new();
                 for entry in &entries {
                     if let MonoIc::ProtoLoad {
+                        shape,
+                        validity,
                         holder,
                         slot_index,
                         in_object,
-                        ..
                     } = *entry
                         && let Some(fn_cell) = read_proto_load_fn(holder, slot_index, in_object)
-                        && !poly_fns.contains(&fn_cell)
                     {
-                        poly_fns.push(fn_cell);
+                        if !poly_fns.contains(&fn_cell) {
+                            poly_fns.push(fn_cell);
+                        }
+                        if let Some(ref mut fe) = fused_entries {
+                            fe.push(PolyMethodEntry {
+                                shape,
+                                validity,
+                                holder,
+                                slot_index,
+                                in_object,
+                                fn_cell,
+                            });
+                        }
+                    } else {
+                        fused_entries = None;
                     }
+                }
+                if let Some((recv_reg, block_tail)) = fuse_ctx
+                    && let Some(fe) = fused_entries
+                    && fe
+                        .iter()
+                        .any(|e| self.snap.inline_callees.contains_key(&e.fn_cell.addr()))
+                    && can_fuse_poly_method_call(
+                        usize::from(dst),
+                        recv_reg,
+                        block_tail,
+                        &self.live_in,
+                    )
+                {
+                    self.pending_poly_method = Some(PendingPolyMethod {
+                        dst: usize::from(dst),
+                        recv_reg,
+                        recv_val: obj,
+                        get_fs: fs,
+                        entries: fe,
+                    });
+                    return Ok(false);
                 }
                 let merge_bb = self.b.create_block();
                 let res = self
@@ -448,6 +790,7 @@ impl GraphCtx {
         &mut self,
         value: RegisterOperand,
         object: RegisterOperand,
+        ic_index: IndexOperand,
         slot: IndexOperand,
         pc: u32,
         next_pc: u32,
@@ -460,10 +803,43 @@ impl GraphCtx {
             let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
             let (obj, val) = (self.reg_val(object), self.reg_val(value));
             let off = fixed_slot_off(slot_index)?;
-            if self.may_be_rc(value) {
-                self.b.emit_void(Op::GuardNotRc(val), Some(fs));
-            }
             let wb = self.may_be_object(value);
+            if !self.may_be_rc(value) {
+                self.b
+                    .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+                return Ok(false);
+            }
+            if self.state_ty[usize::from(value)] == TypeSet::STRING {
+                let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
+                let (fast_bb, slow_bb, merge_bb) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                self.b.terminate(Terminator::Branch {
+                    cond: not_rc,
+                    then_target: fast_bb,
+                    then_args: Vec::new(),
+                    else_target: slow_bb,
+                    else_args: Vec::new(),
+                });
+                self.b.switch_to_block(fast_bb);
+                self.b
+                    .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: Vec::new(),
+                });
+                self.b.switch_to_block(slow_bb);
+                self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: Vec::new(),
+                });
+                self.b.switch_to_block(merge_bb);
+                return Ok(false);
+            }
+            self.b.emit_void(Op::GuardNotRc(val), Some(fs));
             self.b
                 .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
             return Ok(false);
@@ -473,6 +849,14 @@ impl GraphCtx {
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
         let wb = self.may_be_object(value);
         match self.ic_plan(slot) {
+            IcPlan::Mono(MonoIc::Uninitialized) if self.snap.is_length_ic(ic_index) => {
+                let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
+                let _ = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::SetArrayLength, vec![obj, val]),
+                    Some(post_fs),
+                );
+                Ok(false)
+            }
             IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
             IcPlan::Mono(MonoIc::OwnFixedStore { shape, slot_index }) => {
                 let sref = self.consts.intern(shape);
@@ -559,16 +943,7 @@ impl GraphCtx {
                 .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
             return Ok(());
         }
-        let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
-        let slot_i32 = i32::try_from(slot_index).map_err(|_| BuildFailure::Unsupported)?;
-        if self.state_ty[usize::from(val_reg)] == TypeSet::STRING {
-            let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
-            let _ = self.b.emit_val(
-                Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
-                Some(post_fs),
-            );
-            return Ok(());
-        }
+        let _ = next_pc;
         let old = self.b.emit_val(
             Op::LoadField(obj, FieldKind::Fixed, off, Repr::Tagged),
             None,
@@ -614,11 +989,7 @@ impl GraphCtx {
             args: Vec::new(),
         });
         self.b.switch_to_block(slow_bb);
-        let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
-        let _ = self.b.emit_val(
-            Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
-            Some(post_fs),
-        );
+        self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
         self.b.terminate(Terminator::Jump {
             target: merge_bb,
             args: Vec::new(),
@@ -955,16 +1326,7 @@ impl GraphCtx {
                 .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
             return Ok(());
         }
-        let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
-        let slot_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
-        if self.state_ty[usize::from(value)] == TypeSet::STRING {
-            let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
-            let _ = self.b.emit_val(
-                Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
-                Some(post_fs),
-            );
-            return Ok(());
-        }
+        let _ = next_pc;
         let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
         let (fast_bb, slow_bb, merge_bb) = (
             self.b.create_block(),
@@ -986,11 +1348,7 @@ impl GraphCtx {
             args: Vec::new(),
         });
         self.b.switch_to_block(slow_bb);
-        let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
-        let _ = self.b.emit_val(
-            Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
-            Some(post_fs),
-        );
+        self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
         self.b.terminate(Terminator::Jump {
             target: merge_bb,
             args: Vec::new(),
@@ -1051,7 +1409,7 @@ impl GraphCtx {
 
     pub(super) fn may_be_object(&self, reg: RegisterOperand) -> bool {
         let ty = self.state_ty[usize::from(reg)];
-        ty.contains(TypeSet::OBJECT)
+        ty.intersects(TypeSet::OBJECT | TypeSet::STRING)
     }
 
     pub(super) fn may_be_rc(&self, reg: RegisterOperand) -> bool {
@@ -1070,10 +1428,79 @@ impl GraphCtx {
     }
 }
 
-fn fixed_slot_off(slot_index: u32) -> Result<u32, BuildFailure> {
+pub(super) fn fixed_slot_off(slot_index: u32) -> Result<u32, BuildFailure> {
     u32_off(INOBJECT_SLOTS_OFFSET)
         .checked_add(slot_index.checked_mul(8).ok_or(BuildFailure::Unsupported)?)
         .ok_or(BuildFailure::Unsupported)
+}
+
+/// Returns `true` if `block_tail` reaches a `CallReg { this == recv_reg, func == dst }` within
+/// a short sequence of pure, non-throwing, non-deopting argument setup instructions, and `dst` is
+/// never read after that `CallReg`.
+fn can_fuse_poly_method_call(
+    dst: usize,
+    recv_reg: usize,
+    block_tail: &[DecodedInst],
+    live_in: &rustc_hash::FxHashMap<u32, u128>,
+) -> bool {
+    for (idx, item) in block_tail.iter().take(10).enumerate() {
+        match item.instr {
+            Instruction::CallReg {
+                dst: call_dst,
+                this,
+                func,
+                args_start,
+                argument_count,
+                ..
+            } => {
+                if usize::from(func) != dst || usize::from(this) != recv_reg {
+                    return false;
+                }
+                let start = usize::from(args_start);
+                let argc = usize::from(argument_count);
+                if dst >= start && dst < start + argc {
+                    return false;
+                }
+                if usize::from(call_dst) == dst {
+                    return true;
+                }
+                if let Some(&mask) = live_in.get(&item.next_pc) {
+                    return dst < 128 && ((mask >> dst) & 1) == 0;
+                }
+                return block_tail.get(idx + 1).is_some_and(|next_item| {
+                    live_in
+                        .get(&next_item.pc)
+                        .is_some_and(|&mask| dst < 128 && ((mask >> dst) & 1) == 0)
+                });
+            }
+            Instruction::Move { dst: d, src } => {
+                let (di, si) = (usize::from(d), usize::from(src));
+                if di == dst || di == recv_reg || si == dst {
+                    return false;
+                }
+            }
+            Instruction::StoreUndefined { dst: d }
+            | Instruction::StoreNull { dst: d }
+            | Instruction::StoreTrue { dst: d }
+            | Instruction::StoreFalse { dst: d }
+            | Instruction::StoreZero { dst: d }
+            | Instruction::StoreOne { dst: d }
+            | Instruction::StoreInt8 { dst: d, .. }
+            | Instruction::StoreInt16 { dst: d, .. }
+            | Instruction::StoreInt32 { dst: d, .. }
+            | Instruction::StoreFloat { dst: d, .. }
+            | Instruction::StoreDouble { dst: d, .. }
+            | Instruction::This { dst: d }
+            | Instruction::GetArgument { dst: d, .. } => {
+                let di = usize::from(d);
+                if di == dst || di == recv_reg {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn dynamic_slot_off(dynamic_index: u32) -> Result<u32, BuildFailure> {

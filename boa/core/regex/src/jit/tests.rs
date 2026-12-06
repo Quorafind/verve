@@ -407,3 +407,87 @@ fn unsupported_patterns_budget_limits_and_unwind_lifecycle() {
         assert_eq!(live.regions(), 0);
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn o11_top_dispatch_jump_table_inner_prefilter_and_inline_scan() {
+    let live = Rc::new(LiveCode::unlimited());
+
+    // 1. 13-branch JS tokenizer sticky regex (overlapping first chars `/`, `=`, `!` and 1-branch ops).
+    let tok_pat = r#"//[^\n]*|\s+|[A-Za-z_$][\w$]*|\d+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|===|!==|=>|&&|\|\||[+\-*/%<>=!?:;,.(){}\[\]]"#;
+    let tok_re = CompiledRegex::compile(tok_pat, Flags::STICKY).unwrap();
+    let tok_jit = tok_re.compile_jit(&live).unwrap();
+    let sample = "function f(a, b) { const x = a === b && a !== 0 ? a => a / 2 : 'ok'; // cmt\n return x + 1; }\n";
+    let sample_u16: Vec<u16> = sample.encode_utf16().collect();
+    let mut pos = 0;
+    while pos < sample.len() {
+        let vm_m = tok_re.find_latin1(sample.as_bytes(), pos);
+        let jit_m = tok_jit.find_latin1(sample.as_bytes(), pos);
+        let jit_u16 = tok_jit.find_utf16(&sample_u16, pos);
+        assert_eq!(jit_m, vm_m, "sticky mismatch at pos={pos}");
+        assert_eq!(jit_u16, vm_m, "sticky utf16 mismatch at pos={pos}");
+        pos = vm_m.map_or(pos + 1, |m| m.range.1);
+    }
+
+    // 2. Leftmost-first priority with overlapping multi-branch dispatch (including non-ASCII & EOF).
+    let prio_pat = r"===|==|=|//|/|abc|a|";
+    let prio_re = CompiledRegex::compile(prio_pat, Flags::empty()).unwrap();
+    let prio_jit = prio_re.compile_jit(&live).unwrap();
+    for text in [
+        "===",
+        "==",
+        "=",
+        "//",
+        "/",
+        "abc",
+        "ab",
+        "zzz",
+        "",
+        "中文===",
+    ] {
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        for start in 0..=u16s.len() {
+            assert_eq!(
+                prio_jit.find_utf16(&u16s, start),
+                prio_re.find_utf16(&u16s, start),
+                "leftmost-first mismatch on {text:?} start={start}"
+            );
+        }
+    }
+
+    // 3. InnerByteAfterClass prefilter (`(\w+)@(\w+)\.com` & `\d{4}-\d\d-\d+`) with false positives.
+    for pat in [r"(\w+)@(\w+)\.com", r"\d{4}-\d\d-\d+", r"\d{2,4}0"] {
+        let re = CompiledRegex::compile(pat, Flags::empty()).unwrap();
+        let jit = re.compile_jit(&live).unwrap();
+        let hay = " @bad bar@no.org foo123 ok_user@example.com 99-01-2 2024-01-15 12030 end";
+        let hay_u16: Vec<u16> = hay.encode_utf16().collect();
+        assert_eq!(
+            jit.find_all_latin1(hay.as_bytes()),
+            re.find_all_latin1(hay.as_bytes()),
+            "inner prefilter latin1 mismatch for /{pat}/"
+        );
+        assert_eq!(
+            jit.find_all_utf16(&hay_u16),
+            re.find_all_utf16(&hay_u16),
+            "inner prefilter utf16 mismatch for /{pat}/"
+        );
+    }
+
+    // 4. Inline scan loop with capture undo across failed offsets & empty match at EOF.
+    for pat in [r"([a-z]+)9", r"(a)?$", r"[0-9]+z|foo|bar"] {
+        let re = CompiledRegex::compile(pat, Flags::empty()).unwrap();
+        let jit = re.compile_jit(&live).unwrap();
+        let hay = "abc def ghi9 12345 foo bar";
+        let hay_u16: Vec<u16> = hay.encode_utf16().collect();
+        assert_eq!(
+            jit.find_all_latin1(hay.as_bytes()),
+            re.find_all_latin1(hay.as_bytes()),
+            "inline scan latin1 mismatch for /{pat}/"
+        );
+        assert_eq!(
+            jit.find_all_utf16(&hay_u16),
+            re.find_all_utf16(&hay_u16),
+            "inline scan utf16 mismatch for /{pat}/"
+        );
+    }
+}

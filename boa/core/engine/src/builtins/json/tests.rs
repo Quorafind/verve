@@ -675,3 +675,152 @@ fn json_parse_with_a_reviver_finds_each_keys_source_in_constant_time() {
            })()"#,
     )]);
 }
+
+#[test]
+fn o10_json_parse_shared_shape_proto_dups_indices_numbers_and_escapes() {
+    run_test_actions([
+        // `__proto__` must be created as an own data property, not mutate [[Prototype]].
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const o = JSON.parse('{"__proto__":{"polluted":1},"a":2}');
+                return Object.getPrototypeOf(o) === Object.prototype
+                    && Object.prototype.hasOwnProperty.call(o, '__proto__')
+                    && o.__proto__.polluted === 1
+                    && o.a === 2
+                    && !('polluted' in o);
+            })()
+        "#}),
+        // Duplicate keys overwrite in place while preserving first-seen key order.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const o = JSON.parse('{"a":1,"b":2,"a":3,"c":4}');
+                return o.a === 3 && o.b === 2 && o.c === 4 && Object.keys(o).join(',') === 'a,b,c';
+            })()
+        "#}),
+        // Array-index keys sort before string keys per OrdinaryOwnPropertyKeys.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const o = JSON.parse('{"b":1,"2":2,"0":3,"a":4}');
+                return Object.keys(o).join(',') === '0,2,b,a' && o[0] === 3 && o[2] === 2;
+            })()
+        "#}),
+        // Homogeneous objects share layout + out-of-range numbers + -0 + i32 bounds + escapes.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const arr = JSON.parse('[{"id":0,"neg":-0,"min":-2147483648,"max":2147483647,"big":2147483648,"f":1.5,"s":"hi\\n\\"there\\"\\u0041"},{"id":1,"neg":-0,"min":-2147483648,"max":2147483647,"big":-2147483649,"f":1e309,"s":"ok\\u4e2d"}]');
+                return arr.length === 2
+                    && Object.is(arr[0].neg, -0)
+                    && arr[0].min === -2147483648
+                    && arr[0].max === 2147483647
+                    && arr[0].big === 2147483648
+                    && arr[0].s === 'hi\n"there"A'
+                    && arr[1].big === -2147483649
+                    && arr[1].f === Infinity
+                    && arr[1].s === 'ok中';
+            })()
+        "#}),
+        // Objects with > 64 properties and > 64 distinct shapes fall back cleanly.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const parts = [];
+                for (let i = 0; i < 80; i++) parts.push('"k' + i + '":' + i);
+                const wide = JSON.parse('{' + parts.join(',') + '}');
+                let ok = wide.k0 === 0 && wide.k79 === 79 && Object.keys(wide).length === 80;
+                for (let i = 0; i < 80; i++) {
+                    const branch = JSON.parse('{"b_' + i + '":' + i + '}');
+                    if (branch['b_' + i] !== i) ok = false;
+                }
+                return ok;
+            })()
+        "#}),
+    ]);
+}
+
+#[test]
+fn o10_json_stringify_fast_and_spec_fallbacks() {
+    run_test_actions([
+        // Fast path: nested plain objects (including >4 out-of-object props), dense arrays,
+        // holes, numbers, escapes, valid surrogate pairs, unpaired surrogates, non-enumerables.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const obj = { a: 1, b: -2147483648, c: 3.5, d: NaN, e: Infinity, f: true, g: false, h: null, u: undefined, sym: Symbol('x') };
+                Object.defineProperty(obj, 'hidden', { value: 99, enumerable: false });
+                const arr = [1, , undefined, Symbol('y'), "a\"b\\c\n\u0001\uD83D\uDE00\uD800", obj];
+                const out = JSON.stringify(arr);
+                return out === '[1,null,null,null,"a\\"b\\\\c\\n\\u0001\uD83D\uDE00\\ud800",{"a":1,"b":-2147483648,"c":3.5,"d":null,"e":null,"f":true,"g":false,"h":null}]';
+            })()
+        "#}),
+        // Cycle detection in fast path throws TypeError.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const a = { x: 1 };
+                a.self = a;
+                try { JSON.stringify(a); return false; } catch (e) { return e instanceof TypeError; }
+            })()
+        "#}),
+        // Non-enumerable own `toJSON` and prototype `toJSON` must still be invoked.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const o = { a: 1 };
+                Object.defineProperty(o, 'toJSON', { value() { return 42; }, enumerable: false });
+                if (JSON.stringify({ x: o }) !== '{"x":42}') return false;
+                Object.prototype.toJSON = function() { return 'proto'; };
+                const res = JSON.stringify({ a: 1 });
+                delete Object.prototype.toJSON;
+                return res === '"proto"';
+            })()
+        "#}),
+        // Getters, BigInt.prototype.toJSON, RawJson, indexed plain objects, deep nesting (>128).
+        TestAction::assert(indoc! {r#"
+            (() => {
+                let hits = 0;
+                const withGetter = { get a() { hits++; return 7; } };
+                if (JSON.stringify(withGetter) !== '{"a":7}' || hits !== 1) return false;
+                BigInt.prototype.toJSON = function() { return this.toString(); };
+                const bi = JSON.stringify({ n: 123n });
+                delete BigInt.prototype.toJSON;
+                if (bi !== '{"n":"123"}') return false;
+                if (JSON.stringify({ r: JSON.rawJSON('1.00') }) !== '{"r":1.00}') return false;
+                if (JSON.stringify({ b: 1, 0: 2 }) !== '{"0":2,"b":1}') return false;
+                let deep = { v: 1 };
+                for (let i = 0; i < 150; i++) deep = { n: deep };
+                return JSON.stringify(deep).endsWith('{"v":1}' + '}'.repeat(150));
+            })()
+        "#}),
+    ]);
+}
+
+#[test]
+fn o10_dense_array_join_and_latin1_string_split() {
+    run_test_actions([
+        // Dense Array.prototype.join fast path (Latin-1 & UTF-16 & holes & scalars) + fallbacks.
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const a = ['a', 1, -42, 2.5, true, false, null, undefined, , 'z'];
+                if (a.join(',') !== 'a,1,-42,2.5,true,false,,,,z') return false;
+                if (['你好', 1, '世界'].join('-') !== '你好-1-世界') return false;
+                if ([].join(',') !== '') return false;
+                const cyc = [1];
+                cyc.push(cyc);
+                if (cyc.join(',') !== '1,') return false;
+                const custom = [{ toString() { return 'obj'; } }, 2];
+                return custom.join(':') === 'obj:2';
+            })()
+        "#}),
+        // Latin-1 single-byte String.prototype.split SWAR fast path (short/long/limit/edges).
+        TestAction::assert(indoc! {r#"
+            (() => {
+                const longSeg = '0123456789abcdefghij';
+                const s = ',' + longSeg + ',a,,bb,ccc,';
+                const parts = s.split(',');
+                if (parts.length !== 7 || parts[0] !== '' || parts[1] !== longSeg || parts[3] !== '' || parts[6] !== '') {
+                    return false;
+                }
+                const limited = s.split(',', 3);
+                if (limited.length !== 3 || limited[2] !== 'a') return false;
+                if ('no-sep-here'.split(',').join('|') !== 'no-sep-here') return false;
+                return '中,文,测,试'.split(',').join('-') === '中-文-测-试';
+            })()
+        "#}),
+    ]);
+}

@@ -4,12 +4,12 @@
 
 use std::time::Duration;
 
-/// Default allocation budget before [`crate::Heap::should_collect`] signals a GC cycle (8 `MiB`).
-pub const DEFAULT_GC_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
-/// Default cap on empty `ImmixSpace` blocks retained in the free pool (256 blocks = 8 `MiB`,
+/// Default allocation budget before [`crate::Heap::should_collect`] signals a GC cycle (16 `MiB`).
+pub const DEFAULT_GC_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+/// Default cap on empty `ImmixSpace` blocks retained in the free pool (512 blocks = 16 `MiB`,
 /// matching [`DEFAULT_GC_THRESHOLD_BYTES`] so minor GC does not repeatedly return and re-zero
 /// nursery blocks via OS allocation).
-pub const DEFAULT_MAX_POOLED_BLOCKS: usize = 256;
+pub const DEFAULT_MAX_POOLED_BLOCKS: usize = 512;
 
 /// Tuning parameters for [`crate::Heap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ impl HeapConfig {
         young_allocated: usize,
         promoted: usize,
     ) -> usize {
-        let min_budget = (self.gc_threshold_bytes / 2).max(1);
+        let min_budget = self.gc_threshold_bytes.max(1);
         let max_budget = self.gc_threshold_bytes.saturating_mul(8).max(min_budget);
         if young_allocated == 0 {
             return current.clamp(min_budget, max_budget);

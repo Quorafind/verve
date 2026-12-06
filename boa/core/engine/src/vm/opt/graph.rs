@@ -16,12 +16,13 @@ use boa_mir::{
     ValueId,
 };
 use boa_string::JsString;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Context;
 use crate::vm::CodeBlock;
 use crate::vm::opcode::{Address, Bytecode, IndexOperand, Instruction, RegisterOperand};
 
+use super::for_of::{ForOfPlan, analyze_for_of_handlers};
 use super::snapshot::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
 
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
@@ -41,14 +42,17 @@ pub(crate) enum BuildFailure {
 }
 
 /// Output of bytecode-to-MIR graph construction prior to optimization and lowering.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct BuiltMir {
     pub(crate) func: Func,
     pub(crate) max_arg_count: u32,
     pub(crate) uses_this: bool,
     pub(crate) uses_env_chain: bool,
     pub(crate) is_pure_read_only: bool,
+    pub(crate) has_for_of_handlers: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
+    pub(crate) expected_fn: Option<CellPtr>,
     pub(crate) consts: HeapConstPool,
     pub(crate) string_consts: Vec<JsString>,
 }
@@ -165,6 +169,7 @@ pub(super) struct ScannedT2 {
     pub(super) reachable: Vec<u32>,
     pub(super) max_arg_count: u32,
     pub(super) pure_for_self_call: bool,
+    pub(super) for_of: ForOfPlan,
 }
 
 /// Attempts to build a verified MIR [`Func`] from `code` and optional live `fb_cell`.
@@ -178,18 +183,22 @@ pub(crate) fn build_mir_from_bytecode(
     if bytes.is_empty()
         || bytes.len() > MAX_T2_BYTECODE_LEN
         || code.register_count > MAX_T2_REGISTERS
-        || !code.handlers.is_empty()
     {
         return Err(BuildFailure::Unsupported);
     }
 
-    let scanned = scan_for_t2(bytes).ok_or(BuildFailure::Unsupported)?;
+    let scanned = scan_for_t2(bytes, &code.handlers).ok_or(BuildFailure::Unsupported)?;
+    let has_for_of_handlers = !scanned.for_of.loops.is_empty();
     let live_in = compute_reg_liveness(
         &scanned.decoded,
         &scanned.all_leaders,
         code.register_count as usize,
     );
     let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);
+    let has_loop = scanned
+        .decoded
+        .iter()
+        .any(|d| branch_target(&d.instr).is_some_and(|t| t <= d.pc));
     let mut ctx = GraphCtx::new(
         code.register_count as usize,
         scanned.max_arg_count,
@@ -199,6 +208,19 @@ pub(crate) fn build_mir_from_bytecode(
         snap,
         &scanned.reachable,
         live_in,
+        scanned.for_of,
+    );
+    ctx.caller_has_loop = has_loop;
+    ctx.outer_bytecode_len = bytes.len();
+    if bytes.len() <= super::inline::MEDIUM_CALLER_BYTECODE_LEN {
+        ctx.inline_budget = super::inline::MAX_MEDIUM_CALLER_INLINE_BYTECODE;
+    }
+    ctx.owned_str_append_pcs = find_owned_string_append_pcs(
+        &scanned.decoded,
+        &scanned.all_leaders,
+        code.register_count as usize,
+        &ctx.snap,
+        &ctx.live_in,
     );
     ctx.emit_blocks_in(&scanned.decoded, &scanned.all_leaders, &scanned.reachable)?;
     Ok(BuiltMir {
@@ -207,14 +229,18 @@ pub(crate) fn build_mir_from_bytecode(
         uses_this: ctx.uses_this,
         uses_env_chain: ctx.uses_env_chain,
         is_pure_read_only: ctx.is_pure_read_only,
+        has_for_of_handlers,
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
+        expected_fn: ctx.expected_fn,
         consts: ctx.consts,
         string_consts: ctx.string_consts,
     })
 }
 
-pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32, bool)> {
+/// Decodes constructor bytecode, additionally permitting derived-class `SuperCall`,
+/// `SuperCallDerived`, and `BindThisValue` instructions for static constructor-chain inlining.
+pub(super) fn scan_ctor_bytecode(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32)> {
     let bc = Bytecode {
         bytes: bytes.to_vec().into_boxed_slice(),
     };
@@ -222,30 +248,21 @@ pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u
     let mut leader_set = BTreeSet::new();
     leader_set.insert(0u32);
     let mut max_args = 0u32;
-    let mut pure_for_self_call = true;
 
     let mut pc = 0usize;
     while pc < bytes.len() {
         let (instr, next_pc) = bc.next_instruction(pc);
         let pc_u32 = u32::try_from(pc).ok()?;
         let next_u32 = u32::try_from(next_pc).ok()?;
-        if !is_supported_instr(&instr) {
+        let ctor_ok = is_supported_instr(&instr)
+            || matches!(
+                instr,
+                Instruction::SuperCall { .. }
+                    | Instruction::SuperCallDerived
+                    | Instruction::BindThisValue { .. }
+            );
+        if !ctor_ok {
             return None;
-        }
-        if matches!(
-            instr,
-            Instruction::SetPropertyByName { .. }
-                | Instruction::SetPropertyByValue { .. }
-                | Instruction::This { .. }
-                | Instruction::StoreEmptyObject { .. }
-                | Instruction::StoreObjectLiteral { .. }
-                | Instruction::InitInObjectSlot { .. }
-                | Instruction::StoreNewArray { .. }
-                | Instruction::StoreArrayLiteral { .. }
-                | Instruction::PushValueToArray { .. }
-                | Instruction::ConstructReg { .. }
-        ) {
-            pure_for_self_call = false;
         }
         if let Instruction::GetArgument { index, .. } = instr {
             let idx = u32::from(index);
@@ -271,12 +288,16 @@ pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u
     }
 
     let leaders: Vec<u32> = leader_set.into_iter().collect();
-    Some((decoded, leaders, max_args, pure_for_self_call))
+    Some((decoded, leaders, max_args))
 }
 
 /// Decodes bytecode for top-level T2 compilation, allowing unsupported opcodes inside non-entry
-/// cold blocks (e.g. `if (err) throw new Error(...)`) to truncate cleanly into `Deopt(Unreached)`.
-pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
+/// cold blocks (e.g. `if (err) throw new Error(...)`) to truncate cleanly into `Deopt(Unreached)`
+/// and permitting verified synchronous array `for-of` exception-closing handlers.
+pub(super) fn scan_for_t2(
+    bytes: &[u8],
+    handlers: &[crate::vm::code_block::Handler],
+) -> Option<ScannedT2> {
     let bc = Bytecode {
         bytes: bytes.to_vec().into_boxed_slice(),
     };
@@ -303,6 +324,14 @@ pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
         });
         pc = next_pc;
     }
+    let for_of = analyze_for_of_handlers(&decoded, handlers)?;
+    for spec in &for_of.loops {
+        leader_set.insert(spec.loop_pc);
+        leader_set.insert(spec.iter_val_pc);
+        if (spec.after_exit_pc as usize) < bytes.len() {
+            leader_set.insert(spec.after_exit_pc);
+        }
+    }
     let all_leaders: Vec<u32> = leader_set.into_iter().collect();
 
     // BFS from entry `pc = 0`, stopping propagation at unsupported opcodes in non-entry blocks.
@@ -311,7 +340,7 @@ pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
     reachable.insert(0u32);
     queue.push_back(0u32);
     let mut max_args = 0u32;
-    let mut pure_for_self_call = true;
+    let mut pure_for_self_call = for_of.loops.is_empty();
 
     while let Some(lpc) = queue.pop_front() {
         let pos = all_leaders.binary_search(&lpc).unwrap_or(0);
@@ -320,7 +349,20 @@ pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
         let end = next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
         let mut terminated = false;
         for item in &decoded[start..end] {
-            if !is_supported_instr(&item.instr) {
+            if let Some(&loop_id) = for_of.by_loop_pc.get(&item.pc) {
+                let spec = for_of.loops[loop_id];
+                if reachable.insert(spec.iter_val_pc) {
+                    queue.push_back(spec.iter_val_pc);
+                }
+                if (spec.after_exit_pc as usize) < bytes.len()
+                    && reachable.insert(spec.after_exit_pc)
+                {
+                    queue.push_back(spec.after_exit_pc);
+                }
+                terminated = true;
+                break;
+            }
+            if !is_supported_instr(&item.instr) && !for_of.is_managed_pc(item.pc) {
                 if lpc == 0 {
                     return None;
                 }
@@ -385,6 +427,7 @@ pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
         reachable: reachable_vec,
         max_arg_count: max_args,
         pure_for_self_call,
+        for_of,
     })
 }
 
@@ -410,9 +453,14 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::StoreLiteral { .. }
                 | Instruction::GetArgument { .. }
                 | Instruction::This { .. }
+                | Instruction::GetFunctionObject { .. }
+                | Instruction::GetHomeObject { .. }
+                | Instruction::IsObject { .. }
+                | Instruction::GetPrototype { .. }
                 | Instruction::GetName { .. }
                 | Instruction::GetNameGlobal { .. }
                 | Instruction::GetPropertyByName { .. }
+                | Instruction::GetPropertyByNameWithThis { .. }
                 | Instruction::GetLengthProperty { .. }
                 | Instruction::SetPropertyByName { .. }
                 | Instruction::GetPropertyByValue { .. }
@@ -448,6 +496,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::LogicalAnd { .. }
                 | Instruction::LogicalOr { .. }
                 | Instruction::Coalesce { .. }
+                | Instruction::ConcatToString { .. }
         )
 }
 
@@ -606,6 +655,228 @@ pub(super) fn compute_reg_liveness(
     live_in
 }
 
+/// Conservatively identifies local virtual registers (`0..reg_count.min(128)`) that are
+/// initialized exclusively from a string literal and accumulated via `r = r + rhs` (`rhs != r`)
+/// with zero reads or aliases anywhere before the end of every loop containing that accumulation.
+///
+/// Such registers are provably unaliased inside the T2 frame when executing `r = r + rhs`, so
+/// `rt_t2_string_append_owned` can safely mutate a `refcount == 1` `RopeString` buffer in place.
+/// Identifies `Add` instruction PCs whose left-hand accumulator is proven to be a uniquely-owned
+/// local string (`let s = <str_lit>; loop { s += rhs; }`) that is never aliased before its
+/// accumulation loop ends.
+///
+/// Recognizes both direct self-adds (`Add(acc, acc, rhs)`) and Boa's standard local compound
+/// assignment sequence (`Move(tmp, acc); <rhs>; Add(tmp, tmp, rhs); Move(acc, tmp)` with `tmp`
+/// dead immediately after the write-back).
+pub(super) fn find_owned_string_append_pcs(
+    decoded: &[DecodedInst],
+    all_leaders: &[u32],
+    reg_count: usize,
+    snap: &OptSnapshot,
+    live_in: &FxHashMap<u32, u128>,
+) -> FxHashSet<u32> {
+    let n = reg_count.min(128);
+    let all_live = if n >= 127 {
+        u128::MAX
+    } else {
+        (1u128 << (n + 1)) - 1
+    };
+    let leader_set: FxHashSet<u32> = all_leaders.iter().copied().collect();
+
+    // Map instruction index -> (acc_reg, add_pc, is_pattern_b_load_idx, pattern_b_store_idx).
+    let mut acc_add_pcs: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut allowed_acc_write_idx = FxHashSet::default();
+    let mut allowed_acc_read_idx = FxHashSet::default();
+    let mut self_add_min_pc = [u32::MAX; 128];
+    let mut self_add_max_pc = [0u32; 128];
+
+    for (i, item) in decoded.iter().enumerate() {
+        let Some((NumBin::Add, (dst, lhs, rhs, _))) = as_num_bin(&item.instr) else {
+            continue;
+        };
+        let (dst_i, lhs_i, rhs_i) = (usize::from(dst), usize::from(lhs), usize::from(rhs));
+        if dst_i != lhs_i || rhs_i == lhs_i || dst_i >= n {
+            continue;
+        }
+        // Pattern B: `Move(tmp, acc); <rhs>; Add(tmp, tmp, rhs); Move(acc, tmp)`.
+        if let Some(next) = decoded.get(i + 1)
+            && !leader_set.contains(&item.pc)
+            && !leader_set.contains(&next.pc)
+            && let Instruction::Move {
+                dst: wb_dst,
+                src: wb_src,
+            } = next.instr
+            && usize::from(wb_src) == dst_i
+            && usize::from(wb_dst) != dst_i
+            && usize::from(wb_dst) < n
+        {
+            let acc_i = usize::from(wb_dst);
+            let tmp_bit = 1u128 << dst_i;
+            let acc_bit = 1u128 << acc_i;
+            let tmp_dead_after = decoded.get(i + 2).is_none_or(|after| {
+                let live = live_in.get(&after.pc).copied().unwrap_or(all_live);
+                (live & tmp_bit) == 0
+            });
+            if tmp_dead_after && rhs_i != acc_i {
+                let mut found_load = None;
+                let mut k = i;
+                while k > 0 {
+                    k -= 1;
+                    let prev = &decoded[k];
+                    if let Instruction::Move {
+                        dst: ld_dst,
+                        src: ld_src,
+                    } = prev.instr
+                        && usize::from(ld_dst) == dst_i
+                        && usize::from(ld_src) == acc_i
+                    {
+                        found_load = Some(k);
+                        break;
+                    }
+                    if leader_set.contains(&prev.pc)
+                        || branch_target(&prev.instr).is_some()
+                        || matches!(
+                            prev.instr,
+                            Instruction::Call { .. }
+                                | Instruction::CallSpread
+                                | Instruction::CallEval { .. }
+                                | Instruction::CallEvalSpread { .. }
+                                | Instruction::New { .. }
+                                | Instruction::NewSpread
+                                | Instruction::Return
+                                | Instruction::Throw { .. }
+                                | Instruction::ReThrow
+                        )
+                    {
+                        break;
+                    }
+                    let (r, w) = instr_reg_rw(&prev.instr, reg_count, all_live);
+                    if ((r | w) & (tmp_bit | acc_bit)) != 0 {
+                        break;
+                    }
+                }
+                if let Some(ld_idx) = found_load {
+                    acc_add_pcs[acc_i].push(item.pc);
+                    allowed_acc_read_idx.insert((acc_i, ld_idx));
+                    allowed_acc_write_idx.insert((acc_i, i + 1));
+                    self_add_min_pc[acc_i] = self_add_min_pc[acc_i].min(decoded[ld_idx].pc);
+                    self_add_max_pc[acc_i] = self_add_max_pc[acc_i].max(next.pc);
+                    continue;
+                }
+            }
+        }
+        // Pattern A: direct `Add(acc, acc, rhs)`.
+        acc_add_pcs[dst_i].push(item.pc);
+        allowed_acc_read_idx.insert((dst_i, i));
+        allowed_acc_write_idx.insert((dst_i, i));
+        self_add_min_pc[dst_i] = self_add_min_pc[dst_i].min(item.pc);
+        self_add_max_pc[dst_i] = self_add_max_pc[dst_i].max(item.pc);
+    }
+
+    let is_str_lit_store = |instr: &Instruction, reg: RegisterOperand| -> bool {
+        matches!(
+            *instr,
+            Instruction::StoreLiteral { dst, index }
+                if usize::from(dst) == usize::from(reg)
+                    && snap
+                        .string_literals
+                        .get(usize::from(index))
+                        .and_then(Option::as_ref)
+                        .is_some()
+        )
+    };
+
+    let mut str_lit_init = 0u128;
+    let mut bad_def = 0u128;
+    for (i, item) in decoded.iter().enumerate() {
+        if let Instruction::StoreLiteral { dst, index } = item.instr {
+            let b = reg_bit(dst, reg_count);
+            if snap
+                .string_literals
+                .get(usize::from(index))
+                .and_then(Option::as_ref)
+                .is_some()
+            {
+                str_lit_init |= b;
+            } else {
+                bad_def |= b;
+            }
+            continue;
+        }
+        if let Instruction::Move { dst, src } = item.instr {
+            let dst_i = usize::from(dst);
+            if dst_i < n {
+                if allowed_acc_write_idx.contains(&(dst_i, i)) {
+                    continue;
+                }
+                if i > 0
+                    && !leader_set.contains(&item.pc)
+                    && is_str_lit_store(&decoded[i - 1].instr, src)
+                {
+                    str_lit_init |= 1u128 << dst_i;
+                    continue;
+                }
+            }
+        }
+        let (_, writes) = instr_reg_rw(&item.instr, reg_count, all_live);
+        for acc_i in 0..n {
+            let bit = 1u128 << acc_i;
+            if (writes & bit) != 0 && !allowed_acc_write_idx.contains(&(acc_i, i)) {
+                bad_def |= bit;
+            }
+        }
+    }
+
+    let candidates = str_lit_init & !bad_def;
+    if candidates == 0 {
+        return FxHashSet::default();
+    }
+
+    let mut win_end = self_add_max_pc;
+    for item in decoded {
+        if let Some(target) = branch_target(&item.instr)
+            && target <= item.pc
+        {
+            for idx in 0..n {
+                if ((candidates >> idx) & 1) != 0
+                    && self_add_min_pc[idx] != u32::MAX
+                    && target <= self_add_max_pc[idx]
+                    && item.pc >= self_add_min_pc[idx]
+                {
+                    win_end[idx] = win_end[idx].max(item.pc);
+                }
+            }
+        }
+    }
+
+    let mut out = FxHashSet::default();
+    for idx in 0..n {
+        if ((candidates >> idx) & 1) == 0 || acc_add_pcs[idx].is_empty() {
+            continue;
+        }
+        let bit = 1u128 << idx;
+        let end_pc = win_end[idx];
+        let mut aliased = false;
+        for (i, item) in decoded.iter().enumerate() {
+            if item.pc > end_pc {
+                break;
+            }
+            if allowed_acc_read_idx.contains(&(idx, i)) {
+                continue;
+            }
+            let (reads, _) = instr_reg_rw(&item.instr, reg_count, all_live);
+            if (reads & bit) != 0 {
+                aliased = true;
+                break;
+            }
+        }
+        if !aliased {
+            out.extend(acc_add_pcs[idx].iter().copied());
+        }
+    }
+    out
+}
+
 fn reg_bit(r: RegisterOperand, reg_count: usize) -> u128 {
     let idx = usize::from(r);
     if idx < reg_count && idx < 128 {
@@ -648,13 +919,18 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::StoreLiteral { dst, .. }
         | Instruction::GetArgument { dst, .. }
         | Instruction::This { dst }
+        | Instruction::GetFunctionObject {
+            function_object: dst,
+        }
         | Instruction::GetName { dst, .. }
         | Instruction::GetNameGlobal { dst, .. }
         | Instruction::StoreEmptyObject { dst }
         | Instruction::StoreObjectLiteral { dst, .. }
         | Instruction::StoreNewArray { dst }
         | Instruction::StoreArrayLiteral { dst, .. }
-        | Instruction::PopIntoRegister { dst } => (0, rb(dst)),
+        | Instruction::PopIntoRegister { dst }
+        | Instruction::IteratorDone { dst }
+        | Instruction::IteratorValue { dst } => (0, rb(dst)),
         Instruction::PushValueToArray { value, array } => (rb(value) | rb(array), 0),
         Instruction::SetAccumulator { src } => (rb(src), acc),
         Instruction::SetRegisterFromAccumulator { dst } => (acc, rb(dst)),
@@ -662,14 +938,22 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::SetName { src, .. }
         | Instruction::SetNameByLocator { src }
         | Instruction::PutLexicalValue { src, .. }
+        | Instruction::GetIterator { src }
         | Instruction::Throw { src } => (rb(src), 0),
         Instruction::Pop
         | Instruction::Jump { .. }
         | Instruction::JumpLoop { .. }
+        | Instruction::IteratorNext
         | Instruction::DefVar { .. } => (0, 0),
         Instruction::CheckReturn | Instruction::Return => (acc, 0),
         Instruction::GetPropertyByName { dst, value, .. }
         | Instruction::GetLengthProperty { dst, value, .. } => (rb(value), rb(dst)),
+        Instruction::GetPropertyByNameWithThis {
+            dst,
+            receiver,
+            value,
+            ..
+        } => (rb(receiver) | rb(value), rb(dst)),
         Instruction::SetPropertyByName { value, object, .. }
         | Instruction::InitInObjectSlot { object, value, .. } => (rb(value) | rb(object), 0),
         Instruction::GetPropertyByValue {
@@ -732,7 +1016,10 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         }
         Instruction::Neg { value }
         | Instruction::BitNot { value }
-        | Instruction::LogicalNot { value } => (rb(value), rb(value)),
+        | Instruction::LogicalNot { value }
+        | Instruction::GetHomeObject { function: value }
+        | Instruction::IsObject { value }
+        | Instruction::GetPrototype { object: value } => (rb(value), rb(value)),
         Instruction::JumpIfTrue { value, .. }
         | Instruction::JumpIfFalse { value, .. }
         | Instruction::JumpIfNotUndefined { value, .. }
@@ -741,6 +1028,13 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::LogicalOr { value, .. }
         | Instruction::Coalesce { value, .. } => (rb(value), 0),
         Instruction::JumpIfNotEqual { lhs, rhs, .. } => (rb(lhs) | rb(rhs), 0),
+        Instruction::ConcatToString { dst, ref values } => {
+            let mut reads = 0u128;
+            for &v in values {
+                reads |= rb(v);
+            }
+            (reads, rb(dst))
+        }
         _ => (all_live, 0),
     }
 }
@@ -766,7 +1060,30 @@ pub(super) enum InlineFrame {
         outer_fs: FsId,
         fn_href: HeapRef,
         raw_args: Vec<ValueId>,
+        is_construct: bool,
     },
+}
+
+/// Single `(receiver_shape -> prototype method)` entry for fused polymorphic method dispatch.
+#[derive(Clone, Copy)]
+pub(super) struct PolyMethodEntry {
+    pub(super) shape: CellPtr,
+    pub(super) validity: CellPtr,
+    pub(super) holder: CellPtr,
+    pub(super) slot_index: u32,
+    pub(super) in_object: bool,
+    pub(super) fn_cell: CellPtr,
+}
+
+/// Deferred polymorphic `GetPropertyByName(PolyIc ProtoLoad)` fused directly into its matching
+/// intra-block `CallReg` so a single `TestShape` chain drives both devirtualization and GVN shape
+/// propagation into each inlined method body.
+pub(super) struct PendingPolyMethod {
+    pub(super) dst: usize,
+    pub(super) recv_reg: usize,
+    pub(super) recv_val: ValueId,
+    pub(super) get_fs: FsId,
+    pub(super) entries: Vec<PolyMethodEntry>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -775,6 +1092,8 @@ pub(super) struct GraphCtx {
     pub(super) reg_count: usize,
     pub(super) max_arg_count: u32,
     pub(super) pure_for_self_call: bool,
+    pub(super) caller_has_loop: bool,
+    pub(super) outer_bytecode_len: usize,
     pub(super) uses_this: bool,
     pub(super) uses_env_chain: bool,
     pub(super) is_pure_read_only: bool,
@@ -784,6 +1103,7 @@ pub(super) struct GraphCtx {
     pub(super) cur_block_is_header: bool,
     pub(super) env_stack_idx: Option<u32>,
     pub(super) global_env_len: Option<usize>,
+    pub(super) expected_fn: Option<CellPtr>,
     pub(super) snap: OptSnapshot,
     pub(super) consts: HeapConstPool,
     pub(super) string_consts: Vec<JsString>,
@@ -795,8 +1115,16 @@ pub(super) struct GraphCtx {
     pub(super) state_ty: Vec<TypeSet>,
     /// Intra-block known candidate JS method cells loaded via mono/poly `ProtoLoad` ICs.
     pub(super) reg_known_fns: Vec<Option<Vec<CellPtr>>>,
+    /// Deferred polymorphic `ProtoLoad` waiting to fuse into its matching intra-block `CallReg`.
+    pub(super) pending_poly_method: Option<PendingPolyMethod>,
+    /// True while lowering an OSR post-loop tail block where `CallReg` forces a cold deopt.
+    pub(super) in_osr_tail: bool,
+    /// Cumulative outer-frame slot estimate guarding against exceeding `MAX_DEOPT_SLOTS`.
+    pub(super) inline_slot_depth: usize,
     /// Cached `Op::Param(i)` emitted in entry block.
     pub(super) params: Vec<ValueId>,
+    /// Known scalar types for each formal parameter (`ANY_JS` at top level, caller types when inlined).
+    pub(super) param_tys: Vec<TypeSet>,
     /// Cached `Op::Param(THIS_PARAM_IDX)` emitted in entry block.
     pub(super) this_param: ValueId,
     /// Cached `Op::Param(ENV_PARAM_IDX)` emitted in entry block.
@@ -817,12 +1145,21 @@ pub(super) struct GraphCtx {
     pub(super) inline_in_place: bool,
     /// Return value captured by `terminate_return` during single-block in-place inlining.
     pub(super) inline_ret_val: Option<ValueId>,
+    /// Union of returned `TypeSet`s across all `terminate_return` exits of the active inlined frame.
+    pub(super) inline_ret_ty: TypeSet,
     /// True when the active inlined frame is an ordinary/class constructor (implicit return `this`).
     pub(super) inline_is_ctor: bool,
     /// Pre-validated `pc -> in-object slot index` map for `this.<prop> = val` inside an inlined ctor.
     pub(super) ctor_store_slots: Option<FxHashMap<u32, u32>>,
+    /// Active derived-constructor chain context (`super` stages + optional post-init tail-call switch).
+    pub(super) ctor_chain: Option<Box<super::inline::ActiveCtorChain>>,
     /// Per-bytecode-PC backward register liveness bitmask (`bit i` = register `i` live, `bit reg_count` = accumulator).
     pub(super) live_in: FxHashMap<u32, u128>,
+    /// Set of top-level `Add` instruction PCs proven to append onto a uniquely-owned local string
+    /// accumulator (`let s = <str_lit>; loop { s += rhs; }`, unaliased while accumulating).
+    pub(super) owned_str_append_pcs: FxHashSet<u32>,
+    /// Verified synchronous array `for-of` loop lowering plan for the outer function.
+    pub(super) for_of: ForOfPlan,
 }
 
 impl GraphCtx {
@@ -836,12 +1173,13 @@ impl GraphCtx {
         snap: OptSnapshot,
         leaders: &[u32],
         live_in: FxHashMap<u32, u128>,
+        for_of: ForOfPlan,
     ) -> Self {
         let mut b = FuncBuilder::new();
         let entry_block = b.entry_block();
         let mut pc_to_block = FxHashMap::default();
         let mut block_params = FxHashMap::default();
-        let slot_count = reg_count + 1;
+        let slot_count = reg_count + 1 + for_of.extra_slots();
 
         for &pc in leaders {
             let bb = b.create_block();
@@ -874,6 +1212,8 @@ impl GraphCtx {
             reg_count,
             max_arg_count,
             pure_for_self_call,
+            caller_has_loop: false,
+            outer_bytecode_len: 0,
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
@@ -883,6 +1223,7 @@ impl GraphCtx {
             cur_block_is_header: true,
             env_stack_idx: None,
             global_env_len: None,
+            expected_fn: None,
             snap,
             consts: HeapConstPool::default(),
             string_consts: Vec::new(),
@@ -891,7 +1232,11 @@ impl GraphCtx {
             state: init_state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             reg_known_fns: vec![None; slot_count],
+            pending_poly_method: None,
+            in_osr_tail: false,
+            inline_slot_depth: 0,
             params,
+            param_tys: vec![TypeSet::ANY_JS; max_arg_count as usize],
             this_param,
             env_param,
             vstack: Vec::new(),
@@ -902,9 +1247,13 @@ impl GraphCtx {
             inline_return_bb: None,
             inline_in_place: false,
             inline_ret_val: None,
+            inline_ret_ty: TypeSet::empty(),
             inline_is_ctor: false,
             ctor_store_slots: None,
+            ctor_chain: None,
             live_in,
+            owned_str_append_pcs: FxHashSet::default(),
+            for_of,
         }
     }
 
@@ -930,6 +1279,8 @@ impl GraphCtx {
             reg_count,
             max_arg_count,
             pure_for_self_call: false,
+            caller_has_loop: true,
+            outer_bytecode_len: 0,
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
@@ -939,6 +1290,7 @@ impl GraphCtx {
             cur_block_is_header: true,
             env_stack_idx: None,
             global_env_len: None,
+            expected_fn: None,
             snap,
             consts: HeapConstPool::default(),
             string_consts: Vec::new(),
@@ -947,7 +1299,11 @@ impl GraphCtx {
             state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             reg_known_fns: vec![None; slot_count],
+            pending_poly_method: None,
+            in_osr_tail: false,
+            inline_slot_depth: 0,
             params,
+            param_tys: vec![TypeSet::ANY_JS; max_arg_count as usize],
             this_param,
             env_param,
             vstack: Vec::new(),
@@ -958,9 +1314,13 @@ impl GraphCtx {
             inline_return_bb: None,
             inline_in_place: false,
             inline_ret_val: None,
+            inline_ret_ty: TypeSet::empty(),
             inline_is_ctor: false,
             ctor_store_slots: None,
+            ctor_chain: None,
             live_in,
+            owned_str_append_pcs: FxHashSet::default(),
+            for_of: ForOfPlan::default(),
         }
     }
 
@@ -987,27 +1347,47 @@ impl GraphCtx {
         if !self.vstack.is_empty() {
             return None;
         }
-        let (function, outer, this, args) = match self.inline_frame.as_ref() {
-            None => (FunctionRef::new(0), None, FsValue::Undefined, Vec::new()),
+        let (function, outer, this, args, context) = match self.inline_frame.as_ref() {
+            None => (
+                FunctionRef::new(0),
+                None,
+                FsValue::Undefined,
+                Vec::new(),
+                FsValue::Undefined,
+            ),
             Some(InlineFrame::Ctor { caller_fs }) => return Some(*caller_fs),
             Some(InlineFrame::Call {
                 outer_fs,
                 fn_href,
                 raw_args,
+                is_construct,
             }) => (
                 FunctionRef::new(fn_href.raw()),
                 Some(*outer_fs),
                 FsValue::Value(self.this_param),
                 raw_args.iter().map(|&v| FsValue::Value(v)).collect(),
+                if *is_construct {
+                    FsValue::Const(ConstVal::Raw(RawValue::TRUE))
+                } else {
+                    FsValue::Undefined
+                },
             ),
         };
         let live_mask = self.live_in.get(&pc).copied().unwrap_or(u128::MAX);
+        let base_slots = self.reg_count + 1;
+        let has_iters = self.inline_frame.is_none() && !self.for_of.loops.is_empty();
         let registers = self
             .state
             .iter()
             .enumerate()
             .map(|(i, &v)| {
-                if i < 128 && ((live_mask >> i) & 1) != 0 {
+                if i < base_slots {
+                    if i < 128 && ((live_mask >> i) & 1) != 0 {
+                        FsValue::Value(v)
+                    } else {
+                        FsValue::OptimizedOut
+                    }
+                } else if has_iters && self.for_of.is_active_at((i - base_slots) / 2, pc) {
                     FsValue::Value(v)
                 } else {
                     FsValue::OptimizedOut
@@ -1021,7 +1401,7 @@ impl GraphCtx {
             this,
             args,
             registers,
-            context: FsValue::Undefined,
+            context,
             after_call: None,
         }))
     }
@@ -1034,29 +1414,49 @@ impl GraphCtx {
         if !self.vstack.is_empty() {
             return None;
         }
-        let (function, outer, this, args) = match self.inline_frame.as_ref() {
-            None => (FunctionRef::new(0), None, FsValue::Undefined, Vec::new()),
+        let (function, outer, this, args, context) = match self.inline_frame.as_ref() {
+            None => (
+                FunctionRef::new(0),
+                None,
+                FsValue::Undefined,
+                Vec::new(),
+                FsValue::Undefined,
+            ),
             Some(InlineFrame::Ctor { .. }) => return None,
             Some(InlineFrame::Call {
                 outer_fs,
                 fn_href,
                 raw_args,
+                is_construct,
             }) => (
                 FunctionRef::new(fn_href.raw()),
                 Some(*outer_fs),
                 FsValue::Value(self.this_param),
                 raw_args.iter().map(|&v| FsValue::Value(v)).collect(),
+                if *is_construct {
+                    FsValue::Const(ConstVal::Raw(RawValue::TRUE))
+                } else {
+                    FsValue::Undefined
+                },
             ),
         };
         let dst_idx = usize::from(dst);
         let dst_reg = u16::try_from(u32::from(dst)).ok()?;
         let live_mask = self.live_in.get(&next_pc).copied().unwrap_or(u128::MAX);
+        let base_slots = self.reg_count + 1;
+        let has_iters = self.inline_frame.is_none() && !self.for_of.loops.is_empty();
         let registers = self
             .state
             .iter()
             .enumerate()
             .map(|(i, &v)| {
-                if i != dst_idx && i < 128 && ((live_mask >> i) & 1) != 0 {
+                if i < base_slots {
+                    if i != dst_idx && i < 128 && ((live_mask >> i) & 1) != 0 {
+                        FsValue::Value(v)
+                    } else {
+                        FsValue::OptimizedOut
+                    }
+                } else if has_iters && self.for_of.is_active_at((i - base_slots) / 2, next_pc) {
                     FsValue::Value(v)
                 } else {
                     FsValue::OptimizedOut
@@ -1070,7 +1470,7 @@ impl GraphCtx {
             this,
             args,
             registers,
-            context: FsValue::Undefined,
+            context,
             after_call: Some(Reg::new(dst_reg)),
         }))
     }
@@ -1113,6 +1513,7 @@ impl GraphCtx {
             for slot in &mut self.reg_known_fns {
                 *slot = None;
             }
+            self.pending_poly_method = None;
             self.vstack.clear();
 
             let start = decoded.partition_point(|d| d.pc < leader_pc);
@@ -1124,9 +1525,20 @@ impl GraphCtx {
                 if item.pc >= next_pc_bound || terminated {
                     break;
                 }
-                if !is_supported_instr(&item.instr) {
+                let ctor_special = self.inline_is_ctor
+                    && matches!(
+                        item.instr,
+                        Instruction::SuperCall { .. }
+                            | Instruction::SuperCallDerived
+                            | Instruction::BindThisValue { .. }
+                    );
+                if !(is_supported_instr(&item.instr)
+                    || self.for_of.is_managed_pc(item.pc)
+                    || ctor_special)
+                {
                     if !self.cur_block_is_header
                         && self.vstack.is_empty()
+                        && self.pending_poly_method.is_none()
                         && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
                     {
                         let fs = self.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
@@ -1139,11 +1551,12 @@ impl GraphCtx {
                     }
                     return Err(BuildFailure::Unsupported);
                 }
+                self.maybe_activate_ctor_tail_frame(item.pc);
                 terminated =
                     self.emit_instr(&item.instr, item.pc, item.next_pc, &block_slice[idx + 1..])?;
             }
 
-            if !self.vstack.is_empty() {
+            if !self.vstack.is_empty() || self.pending_poly_method.is_some() {
                 return Err(BuildFailure::Unsupported);
             }
             if !terminated {
@@ -1163,11 +1576,14 @@ impl GraphCtx {
     }
 
     pub(super) fn terminate_return(&mut self) {
-        let ret_val = if self.inline_is_ctor {
-            self.this_param
+        let (ret_val, ret_ty) = if self.inline_is_ctor {
+            (self.this_param, TypeSet::OBJECT)
         } else {
-            self.state[self.reg_count]
+            (self.state[self.reg_count], self.state_ty[self.reg_count])
         };
+        if self.inline_frame.is_some() {
+            self.inline_ret_ty = self.inline_ret_ty.union(ret_ty);
+        }
         if self.inline_in_place {
             self.inline_ret_val = Some(ret_val);
             return;
@@ -1232,12 +1648,51 @@ impl GraphCtx {
             Instruction::StoreFloat { dst, value } => self.emit_const_f64(dst, f64::from(value)),
             Instruction::StoreDouble { dst, value } => self.emit_const_f64(dst, value),
             Instruction::StoreLiteral { dst, index } => self.emit_store_literal(dst, index)?,
+            Instruction::ConcatToString { dst, ref values } => {
+                if values.len() > 64 {
+                    return Err(BuildFailure::Unsupported);
+                }
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let vals: Vec<ValueId> = values.iter().map(|&r| self.reg_val(r)).collect();
+                let res = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::ConcatSlice, vals),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, res, TypeSet::STRING);
+            }
             Instruction::GetArgument { index, dst } => {
                 let idx = u16::try_from(u32::from(index)).map_err(|_| BuildFailure::Unsupported)?;
                 let v = self.param_val(idx).ok_or(BuildFailure::Unsupported)?;
-                self.set_reg(dst, v, TypeSet::ANY_JS);
+                let ty = self
+                    .param_tys
+                    .get(usize::from(idx))
+                    .copied()
+                    .unwrap_or(TypeSet::ANY_JS);
+                self.set_reg(dst, v, ty);
             }
             Instruction::This { dst } => self.emit_this_load(dst),
+            Instruction::GetFunctionObject { function_object } => {
+                if self.inline_is_ctor {
+                    self.emit_inlined_ctor_get_fn_obj(function_object)?;
+                } else {
+                    self.emit_get_function_object(function_object)?;
+                }
+            }
+            Instruction::GetHomeObject { function } => {
+                self.emit_get_home_object(function, pc)?;
+            }
+            Instruction::IsObject { value } => {
+                return self.emit_is_object(value, pc);
+            }
+            Instruction::GetPrototype { object } => {
+                if self.inline_is_ctor {
+                    self.emit_inlined_ctor_get_super_proto(object)?;
+                } else {
+                    self.emit_get_prototype(object, pc)?;
+                }
+            }
             Instruction::SetAccumulator { src } => {
                 let s = usize::from(src);
                 self.state[self.reg_count] = self.state[s];
@@ -1254,6 +1709,17 @@ impl GraphCtx {
             Instruction::PopIntoRegister { dst } => {
                 let (v, ty) = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
                 self.set_reg(dst, v, ty);
+            }
+            Instruction::SuperCall { argument_count } => {
+                self.emit_inlined_super_call(usize::from(argument_count))?;
+            }
+            Instruction::SuperCallDerived => {
+                self.emit_inlined_super_call_derived()?;
+            }
+            Instruction::BindThisValue { .. } => {
+                if !self.inline_is_ctor {
+                    return Err(BuildFailure::Unsupported);
+                }
             }
             Instruction::Pop => {
                 let _ = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
@@ -1316,13 +1782,19 @@ impl GraphCtx {
                 ic_index,
                 slot,
                 ..
-            } => self.emit_get_named(dst, value, ic_index, slot, pc),
+            } => self.emit_get_named(dst, value, ic_index, slot, pc, block_tail),
+            Instruction::GetPropertyByNameWithThis {
+                dst,
+                value,
+                ic_index,
+                ..
+            } => self.emit_get_named_with_this(dst, value, ic_index, pc),
             Instruction::SetPropertyByName {
                 value,
                 object,
+                ic_index,
                 slot,
-                ..
-            } => self.emit_set_named(value, object, slot, pc, next_pc),
+            } => self.emit_set_named(value, object, ic_index, slot, pc, next_pc),
             Instruction::GetPropertyByValue {
                 dst,
                 key,
@@ -1395,6 +1867,14 @@ impl GraphCtx {
                 argument_count,
                 slot,
             } => self.emit_construct_reg(dst, func, args_start, argument_count, slot, pc, next_pc),
+            Instruction::GetIterator { src } => {
+                self.emit_for_of_get_iterator(src, pc)?;
+                Ok(false)
+            }
+            Instruction::IteratorNext => self.emit_for_of_step(pc),
+            Instruction::IteratorValue { .. } if self.for_of.by_iter_val.contains_key(&pc) => {
+                Ok(false)
+            }
             Instruction::JumpIfNotEqual { address, lhs, rhs } => self
                 .emit_jump_not_eq(address, lhs, rhs, pc, next_pc)
                 .ok_or(BuildFailure::Unsupported),
@@ -1417,6 +1897,18 @@ impl GraphCtx {
             self.state_ty[usize::from(lhs)],
             self.state_ty[usize::from(rhs)],
         );
+        let jump_bb = *self.pc_to_block.get(&u32::from(address))?;
+        let fall_bb = *self.pc_to_block.get(&next_pc)?;
+        // `null != <object>` is always true per Abstract Equality Comparison (used by `super`).
+        if (l_ty == TypeSet::NULL && r_ty == TypeSet::OBJECT)
+            || (r_ty == TypeSet::NULL && l_ty == TypeSet::OBJECT)
+        {
+            self.b.terminate(Terminator::Jump {
+                target: jump_bb,
+                args: self.state.clone(),
+            });
+            return Some(true);
+        }
         let cond = if is_identity_safe_ty(l_ty) || is_identity_safe_ty(r_ty) {
             let (a, b) = (self.reg_val(lhs), self.reg_val(rhs));
             self.b.emit_val(Op::CmpTaggedIdentity(a, b), None)
@@ -1427,8 +1919,6 @@ impl GraphCtx {
             let (a, b) = (self.guard_unbox_i32(lhs, fs), self.guard_unbox_i32(rhs, fs));
             self.b.emit_val(Op::CmpI32(IntCmp::Eq, a, b), None)
         };
-        let jump_bb = *self.pc_to_block.get(&u32::from(address))?;
-        let fall_bb = *self.pc_to_block.get(&next_pc)?;
         self.branch_state(cond, fall_bb, jump_bb);
         Some(true)
     }
@@ -1531,14 +2021,20 @@ impl GraphCtx {
             && (non_num != 0 || l_str || r_str)
             && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
         {
-            self.is_pure_read_only = false;
             let after_fs = self.after_call_frame_state(next_pc, dst)?;
             let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
-            let res = self.b.emit_val(
-                Op::CallRuntime(RuntimeFn::AddGeneric, vec![lv, rv]),
-                Some(after_fs),
-            );
-            let res_ty = if l_str || r_str {
+            let is_owned_append =
+                self.inline_frame.is_none() && self.owned_str_append_pcs.contains(&pc);
+            let rt_fn = if is_owned_append {
+                self.is_pure_read_only = false;
+                RuntimeFn::StringAppendOwned
+            } else {
+                RuntimeFn::AddGeneric
+            };
+            let res = self
+                .b
+                .emit_val(Op::CallRuntime(rt_fn, vec![lv, rv]), Some(after_fs));
+            let res_ty = if l_str || r_str || is_owned_append {
                 TypeSet::STRING
             } else {
                 TypeSet::ANY_JS
@@ -1625,6 +2121,41 @@ impl GraphCtx {
         if matches!(op, BitOp::Ushr) {
             let zero = self.c_i32(0);
             let fits_i32 = self.b.emit_val(Op::CmpI32(IntCmp::Ge, res, zero), None);
+            if allow_float {
+                let (i32_bb, f64_bb, merge_bb) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                let out_param = self.b.add_block_param(
+                    merge_bb,
+                    Repr::Tagged,
+                    TypeSet::INT32.union(TypeSet::DOUBLE),
+                );
+                self.b.terminate(Terminator::Branch {
+                    cond: fits_i32,
+                    then_target: i32_bb,
+                    then_args: Vec::new(),
+                    else_target: f64_bb,
+                    else_args: Vec::new(),
+                });
+                self.b.switch_to_block(i32_bb);
+                let boxed_int = self.b.emit_val(Op::BoxInt32(res), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![boxed_int],
+                });
+                self.b.switch_to_block(f64_bb);
+                let as_f64 = self.b.emit_val(Op::Uint32ToFloat64(res), None);
+                let boxed_float = self.b.emit_val(Op::BoxFloat64(as_f64), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![boxed_float],
+                });
+                self.b.switch_to_block(merge_bb);
+                self.set_reg(dst, out_param, TypeSet::INT32.union(TypeSet::DOUBLE));
+                return Some(());
+            }
             self.emit_deopt_if_false(fits_i32, fs, DeoptReason::Overflow);
         }
         self.box_set_i32(dst, res);
@@ -1765,6 +2296,52 @@ impl GraphCtx {
         if has_id_only {
             self.emit_guard_identity_safe(lv, fs);
             return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
+        }
+        let has_str = l_ty == TypeSet::STRING
+            || r_ty == TypeSet::STRING
+            || (bits & compare_bits::STRING) != 0;
+        if has_str {
+            let t_raw = self.c_val(ConstVal::Raw(RawValue::TRUE));
+            let safe_bit_eq = l_ty == TypeSet::STRING
+                || r_ty == TypeSet::STRING
+                || (bits & compare_bits::NUMBER) == 0;
+            if safe_bit_eq {
+                let same = self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None);
+                let (eq_bb, slow_bb, merge_bb) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                let out = self.b.add_block_param(merge_bb, Repr::Bool, TypeSet::BOOL);
+                self.b.terminate(Terminator::Branch {
+                    cond: same,
+                    then_target: eq_bb,
+                    then_args: Vec::new(),
+                    else_target: slow_bb,
+                    else_args: Vec::new(),
+                });
+                self.b.switch_to_block(eq_bb);
+                let t_bool = self.c_val(ConstVal::Bool(true));
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![t_bool],
+                });
+                self.b.switch_to_block(slow_bb);
+                let raw_eq = self
+                    .b
+                    .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
+                let is_t = self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![is_t],
+                });
+                self.b.switch_to_block(merge_bb);
+                return Some(out);
+            }
+            let raw_eq = self
+                .b
+                .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
+            return Some(self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None));
         }
         self.emit_cmp_bool(RelCmp::StrictEq, lhs, rhs, slot, pc)
     }
