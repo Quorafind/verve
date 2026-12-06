@@ -303,12 +303,34 @@ impl Cors {
             Tainting::Basic => headers.into_iter().filter(|(n, _)| !cookie(n)).collect(),
             Tainting::Opaque => Vec::new(),
             Tainting::Cors => {
-                let exposed: Vec<String> = values(&headers, "access-control-expose-headers")
-                    .iter()
-                    .flat_map(|value| value.split(','))
-                    .map(|name| name.trim_matches([' ', '\t']).to_ascii_lowercase())
-                    .filter(|name| !name.is_empty())
-                    .collect();
+                // Fetch § 2.2.2 / § 4.4: every non-empty comma-separated item in
+                // Access-Control-Expose-Headers must be a valid HTTP header name token; any
+                // invalid item invalidates the entire exposed list.
+                let is_token = |name: &str| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                };
+                let mut exposed = Vec::new();
+                let mut valid = true;
+                for value in values(&headers, "access-control-expose-headers") {
+                    for part in value.split(',') {
+                        let name = part.trim_matches([' ', '\t']);
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if !is_token(name) {
+                            valid = false;
+                            break;
+                        }
+                        exposed.push(name.to_ascii_lowercase());
+                    }
+                    if !valid {
+                        exposed.clear();
+                        break;
+                    }
+                }
                 let every = !self.include && exposed.iter().any(|name| name == "*");
                 headers
                     .into_iter()
@@ -497,6 +519,28 @@ mod tests {
         ]));
         let names: Vec<&str> = shown.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["content-type", "x-shown"]);
+
+        // Invalid tokens anywhere in Access-Control-Expose-Headers invalidate the whole list.
+        for bad in [
+            "bb-8, no no",
+            "bb-8,,@#$()!",
+            "\"bb-8\",bb-8",
+            "bb-8\u{000b},bb-8",
+        ] {
+            let shown = cors.visible_headers(head(&[
+                ("content-language", "mkay"),
+                ("bb-8", "hey"),
+                ("access-control-expose-headers", bad),
+            ]));
+            let names: Vec<&str> = shown.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["content-language"], "bad header: {bad:?}");
+        }
+        let shown = cors.visible_headers(head(&[
+            ("bb-8", "hey"),
+            ("access-control-expose-headers", "'bb-8',bb-8"),
+        ]));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0, "bb-8");
     }
 
     #[test]

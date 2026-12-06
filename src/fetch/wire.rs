@@ -38,13 +38,19 @@ pub(crate) enum OutgoingBody {
 }
 
 /// `fetch(input, init)`'s request, checked as `new Request(input, init)` checks it.
+/// `allow_credentials` is true only for `XMLHttpRequest`, whose URL may carry credentials.
 pub(crate) fn outgoing(
     input: &JsValue,
     init: &JsValue,
+    allow_credentials: bool,
     context: &mut Context,
 ) -> JsResult<Outgoing> {
-    let class = classes(context)?.request.to_js_object();
-    let request = class.construct(&[input.clone(), init.clone()], None, context)?;
+    let request = if allow_credentials {
+        super::make_request_object(context, input, init, true)?
+    } else {
+        let class = classes(context)?.request.to_js_object();
+        class.construct(&[input.clone(), init.clone()], None, context)?
+    };
     let body = with_body(&request, |body, used| {
         if *used || matches!(body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object())) {
             return Err(type_error("Body is unusable: Body has already been read"));

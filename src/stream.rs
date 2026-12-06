@@ -557,7 +557,7 @@ fn readable_state(options: &JsValue, is_duplex: bool, context: &mut Context) -> 
         context,
     )?;
     put(&state, "objectMode", object_mode, context)?;
-    put(&state, "highWaterMark", hwm, context)?;
+    state.create_data_property_or_throw(js_string!("highWaterMark"), hwm, context)?;
     let buffer = JsArray::new(context)?;
     put(&state, "buffer", buffer, context)?;
     put(&state, "length", 0, context)?;
@@ -2157,7 +2157,7 @@ fn writable_state(
         context,
     )?;
     put(&state, "objectMode", object_mode, context)?;
-    put(&state, "highWaterMark", hwm, context)?;
+    state.create_data_property_or_throw(js_string!("highWaterMark"), hwm, context)?;
     for key in [
         "finalCalled",
         "needDrain",

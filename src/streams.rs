@@ -844,6 +844,13 @@ pub(crate) fn is_disturbed(stream: &JsObject) -> bool {
     with_readable(stream, |r| r.disturbed)
 }
 
+/// If `stream` is in the errored state, returns its stored error value.
+pub(crate) fn errored_reason(stream: &JsObject) -> Option<JsValue> {
+    with_readable(stream, |r| {
+        (r.phase == Phase::Errored).then(|| r.error.to_js_value())
+    })
+}
+
 fn construct_readable(
     this: &JsValue,
     args: &[JsValue],
@@ -1715,7 +1722,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     }
     let next = get(&iterator, "next", context)?;
     let state = (HeapVal::from(iterator), HeapVal::from(next), is_async);
-    let source = object(context);
+    let source = JsObject::with_null_proto_in(context.heap_mut());
     let pull = native(
         context,
         "pull",
@@ -1798,7 +1805,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     );
     source.set(js_string!("pull"), pull, false, context)?;
     source.set(js_string!("cancel"), cancel, false, context)?;
-    let strategy = object(context);
+    let strategy = JsObject::with_null_proto_in(context.heap_mut());
     strategy.set(js_string!("highWaterMark"), 0, false, context)?;
     Ok(new_readable(context, &source.into(), &strategy.into())?.into())
 }
@@ -1821,12 +1828,24 @@ struct Tee {
     reasons: Vec<HeapVal>,
     #[boa_heap(ignore)]
     bytes: bool,
+    #[boa_heap(ignore)]
+    clone_for_branch2: bool,
     cancel_promise: HeapObj,
     cancel_resolvers: Option<HeapResolvers>,
 }
 
 /// Splits `stream` into two that each see every chunk.
 pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObject, JsObject)> {
+    tee_with_clone(context, stream, false)
+}
+
+/// Like [`tee`], cloning each chunk with `structuredClone` for the second branch when
+/// `clone_for_branch2` is true (as Fetch's `Request`/`Response` `clone()` requires).
+pub(crate) fn tee_with_clone(
+    context: &mut Context,
+    stream: &JsObject,
+    clone_for_branch2: bool,
+) -> JsResult<(JsObject, JsObject)> {
     let reader = acquire_reader(context, stream, false)?;
     let (cancel_promise, cancel_resolvers) = pending_heap(context);
     let bytes = with_readable(stream, |r| r.bytes);
@@ -1839,6 +1858,7 @@ pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObjec
         cancelled: [false, false],
         reasons: vec![HeapVal::undefined(), HeapVal::undefined()],
         bytes,
+        clone_for_branch2,
         cancel_promise: HeapObj::from(cancel_promise),
         cancel_resolvers: Some(cancel_resolvers),
     };
@@ -1846,7 +1866,7 @@ pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObjec
     let tee_slot = HeapObj::from(tee.clone());
     let mut branches = Vec::new();
     for which in 0..2usize {
-        let source = object(context);
+        let source = JsObject::with_null_proto_in(context.heap_mut());
         let pull = native(context, "pull", 1, tee_slot.clone(), |_, _, tee, cx| {
             tee_pull(cx, &tee.to_js_object())?;
             settled(Ok(JsValue::undefined()), cx)
@@ -1916,10 +1936,16 @@ fn tee_pull(context: &mut Context, tee: &JsObject) -> JsResult<()> {
         HeapObj::from(tee.clone()),
         |tee, result, cx| {
             let tee = &tee.to_js_object();
-            let (branches, cancelled, bytes) = {
+            let (branches, cancelled, bytes, clone_for_branch2, stream) = {
                 let t = tee.downcast_ref::<Tee>().expect("a tee");
                 let bs: Vec<_> = t.branches.iter().map(HeapObj::to_js_object).collect();
-                (bs, t.cancelled, t.bytes)
+                (
+                    bs,
+                    t.cancelled,
+                    t.bytes,
+                    t.clone_for_branch2,
+                    t.stream.to_js_object(),
+                )
             };
             if get(&result, "done", cx)?.to_boolean() {
                 tee.downcast_mut::<Tee>().expect("a tee").reading = false;
@@ -1940,12 +1966,35 @@ fn tee_pull(context: &mut Context, tee: &JsObject) -> JsResult<()> {
             }
             let chunk = get(&result, "value", cx)?;
             tee.downcast_mut::<Tee>().expect("a tee").read_again = false;
+            let mut chunk2 = chunk.clone();
+            if !cancelled[1] && clone_for_branch2 {
+                match crate::clone::Cloned::from_value(&chunk, cx).and_then(|c| c.to_value(cx)) {
+                    Ok(cloned) => chunk2 = cloned,
+                    Err(error) => {
+                        let reason = error_value(error, cx);
+                        for branch in &branches {
+                            readable_error(cx, branch, reason.clone());
+                        }
+                        let _ = cancel_stream(cx, &stream, reason);
+                        let resolvers = tee
+                            .downcast_mut::<Tee>()
+                            .and_then(|mut t| t.cancel_resolvers.take());
+                        if let Some(resolvers) = resolvers {
+                            let _ = resolvers.resolve(JsValue::undefined(), cx);
+                        }
+                        tee.downcast_mut::<Tee>().expect("a tee").reading = false;
+                        return Ok(JsValue::undefined());
+                    }
+                }
+            }
             for (at, branch) in branches.iter().enumerate() {
                 if cancelled[at] || !can_close_or_enqueue(branch) {
                     continue;
                 }
                 // A byte stream's second branch gets its own copy, as the standard has it.
-                let chunk = if bytes && at == 1 {
+                let chunk = if at == 1 && clone_for_branch2 {
+                    chunk2.clone()
+                } else if bytes && at == 1 {
                     let data = crate::encoding::bytes_of(&chunk, cx)?.unwrap_or_default();
                     u8array(data, cx)?
                 } else {
@@ -3237,7 +3286,7 @@ fn make_transform(
     let stream = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     let stream_slot = HeapObj::from(stream.clone());
     let (start_promise, start_resolvers) = pending(context);
-    let sink = object(context);
+    let sink = JsObject::with_null_proto_in(context.heap_mut());
     let starting = native(
         context,
         "start",
@@ -3266,7 +3315,7 @@ fn make_transform(
         |_, args, s, cx| sink_abort(cx, &s.to_js_object(), arg(args, 0)),
     );
     sink.set(js_string!("abort"), abort, false, context)?;
-    let source = object(context);
+    let source = JsObject::with_null_proto_in(context.heap_mut());
     source.set(js_string!("start"), starting, false, context)?;
     let pull = native(context, "pull", 0, stream_slot.clone(), |_, _, s, cx| {
         set_backpressure(cx, &s.to_js_object(), false);
@@ -3284,7 +3333,7 @@ fn make_transform(
     source.set(js_string!("cancel"), cancel, false, context)?;
     let writable = new_writable(context, &sink.into(), writable_strategy)?;
     let readable_strategy = if readable_strategy.is_undefined() {
-        let strategy = object(context);
+        let strategy = JsObject::with_null_proto_in(context.heap_mut());
         strategy.set(js_string!("highWaterMark"), 0, false, context)?;
         strategy.into()
     } else {

@@ -7,6 +7,26 @@ use super::{ResponseHead, drain, end_with, send, watch, with};
 use crate::browser_net::NetError;
 use crate::native::{invoke, js_text};
 
+/// Fetch Standard § 2.9 "bad port" list (sorted ascending for binary search).
+const BAD_PORTS: &[u16] = &[
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101,
+    102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427,
+    465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990,
+    993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667,
+    6668, 6669, 6679, 6697, 10080,
+];
+
+/// Whether `url`'s port is blocked for web fetches (Fetch Standard § 2.9).
+pub(super) fn is_bad_port(url: &url::Url) -> bool {
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    if url.scheme() == "ftp" && matches!(port, 20 | 21) {
+        return false;
+    }
+    BAD_PORTS.binary_search(&port).is_ok()
+}
+
 /// The same-origin policy refused the request: the console says why, as Chromium's does, and
 /// the page gets only what Chromium's gets, `TypeError: Failed to fetch`.
 pub(super) fn blocked(fetch: &JsObject, message: &str, cx: &mut Context) {

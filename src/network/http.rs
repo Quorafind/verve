@@ -38,7 +38,7 @@ fn init_readable(target: &JsObject, args: &[JsValue], cx: &mut Context) -> JsRes
 }
 fn init_outgoing(target: &JsObject, _: &[JsValue], cx: &mut Context) -> JsResult<()> {
     let writable = tcp::stream_class("Writable", cx)?;
-    let options = object(cx);
+    let options = JsObject::with_null_proto_in(cx.heap_mut());
     options.set(js_string!("autoDestroy"), false, false, cx)?;
     crate::call(
         cx,
@@ -50,7 +50,7 @@ fn init_outgoing(target: &JsObject, _: &[JsValue], cx: &mut Context) -> JsResult
     target.set(js_string!("statusCode"), 200, false, cx)?;
     let headers = JsObject::with_null_proto_in(cx.heap_mut());
     hidden(target, js_string!("__headers"), headers, cx)?;
-    let names = object(cx);
+    let names = JsObject::with_null_proto_in(cx.heap_mut());
     hidden(target, js_string!("__headerNames"), names, cx)?;
     Ok(())
 }
@@ -60,6 +60,14 @@ fn headers(this: &JsValue, cx: &mut Context) -> JsResult<JsObject> {
         .ok_or_else(|| crate::native::type_error("HTTP headers"))
 }
 fn set_header(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    set_header_inner(this, args, false, cx)
+}
+fn set_header_inner(
+    this: &JsValue,
+    args: &[JsValue],
+    lenient_value: bool,
+    cx: &mut Context,
+) -> JsResult<JsValue> {
     if get(this, "headersSent", cx)?.to_boolean() {
         return Err(crate::native::coded_error(
             cx,
@@ -68,7 +76,29 @@ fn set_header(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<Js
         ));
     }
     crate::sockets::validate_header_name(&JsValue::undefined(), args, cx)?;
-    crate::sockets::validate_header_value(&JsValue::undefined(), args, cx)?;
+    if lenient_value {
+        let value = arg(args, 1);
+        if value.is_undefined() {
+            return Err(crate::native::coded_error(
+                cx,
+                "Invalid value \"undefined\" for header",
+                "ERR_HTTP_INVALID_HEADER_VALUE",
+            ));
+        }
+        let text = text_of(&value, cx)?;
+        if text
+            .chars()
+            .any(|c| matches!(c, '\0' | '\r' | '\n') || (c as u32) > 0xff)
+        {
+            return Err(crate::native::coded_error(
+                cx,
+                "Invalid character in header content",
+                "ERR_INVALID_CHAR",
+            ));
+        }
+    } else {
+        crate::sockets::validate_header_value(&JsValue::undefined(), args, cx)?;
+    }
     let name = arg_text(args, 0, cx)?;
     let key = JsString::from(name.to_ascii_lowercase());
     headers(this, cx)?.set(key.clone(), arg(args, 1), false, cx)?;
@@ -479,6 +509,14 @@ fn new_message(socket: &JsValue, cx: &mut Context) -> JsResult<JsValue> {
         .into())
 }
 fn on_data(socket: &JsValue, data: Vec<u8>, cx: &mut Context) -> JsResult<()> {
+    // Discard idle client sockets that receive unsolicited trailing bytes (e.g. a server sending
+    // body bytes after a 204/304/HEAD response) so they never corrupt the next keep-alive request.
+    if get(socket, "__httpServer", cx)?.is_undefined()
+        && get(socket, "__httpRequest", cx)?.is_undefined()
+    {
+        invoke(socket, "destroy", &[], cx)?;
+        return Ok(());
+    }
     let native = parser(socket, cx)?;
     {
         let native = native
@@ -936,9 +974,25 @@ fn release(request: &JsValue, socket: &JsValue, cx: &mut Context) -> JsResult<()
     let agent = get(request, "agent", cx)?;
     let key = text_of(&get(request, "__httpOrigin", cx)?, cx)?;
     pool_remove(&agent, "sockets", &key, socket, cx)?;
+    let clean = parser(socket, cx)
+        .ok()
+        .and_then(|p| {
+            p.downcast_ref::<Data>()
+                .map(|d| d.parser.borrow().buffer.is_empty())
+        })
+        .unwrap_or(false);
+    // A server sending Content-Length > 0 or Transfer-Encoding on a 204/304 may still push
+    // trailing body bytes in a subsequent packet; do not reuse that connection.
+    let status = get(&message, "statusCode", cx)?.as_number().unwrap_or(0.) as u16;
+    let content_length = get(&incoming, "content-length", cx)?;
+    let unexpected_body = matches!(status, 204 | 304)
+        && ((!content_length.is_undefined() && crate::print(&content_length).trim() != "0")
+            || !get(&incoming, "transfer-encoding", cx)?.is_undefined());
     let keep = get(&agent, "keepAlive", cx)?.to_boolean()
         && super::keep_alive::kept(&message, &connection, cx)?
-        && get(request, "finished", cx)?.to_boolean();
+        && get(request, "finished", cx)?.to_boolean()
+        && clean
+        && !unexpected_body;
     put(socket, "__httpRequest", JsValue::undefined(), cx)?;
     emit(request, "close", &[], cx)?;
     if keep && !get(socket, "destroyed", cx)?.to_boolean() {
@@ -974,7 +1028,7 @@ fn release(request: &JsValue, socket: &JsValue, cx: &mut Context) -> JsResult<()
 }
 fn normalize(args: &[JsValue], https: bool, cx: &mut Context) -> JsResult<JsValue> {
     let first = arg(args, 0);
-    let options = object(cx);
+    let options = JsObject::with_null_proto_in(cx.heap_mut());
     let input = if first.is_string() || get(&first, "href", cx)?.is_string() {
         let href = if first.is_string() {
             text_of(&first, cx)?
@@ -1155,7 +1209,7 @@ fn request(args: &[JsValue], https: bool, cx: &mut Context) -> JsResult<JsValue>
         put(&req, "reusedSocket", false, cx)?;
         // HTTP's request path is not net.Socket's IPC path. Only socketPath is a transport path;
         // leaving `/resource` here would incorrectly route every HTTP request into the IPC refusal.
-        let connection_options = object(cx);
+        let connection_options = JsObject::with_null_proto_in(cx.heap_mut());
         if let Some(options) = options.as_object() {
             for property in options.own_property_keys(cx)? {
                 if property.to_string() != "path" {
@@ -1205,11 +1259,12 @@ fn request(args: &[JsValue], https: bool, cx: &mut Context) -> JsResult<JsValue>
         let mut parser = p.parser.borrow_mut();
         (parser.head_request, parser.lenient) = (head_request, lenient);
     }
+    let exact_headers = get(&options, "__exactHeaders", cx)?.to_boolean();
     let h = get(&options, "headers", cx)?;
     if let Some(h) = h.as_object() {
         for key in h.own_property_keys(cx)? {
             let value = h.get(key.clone(), cx)?;
-            set_header(&req, &[js_text(&key.to_string()), value], cx)?;
+            set_header_inner(&req, &[js_text(&key.to_string()), value], exact_headers, cx)?;
         }
     }
     if header_value(&req, "host", cx)?.is_undefined() {

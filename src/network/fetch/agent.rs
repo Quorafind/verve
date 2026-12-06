@@ -6,7 +6,7 @@
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 
 use super::with;
-use crate::native::{arg, get, hidden, invoke, js_text, object};
+use crate::native::{arg, get, hidden, invoke, js_text};
 
 /// How long an idle kept-alive connection is kept.
 const IDLE_MS: u32 = 4_000;
@@ -25,7 +25,7 @@ pub(super) fn agent(module: &JsValue, cx: &mut Context) -> JsResult<JsValue> {
     let class = get(module, "Agent", cx)?
         .as_object()
         .ok_or_else(|| crate::native::type_error("Agent"))?;
-    let options = object(cx);
+    let options = JsObject::with_null_proto_in(cx.heap_mut());
     options.set(js_string!("keepAlive"), !lone, false, cx)?;
     let agent = class.construct(&[options.into()], None, cx)?;
     // Undici's proxy rules: the realm's proxy, `HTTP_PROXY` standing in for `HTTPS_PROXY`.

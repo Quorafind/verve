@@ -17,11 +17,12 @@ use boa_engine::heap::{HeapBox, HeapObj, HeapVal};
 use boa_engine::{
     Context, JsData, JsError, JsObject, JsResult, JsSymbol, JsValue, js_string,
     native_function::NativeFunctionPointer,
+    property::{PropertyDescriptor, PropertyKey},
 };
 use boa_heap::Trace;
 
 use crate::native::{
-    HeapResolvers, arg, arg_text, array, get, js_text, list_of, object, text_of, type_error,
+    HeapResolvers, arg, arg_text, array, get, js_text, object, text_of, type_error,
 };
 use crate::streams::{
     error_value, pending, prototype_for, rethrow, symbol_method, type_error_value, u8array,
@@ -44,6 +45,8 @@ pub(crate) use wire::{
 pub(crate) struct Classes {
     headers: HeapObj,
     headers_proto: HeapObj,
+    /// `%HeadersIteratorPrototype%`: `next()`, over `%IteratorPrototype%`.
+    headers_iterator: HeapObj,
     request: HeapObj,
     request_proto: HeapObj,
     response: HeapObj,
@@ -73,13 +76,17 @@ fn make_classes(context: &mut Context) -> JsResult<Classes> {
         &[],
         &[],
     )?;
-    symbol_method(
-        context,
-        &headers_proto,
+    let entries = headers_proto.get(js_string!("entries"), context)?;
+    headers_proto.define_property_or_throw(
         JsSymbol::iterator(),
-        "entries",
-        |this, _, cx| headers_iterator(this, cx, 2),
+        PropertyDescriptor::builder()
+            .value(entries)
+            .writable(true)
+            .enumerable(false)
+            .configurable(true),
+        context,
     )?;
+    let headers_iterator = headers_iterator_prototype(context)?;
     let (request, request_proto) = web_class(
         context,
         "Request",
@@ -119,6 +126,7 @@ fn make_classes(context: &mut Context) -> JsResult<Classes> {
     Ok(Classes {
         headers: o(headers),
         headers_proto: o(headers_proto),
+        headers_iterator: o(headers_iterator),
         request: o(request),
         request_proto: o(request_proto),
         response: o(response),
@@ -170,10 +178,43 @@ fn is_token(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// A header's name, checked and lower-cased.
-fn header_name(value: &JsValue, context: &mut Context) -> JsResult<String> {
-    let name = text_of(value, context)?;
-    if !is_token(&name) {
+/// Converts `value` to a WebIDL `ByteString` (all UTF-16 code units <= 0xFF).
+fn byte_string(value: &JsValue, context: &mut Context) -> JsResult<String> {
+    let s = value.to_string(context)?;
+    let mut out = String::with_capacity(s.len());
+    for unit in s.iter() {
+        if unit > 0xff {
+            return Err(type_error(
+                "Cannot convert argument to a ByteString because a character has a value greater than 255",
+            ));
+        }
+        out.push(char::from(unit as u8));
+    }
+    Ok(out)
+}
+
+/// Converts a property key to a WebIDL `ByteString`, rejecting symbols and code units > 0xFF.
+fn key_to_byte_string(key: &PropertyKey) -> JsResult<String> {
+    match key {
+        PropertyKey::Symbol(_) => Err(type_error("Cannot convert a Symbol value to a string")),
+        PropertyKey::Index(i) => Ok(i.get().to_string()),
+        PropertyKey::String(s) => {
+            let mut out = String::with_capacity(s.len());
+            for unit in s.iter() {
+                if unit > 0xff {
+                    return Err(type_error(
+                        "Cannot convert argument to a ByteString because a character has a value greater than 255",
+                    ));
+                }
+                out.push(char::from(unit as u8));
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn header_name_str(name: &str) -> JsResult<String> {
+    if !is_token(name) {
         return Err(type_error(format!(
             "'{name}' is not a valid HTTP header name"
         )));
@@ -181,9 +222,7 @@ fn header_name(value: &JsValue, context: &mut Context) -> JsResult<String> {
     Ok(name.to_ascii_lowercase())
 }
 
-/// A header's value, trimmed of white space and checked.
-fn header_value(value: &JsValue, context: &mut Context) -> JsResult<String> {
-    let text = text_of(value, context)?;
+fn header_value_str(text: &str) -> JsResult<String> {
     let text = text.trim_matches([' ', '\t', '\r', '\n']).to_owned();
     if text.contains(['\0', '\r', '\n']) {
         return Err(type_error(format!(
@@ -191,6 +230,24 @@ fn header_value(value: &JsValue, context: &mut Context) -> JsResult<String> {
         )));
     }
     Ok(text)
+}
+
+/// A header's name, checked and lower-cased, along with its original spelling.
+fn header_name_with_spelling(value: &JsValue, context: &mut Context) -> JsResult<(String, String)> {
+    let given = byte_string(value, context)?;
+    let name = header_name_str(&given)?;
+    Ok((name, given))
+}
+
+/// A header's name, checked and lower-cased.
+fn header_name(value: &JsValue, context: &mut Context) -> JsResult<String> {
+    Ok(header_name_with_spelling(value, context)?.0)
+}
+
+/// A header's value, trimmed of white space and checked.
+fn header_value(value: &JsValue, context: &mut Context) -> JsResult<String> {
+    let text = byte_string(value, context)?;
+    header_value_str(&text)
 }
 
 fn with_headers<R>(headers: &JsObject, f: impl FnOnce(&mut Headers) -> R) -> R {
@@ -227,67 +284,100 @@ fn sorted(list: &[(String, String)]) -> Vec<(String, String)> {
 /// A header list and its names' spellings.
 type Filled = (Vec<(String, String)>, Vec<String>);
 
-/// Fills a header list from what `new Headers(init)` takes: another `Headers`, a list of
-/// pairs, or a record.
+/// Iterates an iterable `value` using `method` (`@@iterator`), invoking `f` for each yielded item.
+fn iterate_with(
+    target: &JsValue,
+    method: &JsValue,
+    context: &mut Context,
+    mut f: impl FnMut(JsValue, &mut Context) -> JsResult<()>,
+) -> JsResult<()> {
+    if !method.is_callable() {
+        return Err(type_error("Object is not iterable"));
+    }
+    let iter = crate::call(context, method, target, &[])?;
+    if !iter.is_object() {
+        return Err(type_error("Iterator result is not an object"));
+    }
+    let next = get(&iter, "next", context)?;
+    loop {
+        let step = crate::call(context, &next, &iter, &[])?;
+        if !step.is_object() {
+            return Err(type_error("Iterator result is not an object"));
+        }
+        if get(&step, "done", context)?.to_boolean() {
+            break;
+        }
+        let item = get(&step, "value", context)?;
+        f(item, context)?;
+    }
+    Ok(())
+}
+
+/// Converts a JS iterable into a `sequence<ByteString>`.
+fn byte_string_sequence(value: &JsValue, context: &mut Context) -> JsResult<Vec<String>> {
+    let Some(obj) = value.as_object() else {
+        return Err(type_error(
+            "Headers: each header must be a [name, value] pair",
+        ));
+    };
+    let method = obj.get(JsSymbol::iterator(), context)?;
+    if method.is_null_or_undefined() {
+        return Err(type_error(
+            "Headers: each header must be a [name, value] pair",
+        ));
+    }
+    let mut items = Vec::new();
+    iterate_with(value, &method, context, |item, cx| {
+        items.push(byte_string(&item, cx)?);
+        Ok(())
+    })?;
+    Ok(items)
+}
+
+/// Fills a header list from what `new Headers(init)` takes: a sequence of pairs or a record
+/// (WebIDL `(sequence<sequence<ByteString>> or record<ByteString, ByteString>)`).
 fn fill_headers(init: &JsValue, context: &mut Context) -> JsResult<Filled> {
     let mut list = Vec::new();
     let mut spelled = Vec::new();
-    if init.is_null_or_undefined() {
+    if init.is_undefined() {
         return Ok((list, spelled));
-    }
-    if let Ok(other) = headers_of(init) {
-        return Ok(with_headers(&other, |h| {
-            (h.list.clone(), h.spelled.clone())
-        }));
     }
     let Some(object) = init.as_object() else {
         return Err(type_error("Headers: the init must be an object"));
     };
+    let mut raw_pairs: Vec<(String, String)> = Vec::new();
     let iterator = object.get(JsSymbol::iterator(), context)?;
-    if iterator.is_callable() {
-        // Pairs, from an array or any iterable — `new Headers(map)`, `new Headers(entries)`.
-        let from = context
-            .intrinsics()
-            .constructors()
-            .array()
-            .constructor()
-            .get(js_string!("from"), context)?;
-        let pairs = crate::call(
-            context,
-            &from,
-            &JsValue::undefined(),
-            std::slice::from_ref(init),
-        )?;
-        for pair in list_of(&pairs, context)? {
-            let pair = list_of(&pair, context)?;
-            if pair.len() != 2 {
+    if !iterator.is_null_or_undefined() {
+        iterate_with(init, &iterator, context, |pair, cx| {
+            let mut items = byte_string_sequence(&pair, cx)?;
+            if items.len() != 2 {
                 return Err(type_error(
                     "Headers: each header must be a [name, value] pair",
                 ));
             }
-            let name = header_name(&pair[0], context)?;
-            spell(&mut spelled, &text_of(&pair[0], context)?);
-            list.push((name, header_value(&pair[1], context)?));
+            let value = items.pop().expect("two items");
+            let name = items.pop().expect("two items");
+            raw_pairs.push((name, value));
+            Ok(())
+        })?;
+    } else {
+        // WebIDL `record<ByteString, ByteString>` conversion (§ 3.2.23).
+        let keys = object.own_property_keys(context)?;
+        for key in keys {
+            let desc = object.get_own_property(key.clone(), context)?;
+            if desc.is_some_and(|d| d.enumerable() == Some(true)) {
+                let raw_name = key_to_byte_string(&key)?;
+                let value = object.get(key, context)?;
+                let raw_value = byte_string(&value, context)?;
+                raw_pairs.push((raw_name, raw_value));
+            }
         }
-        return Ok((list, spelled));
     }
-    let keys = context
-        .intrinsics()
-        .constructors()
-        .object()
-        .constructor()
-        .get(js_string!("keys"), context)?;
-    let keys = crate::call(
-        context,
-        &keys,
-        &JsValue::undefined(),
-        std::slice::from_ref(init),
-    )?;
-    for key in list_of(&keys, context)? {
-        let value = object.get(key.to_property_key(context)?, context)?;
-        let name = header_name(&key, context)?;
-        spell(&mut spelled, &text_of(&key, context)?);
-        list.push((name, header_value(&value, context)?));
+    for (raw_name, raw_value) in raw_pairs {
+        let name = header_name_str(&raw_name)?;
+        let value = header_value_str(&raw_value)?;
+        spell(&mut spelled, &raw_name);
+        list.push((name, value));
     }
     Ok((list, spelled))
 }
@@ -323,30 +413,90 @@ fn construct_headers(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     Ok(JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut()).into())
 }
 
-/// An iterator over the headers as iteration sees them: names (`0`), values (`1`) or pairs (`2`).
+/// Live WebIDL pair iterator over a `Headers` instance.
+#[derive(Trace, JsData)]
+struct HeadersIter {
+    headers: HeapObj,
+    #[boa_heap(ignore)]
+    kind: u8,
+    #[boa_heap(ignore)]
+    index: usize,
+}
+
+/// `%HeadersIteratorPrototype%`: `next()` (enumerable/writable/configurable) over `%IteratorPrototype%`.
+fn headers_iterator_prototype(context: &mut Context) -> JsResult<JsObject> {
+    let prototype = object(context);
+    let array_iterator = context.intrinsics().objects().iterator_prototypes().array();
+    prototype.set_prototype_in(array_iterator.prototype(), context.heap_mut());
+    crate::native::interface_members(context, &prototype, &[("next", 0, headers_iter_next)], &[])?;
+    prototype.define_property_or_throw(
+        JsSymbol::to_string_tag(),
+        PropertyDescriptor::builder()
+            .value(js_text("Headers Iterator"))
+            .writable(false)
+            .enumerable(false)
+            .configurable(true),
+        context,
+    )?;
+    Ok(prototype)
+}
+
+fn headers_iter_next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let iterating = this
+        .as_object()
+        .filter(|o| o.is::<HeadersIter>())
+        .ok_or_else(|| type_error("next() called on an object that is not a Headers Iterator"))?;
+    let (headers, kind, index) = {
+        let it = iterating
+            .downcast_ref::<HeadersIter>()
+            .expect("a HeadersIter");
+        (it.headers.to_js_object(), it.kind, it.index)
+    };
+    let result = object(context);
+    let item = with_headers(&headers, |h| sorted(&h.list).into_iter().nth(index));
+    match item {
+        Some((name, value)) => {
+            iterating
+                .downcast_mut::<HeadersIter>()
+                .expect("a HeadersIter")
+                .index += 1;
+            let value = match kind {
+                0 => js_text(&name),
+                1 => js_text(&value),
+                _ => array(context, vec![js_text(&name), js_text(&value)]),
+            };
+            result.create_data_property_or_throw(js_string!("value"), value, context)?;
+            result.create_data_property_or_throw(js_string!("done"), false, context)?;
+        }
+        None => {
+            result.create_data_property_or_throw(
+                js_string!("value"),
+                JsValue::undefined(),
+                context,
+            )?;
+            result.create_data_property_or_throw(js_string!("done"), true, context)?;
+        }
+    }
+    Ok(result.into())
+}
+
+/// A live iterator over the headers as iteration sees them: names (`0`), values (`1`) or pairs (`2`).
 fn headers_iterator(this: &JsValue, context: &mut Context, which: u8) -> JsResult<JsValue> {
     let headers = headers_of(this)?;
-    let list = sorted(&with_headers(&headers, |h| h.list.clone()));
-    let items: Vec<JsValue> = list
-        .into_iter()
-        .map(|(name, value)| match which {
-            0 => js_text(&name),
-            1 => js_text(&value),
-            _ => array(context, vec![js_text(&name), js_text(&value)]),
-        })
-        .collect();
-    let items = array(context, items);
-    crate::native::invoke(&items, "values", &[], context)
+    let proto = classes(context)?.headers_iterator.to_js_object();
+    let iter = HeadersIter {
+        headers: HeapObj::from(headers),
+        kind: which,
+        index: 0,
+    };
+    Ok(JsObject::from_proto_and_data_in(Some(proto), iter, context.heap_mut()).into())
 }
 
 const HEADERS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("append", 2, |this, args, cx| {
         let headers = headers_of(this)?;
-        let (name, value) = (
-            header_name(&arg(args, 0), cx)?,
-            header_value(&arg(args, 1), cx)?,
-        );
-        let given = text_of(&arg(args, 0), cx)?;
+        let (name, given) = header_name_with_spelling(&arg(args, 0), cx)?;
+        let value = header_value(&arg(args, 1), cx)?;
         with_headers(&headers, |h| {
             spell(&mut h.spelled, &given);
             guard::append(h.guard, &mut h.list, name, value)
@@ -355,11 +505,8 @@ const HEADERS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
     ("set", 2, |this, args, cx| {
         let headers = headers_of(this)?;
-        let (name, value) = (
-            header_name(&arg(args, 0), cx)?,
-            header_value(&arg(args, 1), cx)?,
-        );
-        let given = text_of(&arg(args, 0), cx)?;
+        let (name, given) = header_name_with_spelling(&arg(args, 0), cx)?;
+        let value = header_value(&arg(args, 1), cx)?;
         with_headers(&headers, |h| {
             spell(&mut h.spelled, &given);
             guard::set(h.guard, &mut h.list, name, value)
@@ -397,8 +544,14 @@ const HEADERS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("forEach", 2, |this, args, cx| {
         let headers = headers_of(this)?;
         let (callback, this_arg) = (arg(args, 0), arg(args, 1));
-        let list = sorted(&with_headers(&headers, |h| h.list.clone()));
-        for (name, value) in list {
+        if !callback.is_callable() {
+            return Err(type_error("Headers.forEach: callback is not a function"));
+        }
+        let mut index = 0usize;
+        while let Some((name, value)) =
+            with_headers(&headers, |h| sorted(&h.list).into_iter().nth(index))
+        {
+            index += 1;
             crate::call(
                 cx,
                 &callback,
@@ -577,7 +730,9 @@ fn consume(context: &mut Context, target: &JsObject) -> JsResult<JsValue> {
         if *used || disturbed {
             return Err(());
         }
-        *used = true;
+        if !matches!(body, Body::Empty) {
+            *used = true;
+        }
         Ok(body.clone())
     })
     .expect("a body");
@@ -702,6 +857,19 @@ fn consume_then(
             return crate::native::settled(Err(JsError::from_opaque(reason)), context);
         }
     };
+    let pre_errored = with_body(&target, |body, _| {
+        if let Body::Stream(s) = body {
+            let stream = s.to_js_object();
+            if !crate::streams::is_locked(&stream) {
+                return crate::streams::errored_reason(&stream);
+            }
+        }
+        None
+    })
+    .flatten();
+    if let Some(reason) = pre_errored {
+        return crate::native::settled(Err(JsError::from_opaque(reason)), context);
+    }
     let kind = content_type(&headers_object(&target));
     let bytes = consume(context, &target)?;
     Ok(when(context, bytes, kind, then, rethrow)?.into())
@@ -732,7 +900,7 @@ const BODY_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     }),
     ("blob", 0, |this, _, cx| {
         consume_then(this, cx, |kind, bytes, cx| {
-            let options = object(cx);
+            let options = JsObject::with_null_proto_in(cx.heap_mut());
             let mime = js_text(&kind.to_ascii_lowercase());
             options.set(js_string!("type"), mime, false, cx)?;
             let parts = array(cx, vec![bytes]);
@@ -802,17 +970,53 @@ fn normalize_method(method: &str) -> JsResult<String> {
 fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let proto = classes(context)?.request_proto.to_js_object();
     let proto = prototype_for(this, "Request", proto, context)?;
-    let (input, init) = (arg(args, 0), arg(args, 1));
+    Ok(construct_request_with_proto(context, proto, &arg(args, 0), &arg(args, 1), false)?.into())
+}
+
+pub(super) fn make_request_object(
+    context: &mut Context,
+    input: &JsValue,
+    init: &JsValue,
+    allow_credentials: bool,
+) -> JsResult<JsObject> {
+    let proto = classes(context)?.request_proto.to_js_object();
+    construct_request_with_proto(context, proto, input, init, allow_credentials)
+}
+
+fn check_enum(name: &str, value: &str, allowed: &[&str]) -> JsResult<()> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(type_error(format!(
+            "Failed to construct 'Request': '{value}' is not a valid value for '{name}'."
+        )))
+    }
+}
+
+fn construct_request_with_proto(
+    context: &mut Context,
+    proto: JsObject,
+    input: &JsValue,
+    init: &JsValue,
+    allow_credentials: bool,
+) -> JsResult<JsObject> {
     let field = |name: &str, cx: &mut Context| -> JsResult<Option<String>> {
-        let value = get(&init, name, cx)?;
+        let value = get(init, name, cx)?;
         if value.is_undefined() {
             Ok(None)
         } else {
             Ok(Some(text_of(&value, cx)?))
         }
     };
+    // Fetch § 5.4 step 12: RequestInit's window must be null (or undefined).
+    let window = get(init, "window", context)?;
+    if !window.is_undefined() && !window.is_null() {
+        return Err(type_error(
+            "Failed to construct 'Request': 'window' option can only be set to null.",
+        ));
+    }
     // From another request, or from a URL.
-    let from = request_of(&input).ok();
+    let from = request_of(input).ok();
     let mut spelled = from
         .as_ref()
         .map(|other| {
@@ -820,20 +1024,30 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
             header_spellings(&r.headers.to_js_object())
         })
         .unwrap_or_default();
-    let (mut fields, mut headers, mut signal, mut body) = match &from {
+    let (mut fields, mut headers, signal, mut body) = match &from {
         Some(other) => {
             let r = other.downcast_ref::<Request>().expect("a Request");
+            let disturbed = r.used
+                || matches!(&r.body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object()));
             (
                 r.fields.clone(),
                 headers_list(&r.headers.to_js_object()),
                 r.signal.to_js_value(),
-                Some((r.body.clone(), r.used)),
+                Some((r.body.clone(), disturbed)),
             )
         }
         None => {
-            let text = text_of(&input, context)?;
+            let text = text_of(input, context)?;
             let url = crate::native::construct_global(context, "URL", &[js_text(&text)])
                 .map_err(|_| type_error(format!("Failed to parse URL from {text}")))?;
+            if !allow_credentials
+                && (!text_of(&url.get(js_string!("username"), context)?, context)?.is_empty()
+                    || !text_of(&url.get(js_string!("password"), context)?, context)?.is_empty())
+            {
+                return Err(type_error(
+                    "Failed to construct 'Request': Request cannot be constructed from a URL that includes credentials.",
+                ));
+            }
             let href = text_of(&url.get(js_string!("href"), context)?, context)?;
             let fields = RequestFields {
                 url: href,
@@ -852,20 +1066,82 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     if let Some(method) = field("method", context)? {
         fields.method = normalize_method(&method)?;
     }
-    for (name, slot) in [
-        ("mode", &mut fields.mode),
-        ("credentials", &mut fields.credentials),
-        ("cache", &mut fields.cache),
-        ("redirect", &mut fields.redirect),
-        ("referrer", &mut fields.referrer),
-        ("referrerPolicy", &mut fields.referrer_policy),
-        ("integrity", &mut fields.integrity),
-        ("duplex", &mut fields.duplex),
-    ] {
-        let value = get(&init, name, context)?;
-        if !value.is_undefined() {
-            *slot = text_of(&value, context)?;
+    if let Some(mode) = field("mode", context)? {
+        check_enum("mode", &mode, &["same-origin", "no-cors", "cors"])?;
+        fields.mode = mode;
+    }
+    if let Some(credentials) = field("credentials", context)? {
+        check_enum(
+            "credentials",
+            &credentials,
+            &["omit", "same-origin", "include"],
+        )?;
+        fields.credentials = credentials;
+    }
+    if let Some(cache) = field("cache", context)? {
+        check_enum(
+            "cache",
+            &cache,
+            &[
+                "default",
+                "no-store",
+                "reload",
+                "no-cache",
+                "force-cache",
+                "only-if-cached",
+            ],
+        )?;
+        fields.cache = cache;
+    }
+    if let Some(redirect) = field("redirect", context)? {
+        check_enum("redirect", &redirect, &["follow", "error", "manual"])?;
+        fields.redirect = redirect;
+    }
+    if let Some(referrer) = field("referrer", context)? {
+        if referrer.is_empty() || referrer == "about:client" {
+            fields.referrer = referrer;
+        } else {
+            let parsed = url::Url::parse(&referrer)
+                .or_else(|_| url::Url::parse(&fields.url).and_then(|base| base.join(&referrer)))
+                .map_err(|_| {
+                    type_error(format!(
+                        "Failed to construct 'Request': Invalid referrer URL '{referrer}'."
+                    ))
+                })?;
+            fields.referrer = parsed.to_string();
         }
+    }
+    if let Some(policy) = field("referrerPolicy", context)? {
+        check_enum(
+            "referrerPolicy",
+            &policy,
+            &[
+                "",
+                "no-referrer",
+                "no-referrer-when-downgrade",
+                "same-origin",
+                "origin",
+                "strict-origin",
+                "origin-when-cross-origin",
+                "strict-origin-when-cross-origin",
+                "unsafe-url",
+            ],
+        )?;
+        fields.referrer_policy = policy;
+    }
+    if let Some(integrity) = field("integrity", context)? {
+        fields.integrity = integrity;
+    }
+    let mut has_duplex = false;
+    if let Some(duplex) = field("duplex", context)? {
+        check_enum("duplex", &duplex, &["half"])?;
+        fields.duplex = duplex;
+        has_duplex = true;
+    }
+    if fields.cache == "only-if-cached" && fields.mode != "same-origin" {
+        return Err(type_error(
+            "Failed to construct 'Request': 'only-if-cached' can be set only with 'same-origin' mode.",
+        ));
     }
     if fields.mode == "no-cors" && !matches!(fields.method.as_str(), "GET" | "HEAD" | "POST") {
         return Err(type_error(format!(
@@ -873,26 +1149,33 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
             fields.method
         )));
     }
-    let keepalive = get(&init, "keepalive", context)?;
+    let keepalive = get(init, "keepalive", context)?;
     if !keepalive.is_undefined() {
         fields.keepalive = keepalive.to_boolean();
     }
-    let given_headers = get(&init, "headers", context)?;
+    let given_headers = get(init, "headers", context)?;
     if !given_headers.is_undefined() {
         (headers, spelled) = fill_headers(&given_headers, context)?;
     }
-    let given_signal = get(&init, "signal", context)?;
-    if !given_signal.is_null_or_undefined() {
-        signal = given_signal;
-    }
-    if signal.is_undefined() {
-        // A signal that never aborts, as a request made without one has.
-        signal = crate::native::construct_global(context, "AbortController", &[])
-            .and_then(|c| c.get(js_string!("signal"), context))
-            .unwrap_or_default();
-    }
-    let given_body = get(&init, "body", context)?;
+    let given_signal = get(init, "signal", context)?;
+    let parent_signal = if given_signal.is_null() {
+        None
+    } else if !given_signal.is_undefined() {
+        Some(given_signal)
+    } else if !signal.is_undefined() {
+        Some(signal)
+    } else {
+        None
+    };
+    let signal: JsValue =
+        crate::dom_events::dependent_signal(parent_signal.as_ref(), context)?.into();
+    let given_body = get(init, "body", context)?;
     let (body, implied) = if !given_body.is_undefined() {
+        if crate::streams::is_readable(&given_body) && !has_duplex {
+            return Err(type_error(
+                "Failed to construct 'Request': duplex option is required when sending a body.",
+            ));
+        }
         extract_body(&given_body, context)?
     } else {
         match body.take() {
@@ -931,7 +1214,11 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
         signal: HeapVal::from(signal),
         fields,
     };
-    Ok(JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut()).into())
+    Ok(JsObject::from_proto_and_data_in(
+        Some(proto),
+        data,
+        context.heap_mut(),
+    ))
 }
 
 macro_rules! request_text {
@@ -1011,7 +1298,8 @@ fn clone_body(context: &mut Context, target: &JsObject) -> JsResult<Body> {
     }
     Ok(match &body {
         Body::Stream(stream) => {
-            let (mine, theirs) = crate::streams::tee(context, &stream.to_js_object())?;
+            let (mine, theirs) =
+                crate::streams::tee_with_clone(context, &stream.to_js_object(), true)?;
             with_body(target, |body, _| *body = Body::Stream(HeapObj::from(mine)));
             Body::Stream(HeapObj::from(theirs))
         }
@@ -1023,12 +1311,13 @@ const REQUEST_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("clone", 0, |this, _, cx| {
         let request = request_of(this)?;
         let body = clone_body(cx, &request)?;
-        let (headers, guard, signal, fields) = {
+        let (headers, guard, parent_signal, fields) = {
             let r = request.downcast_ref::<Request>().expect("a Request");
             let list = headers_list(&r.headers.to_js_object());
             let guard = with_headers(&r.headers.to_js_object(), |h| h.guard);
-            (list, guard, r.signal.clone(), r.fields.clone())
+            (list, guard, r.signal.to_js_value(), r.fields.clone())
         };
+        let signal: JsValue = crate::dom_events::dependent_signal(Some(&parent_signal), cx)?.into();
         let headers = new_headers(cx, headers, guard)?;
         let proto = request
             .prototype()
@@ -1037,7 +1326,7 @@ const REQUEST_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             body,
             used: false,
             headers: HeapObj::from(headers),
-            signal,
+            signal: HeapVal::from(signal),
             fields,
         };
         Ok(JsObject::from_proto_and_data_in(Some(proto), data, cx.heap_mut()).into())

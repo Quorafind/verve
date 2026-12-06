@@ -193,20 +193,20 @@ fn copy_view(
     } else {
         return Ok(None);
     };
-    if let Some(buffer) = source
-        .get(js_string!("buffer"), from)?
+    let byte_offset = source
+        .get(js_string!("byteOffset"), from)?
+        .to_number(from)? as usize;
+    let byte_length = source
+        .get(js_string!("byteLength"), from)?
+        .to_number(from)? as usize;
+    let buffer_val = source.get(js_string!("buffer"), from)?;
+    if let Some(buffer) = buffer_val
         .as_object()
         .and_then(|buffer| JsSharedArrayBuffer::from_object(buffer).ok())
     {
         if !allow_shared {
             return Err(clone_error(from, value));
         }
-        let byte_offset = source
-            .get(js_string!("byteOffset"), from)?
-            .to_number(from)? as usize;
-        let byte_length = source
-            .get(js_string!("byteLength"), from)?
-            .to_number(from)? as usize;
         return Ok(Some(Tree::SharedView {
             kind,
             buffer: buffer.inner(),
@@ -214,8 +214,20 @@ fn copy_view(
             byte_length,
         }));
     }
-    let bytes = crate::encoding::bytes_of(value, from)?.unwrap_or_default();
-    Ok(Some(Tree::View { kind, bytes }))
+    let bytes = if let Some(buffer) = buffer_val
+        .as_object()
+        .and_then(|buffer| JsArrayBuffer::from_object(buffer).ok())
+    {
+        buffer.to_vec().ok_or_else(|| clone_error(from, value))?
+    } else {
+        crate::encoding::bytes_of(value, from)?.unwrap_or_default()
+    };
+    Ok(Some(Tree::View {
+        kind,
+        bytes,
+        byte_offset,
+        byte_length,
+    }))
 }
 
 /// A map, a set or an array: an object whose items are other values.
@@ -417,7 +429,12 @@ fn make(tree: &Tree, to: &mut Context, made: &mut Made) -> JsResult<JsValue> {
             let buffer = JsSharedArrayBuffer::from_buffer(shared.clone(), to);
             keep(made, buffer.into())
         }
-        Tree::View { kind, bytes } => make_view(*kind, bytes, to, made)?,
+        Tree::View {
+            kind,
+            bytes,
+            byte_offset,
+            byte_length,
+        } => make_view(*kind, bytes, *byte_offset, *byte_length, to, made)?,
         Tree::SharedView {
             kind,
             buffer,
@@ -512,15 +529,43 @@ fn make_blob(tree: &Tree, to: &mut Context, made: &mut Made) -> JsResult<JsValue
     Ok(keep(made, blob))
 }
 
-fn make_view(kind: ViewKind, bytes: &[u8], to: &mut Context, made: &mut Made) -> JsResult<JsValue> {
+fn make_view(
+    kind: ViewKind,
+    bytes: &[u8],
+    byte_offset: usize,
+    byte_length: usize,
+    to: &mut Context,
+    made: &mut Made,
+) -> JsResult<JsValue> {
     let buffer = JsUint8Array::from_iter(bytes.iter().copied(), to)?.buffer(to)?;
     let object = buffer
         .as_object()
         .ok_or_else(|| type_error("not a buffer"))?;
     let buffer = JsArrayBuffer::from_object(object)?;
+    let full = byte_offset == 0 && byte_length == bytes.len();
     let view = match kind.boa() {
-        Some(kind) => js_typed_array_from_kind(kind, buffer, to)?,
-        None => JsDataView::from_js_array_buffer(buffer, None, None, to)?.into(),
+        Some(boa_kind) if full => js_typed_array_from_kind(boa_kind, buffer, to)?,
+        Some(_) => {
+            let (ctor_name, elem_size) = kind.ctor_and_elem_size();
+            let length = byte_length / elem_size;
+            crate::native::construct_global(
+                to,
+                ctor_name,
+                &[
+                    buffer.into(),
+                    (byte_offset as f64).into(),
+                    (length as f64).into(),
+                ],
+            )?
+            .into()
+        }
+        None => JsDataView::from_js_array_buffer(
+            buffer,
+            Some(byte_offset as u64),
+            Some(byte_length as u64),
+            to,
+        )?
+        .into(),
     };
     if let Some(object) = view.as_object() {
         made.push(object.clone());
