@@ -1134,8 +1134,11 @@ impl PropertiesViewMut<'_> {
         if index >= cap.saturating_add(SPARSE_ELEMENTS_THRESHOLD) {
             return false;
         }
+        // `new Array(N)` followed by sequential fill from index 0: allocate the exact `len`
+        // backing once instead of 19+ doubling reallocations and repeated `count_non_hole` scans.
+        let prealloc_full = index == 0 && existing.is_none() && len <= 1_048_576;
         let min_cap = index + 1;
-        if index >= cap {
+        if !prealloc_full && index >= cap {
             let new_cap = next_elements_capacity(cap, min_cap);
             if new_cap >= SPARSE_ELEMENTS_THRESHOLD {
                 let non_hole = existing.map_or(0, |e| e.count_non_hole(cap));
@@ -1149,7 +1152,16 @@ impl PropertiesViewMut<'_> {
         if next_kind != cur_kind {
             self.transition_elements_kind_in(next_kind, heap);
         }
-        let elems = self.ensure_dense_writable_in(min_cap, heap);
+        let elems = if prealloc_full {
+            let obj_root = TempRoot::new(self.cell.cell_ptr());
+            let new_elems = Elements::alloc_in(len, heap);
+            self.cell.refresh(&obj_root);
+            let live_obj = obj_root.cell_ptr();
+            cell_header(live_obj).set_elements(live_obj, new_elems.to_raw_value());
+            new_elems
+        } else {
+            self.ensure_dense_writable_in(min_cap, heap)
+        };
         elems.set_raw(index, value_to_element_traced(value));
         notify_elements_mutation(self.cell.cell_ptr());
         true

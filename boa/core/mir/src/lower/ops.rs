@@ -98,6 +98,7 @@ impl Lowerer<'_, '_> {
             Op::CmpTaggedIdentity(a, b) => Some(self.lower_cmp_id(*a, *b)?),
             Op::LoadField(o, k, off, r) => Some(self.lower_load_field(*o, *k, *off, *r)?),
             Op::StoreField(o, k, off, v, wb) => self.lower_store_field(*o, *k, *off, *v, *wb)?,
+            Op::StoreFieldRc(o, off, v) => self.lower_store_field_rc(*o, *off, *v)?,
             Op::LoadElement(o, i) => Some(self.lower_load_element(*o, *i)?),
             Op::StoreElement(o, i, v, wb) => self.lower_store_element(*o, *i, *v, *wb)?,
             Op::LoadTypedElement(o, i, k) => Some(self.lower_load_typed_element(*o, *i, *k, true)?),

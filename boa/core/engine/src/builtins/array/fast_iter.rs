@@ -498,7 +498,7 @@ impl Array {
 
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
-            let mut out = RawOrJsOut::with_capacity(0);
+            let mut out = RawOrJsOut::with_capacity((dense_len / 4).clamp(16, 4096));
             let mut fast = FastCallback::new(callback);
             let mut k = 0u64;
             while k < len {

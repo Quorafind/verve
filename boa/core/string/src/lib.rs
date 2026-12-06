@@ -665,6 +665,20 @@ impl JsString {
                 }
             }
         }
+        // Short Latin-1 slices (2..=16 bytes) are smaller and faster as inline `SequenceString`
+        // than an 80-byte `Box<SliceString>` pinning a large parent string with extra RC churn.
+        if len <= 16
+            && let JsStrVariant::Latin1(bytes) = data.as_str().variant()
+        {
+            // SAFETY: `start < end <= data.len()`.
+            let sub = unsafe { bytes.get_unchecked(start..end) };
+            let seq = SequenceString::<Latin1>::allocate(len);
+            // SAFETY: `seq` was freshly allocated for `len` bytes and is uniquely owned.
+            unsafe {
+                ptr::copy_nonoverlapping(sub.as_ptr(), (*seq.as_ptr()).data().cast_mut(), len);
+            }
+            return Self { ptr: seq.cast() };
+        }
         // SAFETY: Same invariant as above.
         let slice = Box::new(unsafe { SliceString::new(data, start, end) });
 

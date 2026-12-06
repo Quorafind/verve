@@ -192,7 +192,7 @@ impl DirectT2Callback {
             .runtime_limits()
             .recursion_limit()
             .saturating_sub(context.vm.frames.len());
-        if avail <= usize::from(super::inline::MAX_INLINE_DEPTH) {
+        if avail <= usize::from(super::inline::MAX_TOTAL_INLINE_DEPTH) {
             return None;
         }
         let init_self_depth = MAX_T2_SELF_RECURSION
@@ -404,7 +404,7 @@ fn invoke_direct(
         .runtime_limits()
         .recursion_limit()
         .saturating_sub(context.vm.frames.len());
-    if avail <= usize::from(super::inline::MAX_INLINE_DEPTH) {
+    if avail <= usize::from(super::inline::MAX_TOTAL_INLINE_DEPTH) {
         return None;
     }
     let init_self_depth =

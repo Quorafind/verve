@@ -2664,3 +2664,176 @@ fn o11_super_method_ctor_empty_array_and_match_all_stepper() {
         .expect("stress o11 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn t2_o12_array_init_regexp_leaf_and_store_field_rc() {
+    let script = r#"
+        // 1. O12-1: `new Array(N)` index-0 dense preallocation + hole-free primitive map/filter.
+        const n = 2048;
+        const arr = new Array(n);
+        for (let i = 0; i < n; i++) arr[i] = i;
+        // Verify sparse/uninitialized array with write at index > 0 still preserves holes.
+        const sparse = new Array(128);
+        sparse[5] = 42;
+        const sparseCheck = (0 in sparse) ? -1 : sparse[5];
+        const mapped = arr.map((x) => x * 2 + 1);
+        const filtered = mapped.filter((x) => (x & 3) === 1);
+        const reduced = filtered.reduce((acc, x) => acc + x, 0);
+
+        // 2. O12-2: Sticky tokenizer exec-bool zero-handle leaf path + matchAll 2-cap stack buffer
+        // + short Latin-1 slice inlining + empty-match advance + non-empty repeat mark elision.
+        const tokRe = /\s+|\/\/[^\n]*|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\d+(?:\.\d+)?|[a-zA-Z_$]\w*|[{}()[\].,;:+\-*/=<>!&|?]/y;
+        function tokenize(src) {
+            let count = 0;
+            tokRe.lastIndex = 0;
+            while (tokRe.lastIndex < src.length) {
+                const start = tokRe.lastIndex;
+                if (!tokRe.exec(src)) break;
+                const end = tokRe.lastIndex;
+                if (end === start) break;
+                count += end - start;
+            }
+            return count;
+        }
+        const sample = "let x = 'hi\\'there' + 123.45; // comment\nreturn x + foo_bar;";
+        let tokSum = 0;
+        for (let i = 0; i < 60; i++) tokSum += tokenize(sample);
+
+        const capRe = /([a-z]+)=([0-9]+)/g;
+        let capOut = 0;
+        for (let r = 0; r < 5; r++) {
+            for (const m of "a=12,bb=345,ccc=6789,longkey1234567890=9".matchAll(capRe)) {
+                capOut += m[0].length + m[1].length * 10 + Number(m[2]);
+            }
+        }
+        // Zero-width matchAll (must still advance correctly without infinite loop).
+        let zwCount = 0;
+        for (const m of "abcd".matchAll(/a*/g)) {
+            zwCount += 1 + m[0].length;
+        }
+        // UTF-16 sticky exec-bool and matchAll.
+        const u16Re = /[α-ω]+|\d+/y;
+        u16Re.lastIndex = 0;
+        let u16Hits = 0;
+        const u16Src = "αβ12γδ34";
+        while (u16Re.lastIndex < u16Src.length && u16Re.exec(u16Src)) u16Hits++;
+        let u16Cap = "";
+        for (const m of "α=1,β=2".matchAll(/([α-ω])=(\d)/g)) u16Cap += m[1] + m[2];
+
+        // 3. O12-3: `StoreFieldRc` precise-alias store + deep small-leaf inlining (depth 6)
+        // + `TypeSet::BOOL` return propagation + poly-inlined all-covered miss deopt.
+        class Box {
+            constructor(a, b) {
+                this.kind = 1;
+                this.a = a;
+                this.b = b;
+            }
+            d6() { return this.a > 0; }
+            d5() { return this.d6(); }
+            d4() { return this.d5(); }
+            d3() { return this.d4(); }
+            d2() { return this.d3(); }
+            d1() { return this.d2(); }
+            tag() { return this.a + 1; }
+        }
+        class Box2 {
+            constructor(a, b) {
+                this.kind = 2;
+                this.a = a;
+                this.b = b;
+            }
+            tag() { return this.a + 2; }
+        }
+        const GLOBAL_BIAS = 3;
+        function runO12Opt(items, labels) {
+            let total = 0;
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                it.b = labels[i & 3];
+                if (it.kind === 1 && it.d1()) {
+                    total += it.tag() + GLOBAL_BIAS;
+                } else {
+                    total += it.tag();
+                }
+            }
+            return total;
+        }
+        const items = [];
+        for (let i = 0; i < 64; i++) {
+            items.push((i & 1) === 0 ? new Box(i - 10, "init") : new Box2(i, "init"));
+        }
+        const labels = ["aa", "bbbb", "cccccc", "dddddddd"];
+        let optSum = 0;
+        for (let r = 0; r < 40; r++) optSum += runO12Opt(items, labels);
+        // Verify string fields survived GC and hold exact values.
+        const labelCheck = items[0].b + ":" + items[3].b;
+
+        globalThis.__o12_tokenize = tokenize;
+        globalThis.__o12_runO12Opt = runO12Opt;
+
+        [
+            sparseCheck,
+            reduced,
+            tokSum,
+            capOut,
+            zwCount,
+            u16Hits,
+            u16Cap,
+            optSum,
+            labelCheck,
+        ].join('|');
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o12 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    def.jit_options_mut().threshold = 10;
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o12 eval");
+    assert_eq!(got_def, expected);
+
+    for name in ["__o12_tokenize", "__o12_runO12Opt"] {
+        let fval = def
+            .global_object()
+            .get(crate::js_string!(name), &mut def)
+            .expect("global fn");
+        let fobj = fval.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let flags = crate::vm::feedback::FeedbackVector::flags(fb);
+        assert_eq!(
+            flags & boa_jit_abi::feedback_flags::T2_FAILED,
+            0,
+            "{name} must not fail T2 compilation (flags={flags:#x})"
+        );
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must install T2 OptCode (flags={flags:#x})"
+        );
+    }
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o12 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o12 eval");
+    assert_eq!(got_stress, expected);
+}

@@ -95,6 +95,7 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::CmpTaggedIdentity(_, _)
         | Op::LoadField(_, _, _, _)
         | Op::StoreField(_, _, _, _, _)
+        | Op::StoreFieldRc(_, _, _)
         | Op::LoadElement(_, _)
         | Op::StoreElement(_, _, _, _)
         | Op::LoadTypedElement(_, _, _)

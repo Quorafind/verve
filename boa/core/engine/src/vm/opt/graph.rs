@@ -191,6 +191,10 @@ pub(crate) fn build_mir_from_bytecode(
         code.register_count as usize,
     );
     let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);
+    let has_loop = scanned
+        .decoded
+        .iter()
+        .any(|d| branch_target(&d.instr).is_some_and(|t| t <= d.pc));
     let mut ctx = GraphCtx::new(
         code.register_count as usize,
         scanned.max_arg_count,
@@ -201,6 +205,7 @@ pub(crate) fn build_mir_from_bytecode(
         &scanned.reachable,
         live_in,
     );
+    ctx.caller_has_loop = has_loop;
     ctx.emit_blocks_in(&scanned.decoded, &scanned.all_leaders, &scanned.reachable)?;
     Ok(BuiltMir {
         func: ctx.b.finish(),
@@ -794,6 +799,7 @@ pub(super) struct GraphCtx {
     pub(super) reg_count: usize,
     pub(super) max_arg_count: u32,
     pub(super) pure_for_self_call: bool,
+    pub(super) caller_has_loop: bool,
     pub(super) uses_this: bool,
     pub(super) uses_env_chain: bool,
     pub(super) is_pure_read_only: bool,
@@ -839,6 +845,8 @@ pub(super) struct GraphCtx {
     pub(super) inline_in_place: bool,
     /// Return value captured by `terminate_return` during single-block in-place inlining.
     pub(super) inline_ret_val: Option<ValueId>,
+    /// Union of returned `TypeSet`s across all `terminate_return` exits of the active inlined frame.
+    pub(super) inline_ret_ty: TypeSet,
     /// True when the active inlined frame is an ordinary/class constructor (implicit return `this`).
     pub(super) inline_is_ctor: bool,
     /// Pre-validated `pc -> in-object slot index` map for `this.<prop> = val` inside an inlined ctor.
@@ -896,6 +904,7 @@ impl GraphCtx {
             reg_count,
             max_arg_count,
             pure_for_self_call,
+            caller_has_loop: false,
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
@@ -926,6 +935,7 @@ impl GraphCtx {
             inline_return_bb: None,
             inline_in_place: false,
             inline_ret_val: None,
+            inline_ret_ty: TypeSet::empty(),
             inline_is_ctor: false,
             ctor_store_slots: None,
             live_in,
@@ -954,6 +964,7 @@ impl GraphCtx {
             reg_count,
             max_arg_count,
             pure_for_self_call: false,
+            caller_has_loop: true,
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
@@ -984,6 +995,7 @@ impl GraphCtx {
             inline_return_bb: None,
             inline_in_place: false,
             inline_ret_val: None,
+            inline_ret_ty: TypeSet::empty(),
             inline_is_ctor: false,
             ctor_store_slots: None,
             live_in,
@@ -1189,11 +1201,14 @@ impl GraphCtx {
     }
 
     pub(super) fn terminate_return(&mut self) {
-        let ret_val = if self.inline_is_ctor {
-            self.this_param
+        let (ret_val, ret_ty) = if self.inline_is_ctor {
+            (self.this_param, TypeSet::OBJECT)
         } else {
-            self.state[self.reg_count]
+            (self.state[self.reg_count], self.state_ty[self.reg_count])
         };
+        if self.inline_frame.is_some() {
+            self.inline_ret_ty = self.inline_ret_ty.union(ret_ty);
+        }
         if self.inline_in_place {
             self.inline_ret_val = Some(ret_val);
             return;

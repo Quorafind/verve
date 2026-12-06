@@ -79,6 +79,7 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::CmpF64(_, a, b)
         | Op::CmpTaggedIdentity(a, b)
         | Op::StoreField(a, _, _, b, _)
+        | Op::StoreFieldRc(a, _, b)
         | Op::LoadElement(a, b)
         | Op::LoadTypedElement(a, b, _)
         | Op::LoadTypedRaw(a, b, _) => (*a, *b) = (map(*a), map(*b)),

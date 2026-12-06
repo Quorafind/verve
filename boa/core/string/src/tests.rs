@@ -494,39 +494,37 @@ fn code_points_optimization() {
 
 #[test]
 fn slice() {
+    // Long Latin-1 slices (> 16 bytes) share storage via `Slice`.
     let sliced = {
-        let base_str = JsString::from("Hello World");
+        let base_str = JsString::from("Hello World, this is a longer Latin-1 string!");
         assert_eq!(base_str.kind(), JsStringKind::Latin1Sequence);
 
-        base_str.slice(1, 5)
+        base_str.slice(1, 25)
     };
-    assert_eq!(sliced, JsString::from("ello"));
+    assert_eq!(sliced, JsString::from("ello World, this is a lo"));
     assert_eq!(sliced.kind(), JsStringKind::Slice);
 
-    let sliced2 = sliced.slice(1, 3);
+    let sliced2 = sliced.slice(1, 21);
     drop(sliced);
-    assert_eq!(sliced2, JsString::from("ll"));
+    assert_eq!(sliced2, JsString::from("llo World, this is a"));
     assert_eq!(sliced2.kind(), JsStringKind::Slice);
 
-    let sliced3 = sliced2.slice(0, 2);
+    let sliced3 = sliced2.slice(0, 20);
     drop(sliced2);
-    assert_eq!(sliced3, JsString::from("ll"));
+    assert_eq!(sliced3, JsString::from("llo World, this is a"));
     assert_eq!(sliced3.kind(), JsStringKind::Slice);
 
-    let sliced4 = sliced3.slice(0, 2);
-    drop(sliced3);
-    assert_eq!(sliced4, JsString::from("ll"));
-    assert_eq!(sliced4.kind(), JsStringKind::Slice);
+    // Short Latin-1 slices (2..=16 bytes) copy into a compact standalone `Latin1Sequence`
+    // so they neither pin a large parent buffer nor pay an 80-byte `SliceString` header.
+    let short = sliced3.slice(0, 4);
+    assert_eq!(short, JsString::from("llo "));
+    assert_eq!(short.kind(), JsStringKind::Latin1Sequence);
 
-    let sliced4 = sliced4.slice(0, 2);
-    assert_eq!(sliced4, JsString::from("ll"));
-    assert_eq!(sliced4.kind(), JsStringKind::Slice);
+    let sliced4 = sliced3.slice(1, 1);
+    assert_eq!(sliced4, JsString::from(""));
+    assert_eq!(sliced4.kind(), JsStringKind::Static);
 
-    let sliced5 = sliced4.slice(1, 1);
-    assert_eq!(sliced5, JsString::from(""));
-    assert_eq!(sliced5.kind(), JsStringKind::Static);
-
-    assert_eq!(sliced5.slice(4, 4), StaticJsStrings::EMPTY_STRING);
+    assert_eq!(sliced4.slice(4, 4), StaticJsStrings::EMPTY_STRING);
 }
 
 #[test]
@@ -814,11 +812,15 @@ mod rope {
     #[test]
     fn slice_and_clone_after_flatten() {
         let s = JsString::concat_lazy(&latin1(300, 'a'), &latin1(300, 'b'));
-        let sub = s.slice(295, 305);
-        assert_eq!(sub.to_std_string().unwrap(), "aaaaabbbbb");
+        let sub = s.slice(290, 310);
+        assert_eq!(sub.to_std_string().unwrap(), "aaaaaaaaaabbbbbbbbbb");
         assert_eq!(sub.kind(), JsStringKind::Slice);
+        let short = s.slice(295, 305);
+        assert_eq!(short.to_std_string().unwrap(), "aaaaabbbbb");
+        assert_eq!(short.kind(), JsStringKind::Latin1Sequence);
         drop(s);
-        assert_eq!(sub.to_std_string().unwrap(), "aaaaabbbbb");
+        assert_eq!(sub.to_std_string().unwrap(), "aaaaaaaaaabbbbbbbbbb");
+        assert_eq!(short.to_std_string().unwrap(), "aaaaabbbbb");
     }
 
     #[test]

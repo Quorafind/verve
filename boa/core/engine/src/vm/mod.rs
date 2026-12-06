@@ -162,6 +162,9 @@ pub struct Vm {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) t2_rc_pin_pool: Vec<crate::heap::TracedValue>,
 
+    /// Reusable `boa_regex` R2 JIT backtracking stack (avoids per-call TLS `RefCell` borrow).
+    pub(crate) regex_bt_stack: Vec<u64>,
+
     #[cfg(feature = "trace")]
     pub(crate) trace: bool,
     #[cfg(feature = "trace")]
@@ -298,6 +301,7 @@ impl Vm {
             active_t2_safepoints: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             t2_rc_pin_pool: Vec::new(),
+            regex_bt_stack: Vec::new(),
             #[cfg(feature = "trace")]
             trace: false,
             #[cfg(feature = "trace")]

@@ -58,6 +58,14 @@ impl HeapVal {
         Self(TracedValue::from_js_value(value))
     }
 
+    /// Wraps a GC-managed object `CellPtr` directly into an in-heap slot without creating a
+    /// `GlobalSlot` handle.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_cell_ptr(ptr: CellPtr) -> Self {
+        Self(TracedValue::from_cell_ptr(ptr))
+    }
+
     /// Clones the stored slot out as a rooted [`JsValue`].
     #[inline]
     #[must_use]
