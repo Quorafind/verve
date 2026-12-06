@@ -16,11 +16,12 @@ use crate::builtins::set::ordered_set::OrderedSet;
 use crate::builtins::{Array, RegExp};
 use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use crate::object::cell::{
-    cell_get_inobject_raw, cell_header, cell_is_function, cell_shape_ptr, cell_try_downcast_ref,
+    cell_function_home_object_ptr, cell_get_inobject_raw, cell_header, cell_is_function,
+    cell_shape_ptr, cell_try_downcast_ref,
 };
 use crate::object::dictionary::NameDictionary;
 use crate::object::shape::ShapeView;
-use crate::object::shape::v2::ShapeCell;
+use crate::object::shape::v2::{PropertyKind, ShapeCell, SlotLocation};
 use crate::object::slots::SlotArray;
 use crate::property::PropertyKey;
 use crate::vm::cache_ir::{CacheIrStub, FastStub, IcKind};
@@ -164,6 +165,38 @@ pub(crate) struct DictSlot {
     pub(crate) value_offset: u32,
 }
 
+/// Intermediate prototype guard `(obj, shape, Option<(dict, version)>)` ensuring a key is absent.
+pub(crate) type ProtoMissingGuard = (CellPtr, CellPtr, Option<(CellPtr, u32)>);
+
+/// Backing storage location for a resolved `super.<prop>` data property on its holder.
+#[derive(Clone, Copy)]
+pub(crate) enum SuperSlotLoc {
+    InObject { shape: CellPtr, slot_index: u32 },
+    OutOfObject { shape: CellPtr, dynamic_index: u32 },
+    Dict(DictSlot),
+}
+
+/// Resolved `super.<prop>` data-slot lookup along `[[HomeObject]].[[Prototype]]`'s chain.
+#[derive(Clone)]
+pub(crate) struct SuperPropSlot {
+    /// Intermediate prototype objects between `super_proto` and `holder` (exclusive) guarded
+    /// against property shadowing.
+    pub(crate) missing_guards: Vec<ProtoMissingGuard>,
+    pub(crate) holder: CellPtr,
+    pub(crate) slot: SuperSlotLoc,
+    pub(crate) known_fn: Option<CellPtr>,
+}
+
+/// Compile-time `super` home-object and prototype-chain metadata for class/object methods.
+#[derive(Clone)]
+pub(crate) struct SuperMeta {
+    pub(crate) func: CellPtr,
+    pub(crate) home_obj: CellPtr,
+    pub(crate) home_shape: CellPtr,
+    pub(crate) super_proto: CellPtr,
+    pub(crate) slots: Vec<Option<SuperPropSlot>>,
+}
+
 /// Pre-validated `(ShapeCell, instance_words)` pair for inline ordinary object allocation.
 pub(crate) type AllocShape = (CellPtr, u16);
 
@@ -192,6 +225,7 @@ pub(crate) struct OptSnapshot {
     pub(crate) empty_array_shape: Option<CellPtr>,
     pub(crate) array_literals: Vec<Option<(CellPtr, CellPtr, u32)>>,
     pub(crate) is_length_ic: Vec<bool>,
+    pub(crate) super_meta: Option<SuperMeta>,
     pub(crate) inline_callees: FxHashMap<usize, InlineCallee>,
     pub(crate) inline_ctors: FxHashMap<usize, CtorSnap>,
 }
@@ -211,7 +245,7 @@ impl OptSnapshot {
         fb_cell: Option<CellPtr>,
         warm_for_cold_deopt: bool,
     ) -> Self {
-        Self::capture_with_depth_and_env(context, code, fb_cell, 0, warm_for_cold_deopt, None)
+        Self::capture_with_depth_and_env(context, code, fb_cell, 0, warm_for_cold_deopt, None, None)
     }
 
     pub(crate) fn capture_with_depth_and_env(
@@ -221,6 +255,7 @@ impl OptSnapshot {
         depth: u8,
         warm_for_cold_deopt: bool,
         callee_env_cell: Option<CellPtr>,
+        callee_fn: Option<CellPtr>,
     ) -> Self {
         let mut fb_bits = Vec::new();
         let mut ic_entries = Vec::new();
@@ -239,17 +274,20 @@ impl OptSnapshot {
                 call_entries.push((cstate, ctarget));
             }
         }
-        let self_fn = (depth == 0)
-            .then(|| {
-                context
-                    .vm
-                    .frames
-                    .last()
-                    .filter(|f| f.function_index() < context.vm.stack.len())
-                    .and_then(|f| context.vm.stack.get_function(f))
-                    .map(|o| o.cell_ptr())
-            })
-            .flatten();
+        let self_fn = callee_fn.or_else(|| {
+            (depth == 0)
+                .then(|| {
+                    context
+                        .vm
+                        .frames
+                        .last()
+                        .filter(|f| f.function_index() < context.vm.stack.len())
+                        .and_then(|f| context.vm.stack.get_function(f))
+                        .map(|o| o.cell_ptr())
+                })
+                .flatten()
+        });
+        let super_meta = self_fn.and_then(|f| snapshot_super_meta(code, f));
         let bindings = snapshot_bindings(context, code, depth, callee_env_cell);
         let is_length_ic = code
             .ic
@@ -275,6 +313,7 @@ impl OptSnapshot {
             context,
             &call_entries,
             &ic_entries,
+            super_meta.as_ref(),
             self_fn,
             global_object,
             depth,
@@ -321,6 +360,7 @@ impl OptSnapshot {
             empty_array_shape,
             array_literals,
             is_length_ic,
+            super_meta,
             inline_callees,
             inline_ctors,
         }
@@ -424,10 +464,103 @@ pub(super) fn read_proto_load_fn(
     cell_is_function(cell).then_some(cell)
 }
 
+fn snapshot_super_meta(code: &CodeBlock, func: CellPtr) -> Option<SuperMeta> {
+    let home_obj = cell_function_home_object_ptr(func)?;
+    let home_shape = cell_shape_ptr(home_obj);
+    // SAFETY: `home_shape` is a live `ShapeCell` under no-GC.
+    let super_proto = unsafe { ShapeCell::from_cell(home_shape) }.prototype_ptr()?;
+    let slots = code
+        .ic
+        .iter()
+        .map(|name| resolve_super_prop_slot(super_proto, name))
+        .collect();
+    Some(SuperMeta {
+        func,
+        home_obj,
+        home_shape,
+        super_proto,
+        slots,
+    })
+}
+
+fn resolve_super_prop_slot(super_proto: CellPtr, name: &JsString) -> Option<SuperPropSlot> {
+    let key = PropertyKey::String(name.clone());
+    let mut missing_guards = Vec::new();
+    let mut cur = Some(super_proto);
+    for _ in 0..4 {
+        let obj = cur?;
+        let shape = cell_shape_ptr(obj);
+        // SAFETY: `shape` is a live `ShapeCell` under no-GC.
+        let sc = unsafe { ShapeCell::from_cell(shape) };
+        if sc.is_dictionary() {
+            let dict = cell_header(obj).slots_ptr()?;
+            if sc.descriptors_ptr() != Some(dict) {
+                return None;
+            }
+            let nd = NameDictionary::from_cell(dict);
+            if let Some(found) = nd.lookup(&key) {
+                let (version, value_offset) = nd.jit_data_slot_layout(&key)?;
+                let known_fn = nd
+                    .get_entry(found.index)
+                    .and_then(|(_, tv)| tv.as_cell_ptr())
+                    .filter(|&c| cell_is_function(c));
+                return Some(SuperPropSlot {
+                    missing_guards,
+                    holder: obj,
+                    slot: SuperSlotLoc::Dict(DictSlot {
+                        shape,
+                        dict,
+                        version,
+                        value_offset,
+                    }),
+                    known_fn,
+                });
+            }
+            missing_guards.push((obj, shape, Some((dict, nd.version()))));
+        } else {
+            if let Some(details) = sc.lookup(&key) {
+                if details.kind != PropertyKind::Data {
+                    return None;
+                }
+                let (slot, known_fn) = match details.location {
+                    SlotLocation::InObject(slot_index) => {
+                        let idx = u32::from(slot_index);
+                        (
+                            SuperSlotLoc::InObject {
+                                shape,
+                                slot_index: idx,
+                            },
+                            read_proto_load_fn(obj, idx, true),
+                        )
+                    }
+                    SlotLocation::OutOfObject(dynamic_index) => (
+                        SuperSlotLoc::OutOfObject {
+                            shape,
+                            dynamic_index,
+                        },
+                        read_proto_load_fn(obj, dynamic_index, false),
+                    ),
+                };
+                return Some(SuperPropSlot {
+                    missing_guards,
+                    holder: obj,
+                    slot,
+                    known_fn,
+                });
+            }
+            missing_guards.push((obj, shape, None));
+        }
+        cur = sc.prototype_ptr();
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn snapshot_inline_callees(
     context: &Context,
     call_entries: &[(u8, Option<CellPtr>)],
     ic_entries: &[IcPlan],
+    super_meta: Option<&SuperMeta>,
     self_fn: Option<CellPtr>,
     global_object: CellPtr,
     depth: u8,
@@ -444,6 +577,13 @@ fn snapshot_inline_callees(
             map.insert(target.addr(), callee);
         }
     };
+    if let Some(meta) = super_meta {
+        for slot in meta.slots.iter().flatten() {
+            if let Some(fn_cell) = slot.known_fn {
+                try_add(fn_cell);
+            }
+        }
+    }
     for &(cstate, ctarget) in call_entries {
         if cstate == call_state::MONOMORPHIC_FN
             && let Some(target) = ctarget

@@ -209,6 +209,7 @@ pub(super) fn snapshot_inline_callee(
         depth + 1,
         callee_warm,
         env_cell,
+        Some(target_cell),
     );
     if !callee_snapshot_ready(&scanned, code.register_count as usize, &snap, callee_warm) {
         return None;
@@ -377,6 +378,7 @@ pub(super) fn snapshot_inline_ctor(
         depth + 1,
         warm_for_cold_deopt,
         env_cell,
+        Some(target_cell),
     );
     if !ctor_snapshot_ready(&decoded, &snap, &store_slots) {
         return CtorSnap::Unsupported;
@@ -537,6 +539,14 @@ fn analyze_ctor_body(
                     return CtorBodyPlan::Unsupported;
                 }
             }
+            Instruction::StoreNewArray { dst } => {
+                let d = usize::from(dst);
+                if item.pc < active_branch_end && reg_is_this[d] {
+                    return CtorBodyPlan::Unsupported;
+                }
+                reg_is_this[d] = false;
+                reg_is_undef[d] = false;
+            }
             Instruction::SetRegisterFromAccumulator { .. }
             | Instruction::SetPropertyByValue { .. }
             | Instruction::CallReg { .. }
@@ -544,7 +554,6 @@ fn analyze_ctor_body(
             | Instruction::StoreEmptyObject { .. }
             | Instruction::StoreObjectLiteral { .. }
             | Instruction::InitInObjectSlot { .. }
-            | Instruction::StoreNewArray { .. }
             | Instruction::StoreArrayLiteral { .. }
             | Instruction::PushValueToArray { .. } => return CtorBodyPlan::Unsupported,
             ref other => {
@@ -749,6 +758,7 @@ fn ctor_snapshot_ready(
             {
                 return false;
             }
+            Instruction::StoreNewArray { .. } if snap.empty_array_shape.is_none() => return false,
             Instruction::SetPropertyByName { .. } if store_slots.contains_key(&item.pc) => {}
             Instruction::GetPropertyByName { ic_index, slot, .. }
             | Instruction::GetLengthProperty { ic_index, slot, .. } => {
@@ -879,6 +889,23 @@ fn callee_snapshot_ready(
                 break;
             }
             match item.instr {
+                Instruction::GetFunctionObject { .. }
+                | Instruction::GetHomeObject { .. }
+                | Instruction::GetPrototype { .. }
+                    if snap.super_meta.is_none() =>
+                {
+                    return false;
+                }
+                Instruction::GetPropertyByNameWithThis { ic_index, .. }
+                    if snap
+                        .super_meta
+                        .as_ref()
+                        .and_then(|m| m.slots.get(usize::from(ic_index)))
+                        .and_then(Option::as_ref)
+                        .is_none() =>
+                {
+                    return false;
+                }
                 Instruction::GetName { binding_index, .. } => {
                     if matches!(
                         snap.bindings
@@ -1116,6 +1143,7 @@ fn callee_snapshot_ready(
 
 struct CalleeCfg {
     params: Vec<ValueId>,
+    param_tys: Vec<TypeSet>,
     init_state: Vec<ValueId>,
     pc_map: FxHashMap<u32, BlockId>,
     bp_map: FxHashMap<BlockId, Vec<ValueId>>,
@@ -1135,6 +1163,7 @@ struct SavedCallerFrame {
     state_ty: Vec<TypeSet>,
     reg_known_fns: Vec<Option<Vec<CellPtr>>>,
     params: Vec<ValueId>,
+    param_tys: Vec<TypeSet>,
     this_param: ValueId,
     env_param: ValueId,
     env_stack_idx: Option<u32>,
@@ -1194,6 +1223,7 @@ impl GraphCtx {
         let callee_val = self.reg_val(func);
         let this_val = self.reg_val(this_reg);
         let raw_args: Vec<ValueId> = (0..argc).map(|i| self.state[args_start + i]).collect();
+        let raw_arg_tys: Vec<TypeSet> = (0..argc).map(|i| self.state_ty[args_start + i]).collect();
         let fref = self.consts.intern(target_cell);
         self.b
             .emit_void(Op::GuardFunction(callee_val, fref), Some(call_fs));
@@ -1204,6 +1234,7 @@ impl GraphCtx {
             fref,
             this_val,
             &raw_args,
+            &raw_arg_tys,
             call_fs,
             outer_fs,
         )?;
@@ -1262,6 +1293,7 @@ impl GraphCtx {
         let callee_val = self.reg_val(func);
         let this_val = self.reg_val(this_reg);
         let raw_args: Vec<ValueId> = (0..argc).map(|i| self.state[args_start + i]).collect();
+        let raw_arg_tys: Vec<TypeSet> = (0..argc).map(|i| self.state_ty[args_start + i]).collect();
 
         let merge_bb = self.b.create_block();
         let merged_res = self
@@ -1287,7 +1319,14 @@ impl GraphCtx {
             });
             self.b.switch_to_block(hit_bb);
             if let Some(ret_val) = self.emit_inlined_callee_body(
-                callee, cand, fref, this_val, &raw_args, call_fs, outer_fs,
+                callee,
+                cand,
+                fref,
+                this_val,
+                &raw_args,
+                &raw_arg_tys,
+                call_fs,
+                outer_fs,
             )? {
                 self.b.terminate(Terminator::Jump {
                     target: merge_bb,
@@ -1319,6 +1358,7 @@ impl GraphCtx {
         fref: HeapRef,
         this_val: ValueId,
         raw_args: &[ValueId],
+        raw_arg_tys: &[TypeSet],
         call_fs: FsId,
         outer_fs: FsId,
     ) -> Result<Option<ValueId>, BuildFailure> {
@@ -1347,13 +1387,17 @@ impl GraphCtx {
 
         self.inline_stack.push(target_cell.addr());
         if is_in_place {
-            let (params, init_state) =
-                self.prepare_in_place_args_from_vals(reg_count, max_arg_count, raw_args);
+            let (params, param_tys, init_state) = self.prepare_in_place_args_from_vals(
+                reg_count,
+                max_arg_count,
+                raw_args,
+                raw_arg_tys,
+            );
             let saved = self.enter_inline_in_place(
                 (reg_count, max_arg_count),
                 *callee.snap,
                 callee.live_in,
-                (params, init_state),
+                (params, param_tys, init_state),
                 (this_val, callee_env_val, inline_frame, false, None),
             );
             self.cur_strict = callee_strict;
@@ -1378,7 +1422,13 @@ impl GraphCtx {
         let ret_val = self
             .b
             .add_block_param(ret_bb, Repr::Tagged, TypeSet::ANY_JS);
-        let cfg = self.prepare_cfg_from_vals(reg_count, max_arg_count, &callee.reachable, raw_args);
+        let cfg = self.prepare_cfg_from_vals(
+            reg_count,
+            max_arg_count,
+            &callee.reachable,
+            raw_args,
+            raw_arg_tys,
+        );
         self.b.terminate(Terminator::Jump {
             target: cfg.pc_map[&0],
             args: cfg.init_state.clone(),
@@ -1518,17 +1568,22 @@ impl GraphCtx {
 
         let (reg_count, max_arg_count) = (ctor.reg_count, ctor.max_arg_count);
         let raw_args: Vec<ValueId> = (0..argc).map(|i| self.state[args_start + i]).collect();
+        let raw_arg_tys: Vec<TypeSet> = (0..argc).map(|i| self.state_ty[args_start + i]).collect();
         let store_slots = ctor.store_slots;
         let is_in_place = ctor.leaders.len() == 1;
 
         if is_in_place {
-            let (params, init_state) =
-                self.prepare_in_place_args_from_vals(reg_count, max_arg_count, &raw_args);
+            let (params, param_tys, init_state) = self.prepare_in_place_args_from_vals(
+                reg_count,
+                max_arg_count,
+                &raw_args,
+                &raw_arg_tys,
+            );
             let saved = self.enter_inline_in_place(
                 (reg_count, max_arg_count),
                 *ctor.snap,
                 FxHashMap::default(),
-                (params, init_state),
+                (params, param_tys, init_state),
                 (
                     new_obj,
                     callee_env_val,
@@ -1562,7 +1617,13 @@ impl GraphCtx {
         let ret_val = self
             .b
             .add_block_param(ret_bb, Repr::Tagged, TypeSet::OBJECT);
-        let cfg = self.prepare_cfg_from_vals(reg_count, max_arg_count, &ctor.leaders, &raw_args);
+        let cfg = self.prepare_cfg_from_vals(
+            reg_count,
+            max_arg_count,
+            &ctor.leaders,
+            &raw_args,
+            &raw_arg_tys,
+        );
         self.b.terminate(Terminator::Jump {
             target: cfg.pc_map[&0],
             args: cfg.init_state.clone(),
@@ -1628,13 +1689,16 @@ impl GraphCtx {
         reg_count: usize,
         max_arg_count: u32,
         raw_args: &[ValueId],
-    ) -> (Vec<ValueId>, Vec<ValueId>) {
+        raw_arg_tys: &[TypeSet],
+    ) -> (Vec<ValueId>, Vec<TypeSet>, Vec<ValueId>) {
         let undef = self.c_val(ConstVal::Undefined);
         let mut params = Vec::with_capacity(max_arg_count as usize);
+        let mut param_tys = Vec::with_capacity(max_arg_count as usize);
         for i in 0..max_arg_count as usize {
             params.push(raw_args.get(i).copied().unwrap_or(undef));
+            param_tys.push(raw_arg_tys.get(i).copied().unwrap_or(TypeSet::UNDEFINED));
         }
-        (params, vec![undef; reg_count + 1])
+        (params, param_tys, vec![undef; reg_count + 1])
     }
 
     fn emit_in_place_body(&mut self, decoded: &[DecodedInst]) -> Result<(), BuildFailure> {
@@ -1660,7 +1724,7 @@ impl GraphCtx {
         counts: (usize, u32),
         callee_snap: OptSnapshot,
         callee_live: FxHashMap<u32, u128>,
-        args: (Vec<ValueId>, Vec<ValueId>),
+        args: (Vec<ValueId>, Vec<TypeSet>, Vec<ValueId>),
         ctx: (
             ValueId,
             ValueId,
@@ -1670,7 +1734,7 @@ impl GraphCtx {
         ),
     ) -> SavedCallerFrame {
         let (reg_count, max_arg_count) = counts;
-        let (params, init_state) = args;
+        let (params, param_tys, init_state) = args;
         let (this_val, env_val, frame, is_ctor, store_slots) = ctx;
         let slot_count = reg_count + 1;
         let saved = SavedCallerFrame {
@@ -1686,6 +1750,7 @@ impl GraphCtx {
             state_ty: core::mem::replace(&mut self.state_ty, vec![TypeSet::ANY_JS; slot_count]),
             reg_known_fns: core::mem::replace(&mut self.reg_known_fns, vec![None; slot_count]),
             params: core::mem::replace(&mut self.params, params),
+            param_tys: core::mem::replace(&mut self.param_tys, param_tys),
             this_param: core::mem::replace(&mut self.this_param, this_val),
             env_param: core::mem::replace(&mut self.env_param, env_val),
             env_stack_idx: self.env_stack_idx,
@@ -1710,6 +1775,7 @@ impl GraphCtx {
         max_arg_count: u32,
         leaders: &[u32],
         raw_args: &[ValueId],
+        raw_arg_tys: &[TypeSet],
     ) -> CalleeCfg {
         let slot_count = reg_count + 1;
         let mut pc_map = FxHashMap::default();
@@ -1725,11 +1791,14 @@ impl GraphCtx {
         }
         let undef = self.c_val(ConstVal::Undefined);
         let mut params = Vec::with_capacity(max_arg_count as usize);
+        let mut param_tys = Vec::with_capacity(max_arg_count as usize);
         for i in 0..max_arg_count as usize {
             params.push(raw_args.get(i).copied().unwrap_or(undef));
+            param_tys.push(raw_arg_tys.get(i).copied().unwrap_or(TypeSet::UNDEFINED));
         }
         CalleeCfg {
             params,
+            param_tys,
             init_state: vec![undef; slot_count],
             pc_map,
             bp_map,
@@ -1767,6 +1836,7 @@ impl GraphCtx {
             state_ty: core::mem::replace(&mut self.state_ty, vec![TypeSet::ANY_JS; slot_count]),
             reg_known_fns: core::mem::replace(&mut self.reg_known_fns, vec![None; slot_count]),
             params: core::mem::replace(&mut self.params, cfg.params),
+            param_tys: core::mem::replace(&mut self.param_tys, cfg.param_tys),
             this_param: core::mem::replace(&mut self.this_param, this_val),
             env_param: core::mem::replace(&mut self.env_param, env_val),
             env_stack_idx: self.env_stack_idx,
@@ -1802,6 +1872,7 @@ impl GraphCtx {
         self.env_stack_idx = saved.env_stack_idx;
         self.env_param = saved.env_param;
         self.this_param = saved.this_param;
+        self.param_tys = saved.param_tys;
         self.params = saved.params;
         self.reg_known_fns = saved.reg_known_fns;
         self.state_ty = saved.state_ty;

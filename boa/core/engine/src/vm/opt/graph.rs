@@ -49,6 +49,7 @@ pub(crate) struct BuiltMir {
     pub(crate) is_pure_read_only: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
+    pub(crate) expected_fn: Option<CellPtr>,
     pub(crate) consts: HeapConstPool,
     pub(crate) string_consts: Vec<JsString>,
 }
@@ -209,6 +210,7 @@ pub(crate) fn build_mir_from_bytecode(
         is_pure_read_only: ctx.is_pure_read_only,
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
+        expected_fn: ctx.expected_fn,
         consts: ctx.consts,
         string_consts: ctx.string_consts,
     })
@@ -410,9 +412,14 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::StoreLiteral { .. }
                 | Instruction::GetArgument { .. }
                 | Instruction::This { .. }
+                | Instruction::GetFunctionObject { .. }
+                | Instruction::GetHomeObject { .. }
+                | Instruction::IsObject { .. }
+                | Instruction::GetPrototype { .. }
                 | Instruction::GetName { .. }
                 | Instruction::GetNameGlobal { .. }
                 | Instruction::GetPropertyByName { .. }
+                | Instruction::GetPropertyByNameWithThis { .. }
                 | Instruction::GetLengthProperty { .. }
                 | Instruction::SetPropertyByName { .. }
                 | Instruction::GetPropertyByValue { .. }
@@ -648,6 +655,9 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::StoreLiteral { dst, .. }
         | Instruction::GetArgument { dst, .. }
         | Instruction::This { dst }
+        | Instruction::GetFunctionObject {
+            function_object: dst,
+        }
         | Instruction::GetName { dst, .. }
         | Instruction::GetNameGlobal { dst, .. }
         | Instruction::StoreEmptyObject { dst }
@@ -670,6 +680,12 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         Instruction::CheckReturn | Instruction::Return => (acc, 0),
         Instruction::GetPropertyByName { dst, value, .. }
         | Instruction::GetLengthProperty { dst, value, .. } => (rb(value), rb(dst)),
+        Instruction::GetPropertyByNameWithThis {
+            dst,
+            receiver,
+            value,
+            ..
+        } => (rb(receiver) | rb(value), rb(dst)),
         Instruction::SetPropertyByName { value, object, .. }
         | Instruction::InitInObjectSlot { object, value, .. } => (rb(value) | rb(object), 0),
         Instruction::GetPropertyByValue {
@@ -732,7 +748,10 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         }
         Instruction::Neg { value }
         | Instruction::BitNot { value }
-        | Instruction::LogicalNot { value } => (rb(value), rb(value)),
+        | Instruction::LogicalNot { value }
+        | Instruction::GetHomeObject { function: value }
+        | Instruction::IsObject { value }
+        | Instruction::GetPrototype { object: value } => (rb(value), rb(value)),
         Instruction::JumpIfTrue { value, .. }
         | Instruction::JumpIfFalse { value, .. }
         | Instruction::JumpIfNotUndefined { value, .. }
@@ -784,6 +803,7 @@ pub(super) struct GraphCtx {
     pub(super) cur_block_is_header: bool,
     pub(super) env_stack_idx: Option<u32>,
     pub(super) global_env_len: Option<usize>,
+    pub(super) expected_fn: Option<CellPtr>,
     pub(super) snap: OptSnapshot,
     pub(super) consts: HeapConstPool,
     pub(super) string_consts: Vec<JsString>,
@@ -797,6 +817,8 @@ pub(super) struct GraphCtx {
     pub(super) reg_known_fns: Vec<Option<Vec<CellPtr>>>,
     /// Cached `Op::Param(i)` emitted in entry block.
     pub(super) params: Vec<ValueId>,
+    /// Known scalar types for each formal parameter (`ANY_JS` at top level, caller types when inlined).
+    pub(super) param_tys: Vec<TypeSet>,
     /// Cached `Op::Param(THIS_PARAM_IDX)` emitted in entry block.
     pub(super) this_param: ValueId,
     /// Cached `Op::Param(ENV_PARAM_IDX)` emitted in entry block.
@@ -883,6 +905,7 @@ impl GraphCtx {
             cur_block_is_header: true,
             env_stack_idx: None,
             global_env_len: None,
+            expected_fn: None,
             snap,
             consts: HeapConstPool::default(),
             string_consts: Vec::new(),
@@ -892,6 +915,7 @@ impl GraphCtx {
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             reg_known_fns: vec![None; slot_count],
             params,
+            param_tys: vec![TypeSet::ANY_JS; max_arg_count as usize],
             this_param,
             env_param,
             vstack: Vec::new(),
@@ -939,6 +963,7 @@ impl GraphCtx {
             cur_block_is_header: true,
             env_stack_idx: None,
             global_env_len: None,
+            expected_fn: None,
             snap,
             consts: HeapConstPool::default(),
             string_consts: Vec::new(),
@@ -948,6 +973,7 @@ impl GraphCtx {
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             reg_known_fns: vec![None; slot_count],
             params,
+            param_tys: vec![TypeSet::ANY_JS; max_arg_count as usize],
             this_param,
             env_param,
             vstack: Vec::new(),
@@ -1235,9 +1261,26 @@ impl GraphCtx {
             Instruction::GetArgument { index, dst } => {
                 let idx = u16::try_from(u32::from(index)).map_err(|_| BuildFailure::Unsupported)?;
                 let v = self.param_val(idx).ok_or(BuildFailure::Unsupported)?;
-                self.set_reg(dst, v, TypeSet::ANY_JS);
+                let ty = self
+                    .param_tys
+                    .get(usize::from(idx))
+                    .copied()
+                    .unwrap_or(TypeSet::ANY_JS);
+                self.set_reg(dst, v, ty);
             }
             Instruction::This { dst } => self.emit_this_load(dst),
+            Instruction::GetFunctionObject { function_object } => {
+                self.emit_get_function_object(function_object)?;
+            }
+            Instruction::GetHomeObject { function } => {
+                self.emit_get_home_object(function, pc)?;
+            }
+            Instruction::IsObject { value } => {
+                return self.emit_is_object(value, pc);
+            }
+            Instruction::GetPrototype { object } => {
+                self.emit_get_prototype(object, pc)?;
+            }
             Instruction::SetAccumulator { src } => {
                 let s = usize::from(src);
                 self.state[self.reg_count] = self.state[s];
@@ -1317,6 +1360,12 @@ impl GraphCtx {
                 slot,
                 ..
             } => self.emit_get_named(dst, value, ic_index, slot, pc),
+            Instruction::GetPropertyByNameWithThis {
+                dst,
+                value,
+                ic_index,
+                ..
+            } => self.emit_get_named_with_this(dst, value, ic_index, pc),
             Instruction::SetPropertyByName {
                 value,
                 object,
@@ -1417,6 +1466,18 @@ impl GraphCtx {
             self.state_ty[usize::from(lhs)],
             self.state_ty[usize::from(rhs)],
         );
+        let jump_bb = *self.pc_to_block.get(&u32::from(address))?;
+        let fall_bb = *self.pc_to_block.get(&next_pc)?;
+        // `null != <object>` is always true per Abstract Equality Comparison (used by `super`).
+        if (l_ty == TypeSet::NULL && r_ty == TypeSet::OBJECT)
+            || (r_ty == TypeSet::NULL && l_ty == TypeSet::OBJECT)
+        {
+            self.b.terminate(Terminator::Jump {
+                target: jump_bb,
+                args: self.state.clone(),
+            });
+            return Some(true);
+        }
         let cond = if is_identity_safe_ty(l_ty) || is_identity_safe_ty(r_ty) {
             let (a, b) = (self.reg_val(lhs), self.reg_val(rhs));
             self.b.emit_val(Op::CmpTaggedIdentity(a, b), None)
@@ -1427,8 +1488,6 @@ impl GraphCtx {
             let (a, b) = (self.guard_unbox_i32(lhs, fs), self.guard_unbox_i32(rhs, fs));
             self.b.emit_val(Op::CmpI32(IntCmp::Eq, a, b), None)
         };
-        let jump_bb = *self.pc_to_block.get(&u32::from(address))?;
-        let fall_bb = *self.pc_to_block.get(&next_pc)?;
         self.branch_state(cond, fall_bb, jump_bb);
         Some(true)
     }

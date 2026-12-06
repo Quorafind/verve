@@ -238,7 +238,29 @@ fn optimizer_emits_prefilters_literal_runs_and_greedy_loops() {
         }
     )));
 
-    let bmp = CompiledRegex::compile(r"(\w+)@(\w+)\.com", Flags::empty()).unwrap();
+    let inner_email = CompiledRegex::compile(r"(\w+)@(\w+)\.com", Flags::empty()).unwrap();
+    assert!(matches!(
+        inner_email.prefilter(),
+        Prefilter::InnerByteAfterClass {
+            byte: b'@',
+            min_len: 1,
+            max_len: None,
+            ..
+        }
+    ));
+
+    let inner_date = CompiledRegex::compile(r"\d{4}-\d\d-\d+", Flags::empty()).unwrap();
+    assert!(matches!(
+        inner_date.prefilter(),
+        Prefilter::InnerByteAfterClass {
+            byte: b'-',
+            min_len: 4,
+            max_len: Some(4),
+            ..
+        }
+    ));
+
+    let bmp = CompiledRegex::compile(r"[a-z]+", Flags::empty()).unwrap();
     assert!(matches!(bmp.prefilter(), Prefilter::AsciiStartBitmap(_)));
 
     let alt_bmp = CompiledRegex::compile("foo|bar", Flags::empty()).unwrap();

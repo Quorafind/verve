@@ -28,6 +28,8 @@ pub(crate) struct OptCode {
     pub(crate) string_consts: Box<[JsString]>,
     /// Realm global object cell traced by moving GC for O(1) same-realm checks in direct T2 calls.
     pub(crate) realm_global: Cell<RawValue>,
+    /// Optional function-object identity pinned by `GetFunctionObject` (`super.method()`), or `NULL`.
+    pub(crate) expected_fn: Cell<RawValue>,
     pub(crate) deopt_layouts: Box<[DeoptLayout]>,
     pub(crate) frame_states: Box<[FrameState]>,
     pub(crate) allocations: Box<[VirtualObject]>,
@@ -56,6 +58,7 @@ pub(crate) struct OptCode {
 impl Trace for OptCode {
     fn trace(&self, visitor: &mut Visitor) {
         visitor.visit_raw_value_slot(raw_value_slot_ref(&self.realm_global));
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.expected_fn));
         self.next_osr.trace(visitor);
         for slot in &self.const_pool {
             visitor.visit_raw_value_slot(raw_value_slot_ref(slot));

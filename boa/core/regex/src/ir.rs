@@ -163,6 +163,18 @@ pub enum Prefilter {
     LiteralPrefix(Vec<u16>),
     /// 128-bit ASCII start-character membership bitmap.
     AsciiStartBitmap([u64; 2]),
+    /// Required exact ASCII byte preceded by a greedy ASCII character class
+    /// (e.g. `(\w+)@` or `\d{4}-`), enabling fast byte scanning with bounded backward rewind.
+    InnerByteAfterClass {
+        /// Required exact ASCII byte following the prefix class.
+        byte: u8,
+        /// 128-bit ASCII membership bitmap for the prefix character class.
+        class_bits: [u64; 2],
+        /// Minimum repetitions of the prefix class (`>= 1`).
+        min_len: u32,
+        /// Optional maximum repetitions of the prefix class.
+        max_len: Option<u32>,
+    },
 }
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Program {

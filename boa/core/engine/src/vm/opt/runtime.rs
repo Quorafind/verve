@@ -681,6 +681,11 @@ fn try_direct_t2_call(
         if !opt.direct_call_ok || opt.osr_pc.is_some() || opt.is_invalidated() {
             return None;
         }
+        if let Some(exp_fn) = boa_heap::cell_ptr_from_raw_value(opt.expected_fn.get())
+            && exp_fn != callee_cell
+        {
+            return None;
+        }
         if !opt.dependencies.is_empty() && !dependencies_intact(context, &opt.dependencies) {
             opt.invalidate();
             return None;
@@ -965,6 +970,18 @@ fn validate_opt_launch(context: &Context, opt_cell: CellPtr) -> Option<OptLaunch
         let opt = OptCode::from_cell(opt_cell);
         if opt.is_invalidated() {
             return None;
+        }
+        if let Some(exp_fn) = boa_heap::cell_ptr_from_raw_value(opt.expected_fn.get()) {
+            let cur_fn = context
+                .vm
+                .frames
+                .last()
+                .filter(|f| f.function_index() < context.vm.stack.len())
+                .and_then(|f| context.vm.stack.get_function(f))
+                .map(|o| o.cell_ptr());
+            if cur_fn != Some(exp_fn) {
+                return None;
+            }
         }
         if !dependencies_intact(context, &opt.dependencies) {
             opt.invalidate();
