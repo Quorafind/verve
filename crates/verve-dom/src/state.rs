@@ -144,6 +144,8 @@ pub struct State {
     /// Whether every document of the page reaches into every other (`Options::web_security`
     /// off).
     pub(crate) universal_access: bool,
+    /// Whether the realm is a worker's (`crate::worker`), with no document to show.
+    pub(crate) worker: bool,
     /// What the window's `navigator` was given (user agent, language), for a world made later.
     pub navigator: (Option<String>, Option<String>),
     /// Each node's object in each world, held without keeping it alive.
@@ -356,6 +358,7 @@ impl State {
             schemes: crate::schemes::Schemes::default(),
             framing_allowed: Vec::new(),
             universal_access: false,
+            worker: false,
             navigator: (None, None),
             wrappers: HashMap::new(),
             links: HashMap::new(),

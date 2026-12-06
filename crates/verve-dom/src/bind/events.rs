@@ -398,7 +398,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-fn register_base_events(context: &mut Context) -> JsResult<()> {
+pub(crate) fn register_base_events(context: &mut Context) -> JsResult<()> {
     let classes = verve::dom_events::classes(context)?;
     {
         let world = verve::current_world(context);
@@ -636,6 +636,11 @@ pub fn fire_with(
     let event = constructor.construct(&[js_text(kind), dict.into()], None, context)?;
     verve::dom_events::set_trusted(&event.clone().into(), trusted)?;
     prepare(context, &event)?;
+    // `window.event` is the event being dispatched; a worker has none.
+    if crate::state::shared(context).borrow().worker {
+        let outcome = verve::dom_events::dispatch_value(target, &event, context);
+        return Ok((outcome?, event));
+    }
     let global = context.global_object();
     let previous = global.get(js_string!("event"), context)?;
     global.set(js_string!("event"), event.clone(), false, context)?;

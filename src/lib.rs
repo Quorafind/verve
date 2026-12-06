@@ -125,8 +125,8 @@ pub fn code_cache_user_secret() -> std::io::Result<[u8; 32]> {
     code_cache::user_secret().map(|(secret, _)| secret)
 }
 pub use embed::{
-    ConsoleSink, ModuleSource, NODE_GLOBALS, SourcePos, WorkerHost, WorkerScript, WorkerSource,
-    inspect_value, set_world_modules,
+    ConsoleSink, ModuleSource, NODE_GLOBALS, SourcePos, WorkerHost, WorkerScript, WorkerSetup,
+    WorkerSource, inspect_value, set_world_modules,
 };
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
@@ -293,6 +293,8 @@ struct Shared {
     reporting: Cell<bool>,
     /// Whether the workers this realm starts have Node: see [`Runtime::set_workers_node`].
     workers_node: std::cell::Cell<bool>,
+    /// What the workers this realm starts are set up with: see [`Runtime::set_worker_setup`].
+    worker_setup: Cell<Option<WorkerSetup>>,
     /// In a worker's own realm: its messages, coming and going.
     port: RefCell<Option<worker::Port>>,
     /// IndexedDB's databases, transactions and cursors.
@@ -528,6 +530,7 @@ impl Runtime {
             error_reporter: Cell::new(None),
             reporting: Cell::new(false),
             workers_node: std::cell::Cell::new(true),
+            worker_setup: Cell::new(None),
             port: RefCell::new(None),
             idb: RefCell::new(indexeddb::IdbState::default()),
             #[cfg(feature = "wasm")]

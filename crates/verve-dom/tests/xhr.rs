@@ -1074,3 +1074,62 @@ fn a_frame_sent_to_a_javascript_address_runs_it_in_its_window() {
         );
     });
 }
+
+#[test]
+fn a_worker_has_its_own_requests_and_sends_them_from_its_origin() {
+    on_page(|| {
+        let (mut page, port) = page();
+        verve::map_host("worker-cross.test", Ipv4Addr::LOCALHOST.into());
+        page.runtime
+            .set_worker_permissions(verve::Permissions::all());
+        page.eval(&format!(
+            "const body = `
+               const out = [self instanceof DedicatedWorkerGlobalScope, location.href.startsWith('blob:'),
+                            'responseXML' in XMLHttpRequest.prototype];
+               importScripts('data:text/javascript,self.imported%20%3D%201');
+               out.push(self.imported);
+               const x = new XMLHttpRequest();
+               x.open('GET', 'http://127.0.0.1:{port}/echo', false);
+               x.timeout = 5000;
+               x.responseType = 'document';
+               out.push(x.responseType);
+               x.send();
+               out.push(x.status, x.responseText.split(String.fromCharCode(10))[0]);
+               const cross = new XMLHttpRequest();
+               cross.open('GET', 'http://worker-cross.test:{port}/echo', false);
+               try {{ cross.send(); out.push('read'); }} catch (e) {{ out.push(e.name); }}
+               const late = new XMLHttpRequest();
+               late.open('GET', 'http://127.0.0.1:{port}/chunks?2');
+               Promise.all([
+                 fetch('http://worker-cross.test:{port}/echo', {{ mode: 'no-cors' }}).then((r) => r.type),
+                 new Promise((done) => {{ late.onloadend = () => done(late.responseText); late.send(); }}),
+               ]).then((rest) => postMessage(out.concat(rest).map(String)));
+             `;
+             const w = new Worker(URL.createObjectURL(new Blob([body])));
+             w.onmessage = (e) => {{ out.push(...e.data); done = true; }};"
+        ));
+        // The page hears its worker on its beat.
+        for _ in 0..200 {
+            page.runtime.wait_for_workers(Duration::from_millis(50));
+            page.runtime.run_workers();
+            if page.eval("done") == "true" {
+                break;
+            }
+        }
+        assert_eq!(
+            run(&mut page),
+            [
+                "true",
+                "true",
+                "false",
+                "1",
+                "",
+                "200",
+                "GET",
+                "NetworkError",
+                "opaque",
+                "abab"
+            ]
+        );
+    });
+}

@@ -296,10 +296,9 @@ fn is_token(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
 }
 
-/// Whether the realm is a window's: every `XMLHttpRequest` of the DOM's is, workers having
-/// none yet.
-fn in_window() -> bool {
-    true
+/// Whether the realm is a window's, not a worker's.
+fn in_window(cx: &Context) -> bool {
+    !shared(cx).borrow().worker
 }
 
 fn invalid_state(cx: &mut Context, message: &str) -> boa_engine::JsError {
@@ -370,7 +369,7 @@ fn open(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue>
         }
     }
     let (timeout, response_type) = with(&data, |x| (x.timeout, x.response_type));
-    if !asynchronous && in_window() && (timeout != 0 || response_type != ResponseType::Empty) {
+    if !asynchronous && in_window(cx) && (timeout != 0 || response_type != ResponseType::Empty) {
         let what = if timeout != 0 {
             "Synchronous requests must not set a timeout."
         } else {
@@ -476,7 +475,7 @@ fn read<R: Into<JsValue>>(
 fn set_timeout(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let data = data_of(this, cx)?;
     let timeout = arg(args, 0).to_u32(cx)?;
-    if in_window() && with(&data, |x| x.synchronous) {
+    if in_window(cx) && with(&data, |x| x.synchronous) {
         return Err(dom_error(
             cx,
             "Failed to set the 'timeout' property on 'XMLHttpRequest': Timeouts cannot be set for synchronous requests made from a document.",
@@ -499,6 +498,10 @@ fn set_response_type(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsRe
     let Some(kind) = ResponseType::parse(&arg_text(args, 0, cx)?) else {
         return Ok(JsValue::undefined());
     };
+    // A worker has no documents.
+    if kind == ResponseType::Document && !in_window(cx) {
+        return Ok(JsValue::undefined());
+    }
     let (state, synchronous) = with(&data, |x| (x.state, x.synchronous));
     if matches!(state, State::Loading | State::Done) {
         return Err(invalid_state(
@@ -506,7 +509,7 @@ fn set_response_type(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsRe
             "Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be set if the object's state is LOADING or DONE.",
         ));
     }
-    if in_window() && synchronous {
+    if in_window(cx) && synchronous {
         return Err(dom_error(
             cx,
             "Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be changed for synchronous requests made from a document.",
@@ -619,6 +622,12 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             global: true,
         },
     )?;
+    // A worker's has no `responseXML`, which is a window's alone.
+    let accessors: Vec<Accessor> = XHR_ACCESSORS
+        .iter()
+        .copied()
+        .filter(|(name, ..)| in_window(context) || *name != "responseXML")
+        .collect();
     let (constructor, prototype) = webidl_class(
         context,
         WebIdlClass {
@@ -627,7 +636,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             construct,
             parent: Some("XMLHttpRequestEventTarget"),
             methods: XHR_METHODS,
-            accessors: XHR_ACCESSORS,
+            accessors: &accessors,
             statics: &[],
             global: true,
         },

@@ -567,6 +567,8 @@ impl Document {
             state.load.events.push(LoadEvent::Started);
             state.touch();
         }
+        // The page's workers fetch their scripts through its loader from now on.
+        install_worker_source(runtime, &self.state);
         // Electron's rule: only a page that is a local file may read local files.
         runtime.set_local_modules(url.scheme() == "file");
         let cache = Rc::clone(&self.state.borrow().load.modules);
