@@ -22,7 +22,7 @@ use crate::Context;
 use crate::vm::CodeBlock;
 use crate::vm::opcode::{Address, Bytecode, IndexOperand, Instruction, RegisterOperand};
 
-use super::emit_mem::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
+use super::snapshot::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
 
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
 pub(super) const MAX_T2_REGISTERS: u32 = 64;

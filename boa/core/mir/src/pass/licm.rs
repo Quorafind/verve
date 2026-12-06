@@ -10,6 +10,7 @@ use crate::effects::{AliasKinds, AliasSet};
 use crate::index::{BlockId, FsId, InstId, ValueId};
 use crate::ir::{Block, Def, FsValue, Func, Op, Terminator, ValueData};
 use crate::pass::PassStats;
+use crate::pass::rewrite::clone_fs_substituting;
 use crate::verify::DomTree;
 
 enum HoistKind {
@@ -469,52 +470,4 @@ fn create_preheader(func: &mut Func, header: BlockId, outside_preds: &[BlockId])
         }
     }
     preheader
-}
-
-fn remap_fs_value_subst(func: &mut Func, fv: FsValue, map: &HashMap<ValueId, ValueId>) -> FsValue {
-    match fv {
-        FsValue::Value(v) => FsValue::Value(map.get(&v).copied().unwrap_or(v)),
-        FsValue::Materialize(aid) => {
-            let mut obj = func.allocations[aid].clone();
-            let mut changed = false;
-            if let Some(ex) = obj.existing {
-                let next = remap_fs_value_subst(func, ex, map);
-                if next != ex {
-                    obj.existing = Some(next);
-                    changed = true;
-                }
-            }
-            for i in 0..obj.fields.len() {
-                let cur = obj.fields[i];
-                let next = remap_fs_value_subst(func, cur, map);
-                if next != cur {
-                    obj.fields[i] = next;
-                    changed = true;
-                }
-            }
-            if changed {
-                FsValue::Materialize(func.allocations.push(obj))
-            } else {
-                FsValue::Materialize(aid)
-            }
-        }
-        FsValue::Const(_) | FsValue::Undefined | FsValue::OptimizedOut => fv,
-    }
-}
-
-fn clone_fs_substituting(func: &mut Func, fs_id: FsId, map: &HashMap<ValueId, ValueId>) -> FsId {
-    let new_outer = func.frame_states[fs_id]
-        .outer
-        .map(|o| clone_fs_substituting(func, o, map));
-    let mut cloned = func.frame_states[fs_id].clone();
-    cloned.outer = new_outer;
-    cloned.this = remap_fs_value_subst(func, cloned.this, map);
-    cloned.context = remap_fs_value_subst(func, cloned.context, map);
-    for a in &mut cloned.args {
-        *a = remap_fs_value_subst(func, *a, map);
-    }
-    for r in &mut cloned.registers {
-        *r = remap_fs_value_subst(func, *r, map);
-    }
-    func.frame_states.push(cloned)
 }

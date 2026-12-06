@@ -6,17 +6,25 @@
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod code;
 #[cfg(target_arch = "x86_64")]
+mod deopt;
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod direct;
+#[cfg(target_arch = "x86_64")]
+mod emit_call;
 #[cfg(target_arch = "x86_64")]
 mod emit_mem;
 #[cfg(target_arch = "x86_64")]
 mod graph;
+#[cfg(target_arch = "x86_64")]
+mod helpers;
 #[cfg(target_arch = "x86_64")]
 mod inline;
 #[cfg(target_arch = "x86_64")]
 mod osr;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod runtime;
+#[cfg(target_arch = "x86_64")]
+mod snapshot;
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use direct::{DirectT2Batch, DirectT2Callback};

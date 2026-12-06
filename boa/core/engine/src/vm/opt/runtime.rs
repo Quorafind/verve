@@ -10,49 +10,46 @@ use std::rc::Rc;
 
 use boa_heap::{CellPtr, RawValue, ValueTag, Visitor};
 use boa_jit_abi::{
-    Bump, CELL_ALIGN, HOLE_BITS, INOBJECT_SLOTS_OFFSET, InstanceType, JitContext,
-    MAX_T2_SELF_RECURSION, NULL_BITS, ObjectFlags, RuntimeFn, Status, UNDEFINED_BITS,
-    feedback_flags,
+    Bump, InstanceType, JitContext, MAX_T2_SELF_RECURSION, NULL_BITS, ObjectFlags, RuntimeFn,
+    Status, UNDEFINED_BITS,
 };
 use boa_masm::Assembler;
 use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
 use boa_masm::x64::{Gpr, Mem, X64};
-use boa_mir::{AllocId, ConstVal, DeoptReason, Dependency, FsValue, Repr, VirtualObject};
+use boa_mir::Dependency;
 use boa_string::JsString;
-use rustc_hash::FxHashMap;
 
 use crate::Context;
-use crate::builtins::function::{OrdinaryFunction, callee_parts, enter_ordinary_function};
-use crate::builtins::{Array, RegExp};
+use crate::builtins::RegExp;
 use crate::environments::Environment;
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
 use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use crate::object::cell::{
     alloc_array_cell_in, alloc_ordinary_cell_in, cell_function_direct_info,
-    cell_function_feedback_cell, cell_is_array, cell_is_function, cell_set_inobject,
-    cell_try_downcast_ref,
+    cell_function_feedback_cell, cell_is_function, cell_try_downcast_ref,
 };
 use crate::object::protectors::ProtectorKind;
 use crate::object::shape::v2::{ShapeCell, TempRoot};
-use crate::object::{ErasedObjectData, JsObject, cell_to_js_object};
+use crate::object::{ErasedObjectData, cell_to_js_object};
 use crate::value::JsValue;
-use crate::vm::baseline::code_cell::CodeCell;
 use crate::vm::feedback::{FeedbackCell, FeedbackVector};
 use crate::vm::options::DeoptStress;
-use crate::vm::sfi::SharedFunctionInfo;
 use crate::vm::source_info::SourceInfo;
-use crate::vm::{CallFrame, CompletionRecord, Lent};
+use crate::vm::{CompletionRecord, Lent};
 
 use super::code::OptCode;
-use super::emit_mem::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
+use super::deopt::{handle_t2_deopt, resume_deopted_direct_t2};
 use super::graph::MAX_T2_ARGS;
+use super::helpers::{
+    rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_deoptimize, rt_t2_get_global_decl,
+    rt_t2_regexp_exec_bool, rt_t2_set_keyed_generic, rt_t2_store_inobject_rc, rt_t2_write_barrier,
+};
 use super::osr::OSR_BUF_LEN;
+use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 
 /// Maximum number of deoptimization buffer slots supported per exit point.
 pub(super) const MAX_DEOPT_SLOTS: usize = 256;
-/// Maximum deoptimizations before marking a function `NO_SPECULATION` to prevent deopt loops.
-const MAX_DEOPTS_BEFORE_BAIL: u16 = 8;
 /// Maximum nested T2 frames on the native stack (via `CallGeneric` / `host_call_depth`) before
 /// yielding to the flat VM loop, preventing OS stack overflow on 1 `MiB` Windows threads.
 const MAX_T2_NATIVE_DEPTH: usize = 32;
@@ -222,12 +219,12 @@ pub(crate) fn trace_active_t2_safepoints(active: &[ActiveT2Safepoint], visitor: 
     }
 }
 
-struct T2SafepointGuard {
+pub(super) struct T2SafepointGuard {
     context: *mut Context,
 }
 
 impl T2SafepointGuard {
-    fn push(context: &mut Context, sp: ActiveT2Safepoint) -> Self {
+    pub(super) fn push(context: &mut Context, sp: ActiveT2Safepoint) -> Self {
         context.vm.active_t2_safepoints.push(sp);
         Self {
             context: ptr::from_mut(context),
@@ -243,14 +240,14 @@ impl Drop for T2SafepointGuard {
 }
 
 #[inline]
-const fn is_external_rc_bits(bits: u64) -> bool {
+pub(super) const fn is_external_rc_bits(bits: u64) -> bool {
     matches!(
         RawValue::from_bits(bits).tag(),
         ValueTag::String | ValueTag::Symbol | ValueTag::BigInt
     )
 }
 
-fn pin_rc_return(exec: &mut T2ExecCtx, context: &mut Context, traced: TracedValue) {
+pub(super) fn pin_rc_return(exec: &mut T2ExecCtx, context: &mut Context, traced: TracedValue) {
     context.vm.t2_rc_pin_pool.push(traced);
     if context
         .vm
@@ -276,7 +273,7 @@ fn refresh_jit_bump(exec: &mut T2ExecCtx, heap: &boa_heap::Heap) {
 }
 
 #[inline]
-fn sync_jit_bump(exec: &mut T2ExecCtx, heap: &mut boa_heap::Heap) {
+pub(super) fn sync_jit_bump(exec: &mut T2ExecCtx, heap: &mut boa_heap::Heap) {
     let end = exec.jcx.bump.cursor;
     if end > exec.bump_start {
         heap.commit_jit_bump(exec.bump_start, end);
@@ -285,12 +282,12 @@ fn sync_jit_bump(exec: &mut T2ExecCtx, heap: &mut boa_heap::Heap) {
     exec.bump_start = 0;
 }
 
-struct T2BumpRefreshGuard {
+pub(super) struct T2BumpRefreshGuard {
     exec: *mut T2ExecCtx,
 }
 
 impl T2BumpRefreshGuard {
-    fn new(exec: &mut T2ExecCtx) -> Self {
+    pub(super) fn new(exec: &mut T2ExecCtx) -> Self {
         Self {
             exec: ptr::from_mut(exec),
         }
@@ -835,497 +832,6 @@ fn try_direct_t2_call(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resume_deopted_direct_t2(
-    context: &mut Context,
-    callee_cell: CellPtr,
-    this_bits: u64,
-    args_slice: &[u64],
-    opt_root: &TempRoot,
-    deopt_id: u32,
-    deopt_buf: &[u64; MAX_DEOPT_SLOTS],
-    rc_pin_spill: bool,
-) -> crate::JsResult<JsValue> {
-    // Root `callee`, `this`, and `args` before materialization (which may allocate virtual objects).
-    let callee_obj = cell_to_js_object::<ErasedObjectData>(callee_cell);
-    let this_val = TracedValue::clone_from_raw(RawValue::from_bits(this_bits)).into_js_value();
-    let mut js_args = Vec::with_capacity(args_slice.len());
-    for &bits in args_slice {
-        js_args.push(TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value());
-    }
-
-    // SAFETY: `opt_root` roots the live `OptCode`.
-    unsafe {
-        let opt = OptCode::from_cell(opt_root.cell_ptr());
-        if rc_pin_spill {
-            opt.invalidated.set(0);
-        } else {
-            opt.invalidate();
-        }
-    }
-    let materialized_chain = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf);
-
-    context.vm.stack.push(this_val);
-    context.vm.stack.push(callee_obj.clone());
-    let arg_count = js_args.len();
-    context.vm.stack.calling_convention_push_arguments(&js_args);
-
-    let setup_res = (|| {
-        let function = callee_obj
-            .downcast_ref::<OrdinaryFunction>()
-            .ok_or_else(|| JsNativeError::typ().with_message("not a callable function"))?;
-        let parts = callee_parts(&callee_obj, function, 1, arg_count, context)?;
-        enter_ordinary_function(context, &callee_obj, parts, arg_count)
-    })();
-    if let Err(err) = setup_res {
-        for _ in 0..(arg_count + 2) {
-            drop(context.vm.stack.pop());
-        }
-        return Err(err);
-    }
-
-    if !rc_pin_spill && let Some(fb) = context.vm.frame().feedback.get() {
-        FeedbackVector::set_optimized_code(fb, None);
-        FeedbackVector::reset_tiering_counters(fb);
-        if let Some(sfi) = context.vm.frame().code_block.sfi.get() {
-            if let Some(base_code) = SharedFunctionInfo::from_cell(sfi).baseline_code_cell() {
-                CodeCell::set_opt_code(base_code, None);
-            }
-            if SharedFunctionInfo::increment_deopt_count(sfi) >= MAX_DEOPTS_BEFORE_BAIL {
-                FeedbackVector::or_flags(fb, feedback_flags::NO_SPECULATION);
-            }
-        }
-    }
-
-    context.vm.frame_mut().set_exit_early(true);
-    let _pushed = apply_materialized_chain(context, materialized_chain)?;
-
-    context.vm.host_call_depth += 1;
-    let result = context.run().consume();
-    context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
-    if let Some(frame) = context.vm.pop_frame() {
-        context.vm.stack.truncate_to_frame(&frame);
-    }
-    result
-}
-
-extern "C" fn rt_t2_deoptimize(jcx: *mut JitContext, deopt_id: u32) {
-    // SAFETY: `jcx` points to offset `0` of the live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    exec.last_deopt_id = deopt_id;
-}
-
-extern "C" fn rt_t2_write_barrier(_jcx: *mut JitContext, owner_bits: u64, val_bits: u64) {
-    let val = RawValue::from_bits(val_bits);
-    if !val.is_object() {
-        return;
-    }
-    if let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(owner_bits)) {
-        boa_heap::mark_dirty_cell(cell);
-    }
-}
-
-extern "C" fn rt_t2_get_global_decl(jcx: *mut JitContext, idx_bits: u64) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx`; read-only access never triggers GC.
-    let context = unsafe { &*(*jcx.cast::<T2ExecCtx>()).context };
-    let Some(idx_i32) = RawValue::from_bits(idx_bits).as_i32() else {
-        return HOLE_BITS;
-    };
-    let Ok(idx) = u32::try_from(idx_i32) else {
-        return HOLE_BITS;
-    };
-    let env = context.vm.frame().realm.environment();
-    if env.poisoned() {
-        return HOLE_BITS;
-    }
-    env.get(idx)
-        .map_or(HOLE_BITS, |v| TracedValue::from_js_value(v).to_bits())
-}
-
-/// Zero-GC helper writing a possibly refcounted [`RawValue`] into an object's fixed in-object slot.
-extern "C" fn rt_t2_store_inobject_rc(
-    _jcx: *mut JitContext,
-    obj_bits: u64,
-    slot_idx_bits: u64,
-    val_bits: u64,
-) -> u64 {
-    if let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(obj_bits))
-        && let Some(slot_i32) = RawValue::from_bits(slot_idx_bits).as_i32()
-        && let Ok(slot_idx) = usize::try_from(slot_i32)
-    {
-        let val = TracedValue::clone_from_raw(RawValue::from_bits(val_bits));
-        cell_set_inobject(obj_cell, slot_idx, val);
-    }
-    UNDEFINED_BITS
-}
-
-/// Safepoint-protected generic `+` helper with fast string concatenation paths.
-extern "C" fn rt_t2_add_generic(jcx: *mut JitContext, lhs_bits: u64, rhs_bits: u64) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
-
-    // Fast path: pure String+Int32 / Int32+String / String+String needs no GC allocation.
-    let lhs_raw = RawValue::from_bits(lhs_bits);
-    let rhs_raw = RawValue::from_bits(rhs_bits);
-    let fast_str = match (lhs_raw.tag(), rhs_raw.tag()) {
-        (ValueTag::String, ValueTag::Int32) => lhs_raw.as_pointer_addr().and_then(|addr| {
-            let ptr = NonNull::new(ptr::with_exposed_provenance_mut(addr))?;
-            // SAFETY: `lhs_raw` is a live `STRING_TAG` value in the caller frame.
-            let s = unsafe { ManuallyDrop::new(JsString::from_raw(ptr)) };
-            Some(JsString::concat_i32(&s, rhs_raw.as_i32()?))
-        }),
-        (ValueTag::Int32, ValueTag::String) => rhs_raw.as_pointer_addr().and_then(|addr| {
-            let ptr = NonNull::new(ptr::with_exposed_provenance_mut(addr))?;
-            // SAFETY: `rhs_raw` is a live `STRING_TAG` value in the caller frame.
-            let s = unsafe { ManuallyDrop::new(JsString::from_raw(ptr)) };
-            Some(JsString::concat_i32_before(lhs_raw.as_i32()?, &s))
-        }),
-        (ValueTag::String, ValueTag::String) => lhs_raw
-            .as_pointer_addr()
-            .zip(rhs_raw.as_pointer_addr())
-            .and_then(|(la, ra)| {
-                let lp = NonNull::new(ptr::with_exposed_provenance_mut(la))?;
-                let rp = NonNull::new(ptr::with_exposed_provenance_mut(ra))?;
-                // SAFETY: both raw values are live `STRING_TAG` strings in the caller frame.
-                let ls = unsafe { ManuallyDrop::new(JsString::from_raw(lp)) };
-                let rs = unsafe { ManuallyDrop::new(JsString::from_raw(rp)) };
-                Some(JsString::concat_lazy(&ls, &rs))
-            }),
-        _ => None,
-    };
-    if let Some(s) = fast_str {
-        let traced = TracedValue::from_js_value(s.into());
-        let bits = traced.to_bits();
-        pin_rc_return(exec, context, traced);
-        return bits;
-    }
-
-    let had_bump = exec.bump_start != 0;
-    let _bump_guard = if had_bump {
-        sync_jit_bump(exec, &mut context.heap);
-        Some(T2BumpRefreshGuard::new(exec))
-    } else {
-        None
-    };
-
-    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
-        return UNDEFINED_BITS;
-    };
-    let _sp_guard = T2SafepointGuard::push(
-        context,
-        ActiveT2Safepoint {
-            opt_cell,
-            ret_pc: exec.safepoint_ret_pc,
-            caller_sp: exec.safepoint_caller_sp,
-            callee_bits: lhs_bits,
-            this_bits: rhs_bits,
-            args_ptr: ptr::null(),
-            argc: 0,
-        },
-    );
-
-    let lhs = TracedValue::clone_from_raw(lhs_raw).into_js_value();
-    let rhs = TracedValue::clone_from_raw(rhs_raw).into_js_value();
-    match lhs.add(&rhs, context) {
-        Ok(val) => {
-            let traced = TracedValue::from_js_value(val);
-            let bits = traced.to_bits();
-            if is_external_rc_bits(bits) {
-                pin_rc_return(exec, context, traced);
-            }
-            bits
-        }
-        Err(err) => {
-            context.vm.pending_exception = Some(err);
-            exec.jcx.pending_exception = 1;
-            UNDEFINED_BITS
-        }
-    }
-}
-
-/// Safepoint-protected slow path for `Array.prototype.push(v)` (`mode = 0`) and
-/// `PushValueToArray` (`mode = 1`, `CreateDataPropertyOrThrow` semantics).
-extern "C" fn rt_t2_array_push_slow(
-    jcx: *mut JitContext,
-    arr_bits: u64,
-    val_bits: u64,
-    mode_bits: u64,
-) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
-
-    let had_bump = exec.bump_start != 0;
-    let _bump_guard = if had_bump {
-        sync_jit_bump(exec, &mut context.heap);
-        Some(T2BumpRefreshGuard::new(exec))
-    } else {
-        None
-    };
-
-    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
-        return UNDEFINED_BITS;
-    };
-    let _sp_guard = T2SafepointGuard::push(
-        context,
-        ActiveT2Safepoint {
-            opt_cell,
-            ret_pc: exec.safepoint_ret_pc,
-            caller_sp: exec.safepoint_caller_sp,
-            callee_bits: arr_bits,
-            this_bits: val_bits,
-            args_ptr: ptr::null(),
-            argc: 0,
-        },
-    );
-    if context.heap.should_collect() {
-        let _ = context.collect_heap_auto();
-    }
-
-    let is_literal_push = RawValue::from_bits(mode_bits).as_i32() == Some(1);
-    let val = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
-    if is_literal_push {
-        if let Some(arr_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(arr_bits)) {
-            let arr_obj = cell_to_js_object::<ErasedObjectData>(arr_cell);
-            let pushed = arr_obj
-                .borrow_mut()
-                .properties_mut()
-                .push_dense_array_in(&val, &mut context.heap);
-            if !pushed {
-                let len = u64::from(arr_obj.array_length());
-                if let Err(err) = arr_obj.create_data_property_or_throw(len, val, context) {
-                    context.vm.pending_exception = Some(err);
-                    exec.jcx.pending_exception = 1;
-                }
-            }
-        }
-        return UNDEFINED_BITS;
-    }
-
-    // `Array.prototype.push(val)` slow path.
-    if let Some(arr_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(arr_bits))
-        && cell_is_array(arr_cell)
-    {
-        let arr_obj = cell_to_js_object::<ErasedObjectData>(arr_cell);
-        if let Some((mut guard, len)) = Array::plain_dense_array(&arr_obj, context) {
-            let kind = guard.properties().elements_kind();
-            if (kind == boa_jit_abi::ElementsKind::Empty || kind.is_packed())
-                && len < u32::MAX - 1
-                && guard
-                    .properties_mut()
-                    .push_dense_array_in(&val, &mut context.heap)
-            {
-                let new_len = len + 1;
-                return i32::try_from(new_len)
-                    .map_or_else(
-                        |_| RawValue::from_f64(f64::from(new_len)),
-                        RawValue::from_i32,
-                    )
-                    .to_bits();
-            }
-        }
-    }
-
-    let arr_val = TracedValue::clone_from_raw(RawValue::from_bits(arr_bits)).into_js_value();
-    match Array::push(&arr_val, &[val], context) {
-        Ok(res) => {
-            let traced = TracedValue::from_js_value(res);
-            let bits = traced.to_bits();
-            if is_external_rc_bits(bits) {
-                pin_rc_return(exec, context, traced);
-            }
-            bits
-        }
-        Err(err) => {
-            context.vm.pending_exception = Some(err);
-            exec.jcx.pending_exception = 1;
-            UNDEFINED_BITS
-        }
-    }
-}
-
-/// Safepoint-protected cold path for keyed element stores (`obj[key] = val`): handles dense
-/// `Holey` fill, backing growth, COW cloning, `ElementsKind` widening, and RC stores without
-/// triggering deoptimization.
-extern "C" fn rt_t2_set_keyed_generic(
-    jcx: *mut JitContext,
-    obj_bits: u64,
-    key_bits: u64,
-    val_bits: u64,
-) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
-
-    let had_bump = exec.bump_start != 0;
-    let _bump_guard = if had_bump {
-        sync_jit_bump(exec, &mut context.heap);
-        Some(T2BumpRefreshGuard::new(exec))
-    } else {
-        None
-    };
-
-    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
-        return UNDEFINED_BITS;
-    };
-    let extra_arg = [val_bits];
-    let _sp_guard = T2SafepointGuard::push(
-        context,
-        ActiveT2Safepoint {
-            opt_cell,
-            ret_pc: exec.safepoint_ret_pc,
-            caller_sp: exec.safepoint_caller_sp,
-            callee_bits: obj_bits,
-            this_bits: key_bits,
-            args_ptr: extra_arg.as_ptr(),
-            argc: 1,
-        },
-    );
-    if context.heap.should_collect() {
-        let _ = context.collect_heap_auto();
-    }
-
-    // SAFETY: `opt_cell` is pinned by `_sp_guard`.
-    let is_strict = unsafe { OptCode::from_cell(opt_cell).is_strict };
-    let key_raw = RawValue::from_bits(key_bits);
-    if let Some(idx_i32) = key_raw.as_i32()
-        && let Ok(idx) = u32::try_from(idx_i32)
-        && let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(obj_bits))
-        && cell_is_array(obj_cell)
-    {
-        let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
-        let val = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
-        let default_proto_clean = context.protectors().is_intact(ProtectorKind::NoElements)
-            && !obj.is_prototype_or_watched()
-            && obj.array_length_writable()
-            && {
-                let expected_proto = context.intrinsics().constructors().array().prototype();
-                let guard = obj.borrow();
-                guard.extensible()
-                    && guard.shape().prototype_ptr() == Some(expected_proto.cell_ptr())
-            };
-        let wrote = if default_proto_clean {
-            let len = obj.array_length();
-            let mut guard = obj.borrow_mut();
-            match idx.cmp(&len) {
-                std::cmp::Ordering::Less => guard.properties_mut().set_dense_array_element_in(
-                    idx,
-                    &val,
-                    true,
-                    &mut context.heap,
-                ),
-                std::cmp::Ordering::Equal => guard
-                    .properties_mut()
-                    .push_dense_array_in(&val, &mut context.heap),
-                std::cmp::Ordering::Greater => false,
-            }
-        } else {
-            false
-        };
-        if wrote {
-            return UNDEFINED_BITS;
-        }
-        if let Err(err) = obj.set(idx, val, is_strict, context) {
-            context.vm.pending_exception = Some(err);
-            exec.jcx.pending_exception = 1;
-        }
-        return UNDEFINED_BITS;
-    }
-
-    let obj_val = TracedValue::clone_from_raw(RawValue::from_bits(obj_bits)).into_js_value();
-    let key_val = TracedValue::clone_from_raw(key_raw).into_js_value();
-    let val = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
-    let res = (|| -> crate::JsResult<()> {
-        let key = key_val.to_property_key(context)?;
-        let obj = obj_val.to_object(context)?;
-        obj.set(key, val, is_strict, context)?;
-        Ok(())
-    })();
-    if let Err(err) = res {
-        context.vm.pending_exception = Some(err);
-        exec.jcx.pending_exception = 1;
-    }
-    UNDEFINED_BITS
-}
-
-/// Safepoint-protected allocation-free `RegExp.prototype.exec` for sites whose result is only
-/// compared against `null` / tested for truthiness: returns `TRUE_BITS` on match or `NULL_BITS`.
-extern "C" fn rt_t2_regexp_exec_bool(jcx: *mut JitContext, rx_bits: u64, arg_bits: u64) -> u64 {
-    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
-    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
-    // SAFETY: `exec.context` points to the live active `Context`.
-    let context = unsafe { &mut *exec.context };
-
-    let had_bump = exec.bump_start != 0;
-    let _bump_guard = if had_bump {
-        sync_jit_bump(exec, &mut context.heap);
-        Some(T2BumpRefreshGuard::new(exec))
-    } else {
-        None
-    };
-
-    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
-        return UNDEFINED_BITS;
-    };
-    let _sp_guard = T2SafepointGuard::push(
-        context,
-        ActiveT2Safepoint {
-            opt_cell,
-            ret_pc: exec.safepoint_ret_pc,
-            caller_sp: exec.safepoint_caller_sp,
-            callee_bits: rx_bits,
-            this_bits: arg_bits,
-            args_ptr: ptr::null(),
-            argc: 0,
-        },
-    );
-
-    let rx_obj = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(rx_bits)).and_then(|c| {
-        cell_to_js_object::<ErasedObjectData>(c)
-            .downcast::<RegExp>()
-            .ok()
-    });
-    let Some(rx_obj) = rx_obj else {
-        context.vm.pending_exception = Some(
-            JsNativeError::typ()
-                .with_message("RegExp.prototype.exec called with invalid value")
-                .into(),
-        );
-        exec.jcx.pending_exception = 1;
-        return UNDEFINED_BITS;
-    };
-
-    let arg_raw = RawValue::from_bits(arg_bits);
-    let matched = if arg_raw.tag() == ValueTag::String
-        && let Some(addr) = arg_raw.as_pointer_addr()
-        && let Some(str_ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
-    {
-        // SAFETY: `arg_raw` is a live `STRING_TAG` value kept alive by the caller T2 frame.
-        let input = unsafe { ManuallyDrop::new(JsString::from_raw(str_ptr)) };
-        RegExp::abstract_builtin_exec_bool(rx_obj, &input, context)
-    } else {
-        let arg_val = TracedValue::clone_from_raw(arg_raw).into_js_value();
-        match arg_val.to_string(context) {
-            Ok(owned) => RegExp::abstract_builtin_exec_bool(rx_obj, &owned, context),
-            Err(err) => Err(err),
-        }
-    };
-
-    match matched {
-        Ok(true) => RawValue::TRUE.to_bits(),
-        Ok(false) => NULL_BITS,
-        Err(err) => {
-            context.vm.pending_exception = Some(err);
-            exec.jcx.pending_exception = 1;
-            UNDEFINED_BITS
-        }
-    }
-}
-
 pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeFn::COUNT] {
     let mut table = [ptr::null::<u8>(); RuntimeFn::COUNT];
     table[RuntimeFn::Deoptimize.index()] = rt_t2_deoptimize as *const u8;
@@ -1685,382 +1191,4 @@ fn populate_t2_args(
         *dst = src.to_bits();
     }
     true
-}
-
-fn handle_t2_deopt(
-    context: &mut Context,
-    opt_root: &TempRoot,
-    deopt_id: u32,
-    deopt_buf: &[u64],
-    is_osr: bool,
-    rc_pin_spill: bool,
-) -> bool {
-    // SAFETY: `opt_root` roots the live `OptCode` and no GC runs while reading metadata.
-    let reason = unsafe {
-        let opt = OptCode::from_cell(opt_root.cell_ptr());
-        let layout = &opt.deopt_layouts[deopt_id as usize];
-        let reason = layout.reason;
-        if rc_pin_spill {
-            opt.invalidated.set(0);
-        } else if !(is_osr && reason == DeoptReason::Unreached) {
-            opt.invalidate();
-        }
-        reason
-    };
-    let materialized = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf);
-
-    // Clear the invalidated optimized code on the active outer frame BEFORE pushing any
-    // inlined callee frames on top of `context.vm.frames`.
-    if !(rc_pin_spill || (is_osr && reason == DeoptReason::Unreached))
-        && let Some(fb) = context.vm.frame().feedback.get()
-    {
-        let sfi_opt = context.vm.frame().code_block.sfi.get();
-        let base_code =
-            sfi_opt.and_then(|sfi| SharedFunctionInfo::from_cell(sfi).baseline_code_cell());
-        if is_osr {
-            if FeedbackVector::osr_code(fb) == Some(opt_root.cell_ptr()) {
-                // SAFETY: `opt_root` roots the live `OptCode` cell.
-                let next = unsafe { OptCode::from_cell(opt_root.cell_ptr()) }.next_osr_cell();
-                FeedbackVector::set_osr_code(fb, next);
-                if let Some(bc) = base_code {
-                    CodeCell::set_osr_code(bc, next);
-                }
-            }
-        } else {
-            FeedbackVector::set_optimized_code(fb, None);
-            FeedbackVector::reset_tiering_counters(fb);
-            if let Some(bc) = base_code {
-                CodeCell::set_opt_code(bc, None);
-            }
-        }
-        if let Some(sfi) = sfi_opt
-            && SharedFunctionInfo::increment_deopt_count(sfi) >= MAX_DEOPTS_BEFORE_BAIL
-        {
-            FeedbackVector::or_flags(fb, feedback_flags::NO_SPECULATION);
-        }
-    }
-
-    let pushed = apply_materialized_chain(context, materialized).unwrap_or(0);
-    if pushed > 0 && context.vm.jit_options.enabled {
-        context.vm.jit_check_pending.set(true);
-    }
-    pushed > 0
-}
-
-struct MaterializedFrame {
-    callee: Option<JsObject>,
-    this_val: JsValue,
-    args: Vec<JsValue>,
-    registers: Vec<JsValue>,
-    pc: u32,
-    after_call: Option<u32>,
-}
-
-/// Applies an outer-to-inner chain of materialized frames: restores registers & `pc` on the
-/// active outermost VM frame, then pushes and initializes each inlined callee frame in order.
-fn apply_materialized_chain(
-    context: &mut Context,
-    frames: Vec<MaterializedFrame>,
-) -> crate::JsResult<usize> {
-    let mut iter = frames.into_iter();
-    let Some(outer) = iter.next() else {
-        return Ok(0);
-    };
-    write_frame_registers_and_pc(context, outer.registers, outer.pc);
-    let mut pending_ret_dst = outer.after_call;
-    let mut pushed = 0usize;
-
-    for inner in iter {
-        let Some(callee_obj) = inner.callee else {
-            return Err(JsNativeError::typ()
-                .with_message("missing inlined callee during deoptimization")
-                .into());
-        };
-        let arg_count = inner.args.len();
-        context.vm.stack.push(inner.this_val);
-        context.vm.stack.push(callee_obj.clone());
-        context
-            .vm
-            .stack
-            .calling_convention_push_arguments(&inner.args);
-
-        let setup_res = (|| {
-            let function = callee_obj
-                .downcast_ref::<OrdinaryFunction>()
-                .ok_or_else(|| JsNativeError::typ().with_message("not a callable function"))?;
-            let parts = callee_parts(&callee_obj, function, 1, arg_count, context)?;
-            enter_ordinary_function(context, &callee_obj, parts, arg_count)
-        })();
-        if let Err(err) = setup_res {
-            for _ in 0..(arg_count + 2) {
-                drop(context.vm.stack.pop());
-            }
-            return Err(err);
-        }
-
-        context.vm.frame_mut().ret_dst = pending_ret_dst.unwrap_or(CallFrame::DISCARD_RET);
-        write_frame_registers_and_pc(context, inner.registers, inner.pc);
-        pending_ret_dst = inner.after_call;
-        pushed += 1;
-    }
-    Ok(pushed)
-}
-
-fn write_frame_registers_and_pc(context: &mut Context, registers: Vec<JsValue>, pc: u32) {
-    let reg_count = context.vm.frame().code_block.register_count as usize;
-    for (idx, js_val) in registers.into_iter().enumerate() {
-        let val = TracedValue::from_js_value(js_val);
-        if idx < reg_count {
-            context.vm.set_register_raw(idx, val);
-        } else if idx == reg_count {
-            context.vm.set_return_value_raw(val);
-        }
-    }
-    context.vm.frame_mut().pc = pc;
-}
-
-/// Materializes an entire deoptimized frame chain (`outermost .. innermost`) into GC-rooted
-/// [`MaterializedFrame`]s, allocating any escape-analyzed [`VirtualObject`]s in exact
-/// Moving-GC-safe order matching `boa_mir::lower::deopt::collect_live_values`.
-fn materialize_frame_chain_js(
-    context: &mut Context,
-    opt_root: &TempRoot,
-    deopt_id: u32,
-    deopt_buf: &[u64],
-) -> Vec<MaterializedFrame> {
-    // Phase 1 (zero GC): walk `fs -> fs.outer -> ...` and decode every raw `deopt_buf` slot into
-    // GC-rooted `JsValue`s before any heap allocation can occur.
-    // SAFETY: `opt_root` roots `OptCode`; no heap allocation occurs in this block.
-    let (chain, allocs, slots, mut after_call_ret) = unsafe {
-        let opt = OptCode::from_cell(opt_root.cell_ptr());
-        let layout = &opt.deopt_layouts[deopt_id as usize];
-        let mut chain = Vec::new();
-        let mut seen = Vec::new();
-        let mut cur = Some(layout.fs);
-        while let Some(fid) = cur.filter(|id| !seen.contains(id)) {
-            seen.push(fid);
-            let fs = &opt.frame_states[fid.index()];
-            cur = fs.outer;
-            chain.push(fs.clone());
-        }
-        let mut slots = Vec::with_capacity(layout.value_reprs.len());
-        for (i, &repr) in layout.value_reprs.iter().enumerate() {
-            let bits = deopt_buf.get(i).copied().unwrap_or(UNDEFINED_BITS);
-            let raw = decode_deopt_slot(bits, repr);
-            slots.push(TracedValue::clone_from_raw(raw).into_js_value());
-        }
-        let after_call_ret = chain.first().and_then(|inner| {
-            inner.after_call.map(|_| {
-                let ret_bits = deopt_buf
-                    .get(layout.value_reprs.len())
-                    .copied()
-                    .unwrap_or(UNDEFINED_BITS);
-                TracedValue::clone_from_raw(RawValue::from_bits(ret_bits)).into_js_value()
-            })
-        });
-        let has_mat = chain.iter().any(|fs| {
-            matches!(fs.this, FsValue::Materialize(_))
-                || matches!(fs.context, FsValue::Materialize(_))
-                || fs
-                    .args
-                    .iter()
-                    .chain(&fs.registers)
-                    .any(|v| matches!(v, FsValue::Materialize(_)))
-        });
-        let allocs = if has_mat {
-            opt.allocations.to_vec()
-        } else {
-            Vec::new()
-        };
-        (chain, allocs, slots, after_call_ret)
-    };
-
-    // Phase 2 (Moving-GC safe): walk `chain` inner-to-outer in exact lockstep with
-    // `boa_mir::lower::deopt::collect_live_values`, sharing `cursor` and `mat_cache`.
-    let mut cursor = 0usize;
-    let mut mat_cache: FxHashMap<AllocId, JsObject> = FxHashMap::default();
-    let mut frames_inner_to_outer = Vec::with_capacity(chain.len());
-
-    for (depth_idx, fs) in chain.iter().enumerate() {
-        let this_val = resolve_fs_value(
-            fs.this,
-            &mut cursor,
-            &slots,
-            &allocs,
-            opt_root,
-            &mut mat_cache,
-            context,
-        );
-        drop(resolve_fs_value(
-            fs.context,
-            &mut cursor,
-            &slots,
-            &allocs,
-            opt_root,
-            &mut mat_cache,
-            context,
-        ));
-        let mut args = Vec::with_capacity(fs.args.len());
-        for &fv in &fs.args {
-            args.push(resolve_fs_value(
-                fv,
-                &mut cursor,
-                &slots,
-                &allocs,
-                opt_root,
-                &mut mat_cache,
-                context,
-            ));
-        }
-        let mut registers = Vec::with_capacity(fs.registers.len());
-        for &fv in &fs.registers {
-            registers.push(resolve_fs_value(
-                fv,
-                &mut cursor,
-                &slots,
-                &allocs,
-                opt_root,
-                &mut mat_cache,
-                context,
-            ));
-        }
-        if depth_idx == 0
-            && let (Some(dst_reg), Some(ret_val)) = (fs.after_call, after_call_ret.take())
-        {
-            let idx = usize::from(dst_reg.raw());
-            if idx < registers.len() {
-                registers[idx] = ret_val;
-            }
-        }
-        let callee = if fs.outer.is_some() {
-            // Re-read the (possibly GC-relocated) callee cell from `OptCode::const_pool`.
-            // SAFETY: `opt_root` keeps `OptCode` and its traced `const_pool` live.
-            let raw = unsafe {
-                let opt = OptCode::from_cell(opt_root.cell_ptr());
-                opt.const_pool
-                    .get(fs.function.raw() as usize)
-                    .map_or(RawValue::UNDEFINED, core::cell::Cell::get)
-            };
-            boa_heap::cell_ptr_from_raw_value(raw).map(cell_to_js_object::<ErasedObjectData>)
-        } else {
-            None
-        };
-        frames_inner_to_outer.push(MaterializedFrame {
-            callee,
-            this_val,
-            args,
-            registers,
-            pc: fs.bytecode_offset,
-            after_call: fs.after_call.map(|r| u32::from(r.raw())),
-        });
-    }
-
-    frames_inner_to_outer.reverse();
-    frames_inner_to_outer
-}
-
-fn resolve_fs_value(
-    fv: FsValue,
-    cursor: &mut usize,
-    slots: &[JsValue],
-    allocs: &[VirtualObject],
-    opt_root: &TempRoot,
-    mat_cache: &mut FxHashMap<AllocId, JsObject>,
-    context: &mut Context,
-) -> JsValue {
-    match fv {
-        FsValue::Value(_) => {
-            let val = slots.get(*cursor).cloned().unwrap_or_default();
-            *cursor += 1;
-            val
-        }
-        FsValue::Const(c) => {
-            // SAFETY: `opt_root` keeps `OptCode` live and relocated across any prior materializations.
-            let raw = unsafe {
-                let opt = OptCode::from_cell(opt_root.cell_ptr());
-                decode_const_val(c, &opt.const_pool)
-            };
-            TracedValue::clone_from_raw(raw).into_js_value()
-        }
-        FsValue::Undefined | FsValue::OptimizedOut => JsValue::undefined(),
-        FsValue::Materialize(aid) => {
-            if let Some(existing) = mat_cache.get(&aid) {
-                return JsValue::from(existing.clone());
-            }
-            let Some(vobj) = allocs.get(aid.index()) else {
-                return JsValue::undefined();
-            };
-            // Resolve `existing` and every field value first so `cursor` advances identically
-            // to `boa_mir::lower::deopt::collect_fs_value`.
-            let existing_val = vobj.existing.map(|ex| {
-                resolve_fs_value(ex, cursor, slots, allocs, opt_root, mat_cache, context)
-            });
-            let mut field_vals = Vec::with_capacity(vobj.fields.len());
-            for &field_fv in &vobj.fields {
-                field_vals.push(resolve_fs_value(
-                    field_fv, cursor, slots, allocs, opt_root, mat_cache, context,
-                ));
-            }
-            if let Some(ex_obj) = existing_val.as_ref().and_then(JsValue::as_object) {
-                mat_cache.insert(aid, ex_obj.clone());
-                return JsValue::from(ex_obj.clone());
-            }
-            // Fetch the up-to-date (possibly GC-relocated) shape cell from `OptCode::const_pool`.
-            // SAFETY: `opt_root` roots `OptCode` and its traced `const_pool`.
-            let shape_raw = unsafe {
-                let opt = OptCode::from_cell(opt_root.cell_ptr());
-                opt.const_pool
-                    .get(vobj.shape.index())
-                    .map_or(RawValue::UNDEFINED, core::cell::Cell::get)
-            };
-            let Some(shape_cell) = boa_heap::cell_ptr_from_raw_value(shape_raw) else {
-                return JsValue::undefined();
-            };
-            let obj_cell =
-                alloc_ordinary_cell_in(shape_cell, ObjectFlags::EMPTY, &mut context.heap);
-            let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
-            for (&off, val) in vobj.field_offsets.iter().zip(field_vals) {
-                let off_usize = off as usize;
-                if off_usize >= INOBJECT_SLOTS_OFFSET
-                    && (off_usize - INOBJECT_SLOTS_OFFSET).is_multiple_of(CELL_ALIGN)
-                {
-                    let slot_idx = (off_usize - INOBJECT_SLOTS_OFFSET) / CELL_ALIGN;
-                    cell_set_inobject(obj.cell_ptr(), slot_idx, TracedValue::from_js_value(val));
-                }
-            }
-            mat_cache.insert(aid, obj.clone());
-            JsValue::from(obj)
-        }
-    }
-}
-
-#[inline]
-fn decode_deopt_slot(bits: u64, repr: Repr) -> RawValue {
-    match repr {
-        Repr::Tagged | Repr::Word => RawValue::from_bits(bits),
-        Repr::Int32 =>
-        {
-            #[allow(clippy::cast_possible_truncation)]
-            RawValue::from_i32((bits as u32).cast_signed())
-        }
-        Repr::Float64 => RawValue::from_f64(f64::from_bits(bits)),
-        Repr::Bool => RawValue::from_bool(bits != 0),
-    }
-}
-
-#[inline]
-fn decode_const_val(c: ConstVal, const_pool: &[core::cell::Cell<RawValue>]) -> RawValue {
-    match c {
-        ConstVal::Undefined => RawValue::UNDEFINED,
-        ConstVal::Null => RawValue::NULL,
-        ConstVal::Hole => RawValue::HOLE,
-        ConstVal::Bool(b) => RawValue::from_bool(b),
-        ConstVal::Int32(n) => RawValue::from_i32(n),
-        ConstVal::Float64(bits) => RawValue::from_f64(f64::from_bits(bits)),
-        ConstVal::Word(w) => RawValue::from_bits(w),
-        ConstVal::Heap(href) => const_pool
-            .get(href.index())
-            .map_or(RawValue::UNDEFINED, core::cell::Cell::get),
-        ConstVal::Raw(r) => r,
-    }
 }

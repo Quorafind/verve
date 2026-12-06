@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
-use crate::index::{BlockId, FsId, FunctionRef, Idx, InstId, ValueId};
-use crate::ir::{
-    ConstVal, Def, FrameState, FsValue, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData,
-};
+use crate::index::{BlockId, FsId, Idx, InstId, ValueId};
+use crate::ir::{ConstVal, Def, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData};
 use crate::pass::PassStats;
-use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
+use crate::pass::rewrite::{
+    build_osr_entry_fs, can_build_osr_entry_fs, compact_func, replace_uses, resolve_root,
+};
 use crate::verify::DomTree;
 
 /// Propagates narrowed [`TypeSet`] facts forward across blocks and eliminates redundant
@@ -356,7 +356,7 @@ enum UnboxKind {
 
 fn unbox_tagged_block_params(func: &mut Func, dom: &DomTree) -> usize {
     let mut changed = 0usize;
-    let can_osr = can_guard_osr_entry(func);
+    let can_osr = can_build_osr_entry_fs(func);
     let mut osr_fs: Option<FsId> = None;
     for &bid in dom.rpo() {
         let params = func.blocks[bid].params.clone();
@@ -386,72 +386,6 @@ fn unbox_tagged_block_params(func: &mut Func, dom: &DomTree) -> usize {
         }
     }
     changed
-}
-
-fn can_guard_osr_entry(func: &Func) -> bool {
-    let Some((osr_hdr, _)) = func.osr_entry else {
-        return false;
-    };
-    let jumps_to_hdr = matches!(
-        func.blocks[func.entry].term,
-        Terminator::Jump { target, .. } if target == osr_hdr
-    );
-    if !jumps_to_hdr {
-        return false;
-    }
-    for &iid in &func.blocks[func.entry].insts {
-        let eff = func.insts[iid].op.effects();
-        if !eff.writes.is_empty() || eff.can_gc || eff.can_throw {
-            return false;
-        }
-    }
-    let mut slot_count: Option<usize> = None;
-    for (_, fs) in func.frame_states.iter_enumerated() {
-        if fs.outer.is_some() {
-            continue;
-        }
-        if fs.registers.is_empty() {
-            return false;
-        }
-        match slot_count {
-            None => slot_count = Some(fs.registers.len()),
-            Some(n) if n != fs.registers.len() => return false,
-            Some(_) => {}
-        }
-    }
-    slot_count.is_some()
-}
-
-fn build_osr_entry_fs(func: &mut Func) -> Option<FsId> {
-    let (_, osr_pc) = func.osr_entry?;
-    let first_fs = func
-        .frame_states
-        .iter_enumerated()
-        .find_map(|(_, fs)| fs.outer.is_none().then_some(fs))?;
-    let slot_count = first_fs.registers.len();
-    let function: FunctionRef = first_fs.function;
-    let mut registers = vec![FsValue::OptimizedOut; slot_count];
-    for &iid in &func.blocks[func.entry].insts {
-        let inst = &func.insts[iid];
-        if let Op::LoadFrameReg(reg) = inst.op
-            && let Some(val) = inst.result
-        {
-            let idx = reg.index();
-            if idx < slot_count {
-                registers[idx] = FsValue::Value(val);
-            }
-        }
-    }
-    Some(func.frame_states.push(FrameState {
-        function,
-        bytecode_offset: osr_pc,
-        outer: None,
-        this: FsValue::Undefined,
-        args: Vec::new(),
-        registers,
-        context: FsValue::Undefined,
-        after_call: None,
-    }))
 }
 
 fn collect_incoming_args(func: &Func, target_bid: BlockId, pidx: usize) -> Vec<(BlockId, ValueId)> {

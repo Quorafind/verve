@@ -18,11 +18,11 @@ use crate::vm::feedback::{FeedbackCell, FeedbackVector};
 use crate::vm::options::{DeoptStress, TierMode};
 
 use super::code::OptCode;
-use super::emit_mem::{ARGS_BUF_LEN, ENV_PARAM_IDX};
 use super::graph::MAX_T2_ARGS;
 use super::runtime::{
     MAX_DEOPT_SLOTS, T2EntryFn, T2ExecCtx, T2Trampolines, build_runtime_table, dependencies_intact,
 };
+use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX};
 
 #[derive(Clone, Copy)]
 struct DirectTarget {

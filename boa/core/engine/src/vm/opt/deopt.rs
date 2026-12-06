@@ -1,0 +1,479 @@
+//! Exact T2 deoptimization materialization and frame chain restoration (Moving-GC safe).
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
+use boa_heap::{CellPtr, RawValue};
+use boa_jit_abi::{CELL_ALIGN, INOBJECT_SLOTS_OFFSET, ObjectFlags, UNDEFINED_BITS, feedback_flags};
+use boa_mir::{AllocId, ConstVal, DeoptReason, FsValue, Repr, VirtualObject};
+use rustc_hash::FxHashMap;
+
+use crate::Context;
+use crate::builtins::function::{OrdinaryFunction, callee_parts, enter_ordinary_function};
+use crate::error::JsNativeError;
+use crate::heap::TracedValue;
+use crate::object::cell::{alloc_ordinary_cell_in, cell_set_inobject};
+use crate::object::shape::v2::TempRoot;
+use crate::object::{ErasedObjectData, JsObject, cell_to_js_object};
+use crate::value::JsValue;
+use crate::vm::CallFrame;
+use crate::vm::baseline::code_cell::CodeCell;
+use crate::vm::feedback::FeedbackVector;
+use crate::vm::sfi::SharedFunctionInfo;
+
+use super::code::OptCode;
+use super::runtime::MAX_DEOPT_SLOTS;
+
+/// Maximum deoptimizations before marking a function `NO_SPECULATION` to prevent deopt loops.
+const MAX_DEOPTS_BEFORE_BAIL: u16 = 8;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resume_deopted_direct_t2(
+    context: &mut Context,
+    callee_cell: CellPtr,
+    this_bits: u64,
+    args_slice: &[u64],
+    opt_root: &TempRoot,
+    deopt_id: u32,
+    deopt_buf: &[u64; MAX_DEOPT_SLOTS],
+    rc_pin_spill: bool,
+) -> crate::JsResult<JsValue> {
+    // Root `callee`, `this`, and `args` before materialization (which may allocate virtual objects).
+    let callee_obj = cell_to_js_object::<ErasedObjectData>(callee_cell);
+    let this_val = TracedValue::clone_from_raw(RawValue::from_bits(this_bits)).into_js_value();
+    let mut js_args = Vec::with_capacity(args_slice.len());
+    for &bits in args_slice {
+        js_args.push(TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value());
+    }
+
+    // SAFETY: `opt_root` roots the live `OptCode`.
+    unsafe {
+        let opt = OptCode::from_cell(opt_root.cell_ptr());
+        if rc_pin_spill {
+            opt.invalidated.set(0);
+        } else {
+            opt.invalidate();
+        }
+    }
+    let materialized_chain = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf);
+
+    context.vm.stack.push(this_val);
+    context.vm.stack.push(callee_obj.clone());
+    let arg_count = js_args.len();
+    context.vm.stack.calling_convention_push_arguments(&js_args);
+
+    let setup_res = (|| {
+        let function = callee_obj
+            .downcast_ref::<OrdinaryFunction>()
+            .ok_or_else(|| JsNativeError::typ().with_message("not a callable function"))?;
+        let parts = callee_parts(&callee_obj, function, 1, arg_count, context)?;
+        enter_ordinary_function(context, &callee_obj, parts, arg_count)
+    })();
+    if let Err(err) = setup_res {
+        for _ in 0..(arg_count + 2) {
+            drop(context.vm.stack.pop());
+        }
+        return Err(err);
+    }
+
+    if !rc_pin_spill && let Some(fb) = context.vm.frame().feedback.get() {
+        FeedbackVector::set_optimized_code(fb, None);
+        FeedbackVector::reset_tiering_counters(fb);
+        if let Some(sfi) = context.vm.frame().code_block.sfi.get() {
+            if let Some(base_code) = SharedFunctionInfo::from_cell(sfi).baseline_code_cell() {
+                CodeCell::set_opt_code(base_code, None);
+            }
+            if SharedFunctionInfo::increment_deopt_count(sfi) >= MAX_DEOPTS_BEFORE_BAIL {
+                FeedbackVector::or_flags(fb, feedback_flags::NO_SPECULATION);
+            }
+        }
+    }
+
+    context.vm.frame_mut().set_exit_early(true);
+    let _pushed = apply_materialized_chain(context, materialized_chain)?;
+
+    context.vm.host_call_depth += 1;
+    let result = context.run().consume();
+    context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
+    if let Some(frame) = context.vm.pop_frame() {
+        context.vm.stack.truncate_to_frame(&frame);
+    }
+    result
+}
+
+pub(super) fn handle_t2_deopt(
+    context: &mut Context,
+    opt_root: &TempRoot,
+    deopt_id: u32,
+    deopt_buf: &[u64],
+    is_osr: bool,
+    rc_pin_spill: bool,
+) -> bool {
+    // SAFETY: `opt_root` roots the live `OptCode` and no GC runs while reading metadata.
+    let reason = unsafe {
+        let opt = OptCode::from_cell(opt_root.cell_ptr());
+        let layout = &opt.deopt_layouts[deopt_id as usize];
+        let reason = layout.reason;
+        if rc_pin_spill {
+            opt.invalidated.set(0);
+        } else if !(is_osr && reason == DeoptReason::Unreached) {
+            opt.invalidate();
+        }
+        reason
+    };
+    let materialized = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf);
+
+    // Clear the invalidated optimized code on the active outer frame BEFORE pushing any
+    // inlined callee frames on top of `context.vm.frames`.
+    if !(rc_pin_spill || (is_osr && reason == DeoptReason::Unreached))
+        && let Some(fb) = context.vm.frame().feedback.get()
+    {
+        let sfi_opt = context.vm.frame().code_block.sfi.get();
+        let base_code =
+            sfi_opt.and_then(|sfi| SharedFunctionInfo::from_cell(sfi).baseline_code_cell());
+        if is_osr {
+            if FeedbackVector::osr_code(fb) == Some(opt_root.cell_ptr()) {
+                // SAFETY: `opt_root` roots the live `OptCode` cell.
+                let next = unsafe { OptCode::from_cell(opt_root.cell_ptr()) }.next_osr_cell();
+                FeedbackVector::set_osr_code(fb, next);
+                if let Some(bc) = base_code {
+                    CodeCell::set_osr_code(bc, next);
+                }
+            }
+        } else {
+            FeedbackVector::set_optimized_code(fb, None);
+            FeedbackVector::reset_tiering_counters(fb);
+            if let Some(bc) = base_code {
+                CodeCell::set_opt_code(bc, None);
+            }
+        }
+        if let Some(sfi) = sfi_opt
+            && SharedFunctionInfo::increment_deopt_count(sfi) >= MAX_DEOPTS_BEFORE_BAIL
+        {
+            FeedbackVector::or_flags(fb, feedback_flags::NO_SPECULATION);
+        }
+    }
+
+    let pushed = apply_materialized_chain(context, materialized).unwrap_or(0);
+    if pushed > 0 && context.vm.jit_options.enabled {
+        context.vm.jit_check_pending.set(true);
+    }
+    pushed > 0
+}
+
+struct MaterializedFrame {
+    callee: Option<JsObject>,
+    this_val: JsValue,
+    args: Vec<JsValue>,
+    registers: Vec<JsValue>,
+    pc: u32,
+    after_call: Option<u32>,
+}
+
+/// Applies an outer-to-inner chain of materialized frames: restores registers & `pc` on the
+/// active outermost VM frame, then pushes and initializes each inlined callee frame in order.
+fn apply_materialized_chain(
+    context: &mut Context,
+    frames: Vec<MaterializedFrame>,
+) -> crate::JsResult<usize> {
+    let mut iter = frames.into_iter();
+    let Some(outer) = iter.next() else {
+        return Ok(0);
+    };
+    write_frame_registers_and_pc(context, outer.registers, outer.pc);
+    let mut pending_ret_dst = outer.after_call;
+    let mut pushed = 0usize;
+
+    for inner in iter {
+        let Some(callee_obj) = inner.callee else {
+            return Err(JsNativeError::typ()
+                .with_message("missing inlined callee during deoptimization")
+                .into());
+        };
+        let arg_count = inner.args.len();
+        context.vm.stack.push(inner.this_val);
+        context.vm.stack.push(callee_obj.clone());
+        context
+            .vm
+            .stack
+            .calling_convention_push_arguments(&inner.args);
+
+        let setup_res = (|| {
+            let function = callee_obj
+                .downcast_ref::<OrdinaryFunction>()
+                .ok_or_else(|| JsNativeError::typ().with_message("not a callable function"))?;
+            let parts = callee_parts(&callee_obj, function, 1, arg_count, context)?;
+            enter_ordinary_function(context, &callee_obj, parts, arg_count)
+        })();
+        if let Err(err) = setup_res {
+            for _ in 0..(arg_count + 2) {
+                drop(context.vm.stack.pop());
+            }
+            return Err(err);
+        }
+
+        context.vm.frame_mut().ret_dst = pending_ret_dst.unwrap_or(CallFrame::DISCARD_RET);
+        write_frame_registers_and_pc(context, inner.registers, inner.pc);
+        pending_ret_dst = inner.after_call;
+        pushed += 1;
+    }
+    Ok(pushed)
+}
+
+fn write_frame_registers_and_pc(context: &mut Context, registers: Vec<JsValue>, pc: u32) {
+    let reg_count = context.vm.frame().code_block.register_count as usize;
+    for (idx, js_val) in registers.into_iter().enumerate() {
+        let val = TracedValue::from_js_value(js_val);
+        if idx < reg_count {
+            context.vm.set_register_raw(idx, val);
+        } else if idx == reg_count {
+            context.vm.set_return_value_raw(val);
+        }
+    }
+    context.vm.frame_mut().pc = pc;
+}
+
+/// Materializes an entire deoptimized frame chain (`outermost .. innermost`) into GC-rooted
+/// [`MaterializedFrame`]s, allocating any escape-analyzed [`VirtualObject`]s in exact
+/// Moving-GC-safe order matching `boa_mir::lower::deopt::collect_live_values`.
+fn materialize_frame_chain_js(
+    context: &mut Context,
+    opt_root: &TempRoot,
+    deopt_id: u32,
+    deopt_buf: &[u64],
+) -> Vec<MaterializedFrame> {
+    // Phase 1 (zero GC): walk `fs -> fs.outer -> ...` and decode every raw `deopt_buf` slot into
+    // GC-rooted `JsValue`s before any heap allocation can occur.
+    // SAFETY: `opt_root` roots `OptCode`; no heap allocation occurs in this block.
+    let (chain, allocs, slots, mut after_call_ret) = unsafe {
+        let opt = OptCode::from_cell(opt_root.cell_ptr());
+        let layout = &opt.deopt_layouts[deopt_id as usize];
+        let mut chain = Vec::new();
+        let mut seen = Vec::new();
+        let mut cur = Some(layout.fs);
+        while let Some(fid) = cur.filter(|id| !seen.contains(id)) {
+            seen.push(fid);
+            let fs = &opt.frame_states[fid.index()];
+            cur = fs.outer;
+            chain.push(fs.clone());
+        }
+        let mut slots = Vec::with_capacity(layout.value_reprs.len());
+        for (i, &repr) in layout.value_reprs.iter().enumerate() {
+            let bits = deopt_buf.get(i).copied().unwrap_or(UNDEFINED_BITS);
+            let raw = decode_deopt_slot(bits, repr);
+            slots.push(TracedValue::clone_from_raw(raw).into_js_value());
+        }
+        let after_call_ret = chain.first().and_then(|inner| {
+            inner.after_call.map(|_| {
+                let ret_bits = deopt_buf
+                    .get(layout.value_reprs.len())
+                    .copied()
+                    .unwrap_or(UNDEFINED_BITS);
+                TracedValue::clone_from_raw(RawValue::from_bits(ret_bits)).into_js_value()
+            })
+        });
+        let has_mat = chain.iter().any(|fs| {
+            matches!(fs.this, FsValue::Materialize(_))
+                || matches!(fs.context, FsValue::Materialize(_))
+                || fs
+                    .args
+                    .iter()
+                    .chain(&fs.registers)
+                    .any(|v| matches!(v, FsValue::Materialize(_)))
+        });
+        let allocs = if has_mat {
+            opt.allocations.to_vec()
+        } else {
+            Vec::new()
+        };
+        (chain, allocs, slots, after_call_ret)
+    };
+
+    // Phase 2 (Moving-GC safe): walk `chain` inner-to-outer in exact lockstep with
+    // `boa_mir::lower::deopt::collect_live_values`, sharing `cursor` and `mat_cache`.
+    let mut cursor = 0usize;
+    let mut mat_cache: FxHashMap<AllocId, JsObject> = FxHashMap::default();
+    let mut frames_inner_to_outer = Vec::with_capacity(chain.len());
+
+    for (depth_idx, fs) in chain.iter().enumerate() {
+        let this_val = resolve_fs_value(
+            fs.this,
+            &mut cursor,
+            &slots,
+            &allocs,
+            opt_root,
+            &mut mat_cache,
+            context,
+        );
+        drop(resolve_fs_value(
+            fs.context,
+            &mut cursor,
+            &slots,
+            &allocs,
+            opt_root,
+            &mut mat_cache,
+            context,
+        ));
+        let mut args = Vec::with_capacity(fs.args.len());
+        for &fv in &fs.args {
+            args.push(resolve_fs_value(
+                fv,
+                &mut cursor,
+                &slots,
+                &allocs,
+                opt_root,
+                &mut mat_cache,
+                context,
+            ));
+        }
+        let mut registers = Vec::with_capacity(fs.registers.len());
+        for &fv in &fs.registers {
+            registers.push(resolve_fs_value(
+                fv,
+                &mut cursor,
+                &slots,
+                &allocs,
+                opt_root,
+                &mut mat_cache,
+                context,
+            ));
+        }
+        if depth_idx == 0
+            && let (Some(dst_reg), Some(ret_val)) = (fs.after_call, after_call_ret.take())
+        {
+            let idx = usize::from(dst_reg.raw());
+            if idx < registers.len() {
+                registers[idx] = ret_val;
+            }
+        }
+        let callee = if fs.outer.is_some() {
+            // Re-read the (possibly GC-relocated) callee cell from `OptCode::const_pool`.
+            // SAFETY: `opt_root` keeps `OptCode` and its traced `const_pool` live.
+            let raw = unsafe {
+                let opt = OptCode::from_cell(opt_root.cell_ptr());
+                opt.const_pool
+                    .get(fs.function.raw() as usize)
+                    .map_or(RawValue::UNDEFINED, core::cell::Cell::get)
+            };
+            boa_heap::cell_ptr_from_raw_value(raw).map(cell_to_js_object::<ErasedObjectData>)
+        } else {
+            None
+        };
+        frames_inner_to_outer.push(MaterializedFrame {
+            callee,
+            this_val,
+            args,
+            registers,
+            pc: fs.bytecode_offset,
+            after_call: fs.after_call.map(|r| u32::from(r.raw())),
+        });
+    }
+
+    frames_inner_to_outer.reverse();
+    frames_inner_to_outer
+}
+
+fn resolve_fs_value(
+    fv: FsValue,
+    cursor: &mut usize,
+    slots: &[JsValue],
+    allocs: &[VirtualObject],
+    opt_root: &TempRoot,
+    mat_cache: &mut FxHashMap<AllocId, JsObject>,
+    context: &mut Context,
+) -> JsValue {
+    match fv {
+        FsValue::Value(_) => {
+            let val = slots.get(*cursor).cloned().unwrap_or_default();
+            *cursor += 1;
+            val
+        }
+        FsValue::Const(c) => {
+            // SAFETY: `opt_root` keeps `OptCode` live and relocated across any prior materializations.
+            let raw = unsafe {
+                let opt = OptCode::from_cell(opt_root.cell_ptr());
+                decode_const_val(c, &opt.const_pool)
+            };
+            TracedValue::clone_from_raw(raw).into_js_value()
+        }
+        FsValue::Undefined | FsValue::OptimizedOut => JsValue::undefined(),
+        FsValue::Materialize(aid) => {
+            if let Some(existing) = mat_cache.get(&aid) {
+                return JsValue::from(existing.clone());
+            }
+            let Some(vobj) = allocs.get(aid.index()) else {
+                return JsValue::undefined();
+            };
+            // Resolve `existing` and every field value first so `cursor` advances identically
+            // to `boa_mir::lower::deopt::collect_fs_value`.
+            let existing_val = vobj.existing.map(|ex| {
+                resolve_fs_value(ex, cursor, slots, allocs, opt_root, mat_cache, context)
+            });
+            let mut field_vals = Vec::with_capacity(vobj.fields.len());
+            for &field_fv in &vobj.fields {
+                field_vals.push(resolve_fs_value(
+                    field_fv, cursor, slots, allocs, opt_root, mat_cache, context,
+                ));
+            }
+            if let Some(ex_obj) = existing_val.as_ref().and_then(JsValue::as_object) {
+                mat_cache.insert(aid, ex_obj.clone());
+                return JsValue::from(ex_obj.clone());
+            }
+            // Fetch the up-to-date (possibly GC-relocated) shape cell from `OptCode::const_pool`.
+            // SAFETY: `opt_root` roots `OptCode` and its traced `const_pool`.
+            let shape_raw = unsafe {
+                let opt = OptCode::from_cell(opt_root.cell_ptr());
+                opt.const_pool
+                    .get(vobj.shape.index())
+                    .map_or(RawValue::UNDEFINED, core::cell::Cell::get)
+            };
+            let Some(shape_cell) = boa_heap::cell_ptr_from_raw_value(shape_raw) else {
+                return JsValue::undefined();
+            };
+            let obj_cell =
+                alloc_ordinary_cell_in(shape_cell, ObjectFlags::EMPTY, &mut context.heap);
+            let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
+            for (&off, val) in vobj.field_offsets.iter().zip(field_vals) {
+                let off_usize = off as usize;
+                if off_usize >= INOBJECT_SLOTS_OFFSET
+                    && (off_usize - INOBJECT_SLOTS_OFFSET).is_multiple_of(CELL_ALIGN)
+                {
+                    let slot_idx = (off_usize - INOBJECT_SLOTS_OFFSET) / CELL_ALIGN;
+                    cell_set_inobject(obj.cell_ptr(), slot_idx, TracedValue::from_js_value(val));
+                }
+            }
+            mat_cache.insert(aid, obj.clone());
+            JsValue::from(obj)
+        }
+    }
+}
+
+#[inline]
+fn decode_deopt_slot(bits: u64, repr: Repr) -> RawValue {
+    match repr {
+        Repr::Tagged | Repr::Word => RawValue::from_bits(bits),
+        Repr::Int32 =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            RawValue::from_i32((bits as u32).cast_signed())
+        }
+        Repr::Float64 => RawValue::from_f64(f64::from_bits(bits)),
+        Repr::Bool => RawValue::from_bool(bits != 0),
+    }
+}
+
+#[inline]
+fn decode_const_val(c: ConstVal, const_pool: &[core::cell::Cell<RawValue>]) -> RawValue {
+    match c {
+        ConstVal::Undefined => RawValue::UNDEFINED,
+        ConstVal::Null => RawValue::NULL,
+        ConstVal::Hole => RawValue::HOLE,
+        ConstVal::Bool(b) => RawValue::from_bool(b),
+        ConstVal::Int32(n) => RawValue::from_i32(n),
+        ConstVal::Float64(bits) => RawValue::from_f64(f64::from_bits(bits)),
+        ConstVal::Word(w) => RawValue::from_bits(w),
+        ConstVal::Heap(href) => const_pool
+            .get(href.index())
+            .map_or(RawValue::UNDEFINED, core::cell::Cell::get),
+        ConstVal::Raw(r) => r,
+    }
+}
