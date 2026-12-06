@@ -23,6 +23,7 @@ use crate::{
     value::IntegerOrInfinity,
 };
 use boa_macros::utf16;
+use boa_string::{JsStr as BoaJsStr, JsStrVariant};
 
 use cow_utils::CowUtils;
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
@@ -2017,6 +2018,38 @@ impl String {
             return Ok(Array::create_array_from_list([this_str.into()], context).into());
         }
 
+        // Fast path: Latin-1 haystack with 1-byte Latin-1 separator using SWAR byte scan.
+        if separator_length == 1
+            && let (JsStrVariant::Latin1(hay), JsStrVariant::Latin1(sep)) = (
+                this_str.as_str().variant(),
+                separator_str.as_str().variant(),
+            )
+        {
+            let needle = sep[0];
+            let mut substrings = Vec::new();
+            let mut start = 0usize;
+            while let Some(rel) = find_byte(&hay[start..], needle) {
+                let pos = start + rel;
+                let piece = if pos - start <= 16 {
+                    JsString::from(BoaJsStr::latin1(&hay[start..pos]))
+                } else {
+                    this_str.slice(start, pos)
+                };
+                substrings.push(JsValue::from(piece));
+                if substrings.len() == lim {
+                    return Ok(Array::create_array_from_list(substrings, context).into());
+                }
+                start = pos + 1;
+            }
+            let tail = if hay.len() - start <= 16 {
+                JsString::from(BoaJsStr::latin1(&hay[start..]))
+            } else {
+                this_str.slice(start, hay.len())
+            };
+            substrings.push(JsValue::from(tail));
+            return Ok(Array::create_array_from_list(substrings, context).into());
+        }
+
         // 11. Let substrings be a new empty List.
         let mut substrings = vec![];
 
@@ -2825,4 +2858,36 @@ pub(crate) fn get_substitution(
 
     // 11. Return result.
     Ok(js_string!(&result[..]))
+}
+
+/// Finds the first occurrence of `needle` in `hay` using 8-byte SWAR zero-byte detection.
+#[inline]
+fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0;
+    let splat = u64::from_ne_bytes([needle; 8]);
+    while i + 8 <= hay.len() {
+        let chunk = u64::from_le_bytes([
+            hay[i],
+            hay[i + 1],
+            hay[i + 2],
+            hay[i + 3],
+            hay[i + 4],
+            hay[i + 5],
+            hay[i + 6],
+            hay[i + 7],
+        ]);
+        let x = chunk ^ splat;
+        let has_zero = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if has_zero != 0 {
+            return Some(i + ((has_zero.trailing_zeros() as usize) >> 3));
+        }
+        i += 8;
+    }
+    while i < hay.len() {
+        if hay[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }

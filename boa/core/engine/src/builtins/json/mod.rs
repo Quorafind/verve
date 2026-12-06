@@ -45,6 +45,7 @@ const fn to_hex_digit(val: u16) -> u16 {
 }
 
 mod parse;
+mod stringify_fast;
 use parse::JsonNode;
 #[cfg(test)]
 mod tests;
@@ -487,6 +488,15 @@ impl Json {
             // a. Let gap be the empty String.
             js_string!()
         };
+
+        if replacer_function.is_none()
+            && property_list.is_none()
+            && gap.is_empty()
+            && let Some(fast) =
+                stringify_fast::try_stringify_fast(args.get_or_undefined(0), context)?
+        {
+            return Ok(fast);
+        }
 
         // 9. Let wrapper be ! OrdinaryObjectCreate(%Object.prototype%).
         let proto = context.intrinsics().constructors().object().prototype();
