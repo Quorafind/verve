@@ -199,3 +199,45 @@ fn form_data_holds_text_and_files_and_round_trips() {
         ]
     );
 }
+
+#[test]
+fn form_data_takes_its_overloads_and_iterates_its_entries_live() {
+    let result = run_async(
+        r#"
+        const named = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+        const make = (pairs) => { const f = new FormData(); for (const [k, v] of pairs) f.append(k, v); return f; };
+        const removed = make([['foo', '0'], ['baz', '1'], ['BAR', '2']]);
+        const seen = [];
+        for (const [name] of removed) { seen.push(name); removed.delete('baz'); }
+        const added = make([['a', '0']]);
+        const more = [];
+        for (const [name] of added) { more.push(name); if (name === 'a') added.append('b', '1'); }
+        const iterator = new FormData().entries();
+        result = [
+            named(() => new FormData(null)), named(() => new FormData({})), named(() => new FormData(undefined)),
+            named(() => new FormData().append('a', 'b', 'c')), named(() => new FormData().set('a', new URLSearchParams(), 'c')),
+            named(() => new FormData().append('a')), named(() => new FormData().append('a', new Blob(['x']), 'f.txt')),
+            seen.join(), more.join(), Object.prototype.toString.call(iterator),
+            Object.getPrototypeOf(Object.getPrototypeOf(iterator)) === Object.getPrototypeOf(Object.getPrototypeOf([].values())),
+            JSON.stringify(iterator.next()),
+        ];
+    "#,
+    );
+    assert_eq!(
+        result,
+        [
+            "TypeError",
+            "TypeError",
+            "ok",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "ok",
+            "foo,BAR",
+            "a,b",
+            "[object FormData Iterator]",
+            "true",
+            r#"{"done":true}"#,
+        ]
+    );
+}

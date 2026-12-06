@@ -141,11 +141,15 @@ pub(crate) fn set_files(context: &mut Context, id: NodeId, list: &JsValue) -> Js
         let paths: Vec<PathBuf> = (items.iter())
             .filter_map(|file| verve::blob::path_of_file(file, context))
             .collect();
-        // A file the script made has no path to keep (a known gap): the input stays as it was.
-        if paths.len() != items.len() {
-            return Ok(JsValue::undefined());
-        }
         hold(context, id, paths);
+        // `files` answers the very files given, those a script made too; only the ones on disk
+        // have a path for the page's submission to send.
+        let list = verve::native::array(context, items);
+        if let Some(object) = list.as_object() {
+            let proto = class_prototype(context, "FileList");
+            object.set_prototype_in(Some(proto), context.heap_mut());
+            shared(context).borrow_mut().file_lists.insert(id, object);
+        }
     }
     Ok(JsValue::undefined())
 }

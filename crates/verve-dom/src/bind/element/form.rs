@@ -766,7 +766,7 @@ pub(super) const FORM_METHODS: &[Method] = &[
     // `submit()` sends no `submit` event, as a browser's does not; the drawer hears it.
     ("submit", 0, |this, _, cx| {
         let id = node_of(this)?;
-        crate::bind::events::queue_submit(cx, id)?;
+        crate::bind::events::queue_submit(cx, id, None)?;
         Ok(JsValue::undefined())
     }),
     ("requestSubmit", 1, |this, args, cx| {
