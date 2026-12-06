@@ -314,7 +314,12 @@ pub(crate) fn evacuate_immix_cells(
         }
         let cell_ref = old.as_cell_ref();
         let size = cell_ref.byte_size();
-        let has_finalize = cell_ref.kind().finalize.is_some();
+        let has_finalize = immix
+            .blocks
+            .get(&src_id)
+            .expect("evac src block")
+            .side
+            .has_finalizer(old.addr() - src_id.base());
         let (dst_id, dst_off) = evac.reserve(immix, owner_slab, size);
         debug_assert!(dst_id != src_id && !candidates.contains(&dst_id));
 

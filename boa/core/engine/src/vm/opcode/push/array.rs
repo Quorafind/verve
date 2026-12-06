@@ -201,7 +201,7 @@ impl PushIteratorToArray {
             .iterators
             .pop()
             .js_expect("iterator stack should have at least an iterator")?
-            .into_rooted();
+            .into_rooted_with_context(context);
         while let Some(next) = iterator.step_value(context)? {
             Array::push(&array, &[next], context)?;
         }

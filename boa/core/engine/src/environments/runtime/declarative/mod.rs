@@ -63,6 +63,12 @@ impl DeclarativeEnvironment {
         }
     }
 
+    /// Ensures every initialized, never-overwritten global declarative slot has a live
+    /// [`ValidityCell`](crate::object::prototype::ValidityCell) for T2 constant folding.
+    pub(crate) fn ensure_global_const_validities(this: &HeapBox<Self>, heap: &mut Heap) {
+        GlobalEnvironment::ensure_const_validities(this, heap);
+    }
+
     /// Returns a reference to the kind of the environment.
     pub(crate) const fn kind(&self) -> &DeclarativeEnvironmentKind {
         &self.kind

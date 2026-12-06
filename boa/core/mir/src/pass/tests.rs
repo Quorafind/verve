@@ -457,7 +457,7 @@ fn gvn_eliminates_dominated_pure_ops_and_guards_respecting_scope() {
 
     let merged = b.add_block_param(merge_bb, Repr::Int32, TypeSet::INT32);
     b.switch_to_block(merge_bb);
-    // Pure guard GuardInt32 survives merge; GuardShape (GLOBAL read) is cleared at merge.
+    // Neither branch writes memory: both GuardInt32 and GuardShape survive the diamond merge.
     b.emit_void(Op::GuardInt32(p0), Some(fs));
     b.emit_void(Op::GuardShape(p0, HeapRef::new(5)), Some(fs));
     let out = b.emit_val(Op::BoxInt32(merged), None);
@@ -468,9 +468,9 @@ fn gvn_eliminates_dominated_pure_ops_and_guards_respecting_scope() {
 
     let stats = gvn(&mut func);
     assert_eq!(verify(&func), Ok(()));
-    assert_eq!(stats.eliminated, 5);
+    assert_eq!(stats.eliminated, 6);
     assert_eq!(count_ops(&func, |op| matches!(op, Op::GuardInt32(_))), 2);
-    assert_eq!(count_ops(&func, |op| matches!(op, Op::GuardShape(_, _))), 2);
+    assert_eq!(count_ops(&func, |op| matches!(op, Op::GuardShape(_, _))), 1);
     assert_eq!(
         count_ops(&func, |op| matches!(op, Op::GuardProtector(_))),
         1
@@ -556,12 +556,16 @@ fn dce_preserves_side_effects_frame_states_and_virtual_objects() {
     let inner_alloc = b.create_virtual_object(VirtualObject {
         shape: HeapRef::new(2),
         words: 2,
+        field_offsets: vec![32],
         fields: vec![FsValue::Value(kept_in_vobj)],
+        existing: None,
     });
     let outer_alloc = b.create_virtual_object(VirtualObject {
         shape: HeapRef::new(3),
         words: 2,
+        field_offsets: vec![32],
         fields: vec![FsValue::Materialize(inner_alloc)],
+        existing: None,
     });
     let outer_fs = b.create_frame_state(FrameState {
         registers: vec![FsValue::Value(kept_in_outer)],

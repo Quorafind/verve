@@ -91,6 +91,9 @@ pub(crate) const fn is_trimmable_whitespace_latin1(c: u8) -> bool {
     )
 }
 
+/// Byte offset of [`JsString`]'s embedded `len: usize` field from the raw string pointer.
+pub const JS_STRING_LEN_OFFSET: usize = core::mem::offset_of!(JsStringVTable, len);
+
 /// The length, in code units, from which [`JsString::concat_lazy`] builds a rope instead of
 /// copying: below it the copy costs about what the rope node's allocation does.
 pub const ROPE_MIN_LEN: usize = 256;
@@ -639,9 +642,29 @@ impl JsString {
     #[inline]
     #[must_use]
     pub unsafe fn slice_unchecked(data: &JsString, start: usize, end: usize) -> Self {
+        let len = end - start;
+        if len == 0 {
+            return StaticJsStrings::EMPTY_STRING;
+        }
         // Safety: invariant stated by this whole function.
         // A flattened rope is sliced through its flat string, so the slice does not keep the node.
         let data = RopeString::flat_of(data).unwrap_or(data);
+        if len == 1 {
+            match data.as_str().variant() {
+                JsStrVariant::Latin1(bytes) => {
+                    // SAFETY: `start < end <= data.len()`.
+                    let b = unsafe { *bytes.get_unchecked(start) };
+                    return StaticJsStrings::latin1_char(b);
+                }
+                JsStrVariant::Utf16(units) => {
+                    // SAFETY: `start < end <= data.len()`.
+                    let u = unsafe { *units.get_unchecked(start) };
+                    if let Ok(b) = u8::try_from(u) {
+                        return StaticJsStrings::latin1_char(b);
+                    }
+                }
+            }
+        }
         // SAFETY: Same invariant as above.
         let slice = Box::new(unsafe { SliceString::new(data, start, end) });
 

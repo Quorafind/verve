@@ -696,3 +696,1573 @@ fn t1_div_mod_and_closure_self_rec_and_holey_array_compile_to_t2() {
         crate::vm::feedback::FeedbackVector::flags(lfb)
     );
 }
+
+#[test]
+fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
+    let script = r#"
+        // 1. Holey dense array shift with strings, holes, and length decrement.
+        const a = new Array(8);
+        a[0] = "alpha";
+        a[2] = "gamma";
+        a[5] = { x: 42 };
+        const s0 = a.shift();
+        const s1 = a.shift();
+        const s2 = a.shift();
+
+        // 2. Custom prototype setter must NOT be bypassed by holey shift.
+        const proto = Object.create(Array.prototype);
+        let protoReads = 0;
+        Object.defineProperty(proto, 0, {
+            get() { protoReads++; return "fromProto"; },
+            configurable: true,
+        });
+        const custom = new Array(3);
+        Object.setPrototypeOf(custom, proto);
+        custom[2] = "tail";
+        const sc = custom.shift();
+
+        // 3. RegExp match array template preserves exact properties and descriptors.
+        const re = /(foo)(\d+)/;
+        const m = re.exec("xxfoo99yy");
+        const desc = Object.getOwnPropertyDescriptor(m, "index");
+        const keys = Object.keys(m).join(",");
+
+        // 4. Loop calling Array.prototype.push now compiles directly to OSR T2 (since O7),
+        //    while an unsupported loop (e.g. `delete`) caps OSR retries and sets `OSR_FAILED`.
+        var pushLoop = function () {
+            let out = [];
+            for (let i = 0; i < 4000; i++) {
+                out.push(i);
+                if (out.length > 200) out = [];
+            }
+            return out.length;
+        };
+        const pLen = pushLoop();
+        var osrCapLoop = function () {
+            const tmp = { k: 1 };
+            let s = 0;
+            for (let i = 0; i < 4000; i++) {
+                delete tmp.z;
+                s += i & 1;
+            }
+            return s;
+        };
+        const capSum = osrCapLoop();
+
+        [
+            s0, String(s1), s2, a.length, 0 in a, a[2].x,
+            sc, protoReads,
+            m[0], m[1], m[2], m.index, m.input, String(m.groups),
+            desc.writable, desc.enumerable, desc.configurable, keys,
+            pLen, capSum,
+        ].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o1 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o1 eval");
+    assert_eq!(got_def, expected);
+
+    let pf = def
+        .global_object()
+        .get(crate::JsString::from("pushLoop"), &mut def)
+        .expect("pushLoop");
+    let pobj = pf.as_object().expect("pushLoop obj");
+    let pfb = crate::object::cell::cell_function_feedback_cell(pobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("pushLoop fb");
+    let pdiag = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
+        .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(pfb)));
+    let psfi = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
+        .and_then(|(cb, _, _)| cb.sfi.get());
+    let (p_deopts, p_attempts) = psfi.map_or((0, 0), |s| {
+        let r = crate::vm::sfi::SharedFunctionInfo::from_cell(s);
+        (r.deopt_count.get(), r.opt_attempts.get())
+    });
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(pfb).is_some(),
+        "pushLoop should compile directly to OSR T2 (ticks={}, flags={:#x}, deopts={p_deopts}, attempts={p_attempts}, diag={pdiag:?})",
+        crate::vm::feedback::FeedbackVector::profiler_ticks(pfb),
+        crate::vm::feedback::FeedbackVector::flags(pfb),
+    );
+
+    let cf = def
+        .global_object()
+        .get(crate::JsString::from("osrCapLoop"), &mut def)
+        .expect("osrCapLoop");
+    let cobj = cf.as_object().expect("osrCapLoop obj");
+    let cfb = crate::object::cell::cell_function_feedback_cell(cobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("osrCapLoop fb");
+    assert_ne!(
+        crate::vm::feedback::FeedbackVector::flags(cfb) & boa_jit_abi::feedback_flags::OSR_FAILED,
+        0,
+        "osrCapLoop must cap OSR retries and set OSR_FAILED instead of spinning"
+    );
+
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o1 eval");
+    assert_eq!(got_gc, expected);
+}
+
+#[test]
+fn o2_poly_ic_generic_call_cold_deopt_closure_inline_and_moving_gc() {
+    let script = r#"
+        (function () {
+            // 1. Closure-captured constant + monomorphic small method inlining (CJS wrapper shape).
+            const FLAG_HELD = 4;
+            const FLAG_SUSP = 2;
+
+            class TaskA {
+                constructor(v) { this.x = v; }
+                step(n) { this.x = (this.x + n) | 0; return this.x; }
+            }
+            class TaskB {
+                constructor(v) { this.pad = 1; this.x = v; }
+                step(n) { this.x = (this.x + n * 2) | 0; return this.x; }
+            }
+            class TaskC {
+                constructor(v) { this.p1 = 1; this.p2 = 2; this.x = v; }
+                step(n) { this.x = (this.x + n * 3) | 0; return this.x; }
+            }
+            class TaskD {
+                constructor(v) { this.p1 = 1; this.p2 = 2; this.p3 = 3; this.x = v; }
+                step(n) { this.x = (this.x + n * 4) | 0; return this.x; }
+            }
+            class TaskE {
+                constructor(v) { this.p1 = 1; this.p2 = 2; this.p3 = 3; this.p4 = 4; this.x = v; }
+                step(n) { this.x = (this.x + n * 5) | 0; return this.x; }
+            }
+
+            class Node {
+                constructor(state, link, task) {
+                    this.state = state;
+                    this.link = link;
+                    this.task = task;
+                }
+                isHeldOrSuspended() {
+                    return (this.state & FLAG_HELD) !== 0 || this.state === FLAG_SUSP;
+                }
+                markHeld() {
+                    this.state |= FLAG_HELD;
+                }
+            }
+
+            // 2. Polymorphic 4-shape property load/store + polymorphic method dispatch + null/object compares.
+            function runPoly(list, stepVal) {
+                let sum = 0;
+                let cur = list;
+                while (cur !== null) {
+                    if (cur && !cur.isHeldOrSuspended()) {
+                        const r = cur.task.step(stepVal);
+                        cur.task.x = (cur.task.x + 1) | 0;
+                        sum = (sum + r + cur.task.x) | 0;
+                    }
+                    cur = cur.link;
+                }
+                return sum;
+            }
+
+            const n4 = new Node(0, null, new TaskD(4));
+            const n3 = new Node(0, n4, new TaskC(3));
+            const n2 = new Node(0, n3, new TaskB(2));
+            const n1 = new Node(0, n2, new TaskA(1));
+
+            let polyAcc = 0;
+            for (let i = 0; i < 60; i++) {
+                polyAcc = (polyAcc + runPoly(n1, 1)) | 0;
+            }
+            // Trigger 5th shape deopt fallback cleanly.
+            const n5 = new Node(0, n1, new TaskE(5));
+            const polyWith5th = runPoly(n5, 1);
+
+            // 3. Cold branch soft-deopt: warm function compiles to T2 despite unreached cold branch,
+            // then executes the cold branch later without losing precision.
+            function withColdBranch(obj, cold) {
+                if (cold) {
+                    return obj.rareField + 100;
+                }
+                return obj.hotField + 1;
+            }
+            const oHot = { hotField: 7, rareField: 9 };
+            let coldAcc = 0;
+            for (let i = 0; i < 50; i++) {
+                coldAcc += withColdBranch(oHot, false);
+            }
+            const coldHit = withColdBranch(oHot, true);
+
+            // 4. Generic CallJs: exception propagation, RC string return, and non-pure mid-call deopt.
+            let sideCalls = 0;
+            function mutateAndMaybeDeopt(box, x) {
+                sideCalls++;
+                box.count = (box.count + 1) | 0;
+                return (box.count + x) | 0;
+            }
+            function callerWithSideEffects(box, fn, x) {
+                const a = fn(box, x);
+                const b = fn(box, x);
+                return (a + b) | 0;
+            }
+            const box = { count: 0 };
+            let sideAcc = 0;
+            for (let i = 0; i < 40; i++) {
+                sideAcc = (sideAcc + callerWithSideEffects(box, mutateAndMaybeDeopt, 2)) | 0;
+            }
+            // Pass a non-int32 to trigger deopt AFTER `box.count` was already mutated once.
+            const afterDeopt = callerWithSideEffects(box, mutateAndMaybeDeopt, 1.5);
+
+            // Exception thrown inside callee propagates through T2 caller cleanly.
+            function maybeThrow(flag) {
+                if (flag) throw new Error("boom-o2");
+                return 11;
+            }
+            function callMaybeThrow(flag) {
+                return maybeThrow(flag) + 1;
+            }
+            let throwAcc = 0;
+            for (let i = 0; i < 40; i++) {
+                throwAcc += callMaybeThrow(false);
+            }
+            let caught = "";
+            try {
+                callMaybeThrow(true);
+            } catch (e) {
+                caught = e.message;
+            }
+
+            // External RC String return + GC pressure across T2 CallJs safepoint.
+            function allocGarbageAndStr(n) {
+                const tmp = { a: n, b: [n, n + 1, n + 2] };
+                return "s" + tmp.a + "_" + tmp.b[2];
+            }
+            function keepAliveAcrossCall(holder, n) {
+                const s = allocGarbageAndStr(n);
+                return holder.tag + ":" + s;
+            }
+            const holder = { tag: "H" };
+            let lastStr = "";
+            for (let i = 0; i < 80; i++) {
+                lastStr = keepAliveAcrossCall(holder, i);
+            }
+
+            // 5. ToBool & strict/abstract equality edge cases (NaN, -0, null, undefined, objects).
+            function eqChecks(a, b) {
+                const t1 = a ? 1 : 0;
+                const t2 = a === null ? 2 : 0;
+                const t3 = a == null ? 4 : 0;
+                const t4 = a === b ? 8 : 0;
+                return t1 | t2 | t3 | t4;
+            }
+            let eqSum = 0;
+            const eqObj = { k: 1 };
+            const inputs = [
+                [null, null], [null, undefined], [undefined, undefined],
+                [0, 0], [-0, 0], [NaN, NaN], [1, 1], [true, true],
+                [false, true], [eqObj, eqObj], [eqObj, null],
+            ];
+            for (let r = 0; r < 10; r++) {
+                for (let i = 0; i < inputs.length; i++) {
+                    eqSum = (eqSum * 31 + eqChecks(inputs[i][0], inputs[i][1])) | 0;
+                }
+            }
+
+            // 6. Export `runPoly` & `withColdBranch` so Rust can assert T2 compilation succeeded.
+            globalThis.__o2_runPoly = runPoly;
+            globalThis.__o2_withColdBranch = withColdBranch;
+
+            return [
+                polyAcc, polyWith5th,
+                coldAcc, coldHit,
+                sideAcc, sideCalls, box.count, afterDeopt,
+                throwAcc, caught,
+                lastStr,
+                eqSum,
+            ].join("|");
+        })()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o2 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o2 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify `runPoly` (polymorphic 4-shape IC + closure-inlined method + CallJs) compiled to T2.
+    for name in ["__o2_runPoly", "__o2_withColdBranch"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        assert_eq!(
+            crate::vm::feedback::FeedbackVector::flags(fb) & boa_jit_abi::feedback_flags::T2_FAILED,
+            0,
+            "{name} must not fail T2 compilation"
+        );
+    }
+
+    // T2Eager mode.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager o2 eval");
+    assert_eq!(got_eager, expected);
+
+    // Moving GC + Heap Verify + GC Zeal stress across active T2 safepoints!
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    gc_ctx.heap_mut().set_zeal(Some(50));
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o2 eval");
+    assert_eq!(got_gc, expected);
+
+    // DeoptStress::First mode.
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o2 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o3_nursery_alloc_sra_ctor_inline_and_deopt_materialization() {
+    let script = r#"
+        (function () {
+            // 1. Class constructor + pure constructor-method inlining + SRA (`raytrace` / `oo` pattern).
+            class Vec3 {
+                constructor(x, y, z) {
+                    this.x = x;
+                    this.y = y;
+                    this.z = z;
+                }
+                sub(o) {
+                    return new Vec3(this.x - o.x, this.y - o.y, this.z - o.z);
+                }
+                scale(s) {
+                    return new Vec3(this.x * s, this.y * s, this.z * s);
+                }
+                dot(o) {
+                    return this.x * o.x + this.y * o.y + this.z * o.z;
+                }
+            }
+            function sraDot(a, b) {
+                const d = a.sub(b);
+                const s = d.scale(2.0);
+                return s.dot(d);
+            }
+            const va = new Vec3(3.5, -1.25, 4.0);
+            const vb = new Vec3(1.0, 0.75, -2.0);
+            let sraSum = 0.0;
+            for (let i = 0; i < 1100; i++) {
+                sraSum += sraDot(va, vb);
+            }
+
+            class A {
+                constructor(x) { this.x = x; }
+                get() { return this.x; }
+                add(o) { return new A(this.x + o.get()); }
+            }
+            class B extends A {
+                get() { return this.x + 1; }
+            }
+            let curA = new A(0);
+            const stepB = new B(1);
+            for (let i = 0; i < 500; i++) {
+                curA = curA.add(stepB);
+            }
+
+            // 2. Escaping nursery bump allocations crossing multiple 32KB Immix blocks + GC.
+            class Node {
+                constructor(k, next) {
+                    this.key = k;
+                    this.next = next;
+                }
+            }
+            function buildChain(n) {
+                let head = null;
+                for (let i = 0; i < n; i++) {
+                    head = new Node(i, head);
+                }
+                let sum = 0;
+                let p = head;
+                while (p !== null) {
+                    sum = (sum + p.key) | 0;
+                    p = p.next;
+                }
+                return sum;
+            }
+            let chainTotal = 0;
+            for (let r = 0; r < 40; r++) {
+                chainTotal = (chainTotal + buildChain(150)) | 0;
+            }
+
+            // 3. VirtualObject exact deoptimization materialization (shared reference + shape + proto).
+            class Pt {
+                constructor(x, y) {
+                    this.x = x;
+                    this.y = y;
+                }
+            }
+            function matOnDeopt(x, y, flag) {
+                const p = new Pt(x, y);
+                const q = p;
+                const s = p.x + p.y;
+                if (flag === 1) {
+                    // Cold block truncates to Deopt(Unreached) with virtual `p` & `q` live!
+                    return [p.x, p.y, p === q, p instanceof Pt, Object.keys(p).join(",")].join(":");
+                }
+                return s;
+            }
+            let matWarm = 0;
+            for (let i = 0; i < 1100; i++) {
+                matWarm += matOnDeopt(i, i + 1, 0);
+            }
+            const matCold = matOnDeopt(17, 25, 1);
+
+            // 4. Object literal allocation (SRA + escaping + RC string fallback).
+            function makeLit(a, b, escapeFlag) {
+                const o = { a: a, nested: { v: b } };
+                const e = {};
+                if (escapeFlag) {
+                    return o.a + o.nested.v + Object.keys(e).length;
+                }
+                return o.a * 3 + o.nested.v;
+            }
+            let litAcc = 0;
+            for (let i = 0; i < 1100; i++) {
+                litAcc += makeLit(i, i + 2, false);
+            }
+            const litEsc = makeLit(10, 5, true);
+            const litStr = makeLit("hi", 7, false);
+
+            // 5. Constructor `.prototype` replacement invalidates/deopts inlined ctor.
+            function Foo(v) { this.v = v; }
+            Foo.prototype.tag = "old";
+            function makeFoo(v) { return new Foo(v); }
+            let fooSum = 0;
+            for (let i = 0; i < 1100; i++) {
+                const f = makeFoo(i);
+                fooSum += f.v + (f.tag === "old" ? 1 : 0);
+            }
+            Foo.prototype = { tag: "new" };
+            const fooAfter = makeFoo(99);
+
+            // 6. Prototype chain setter added after warmup invalidates/deopts inlined ctor.
+            class Bar {
+                constructor(x) { this.x = x; }
+            }
+            function makeBar(x) { return new Bar(x); }
+            let barAcc = 0;
+            for (let i = 0; i < 1100; i++) {
+                barAcc += makeBar(i).x;
+            }
+            let setterHit = 0;
+            Object.defineProperty(Bar.prototype, "x", {
+                set(v) { setterHit += v; },
+                configurable: true,
+            });
+            const barAfter = makeBar(42);
+
+            globalThis.__o3_sraDot = sraDot;
+            globalThis.__o3_buildChain = buildChain;
+            globalThis.__o3_makeLit = makeLit;
+
+            return [
+                Math.round(sraSum * 100),
+                curA.x,
+                chainTotal,
+                matWarm,
+                matCold,
+                litAcc,
+                litEsc,
+                litStr,
+                fooSum,
+                fooAfter.v,
+                fooAfter.tag,
+                barAcc,
+                setterHit,
+                Object.prototype.hasOwnProperty.call(barAfter, "x"),
+            ].join("|");
+        })()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o3 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o3 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify `sraDot`, `buildChain`, and `makeLit` compiled to T2 without bailing out.
+    for name in ["__o3_sraDot", "__o3_buildChain"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} should have live T2 OptCode (inv={}, flags={:#x}, diag={diag:?})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+            crate::vm::feedback::FeedbackVector::flags(fb)
+        );
+    }
+
+    // Verify SRA truly eliminates heap allocation in a pure temporary Vec3 loop!
+    let sra_bench_script = r#"
+        (function () {
+            class V3 {
+                constructor(x, y, z) { this.x = x; this.y = y; this.z = z; }
+                sub(o) { return new V3(this.x - o.x, this.y - o.y, this.z - o.z); }
+                dot(o) { return this.x * o.x + this.y * o.y + this.z * o.z; }
+            }
+            const a = new V3(3.0, 4.0, 5.0);
+            const b = new V3(1.0, 2.0, 3.0);
+            function hotSra(n) {
+                let s = 0.0;
+                for (let i = 0; i < n; i++) {
+                    const d = a.sub(b);
+                    s += d.dot(d);
+                }
+                return s;
+            }
+            for (let i = 0; i < 1100; i++) hotSra(20);
+            globalThis.__o3_hotSra = hotSra;
+            return hotSra(10);
+        })()
+    "#;
+    drop(
+        def.eval(Source::from_bytes(sra_bench_script))
+            .expect("sra warmup"),
+    );
+    let hf = def
+        .global_object()
+        .get(crate::JsString::from("__o3_hotSra"), &mut def)
+        .expect("hotSra");
+    let hobj = hf.as_object().expect("hotSra obj");
+    let hfb = crate::object::cell::cell_function_feedback_cell(hobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("hotSra fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::optimized_code(hfb).is_some(),
+        "__o3_hotSra must have live T2 OptCode (inv={}, flags={:#x})",
+        crate::vm::feedback::FeedbackVector::invocation_count(hfb),
+        crate::vm::feedback::FeedbackVector::flags(hfb)
+    );
+    let alloc_before = def.heap().stats().allocated_bytes;
+    let sra_res = def
+        .eval(Source::from_bytes("__o3_hotSra(10000)"))
+        .expect("sra run");
+    let alloc_after = def.heap().stats().allocated_bytes;
+    assert_eq!(sra_res.as_number(), Some(120_000.0));
+    // 10,000 iterations of `new V3` would allocate 560,000 bytes without SRA; allow tiny eval overhead only.
+    assert!(
+        alloc_after - alloc_before < 4_096,
+        "expected SRA zero-alloc in hotSra(10000), allocated {} bytes",
+        alloc_after - alloc_before
+    );
+
+    // T2Eager mode.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager o3 eval");
+    assert_eq!(got_eager, expected);
+
+    // Moving GC + Heap Verify + GC Zeal stress across inline nursery allocations & safepoints!
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    gc_ctx.heap_mut().set_zeal(Some(40));
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o3 eval");
+    assert_eq!(got_gc, expected);
+
+    // DeoptStress::First mode.
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o3 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
+    let script = r#"
+        (function () {
+            // 1. Nested Float64Array loop (LICM preheader FS synthesis + LoadTypedLength + forwarding).
+            function typedLoop(f) {
+                let s = 0.0;
+                for (let r = 0; r < 4; r++) {
+                    for (let i = 0; i < f.length; i++) {
+                        f[i] = f[i] * 1.0001 + 1.0;
+                        s += f[i];
+                    }
+                }
+                return s;
+            }
+            const f = new Float64Array(64);
+            for (let i = 0; i < f.length; i++) f[i] = i * 0.5;
+            let typedSum = 0.0;
+            for (let k = 0; k < 1100; k++) {
+                f[0] = k * 0.25;
+                typedSum = typedLoop(f);
+            }
+
+            // 2. Narrow Uint8Array truncation must NOT be mis-forwarded.
+            function uint8Roundtrip(u, x) {
+                let acc = 0;
+                for (let i = 0; i < u.length; i++) {
+                    u[i] = x + i;
+                    acc += u[i];
+                }
+                return acc;
+            }
+            const u = new Uint8Array(16);
+            let u8Sum = 0;
+            for (let k = 0; k < 1100; k++) u8Sum = uint8Roundtrip(u, 250);
+
+            // 3. String.length + RegExp.prototype.exec sticky tokenizer (OSR + T2 direct exec).
+            const RE = /\/\/[^\n]*|\s+|[A-Za-z_$][\w$]*|\d+|'(?:[^'\\]|\\.)*'|[+\-*/=();,{}]/y;
+            function tokenizeLoop(text) {
+                let count = 0;
+                let pos = 0;
+                let singleCharHits = 0;
+                while (pos < text.length) {
+                    RE.lastIndex = pos;
+                    const m = RE.exec(text);
+                    if (m === null) {
+                        pos++;
+                        continue;
+                    }
+                    if (m[0].length === 1) singleCharHits++;
+                    pos = RE.lastIndex;
+                    count++;
+                }
+                return count * 10000 + singleCharHits;
+            }
+            let src = "";
+            for (let i = 0; i < 60; i++) {
+                src += "function f" + i + "(a, b) { return a + b + " + i + "; } // c" + i + "\n";
+            }
+            let tokRes = 0;
+            for (let r = 0; r < 15; r++) tokRes = tokenizeLoop(src);
+
+            // 4. Side-effectful ToLength(lastIndex) edge case on RegExp.exec.
+            const weird = /ab/g;
+            let gets = 0;
+            weird.lastIndex = { valueOf() { gets++; return 1; } };
+            const weirdHit = weird.exec("zabz");
+
+            // 5. Sequential multi-loop OSR across repeated calls (like bench.js `typed`):
+            // both the init loop and the nested compute loop must stay resident in the OSR chain.
+            function seqOsrTyped() {
+                const a = new Float64Array(2000);
+                for (let i = 0; i < a.length; i++) a[i] = i * 0.5;
+                let acc = 0;
+                for (let r = 0; r < 3; r++) {
+                    for (let i = 0; i < a.length; i++) {
+                        a[i] = a[i] * 1.0001 + 1;
+                        acc += a[i];
+                    }
+                }
+                return Math.round(acc);
+            }
+            const seqRes1 = seqOsrTyped();
+            const seqRes2 = seqOsrTyped();
+
+            globalThis.__o4_typedLoop = typedLoop;
+            globalThis.__o4_tokenizeLoop = tokenizeLoop;
+            globalThis.__o4_seqOsrTyped = seqOsrTyped;
+
+            return [
+                Math.round(typedSum * 100),
+                u8Sum,
+                tokRes,
+                weirdHit ? weirdHit[0] + "@" + weirdHit.index : "null",
+                gets,
+                seqRes1,
+                seqRes2,
+            ].join("|");
+        })()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o4 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o4 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify `typedLoop`, `tokenizeLoop`, and sequential-loop `seqOsrTyped` compiled to T2/OSR.
+    for name in ["__o4_typedLoop", "__o4_tokenizeLoop", "__o4_seqOsrTyped"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let has_t2 = crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some()
+            || crate::vm::feedback::FeedbackVector::osr_code(fb).is_some();
+        let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+        assert!(
+            has_t2,
+            "{name} must compile to T2/OSR (inv={}, ticks={}, flags={:#x}, diag={diag:?})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+            crate::vm::feedback::FeedbackVector::profiler_ticks(fb),
+            crate::vm::feedback::FeedbackVector::flags(fb),
+        );
+    }
+
+    // T2Eager mode.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager o4 eval");
+    assert_eq!(got_eager, expected);
+
+    // Moving GC + Heap Verify + GC Zeal stress.
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    gc_ctx.heap_mut().set_zeal(Some(50));
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o4 eval");
+    assert_eq!(got_gc, expected);
+
+    // DeoptStress::First mode.
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o4 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o4_navierstokes_multi_loop_osr_and_float_bitop_t2() {
+    let script = r#"
+        (function () {
+            class FluidSolver {
+                constructor(n) {
+                    this.n = n; this.row = n + 2; const size = this.row * this.row;
+                    this.size = size; this.dt = 0.1; this.iterations = 4;
+                    this.u = new Float64Array(size); this.v = new Float64Array(size);
+                    this.uPrev = new Float64Array(size); this.vPrev = new Float64Array(size);
+                    this.dens = new Float64Array(size); this.densPrev = new Float64Array(size);
+                    for (let i = 0; i < size; i++) {
+                        this.u[i] = (i % 7) * 0.1;
+                        this.v[i] = (i % 5) * 0.1;
+                        this.densPrev[i] = (i % 11) * 0.05;
+                    }
+                }
+                setBnd(b, x) {
+                    const n = this.n, row = this.row;
+                    for (let i = 1; i <= n; i++) {
+                        x[i] = b === 2 ? -x[i + row] : x[i + row];
+                        x[i + (n + 1) * row] = b === 2 ? -x[i + n * row] : x[i + n * row];
+                        x[i * row] = b === 1 ? -x[1 + i * row] : x[1 + i * row];
+                        x[n + 1 + i * row] = b === 1 ? -x[n + i * row] : x[n + i * row];
+                    }
+                    x[0] = 0.5 * (x[1] + x[row]);
+                    x[(n + 1) * row] = 0.5 * (x[1 + (n + 1) * row] + x[n * row]);
+                    x[n + 1] = 0.5 * (x[n] + x[n + 1 + row]);
+                    x[n + 1 + (n + 1) * row] = 0.5 * (x[n + (n + 1) * row] + x[n + 1 + n * row]);
+                }
+                linSolve(b, x, x0, a, c) {
+                    const n = this.n, row = this.row, invC = 1.0 / c, iters = this.iterations;
+                    for (let k = 0; k < iters; k++) {
+                        for (let j = 1; j <= n; j++) {
+                            let idx = j * row + 1;
+                            for (let i = 1; i <= n; i++) {
+                                x[idx] = (x0[idx] + a * (x[idx - 1] + x[idx + 1] + x[idx - row] + x[idx + row])) * invC;
+                                idx++;
+                            }
+                        }
+                        this.setBnd(b, x);
+                    }
+                }
+                advect(b, d, d0, u, v, dt) {
+                    const n = this.n, row = this.row, dt0 = dt * n, limit = n + 0.5;
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            let x = i - dt0 * u[idx], y = j - dt0 * v[idx];
+                            if (x < 0.5) x = 0.5; else if (x > limit) x = limit;
+                            if (y < 0.5) y = 0.5; else if (y > limit) y = limit;
+                            const i0 = x | 0, i1 = i0 + 1, j0 = y | 0, j1 = j0 + 1;
+                            const s1 = x - i0, s0 = 1.0 - s1, t1 = y - j0, t0 = 1.0 - t1;
+                            const base0 = j0 * row, base1 = j1 * row;
+                            d[idx] = s0 * (t0 * d0[base0 + i0] + t1 * d0[base1 + i0]) + s1 * (t0 * d0[base0 + i1] + t1 * d0[base1 + i1]);
+                            idx++;
+                        }
+                    }
+                    this.setBnd(b, d);
+                }
+                project(u, v, p, div) {
+                    const n = this.n, row = this.row, h = -0.5 / n;
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            div[idx] = h * (u[idx + 1] - u[idx - 1] + v[idx + row] - v[idx - row]);
+                            p[idx] = 0.0;
+                            idx++;
+                        }
+                    }
+                    this.setBnd(0, div); this.setBnd(0, p);
+                    this.linSolve(0, p, div, 1.0, 4.0);
+                    const halfN = 0.5 * n;
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            u[idx] -= halfN * (p[idx + 1] - p[idx - 1]);
+                            v[idx] -= halfN * (p[idx + row] - p[idx - row]);
+                            idx++;
+                        }
+                    }
+                    this.setBnd(1, u); this.setBnd(2, v);
+                }
+            }
+            const s = new FluidSolver(12);
+            for (let k = 0; k < 25; k++) {
+                s.linSolve(1, s.u, s.uPrev, 0.02, 1.08);
+                s.project(s.u, s.v, s.uPrev, s.vPrev);
+                s.advect(0, s.dens, s.densPrev, s.u, s.v, 0.1);
+            }
+            // Edge cases for float bitwise ToInt32: huge float, NaN, negative fractional.
+            function floatOrZero(v) { return v | 0; }
+            let edgeAcc = 0;
+            for (let i = 0; i < 60; i++) edgeAcc += floatOrZero(i * 1.75 - 10.25);
+            const hugeBit = floatOrZero(1e20) + floatOrZero(NaN) + floatOrZero(3e9);
+
+            globalThis.__ns_linSolve = FluidSolver.prototype.linSolve;
+            globalThis.__ns_project = FluidSolver.prototype.project;
+            globalThis.__ns_advect = FluidSolver.prototype.advect;
+            globalThis.__ns_setBnd = FluidSolver.prototype.setBnd;
+
+            let sum = 0;
+            for (let i = 0; i < s.size; i++) sum += s.u[i] + s.v[i] + s.dens[i];
+            return Math.round(sum * 1e6) + "|" + edgeAcc + "|" + hugeBit;
+        })()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 ns eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def ns eval");
+    assert_eq!(got_def, expected);
+
+    for name in [
+        "__ns_linSolve",
+        "__ns_project",
+        "__ns_advect",
+        "__ns_setBnd",
+    ] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must have live T2 OptCode (inv={}, ticks={}, flags={:#x})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+            crate::vm::feedback::FeedbackVector::profiler_ticks(fb),
+            crate::vm::feedback::FeedbackVector::flags(fb),
+        );
+    }
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager ns eval");
+    assert_eq!(got_eager, expected);
+}
+
+#[test]
+fn o5_global_decl_const_folding_invalidation_and_reduce_overflow_recovery() {
+    let script = r#"
+        const C_ADD = 7;
+        let gMutable = 10;
+        class Boxed {
+            constructor(v) { this.v = v; }
+            get() { return this.v; }
+        }
+        function bumpGlobal() { gMutable = 100; }
+        function compute(n, trigger) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc += C_ADD + gMutable;
+                if (trigger && i === 5) bumpGlobal();
+            }
+            const b = new Boxed(acc);
+            return b.get();
+        }
+        let warm = 0;
+        for (let k = 0; k < 40; k++) warm += compute(8, false);
+        const midDeopt = compute(10, true);
+        const afterDeopt = compute(4, false);
+
+        // Closure-style map/filter/reduce crossing i32::MAX overflow in reduce.
+        const values = new Array(80000);
+        for (let i = 0; i < values.length; i++) values[i] = i;
+        const scale = 3;
+        const reduced = values
+            .map((v) => v * scale + 1)
+            .filter((v) => (v & 3) === 0)
+            .reduce((sum, v) => sum + v, 0);
+
+        // Sort numeric array crossing warmup into direct raw T2 batch.
+        const arr = new Array(200);
+        let x = 12345;
+        for (let i = 0; i < arr.length; i++) {
+            x = (x * 1103515245 + 12345) & 0x7fffffff;
+            arr[i] = x;
+        }
+        arr.sort((p, q) => p - q);
+
+        // Lazy finalizer stress: mix scalar-only objects and string-bearing objects/arrays.
+        const mix = [];
+        for (let i = 0; i < 400; i++) {
+            const o = { a: i, b: i * 2 };
+            if ((i & 3) === 0) o.a = 'str_' + i;
+            mix.push(o);
+        }
+
+        warm + "|" + midDeopt + "|" + afterDeopt + "|" + reduced + "|" + arr[0] + "|" + arr[199] + "|" + mix[100].a;
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o5 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o5 eval");
+    assert_eq!(got_def, expected);
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o5 eval");
+    assert_eq!(got_eager, expected);
+}
+
+#[test]
+fn o6_multiframe_inline_deopt_poly_devirt_branching_ctor_and_construct_generic() {
+    let script = r#"
+        // 1. Multi-frame inlining with mid-callee heap writes, VirtualObject, and exact mid-call deopt.
+        class Vec2 {
+            constructor(x, y, flag) {
+                this.x = x;
+                this.y = y;
+                this.tag = flag ? 1 : 2;
+            }
+        }
+        class Counter {
+            constructor() {
+                this.a = 0;
+                this.b = 0;
+                this.c = 0;
+            }
+            leaf(v, bonus, triggerThrow) {
+                this.b = (this.b + 1) | 0;
+                if (triggerThrow) {
+                    throw new Error("o6-boom");
+                }
+                // Deopts on Int32 overflow / Float64 bonus AFTER `this.a` and `this.b` were mutated!
+                const r = v.x + v.y + v.tag + bonus;
+                this.c = (this.c + 1) | 0;
+                return r;
+            }
+            mid(v, bonus, triggerThrow) {
+                this.a = (this.a + 1) | 0;
+                const inner = this.leaf(v, bonus, triggerThrow);
+                return inner + this.b;
+            }
+        }
+        function driveNested(ctr, x, y, bonus, triggerThrow) {
+            const p = new Vec2(x, y, (x & 1) === 0);
+            const r = ctr.mid(p, bonus, triggerThrow);
+            return r + p.x + p.tag;
+        }
+        // Wrapper forcing `driveNested` to also be called via T2-to-T2 `try_direct_t2_call`
+        // so `resume_deopted_direct_t2` multi-frame materialization is exercised too.
+        function directCaller(fn, ctr, x, y, bonus) {
+            return fn(ctr, x, y, bonus, false);
+        }
+
+        const ctr = new Counter();
+        let warmSum = 0;
+        for (let i = 0; i < 60; i++) {
+            warmSum += driveNested(ctr, i, i + 1, 3, false);
+        }
+        // Trigger mid-leaf deopt (Float64 bonus) inside top-level T2 frame.
+        const deoptTop = driveNested(ctr, 10, 20, 1.5, false);
+        const snap1 = ctr.a + "," + ctr.b + "," + ctr.c;
+
+        // Re-warm and trigger mid-leaf deopt inside direct T2-to-T2 call.
+        for (let i = 0; i < 60; i++) {
+            warmSum += directCaller(driveNested, ctr, i, 2, 1);
+        }
+        const deoptDirect = directCaller(driveNested, ctr, 7, 8, 2.25);
+        const snap2 = ctr.a + "," + ctr.b + "," + ctr.c;
+
+        // Exception thrown inside deeply inlined cold block must unwind cleanly.
+        let caughtMsg = "";
+        try {
+            driveNested(ctr, 1, 2, 3, true);
+        } catch (e) {
+            caughtMsg = e.message;
+        }
+        const snap3 = ctr.a + "," + ctr.b + "," + ctr.c;
+
+        // 2. 4-shape polymorphic devirtualization + shared base method + 5th shape fallback + Math.trunc.
+        class BaseOp {
+            constructor(v) { this.v = v; }
+            scale() { return Math.trunc(this.v / 2); }
+        }
+        class OpA extends BaseOp {
+            constructor(v) { super(v); this.k = 1; }
+            apply(x) { this.v = (this.v + x + this.k) | 0; return this.v; }
+        }
+        class OpB extends BaseOp {
+            constructor(v) { super(v); this.p1 = 0; this.k = 2; }
+            apply(x) { this.v = (this.v + x * 2 + this.k) | 0; return this.v; }
+        }
+        class OpC extends BaseOp {
+            constructor(v) { super(v); this.p1 = 0; this.p2 = 0; this.k = 3; }
+            apply(x) { this.v = (this.v + x * 3 + this.k) | 0; return this.v; }
+        }
+        class OpD extends BaseOp {
+            constructor(v) { super(v); this.p1 = 0; this.p2 = 0; this.p3 = 0; this.k = 4; }
+            apply(x) { this.v = (this.v + x * 4 + this.k) | 0; return this.v; }
+        }
+        class OpE extends BaseOp {
+            constructor(v) { super(v); this.p1 = 0; this.p2 = 0; this.p3 = 0; this.p4 = 0; this.k = 5; }
+            apply(x) { this.v = (this.v + x * 5 + this.k) | 0; return this.v; }
+        }
+
+        // Non-inlineable derived constructor (`new OpA(v)`) falls back via `ConstructGeneric`
+        // without blocking T2 compilation of `makeAndRun`.
+        function runPolyOps(arr, step) {
+            let acc = 0;
+            for (let i = 0; i < arr.length; i++) {
+                const o = arr[i];
+                acc = (acc + o.apply(step) + o.scale()) | 0;
+            }
+            return acc;
+        }
+        function makeDerivedAndScale(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) {
+                const o = new OpA(i * 3 - 5);
+                s += o.scale();
+            }
+            return s;
+        }
+
+        const poly4 = [new OpA(1), new OpB(2), new OpC(3), new OpD(4)];
+        let polySum = 0;
+        for (let r = 0; r < 60; r++) {
+            polySum = (polySum + runPolyOps(poly4, 1)) | 0;
+        }
+        // Trigger 5th unseen shape on the devirtualized call site (zero-deopt fallback).
+        const poly5Sum = runPolyOps([new OpA(1), new OpE(9), new OpC(2)], 2);
+        let derivedSum = 0;
+        for (let r = 0; r < 40; r++) {
+            derivedSum += makeDerivedAndScale(6);
+        }
+
+        warmSum + "|" + deoptTop + "|" + snap1 + "|" + deoptDirect + "|" + snap2 + "|" + caughtMsg + "|" + snap3 + "|" + polySum + "|" + poly5Sum + "|" + derivedSum;
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o6 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o6 eval");
+    assert_eq!(got_def, expected);
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o6 eval");
+    assert_eq!(got_eager, expected);
+}
+
+#[test]
+fn o7_arrays_strings_rc_stores_push_pop_for_of_and_regex_bool_t2() {
+    let script = r#"
+        'use strict';
+
+        // 1. StoreNewArray, StoreArrayLiteral, PushValueToArray, Array.prototype.{push,pop},
+        //    StoreLiteral, String+Int32 Add, and RC object literal / fixed slot stores in T2.
+        function buildAndDrain(n) {
+            const stack = [];
+            const cow = [1, 2, 3, 4];
+            cow[0] = n;
+            const dyn = [n, n + 1, "lit_" + n];
+            let total = cow[0] + cow[3] + dyn.length;
+            for (let i = 0; i < n; i++) {
+                const item = { id: i, tag: "k" + i, rev: i + "_v", extra: "x" + "y" };
+                item.tag = "m" + i;
+                stack.push(item);
+            }
+            while (stack.length > 0) {
+                const popped = stack.pop();
+                total += popped.id + popped.tag.length + popped.rev.length + popped.extra.length;
+            }
+            const emptyPop = stack.pop();
+            return total + (emptyPop === undefined ? 1 : 0);
+        }
+
+        // 2. Holey `new Array(N)` write + growth + COW + widening + out-of-bounds + custom proto setter.
+        function fillHoley(n) {
+            const a = new Array(n);
+            for (let i = 0; i < n; i++) {
+                a[i] = i * 2 + 1;
+            }
+            let sum = 0;
+            for (let i = 0; i < a.length; i++) sum += a[i];
+            a[n] = "tail";
+            return sum + a.length + a[n].length;
+        }
+        function testCustomProtoSetter() {
+            let hits = 0;
+            const proto = { set 0(v) { hits += v; } };
+            const a = new Array(3);
+            Object.setPrototypeOf(a, proto);
+            function setAt0(arr, v) { arr[0] = v; }
+            const warm = [1, 2, 3];
+            for (let i = 0; i < 40; i++) setAt0(warm, i);
+            setAt0(a, 7);
+            return hits + ":" + warm[0];
+        }
+        function testReadonlyLengthPushPop() {
+            function doPush(a, v) { return a.push(v); }
+            function doPop(a) { return a.pop(); }
+            const w = [1, 2];
+            for (let i = 0; i < 40; i++) {
+                doPush(w, i);
+                doPop(w);
+            }
+            const ro = [10, 20];
+            Object.defineProperty(ro, "length", { writable: false });
+            let errPush = 0, errPop = 0;
+            try { doPush(ro, 30); } catch (e) { errPush = 1; }
+            try { doPop(ro); } catch (e) { errPop = 1; }
+            return errPush + ":" + errPop + ":" + ro.length;
+        }
+
+        // 3. Dead match-array elimination for `RegExp.prototype.exec` (`tokenize` pattern) vs live match.
+        const TOK_RE = /[A-Za-z]+|\d+|\s+|[^\w\s]/y;
+        function countTokens(text) {
+            let count = 0;
+            let pos = 0;
+            while (pos < text.length) {
+                TOK_RE.lastIndex = pos;
+                const m = TOK_RE.exec(text);
+                if (m === null) {
+                    pos++;
+                    continue;
+                }
+                pos = TOK_RE.lastIndex;
+                count++;
+            }
+            return count;
+        }
+        function firstToken(text) {
+            TOK_RE.lastIndex = 0;
+            const m = TOK_RE.exec(text);
+            return m === null ? "" : m[0];
+        }
+
+        // 4. OrderedMap / OrderedSet fast hasher + lazy lock + single-probe remove + iteration.
+        function exerciseMapSet() {
+            const m = new Map();
+            const s = new Set();
+            for (let i = 0; i < 120; i++) {
+                m.set("k" + i, i * 3);
+                s.add("k" + i);
+            }
+            for (let i = 0; i < 120; i += 2) {
+                m.delete("k" + i);
+                s.delete("k" + i);
+            }
+            let sum = 0;
+            let seen = 0;
+            for (const [k, v] of m) {
+                if (seen === 5) m.delete("k13");
+                if (s.has(k)) sum += v;
+                seen++;
+            }
+            const emptyMap = new Map();
+            emptyMap.set("a", 1);
+            emptyMap.clear();
+            return sum + ":" + m.size + ":" + s.size + ":" + emptyMap.size;
+        }
+
+        // 5. Allocation-free `for..of` on plain arrays (empty, dense, sparse, shrink, spread, custom return).
+        function exerciseForOf() {
+            let acc = 0;
+            const empty = [];
+            for (let r = 0; r < 50; r++) {
+                for (const x of empty) acc += x;
+            }
+            const dense = [10, 20, 30, 40];
+            for (const x of dense) acc += x;
+            const sparse = new Array(3);
+            sparse[1] = 5;
+            for (const x of sparse) acc += (x === undefined ? 1 : x);
+            const shrink = [1, 2, 3, 4];
+            for (const x of shrink) {
+                acc += x;
+                if (x === 2) shrink.length = 2;
+            }
+            const spread = [...dense];
+            acc += spread.length;
+            let retCalled = 0;
+            const proto = Object.getPrototypeOf([][Symbol.iterator]());
+            for (const x of [1, 2, 3]) {
+                if (x === 1) {
+                    proto.return = function() { retCalled++; return { done: true }; };
+                    break;
+                }
+            }
+            delete proto.return;
+            return acc + ":" + retCalled;
+        }
+
+        let r1 = 0;
+        for (let r = 0; r < 40; r++) r1 += buildAndDrain(45);
+        let r2 = 0;
+        for (let r = 0; r < 40; r++) r2 += fillHoley(80);
+        const r3 = testCustomProtoSetter();
+        const r4 = testReadonlyLengthPushPop();
+        const sample = "let x = 123 + foo(bar, 456); ".repeat(40);
+        let r5 = 0;
+        for (let r = 0; r < 40; r++) r5 += countTokens(sample);
+        const r5Live = firstToken("hello world");
+        const r6 = exerciseMapSet();
+        const r7 = exerciseForOf();
+
+        globalThis.__o7_buildAndDrain = buildAndDrain;
+        globalThis.__o7_fillHoley = fillHoley;
+        globalThis.__o7_countTokens = countTokens;
+
+        r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + r5Live + "|" + r6 + "|" + r7;
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o7 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o7 eval");
+    assert_eq!(got_def, expected);
+
+    for name in ["__o7_buildAndDrain", "__o7_fillHoley", "__o7_countTokens"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let has_t2 = crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some()
+            || crate::vm::feedback::FeedbackVector::osr_code(fb).is_some();
+        let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+        assert!(
+            has_t2,
+            "{name} must compile to T2 (inv={}, ticks={}, flags={:#x}, diag={diag:?})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+            crate::vm::feedback::FeedbackVector::profiler_ticks(fb),
+            crate::vm::feedback::FeedbackVector::flags(fb),
+        );
+    }
+
+    // T2Eager + Moving-GC strict verification.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o7 eval");
+    assert_eq!(got_eager, expected);
+
+    // DeoptStress::First mode.
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o7 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o8_loop_sra_nested_sra_identity_deopt_and_moving_gc() {
+    let script = r#"
+        class Box {
+            constructor(x) {
+                this.x = x;
+            }
+            get() {
+                return this.x;
+            }
+            add(other) {
+                return new Box(this.x + other.get());
+            }
+        }
+        class Bump extends Box {
+            get() {
+                return this.x + 1;
+            }
+        }
+        function __o8_ooLoop(a, b, n) {
+            for (let i = 0; i < n; i++) {
+                a = a.add(b);
+            }
+            return a;
+        }
+        const bump = new Bump(1);
+        let sumLoop = 0;
+        for (let r = 0; r < 30; r++) {
+            const start = new Box(r);
+            const end = __o8_ooLoop(start, bump, 200);
+            sumLoop += end.x;
+        }
+        const orig0 = new Box(77);
+        const res0 = __o8_ooLoop(orig0, bump, 0);
+        const idZeroOk = res0 === orig0 && res0.x === 77;
+        const origOvf = new Box(2147483640);
+        const resOvf = __o8_ooLoop(origOvf, bump, 10);
+        const ovfOk =
+            resOvf !== origOvf
+            && origOvf.x === 2147483640
+            && resOvf instanceof Box
+            && resOvf.x === 2147483660;
+        // Re-warm after overflow deopt so live T2 code is installed.
+        for (let r = 0; r < 60; r++) {
+            const start = new Box(r);
+            sumLoop += __o8_ooLoop(start, bump, 10).x;
+        }
+
+        class Vec3 {
+            constructor(x, y, z) {
+                this.x = x;
+                this.y = y;
+                this.z = z;
+            }
+        }
+        class Hit {
+            constructor(p, n, d) {
+                this.p = p;
+                this.n = n;
+                this.d = d;
+            }
+        }
+        function checkHitIdentity(h, p) {
+            return (h.p === p ? 1000 : -999)
+                + (h instanceof Hit ? 10 : 0)
+                + (p instanceof Vec3 ? 5 : 0);
+        }
+        function __o8_nestedTrace(k, triggerDeopt) {
+            const p = new Vec3(k, k + 1, k + 2);
+            const n = new Vec3(1, 0, -1);
+            const h = new Hit(p, n, k * 2);
+            let extra = 0;
+            if (triggerDeopt) {
+                extra = checkHitIdentity(h, p);
+            }
+            return h.p.x + h.p.y + h.p.z + h.n.x + h.n.z + h.d + extra;
+        }
+        let nestedSum = 0;
+        for (let i = 0; i < 40; i++) {
+            nestedSum += __o8_nestedTrace(i, false);
+        }
+        const nestedDeopt = __o8_nestedTrace(12, true);
+        for (let i = 0; i < 60; i++) {
+            nestedSum += __o8_nestedTrace(i, false);
+        }
+
+        let __o8_sink = 0;
+        function __o8_ooSink() {
+            let a = new Box(0);
+            const b = new Bump(1);
+            for (let i = 0; i < 10000; i++) {
+                a = a.add(b);
+            }
+            __o8_sink = a.x;
+        }
+        __o8_ooSink();
+        __o8_ooSink();
+
+        function __o8_ooBench(b, n) {
+            let a = new Box(0);
+            for (let i = 0; i < n; i++) {
+                a = a.add(b);
+            }
+            return a.x;
+        }
+        let benchSum = 0;
+        for (let r = 0; r < 30; r++) {
+            benchSum += __o8_ooBench(bump, 200);
+        }
+
+        function __o8_nestedPure(k) {
+            const p = new Vec3(k, k + 1, k + 2);
+            const n = new Vec3(1, 0, -1);
+            const h = new Hit(p, n, k * 2);
+            return h.p.x + h.p.y + h.p.z + h.n.x + h.n.z + h.d;
+        }
+        let pureSum = 0;
+        for (let i = 0; i < 40; i++) {
+            pureSum += __o8_nestedPure(i);
+        }
+
+        function __o8_stencilDesc(arr) {
+            let acc = 0.0;
+            for (let i = arr.length - 2; i >= 1; i--) {
+                acc += arr[i - 1] * 0.25 + arr[i] * 0.5 + arr[i + 1] * 0.25;
+            }
+            return Math.round(acc * 100);
+        }
+        const fa = new Float64Array(64);
+        for (let i = 0; i < fa.length; i++) fa[i] = i * 1.5;
+        let stencilSum = 0;
+        for (let r = 0; r < 30; r++) {
+            stencilSum += __o8_stencilDesc(fa);
+        }
+        [sumLoop, idZeroOk, ovfOk, nestedSum, nestedDeopt, stencilSum].join(',');
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o8 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o8 eval");
+    assert_eq!(got_def, expected);
+
+    for name in [
+        "__o8_ooLoop",
+        "__o8_ooBench",
+        "__o8_ooSink",
+        "__o8_nestedTrace",
+        "__o8_stencilDesc",
+    ] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let opt_cell = crate::vm::feedback::FeedbackVector::optimized_code(fb);
+        let osr_cell = crate::vm::feedback::FeedbackVector::osr_code(fb);
+        let has_t2 = opt_cell.is_some() || osr_cell.is_some();
+        assert!(has_t2, "{name} must compile to T2");
+        if name == "__o8_ooBench" {
+            let opt = opt_cell.expect("__o8_ooBench must install whole-function T2");
+            assert!(
+                !unsafe { crate::vm::opt::code::OptCode::from_cell(opt).has_alloc },
+                "__o8_ooBench must eliminate loop allocations via Loop Phi SRA"
+            );
+        }
+        if name == "__o8_ooSink" {
+            let osr = osr_cell.expect("__o8_ooSink must install OSR T2");
+            assert!(
+                !unsafe { crate::vm::opt::code::OptCode::from_cell(osr).has_alloc },
+                "__o8_ooSink OSR must eliminate loop allocations via Loop Phi SRA + SetName liveness"
+            );
+        }
+    }
+
+    // T2Eager + Moving-GC strict verification.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o8 eval");
+    assert_eq!(got_eager, expected);
+
+    // DeoptStress::First mode (exercises VirtualObject::existing & nested Materialize under forced deopts).
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o8 eval");
+    assert_eq!(got_stress, expected);
+}

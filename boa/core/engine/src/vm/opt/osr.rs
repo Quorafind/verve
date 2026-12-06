@@ -17,11 +17,11 @@ use crate::Context;
 use crate::vm::CodeBlock;
 use crate::vm::opcode::{Bytecode, Instruction};
 
-use super::emit_mem::OptSnapshot;
 use super::graph::{
     BuildFailure, BuiltMir, DecodedInst, GraphCtx, MAX_T2_ARGS, MAX_T2_BYTECODE_LEN,
-    MAX_T2_REGISTERS, branch_target, is_supported_instr,
+    MAX_T2_REGISTERS, branch_target, compute_reg_liveness, is_supported_instr,
 };
+use super::snapshot::OptSnapshot;
 
 /// Stack buffer capacity (`u64` words) passed via `args_ptr` into OSR `T2EntryFn`:
 /// `64` registers + `1` accumulator + `1` `this` + `1` `env` + `14` arguments = `81 <= 96`.
@@ -33,6 +33,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
     code: &CodeBlock,
     fb_cell: Option<CellPtr>,
     loop_header_pc: u32,
+    warm_for_cold_deopt: bool,
 ) -> Result<BuiltMir, BuildFailure> {
     let bytes = &code.bytecode.bytes;
     if loop_header_pc == 0
@@ -61,19 +62,24 @@ pub(crate) fn build_osr_mir_from_bytecode(
         collect_osr_region(&decoded, &all_leaders, loop_header_pc, max_backedge_pc)
             .ok_or(BuildFailure::Unsupported)?;
 
-    let snap = OptSnapshot::capture(context, code, fb_cell);
+    let live_in = compute_reg_liveness(&decoded, &all_leaders, code.register_count as usize);
+    let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);
     let mut ctx = build_osr_ctx(
         code.register_count as usize,
         max_arg_count,
+        code.strict(),
         snap,
         &reachable,
         loop_header_pc,
+        warm_for_cold_deopt,
+        live_in,
     );
     emit_osr_blocks(
         &mut ctx,
         &decoded,
         &all_leaders,
         &reachable,
+        loop_header_pc,
         max_backedge_pc,
     )?;
     Ok(BuiltMir {
@@ -85,6 +91,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
         consts: ctx.consts,
+        string_consts: ctx.string_consts,
     })
 }
 
@@ -134,7 +141,12 @@ fn outer_loop_is_pure(decoded: &[DecodedInst], target_pc: u32, backedge_pc: u32)
         if item.pc > backedge_pc {
             break;
         }
-        if !is_supported_instr(&item.instr) || matches!(item.instr, Instruction::CallReg { .. }) {
+        if !is_supported_instr(&item.instr)
+            || matches!(
+                item.instr,
+                Instruction::CallReg { .. } | Instruction::ConstructReg { .. }
+            )
+        {
             return false;
         }
     }
@@ -159,7 +171,11 @@ fn collect_osr_region(
         for item in insts {
             let in_tail = item.pc > max_backedge_pc;
             if !is_supported_instr(&item.instr)
-                || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
+                || (in_tail
+                    && matches!(
+                        item.instr,
+                        Instruction::CallReg { .. } | Instruction::ConstructReg { .. }
+                    ))
             {
                 terminated = true;
                 break;
@@ -210,12 +226,16 @@ fn collect_osr_region(
     Some((visited.into_iter().collect(), max_args))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_osr_ctx(
     reg_count: usize,
     max_arg_count: u32,
+    is_strict: bool,
     snap: OptSnapshot,
     reachable_leaders: &[u32],
     loop_header_pc: u32,
+    warm_for_cold_deopt: bool,
+    live_in: FxHashMap<u32, u128>,
 ) -> GraphCtx {
     let mut b = FuncBuilder::new();
     let entry_block = b.entry_block();
@@ -261,6 +281,7 @@ fn build_osr_ctx(
         b,
         reg_count,
         max_arg_count,
+        is_strict,
         snap,
         pc_to_block,
         block_params,
@@ -268,6 +289,8 @@ fn build_osr_ctx(
         params,
         this_param,
         env_param,
+        warm_for_cold_deopt,
+        live_in,
     )
 }
 
@@ -276,18 +299,20 @@ fn emit_osr_blocks(
     decoded: &[DecodedInst],
     all_leaders: &[u32],
     reachable_leaders: &[u32],
+    loop_header_pc: u32,
     max_backedge_pc: u32,
 ) -> Result<(), BuildFailure> {
     for &leader_pc in reachable_leaders {
         let bb: BlockId = ctx.pc_to_block[&leader_pc];
         ctx.b.switch_to_block(bb);
+        ctx.cur_block_is_header = leader_pc == loop_header_pc;
         ctx.state = ctx.block_params[&bb].clone();
         ctx.state_ty.fill(TypeSet::ANY_JS);
         ctx.vstack.clear();
 
         let (insts, next_leader) = block_slice(decoded, all_leaders, leader_pc);
         let mut terminated = false;
-        for item in insts {
+        for (idx, item) in insts.iter().enumerate() {
             if terminated {
                 break;
             }
@@ -313,7 +338,15 @@ fn emit_osr_blocks(
                 terminated = true;
                 break;
             }
-            match ctx.emit_instr(&item.instr, item.pc, item.next_pc) {
+            let saved_warm = ctx.warm_for_cold_deopt;
+            if in_tail {
+                // Force uninitialized tail ICs to return `NeedsFeedback` so they emit
+                // `DeoptReason::Unreached` instead of `GuardFail` (preserving `osr_code` on exit).
+                ctx.warm_for_cold_deopt = false;
+            }
+            let emit_res = ctx.emit_instr(&item.instr, item.pc, item.next_pc, &insts[idx + 1..]);
+            ctx.warm_for_cold_deopt = saved_warm;
+            match emit_res {
                 Ok(done) => terminated = done,
                 Err(BuildFailure::Unsupported | BuildFailure::NeedsFeedback)
                     if in_tail && ctx.vstack.is_empty() =>

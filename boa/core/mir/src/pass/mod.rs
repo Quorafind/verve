@@ -6,6 +6,7 @@ pub mod dce;
 pub mod escape;
 pub mod gvn;
 pub mod licm;
+mod loop_sra;
 pub mod range;
 pub mod repr;
 pub mod rewrite;
@@ -113,21 +114,41 @@ pub fn run_default_pipeline_checked(func: &mut Func) -> Result<PipelineStats, Ve
 
 fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats, Vec<VerifyError>> {
     let check = |f: &Func| if check_each { verify(f) } else { Ok(()) };
-    let repr = propagate_types_and_simplify_boxes(func);
+    // Eliminate unreachable blocks and trivial loop-invariant block parameters upfront so repr
+    // unboxing, GVN, LICM, and range analysis see outer SSA definitions directly.
+    let dce_init = dce(func);
+    check(func)?;
+    let mut repr = propagate_types_and_simplify_boxes(func);
     check(func)?;
     let const_fold_1 = const_fold(func);
     check(func)?;
     let gvn_stats = gvn(func);
     check(func)?;
-    let licm_stats = licm(func);
+    let mut licm_stats = licm(func);
     check(func)?;
     let range_stats = range_analysis(func);
     check(func)?;
+    // Prune dead block parameters (e.g. loop-carried registers dead at loop headers) before
+    // escape analysis so non-escaping loop-local allocations qualify for scalar replacement (SRA).
+    let dce_pre = dce(func);
+    check(func)?;
     let escape_stats = escape_and_forward(func);
     check(func)?;
+    if escape_stats.is_changed() {
+        let repr2 = propagate_types_and_simplify_boxes(func);
+        repr.simplified += repr2.simplified;
+        repr.eliminated += repr2.eliminated;
+        check(func)?;
+        let licm2 = licm(func);
+        licm_stats.simplified += licm2.simplified;
+        licm_stats.eliminated += licm2.eliminated;
+        check(func)?;
+    }
     let const_fold_2 = const_fold(func);
     check(func)?;
-    let dce_stats = dce(func);
+    let mut dce_stats = dce(func);
+    dce_stats.simplified += dce_init.simplified + dce_pre.simplified;
+    dce_stats.eliminated += dce_init.eliminated + dce_pre.eliminated;
     check(func)?;
     Ok(PipelineStats {
         repr,

@@ -257,7 +257,7 @@ impl NameDictionary {
     pub(crate) fn live_count(self) -> u32 {
         self.hdr().live_count.get()
     }
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "jit", target_arch = "x86_64")))]
     pub(crate) fn version(self) -> u32 {
         self.hdr().version.get()
     }

@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 
-use crate::index::{BlockId, Idx, InstId, ValueId};
-use crate::ir::{Def, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData};
+use crate::index::{BlockId, FsId, Idx, InstId, ValueId};
+use crate::ir::{ConstVal, Def, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData};
 use crate::pass::PassStats;
-use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
+use crate::pass::rewrite::{
+    build_osr_entry_fs, can_build_osr_entry_fs, compact_func, replace_uses, resolve_root,
+};
 use crate::verify::DomTree;
 
 /// Propagates narrowed [`TypeSet`] facts forward across blocks and eliminates redundant
@@ -68,6 +70,11 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::Param(_)
         | Op::LoadFrameReg(_)
         | Op::GuardBounds(_, _)
+        | Op::TestShape(_, _)
+        | Op::TestNotRc(_)
+        | Op::TestDenseArray(_, _)
+        | Op::TestDenseStore(_, _, _)
+        | Op::ToBool(_)
         | Op::GuardDenseStore(_, _, _)
         | Op::GuardValidity(_)
         | Op::GuardProtector(_)
@@ -92,6 +99,7 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::LoadTypedElement(_, _, _)
         | Op::StoreTypedElement(_, _, _, _)
         | Op::LoadTypedData(_, _)
+        | Op::LoadTypedLength(_)
         | Op::LoadTypedRaw(_, _, _)
         | Op::StoreTypedRaw(_, _, _, _)
         | Op::Allocate(_, _)
@@ -270,7 +278,25 @@ fn classify_inst(
             }
             BoxAction::Keep
         }
-        ReprOp::Other => BoxAction::Keep,
+        ReprOp::Other => match func.insts[iid].op {
+            Op::StoreField(o, k, off, val, true) => {
+                let ty = eff_ty(r(val), base, refined);
+                if !ty.is_empty() && !ty.contains(TypeSet::OBJECT) {
+                    BoxAction::RewriteOp(Op::StoreField(o, k, off, val, false))
+                } else {
+                    BoxAction::Keep
+                }
+            }
+            Op::StoreElement(o, idx, val, true) => {
+                let ty = eff_ty(r(val), base, refined);
+                if !ty.is_empty() && !ty.contains(TypeSet::OBJECT) {
+                    BoxAction::RewriteOp(Op::StoreElement(o, idx, val, false))
+                } else {
+                    BoxAction::Keep
+                }
+            }
+            _ => BoxAction::Keep,
+        },
     }
 }
 
@@ -330,6 +356,8 @@ enum UnboxKind {
 
 fn unbox_tagged_block_params(func: &mut Func, dom: &DomTree) -> usize {
     let mut changed = 0usize;
+    let can_osr = can_build_osr_entry_fs(func);
+    let mut osr_fs: Option<FsId> = None;
     for &bid in dom.rpo() {
         let params = func.blocks[bid].params.clone();
         if params.is_empty() {
@@ -339,21 +367,28 @@ fn unbox_tagged_block_params(func: &mut Func, dom: &DomTree) -> usize {
             if func.values[param].repr != Repr::Tagged {
                 continue;
             }
-            let edges = collect_incoming_args(func, bid, pidx);
-            if edges.is_empty() {
-                continue;
-            }
-            let Some(kind) = detect_unboxable_param(func, param, &edges) else {
+            let Some((group, kind, needs_osr_fs)) =
+                collect_unboxable_group(func, (bid, pidx, param), can_osr)
+            else {
                 continue;
             };
-            apply_param_unbox(func, bid, param, pidx, kind);
-            changed += 1;
+            let entry_fs = if needs_osr_fs {
+                let Some(fs) = osr_fs.or_else(|| build_osr_entry_fs(func)) else {
+                    continue;
+                };
+                osr_fs = Some(fs);
+                Some(fs)
+            } else {
+                None
+            };
+            apply_group_unbox(func, &group, kind, entry_fs);
+            changed += group.len();
         }
     }
     changed
 }
 
-fn collect_incoming_args(func: &Func, target_bid: BlockId, pidx: usize) -> Vec<ValueId> {
+fn collect_incoming_args(func: &Func, target_bid: BlockId, pidx: usize) -> Vec<(BlockId, ValueId)> {
     let mut out = Vec::new();
     for idx in 0..func.blocks.len() {
         let src = BlockId::from_index(idx);
@@ -361,89 +396,297 @@ fn collect_incoming_args(func: &Func, target_bid: BlockId, pidx: usize) -> Vec<V
             if dst == target_bid
                 && let Some(&arg) = args.get(pidx)
             {
-                out.push(arg);
+                out.push((src, arg));
             }
         });
     }
     out
 }
 
-fn detect_unboxable_param(func: &Func, param: ValueId, args: &[ValueId]) -> Option<UnboxKind> {
-    let mut kind: Option<UnboxKind> = None;
-    for &arg in args {
-        if arg == param {
-            continue;
+type ParamSlot = (BlockId, usize, ValueId);
+
+/// Collects a closed connected component of `Repr::Tagged` block parameters (e.g. a loop-carried
+/// accumulator threaded through nested loops) whose external incoming values are all `BoxInt32`,
+/// `BoxFloat64`, or guardable OSR entry `LoadFrameReg`s. Mixed `BoxInt32` + `BoxFloat64` promotes
+/// losslessly to `UnboxKind::Float64`.
+fn collect_unboxable_group(
+    func: &Func,
+    seed: ParamSlot,
+    can_osr: bool,
+) -> Option<(Vec<ParamSlot>, UnboxKind, bool)> {
+    let osr_hdr = func.osr_entry.map(|(h, _)| h);
+    let mut group = vec![seed];
+    let mut work = vec![seed];
+    let mut saw_int = false;
+    let mut saw_float = false;
+    let mut saw_osr_load = false;
+
+    while let Some((bid, pidx, _param)) = work.pop() {
+        let edges = collect_incoming_args(func, bid, pidx);
+        if edges.is_empty() {
+            return None;
         }
-        let arg_kind = match def_op(func, arg)? {
-            Op::BoxInt32(_) => UnboxKind::Int32,
-            Op::BoxFloat64(_) => UnboxKind::Float64,
-            _ => return None,
-        };
-        if let Some(prev) = kind {
-            if prev != arg_kind {
-                return None;
+        for (src_bid, arg) in edges {
+            if group.iter().any(|&(_, _, p)| p == arg) {
+                continue;
             }
-        } else {
-            kind = Some(arg_kind);
+            match func.values[arg].def {
+                Def::Param(abid, aidx) if func.values[arg].repr == Repr::Tagged => {
+                    let item = (abid, usize::from(aidx), arg);
+                    group.push(item);
+                    work.push(item);
+                }
+                Def::Inst(iid) => match func.insts[iid].op {
+                    Op::BoxInt32(_) => saw_int = true,
+                    Op::BoxFloat64(_) => saw_float = true,
+                    Op::Const(ConstVal::Raw(raw)) if raw.as_i32().is_some() => saw_int = true,
+                    Op::Const(ConstVal::Raw(raw)) if raw.as_f64().is_some() => saw_float = true,
+                    Op::LoadFrameReg(_)
+                    | Op::LoadField(_, crate::ir::FieldKind::Fixed, _, Repr::Tagged)
+                        if can_osr && src_bid == func.entry && Some(bid) == osr_hdr =>
+                    {
+                        saw_osr_load = true;
+                    }
+                    _ => return None,
+                },
+                Def::Param(_, _) => return None,
+            }
         }
     }
-    kind
+
+    let (mut has_float_use, mut has_int_use) = (false, false);
+    if saw_osr_load || (saw_float && saw_int) {
+        for (_, inst) in func.insts.iter_enumerated() {
+            match inst.op {
+                Op::UnboxFloat64(v) if group.iter().any(|&(_, _, p)| p == v) => {
+                    has_float_use = true;
+                }
+                Op::GuardInt32(v) | Op::UnboxInt32(v) if group.iter().any(|&(_, _, p)| p == v) => {
+                    has_int_use = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let kind = if saw_osr_load {
+        if saw_int && !saw_float && has_int_use {
+            UnboxKind::Int32
+        } else if saw_float && has_float_use && !has_int_use {
+            UnboxKind::Float64
+        } else {
+            return None;
+        }
+    } else if saw_float && !saw_int {
+        UnboxKind::Float64
+    } else if saw_int && !saw_float {
+        UnboxKind::Int32
+    } else if saw_float && saw_int && has_float_use && !has_int_use {
+        // Mixed Int32 + Float64 phis only promote to unboxed Float64 when consumed as Float64
+        // (e.g. `let s = 0; for (...) s += f[i]`) and never guarded/unboxed as Int32.
+        UnboxKind::Float64
+    } else {
+        return None;
+    };
+    Some((group, kind, saw_osr_load))
 }
 
-fn apply_param_unbox(func: &mut Func, bid: BlockId, param: ValueId, pidx: usize, kind: UnboxKind) {
-    let (new_repr, new_ty, box_op) = match kind {
-        UnboxKind::Int32 => (Repr::Int32, TypeSet::INT32, Op::BoxInt32(param)),
-        UnboxKind::Float64 => (Repr::Float64, TypeSet::DOUBLE, Op::BoxFloat64(param)),
+fn apply_group_unbox(
+    func: &mut Func,
+    group: &[ParamSlot],
+    kind: UnboxKind,
+    osr_entry_fs: Option<FsId>,
+) {
+    let (new_repr, new_ty) = match kind {
+        UnboxKind::Int32 => (Repr::Int32, TypeSet::INT32),
+        UnboxKind::Float64 => (Repr::Float64, TypeSet::DOUBLE),
     };
-    let box_iid = func.insts.push(Inst {
-        op: box_op,
+
+    // Phase 1: insert a re-box at each block entry and rewrite non-FrameState uses of each param.
+    let mut box_for_param: HashMap<ValueId, ValueId> = HashMap::with_capacity(group.len());
+    let mut param_for_box: HashMap<ValueId, ValueId> = HashMap::with_capacity(group.len());
+    let mut box_insts: Vec<(BlockId, InstId, ValueId)> = Vec::with_capacity(group.len());
+    for &(bid, _, param) in group {
+        let box_op = match kind {
+            UnboxKind::Int32 => Op::BoxInt32(param),
+            UnboxKind::Float64 => Op::BoxFloat64(param),
+        };
+        let box_iid = func.insts.push(Inst {
+            op: box_op,
+            result: None,
+            fs: None,
+        });
+        let box_val = func.values.push(ValueData {
+            repr: Repr::Tagged,
+            ty: new_ty,
+            def: Def::Inst(box_iid),
+        });
+        func.insts[box_iid].result = Some(box_val);
+        box_for_param.insert(param, box_val);
+        param_for_box.insert(box_val, param);
+        box_insts.push((bid, box_iid, param));
+    }
+
+    let saved_fs = func.frame_states.clone();
+    let saved_allocs = func.allocations.clone();
+    replace_uses(func, &box_for_param);
+    func.frame_states = saved_fs;
+    func.allocations = saved_allocs;
+    for &(bid, box_iid, param) in &box_insts {
+        match &mut func.insts[box_iid].op {
+            Op::BoxInt32(v) | Op::BoxFloat64(v) => *v = param,
+            _ => {}
+        }
+        func.values[param].repr = new_repr;
+        func.values[param].ty = new_ty;
+        func.blocks[bid].insts.insert(0, box_iid);
+    }
+
+    // Phase 2: rewrite every incoming edge of every param in the group directly to unboxed values.
+    for &(bid, pidx, _param) in group {
+        rewrite_incoming_edges_unboxed(func, bid, pidx, kind, &param_for_box, osr_entry_fs);
+    }
+}
+
+fn emit_unboxed_raw_const(
+    f: &mut Func,
+    src_bid: BlockId,
+    fallback: ValueId,
+    raw: boa_jit_abi::RawValue,
+    kind: UnboxKind,
+) -> ValueId {
+    let (const_op, repr, ty) = match kind {
+        UnboxKind::Int32 => {
+            let Some(n) = raw.as_i32() else {
+                return fallback;
+            };
+            (Op::Const(ConstVal::Int32(n)), Repr::Int32, TypeSet::INT32)
+        }
+        UnboxKind::Float64 => {
+            let bits = if let Some(fl) = raw.as_f64() {
+                fl.to_bits()
+            } else if let Some(n) = raw.as_i32() {
+                f64::from(n).to_bits()
+            } else {
+                return fallback;
+            };
+            (
+                Op::Const(ConstVal::Float64(bits)),
+                Repr::Float64,
+                TypeSet::DOUBLE,
+            )
+        }
+    };
+    let cid = f.insts.push(Inst {
+        op: const_op,
         result: None,
         fs: None,
     });
-    let box_val = func.values.push(ValueData {
-        repr: Repr::Tagged,
-        ty: new_ty,
-        def: Def::Inst(box_iid),
+    let cval = f.values.push(ValueData {
+        repr,
+        ty,
+        def: Def::Inst(cid),
     });
-    func.insts[box_iid].result = Some(box_val);
+    f.insts[cid].result = Some(cval);
+    f.blocks[src_bid].insts.push(cid);
+    cval
+}
 
-    // Rewrite every non-FrameState use of `param` to `box_val` first, then switch incoming edges
-    // to `bid` directly to the unboxed operands (turning self-loops `box_val` back into `param`).
-    let mut repls = HashMap::new();
-    repls.insert(param, box_val);
-    replace_uses_outside_frame_states(func, &repls, box_iid);
-
-    func.values[param].repr = new_repr;
-    func.values[param].ty = new_ty;
-    rewrite_incoming_edges_unboxed(func, bid, param, box_val, pidx, kind);
-    func.blocks[bid].insts.insert(0, box_iid);
+fn unwrap_incoming_val(
+    f: &mut Func,
+    src_bid: BlockId,
+    v: ValueId,
+    kind: UnboxKind,
+    param_for_box: &HashMap<ValueId, ValueId>,
+    osr_entry_fs: Option<FsId>,
+) -> ValueId {
+    if let Some(&orig_param) = param_for_box.get(&v) {
+        return orig_param;
+    }
+    if f.values[v].repr
+        == match kind {
+            UnboxKind::Int32 => Repr::Int32,
+            UnboxKind::Float64 => Repr::Float64,
+        }
+    {
+        return v;
+    }
+    match def_op(f, v).cloned() {
+        Some(Op::BoxInt32(x)) if kind == UnboxKind::Int32 => x,
+        Some(Op::BoxFloat64(x)) if kind == UnboxKind::Float64 => x,
+        Some(Op::Const(ConstVal::Raw(raw))) => emit_unboxed_raw_const(f, src_bid, v, raw, kind),
+        Some(Op::BoxInt32(x)) if kind == UnboxKind::Float64 => {
+            // Promote Int32 entry edge losslessly to Float64 at the end of `src_bid`.
+            let cvt_iid = f.insts.push(Inst {
+                op: Op::Int32ToFloat64(x),
+                result: None,
+                fs: None,
+            });
+            let cvt_val = f.values.push(ValueData {
+                repr: Repr::Float64,
+                ty: TypeSet::DOUBLE,
+                def: Def::Inst(cvt_iid),
+            });
+            f.insts[cvt_iid].result = Some(cvt_val);
+            f.blocks[src_bid].insts.push(cvt_iid);
+            cvt_val
+        }
+        Some(
+            Op::LoadFrameReg(_) | Op::LoadField(_, crate::ir::FieldKind::Fixed, _, Repr::Tagged),
+        ) if src_bid == f.entry => {
+            let (guard_op, unbox_op, repr, ty) = match kind {
+                UnboxKind::Int32 => (
+                    Op::GuardInt32(v),
+                    Op::UnboxInt32(v),
+                    Repr::Int32,
+                    TypeSet::INT32,
+                ),
+                UnboxKind::Float64 => (
+                    Op::GuardNumber(v),
+                    Op::UnboxFloat64(v),
+                    Repr::Float64,
+                    TypeSet::DOUBLE,
+                ),
+            };
+            let guard_iid = f.insts.push(Inst {
+                op: guard_op,
+                result: None,
+                fs: osr_entry_fs,
+            });
+            f.blocks[src_bid].insts.push(guard_iid);
+            let unbox_iid = f.insts.push(Inst {
+                op: unbox_op,
+                result: None,
+                fs: None,
+            });
+            let unbox_val = f.values.push(ValueData {
+                repr,
+                ty,
+                def: Def::Inst(unbox_iid),
+            });
+            f.insts[unbox_iid].result = Some(unbox_val);
+            f.blocks[src_bid].insts.push(unbox_iid);
+            unbox_val
+        }
+        _ => v,
+    }
 }
 
 fn rewrite_incoming_edges_unboxed(
     func: &mut Func,
     bid: BlockId,
-    param: ValueId,
-    box_val: ValueId,
     pidx: usize,
     kind: UnboxKind,
+    param_for_box: &HashMap<ValueId, ValueId>,
+    osr_entry_fs: Option<FsId>,
 ) {
-    let unwrap = |f: &Func, v: ValueId| -> ValueId {
-        if v == box_val || v == param {
-            return param;
-        }
-        match def_op(f, v) {
-            Some(Op::BoxInt32(x)) if kind == UnboxKind::Int32 => *x,
-            Some(Op::BoxFloat64(x)) if kind == UnboxKind::Float64 => *x,
-            _ => v,
-        }
-    };
     for src_idx in 0..func.blocks.len() {
         let src_bid = BlockId::from_index(src_idx);
-        let mut updates: Vec<(usize, ValueId)> = Vec::new();
+        let mut raw_slots: Vec<(usize, ValueId)> = Vec::new();
         match &func.blocks[src_bid].term {
             Terminator::Jump { target, args } if *target == bid => {
                 if let Some(&a) = args.get(pidx) {
-                    updates.push((0, unwrap(func, a)));
+                    raw_slots.push((0, a));
                 }
             }
             Terminator::Branch {
@@ -456,12 +699,12 @@ fn rewrite_incoming_edges_unboxed(
                 if *then_target == bid
                     && let Some(&a) = then_args.get(pidx)
                 {
-                    updates.push((0, unwrap(func, a)));
+                    raw_slots.push((0, a));
                 }
                 if *else_target == bid
                     && let Some(&a) = else_args.get(pidx)
                 {
-                    updates.push((1, unwrap(func, a)));
+                    raw_slots.push((1, a));
                 }
             }
             Terminator::Switch {
@@ -474,17 +717,29 @@ fn rewrite_incoming_edges_unboxed(
                     if *t == bid
                         && let Some(&v) = a.get(pidx)
                     {
-                        updates.push((ci, unwrap(func, v)));
+                        raw_slots.push((ci, v));
                     }
                 }
                 if *default_target == bid
                     && let Some(&v) = default_args.get(pidx)
                 {
-                    updates.push((cases.len(), unwrap(func, v)));
+                    raw_slots.push((cases.len(), v));
                 }
             }
             _ => {}
         }
+        if raw_slots.is_empty() {
+            continue;
+        }
+        let updates: Vec<(usize, ValueId)> = raw_slots
+            .into_iter()
+            .map(|(slot, a)| {
+                (
+                    slot,
+                    unwrap_incoming_val(func, src_bid, a, kind, param_for_box, osr_entry_fs),
+                )
+            })
+            .collect();
         apply_edge_updates(&mut func.blocks[src_bid].term, pidx, &updates);
     }
 }
@@ -523,24 +778,5 @@ fn apply_edge_updates(term: &mut Terminator, pidx: usize, updates: &[(usize, Val
             }
         }
         Terminator::Return(_) | Terminator::Deopt { .. } => {}
-    }
-}
-
-fn replace_uses_outside_frame_states(
-    func: &mut Func,
-    repls: &HashMap<ValueId, ValueId>,
-    skip_inst: InstId,
-) {
-    let saved_fs = func.frame_states.clone();
-    let saved_allocs = func.allocations.clone();
-    replace_uses(func, repls);
-    // Restore FrameStates & VirtualObjects so deopt captures the unboxed param directly, and
-    // restore `skip_inst`'s operand back to the unboxed `param`.
-    func.frame_states = saved_fs;
-    func.allocations = saved_allocs;
-    let orig = *repls.keys().next().expect("single replacement");
-    match &mut func.insts[skip_inst].op {
-        Op::BoxInt32(v) | Op::BoxFloat64(v) => *v = orig,
-        _ => {}
     }
 }

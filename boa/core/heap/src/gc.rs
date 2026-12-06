@@ -434,7 +434,9 @@ impl Heap {
         let cell = ManagedCell::new(value);
         let shape = cell.cell_header().shape();
         let (aligned, fin) = self.prepare_fixed::<ManagedCell<T>>(shape);
-        let ptr = self.alloc_in_space(fin, aligned, false, |m, o| m.write_fixed(o, shape, cell));
+        let ptr = self.alloc_in_space(fin, fin, aligned, false, |m, o| {
+            m.write_fixed(o, shape, cell)
+        });
         scope.root_cell_ptr(ptr)
     }
 
@@ -760,7 +762,8 @@ impl Heap {
 
     fn alloc_in_space(
         &mut self,
-        has_finalize: bool,
+        immix_finalize: bool,
+        large_finalize: bool,
         aligned: usize,
         check_zeal: bool,
         write: impl FnOnce(&mut RawRegion, usize) -> CellPtr,
@@ -771,10 +774,10 @@ impl Heap {
         let owner_slab = self.global_slab.owner_ptr();
         let cell = if aligned <= LARGE_THRESHOLD {
             self.immix
-                .alloc_with(owner_slab, has_finalize, aligned, write)
+                .alloc_with(owner_slab, immix_finalize, aligned, write)
         } else {
             self.large
-                .alloc_with(owner_slab, has_finalize, aligned, write)
+                .alloc_with(owner_slab, large_finalize, aligned, write)
         };
         self.stats.allocated_bytes += aligned;
         self.stats.live_bytes += aligned;
@@ -791,7 +794,9 @@ impl Heap {
     /// Panics if `shape.kind.size` mismatches `size_of::<T>()` or `init` lacks a matching [`crate::CellHeader`].
     pub fn alloc_fixed<T: 'static>(&mut self, shape: &'static CellShape, init: T) -> CellPtr {
         let (aligned, fin) = self.prepare_fixed::<T>(shape);
-        self.alloc_in_space(fin, aligned, true, |m, o| m.write_fixed(o, shape, init))
+        self.alloc_in_space(fin, fin, aligned, true, |m, o| {
+            m.write_fixed(o, shape, init)
+        })
     }
 
     /// Allocates a variable-size cell with an automatic [`crate::CellHeader`] and zeroed payload slice.
@@ -811,7 +816,7 @@ impl Heap {
             align_up(total_bytes, CELL_ALIGN),
             shape.kind.finalize.is_some(),
         );
-        let cell = self.alloc_in_space(fin, aligned, true, |m, o| {
+        let cell = self.alloc_in_space(fin, fin, aligned, true, |m, o| {
             m.write_dynamic(o, shape, total_bytes, init)
         });
         assert_eq!(cell.as_cell_ref().byte_size(), aligned);
@@ -830,13 +835,40 @@ impl Heap {
         total_bytes: usize,
         init: F,
     ) -> CellPtr {
+        self.alloc_dynamic_raw_inner(shape, total_bytes, true, init)
+    }
+
+    /// Like [`Self::alloc_dynamic_raw`], but skips eager `ImmixSpace` finalizer registration so
+    /// cells holding no external RC leaves die with zero finalization work; callers must invoke
+    /// [`crate::register_cell_finalizer`] once an external RC leaf is stored.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shape.kind.size` is not `SizeRule::Dynamic`, `total_bytes < 8`, or the size rule disagrees.
+    pub fn alloc_dynamic_raw_lazy_fin<F: FnOnce(*mut u8)>(
+        &mut self,
+        shape: &'static CellShape,
+        total_bytes: usize,
+        init: F,
+    ) -> CellPtr {
+        self.alloc_dynamic_raw_inner(shape, total_bytes, false, init)
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn alloc_dynamic_raw_inner<F: FnOnce(*mut u8)>(
+        &mut self,
+        shape: &'static CellShape,
+        total_bytes: usize,
+        register_immix_fin: bool,
+        init: F,
+    ) -> CellPtr {
         assert!(matches!(shape.kind.size, SizeRule::Dynamic(_)) && total_bytes >= CELL_ALIGN);
         self.register_shape(shape);
         let (aligned, fin) = (
             align_up(total_bytes, CELL_ALIGN),
             shape.kind.finalize.is_some(),
         );
-        let cell = self.alloc_in_space(fin, aligned, true, |m, o| {
+        let cell = self.alloc_in_space(register_immix_fin && fin, fin, aligned, true, |m, o| {
             m.write_raw_cell(o, CellHeader::new(shape), total_bytes, init)
         });
         assert_eq!(cell.as_cell_ref().byte_size(), aligned);
@@ -879,6 +911,31 @@ impl Heap {
         total_bytes: usize,
         init: F,
     ) -> CellPtr {
+        self.alloc_heap_shaped_raw_inner(shape, total_bytes, true, init)
+    }
+
+    /// Like [`Self::alloc_heap_shaped_raw`], but skips eager `ImmixSpace` finalizer registration
+    /// until an external RC leaf is stored via [`crate::register_cell_finalizer`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shape` is not a live static-header cell, `total_bytes < 8`, or size mismatches.
+    pub fn alloc_heap_shaped_raw_lazy_fin<F: FnOnce(*mut u8)>(
+        &mut self,
+        shape: CellPtr,
+        total_bytes: usize,
+        init: F,
+    ) -> CellPtr {
+        self.alloc_heap_shaped_raw_inner(shape, total_bytes, false, init)
+    }
+
+    fn alloc_heap_shaped_raw_inner<F: FnOnce(*mut u8)>(
+        &mut self,
+        shape: CellPtr,
+        total_bytes: usize,
+        register_immix_fin: bool,
+        init: F,
+    ) -> CellPtr {
         assert!(
             self.is_live(shape)
                 && (shape.read_header_word() & (FORWARDING_BIT | HEAP_SHAPE_BIT)) == 0
@@ -900,7 +957,7 @@ impl Heap {
             assert_eq!(align_up(n, CELL_ALIGN), aligned);
         }
         let fin = kind.finalize.is_some();
-        let cell = self.alloc_in_space(fin, aligned, false, |m, o| {
+        let cell = self.alloc_in_space(register_immix_fin && fin, fin, aligned, false, |m, o| {
             m.write_raw_cell(
                 o,
                 CellHeader::from_heap_shape(live_shape),
@@ -1027,6 +1084,48 @@ impl Heap {
     #[must_use]
     pub fn bump(&self) -> Bump {
         self.immix.bump
+    }
+
+    /// Returns a fast-path [`Bump`] window safe for inline JIT nursery allocation,
+    /// truncated so inline allocations cannot bypass the GC budget or zeal triggers.
+    #[must_use]
+    pub fn jit_bump_window(&self) -> Bump {
+        if self.in_gc.get() || self.zeal_every.is_some() || self.should_collect() {
+            return Bump::default();
+        }
+        let mut bump = self.immix.bump;
+        if bump.cursor >= bump.limit {
+            return Bump::default();
+        }
+        let rem = if self.is_generational() {
+            self.young_budget
+                .saturating_sub(self.stats.young_allocated_bytes)
+        } else {
+            self.next_gc_threshold.saturating_sub(self.stats.live_bytes)
+        };
+        bump.limit = bump.limit.min(bump.cursor.saturating_add(rem));
+        if bump.cursor >= bump.limit {
+            return Bump::default();
+        }
+        bump
+    }
+
+    /// Commits objects inline-allocated by JIT code in `[start, end)` into `ImmixSpace`
+    /// side tables and heap statistics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `[start, end)` is outside the active `ImmixSpace` bump window or contains
+    /// malformed cells.
+    pub fn commit_jit_bump(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        self.immix.commit_jit_bump(start, end);
+        let bytes = end - start;
+        self.stats.allocated_bytes += bytes;
+        self.stats.live_bytes += bytes;
+        self.stats.young_allocated_bytes += bytes;
     }
 
     /// Returns `true` when young-generation allocations reached the adaptive minor GC budget.

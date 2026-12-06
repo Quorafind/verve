@@ -531,6 +531,7 @@ const _: () = {
 const _: () = {
     assert!(offset_of!(ShapeCell, header) == 0);
     assert!(offset_of!(ShapeCell, instance_kind) == SHAPE_INSTANCE_KIND_OFFSET);
+    assert!(offset_of!(ShapeCell, prototype) == 16);
     assert!(align_of::<ShapeCell>() == CELL_ALIGN);
     assert!(size_of::<ShapeCell>().is_multiple_of(CELL_ALIGN));
 };
@@ -1118,6 +1119,19 @@ impl ShapeCell {
         borrow_transitions(cell_ptr_from_raw_value(self.transitions.get())?).lookup_property(key)
     }
 
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[must_use]
+    pub(crate) fn lookup_add_property_transition(
+        &self,
+        key: PropertyKey,
+        attributes: SlotAttributes,
+    ) -> Option<CellPtr> {
+        if self.is_exclusive() || self.is_dictionary() {
+            return None;
+        }
+        self.lookup_property_transition(&TransitionKey::AddProperty(key, attributes))
+    }
+
     fn lookup_prototype_transition_raw(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
         borrow_transitions(cell_ptr_from_raw_value(self.transitions.get())?).lookup_prototype(proto)
     }
@@ -1256,6 +1270,19 @@ impl ShapeCell {
             heap,
         );
         child_root.cell_ptr()
+    }
+
+    /// Zero-GC lookup of an existing `ElementsKind` transition child on a non-dictionary shape.
+    #[inline]
+    #[must_use]
+    pub(crate) fn lookup_elements_kind_transition(
+        &self,
+        elements_kind: ElementsKind,
+    ) -> Option<CellPtr> {
+        if self.is_dictionary() || self.is_exclusive() {
+            return None;
+        }
+        self.lookup_property_transition(&TransitionKey::ElementsKind(elements_kind))
     }
 
     #[must_use]

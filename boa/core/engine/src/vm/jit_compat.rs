@@ -91,7 +91,11 @@ impl JitOptions {
     pub const fn apply_tier(&mut self, tier: TierMode) {
         self.tier = tier;
         match tier {
-            TierMode::Default => {}
+            TierMode::Default => {
+                self.enabled = true;
+                self.threshold = 1000;
+                self.background = true;
+            }
             TierMode::T0 => {
                 self.enabled = false;
             }

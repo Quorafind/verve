@@ -158,6 +158,14 @@ pub struct Vm {
     #[cfg(feature = "jit")]
     pub(crate) jit_check_pending: Cell<bool>,
 
+    /// Active T2 safepoint records pushed around GC-capable `CallGeneric` transitions.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) active_t2_safepoints: Vec<opt::runtime::ActiveT2Safepoint>,
+
+    /// Reusable external-RC pin stack for active T2 frames (avoids per-call `Vec` allocation).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) t2_rc_pin_pool: Vec<crate::heap::TracedValue>,
+
     #[cfg(feature = "trace")]
     pub(crate) trace: bool,
     #[cfg(feature = "trace")]
@@ -291,6 +299,10 @@ impl Vm {
             baseline,
             #[cfg(feature = "jit")]
             jit_check_pending: Cell::new(false),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            active_t2_safepoints: Vec::new(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            t2_rc_pin_pool: Vec::new(),
             #[cfg(feature = "trace")]
             trace: false,
             #[cfg(feature = "trace")]

@@ -15,7 +15,7 @@ use crate::{
     heap::HeapObj,
     js_string,
     object::{JsObject, RefMut},
-    property::{Attribute, PropertyNameKind},
+    property::{Attribute, PropertyKey, PropertyNameKind},
     realm::Realm,
     symbol::JsSymbol,
 };
@@ -47,6 +47,19 @@ impl IntrinsicObject for ArrayIterator {
                 Attribute::CONFIGURABLE,
             )
             .build();
+        let proto = realm.intrinsics().objects().iterator_prototypes().array();
+        if let Some(next_fn) = proto
+            .borrow()
+            .properties()
+            .get(&PropertyKey::from(js_string!("next")))
+            .and_then(|d| d.value().cloned())
+        {
+            realm
+                .intrinsics()
+                .objects()
+                .iterator_prototypes()
+                .set_array_next(next_fn);
+        }
     }
 
     fn get(intrinsics: &Intrinsics) -> JsObject {
@@ -84,6 +97,28 @@ impl ArrayIterator {
             &mut context.heap,
         );
         array_iterator.into()
+    }
+
+    /// Materializes an `ArrayIterator` at a given `(next_index, done)` state.
+    pub(crate) fn create_array_iterator_at(
+        array: JsObject,
+        kind: PropertyNameKind,
+        next_index: u64,
+        done: bool,
+        context: &mut Context,
+    ) -> JsObject {
+        JsObject::from_proto_and_data_with_shared_shape_in(
+            &context.root_shape,
+            context.intrinsics().objects().iterator_prototypes().array(),
+            Self {
+                array: HeapObj::from_js_object(array),
+                next_index,
+                kind,
+                done,
+            },
+            &mut context.heap,
+        )
+        .upcast()
     }
 
     /// %ArrayIteratorPrototype%.next( )

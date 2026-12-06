@@ -7,6 +7,7 @@ pub(crate) mod compile;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use boa_masm::exec::{ExecRegion, LiveCode};
@@ -20,6 +21,12 @@ use compile::{ElemWidth, can_jit, compile_program};
 
 const DEFAULT_BT_CAP: usize = 512;
 const INLINE_SLOTS: usize = 16;
+
+thread_local! {
+    /// Reusable per-thread backtracking buffer for [`JitRegex`]; avoids zeroing 4 KiB on the stack
+    /// on every match call (JIT code resets `bt_sp = 0` and only reads slots it has pushed).
+    static JIT_BT_STACK: RefCell<Vec<u64>> = RefCell::new(vec![0; DEFAULT_BT_CAP]);
+}
 
 impl CompiledRegex {
     /// Returns `true` if this regex lies within the x86-64 JIT-compilable bytecode subset.
@@ -200,6 +207,29 @@ impl JitRegex {
         max_steps: u64,
         bt_cap: usize,
     ) -> (Result<Option<Match>, RegexError>, bool) {
+        let mut fallback_bt = Vec::new();
+        JIT_BT_STACK.with(|cell| {
+            let mut guard = cell.try_borrow_mut().ok();
+            let bt_slice: &mut [u64] = if let Some(ref mut buf) = guard {
+                if buf.len() < bt_cap {
+                    buf.resize(bt_cap, 0);
+                }
+                &mut buf[..bt_cap]
+            } else {
+                fallback_bt.resize(bt_cap, 0);
+                &mut fallback_bt[..bt_cap]
+            };
+            self.search_with_bt_buf(input, start, max_steps, bt_slice)
+        })
+    }
+
+    fn search_with_bt_buf<I: JitInput + ?Sized>(
+        &self,
+        input: &I,
+        start: usize,
+        max_steps: u64,
+        bt_slice: &mut [u64],
+    ) -> (Result<Option<Match>, RegexError>, bool) {
         let prog = self.fallback.program();
         let region = I::region(self);
         let sticky = prog.flags.contains(Flags::STICKY);
@@ -209,16 +239,18 @@ impl JitRegex {
 
         let mut captures = Scratch::<i64, INLINE_SLOTS>::new(cap_slots, -1);
         let mut marks = Scratch::<i64, INLINE_SLOTS>::new(mark_count, 0);
-        let mut bt_stack = Scratch::<u64, DEFAULT_BT_CAP>::new(bt_cap, 0);
 
         let mut steps_left = max_steps;
         let mut pos = start;
         while let Some(cand) = find_pf(input, pos, &prog.prefilter, sticky, uni) {
             let cap_slice = captures.as_mut_slice();
             let mark_slice = marks.as_mut_slice();
-            let bt_slice = bt_stack.as_mut_slice();
-            cap_slice.fill(-1);
-            mark_slice.fill(0);
+            if !cap_slice.is_empty() {
+                cap_slice.fill(-1);
+            }
+            if !mark_slice.is_empty() {
+                mark_slice.fill(0);
+            }
 
             let mut state = JitMatchState {
                 input_ptr: input.raw_ptr(),
@@ -262,14 +294,18 @@ impl JitRegex {
 }
 
 fn build_match(state: &JitMatchState, cap_slice: &[i64]) -> Match {
-    let captures = cap_slice
-        .chunks_exact(2)
-        .map(|pair| {
-            let s = usize::try_from(pair[0]).ok()?;
-            let e = usize::try_from(pair[1]).ok()?;
-            Some((s, e))
-        })
-        .collect();
+    let captures = if cap_slice.is_empty() {
+        Vec::new()
+    } else {
+        cap_slice
+            .chunks_exact(2)
+            .map(|pair| {
+                let s = usize::try_from(pair[0]).ok()?;
+                let e = usize::try_from(pair[1]).ok()?;
+                Some((s, e))
+            })
+            .collect()
+    };
     Match {
         range: (state.match_start, state.match_end),
         captures,
@@ -302,13 +338,16 @@ impl JitInput for [u16] {
 }
 
 enum Scratch<T: Copy, const N: usize> {
+    Empty,
     Inline([T; N], usize),
     Heap(Vec<T>),
 }
 
 impl<T: Copy, const N: usize> Scratch<T, N> {
     fn new(len: usize, init: T) -> Self {
-        if len <= N {
+        if len == 0 {
+            Self::Empty
+        } else if len <= N {
             Self::Inline([init; N], len)
         } else {
             Self::Heap(vec![init; len])
@@ -317,6 +356,7 @@ impl<T: Copy, const N: usize> Scratch<T, N> {
 
     fn as_mut_slice(&mut self) -> &mut [T] {
         match self {
+            Self::Empty => &mut [],
             Self::Inline(buf, len) => &mut buf[..*len],
             Self::Heap(vec) => vec.as_mut_slice(),
         }

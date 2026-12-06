@@ -1424,6 +1424,7 @@ pub(crate) struct ObjectTemplates {
     iterator_result: ObjectTemplate,
     ordinary_object: ObjectTemplate,
     array: ObjectTemplate,
+    regexp_match_array: ObjectTemplate,
     number: ObjectTemplate,
     string: ObjectTemplate,
     symbol: ObjectTemplate,
@@ -1711,6 +1712,17 @@ impl ObjectTemplates {
             &constructors.array().prototype(),
             heap,
         );
+        let mut regexp_match_array = RootedTemplate(Shape::from_cell_ptr(
+            ShapeCell::transition_elements_kind_in(
+                array.0.cell_ptr(),
+                boa_jit_abi::ElementsKind::PackedAny,
+                heap,
+            ),
+        ));
+        regexp_match_array
+            .property(js_string!("index").into(), Attribute::all(), heap)
+            .property(js_string!("input").into(), Attribute::all(), heap)
+            .property(js_string!("groups").into(), Attribute::all(), heap);
 
         let number =
             RootedTemplate::with_prototype(native_root, &constructors.number().prototype(), heap);
@@ -1745,6 +1757,7 @@ impl ObjectTemplates {
             iterator_result: ord.iterator_result.finish(),
             ordinary_object: ord.ordinary_object.finish(),
             array: array.finish(),
+            regexp_match_array: regexp_match_array.finish(),
             number: number.finish(),
             string: string.finish(),
             symbol: symbol.finish(),
@@ -1798,6 +1811,11 @@ impl ObjectTemplates {
     /// 1. `__proto__`: `Array.prototype`
     pub(crate) const fn array(&self) -> &ObjectTemplate {
         &self.array
+    }
+
+    /// Cached `RegExp.prototype.exec` match array template (`PackedAny` + `index`/`input`/`groups`).
+    pub(crate) const fn regexp_match_array(&self) -> &ObjectTemplate {
+        &self.regexp_match_array
     }
 
     /// Cached number object template.
