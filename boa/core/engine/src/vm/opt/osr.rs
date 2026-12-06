@@ -17,11 +17,11 @@ use crate::Context;
 use crate::vm::CodeBlock;
 use crate::vm::opcode::{Bytecode, Instruction};
 
-use super::emit_mem::OptSnapshot;
 use super::graph::{
     BuildFailure, BuiltMir, DecodedInst, GraphCtx, MAX_T2_ARGS, MAX_T2_BYTECODE_LEN,
     MAX_T2_REGISTERS, branch_target, compute_reg_liveness, is_supported_instr,
 };
+use super::snapshot::OptSnapshot;
 
 /// Stack buffer capacity (`u64` words) passed via `args_ptr` into OSR `T2EntryFn`:
 /// `64` registers + `1` accumulator + `1` `this` + `1` `env` + `14` arguments = `81 <= 96`.

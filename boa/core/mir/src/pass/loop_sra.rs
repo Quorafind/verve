@@ -9,14 +9,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::index::{AllocId, BlockId, FsId, FunctionRef, HeapRef, Idx, InstId, ValueId};
+use crate::index::{BlockId, FsId, HeapRef, Idx, InstId, ValueId};
 use crate::ir::{
-    ConstVal, Def, FieldKind, FrameState, FsValue, Func, Inst, Op, Repr, Terminator, TypeSet,
-    ValueData, VirtualObject,
+    ConstVal, Def, FieldKind, FsValue, Func, Inst, Op, Repr, Terminator, TypeSet, ValueData,
+    VirtualObject,
 };
 use crate::pass::PassStats;
 use crate::pass::escape::{clone_fs_replacing, fs_mentions_val};
-use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
+use crate::pass::rewrite::{
+    build_osr_entry_fs, can_build_osr_entry_fs, clone_fs_substituting, compact_func, replace_uses,
+    resolve_root,
+};
 use crate::verify::DomTree;
 
 #[derive(Clone)]
@@ -591,7 +594,7 @@ fn find_or_plan_pre_fs(
     if pre == func.entry
         && let Some((osr_hdr, _)) = func.osr_entry
         && osr_hdr == header
-        && can_build_osr_pre_fs(func)
+        && can_build_osr_entry_fs(func)
     {
         return Some(PreFsPlan::OsrEntry);
     }
@@ -616,60 +619,6 @@ fn find_or_plan_pre_fs(
         }
     }
     None
-}
-
-fn can_build_osr_pre_fs(func: &Func) -> bool {
-    for &iid in &func.blocks[func.entry].insts {
-        let eff = func.insts[iid].op.effects();
-        if !eff.writes.is_empty() || eff.can_gc || eff.can_throw {
-            return false;
-        }
-    }
-    let mut slot_count: Option<usize> = None;
-    for (_, fs) in func.frame_states.iter_enumerated() {
-        if fs.outer.is_some() {
-            continue;
-        }
-        if fs.registers.is_empty() {
-            return false;
-        }
-        match slot_count {
-            None => slot_count = Some(fs.registers.len()),
-            Some(n) if n != fs.registers.len() => return false,
-            Some(_) => {}
-        }
-    }
-    slot_count.is_some()
-}
-
-fn build_osr_pre_fs(func: &mut Func) -> FsId {
-    let osr_pc = func.osr_entry.map_or(0, |(_, pc)| pc);
-    let first_fs = func.frame_states.iter_enumerated().find_map(|(_, fs)| {
-        fs.outer
-            .is_none()
-            .then_some((fs.function, fs.registers.len()))
-    });
-    let (function, slot_count) = first_fs.unwrap_or((FunctionRef::new(0), 0));
-    let mut registers = vec![FsValue::OptimizedOut; slot_count];
-    for &iid in &func.blocks[func.entry].insts {
-        let inst = &func.insts[iid];
-        if let Op::LoadFrameReg(reg) = inst.op
-            && let Some(val) = inst.result
-            && reg.index() < slot_count
-        {
-            registers[reg.index()] = FsValue::Value(val);
-        }
-    }
-    func.frame_states.push(FrameState {
-        function,
-        bytecode_offset: osr_pc,
-        outer: None,
-        this: FsValue::Undefined,
-        args: Vec::new(),
-        registers,
-        context: FsValue::Undefined,
-        after_call: None,
-    })
 }
 
 fn fs_subst_dominated_by(
@@ -714,74 +663,6 @@ fn fs_subst_dominated_by(
     true
 }
 
-fn clone_fs_with_map(func: &mut Func, fs_id: FsId, map: &HashMap<ValueId, ValueId>) -> FsId {
-    let mut alloc_cache = HashMap::new();
-    clone_fs_with_map_rec(func, fs_id, map, &mut alloc_cache)
-}
-
-fn clone_fs_with_map_rec(
-    func: &mut Func,
-    fs_id: FsId,
-    map: &HashMap<ValueId, ValueId>,
-    alloc_cache: &mut HashMap<AllocId, AllocId>,
-) -> FsId {
-    let new_outer = func.frame_states[fs_id]
-        .outer
-        .map(|o| clone_fs_with_map_rec(func, o, map, alloc_cache));
-    let mut cloned = func.frame_states[fs_id].clone();
-    cloned.outer = new_outer;
-    cloned.this = remap_fv_with_map(func, cloned.this, map, alloc_cache);
-    cloned.context = remap_fv_with_map(func, cloned.context, map, alloc_cache);
-    for a in &mut cloned.args {
-        *a = remap_fv_with_map(func, *a, map, alloc_cache);
-    }
-    for r in &mut cloned.registers {
-        *r = remap_fv_with_map(func, *r, map, alloc_cache);
-    }
-    func.frame_states.push(cloned)
-}
-
-fn remap_fv_with_map(
-    func: &mut Func,
-    fv: FsValue,
-    map: &HashMap<ValueId, ValueId>,
-    alloc_cache: &mut HashMap<AllocId, AllocId>,
-) -> FsValue {
-    match fv {
-        FsValue::Value(v) => FsValue::Value(map.get(&v).copied().unwrap_or(v)),
-        FsValue::Materialize(aid) => {
-            if let Some(&mapped) = alloc_cache.get(&aid) {
-                return FsValue::Materialize(mapped);
-            }
-            let mut obj = func.allocations[aid].clone();
-            let mut changed = false;
-            if let Some(ex) = obj.existing {
-                let next = remap_fv_with_map(func, ex, map, alloc_cache);
-                if next != ex {
-                    obj.existing = Some(next);
-                    changed = true;
-                }
-            }
-            for i in 0..obj.fields.len() {
-                let cur = obj.fields[i];
-                let next = remap_fv_with_map(func, cur, map, alloc_cache);
-                if next != cur {
-                    obj.fields[i] = next;
-                    changed = true;
-                }
-            }
-            let out_aid = if changed {
-                func.allocations.push(obj)
-            } else {
-                aid
-            };
-            alloc_cache.insert(aid, out_aid);
-            FsValue::Materialize(out_aid)
-        }
-        FsValue::Const(_) | FsValue::Undefined | FsValue::OptimizedOut => fv,
-    }
-}
-
 fn push_block_inst(
     func: &mut Func,
     bid: BlockId,
@@ -824,14 +705,15 @@ fn prepare_loop_phi_init(func: &mut Func, plan: &LoopPhiPlan, init_mode: InitMod
             match pre_plan {
                 PreFsPlan::AlreadyGuarded => {}
                 PreFsPlan::OsrEntry => {
-                    let gfs = build_osr_pre_fs(func);
-                    let _ = push_block_inst(
-                        func,
-                        plan.pre,
-                        Op::GuardShape(plan.init_val, plan.shape),
-                        Some(gfs),
-                        None,
-                    );
+                    if let Some(gfs) = build_osr_entry_fs(func) {
+                        let _ = push_block_inst(
+                            func,
+                            plan.pre,
+                            Op::GuardShape(plan.init_val, plan.shape),
+                            Some(gfs),
+                            None,
+                        );
+                    }
                 }
                 PreFsPlan::CloneHeader(seed_fs) => {
                     let pre_args = match &func.blocks[plan.pre].term {
@@ -845,7 +727,7 @@ fn prepare_loop_phi_init(func: &mut Func, plan: &LoopPhiPlan, init_mode: InitMod
                         .copied()
                         .zip(pre_args)
                         .collect();
-                    let gfs = clone_fs_with_map(func, seed_fs, &map);
+                    let gfs = clone_fs_substituting(func, seed_fs, &map);
                     let _ = push_block_inst(
                         func,
                         plan.pre,

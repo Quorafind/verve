@@ -6,9 +6,9 @@
 use core::hash::BuildHasher;
 use std::collections::HashMap;
 
-use crate::index::{AllocId, BlockId, FsId, Idx, IndexVec, InstId, ValueId};
+use crate::index::{AllocId, BlockId, FsId, FunctionRef, Idx, IndexVec, InstId, ValueId};
 use crate::ir::{
-    Block, CallTarget, Def, FsValue, Func, Inst, IntrinsicOp, Op, Terminator, ValueData,
+    Block, CallTarget, Def, FrameState, FsValue, Func, Inst, IntrinsicOp, Op, Terminator, ValueData,
 };
 
 /// Follows `replacements` transitively to find the canonical representative of `val`.
@@ -327,4 +327,144 @@ fn remap_compacted_refs(
             .flatten()
             .map_or(FsValue::OptimizedOut, FsValue::Value)
     });
+}
+
+/// Returns `true` if `func` is an OSR function whose entry block can safely host guards
+/// backed by a synthesized OSR-entry [`FrameState`] at `osr_pc`.
+#[must_use]
+pub(crate) fn can_build_osr_entry_fs(func: &Func) -> bool {
+    let Some((osr_hdr, _)) = func.osr_entry else {
+        return false;
+    };
+    let jumps_to_hdr = matches!(
+        func.blocks[func.entry].term,
+        Terminator::Jump { target, .. } if target == osr_hdr
+    );
+    if !jumps_to_hdr {
+        return false;
+    }
+    for &iid in &func.blocks[func.entry].insts {
+        let eff = func.insts[iid].op.effects();
+        if !eff.writes.is_empty() || eff.can_gc || eff.can_throw {
+            return false;
+        }
+    }
+    let mut slot_count: Option<usize> = None;
+    for (_, fs) in func.frame_states.iter_enumerated() {
+        if fs.outer.is_some() {
+            continue;
+        }
+        if fs.registers.is_empty() {
+            return false;
+        }
+        match slot_count {
+            None => slot_count = Some(fs.registers.len()),
+            Some(n) if n != fs.registers.len() => return false,
+            Some(_) => {}
+        }
+    }
+    slot_count.is_some()
+}
+
+/// Synthesizes a top-level [`FrameState`] at the OSR entry bytecode offset from `LoadFrameReg`s.
+pub(crate) fn build_osr_entry_fs(func: &mut Func) -> Option<FsId> {
+    let (_, osr_pc) = func.osr_entry?;
+    let (function, slot_count) = func.frame_states.iter_enumerated().find_map(|(_, fs)| {
+        fs.outer
+            .is_none()
+            .then_some((fs.function, fs.registers.len()))
+    })?;
+    let mut registers = vec![FsValue::OptimizedOut; slot_count];
+    for &iid in &func.blocks[func.entry].insts {
+        let inst = &func.insts[iid];
+        if let Op::LoadFrameReg(reg) = inst.op
+            && let Some(val) = inst.result
+            && reg.index() < slot_count
+        {
+            registers[reg.index()] = FsValue::Value(val);
+        }
+    }
+    Some(func.frame_states.push(FrameState {
+        function: FunctionRef::new(function.raw()),
+        bytecode_offset: osr_pc,
+        outer: None,
+        this: FsValue::Undefined,
+        args: Vec::new(),
+        registers,
+        context: FsValue::Undefined,
+        after_call: None,
+    }))
+}
+
+/// Clones `fs_id` (and its `outer` chain and nested `VirtualObject`s), substituting values via `map`.
+pub(crate) fn clone_fs_substituting<S: BuildHasher>(
+    func: &mut Func,
+    fs_id: FsId,
+    map: &HashMap<ValueId, ValueId, S>,
+) -> FsId {
+    let mut alloc_cache = HashMap::new();
+    clone_fs_subst_rec(func, fs_id, map, &mut alloc_cache)
+}
+
+fn clone_fs_subst_rec<S: BuildHasher>(
+    func: &mut Func,
+    fs_id: FsId,
+    map: &HashMap<ValueId, ValueId, S>,
+    alloc_cache: &mut HashMap<AllocId, AllocId>,
+) -> FsId {
+    let new_outer = func.frame_states[fs_id]
+        .outer
+        .map(|o| clone_fs_subst_rec(func, o, map, alloc_cache));
+    let mut cloned = func.frame_states[fs_id].clone();
+    cloned.outer = new_outer;
+    cloned.this = remap_fv_subst(func, cloned.this, map, alloc_cache);
+    cloned.context = remap_fv_subst(func, cloned.context, map, alloc_cache);
+    for a in &mut cloned.args {
+        *a = remap_fv_subst(func, *a, map, alloc_cache);
+    }
+    for r in &mut cloned.registers {
+        *r = remap_fv_subst(func, *r, map, alloc_cache);
+    }
+    func.frame_states.push(cloned)
+}
+
+fn remap_fv_subst<S: BuildHasher>(
+    func: &mut Func,
+    fv: FsValue,
+    map: &HashMap<ValueId, ValueId, S>,
+    alloc_cache: &mut HashMap<AllocId, AllocId>,
+) -> FsValue {
+    match fv {
+        FsValue::Value(v) => FsValue::Value(map.get(&v).copied().unwrap_or(v)),
+        FsValue::Materialize(aid) => {
+            if let Some(&mapped) = alloc_cache.get(&aid) {
+                return FsValue::Materialize(mapped);
+            }
+            let mut obj = func.allocations[aid].clone();
+            let mut changed = false;
+            if let Some(ex) = obj.existing {
+                let next = remap_fv_subst(func, ex, map, alloc_cache);
+                if next != ex {
+                    obj.existing = Some(next);
+                    changed = true;
+                }
+            }
+            for i in 0..obj.fields.len() {
+                let cur = obj.fields[i];
+                let next = remap_fv_subst(func, cur, map, alloc_cache);
+                if next != cur {
+                    obj.fields[i] = next;
+                    changed = true;
+                }
+            }
+            let out_aid = if changed {
+                func.allocations.push(obj)
+            } else {
+                aid
+            };
+            alloc_cache.insert(aid, out_aid);
+            FsValue::Materialize(out_aid)
+        }
+        FsValue::Const(_) | FsValue::Undefined | FsValue::OptimizedOut => fv,
+    }
 }

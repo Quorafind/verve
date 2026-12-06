@@ -32,11 +32,11 @@ use crate::vm::CodeBlock;
 use crate::vm::feedback::FeedbackCell;
 use crate::vm::opcode::{Instruction, RegisterOperand};
 
-use super::emit_mem::{BindingMeta, IcPlan, MonoIc, OptSnapshot};
 use super::graph::{
     BuildFailure, DecodedInst, GraphCtx, InlineFrame, ScannedT2, branch_target,
     compute_reg_liveness, scan_and_validate, scan_for_t2,
 };
+use super::snapshot::{BindingMeta, IcPlan, MonoIc, OptSnapshot};
 
 /// Maximum nested inlining depth.
 pub(super) const MAX_INLINE_DEPTH: u8 = 4;
