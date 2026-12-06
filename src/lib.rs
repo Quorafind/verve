@@ -131,6 +131,7 @@ pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
 pub use navigator::electron_user_agent;
 pub use network::dns::map_host;
+pub use network::focus::Focus;
 pub use network::{ListenPermission, NetworkDiagnostics, NetworkRule, ProxyEnv};
 pub use permission::{FsAccess, Permissions};
 pub use process::{
@@ -212,8 +213,14 @@ impl WakeSlot {
     }
 
     fn set(&self, waker: Option<Waker>) {
-        if let Ok(mut slot) = self.0.write() {
-            *slot = waker;
+        self.replace(waker);
+    }
+
+    /// Puts `waker` in the slot, and answers the one it had.
+    pub(crate) fn replace(&self, waker: Option<Waker>) -> Option<Waker> {
+        match self.0.write() {
+            Ok(mut slot) => std::mem::replace(&mut *slot, waker),
+            Err(_) => None,
         }
     }
 
@@ -891,6 +898,12 @@ impl Runtime {
         shared(&self.context).wake.set(waker);
     }
 
+    /// A waker for another thread that wakes this realm by whatever waker it has at the time:
+    /// the host's, or a [`Focus`]'s while one waits.
+    pub fn realm_waker(&self) -> Waker {
+        realm_waker(&self.context)
+    }
+
     /// When the earliest timer is due, on the host's clock; `None` when there are none.
     pub fn next_due(&self) -> Option<Millis> {
         self.next_due_held(None)
@@ -1065,6 +1078,12 @@ impl Runtime {
 }
 
 /// The runtime's shared state, from inside a native function.
+/// [`Runtime::realm_waker`], from a native function of the realm.
+pub fn realm_waker(context: &Context) -> Waker {
+    let slot = std::sync::Arc::clone(&shared(context).wake);
+    std::sync::Arc::new(move || slot.wake())
+}
+
 pub(crate) fn shared(context: &Context) -> Rc<Shared> {
     context
         .get_data::<Rc<Shared>>()

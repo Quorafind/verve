@@ -729,15 +729,17 @@ fn header_object(list: &[(String, String)], cx: &mut Context) -> JsResult<JsObje
 
 /// The agent `fetch` keeps per module: kept-alive connections, closed after [`IDLE_MS`] unused.
 fn agent(module: &JsValue, cx: &mut Context) -> JsResult<JsValue> {
+    // A synchronous request's beat hears only the connections made in it: none from the pool.
+    let lone = crate::network::focus::focused(cx);
     let kept = get(module, "__fetchAgent", cx)?;
-    if kept.is_object() {
+    if kept.is_object() && !lone {
         return Ok(kept);
     }
     let class = get(module, "Agent", cx)?
         .as_object()
         .ok_or_else(|| crate::native::type_error("Agent"))?;
     let options = object(cx);
-    options.set(js_string!("keepAlive"), true, false, cx)?;
+    options.set(js_string!("keepAlive"), !lone, false, cx)?;
     let agent = class.construct(&[options.into()], None, cx)?;
     // Undici's proxy rules: the realm's proxy, `HTTP_PROXY` standing in for `HTTPS_PROXY`.
     hidden(&agent, js_string!("__proxyRealm"), js_text("fetch"), cx)?;
@@ -761,7 +763,7 @@ fn agent(module: &JsValue, cx: &mut Context) -> JsResult<JsValue> {
         Ok(JsValue::undefined())
     });
     invoke(&agent, "on", &[js_text("free"), free.into()], cx)?;
-    if let Some(target) = module.as_object() {
+    if let Some(target) = module.as_object().filter(|_| !lone) {
         hidden(&target, js_string!("__fetchAgent"), agent.clone(), cx)?;
     }
     Ok(agent)

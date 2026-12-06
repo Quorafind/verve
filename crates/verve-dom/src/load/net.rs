@@ -593,6 +593,35 @@ pub(crate) fn fetch_response(context: &mut Context, url: Url, method: &str) -> J
     Ok(promise.into())
 }
 
+/// A synchronous request's [`fetch_response`]: a promise settled already, as the loader answers
+/// at once; one that answers later is not waited for, and the request fails.
+pub(crate) fn fetch_now(context: &mut Context, url: Url, method: &str) -> JsResult<JsValue> {
+    let inbox: Inbox = Default::default();
+    let loader = shared(context).borrow().load.loader.clone();
+    let initiator = Some(shared(context).borrow().url.clone());
+    let request = LoadRequest {
+        url: url.clone(),
+        destination: Destination::Fetch,
+        initiator,
+        method: method.to_owned(),
+        headers: Vec::new(),
+        body: None,
+        cors: CorsMode::NoCors,
+    };
+    send(context, (request, None), inbox.clone(), 0, loader);
+    let result = inbox.borrow_mut().pop().map(|(_, result)| result);
+    let result = result.unwrap_or_else(|| LoadResult::failed(url, -2, "ERR_FAILED"));
+    let (ok, value) = response_of(result, context)?;
+    native::settled(
+        if ok {
+            Ok(value)
+        } else {
+            Err(JsError::from_opaque(value))
+        },
+        context,
+    )
+}
+
 /// A loader's answer to a page's `fetch`: the `Response`, or the `TypeError` fetch rejects with.
 pub(crate) fn answer(
     runtime: &mut verve::Runtime,
@@ -600,38 +629,40 @@ pub(crate) fn answer(
     reject: JsFunction,
     result: LoadResult,
 ) {
-    let context = runtime.context();
-    let outcome = (|| -> JsResult<(bool, JsValue)> {
-        let Ok(body) = result.body else {
-            let error = verve::native::type_error("Failed to fetch");
-            return Ok((false, JsError::into_opaque(error, context)?));
-        };
-        let bytes = JsUint8Array::from_iter(body, context)?;
-        let init = object(context);
-        init.set(
-            boa_engine::js_string!("status"),
-            result.status,
-            false,
-            context,
-        )?;
-        if let Some(mime) = &result.mime {
-            let headers = native::object(context);
-            headers.set(
-                boa_engine::js_string!("content-type"),
-                js_text(mime),
-                false,
-                context,
-            )?;
-            init.set(boa_engine::js_string!("headers"), headers, false, context)?;
-        }
-        let response =
-            verve::native::construct_global(context, "Response", &[bytes.into(), init.into()])?;
-        Ok((true, response.into()))
-    })();
+    let outcome = response_of(result, runtime.context());
     let (ok, value) = outcome.unwrap_or((false, JsValue::undefined()));
     let settle = if ok { resolve } else { reject };
     if let Err(error) = settle.call(&JsValue::undefined(), &[value], runtime.context()) {
         verve::report(runtime.context(), &error);
     }
     runtime.run_microtasks();
+}
+
+/// The `Response` a loader's answer makes (`true`), or the `TypeError` a fetch fails with.
+fn response_of(result: LoadResult, context: &mut Context) -> JsResult<(bool, JsValue)> {
+    let Ok(body) = result.body else {
+        let error = verve::native::type_error("Failed to fetch");
+        return Ok((false, JsError::into_opaque(error, context)?));
+    };
+    let bytes = JsUint8Array::from_iter(body, context)?;
+    let init = object(context);
+    init.set(
+        boa_engine::js_string!("status"),
+        result.status,
+        false,
+        context,
+    )?;
+    if let Some(mime) = &result.mime {
+        let headers = native::object(context);
+        headers.set(
+            boa_engine::js_string!("content-type"),
+            js_text(mime),
+            false,
+            context,
+        )?;
+        init.set(boa_engine::js_string!("headers"), headers, false, context)?;
+    }
+    let response =
+        verve::native::construct_global(context, "Response", &[bytes.into(), init.into()])?;
+    Ok((true, response.into()))
 }

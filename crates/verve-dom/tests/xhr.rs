@@ -556,3 +556,89 @@ fn a_byte_order_mark_split_across_chunks_still_says_the_encoding() {
         );
     });
 }
+
+#[test]
+fn a_synchronous_request_waits_in_send_and_fires_only_its_end() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(&format!(
+            "{RECORD}
+             const x = new XMLHttpRequest();
+             record(x);
+             Promise.resolve().then(() => out.push('microtask'));
+             setTimeout(() => out.push('timer'), 0);
+             x.open('POST', '/bytes?text/plain&546573742048657265', false);
+             x.send('Test Message');
+             out.push('sent ' + x.readyState + ' ' + x.status + ' ' + x.responseText);
+             setTimeout(() => {{ done = true; }}, 10);"
+        ));
+        assert_eq!(
+            run(&mut page),
+            [
+                "1",
+                "4",
+                "load(9,9,true)",
+                "loadend(9,9,true)",
+                "sent 4 200 Test Here",
+                "microtask",
+                "timer",
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_synchronous_request_holds_what_the_page_started_before_it() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "const a = new XMLHttpRequest();
+             let last = 0;
+             a.onreadystatechange = () => {
+                if (a.readyState !== last) out.push('async ' + a.readyState);
+                last = a.readyState;
+             };
+             a.onloadend = () => { done = true; };
+             a.open('GET', '/chunks?2');
+             a.send();
+             const s = new XMLHttpRequest();
+             s.onreadystatechange = () => out.push('sync ' + s.readyState);
+             s.open('GET', '/chunks?3', false);
+             s.send();
+             out.push('sync ' + s.responseText);",
+        );
+        assert_eq!(
+            run(&mut page),
+            [
+                "async 1",
+                "sync 1",
+                "sync 4",
+                "sync ababab",
+                "async 2",
+                "async 3",
+                "async 4"
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_synchronous_request_that_fails_throws_a_network_error() {
+    on_page(|| {
+        let (mut page, port) = page();
+        page.eval(&format!(
+            "{RECORD}
+             const fail = (url, method) => {{
+                const x = new XMLHttpRequest();
+                x.open(method || 'GET', url, false);
+                record(x);
+                try {{ x.send('Test Message'); out.push('sent'); }}
+                catch (e) {{ out.push(e.name + ' ' + x.readyState + ' ' + x.status); }}
+             }};
+             fail('http://127.0.0.1:1/');
+             fail('http://localhost:{port}/echo');
+             done = true;"
+        ));
+        assert_eq!(run(&mut page), ["NetworkError 4 0", "NetworkError 4 0"]);
+    });
+}

@@ -11,6 +11,10 @@
 //! round trip to the main process, which is told only that they changed. A `webRequest` listener
 //! lives in the main process; a request is shown to it by message, and only if the session's
 //! filter for that stage wants it ([`crate::net_watch`]).
+//!
+//! While the page waits in a synchronous request ([`verve::Focus`]) it runs no job, so what it
+//! asks goes out at once and what the main process answers comes by the page's lane
+//! ([`crate::hub::lane`]) instead.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -28,10 +32,11 @@ use verve_dom::CookieBackend;
 
 use crate::api::ipc_renderer::Outbox;
 use crate::hub::cookies::{Access, CookieStore, Source};
+use crate::hub::lane::Lane;
 use crate::hub::{Hub, Privileged, Session};
 use crate::msg::{
-    CookieChange, FromRenderer, ProtoRequest, SessionId, WebPreferences, WebRequestDetails,
-    WebRequestReply, WebRequestStage,
+    CookieChange, FromRenderer, ProtoRequest, SessionId, ToRenderer, WebPreferences,
+    WebRequestDetails, WebRequestReply, WebRequestStage,
 };
 use crate::net_watch::{Listeners, Then, Watch};
 
@@ -88,13 +93,16 @@ pub(crate) struct RendererNet {
     asks: Rc<Asks>,
     /// The custom schemes registered `corsEnabled`.
     cors_schemes: Vec<String>,
+    /// What the page hears while it waits in a synchronous request; `None` for a page the hub
+    /// does not know.
+    lane: Option<Arc<Lane>>,
 }
 
 impl RendererNet {
     pub(crate) fn new(
         session: Arc<Session>,
         outbox: Outbox,
-        (jar, cors_schemes): (Arc<CookieStore>, Vec<String>),
+        (jar, cors_schemes, lane): (Arc<CookieStore>, Vec<String>, Option<Arc<Lane>>),
     ) -> Rc<Self> {
         let asks = Rc::new(Asks {
             owner: Arc::clone(&session),
@@ -117,7 +125,24 @@ impl RendererNet {
             watch,
             asks,
             cors_schemes,
+            lane,
         })
+    }
+
+    /// What the main process said, heard in a wait's beat as the page's job would have heard it.
+    fn hear(&self, msg: ToRenderer, context: &mut Context) {
+        match msg {
+            ToRenderer::ProtocolHead {
+                call,
+                status,
+                status_text,
+                headers,
+            } => self.head(call, status, status_text, headers),
+            ToRenderer::ProtocolChunk { call, bytes } => self.chunk(call, bytes),
+            ToRenderer::ProtocolEnd { call, error } => self.end(call, error),
+            ToRenderer::WebRequestReply { call, reply } => self.web_reply(call, reply, context),
+            _ => {}
+        }
     }
 
     /// The page is now at `url`: what its requests come from.
@@ -228,7 +253,7 @@ impl CookieBackend for PageCookies {
 /// Gives `runtime` the browser's network of the session `prefs.partition` names, and answers it.
 pub(crate) fn install(
     runtime: &mut Runtime,
-    hub: &Hub,
+    (hub, lane): (&Hub, Option<Arc<Lane>>),
     prefs: &WebPreferences,
     outbox: &Outbox,
 ) -> Network {
@@ -239,7 +264,7 @@ pub(crate) fn install(
     let net = RendererNet::new(
         Arc::clone(&session),
         Rc::clone(outbox),
-        (Arc::clone(&jar), cors_schemes),
+        (Arc::clone(&jar), cors_schemes, lane),
     );
     runtime.set_browser_net(Some(Rc::clone(&net) as Rc<dyn BrowserNet>));
     let cookies = Box::new(PageCookies {
@@ -327,6 +352,38 @@ impl BrowserNet for RendererNet {
 
     fn user_agent(&self) -> Option<String> {
         self.session.user_agent()
+    }
+
+    fn focus_begin(&self, mark: u64, context: &mut Context) {
+        if let Some(lane) = &self.lane {
+            lane.open((mark, self.asks.next.get()), verve::realm_waker(context));
+        }
+        crate::api::ipc_renderer::flush(context);
+    }
+
+    fn focus_beat(&self, context: &mut Context) -> usize {
+        crate::api::ipc_renderer::flush(context);
+        let heard = self
+            .lane
+            .as_ref()
+            .map(|lane| lane.take())
+            .unwrap_or_default();
+        let count = heard.len();
+        for msg in heard {
+            self.hear(msg, context);
+        }
+        count
+    }
+
+    fn focus_end(&self, context: &mut Context) {
+        let left = self
+            .lane
+            .as_ref()
+            .map(|lane| lane.close())
+            .unwrap_or_default();
+        for msg in left {
+            self.hear(msg, context);
+        }
     }
 
     fn proxy(&self, url: &url::Url) -> Route {

@@ -1,6 +1,6 @@
 # XMLHttpRequest to the standard
 
-Status: 2026-12-06. Step 1 done; the steps below are in order of work. Follows `docs/cors.md` and
+Status: 2026-12-06. Steps 1 and 2 done; the steps below are in order of work. Follows `docs/cors.md` and
 `docs/cookies.md`.
 
 ## Where we are
@@ -86,6 +86,38 @@ well-formed is `null`; what it accepts is built by `DOMParser`'s parser.
 An error a listener throws reaches the console but not `window.onerror`: that is so for every
 event a DOM fires from Rust, not only XHR's (`xhr/thrown-error-in-events`).
 
+## Where step 2 left it
+
+A synchronous request waits in `send()` in a nested beat, `verve::Focus` (`src/network/focus.rs`):
+
+- `begin` marks the realm's last network id (sockets and lookups share the counter) and the last
+  host ticket (`browser_net::fresh_id`). What comes for an id or ticket at or below the mark is
+  held, in its order; `end` puts it back in front of `revoked` and of the host's inbox, and
+  wakes the host to deliver it.
+- The microtasks queued before `begin` are set aside, and put back in front at `end`. A focused
+  turn ends without the checkpoint's own steps (unhandled rejections, kept objects,
+  finalization), which wait for the next ordinary turn.
+- No timer, worker message or file operation runs. The realm's waker is swapped for the
+  focus's own bell while it waits, so the reactor and the host's threads wake it.
+- A `fetch` made in a focus takes a connection of its own (an agent without keep-alive): a
+  pooled one's events would be held.
+- The host takes part through three `BrowserNet` methods, `focus_begin`, `focus_beat` and
+  `focus_end`. Electron's page sends its outbox at once in each beat, and the main process's
+  answers to the requests made in the wait (custom schemes, `webRequest` verdicts) skip the
+  page's job queue by the page's lane (`verve-electron/src/hub/lane.rs`). An answer to a
+  request made before the wait goes the usual way, so one request's answers keep their order.
+- A URL the DOM's loader claims (Electron's `file:` and `data:`) is answered at once
+  (`load::fetch_now`); a loader that answers later fails a synchronous request.
+
+`send()` of a synchronous request fires no `loadstart` and no `progress`, and its `upload` hears
+nothing: only `readystatechange` (`DONE`), `load` and `loadend` at the end. A failure throws
+`NetworkError` (`TimeoutError`, `AbortError`) with Chromium's message, after setting `DONE`.
+
+Two WPT subtests passed before only because the request was sent asynchronously, and now fail
+for gaps of step 3: `xhr/response-method` reads a head that ends in bare LFs, and
+`xhr/send-authentication-cors-setrequestheader-no-cred` expects the `error` event a synchronous
+request does not fire (it throws, as the standard and Chromium have it).
+
 ## Order of work
 
 1. **The asynchronous request, to the standard.**
@@ -133,7 +165,9 @@ event a DOM fires from Rust, not only XHR's (`xhr/thrown-error-in-events`).
      process answers on its own thread, so the wait ends.
 
 3. **The fetch gaps the tests show through XHR.**
-   - A `data:` response carries only `Content-Type`.
+   - A `data:` response carries only `Content-Type`, and a `data:` URL whose base64 is not
+     forgiving-base64 (`=` misplaced, a length that leaves one character over) is a network
+     error (`xhr/send-network-error-sync-events`).
    - A `blob:` request honours `Range` (206, `Content-Range`).
    - A response whose header value holds a NUL or a bare CR/LF is a network error.
    - `open()`'s user and password go with the request as the standard's URL credentials:
@@ -147,7 +181,8 @@ event a DOM fires from Rust, not only XHR's (`xhr/thrown-error-in-events`).
      read (the `.asis` resources of `xhr/`).
    - A kept-alive connection that answered a chunked response serves the next request; the
      second request on it fails today, for `fetch` as for XHR
-     (`xhr/split-byte-order-mark`).
+     (`xhr/split-byte-order-mark`). `xhr/send-redirect` (302, `GET`) now and then reads another
+     response's headers, on the baseline too: probably the same.
 
 Each step is measured on the `cors` and `loads` sets against the latest baseline, and kept only
 if nothing is lost.
