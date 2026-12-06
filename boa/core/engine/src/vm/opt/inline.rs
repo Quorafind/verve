@@ -398,7 +398,7 @@ pub(super) fn snapshot_inline_ctor(
     depth: u8,
     warm_for_cold_deopt: bool,
 ) -> CtorSnap {
-    if depth >= MAX_INLINE_DEPTH {
+    if depth >= MAX_TOTAL_INLINE_DEPTH {
         return CtorSnap::Unsupported;
     }
 
@@ -565,7 +565,7 @@ pub(super) fn snapshot_inline_ctor(
         vec![(FxHashMap::default(), None); raw_stages.len()];
     for idx in (0..raw_stages.len()).rev() {
         let stage = &raw_stages[idx];
-        let allow_tail = tail_eligible_idx == Some(idx);
+        let allow_tail = depth < MAX_INLINE_DEPTH && tail_eligible_idx == Some(idx);
         match analyze_ctor_stage(
             &stage.code,
             &stage.decoded,
@@ -2296,7 +2296,7 @@ impl GraphCtx {
         pc_span: (u32, u32),
         fs: FsId,
     ) -> Result<InlineOutcome, BuildFailure> {
-        if self.inline_depth >= MAX_INLINE_DEPTH || !self.vstack.is_empty() {
+        if self.inline_depth >= MAX_TOTAL_INLINE_DEPTH || !self.vstack.is_empty() {
             return Ok(InlineOutcome::NotInlined);
         }
         let Some(CtorSnap::Ready(mut ctor)) = self.snap.inline_ctors.remove(&target_cell.addr())
@@ -2304,6 +2304,12 @@ impl GraphCtx {
             return Ok(InlineOutcome::NotInlined);
         };
         let has_tail = ctor.stages.iter().any(|s| s.tail_call_pc.is_some());
+        if has_tail && self.inline_depth >= MAX_INLINE_DEPTH {
+            self.snap
+                .inline_ctors
+                .insert(target_cell.addr(), CtorSnap::Ready(ctor));
+            return Ok(InlineOutcome::NotInlined);
+        }
         let (_pc, next_pc) = pc_span;
         let caller_after_fs = if has_tail {
             if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {

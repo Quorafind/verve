@@ -58,7 +58,7 @@ pub fn escape_and_forward(func: &mut Func) -> PassStats {
         return PassStats::default();
     }
     let mut sra = PassStats::default();
-    for _ in 0..6 {
+    for _ in 0..8 {
         let single = run_scalar_replacement(func);
         let merge_phi = run_merge_phi_sra_once(func);
         let loop_phi = run_loop_phi_sra_once(func);

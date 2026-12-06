@@ -4,11 +4,10 @@ use boa_jit_abi::{
     ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAG_DETACHED, ARRAY_BUFFER_FLAG_RESIZABLE,
     ARRAY_BUFFER_FLAGS_OFFSET, ARRAY_FLAGS_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET,
     HEAP_SHAPE_BIT, HEAP_STRING_TAG, HOLE_BITS, InstanceType, NULL_BITS, OBJECT_ELEMENTS_OFFSET,
-    OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags, RuntimeFn,
-    SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG,
-    TAG_MASK, TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET,
-    TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET,
-    UNDEFINED_BITS, jit_context_offsets,
+    OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags, SHAPE_ELEMENTS_KIND_OFFSET,
+    SHAPE_INSTANCE_TYPE_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG, TAG_MASK,
+    TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET,
+    TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET, UNDEFINED_BITS, jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
@@ -748,7 +747,7 @@ impl Lowerer<'_, '_> {
         Ok(None)
     }
 
-    pub(super) fn lower_allocate(&mut self, shape: HeapRef, words: u16, fs: FsId) -> ValRes {
+    pub(super) fn lower_allocate(&mut self, shape: HeapRef, words: u16) -> ValRes {
         let bytes = i64::from(words.max(1)) * 8;
         let cursor = self.load_jcx_ptr(jit_context_offsets::CURSOR);
         let limit = self.load_jcx_ptr(jit_context_offsets::LIMIT);
@@ -802,20 +801,14 @@ impl Lowerer<'_, '_> {
         self.b.switch_to_block(slow_bb);
         let slow_shape = self.load_heap_ref(shape)?;
         let bytes_arg = self.b.ins().iconst(I64, bytes);
-        let slow_res =
-            self.emit_runtime_call_raw(RuntimeFn::AllocSlow, &[slow_shape, bytes_arg], fs)?;
+        let slow_res = self.emit_alloc_slow_call(&[slow_shape, bytes_arg]);
         self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
 
         self.b.switch_to_block(done_bb);
         Ok(self.b.block_params(done_bb)[0])
     }
 
-    pub(super) fn lower_alloc_elements(
-        &mut self,
-        shape_word: ValueId,
-        cap: u16,
-        fs: FsId,
-    ) -> ValRes {
+    pub(super) fn lower_alloc_elements(&mut self, shape_word: ValueId, cap: u16) -> ValRes {
         let sw = self.clif_val(shape_word)?;
         let bytes = 16 + i64::from(cap) * 8;
         let cursor = self.load_jcx_ptr(jit_context_offsets::CURSOR);
@@ -857,8 +850,7 @@ impl Lowerer<'_, '_> {
         // Sentinel `shape_bits == 0` instructs `rt_t2_alloc_slow` to allocate `Elements::alloc_in(cap)`.
         let zero_shape = self.b.ins().iconst(I64, 0);
         let cap_arg = self.b.ins().iconst(I64, i64::from(cap));
-        let slow_res =
-            self.emit_runtime_call_raw(RuntimeFn::AllocSlow, &[zero_shape, cap_arg], fs)?;
+        let slow_res = self.emit_alloc_slow_call(&[zero_shape, cap_arg]);
         self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
 
         self.b.switch_to_block(done_bb);

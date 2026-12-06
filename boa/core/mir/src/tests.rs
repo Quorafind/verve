@@ -561,7 +561,7 @@ fn op_effects_classification() {
     assert!(load_f0.reads.intersects(&store_f0.writes));
 
     let alloc_eff = Op::Allocate(HeapRef::new(0), 4).effects();
-    assert!(alloc_eff.can_gc && alloc_eff.requires_frame_state());
+    assert!(alloc_eff.can_gc && !alloc_eff.is_pure() && !alloc_eff.requires_frame_state());
 
     let call_eff = Op::CallRuntime(RuntimeFn::CallGeneric, vec![v0]).effects();
     assert_eq!(call_eff, Effects::CALL);
