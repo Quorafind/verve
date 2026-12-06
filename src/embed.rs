@@ -30,6 +30,13 @@ pub fn set_world_modules(context: &Context, world: WorldId, rules: ModuleRules) 
     shared(context).esm.set_world_rules(world, rules);
 }
 
+/// What a host gives the realm of every worker a realm starts beyond the runtime's own — the
+/// web platform's classes a page's workers have, `XMLHttpRequest` say — run on the worker's
+/// thread once its realm is made and before its script. It is given the worker's own address
+/// (`None` for one made from a path); what it answers wrong is written to the page's console.
+/// See [`Runtime::set_worker_setup`].
+pub type WorkerSetup = fn(&mut Runtime, Option<&url::Url>) -> Result<(), String>;
+
 /// Node's globals: what a realm without Node does not have, and what a page's embedder takes
 /// off the page when it has none. See [`Runtime::set_workers_node`].
 pub const NODE_GLOBALS: [&str; 5] = [
@@ -214,6 +221,13 @@ impl Runtime {
     /// inherited, and the worker has a global `require`. Workers of such a worker are the same.
     pub fn set_workers_node(&mut self, on: bool) {
         shared(&self.context).workers_node.set(on);
+    }
+
+    /// Says what the realm of every worker this realm starts from now on is set up with (see
+    /// [`WorkerSetup`]); `None`, the default, for the runtime's own alone. Workers of such a
+    /// worker are the same.
+    pub fn set_worker_setup(&mut self, setup: Option<WorkerSetup>) {
+        shared(&self.context).worker_setup.set(setup);
     }
 
     /// Says whether the page this realm runs may load local files as modules. With `false`,

@@ -66,6 +66,7 @@ mod storage;
 mod update;
 mod window_state;
 pub mod woff;
+mod worker;
 mod world;
 mod xml;
 

@@ -1,0 +1,216 @@
+//! What a dedicated worker's global scope is beyond its messages: its classes
+//! (`WorkerGlobalScope`, `DedicatedWorkerGlobalScope`, which `self` is an instance of), its
+//! `location`, and `importScripts()`, which fetches scripts as the worker's own was fetched
+//! and runs them in its global scope.
+
+use std::rc::Rc;
+
+use boa_engine::{
+    Context, JsResult, JsString, JsValue, js_string, native_function::NativeFunctionPointer,
+    property::Attribute,
+};
+
+use super::Fetcher;
+use crate::dom_events::{dom_exception_error, illegal, web_class};
+use crate::shared;
+
+/// What the worker's global scope keeps: its address, and how it fetches what it imports.
+#[derive(Default)]
+pub(crate) struct Scope {
+    /// The worker's own address, which `location` reads and what it imports resolves against:
+    /// `None` for one made from a path (a `file:` module worker).
+    pub base: Option<url::Url>,
+    pub fetcher: Option<Rc<Fetcher>>,
+}
+
+/// Gives the worker's global object its classes and `location`.
+pub(super) fn install(context: &mut Context) -> JsResult<()> {
+    let global = context.global_object();
+    let target = global.get(js_string!("EventTarget"), context)?;
+    let parent = match target.as_object() {
+        Some(constructor) => {
+            let prototype = constructor.get(js_string!("prototype"), context)?;
+            prototype
+                .as_object()
+                .map(|prototype| (constructor.clone(), prototype.clone()))
+        }
+        None => None,
+    };
+    let (scope, scope_proto) = web_class(
+        context,
+        "WorkerGlobalScope",
+        0,
+        illegal,
+        parent.as_ref().map(|(c, p)| (c, p)),
+        &[],
+        &[],
+    )?;
+    let (dedicated, dedicated_proto) = web_class(
+        context,
+        "DedicatedWorkerGlobalScope",
+        0,
+        illegal,
+        Some((&scope, &scope_proto)),
+        &[],
+        &[],
+    )?;
+    global.set_prototype_in(Some(dedicated_proto), context.heap_mut());
+    let (location_class, location_proto) = web_class(
+        context,
+        "WorkerLocation",
+        0,
+        illegal,
+        None,
+        LOCATION_METHODS,
+        LOCATION_ACCESSORS,
+    )?;
+    let location = crate::native::object(context);
+    location.set_prototype_in(Some(location_proto), context.heap_mut());
+    let hidden = Attribute::WRITABLE | Attribute::CONFIGURABLE;
+    for (name, class) in [
+        ("WorkerGlobalScope", scope),
+        ("DedicatedWorkerGlobalScope", dedicated),
+        ("WorkerLocation", location_class),
+    ] {
+        context.register_global_property(JsString::from(name), class, hidden)?;
+    }
+    context.register_global_property(js_string!("location"), location, Attribute::CONFIGURABLE)?;
+    Ok(())
+}
+
+/// The worker's address, as its `location` reads it.
+fn base(context: &Context) -> Option<url::Url> {
+    shared(context).port.borrow().as_ref()?.scope.base.clone()
+}
+
+/// A part of the worker's address: what `part` makes of it, or the empty string.
+fn part(context: &Context, part: fn(&url::Url) -> String) -> JsResult<JsValue> {
+    Ok(JsString::from(base(context).as_ref().map(part).unwrap_or_default()).into())
+}
+
+fn href(url: &url::Url) -> String {
+    url.as_str().to_owned()
+}
+
+/// What a part with a mark before it is: `?` and `#` only before what is there.
+fn marked(mark: char, part: Option<&str>) -> String {
+    part.filter(|p| !p.is_empty())
+        .map(|p| format!("{mark}{p}"))
+        .unwrap_or_default()
+}
+
+const LOCATION_METHODS: &[(&str, usize, NativeFunctionPointer)] =
+    &[("toString", 0, |_, _, cx| part(cx, href))];
+
+type Accessor = (
+    &'static str,
+    NativeFunctionPointer,
+    Option<NativeFunctionPointer>,
+);
+
+const LOCATION_ACCESSORS: &[Accessor] = &[
+    ("href", |_, _, cx| part(cx, href), None),
+    (
+        "origin",
+        |_, _, cx| part(cx, |u| u.origin().ascii_serialization()),
+        None,
+    ),
+    (
+        "protocol",
+        |_, _, cx| part(cx, |u| format!("{}:", u.scheme())),
+        None,
+    ),
+    (
+        "host",
+        |_, _, cx| {
+            part(cx, |u| match (u.host_str(), u.port()) {
+                (Some(host), Some(port)) => format!("{host}:{port}"),
+                (host, None) => host.unwrap_or_default().to_owned(),
+                (None, Some(_)) => String::new(),
+            })
+        },
+        None,
+    ),
+    (
+        "hostname",
+        |_, _, cx| part(cx, |u| u.host_str().unwrap_or_default().to_owned()),
+        None,
+    ),
+    (
+        "port",
+        |_, _, cx| part(cx, |u| u.port().map(|p| p.to_string()).unwrap_or_default()),
+        None,
+    ),
+    (
+        "pathname",
+        |_, _, cx| part(cx, |u| u.path().to_owned()),
+        None,
+    ),
+    (
+        "search",
+        |_, _, cx| part(cx, |u| marked('?', u.query())),
+        None,
+    ),
+    (
+        "hash",
+        |_, _, cx| part(cx, |u| marked('#', u.fragment())),
+        None,
+    ),
+];
+
+/// `importScripts(...urls)`: every address resolved against the worker's own (a `SyntaxError`
+/// for one that is none), then each fetched as the worker's own script was and run in its
+/// global scope, in order; one that cannot be had is a `NetworkError`, and what an earlier one
+/// did stays done.
+pub(super) fn import_scripts(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (base, fetcher) = shared(context)
+        .port
+        .borrow()
+        .as_ref()
+        .map(|port| (port.scope.base.clone(), port.scope.fetcher.clone()))
+        .unwrap_or_default();
+    let mut urls = Vec::with_capacity(args.len());
+    for value in args {
+        let text = value.to_string(context)?.to_std_string_escaped();
+        let parsed = match &base {
+            Some(base) => base.join(&text),
+            None => url::Url::parse(&text),
+        };
+        match parsed {
+            Ok(parsed) => urls.push(parsed),
+            Err(_) => {
+                return Err(dom_exception_error(
+                    context,
+                    &format!(
+                        "Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '{text}' is invalid."
+                    ),
+                    "SyntaxError",
+                ));
+            }
+        }
+    }
+    for url in urls {
+        let fetched = if url.scheme() == "data" {
+            crate::encoding::data_url(&url)
+                .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            match &fetcher {
+                Some(fetcher) => fetcher.fetch(&url),
+                None => Err("the worker has no way to fetch it".to_owned()),
+            }
+        };
+        let Ok(text) = fetched else {
+            return Err(dom_exception_error(
+                context,
+                &format!(
+                    "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '{url}' failed to load."
+                ),
+                "NetworkError",
+            ));
+        };
+        context.eval(
+            boa_engine::Source::from_bytes(&text).with_path(std::path::Path::new(url.as_str())),
+        )?;
+    }
+    Ok(JsValue::undefined())
+}

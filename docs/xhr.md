@@ -1,6 +1,6 @@
 # XMLHttpRequest to the standard
 
-Status: 2026-12-06. Steps 1 to 7 done; step 8 (workers) is the rest of `xhr/`.
+Status: 2026-12-06. Steps 1 to 8 done: what is left of `xhr/` is below, under "Left for good".
 Follows `docs/cors.md` and `docs/cookies.md`.
 
 ## Where we are
@@ -324,15 +324,28 @@ is set when the page loads after `install`, and a worker has no `importScripts` 
    - Left: a frame loads an XML file with the HTML parser still, as its scripts must run
      (`send-entity-body-document`'s windows-1252 XML document); `XMLSerializer` writes an
      element of an HTML document with no `xmlns`, where Chromium says the HTML namespace.
-8. **Workers.**
-   - A browser page's `Worker` fetches its `http(s)` script through the page's loader (the
-     worker host is set when a load starts, not only at `install`).
-   - `importScripts()` fetches and runs its scripts in order, synchronously, in the worker.
-   - A worker has `XMLHttpRequest`, `XMLHttpRequestUpload`, `ProgressEvent` and `FormData`:
-     the request part of `bind/xhr` without its documents (`responseXML` is `null`, no
-     `document` response type), asking through the worker's `fetch` with the worker's origin
-     and address.
-   - Then the `.any.worker.html` files run, `xmlhttprequest-timeout-worker-*` among them.
+8. **Workers.** Done:
+   - A page's `Worker` fetches its `http(s)` script through the page's loader: the worker host
+     is set when a load starts, not only at `install`.
+   - A worker's global object is a `DedicatedWorkerGlobalScope` (and `WorkerGlobalScope`,
+     `EventTarget`), with a `location` (`WorkerLocation`) of its address
+     (`src/worker/scope.rs`). `importScripts()` resolves its addresses against it, fetches each
+     as the worker's own script was (through the page's loader, or the worker's own network for
+     a standalone remote worker; a `data:` one is read in place), and runs them in order in the
+     worker's global scope: `SyntaxError` for an address that is none, `NetworkError` for one
+     that cannot be had.
+   - The kernel runs what the host gives every worker's realm on the worker's thread before its
+     script (`Runtime::set_worker_setup`); the DOM gives its workers a state as a document's
+     without a document (`crate::worker`): the worker's address is its URL, origin and
+     referrer. There, `XMLHttpRequest` and its classes are the window's, with no `responseXML`;
+     `responseType = "document"` is ignored, and a synchronous request may have a timeout and
+     a response type. The worker's `fetch` and `Request` are the page's: they resolve against
+     the worker's address and go out from its origin under the same-origin policy.
+   - The browser grants a page's workers the network its page has (`set_worker_permissions`);
+     Electron's still have none, as before.
+   - Left: a worker's requests carry no cookies (the page's store is the page thread's);
+     `importScripts` of another origin is refused (the page's loader keeps to its origin, where
+     the standard fetches a classic script `no-cors`); a `blob:` address is not imported.
 
 Left for good, or for other plans:
 

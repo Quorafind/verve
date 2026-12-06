@@ -718,11 +718,12 @@ impl Guest for WebPageGuest {
     }
 }
 
-/// Builds a strictly sandboxed browser [`Runtime`]: outbound network allowed, zero filesystem
-/// access, web-standard ESM resolution, and all Node globals removed from the global object.
+/// Builds a strictly sandboxed browser [`Runtime`]: outbound network allowed (to its workers
+/// too), zero filesystem access, web-standard ESM resolution, and all Node globals removed from
+/// the global object.
 fn build_sandbox_runtime() -> Runtime {
     let mut runtime = Runtime::new();
-    runtime.set_permissions(Permissions {
+    let permissions = Permissions {
         outbound: vec![NetworkRule {
             host: None,
             port: None,
@@ -730,7 +731,10 @@ fn build_sandbox_runtime() -> Runtime {
         fs_read: FsAccess::Only(Vec::new()),
         fs_write: FsAccess::Only(Vec::new()),
         ..Permissions::default()
-    });
+    };
+    // A page's workers reach the network as the page does (their `XMLHttpRequest`, `fetch`).
+    runtime.set_worker_permissions(permissions.clone());
+    runtime.set_permissions(permissions);
     if let Some(proxy) = crate::proxy::detect() {
         runtime.set_proxy_env(Some(proxy));
     }

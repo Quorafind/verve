@@ -91,6 +91,8 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
     runtime.set_error_reporter(Some(load::report_to_window));
     runtime.set_import_base(Some(import_base(&state)));
     load::install_worker_source(runtime, &state);
+    // Its workers have `XMLHttpRequest`.
+    runtime.set_worker_setup(Some(crate::worker::install));
     runtime.run_microtasks();
     Document::of(runtime).ok_or_else(|| "the document did not install".to_owned())
 }
