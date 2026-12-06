@@ -481,6 +481,21 @@ const SVG_ATTRIBUTES: &[&str] = &[
 /// An element's name as written out and as `tagName` answers it: an HTML element's in upper
 /// case (when `upper`), a foreign one's in its own case.
 pub fn qualified_name(dom: &Dom, id: NodeId, upper: bool) -> String {
+    let local = local_name(dom, id);
+    let name = match dom.prefix(id) {
+        Some(prefix) => format!("{prefix}:{local}"),
+        None => local,
+    };
+    let html = dom.get(id).is_some_and(|n| n.namespace == Namespace::Html);
+    if upper && html && dom.in_html_document(id) {
+        name.to_ascii_uppercase()
+    } else {
+        name
+    }
+}
+
+/// The element's local name (`localName`): SVG's in their case.
+pub fn local_name(dom: &Dom, id: NodeId) -> String {
     let Some(node) = dom.get(id) else {
         return String::new();
     };
@@ -488,8 +503,6 @@ pub fn qualified_name(dom: &Dom, id: NodeId, upper: bool) -> String {
         return String::new();
     };
     match node.namespace {
-        Namespace::Html if upper => tag.to_ascii_uppercase(),
-        Namespace::Html => tag.to_owned(),
         Namespace::Svg => svg_case(SVG_TAGS, tag).into_owned(),
         _ => tag.to_owned(),
     }

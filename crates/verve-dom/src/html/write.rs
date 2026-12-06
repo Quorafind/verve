@@ -16,10 +16,11 @@ pub fn inner_xml(dom: &Dom, id: NodeId) -> String {
 
 fn inner_in(dom: &Dom, id: NodeId, xml: bool) -> String {
     let mut out = String::new();
-    let raw = dom
-        .get(id)
-        .and_then(|n| n.tag())
-        .is_some_and(|t| raw_text(t) == Some(false));
+    let raw = !xml
+        && dom
+            .get(id)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| raw_text(t) == Some(false));
     for child in dom.children(id) {
         write(dom, *child, &mut out, raw, xml);
     }
@@ -59,6 +60,7 @@ fn write(dom: &Dom, id: NodeId, out: &mut String, raw: bool, xml: bool) {
         }
         match &node.kind {
             NodeKind::Text(text) if raw => out.push_str(text),
+            NodeKind::Text(text) if xml => out.push_str(&escape_xml(text, false)),
             NodeKind::Text(text) => out.push_str(&escape(text, false)),
             NodeKind::Comment(data) => {
                 out.push_str("<!--");
@@ -86,32 +88,34 @@ fn write(dom: &Dom, id: NodeId, out: &mut String, raw: bool, xml: bool) {
                     out.push(' ');
                     out.push_str(&key);
                     out.push_str("=\"");
-                    out.push_str(&escape(&value, true));
+                    if xml {
+                        out.push_str(&escape_xml(&value, true));
+                    } else {
+                        out.push_str(&escape(&value, true));
+                    }
                     out.push('"');
                 }
                 let html = node.namespace == Namespace::Html;
-                if xml && !html {
-                    let parent = dom.parent(id).and_then(|p| dom.get(p)).map(|p| p.namespace);
-                    let uri = node
-                        .namespace
-                        .uri()
-                        .filter(|_| parent != Some(node.namespace));
-                    if let Some(uri) = uri.filter(|_| dom.get_attr(id, "xmlns").is_none()) {
-                        out.push_str(" xmlns=\"");
-                        out.push_str(uri);
-                        out.push('"');
-                    }
+                // An HTML element says its namespace only in an XML document.
+                if xml && (!html || !dom.in_html_document(id)) {
+                    declare(dom, id, out);
                 }
-                if xml && !html && node.children().is_empty() {
+                let empty = node.children().is_empty();
+                if xml && !html && empty {
                     out.push_str("/>");
                     continue;
                 }
+                // XML writes a void element as `<br />`.
+                if xml && empty && VOID.contains(&tag.as_ref()) {
+                    out.push_str(" />");
+                    continue;
+                }
                 out.push('>');
-                if html && VOID.contains(&tag.as_ref()) {
+                if !xml && html && VOID.contains(&tag.as_ref()) {
                     continue;
                 }
                 stack.push((id, false, true));
-                let raw = html && raw_text(tag) == Some(false);
+                let raw = !xml && html && raw_text(tag) == Some(false);
                 stack.extend(
                     node.children()
                         .iter()
@@ -129,4 +133,56 @@ fn write(dom: &Dom, id: NodeId, out: &mut String, raw: bool, xml: bool) {
             }
         }
     }
+}
+
+/// Says the namespace of the element `id` where XML would not know it otherwise: with no prefix, where it is not its parent's; with one, where no attribute of
+/// its own or an ancestor's declares that prefix.
+fn declare(dom: &Dom, id: NodeId, out: &mut String) {
+    let Some(uri) = dom.namespace_uri(id) else {
+        return;
+    };
+    let key = match dom.prefix(id) {
+        None => {
+            let parent = dom
+                .parent(id)
+                .filter(|p| dom.get(*p).is_some_and(|n| n.is_element()));
+            if parent.and_then(|p| dom.namespace_uri(p)) == Some(uri)
+                || dom.get_attr(id, "xmlns").is_some()
+            {
+                return;
+            }
+            "xmlns".to_owned()
+        }
+        Some(prefix) => {
+            let key = format!("xmlns:{prefix}");
+            let mut at = Some(id);
+            while let Some(node) = at {
+                if dom.get_attr(node, &key).is_some() {
+                    return;
+                }
+                at = dom.parent(node);
+            }
+            key
+        }
+    };
+    out.push(' ');
+    out.push_str(&key);
+    out.push_str("=\"");
+    out.push_str(&escape_xml(uri, true));
+    out.push('"');
+}
+
+/// Text (or an attribute's value) as XML writes it: no entity HTML alone has.
+fn escape_xml(text: &str, attribute: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attribute => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+    out
 }

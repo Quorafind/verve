@@ -235,40 +235,47 @@ fn document_response(data: &JsObject, cx: &mut Context) -> JsResult<JsValue> {
         if x.response_type == ResponseType::Empty && mime.is_html() {
             return None;
         }
-        Some(if mime.is_html() {
-            let charset = final_encoding(x)
-                .or_else(|| crate::charset::prescan_bytes(&x.received))
-                .unwrap_or(UTF_8);
-            (true, charset.decode(&x.received).0.into_owned(), charset)
-        } else {
-            let charset = final_encoding(x)
-                .or_else(|| xml_declared(&x.received))
-                .unwrap_or(UTF_8);
-            (false, charset.decode(&x.received).0.into_owned(), UTF_8)
-        })
+        let essence = mime.essence();
+        Some((
+            essence,
+            if mime.is_html() {
+                let charset = final_encoding(x)
+                    .or_else(|| crate::charset::prescan_bytes(&x.received))
+                    .unwrap_or(UTF_8);
+                (true, charset.decode(&x.received).0.into_owned(), charset)
+            } else {
+                let charset = final_encoding(x)
+                    .or_else(|| xml_declared(&x.received))
+                    .unwrap_or(UTF_8);
+                (false, charset.decode(&x.received).0.into_owned(), UTF_8)
+            },
+        ))
     });
-    let Some((html, text, charset)) = made else {
+    let Some((essence, (html, text, charset))) = made else {
         return Ok(JsValue::null());
     };
-    // What the XML parser would refuse (not well-formed, namespaces amiss) makes no document.
-    let options = roxmltree::ParsingOptions {
-        allow_dtd: true,
-        ..roxmltree::ParsingOptions::default()
-    };
-    if !html && roxmltree::Document::parse_with_options(&text, options).is_err() {
-        return Ok(JsValue::null());
-    }
-    let doc = super::super::node::with_dom(cx, |dom| {
-        let doc = if html {
+    // What the XML parser refuses (not well-formed, namespaces amiss) makes no document.
+    let read = super::super::node::with_dom(cx, |dom| {
+        let read = if html {
             let (doc, ..) = dom.create_html_document();
             crate::html::parse_document(dom, doc, &text);
-            doc
+            Some((doc, Vec::new()))
         } else {
-            super::super::document::xml_document(dom, &text)
+            crate::xml::read(dom, &text, &essence)
+                .ok()
+                .map(|read| (read.doc, read.templates))
         };
-        dom.set_document_encoding(doc, charset);
-        doc
+        if let Some((doc, _)) = read {
+            dom.set_document_encoding(doc, charset);
+        }
+        read
     });
+    let Some((doc, templates)) = read else {
+        return Ok(JsValue::null());
+    };
+    for template in templates {
+        super::super::template::template_target(cx, template);
+    }
     let made = super::super::node::wrap(cx, doc);
     with(data, |x| x.object = HeapVal::from_js_value(made.clone()));
     Ok(made)

@@ -172,15 +172,7 @@ fn sibling_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
 fn class_name(dom: &Dom, id: NodeId) -> Option<&'static str> {
     let node = dom.get(id)?;
     Some(match &node.kind {
-        NodeKind::Document
-            if dom
-                .children(id)
-                .iter()
-                .any(|c| dom.get(*c).and_then(|n| n.tag()) == Some("html")) =>
-        {
-            "HTMLDocument"
-        }
-        NodeKind::Document => "Document",
+        NodeKind::Document => dom.document_class(id),
         NodeKind::Text(_) => "Text",
         NodeKind::Comment(_) => "Comment",
         NodeKind::ProcessingInstruction { .. } => "ProcessingInstruction",

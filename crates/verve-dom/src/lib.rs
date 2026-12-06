@@ -67,6 +67,7 @@ mod update;
 mod window_state;
 pub mod woff;
 mod world;
+mod xml;
 
 pub use layout_provider::{
     Boundary, BoxAnswer, BoxQuery, BoxQueryProvider, FieldPositionProvider, Geometry,

@@ -197,17 +197,127 @@ pub fn create_element(
     }))
 }
 
+/// A qualified name's prefix, if it has one, and its local name.
+fn split_name(name: &str) -> (Option<&str>, &str) {
+    match name.split_once(':') {
+        Some((prefix, local)) => (Some(prefix), local),
+        None => (None, name),
+    }
+}
+
+/// The DOM's "valid namespace prefix": not empty, with no ASCII whitespace, NUL, `/` or `>`.
+fn valid_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && !prefix.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '\0' | '/' | '>'))
+}
+
+/// The DOM's "valid element local name": one that starts with an ASCII letter has no ASCII
+/// whitespace, NUL, `/` or `>`; any other starts with `:`, `_` or a code point past ASCII, and
+/// goes on with ASCII letters and digits, `-`, `.`, `:`, `_` and code points past ASCII.
+fn valid_local(local: &str) -> bool {
+    let mut chars = local.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_alphabetic() {
+        return !local.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '\0' | '/' | '>'));
+    }
+    (matches!(first, ':' | '_') || !first.is_ascii())
+        && chars.all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_') || !c.is_ascii()
+        })
+}
+
+/// The DOM's "validate and extract" for `method`: the prefix and local name of `name`, an
+/// element's qualified name in the namespace `uri`; or the `InvalidCharacterError` of a name
+/// that is none, the `NamespaceError` of a prefix the namespace does not allow.
+fn validate_and_extract<'a>(
+    context: &mut Context,
+    method: &str,
+    uri: Option<&str>,
+    name: &'a str,
+) -> JsResult<(Option<&'a str>, &'a str)> {
+    const XML: &str = "http://www.w3.org/XML/1998/namespace";
+    const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+    let uri = uri.filter(|uri| !uri.is_empty());
+    let (prefix, local) = split_name(name);
+    if prefix.is_some_and(|p| !valid_prefix(p)) || !valid_local(local) {
+        return Err(dom_error(
+            context,
+            &format!(
+                "Failed to execute '{method}' on 'Document': The qualified name provided ('{name}') contains an invalid character."
+            ),
+            "InvalidCharacterError",
+        ));
+    }
+    let xmlns = name == "xmlns" || prefix == Some("xmlns");
+    if (prefix.is_some() && uri.is_none())
+        || (prefix == Some("xml") && uri != Some(XML))
+        || (xmlns && uri != Some(XMLNS))
+        || (uri == Some(XMLNS) && !xmlns)
+    {
+        return Err(dom_error(
+            context,
+            &format!(
+                "Failed to execute '{method}' on 'Document': The namespace and the qualified name provided ('{name}') do not go together."
+            ),
+            "NamespaceError",
+        ));
+    }
+    Ok((prefix, local))
+}
+
+/// The element `local`, with `prefix`, in the namespace `uri`, for the document `this`: what
+/// `createElementNS` makes, and `createElement` in an XML document. An HTML one is of a custom
+/// element's class when that name was defined.
+fn create_named(
+    this: &JsValue,
+    context: &mut Context,
+    local: &str,
+    uri: Option<&str>,
+    prefix: Option<&str>,
+) -> JsResult<JsValue> {
+    if uri == Some(Namespace::HTML)
+        && prefix.is_none()
+        && let Some(class) = super::custom::class_of(context, local)
+    {
+        return super::custom::create(context, &class);
+    }
+    Ok(create_in(this, context, |dom| {
+        dom.create_element_named(local, uri, prefix)
+    }))
+}
+
 const DOCUMENT_METHODS: &[Method] = &[
     ("getAnimations", 0, super::animation::document_animations),
     ("createElement", 2, |this, args, cx| {
         let tag = arg_text(args, 0, cx)?;
-        create_element(this, cx, &tag, Namespace::Html)
+        let doc = document_of(this, cx);
+        let (html, xhtml) = read_dom(cx, |dom| {
+            let xhtml = dom.content_type(doc) == "application/xhtml+xml";
+            (dom.is_html_document(doc), xhtml)
+        });
+        if html {
+            return create_element(this, cx, &tag, Namespace::Html);
+        }
+        // An XML document's keeps its name as it is, in no namespace but an XHTML one's.
+        if !valid_local(&tag) {
+            return Err(dom_error(
+                cx,
+                &format!(
+                    "Failed to execute 'createElement' on 'Document': The tag name provided ('{tag}') is not a valid name."
+                ),
+                "InvalidCharacterError",
+            ));
+        }
+        create_named(this, cx, &tag, xhtml.then_some(Namespace::HTML), None)
     }),
     ("createElementNS", 3, |this, args, cx| {
         let namespace = opt_string(args, 0, cx)?;
         let name = arg_text(args, 1, cx)?;
-        let local = name.rsplit(':').next().unwrap_or(&name).to_owned();
-        create_element(this, cx, &local, Namespace::from_uri(namespace.as_deref()))
+        let (prefix, local) =
+            validate_and_extract(cx, "createElementNS", namespace.as_deref(), &name)?;
+        create_named(this, cx, local, namespace.as_deref(), prefix)
     }),
     ("createTextNode", 1, |this, args, cx| {
         let content = arg_text(args, 0, cx)?;
@@ -783,7 +893,27 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ("inputEncoding", Some(character_set), None),
     (
         "contentType",
-        Some(|_, _, _| Ok(js_text("text/html"))),
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            Ok(js_text(&read_dom(cx, |dom| {
+                dom.content_type(doc).to_owned()
+            })))
+        }),
+        None,
+    ),
+    // SVG's: the document element, when that is an `<svg>`.
+    (
+        "rootElement",
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            let id = read_dom(cx, |dom| {
+                root_element(dom, doc).filter(|root| {
+                    dom.get(*root)
+                        .is_some_and(|n| n.namespace == Namespace::Svg && n.tag() == Some("svg"))
+                })
+            });
+            Ok(wrap_opt(cx, id))
+        }),
         None,
     ),
     (
@@ -987,39 +1117,44 @@ fn tagged_collection(
 // ─── DOMParser ──────────────────────────────────────────────────────────────────────────────
 
 const DOM_PARSER_METHODS: &[Method] = &[
-    // A document of its own, holding what `text` says: an HTML page, or an XML (an SVG's) root.
+    // A document of its own, holding what `text` says: an HTML page read by the HTML parser,
+    // or an XML document by the XML parser — one saying what was wrong when it is not
+    // well-formed.
     ("parseFromString", 2, |_, args, cx| {
         let markup = arg_text(args, 0, cx)?;
-        let kind = arg_text(args, 1, cx).unwrap_or_default();
-        let doc = with_dom(cx, |dom| {
+        let kind = arg_text(args, 1, cx)?;
+        if !matches!(
+            kind.as_str(),
+            "text/html"
+                | "text/xml"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "image/svg+xml"
+        ) {
+            return Err(type_error(format!(
+                "Failed to execute 'parseFromString' on 'DOMParser': The provided value '{kind}' is not a valid enum value of type DOMParserSupportedType."
+            )));
+        }
+        let (doc, templates) = with_dom(cx, |dom| {
             if kind == "text/html" {
                 let (doc, ..) = dom.create_html_document();
                 crate::html::parse_document(dom, doc, &markup);
-                doc
-            } else {
-                xml_document(dom, &markup)
+                return (doc, Vec::new());
+            }
+            match crate::xml::read(dom, &markup, &kind) {
+                Ok(read) => (read.doc, read.templates),
+                Err(complaint) => (
+                    crate::xml::error_document(dom, &kind, &complaint),
+                    Vec::new(),
+                ),
             }
         });
+        for template in templates {
+            super::template::template_target(cx, template);
+        }
         Ok(wrap(cx, doc))
     }),
 ];
-
-/// A document of its own holding the XML `markup` (`DOMParser`'s, an `XMLHttpRequest`'s
-/// `responseXML`): what follows an `<?xml …?>` declaration, read by the HTML parser, Verve
-/// having no XML parser of its own.
-pub(crate) fn xml_document(dom: &mut crate::dom::Dom, markup: &str) -> NodeId {
-    let doc = dom.create_document();
-    let stripped = markup.trim_start();
-    let stripped = if stripped.starts_with("<?xml") {
-        stripped
-            .find("?>")
-            .map_or(stripped, |end| &stripped[end + 2..])
-    } else {
-        stripped
-    };
-    crate::html::parse_into(dom, doc, stripped);
-    doc
-}
 
 // ─── XMLSerializer, DOMImplementation ───────────────────────────────────────────────────────
 
@@ -1056,18 +1191,37 @@ const IMPLEMENTATION_METHODS: &[Method] = &[
         let title = opt_string(args, 0, cx)?;
         Ok(html_document(cx, title.as_deref()))
     }),
+    // An XML document: of XHTML's or SVG's type in their namespace, else `application/xml`;
+    // with the doctype, and then the element, it is given.
     ("createDocument", 3, |_, args, cx| {
         let namespace = opt_string(args, 0, cx)?;
         let name = opt_string(args, 1, cx)?.unwrap_or_default();
-        let doc = with_dom(cx, |dom| {
-            let doc = dom.create_document();
+        let doctype = node_id(&arg(args, 2));
+        if !name.is_empty() {
+            validate_and_extract(cx, "createDocument", namespace.as_deref(), &name)?;
+        }
+        let content_type = match namespace.as_deref() {
+            Some(Namespace::HTML) => "application/xhtml+xml",
+            Some(Namespace::SVG) => "image/svg+xml",
+            _ => "application/xml",
+        };
+        let doc = with_dom(cx, |dom| dom.create_xml_document(content_type, false));
+        // Its object first, of this realm's classes: a doctype that has one links to it when it
+        // is moved in, and a document with no window has no realm of its own to say.
+        let object = wrap(cx, doc);
+        with_dom(cx, |dom| {
+            let doctype = doctype
+                .filter(|d| matches!(dom.get(*d).map(|n| &n.kind), Some(NodeKind::Doctype(_))));
+            if let Some(doctype) = doctype {
+                dom.append(doc, doctype);
+            }
             if !name.is_empty() {
-                let root = dom.create_element_ns(&name, Namespace::from_uri(namespace.as_deref()));
+                let (prefix, local) = split_name(&name);
+                let root = dom.create_element_named(local, namespace.as_deref(), prefix);
                 dom.append(doc, root);
             }
-            doc
         });
-        Ok(wrap(cx, doc))
+        Ok(object)
     }),
     ("createDocumentType", 3, |_, args, cx| {
         let name = arg_text(args, 0, cx)?;
@@ -1123,10 +1277,10 @@ fn install_documents(context: &mut Context) -> JsResult<()> {
         WebIdlClass {
             name: "Document",
             length: 0,
-            // `new Document()`: an empty document of its own.
+            // `new Document()`: an empty XML document of its own.
             construct: |new_target, _, cx| {
                 let prototype = super::prototype_of_target(new_target, cx)?;
-                let id = with_dom(cx, Dom::create_document);
+                let id = with_dom(cx, |dom| dom.create_xml_document("application/xml", true));
                 let host = super::node::host_id_of(id);
                 let object = super::legacy::node_object(cx, id, prototype, host, None);
                 super::node::adopt(cx, id, &object);

@@ -468,7 +468,7 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| {
             let id = node_of(this)?;
             Ok(js_text(&read_dom(cx, |dom| {
-                crate::html::qualified_name(dom, id, false)
+                crate::html::local_name(dom, id)
             })))
         }),
         None,
@@ -477,14 +477,20 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         "namespaceURI",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(
-                read_dom(cx, |dom| dom.get(id).and_then(|n| n.namespace.uri()))
-                    .map_or(JsValue::null(), js_text),
-            )
+            Ok(read_dom(cx, |dom| dom.namespace_uri(id).map(str::to_owned))
+                .map_or(JsValue::null(), |uri| js_text(&uri)))
         }),
         None,
     ),
-    ("prefix", Some(|_, _, _| Ok(JsValue::null())), None),
+    (
+        "prefix",
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            Ok(read_dom(cx, |dom| dom.prefix(id).map(str::to_owned))
+                .map_or(JsValue::null(), |prefix| js_text(&prefix)))
+        }),
+        None,
+    ),
     (
         "id",
         Some(|this, _, cx| {
