@@ -203,7 +203,7 @@ impl InlineCallee {
 /// Captures a zero-GC [`InlineCallee`] snapshot if `target_cell` is a small, same-realm,
 /// ordinary JS function safe to inline with multi-frame `FrameState.outer` materialization.
 pub(super) fn snapshot_inline_callee(
-    context: &Context,
+    context: &mut Context,
     target_cell: CellPtr,
     caller_global: CellPtr,
     depth: u8,
@@ -354,7 +354,7 @@ struct RawCtorStage {
 /// Captures a zero-GC [`CtorSnap`] if `target_cell` is a small, same-realm, acyclic
 /// base or derived class constructor chain whose `this.<prop> = ...` transition chain is warmed up.
 pub(super) fn snapshot_inline_ctor(
-    context: &Context,
+    context: &mut Context,
     target_cell: CellPtr,
     caller_global: CellPtr,
     depth: u8,

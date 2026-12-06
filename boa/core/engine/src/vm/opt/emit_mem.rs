@@ -1408,12 +1408,20 @@ impl GraphCtx {
     }
 
     pub(super) fn may_be_object(&self, reg: RegisterOperand) -> bool {
-        let ty = self.state_ty[usize::from(reg)];
+        let idx = usize::from(reg);
+        if self.perm_str_vals.contains(&self.state[idx]) {
+            return false;
+        }
+        let ty = self.state_ty[idx];
         ty.intersects(TypeSet::OBJECT | TypeSet::STRING)
     }
 
     pub(super) fn may_be_rc(&self, reg: RegisterOperand) -> bool {
-        let ty = self.state_ty[usize::from(reg)];
+        let idx = usize::from(reg);
+        if self.perm_str_vals.contains(&self.state[idx]) {
+            return false;
+        }
+        let ty = self.state_ty[idx];
         ty.intersects(TypeSet::STRING | TypeSet::SYMBOL | TypeSet::BIGINT)
     }
 

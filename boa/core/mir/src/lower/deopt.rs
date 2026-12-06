@@ -2,7 +2,7 @@
 
 use boa_jit_abi::{RuntimeFn, Status, jit_context_offsets};
 use cranelift_codegen::ir::types::{I32, I64};
-use cranelift_codegen::ir::{Block, InstBuilder, MemFlagsData, SigRef, Value};
+use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MemFlagsData, SigRef, Value};
 
 use crate::index::{AllocId, FsId, ValueId};
 use crate::ir::{DeoptReason, FsValue, Func, Repr};
@@ -24,6 +24,11 @@ impl Lowerer<'_, '_> {
         reason: DeoptReason,
         call_ret: Option<Value>,
     ) -> Result<Block, LowerError> {
+        if call_ret.is_none()
+            && let Some(&existing) = self.deopt_dedup.get(&(fs, reason))
+        {
+            return Ok(existing);
+        }
         let live_values = collect_live_values(self.func, fs)?;
         let value_reprs = live_values
             .iter()
@@ -39,6 +44,9 @@ impl Lowerer<'_, '_> {
             value_reprs,
         });
         self.meta.deopt_table.push((deopt_id, fs, reason));
+        if call_ret.is_none() {
+            self.deopt_dedup.insert((fs, reason), block);
+        }
         self.pending_deopts.push(PendingDeopt {
             block,
             deopt_id,
@@ -49,18 +57,30 @@ impl Lowerer<'_, '_> {
     }
 
     pub(super) fn emit_pending_deopts(&mut self) -> Result<(), LowerError> {
-        for exit in std::mem::take(&mut self.pending_deopts) {
-            self.emit_deopt_exit(&exit)?;
+        let exits = std::mem::take(&mut self.pending_deopts);
+        if exits.is_empty() {
+            return Ok(());
         }
+        // Share a single cold callback+return tail across all deopt exits in the function so
+        // Cranelift regalloc/CFG does not duplicate 3 blocks per guard.
+        let tail_bb = self.cold_block();
+        self.b.append_block_param(tail_bb, I32);
+        for exit in &exits {
+            self.emit_deopt_exit(exit, tail_bb)?;
+        }
+        self.emit_shared_deopt_tail(tail_bb);
         Ok(())
     }
 
-    fn emit_deopt_exit(&mut self, exit: &PendingDeopt) -> Result<(), LowerError> {
+    fn emit_deopt_exit(&mut self, exit: &PendingDeopt, tail_bb: Block) -> Result<(), LowerError> {
         self.b.switch_to_block(exit.block);
+        let id_arg = self.b.ins().iconst(I32, i64::from(exit.deopt_id));
         if !exit.live_values.is_empty() || exit.call_ret.is_some() {
             let buf = self.load_jcx_ptr(jit_context_offsets::DEOPT_BUF);
-            let (spill_bb, after_spill) = (self.cold_block(), self.cold_block());
-            self.br_nz(buf, spill_bb, after_spill);
+            let spill_bb = self.cold_block();
+            self.b
+                .ins()
+                .brif(buf, spill_bb, &[], tail_bb, &[BlockArg::Value(id_arg)]);
             self.b.switch_to_block(spill_bb);
             for (slot, &vid) in exit.live_values.iter().enumerate() {
                 let encoded = self.encode_deopt_value(vid)?;
@@ -79,10 +99,14 @@ impl Lowerer<'_, '_> {
                     .ok_or_else(|| LowerError::Cranelift("deopt_buf offset overflow".to_owned()))?;
                 self.store_t(ret_val, buf, off);
             }
-            self.b.ins().jump(after_spill, &[]);
-            self.b.switch_to_block(after_spill);
         }
+        self.b.ins().jump(tail_bb, &[BlockArg::Value(id_arg)]);
+        Ok(())
+    }
 
+    fn emit_shared_deopt_tail(&mut self, tail_bb: Block) {
+        self.b.switch_to_block(tail_bb);
+        let id_arg = self.b.block_params(tail_bb)[0];
         let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
         let (load_bb, call_bb, ret_bb) = (self.cold_block(), self.cold_block(), self.cold_block());
         self.br_nz(table, load_bb, ret_bb);
@@ -94,13 +118,11 @@ impl Lowerer<'_, '_> {
 
         self.b.switch_to_block(call_bb);
         let sig = self.deopt_callback_sig();
-        let id_arg = self.b.ins().iconst(I32, i64::from(exit.deopt_id));
         self.b.ins().call_indirect(sig, fn_ptr, &[self.jcx, id_arg]);
         self.b.ins().jump(ret_bb, &[]);
 
         self.b.switch_to_block(ret_bb);
         self.ret_status(Status::Deopt);
-        Ok(())
     }
 
     fn encode_deopt_value(&mut self, vid: ValueId) -> ValRes {

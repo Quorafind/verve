@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::effects::{AliasKinds, AliasSet};
 use crate::index::{AllocId, BlockId, FsId, HeapRef, Idx, InstId, ValueId};
 use crate::ir::{
-    ConstVal, FieldKind, FsValue, Func, Op, Repr, Terminator, TypeSet, TypedArrayKind,
+    ConstVal, Def, FieldKind, FsValue, Func, Op, Repr, Terminator, TypeSet, TypedArrayKind,
     VirtualObject,
 };
 use crate::pass::PassStats;
@@ -493,8 +493,25 @@ pub(crate) fn fs_mentions_val(func: &Func, root: FsId, target: ValueId) -> bool 
 
 fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
     let mut simplified = 0usize;
+    let n = func.blocks.len();
+    let mut reach_preds = vec![0usize; n];
+    let mut single_pred = vec![None; n];
     for &bid in dom.rpo() {
-        let mut young: HashSet<ValueId> = HashSet::new();
+        func.blocks[bid].term.visit_edges(|dst, _| {
+            let idx = dst.index();
+            reach_preds[idx] += 1;
+            single_pred[idx] = Some(bid);
+        });
+    }
+    let mut exit_young: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
+    for &bid in dom.rpo() {
+        let mut young: HashSet<ValueId> = if reach_preds[bid.index()] == 1
+            && let Some(pred) = single_pred[bid.index()]
+        {
+            exit_young[pred.index()].clone()
+        } else {
+            HashSet::new()
+        };
         for &iid in &func.blocks[bid].insts {
             let can_gc = func.insts[iid].op.effects().can_gc;
             match func.insts[iid].op {
@@ -504,18 +521,32 @@ fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
                 }
                 Op::StoreField(o, kind, off, val, true) => {
                     let ty = func.values[val].ty;
-                    let non_obj = !ty.is_empty() && !ty.contains(TypeSet::OBJECT);
+                    let is_raw_const = matches!(
+                        func.values[val].def,
+                        Def::Inst(def_id) if matches!(func.insts[def_id].op, Op::Const(ConstVal::Raw(_)))
+                    );
+                    let non_young = is_raw_const
+                        || (!ty.is_empty()
+                            && !ty.contains(TypeSet::OBJECT)
+                            && !ty.contains(TypeSet::STRING));
                     let young_ok =
                         matches!(kind, FieldKind::Fixed | FieldKind::Context) && young.contains(&o);
-                    if non_obj || young_ok {
+                    if non_young || young_ok {
                         func.insts[iid].op = Op::StoreField(o, kind, off, val, false);
                         simplified += 1;
                     }
                 }
                 Op::StoreElement(o, idx, val, true) => {
                     let ty = func.values[val].ty;
-                    let non_obj = !ty.is_empty() && !ty.contains(TypeSet::OBJECT);
-                    if non_obj || young.contains(&o) {
+                    let is_raw_const = matches!(
+                        func.values[val].def,
+                        Def::Inst(def_id) if matches!(func.insts[def_id].op, Op::Const(ConstVal::Raw(_)))
+                    );
+                    let non_young = is_raw_const
+                        || (!ty.is_empty()
+                            && !ty.contains(TypeSet::OBJECT)
+                            && !ty.contains(TypeSet::STRING));
+                    if non_young || young.contains(&o) {
                         func.insts[iid].op = Op::StoreElement(o, idx, val, false);
                         simplified += 1;
                     }
@@ -524,6 +555,7 @@ fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
                 _ => {}
             }
         }
+        exit_young[bid.index()] = young;
     }
     simplified
 }

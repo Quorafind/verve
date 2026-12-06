@@ -42,11 +42,12 @@ use super::code::OptCode;
 use super::deopt::{handle_t2_deopt, resume_deopted_direct_t2};
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{
-    rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice, rt_t2_deoptimize,
-    rt_t2_get_global_decl, rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set,
-    rt_t2_new_map, rt_t2_new_set, rt_t2_regexp_exec_bool, rt_t2_set_add, rt_t2_set_array_length,
-    rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic, rt_t2_store_inobject_rc,
-    rt_t2_strict_eq, rt_t2_string_append_owned, rt_t2_write_barrier,
+    rt_t2_add_chain, rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice,
+    rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has,
+    rt_t2_map_set, rt_t2_new_map, rt_t2_new_set, rt_t2_regexp_exec_bool, rt_t2_set_add,
+    rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic,
+    rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain, rt_t2_string_append_owned,
+    rt_t2_write_barrier,
 };
 use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
@@ -104,7 +105,9 @@ pub(crate) struct T2Trampolines {
     pub(crate) regexp_exec_bool: *const u8,
     pub(crate) set_array_length: *const u8,
     pub(crate) concat_slice: *const u8,
+    pub(crate) add_chain: *const u8,
     pub(crate) string_append_owned: *const u8,
+    pub(crate) string_append_chain: *const u8,
     pub(crate) new_map: *const u8,
     pub(crate) new_set: *const u8,
 }
@@ -123,7 +126,9 @@ impl T2Trampolines {
             regexp_exec_bool: ptr::null(),
             set_array_length: ptr::null(),
             concat_slice: ptr::null(),
+            add_chain: ptr::null(),
             string_append_owned: ptr::null(),
+            string_append_chain: ptr::null(),
             new_map: ptr::null(),
             new_set: ptr::null(),
         }
@@ -183,9 +188,19 @@ impl T2SafepointTrampoline {
         Self::new_for_target(live, rt_t2_concat_slice as *const () as usize as u64)
     }
 
+    /// Emits and maps the shared `AddChain` safepoint trampoline.
+    pub(crate) fn new_add_chain(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_add_chain as *const () as usize as u64)
+    }
+
     /// Emits and maps the shared `StringAppendOwned` safepoint trampoline.
     pub(crate) fn new_string_append_owned(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
         Self::new_for_target(live, rt_t2_string_append_owned as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `StringAppendChain` safepoint trampoline.
+    pub(crate) fn new_string_append_chain(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_string_append_chain as *const () as usize as u64)
     }
 
     /// Emits and maps the shared `NewMap` safepoint trampoline.
@@ -1027,7 +1042,9 @@ pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeF
     table[RuntimeFn::ToBoolean.index()] = tramps.regexp_exec_bool;
     table[RuntimeFn::SetArrayLength.index()] = tramps.set_array_length;
     table[RuntimeFn::ConcatSlice.index()] = tramps.concat_slice;
+    table[RuntimeFn::AddChain.index()] = tramps.add_chain;
     table[RuntimeFn::StringAppendOwned.index()] = tramps.string_append_owned;
+    table[RuntimeFn::StringAppendChain.index()] = tramps.string_append_chain;
     table[RuntimeFn::StrictEq.index()] = rt_t2_strict_eq as *const u8;
     table[RuntimeFn::NewMap.index()] = tramps.new_map;
     table[RuntimeFn::NewSet.index()] = tramps.new_set;

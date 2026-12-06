@@ -29,7 +29,7 @@ pub(crate) const OSR_BUF_LEN: usize = 96;
 
 /// Builds a verified OSR MIR [`boa_mir::Func`] entering at `loop_header_pc`.
 pub(crate) fn build_osr_mir_from_bytecode(
-    context: &Context,
+    context: &mut Context,
     code: &CodeBlock,
     fb_cell: Option<CellPtr>,
     loop_header_pc: u32,

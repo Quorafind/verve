@@ -492,6 +492,7 @@ fn lower_mir_to_opt_code(
     osr_pc: Option<u32>,
 ) -> Option<(OptCode, Vec<CellPtr>)> {
     run_default_pipeline(&mut built.func).ok()?;
+    fuse_string_add_chains(&mut built.func);
     let lower_opts = LowerOptions {
         verify_mir: cfg!(debug_assertions),
         verify_clif: cfg!(debug_assertions),
@@ -584,13 +585,19 @@ fn lower_mir_to_opt_code(
                 may_gc = true;
             }
             boa_mir::Op::CallRuntime(
-                boa_jit_abi::RuntimeFn::AddGeneric | boa_jit_abi::RuntimeFn::ConcatSlice,
+                boa_jit_abi::RuntimeFn::AddGeneric
+                | boa_jit_abi::RuntimeFn::ConcatSlice
+                | boa_jit_abi::RuntimeFn::AddChain,
                 _,
             ) => {
                 has_str_concat = true;
                 may_gc = true;
             }
-            boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::StringAppendOwned, _) => {
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::StringAppendOwned
+                | boa_jit_abi::RuntimeFn::StringAppendChain,
+                _,
+            ) => {
                 has_str_concat = true;
                 has_other_side_effect = true;
                 may_gc = true;
@@ -673,9 +680,170 @@ fn lower_mir_to_opt_code(
     ))
 }
 
+/// Fuses intra-block left-associative string `AddGeneric` chains (`'s' + a + '-' + i`) into a
+/// single `RuntimeFn::AddChain` call, and fuses `s += (a + b + ...)` into
+/// `RuntimeFn::StringAppendChain`, preserving exact JS evaluation and exception order.
+#[cfg(target_arch = "x86_64")]
+fn fuse_string_add_chains(func: &mut boa_mir::Func) {
+    use boa_jit_abi::RuntimeFn;
+    use boa_mir::{FsValue, Op, TypeSet};
+
+    const MAX_CHAIN_PARTS: usize = 64;
+
+    let mut uses = vec![0u32; func.values.len()];
+    let mut visited_fs = vec![false; func.frame_states.len()];
+    let mut visited_alloc = vec![false; func.allocations.len()];
+    let mark_fs = |root: boa_mir::FsId,
+                   uses: &mut [u32],
+                   visited_fs: &mut [bool],
+                   visited_alloc: &mut [bool]| {
+        let mut cur = Some(root);
+        while let Some(fs_id) = cur {
+            if visited_fs[fs_id.index()] {
+                break;
+            }
+            visited_fs[fs_id.index()] = true;
+            let fs = &func.frame_states[fs_id];
+            let mut work_alloc = Vec::new();
+            fs.visit_values(|fv| match fv {
+                FsValue::Value(v) => uses[v.index()] = uses[v.index()].saturating_add(1),
+                FsValue::Materialize(aid) => work_alloc.push(aid),
+                _ => {}
+            });
+            while let Some(aid) = work_alloc.pop() {
+                if visited_alloc[aid.index()] {
+                    continue;
+                }
+                visited_alloc[aid.index()] = true;
+                func.allocations[aid].visit_values(|fv| match fv {
+                    FsValue::Value(v) => uses[v.index()] = uses[v.index()].saturating_add(1),
+                    FsValue::Materialize(nested) => work_alloc.push(nested),
+                    _ => {}
+                });
+            }
+            cur = fs.outer;
+        }
+    };
+    for (_, blk) in func.blocks.iter_enumerated() {
+        for &iid in &blk.insts {
+            func.insts[iid].op.visit_operands(|v| {
+                uses[v.index()] = uses[v.index()].saturating_add(1);
+            });
+            if let Some(fs_id) = func.insts[iid].fs {
+                mark_fs(fs_id, &mut uses, &mut visited_fs, &mut visited_alloc);
+            }
+        }
+        blk.term.visit_operands(|v| {
+            uses[v.index()] = uses[v.index()].saturating_add(1);
+        });
+        if let boa_mir::Terminator::Deopt { fs, .. } = blk.term {
+            mark_fs(fs, &mut uses, &mut visited_fs, &mut visited_alloc);
+        }
+    }
+
+    let block_ids: Vec<_> = func.blocks.iter_enumerated().map(|(bid, _)| bid).collect();
+    for bid in block_ids {
+        let insts = func.blocks[bid].insts.clone();
+        if insts.len() < 2 {
+            continue;
+        }
+        let mut dead = vec![false; insts.len()];
+        for k in 0..insts.len() {
+            if dead[k] {
+                continue;
+            }
+            let iid = insts[k];
+            let Some(v_mid) = func.insts[iid].result else {
+                continue;
+            };
+            if uses[v_mid.index()] != 1 {
+                continue;
+            }
+            let is_str_add = match &func.insts[iid].op {
+                Op::CallRuntime(RuntimeFn::AddGeneric, args) if args.len() == 2 => {
+                    func.values[args[0]].ty == TypeSet::STRING
+                        || func.values[args[1]].ty == TypeSet::STRING
+                }
+                Op::CallRuntime(RuntimeFn::AddChain, args) => args.len() >= 2,
+                _ => false,
+            };
+            if !is_str_add {
+                continue;
+            }
+            for j in (k + 1)..insts.len() {
+                if dead[j] {
+                    continue;
+                }
+                let next_iid = insts[j];
+                let mut next_uses_mid = false;
+                func.insts[next_iid].op.visit_operands(|v| {
+                    if v == v_mid {
+                        next_uses_mid = true;
+                    }
+                });
+                if next_uses_mid {
+                    let prev_parts = match &func.insts[iid].op {
+                        Op::CallRuntime(RuntimeFn::AddGeneric | RuntimeFn::AddChain, args) => {
+                            args.clone()
+                        }
+                        _ => break,
+                    };
+                    match &func.insts[next_iid].op {
+                        Op::CallRuntime(RuntimeFn::AddGeneric, next_args)
+                            if next_args.len() == 2
+                                && next_args[0] == v_mid
+                                && next_args[1] != v_mid
+                                && prev_parts.len() < MAX_CHAIN_PARTS =>
+                        {
+                            let mut combined = prev_parts;
+                            combined.push(next_args[1]);
+                            func.insts[next_iid].op =
+                                Op::CallRuntime(RuntimeFn::AddChain, combined);
+                            if let Some(res) = func.insts[next_iid].result {
+                                func.values[res].ty = TypeSet::STRING;
+                            }
+                            dead[k] = true;
+                        }
+                        Op::CallRuntime(RuntimeFn::StringAppendOwned, next_args)
+                            if next_args.len() == 2
+                                && next_args[1] == v_mid
+                                && next_args[0] != v_mid
+                                && prev_parts.len() < MAX_CHAIN_PARTS =>
+                        {
+                            let mut combined = Vec::with_capacity(prev_parts.len() + 1);
+                            combined.push(next_args[0]);
+                            combined.extend(prev_parts);
+                            func.insts[next_iid].op =
+                                Op::CallRuntime(RuntimeFn::StringAppendChain, combined);
+                            if let Some(res) = func.insts[next_iid].result {
+                                func.values[res].ty = TypeSet::STRING;
+                            }
+                            dead[k] = true;
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+                let eff = func.insts[next_iid].op.effects();
+                if !eff.writes.is_empty() || eff.can_throw || eff.can_deopt || eff.can_gc {
+                    break;
+                }
+            }
+        }
+        if dead.iter().any(|&d| d) {
+            let mut idx = 0usize;
+            func.blocks[bid].insts.retain(|_| {
+                let keep = !dead[idx];
+                idx += 1;
+                keep
+            });
+        }
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn debug_optimized_mir(
-    context: &Context,
+    context: &mut Context,
     cb: &CodeBlock,
     fb_cell: Option<CellPtr>,
 ) -> Result<boa_mir::Func, String> {
@@ -686,12 +854,13 @@ pub(crate) fn debug_optimized_mir(
         )
     })?;
     run_default_pipeline(&mut built.func).map_err(|e| format!("pipeline error: {e:?}"))?;
+    fuse_string_add_chains(&mut built.func);
     Ok(built.func)
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn diagnose_code_block(
-    context: &Context,
+    context: &mut Context,
     cb: &CodeBlock,
     fb_cell: Option<CellPtr>,
 ) -> Result<usize, String> {
