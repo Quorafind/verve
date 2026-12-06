@@ -321,19 +321,26 @@ is set when the page loads after `install`, and a worker has no `importScripts` 
      `application/xml;charset=UTF-8`. `document.rootElement` is SVG's.
    - A document `createDocument` makes in a frame is of the frame's classes: its object is
      made before the doctype is moved in, whose object would link it to the main window's.
-   - Left: a frame loads an XML file with the HTML parser still, as its scripts must run
-     (`send-entity-body-document`'s windows-1252 XML document); `XMLSerializer` writes an
-     element of an HTML document with no `xmlns`, where Chromium says the HTML namespace.
+   - A frame loads an XML file (`application/xml`, `text/xml`, `application/xhtml+xml`, `*+xml`,
+     and XML `blob:` URLs) with the XML parser (`XMLDocument`), decoding by BOM, HTTP `charset`,
+     XML declaration or UTF-8, running HTML/SVG `<script>` elements outside `<template>` in tree
+     order through `FrameParse`, and falling back to `<parsererror>` when malformed.
+   - `responseXML` carries its final response URL (`URL`, `documentURI`, `baseURI` with HTML
+     `<base>` elements, `domain`), `lastModified` (from `Last-Modified` or current local time),
+     `all` (`HTMLAllCollection`), and cookie-averse `cookie` (`""`, writes ignored).
+   - Left: `XMLSerializer` writes an element of an HTML document with no `xmlns`, where Chromium
+     says the HTML namespace.
 8. **Workers.** Done:
    - A page's `Worker` fetches its `http(s)` script through the page's loader: the worker host
-     is set when a load starts, not only at `install`.
+     is set when a load starts, not only at `install`. A redirected entry script updates the
+     worker's address (`location.href`, relative resolution and `Referer`).
    - A worker's global object is a `DedicatedWorkerGlobalScope` (and `WorkerGlobalScope`,
      `EventTarget`), with a `location` (`WorkerLocation`) of its address
-     (`src/worker/scope.rs`). `importScripts()` resolves its addresses against it, fetches each
-     as the worker's own script was (through the page's loader, or the worker's own network for
-     a standalone remote worker; a `data:` one is read in place), and runs them in order in the
-     worker's global scope: `SyntaxError` for an address that is none, `NetworkError` for one
-     that cannot be had.
+     (`src/worker/scope.rs`). `importScripts()` refuses module workers (`TypeError`), resolves
+     its addresses against the worker's address (`SyntaxError` for an invalid one), reads `data:`
+     and shared `blob:` URLs in place, fetches classic `http(s):` scripts `no-cors` (allowing
+     cross-origin URLs and redirects when the worker has outbound network permission; never
+     reading `file:`), and runs them in order (`NetworkError` for one that cannot be had).
    - The kernel runs what the host gives every worker's realm on the worker's thread before its
      script (`Runtime::set_worker_setup`); the DOM gives its workers a state as a document's
      without a document (`crate::worker`): the worker's address is its URL, origin and
@@ -341,11 +348,12 @@ is set when the page loads after `install`, and a worker has no `importScripts` 
      `responseType = "document"` is ignored, and a synchronous request may have a timeout and
      a response type. The worker's `fetch` and `Request` are the page's: they resolve against
      the worker's address and go out from its origin under the same-origin policy.
+   - `CookieJar` is `Send + Sync` (`Arc<dyn CookieJar>`) and inherited by workers (and nested
+     workers), so a browser worker's requests share the page's cookie store. `BlobStore` is
+     likewise shared across the page and its workers.
    - The browser grants a page's workers the network its page has (`set_worker_permissions`);
-     Electron's still have none, as before.
-   - Left: a worker's requests carry no cookies (the page's store is the page thread's);
-     `importScripts` of another origin is refused (the page's loader keeps to its origin, where
-     the standard fetches a classic script `no-cors`); a `blob:` address is not imported.
+     Electron's workers intentionally stay without direct outbound network permissions until
+     wired through `RendererNet` (`webRequest`, custom protocols, session cookies).
 
 Left for good, or for other plans:
 

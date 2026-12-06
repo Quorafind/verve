@@ -58,13 +58,35 @@ pub type ConsoleSink = Box<dyn Fn(Level, &str, Option<&SourcePos>)>;
 /// [`Runtime::set_module_source`].
 pub type ModuleSource = Rc<dyn Fn(&url::Url) -> Option<Rc<str>>>;
 
+/// What a worker script fetch is for: `SameOrigin` for a worker's entry script or an ES module
+/// dependency (must stay on the page's origin after redirects); `Classic` for `importScripts()`
+/// (fetched `no-cors`: cross-origin addresses and redirects are allowed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerScriptKind {
+    SameOrigin,
+    Classic,
+}
+
+/// A fetched worker script: its text, and its final address after any redirect (when known).
+#[derive(Clone, Debug)]
+pub struct FetchedWorkerScript {
+    pub text: String,
+    pub url: Option<url::Url>,
+}
+
+impl From<String> for FetchedWorkerScript {
+    fn from(text: String) -> Self {
+        Self { text, url: None }
+    }
+}
+
 /// Fetches the script of a worker at one of the host's own addresses (`app://`, `https://`).
 /// The answer comes later, on the realm's thread, through the [`WorkerScript`]. See
 /// [`Runtime::set_worker_host`].
-pub type WorkerSource = Rc<dyn Fn(&url::Url, WorkerScript)>;
+pub type WorkerSource = Rc<dyn Fn(&url::Url, WorkerScriptKind, WorkerScript)>;
 
-/// What a [`WorkerSource`] calls with the script's text, or with why there is none.
-pub type WorkerScript = Box<dyn FnOnce(Result<String, String>)>;
+/// What a [`WorkerSource`] calls with the fetched script, or with why there is none.
+pub type WorkerScript = Box<dyn FnOnce(Result<FetchedWorkerScript, String>)>;
 
 /// What `new Worker(url)` asks of the host that owns the page: where the document is, what an
 /// origin is, and how to fetch a script from the host's own addresses.

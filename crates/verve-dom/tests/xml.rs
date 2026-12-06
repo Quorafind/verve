@@ -156,3 +156,84 @@ fn a_document_a_frame_makes_is_of_the_frames_classes() {
         );
     });
 }
+
+#[test]
+fn a_frame_loads_xml_with_the_xml_parser_and_runs_its_scripts() {
+    use std::collections::HashMap;
+    use verve_dom::{LoadRequest, LoadResult, Loader};
+
+    struct Served(HashMap<String, (Vec<u8>, &'static str)>);
+    impl Loader for Served {
+        fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
+            let name = request.url.path().trim_start_matches('/');
+            let (status, body, mime) = match self.0.get(name) {
+                Some((body, mime)) => (200, body.clone(), *mime),
+                None => (404, b"".to_vec(), "text/plain"),
+            };
+            done(LoadResult {
+                status,
+                url: request.url,
+                mime: Some(mime.to_owned()),
+                headers: Vec::new(),
+                body: Ok(body),
+            });
+        }
+        fn handles(&self, scheme: &str) -> bool {
+            scheme == "http"
+        }
+    }
+
+    on_page(|| {
+        let mut files = HashMap::new();
+        files.insert(
+            "a.html".to_owned(),
+            (
+                br#"<!doctype html><body>
+                  <iframe id="win" src="win1252.xml"></iframe>
+                  <iframe id="xhtml" src="scripts.xhtml"></iframe>
+                  <iframe id="bad" src="bad.xml"></iframe>
+                </body>"#
+                    .to_vec(),
+                "text/html",
+            ),
+        );
+        files.insert(
+            "win1252.xml".to_owned(),
+            (b"<\xff/>".to_vec(), "application/xml;charset=windows-1252"),
+        );
+        files.insert(
+            "scripts.xhtml".to_owned(),
+            (
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+                  <div><script>parent.log.push('1');</script></div>
+                  <template><script>parent.log.push('inert');</script></template>
+                  <script>parent.log.push('2:' + document.contentType);</script>
+                </body></html>"#
+                    .to_vec(),
+                "application/xhtml+xml",
+            ),
+        );
+        files.insert("bad.xml".to_owned(), (b"<a><b></a>".to_vec(), "text/xml"));
+
+        let mut page = Page::new(Options {
+            loader: Some(Box::new(Served(files))),
+            ..Options::default()
+        });
+        page.eval("globalThis.log = [];");
+        page.document
+            .navigate_initial(&mut page.runtime, "http://page/a.html");
+        page.settle();
+        assert_eq!(
+            page.eval(
+                "const win = document.getElementById('win').contentDocument;
+                 const xhtml = document.getElementById('xhtml').contentDocument;
+                 const bad = document.getElementById('bad').contentDocument;
+                 [win.constructor.name, win.contentType, win.characterSet,
+                  new XMLSerializer().serializeToString(win),
+                  xhtml.constructor.name, xhtml.contentType, log.join(','),
+                  bad.documentElement.localName].join('|')"
+            ),
+            "XMLDocument|application/xml|windows-1252|<\u{00ff}/>|XMLDocument|application/xhtml+xml|1,2:application/xhtml+xml|parsererror"
+        );
+    });
+}

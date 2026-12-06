@@ -80,6 +80,7 @@ enum Kind {
     NodeList,
     RadioNodeList,
     HtmlCollection,
+    AllCollection,
     OptionsCollection,
     FormControlsCollection,
 }
@@ -90,6 +91,7 @@ impl Kind {
             Kind::NodeList => "NodeList",
             Kind::RadioNodeList => "RadioNodeList",
             Kind::HtmlCollection => "HTMLCollection",
+            Kind::AllCollection => "HTMLAllCollection",
             Kind::OptionsCollection => "HTMLOptionsCollection",
             Kind::FormControlsCollection => "HTMLFormControlsCollection",
         }
@@ -150,6 +152,22 @@ pub fn collection(
         live(Rc::new(query)),
         None,
     ))
+}
+
+/// `document.all`, the same each time: all elements in the document as an `HTMLAllCollection`.
+pub fn all_collection(
+    this: &JsValue,
+    context: &mut Context,
+    query: impl Fn(&Dom) -> Vec<NodeId> + 'static,
+) -> JsResult<JsValue> {
+    same_object(this, "all", context, |context| {
+        Ok(make(
+            context,
+            Kind::AllCollection,
+            live(Rc::new(query)),
+            None,
+        ))
+    })
 }
 
 /// `select.options`, the same each time: the select's options, live, as an

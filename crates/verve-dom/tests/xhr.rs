@@ -161,6 +161,36 @@ fn answer(stream: TcpStream) {
             "content-type: text/plain\r\nX-B: 1\r\nab: 3\r\na_b: 2\r\nx-b: 4\r\n",
             b"h",
         ),
+        "/redirect" => {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nlocation: {query}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+        "/base.xml" => reply(
+            &mut stream,
+            "content-type: application/xml\r\nlast-modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+            br#"<base xmlns="http://www.w3.org/1999/xhtml" href="https://example.com/"/>"#,
+        ),
+        "/worker-final.js" => reply(
+            &mut stream,
+            "content-type: text/javascript\r\n",
+            br#"
+            onmessage = (e) => {
+              importScripts(e.data.cross, e.data.blob);
+              const x = new XMLHttpRequest();
+              x.open('GET', 'echo', false);
+              x.send();
+              const ref = x.responseText.split('\n').find((l) => l.startsWith('referer: ')) || '';
+              postMessage([location.href, ref, self.crossLoaded, self.blobLoaded].join('|'));
+            };
+            "#,
+        ),
+        "/cross-lib.js" => reply(
+            &mut stream,
+            "content-type: text/javascript\r\n",
+            b"self.crossLoaded = 42;",
+        ),
         _ => {
             let _ = write!(
                 stream,
@@ -1130,6 +1160,101 @@ fn a_worker_has_its_own_requests_and_sends_them_from_its_origin() {
                 "opaque",
                 "abab"
             ]
+        );
+    });
+}
+
+#[test]
+fn response_xml_exposes_url_base_all_cookie_and_last_modified() {
+    on_page(|| {
+        let (mut page, port) = page();
+        page.eval(&format!(
+            r#"
+            const x = new XMLHttpRequest();
+            x.open('GET', 'http://127.0.0.1:{port}/redirect?/base.xml', false);
+            x.send();
+            const doc = x.responseXML;
+            const before = doc.baseURI;
+            doc.documentElement.remove();
+            const afterRemove = doc.baseURI;
+            const b = document.createElement('base');
+            b.href = 'https://elsewhere.example/';
+            doc.appendChild(b);
+            const afterBase = doc.baseURI;
+            doc.cookie = 'a=1';
+            const lm = doc.lastModified;
+            const m = /^(\d\d)\/(\d\d)\/(\d{{4}}) (\d\d):(\d\d):(\d\d)$/.exec(lm);
+            const parsedMs = new Date(+m[3], +m[1] - 1, +m[2], +m[4], +m[5], +m[6]).getTime();
+            const headerMs = new Date(x.getResponseHeader('Last-Modified')).getTime();
+            out.push(
+              doc.URL,
+              doc.documentURI,
+              doc.domain,
+              before,
+              afterRemove,
+              afterBase,
+              String(Object.getPrototypeOf(doc.all) === HTMLAllCollection.prototype),
+              doc.cookie,
+              String(doc.location),
+              String(parsedMs === headerMs),
+            );
+            done = true;
+            "#
+        ));
+        let final_url = format!("http://127.0.0.1:{port}/base.xml");
+        assert_eq!(
+            run(&mut page),
+            [
+                final_url.clone(),
+                final_url.clone(),
+                "127.0.0.1".to_owned(),
+                "https://example.com/".to_owned(),
+                final_url,
+                "https://elsewhere.example/".to_owned(),
+                "true".to_owned(),
+                "".to_owned(),
+                "null".to_owned(),
+                "true".to_owned(),
+            ]
+        );
+    });
+}
+
+#[test]
+fn redirected_worker_updates_referer_and_imports_cross_origin_and_blob_scripts() {
+    on_page(|| {
+        let (mut page, port) = page();
+        verve::map_host("worker-import.test", Ipv4Addr::LOCALHOST.into());
+        page.runtime
+            .set_worker_permissions(verve::Permissions::all());
+        page.document.load_html(
+            &mut page.runtime,
+            &format!("http://127.0.0.1:{port}/page"),
+            "<!doctype html><body></body>",
+        );
+        page.settle();
+        page.eval(&format!(
+            r#"
+            const blobUrl = URL.createObjectURL(new Blob(['self.blobLoaded = 99;'], {{ type: 'text/javascript' }}));
+            const w = new Worker('/redirect?/worker-final.js');
+            w.onmessage = (e) => {{ out.push(e.data); done = true; }};
+            w.postMessage({{ cross: 'http://worker-import.test:{port}/cross-lib.js', blob: blobUrl }});
+            "#
+        ));
+        for _ in 0..200 {
+            page.runtime.run_network_until(None);
+            page.document.pump_loads(&mut page.runtime);
+            page.runtime.wait_for_workers(Duration::from_millis(50));
+            page.runtime.run_workers();
+            page.document.pump_loads(&mut page.runtime);
+            if page.eval("done") == "true" {
+                break;
+            }
+        }
+        let final_url = format!("http://127.0.0.1:{port}/worker-final.js");
+        assert_eq!(
+            page.eval("out[0]"),
+            format!("{final_url}|referer: {final_url}|42|99")
         );
     });
 }

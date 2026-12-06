@@ -30,7 +30,7 @@ pub(super) fn collection_object(
                 prototype, data, heap,
             )
         }
-        Kind::HtmlCollection => {
+        Kind::HtmlCollection | Kind::AllCollection => {
             JsObject::from_proto_and_data_legacy_platform_in::<CollectionProperties, _, _>(
                 prototype, data, heap,
             )

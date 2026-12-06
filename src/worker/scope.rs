@@ -14,12 +14,14 @@ use super::Fetcher;
 use crate::dom_events::{dom_exception_error, illegal, web_class};
 use crate::shared;
 
-/// What the worker's global scope keeps: its address, and how it fetches what it imports.
+/// What the worker's global scope keeps: its address, whether it is a module worker, and how it
+/// fetches what it imports.
 #[derive(Default)]
 pub(crate) struct Scope {
     /// The worker's own address, which `location` reads and what it imports resolves against:
     /// `None` for one made from a path (a `file:` module worker).
     pub base: Option<url::Url>,
+    pub module: bool,
     pub fetcher: Option<Rc<Fetcher>>,
 }
 
@@ -158,17 +160,28 @@ const LOCATION_ACCESSORS: &[Accessor] = &[
     ),
 ];
 
-/// `importScripts(...urls)`: every address resolved against the worker's own (a `SyntaxError`
-/// for one that is none), then each fetched as the worker's own script was and run in its
-/// global scope, in order; one that cannot be had is a `NetworkError`, and what an earlier one
-/// did stays done.
+/// `importScripts(...urls)`: refused in a module worker (`TypeError`); otherwise every address
+/// is resolved against the worker's own (`SyntaxError` for one that is none), then each is
+/// fetched (`data:`, `blob:`, same-origin or cross-origin `no-cors`) and run in the worker's
+/// global scope in order (`NetworkError` for one that cannot be had; earlier ones stay run).
 pub(super) fn import_scripts(args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (base, fetcher) = shared(context)
+    let (base, fetcher, module) = shared(context)
         .port
         .borrow()
         .as_ref()
-        .map(|port| (port.scope.base.clone(), port.scope.fetcher.clone()))
+        .map(|port| {
+            (
+                port.scope.base.clone(),
+                port.scope.fetcher.clone(),
+                port.scope.module,
+            )
+        })
         .unwrap_or_default();
+    if module {
+        return Err(crate::native::type_error(
+            "Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().",
+        ));
+    }
     let mut urls = Vec::with_capacity(args.len());
     for value in args {
         let text = value.to_string(context)?.to_std_string_escaped();
@@ -190,14 +203,19 @@ pub(super) fn import_scripts(args: &[JsValue], context: &mut Context) -> JsResul
         }
     }
     for url in urls {
-        let fetched = if url.scheme() == "data" {
-            crate::encoding::data_url(&url)
-                .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())
-        } else {
-            match &fetcher {
-                Some(fetcher) => fetcher.fetch(&url),
+        let fetched = match url.scheme() {
+            "data" => crate::encoding::data_url(&url)
+                .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned()),
+            "blob" => shared(context)
+                .blobs
+                .borrow()
+                .bytes(url.as_str())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .ok_or_else(|| format!("blob URL '{url}' not found")),
+            _ => match &fetcher {
+                Some(fetcher) => fetcher.fetch_classic(&url),
                 None => Err("the worker has no way to fetch it".to_owned()),
-            }
+            },
         };
         let Ok(text) = fetched else {
             return Err(dom_exception_error(

@@ -86,23 +86,6 @@ fn final_encoding(x: &Xhr) -> Option<&'static Encoding> {
     Encoding::for_label(label.as_bytes())
 }
 
-/// The encoding an XML declaration at the start of `bytes` names.
-fn xml_declared(bytes: &[u8]) -> Option<&'static Encoding> {
-    let head = &bytes[..bytes.len().min(1024)];
-    let rest = head.strip_prefix(b"<?xml")?;
-    let end = rest.windows(2).position(|w| w == b"?>")?;
-    let declaration = std::str::from_utf8(&rest[..end]).ok()?;
-    let at = declaration.find("encoding")?;
-    let value = declaration[at + "encoding".len()..]
-        .trim_start()
-        .strip_prefix('=')?
-        .trim_start();
-    let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let value = &value[1..];
-    let label = &value[..value.find(quote)?];
-    Encoding::for_label(label.as_bytes())
-}
-
 /// The standard's "get a text response": the received bytes decoded by their byte order mark,
 /// else the final encoding, else (an XML response read as text) its declaration, else UTF-8.
 fn text_response(x: &Xhr) -> String {
@@ -111,7 +94,7 @@ fn text_response(x: &Xhr) -> String {
     }
     let mut charset = final_encoding(x);
     if x.response_type == ResponseType::Empty && charset.is_none() && final_mime(x).is_xml() {
-        charset = xml_declared(&x.received);
+        charset = crate::charset::xml_declared(&x.received);
     }
     charset.unwrap_or(UTF_8).decode(&x.received).0.into_owned()
 }
@@ -236,8 +219,20 @@ fn document_response(data: &JsObject, cx: &mut Context) -> JsResult<JsValue> {
             return None;
         }
         let essence = mime.essence();
+        let response_url = (!x.response.url.is_empty())
+            .then(|| url::Url::parse(&x.response.url).ok())
+            .flatten();
+        let last_modified = x
+            .response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
+            .and_then(|(_, value)| crate::cookies::parse_http_date(value))
+            .map(|secs| secs as f64 * 1000.0);
         Some((
             essence,
+            response_url,
+            last_modified,
             if mime.is_html() {
                 let charset = final_encoding(x)
                     .or_else(|| crate::charset::prescan_bytes(&x.received))
@@ -245,13 +240,13 @@ fn document_response(data: &JsObject, cx: &mut Context) -> JsResult<JsValue> {
                 (true, charset.decode(&x.received).0.into_owned(), charset)
             } else {
                 let charset = final_encoding(x)
-                    .or_else(|| xml_declared(&x.received))
+                    .or_else(|| crate::charset::xml_declared(&x.received))
                     .unwrap_or(UTF_8);
                 (false, charset.decode(&x.received).0.into_owned(), UTF_8)
             },
         ))
     });
-    let Some((essence, (html, text, charset))) = made else {
+    let Some((essence, response_url, last_modified, (html, text, charset))) = made else {
         return Ok(JsValue::null());
     };
     // What the XML parser refuses (not well-formed, namespaces amiss) makes no document.
@@ -273,6 +268,16 @@ fn document_response(data: &JsObject, cx: &mut Context) -> JsResult<JsValue> {
     let Some((doc, templates)) = read else {
         return Ok(JsValue::null());
     };
+    {
+        let state = crate::state::shared(cx);
+        let mut state = state.borrow_mut();
+        if let Some(url) = response_url {
+            state.load.frames.move_to(doc, url);
+        }
+        if let Some(ms) = last_modified {
+            state.last_modified.insert(doc, ms);
+        }
+    }
     for template in templates {
         super::super::template::template_target(cx, template);
     }
@@ -303,9 +308,9 @@ mod tests {
     #[test]
     fn an_xml_declaration_names_its_encoding() {
         assert_eq!(
-            xml_declared(b"<?xml version='1.0' encoding='windows-1252'?><x/>"),
+            crate::charset::xml_declared(b"<?xml version='1.0' encoding='windows-1252'?><x/>"),
             Some(encoding_rs::WINDOWS_1252)
         );
-        assert_eq!(xml_declared(b"<x/>"), None);
+        assert_eq!(crate::charset::xml_declared(b"<x/>"), None);
     }
 }

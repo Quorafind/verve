@@ -38,14 +38,8 @@ pub(super) fn answered_without_network(
         "blob" => {
             let found = (method == "GET")
                 .then(|| {
-                    let bytes = crate::shared(cx)
-                        .blobs
-                        .borrow()
-                        .get(url.as_str())
-                        .cloned()?;
-                    let shared = crate::shared(cx);
-                    let kind = shared.blob_types.borrow().get(url.as_str()).cloned();
-                    Some((kind.unwrap_or_default(), bytes))
+                    let (bytes, kind) = crate::shared(cx).blobs.borrow().get(url.as_str())?;
+                    Some((kind, bytes))
                 })
                 .flatten()
                 .ok_or_else(|| "invalid method or blob URL not found".to_owned());

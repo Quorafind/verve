@@ -95,6 +95,33 @@ pub(crate) fn read_text(
     (text.into_owned(), used)
 }
 
+/// The encoding an XML declaration at the start of `bytes` names.
+pub(crate) fn xml_declared(bytes: &[u8]) -> Option<&'static Encoding> {
+    let head = &bytes[..bytes.len().min(1024)];
+    let rest = head.strip_prefix(b"<?xml")?;
+    let end = rest.windows(2).position(|w| w == b"?>")?;
+    let declaration = std::str::from_utf8(&rest[..end]).ok()?;
+    let at = declaration.find("encoding")?;
+    let value = declaration[at + "encoding".len()..]
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start();
+    let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let value = &value[1..];
+    let label = &value[..value.find(quote)?];
+    Encoding::for_label(label.as_bytes())
+}
+
+/// An XML document's text, and the encoding it is in: a byte order mark wins first, then the
+/// `charset` of its `Content-Type`, then its XML declaration, else UTF-8.
+pub(crate) fn read_xml(bytes: &[u8], content_type: Option<&str>) -> (String, &'static Encoding) {
+    let encoding = declared(content_type)
+        .or_else(|| xml_declared(bytes))
+        .unwrap_or(UTF_8);
+    let (text, used, _) = encoding.decode(bytes);
+    (text.into_owned(), used)
+}
+
 /// The encoding of a document that says none: its parent's, unless that is UTF-16, which a
 /// document without a byte order mark cannot be in; else UTF-8 for a local one that is UTF-8;
 /// else windows-1252.

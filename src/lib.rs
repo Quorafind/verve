@@ -125,8 +125,8 @@ pub fn code_cache_user_secret() -> std::io::Result<[u8; 32]> {
     code_cache::user_secret().map(|(secret, _)| secret)
 }
 pub use embed::{
-    ConsoleSink, ModuleSource, NODE_GLOBALS, SourcePos, WorkerHost, WorkerScript, WorkerSetup,
-    WorkerSource, inspect_value, set_world_modules,
+    ConsoleSink, FetchedWorkerScript, ModuleSource, NODE_GLOBALS, SourcePos, WorkerHost,
+    WorkerScript, WorkerScriptKind, WorkerSetup, WorkerSource, inspect_value, set_world_modules,
 };
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
@@ -268,10 +268,8 @@ struct Shared {
     /// How deep in `console.group` the next line is written.
     console_depth: std::cell::Cell<usize>,
     echo: bool,
-    /// What each `URL.createObjectURL` address stands for: the blob's bytes.
-    blobs: RefCell<HashMap<String, Vec<u8>>>,
-    /// And the blob's type, which a `fetch` of the address answers with.
-    blob_types: RefCell<HashMap<String, String>>,
+    /// What each `URL.createObjectURL` address stands for: shared with this realm's workers.
+    blobs: RefCell<blob::BlobStore>,
     /// The workers this realm started.
     network: RefCell<network::State>,
     /// The host's say over `fetch`: see [`browser_net`].
@@ -516,8 +514,7 @@ impl Runtime {
             console_counts: RefCell::new(HashMap::new()),
             console_depth: std::cell::Cell::new(0),
             echo: std::env::var_os("VERVE_ECHO").is_some(),
-            blobs: RefCell::new(HashMap::new()),
-            blob_types: RefCell::default(),
+            blobs: RefCell::new(blob::BlobStore::default()),
             network: RefCell::new(network::State::default()),
             browser: RefCell::default(),
             fs_io: RefCell::default(),
@@ -692,7 +689,7 @@ impl Runtime {
     /// 撤销后不再提供新副本；已交给解码器的副本由宿主管理。本接口不获取远程地址，
     /// 也不授予网络权限，非 blob URL 或不存在的 URL 返回 `None`。
     pub fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
-        shared(&self.context).blobs.borrow().get(url).cloned()
+        shared(&self.context).blobs.borrow().bytes(url)
     }
 
     /// The realm itself, for a host defining natives of its own in it.

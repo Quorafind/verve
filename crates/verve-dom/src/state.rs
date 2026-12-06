@@ -285,6 +285,8 @@ pub struct State {
     /// The documents other than the window's a script has opened (`document.open()`) and not
     /// closed, each with the parser that reads what is written to it.
     pub open_documents: HashMap<NodeId, crate::html::StreamParser>,
+    /// Each document's HTTP `Last-Modified` timestamp in milliseconds since the Unix epoch.
+    pub last_modified: HashMap<NodeId, f64>,
     pub fullscreen: Option<NodeId>,
     pub fonts: Fonts,
     /// Whether the window is out of sight (minimized, hidden): `document.hidden`.
@@ -430,6 +432,7 @@ impl State {
             pending_iframe_loads: Vec::new(),
             iframe_load_queued: false,
             open_documents: HashMap::new(),
+            last_modified: HashMap::new(),
             fullscreen: None,
             fonts: Default::default(),
             hidden: false,
@@ -914,6 +917,7 @@ impl State {
             self.custom.forget(*id);
             self.field_history.remove(id);
             self.file_lists.remove(id);
+            self.last_modified.remove(id);
             self.dom.files.remove(id);
             self.dom.custom_validity.remove(id);
         }

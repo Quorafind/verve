@@ -4,12 +4,10 @@
 
 mod common;
 
-use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use common::{Page, on_page};
 use verve_dom::{LoadRequest, LoadResult, Loader, Options};
@@ -316,12 +314,12 @@ fn without_web_security_a_page_reads_any_origin() {
 
 /// A jar that keeps each cookie as its host and its `name=value`.
 #[derive(Default)]
-struct Jar(RefCell<Vec<(String, String)>>);
+struct Jar(Mutex<Vec<(String, String)>>);
 
 impl verve::browser_net::CookieJar for Jar {
     fn header(&self, url: &url::Url) -> String {
         let host = url.host_str().unwrap_or_default();
-        let jar = self.0.borrow();
+        let jar = self.0.lock().unwrap();
         let pairs: Vec<&str> = jar
             .iter()
             .filter(|(h, _)| h == host)
@@ -333,7 +331,8 @@ impl verve::browser_net::CookieJar for Jar {
     fn store(&self, url: &url::Url, line: &str) {
         let pair = line.split(';').next().unwrap_or_default().to_owned();
         self.0
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push((url.host_str().unwrap_or_default().to_owned(), pair));
     }
 }
@@ -344,13 +343,17 @@ fn a_request_carries_cookies_and_keeps_new_ones_as_its_credentials_mode_says() {
         let port = serve();
         let mut page = page_at(port, true);
         let a = format!("a.{OTHER}");
-        let jar = Rc::new(Jar::default());
+        let jar = Arc::new(Jar::default());
         jar.0
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push(("127.0.0.1".to_owned(), "mine=1".to_owned()));
-        jar.0.borrow_mut().push((a.clone(), "theirs=2".to_owned()));
+        jar.0
+            .lock()
+            .unwrap()
+            .push((a.clone(), "theirs=2".to_owned()));
         page.runtime.set_cookie_jar(Some(
-            Rc::clone(&jar) as Rc<dyn verve::browser_net::CookieJar>
+            Arc::clone(&jar) as Arc<dyn verve::browser_net::CookieJar>
         ));
         page.eval(&format!(
             r#"
@@ -388,7 +391,7 @@ fn a_request_carries_cookies_and_keeps_new_ones_as_its_credentials_mode_says() {
             ]
         );
         // A cross-origin response sets its cookie only for a request that included credentials.
-        let mut kept = jar.0.borrow().clone();
+        let mut kept = jar.0.lock().unwrap().clone();
         kept.sort();
         assert_eq!(
             kept,
@@ -399,6 +402,62 @@ fn a_request_carries_cookies_and_keeps_new_ones_as_its_credentials_mode_says() {
                 (a, "theirs=2".to_owned()),
             ]
         );
+    });
+}
+
+#[test]
+fn a_worker_request_shares_its_pages_cookie_jar() {
+    on_page(|| {
+        let port = serve();
+        let mut page = page_at(port, true);
+        page.runtime
+            .set_worker_permissions(verve::Permissions::all());
+        let a = format!("a.{OTHER}");
+        let jar = Arc::new(Jar::default());
+        jar.0
+            .lock()
+            .unwrap()
+            .push(("127.0.0.1".to_owned(), "mine=1".to_owned()));
+        jar.0
+            .lock()
+            .unwrap()
+            .push((a.clone(), "theirs=2".to_owned()));
+        page.runtime.set_cookie_jar(Some(
+            Arc::clone(&jar) as Arc<dyn verve::browser_net::CookieJar>
+        ));
+        let worker_src = format!(
+            r#"
+            (async () => {{
+              const same = 'http://127.0.0.1:{port}', a = 'http://{a}:{port}';
+              const r1 = await (await fetch(same + '/cookie')).text();
+              const r2 = await (await fetch(same + '/cookie', {{ credentials: 'omit' }})).text();
+              const r3 = await (await fetch(a + '/cookie', {{ credentials: 'include' }})).text();
+              await fetch(same + '/set?9');
+              const x = new XMLHttpRequest();
+              x.open('GET', a + '/cookie', false);
+              x.withCredentials = true;
+              x.send();
+              postMessage([r1, r2, r3, x.responseText].join('|'));
+            }})();
+            "#
+        );
+        page.eval(&format!(
+            "globalThis.out = [];
+             const w = new Worker(URL.createObjectURL(new Blob([{:?}], {{ type: 'text/javascript' }})));
+             w.onmessage = (e) => out.push(e.data);",
+            worker_src
+        ));
+        for _ in 0..200 {
+            page.runtime
+                .wait_for_workers(std::time::Duration::from_millis(50));
+            page.runtime.run_workers();
+            if page.eval("out.length >= 1") == "true" {
+                break;
+            }
+        }
+        assert_eq!(page.eval("out[0]"), "mine=1|none|theirs=2|theirs=2");
+        let kept = jar.0.lock().unwrap().clone();
+        assert!(kept.contains(&("127.0.0.1".to_owned(), "s=9".to_owned())));
     });
 }
 
