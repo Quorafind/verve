@@ -786,14 +786,14 @@ pub(crate) fn cell_function_inline_info(
     Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
 }
 
-/// Returns `(resolved_code, realm_global_cell, env_clean)` for an ordinary base constructor
-/// without class fields or private methods, without allocating or triggering GC.
+/// Returns `(resolved_code, realm_global_cell, env_clean, is_derived)` for an ordinary/class
+/// constructor without class fields or private methods, without allocating or triggering GC.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_function_ctor_info(
     cell: CellPtr,
-) -> Option<(crate::heap::HeapBox<CodeBlock>, CellPtr, bool)> {
+) -> Option<(crate::heap::HeapBox<CodeBlock>, CellPtr, bool, bool)> {
     if !cell_is_function(cell) {
         return None;
     }
@@ -805,7 +805,6 @@ pub(crate) fn cell_function_ctor_info(
     if resolved.is_lazy()
         || !resolved.has_prototype_property()
         || !resolved.is_ordinary()
-        || resolved.is_derived_constructor()
         || resolved.in_class_field_initializer()
     {
         return None;
@@ -816,7 +815,29 @@ pub(crate) fn cell_function_ctor_info(
             .environments
             .current_declarative_ref(global_env)
             .is_some_and(|env| !env.with() && !env.poisoned());
-    Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
+    let is_derived = resolved.is_derived_constructor();
+    Some((
+        resolved,
+        data.realm.global_object().cell_ptr(),
+        env_clean,
+        is_derived,
+    ))
+}
+
+/// Returns `(ctor_shape, super_ctor_cell)` for a derived class constructor whose `[[Prototype]]`
+/// directly points to another JS function object, without allocating or triggering GC.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_ctor_super_ptr(cell: CellPtr) -> Option<(CellPtr, CellPtr)> {
+    let shape = cell_shape_ptr(cell);
+    // SAFETY: `shape` is a live `ShapeCell` under no-GC.
+    let sc = unsafe { ShapeCell::from_cell(shape) };
+    if sc.is_dictionary() {
+        return None;
+    }
+    let proto = sc.prototype_ptr()?;
+    cell_is_function(proto).then_some((shape, proto))
 }
 
 /// Returns `(realm_global_cell, env_clean, env_ctx_bits)` for a direct pure-T2 callback call

@@ -33,6 +33,30 @@ impl GraphCtx {
         next_pc: u32,
         block_tail: &[DecodedInst],
     ) -> Result<bool, BuildFailure> {
+        let argc = usize::from(argument_count);
+        let start = usize::from(args_start);
+        if start + argc > self.reg_count {
+            return Err(BuildFailure::Unsupported);
+        }
+
+        // Fast path 0: single-pass fused polymorphic `ProtoLoad + CallReg` dispatch (`TestShape`
+        // directly drives inlining + GVN receiver-shape propagation into each inlined body).
+        if let Some(pending) = self.pending_poly_method.take() {
+            if pending.dst == usize::from(func) && pending.recv_reg == usize::from(this_reg) {
+                match self.try_emit_fused_poly_method_call(
+                    dst,
+                    pending,
+                    (start, argc),
+                    (pc, next_pc),
+                )? {
+                    InlineOutcome::Continued => return Ok(false),
+                    InlineOutcome::Terminated => return Ok(true),
+                    InlineOutcome::NotInlined => return Err(BuildFailure::Unsupported),
+                }
+            }
+            return Err(BuildFailure::Unsupported);
+        }
+
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (cstate, ctarget) = self
             .snap
@@ -42,11 +66,6 @@ impl GraphCtx {
             .unwrap_or((call_state::UNINITIALIZED, None));
         if cstate == call_state::UNINITIALIZED {
             return self.emit_cold_unreached_or_needs_fb(pc);
-        }
-        let argc = usize::from(argument_count);
-        let start = usize::from(args_start);
-        if start + argc > self.reg_count {
-            return Err(BuildFailure::Unsupported);
         }
 
         if cstate == call_state::MONOMORPHIC_FN
@@ -713,7 +732,14 @@ impl GraphCtx {
             } else {
                 let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
                 self.is_pure_read_only = false;
-                match self.try_emit_inlined_construct(dst, func, target_cell, (start, argc), fs)? {
+                match self.try_emit_inlined_construct(
+                    dst,
+                    func,
+                    target_cell,
+                    (start, argc),
+                    (pc, next_pc),
+                    fs,
+                )? {
                     InlineOutcome::Continued => return Ok(false),
                     InlineOutcome::Terminated => return Ok(true),
                     InlineOutcome::NotInlined => {}

@@ -14,7 +14,7 @@ use boa_jit_abi::{Bump, CELL_ALIGN, FORWARDING_BIT, HEAP_SHAPE_BIT, RawValue};
 
 use crate::global::{Global, GlobalTable, GlobalValue};
 use crate::handle::{Gc, HeapCell, NoGc, Value};
-use crate::immix::ImmixSpace;
+use crate::immix::{BlockMap, ImmixMarkResult, ImmixSpace};
 use crate::large::LargeSpace;
 use crate::managed::ManagedCell;
 use crate::moving::{
@@ -1426,7 +1426,7 @@ impl Heap {
     fn evacuate_and_relocate_minor(
         &mut self,
         work: &mut MarkWork,
-        young_snaps: &HashMap<crate::immix::BlockAddr, YoungBlockSnapshot>,
+        young_snaps: &BlockMap<YoungBlockSnapshot>,
         scanned_remembered: &[CellPtr],
         root_visitor: Option<&Visitor>,
     ) -> EvacSummary {
@@ -1459,11 +1459,10 @@ impl Heap {
                 relocate_visitor_slots(rv);
             }
             let mut visitor = Visitor::new();
-            let mut visited = HashSet::new();
-            relocate_cell_list(scanned_remembered, &mut visitor, &mut visited);
-            relocate_cell_list(&self.weak_owners, &mut visitor, &mut visited);
-            relocate_cell_list(&work.live_large, &mut visitor, &mut visited);
-            relocate_cell_list(&work.live_immix, &mut visitor, &mut visited);
+            relocate_cell_list(scanned_remembered, &mut visitor);
+            relocate_cell_list(&self.weak_owners, &mut visitor);
+            relocate_cell_list(&work.live_large, &mut visitor);
+            relocate_cell_list(&work.live_immix, &mut visitor);
         }
         summary
     }
@@ -1496,16 +1495,15 @@ impl Heap {
                 relocate_visitor_slots(rv);
             }
             let mut visitor = Visitor::new();
-            let mut visited = HashSet::new();
             let perm_cells: Vec<CellPtr> = self
                 .perm
                 .cells
                 .iter()
                 .filter_map(|&addr| CellPtr::from_addr(addr))
                 .collect();
-            relocate_cell_list(&perm_cells, &mut visitor, &mut visited);
-            relocate_cell_list(&work.live_large, &mut visitor, &mut visited);
-            relocate_cell_list(&work.live_immix, &mut visitor, &mut visited);
+            relocate_cell_list(&perm_cells, &mut visitor);
+            relocate_cell_list(&work.live_large, &mut visitor);
+            relocate_cell_list(&work.live_immix, &mut visitor);
         }
         summary
     }
@@ -1702,10 +1700,22 @@ impl Heap {
 
     fn mark_cell(&mut self, cell: CellPtr, work: &mut MarkWork) -> bool {
         let addr = cell.addr();
-        if self.perm.cells.contains(&addr) {
-            return false;
+        match self
+            .immix
+            .mark_with_size_status(addr, || cell.as_cell_ref().byte_size())
+        {
+            ImmixMarkResult::MarkedNew(size) => {
+                work.marked_bytes += size;
+                work.live_immix.push(cell);
+                work.stack.push(cell);
+                return true;
+            }
+            ImmixMarkResult::AlreadyMarked => return false,
+            ImmixMarkResult::NotInImmix => {}
         }
-        if let Some(newly) = self.large.mark(addr) {
+        if !self.large.cells.is_empty()
+            && let Some(newly) = self.large.mark(addr)
+        {
             if newly {
                 work.marked_bytes += cell.as_cell_ref().byte_size();
                 work.live_large.push(cell);
@@ -1713,15 +1723,6 @@ impl Heap {
                 return true;
             }
             return false;
-        }
-        if let Some(size) = self
-            .immix
-            .mark_with_size(addr, || cell.as_cell_ref().byte_size())
-        {
-            work.marked_bytes += size;
-            work.live_immix.push(cell);
-            work.stack.push(cell);
-            return true;
         }
         false
     }

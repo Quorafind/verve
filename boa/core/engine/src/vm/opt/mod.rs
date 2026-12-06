@@ -252,13 +252,13 @@ fn should_compile_t2(fb_cell: CellPtr, tier: TierMode) -> bool {
     if invocs >= T2_INVOCATION_THRESHOLD {
         return true;
     }
-    if FeedbackVector::profiler_ticks(fb_cell) < T2_TICK_THRESHOLD {
-        return false;
+    let ticks = FeedbackVector::profiler_ticks(fb_cell);
+    if ticks >= T2_TICK_THRESHOLD {
+        return FeedbackVector::osr_code(fb_cell).is_none() || invocs >= 3;
     }
-    // When hot loops are already covered by OSR T2 code, avoid paying a second synchronous
-    // full-function compile on the very next call purely from leftover loop ticks; upgrade to
-    // whole-function T2 once the function itself is invoked repeatedly.
-    FeedbackVector::osr_code(fb_cell).is_none() || invocs >= 3
+    // Upgrade repeatedly-called loop-hot functions to whole-function T2 instead of repeatedly
+    // entering OSR and deoptimizing at outer loop tails containing calls.
+    ticks >= T2_OSR_TICK_THRESHOLD && invocs >= 3
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -281,9 +281,13 @@ fn compile_and_install_t2(
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();
-    let warm_for_cold_deopt = context.vm.jit_options.tier != TierMode::T2Eager
-        && (FeedbackVector::invocation_count(fb_root.cell_ptr()) >= T2_INVOCATION_THRESHOLD + 8
-            || FeedbackVector::profiler_ticks(fb_root.cell_ptr()) >= T2_TICK_THRESHOLD + 4);
+    let invocs = FeedbackVector::invocation_count(fb_root.cell_ptr());
+    let ticks = FeedbackVector::profiler_ticks(fb_root.cell_ptr());
+    let warm_for_cold_deopt = if context.vm.jit_options.tier == TierMode::T2Eager {
+        invocs >= 8 || ticks >= T2_OSR_TICK_THRESHOLD
+    } else {
+        invocs >= T2_INVOCATION_THRESHOLD + 4 || ticks >= T2_OSR_TICK_THRESHOLD + 2
+    };
     let mut built = match graph::build_mir_from_bytecode(
         context,
         &cb,
@@ -292,9 +296,7 @@ fn compile_and_install_t2(
     ) {
         Ok(b) => b,
         Err(graph::BuildFailure::NeedsFeedback) => {
-            if context.vm.jit_options.tier != TierMode::T2Eager
-                && FeedbackVector::invocation_count(fb_root.cell_ptr()) >= MAX_NEEDS_FB_INVOCATIONS
-            {
+            if invocs >= MAX_NEEDS_FB_INVOCATIONS {
                 FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
             }
             return None;
@@ -574,26 +576,50 @@ fn lower_mir_to_opt_code(
     let mut has_obj_alloc = false;
     let mut has_str_concat = false;
     let mut has_other_side_effect = false;
+    let mut may_gc = false;
     for (_, inst) in built.func.insts.iter_enumerated() {
         match &inst.op {
-            boa_mir::Op::Allocate(_, _) => has_obj_alloc = true,
+            boa_mir::Op::Allocate(_, _) => {
+                has_obj_alloc = true;
+                may_gc = true;
+            }
             boa_mir::Op::CallRuntime(
                 boa_jit_abi::RuntimeFn::AddGeneric | boa_jit_abi::RuntimeFn::ConcatSlice,
                 _,
-            ) => has_str_concat = true,
+            ) => {
+                has_str_concat = true;
+                may_gc = true;
+            }
             boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::StringAppendOwned, _) => {
                 has_str_concat = true;
                 has_other_side_effect = true;
+                may_gc = true;
             }
-            boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::StrictEq, _) => {}
-            boa_mir::Op::CallRuntime(_, _)
-            | boa_mir::Op::CallJs(_, _, _)
-            | boa_mir::Op::CallNative(_, _, _)
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::WriteBarrier
+                | boa_jit_abi::RuntimeFn::Deoptimize
+                | boa_jit_abi::RuntimeFn::StrictEq,
+                _,
+            ) => {}
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::MapGet
+                | boa_jit_abi::RuntimeFn::MapHas
+                | boa_jit_abi::RuntimeFn::MapDelete
+                | boa_jit_abi::RuntimeFn::SetHas
+                | boa_jit_abi::RuntimeFn::SetDelete,
+                _,
+            )
             | boa_mir::Op::StoreField(_, _, _, _, _)
             | boa_mir::Op::StoreFieldRc(_, _, _)
             | boa_mir::Op::StoreElement(_, _, _, _)
             | boa_mir::Op::StoreTypedElement(_, _, _, _)
             | boa_mir::Op::StoreTypedRaw(_, _, _, _) => has_other_side_effect = true,
+            boa_mir::Op::CallRuntime(_, _)
+            | boa_mir::Op::CallJs(_, _, _)
+            | boa_mir::Op::CallNative(_, _, _) => {
+                has_other_side_effect = true;
+                may_gc = true;
+            }
             _ => {}
         }
     }
@@ -608,7 +634,7 @@ fn lower_mir_to_opt_code(
         && !cb.is_derived_constructor()
         && !cb.in_class_field_initializer()
         && !cb.has_binding_identifier()
-        && !cb.has_function_scope()
+        && (!cb.has_function_scope() || !built.uses_env_chain)
         && !(built.uses_this && cb.this_mode == crate::builtins::function::ThisMode::Lexical);
     Some((
         OptCode {
@@ -617,6 +643,8 @@ fn lower_mir_to_opt_code(
             string_consts: built.string_consts.drain(..).collect(),
             realm_global: Cell::new(RawValue::UNDEFINED),
             expected_fn: Cell::new(RawValue::NULL),
+            cached_env_fn: Cell::new(RawValue::NULL),
+            cached_env_ctx: Cell::new(RawValue::UNDEFINED),
             deopt_layouts: output.deopt_layouts.into_boxed_slice(),
             frame_states,
             allocations,
@@ -630,6 +658,7 @@ fn lower_mir_to_opt_code(
             is_strict,
             direct_call_ok,
             has_alloc,
+            may_gc,
             has_for_of_handlers: built.has_for_of_handlers,
             env_stack_idx: built.env_stack_idx,
             global_env_len: built.global_env_len,
@@ -642,6 +671,22 @@ fn lower_mir_to_opt_code(
         },
         const_cells,
     ))
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn debug_optimized_mir(
+    context: &Context,
+    cb: &CodeBlock,
+    fb_cell: Option<CellPtr>,
+) -> Result<boa_mir::Func, String> {
+    let mut built = graph::build_mir_from_bytecode(context, cb, fb_cell, true).map_err(|r| {
+        format!(
+            "build failed: needs_fb={}",
+            r == graph::BuildFailure::NeedsFeedback
+        )
+    })?;
+    run_default_pipeline(&mut built.func).map_err(|e| format!("pipeline error: {e:?}"))?;
+    Ok(built.func)
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

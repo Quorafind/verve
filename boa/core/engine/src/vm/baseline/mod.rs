@@ -397,7 +397,7 @@ fn should_compile_frame(context: &Context, opts: &JitOptions) -> bool {
     };
     let ticks = u32::from(FeedbackVector::profiler_ticks(fb));
     let invocs = FeedbackVector::invocation_count(fb);
-    let score = invocs.saturating_add(ticks.saturating_mul(32));
+    let score = invocs.saturating_add(ticks.saturating_mul(128));
     score >= opts.threshold
 }
 

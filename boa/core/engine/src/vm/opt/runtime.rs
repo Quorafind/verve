@@ -52,7 +52,7 @@ use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 
 /// Maximum number of deoptimization buffer slots supported per exit point.
-pub(super) const MAX_DEOPT_SLOTS: usize = 256;
+pub(super) const MAX_DEOPT_SLOTS: usize = 384;
 /// Maximum nested T2 frames on the native stack (via `CallGeneric` / `host_call_depth`) before
 /// yielding to the flat VM loop, preventing OS stack overflow on 1 `MiB` Windows threads.
 const MAX_T2_NATIVE_DEPTH: usize = 32;
@@ -403,6 +403,22 @@ extern "C" fn rt_t2_call_generic(
     let context = unsafe { &mut *exec.context };
     let argc = usize::try_from(argc_u64).unwrap_or(0);
 
+    let args_slice: &[u64] = if argc == 0 || args_ptr.is_null() {
+        &[]
+    } else {
+        // SAFETY: `args_ptr` points to `argc` contiguous stack `u64` words in the T2 caller frame.
+        unsafe { core::slice::from_raw_parts(args_ptr, argc) }
+    };
+
+    // Fast path 0 & 1: zero-CallFrame direct T2-to-T2 call for already-compiled hot targets.
+    // Pure leaf callees (no allocations, no safepoints) skip both TLAB bump sync and safepoint
+    // stack push; allocating callees relay the caller's live TLAB bump window directly.
+    if let Some(res_bits) =
+        try_direct_t2_call(exec, context, callee_bits, this_bits, args_ptr, args_slice)
+    {
+        return res_bits;
+    }
+
     // Commit inline-allocated nursery objects before entering any nested call or GC.
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
@@ -427,18 +443,6 @@ extern "C" fn rt_t2_call_generic(
             argc,
         },
     );
-
-    let args_slice: &[u64] = if argc == 0 || args_ptr.is_null() {
-        &[]
-    } else {
-        // SAFETY: `args_ptr` points to `argc` contiguous stack `u64` words in the T2 caller frame.
-        unsafe { core::slice::from_raw_parts(args_ptr, argc) }
-    };
-
-    // Fast path 1: zero-CallFrame direct T2-to-T2 call for already-compiled hot targets.
-    if let Some(res_bits) = try_direct_t2_call(exec, context, callee_bits, this_bits, args_slice) {
-        return res_bits;
-    }
 
     // Fast path 2: direct `RegExp.prototype.exec(string)` avoiding `JsObject::call` and string clone.
     if let Some(res_bits) =
@@ -669,6 +673,7 @@ fn try_direct_t2_call(
     context: &mut Context,
     callee_bits: u64,
     this_bits: u64,
+    args_ptr: *const u64,
     args_slice: &[u64],
 ) -> Option<u64> {
     let opts = context.vm.jit_options;
@@ -711,11 +716,14 @@ fn try_direct_t2_call(
         is_strict,
         is_pure,
         has_alloc,
+        may_gc,
         has_for_of_handlers,
         env_idx,
         uses_env_chain,
         global_env_len,
         realm_global_raw,
+        cached_env_fn_raw,
+        cached_env_ctx_raw,
         source_info_ptr,
     ) = unsafe {
         let opt = OptCode::from_cell(opt_cell);
@@ -740,11 +748,14 @@ fn try_direct_t2_call(
             opt.is_strict,
             opt.is_pure_read_only,
             opt.has_alloc,
+            opt.may_gc,
             opt.has_for_of_handlers,
             opt.env_stack_idx,
             opt.uses_env_chain,
             opt.global_env_len,
             opt.realm_global.get(),
+            opt.cached_env_fn.get(),
+            opt.cached_env_ctx.get(),
             ptr::from_ref(opt.source_info.as_ref()),
         )
     };
@@ -758,6 +769,12 @@ fn try_direct_t2_call(
             return None;
         }
         UNDEFINED_BITS
+    } else if global_env_len.is_none()
+        && realm_global_raw.as_pointer_addr() == Some(cur_global.addr())
+        && cached_env_fn_raw.as_pointer_addr() == Some(callee_cell.addr())
+        && !context.vm.frame().realm.environment().poisoned()
+    {
+        cached_env_ctx_raw.to_bits()
     } else {
         let (fn_global, env_clean, bits) = cell_function_direct_info(callee_cell, env_idx)?;
         if fn_global != cur_global || !env_clean {
@@ -772,16 +789,56 @@ fn try_direct_t2_call(
             {
                 return None;
             }
+        } else if realm_global_raw.as_pointer_addr() == Some(cur_global.addr())
+            && let Some(fn_raw) = callee_cell.to_raw_value()
+        {
+            // SAFETY: `opt_cell` is live; both fields are traced by `OptCode::trace` with WB.
+            unsafe {
+                let opt = OptCode::from_cell(opt_cell);
+                opt.cached_env_fn.set(fn_raw);
+                opt.cached_env_ctx.set(RawValue::from_bits(bits));
+            }
+            boa_heap::mark_dirty_cell(opt_cell);
         }
         bits
     };
 
-    let mut args_buf = [UNDEFINED_BITS; ARGS_BUF_LEN];
+    let mut args_uninit = core::mem::MaybeUninit::<[u64; ARGS_BUF_LEN]>::uninit();
+    let args_base = args_uninit.as_mut_ptr().cast::<u64>();
     let needed_args = max_args.min(MAX_T2_ARGS as usize);
     let copy_len = args_slice.len().min(needed_args);
-    args_buf[..copy_len].copy_from_slice(&args_slice[..copy_len]);
-    args_buf[usize::from(THIS_PARAM_IDX)] = this_bits;
-    args_buf[usize::from(ENV_PARAM_IDX)] = env_bits;
+    // SAFETY: `needed_args <= MAX_T2_ARGS < THIS_PARAM_IDX < ENV_PARAM_IDX < ARGS_BUF_LEN`, and
+    // compiled T2 code only reads `0..max_args`, `THIS_PARAM_IDX`, and `ENV_PARAM_IDX`.
+    unsafe {
+        if copy_len > 0 {
+            ptr::copy_nonoverlapping(args_slice.as_ptr(), args_base, copy_len);
+        }
+        for i in copy_len..needed_args {
+            args_base.add(i).write(UNDEFINED_BITS);
+        }
+        args_base.add(usize::from(THIS_PARAM_IDX)).write(this_bits);
+        args_base.add(usize::from(ENV_PARAM_IDX)).write(env_bits);
+    }
+
+    let is_gc_free_leaf = !has_alloc && !may_gc;
+    let parent_had_bump = parent_exec.bump_start != 0;
+    let sp_guard = if is_gc_free_leaf {
+        None
+    } else {
+        let parent_opt_cell = CellPtr::from_addr(parent_exec.opt_cell)?;
+        Some(T2SafepointGuard::push(
+            context,
+            ActiveT2Safepoint {
+                opt_cell: parent_opt_cell,
+                ret_pc: parent_exec.safepoint_ret_pc,
+                caller_sp: parent_exec.safepoint_caller_sp,
+                callee_bits,
+                this_bits,
+                args_ptr,
+                argc: args_slice.len(),
+            },
+        ))
+    };
 
     let init_self_depth =
         MAX_T2_SELF_RECURSION.saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
@@ -808,38 +865,77 @@ fn try_direct_t2_call(
         rc_pin_spill: false,
         rc_pin_base: child_rc_base,
     };
-    if has_alloc {
-        refresh_jit_bump(&mut child_exec, &context.heap);
+
+    // Relay live TLAB bump window directly from caller to callee to avoid double sync/refresh on
+    // every nested call; commit to `Heap` only when the callee cannot reuse it directly.
+    let relayed_bump = has_alloc && parent_had_bump;
+    if relayed_bump {
+        child_exec.jcx.bump = parent_exec.jcx.bump;
+        child_exec.bump_start = parent_exec.bump_start;
+        parent_exec.jcx.bump = Bump::default();
+        parent_exec.bump_start = 0;
+    } else {
+        if parent_had_bump && !is_gc_free_leaf {
+            sync_jit_bump(parent_exec, &mut context.heap);
+        }
+        if has_alloc {
+            refresh_jit_bump(&mut child_exec, &context.heap);
+        }
     }
     let shadow_guard = DirectShadowGuard::push(context, source_info_ptr);
 
     let mut out_ret = UNDEFINED_BITS;
     // SAFETY: `entry_ptr` points to verified Cranelift machine code matching `T2EntryFn`;
-    // `child_exec`, `args_buf`, and `out_ret` remain live, and nested GC safepoints pin `opt_cell`.
+    // `child_exec`, `args_base`, and `out_ret` remain live, and nested GC safepoints pin `opt_cell`.
     let status = unsafe {
         let func: T2EntryFn = core::mem::transmute(entry_ptr);
-        func(&raw mut child_exec.jcx, args_buf.as_ptr(), &raw mut out_ret)
+        func(&raw mut child_exec.jcx, args_base, &raw mut out_ret)
     };
     drop(shadow_guard);
-    if has_alloc {
-        sync_jit_bump(&mut child_exec, &mut context.heap);
-    }
 
     if status == Status::Ok as u32 {
+        if relayed_bump {
+            if child_exec.bump_start != 0 {
+                parent_exec.jcx.bump = child_exec.jcx.bump;
+                parent_exec.bump_start = child_exec.bump_start;
+            } else {
+                refresh_jit_bump(parent_exec, &context.heap);
+            }
+        } else {
+            if has_alloc {
+                sync_jit_bump(&mut child_exec, &mut context.heap);
+            }
+            if parent_had_bump && !is_gc_free_leaf {
+                refresh_jit_bump(parent_exec, &context.heap);
+            }
+        }
+        drop(sp_guard);
         if is_external_rc_bits(out_ret) {
             let retained = TracedValue::clone_from_raw(RawValue::from_bits(out_ret));
             context.vm.t2_rc_pin_pool.truncate(child_rc_base);
             pin_rc_return(parent_exec, context, retained);
-        } else {
+        } else if context.vm.t2_rc_pin_pool.len() != child_rc_base {
             context.vm.t2_rc_pin_pool.truncate(child_rc_base);
         }
         return Some(out_ret);
+    }
+
+    // Cold `Exception` or `Deopt` path: ensure all TLAB bump progress is committed before VM/GC.
+    if has_alloc || child_exec.bump_start != 0 {
+        sync_jit_bump(&mut child_exec, &mut context.heap);
+    }
+    if parent_had_bump && is_gc_free_leaf {
+        sync_jit_bump(parent_exec, &mut context.heap);
     }
     if status == Status::Exception as u32 {
         context.vm.t2_rc_pin_pool.truncate(child_rc_base);
         if has_for_of_handlers && !context.protectors().is_intact(ProtectorKind::ArrayIterator) {
             close_invalidated_array_iter_on_throw(context);
         }
+        if parent_had_bump {
+            refresh_jit_bump(parent_exec, &context.heap);
+        }
+        drop(sp_guard);
         parent_exec.jcx.pending_exception = 1;
         return Some(UNDEFINED_BITS);
     }
@@ -848,7 +944,26 @@ fn try_direct_t2_call(
     // `child_exec` was not on the safepoint stack (though active safepoints pin it).
     let live_opt_cell = FeedbackVector::optimized_code(fb).unwrap_or(opt_cell);
     let opt_root = TempRoot::new(live_opt_cell);
-
+    // If the callee was a GC-free leaf that cold-deoptimized (e.g. shape mismatch), push a
+    // safepoint for the parent before re-entering the VM interpreter (which can trigger GC).
+    let _cold_sp_guard = if sp_guard.is_none()
+        && let Some(parent_opt_cell) = CellPtr::from_addr(parent_exec.opt_cell)
+    {
+        Some(T2SafepointGuard::push(
+            context,
+            ActiveT2Safepoint {
+                opt_cell: parent_opt_cell,
+                ret_pc: parent_exec.safepoint_ret_pc,
+                caller_sp: parent_exec.safepoint_caller_sp,
+                callee_bits,
+                this_bits,
+                args_ptr,
+                argc: args_slice.len(),
+            },
+        ))
+    } else {
+        None
+    };
     // `Status::Deopt`: pure read-only callees safely fall back to standard `callee_obj.call`.
     if is_pure {
         if child_exec.rc_pin_spill {
@@ -856,6 +971,9 @@ fn try_direct_t2_call(
             unsafe { OptCode::from_cell(opt_root.cell_ptr()).invalidated.set(0) };
         }
         context.vm.t2_rc_pin_pool.truncate(child_rc_base);
+        if parent_had_bump {
+            refresh_jit_bump(parent_exec, &context.heap);
+        }
         return None;
     }
 
@@ -874,6 +992,9 @@ fn try_direct_t2_call(
         child_exec.rc_pin_spill,
     );
     context.vm.t2_rc_pin_pool.truncate(child_rc_base);
+    if parent_had_bump {
+        refresh_jit_bump(parent_exec, &context.heap);
+    }
     match res {
         Ok(val) => {
             let traced = TracedValue::from_js_value(val);
