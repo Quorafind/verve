@@ -837,3 +837,179 @@ fn a_challenge_is_answered_with_the_credentials_open_was_given_and_they_are_kept
         );
     });
 }
+
+#[test]
+fn webidl_checks_arguments_and_progress_init() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "const name = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+             const x = new XMLHttpRequest();
+             out.push(name(() => x.open('GET')));
+             x.open('POST', '/echo');
+             out.push(name(() => x.setRequestHeader('x-test')));
+             out.push(name(() => x.getResponseHeader()));
+             const e = new ProgressEvent(null, { lengthComputable: 'hah', loaded: '2' });
+             out.push(e.type + ' ' + e.lengthComputable + ' ' + e.loaded + ' ' + e.total);
+             out.push(name(() => new ProgressEvent('p', { loaded: NaN })));
+             const d = Object.getOwnPropertyDescriptor(ProgressEvent.prototype, 'loaded');
+             const m = Object.getOwnPropertyDescriptor(EventTarget.prototype, 'addEventListener');
+             out.push(d.enumerable + ' ' + d.configurable + ' ' + m.enumerable + ' ' + m.writable);
+             done = true;",
+        );
+        assert_eq!(
+            run(&mut page),
+            [
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "null true 2 0",
+                "TypeError",
+                "true true true true",
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_lone_surrogate_goes_as_the_replacement_character() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "const doc = document.implementation.createHTMLDocument('');
+             doc.body.textContent = 'a\\uD800b';
+             const x = new XMLHttpRequest();
+             x.open('POST', '/echo');
+             x.onload = () => {
+                const y = new XMLHttpRequest();
+                y.open('POST', '/echo');
+                y.onload = () => {
+                    out.push(x.responseText.includes('a\\uFFFDb') + ' ' + y.responseText.endsWith('c\\uFFFDd'));
+                    done = true;
+                };
+                y.send('c\\uDC00d');
+             };
+             x.send(doc);",
+        );
+        assert_eq!(run(&mut page), ["true true"]);
+    });
+}
+
+#[test]
+fn what_a_listener_or_a_timer_throws_is_heard_by_the_window() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "const thrown = new Error('oh no');
+             let heard = 0;
+             window.addEventListener('error', (e) => {
+                out.push(e.constructor.name + ' ' + (e.error === thrown) + ' ' + e.message);
+                e.preventDefault();
+                if (++heard === 1) throw new Error('in the listener');
+                if (heard === 2) done = true;
+             });
+             const x = new XMLHttpRequest();
+             x.onload = () => { setTimeout(() => { throw thrown; }); throw thrown; };
+             x.open('GET', '/echo');
+             x.send();",
+        );
+        assert_eq!(
+            run(&mut page),
+            [
+                "ErrorEvent true Uncaught Error: oh no",
+                "ErrorEvent true Uncaught Error: oh no",
+            ]
+        );
+        assert!(
+            page.console().contains("in the listener"),
+            "{}",
+            page.console()
+        );
+        assert!(!page.console().contains("oh no"), "{}", page.console());
+    });
+}
+
+#[test]
+fn the_window_stopping_aborts_its_requests_under_way() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(&format!(
+            "{RECORD}
+             const x = new XMLHttpRequest();
+             x.open('GET', '/slow');
+             x.send();
+             record(x);
+             let inside = true;
+             x.onabort = () => out.push('inside ' + inside + ' ' + x.status + ' ' + x.readyState);
+             x.onloadend = () => {{ done = true; }};
+             window.stop();
+             inside = false;
+             new XMLHttpRequest().abort();"
+        ));
+        assert_eq!(
+            run(&mut page),
+            [
+                "4",
+                "abort(0,0,false)",
+                "inside false 0 4",
+                "loadend(0,0,false)",
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_file_reader_reads_a_blob_in_each_of_its_four_ways() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "const name = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+             const blob = new Blob(['\\uFEFFh\\u00e9'], { type: 'text/plain' });
+             const reads = [
+                ['readAsText', blob], ['readAsArrayBuffer', blob], ['readAsBinaryString', new Blob(['\\u00e9'])],
+                ['readAsDataURL', new Blob(['hi'])], ['readAsText', new Blob([new Uint8Array([0xe9])]), 'latin1'],
+             ];
+             const next = () => {
+                const read = reads.shift();
+                if (!read) {
+                    const r = new FileReader();
+                    r.onabort = () => out.push('abort ' + r.readyState + ' ' + r.result);
+                    r.onload = () => out.push('load after abort');
+                    r.onloadend = () => { out.push('loadend ' + r.readyState); done = true; };
+                    r.readAsText(blob);
+                    out.push(name(() => r.readAsText(blob)) + ' ' + r.readyState);
+                    r.abort();
+                    return;
+                }
+                const r = new FileReader();
+                const events = [];
+                for (const kind of ['loadstart', 'progress', 'load', 'loadend']) {
+                    r.addEventListener(kind, (e) => events.push(kind + ':' + e.loaded));
+                }
+                r.onloadend = () => {
+                    const result = r.result instanceof ArrayBuffer ? 'buffer ' + r.result.byteLength : JSON.stringify(r.result);
+                    out.push(read[0] + ' ' + result + ' ' + events.join(','));
+                    next();
+                };
+                r[read[0]](read[1], read[2]);
+                events.push('sync ' + r.readyState);
+             };
+             out.push(name(() => new FileReader().readAsText('x')) + ' ' + FileReader.DONE);
+             next();",
+        );
+        assert_eq!(
+            run(&mut page),
+            [
+                "TypeError 2",
+                "readAsText \"hé\" sync 1,loadstart:0,progress:6,load:6,loadend:6",
+                "readAsArrayBuffer buffer 6 sync 1,loadstart:0,progress:6,load:6,loadend:6",
+                "readAsBinaryString \"Ã©\" sync 1,loadstart:0,progress:2,load:2,loadend:2",
+                "readAsDataURL \"data:application/octet-stream;base64,aGk=\" sync 1,loadstart:0,progress:2,load:2,loadend:2",
+                "readAsText \"é\" sync 1,loadstart:0,progress:1,load:1,loadend:1",
+                "InvalidStateError 1",
+                "abort 2 null",
+                "loadend 2",
+            ]
+        );
+    });
+}

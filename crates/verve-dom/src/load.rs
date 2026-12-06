@@ -38,6 +38,7 @@ pub(crate) use handlers::attribute;
 pub(crate) use net::{
     allows_fetch, claims, fetch_now, fetch_response, forwards, is_network, navigable,
 };
+pub(crate) use script::report_to_window;
 pub(crate) use script::{connected, install, write};
 
 /// What a page fetches as it loads: its scripts, sheets, images, fonts, icons — and what its

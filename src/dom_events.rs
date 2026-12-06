@@ -253,8 +253,7 @@ pub fn web_class(
     if let Some((parent, _)) = parent {
         constructor.set_prototype_in(Some(parent.clone()), context.heap_mut());
     }
-    crate::native::methods(context, &prototype, methods)?;
-    crate::native::accessors(context, &prototype, accessors)?;
+    crate::native::interface_members(context, &prototype, methods, accessors)?;
     hidden(
         &prototype,
         js_string!("constructor"),
@@ -448,7 +447,7 @@ fn make_classes(context: &mut Context) -> JsResult<Dom> {
         "ProgressEvent",
         1,
         |p, a, cx| {
-            make_event(
+            make_event_as(
                 p,
                 a,
                 &[
@@ -456,6 +455,7 @@ fn make_classes(context: &mut Context) -> JsResult<Dom> {
                     ("loaded", 0.into()),
                     ("total", 0.into()),
                 ],
+                progress_member,
                 cx,
             )
         },
@@ -590,6 +590,32 @@ fn make_event(
     fields: &[(&str, JsValue)],
     context: &mut Context,
 ) -> JsResult<JsObject> {
+    make_event_as(prototype, args, fields, |_, value, _| Ok(value), context)
+}
+
+/// A `ProgressEventInit` member as WebIDL converts it: `lengthComputable` a `boolean`,
+/// `loaded` and `total` each a `double`, which may not be NaN or infinite.
+fn progress_member(name: &str, value: JsValue, context: &mut Context) -> JsResult<JsValue> {
+    if name == "lengthComputable" {
+        return Ok(value.to_boolean().into());
+    }
+    let number = value.to_number(context)?;
+    if !number.is_finite() {
+        return Err(type_error(format!(
+            "Failed to construct 'ProgressEvent': Failed to read the '{name}' property from 'ProgressEventInit': The provided double value is non-finite."
+        )));
+    }
+    Ok(number.into())
+}
+
+/// [`make_event`] with each given member of `init` converted by `convert` to its WebIDL type.
+fn make_event_as(
+    prototype: &JsObject,
+    args: &[JsValue],
+    fields: &[(&str, JsValue)],
+    convert: fn(&str, JsValue, &mut Context) -> JsResult<JsValue>,
+    context: &mut Context,
+) -> JsResult<JsObject> {
     if args.is_empty() {
         return Err(type_error(
             "Failed to construct 'Event': 1 argument required, but only 0 present.",
@@ -601,11 +627,11 @@ fn make_event(
     for (name, default) in fields {
         let given = get(&init, name, context)?;
         let val = if given.is_undefined() {
-            default
+            default.clone()
         } else {
-            &given
+            convert(name, given, context)?
         };
-        own.push(((*name).to_owned(), HeapVal::from(val.clone())));
+        own.push(((*name).to_owned(), HeapVal::from(val)));
     }
     let state = EventState {
         kind,

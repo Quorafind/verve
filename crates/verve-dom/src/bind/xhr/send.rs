@@ -246,6 +246,78 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResu
     }
     start(this, &data, cx)?;
     arm_timeout(this, &data, cx);
+    keep_under_way(this, &data, cx)?;
+    Ok(JsValue::undefined())
+}
+
+/// Whether the request's asynchronous fetch is under way.
+fn under_way(data: &JsObject) -> bool {
+    with(data, |x| {
+        x.send_invoked
+            && !x.synchronous
+            && matches!(
+                x.state,
+                State::Opened | State::HeadersReceived | State::Loading
+            )
+    })
+}
+
+/// Keeps the request among its document's requests under way, for `window.stop()`; those done
+/// since the last are let go.
+fn keep_under_way(xhr: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<()> {
+    let held = std::mem::take(&mut crate::state::shared(cx).borrow_mut().xhrs);
+    let mut kept = Vec::with_capacity(held.len() + 1);
+    for (document, other) in held {
+        if under_way(&data_of(&other, cx)?) {
+            kept.push((document, other));
+        }
+    }
+    kept.push((with(data, |x| x.document), xhr.clone()));
+    crate::state::shared(cx).borrow_mut().xhrs.extend(kept);
+    Ok(())
+}
+
+/// `window.stop()` of the window of `document`: each of its requests under way is let go, as
+/// aborting the document cancels its fetches, and fires `abort` in a task of its own (the
+/// standard's handle errors, for a response that was aborted).
+pub(crate) fn stop(cx: &mut Context, document: crate::NodeId) -> JsResult<()> {
+    let held = std::mem::take(&mut crate::state::shared(cx).borrow_mut().xhrs);
+    let mut kept = Vec::with_capacity(held.len());
+    for (of, xhr) in held {
+        let data = data_of(&xhr, cx)?;
+        if !under_way(&data) {
+            continue;
+        }
+        if of != document {
+            kept.push((of, xhr));
+            continue;
+        }
+        terminate(&data, cx)?;
+        let Some(object) = xhr.as_object() else {
+            continue;
+        };
+        let captures = (
+            HeapObj::from_js_object(object),
+            with(&data, |x| x.generation),
+        );
+        let callback = closure(cx, "", 0, on_stopped, captures);
+        verve::set_timeout(cx, callback.into(), 0., false, Vec::new());
+    }
+    crate::state::shared(cx).borrow_mut().xhrs.extend(kept);
+    Ok(())
+}
+
+fn on_stopped(
+    _: &JsValue,
+    _: &[JsValue],
+    captures: &(HeapObj, u32),
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    if let Some((xhr, data)) = live(&captures.0, captures.1, cx)?
+        && under_way(&data)
+    {
+        request_error(&xhr, &data, "abort", cx)?;
+    }
     Ok(JsValue::undefined())
 }
 

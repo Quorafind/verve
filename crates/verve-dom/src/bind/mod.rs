@@ -20,6 +20,7 @@ pub mod document;
 pub mod element;
 pub mod events;
 pub mod fetch;
+pub(crate) mod file_reader;
 pub mod fonts;
 pub(crate) mod frames;
 mod geometry;
