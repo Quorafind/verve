@@ -509,7 +509,7 @@ pub(super) fn compute_reg_liveness(
         let mut terminated = false;
         let mut truncated = false;
         for item in &decoded[start..end] {
-            if !is_supported_instr(&item.instr) {
+            if !is_liveness_transparent(&item.instr) {
                 // Cold truncation to `Deopt(Unreached)` conservatively preserves all slots.
                 use_mask |= all_live & !kill;
                 truncated = true;
@@ -536,7 +536,7 @@ pub(super) fn compute_reg_liveness(
                 terminated = true;
                 break;
             }
-            if matches!(item.instr, Instruction::Return) {
+            if matches!(item.instr, Instruction::Return | Instruction::Throw { .. }) {
                 terminated = true;
                 break;
             }
@@ -584,13 +584,15 @@ pub(super) fn compute_reg_liveness(
         let mut eff_end = end;
         let mut live = block_live_out[bi];
         for (offset, item) in decoded[start..end].iter().enumerate() {
-            if !is_supported_instr(&item.instr) {
+            if !is_liveness_transparent(&item.instr) {
                 live_in.insert(item.pc, all_live);
                 live = all_live;
                 eff_end = start + offset;
                 break;
             }
-            if branch_target(&item.instr).is_some() || matches!(item.instr, Instruction::Return) {
+            if branch_target(&item.instr).is_some()
+                || matches!(item.instr, Instruction::Return | Instruction::Throw { .. })
+            {
                 eff_end = start + offset + 1;
                 break;
             }
@@ -656,8 +658,15 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         Instruction::PushValueToArray { value, array } => (rb(value) | rb(array), 0),
         Instruction::SetAccumulator { src } => (rb(src), acc),
         Instruction::SetRegisterFromAccumulator { dst } => (acc, rb(dst)),
-        Instruction::PushFromRegister { src } => (rb(src), 0),
-        Instruction::Pop | Instruction::Jump { .. } | Instruction::JumpLoop { .. } => (0, 0),
+        Instruction::PushFromRegister { src }
+        | Instruction::SetName { src, .. }
+        | Instruction::SetNameByLocator { src }
+        | Instruction::PutLexicalValue { src, .. }
+        | Instruction::Throw { src } => (rb(src), 0),
+        Instruction::Pop
+        | Instruction::Jump { .. }
+        | Instruction::JumpLoop { .. }
+        | Instruction::DefVar { .. } => (0, 0),
         Instruction::CheckReturn | Instruction::Return => (acc, 0),
         Instruction::GetPropertyByName { dst, value, .. }
         | Instruction::GetLengthProperty { dst, value, .. } => (rb(value), rb(dst)),
@@ -734,6 +743,18 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         Instruction::JumpIfNotEqual { lhs, rhs, .. } => (rb(lhs) | rb(rhs), 0),
         _ => (all_live, 0),
     }
+}
+
+const fn is_liveness_transparent(instr: &Instruction) -> bool {
+    is_supported_instr(instr)
+        || matches!(
+            instr,
+            Instruction::SetName { .. }
+                | Instruction::SetNameByLocator { .. }
+                | Instruction::PutLexicalValue { .. }
+                | Instruction::DefVar { .. }
+                | Instruction::Throw { .. }
+        )
 }
 
 /// Active inlined frame context inside [`GraphCtx`].

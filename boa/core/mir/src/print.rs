@@ -70,7 +70,11 @@ impl fmt::Display for Func {
         if !self.allocations.is_empty() {
             writeln!(f, "allocations:")?;
             for (id, o) in self.allocations.iter_enumerated() {
-                write!(f, "  {id}: shape={} words={} fields=[", o.shape, o.words)?;
+                write!(f, "  {id}: shape={} words={}", o.shape, o.words)?;
+                if let Some(ex) = o.existing {
+                    write!(f, " existing={ex}")?;
+                }
+                write!(f, " fields=[")?;
                 join(f, &o.fields)?;
                 writeln!(f, "]")?;
             }

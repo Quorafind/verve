@@ -1219,3 +1219,263 @@ fn non_object_write_barriers_and_heap_const_guards_eliminated() {
         "heap constant guards must fold away"
     );
 }
+
+#[test]
+fn o8_nested_sra_and_loop_phi_sra_eliminate_allocs_with_exact_virtual_objects() {
+    // Part 1: 2-level nested SRA (`outer = { inner }`, `inner = { x }`) eliminates both
+    // allocations and nests `FsValue::Materialize(inner_aid)` inside `outer_aid`.
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    b.switch_to_block(entry);
+    let p0 = b.emit_val(Op::Param(0), None);
+    let fs_init = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p0)],
+        ..empty_fs(0, 0)
+    });
+    let inner = b.emit_val(Op::Allocate(HeapRef::new(1), 5), Some(fs_init));
+    b.emit_void(Op::StoreField(inner, FieldKind::Fixed, 32, p0, true), None);
+    let outer = b.emit_val(Op::Allocate(HeapRef::new(2), 5), Some(fs_init));
+    b.emit_void(
+        Op::StoreField(outer, FieldKind::Fixed, 32, inner, true),
+        None,
+    );
+    let fs_mid = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(outer), FsValue::Value(inner)],
+        ..empty_fs(0, 8)
+    });
+    b.emit_void(Op::GuardInt32(p0), Some(fs_mid));
+    let load_inner = b.emit_val(
+        Op::LoadField(outer, FieldKind::Fixed, 32, Repr::Tagged),
+        None,
+    );
+    let load_x = b.emit_val(
+        Op::LoadField(load_inner, FieldKind::Fixed, 32, Repr::Tagged),
+        None,
+    );
+    b.terminate(Terminator::Return(load_x));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("nested SRA pipeline must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::Allocate(_, _))),
+        0,
+        "both outer and inner allocations must be scalar-replaced"
+    );
+    let has_nested_mat = func.allocations.iter_enumerated().any(|(_, o)| {
+        o.fields
+            .iter()
+            .any(|fv| matches!(fv, FsValue::Materialize(_)))
+    });
+    assert!(
+        has_nested_mat,
+        "outer VirtualObject must reference inner FsValue::Materialize"
+    );
+
+    // Part 2: OSR Loop-Carried Phi SRA (`a = new A(a.x + 1)`) eliminates loop allocations,
+    // preserves `existing` for iteration-0 identity, and unboxes the carried Int32 field.
+    let mut b2 = FuncBuilder::new();
+    let e2 = b2.entry_block();
+    let header = b2.create_block();
+    let body = b2.create_block();
+    let exit = b2.create_block();
+    b2.set_osr_entry(header, 16);
+
+    b2.switch_to_block(e2);
+    let r_i = b2.emit_val(Op::LoadFrameReg(crate::Reg::new(0)), None);
+    let r_a = b2.emit_val(Op::LoadFrameReg(crate::Reg::new(1)), None);
+    let n_const = b2.emit_val(Op::Const(ConstVal::Int32(100)), None);
+    let one = b2.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    jump(&mut b2, header, vec![r_i, r_a]);
+
+    let p_i = b2.add_block_param(header, Repr::Tagged, TypeSet::ANY_JS);
+    let p_a = b2.add_block_param(header, Repr::Tagged, TypeSet::ANY_JS);
+    let fs_hdr = b2.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(p_i), FsValue::Value(p_a)],
+        ..empty_fs(0, 16)
+    });
+    b2.switch_to_block(header);
+    b2.emit_void(Op::GuardInt32(p_i), Some(fs_hdr));
+    let i_u = b2.emit_val(Op::UnboxInt32(p_i), None);
+    let cond = b2.emit_val(Op::CmpI32(IntCmp::Lt, i_u, n_const), None);
+    b2.terminate(Terminator::Branch {
+        cond,
+        then_target: body,
+        then_args: Vec::new(),
+        else_target: exit,
+        else_args: Vec::new(),
+    });
+
+    b2.switch_to_block(body);
+    b2.emit_void(Op::GuardShape(p_a, HeapRef::new(7)), Some(fs_hdr));
+    let ax = b2.emit_val(Op::LoadField(p_a, FieldKind::Fixed, 32, Repr::Tagged), None);
+    b2.emit_void(Op::GuardInt32(ax), Some(fs_hdr));
+    let ax_u = b2.emit_val(Op::UnboxInt32(ax), None);
+    let ax_next = b2.emit_val(Op::AddI32(ax_u, one, OnOverflow::Deopt), Some(fs_hdr));
+    let ax_box = b2.emit_val(Op::BoxInt32(ax_next), None);
+    let a_next = b2.emit_val(Op::Allocate(HeapRef::new(7), 5), Some(fs_hdr));
+    b2.emit_void(
+        Op::StoreField(a_next, FieldKind::Fixed, 32, ax_box, true),
+        None,
+    );
+    let i_next = b2.emit_val(Op::AddI32(i_u, one, OnOverflow::Deopt), Some(fs_hdr));
+    let i_box = b2.emit_val(Op::BoxInt32(i_next), None);
+    jump(&mut b2, header, vec![i_box, a_next]);
+
+    b2.switch_to_block(exit);
+    b2.terminate(Terminator::Deopt {
+        fs: fs_hdr,
+        reason: crate::DeoptReason::Unreached,
+    });
+
+    let mut func2 = b2.finish();
+    assert_eq!(verify(&func2), Ok(()));
+    run_default_pipeline_checked(&mut func2).expect("OSR loop phi SRA pipeline must stay valid");
+    assert_eq!(verify(&func2), Ok(()));
+    assert_eq!(
+        count_ops(&func2, |op| matches!(op, Op::Allocate(_, _))),
+        0,
+        "loop-carried allocation must be completely eliminated"
+    );
+    assert!(
+        func2
+            .allocations
+            .iter_enumerated()
+            .any(|(_, o)| o.existing.is_some()),
+        "external OSR entry object must be preserved via VirtualObject::existing"
+    );
+    let int32_params = func2.blocks[header]
+        .params
+        .iter()
+        .filter(|&&v| func2.values[v].repr == Repr::Int32)
+        .count();
+    assert!(
+        int32_params >= 2,
+        "both loop counter and scalar-replaced field must unbox to Repr::Int32 (got {int32_params})"
+    );
+}
+
+#[test]
+fn o8_cross_block_gvn_known_shape_and_dom_forwarding() {
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    let then_bb = b.create_block();
+    let else_bb = b.create_block();
+    let merge_bb = b.create_block();
+
+    b.switch_to_block(entry);
+    let obj = b.emit_val(Op::Param(0), None);
+    let flag = b.emit_val(Op::Param(1), None);
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(obj), FsValue::Value(flag)],
+        ..empty_fs(0, 0)
+    });
+    let s1 = HeapRef::new(5);
+    b.emit_void(Op::GuardShape(obj, s1), Some(fs));
+    let x0 = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 32, Repr::Tagged), None);
+    let cond = b.emit_val(Op::TestShape(flag, HeapRef::new(9)), None);
+    b.terminate(Terminator::Branch {
+        cond,
+        then_target: then_bb,
+        then_args: Vec::new(),
+        else_target: else_bb,
+        else_args: Vec::new(),
+    });
+
+    b.switch_to_block(then_bb);
+    // Redundant GuardShape after dominating TestShape true branch must be eliminated by GVN.
+    b.emit_void(Op::GuardShape(flag, HeapRef::new(9)), Some(fs));
+    jump(&mut b, merge_bb, Vec::new());
+
+    b.switch_to_block(else_bb);
+    jump(&mut b, merge_bb, Vec::new());
+
+    b.switch_to_block(merge_bb);
+    // Neither branch wrote memory: GuardShape and LoadField after diamond merge must GVN away.
+    b.emit_void(Op::GuardShape(obj, s1), Some(fs));
+    let x1 = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 32, Repr::Tagged), None);
+    let fresh = b.emit_val(Op::Allocate(HeapRef::new(11), 5), Some(fs));
+    b.emit_void(Op::GuardShape(fresh, HeapRef::new(11)), Some(fs));
+    b.emit_void(Op::StoreField(fresh, FieldKind::Fixed, 32, x0, true), None);
+    b.emit_void(Op::StoreField(fresh, FieldKind::Fixed, 40, x1, true), None);
+    b.terminate(Terminator::Return(fresh));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("O8 GVN pipeline must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::GuardShape(_, _))),
+        1,
+        "only the entry GuardShape(obj, s1) should remain"
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::LoadField(_, _, _, _))),
+        1,
+        "post-merge LoadField must be eliminated by cross-block GVN"
+    );
+}
+
+#[test]
+fn o8_range_descending_loop_and_affine_bounds_elimination() {
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    let header = b.create_block();
+    let body = b.create_block();
+    let exit = b.create_block();
+
+    b.switch_to_block(entry);
+    let ta = b.emit_val(Op::Param(0), None);
+    let fs = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(ta)],
+        ..empty_fs(0, 0)
+    });
+    let ptr = b.emit_val(Op::LoadTypedData(ta, TypedArrayKind::Int32), Some(fs));
+    let len = b.emit_val(Op::LoadTypedLength(ta), Some(fs));
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let start = b.emit_val(Op::SubI32(len, one, OnOverflow::Deopt), Some(fs));
+    jump(&mut b, header, vec![start, zero]);
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let acc = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cond = b.emit_val(Op::CmpI32(IntCmp::Ge, i, zero), None);
+    b.terminate(Terminator::Branch {
+        cond,
+        then_target: body,
+        then_args: Vec::new(),
+        else_target: exit,
+        else_args: Vec::new(),
+    });
+
+    b.switch_to_block(body);
+    b.emit_void(Op::GuardBounds(i, len), Some(fs));
+    let v = b.emit_val(Op::LoadTypedRaw(ptr, i, TypedArrayKind::Int32), None);
+    let next_acc = b.emit_val(Op::AddI32(acc, v, OnOverflow::Wrap), None);
+    let next_i = b.emit_val(Op::SubI32(i, one, OnOverflow::Deopt), Some(fs));
+    jump(&mut b, header, vec![next_i, next_acc]);
+
+    b.switch_to_block(exit);
+    let out = b.emit_val(Op::BoxInt32(acc), None);
+    b.terminate(Terminator::Return(out));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("descending range pipeline must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::GuardBounds(_, _))),
+        0,
+        "descending loop bounds check `i < len` must be eliminated"
+    );
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(
+            op,
+            Op::SubI32(_, _, OnOverflow::Deopt)
+        )),
+        0,
+        "descending loop decrement `i - 1` must downgrade to Wrap"
+    );
+}

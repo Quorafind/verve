@@ -30,7 +30,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
 use crate::index::{BlockId, FsId, HeapRef, ValueId};
-use crate::ir::{DeoptReason, Func, Repr, Terminator};
+use crate::ir::{DeoptReason, Func, Repr, Terminator, TypeSet};
 use crate::snapshot::{CompiledFunction, Dependency};
 use crate::verify::{DomTree, VerifyError, verify};
 
@@ -428,7 +428,10 @@ impl Lowerer<'_, '_> {
     }
     pub(super) fn bind_value(&mut self, vid: ValueId, cv: Value) {
         if self.func.values[vid].repr == Repr::Tagged {
-            self.b.declare_value_needs_stack_map(cv);
+            let ty = self.func.values[vid].ty;
+            if ty.is_empty() || ty.contains(TypeSet::OBJECT) {
+                self.b.declare_value_needs_stack_map(cv);
+            }
         }
         self.values[vid.index()] = Some(cv);
     }

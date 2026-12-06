@@ -176,7 +176,11 @@ fn rewrite_all_frame_states(func: &mut Func, map: &mut impl FnMut(ValueId) -> Fs
         }
     }
     for i in 0..func.allocations.len() {
-        for field in &mut func.allocations[AllocId::from_index(i)].fields {
+        let obj = &mut func.allocations[AllocId::from_index(i)];
+        if let Some(ref mut ex) = obj.existing {
+            patch(ex);
+        }
+        for field in &mut obj.fields {
             patch(field);
         }
     }

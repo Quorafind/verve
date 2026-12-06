@@ -72,9 +72,8 @@ impl Liveness {
                 }
                 fs.visit_values(|fv| self.push_fs_value(fv, &mut alloc_stack));
                 while let Some(aid) = alloc_stack.pop() {
-                    for &field in &func.allocations[aid].fields {
-                        self.push_fs_value(field, &mut alloc_stack);
-                    }
+                    func.allocations[aid]
+                        .visit_values(|fv| self.push_fs_value(fv, &mut alloc_stack));
                 }
             }
             while let Some(val) = self.val_work.pop() {

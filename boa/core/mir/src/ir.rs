@@ -397,4 +397,18 @@ pub struct VirtualObject {
     pub field_offsets: Vec<u32>,
     /// Field values written into the materialized object's slots in order.
     pub fields: Vec<FsValue>,
+    /// Optional pre-existing heap object to reuse instead of allocating when non-`undefined`
+    /// (preserves JS identity for loop-carried SRA on iteration 0 before the first allocation).
+    pub existing: Option<FsValue>,
+}
+impl VirtualObject {
+    /// Visits every [`FsValue`] referenced directly by this virtual allocation (`existing` first).
+    pub fn visit_values(&self, mut f: impl FnMut(FsValue)) {
+        if let Some(ex) = self.existing {
+            f(ex);
+        }
+        for &v in &self.fields {
+            f(v);
+        }
+    }
 }

@@ -2062,3 +2062,207 @@ fn o7_arrays_strings_rc_stores_push_pop_for_of_and_regex_bool_t2() {
         .expect("stress o7 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn o8_loop_sra_nested_sra_identity_deopt_and_moving_gc() {
+    let script = r#"
+        class Box {
+            constructor(x) {
+                this.x = x;
+            }
+            get() {
+                return this.x;
+            }
+            add(other) {
+                return new Box(this.x + other.get());
+            }
+        }
+        class Bump extends Box {
+            get() {
+                return this.x + 1;
+            }
+        }
+        function __o8_ooLoop(a, b, n) {
+            for (let i = 0; i < n; i++) {
+                a = a.add(b);
+            }
+            return a;
+        }
+        const bump = new Bump(1);
+        let sumLoop = 0;
+        for (let r = 0; r < 30; r++) {
+            const start = new Box(r);
+            const end = __o8_ooLoop(start, bump, 200);
+            sumLoop += end.x;
+        }
+        const orig0 = new Box(77);
+        const res0 = __o8_ooLoop(orig0, bump, 0);
+        const idZeroOk = res0 === orig0 && res0.x === 77;
+        const origOvf = new Box(2147483640);
+        const resOvf = __o8_ooLoop(origOvf, bump, 10);
+        const ovfOk =
+            resOvf !== origOvf
+            && origOvf.x === 2147483640
+            && resOvf instanceof Box
+            && resOvf.x === 2147483660;
+        // Re-warm after overflow deopt so live T2 code is installed.
+        for (let r = 0; r < 60; r++) {
+            const start = new Box(r);
+            sumLoop += __o8_ooLoop(start, bump, 10).x;
+        }
+
+        class Vec3 {
+            constructor(x, y, z) {
+                this.x = x;
+                this.y = y;
+                this.z = z;
+            }
+        }
+        class Hit {
+            constructor(p, n, d) {
+                this.p = p;
+                this.n = n;
+                this.d = d;
+            }
+        }
+        function checkHitIdentity(h, p) {
+            return (h.p === p ? 1000 : -999)
+                + (h instanceof Hit ? 10 : 0)
+                + (p instanceof Vec3 ? 5 : 0);
+        }
+        function __o8_nestedTrace(k, triggerDeopt) {
+            const p = new Vec3(k, k + 1, k + 2);
+            const n = new Vec3(1, 0, -1);
+            const h = new Hit(p, n, k * 2);
+            let extra = 0;
+            if (triggerDeopt) {
+                extra = checkHitIdentity(h, p);
+            }
+            return h.p.x + h.p.y + h.p.z + h.n.x + h.n.z + h.d + extra;
+        }
+        let nestedSum = 0;
+        for (let i = 0; i < 40; i++) {
+            nestedSum += __o8_nestedTrace(i, false);
+        }
+        const nestedDeopt = __o8_nestedTrace(12, true);
+        for (let i = 0; i < 60; i++) {
+            nestedSum += __o8_nestedTrace(i, false);
+        }
+
+        let __o8_sink = 0;
+        function __o8_ooSink() {
+            let a = new Box(0);
+            const b = new Bump(1);
+            for (let i = 0; i < 10000; i++) {
+                a = a.add(b);
+            }
+            __o8_sink = a.x;
+        }
+        __o8_ooSink();
+        __o8_ooSink();
+
+        function __o8_ooBench(b, n) {
+            let a = new Box(0);
+            for (let i = 0; i < n; i++) {
+                a = a.add(b);
+            }
+            return a.x;
+        }
+        let benchSum = 0;
+        for (let r = 0; r < 30; r++) {
+            benchSum += __o8_ooBench(bump, 200);
+        }
+
+        function __o8_nestedPure(k) {
+            const p = new Vec3(k, k + 1, k + 2);
+            const n = new Vec3(1, 0, -1);
+            const h = new Hit(p, n, k * 2);
+            return h.p.x + h.p.y + h.p.z + h.n.x + h.n.z + h.d;
+        }
+        let pureSum = 0;
+        for (let i = 0; i < 40; i++) {
+            pureSum += __o8_nestedPure(i);
+        }
+
+        function __o8_stencilDesc(arr) {
+            let acc = 0.0;
+            for (let i = arr.length - 2; i >= 1; i--) {
+                acc += arr[i - 1] * 0.25 + arr[i] * 0.5 + arr[i + 1] * 0.25;
+            }
+            return Math.round(acc * 100);
+        }
+        const fa = new Float64Array(64);
+        for (let i = 0; i < fa.length; i++) fa[i] = i * 1.5;
+        let stencilSum = 0;
+        for (let r = 0; r < 30; r++) {
+            stencilSum += __o8_stencilDesc(fa);
+        }
+        [sumLoop, idZeroOk, ovfOk, nestedSum, nestedDeopt, stencilSum].join(',');
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o8 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o8 eval");
+    assert_eq!(got_def, expected);
+
+    for name in [
+        "__o8_ooLoop",
+        "__o8_ooBench",
+        "__o8_ooSink",
+        "__o8_nestedTrace",
+        "__o8_stencilDesc",
+    ] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let opt_cell = crate::vm::feedback::FeedbackVector::optimized_code(fb);
+        let osr_cell = crate::vm::feedback::FeedbackVector::osr_code(fb);
+        let has_t2 = opt_cell.is_some() || osr_cell.is_some();
+        assert!(has_t2, "{name} must compile to T2");
+        if name == "__o8_ooBench" {
+            let opt = opt_cell.expect("__o8_ooBench must install whole-function T2");
+            assert!(
+                !unsafe { crate::vm::opt::code::OptCode::from_cell(opt).has_alloc },
+                "__o8_ooBench must eliminate loop allocations via Loop Phi SRA"
+            );
+        }
+        if name == "__o8_ooSink" {
+            let osr = osr_cell.expect("__o8_ooSink must install OSR T2");
+            assert!(
+                !unsafe { crate::vm::opt::code::OptCode::from_cell(osr).has_alloc },
+                "__o8_ooSink OSR must eliminate loop allocations via Loop Phi SRA + SetName liveness"
+            );
+        }
+    }
+
+    // T2Eager + Moving-GC strict verification.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o8 eval");
+    assert_eq!(got_eager, expected);
+
+    // DeoptStress::First mode (exercises VirtualObject::existing & nested Materialize under forced deopts).
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o8 eval");
+    assert_eq!(got_stress, expected);
+}
