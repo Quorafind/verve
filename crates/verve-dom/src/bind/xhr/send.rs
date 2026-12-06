@@ -10,7 +10,7 @@ use boa_engine::object::builtins::JsUint8Array;
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 use verve::native::{self, arg, closure, get, js_text, list_of, text_of};
 
-use super::{Mime, Response, State, data_of, invalid_state, with};
+use super::{Mime, Response, State, active, data_of, inactive, invalid_state, with};
 use crate::bind::{call_method, set};
 use crate::dom::NodeKind;
 
@@ -188,6 +188,9 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResu
     } else {
         Some(request_body(&given, cx)?)
     };
+    if !active(&data, cx) {
+        return Err(inactive(cx, "send"));
+    }
     let (state, invoked, method) = with(&data, |x| (x.state, x.send_invoked, x.method.clone()));
     if state != State::Opened || invoked {
         return Err(invalid_state(
@@ -411,6 +414,9 @@ fn on_response(
     let Some((xhr, data)) = live(&captures.0, generation, cx)? else {
         return Ok(JsValue::undefined());
     };
+    if !active(&data, cx) {
+        return gone(&xhr, &data, cx);
+    }
     let response = arg(args, 0);
     request_body_sent(&data, generation, cx)?;
     if !current(&data, generation) {
@@ -453,6 +459,14 @@ fn on_failure(
         return Ok(JsValue::undefined());
     };
     failed(&xhr, &data, cx)?;
+    Ok(JsValue::undefined())
+}
+
+/// The request's document is no longer fully active: its fetch is let go, and the request ends
+/// as one that met a network error.
+fn gone(xhr: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<JsValue> {
+    terminate(data, cx)?;
+    failed(xhr, data, cx)?;
     Ok(JsValue::undefined())
 }
 
@@ -587,6 +601,9 @@ fn on_chunk(
     let Some((xhr, data)) = live(&captures.0, generation, cx)? else {
         return Ok(JsValue::undefined());
     };
+    if !active(&data, cx) {
+        return gone(&xhr, &data, cx);
+    }
     let result = arg(args, 0);
     if get(&result, "done", cx)?.to_boolean() {
         body_done(&xhr, &data, generation, cx)?;

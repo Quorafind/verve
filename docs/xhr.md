@@ -1,6 +1,6 @@
 # XMLHttpRequest to the standard
 
-Status: 2026-12-06. Steps 1 to 4 done; steps 5 to 8 (the rest of `xhr/`) in order of work.
+Status: 2026-12-06. Steps 1 to 5 done; steps 6 to 8 (the rest of `xhr/`) in order of work.
 Follows `docs/cors.md` and `docs/cookies.md`.
 
 ## Where we are
@@ -263,11 +263,18 @@ is set when the page loads after `install`, and a worker has no `importScripts` 
    - `FileReader` (`bind/file_reader.rs`): the four reads, `abort()`, its events in a task of
      their own (`loadstart`, `progress`, `load`, `loadend`), a text's encoding from the label,
      the type's `charset` or a byte order mark.
-5. **Documents that are not fully active.** An `XMLHttpRequest` of a window whose iframe was
-   removed throws `InvalidStateError` from `open()` and `send()`, and its answer is never
-   read (`open-url-multi-window-2` to `6`). A `javascript:` iframe's document resolves URLs
-   against its creator's (`open-url-javascript-window`, `-2`, which time out today), and
-   `send-after-setting-document-domain` is looked at.
+5. **Documents that are not fully active.** Done:
+   - `State::fully_active`: the window's document, or one a connected frame shows in a document
+     that is. An `XMLHttpRequest` keeps the document of the window it was made in (its
+     constructor's realm): `open()` and `send()` throw `InvalidStateError` once that is not
+     fully active, and an answer that comes after is a network error (`error`, `readyState`
+     4, no text), as the XHR pull request the tests follow has it.
+   - A frame sent to a `javascript:` address keeps the document it shows (setting `src`
+     detached it before), and its script runs in that window in a task of its own; a string
+     it ends with is the frame's new document, at the old one's address. A frame whose `src`
+     was such an address from the start gets its `about:blank` first.
+   - `send-after-setting-document-domain` and `open-url-multi-window-6` open windows of their
+     own with `window.open`, which the runner has not: left.
 6. **`FormData` to the standard.** `new FormData(null)` throws; a submitter is checked
    (`TypeError` for one that is no submit button, `NotFoundError` for one of another form)
    and its entry is in tree order, an image button's as `name.x`/`name.y`; iteration is live
