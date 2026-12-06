@@ -997,22 +997,29 @@ const DOM_PARSER_METHODS: &[Method] = &[
                 crate::html::parse_document(dom, doc, &markup);
                 doc
             } else {
-                let doc = dom.create_document();
-                let stripped = markup.trim_start();
-                let stripped = if stripped.starts_with("<?xml") {
-                    stripped
-                        .find("?>")
-                        .map_or(stripped, |end| &stripped[end + 2..])
-                } else {
-                    stripped
-                };
-                crate::html::parse_into(dom, doc, stripped);
-                doc
+                xml_document(dom, &markup)
             }
         });
         Ok(wrap(cx, doc))
     }),
 ];
+
+/// A document of its own holding the XML `markup` (`DOMParser`'s, an `XMLHttpRequest`'s
+/// `responseXML`): what follows an `<?xml …?>` declaration, read by the HTML parser, Verve
+/// having no XML parser of its own.
+pub(crate) fn xml_document(dom: &mut crate::dom::Dom, markup: &str) -> NodeId {
+    let doc = dom.create_document();
+    let stripped = markup.trim_start();
+    let stripped = if stripped.starts_with("<?xml") {
+        stripped
+            .find("?>")
+            .map_or(stripped, |end| &stripped[end + 2..])
+    } else {
+        stripped
+    };
+    crate::html::parse_into(dom, doc, stripped);
+    doc
+}
 
 // ─── XMLSerializer, DOMImplementation ───────────────────────────────────────────────────────
 

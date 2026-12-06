@@ -48,6 +48,9 @@ pub(crate) struct Cors {
     follow: bool,
     /// What asks, as the console names it.
     what: &'static str,
+    /// It is preflighted even when simple (the standard's use-CORS-preflight flag: an
+    /// `XMLHttpRequest` whose `upload` has a listener).
+    forced: bool,
     pub tainting: Tainting,
 }
 
@@ -100,8 +103,15 @@ impl Cors {
             omit: credentials == "omit",
             follow,
             what: "fetch",
+            forced: false,
             tainting: Tainting::Basic,
         }
+    }
+
+    /// The same, preflighted even when simple when `forced`.
+    pub fn forced(mut self, forced: bool) -> Self {
+        self.forced = forced;
+        self
     }
 
     /// The same, asked by `what` (`XMLHttpRequest`, `script`, `font`...) rather than `fetch`.

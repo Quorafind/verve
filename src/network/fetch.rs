@@ -86,6 +86,9 @@ pub struct PageClient {
     pub origin: String,
     /// What asks, as the console names it: `fetch`, `XMLHttpRequest`, `script`, `font`...
     pub what: &'static str,
+    /// A cross-origin request is preflighted even when simple (the standard's
+    /// use-CORS-preflight flag): an `XMLHttpRequest` whose `upload` has a listener.
+    pub preflight: bool,
 }
 
 impl InternalFetch {
@@ -209,7 +212,8 @@ fn begin(
                     &outgoing.credentials,
                     follow,
                 )
-                .asked_by(client.what);
+                .asked_by(client.what)
+                .forced(client.preflight);
                 match cors.custom(&url, &net.cors_schemes()) {
                     Ok(opaque) => opaque,
                     Err(message) => {
@@ -241,6 +245,7 @@ fn begin(
             follow,
         )
         .asked_by(client.what)
+        .forced(client.preflight)
     });
     let fetch = JsObject::from_proto_and_data_in(
         None,
@@ -600,6 +605,7 @@ fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> 
         ("port", port.into()),
         ("path", js_text(if path.is_empty() { "/" } else { path })),
         ("method", js_text(&method)),
+        ("__exactMethod", true.into()),
         ("agent", agent),
         ("headers", headers.into()),
     ] {

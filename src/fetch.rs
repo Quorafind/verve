@@ -29,6 +29,7 @@ use crate::streams::{
 };
 
 mod guard;
+pub use guard::forbidden_request_header;
 mod wire;
 use guard::Guard;
 
@@ -452,6 +453,20 @@ fn extract_body(value: &JsValue, context: &mut Context) -> JsResult<(Body, Optio
         Body::Bytes(text_of(value, context)?.into_bytes()),
         Some("text/plain;charset=UTF-8".into()),
     ))
+}
+
+/// The bytes of an `XMLHttpRequest`'s body (`XMLHttpRequestBodyInit`) and the `Content-Type`
+/// they imply, as `fetch` extracts a body; but a stream, which XHR does not take, goes as the
+/// string it converts to, and a string's lone surrogates as U+FFFD (it is a `USVString`).
+pub fn xhr_body(value: &JsValue, context: &mut Context) -> JsResult<(Vec<u8>, Option<String>)> {
+    if value.is_string() || crate::streams::is_readable(value) {
+        let text = value.to_string(context)?.to_std_string_lossy();
+        return Ok((text.into_bytes(), Some("text/plain;charset=UTF-8".into())));
+    }
+    match extract_body(value, context)? {
+        (Body::Bytes(bytes), kind) => Ok((bytes, kind)),
+        (_, kind) => Ok((Vec::new(), kind)),
+    }
 }
 
 /// The body, whether it was used, and the headers, of a `Request` or a `Response`.

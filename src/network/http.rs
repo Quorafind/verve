@@ -1349,16 +1349,15 @@ fn request(args: &[JsValue], https: bool, cx: &mut Context) -> JsResult<JsValue>
     put(&req, "__httpOptions", options.clone(), cx)?;
     put(&req, "path", get(&options, "path", cx)?, cx)?;
     let method = get(&options, "method", cx)?;
-    put(
-        &req,
-        "method",
-        if method.is_undefined() {
-            js_text("GET")
-        } else {
-            js_text(&text_of(&method, cx)?.to_ascii_uppercase())
-        },
-        cx,
-    )?;
+    // Node upper-cases the method; `fetch` sends it as `Request` normalized it.
+    let method = if method.is_undefined() {
+        "GET".to_owned()
+    } else if get(&options, "__exactMethod", cx)?.to_boolean() {
+        text_of(&method, cx)?
+    } else {
+        text_of(&method, cx)?.to_ascii_uppercase()
+    };
+    put(&req, "method", js_text(&method), cx)?;
     put(&req, "agent", agent.clone(), cx)?;
     let keep = get(&agent, "keepAlive", cx)?.to_boolean();
     put(&req, "__httpKeepAlive", keep, cx)?;

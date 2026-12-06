@@ -529,7 +529,17 @@ pub fn as_page<R>(
     let client = PageClient {
         origin: origin.to_owned(),
         what,
+        preflight: false,
     };
+    as_page_with(cx, client, f)
+}
+
+/// [`as_page`], for the page `client` says, with its flags.
+pub fn as_page_with<R>(
+    cx: &mut Context,
+    client: PageClient,
+    f: impl FnOnce(&mut Context) -> R,
+) -> R {
     let before = crate::shared(cx).browser.borrow_mut().page.replace(client);
     let result = f(cx);
     crate::shared(cx).browser.borrow_mut().page = before;

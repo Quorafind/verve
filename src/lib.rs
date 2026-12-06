@@ -87,6 +87,7 @@ mod stream;
 mod streams;
 mod string_decoder;
 mod timers;
+pub use fetch::{forbidden_request_header, xhr_body};
 pub(crate) use timers::{has_ref_timers, ref_timer, set_timer};
 pub use timers::{set_timeout, set_timeout_as};
 pub mod timing;

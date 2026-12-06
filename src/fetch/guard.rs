@@ -157,7 +157,7 @@ fn drop_privileged(guard: Guard, list: &mut Vec<(String, String)>) {
 
 /// The standard's forbidden request-header: a name the browser alone sets, or a method override
 /// that names a forbidden method. `name` is lower case.
-fn forbidden_request_header(name: &str, value: &str) -> bool {
+pub fn forbidden_request_header(name: &str, value: &str) -> bool {
     const NAMES: &[&str] = &[
         "accept-charset",
         "accept-encoding",
