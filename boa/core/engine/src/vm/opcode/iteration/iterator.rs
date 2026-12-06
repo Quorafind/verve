@@ -8,6 +8,7 @@ use crate::{
         },
     },
     js_string,
+    object::protectors::ProtectorKind,
     vm::{
         GeneratorResumeKind,
         opcode::{IndexOperand, Operation, RegisterOperand},
@@ -36,7 +37,8 @@ impl IteratorPop {
             .frame_mut()
             .iterators
             .pop()
-            .js_expect("iterator stack should have at least an iterator")?;
+            .js_expect("iterator stack should have at least an iterator")?
+            .into_rooted_with_context(context);
 
         context
             .vm
@@ -114,7 +116,7 @@ impl IteratorUpdateResult {
             .iterators
             .pop()
             .js_expect("iterator stack should have at least an iterator")?
-            .into_rooted();
+            .into_rooted_with_context(context);
         let result_v = context.vm.take_register(result.into());
         iterator.update_result(result_v, context)?;
         context
@@ -146,6 +148,41 @@ pub(crate) struct IteratorNext;
 impl IteratorNext {
     #[inline(always)]
     pub(crate) fn operation((): (), context: &mut Context) -> JsResult<()> {
+        // Fast path: inline array iterator (zero `ArrayIterator` allocation, stepped in place).
+        if context
+            .vm
+            .frame()
+            .iterators
+            .last()
+            .is_some_and(StoredIteratorRecord::is_inline_array)
+        {
+            let expected_proto_ptr = context
+                .intrinsics()
+                .constructors()
+                .array()
+                .prototype()
+                .cell_ptr();
+            let no_elements_intact = context.protectors().is_intact(ProtectorKind::NoElements);
+            let slow = context
+                .vm
+                .frame_mut()
+                .iterators
+                .last_mut()
+                .expect("iterator on the call frame must exist")
+                .try_advance_inline_array_fast(expected_proto_ptr, no_elements_intact);
+            if let Some((array, idx)) = slow {
+                let step = array.get(idx, context).map(Some);
+                let record = context
+                    .vm
+                    .frame_mut()
+                    .iterators
+                    .last_mut()
+                    .expect("iterator on the call frame must exist");
+                record.finish_unboxed_step(step, None)?;
+            }
+            return Ok(());
+        }
+
         // A built-in iterator is stepped where it sits: nothing in its `next` can reach this
         // frame's iterator stack, so the record need not be taken out and put back.
         let record = context.vm.frame().iterators.last();
@@ -170,7 +207,7 @@ impl IteratorNext {
             .iterators
             .pop()
             .expect("iterator stack should have at least an iterator")
-            .into_rooted();
+            .into_rooted_with_context(context);
 
         iterator.step(context)?;
 
@@ -210,7 +247,7 @@ impl IteratorFinishAsyncNext {
             .iterators
             .pop()
             .expect("iterator on the call frame must exist")
-            .into_rooted();
+            .into_rooted_with_context(context);
 
         let resume_kind = context
             .vm
@@ -257,7 +294,8 @@ impl IteratorResult {
             .iterators
             .last()
             .expect("iterator on the call frame must exist")
-            .to_rooted();
+            .clone()
+            .into_rooted_with_context(context);
         let last_result = iterator.last_result_object(context);
         context.vm.set_register(value.into(), last_result.into());
     }
@@ -296,7 +334,7 @@ impl IteratorValue {
             .iterators
             .pop()
             .expect("iterator on the call frame must exist")
-            .into_rooted();
+            .into_rooted_with_context(context);
 
         let iter_value = iterator.value(context)?;
         context.vm.set_register(value.into(), iter_value);
@@ -404,21 +442,20 @@ impl IteratorReturn {
         (value, called): (RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let Some(record) = context
-            .vm
-            .frame_mut()
-            .iterators
-            .pop()
-            .map(StoredIteratorRecord::into_rooted)
-        else {
+        let Some(stored) = context.vm.frame_mut().iterators.pop() else {
             context.vm.set_register(called.into(), false.into());
             return Ok(());
         };
 
-        if record.done() {
+        if stored.done()
+            || (stored.is_inline_array()
+                && context.protectors().is_intact(ProtectorKind::ArrayIterator))
+        {
             context.vm.set_register(called.into(), false.into());
             return Ok(());
         }
+
+        let record = stored.into_rooted_with_context(context);
 
         let Some(ret) = record
             .iterator()
@@ -463,7 +500,7 @@ impl IteratorToArray {
             .iterators
             .pop()
             .expect("iterator on the call frame must exist")
-            .into_rooted();
+            .into_rooted_with_context(context);
 
         let mut values = Vec::new();
 

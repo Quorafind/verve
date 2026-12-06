@@ -58,12 +58,23 @@ static VALIDITY_CELL_SHAPE: CellShape = CellShape {
 };
 
 impl ValidityCell {
+    pub(crate) fn new_in(heap: &mut Heap) -> CellPtr {
+        heap.alloc_fixed(
+            &VALIDITY_CELL_SHAPE,
+            Self {
+                header: CellHeader::new(&VALIDITY_CELL_SHAPE),
+                valid: Cell::new(1),
+                _pad: [0; 7],
+            },
+        )
+    }
+
     pub(crate) fn is_valid_cell(cell: CellPtr) -> bool {
         // SAFETY: `cell` is a live `ValidityCell` accessed under no-GC.
         unsafe { cell_prefix_ref::<Self>(cell) }.valid.get() != 0
     }
 
-    fn invalidate_cell(cell: CellPtr) -> bool {
+    pub(crate) fn invalidate_cell(cell: CellPtr) -> bool {
         // SAFETY: `cell` is a live `ValidityCell` accessed under no-GC.
         let slot = &unsafe { cell_prefix_ref::<Self>(cell) }.valid;
         let was_valid = slot.get() != 0;
@@ -96,8 +107,18 @@ impl HeapValidityCell {
         Self(Cell::new(raw_from_opt_cell(Some(cell))))
     }
 
+    pub(crate) fn cell_ptr(&self) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(self.0.get())
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
-        cell_ptr_from_raw_value(self.0.get()).is_some_and(ValidityCell::is_valid_cell)
+        self.cell_ptr().is_some_and(ValidityCell::is_valid_cell)
+    }
+
+    pub(crate) fn invalidate(&self) {
+        if let Some(cell) = self.cell_ptr() {
+            ValidityCell::invalidate_cell(cell);
+        }
     }
 }
 

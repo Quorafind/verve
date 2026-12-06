@@ -40,6 +40,8 @@ use crate::vm::cache_ir::CacheIrStub;
 #[cfg(target_arch = "x86_64")]
 use crate::vm::feedback::FeedbackVector;
 #[cfg(target_arch = "x86_64")]
+use crate::vm::opt::runtime::{T2SafepointTrampoline, T2Trampolines, build_runtime_table};
+#[cfg(target_arch = "x86_64")]
 use crate::vm::sfi::SharedFunctionInfo;
 #[cfg(target_arch = "x86_64")]
 use boa_heap::CellPtr;
@@ -58,6 +60,22 @@ pub(crate) struct BaselineEngine {
     trampoline_live: Rc<LiveCode>,
     #[cfg(target_arch = "x86_64")]
     trampoline: Option<T1Trampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_call_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_alloc_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_construct_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_add_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_array_push_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_set_keyed_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_regexp_bool_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
     #[cfg(target_arch = "x86_64")]
     ic_stubs: IcStubCache,
     compiled: u64,
@@ -82,6 +100,22 @@ impl BaselineEngine {
             trampoline_live: Rc::new(LiveCode::unlimited()),
             #[cfg(target_arch = "x86_64")]
             trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_call_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_alloc_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_construct_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_add_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_array_push_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_set_keyed_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_regexp_bool_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_runtime_table: None,
             #[cfg(target_arch = "x86_64")]
             ic_stubs: IcStubCache::new(),
             compiled: 0,
@@ -144,6 +178,92 @@ impl BaselineEngine {
     pub(crate) fn record_compiled(&mut self, elapsed: std::time::Duration) {
         self.compiled += 1;
         self.compile_time += elapsed;
+    }
+
+    /// Returns a stable cached pointer to the T2 `RuntimeFn` dispatch table.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn ensure_t2_runtime_table_ptr(&mut self) -> usize {
+        if let Some(table) = &self.t2_runtime_table {
+            return table.as_ptr() as usize;
+        }
+        let tramps = self.ensure_t2_trampolines();
+        let boxed = Box::new(build_runtime_table(tramps));
+        let ptr = boxed.as_ptr() as usize;
+        self.t2_runtime_table = Some(boxed);
+        ptr
+    }
+
+    /// Ensures all shared T2 safepoint trampolines are compiled and returns their pointers.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn ensure_t2_trampolines(&mut self) -> T2Trampolines {
+        if self.unavailable.is_some() {
+            return T2Trampolines::null();
+        }
+        let ensure = |slot: &mut Option<T2SafepointTrampoline>,
+                      live: &Rc<LiveCode>,
+                      build: fn(
+            &Rc<LiveCode>,
+        )
+            -> Result<T2SafepointTrampoline, boa_masm::exec::ExecError>,
+                      unavailable: &mut Option<JitUnavailable>|
+         -> *const u8 {
+            if slot.is_none() {
+                let Ok(t) = build(live) else {
+                    *unavailable = Some(JitUnavailable::NoExecutableMemory);
+                    return core::ptr::null();
+                };
+                *slot = Some(t);
+            }
+            slot.as_ref()
+                .map_or(core::ptr::null(), T2SafepointTrampoline::entry_ptr)
+        };
+        let live = &self.trampoline_live;
+        let unavail = &mut self.unavailable;
+        T2Trampolines {
+            call: ensure(
+                &mut self.t2_call_trampoline,
+                live,
+                T2SafepointTrampoline::new_call_generic,
+                unavail,
+            ),
+            alloc: ensure(
+                &mut self.t2_alloc_trampoline,
+                live,
+                T2SafepointTrampoline::new_alloc_slow,
+                unavail,
+            ),
+            construct: ensure(
+                &mut self.t2_construct_trampoline,
+                live,
+                T2SafepointTrampoline::new_construct_generic,
+                unavail,
+            ),
+            add: ensure(
+                &mut self.t2_add_trampoline,
+                live,
+                T2SafepointTrampoline::new_add_generic,
+                unavail,
+            ),
+            array_push: ensure(
+                &mut self.t2_array_push_trampoline,
+                live,
+                T2SafepointTrampoline::new_array_push_slow,
+                unavail,
+            ),
+            set_keyed: ensure(
+                &mut self.t2_set_keyed_trampoline,
+                live,
+                T2SafepointTrampoline::new_set_keyed_generic,
+                unavail,
+            ),
+            regexp_exec_bool: ensure(
+                &mut self.t2_regexp_bool_trampoline,
+                live,
+                T2SafepointTrampoline::new_regexp_exec_bool,
+                unavail,
+            ),
+        }
     }
 
     /// Ensures the single shared entry/exit trampoline is compiled.

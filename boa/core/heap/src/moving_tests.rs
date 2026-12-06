@@ -1753,3 +1753,64 @@ fn heap_weak_map_identity_hash_index_survives_moving_gc_and_collisions() {
     assert_eq!(heap.stats().live_bytes, 0);
     assert_eq!(drops.get(), total_nodes);
 }
+
+#[test]
+fn lazy_finalizer_survives_moving_gc_and_skips_unregistered_cells() {
+    use crate::raw::{CellKind, CellRef, CellShape, SizeRule, untyped_cell_type_id};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static LAZY_FIN_COUNT: AtomicUsize = AtomicUsize::new(0);
+    fn lazy_size(_cell: CellRef<'_>) -> usize {
+        32
+    }
+    fn lazy_trace(_cell: CellRef<'_>, _visitor: &mut Visitor) {}
+    fn lazy_fin(_cell: CellRef<'_>) {
+        LAZY_FIN_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    static LAZY_KIND: CellKind = CellKind {
+        name: "LazyFinTestCell",
+        size: SizeRule::Dynamic(lazy_size),
+        trace: lazy_trace,
+        finalize: Some(lazy_fin),
+        type_id: untyped_cell_type_id,
+    };
+    static LAZY_SHAPE: CellShape = CellShape { kind: &LAZY_KIND };
+
+    LAZY_FIN_COUNT.store(0, Ordering::Relaxed);
+    let mut heap = Heap::with_config(HeapConfig {
+        gc_threshold_bytes: 16 * 1024,
+        max_pooled_blocks: 4,
+        growth_factor_percent: 200,
+    });
+    heap.set_move_all(true);
+    heap.set_verify_on_gc(true);
+
+    // 1. Unregistered lazy-fin cells die with zero finalizer invocations.
+    for _ in 0..8 {
+        let _ = heap.alloc_dynamic_raw_lazy_fin(&LAZY_SHAPE, 32, |_| {});
+    }
+    heap.collect_minor_with_verify(&[]);
+    assert_eq!(LAZY_FIN_COUNT.load(Ordering::Relaxed), 0);
+
+    // 2. Registered lazy-fin cells survive relocation and finalize exactly once on death.
+    let c1 = heap.alloc_dynamic_raw_lazy_fin(&LAZY_SHAPE, 32, |_| {});
+    let c2 = heap.alloc_dynamic_raw_lazy_fin(&LAZY_SHAPE, 32, |_| {});
+    crate::register_cell_finalizer(c1);
+    // Idempotent second registration must not double-finalize.
+    crate::register_cell_finalizer(c1);
+    let root1 = crate::raw_global_from_cell(c1);
+    // c2 is intentionally unregistered and unrooted -> dies with 0 finalizers.
+    let _ = c2;
+    heap.collect_minor_with_verify(&[]);
+    assert_eq!(LAZY_FIN_COUNT.load(Ordering::Relaxed), 0);
+    let moved1 = crate::raw_global_cell_ptr(root1).expect("rooted cell survived");
+    assert_ne!(moved1, c1, "move_all must relocate registered cell");
+
+    // Full moving GC keeps finalizer registered across another move.
+    heap.collect_with_verify(&[]);
+    assert_eq!(LAZY_FIN_COUNT.load(Ordering::Relaxed), 0);
+
+    let _ = drop_raw_global(root1);
+    heap.collect_with_verify(&[]);
+    assert_eq!(LAZY_FIN_COUNT.load(Ordering::Relaxed), 1);
+}

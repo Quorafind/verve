@@ -148,39 +148,55 @@ fn eval_const_op(op: &Op, consts: &HashMap<ValueId, ConstVal>) -> FoldOutcome {
         }
         Op::TruncateToInt32(v) => opt(c_f64(consts, v).map(|f| ConstVal::Int32(js_to_int32(f)))),
         Op::Intrinsic(iop) => opt(fold_intrinsic(iop, consts)),
+        Op::ToBool(v) => opt(consts.get(&v).and_then(|&c| fold_to_bool(c))),
         Op::GuardInt32(v) => tag_is(v, |t| t == ValueTag::Int32),
         Op::GuardNumber(v) => tag_is(v, |t| matches!(t, ValueTag::Int32 | ValueTag::Float64)),
         Op::GuardString(v) => tag_is(v, |t| t == ValueTag::String),
-        Op::GuardObject(v) => tag_is(v, |t| t == ValueTag::Object),
+        Op::GuardObject(v) => guard(
+            matches!(consts.get(&v), Some(ConstVal::Heap(_)))
+                || c_raw(consts, v).is_some_and(|r| r.tag() == ValueTag::Object),
+        ),
         Op::GuardNotHole(v) => guard(is_const_not_hole(consts.get(&v))),
-        Op::GuardNotRc(v) => tag_is(v, |t| {
-            !matches!(t, ValueTag::String | ValueTag::Symbol | ValueTag::BigInt)
-        }),
+        Op::GuardNotRc(v) => guard(is_const_not_rc(consts.get(&v)).unwrap_or(false)),
+        Op::TestNotRc(v) => opt(is_const_not_rc(consts.get(&v)).map(ConstVal::Bool)),
+        Op::GuardFunction(v, expected) => {
+            guard(matches!(consts.get(&v), Some(ConstVal::Heap(h)) if *h == expected))
+        }
         Op::GuardBounds(i, l) => guard(ip(i, l).is_some_and(|(x, len)| x >= 0 && x < len)),
-        Op::Const(_)
-        | Op::Param(_)
-        | Op::LoadFrameReg(_)
-        | Op::GuardShape(_, _)
-        | Op::GuardDenseArray(_)
-        | Op::GuardDenseStore(_, _, _)
-        | Op::GuardFunction(_, _)
-        | Op::GuardValidity(_)
-        | Op::GuardProtector(_)
-        | Op::LoadField(_, _, _, _)
-        | Op::StoreField(_, _, _, _, _)
-        | Op::LoadElement(_, _)
-        | Op::StoreElement(_, _, _, _)
-        | Op::LoadTypedElement(_, _, _)
-        | Op::StoreTypedElement(_, _, _, _)
-        | Op::LoadTypedData(_, _)
-        | Op::LoadTypedRaw(_, _, _)
-        | Op::StoreTypedRaw(_, _, _, _)
-        | Op::Allocate(_, _)
-        | Op::CallSelf(_)
-        | Op::CallJs(_, _, _)
-        | Op::CallRuntime(_, _)
-        | Op::CallNative(_, _, _) => FoldOutcome::Unchanged,
+        _ => FoldOutcome::Unchanged,
     }
+}
+
+const fn is_const_not_rc(val: Option<&ConstVal>) -> Option<bool> {
+    match val {
+        None => None,
+        Some(ConstVal::Raw(raw)) => Some(!matches!(
+            raw.tag(),
+            ValueTag::String | ValueTag::Symbol | ValueTag::BigInt
+        )),
+        Some(_) => Some(true),
+    }
+}
+
+fn fold_to_bool(c: ConstVal) -> Option<ConstVal> {
+    let b = match c {
+        ConstVal::Undefined | ConstVal::Null => false,
+        ConstVal::Bool(b) => b,
+        ConstVal::Int32(n) => n != 0,
+        ConstVal::Float64(bits) => {
+            let f = f64::from_bits(bits);
+            f != 0.0 && !f.is_nan()
+        }
+        ConstVal::Raw(r) => match r.tag() {
+            ValueTag::Undefined | ValueTag::Null => false,
+            ValueTag::Bool => r.as_bool().unwrap_or(false),
+            ValueTag::Int32 => r.as_i32().unwrap_or(0) != 0,
+            ValueTag::Float64 => r.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+            _ => return None,
+        },
+        ConstVal::Hole | ConstVal::Word(_) | ConstVal::Heap(_) => return None,
+    };
+    Some(ConstVal::Bool(b))
 }
 
 const fn is_const_not_hole(val: Option<&ConstVal>) -> bool {
@@ -302,9 +318,12 @@ fn fold_intrinsic(iop: IntrinsicOp, consts: &HashMap<ValueId, ConstVal>) -> Opti
         IntrinsicOp::MathSqrtF64(v) => (v, f64::sqrt),
         IntrinsicOp::MathFloorF64(v) => (v, f64::floor),
         IntrinsicOp::MathCeilF64(v) => (v, f64::ceil),
+        IntrinsicOp::MathTruncF64(v) => (v, f64::trunc),
         IntrinsicOp::MathImulI32(_, _)
         | IntrinsicOp::MathClz32I32(_)
         | IntrinsicOp::ArrayLength(_)
+        | IntrinsicOp::SetArrayLength(_, _)
+        | IntrinsicOp::InitArrayHeader(_, _)
         | IntrinsicOp::StringLength(_)
         | IntrinsicOp::StringConcat(_, _) => {
             return None;

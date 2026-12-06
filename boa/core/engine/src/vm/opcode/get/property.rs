@@ -139,16 +139,13 @@ fn get_by_value<const PUSH_KEY: bool>(
     let can_cache = same_receiver(&base, &receiver_val);
 
     if can_cache
-        && let Some(idx_i32) = key_value.as_i32().filter(|&i| i >= 0)
+        && let Some(_idx_i32) = key_value.as_i32().filter(|&i| i >= 0)
         && let Some(fb) = context.vm.frame().feedback.get()
         && FeedbackVector::ic_state(fb, slot_idx) != FeedbackIcState::Uninitialized
         && let Some(val) = run_ic_chain_get(fb, slot_idx, &base, Some(&key_value), context)?
     {
-        if PUSH_KEY {
-            context
-                .vm
-                .set_register(key.into(), js_string!(idx_i32 as u32).into());
-        }
+        // `key` is already a non-negative Int32 index; keep it as Int32 for `PUSH_KEY` so the
+        // following `SetPropertyByValue` hits the keyed integer IC instead of stringifying.
         context.vm.set_register(dst.into(), val);
         return Ok(());
     }
@@ -174,7 +171,9 @@ fn get_by_value<const PUSH_KEY: bool>(
                         attach_get_keyed(fb, slot_idx, &base, true, false, context);
                     }
                     if PUSH_KEY {
-                        context.vm.set_register(key.into(), key_prop.into());
+                        context
+                            .vm
+                            .set_register(key.into(), JsValue::new(index.get()));
                     }
                     context.vm.set_register(dst.into(), element);
                     return Ok(());
@@ -187,7 +186,9 @@ fn get_by_value<const PUSH_KEY: bool>(
                     attach_get_keyed(fb, slot_idx, &base, false, true, context);
                 }
                 if PUSH_KEY {
-                    context.vm.set_register(key.into(), key_prop.into());
+                    context
+                        .vm
+                        .set_register(key.into(), JsValue::new(index.get()));
                 }
                 context.vm.set_register(dst.into(), value);
                 return Ok(());

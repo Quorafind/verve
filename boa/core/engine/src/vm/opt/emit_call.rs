@@ -1,0 +1,857 @@
+//! T2 MIR lowering for function calls, constructors, object/array/string literals,
+//! `Math.*` intrinsics, inline `Array.prototype.push`/`pop`, and `RegExp.prototype.exec`.
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
+use boa_heap::{CellPtr, RawValue};
+use boa_jit_abi::{ELEMENTS_CAPACITY_OFFSET, OBJECT_ELEMENTS_OFFSET, RuntimeFn, call_state};
+use boa_mir::{
+    CallTarget, ConstVal, FieldKind, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId, Repr,
+    Terminator, TypeSet,
+};
+use rustc_hash::FxHashMap;
+
+use crate::heap::TracedValue;
+use crate::object::protectors::ProtectorKind;
+use crate::vm::opcode::{IndexOperand, Instruction, RegisterOperand};
+
+use super::graph::{BuildFailure, DecodedInst, GraphCtx, InlineFrame};
+use super::inline::{CtorSnap, InlineOutcome};
+use super::snapshot::{ENV_PARAM_IDX, MathIntrinsic, u32_off};
+
+impl GraphCtx {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_call_reg(
+        &mut self,
+        dst: RegisterOperand,
+        this_reg: RegisterOperand,
+        func: RegisterOperand,
+        args_start: RegisterOperand,
+        argument_count: IndexOperand,
+        slot: IndexOperand,
+        pc: u32,
+        next_pc: u32,
+        block_tail: &[DecodedInst],
+    ) -> Result<bool, BuildFailure> {
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let (cstate, ctarget) = self
+            .snap
+            .call_entries
+            .get(usize::from(slot))
+            .copied()
+            .unwrap_or((call_state::UNINITIALIZED, None));
+        if cstate == call_state::UNINITIALIZED {
+            return self.emit_cold_unreached_or_needs_fb(pc);
+        }
+        let argc = usize::from(argument_count);
+        let start = usize::from(args_start);
+        if start + argc > self.reg_count {
+            return Err(BuildFailure::Unsupported);
+        }
+
+        if cstate == call_state::MONOMORPHIC_FN
+            && let Some(target_cell) = ctarget
+        {
+            // Fast path 1: hardware-lowered `Math.*` intrinsics.
+            if let Some((math_op, _)) = self
+                .snap
+                .math_fns
+                .iter()
+                .copied()
+                .find(|&(_, cell)| cell == target_cell)
+            {
+                self.emit_math_intrinsic(math_op, dst, func, target_cell, (start, argc), fs)?;
+                return Ok(false);
+            }
+
+            // Fast path 1b: inline `Array.prototype.push(v)` (1 arg) with cold slow-path fallback.
+            if argc == 1
+                && self.snap.array_push_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                self.emit_inline_array_push(dst, this_reg, func, start, target_cell, fs, next_pc)?;
+                return Ok(false);
+            }
+
+            // Fast path 1c: inline `Array.prototype.pop()` (0 args) with cold fallback.
+            if argc == 0
+                && self.snap.array_pop_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                self.emit_inline_array_pop(dst, this_reg, func, target_cell, fs, next_pc)?;
+                return Ok(false);
+            }
+
+            // Fast path 1d: allocation-free `RegExp.prototype.exec(s)` when match result is only
+            // compared against `null` / tested for truthiness and dead afterward.
+            if argc == 1
+                && self.snap.regexp_exec_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                && is_result_only_null_or_bool_tested(
+                    block_tail,
+                    dst,
+                    &self.live_in,
+                    self.reg_count,
+                )
+            {
+                self.is_pure_read_only = false;
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let this_val = self.reg_val(this_reg);
+                let input_val = self.state[start];
+                let ret = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::ToBoolean, vec![this_val, input_val]),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, ret, TypeSet::ANY_JS);
+                return Ok(false);
+            }
+
+            // Fast path 2: pure direct native self-recursion (`fib`, including CJS/ESM closure-scoped).
+            if self.pure_for_self_call
+                && !self.uses_this
+                && argc <= 8
+                && self.snap.self_fn == Some(target_cell)
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let needed = if self.env_stack_idx.is_some() {
+                    usize::from(ENV_PARAM_IDX) + 1
+                } else {
+                    argc.max(self.max_arg_count as usize)
+                };
+                let mut call_args = Vec::with_capacity(needed);
+                for i in 0..argc {
+                    call_args.push(self.state[start + i]);
+                }
+                if needed > argc {
+                    let undef = self.c_val(ConstVal::Undefined);
+                    call_args.resize(needed, undef);
+                }
+                if self.env_stack_idx.is_some() {
+                    call_args[usize::from(ENV_PARAM_IDX)] = self.env_param;
+                }
+                let ret = self.b.emit_val(Op::CallSelf(call_args), Some(fs));
+                self.set_reg(dst, ret, TypeSet::ANY_JS);
+                return Ok(false);
+            }
+
+            // Fast path 3: monomorphic small ordinary JS callee inlining.
+            match self.try_emit_inlined_call(
+                dst,
+                this_reg,
+                func,
+                target_cell,
+                (start, argc),
+                (pc, next_pc),
+                fs,
+            )? {
+                InlineOutcome::Continued => return Ok(false),
+                InlineOutcome::Terminated => return Ok(true),
+                InlineOutcome::NotInlined => {}
+            }
+        }
+
+        // Fast path 4: 1–4 target polymorphic devirtualized inlining from `ProtoLoad` ICs.
+        if let Some(candidates) = self.reg_known_fns[usize::from(func)].clone() {
+            match self.try_emit_poly_inlined_call(
+                dst,
+                this_reg,
+                func,
+                &candidates,
+                (start, argc),
+                (pc, next_pc),
+                fs,
+            )? {
+                InlineOutcome::Continued => return Ok(false),
+                InlineOutcome::Terminated => return Ok(true),
+                InlineOutcome::NotInlined => {}
+            }
+        }
+
+        // General path: safepoint-backed `CallJs` -> `rt_t2_call_generic` (with T2-to-T2 fast path).
+        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+            return Err(BuildFailure::Unsupported);
+        }
+        self.is_pure_read_only = false;
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let callee_val = self.reg_val(func);
+        let this_val = self.reg_val(this_reg);
+        let mut call_args = Vec::with_capacity(argc);
+        for i in 0..argc {
+            call_args.push(self.state[start + i]);
+        }
+        let ret = self.b.emit_val(
+            Op::CallJs(CallTarget::Dynamic(callee_val), this_val, call_args),
+            Some(after_fs),
+        );
+        self.set_reg(dst, ret, TypeSet::ANY_JS);
+        Ok(false)
+    }
+
+    pub(super) fn emit_store_empty_object(
+        &mut self,
+        dst: RegisterOperand,
+        pc: u32,
+    ) -> Result<(), BuildFailure> {
+        let (shape, words) = self.snap.empty_obj_shape.ok_or(BuildFailure::Unsupported)?;
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let sref = self.consts.intern(shape);
+        let obj = self.b.emit_val(Op::Allocate(sref, words), Some(fs));
+        self.set_reg(dst, obj, TypeSet::OBJECT);
+        Ok(())
+    }
+
+    pub(super) fn emit_store_object_literal(
+        &mut self,
+        dst: RegisterOperand,
+        index: IndexOperand,
+        pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        let Some((shape, words)) = self
+            .snap
+            .object_literal_shapes
+            .get(usize::from(index))
+            .copied()
+            .flatten()
+        else {
+            return self.emit_cold_unreached_or_needs_fb(pc);
+        };
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let sref = self.consts.intern(shape);
+        let obj = self.b.emit_val(Op::Allocate(sref, words), Some(fs));
+        self.set_reg(dst, obj, TypeSet::OBJECT);
+        Ok(false)
+    }
+
+    pub(super) fn emit_store_literal(
+        &mut self,
+        dst: RegisterOperand,
+        index: IndexOperand,
+    ) -> Result<(), BuildFailure> {
+        let Some(s) = self
+            .snap
+            .string_literals
+            .get(usize::from(index))
+            .and_then(|o| o.as_ref())
+            .cloned()
+        else {
+            return Err(BuildFailure::Unsupported);
+        };
+        let tv = TracedValue::from_js_value(s.clone().into());
+        let raw = tv.raw();
+        drop(tv);
+        self.string_consts.push(s);
+        let v = self.c_val(ConstVal::Raw(raw));
+        self.set_reg(dst, v, TypeSet::STRING);
+        Ok(())
+    }
+
+    pub(super) fn emit_store_new_array(
+        &mut self,
+        dst: RegisterOperand,
+        pc: u32,
+    ) -> Result<(), BuildFailure> {
+        let shape = self
+            .snap
+            .empty_array_shape
+            .ok_or(BuildFailure::Unsupported)?;
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let sref = self.consts.intern(shape);
+        let arr = self.b.emit_val(Op::Allocate(sref, 5), Some(fs));
+        let zero = self.c_i32(0);
+        let _ = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::InitArrayHeader(arr, zero)), None);
+        self.set_reg(dst, arr, TypeSet::OBJECT);
+        Ok(())
+    }
+
+    pub(super) fn emit_store_array_literal(
+        &mut self,
+        dst: RegisterOperand,
+        index: IndexOperand,
+        pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        let Some((shape, tpl_elems, len)) = self
+            .snap
+            .array_literals
+            .get(usize::from(index))
+            .copied()
+            .flatten()
+        else {
+            return self.emit_cold_unreached_or_needs_fb(pc);
+        };
+        let len_i32 = i32::try_from(len).map_err(|_| BuildFailure::Unsupported)?;
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let sref = self.consts.intern(shape);
+        let tref = self.consts.intern(tpl_elems);
+        let arr = self.b.emit_val(Op::Allocate(sref, 5), Some(fs));
+        let len_v = self.c_i32(len_i32);
+        let _ = self.b.emit_val(
+            Op::Intrinsic(IntrinsicOp::InitArrayHeader(arr, len_v)),
+            None,
+        );
+        let tpl_val = self.c_val(ConstVal::Heap(tref));
+        self.b.emit_void(
+            Op::StoreField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                tpl_val,
+                true,
+            ),
+            None,
+        );
+        self.set_reg(dst, arr, TypeSet::OBJECT);
+        Ok(false)
+    }
+
+    pub(super) fn emit_push_value_to_array(
+        &mut self,
+        value: RegisterOperand,
+        array: RegisterOperand,
+        next_pc: u32,
+    ) -> Result<(), BuildFailure> {
+        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+            return Err(BuildFailure::Unsupported);
+        }
+        self.is_pure_read_only = false;
+        let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
+        let arr = self.reg_val(array);
+        let val = self.reg_val(value);
+        let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
+        let _ = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![arr, val, mode]),
+            Some(post_fs),
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inline_array_push(
+        &mut self,
+        dst: RegisterOperand,
+        this_reg: RegisterOperand,
+        func: RegisterOperand,
+        arg_idx: usize,
+        target_cell: CellPtr,
+        fs: boa_mir::FsId,
+        next_pc: u32,
+    ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
+        let callee = self.reg_val(func);
+        let fref = self.consts.intern(target_cell);
+        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        self.b.emit_void(
+            Op::GuardProtector(ProtectorId::new(ProtectorKind::NoElements as u16)),
+            Some(fs),
+        );
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let arr = self.reg_val(this_reg);
+        let val = self.state[arg_idx];
+        let val_wb = self.state_ty[arg_idx].contains(TypeSet::OBJECT);
+        let proto_ref = self.consts.intern(self.snap.array_proto);
+
+        let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
+        let res = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+
+        let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
+        let chk_elems = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_arr,
+            then_target: chk_elems,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_elems);
+        let elems = self.b.emit_val(
+            Op::LoadField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                Repr::Tagged,
+            ),
+            None,
+        );
+        let null_v = self.c_val(ConstVal::Null);
+        let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
+        let chk_store = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_null,
+            then_target: slow_bb,
+            then_args: Vec::new(),
+            else_target: chk_store,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_store);
+        let store_ok = self.b.emit_val(Op::TestDenseStore(arr, elems, val), None);
+        let chk_cap = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: store_ok,
+            then_target: chk_cap,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_cap);
+        let len = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+        let cap = self.b.emit_val(
+            Op::LoadField(
+                elems,
+                FieldKind::Fixed,
+                u32_off(ELEMENTS_CAPACITY_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let in_cap = self.b.emit_val(Op::CmpI32(IntCmp::Ult, len, cap), None);
+        let fast_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: in_cap,
+            then_target: fast_bb,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(fast_bb);
+        self.b
+            .emit_void(Op::StoreElement(elems, len, val, val_wb), None);
+        let one = self.c_i32(1);
+        let new_len = self
+            .b
+            .emit_val(Op::AddI32(len, one, OnOverflow::Wrap), None);
+        let _ = self.b.emit_val(
+            Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, new_len)),
+            None,
+        );
+        let boxed = self.b.emit_val(Op::BoxInt32(new_len), None);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![boxed],
+        });
+
+        self.b.switch_to_block(slow_bb);
+        let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
+        let slow_res = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![arr, val, mode]),
+            Some(after_fs),
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![slow_res],
+        });
+
+        self.b.switch_to_block(merge_bb);
+        self.set_reg(dst, res, TypeSet::ANY_JS);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inline_array_pop(
+        &mut self,
+        dst: RegisterOperand,
+        this_reg: RegisterOperand,
+        func: RegisterOperand,
+        target_cell: CellPtr,
+        fs: boa_mir::FsId,
+        next_pc: u32,
+    ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
+        let callee = self.reg_val(func);
+        let fref = self.consts.intern(target_cell);
+        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        self.b.emit_void(
+            Op::GuardProtector(ProtectorId::new(ProtectorKind::NoElements as u16)),
+            Some(fs),
+        );
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let arr = self.reg_val(this_reg);
+        let proto_ref = self.consts.intern(self.snap.array_proto);
+
+        let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
+        let res = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+
+        let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
+        let chk_elems = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_arr,
+            then_target: chk_elems,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_elems);
+        let elems = self.b.emit_val(
+            Op::LoadField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                Repr::Tagged,
+            ),
+            None,
+        );
+        let null_v = self.c_val(ConstVal::Null);
+        let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
+        let chk_store = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_null,
+            then_target: slow_bb,
+            then_args: Vec::new(),
+            else_target: chk_store,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_store);
+        // An `Int32` dummy value checks `!NOT_EXTENSIBLE | !IS_PROTOTYPE | !WATCHED`, writable
+        // `length`, and `!COW` uniformly across all 6 dense `ElementsKind`s.
+        let dummy_i32 = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
+        let store_ok = self
+            .b
+            .emit_val(Op::TestDenseStore(arr, elems, dummy_i32), None);
+        let chk_len = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: store_ok,
+            then_target: chk_len,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_len);
+        let len = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+        let zero = self.c_i32(0);
+        let gt0 = self.b.emit_val(Op::CmpI32(IntCmp::Gt, len, zero), None);
+        let chk_cap = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: gt0,
+            then_target: chk_cap,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_cap);
+        let cap = self.b.emit_val(
+            Op::LoadField(
+                elems,
+                FieldKind::Fixed,
+                u32_off(ELEMENTS_CAPACITY_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let le_cap = self.b.emit_val(Op::CmpI32(IntCmp::Le, len, cap), None);
+        let load_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: le_cap,
+            then_target: load_bb,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(load_bb);
+        let one = self.c_i32(1);
+        let new_len = self
+            .b
+            .emit_val(Op::SubI32(len, one, OnOverflow::Wrap), None);
+        let val = self.b.emit_val(Op::LoadElement(elems, new_len), None);
+        let hole = self.c_val(ConstVal::Hole);
+        let is_hole = self.b.emit_val(Op::CmpTaggedIdentity(val, hole), None);
+        let chk_rc = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_hole,
+            then_target: slow_bb,
+            then_args: Vec::new(),
+            else_target: chk_rc,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_rc);
+        let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
+        let fast_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: not_rc,
+            then_target: fast_bb,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(fast_bb);
+        self.b
+            .emit_void(Op::StoreElement(elems, new_len, hole, false), None);
+        let _ = self.b.emit_val(
+            Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, new_len)),
+            None,
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![val],
+        });
+
+        self.b.switch_to_block(slow_bb);
+        let slow_res = self.b.emit_val(
+            Op::CallJs(CallTarget::Known(fref), arr, Vec::new()),
+            Some(after_fs),
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![slow_res],
+        });
+
+        self.b.switch_to_block(merge_bb);
+        self.set_reg(dst, res, TypeSet::ANY_JS);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_construct_reg(
+        &mut self,
+        dst: RegisterOperand,
+        func: RegisterOperand,
+        args_start: RegisterOperand,
+        argument_count: IndexOperand,
+        slot: IndexOperand,
+        pc: u32,
+        next_pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        let (cstate, ctarget) = self
+            .snap
+            .call_entries
+            .get(usize::from(slot))
+            .copied()
+            .unwrap_or((call_state::UNINITIALIZED, None));
+        if cstate == call_state::UNINITIALIZED {
+            return self.emit_cold_unreached_or_needs_fb(pc);
+        }
+        let argc = usize::from(argument_count);
+        let start = usize::from(args_start);
+        if start + argc > self.reg_count {
+            return Err(BuildFailure::Unsupported);
+        }
+        if cstate == call_state::MONOMORPHIC_FN
+            && let Some(target_cell) = ctarget
+        {
+            if matches!(
+                self.snap.inline_ctors.get(&target_cell.addr()),
+                Some(CtorSnap::WarmingUp)
+            ) {
+                if !self.warm_for_cold_deopt {
+                    return Err(BuildFailure::NeedsFeedback);
+                }
+            } else {
+                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                self.is_pure_read_only = false;
+                match self.try_emit_inlined_construct(dst, func, target_cell, (start, argc), fs)? {
+                    InlineOutcome::Continued => return Ok(false),
+                    InlineOutcome::Terminated => return Ok(true),
+                    InlineOutcome::NotInlined => {}
+                }
+            }
+        }
+        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+            return Err(BuildFailure::Unsupported);
+        }
+        // General fallback: safepoint-backed `RuntimeFn::ConstructGeneric`.
+        self.is_pure_read_only = false;
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let mut rt_args = Vec::with_capacity(argc + 1);
+        rt_args.push(self.reg_val(func));
+        for i in 0..argc {
+            rt_args.push(self.state[start + i]);
+        }
+        let ret = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::ConstructGeneric, rt_args),
+            Some(after_fs),
+        );
+        self.set_reg(dst, ret, TypeSet::OBJECT);
+        Ok(false)
+    }
+
+    fn emit_math_intrinsic(
+        &mut self,
+        op: MathIntrinsic,
+        dst: RegisterOperand,
+        func: RegisterOperand,
+        target_cell: CellPtr,
+        arg_span: (usize, usize),
+        fs: boa_mir::FsId,
+    ) -> Result<(), BuildFailure> {
+        let (args_start, argc) = arg_span;
+        let callee = self.reg_val(func);
+        let fref = self.consts.intern(target_cell);
+        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        match op {
+            MathIntrinsic::Abs
+            | MathIntrinsic::Sqrt
+            | MathIntrinsic::Floor
+            | MathIntrinsic::Ceil
+            | MathIntrinsic::Trunc => {
+                if argc < 1 {
+                    return Err(BuildFailure::Unsupported);
+                }
+                let a = self.guard_unbox_f64_val(self.state[args_start], fs);
+                let iop = match op {
+                    MathIntrinsic::Abs => IntrinsicOp::MathAbsF64(a),
+                    MathIntrinsic::Sqrt => IntrinsicOp::MathSqrtF64(a),
+                    MathIntrinsic::Floor => IntrinsicOp::MathFloorF64(a),
+                    MathIntrinsic::Ceil => IntrinsicOp::MathCeilF64(a),
+                    MathIntrinsic::Trunc => IntrinsicOp::MathTruncF64(a),
+                    _ => unreachable!(),
+                };
+                let res = self.b.emit_val(Op::Intrinsic(iop), None);
+                self.box_set_f64(dst, res);
+            }
+            MathIntrinsic::Imul => {
+                if argc < 2 {
+                    return Err(BuildFailure::Unsupported);
+                }
+                let a = self.guard_unbox_i32_val(self.state[args_start], fs);
+                let b = self.guard_unbox_i32_val(self.state[args_start + 1], fs);
+                let res = self
+                    .b
+                    .emit_val(Op::Intrinsic(IntrinsicOp::MathImulI32(a, b)), None);
+                self.box_set_i32(dst, res);
+            }
+            MathIntrinsic::Clz32 => {
+                if argc < 1 {
+                    return Err(BuildFailure::Unsupported);
+                }
+                let a = self.guard_unbox_i32_val(self.state[args_start], fs);
+                let res = self
+                    .b
+                    .emit_val(Op::Intrinsic(IntrinsicOp::MathClz32I32(a)), None);
+                self.box_set_i32(dst, res);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checks whether a `RegExp.prototype.exec` result stored in `dst` is consumed solely by a
+/// same-block `null` comparison or boolean test within the next few instructions and is dead
+/// thereafter (e.g. `const m = re.exec(s); if (m === null) ...`).
+fn is_result_only_null_or_bool_tested(
+    block_tail: &[DecodedInst],
+    dst: RegisterOperand,
+    live_in: &FxHashMap<u32, u128>,
+    reg_count: usize,
+) -> bool {
+    let is_dead_at = |pc: u32, reg: usize| -> bool {
+        if reg >= reg_count || reg >= 128 {
+            return false;
+        }
+        let mask = live_in.get(&pc).copied().unwrap_or(u128::MAX);
+        ((mask >> reg) & 1) == 0
+    };
+    let mut tracked = usize::from(dst);
+    let mut null_mask: u128 = 0;
+    for item in block_tail.iter().take(4) {
+        match item.instr {
+            Instruction::StoreNull { dst: nd } => {
+                let n = usize::from(nd);
+                if n == tracked {
+                    return true;
+                }
+                if n < 128 {
+                    null_mask |= 1u128 << n;
+                }
+            }
+            Instruction::Move { dst: md, src: ms } => {
+                let (d, s) = (usize::from(md), usize::from(ms));
+                if d < 128 {
+                    if s < 128 && ((null_mask >> s) & 1) != 0 {
+                        null_mask |= 1u128 << d;
+                    } else {
+                        null_mask &= !(1u128 << d);
+                    }
+                }
+                if s == tracked {
+                    if !is_dead_at(item.next_pc, tracked) {
+                        return false;
+                    }
+                    tracked = d;
+                } else if d == tracked {
+                    return true;
+                }
+            }
+            Instruction::StrictEq {
+                dst: cd, lhs, rhs, ..
+            }
+            | Instruction::StrictNotEq {
+                dst: cd, lhs, rhs, ..
+            }
+            | Instruction::Eq {
+                dst: cd, lhs, rhs, ..
+            }
+            | Instruction::NotEq {
+                dst: cd, lhs, rhs, ..
+            } => {
+                let (l, r, d) = (usize::from(lhs), usize::from(rhs), usize::from(cd));
+                let l_null = l < 128 && ((null_mask >> l) & 1) != 0;
+                let r_null = r < 128 && ((null_mask >> r) & 1) != 0;
+                if (l == tracked && r_null) || (r == tracked && l_null) {
+                    return d == tracked || is_dead_at(item.next_pc, tracked);
+                }
+                return false;
+            }
+            Instruction::JumpIfNotEqual { address, lhs, rhs } => {
+                let (l, r) = (usize::from(lhs), usize::from(rhs));
+                let l_null = l < 128 && ((null_mask >> l) & 1) != 0;
+                let r_null = r < 128 && ((null_mask >> r) & 1) != 0;
+                if (l == tracked && r_null) || (r == tracked && l_null) {
+                    return is_dead_at(item.next_pc, tracked)
+                        && is_dead_at(u32::from(address), tracked);
+                }
+                return false;
+            }
+            Instruction::JumpIfTrue { address, value }
+            | Instruction::JumpIfFalse { address, value }
+            | Instruction::JumpIfNullOrUndefined { address, value } => {
+                if usize::from(value) == tracked {
+                    return is_dead_at(item.next_pc, tracked)
+                        && is_dead_at(u32::from(address), tracked);
+                }
+                return false;
+            }
+            Instruction::LogicalNot { value } => {
+                return usize::from(value) == tracked;
+            }
+            _ => return false,
+        }
+    }
+    false
+}

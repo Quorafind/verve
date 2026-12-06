@@ -7,7 +7,11 @@ use core::cell::Cell;
 use boa_heap::{CellPtr, RawValue, Trace, Visitor, managed_payload_ref, raw_value_slot_ref};
 use boa_masm::exec::ExecRegion;
 use boa_mir::lower::DeoptLayout;
-use boa_mir::{Dependency, FrameState};
+use boa_mir::{Dependency, FrameState, VirtualObject};
+use boa_string::JsString;
+
+use crate::heap::HeapOptCell;
+use crate::vm::source_info::SourceInfo;
 
 /// Compiled T2 SSA machine code cell managed by `boa_heap`.
 ///
@@ -15,27 +19,44 @@ use boa_mir::{Dependency, FrameState};
 /// `Box<[Cell<RawValue>]>` traced by moving GC so `JitContext::const_pool` stays at a fixed
 /// address while every entry is updated in place on relocation.
 #[derive(Debug)]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::struct_excessive_bools)]
 pub(crate) struct OptCode {
     pub(crate) region: ExecRegion,
     pub(crate) const_pool: Box<[Cell<RawValue>]>,
+    /// Strong references keeping embedded `StoreLiteral` `JsString` raw pointers alive for the
+    /// lifetime of this `OptCode`.
+    pub(crate) string_consts: Box<[JsString]>,
+    /// Realm global object cell traced by moving GC for O(1) same-realm checks in direct T2 calls.
+    pub(crate) realm_global: Cell<RawValue>,
     pub(crate) deopt_layouts: Box<[DeoptLayout]>,
     pub(crate) frame_states: Box<[FrameState]>,
+    pub(crate) allocations: Box<[VirtualObject]>,
+    /// Sorted `(return_code_offset, stack_slot_offsets_from_caller_sp)` Cranelift GC safepoints.
+    pub(crate) safepoints: Box<[(u32, Box<[u32]>)]>,
     pub(crate) register_count: u32,
     pub(crate) max_arg_count: u32,
     pub(crate) uses_this: bool,
     pub(crate) uses_env_chain: bool,
     pub(crate) is_pure_read_only: bool,
+    pub(crate) is_strict: bool,
+    pub(crate) direct_call_ok: bool,
+    pub(crate) has_alloc: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) osr_pc: Option<u32>,
+    /// Next OSR `OptCode` cell for another loop header PC in the same function (linked list).
+    pub(crate) next_osr: HeapOptCell,
     pub(crate) invalidated: Box<Cell<u8>>,
+    /// Heap-boxed source info at a stable address for zero-alloc `ShadowStack` entries in direct T2 calls.
+    pub(crate) source_info: Box<SourceInfo>,
     pub(crate) stress_hits: Cell<u32>,
     pub(crate) dependencies: Box<[Dependency]>,
 }
 
 impl Trace for OptCode {
     fn trace(&self, visitor: &mut Visitor) {
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.realm_global));
+        self.next_osr.trace(visitor);
         for slot in &self.const_pool {
             visitor.visit_raw_value_slot(raw_value_slot_ref(slot));
         }
@@ -79,6 +100,13 @@ impl OptCode {
     #[inline]
     pub(crate) fn invalidate(&self) {
         self.invalidated.set(1);
+    }
+
+    /// Returns the next OSR `OptCode` cell in this function's OSR chain, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn next_osr_cell(&self) -> Option<CellPtr> {
+        self.next_osr.get()
     }
 
     /// Borrows a live `ManagedCell<OptCode>` payload reference.

@@ -18,7 +18,7 @@ use bitflags::bitflags;
 use boa_heap::{
     CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, Heap, RawValue, SizeRule, Trace,
     Visitor, cell_prefix_ref, cell_ptr_from_raw_value, managed_payload_ref, mark_dirty_cell,
-    untyped_cell_type_id,
+    register_cell_finalizer, untyped_cell_type_id,
 };
 use boa_jit_abi::{
     ELEMENTS_CAPACITY_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET, ElementsKind,
@@ -41,6 +41,20 @@ bitflags! {
     pub(crate) struct ElementsFlags: u32 {
         /// Copy-on-write: writers must clone the `ElementsCell` before mutating any slot.
         const COW = 1 << 0;
+        /// Set lazily once any external RC leaf (`String`/`Symbol`/`BigInt`) is stored in this
+        /// backing store so numeric/object-only arrays skip GC finalizer registration.
+        const HAS_RC = 1 << 1;
+    }
+}
+
+#[inline]
+fn note_elements_rc(cell: CellPtr) {
+    // SAFETY: `cell` is a live `ElementsCell` accessed under no-GC.
+    let hdr = unsafe { cell_prefix_ref::<ElementsHeader>(cell) };
+    let bits = hdr.flags.get();
+    if (bits & ElementsFlags::HAS_RC.bits()) == 0 {
+        hdr.flags.set(bits | ElementsFlags::HAS_RC.bits());
+        register_cell_finalizer(cell);
     }
 }
 
@@ -149,10 +163,30 @@ impl Elements {
             .checked_mul(size_of::<TracedValue>())
             .and_then(|n| n.checked_add(ELEMENTS_DATA_OFFSET))
             .expect("ElementsCell byte size overflow");
-        Self(heap.alloc_dynamic_raw(&ELEMENTS_CELL_SHAPE, total, |base| {
-            // SAFETY: `base` is 8-byte aligned and writable for `total` bytes.
-            unsafe { init_elements_raw(base, capacity) };
-        }))
+        Self(
+            heap.alloc_dynamic_raw_lazy_fin(&ELEMENTS_CELL_SHAPE, total, |base| {
+                // SAFETY: `base` is 8-byte aligned and writable for `total` bytes.
+                unsafe { init_elements_raw(base, capacity) };
+            }),
+        )
+    }
+
+    /// Allocates a single-element packed `ElementsCell` holding `value`.
+    #[must_use]
+    pub(crate) fn from_single_in(value: JsValue, heap: &mut Heap) -> Self {
+        let elems = Self::alloc_in(1, heap);
+        // SAFETY: `elems` was just allocated with capacity 1 and no GC runs here.
+        let slots = unsafe { elements_slice(elems.0) };
+        let traced = TracedValue::from_js_value(value);
+        let is_obj = traced.is_object();
+        let is_rc = traced.is_external_leaf();
+        drop(slots[0].replace(traced));
+        if is_obj {
+            mark_dirty_cell(elems.0);
+        } else if is_rc {
+            note_elements_rc(elems.0);
+        }
+        elems
     }
 
     /// Allocates a tightly sized packed `ElementsCell` from `values` and returns its exact
@@ -171,16 +205,55 @@ impl Elements {
         let slots = unsafe { elements_slice(elems.0) };
         let mut kind = ElementsKind::Empty;
         let mut has_obj = false;
+        let mut has_rc = false;
         for (i, val) in values.iter().enumerate() {
             kind = join_elements_kind(kind, val, false);
             let traced = value_to_element_traced(val);
             has_obj |= traced.is_object();
+            has_rc |= traced.is_external_leaf();
             drop(slots[i].replace(traced));
         }
         if has_obj {
             mark_dirty_cell(elems.0);
         }
+        if has_rc {
+            note_elements_rc(elems.0);
+        }
         (Some(elems), kind)
+    }
+
+    /// Allocates a tightly sized packed `ElementsCell` directly from unmanaged primitive
+    /// [`RawValue`]s (`Int32`/`Float64`/`Boolean`/`Null`/`Undefined`, no `Object`/RC/hole).
+    #[must_use]
+    pub(crate) fn from_primitive_raws_in(values: &[RawValue], heap: &mut Heap) -> Option<Self> {
+        if values.is_empty() {
+            return None;
+        }
+        let len = u32::try_from(values.len()).expect("dense elements length fits in u32");
+        let elems = Self::alloc_in(len, heap);
+        // SAFETY: `elems` was just allocated with `len` slots and no GC runs while populating it.
+        let slots = unsafe { elements_slice(elems.0) };
+        for (slot, &raw) in slots.iter().zip(values.iter()) {
+            debug_assert!(!raw.is_object() && !raw.is_hole());
+            drop(slot.replace(TracedValue::clone_from_raw(raw)));
+        }
+        Some(elems)
+    }
+
+    /// Overwrites `[0..values.len())` of a writable non-COW `ElementsCell` with unmanaged
+    /// primitive [`RawValue`]s (e.g. sorted numeric array write-back).
+    #[inline]
+    pub(crate) fn write_primitive_raws_in_place(self, values: &[RawValue]) {
+        debug_assert!(!self.is_cow() && (self.capacity() as usize) >= values.len());
+        // SAFETY: `self.0` is live, writable, and has at least `values.len()` slots.
+        let slots = unsafe { elements_slice(self.0) };
+        for (slot, &raw) in slots.iter().zip(values.iter()) {
+            debug_assert!(!raw.is_object() && !raw.is_hole());
+            let prev = slot.replace(TracedValue::clone_from_raw(raw));
+            if !prev.is_hole() {
+                drop(prev);
+            }
+        }
     }
 
     #[inline]
@@ -282,6 +355,7 @@ impl Elements {
     pub(crate) fn set_raw(self, idx: u32, val: TracedValue) {
         debug_assert!(!self.is_cow());
         let is_obj = val.is_object();
+        let is_rc = val.is_external_leaf();
         // SAFETY: `self.0` is a live, non-forwarded `ElementsCell` while no GC runs.
         let slots = unsafe { elements_slice(self.0) };
         let prev = slots[idx as usize].replace(val);
@@ -290,6 +364,8 @@ impl Elements {
         }
         if is_obj {
             mark_dirty_cell(self.0);
+        } else if is_rc {
+            note_elements_rc(self.0);
         }
     }
 
@@ -305,6 +381,23 @@ impl Elements {
         {
             drop(slot.replace(TracedValue::hole()));
         }
+    }
+
+    /// Removes slot `idx` (replacing it with [`RawValue::HOLE`]) and returns its value if non-hole.
+    /// Caller must ensure `!self.is_cow()`.
+    #[inline]
+    pub(crate) fn take_slot(self, idx: u32) -> Option<JsValue> {
+        debug_assert!(!self.is_cow());
+        // SAFETY: `self.0` is a live, non-forwarded `ElementsCell` while no GC runs.
+        let slots = unsafe { elements_slice(self.0) };
+        let slot = slots.get(idx as usize)?;
+        if slot.is_hole() {
+            return None;
+        }
+        let prev = slot.replace(TracedValue::hole());
+        let val = prev.to_js_value();
+        drop(prev);
+        Some(val)
     }
 
     /// Truncates `[new_len..capacity)` to [`RawValue::HOLE`], releasing any tail RC leaves.
@@ -328,18 +421,33 @@ impl Elements {
         debug_assert!(!self.is_cow() && len > 0);
         // SAFETY: `self.0` is a live, non-forwarded `ElementsCell` while no GC runs.
         let slots = unsafe { elements_slice(self.0) };
-        let count = len as usize;
-        let first = slots[0].replace(TracedValue::hole());
-        let mut has_obj = false;
-        for i in 0..(count - 1) {
-            let moved = slots[i + 1].replace(TracedValue::hole());
-            has_obj |= moved.is_object();
-            drop(slots[i].replace(moved));
+        let count = (len as usize).min(slots.len());
+        if count == 0 {
+            return JsValue::undefined();
         }
-        if has_obj {
+        let first = slots[0].replace(TracedValue::hole());
+        if count > 1 {
+            // SAFETY: `self.0` is live, exclusively mutated (non-COW), and `1..count` lies within
+            // `capacity`. Moving `TracedValue` bit patterns preserves every external RC refcount
+            // 1:1; writing `TracedValue::hole()` into slot `count - 1` avoids double-dropping the
+            // moved-left tail element.
+            #[allow(clippy::cast_ptr_alignment)]
+            unsafe {
+                let base = self
+                    .0
+                    .as_ptr()
+                    .add(ELEMENTS_DATA_OFFSET)
+                    .cast::<TracedValue>();
+                core::ptr::copy(base.add(1), base, count - 1);
+                core::ptr::write(base.add(count - 1), TracedValue::hole());
+            }
             mark_dirty_cell(self.0);
         }
-        first.to_js_value()
+        if first.is_hole() {
+            JsValue::undefined()
+        } else {
+            first.to_js_value()
+        }
     }
 
     /// Returns `true` if at least one slot in `0..capacity` is not `HOLE`.
@@ -391,16 +499,21 @@ impl Elements {
         // SAFETY: `dst` was just allocated with `count` slots.
         let dst_slots = unsafe { elements_slice(dst.0) };
         let mut has_obj = false;
+        let mut has_rc = false;
         for i in 0..(count as usize) {
             let slot = &src_slots[(start as usize) + i];
             if !slot.is_hole() {
                 let cloned = slot.clone();
                 has_obj |= cloned.is_object();
+                has_rc |= cloned.is_external_leaf();
                 drop(dst_slots[i].replace(cloned));
             }
         }
         if has_obj {
             mark_dirty_cell(dst.0);
+        }
+        if has_rc {
+            note_elements_rc(dst.0);
         }
         dst
     }
@@ -442,15 +555,20 @@ impl Elements {
         // SAFETY: `grown` was allocated with `new_cap >= old_cap`.
         let dst_slots = unsafe { elements_slice(grown.0) };
         let mut has_obj = false;
+        let mut has_rc = false;
         for (dst, src) in dst_slots.iter().zip(src_slots.iter()) {
             if !src.is_hole() {
                 let cloned = src.clone();
                 has_obj |= cloned.is_object();
+                has_rc |= cloned.is_external_leaf();
                 drop(dst.replace(cloned));
             }
         }
         if has_obj {
             mark_dirty_cell(grown.0);
+        }
+        if has_rc {
+            note_elements_rc(grown.0);
         }
         grown
     }

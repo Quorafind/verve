@@ -12,7 +12,7 @@ use core::ptr;
 use boa_heap::{
     CELL_ALIGN, CellKind, CellPtr, CellRef, Heap, RawValue, SizeRule, Trace, Visitor,
     cell_prefix_ref, cell_ptr_from_raw_value, managed_payload_ref, mark_dirty_cell,
-    raw_value_slot_ref,
+    raw_value_slot_ref, register_cell_finalizer,
 };
 use boa_jit_abi::{
     ARRAY_BUFFER_BYTE_LENGTH_OFFSET, ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAGS_OFFSET,
@@ -777,6 +777,39 @@ pub(crate) fn cell_function_inline_info(
     Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
 }
 
+/// Returns `(resolved_code, realm_global_cell, env_clean)` for an ordinary base constructor
+/// without class fields or private methods, without allocating or triggering GC.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_function_ctor_info(
+    cell: CellPtr,
+) -> Option<(crate::heap::HeapBox<CodeBlock>, CellPtr, bool)> {
+    if !cell_is_function(cell) {
+        return None;
+    }
+    let data = cell_function_data_ref(cell).try_borrow().ok()?;
+    if !data.get_fields().is_empty() || !data.get_private_methods().is_empty() {
+        return None;
+    }
+    let resolved = CodeBlock::resolved(data.code());
+    if resolved.is_lazy()
+        || !resolved.has_prototype_property()
+        || !resolved.is_ordinary()
+        || resolved.is_derived_constructor()
+        || resolved.in_class_field_initializer()
+    {
+        return None;
+    }
+    let global_env = data.realm.environment();
+    let env_clean = !global_env.poisoned()
+        && data
+            .environments
+            .current_declarative_ref(global_env)
+            .is_some_and(|env| !env.with() && !env.poisoned());
+    Some((resolved, data.realm.global_object().cell_ptr(), env_clean))
+}
+
 /// Returns `(realm_global_cell, env_clean, env_ctx_bits)` for a direct pure-T2 callback call
 /// without allocating or triggering GC.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -1005,12 +1038,33 @@ pub(crate) fn cell_get_inobject(cell: CellPtr, idx: usize) -> TracedValue {
     cell_ordinary_slot_ref(cell, idx).clone()
 }
 
+/// Reads an in-object property slot's raw NaN-boxed bits without touching refcounts or GC.
+#[inline]
+#[must_use]
+pub(crate) fn cell_get_inobject_raw(cell: CellPtr, idx: usize) -> Option<RawValue> {
+    let shape = cell_shape(cell);
+    if !shape.is_ordinary_kind() || idx >= usize::from(shape.inobject_capacity.get()) {
+        return None;
+    }
+    Some(RawValue::from_bits(
+        cell_ordinary_slot_ref(cell, idx).to_bits(),
+    ))
+}
+
 #[inline]
 pub(crate) fn cell_set_inobject(cell: CellPtr, idx: usize, val: TracedValue) {
     let is_obj = val.is_object();
+    let is_rc = val.is_external_leaf();
     drop(cell_ordinary_slot_ref(cell, idx).replace(val));
     if is_obj {
         mark_dirty_cell(cell);
+    } else if is_rc {
+        let hdr = cell_header(cell);
+        let flags = hdr.flags.get();
+        if !flags.contains(ObjectFlags::HAS_RC_FINALIZER) {
+            hdr.flags.set(flags | ObjectFlags::HAS_RC_FINALIZER);
+            register_cell_finalizer(cell);
+        }
     }
 }
 
@@ -1098,7 +1152,7 @@ pub(crate) fn alloc_ordinary_cell_in(
     let sc = unsafe { ShapeCell::from_cell(shape) };
     let cap = usize::from(sc.inobject_capacity.get());
     let total_bytes = usize::from(sc.instance_words.get()) * CELL_ALIGN;
-    heap.alloc_heap_shaped_raw(shape, total_bytes, |base| {
+    heap.alloc_heap_shaped_raw_lazy_fin(shape, total_bytes, |base| {
         // SAFETY: `base` is 8-byte aligned and writable for `total_bytes`.
         #[allow(clippy::cast_ptr_alignment)]
         unsafe {
@@ -1119,7 +1173,7 @@ pub(crate) fn alloc_array_cell_in(
     length: u32,
     heap: &mut Heap,
 ) -> CellPtr {
-    heap.alloc_heap_shaped_raw(shape, size_of::<ArrayObjectCell>(), |base| {
+    heap.alloc_heap_shaped_raw_lazy_fin(shape, size_of::<ArrayObjectCell>(), |base| {
         // SAFETY: `base` is 8-byte aligned and writable for 40 bytes at verified ABI offsets.
         unsafe {
             ObjectHeader::init_fields_raw(base, RawValue::NULL, RawValue::NULL, flags);

@@ -10,14 +10,20 @@ use cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value};
 
 use crate::index::{FsId, InstId, ValueId};
-use crate::ir::{BitOp, ConstVal, DeoptReason, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op};
+use crate::ir::{
+    BitOp, ConstVal, DeoptReason, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op, TypeSet,
+};
 
 use super::{LowerError, Lowerer, ValRes};
 
 /// Byte offset of `ArrayObject::length` (`u32`) after the 4-word `ObjectHeader`.
 const ARRAY_LENGTH_OFFSET: i32 = 32;
-/// Byte offset of a string cell's `length` (`u32`) after its 1-word header.
-const STRING_LENGTH_OFFSET: i32 = 8;
+/// Byte offset of `ArrayObject::array_flags` (`u32`) immediately after `length`.
+const ARRAY_FLAGS_OFFSET: i32 = 36;
+/// Writable-length bit stored in `ArrayObject::array_flags`.
+const ARRAY_LENGTH_WRITABLE: i64 = 1;
+/// Byte offset of `JsStringVTable::len` (`usize`) from a raw `JsString` pointer (5 fn ptrs = 40).
+const STRING_LENGTH_OFFSET: i32 = 40;
 
 #[derive(Clone, Copy)]
 enum I32Bin {
@@ -50,6 +56,8 @@ impl Lowerer<'_, '_> {
             Op::Param(i) => Some(self.load_t(I64, self.args_ptr, i32::from(*i) * 8)),
             Op::LoadFrameReg(r) => Some(self.load_t(I64, self.args_ptr, i32::from(r.raw()) * 8)),
             Op::GuardShape(o, s) => self.lower_guard_shape(*o, *s, req_fs(fs)?)?,
+            Op::TestShape(o, s) => Some(self.lower_test_shape(*o, *s)?),
+            Op::ToBool(v) => Some(self.lower_to_bool(*v, req_fs(fs)?)?),
             Op::GuardInt32(v) => self.lower_guard_tag(*v, INT32_TAG, req_fs(fs)?)?,
             Op::GuardNumber(v) => self.lower_guard_number(*v, req_fs(fs)?)?,
             Op::GuardString(v) => self.lower_guard_tag(*v, STRING_TAG, req_fs(fs)?)?,
@@ -57,10 +65,13 @@ impl Lowerer<'_, '_> {
             Op::GuardBounds(i, l) => self.lower_guard_bounds(*i, *l, req_fs(fs)?)?,
             Op::GuardNotHole(v) => self.lower_guard_not_hole(*v, req_fs(fs)?)?,
             Op::GuardNotRc(v) => self.lower_guard_not_rc(*v, req_fs(fs)?)?,
+            Op::TestNotRc(v) => Some(self.lower_test_not_rc(*v)?),
             Op::GuardDenseArray(o) => self.lower_guard_dense_array(*o, req_fs(fs)?)?,
+            Op::TestDenseArray(o, p) => Some(self.lower_test_dense_array(*o, *p)?),
             Op::GuardDenseStore(o, e, v) => {
                 self.lower_guard_dense_store(*o, *e, *v, req_fs(fs)?)?
             }
+            Op::TestDenseStore(o, e, v) => Some(self.lower_test_dense_store(*o, *e, *v)?),
             Op::GuardFunction(c, e) => self.lower_guard_function(*c, *e, req_fs(fs)?)?,
             Op::GuardValidity(c) => self.lower_guard_validity(*c, req_fs(fs)?)?,
             Op::GuardProtector(p) => self.lower_guard_protector(*p, req_fs(fs)?)?,
@@ -92,6 +103,7 @@ impl Lowerer<'_, '_> {
                 self.lower_store_typed_element(*o, *i, *v, *k, true)?
             }
             Op::LoadTypedData(o, k) => Some(self.lower_load_typed_data(*o, *k, req_fs(fs)?)?),
+            Op::LoadTypedLength(o) => Some(self.lower_load_typed_length(*o, req_fs(fs)?)?),
             Op::LoadTypedRaw(p, i, k) => Some(self.lower_load_typed_element(*p, *i, *k, false)?),
             Op::StoreTypedRaw(p, i, v, k) => {
                 self.lower_store_typed_element(*p, *i, *v, *k, false)?
@@ -138,6 +150,10 @@ impl Lowerer<'_, '_> {
 
     fn lower_unbox_f64(&mut self, v: ValueId) -> ValRes {
         let raw = self.clif_val(v)?;
+        let ty = self.func.values[v].ty;
+        if !ty.is_empty() && ty.difference(TypeSet::DOUBLE).is_empty() {
+            return Ok(self.b.ins().bitcast(F64, MemFlagsData::new(), raw));
+        }
         let (mask, int_tag) = (self.iconst64(TAG_MASK), self.iconst64(INT32_TAG));
         let tag = self.b.ins().band(raw, mask);
         let is_int = self.b.ins().icmp(IntCC::Equal, tag, int_tag);
@@ -329,13 +345,15 @@ impl Lowerer<'_, '_> {
             IntrinsicOp::MathAbsF64(v)
             | IntrinsicOp::MathSqrtF64(v)
             | IntrinsicOp::MathFloorF64(v)
-            | IntrinsicOp::MathCeilF64(v) => {
+            | IntrinsicOp::MathCeilF64(v)
+            | IntrinsicOp::MathTruncF64(v) => {
                 let x = self.clif_val(v)?;
                 Ok(match op {
                     IntrinsicOp::MathAbsF64(_) => self.b.ins().fabs(x),
                     IntrinsicOp::MathSqrtF64(_) => self.b.ins().sqrt(x),
                     IntrinsicOp::MathFloorF64(_) => self.b.ins().floor(x),
                     IntrinsicOp::MathCeilF64(_) => self.b.ins().ceil(x),
+                    IntrinsicOp::MathTruncF64(_) => self.b.ins().trunc(x),
                     _ => unreachable!(),
                 })
             }
@@ -350,6 +368,20 @@ impl Lowerer<'_, '_> {
             IntrinsicOp::ArrayLength(o) => {
                 let ptr = self.untag_pointer(self.clif_val(o)?);
                 Ok(self.load_t(I32, ptr, ARRAY_LENGTH_OFFSET))
+            }
+            IntrinsicOp::SetArrayLength(o, new_len) => {
+                let ptr = self.untag_pointer(self.clif_val(o)?);
+                let len = self.clif_val(new_len)?;
+                self.store_t(len, ptr, ARRAY_LENGTH_OFFSET);
+                Ok(len)
+            }
+            IntrinsicOp::InitArrayHeader(o, init_len) => {
+                let ptr = self.untag_pointer(self.clif_val(o)?);
+                let len = self.clif_val(init_len)?;
+                let writable = self.b.ins().iconst(I32, ARRAY_LENGTH_WRITABLE);
+                self.store_t(len, ptr, ARRAY_LENGTH_OFFSET);
+                self.store_t(writable, ptr, ARRAY_FLAGS_OFFSET);
+                Ok(len)
             }
             IntrinsicOp::StringLength(s) => {
                 let ptr = self.untag_pointer(self.clif_val(s)?);
