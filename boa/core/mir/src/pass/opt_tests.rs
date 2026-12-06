@@ -6,8 +6,8 @@ use crate::pass::{
 };
 use crate::{
     BitOp, BlockId, CallTarget, ConstVal, FieldKind, FrameState, FsValue, Func, FuncBuilder,
-    FunctionRef, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op, Repr, Terminator, TypeSet,
-    TypedArrayKind, ValueId, verify,
+    FunctionRef, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId, Repr, Terminator,
+    TypeSet, TypedArrayKind, ValueId, verify,
 };
 
 fn empty_fs(function: u32, bytecode_offset: u32) -> FrameState {
@@ -1722,5 +1722,80 @@ fn o15_loop_predication_hoists_secondary_iv_affine_bounds_and_overflow() {
         )),
         0,
         "all 6 affine & IV step overflow checks inside the loop body must downgrade to Wrap"
+    );
+}
+
+#[test]
+fn o19_loop_sra_inner_merge_nullable_and_exit_materialization() {
+    // Pattern 1: `let best = null; for (let i = 0; i < n; i++) { if (i & 1) best = new Hit(i); } return best;`
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    let header = b.create_block();
+    let body = b.create_block();
+    let take_bb = b.create_block();
+    let latch = b.create_block();
+    let exit = b.create_block();
+
+    let hit_shape = HeapRef::new(42);
+    b.switch_to_block(entry);
+    let p_n = b.emit_val(Op::Param(0), None);
+    let fs0 = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p_n)],
+        ..empty_fs(0, 0)
+    });
+    b.emit_void(Op::GuardInt32(p_n), Some(fs0));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let null_v = b.emit_val(Op::Const(ConstVal::Null), None);
+    jump(&mut b, header, vec![zero, null_v]);
+
+    let i = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    let best = b.add_block_param(header, Repr::Tagged, TypeSet::OBJECT | TypeSet::NULL);
+    b.switch_to_block(header);
+    let fs_hdr = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(i), FsValue::Value(best)],
+        ..empty_fs(0, 8)
+    });
+    b.emit_void(Op::GuardProtector(ProtectorId::new(0)), Some(fs_hdr));
+    let cont = b.emit_val(Op::CmpI32(IntCmp::Lt, i, n), None);
+    branch(&mut b, cont, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    let odd = b.emit_val(Op::BitOpI32(BitOp::And, i, one), None);
+    let is_odd = b.emit_val(Op::CmpI32(IntCmp::Ne, odd, zero), None);
+    branch(&mut b, is_odd, take_bb, vec![], latch, vec![best]);
+
+    b.switch_to_block(take_bb);
+    let fs_take = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(i), FsValue::Value(best)],
+        ..empty_fs(0, 16)
+    });
+    let h = b.emit_val(Op::Allocate(hit_shape, 5), Some(fs_take));
+    let bi = b.emit_val(Op::BoxInt32(i), None);
+    b.emit_void(Op::StoreField(h, FieldKind::Fixed, 32, bi, false), None);
+    jump(&mut b, latch, vec![h]);
+
+    let next_best = b.add_block_param(latch, Repr::Tagged, TypeSet::OBJECT | TypeSet::NULL);
+    b.switch_to_block(latch);
+    let next_i = b.emit_val(Op::AddI32(i, one, OnOverflow::Wrap), None);
+    jump(&mut b, header, vec![next_i, next_best]);
+
+    b.switch_to_block(exit);
+    b.terminate(Terminator::Return(best));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("O19 nullable loop exit SRA must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops_in(&func, take_bb, |op| matches!(op, Op::Allocate(_, _))),
+        0,
+        "loop-body Hit allocation must be eliminated"
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::Allocate(_, _))),
+        1,
+        "exactly one lazy exit materialization allocation must remain outside the loop"
     );
 }

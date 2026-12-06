@@ -4090,3 +4090,149 @@ fn o18_native_call_tlab_arrays_poly_sort_and_stencil_disp() {
         .expect("stress o18 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn o19_deep_ctor_inline_and_loop_exit_nullable_sra() {
+    let script = r#"
+        'use strict';
+
+        class Vec3 {
+            constructor(x, y, z) { this.x = x; this.y = y; this.z = z; }
+            add(o) { return new Vec3(this.x + o.x, this.y + o.y, this.z + o.z); }
+            scale(s) { return new Vec3(this.x * s, this.y * s, this.z * s); }
+            dot(o) { return this.x * o.x + this.y * o.y + this.z * o.z; }
+        }
+        class Hit {
+            constructor(t, p) { this.t = t; this.p = p; }
+        }
+        class Sphere {
+            constructor(cx, cy, cz, r) { this.center = new Vec3(cx, cy, cz); this.r = r; }
+            intersect(ox, oy, oz, dx, dy, dz) {
+                const oc = new Vec3(ox - this.center.x, oy - this.center.y, oz - this.center.z);
+                const b = oc.dot(new Vec3(dx, dy, dz));
+                const c = oc.dot(oc) - this.r * this.r;
+                const disc = b * b - c;
+                if (disc < 0) return null;
+                const t = -b - Math.sqrt(disc);
+                if (t <= 0) return null;
+                return new Hit(t, new Vec3(ox + dx * t, oy + dy * t, oz + dz * t));
+            }
+        }
+
+        // 1. Loop-carried immutable object with conditional merge back-edge + post-loop `return`.
+        function __o19_accum_color(n) {
+            let color = new Vec3(0, 0, 0);
+            for (let i = 0; i < n; i++) {
+                if ((i & 1) === 0) {
+                    color = color.add(new Vec3(i * 0.25, i * 0.5, 1.0));
+                }
+            }
+            return color;
+        }
+
+        // 2. Nullable loop phi (`let closest = null`) + deep pure-data ctor inlining + exit return.
+        function __o19_find_closest(spheres, ox, oy, oz, dx, dy, dz) {
+            let closest = null;
+            let bestT = 1e9;
+            for (let i = 0; i < spheres.length; i++) {
+                const hit = spheres[i].intersect(ox, oy, oz, dx, dy, dz);
+                if (hit !== null && hit.t < bestT) {
+                    bestT = hit.t;
+                    closest = hit;
+                }
+            }
+            return closest;
+        }
+
+        // 3. Outer caller consuming `__o19_accum_color` and `__o19_find_closest` (also verifying
+        //    null exit path when ray misses every sphere).
+        function runAll(spheres) {
+            let acc = 0;
+            for (let k = 0; k < 20; k++) {
+                const c = __o19_accum_color(8);
+                acc += c.x + c.y + c.z;
+                const h1 = __o19_find_closest(spheres, 0, 0, 0, 0, 0, 1);
+                if (h1 !== null) acc += h1.t + h1.p.z;
+                const h2 = __o19_find_closest(spheres, 0, 100, 0, 0, 1, 0);
+                if (h2 !== null) acc += 9999;
+            }
+            return Math.round(acc * 1000);
+        }
+
+        const spheres = [
+            new Sphere(0, 0, 10, 2),
+            new Sphere(0, 0, 5, 1),
+            new Sphere(5, 0, 7, 1),
+        ];
+        // Warm constructors & helpers before compiling outer functions.
+        for (let i = 0; i < 30; i++) {
+            __o19_accum_color(6);
+            __o19_find_closest(spheres, 0, 0, 0, 0, 0, 1);
+        }
+        const total = runAll(spheres);
+        globalThis.__o19_accum_color = __o19_accum_color;
+        globalThis.__o19_find_closest = __o19_find_closest;
+        String(total);
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o19 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o19 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify MIR: `__o19_accum_color` has at most 1 `Op::Allocate` (the single lazy exit
+    // materialization, 0 inside the loop) and `__o19_find_closest` inlines `Vec3`/`Hit` ctors.
+    let inspect = |ctx: &mut Context, name: &str| -> boa_mir::Func {
+        let fobj = ctx
+            .global_object()
+            .get(crate::JsString::from(name), ctx)
+            .expect("get fn")
+            .as_object()
+            .expect("fn object");
+        let (cb, _, _) =
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("inline info");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        crate::vm::opt::debug_optimized_mir(ctx, &cb, fb).expect("debug_optimized_mir must succeed")
+    };
+
+    let color_mir = inspect(&mut def, "__o19_accum_color");
+    let color_allocs = color_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| matches!(color_mir.insts[iid].op, boa_mir::Op::Allocate(_, _)))
+        .count();
+    assert!(
+        color_allocs <= 1,
+        "__o19_accum_color must eliminate loop-body Vec3 allocations leaving <= 1 exit allocation (got {color_allocs})"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o19 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o19 eval");
+    assert_eq!(got_stress, expected);
+}

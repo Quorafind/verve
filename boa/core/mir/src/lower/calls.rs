@@ -179,6 +179,24 @@ impl Lowerer<'_, '_> {
         Ok((args_ptr, arg_len))
     }
 
+    /// Emits a pure GC-safepoint call to `RuntimeFn::AllocSlow` without exception or lazy-deopt
+    /// checks (`rt_t2_alloc_slow` only triggers GC + heap allocation and never throws or deopts).
+    pub(super) fn emit_alloc_slow_call(&mut self, extra_args: &[Value]) -> Value {
+        let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        let fn_ptr = self.load_t(
+            self.ptr_ty,
+            table,
+            jcx_offset(RuntimeFn::AllocSlow.table_byte_offset()),
+        );
+        let sig_ref = self.runtime_call_sig(extra_args.len());
+        let mut call_args = Vec::with_capacity(extra_args.len() + 1);
+        call_args.push(self.jcx);
+        call_args.extend_from_slice(extra_args);
+        let call = self.b.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+        self.meta.call_frame_states.push(None);
+        self.b.inst_results(call)[0]
+    }
+
     pub(super) fn emit_runtime_call_raw(
         &mut self,
         rt_fn: RuntimeFn,

@@ -115,13 +115,20 @@ impl Effects {
         Self::mk(AliasSet::NONE, writes, false, false, false)
     }
     /// Returns `true` if this instruction must carry `Inst::fs`.
+    ///
+    /// Pure GC-only allocations (`can_gc && !can_deopt && !can_throw`) root live tagged values
+    /// exclusively through Cranelift `user_stack_maps` and never deoptimize or throw.
     #[must_use]
     pub const fn requires_frame_state(&self) -> bool {
-        self.can_deopt || self.can_gc || self.can_throw
+        self.can_deopt || self.can_throw
     }
     /// Returns `true` if this instruction has no observable side effects or memory reads.
     #[must_use]
     pub const fn is_pure(&self) -> bool {
-        self.reads.is_empty() && self.writes.is_empty() && !self.requires_frame_state()
+        self.reads.is_empty()
+            && self.writes.is_empty()
+            && !self.can_gc
+            && !self.can_deopt
+            && !self.can_throw
     }
 }
