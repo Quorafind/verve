@@ -9,8 +9,9 @@
 //! a fetch carries the generation it was started in; `open()`, `abort()` and a timeout move the
 //! generation on, so what an older fetch says is not heard.
 //!
-//! Synchronous requests (`open(…, false)`) are still sent as asynchronous ones (step 2 of
-//! `docs/xhr.md`).
+//! A synchronous request (`open(…, false)`) waits in `send()` for its fetch in a nested beat
+//! ([`verve::Focus`]): only what the fetch itself makes is heard meanwhile, and the page's other
+//! tasks, timers and microtasks wait for it.
 
 use std::time::Instant;
 
@@ -126,6 +127,10 @@ struct Xhr {
     timed_out: bool,
     #[boa_heap(ignore)]
     synchronous: bool,
+    /// The fetch of a synchronous request has said all it will (the standard's
+    /// processedResponse).
+    #[boa_heap(ignore)]
+    finished: bool,
     /// `withCredentials`.
     #[boa_heap(ignore)]
     credentials: bool,
@@ -205,6 +210,7 @@ fn construct(new_target: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<
         upload_listener: false,
         timed_out: false,
         synchronous: false,
+        finished: false,
         credentials: false,
         timeout: 0,
         response_type: ResponseType::Empty,

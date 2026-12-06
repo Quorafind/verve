@@ -35,7 +35,9 @@ pub(crate) use frames::go as frame_go;
 pub(crate) use frames::navigate as navigate_frame;
 pub(crate) use frames::shown as frame_shown;
 pub(crate) use handlers::attribute;
-pub(crate) use net::{allows_fetch, claims, fetch_response, forwards, is_network, navigable};
+pub(crate) use net::{
+    allows_fetch, claims, fetch_now, fetch_response, forwards, is_network, navigable,
+};
 pub(crate) use script::{connected, install, write};
 
 /// What a page fetches as it loads: its scripts, sheets, images, fonts, icons — and what its

@@ -53,12 +53,13 @@ pub fn install(context: &mut Context) -> JsResult<()> {
 /// asks, whatever the page did to `window.fetch`. The loader answers what it claims; every
 /// scheme the loader forwards may be asked, which `supportFetchAPI` does not limit. A
 /// cross-origin request is preflighted even when simple when `preflight` (its `upload` has a
-/// listener). Answers the promise of the response.
+/// listener). A `synchronous` request asks the loader for an answer at once. Answers the promise
+/// of the response.
 pub(crate) fn xhr_fetch(
     context: &mut Context,
     url: &url::Url,
     init: JsValue,
-    preflight: bool,
+    (preflight, synchronous): (bool, bool),
 ) -> JsResult<JsValue> {
     let original = shared(context)
         .borrow()
@@ -68,6 +69,9 @@ pub(crate) fn xhr_fetch(
         .ok_or_else(|| type_error("Failed to fetch"))?;
     if crate::load::claims(context, url) {
         let method = text_of(&get(&init, "method", context)?, context)?;
+        if synchronous {
+            return crate::load::fetch_now(context, url.clone(), &method);
+        }
         return crate::load::fetch_response(context, url.clone(), &method);
     }
     let forwarded = crate::load::forwards(context, url);

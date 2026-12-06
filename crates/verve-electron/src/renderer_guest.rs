@@ -102,7 +102,8 @@ impl RendererGuest {
         crate::trace::mark(crate::trace::Point::RendererRuntime);
         let outbox = api::ipc_renderer::outbox(runtime.context());
         set_up_process(&mut runtime, &outbox);
-        let network = renderer_net::install(&mut runtime, hub, &prefs, &outbox);
+        let lane = hub.lane_of(contents);
+        let network = renderer_net::install(&mut runtime, (hub, lane), &prefs, &outbox);
         let permissions = PagePermissions::new(Arc::clone(&network.session), &outbox, generation);
         let loader = ElectronLoader::new(
             hub.overlay(),

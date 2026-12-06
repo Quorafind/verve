@@ -1,5 +1,7 @@
 //! `send()` and `abort()`, and what the fetch they start says: the request body's end, the
-//! response's head, its body a chunk at a time, and the standard's request error steps.
+//! response's head, its body a chunk at a time, and the standard's request error steps. A
+//! synchronous request's fetch says the same with no event; `send()` waits for its end in a
+//! nested beat ([`verve::Focus`]), then fires what the standard's end-of-body steps fire.
 
 use std::time::{Duration, Instant};
 
@@ -203,18 +205,24 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResu
             x.body = Some(body.bytes);
         });
     }
-    let upload = with(&data, |x| x.upload.to_js_value());
-    let listener = verve::dom_events::listener_count(&upload, cx) > 0;
+    let (upload, synchronous) = with(&data, |x| (x.upload.to_js_value(), x.synchronous));
+    // A synchronous request's `upload` hears nothing.
+    let listener = !synchronous && verve::dom_events::listener_count(&upload, cx) > 0;
     let (generation, length) = with(&data, |x| {
         x.upload_listener = listener;
         x.upload_complete = x.body.is_none();
         x.timed_out = false;
+        x.finished = false;
         x.send_invoked = true;
         x.started = Some(Instant::now());
         x.last_progress = None;
         x.progress_loaded = None;
         (x.generation, x.body.as_ref().map_or(0, |b| b.len() as u64))
     });
+    if synchronous {
+        send_synchronously(this, &data, generation, cx)?;
+        return Ok(JsValue::undefined());
+    }
     progress(this, "loadstart", 0, 0, cx)?;
     if with(&data, |x| !x.upload_complete && x.upload_listener) {
         progress(&upload, "loadstart", 0, length, cx)?;
@@ -225,6 +233,28 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResu
     start(this, &data, cx)?;
     arm_timeout(this, &data, cx);
     Ok(JsValue::undefined())
+}
+
+/// A synchronous request: its fetch is waited for in a nested beat, for `timeout` at most, then
+/// its end is told (or its failure thrown).
+fn send_synchronously(
+    this: &JsValue,
+    data: &JsObject,
+    generation: u32,
+    cx: &mut Context,
+) -> JsResult<()> {
+    let timeout = with(data, |x| x.timeout);
+    let deadline = (timeout != 0).then(|| Instant::now() + Duration::from_millis(timeout.into()));
+    let mut focus = verve::Focus::begin(cx);
+    let started = start(this, data, cx);
+    let finished = started.is_ok() && focus.wait(cx, deadline, |_| with(data, |x| x.finished));
+    focus.end(cx);
+    started?;
+    if !finished {
+        with(data, |x| x.timed_out = true);
+        terminate(data, cx)?;
+    }
+    end_of_body(this, data, generation, cx)
 }
 
 /// Asks the page's `fetch` for the request, and listens to what it says.
@@ -266,7 +296,9 @@ fn start(this: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<()> {
         let array = JsUint8Array::from_iter(bytes, cx)?;
         set(&init, "body", array, cx)?;
     }
-    let promise = match super::super::fetch::xhr_fetch(cx, &url, init.into(), preflight) {
+    let synchronous = with(data, |x| x.synchronous);
+    let asked = (preflight, synchronous);
+    let promise = match super::super::fetch::xhr_fetch(cx, &url, init.into(), asked) {
         Ok(promise) => promise,
         Err(error) => native::settled(Err(error), cx)?,
     };
@@ -302,17 +334,22 @@ fn on_response(
     }
     let head = head_of(&response, cx)?;
     let has_body = head.body;
-    with(&data, |x| {
+    let synchronous = with(&data, |x| {
         x.length = length_of(&head.headers);
         x.response = head;
-        x.state = State::HeadersReceived;
+        if !x.synchronous {
+            x.state = State::HeadersReceived;
+        }
+        x.synchronous
     });
-    ready_state_change(&xhr, cx)?;
-    if !current(&data, generation) || with(&data, |x| x.state != State::HeadersReceived) {
-        return Ok(JsValue::undefined());
+    if !synchronous {
+        ready_state_change(&xhr, cx)?;
+        if !current(&data, generation) || with(&data, |x| x.state != State::HeadersReceived) {
+            return Ok(JsValue::undefined());
+        }
     }
     if !has_body {
-        end_of_body(&xhr, &data, generation, cx)?;
+        body_done(&xhr, &data, generation, cx)?;
         return Ok(JsValue::undefined());
     }
     let body = get(&response, "body", cx)?;
@@ -331,9 +368,33 @@ fn on_failure(
     let Some((xhr, data)) = live(&captures.0, captures.1, cx)? else {
         return Ok(JsValue::undefined());
     };
-    with(&data, |x| x.response = Response::network_error());
-    handle_errors(&xhr, &data, cx)?;
+    failed(&xhr, &data, cx)?;
     Ok(JsValue::undefined())
+}
+
+/// The fetch failed: a synchronous request's `send()` is told when it stops waiting.
+fn failed(xhr: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<()> {
+    let synchronous = with(data, |x| {
+        x.response = Response::network_error();
+        x.finished = true;
+        x.synchronous
+    });
+    if synchronous {
+        return Ok(());
+    }
+    handle_errors(xhr, data, cx)
+}
+
+/// The body has all come: a synchronous request's `send()` is told when it stops waiting.
+fn body_done(xhr: &JsValue, data: &JsObject, generation: u32, cx: &mut Context) -> JsResult<()> {
+    let synchronous = with(data, |x| {
+        x.finished = true;
+        x.synchronous
+    });
+    if synchronous {
+        return Ok(());
+    }
+    end_of_body(xhr, data, generation, cx)
 }
 
 /// The request's body has all gone: what `upload` hears (the standard's
@@ -435,12 +496,15 @@ fn on_chunk(
     };
     let result = arg(args, 0);
     if get(&result, "done", cx)?.to_boolean() {
-        end_of_body(&xhr, &data, generation, cx)?;
+        body_done(&xhr, &data, generation, cx)?;
         return Ok(JsValue::undefined());
     }
     let value = get(&result, "value", cx)?;
     let bytes = verve::encoding::bytes_of(&value, cx)?.unwrap_or_default();
-    if !bytes.is_empty() {
+    let synchronous = with(&data, |x| x.synchronous);
+    if synchronous {
+        with(&data, |x| x.received.extend_from_slice(&bytes));
+    } else if !bytes.is_empty() {
         let (received, length, due) = with(&data, |x| {
             x.received.extend_from_slice(&bytes);
             if x.state == State::HeadersReceived {
@@ -481,8 +545,7 @@ fn on_body_error(
     let Some((xhr, data)) = live(&captures.0, captures.1, cx)? else {
         return Ok(JsValue::undefined());
     };
-    with(&data, |x| x.response = Response::network_error());
-    handle_errors(&xhr, &data, cx)?;
+    failed(&xhr, &data, cx)?;
     Ok(JsValue::undefined())
 }
 
@@ -536,13 +599,26 @@ fn handle_errors(xhr: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<(
     }
 }
 
-/// The standard's request error steps, with `event` (`error`, `abort` or `timeout`).
+/// The standard's request error steps, with `event` (`error`, `abort` or `timeout`). A
+/// synchronous request throws instead of firing.
 fn request_error(xhr: &JsValue, data: &JsObject, event: &str, cx: &mut Context) -> JsResult<()> {
-    with(data, |x| {
+    let (synchronous, url) = with(data, |x| {
         x.state = State::Done;
         x.send_invoked = false;
         x.response = Response::network_error();
+        let url = x.url.as_ref().map(url::Url::to_string).unwrap_or_default();
+        (x.synchronous, url)
     });
+    if synchronous {
+        let name = match event {
+            "abort" => "AbortError",
+            "timeout" => "TimeoutError",
+            _ => "NetworkError",
+        };
+        let message =
+            format!("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'.");
+        return Err(crate::bind::dom_error(cx, &message, name));
+    }
     ready_state_change(xhr, cx)?;
     let upload = with(data, |x| {
         if x.upload_complete {

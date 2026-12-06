@@ -509,12 +509,13 @@ fn dress_blob(blob: &JsObject, bytes: Vec<u8>, kind: &str, context: &mut Context
         context,
     )?;
     blob.set(js_string!("size"), size, false, context)?;
-    blob.set(
-        js_string!("type"),
-        js_text(&kind.to_ascii_lowercase()),
-        false,
-        context,
-    )?;
+    // The File API's type: lower-cased, or empty when a character is outside U+0020 to U+007E.
+    let kind = if kind.chars().all(|c| (' '..='~').contains(&c)) {
+        kind.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    blob.set(js_string!("type"), js_text(&kind), false, context)?;
     Ok(())
 }
 

@@ -318,6 +318,21 @@ pub trait BrowserNet {
     fn user_agent(&self) -> Option<String> {
         None
     }
+
+    /// The realm waits in a nested beat ([`crate::Focus`]) from now on: a synchronous request,
+    /// with the realm's tasks held until it ends. What the host says of the requests made in it
+    /// (their ids are above `mark`) has to reach the realm by its [`Responder`]s and
+    /// [`Decider`]s now, not in a task of the realm's. The default does nothing.
+    fn focus_begin(&self, _mark: u64, _context: &mut Context) {}
+
+    /// One beat of that wait: the host sends on what the realm asked of other threads, and hears
+    /// what they said of the wait's requests. Answers how many things it heard.
+    fn focus_beat(&self, _context: &mut Context) -> usize {
+        0
+    }
+
+    /// The wait is over: what the host heard for it and has not passed on yet, it passes on now.
+    fn focus_end(&self, _context: &mut Context) {}
 }
 
 // ─── What a host says back ──────────────────────────────────────────────────────────────────
@@ -353,6 +368,14 @@ impl Inbox {
 
     fn is_empty(&self) -> bool {
         self.queue.lock().is_ok_and(|queue| queue.is_empty())
+    }
+
+    /// Puts `held` back in front of what came since, in its order.
+    fn requeue(&self, mut held: VecDeque<(u64, Inbound)>) {
+        if let Ok(mut queue) = self.queue.lock() {
+            held.append(&mut queue);
+            *queue = held;
+        }
     }
 }
 
@@ -601,36 +624,76 @@ pub(crate) fn deliver(cx: &mut Context) -> usize {
             return heard;
         };
         heard += 1;
-        match what {
-            Inbound::Request(decision) => {
-                let waiting = crate::shared(cx)
-                    .browser
-                    .borrow_mut()
-                    .waiting
-                    .remove(&ticket);
-                if let Some(Waiting::Request(then)) = waiting {
-                    then(decision, cx);
-                }
-            }
-            Inbound::Response(decision) => {
-                let waiting = crate::shared(cx)
-                    .browser
-                    .borrow_mut()
-                    .waiting
-                    .remove(&ticket);
-                if let Some(Waiting::Response(then)) = waiting {
-                    then(decision, cx);
-                }
-            }
-            reply => custom::heard(ticket, reply, cx),
-        }
-        // A job that fails reports itself; there is nothing for this beat to do about it.
-        let _ = cx.run_jobs();
+        hear(ticket, what, cx);
     }
     if !inbox.is_empty() {
         crate::shared(cx).wake.wake();
     }
     heard
+}
+
+/// [`deliver`] for a nested beat ([`crate::Focus`]): only what is said of tickets after `mark`
+/// is heard; the rest goes to `held`, in its order.
+pub(crate) fn deliver_after(
+    mark: u64,
+    held: &mut VecDeque<(u64, Inbound)>,
+    cx: &mut Context,
+) -> usize {
+    let Some(inbox) = crate::shared(cx).browser.borrow().inbox.clone() else {
+        return 0;
+    };
+    let mut heard = 0;
+    while heard < PER_BEAT {
+        let Some((ticket, what)) = inbox.pop() else {
+            break;
+        };
+        if ticket <= mark {
+            held.push_back((ticket, what));
+            continue;
+        }
+        heard += 1;
+        hear(ticket, what, cx);
+    }
+    heard
+}
+
+/// Puts what a nested beat held back in front of the inbox, for the next ordinary beat.
+pub(crate) fn put_back(held: VecDeque<(u64, Inbound)>, cx: &Context) {
+    if held.is_empty() {
+        return;
+    }
+    if let Some(inbox) = crate::shared(cx).browser.borrow().inbox.clone() {
+        inbox.requeue(held);
+    }
+}
+
+/// What a host said of `ticket`, to what waits for it; then the microtasks that queued.
+fn hear(ticket: u64, what: Inbound, cx: &mut Context) {
+    match what {
+        Inbound::Request(decision) => {
+            let waiting = crate::shared(cx)
+                .browser
+                .borrow_mut()
+                .waiting
+                .remove(&ticket);
+            if let Some(Waiting::Request(then)) = waiting {
+                then(decision, cx);
+            }
+        }
+        Inbound::Response(decision) => {
+            let waiting = crate::shared(cx)
+                .browser
+                .borrow_mut()
+                .waiting
+                .remove(&ticket);
+            if let Some(Waiting::Response(then)) = waiting {
+                then(decision, cx);
+            }
+        }
+        reply => custom::heard(ticket, reply, cx),
+    }
+    // A job that fails reports itself; there is nothing for this beat to do about it.
+    let _ = cx.run_jobs();
 }
 
 impl crate::Runtime {

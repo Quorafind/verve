@@ -510,6 +510,32 @@ fn a_listener_changes_the_headers_the_server_gets_and_the_ones_the_page_reads() 
 }
 
 #[test]
+fn a_synchronous_xhr_waits_for_the_listeners_of_the_main_process() {
+    // The page's thread waits in `send()`; the listeners' answers reach it there.
+    let (port, seen) = server();
+    let base = format!("http://127.0.0.1:{port}");
+    let setup = "const wr = session.defaultSession.webRequest;
+        wr.onBeforeSendHeaders((d, cb) => cb({ requestHeaders: Object.assign({}, d.requestHeaders, { 'X-Added': 'sync' }) }));
+        wr.onHeadersReceived((d, cb) => setTimeout(() => cb({ responseHeaders: Object.assign({}, d.responseHeaders, { 'x-changed': ['2'] }) }), 50));
+        wr.onBeforeRequest({ urls: ['*://*/blocked*'] }, (d, cb) => cb({ cancel: true }));";
+    let app = page_app(setup, &base);
+    done(&app);
+    let contents = contents_of(&app);
+    let page = app.run_page(
+        contents,
+        "const get = (path) => {
+           const q = new XMLHttpRequest(); q.open('GET', path, false);
+           try { q.send(); return q.status + ' ' + q.getResponseHeader('x-changed'); }
+           catch (e) { return e.name; }
+         };
+         return [get('/api'), get('/blocked2')];",
+        TIMEOUT,
+    );
+    assert_eq!(page["value"], json!(["200 2", "NetworkError"]));
+    assert_eq!(headers_of(&seen, "/api")["x-added"], "sync");
+}
+
+#[test]
 fn an_allow_origin_a_listener_adds_lets_the_page_read_another_origin() {
     // Electron 39.8.10 (E:/verve-test/probe-cors4b): the CORS check reads the headers as the
     // listener left them, so an app may open a server to its pages; without them, the page

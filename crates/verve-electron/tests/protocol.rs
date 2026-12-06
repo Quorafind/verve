@@ -513,6 +513,49 @@ fn an_xhr_to_a_custom_scheme_works_from_a_standard_page_and_fails_from_one_witho
 }
 
 #[test]
+fn a_synchronous_xhr_to_a_custom_scheme_waits_for_the_handler_in_the_main_process() {
+    // The main process answers on its own thread: the page waits in `send()` for it, and a
+    // handler that is slow to answer holds the page's timers back meanwhile.
+    let setup = "protocol.handle('app', (req) => new URL(req.url).pathname === '/slow'
+        ? new Promise((resolve) => setTimeout(() => resolve(new Response('late')), 200))
+        : globalThis.served(req));";
+    let app = site_app(FULL, setup);
+    let contents = bundle(&app);
+    let loaded = |app: &App| app.eval_renderer(contents, "document.readyState") == r#""complete""#;
+    assert!(
+        app.run_until(loaded, TIMEOUT),
+        "console: {:?}",
+        app.console()
+    );
+    let answer = app.run_page(
+        contents,
+        "const out = [];
+         setTimeout(() => out.push('timer'), 0);
+         for (const path of ['./data.json', './slow', './missing.json']) {
+           const q = new XMLHttpRequest();
+           q.open('GET', path, false);
+           q.onload = () => out.push('load');
+           try { q.send(); out.push(q.status + ' ' + q.responseText.slice(0, 7)); }
+           catch (e) { out.push(e.name); }
+         }
+         await new Promise((resolve) => setTimeout(resolve, 20));
+         return out;",
+        TIMEOUT,
+    );
+    assert_eq!(
+        answer["value"],
+        json!([
+            "load",
+            r#"200 {"x":1}"#,
+            "load",
+            "200 late",
+            "NetworkError",
+            "timer"
+        ])
+    );
+}
+
+#[test]
 fn a_page_reads_another_custom_scheme_only_when_it_is_cors_enabled() {
     // Electron 39.8.10 (E:/verve-test/probe-cors4): a `corsEnabled` scheme's answers are read
     // whole from another origin, with no `Access-Control-Allow-Origin`; another scheme's are

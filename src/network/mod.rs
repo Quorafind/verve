@@ -4,6 +4,7 @@
 pub(crate) mod cors;
 pub(crate) mod dns;
 pub(crate) mod fetch;
+pub(crate) mod focus;
 pub(crate) mod http;
 pub(crate) mod keep_alive;
 pub(crate) mod proxy;
@@ -68,6 +69,8 @@ pub(crate) struct State {
     pub targets: HashMap<Id, JsObject>,
     pub dns: dns::State,
     pub revoked: std::collections::VecDeque<(Id, Event)>,
+    /// How many nested beats ([`focus::Focus`]) are under way.
+    pub focused: u32,
 }
 
 pub(crate) fn id(target: &JsValue, cx: &mut Context) -> JsResult<Id> {
@@ -181,66 +184,12 @@ pub(crate) fn poll(cx: &mut Context, deadline: Option<std::time::Instant>) -> us
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             break;
         }
-        let event = {
-            let shared = crate::shared(cx);
-            let mut state = shared.network.borrow_mut();
-            if let Some(event) = state.revoked.pop_front() {
-                Some(event)
-            } else {
-                state.reactor.as_mut().and_then(|r| {
-                    let event = r.events.try_recv().ok()?;
-                    let n = match &event.1 {
-                        Event::Data(bytes) | Event::Datagram(bytes, _) => bytes.len(),
-                        #[cfg(unix)]
-                        Event::DataWithFds(bytes, _) => bytes.len(),
-                        _ => 0,
-                    };
-                    r.counters
-                        .queued_read_bytes
-                        .fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
-                    Some(event)
-                })
-            }
-        };
-        let Some((id, event)) = event else {
+        let Some((id, event)) = next_event(cx) else {
             drained = true;
             break;
         };
-        if let Event::Dns(result) = event {
-            if let Err(e) = dns::deliver(id, result, cx) {
-                crate::report(cx, &e);
-            }
-            count += 1;
-            let _ = cx.run_jobs();
-            continue;
-        }
-        let closed = matches!(event, Event::Closed);
-        let weak = crate::shared(cx).network.borrow().targets.get(&id).cloned();
-        let target = weak
-            .and_then(|w| invoke(&w.into(), "deref", &[], cx).ok())
-            .and_then(|v| v.as_object());
-        if let Some(target) = target {
-            let flagged = |name: &str, cx: &mut Context| {
-                get(&target.clone().into(), name, cx).is_ok_and(|v| v.to_boolean())
-            };
-            let delivered = if flagged("__udp", cx) {
-                udp::deliver(id, &target, event, cx)
-            } else if flagged("__child", cx) {
-                crate::child_process::deliver(id, &target, event, cx)
-            } else {
-                tcp::deliver(id, &target, event, cx)
-            };
-            if let Err(e) = delivered {
-                crate::report(cx, &e);
-            }
-        } else {
-            if !closed {
-                send(cx, Command::Close(id));
-            }
-            crate::shared(cx).network.borrow_mut().targets.remove(&id);
-        }
+        deliver(id, event, cx);
         count += 1;
-        let _ = cx.run_jobs();
     }
     // Left for a later beat: the wakes for it were spent on this one, so the host is woken
     // again rather than left asleep with I/O waiting.
@@ -248,6 +197,65 @@ pub(crate) fn poll(cx: &mut Context, deadline: Option<std::time::Instant>) -> us
         crate::shared(cx).wake.wake();
     }
     count
+}
+
+/// The next event to deliver: a revoked resource's, else the reactor's next.
+fn next_event(cx: &Context) -> Option<(Id, Event)> {
+    let shared = crate::shared(cx);
+    let mut state = shared.network.borrow_mut();
+    if let Some(event) = state.revoked.pop_front() {
+        return Some(event);
+    }
+    let reactor = state.reactor.as_mut()?;
+    let event = reactor.events.try_recv().ok()?;
+    let n = match &event.1 {
+        Event::Data(bytes) | Event::Datagram(bytes, _) => bytes.len(),
+        #[cfg(unix)]
+        Event::DataWithFds(bytes, _) => bytes.len(),
+        _ => 0,
+    };
+    reactor
+        .counters
+        .queued_read_bytes
+        .fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+    Some(event)
+}
+
+/// Hands `event` to the lookup, socket or child it is for, then runs the microtasks it queued.
+fn deliver(id: Id, event: Event, cx: &mut Context) {
+    if let Event::Dns(result) = event {
+        if let Err(e) = dns::deliver(id, result, cx) {
+            crate::report(cx, &e);
+        }
+        let _ = cx.run_jobs();
+        return;
+    }
+    let closed = matches!(event, Event::Closed);
+    let weak = crate::shared(cx).network.borrow().targets.get(&id).cloned();
+    let target = weak
+        .and_then(|w| invoke(&w.into(), "deref", &[], cx).ok())
+        .and_then(|v| v.as_object());
+    if let Some(target) = target {
+        let flagged = |name: &str, cx: &mut Context| {
+            get(&target.clone().into(), name, cx).is_ok_and(|v| v.to_boolean())
+        };
+        let delivered = if flagged("__udp", cx) {
+            udp::deliver(id, &target, event, cx)
+        } else if flagged("__child", cx) {
+            crate::child_process::deliver(id, &target, event, cx)
+        } else {
+            tcp::deliver(id, &target, event, cx)
+        };
+        if let Err(e) = delivered {
+            crate::report(cx, &e);
+        }
+    } else {
+        if !closed {
+            send(cx, Command::Close(id));
+        }
+        crate::shared(cx).network.borrow_mut().targets.remove(&id);
+    }
+    let _ = cx.run_jobs();
 }
 
 /// Whether anything is waiting to be delivered without the reactor's say: revoked resources.
