@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::{
     JsValue,
@@ -15,6 +15,9 @@ pub(crate) struct GlobalEnvironment {
     #[boa_heap(ignore)]
     mutated: RefCell<Vec<bool>>,
     slot_validities: HeapRefCell<Vec<Option<HeapValidityCell>>>,
+    /// Stable off-heap byte (`0` = clean, `1` = poisoned) for O(1) T2 native-call env guards.
+    #[boa_heap(ignore)]
+    poisoned_flag: Box<Cell<u8>>,
 }
 
 impl GlobalEnvironment {
@@ -24,7 +27,19 @@ impl GlobalEnvironment {
             bindings: HeapRefCell::new(Vec::new()),
             mutated: RefCell::new(Vec::new()),
             slot_validities: HeapRefCell::new(Vec::new()),
+            poisoned_flag: Box::new(Cell::new(0)),
         }
+    }
+
+    #[inline]
+    pub(super) fn mark_poisoned(&self) {
+        self.poisoned_flag.set(1);
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn poisoned_flag_ptr(&self) -> *const u8 {
+        self.poisoned_flag.as_ref().as_ptr().cast_const()
     }
 
     /// Gets the binding value from the environment by it's index.

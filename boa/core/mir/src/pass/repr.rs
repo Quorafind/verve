@@ -105,6 +105,8 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::LoadTypedRaw(_, _, _)
         | Op::StoreTypedRaw(_, _, _, _)
         | Op::Allocate(_, _)
+        | Op::AllocElements(_, _)
+        | Op::StoreHeaderShape(_, _)
         | Op::CallSelf(_)
         | Op::CallJs(_, _, _)
         | Op::CallRuntime(_, _)

@@ -1915,7 +1915,7 @@ impl GraphCtx {
                 self.emit_store_array_literal(dst, index, pc)
             }
             Instruction::PushValueToArray { value, array } => {
-                self.emit_push_value_to_array(value, array, next_pc)?;
+                self.emit_push_value_to_array(value, array, pc, next_pc)?;
                 Ok(false)
             }
             Instruction::CallReg {

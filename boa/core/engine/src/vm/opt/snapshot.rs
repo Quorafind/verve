@@ -247,6 +247,9 @@ pub(crate) struct OptSnapshot {
     pub(crate) empty_obj_shape: Option<AllocShape>,
     pub(crate) object_literal_shapes: Vec<Option<AllocShape>>,
     pub(crate) empty_array_shape: Option<CellPtr>,
+    /// Pre-resolved dense array shapes transitioned from `empty_array_shape`:
+    /// `[PackedInt32, PackedNumber, PackedAny]`.
+    pub(crate) packed_array_shapes: [Option<CellPtr>; 3],
     pub(crate) array_literals: Vec<Option<(CellPtr, CellPtr, u32)>>,
     pub(crate) is_length_ic: Vec<bool>,
     pub(crate) super_meta: Option<SuperMeta>,
@@ -364,7 +367,7 @@ impl OptSnapshot {
             warm_for_cold_deopt,
         );
         let (empty_obj_shape, object_literal_shapes) = snapshot_object_shapes(context, code);
-        let (empty_array_shape, array_literals) =
+        let (empty_array_shape, packed_array_shapes, array_literals) =
             snapshot_array_shapes(array_base_shape, array_proto, code);
         let (string_literals, string_literal_raws) = snapshot_string_literals(context, code);
         let array_proto_obj = context.intrinsics().constructors().array().prototype();
@@ -418,6 +421,7 @@ impl OptSnapshot {
             empty_obj_shape,
             object_literal_shapes,
             empty_array_shape,
+            packed_array_shapes,
             array_literals,
             is_length_ic,
             super_meta,
@@ -758,7 +762,11 @@ fn snapshot_array_shape_valid(shape: CellPtr) -> Option<CellPtr> {
         .then_some(shape)
 }
 
-type ArrayShapesSnapshot = (Option<CellPtr>, Vec<Option<(CellPtr, CellPtr, u32)>>);
+type ArrayShapesSnapshot = (
+    Option<CellPtr>,
+    [Option<CellPtr>; 3],
+    Vec<Option<(CellPtr, CellPtr, u32)>>,
+);
 
 fn snapshot_array_shapes(
     array_base_shape: CellPtr,
@@ -766,6 +774,20 @@ fn snapshot_array_shapes(
     code: &CodeBlock,
 ) -> ArrayShapesSnapshot {
     let empty_shape = snapshot_array_shape_valid(array_base_shape);
+    let packed_shapes = if let Some(base) = empty_shape {
+        // SAFETY: `base` is a live `ShapeCell` under no-GC.
+        let sc = unsafe { ShapeCell::from_cell(base) };
+        [
+            sc.lookup_elements_kind_transition(ElementsKind::PackedInt32)
+                .and_then(snapshot_array_shape_valid),
+            sc.lookup_elements_kind_transition(ElementsKind::PackedNumber)
+                .and_then(snapshot_array_shape_valid),
+            sc.lookup_elements_kind_transition(ElementsKind::PackedAny)
+                .and_then(snapshot_array_shape_valid),
+        ]
+    } else {
+        [None, None, None]
+    };
     let literals = code
         .array_literals
         .iter()
@@ -779,7 +801,7 @@ fn snapshot_array_shapes(
             Some((shape, tpl, len))
         })
         .collect();
-    (empty_shape, literals)
+    (empty_shape, packed_shapes, literals)
 }
 
 fn snapshot_string_literals(

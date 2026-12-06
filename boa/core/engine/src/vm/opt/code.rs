@@ -3,8 +3,11 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 use core::cell::Cell;
+use core::mem::{offset_of, size_of};
 
-use boa_heap::{CellPtr, RawValue, Trace, Visitor, managed_payload_ref, raw_value_slot_ref};
+use boa_heap::{
+    CellHeader, CellPtr, RawValue, Trace, Visitor, managed_payload_ref, raw_value_slot_ref,
+};
 use boa_masm::exec::ExecRegion;
 use boa_mir::lower::DeoptLayout;
 use boa_mir::{Dependency, FrameState, VirtualObject};
@@ -13,26 +16,50 @@ use boa_string::JsString;
 use crate::heap::HeapOptCell;
 use crate::vm::source_info::SourceInfo;
 
+/// `OptFastHeader::flags` bit 0: eligible for the native x86-64 T2-to-T2 trampoline fast path.
+pub(crate) const OPT_FAST_OK: u32 = 1 << 0;
+/// `OptFastHeader::flags` bit 1: callee requires a cached captured environment (`cached_env_fn/ctx`).
+pub(crate) const OPT_FAST_NEEDS_ENV: u32 = 1 << 1;
+/// `OptFastHeader::flags` bit 2: callee uses `this` in sloppy mode (requires `OBJECT_TAG` receiver).
+pub(crate) const OPT_FAST_SLOPPY_THIS: u32 = 1 << 2;
+
+/// Fixed 64-byte `#[repr(C)]` hot header placed at offset `0` of [`OptCode`] (cell offset `+8`
+/// inside `ManagedCell<OptCode>`) so the native T2-to-T2 call trampoline reads every dispatch
+/// field with fixed displacements and zero Rust/C ABI transitions.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct OptFastHeader {
+    pub(crate) entry_ptr: usize,
+    pub(crate) const_pool_ptr: usize,
+    pub(crate) inv_ptr: usize,
+    /// Realm global object cell traced by moving GC for O(1) same-realm checks in direct T2 calls.
+    pub(crate) realm_global: Cell<RawValue>,
+    /// Monomorphic `(callee_fn, env_ctx)` cache for direct T2 calls to avoid `RefCell` borrows.
+    pub(crate) cached_env_fn: Cell<RawValue>,
+    pub(crate) cached_env_ctx: Cell<RawValue>,
+    pub(crate) flags: u32,
+    pub(crate) dep_protector_mask: u16,
+    pub(crate) max_arg_count: u16,
+    pub(crate) source_info_ptr: usize,
+}
+
 /// Compiled T2 SSA machine code cell managed by `boa_heap`.
 ///
 /// Constant heap references (`Shape`, `Holder`, `ValidityCell`, `Function`) live in a heap-owned
 /// `Box<[Cell<RawValue>]>` traced by moving GC so `JitContext::const_pool` stays at a fixed
 /// address while every entry is updated in place on relocation.
+#[repr(C)]
 #[derive(Debug)]
 #[allow(dead_code, clippy::struct_excessive_bools)]
 pub(crate) struct OptCode {
+    pub(crate) fast: OptFastHeader,
     pub(crate) region: ExecRegion,
     pub(crate) const_pool: Box<[Cell<RawValue>]>,
     /// Strong references keeping embedded `StoreLiteral` `JsString` raw pointers alive for the
     /// lifetime of this `OptCode`.
     pub(crate) string_consts: Box<[JsString]>,
-    /// Realm global object cell traced by moving GC for O(1) same-realm checks in direct T2 calls.
-    pub(crate) realm_global: Cell<RawValue>,
     /// Optional function-object identity pinned by `GetFunctionObject` (`super.method()`), or `NULL`.
     pub(crate) expected_fn: Cell<RawValue>,
-    /// Monomorphic `(callee_fn, env_ctx)` cache for direct T2 calls to avoid `RefCell` borrows.
-    pub(crate) cached_env_fn: Cell<RawValue>,
-    pub(crate) cached_env_ctx: Cell<RawValue>,
     pub(crate) deopt_layouts: Box<[DeoptLayout]>,
     pub(crate) frame_states: Box<[FrameState]>,
     pub(crate) allocations: Box<[VirtualObject]>,
@@ -66,12 +93,21 @@ pub(crate) struct OptCode {
     pub(crate) dependencies: Box<[Dependency]>,
 }
 
+/// Byte offset of `OptCode` payload inside `ManagedCell<OptCode>` (`#[repr(C)] { CellHeader, T }`).
+pub(crate) const OPT_CELL_PAYLOAD_OFFSET: usize = size_of::<CellHeader>();
+
+const _: () = {
+    assert!(OPT_CELL_PAYLOAD_OFFSET == 8);
+    assert!(offset_of!(OptCode, fast) == 0);
+    assert!(size_of::<OptFastHeader>() == 64);
+};
+
 impl Trace for OptCode {
     fn trace(&self, visitor: &mut Visitor) {
-        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.realm_global));
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.fast.realm_global));
         visitor.visit_raw_value_slot(raw_value_slot_ref(&self.expected_fn));
-        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.cached_env_fn));
-        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.cached_env_ctx));
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.fast.cached_env_fn));
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&self.fast.cached_env_ctx));
         self.next_osr.trace(visitor);
         for slot in &self.const_pool {
             visitor.visit_raw_value_slot(raw_value_slot_ref(slot));

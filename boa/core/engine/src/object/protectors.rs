@@ -90,11 +90,16 @@ static PROTECTOR_CELL_SHAPE: CellShape = CellShape {
 };
 
 #[derive(Debug)]
-struct ProtectorsTable([Cell<RawValue>; PROTECTOR_COUNT]);
+struct ProtectorsTable {
+    cells: [Cell<RawValue>; PROTECTOR_COUNT],
+    /// Monotonic bitmask of still-intact protectors (bit `i` == 1 iff `ProtectorKind(i)` intact)
+    /// at a fixed off-heap address so T2 native calls verify all protector dependencies in O(1).
+    intact_mask: Box<Cell<u16>>,
+}
 
 impl Trace for ProtectorsTable {
     fn trace(&self, visitor: &mut Visitor) {
-        for slot in &self.0 {
+        for slot in &self.cells {
             visitor.visit_raw_value_slot(raw_value_slot_ref(slot));
         }
     }
@@ -125,7 +130,10 @@ impl Protectors {
         }
         let cells =
             core::array::from_fn(|i| Cell::new(raw_from_opt_cell(Some(roots[i].cell_ptr()))));
-        let table_cell = heap.alloc_managed_raw(ProtectorsTable(cells));
+        let table_cell = heap.alloc_managed_raw(ProtectorsTable {
+            cells,
+            intact_mask: Box::new(Cell::new(ALL_PROTECTORS_MASK)),
+        });
         Self(Cell::new(raw_from_opt_cell(Some(table_cell))))
     }
 
@@ -137,12 +145,30 @@ impl Protectors {
     pub(crate) fn is_intact(&self, kind: ProtectorKind) -> bool {
         // SAFETY: `ProtectorsTable` and its `ProtectorCell`s are live under no-GC.
         let table = unsafe { managed_payload_ref::<ProtectorsTable>(self.table_ptr()) };
-        let cell = cell_ptr_from_raw_value(table.0[kind as usize].get())
+        let cell = cell_ptr_from_raw_value(table.cells[kind as usize].get())
             .expect("ProtectorCell slot must stay live");
         unsafe { cell_prefix_ref::<ProtectorCell>(cell) }
             .intact
             .get()
             != 0
+    }
+
+    /// Returns the monotonic intact-protector bitmask (`bit i == 1` iff `ProtectorKind(i)` intact).
+    #[inline]
+    #[must_use]
+    pub(crate) fn intact_mask(&self) -> u16 {
+        // SAFETY: `ProtectorsTable` is live under no-GC.
+        let table = unsafe { managed_payload_ref::<ProtectorsTable>(self.table_ptr()) };
+        table.intact_mask.get()
+    }
+
+    /// Returns a stable off-heap pointer to the monotonic intact-protector bitmask (`u16`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn intact_mask_ptr(&self) -> *const u16 {
+        // SAFETY: `ProtectorsTable` is live under no-GC and `intact_mask` is heap-boxed.
+        let table = unsafe { managed_payload_ref::<ProtectorsTable>(self.table_ptr()) };
+        table.intact_mask.as_ref().as_ptr().cast_const()
     }
 }
 
@@ -363,9 +389,10 @@ fn notify_watched_mutation_slow(obj_cell: CellPtr, mutation: WatchedMutation<'_>
         && let Some(table_ptr) = cell_ptr_from_raw_value(entry.protectors.get())
     {
         let table = unsafe { managed_payload_ref::<ProtectorsTable>(table_ptr) };
+        table.intact_mask.set(table.intact_mask.get() & !mask);
         for idx in 0..PROTECTOR_COUNT {
             if (mask & (1u16 << idx)) != 0
-                && let Some(cell) = cell_ptr_from_raw_value(table.0[idx].get())
+                && let Some(cell) = cell_ptr_from_raw_value(table.cells[idx].get())
             {
                 unsafe { cell_prefix_ref::<ProtectorCell>(cell) }
                     .intact

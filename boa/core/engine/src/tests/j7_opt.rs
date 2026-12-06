@@ -3866,3 +3866,227 @@ fn o17_fast_self_lazy_map_and_generic_for_of_match_all() {
         .expect("stress o17 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn o18_native_call_tlab_arrays_poly_sort_and_stencil_disp() {
+    let script = r#"
+        'use strict';
+
+        // 1. Deep native T2-to-T2 mutual/tree recursion, megamorphic virtual dispatch (>4 shapes
+        //    forcing CallJs through the native trampoline), TLAB sharing across frames, GC,
+        //    mid-chain deopt, Error.stack accuracy, external-RC string return, and >48 deep recursion.
+        class T0 { constructor(v) { this.v = v; this.a = 1; } run(x) { return this.v + x; } }
+        class T1 { constructor(v) { this.v = v; this.b = 2; } run(x) { return this.v * 2 + x; } }
+        class T2 { constructor(v) { this.v = v; this.c = 3; } run(x) { return this.v + x + 3; } }
+        class T3 { constructor(v) { this.v = v; this.d = 4; } run(x) { return this.v + x + 4; } }
+        class T4 { constructor(v) { this.v = v; this.e = 5; } run(x) { return this.v + x + 5; } }
+
+        const dispatchTargets = [new T0(1), new T1(2), new T2(3), new T3(4), new T4(5)];
+        function callVirt(obj, x) {
+            return obj.run(x);
+        }
+        function allocNode(d, k) {
+            if (d <= 0) return { val: k, left: null, right: null };
+            return { val: k, left: allocNode(d - 1, k + 1), right: allocNode(d - 1, k + 2) };
+        }
+        function sumTree(n) {
+            if (n === null) return 0;
+            return n.val + sumTree(n.left) + sumTree(n.right);
+        }
+        function deepMutualA(n, acc) {
+            if (n <= 0) return acc;
+            return deepMutualB(n - 1, acc + 1);
+        }
+        function deepMutualB(n, acc) {
+            if (n <= 0) return acc;
+            return deepMutualA(n - 1, acc + 2);
+        }
+
+        // Captured closure env through native T2 call trampoline.
+        const closureBias = 17;
+        function withClosure(x) { return x + closureBias; }
+        function callClosure(x) { return withClosure(x) + withClosure(x + 1); }
+
+        // External-RC long string returned across native T2-to-T2 call.
+        const longSeed = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+        function makeLongRc(k) { return longSeed + longSeed + k; }
+        function wrapLongRc(k) { return makeLongRc(k).length; }
+
+        // Mid-chain deopt & exception + Error.stack capture through 2-hop native T2 trampoline.
+        // Dispatch through a 5-function table so `middleNativeFrame` is never inlined into
+        // `outerNativeFrame` and genuinely traverses `NativeT2Link` + `NativeShadowSyncGuard`.
+        function innerMaybeDeopt(x, mode) {
+            if (mode === 1) {
+                const err = new Error('boom');
+                return err.stack.indexOf('innerMaybeDeopt') >= 0
+                    && err.stack.indexOf('middleNativeFrame') >= 0
+                    && err.stack.indexOf('outerNativeFrame') >= 0 ? 111 : err.stack;
+            }
+            if (mode === 2) throw new RangeError('native-throw');
+            return x + 1;
+        }
+        function middleAlt1(x, mode) { return innerMaybeDeopt(x, mode); }
+        function middleAlt2(x, mode) { return innerMaybeDeopt(x, mode); }
+        function middleAlt3(x, mode) { return innerMaybeDeopt(x, mode); }
+        function middleAlt4(x, mode) { return innerMaybeDeopt(x, mode); }
+        function middleNativeFrame(x, mode) { return innerMaybeDeopt(x, mode); }
+        const midTable = [middleNativeFrame, middleAlt1, middleAlt2, middleAlt3, middleAlt4];
+        function outerNativeFrame(x, mode, pick) { return midTable[pick](x, mode); }
+
+        // 2. Empty array TLAB push, `[x]` PushValueToArray, `arr.length = 0` + reuse push, and edge cases.
+        function __o18_tlab_arrays(n) {
+            let sum = 0;
+            const reused = [];
+            for (let i = 0; i < n; i++) {
+                const a = [];
+                a.push(i);
+                a.push(i + 1);
+                const b = [i * 2];
+                reused.push({ v: i });
+                reused.push({ v: i + 1 });
+                sum += a[0] + a[1] + b[0] + reused.length + reused[0].v;
+                reused.length = 0;
+            }
+            return sum;
+        }
+
+        // Edge cases for `arr.length = 0` & `push`: non-extensible / RC elements / non-zero shrink.
+        function clearArr(a, len) { a.length = len; return a.length; }
+        function pushOne(a, v) { return a.push(v); }
+
+        // 3. Stencil Float64Array indexing (`x[idx - 1] + x[idx + 1]`) for disp folding.
+        function __o18_stencil(arr, n) {
+            let acc = 0;
+            for (let i = 1; i < n - 1; i++) {
+                arr[i] = (arr[i - 1] + arr[i + 1]) * 0.5;
+                acc += arr[i];
+            }
+            return acc;
+        }
+
+        let virtAcc = 0;
+        let treeAcc = 0;
+        let clsAcc = 0;
+        let rcLen = 0;
+        let stackOk = 0;
+        let caughtMsg = '';
+        for (let i = 0; i < 40; i++) {
+            virtAcc += callVirt(dispatchTargets[i % 5], i);
+            clsAcc += callClosure(i);
+            rcLen = wrapLongRc(i);
+            stackOk += outerNativeFrame(i, 0, i % 5);
+        }
+        for (let i = 0; i < 25; i++) {
+            treeAcc += sumTree(allocNode(5, i));
+        }
+        // Warm `middleNativeFrame` itself past T2 threshold so both hops execute via native trampoline.
+        for (let i = 0; i < 30; i++) stackOk += outerNativeFrame(i, 0, 0);
+        // Exceed MAX_T2_NATIVE_DEPTH (48) to verify seamless fallback to flat VM stack.
+        let deepRes = 0;
+        for (let i = 0; i < 25; i++) deepRes = deepMutualA(80, i);
+        // Trigger mid-chain type-change deopt, Error.stack capture, and exception unwinding.
+        const deoptStr = outerNativeFrame('abc', 0, 0);
+        const stackCheck = outerNativeFrame(1, 1, 0);
+        try {
+            outerNativeFrame(1, 2, 0);
+        } catch (e) {
+            caughtMsg = e.name + ':' + e.message + ':' + (e.stack.indexOf('middleNativeFrame') >= 0);
+        }
+
+        let arrAcc = 0;
+        for (let i = 0; i < 30; i++) arrAcc += __o18_tlab_arrays(20);
+        const rcArr = [longSeed + 'a', longSeed + 'b'];
+        for (let i = 0; i < 30; i++) {
+            const tmp = [1, 2, 3];
+            clearArr(tmp, 0);
+            pushOne(tmp, 9);
+            clearArr(tmp, 1);
+        }
+        const clearedRc = clearArr(rcArr, 0);
+        let frozenErr = false;
+        try {
+            pushOne(Object.freeze([]), 1);
+        } catch (_) {
+            frozenErr = true;
+        }
+
+        const f64 = new Float64Array(32);
+        for (let i = 0; i < 32; i++) f64[i] = i + 1;
+        let stenAcc = 0;
+        for (let r = 0; r < 30; r++) stenAcc += __o18_stencil(f64, 32);
+
+        globalThis.__o18_tlab_arrays = __o18_tlab_arrays;
+        [
+            virtAcc,
+            treeAcc,
+            clsAcc,
+            rcLen,
+            deepRes,
+            stackOk,
+            deoptStr,
+            stackCheck,
+            caughtMsg,
+            arrAcc,
+            clearedRc,
+            frozenErr,
+            Math.round(stenAcc * 100),
+        ].join('|');
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o18 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o18 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify MIR: `__o18_tlab_arrays` emits `Op::AllocElements` for inline TLAB array backing.
+    let fobj = def
+        .global_object()
+        .get(crate::JsString::from("__o18_tlab_arrays"), &mut def)
+        .expect("get __o18_tlab_arrays")
+        .as_object()
+        .expect("fn object");
+    let (cb, _, _) =
+        crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("inline info");
+    let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+    let mir = crate::vm::opt::debug_optimized_mir(&mut def, &cb, fb)
+        .expect("debug_optimized_mir must succeed");
+    let elem_allocs = mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| matches!(mir.insts[iid].op, boa_mir::Op::AllocElements(_, _)))
+        .count();
+    assert!(
+        elem_allocs >= 2,
+        "__o18_tlab_arrays must emit inline Op::AllocElements for empty push and array literal"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o18 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o18 eval");
+    assert_eq!(got_stress, expected);
+}

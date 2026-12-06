@@ -196,6 +196,18 @@ impl DeclarativeEnvironment {
     pub(crate) fn poison(&self) {
         self.poisoned.set(true);
         self.kind.set_context_poisoned(true);
+        if let DeclarativeEnvironmentKind::Global(g) = &self.kind {
+            g.mark_poisoned();
+        }
+    }
+
+    /// Returns the stable off-heap poisoned flag byte pointer for a global environment.
+    #[inline]
+    #[must_use]
+    pub(crate) fn global_poisoned_flag_ptr(&self) -> Option<*const u8> {
+        self.kind
+            .as_global()
+            .map(GlobalEnvironment::poisoned_flag_ptr)
     }
 
     /// Returns the backing `ContextCell` pointer when this is a lexical or function environment.

@@ -702,8 +702,8 @@ impl Lowerer<'_, '_> {
         tagged_base: bool,
     ) -> ValRes {
         let (shift, raw_ty) = typed_elem_layout(kind);
-        let addr = self.element_addr_raw(obj, idx, shift, tagged_base)?;
-        let raw = self.load_t(raw_ty, addr, 0);
+        let (addr, disp) = self.typed_addr_and_disp(obj, idx, shift, tagged_base)?;
+        let raw = self.load_t(raw_ty, addr, disp);
         Ok(match kind {
             TypedArrayKind::Int8 | TypedArrayKind::Int16 => self.b.ins().sextend(I32, raw),
             TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped | TypedArrayKind::Uint16 => {
@@ -726,7 +726,7 @@ impl Lowerer<'_, '_> {
         tagged_base: bool,
     ) -> OptVal {
         let (shift, _) = typed_elem_layout(kind);
-        let addr = self.element_addr_raw(obj, idx, shift, tagged_base)?;
+        let (addr, disp) = self.typed_addr_and_disp(obj, idx, shift, tagged_base)?;
         let v = self.clif_val(val)?;
         let to_store = match kind {
             TypedArrayKind::Int8 | TypedArrayKind::Uint8 => self.b.ins().ireduce(I8, v),
@@ -744,7 +744,7 @@ impl Lowerer<'_, '_> {
             TypedArrayKind::Uint32 => self.b.ins().fcvt_to_uint_sat(I32, v),
             TypedArrayKind::Float32 => self.b.ins().fdemote(F32, v),
         };
-        self.store_t(to_store, addr, 0);
+        self.store_t(to_store, addr, disp);
         Ok(None)
     }
 
@@ -810,6 +810,73 @@ impl Lowerer<'_, '_> {
         Ok(self.b.block_params(done_bb)[0])
     }
 
+    pub(super) fn lower_alloc_elements(
+        &mut self,
+        shape_word: ValueId,
+        cap: u16,
+        fs: FsId,
+    ) -> ValRes {
+        let sw = self.clif_val(shape_word)?;
+        let bytes = 16 + i64::from(cap) * 8;
+        let cursor = self.load_jcx_ptr(jit_context_offsets::CURSOR);
+        let limit = self.load_jcx_ptr(jit_context_offsets::LIMIT);
+        let next = self.b.ins().iadd_imm_s(cursor, bytes);
+        let ok1 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, next, cursor);
+        let ok2 = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, next, limit);
+        let fast_ok = self.b.ins().band(ok1, ok2);
+
+        let (fast_bb, slow_bb, done_bb) = (
+            self.b.create_block(),
+            self.cold_block(),
+            self.b.create_block(),
+        );
+        self.b.append_block_param(done_bb, I64);
+        self.b.ins().brif(fast_ok, fast_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(fast_bb);
+        self.store_t(next, self.jcx, jcx_offset(jit_context_offsets::CURSOR));
+        self.store_t(sw, cursor, 0);
+        // Low 32 bits = `capacity`, high 32 bits = `flags` (`0`).
+        let cap_and_flags = self.iconst64(u64::from(cap));
+        self.store_t(cap_and_flags, cursor, 8);
+        let hole = self.iconst64(HOLE_BITS);
+        for i in 0..cap {
+            self.store_t(hole, cursor, 16 + i32::from(i) * 8);
+        }
+        let tag = self.iconst64(OBJECT_TAG);
+        let tagged = self.b.ins().bor(cursor, tag);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(tagged)]);
+
+        self.b.switch_to_block(slow_bb);
+        // Sentinel `shape_bits == 0` instructs `rt_t2_alloc_slow` to allocate `Elements::alloc_in(cap)`.
+        let zero_shape = self.b.ins().iconst(I64, 0);
+        let cap_arg = self.b.ins().iconst(I64, i64::from(cap));
+        let slow_res =
+            self.emit_runtime_call_raw(RuntimeFn::AllocSlow, &[zero_shape, cap_arg], fs)?;
+        self.b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
+    }
+
+    pub(super) fn lower_store_header_shape(&mut self, obj: ValueId, shape: HeapRef) -> OptVal {
+        let ov = self.clif_val(obj)?;
+        let ptr = self.untag_pointer(ov);
+        let shape_raw = self.load_heap_ref(shape)?;
+        let shape_addr = self.untag_pointer(shape_raw);
+        let heap_bit = self.iconst64(HEAP_SHAPE_BIT as u64);
+        let header_word = self.b.ins().bor(shape_addr, heap_bit);
+        self.store_t(header_word, ptr, 0);
+        self.emit_write_barrier(ov, shape_raw);
+        Ok(None)
+    }
+
     fn field_base(&mut self, obj: Value, kind: FieldKind) -> Value {
         let ptr = self.untag_pointer(obj);
         match kind {
@@ -827,6 +894,51 @@ impl Lowerer<'_, '_> {
         } else {
             let off_val = self.b.ins().iconst(I64, i64::from(offset));
             (self.b.ins().iadd(base, off_val), 0)
+        }
+    }
+
+    fn typed_addr_and_disp(
+        &mut self,
+        obj: ValueId,
+        idx: ValueId,
+        shift: i64,
+        tagged_base: bool,
+    ) -> Result<(Value, i32), LowerError> {
+        if !tagged_base && let Def::Inst(iid) = self.func.values[idx].def {
+            let fold = match self.func.insts[iid].op {
+                Op::AddI32(lhs, rhs, crate::OnOverflow::Deopt) => {
+                    if let Some(k) = self.const_i32(rhs) {
+                        Some((lhs, i64::from(k)))
+                    } else {
+                        self.const_i32(lhs).map(|k| (rhs, i64::from(k)))
+                    }
+                }
+                Op::SubI32(lhs, rhs, crate::OnOverflow::Deopt) => {
+                    self.const_i32(rhs).map(|k| (lhs, -i64::from(k)))
+                }
+                _ => None,
+            };
+            if let Some((base_idx, delta)) = fold
+                && self.values[base_idx.index()].is_some()
+                && let Ok(sh) = u32::try_from(shift)
+                && sh <= 3
+                && let Some(byte_disp) = delta.checked_mul(1i64 << sh)
+                && let Ok(disp) = i32::try_from(byte_disp)
+            {
+                let addr = self.element_addr_raw(obj, base_idx, shift, false)?;
+                return Ok((addr, disp));
+            }
+        }
+        Ok((self.element_addr_raw(obj, idx, shift, tagged_base)?, 0))
+    }
+
+    fn const_i32(&self, v: ValueId) -> Option<i32> {
+        match self.func.values[v].def {
+            Def::Inst(iid) => match self.func.insts[iid].op {
+                Op::Const(ConstVal::Int32(k)) => Some(k),
+                _ => None,
+            },
+            Def::Param(..) => None,
         }
     }
 
