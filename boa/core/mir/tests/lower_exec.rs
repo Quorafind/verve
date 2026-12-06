@@ -1321,3 +1321,170 @@ fn exec_generic_call_fixed_abi_after_call_deopt_and_safepoint_stackmap() {
     assert_eq!(deopt_buf[1], b_bits);
     assert_eq!(deopt_buf[2], RawValue::from_i32(123).to_bits());
 }
+
+#[test]
+fn exec_fast_self_recursion_fib_closure_guard_overflow_and_depth_limit() {
+    reset_tls();
+    let mut b = FuncBuilder::new();
+    let base_bb = b.create_block();
+    let rec_bb = b.create_block();
+
+    let p0 = b.emit_val(Op::Param(0), None);
+    let env = b.emit_val(Op::Param(14), None);
+    let fs_entry = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(p0)],
+        ..empty_fs(0)
+    });
+    b.emit_void(Op::GuardInt32(p0), Some(fs_entry));
+    let n = b.emit_val(Op::UnboxInt32(p0), None);
+    let two = b.emit_val(Op::Const(ConstVal::Int32(2)), None);
+    let is_base = b.emit_val(Op::CmpI32(IntCmp::Lt, n, two), None);
+    b.terminate(Terminator::Branch {
+        cond: is_base,
+        then_target: base_bb,
+        then_args: Vec::new(),
+        else_target: rec_bb,
+        else_args: Vec::new(),
+    });
+
+    b.switch_to_block(base_bb);
+    let base_ret = b.emit_val(Op::BoxInt32(n), None);
+    b.terminate(Terminator::Return(base_ret));
+
+    b.switch_to_block(rec_bb);
+    let callee = b.emit_val(Op::LoadField(env, FieldKind::Fixed, 24, Repr::Tagged), None);
+    b.emit_void(Op::GuardFunction(callee, HeapRef::new(0)), Some(fs_entry));
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let undef = b.emit_val(Op::Const(ConstVal::Undefined), None);
+    let n1 = b.emit_val(Op::SubI32(n, one, OnOverflow::Deopt), Some(fs_entry));
+    let n1_b = b.emit_val(Op::BoxInt32(n1), None);
+    let mut args1 = vec![undef; 15];
+    args1[0] = n1_b;
+    args1[14] = env;
+    let r1 = b.emit_val(Op::CallSelf(args1), Some(fs_entry));
+    b.emit_void(Op::GuardInt32(r1), Some(fs_entry));
+    let u1 = b.emit_val(Op::UnboxInt32(r1), None);
+
+    let n2 = b.emit_val(Op::SubI32(n, two, OnOverflow::Deopt), Some(fs_entry));
+    let n2_b = b.emit_val(Op::BoxInt32(n2), None);
+    let mut args2 = vec![undef; 15];
+    args2[0] = n2_b;
+    args2[14] = env;
+    let r2 = b.emit_val(Op::CallSelf(args2), Some(fs_entry));
+    b.emit_void(Op::GuardInt32(r2), Some(fs_entry));
+    let u2 = b.emit_val(Op::UnboxInt32(r2), None);
+
+    let sum = b.emit_val(Op::AddI32(u1, u2, OnOverflow::Deopt), Some(fs_entry));
+    let ret = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(ret));
+
+    let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile fast_self");
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+
+    let fake_fn = RawValue::from_object_addr(0x0000_0000_1234_5670)
+        .unwrap()
+        .to_bits();
+    let mut env_cell = [0u64; 4];
+    env_cell[3] = fake_fn; // offset 24
+    let env_raw = RawValue::from_object_addr(env_cell.as_mut_ptr() as usize)
+        .unwrap()
+        .to_bits();
+    let const_pool = [fake_fn];
+    let table = make_runtime_table();
+    let mut deopt_buf = [0u64; 4];
+    let mut jcx = JitContext {
+        runtime_table: table.as_ptr() as usize,
+        const_pool: const_pool.as_ptr() as usize,
+        deopt_buf: deopt_buf.as_mut_ptr() as usize,
+        self_entry: 0, // Must work with direct PC-relative call rel32 without self_entry.
+        self_depth: 0,
+        ..JitContext::default()
+    };
+
+    let mut args = [boa_jit_abi::UNDEFINED_BITS; 15];
+    args[0] = RawValue::from_i32(20).to_bits();
+    args[14] = env_raw;
+    let (st, res) = exec.call(&mut jcx, &args);
+    assert_eq!(st, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(res).as_i32(), Some(6765));
+
+    // Non-Int32 argument deoptimizes cleanly preserving the exact Float64 payload.
+    let f_bits = RawValue::from_f64(1.5).to_bits();
+    args[0] = f_bits;
+    deopt_buf.fill(0);
+    let (st_f, _) = exec.call(&mut jcx, &args);
+    assert_eq!(st_f, Status::Deopt as u32);
+    assert_eq!(deopt_buf[0], f_bits);
+
+    // Depth-limit breach deoptimizes cleanly.
+    args[0] = RawValue::from_i32(5).to_bits();
+    jcx.self_depth = boa_jit_abi::MAX_T2_SELF_RECURSION - 2;
+    let (st_d, _) = exec.call(&mut jcx, &args);
+    assert_eq!(st_d, Status::Deopt as u32);
+    jcx.self_depth = 0;
+
+    // Int32 overflow inside recursion (`add` overflows immediately on `n = -1`? No, test `n = -2147483648` -> `SubI32(n, 1)` underflows!).
+    args[0] = RawValue::from_i32(i32::MIN).to_bits();
+    deopt_buf.fill(0);
+    // `n = i32::MIN < 2` takes base branch and returns `i32::MIN` cleanly without overflow.
+    let (st_min, res_min) = exec.call(&mut jcx, &args);
+    assert_eq!(st_min, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(res_min).as_i32(), Some(i32::MIN));
+
+    // Mutated closure binding fails hoisted GuardFunction and deoptimizes cleanly.
+    args[0] = RawValue::from_i32(5).to_bits();
+    unsafe {
+        ptr::write_volatile(
+            env_cell.as_mut_ptr().add(3),
+            RawValue::from_object_addr(0x0000_0000_2222_2220)
+                .unwrap()
+                .to_bits(),
+        );
+    }
+    let (st_fn, _) = exec.call(&mut jcx, &args);
+    assert_eq!(st_fn, Status::Deopt as u32);
+
+    // Separate small recursive doubler `f(n) = n <= 0 ? (i32::MAX / 2 + 10) : f(n - 1) + f(n - 1)`
+    // that overflows `AddI32(..., OnOverflow::Deopt)` at depth 1 in nanoseconds.
+    let mut b2 = FuncBuilder::new();
+    let base2 = b2.create_block();
+    let rec2 = b2.create_block();
+    let q0 = b2.emit_val(Op::Param(0), None);
+    let fs2 = b2.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(q0)],
+        ..empty_fs(0)
+    });
+    b2.emit_void(Op::GuardInt32(q0), Some(fs2));
+    let qn = b2.emit_val(Op::UnboxInt32(q0), None);
+    let zero2 = b2.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let le0 = b2.emit_val(Op::CmpI32(IntCmp::Le, qn, zero2), None);
+    b2.terminate(Terminator::Branch {
+        cond: le0,
+        then_target: base2,
+        then_args: Vec::new(),
+        else_target: rec2,
+        else_args: Vec::new(),
+    });
+    b2.switch_to_block(base2);
+    let big = b2.emit_val(Op::Const(ConstVal::Int32(i32::MAX / 2 + 10)), None);
+    let big_b = b2.emit_val(Op::BoxInt32(big), None);
+    b2.terminate(Terminator::Return(big_b));
+    b2.switch_to_block(rec2);
+    let one2 = b2.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let qn1 = b2.emit_val(Op::SubI32(qn, one2, OnOverflow::Deopt), Some(fs2));
+    let qn1_b = b2.emit_val(Op::BoxInt32(qn1), None);
+    let qr = b2.emit_val(Op::CallSelf(vec![qn1_b]), Some(fs2));
+    b2.emit_void(Op::GuardInt32(qr), Some(fs2));
+    let qu = b2.emit_val(Op::UnboxInt32(qr), None);
+    let qsum = b2.emit_val(Op::AddI32(qu, qu, OnOverflow::Deopt), Some(fs2));
+    let qret = b2.emit_val(Op::BoxInt32(qsum), None);
+    b2.terminate(Terminator::Return(qret));
+
+    let out2 = lower_and_compile(&b2.finish(), &LowerOptions::default()).expect("compile doubler");
+    let exec2 = ExecCode::from_bytes(&out2.compiled.code);
+    deopt_buf.fill(0);
+    let arg_ov = [RawValue::from_i32(1).to_bits()];
+    let (st_ov, _) = exec2.call(&mut jcx, &arg_ov);
+    assert_eq!(st_ov, Status::Deopt as u32);
+    assert_eq!(deopt_buf[0], arg_ov[0]);
+}

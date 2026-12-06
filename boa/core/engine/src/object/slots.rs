@@ -15,7 +15,7 @@ use core::slice;
 use boa_heap::{
     CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, Heap, RawValue, SizeRule, Trace,
     Visitor, cell_prefix_ref, cell_ptr_from_raw_value, drop_raw_global, mark_dirty_cell,
-    raw_global_cell_ptr, raw_global_from_cell, untyped_cell_type_id,
+    raw_global_cell_ptr, raw_global_from_cell, register_cell_finalizer, untyped_cell_type_id,
 };
 use boa_jit_abi::{SLOT_ARRAY_CAPACITY_OFFSET, SLOT_ARRAY_DATA_OFFSET, SLOT_ARRAY_USED_OFFSET};
 
@@ -121,6 +121,45 @@ impl SlotArray {
             // SAFETY: `base` is 8-byte aligned and writable for `total` bytes.
             unsafe { init_slot_array_raw(base, capacity) };
         }))
+    }
+
+    /// Allocates a 3-slot `SlotArrayCell` initialized in place with `(v0, v1, v2)`, skipping
+    /// pre-zeroing and registering a GC finalizer only when a slot carries an external RC leaf.
+    ///
+    /// # Safety
+    /// None of `v0`, `v1`, `v2` may hold a young GC-managed cell pointer (since `heap` allocation
+    /// may trigger a moving GC before writing them into the newly allocated cell).
+    #[must_use]
+    pub(crate) unsafe fn from_non_gc_3_in(
+        v0: TracedValue,
+        v1: TracedValue,
+        v2: TracedValue,
+        heap: &mut Heap,
+    ) -> Self {
+        debug_assert!(!v0.is_gc_cell() && !v1.is_gc_cell() && !v2.is_gc_cell());
+        let needs_fin =
+            v0.needs_rc_finalizer() || v1.needs_rc_finalizer() || v2.needs_rc_finalizer();
+        let total = SLOT_ARRAY_DATA_OFFSET + 3 * size_of::<TracedValue>();
+        let cell = heap.alloc_dynamic_raw_dirty_lazy_fin(&SLOT_ARRAY_SHAPE, total, |base| {
+            // SAFETY: `base` is 8-byte aligned and writable for `total` bytes.
+            #[allow(clippy::cast_ptr_alignment)]
+            unsafe {
+                base.add(SLOT_ARRAY_CAPACITY_OFFSET)
+                    .cast::<u32>()
+                    .write(3u32);
+                base.add(SLOT_ARRAY_USED_OFFSET)
+                    .cast::<Cell<u32>>()
+                    .write(Cell::new(3u32));
+                let data = base.add(SLOT_ARRAY_DATA_OFFSET).cast::<TracedValue>();
+                data.add(0).write(v0);
+                data.add(1).write(v1);
+                data.add(2).write(v2);
+            }
+        });
+        if needs_fin {
+            register_cell_finalizer(cell);
+        }
+        Self(cell)
     }
 
     #[inline]

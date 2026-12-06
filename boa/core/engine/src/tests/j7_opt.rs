@@ -3633,3 +3633,236 @@ fn o16_perm_strings_fused_add_chains_and_pre_eval_object_literals() {
         .expect("stress o16 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn o17_fast_self_lazy_map_and_generic_for_of_match_all() {
+    let script = r#"
+        // 1. Pure Int32 self-recursion (global + closure-scoped + float/overflow deopt).
+        function __o17_fib(n) {
+            if (n < 2) return n;
+            return __o17_fib(n - 1) + __o17_fib(n - 2);
+        }
+        function __o17_closure_fib_driver(k) {
+            function fib(n) {
+                if (n < 2) return n;
+                return fib(n - 1) + fib(n - 2);
+            }
+            let s = 0;
+            for (let i = 0; i < 40; i++) s = fib(k);
+            return s + fib(1.5);
+        }
+
+        // 2. Lazy MapObjectCell + T2 inline TLAB `new Map()` (empty & populated + GC survival).
+        function __o17_lazy_maps(n) {
+            let acc = 0;
+            const keep = [];
+            for (let i = 0; i < n; i++) {
+                const m = new Map();
+                if (m.has("k") || m.get("k") !== undefined || m.delete("k") || m.size !== 0) {
+                    return -1;
+                }
+                if ((i & 7) === 0) {
+                    const obj = { v: i };
+                    m.set("k", obj);
+                    m.set(i, i * 3);
+                    keep.push(m);
+                }
+            }
+            for (let i = 0; i < keep.length; i++) {
+                const m = keep[i];
+                const idx = i * 8;
+                acc += m.get("k").v + m.get(idx);
+                if (!m.has("k") || m.size !== 2) return -2;
+                if (!m.delete(idx) || m.delete(idx)) return -3;
+                acc += m.size;
+            }
+            return acc;
+        }
+
+        function __o17_new_map_hot(n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const m = new Map();
+                if (!m.has("a") && m.get("a") === undefined && !m.delete("a")) {
+                    acc += 1;
+                }
+                if ((i & 3) === 0) {
+                    m.set("a", i);
+                    acc += m.get("a");
+                    if (m.delete("a")) acc += 2;
+                }
+            }
+            return acc;
+        }
+
+        // 3. Generic synchronous `for-of` in T2: matchAll + custom iterable + throw IteratorClose
+        //    + nested array/matchAll mixed iteration.
+        function __o17_match_all(text, re) {
+            let count = 0;
+            for (const m of text.matchAll(re)) {
+                count += m[1].length + m[2].length;
+            }
+            return count;
+        }
+        function __o17_mixed_nested(arr, text, re) {
+            let total = 0;
+            for (const w of arr) {
+                for (const m of text.matchAll(re)) {
+                    total += w + m[1].length;
+                }
+            }
+            return total;
+        }
+        function __o17_custom_close(iterable, shouldThrow) {
+            let sum = 0;
+            for (const x of iterable) {
+                sum += x;
+                if (shouldThrow && x === 2) {
+                    throw new Error("boom");
+                }
+            }
+            return sum;
+        }
+
+        let fib_res = 0;
+        for (let i = 0; i < 40; i++) fib_res = __o17_fib(18);
+        const cfib_res = __o17_closure_fib_driver(16);
+        const map_res = __o17_lazy_maps(160);
+        let map_hot = 0;
+        for (let i = 0; i < 30; i++) map_hot = __o17_new_map_hot(32);
+
+        let text = "";
+        for (let i = 0; i < 12; i++) {
+            text += "foo" + i + " user" + i + "@example.com baz 2024-01-" + ((i % 28) + 1) + "\n";
+        }
+        const emailRe = /(\w+)@(\w+)\.com/g;
+        const dateRe = /(\d{4})-(\d\d)-(\d+)/g;
+        let ma_sum = 0;
+        for (let i = 0; i < 30; i++) {
+            ma_sum = __o17_match_all(text, emailRe) + __o17_match_all(text, dateRe);
+        }
+        let nest_sum = 0;
+        for (let i = 0; i < 30; i++) {
+            nest_sum = __o17_mixed_nested([1, 2, 3], text, emailRe);
+        }
+
+        let closedCount = 0;
+        const makeCustom = () => ({
+            [Symbol.iterator]() {
+                let cur = 0;
+                return {
+                    next() {
+                        cur++;
+                        if (cur <= 4) return { value: cur, done: false };
+                        return { value: undefined, done: true };
+                    },
+                    return() {
+                        closedCount++;
+                        return { value: undefined, done: true };
+                    },
+                };
+            },
+        });
+        let customOk = 0;
+        for (let i = 0; i < 40; i++) customOk = __o17_custom_close(makeCustom(), false);
+        let caught = 0;
+        for (let i = 0; i < 5; i++) {
+            try {
+                __o17_custom_close(makeCustom(), true);
+            } catch (e) {
+                if (e.message === "boom") caught++;
+            }
+        }
+        `${fib_res}|${cfib_res}|${map_res}|${map_hot}|${ma_sum}|${nest_sum}|${customOk}|${caught}|${closedCount}`;
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o17 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o17 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify MIR: `__o17_lazy_maps` lowers `new Map()` to inline `Op::Allocate(_, 5)` (0 `NewMap` calls)
+    // and `__o17_match_all` compiles cleanly in T2 with `GetSyncIter` + `IterStep`.
+    let inspect = |ctx: &mut Context, name: &str| -> boa_mir::Func {
+        let fobj = ctx
+            .global_object()
+            .get(crate::JsString::from(name), ctx)
+            .expect("get fn")
+            .as_object()
+            .expect("fn object");
+        let (cb, _, _) =
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("inline info");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        crate::vm::opt::debug_optimized_mir(ctx, &cb, fb).expect("debug_optimized_mir must succeed")
+    };
+
+    let map_mir = inspect(&mut def, "__o17_new_map_hot");
+    let new_map_calls = map_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                map_mir.insts[iid].op,
+                boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::NewMap, _)
+            )
+        })
+        .count();
+    let inline_map_allocs = map_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| matches!(map_mir.insts[iid].op, boa_mir::Op::Allocate(_, 5)))
+        .count();
+    assert_eq!(
+        new_map_calls, 0,
+        "__o17_new_map_hot must inline `new Map()` via TLAB Op::Allocate"
+    );
+    assert!(
+        inline_map_allocs >= 1,
+        "__o17_new_map_hot must emit Op::Allocate(_, 5) for `new Map()`"
+    );
+
+    let ma_mir = inspect(&mut def, "__o17_match_all");
+    let has_iter_step = ma_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .any(|&iid| {
+            matches!(
+                ma_mir.insts[iid].op,
+                boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::IterStep, _)
+            )
+        });
+    assert!(
+        has_iter_step,
+        "__o17_match_all must compile generic for-of with RuntimeFn::IterStep"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o17 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o17 eval");
+    assert_eq!(got_stress, expected);
+}

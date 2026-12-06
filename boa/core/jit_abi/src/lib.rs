@@ -1113,11 +1113,15 @@ pub enum RuntimeFn {
     AddChain = 27,
     /// Multi-part owned-accumulator append (`s += p1 + p2 + ...`): `(raw_slice_ptr, len)` with `raws[0] = s`.
     StringAppendChain = 28,
+    /// Synchronous `GetIterator` helper for non-array `for-of` loops (returns negative `Int32` slot sentinel).
+    GetSyncIter = 29,
+    /// Synchronous `IteratorStep + IteratorValue` helper for non-array `for-of` loops (`HOLE_BITS` = done).
+    IterStep = 30,
 }
 
 impl RuntimeFn {
     /// Total number of runtime helper entries in the dispatch table.
-    pub const COUNT: usize = 29;
+    pub const COUNT: usize = 31;
 
     /// Returns the zero-based table slot index for this helper.
     #[must_use]

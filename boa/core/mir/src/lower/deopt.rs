@@ -145,7 +145,7 @@ impl Lowerer<'_, '_> {
     }
 }
 
-fn collect_live_values(func: &Func, root: FsId) -> Result<Vec<ValueId>, LowerError> {
+pub(super) fn collect_live_values(func: &Func, root: FsId) -> Result<Vec<ValueId>, LowerError> {
     let (mut out, mut seen_fs, mut seen_alloc) = (Vec::new(), Vec::new(), Vec::new());
     let mut cur = Some(root);
     while let Some(fs_id) = cur.filter(|id| !seen_fs.contains(id)) {

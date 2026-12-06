@@ -705,10 +705,38 @@ impl GraphCtx {
         if cstate == call_state::MONOMORPHIC_FN
             && let Some(target_cell) = ctarget
         {
+            if argc == 0 && self.snap.map_ctor_fn == Some(target_cell) {
+                if let Some(map_shape) = self.snap.map_default_shape {
+                    let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                    self.is_pure_read_only = false;
+                    let callee = self.reg_val(func);
+                    let fref = self.consts.intern(target_cell);
+                    self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                    let sref = self.consts.intern(map_shape);
+                    let map_obj = self.b.emit_val(Op::Allocate(sref, 5), Some(fs));
+                    self.set_reg(dst, map_obj, TypeSet::OBJECT);
+                    return Ok(false);
+                }
+                if !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+                    let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                    let after_fs = self
+                        .after_call_frame_state(next_pc, dst)
+                        .ok_or(BuildFailure::Unsupported)?;
+                    self.is_pure_read_only = false;
+                    let callee = self.reg_val(func);
+                    let fref = self.consts.intern(target_cell);
+                    self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                    let ret = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::NewMap, Vec::new()),
+                        Some(after_fs),
+                    );
+                    self.set_reg(dst, ret, TypeSet::OBJECT);
+                    return Ok(false);
+                }
+            }
             if argc == 0
                 && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
-                && (self.snap.map_ctor_fn == Some(target_cell)
-                    || self.snap.set_ctor_fn == Some(target_cell))
+                && self.snap.set_ctor_fn == Some(target_cell)
             {
                 let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
                 let after_fs = self
@@ -718,14 +746,10 @@ impl GraphCtx {
                 let callee = self.reg_val(func);
                 let fref = self.consts.intern(target_cell);
                 self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
-                let rt_fn = if self.snap.map_ctor_fn == Some(target_cell) {
-                    RuntimeFn::NewMap
-                } else {
-                    RuntimeFn::NewSet
-                };
-                let ret = self
-                    .b
-                    .emit_val(Op::CallRuntime(rt_fn, Vec::new()), Some(after_fs));
+                let ret = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::NewSet, Vec::new()),
+                    Some(after_fs),
+                );
                 self.set_reg(dst, ret, TypeSet::OBJECT);
                 return Ok(false);
             }

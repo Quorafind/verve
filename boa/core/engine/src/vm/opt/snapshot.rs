@@ -222,6 +222,8 @@ pub(crate) struct OptSnapshot {
     pub(crate) array_shapes: Vec<CellPtr>,
     pub(crate) array_proto: CellPtr,
     pub(crate) array_proto_dict_slots: Vec<Option<DictSlot>>,
+    pub(crate) string_proto: CellPtr,
+    pub(crate) string_proto_dict_slots: Vec<Option<DictSlot>>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) self_fn: Option<CellPtr>,
     pub(crate) math_fns: Vec<(MathIntrinsic, CellPtr)>,
@@ -229,6 +231,7 @@ pub(crate) struct OptSnapshot {
     pub(crate) array_pop_fn: Option<CellPtr>,
     pub(crate) regexp_exec_fn: Option<CellPtr>,
     pub(crate) map_ctor_fn: Option<CellPtr>,
+    pub(crate) map_default_shape: Option<CellPtr>,
     pub(crate) set_ctor_fn: Option<CellPtr>,
     pub(crate) map_get_fn: Option<CellPtr>,
     pub(crate) map_set_fn: Option<CellPtr>,
@@ -310,7 +313,7 @@ impl OptSnapshot {
         });
         let super_meta = self_fn.and_then(|f| snapshot_super_meta(code, f));
         let bindings = snapshot_bindings(context, code, depth, callee_env_cell);
-        let is_length_ic = code
+        let is_length_ic: Vec<bool> = code
             .ic
             .iter()
             .map(|name| *name == crate::js_str!("length"))
@@ -330,6 +333,18 @@ impl OptSnapshot {
             .cell_ptr();
         let (array_shapes, array_proto_dict_slots) =
             snapshot_array_proto_dict_slots(code, array_base_shape, array_proto);
+        let string_proto = context
+            .intrinsics()
+            .constructors()
+            .string()
+            .prototype()
+            .cell_ptr();
+        let mut string_proto_dict_slots = snapshot_dict_slots(code, string_proto);
+        for (slot_opt, &is_len) in string_proto_dict_slots.iter_mut().zip(&is_length_ic) {
+            if is_len {
+                *slot_opt = None;
+            }
+        }
         let inline_callees = snapshot_inline_callees(
             context,
             &call_entries,
@@ -361,6 +376,13 @@ impl OptSnapshot {
         let array_push_fn = snapshot_builtin_method(&array_proto_obj, "push", Array::push);
         let array_pop_fn = snapshot_builtin_method(&array_proto_obj, "pop", Array::pop);
         let regexp_exec_fn = snapshot_builtin_method(&regexp_proto_obj, "exec", RegExp::exec);
+        let map_base_shape = context
+            .root_shape
+            .for_type::<OrderedMap<JsValue>>()
+            .cell_ptr();
+        // SAFETY: `map_base_shape` is a live `ShapeCell` under no-GC.
+        let map_default_shape = unsafe { ShapeCell::from_cell(map_base_shape) }
+            .lookup_prototype_transition(Some(map_proto_obj.cell_ptr()));
         Self {
             fb_bits,
             ic_entries,
@@ -372,6 +394,8 @@ impl OptSnapshot {
             array_shapes,
             array_proto,
             array_proto_dict_slots,
+            string_proto,
+            string_proto_dict_slots,
             global_env_len,
             self_fn,
             math_fns: snapshot_math_fns(context),
@@ -379,6 +403,7 @@ impl OptSnapshot {
             array_pop_fn,
             regexp_exec_fn,
             map_ctor_fn: Some(map_ctor.constructor().cell_ptr()),
+            map_default_shape,
             set_ctor_fn: Some(set_ctor.constructor().cell_ptr()),
             map_get_fn: snapshot_builtin_method(&map_proto_obj, "get", Map::get),
             map_set_fn: snapshot_builtin_method(&map_proto_obj, "set", Map::set),

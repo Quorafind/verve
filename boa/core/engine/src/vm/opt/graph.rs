@@ -1529,7 +1529,10 @@ impl GraphCtx {
                     } else {
                         FsValue::OptimizedOut
                     }
-                } else if has_iters && self.for_of.is_active_at((i - base_slots) / 2, next_pc) {
+                } else if i != dst_idx
+                    && has_iters
+                    && self.for_of.is_active_at((i - base_slots) / 2, next_pc)
+                {
                     FsValue::Value(v)
                 } else {
                     FsValue::OptimizedOut

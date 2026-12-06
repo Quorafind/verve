@@ -19,7 +19,8 @@ use crate::builtins::{Array, RegExp};
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
 use crate::object::cell::{
-    alloc_native_cell_in, cell_downcast_mut, cell_downcast_ref, cell_is_array, cell_set_inobject,
+    alloc_map_cell_in, alloc_native_cell_in, cell_downcast_mut, cell_downcast_ref, cell_is_array,
+    cell_map_delete_raw, cell_map_get_raw, cell_map_has_raw, cell_map_set_raw, cell_set_inobject,
 };
 use crate::object::internal_methods::ORDINARY_INTERNAL_METHODS;
 use crate::object::protectors::ProtectorKind;
@@ -1481,13 +1482,7 @@ pub(super) extern "C" fn rt_t2_new_map(jcx: *mut JitContext) -> u64 {
         .cell_ptr();
     let shape =
         ShapeCell::transition_change_prototype_in(base_shape, Some(proto), &mut context.heap);
-    let cell = alloc_native_cell_in(
-        shape,
-        ObjectFlags::EMPTY,
-        &ORDINARY_INTERNAL_METHODS,
-        OrderedMap::<JsValue>::new(),
-        &mut context.heap,
-    );
+    let cell = alloc_map_cell_in(shape, ObjectFlags::EMPTY, None, &mut context.heap);
     cell.to_raw_value()
         .map_or(UNDEFINED_BITS, RawValue::to_bits)
 }
@@ -1568,18 +1563,17 @@ pub(super) extern "C" fn rt_t2_map_get(jcx: *mut JitContext, map_bits: u64, key_
             "method `Map.prototype.get` called on incompatible receiver",
         );
     };
-    let Some(map) = cell_downcast_ref::<OrderedMap<JsValue>>(cell) else {
+    let Ok(opt_val) = cell_map_get_raw(cell, RawValue::from_bits(key_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Map.prototype.get` called on incompatible receiver",
         );
     };
-    let Some(val) = map.get_raw(RawValue::from_bits(key_bits)) else {
+    let Some(val) = opt_val else {
         return UNDEFINED_BITS;
     };
     let bits = val.to_bits();
-    drop(map);
     if is_external_rc_bits(bits) {
         pin_rc_return(exec, context, TracedValue::clone_from_raw(val));
     }
@@ -1606,14 +1600,17 @@ pub(super) extern "C" fn rt_t2_map_set(
             "method `Map.prototype.set` called on incompatible receiver",
         );
     };
-    let Some(mut map) = cell_downcast_mut::<OrderedMap<JsValue>>(cell) else {
+    if !cell_map_set_raw(
+        cell,
+        RawValue::from_bits(key_bits),
+        RawValue::from_bits(val_bits),
+    ) {
         return set_collection_type_error(
             exec,
             context,
             "method `Map.prototype.set` called on incompatible receiver",
         );
-    };
-    map.insert_raw(RawValue::from_bits(key_bits), RawValue::from_bits(val_bits));
+    }
     map_bits
 }
 
@@ -1631,14 +1628,14 @@ pub(super) extern "C" fn rt_t2_map_has(jcx: *mut JitContext, map_bits: u64, key_
             "method `Map.prototype.has` called on incompatible receiver",
         );
     };
-    let Some(map) = cell_downcast_ref::<OrderedMap<JsValue>>(cell) else {
+    let Some(found) = cell_map_has_raw(cell, RawValue::from_bits(key_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Map.prototype.has` called on incompatible receiver",
         );
     };
-    if map.contains_raw(RawValue::from_bits(key_bits)) {
+    if found {
         RawValue::TRUE.to_bits()
     } else {
         RawValue::FALSE.to_bits()
@@ -1663,14 +1660,14 @@ pub(super) extern "C" fn rt_t2_map_delete(
             "method `Map.prototype.delete` called on incompatible receiver",
         );
     };
-    let Some(mut map) = cell_downcast_mut::<OrderedMap<JsValue>>(cell) else {
+    let Some(removed) = cell_map_delete_raw(cell, RawValue::from_bits(key_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Map.prototype.delete` called on incompatible receiver",
         );
     };
-    if map.remove_raw(RawValue::from_bits(key_bits)) {
+    if removed {
         RawValue::TRUE.to_bits()
     } else {
         RawValue::FALSE.to_bits()
@@ -1759,5 +1756,200 @@ pub(super) extern "C" fn rt_t2_set_delete(
         RawValue::TRUE.to_bits()
     } else {
         RawValue::FALSE.to_bits()
+    }
+}
+
+/// Safepoint-protected synchronous `GetIterator(src)` for non-array `for-of` loops in T2.
+///
+/// Pushes the resulting `StoredIteratorRecord` onto the active VM frame's GC-traced `iterators`
+/// stack and returns a negative `Int32` sentinel `-(slot + 1)` so array loops (`>= 0`) and
+/// generic synchronous iterators (`< 0`) share the same virtual `idx` slot.
+pub(super) extern "C" fn rt_t2_get_sync_iter(jcx: *mut JitContext, src_bits: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: src_bits,
+            this_bits: UNDEFINED_BITS,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+
+    let src = TracedValue::clone_from_raw(RawValue::from_bits(src_bits)).into_js_value();
+    let rec = match src.get_iterator(crate::builtins::iterable::IteratorHint::Sync, context) {
+        Ok(r) => r.into_stored(),
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            return UNDEFINED_BITS;
+        }
+    };
+    let iters = &mut context.vm.frame_mut().iterators;
+    let slot = iters.len();
+    iters.push(rec);
+    exec.active_generic_iters = exec.active_generic_iters.saturating_add(1);
+    let neg_id = i32::try_from(slot)
+        .ok()
+        .and_then(|s| s.checked_add(1))
+        .and_then(i32::checked_neg)
+        .unwrap_or(-1);
+    RawValue::from_i32(neg_id).to_bits()
+}
+
+/// Safepoint-protected synchronous `IteratorStep + IteratorValue` for non-array `for-of` loops.
+///
+/// Uses the zero-result-object `RegExp::try_fast_iterator_step_cell` path for `matchAll` and
+/// falls back to full `IteratorRecord::step` + `value` for any other built-in or user iterator.
+/// Returns `HOLE_BITS` when exhausted (popping the iterator unless code invalidation triggers a
+/// deopt to `IteratorDone`), or the next yielded value otherwise.
+pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return HOLE_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: UNDEFINED_BITS,
+            this_bits: UNDEFINED_BITS,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+
+    let slot = RawValue::from_bits(neg_slot_bits)
+        .as_i32()
+        .filter(|&n| n < 0)
+        .and_then(|n| usize::try_from(-i64::from(n) - 1).ok());
+    let Some(slot) = slot else {
+        return HOLE_BITS;
+    };
+    let iter_len = context.vm.frame().iterators.len();
+    if slot >= iter_len {
+        return HOLE_BITS;
+    }
+
+    // Ultra-fast path: `RegExpStringIterator` (e.g. `str.matchAll(re)`) under intact `RegExpExec`
+    // protector — zero `{value, done}` object, zero `JsObject` root wrapper, direct match cell.
+    if let Some(rec) = context.vm.frame().iterators.get(slot)
+        && matches!(
+            rec.stepper(),
+            Some(crate::builtins::iterable::Stepper::RegExpString)
+        )
+    {
+        let iter_cell = rec.iterator_cell_ptr();
+        match RegExp::try_fast_iterator_step_cell(iter_cell, context) {
+            crate::builtins::regexp::FastIterStep::Next(cell) => {
+                if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                    rec_mut.finish_unboxed_cell_step(Some(cell));
+                }
+                return cell
+                    .to_raw_value()
+                    .map_or(UNDEFINED_BITS, RawValue::to_bits);
+            }
+            crate::builtins::regexp::FastIterStep::Done => {
+                if slot + 1 == context.vm.frame().iterators.len() {
+                    drop(context.vm.frame_mut().iterators.pop());
+                } else {
+                    drop(context.vm.frame_mut().iterators.remove(slot));
+                }
+                exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+                return HOLE_BITS;
+            }
+            crate::builtins::regexp::FastIterStep::Fallback => {}
+        }
+    }
+
+    // General path: any other built-in stepper or user-defined `.next()` iterator.
+    let stored = if slot + 1 == context.vm.frame().iterators.len() {
+        context.vm.frame_mut().iterators.pop()
+    } else {
+        Some(context.vm.frame_mut().iterators.remove(slot))
+    };
+    let Some(stored) = stored else {
+        return HOLE_BITS;
+    };
+    let mut iter = stored.into_rooted_with_context(context);
+
+    match iter.step(context) {
+        Err(err) => {
+            // Spec: abrupt completion from `IteratorStep` does NOT call `IteratorClose`.
+            exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            UNDEFINED_BITS
+        }
+        Ok(true) => {
+            // If user `.next()` invalidated this T2 code, keep the completed record on the frame
+            // stack so deopt at `IteratorDone` sees `done = true` cleanly; otherwise pop now.
+            // SAFETY: `code_invalidated` points to `OptCode::invalidated` while `exec` is live.
+            let invalidated = exec.jcx.code_invalidated != 0
+                && unsafe { *(exec.jcx.code_invalidated as *const u8) != 0 };
+            if invalidated {
+                let iters = &mut context.vm.frame_mut().iterators;
+                if slot <= iters.len() {
+                    iters.insert(slot, iter.into_stored());
+                } else {
+                    iters.push(iter.into_stored());
+                }
+            } else {
+                exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+            }
+            HOLE_BITS
+        }
+        Ok(false) => match iter.value(context) {
+            Err(err) => {
+                exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+                context.vm.pending_exception = Some(err);
+                exec.jcx.pending_exception = 1;
+                UNDEFINED_BITS
+            }
+            Ok(val) => {
+                let iters = &mut context.vm.frame_mut().iterators;
+                if slot <= iters.len() {
+                    iters.insert(slot, iter.into_stored());
+                } else {
+                    iters.push(iter.into_stored());
+                }
+                let traced = TracedValue::from_js_value(val);
+                let bits = traced.to_bits();
+                if is_external_rc_bits(bits) {
+                    pin_rc_return(exec, context, traced);
+                }
+                bits
+            }
+        },
     }
 }

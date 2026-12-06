@@ -26,7 +26,7 @@ use crate::error::JsNativeError;
 use crate::heap::TracedValue;
 use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use crate::object::cell::{
-    alloc_array_cell_in, alloc_ordinary_cell_in, cell_function_direct_info,
+    alloc_array_cell_in, alloc_map_cell_in, alloc_ordinary_cell_in, cell_function_direct_info,
     cell_function_feedback_cell, cell_is_function, cell_try_downcast_ref,
 };
 use crate::object::protectors::ProtectorKind;
@@ -43,11 +43,11 @@ use super::deopt::{handle_t2_deopt, resume_deopted_direct_t2};
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{
     rt_t2_add_chain, rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice,
-    rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has,
-    rt_t2_map_set, rt_t2_new_map, rt_t2_new_set, rt_t2_regexp_exec_bool, rt_t2_set_add,
-    rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic,
-    rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain, rt_t2_string_append_owned,
-    rt_t2_write_barrier,
+    rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_get_sync_iter, rt_t2_iter_step,
+    rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set, rt_t2_new_map, rt_t2_new_set,
+    rt_t2_regexp_exec_bool, rt_t2_set_add, rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has,
+    rt_t2_set_keyed_generic, rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain,
+    rt_t2_string_append_owned, rt_t2_write_barrier,
 };
 use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
@@ -87,6 +87,7 @@ pub(super) struct T2ExecCtx {
     pub(super) last_deopt_id: u32,
     pub(super) rc_pin_spill: bool,
     pub(super) rc_pin_base: usize,
+    pub(super) active_generic_iters: u32,
 }
 
 const T2_SF_PC_OFFSET: i32 = offset_of!(T2ExecCtx, safepoint_ret_pc) as i32;
@@ -110,6 +111,8 @@ pub(crate) struct T2Trampolines {
     pub(crate) string_append_chain: *const u8,
     pub(crate) new_map: *const u8,
     pub(crate) new_set: *const u8,
+    pub(crate) get_sync_iter: *const u8,
+    pub(crate) iter_step: *const u8,
 }
 
 impl T2Trampolines {
@@ -131,6 +134,8 @@ impl T2Trampolines {
             string_append_chain: ptr::null(),
             new_map: ptr::null(),
             new_set: ptr::null(),
+            get_sync_iter: ptr::null(),
+            iter_step: ptr::null(),
         }
     }
 }
@@ -211,6 +216,16 @@ impl T2SafepointTrampoline {
     /// Emits and maps the shared `NewSet` safepoint trampoline.
     pub(crate) fn new_set(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
         Self::new_for_target(live, rt_t2_new_set as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `GetSyncIter` safepoint trampoline.
+    pub(crate) fn new_get_sync_iter(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_get_sync_iter as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `IterStep` safepoint trampoline.
+    pub(crate) fn new_iter_step(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_iter_step as *const () as usize as u64)
     }
 
     pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
@@ -393,12 +408,14 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, _bytes: u6
     }
     let live_shape = shape_root.cell_ptr();
     // SAFETY: `live_shape` is rooted by `shape_root` and is a valid `ShapeCell`.
-    let is_array_shape =
-        unsafe { ShapeCell::from_cell(live_shape) }.instance_type == InstanceType::Array;
-    let obj_cell = if is_array_shape {
-        alloc_array_cell_in(live_shape, ObjectFlags::EMPTY, 0, &mut context.heap)
-    } else {
-        alloc_ordinary_cell_in(live_shape, ObjectFlags::EMPTY, &mut context.heap)
+    let obj_cell = match unsafe { ShapeCell::from_cell(live_shape) }.instance_type {
+        InstanceType::Array => {
+            alloc_array_cell_in(live_shape, ObjectFlags::EMPTY, 0, &mut context.heap)
+        }
+        InstanceType::Map => {
+            alloc_map_cell_in(live_shape, ObjectFlags::EMPTY, None, &mut context.heap)
+        }
+        _ => alloc_ordinary_cell_in(live_shape, ObjectFlags::EMPTY, &mut context.heap),
     };
     obj_cell
         .to_raw_value()
@@ -879,6 +896,7 @@ fn try_direct_t2_call(
         last_deopt_id: u32::MAX,
         rc_pin_spill: false,
         rc_pin_base: child_rc_base,
+        active_generic_iters: 0,
     };
 
     // Relay live TLAB bump window directly from caller to callee to avoid double sync/refresh on
@@ -1055,6 +1073,8 @@ pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeF
     table[RuntimeFn::SetAdd.index()] = rt_t2_set_add as *const u8;
     table[RuntimeFn::SetHas.index()] = rt_t2_set_has as *const u8;
     table[RuntimeFn::SetDelete.index()] = rt_t2_set_delete as *const u8;
+    table[RuntimeFn::GetSyncIter.index()] = tramps.get_sync_iter;
+    table[RuntimeFn::IterStep.index()] = tramps.iter_step;
     table
 }
 
@@ -1263,6 +1283,7 @@ fn invoke_opt_code(
 ) -> Option<ControlFlow<CompletionRecord>> {
     let table_ptr = context.vm.baseline.ensure_t2_runtime_table_ptr();
     let rc_base = context.vm.t2_rc_pin_pool.len();
+    let base_iter_len = context.vm.frame().iterators.len();
     let mut deopt_buf = core::mem::MaybeUninit::<[u64; MAX_DEOPT_SLOTS]>::uninit();
     let mut exec_ctx = T2ExecCtx {
         jcx: JitContext {
@@ -1284,6 +1305,7 @@ fn invoke_opt_code(
         last_deopt_id: u32::MAX,
         rc_pin_spill: false,
         rc_pin_base: rc_base,
+        active_generic_iters: 0,
     };
     if launch.has_alloc {
         refresh_jit_bump(&mut exec_ctx, &context.heap);
@@ -1320,6 +1342,7 @@ fn invoke_opt_code(
                 deopt_slice,
                 is_osr,
                 exec_ctx.rc_pin_spill,
+                base_iter_len,
             );
             context.vm.t2_rc_pin_pool.truncate(rc_base);
             if pushed_inlined {
@@ -1330,6 +1353,13 @@ fn invoke_opt_code(
         }
         _ => {
             context.vm.t2_rc_pin_pool.truncate(rc_base);
+            if exec_ctx.active_generic_iters > 0 {
+                close_active_generic_iters_on_throw(
+                    context,
+                    exec_ctx.active_generic_iters,
+                    base_iter_len,
+                );
+            }
             if launch.has_for_of_handlers
                 && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
             {
@@ -1338,6 +1368,29 @@ fn invoke_opt_code(
             Some(context.handle_throw())
         }
     }
+}
+
+/// Closes any active generic synchronous `for-of` iterators pushed during a T2 execution that
+/// terminated abruptly with a thrown exception (LIFO order, preserving the original throw).
+fn close_active_generic_iters_on_throw(
+    context: &mut Context,
+    active_count: u32,
+    base_iter_len: usize,
+) {
+    let Some(err) = context.vm.pending_exception.take() else {
+        return;
+    };
+    for _ in 0..active_count {
+        if context.vm.frame().iterators.len() <= base_iter_len {
+            break;
+        }
+        let Some(stored) = context.vm.frame_mut().iterators.pop() else {
+            break;
+        };
+        let iter = stored.into_rooted_with_context(context);
+        drop(iter.close(Err(err.clone()), context));
+    }
+    context.vm.pending_exception = Some(err);
 }
 
 /// Cold spec fallback: if a T2 frame with lowered array `for-of` loops threw after user code

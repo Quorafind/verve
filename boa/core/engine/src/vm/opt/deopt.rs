@@ -3,7 +3,9 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 use boa_heap::{CellPtr, RawValue};
-use boa_jit_abi::{CELL_ALIGN, INOBJECT_SLOTS_OFFSET, ObjectFlags, UNDEFINED_BITS, feedback_flags};
+use boa_jit_abi::{
+    CELL_ALIGN, INOBJECT_SLOTS_OFFSET, InstanceType, ObjectFlags, UNDEFINED_BITS, feedback_flags,
+};
 use boa_mir::{AllocId, ConstVal, DeoptReason, FsValue, Repr, VirtualObject};
 use rustc_hash::FxHashMap;
 
@@ -14,9 +16,9 @@ use crate::builtins::function::{
 use crate::builtins::iterable::StoredIteratorRecord;
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
-use crate::object::cell::{alloc_ordinary_cell_in, cell_set_inobject};
+use crate::object::cell::{alloc_map_cell_in, alloc_ordinary_cell_in, cell_set_inobject};
 use crate::object::protectors::ProtectorKind;
-use crate::object::shape::v2::TempRoot;
+use crate::object::shape::v2::{ShapeCell, TempRoot};
 use crate::object::{ErasedObjectData, JsObject, cell_to_js_object};
 use crate::value::JsValue;
 use crate::vm::CallFrame;
@@ -93,7 +95,7 @@ pub(super) fn resume_deopted_direct_t2(
     }
 
     context.vm.frame_mut().set_exit_early(true);
-    let _pushed = apply_materialized_chain(context, materialized_chain)?;
+    let _pushed = apply_materialized_chain(context, materialized_chain, 0)?;
 
     context.vm.host_call_depth += 1;
     let result = context.run().consume();
@@ -111,6 +113,7 @@ pub(super) fn handle_t2_deopt(
     deopt_buf: &[u64],
     is_osr: bool,
     rc_pin_spill: bool,
+    base_iter_len: usize,
 ) -> bool {
     // SAFETY: `opt_root` roots the live `OptCode` and no GC runs while reading metadata.
     let reason = unsafe {
@@ -157,7 +160,7 @@ pub(super) fn handle_t2_deopt(
         }
     }
 
-    let pushed = apply_materialized_chain(context, materialized).unwrap_or(0);
+    let pushed = apply_materialized_chain(context, materialized, base_iter_len).unwrap_or(0);
     if pushed > 0 && context.vm.jit_options.enabled {
         context.vm.jit_check_pending.set(true);
     }
@@ -179,12 +182,13 @@ struct MaterializedFrame {
 fn apply_materialized_chain(
     context: &mut Context,
     frames: Vec<MaterializedFrame>,
+    base_iter_len: usize,
 ) -> crate::JsResult<usize> {
     let mut iter = frames.into_iter();
     let Some(outer) = iter.next() else {
         return Ok(0);
     };
-    write_frame_registers_and_pc(context, outer.registers, outer.pc);
+    write_frame_registers_and_pc(context, outer.registers, outer.pc, base_iter_len);
     let mut pending_ret_dst = outer.after_call;
     let mut pushed = 0usize;
 
@@ -225,14 +229,19 @@ fn apply_materialized_chain(
         }
 
         context.vm.frame_mut().ret_dst = pending_ret_dst.unwrap_or(CallFrame::DISCARD_RET);
-        write_frame_registers_and_pc(context, inner.registers, inner.pc);
+        write_frame_registers_and_pc(context, inner.registers, inner.pc, 0);
         pending_ret_dst = inner.after_call;
         pushed += 1;
     }
     Ok(pushed)
 }
 
-fn write_frame_registers_and_pc(context: &mut Context, registers: Vec<JsValue>, pc: u32) {
+fn write_frame_registers_and_pc(
+    context: &mut Context,
+    registers: Vec<JsValue>,
+    pc: u32,
+    base_iter_len: usize,
+) {
     let reg_count = context.vm.frame().code_block.register_count as usize;
     let extra_start = reg_count + 1;
     let extra_len = registers.len().saturating_sub(extra_start);
@@ -249,17 +258,32 @@ fn write_frame_registers_and_pc(context: &mut Context, registers: Vec<JsValue>, 
         }
     }
     if extra_iters.len() >= 2 {
+        let mut existing_generic: Vec<Option<StoredIteratorRecord>> = {
+            let iters = &mut context.vm.frame_mut().iterators;
+            if base_iter_len < iters.len() {
+                iters.drain(base_iter_len..).map(Some).collect()
+            } else {
+                Vec::new()
+            }
+        };
         let intact = context.protectors().is_intact(ProtectorKind::ArrayIterator);
         for pair in extra_iters.chunks_exact(2) {
-            if let Some(arr) = pair[0].as_object()
-                && let Some(idx_i32) = pair[1].as_i32()
-                && idx_i32 >= 0
-            {
-                let mut rec = StoredIteratorRecord::new_inline_array_at(arr, idx_i32 as u64);
-                if !intact {
-                    rec = rec.into_rooted_with_context(context).into_stored();
+            if let Some(idx_i32) = pair[1].as_i32() {
+                if idx_i32 >= 0
+                    && let Some(arr) = pair[0].as_object()
+                {
+                    let mut rec = StoredIteratorRecord::new_inline_array_at(arr, idx_i32 as u64);
+                    if !intact {
+                        rec = rec.into_rooted_with_context(context).into_stored();
+                    }
+                    context.vm.frame_mut().iterators.push(rec);
+                } else if idx_i32 < 0
+                    && let Ok(slot) = usize::try_from(-i64::from(idx_i32) - 1)
+                    && let Some(rel) = slot.checked_sub(base_iter_len)
+                    && let Some(rec) = existing_generic.get_mut(rel).and_then(Option::take)
+                {
+                    context.vm.frame_mut().iterators.push(rec);
                 }
-                context.vm.frame_mut().iterators.push(rec);
             }
         }
     }
@@ -475,8 +499,14 @@ fn resolve_fs_value(
             let Some(shape_cell) = boa_heap::cell_ptr_from_raw_value(shape_raw) else {
                 return JsValue::undefined();
             };
-            let obj_cell =
-                alloc_ordinary_cell_in(shape_cell, ObjectFlags::EMPTY, &mut context.heap);
+            // SAFETY: `shape_cell` is a live `ShapeCell` under no-GC before allocation.
+            let is_map =
+                unsafe { ShapeCell::from_cell(shape_cell) }.instance_type == InstanceType::Map;
+            let obj_cell = if is_map {
+                alloc_map_cell_in(shape_cell, ObjectFlags::EMPTY, None, &mut context.heap)
+            } else {
+                alloc_ordinary_cell_in(shape_cell, ObjectFlags::EMPTY, &mut context.heap)
+            };
             let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
             for (&off, val) in vobj.field_offsets.iter().zip(field_vals) {
                 let off_usize = off as usize;

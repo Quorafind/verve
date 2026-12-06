@@ -429,9 +429,21 @@ impl GraphCtx {
         obj: ValueId,
         candidates: &[ProtoDictEntry],
         array_slot: Option<DictSlot>,
+        string_slot: Option<DictSlot>,
         fs: boa_mir::FsId,
     ) {
-        if candidates.len() == 1 && array_slot.is_none() {
+        if candidates.is_empty()
+            && array_slot.is_none()
+            && let Some(sslot) = string_slot
+        {
+            self.b.emit_void(Op::GuardString(obj), Some(fs));
+            let proto_ref = self.consts.intern(self.snap.string_proto);
+            let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+            let val = self.emit_dict_slot_load(proto_val, sslot, fs);
+            self.set_reg(dst, val, TypeSet::ANY_JS);
+            return;
+        }
+        if candidates.len() == 1 && array_slot.is_none() && string_slot.is_none() {
             let entry = candidates[0];
             let sref = self.consts.intern(entry.inst_shape);
             self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
@@ -444,7 +456,8 @@ impl GraphCtx {
             .b
             .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
         for (idx, &entry) in candidates.iter().enumerate() {
-            let is_last = array_slot.is_none() && idx + 1 == candidates.len();
+            let is_last =
+                array_slot.is_none() && string_slot.is_none() && idx + 1 == candidates.len();
             let sref = self.consts.intern(entry.inst_shape);
             if is_last {
                 self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
@@ -488,14 +501,34 @@ impl GraphCtx {
                 });
                 self.b.switch_to_block(miss_bb);
             }
-            self.b.terminate(Terminator::Deopt {
-                fs,
-                reason: DeoptReason::ShapeMismatch,
-            });
+            if let Some(sslot) = string_slot {
+                self.b.emit_void(Op::GuardString(obj), Some(fs));
+                let proto_ref = self.consts.intern(self.snap.string_proto);
+                let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+                let val = self.emit_dict_slot_load(proto_val, sslot, fs);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![val],
+                });
+            } else {
+                self.b.terminate(Terminator::Deopt {
+                    fs,
+                    reason: DeoptReason::ShapeMismatch,
+                });
+            }
             self.b.switch_to_block(hit_bb);
             let proto_ref = self.consts.intern(self.snap.array_proto);
             let proto_val = self.c_val(ConstVal::Heap(proto_ref));
             let val = self.emit_dict_slot_load(proto_val, aslot, fs);
+            self.b.terminate(Terminator::Jump {
+                target: merge_bb,
+                args: vec![val],
+            });
+        } else if let Some(sslot) = string_slot {
+            self.b.emit_void(Op::GuardString(obj), Some(fs));
+            let proto_ref = self.consts.intern(self.snap.string_proto);
+            let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+            let val = self.emit_dict_slot_load(proto_val, sslot, fs);
             self.b.terminate(Terminator::Jump {
                 target: merge_bb,
                 args: vec![val],
@@ -543,9 +576,15 @@ impl GraphCtx {
                     .copied()
                     .flatten()
             };
-            if !candidates.is_empty() || array_slot.is_some() {
+            let string_slot = self
+                .snap
+                .string_proto_dict_slots
+                .get(usize::from(ic_index))
+                .copied()
+                .flatten();
+            if !candidates.is_empty() || array_slot.is_some() || string_slot.is_some() {
                 let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-                self.emit_proto_dict_candidates(dst, obj, &candidates, array_slot, fs);
+                self.emit_proto_dict_candidates(dst, obj, &candidates, array_slot, string_slot, fs);
                 return Ok(false);
             }
         }
