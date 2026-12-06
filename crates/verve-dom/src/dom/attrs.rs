@@ -71,7 +71,10 @@ impl Dom {
             self.option_selected_attr_changed(id, true);
         }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
-            self.detach_iframe_document(id);
+            // A `javascript:` address runs in the document the frame shows, which stays.
+            if !self.is_javascript_iframe(id) {
+                self.detach_iframe_document(id);
+            }
             self.note_iframe_navigation(id);
         }
         self.note_slot_input(Some(&name));
@@ -174,7 +177,10 @@ impl Dom {
             self.option_selected_attr_changed(id, false);
         }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
-            self.detach_iframe_document(id);
+            // A `javascript:` address runs in the document the frame shows, which stays.
+            if !self.is_javascript_iframe(id) {
+                self.detach_iframe_document(id);
+            }
             self.note_iframe_navigation(id);
         }
         self.note_slot_input(Some(&name));

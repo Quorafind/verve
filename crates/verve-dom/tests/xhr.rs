@@ -1013,3 +1013,64 @@ fn a_file_reader_reads_a_blob_in_each_of_its_four_ways() {
         );
     });
 }
+
+#[test]
+fn a_request_of_a_frame_that_is_gone_is_refused_and_its_answer_unheard() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "const name = (f) => { try { f(); return 'ok'; } catch (e) { return e.name + ' ' + (e instanceof frame.DOMException); } };
+             const make = () => { const f = document.createElement('iframe'); document.body.append(f); return f; };
+             let iframe = make();
+             var frame = iframe.contentWindow;
+             const a = new frame.XMLHttpRequest();
+             const b = new frame.XMLHttpRequest();
+             b.open('GET', '/echo');
+             const c = new frame.XMLHttpRequest();
+             c.open('GET', '/slow');
+             c.send();
+             c.onerror = () => out.push('error ' + c.readyState + ' ' + c.status + ' ' + JSON.stringify(c.responseText));
+             c.onloadend = () => { done = true; };
+             iframe.remove();
+             out.push(name(() => a.open('GET', '/echo')));
+             out.push(name(() => b.send()));
+             const own = new XMLHttpRequest();
+             out.push(name(() => own.open('GET', '/echo')));",
+        );
+        assert_eq!(
+            run(&mut page),
+            [
+                "InvalidStateError true",
+                "InvalidStateError true",
+                "ok",
+                "error 4 0 \"\"",
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_frame_sent_to_a_javascript_address_runs_it_in_its_window() {
+    on_page(|| {
+        let (mut page, port) = page();
+        page.eval(
+            "const iframe = document.createElement('iframe');
+             document.body.append(iframe);
+             iframe.src = \"javascript:var x = new XMLHttpRequest(); x.open('GET', 'echo?%20q', false); x.send(); parent.out.push((window !== parent) + ' ' + x.responseURL); '<p>made</p>'\";
+             out.push('after ' + out.length);
+             setTimeout(function wait() {
+                if (iframe.contentDocument.body.innerHTML !== '<p>made</p>') return setTimeout(wait, 5);
+                out.push(iframe.contentDocument.URL);
+                done = true;
+             });",
+        );
+        assert_eq!(
+            run(&mut page),
+            [
+                "after 0".to_owned(),
+                format!("true http://127.0.0.1:{port}/echo?%20q"),
+                "about:blank".to_owned(),
+            ]
+        );
+    });
+}

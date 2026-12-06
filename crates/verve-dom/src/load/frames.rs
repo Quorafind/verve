@@ -258,6 +258,28 @@ impl State {
             || self.schemes.same_origin(url, &other)
     }
 
+    /// Whether `doc` is fully active: the window's document, or one a frame in the page shows in
+    /// a document that is. A frame's document is not once its `<iframe>` is removed or the frame
+    /// goes to another.
+    pub(crate) fn fully_active(&self, doc: NodeId) -> bool {
+        let mut doc = doc;
+        for _ in 0..=DEEPEST + 1 {
+            if doc == self.dom.document {
+                return true;
+            }
+            match self.dom.iframe_host(doc) {
+                Some(iframe)
+                    if self.dom.is_connected_iframe(iframe)
+                        && self.dom.iframe_document(iframe) == Some(doc) =>
+                {
+                    doc = self.dom.node_document(iframe);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The origin of the document `doc` as `self.origin` and a message's `origin` write it:
     /// `"null"` for an opaque one (a frame sandboxed without `allow-same-origin`), its parent's
     /// for `about:blank` and `about:srcdoc`.
@@ -339,17 +361,20 @@ fn about(path: &str) -> Url {
 
 /// What a frame is to show next.
 enum Target {
-    /// Nothing changes: `javascript:`, a frame in a page that loads nothing, or one that would
-    /// frame a document it is in.
+    /// Nothing changes: a frame in a page that loads nothing, or one that would frame a document
+    /// it is in.
     Stay,
+    /// A `javascript:` address: its script runs in the frame's window.
+    Script(Url),
     /// A new `about:blank`, for a `src` that does not parse or names `about:`.
     Blank,
     Fetch(Url, u64),
 }
 
 /// Sends `iframe` to what its `src` names. A `src` that does not parse is `about:blank`; a
-/// `javascript:` one runs nothing here, and one naming a document the frame is in already (or
-/// frames too deep) is refused, as HTML's "shared attribute processing steps" refuse it.
+/// `javascript:` one runs its script in the frame's window, in a task of its own; one naming a
+/// document the frame is in already (or frames too deep) is refused, as HTML's "shared
+/// attribute processing steps" refuse it.
 pub(crate) fn navigate(context: &mut Context, iframe: NodeId) {
     let target = {
         let state = shared(context);
@@ -370,14 +395,18 @@ pub(crate) fn navigate(context: &mut Context, iframe: NodeId) {
         match url {
             None => Target::Blank,
             Some(url) if url.scheme() == "about" => Target::Blank,
-            Some(url) if url.scheme() == "javascript" || !state.load.active || framed(&url) => {
-                Target::Stay
-            }
+            Some(url) if url.scheme() == "javascript" => Target::Script(url),
+            Some(url) if !state.load.active || framed(&url) => Target::Stay,
             Some(url) => Target::Fetch(url, state.load.frames.begin(iframe)),
         }
     };
     match target {
         Target::Stay => {}
+        Target::Script(url) => {
+            let captures = (iframe, url.as_str().to_owned());
+            let callback = verve::native::closure(context, "", 0, javascript_url, captures);
+            verve::set_timeout(context, callback.into(), 0., false, Vec::new());
+        }
         Target::Blank => {
             let doc = {
                 let state = shared(context);
@@ -392,6 +421,71 @@ pub(crate) fn navigate(context: &mut Context, iframe: NodeId) {
         }
         Target::Fetch(url, navigation) => fetch(context, iframe, url, navigation),
     }
+}
+
+/// HTML's "navigate to a `javascript:` URL", in its task: the script runs in the window of the
+/// document the frame shows (unless the frame is sandboxed without `allow-scripts`), and a string
+/// it ends with is the markup of the frame's new document, at the address of the one it replaces.
+fn javascript_url(
+    _: &boa_engine::JsValue,
+    _: &[boa_engine::JsValue],
+    captures: &(NodeId, String),
+    context: &mut Context,
+) -> boa_engine::JsResult<boa_engine::JsValue> {
+    let (iframe, url) = (captures.0, &captures.1);
+    let doc = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        if !state.dom.is_connected_iframe(iframe) {
+            return Ok(boa_engine::JsValue::undefined());
+        }
+        let doc = match state.dom.iframe_document(iframe) {
+            Some(doc) => doc,
+            None => {
+                // The frame's first `about:blank`, which one whose `src` was this address from the
+                // start never had.
+                let doc = state.dom.load_iframe_document(iframe, "");
+                state.frame_navigated(iframe, doc, "about:blank", 200);
+                doc
+            }
+        };
+        state.runs_scripts(doc).then_some(doc)
+    };
+    let Some(doc) = doc else {
+        return Ok(boa_engine::JsValue::undefined());
+    };
+    let Some(world) = crate::bind::frames::world_for(context, doc)? else {
+        return Ok(boa_engine::JsValue::undefined());
+    };
+    let source = crate::dom::percent_decode_fragment(&url["javascript:".len()..]);
+    let result = verve::in_world(context, world, |context| {
+        context.eval(boa_engine::Source::from_bytes(source.as_bytes()))
+    });
+    let markup = match result {
+        Ok(value) => match value.as_string() {
+            Some(text) => text.to_std_string_lossy(),
+            None => return Ok(boa_engine::JsValue::undefined()),
+        },
+        Err(error) => {
+            verve::in_world(context, world, |context| verve::report(context, &error));
+            return Ok(boa_engine::JsValue::undefined());
+        }
+    };
+    let (doc, at) = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        if state.dom.iframe_document(iframe) != Some(doc) {
+            return Ok(boa_engine::JsValue::undefined());
+        }
+        let at = state.document_url(doc);
+        state.load.frames.begin(iframe);
+        (state.dom.load_iframe_document(iframe, &markup), at)
+    };
+    shared(context)
+        .borrow_mut()
+        .frame_navigated(iframe, doc, at.as_str(), 200);
+    arrived_at(context, iframe, doc, at);
+    Ok(boa_engine::JsValue::undefined())
 }
 
 /// Sends `iframe` to `url`, as a link in its document does.

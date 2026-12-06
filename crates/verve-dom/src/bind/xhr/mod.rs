@@ -270,6 +270,24 @@ pub(super) fn required(args: &[JsValue], count: usize, what: &str) -> JsResult<(
     )))
 }
 
+/// Whether the document of the request's window is fully active: a request of a window whose
+/// frame was removed, or went to another document, may not be opened or sent, and what its
+/// fetch answers is a network error.
+fn active(data: &JsObject, cx: &Context) -> bool {
+    let document = with(data, |x| x.document);
+    shared(cx).borrow().fully_active(document)
+}
+
+/// The `InvalidStateError` of a request whose document is not fully active.
+fn inactive(cx: &mut Context, what: &str) -> boa_engine::JsError {
+    invalid_state(
+        cx,
+        &format!(
+            "Failed to execute '{what}' on 'XMLHttpRequest': The document is not fully active."
+        ),
+    )
+}
+
 /// An HTTP token.
 fn is_token(text: &str) -> bool {
     !text.is_empty()
@@ -293,6 +311,9 @@ fn invalid_state(cx: &mut Context, message: &str) -> boa_engine::JsError {
 fn open(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let data = data_of(this, cx)?;
     required(args, 2, "open")?;
+    if !active(&data, cx) {
+        return Err(inactive(cx, "open"));
+    }
     let method = byte_string(&arg(args, 0), "open", cx)?;
     if !is_token(&method) {
         return Err(dom_error(

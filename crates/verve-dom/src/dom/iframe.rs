@@ -131,6 +131,19 @@ impl Dom {
         Some(doc)
     }
 
+    /// Whether `id` is an `<iframe>` (with no `srcdoc`) whose `src` is a `javascript:` address.
+    pub fn is_javascript_iframe(&self, id: NodeId) -> bool {
+        self.get(id).is_some_and(|node| {
+            node.tag() == Some("iframe")
+                && node.attr("srcdoc").is_none()
+                && node.attr("src").is_some_and(|src| {
+                    src.trim_ascii()
+                        .get(..11)
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+                })
+        })
+    }
+
     /// Whether `id` is an HTML `<iframe>` in the document.
     pub fn is_connected_iframe(&self, id: NodeId) -> bool {
         self.get(id)

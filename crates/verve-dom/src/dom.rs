@@ -1313,7 +1313,7 @@ impl Dom {
     }
 }
 
-fn percent_decode_fragment(text: &str) -> String {
+pub(crate) fn percent_decode_fragment(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
