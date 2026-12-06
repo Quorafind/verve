@@ -7,6 +7,7 @@
 
 mod calls;
 mod deopt;
+mod fast_self;
 mod guards;
 mod ops;
 #[cfg(test)]
@@ -131,7 +132,14 @@ const _: () = {
 /// or Cranelift fails to verify or compile the lowered function.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOutput, LowerError> {
-    let (isa, clif_func, meta) = prepare_clif(func, *options)?;
+    if options.verify_mir {
+        verify(func).map_err(LowerError::VerifyFailed)?;
+    }
+    let isa = cached_isa(*options)?;
+    if let Some(fast_out) = fast_self::try_lower_and_compile(func, &*isa, *options)? {
+        return Ok(fast_out);
+    }
+    let (clif_func, meta) = lower_to_clif(func, &*isa)?;
     let compile_with = |ctx: &mut ClifContext| -> Result<LowerOutput, LowerError> {
         ctx.clear();
         ctx.func = clif_func;

@@ -3,17 +3,19 @@ use core::any::TypeId;
 use boa_heap::{Heap, Trace};
 use boa_jit_abi::{ElementsKind, InstanceType};
 
+use crate::JsValue;
 use crate::builtins::{
     Array, DataView, OrdinaryObject, array_buffer::ArrayBuffer, function::OrdinaryFunction,
-    typed_array::TypedArray,
+    map::ordered_map::OrderedMap, typed_array::TypedArray,
 };
 use crate::object::NativeObject;
 use crate::object::cell::{
     ARRAY_BUFFER_INOBJECT_START_WORDS, ARRAY_BUFFER_OBJECT_CELL_KIND, ARRAY_INOBJECT_START_WORDS,
     ARRAY_OBJECT_CELL_KIND, DATA_VIEW_INOBJECT_START_WORDS, DATA_VIEW_OBJECT_CELL_KIND,
-    FUNCTION_INOBJECT_START_WORDS, FUNCTION_OBJECT_CELL_KIND, NATIVE_INOBJECT_START_WORDS,
-    NATIVE_OBJECT_CELL_KIND, ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS,
-    ORDINARY_OBJECT_CELL_KIND, TYPED_ARRAY_INOBJECT_START_WORDS, TYPED_ARRAY_OBJECT_CELL_KIND,
+    FUNCTION_INOBJECT_START_WORDS, FUNCTION_OBJECT_CELL_KIND, MAP_INOBJECT_START_WORDS,
+    MAP_OBJECT_CELL_KIND, NATIVE_INOBJECT_START_WORDS, NATIVE_OBJECT_CELL_KIND,
+    ORDINARY_INOBJECT_SLOTS, ORDINARY_INOBJECT_START_WORDS, ORDINARY_OBJECT_CELL_KIND,
+    TYPED_ARRAY_INOBJECT_START_WORDS, TYPED_ARRAY_OBJECT_CELL_KIND,
 };
 
 use super::HeapShape;
@@ -29,6 +31,7 @@ pub struct RootShape {
     typed_array: HeapShape,
     data_view: HeapShape,
     function: HeapShape,
+    map: HeapShape,
     native: HeapShape,
 }
 
@@ -91,6 +94,12 @@ impl RootShape {
             FUNCTION_INOBJECT_START_WORDS,
             0,
         );
+        let map = mk(
+            &MAP_OBJECT_CELL_KIND,
+            InstanceType::Map,
+            MAP_INOBJECT_START_WORDS,
+            0,
+        );
         let nat = mk(
             &NATIVE_OBJECT_CELL_KIND,
             InstanceType::Boxed,
@@ -105,6 +114,7 @@ impl RootShape {
             typed_array: to_heap(ta),
             data_view: to_heap(dv),
             function: to_heap(func),
+            map: to_heap(map),
             native: to_heap(nat),
         }
     }
@@ -153,6 +163,8 @@ impl RootShape {
             &self.data_view
         } else if TypeId::of::<T>() == TypeId::of::<OrdinaryFunction>() {
             &self.function
+        } else if TypeId::of::<T>() == TypeId::of::<OrderedMap<JsValue>>() {
+            &self.map
         } else {
             &self.native
         }

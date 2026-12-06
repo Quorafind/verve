@@ -9,7 +9,7 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-use boa_jit_abi::{ELEMENTS_CAPACITY_OFFSET, OBJECT_ELEMENTS_OFFSET};
+use boa_jit_abi::{ELEMENTS_CAPACITY_OFFSET, OBJECT_ELEMENTS_OFFSET, RuntimeFn};
 use boa_mir::{
     ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId, Repr,
     Terminator, TypeSet,
@@ -33,6 +33,8 @@ pub(super) struct ForOfLoopSpec {
     pub(super) id: usize,
     /// PC of `Instruction::IteratorNext` (loop header).
     pub(super) loop_pc: u32,
+    /// PC of `Instruction::IteratorDone` (immediately after `IteratorNext`).
+    pub(super) done_pc: u32,
     /// PC of `Instruction::IteratorValue { dst }` (first block inside the loop body).
     pub(super) iter_val_pc: u32,
     /// Target register written by `IteratorValue`.
@@ -169,6 +171,7 @@ pub(super) fn analyze_for_of_handlers(
             return None;
         };
         let loop_pc = header[0].pc;
+        let done_pc = header[1].pc;
         let iter_val_pc = header[3].pc;
         let body_start_pc = header[3].next_pc;
         let exit_pc = u32::from(exit_addr);
@@ -248,6 +251,7 @@ pub(super) fn analyze_for_of_handlers(
         plan.loops.push(ForOfLoopSpec {
             id,
             loop_pc,
+            done_pc,
             iter_val_pc,
             val_reg,
             catch_pc,
@@ -280,8 +284,10 @@ pub(super) fn analyze_for_of_handlers(
 }
 
 impl GraphCtx {
-    /// Emits T2 guards and virtual slot initialization for `Instruction::GetIterator { src }`
-    /// matching a verified `ForOfLoopSpec`.
+    /// Emits T2 virtual slot initialization for `Instruction::GetIterator { src }` matching a
+    /// verified `ForOfLoopSpec`: standard dense `Array`s take the zero-allocation indexed fast
+    /// path (`idx >= 0`), while any other synchronous iterable (such as `RegExpStringIterator`)
+    /// uses `RuntimeFn::GetSyncIter` storing a negative `Int32` iterator-stack handle.
     pub(super) fn emit_for_of_get_iterator(
         &mut self,
         src: RegisterOperand,
@@ -290,59 +296,140 @@ impl GraphCtx {
         let Some(&loop_id) = self.for_of.by_get_iter.get(&pc) else {
             return Err(BuildFailure::Unsupported);
         };
-        if self.snap.array_shapes.is_empty() {
-            return Err(BuildFailure::Unsupported);
-        }
+        let spec = self.for_of.loops[loop_id];
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let arr_slot = self.reg_count + 1 + loop_id * 2;
+        let idx_slot = arr_slot + 1;
+        let src_val = self.reg_val(src);
+        let undef = self.c_val(ConstVal::Undefined);
+
+        // Post-GetIterator FrameState: if user `[Symbol.iterator]()` invalidated this T2 code
+        // while succeeding, resume directly at `IteratorNext` with the pushed iterator active.
+        let saved_arr = self.state[arr_slot];
+        let saved_idx = self.state[idx_slot];
+        self.state[arr_slot] = undef;
+        self.state[idx_slot] = undef;
+        let idx_reg =
+            RegisterOperand::from(u32::try_from(idx_slot).map_err(|_| BuildFailure::Unsupported)?);
+        let after_get_fs_id = self
+            .after_call_frame_state(spec.loop_pc, idx_reg)
+            .ok_or(BuildFailure::Unsupported)?;
+        self.state[arr_slot] = saved_arr;
+        self.state[idx_slot] = saved_idx;
+
+        if self.snap.array_shapes.is_empty() {
+            self.is_pure_read_only = false;
+            let neg_idx = self.b.emit_val(
+                Op::CallRuntime(RuntimeFn::GetSyncIter, vec![src_val]),
+                Some(after_get_fs_id),
+            );
+            self.state[arr_slot] = undef;
+            self.state_ty[arr_slot] = TypeSet::UNDEFINED;
+            self.state[idx_slot] = neg_idx;
+            self.state_ty[idx_slot] = TypeSet::INT32;
+            return Ok(());
+        }
+
+        let (arr_hit_bb, gen_bb, merge_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let m_arr = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+        let m_idx = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::INT32);
+
+        let shapes = self.snap.array_shapes.clone();
+        for shape in shapes {
+            let sref = self.consts.intern(shape);
+            let cond = self.b.emit_val(Op::TestShape(src_val, sref), None);
+            let miss_bb = self.b.create_block();
+            self.b.terminate(Terminator::Branch {
+                cond,
+                then_target: arr_hit_bb,
+                then_args: Vec::new(),
+                else_target: miss_bb,
+                else_args: Vec::new(),
+            });
+            self.b.switch_to_block(miss_bb);
+        }
+        self.b.terminate(Terminator::Jump {
+            target: gen_bb,
+            args: Vec::new(),
+        });
+
+        self.b.switch_to_block(arr_hit_bb);
         self.b.emit_void(
             Op::GuardProtector(ProtectorId::new(ProtectorKind::ArrayIterator as u16)),
             Some(fs),
         );
-        let arr = self.reg_val(src);
-        self.emit_guard_standard_array_shape(arr, fs);
-        let arr_slot = self.reg_count + 1 + loop_id * 2;
-        let idx_slot = arr_slot + 1;
         let zero = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_i32(0)));
-        self.state[arr_slot] = arr;
-        self.state_ty[arr_slot] = TypeSet::OBJECT;
-        self.state[idx_slot] = zero;
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![src_val, zero],
+        });
+
+        self.b.switch_to_block(gen_bb);
+        self.is_pure_read_only = false;
+        let neg_idx = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::GetSyncIter, vec![src_val]),
+            Some(after_get_fs_id),
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![undef, neg_idx],
+        });
+
+        self.b.switch_to_block(merge_bb);
+        self.state[arr_slot] = m_arr;
+        self.state_ty[arr_slot] = TypeSet::ANY_JS;
+        self.state[idx_slot] = m_idx;
         self.state_ty[idx_slot] = TypeSet::INT32;
         Ok(())
     }
 
     /// Emits fused `IteratorNext` + `IteratorDone` + `JumpIfTrue(exit)` + `IteratorValue(dst)`
-    /// as a direct dense-array indexed step, terminating the header block.
+    /// dispatching between the zero-overhead dense-array indexed fast path (`idx >= 0`) and the
+    /// general synchronous iterator helper (`idx < 0`), terminating the header block.
     pub(super) fn emit_for_of_step(&mut self, pc: u32) -> Result<bool, BuildFailure> {
         let Some(&loop_id) = self.for_of.by_loop_pc.get(&pc) else {
             return Err(BuildFailure::Unsupported);
         };
         let spec = self.for_of.loops[loop_id];
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let done_fs = self
+            .frame_state(spec.done_pc)
+            .ok_or(BuildFailure::Unsupported)?;
         let arr_slot = self.reg_count + 1 + spec.id * 2;
         let idx_slot = arr_slot + 1;
         let arr = self.state[arr_slot];
         let idx_tagged = self.state[idx_slot];
+        let body_bb = *self
+            .pc_to_block
+            .get(&spec.iter_val_pc)
+            .ok_or(BuildFailure::Unsupported)?;
 
-        // Re-guard standard Array shape in case loop body mutated the array's shape/prototype.
-        self.emit_guard_standard_array_shape(arr, fs);
         let idx_i32 = self.b.emit_val(Op::UnboxInt32(idx_tagged), None);
-        let len_i32 = self
-            .b
-            .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
-        let in_bounds = self
-            .b
-            .emit_val(Op::CmpI32(IntCmp::Ult, idx_i32, len_i32), None);
+        let zero = self.c_i32(0);
+        let is_arr_mode = self.b.emit_val(Op::CmpI32(IntCmp::Ge, idx_i32, zero), None);
 
-        let (step_bb, done_bb) = (self.b.create_block(), self.b.create_block());
+        let (arr_bb, gen_bb, done_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
         self.b.terminate(Terminator::Branch {
-            cond: in_bounds,
-            then_target: step_bb,
+            cond: is_arr_mode,
+            then_target: arr_bb,
             then_args: Vec::new(),
-            else_target: done_bb,
+            else_target: gen_bb,
             else_args: Vec::new(),
         });
 
-        // Exhausted exit: clear virtual iterator slots and jump past `iterator_close`.
+        // Exhausted exit shared by both modes: clear virtual slots and jump past `iterator_close`.
         self.b.switch_to_block(done_bb);
         let mut exit_state = self.state.clone();
         let undef = self.c_val(ConstVal::Undefined);
@@ -359,7 +446,24 @@ impl GraphCtx {
             self.state = saved;
         }
 
-        // In-bounds step: load dense element, reject hole via deopt, advance `idx`, jump to body.
+        // Mode 1: dense standard Array indexed step.
+        self.b.switch_to_block(arr_bb);
+        self.emit_guard_standard_array_shape(arr, fs);
+        let len_i32 = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+        let in_bounds = self
+            .b
+            .emit_val(Op::CmpI32(IntCmp::Ult, idx_i32, len_i32), None);
+        let step_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: in_bounds,
+            then_target: step_bb,
+            then_args: Vec::new(),
+            else_target: done_bb,
+            else_args: Vec::new(),
+        });
+
         self.b.switch_to_block(step_bb);
         self.b.emit_void(Op::GuardDenseArray(arr), Some(fs));
         let elems = self.b.emit_val(
@@ -391,17 +495,38 @@ impl GraphCtx {
             .emit_val(Op::AddI32(idx_i32, one, OnOverflow::Deopt), Some(fs));
         let next_idx_boxed = self.b.emit_val(Op::BoxInt32(next_idx), None);
 
-        self.state[idx_slot] = next_idx_boxed;
-        self.state_ty[idx_slot] = TypeSet::INT32;
-        self.set_reg(spec.val_reg, elem, TypeSet::ANY_JS);
-
-        let body_bb = *self
-            .pc_to_block
-            .get(&spec.iter_val_pc)
-            .ok_or(BuildFailure::Unsupported)?;
+        let mut arr_body_state = self.state.clone();
+        arr_body_state[idx_slot] = next_idx_boxed;
+        arr_body_state[usize::from(spec.val_reg)] = elem;
         self.b.terminate(Terminator::Jump {
             target: body_bb,
-            args: self.state.clone(),
+            args: arr_body_state,
+        });
+
+        // Mode 2: generic synchronous iterator step (`RegExpStringIterator`, Map/Set, custom).
+        self.b.switch_to_block(gen_bb);
+        self.is_pure_read_only = false;
+        let gen_val = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::IterStep, vec![idx_tagged]),
+            Some(done_fs),
+        );
+        let hole = self.c_val(ConstVal::Hole);
+        let is_done = self.b.emit_val(Op::CmpTaggedIdentity(gen_val, hole), None);
+        let gen_body_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_done,
+            then_target: done_bb,
+            then_args: Vec::new(),
+            else_target: gen_body_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(gen_body_bb);
+        let mut gen_body_state = self.state.clone();
+        gen_body_state[usize::from(spec.val_reg)] = gen_val;
+        self.b.terminate(Terminator::Jump {
+            target: body_bb,
+            args: gen_body_state,
         });
         Ok(true)
     }

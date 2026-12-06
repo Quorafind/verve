@@ -301,6 +301,7 @@ impl DirectT2Callback {
             last_deopt_id: u32::MAX,
             rc_pin_spill: false,
             rc_pin_base: 0,
+            active_generic_iters: 0,
         };
         Some(DirectT2Batch {
             entry_ptr: target.entry_ptr,
@@ -526,6 +527,7 @@ fn invoke_direct(
         last_deopt_id: u32::MAX,
         rc_pin_spill: false,
         rc_pin_base: 0,
+        active_generic_iters: 0,
     };
 
     let mut out_ret = RawValue::UNDEFINED.to_bits();

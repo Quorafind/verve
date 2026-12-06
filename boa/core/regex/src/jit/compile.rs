@@ -13,11 +13,22 @@ use crate::{CharClass, Flags};
 /// machine code instead of bouncing back to Rust on each failed offset.
 #[must_use]
 pub(crate) const fn uses_inline_scan(program: &Program) -> bool {
-    !program.flags.contains(Flags::STICKY)
-        && matches!(
-            program.prefilter,
-            Prefilter::None | Prefilter::AsciiStartBitmap(_)
-        )
+    if program.flags.contains(Flags::STICKY) {
+        return false;
+    }
+    match program.prefilter {
+        Prefilter::None | Prefilter::AsciiStartBitmap(_) => true,
+        Prefilter::InnerByteAfterClass {
+            min_len, max_len, ..
+        } => {
+            min_len <= i32::MAX as u32
+                && match max_len {
+                    Some(m) => m <= i32::MAX as u32,
+                    None => true,
+                }
+        }
+        Prefilter::StartAnchor | Prefilter::LiteralPrefix(_) => false,
+    }
 }
 
 /// Returns `true` when `program` compiles with a 128-entry ASCII top-level alternation jump table.
@@ -399,23 +410,162 @@ mod x64_backend {
             self.asm.mov_rm(STEPS, Mem::disp(STATE, off::STEPS_LEFT));
 
             self.asm.bind(self.lbl_scan_entry)?;
-            if self.inline_scan
-                && let Prefilter::AsciiStartBitmap(bits) = self.prog.prefilter
-            {
-                let (scan_skip, scan_hit) = (self.asm.new_label(), self.asm.new_label());
-                self.asm.cmp_rr(POS, LEN);
-                self.asm.jcc(Cond::Ae, self.lbl_real_no_match);
-                self.load_unit(Gpr::Rax, 0);
-                self.asm.cmp32_ri(Gpr::Rax, 128);
-                self.asm.jcc(Cond::Ae, scan_skip);
-                self.test_ascii_bitmap(Gpr::Rax, bits, scan_hit, scan_skip);
-                self.asm.bind(scan_skip)?;
-                self.asm.add_ri(POS, 1);
-                self.asm.jmp(self.lbl_scan_entry);
-                self.asm.bind(scan_hit)?;
+            if self.inline_scan {
+                match self.prog.prefilter {
+                    Prefilter::AsciiStartBitmap(bits) => {
+                        let (scan_skip, scan_hit) = (self.asm.new_label(), self.asm.new_label());
+                        self.asm.cmp_rr(POS, LEN);
+                        self.asm.jcc(Cond::Ae, self.lbl_real_no_match);
+                        self.load_unit(Gpr::Rax, 0);
+                        self.asm.cmp32_ri(Gpr::Rax, 128);
+                        self.asm.jcc(Cond::Ae, scan_skip);
+                        self.test_ascii_bitmap(Gpr::Rax, bits, scan_hit, scan_skip);
+                        self.asm.bind(scan_skip)?;
+                        self.asm.add_ri(POS, 1);
+                        self.asm.jmp(self.lbl_scan_entry);
+                        self.asm.bind(scan_hit)?;
+                    }
+                    Prefilter::InnerByteAfterClass {
+                        byte,
+                        class_bits,
+                        min_len,
+                        max_len,
+                    } => {
+                        self.emit_inline_inner_byte_scan(byte, class_bits, min_len, max_len)?;
+                    }
+                    _ => {}
+                }
             }
             self.asm.mov_mr(Mem::disp(STATE, off::MATCH_START), POS);
             self.consume_step();
+            Ok(())
+        }
+
+        fn emit_inline_inner_byte_scan(
+            &mut self,
+            byte: u8,
+            class_bits: [u64; 2],
+            min_len: u32,
+            max_len: Option<u32>,
+        ) -> Result<(), AsmError> {
+            let (find_start, byte_loop, found_byte, back_loop, back_done, advance, hit) = (
+                self.asm.new_label(),
+                self.asm.new_label(),
+                self.asm.new_label(),
+                self.asm.new_label(),
+                self.asm.new_label(),
+                self.asm.new_label(),
+                self.asm.new_label(),
+            );
+            // `R8 = POS + min_len`; abort if `R8 >= LEN`.
+            self.asm.mov_rr(Gpr::R8, POS);
+            if min_len != 0 {
+                self.asm.add_ri(Gpr::R8, min_len.cast_signed());
+            }
+            self.asm.bind(find_start)?;
+            self.asm.cmp_rr(Gpr::R8, LEN);
+            self.asm.jcc(Cond::Ae, self.lbl_real_no_match);
+
+            // Latin-1 8-byte SWAR fast scan; falls into `byte_loop` on match or tail < 8 bytes.
+            if matches!(self.width, ElemWidth::Latin1) {
+                self.emit_swar_byte_scan(byte, byte_loop)?;
+            }
+
+            self.asm.bind(byte_loop)?;
+            self.asm.cmp_rr(Gpr::R8, LEN);
+            self.asm.jcc(Cond::Ae, self.lbl_real_no_match);
+            match self.width {
+                ElemWidth::Latin1 => self
+                    .asm
+                    .movzx_rm8(Gpr::Rax, Mem::indexed(INPUT, Gpr::R8, Scale::X1, 0)),
+                ElemWidth::Utf16 => self
+                    .asm
+                    .movzx_rm16(Gpr::Rax, Mem::indexed(INPUT, Gpr::R8, Scale::X2, 0)),
+            }
+            self.asm.cmp32_ri(Gpr::Rax, i32::from(byte));
+            self.asm.jcc(Cond::E, found_byte);
+            self.asm.add_ri(Gpr::R8, 1);
+            self.asm.jmp(byte_loop);
+
+            // Rewind `R11 = hit` down to `floor` while preceding unit belongs to `class_bits`.
+            self.asm.bind(found_byte)?;
+            self.asm.mov_rr(Gpr::R9, POS);
+            if let Some(mx) = max_len {
+                let no_sat = self.asm.new_label();
+                self.asm.mov_rr(Gpr::Rax, Gpr::R8);
+                self.asm.sub_ri(Gpr::Rax, mx.cast_signed());
+                self.asm.jcc(Cond::Ae, no_sat);
+                self.asm.xor32_rr(Gpr::Rax, Gpr::Rax);
+                self.asm.bind(no_sat)?;
+                self.asm.cmp_rr(Gpr::Rax, Gpr::R9);
+                self.asm.cmovcc_rr(Cond::A, Gpr::R9, Gpr::Rax);
+            }
+            self.asm.mov_rr(Gpr::R11, Gpr::R8);
+            self.asm.bind(back_loop)?;
+            self.asm.cmp_rr(Gpr::R11, Gpr::R9);
+            self.asm.jcc(Cond::Be, back_done);
+            match self.width {
+                ElemWidth::Latin1 => self
+                    .asm
+                    .movzx_rm8(Gpr::Rax, Mem::indexed(INPUT, Gpr::R11, Scale::X1, -1)),
+                ElemWidth::Utf16 => self
+                    .asm
+                    .movzx_rm16(Gpr::Rax, Mem::indexed(INPUT, Gpr::R11, Scale::X2, -2)),
+            }
+            if let Some((lo, hi)) = single_ascii_range(class_bits) {
+                self.asm.sub32_ri(Gpr::Rax, lo.cast_signed());
+                self.asm.cmp32_ri(Gpr::Rax, (hi - lo).cast_signed());
+                self.asm.jcc(Cond::A, back_done);
+                self.asm.sub_ri(Gpr::R11, 1);
+                self.asm.jmp(back_loop);
+            } else {
+                let back_step = self.asm.new_label();
+                self.asm.cmp32_ri(Gpr::Rax, 128);
+                self.asm.jcc(Cond::Ae, back_done);
+                self.test_ascii_bitmap(Gpr::Rax, class_bits, back_step, back_done);
+                self.asm.bind(back_step)?;
+                self.asm.sub_ri(Gpr::R11, 1);
+                self.asm.jmp(back_loop);
+            }
+
+            self.asm.bind(back_done)?;
+            self.asm.mov_rr(Gpr::Rax, Gpr::R8);
+            self.asm.sub_rr(Gpr::Rax, Gpr::R11);
+            self.asm.cmp_ri(Gpr::Rax, min_len.cast_signed());
+            self.asm.jcc(Cond::B, advance);
+            self.asm.mov_rr(POS, Gpr::R11);
+            self.asm.jmp(hit);
+
+            self.asm.bind(advance)?;
+            self.asm.add_ri(Gpr::R8, 1);
+            self.asm.jmp(find_start);
+            self.asm.bind(hit)
+        }
+
+        fn emit_swar_byte_scan(&mut self, byte: u8, byte_loop: Label) -> Result<(), AsmError> {
+            let swar_loop = self.asm.new_label();
+            self.asm.cmp_ri(LEN, 8);
+            self.asm.jcc(Cond::B, byte_loop);
+            self.asm.lea(Gpr::R9, Mem::disp(LEN, -8));
+            self.asm.cmp_rr(Gpr::R8, Gpr::R9);
+            self.asm.jcc(Cond::A, byte_loop);
+            self.asm.mov_ri64(Gpr::Rdx, u64::from_ne_bytes([byte; 8]));
+            self.asm.mov_ri64(Gpr::R10, 0x0101_0101_0101_0101);
+            self.asm.mov_ri64(Gpr::R11, 0x8080_8080_8080_8080);
+
+            self.asm.bind(swar_loop)?;
+            self.asm
+                .mov_rm(Gpr::Rax, Mem::indexed(INPUT, Gpr::R8, Scale::X1, 0));
+            self.asm.xor_rr(Gpr::Rax, Gpr::Rdx);
+            self.asm.mov_rr(Gpr::Rcx, Gpr::Rax);
+            self.asm.sub_rr(Gpr::Rcx, Gpr::R10);
+            self.asm.not(Gpr::Rax);
+            self.asm.and_rr(Gpr::Rcx, Gpr::Rax);
+            self.asm.test_rr(Gpr::Rcx, Gpr::R11);
+            self.asm.jcc(Cond::Ne, byte_loop);
+            self.asm.add_ri(Gpr::R8, 8);
+            self.asm.cmp_rr(Gpr::R8, Gpr::R9);
+            self.asm.jcc(Cond::Be, swar_loop);
             Ok(())
         }
 
@@ -486,7 +636,9 @@ mod x64_backend {
                 self.asm.add_ri(POS, 1);
                 self.asm.cmp_rr(POS, LEN);
                 let stop_cond = match self.prog.prefilter {
-                    Prefilter::AsciiStartBitmap(_) => Cond::Ae,
+                    Prefilter::AsciiStartBitmap(_) | Prefilter::InnerByteAfterClass { .. } => {
+                        Cond::Ae
+                    }
                     _ => Cond::A,
                 };
                 self.asm.jcc(stop_cond, self.lbl_real_no_match);

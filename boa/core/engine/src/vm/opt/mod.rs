@@ -636,6 +636,7 @@ fn lower_mir_to_opt_code(
     let is_pure_alloc_string =
         built.is_pure_read_only && has_str_concat && !has_obj_alloc && !has_other_side_effect;
     let direct_call_ok = osr_pc.is_none()
+        && !built.has_for_of_handlers
         && cb.is_ordinary()
         && !cb.is_class_constructor()
         && !cb.is_derived_constructor()

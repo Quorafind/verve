@@ -6,8 +6,8 @@ use boa_jit_abi::{ElementsKind, ObjectFlags};
 use crate::builtins::{Array, OrdinaryObject, function::OrdinaryFunction};
 use crate::heap::TracedValue;
 use crate::object::cell::{
-    AccessorPair, alloc_array_cell_in, alloc_function_cell_in, alloc_native_cell_in,
-    alloc_ordinary_cell_in, cell_header, cell_set_inobject,
+    AccessorPair, alloc_array_cell_in, alloc_array_cell_with_backing_in, alloc_function_cell_in,
+    alloc_native_cell_in, alloc_ordinary_cell_in, cell_header, cell_set_inobject,
 };
 use crate::object::elements::Elements;
 use crate::object::shape::v2::{PropertyKind, ShapeCell, TempRoot, borrow_descriptors};
@@ -256,28 +256,26 @@ impl ObjectTemplate {
             Elements::from_cell(elem_root.cell_ptr()).set_raw(i as u32 + 1, val);
         }
 
-        let slot_arr = SlotArray::alloc_in(3, heap);
-        slot_arr.set(0, TracedValue::from_js_value(JsValue::from(start)));
-        slot_arr.set(1, TracedValue::from_js_value(JsValue::from(input.clone())));
-        slot_arr.set(2, TracedValue::undefined());
+        // SAFETY: `start` (number), `input` (`JsString`, non-GC RC leaf), and `undefined` hold no
+        // GC-managed cell pointers and remain valid across `SlotArray` allocation.
+        let slot_arr = unsafe {
+            SlotArray::from_non_gc_3_in(
+                TracedValue::from_js_value(JsValue::from(start)),
+                TracedValue::from_string(input.clone()),
+                TracedValue::undefined(),
+                heap,
+            )
+        };
         let slot_root = TempRoot::new(slot_arr.cell_ptr());
 
-        let obj_cell = alloc_array_cell_in(shape_root.cell_ptr(), ObjectFlags::EMPTY, len, heap);
-        cell_header(obj_cell).set_elements(
-            obj_cell,
-            elem_root
-                .cell_ptr()
-                .to_raw_value()
-                .expect("ElementsCell fits in RawValue"),
-        );
-        cell_header(obj_cell).set_slots(
-            obj_cell,
-            slot_root
-                .cell_ptr()
-                .to_raw_value()
-                .expect("SlotArrayCell fits in RawValue"),
-        );
-        obj_cell
+        alloc_array_cell_with_backing_in(
+            &shape_root,
+            ObjectFlags::EMPTY,
+            len,
+            &slot_root,
+            &elem_root,
+            heap,
+        )
     }
 }
 
