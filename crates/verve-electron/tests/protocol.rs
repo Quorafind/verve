@@ -511,3 +511,86 @@ fn an_xhr_to_a_custom_scheme_works_from_a_standard_page_and_fails_from_one_witho
         assert_eq!(answer["value"], json!(wanted), "{privileges}");
     }
 }
+
+#[test]
+fn a_page_reads_another_custom_scheme_only_when_it_is_cors_enabled() {
+    // Electron 39.8.10 (E:/verve-test/probe-cors4): a `corsEnabled` scheme's answers are read
+    // whole from another origin, with no `Access-Control-Allow-Origin`; another scheme's are
+    // refused in `cors` mode before the handler is asked, opaque in `no-cors` mode. A module is
+    // a `cors` load, and goes with the page's `Origin`.
+    let main = "const { app, BrowserWindow, protocol, net } = require('electron');
+        const { pathToFileURL } = require('url'); const path = require('path');
+        protocol.registerSchemesAsPrivileged([
+          { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true } },
+          { scheme: 'corsapp', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+          { scheme: 'plainapp', privileges: { standard: true, secure: true, supportFetchAPI: true } },
+        ]);
+        const other = (req) => {
+          const script = new URL(req.url).pathname.endsWith('.js');
+          const body = script
+            ? 'window.ran = (window.ran || []).concat(' + JSON.stringify(req.url + ' ' + req.headers.get('origin')) + ')'
+            : 'secret';
+          return new Response(body, { headers: { 'content-type': script ? 'text/javascript' : 'text/plain', 'x-hidden': '1' } });
+        };
+        app.whenReady().then(() => {
+          protocol.handle('app', (req) => net.fetch(pathToFileURL(path.join(__dirname, 'site', new URL(req.url).pathname)).toString()));
+          protocol.handle('corsapp', other);
+          protocol.handle('plainapp', other);
+          const win = new BrowserWindow({ show: false });
+          win.loadURL('app://bundle/index.html');
+        });";
+    let app = App::launch_script(main, &site());
+    let contents = bundle(&app);
+    let done = |app: &App| app.eval_renderer(contents, "document.readyState") == r#""complete""#;
+    assert!(app.run_until(done, TIMEOUT), "console: {:?}", app.console());
+    let answer = app.run_page(
+        contents,
+        "const show = async (r) => [r.type, r.status, r.headers.get('x-hidden'), await r.text()].join(' ');
+         const out = [];
+         for (const [label, url, init] of [
+           ['cors', 'corsapp://x/a'],
+           ['plain', 'plainapp://x/a'],
+           ['plain-no-cors', 'plainapp://x/a', { mode: 'no-cors' }],
+           ['same', 'app://bundle/data.json'],
+           ['other-host', 'app://other/data.json'],
+         ]) {
+           try { out.push(label + ' ' + await show(await fetch(url, init))); }
+           catch (e) { out.push(label + ' ' + e.message); }
+         }
+         const load = (src) => new Promise((resolve) => {
+           const s = document.createElement('script'); s.type = 'module'; s.src = src;
+           s.onload = () => resolve('load'); s.onerror = () => resolve('error'); document.head.append(s);
+         });
+         out.push('module-cors ' + await load('corsapp://x/m.js'));
+         out.push('module-plain ' + await load('plainapp://x/m.js'));
+         out.push('ran ' + window.ran);
+         return out;",
+        TIMEOUT,
+    );
+    assert_eq!(
+        answer["value"],
+        json!([
+            "cors basic 200 1 secret",
+            "plain Failed to fetch",
+            "plain-no-cors opaque 0  ",
+            r#"same basic 200  {"x":1}"#,
+            "other-host Failed to fetch",
+            "module-cors load",
+            "module-plain error",
+            "ran corsapp://x/m.js app://bundle",
+        ]),
+        "console: {:?}",
+        app.console()
+    );
+    let console = app.console().join("\n");
+    for refused in [
+        "Access to fetch at 'plainapp://x/a' from origin 'app://bundle' has been blocked by CORS \
+         policy: Cross origin requests are only supported for protocol schemes: corsapp, data, \
+         http, https.",
+        "Access to script at 'plainapp://x/m.js' from origin 'app://bundle' has been blocked by \
+         CORS policy: Cross origin requests are only supported for protocol schemes: corsapp, \
+         data, http, https.",
+    ] {
+        assert!(console.contains(refused), "{console}");
+    }
+}

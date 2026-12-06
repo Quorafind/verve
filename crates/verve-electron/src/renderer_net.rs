@@ -86,10 +86,16 @@ pub(crate) struct RendererNet {
     open: RefCell<HashMap<u64, Responder>>,
     watch: Rc<Watch>,
     asks: Rc<Asks>,
+    /// The custom schemes registered `corsEnabled`.
+    cors_schemes: Vec<String>,
 }
 
 impl RendererNet {
-    pub(crate) fn new(session: Arc<Session>, outbox: Outbox, jar: Arc<CookieStore>) -> Rc<Self> {
+    pub(crate) fn new(
+        session: Arc<Session>,
+        outbox: Outbox,
+        (jar, cors_schemes): (Arc<CookieStore>, Vec<String>),
+    ) -> Rc<Self> {
         let asks = Rc::new(Asks {
             owner: Arc::clone(&session),
             session: session.id(),
@@ -110,6 +116,7 @@ impl RendererNet {
             open: RefCell::default(),
             watch,
             asks,
+            cors_schemes,
         })
     }
 
@@ -227,7 +234,13 @@ pub(crate) fn install(
 ) -> Network {
     let session = hub.session_for(prefs.partition.as_deref());
     let jar = hub.cookies_of(&session);
-    let net = RendererNet::new(Arc::clone(&session), Rc::clone(outbox), Arc::clone(&jar));
+    let privileged = hub.privileged();
+    let cors_schemes = crate::hub::scheme_names(&privileged, |p| p.cors_enabled);
+    let net = RendererNet::new(
+        Arc::clone(&session),
+        Rc::clone(outbox),
+        (Arc::clone(&jar), cors_schemes),
+    );
     runtime.set_browser_net(Some(Rc::clone(&net) as Rc<dyn BrowserNet>));
     let cookies = Box::new(PageCookies {
         jar,
@@ -237,7 +250,7 @@ pub(crate) fn install(
     Network {
         net,
         session,
-        privileged: hub.privileged(),
+        privileged,
         cookies,
     }
 }
@@ -245,6 +258,10 @@ pub(crate) fn install(
 impl BrowserNet for RendererNet {
     fn custom(&self, url: &url::Url) -> bool {
         self.session.handles(url.scheme())
+    }
+
+    fn cors_schemes(&self) -> Vec<String> {
+        self.cors_schemes.clone()
     }
 
     fn handle(

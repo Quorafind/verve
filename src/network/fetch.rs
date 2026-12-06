@@ -199,8 +199,30 @@ fn begin(
         .map_err(|_| crate::native::type_error(format!("Invalid URL: {}", outgoing.url)))?;
     let head = request_head(&outgoing, &url, how.resource_type, how.initiator.clone());
     if let Some(net) = how.net.clone().filter(|net| net.custom(&url)) {
+        // A page's request: the same-origin policy decides before the host is asked.
+        let opaque = match &how.client {
+            Some(client) => {
+                let follow = !matches!(outgoing.redirect.as_str(), "manual" | "error");
+                let mut cors = Cors::new(
+                    &client.origin,
+                    &outgoing.mode,
+                    &outgoing.credentials,
+                    follow,
+                )
+                .asked_by(client.what);
+                match cors.custom(&url, &net.cors_schemes()) {
+                    Ok(opaque) => opaque,
+                    Err(message) => {
+                        policy::refuse(&message, resolvers, cx);
+                        return Ok(());
+                    }
+                }
+            }
+            None => false,
+        };
         let body = outgoing.body;
-        return crate::browser_net::begin_custom(net, head, body, signal, resolvers.clone(), cx);
+        let answer = (signal, resolvers.clone(), opaque);
+        return crate::browser_net::begin_custom(net, head, body, answer, cx);
     }
     if answered_without_network(&outgoing.method, &url, how.net.as_ref(), resolvers, cx)? {
         return Ok(());

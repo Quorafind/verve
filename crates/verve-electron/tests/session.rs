@@ -510,6 +510,35 @@ fn a_listener_changes_the_headers_the_server_gets_and_the_ones_the_page_reads() 
 }
 
 #[test]
+fn an_allow_origin_a_listener_adds_lets_the_page_read_another_origin() {
+    // Electron 39.8.10 (E:/verve-test/probe-cors4b): the CORS check reads the headers as the
+    // listener left them, so an app may open a server to its pages; without them, the page
+    // of another origin is refused.
+    let (port, _) = server();
+    let base = format!("http://127.0.0.1:{port}");
+    let setup = "session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb(d.url.endsWith('/opened')
+        ? { responseHeaders: Object.assign({}, d.responseHeaders,
+            { 'Access-Control-Allow-Origin': ['*'], 'Access-Control-Expose-Headers': ['x-resp'] }) }
+        : {}));";
+    let app = page_app(setup, &base);
+    done(&app);
+    let contents = contents_of(&app);
+    let page = app.run_page(
+        contents,
+        &format!(
+            "const read = (path) => fetch('http://localhost:{port}' + path)
+               .then((r) => [r.type, r.status, r.headers.get('x-resp')].join(' '), (e) => String(e));
+             return [await read('/opened'), await read('/closed')];"
+        ),
+        TIMEOUT,
+    );
+    assert_eq!(
+        page["value"],
+        json!(["cors 200 y", "TypeError: Failed to fetch"])
+    );
+}
+
+#[test]
 fn what_a_listener_is_told_has_the_fields_electron_gives_in_its_order() {
     let (port, _) = server();
     let base = format!("http://127.0.0.1:{port}");
