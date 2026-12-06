@@ -317,16 +317,20 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
             None => None,
         };
         if let Some(bytes) = bytes {
-            crate::shared(cx)
-                .blobs
-                .borrow_mut()
-                .insert(url.clone(), bytes);
+            let kind = match blob.as_object() {
+                Some(b) => crate::print(&b.get(js_string!("type"), cx)?),
+                None => String::new(),
+            };
+            let shared = crate::shared(cx);
+            shared.blobs.borrow_mut().insert(url.clone(), bytes);
+            shared.blob_types.borrow_mut().insert(url.clone(), kind);
         }
         Ok(js_text(&url))
     }),
     ("revokeObjectURL", 1, |_, args, cx| {
         let url = arg_text(args, 0, cx)?;
         crate::shared(cx).blobs.borrow_mut().remove(&url);
+        crate::shared(cx).blob_types.borrow_mut().remove(&url);
         Ok(JsValue::undefined())
     }),
 ];

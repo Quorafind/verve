@@ -1,7 +1,6 @@
 # XMLHttpRequest to the standard
 
-Status: 2026-12-06. Steps 1 and 2 done; the steps below are in order of work. Follows `docs/cors.md` and
-`docs/cookies.md`.
+Status: 2026-12-06. Steps 1 to 3 done. Follows `docs/cors.md` and `docs/cookies.md`.
 
 ## Where we are
 
@@ -118,6 +117,55 @@ for gaps of step 3: `xhr/response-method` reads a head that ends in bare LFs, an
 `xhr/send-authentication-cors-setrequestheader-no-cred` expects the `error` event a synchronous
 request does not fire (it throws, as the standard and Chromium have it).
 
+## Where step 3 left it
+
+The kernel's `fetch` and `http` gained what a page's request needs. In `src/network/`:
+
+- `http/parser.rs` is `http.rs`'s parser, moved out. A client's parser can be lenient (Node's
+  `insecureHTTPParser`), and a page's `fetch` reads with it, as Chromium reads a response:
+  lines may end in a bare LF; a head the connection's end cuts short is the head; a line with
+  no colon is passed over; a folded line goes on with the value before it; a `Content-Length`
+  list of one length is that length; chunks win over a length. A NUL or a lone CR in a header
+  line is a network error.
+- Header values are byte strings both ways, for every realm, as Node has them: a byte is the
+  code point of the same number when read, and a head whose characters all fit a byte is
+  written byte for byte. A `Location` is read as UTF-8 when its bytes are, as undici reads it.
+  A response's header value is trimmed only of HTTP white space (`\x0b` and `\x0c` stay).
+- `fetch/agent.rs`: the keep-alive agent, and one retry for a request whose pooled connection
+  was closed under it before any answer (`ECONNRESET`, `EPIPE`, `ECONNABORTED`), as Chromium
+  retries one.
+- A page's request names its headers as the page gave them (`Headers` keeps each name's first
+  spelling) and the browser's own as Chromium does (`User-Agent`, `Accept-Language`). Its
+  `User-Agent` is `navigator.userAgent` (`verve-dom` gives the runtime the one its options
+  say).
+- `fetch/referrer.rs`: a page's `fetch` and `XMLHttpRequest` go with a `Referer`, decided per
+  hop by the request's referrer policy (`strict-origin-when-cross-origin` by default); a
+  redirect's `Referrer-Policy` is the policy from then on. The page's address comes in
+  `PageClient::referrer`. A sent `Referer` made `fetch/api/redirect/redirect-referrer*` honour
+  the redirect's policy; they passed before only because nothing was sent.
+- `Access-Control-Allow-Origin` and `Access-Control-Expose-Headers` are trimmed only of tabs
+  and spaces: `\x0b*` is no `*` (`cors/origin`, which passed before because the strict parser
+  refused the head).
+- `fetch/local.rs`: `data:` and `blob:`. A `data:` address answers only its `Content-Type`,
+  nothing for `HEAD`, and its base64 is forgiving-base64 (the module loader keeps reading it
+  as `Buffer` does). A `blob:` address answers its type and length, and honours a single
+  byte `Range` (`206`, `Content-Range`); any other `Range` is a network error.
+- `fetch/auth.rs`: a URL's credentials (`open()`'s user and password become them) are taken
+  out of it and sent only when a `401` challenges for `Basic` a request that includes
+  credentials and is not a CORS one. The credentials that worked are kept for their origin and
+  directory, per realm, and go with later requests under it from the start.
+
+`XMLHttpRequest` keeps an author header's values apart, so the wire joins them and nothing
+trims the joined value again (`x\tx, ` keeps its space). The progress of an encoded body is not
+computable: its `Content-Length` says nothing of the decoded bytes that are counted.
+
+Left for later:
+
+- The DOM's own loads (scripts, images, styles, `cors` loads too) send no `Referer` yet.
+- No prompt and no Electron `login` event for a `401` without credentials; no `Digest`.
+- Only a page's `fetch` reads a response leniently: a Node realm's `http` keeps Node's strict
+  parser, as Node has it.
+
 ## Order of work
 
 1. **The asynchronous request, to the standard.**
@@ -164,7 +212,7 @@ request does not fire (it throws, as the standard and Chromium have it).
    - Checked against Electron 39.8.10 for a scheme `protocol.handle` answers: the main
      process answers on its own thread, so the wait ends.
 
-3. **The fetch gaps the tests show through XHR.**
+3. **The fetch gaps the tests show through XHR.** Done (above).
    - A `data:` response carries only `Content-Type`, and a `data:` URL whose base64 is not
      forgiving-base64 (`=` misplaced, a length that leaves one character over) is a network
      error (`xhr/send-network-error-sync-events`).

@@ -82,6 +82,45 @@ pub fn unbase64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Base64 by the standard's forgiving-base64 decode, as a browser reads a `data:` address: ASCII
+/// white space ignored, the `+/` alphabet only, padding whole or none, and no bits left over in
+/// a way padding could not explain. `None` when it is not base64 so.
+pub fn forgiving_base64(text: &str) -> Option<Vec<u8>> {
+    let text: Vec<u8> = text
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
+        .collect();
+    let mut body = text.as_slice();
+    if body.len() % 4 == 0 {
+        body = body
+            .strip_suffix(b"==")
+            .or_else(|| body.strip_suffix(b"="))
+            .unwrap_or(body);
+    }
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    let (mut buffer, mut bits) = (0u32, 0);
+    for &c in body {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// The bytes of an `ArrayBuffer`, a typed array or a `DataView`.
 pub fn bytes_of(value: &JsValue, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
     let Some(object) = value.as_object() else {
@@ -112,22 +151,26 @@ pub fn bytes_of(value: &JsValue, context: &mut Context) -> JsResult<Option<Vec<u
 
 // ─── data: and percent-encoding ──────────────────────────────────────────────────────────────────────────────────
 
-/// A `data:` address's type and bytes, by the standard's data: URL processor.
+/// A `data:` address's type and bytes, by the standard's data: URL processor: its base64 is
+/// [`forgiving_base64`].
 pub fn data_url(url: &url::Url) -> Result<(String, Vec<u8>), String> {
-    data_url_with(url, |body| Ok(percent_decode(body)))
+    data_url_with(url, |body| Ok(percent_decode(body)), forgiving_base64)
 }
 
 /// [`data_url`] where a malformed `%` escape is an error, as Verve's module loader takes it,
-/// not kept as it is.
+/// not kept as it is, and base64 is read as Node's `Buffer` reads it ([`unbase64`]).
 pub fn data_url_strict(url: &url::Url) -> Result<(String, Vec<u8>), String> {
-    data_url_with(url, |body| {
-        percent_decode_strict(body).map_err(str::to_owned)
-    })
+    data_url_with(
+        url,
+        |body| percent_decode_strict(body).map_err(str::to_owned),
+        unbase64,
+    )
 }
 
 fn data_url_with(
     url: &url::Url,
     decode: fn(&str) -> Result<Vec<u8>, String>,
+    base64: fn(&str) -> Option<Vec<u8>>,
 ) -> Result<(String, Vec<u8>), String> {
     if url.scheme() != "data" {
         return Err("not a data: URL".to_owned());
@@ -150,7 +193,7 @@ fn data_url_with(
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
             .collect();
-        bytes = unbase64(&text).ok_or_else(|| "invalid base64 in data: URL".to_owned())?;
+        bytes = base64(&text).ok_or_else(|| "invalid base64 in data: URL".to_owned())?;
         let cut = head.trim_end_matches(' ').len() - 1;
         kind.truncate(cut);
     }
@@ -394,6 +437,21 @@ mod tests {
             ("text/plain;charset=utf-8".into(), b"x".to_vec())
         );
         assert!(data_url(&url::Url::parse("data:;base64,%%%").unwrap()).is_err());
+        // Forgiving-base64: white space goes, padding is whole or none, `-_` are not base64.
+        assert_eq!(parse("data:;base64,SGV s bG8").1, b"Hello");
+        for bad in [
+            "data:;base64,SGVsbG8==",
+            "data:;base64,SGVsb",
+            "data:;base64,-_8=",
+        ] {
+            assert!(data_url(&url::Url::parse(bad).unwrap()).is_err(), "{bad}");
+        }
+        assert_eq!(
+            data_url_strict(&url::Url::parse("data:;base64,-_8=").unwrap())
+                .unwrap()
+                .1,
+            [0xfb, 0xff]
+        );
     }
 
     #[test]

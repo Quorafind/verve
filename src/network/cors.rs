@@ -235,7 +235,8 @@ impl Cors {
                         .to_owned(),
                 );
             }
-            [one] => one.trim(),
+            // Only HTTP white space: `\x0b*` is no `*`.
+            [one] => one.trim_matches([' ', '\t']),
             many => {
                 return Err(format!(
                     "The 'Access-Control-Allow-Origin' header contains multiple values '{}', \
@@ -305,7 +306,7 @@ impl Cors {
                 let exposed: Vec<String> = values(&headers, "access-control-expose-headers")
                     .iter()
                     .flat_map(|value| value.split(','))
-                    .map(|name| name.trim().to_ascii_lowercase())
+                    .map(|name| name.trim_matches([' ', '\t']).to_ascii_lowercase())
                     .filter(|name| !name.is_empty())
                     .collect();
                 let every = !self.include && exposed.iter().any(|name| name == "*");

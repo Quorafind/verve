@@ -144,7 +144,8 @@ struct Xhr {
     method: String,
     #[boa_heap(ignore)]
     url: Option<url::Url>,
-    /// The author request headers, each name once.
+    /// The author request headers, a value each, in the order given: the wire joins a name's
+    /// values with `, ` ([`send::combined`] reads them so), and none is trimmed again on the way.
     #[boa_heap(ignore)]
     headers: Vec<(String, String)>,
     #[boa_heap(ignore)]
@@ -398,19 +399,7 @@ fn set_request_header(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsR
     if verve::forbidden_request_header(&name.to_ascii_lowercase(), value) {
         return Ok(JsValue::undefined());
     }
-    with(&data, |x| {
-        match x
-            .headers
-            .iter_mut()
-            .find(|(n, _)| n.eq_ignore_ascii_case(&name))
-        {
-            Some((_, kept)) => {
-                kept.push_str(", ");
-                kept.push_str(value);
-            }
-            None => x.headers.push((name, value.to_owned())),
-        }
-    });
+    with(&data, |x| x.headers.push((name, value.to_owned())));
     Ok(JsValue::undefined())
 }
 

@@ -269,6 +269,8 @@ struct Shared {
     echo: bool,
     /// What each `URL.createObjectURL` address stands for: the blob's bytes.
     blobs: RefCell<HashMap<String, Vec<u8>>>,
+    /// And the blob's type, which a `fetch` of the address answers with.
+    blob_types: RefCell<HashMap<String, String>>,
     /// The workers this realm started.
     network: RefCell<network::State>,
     /// The host's say over `fetch`: see [`browser_net`].
@@ -507,6 +509,7 @@ impl Runtime {
             console_depth: std::cell::Cell::new(0),
             echo: std::env::var_os("VERVE_ECHO").is_some(),
             blobs: RefCell::new(HashMap::new()),
+            blob_types: RefCell::default(),
             network: RefCell::new(network::State::default()),
             browser: RefCell::default(),
             fs_io: RefCell::default(),

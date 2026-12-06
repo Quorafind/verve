@@ -30,6 +30,10 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
     runtime.set_local_modules(false);
     // A page may not set the headers only the browser sets, nor read `Set-Cookie`.
     runtime.set_web_page(true);
+    // What `navigator.userAgent` answers is what the page's requests are sent with.
+    if let Some(agent) = &options.user_agent {
+        runtime.set_user_agent(agent.clone());
+    }
     let context = runtime.context();
     let state: Shared = Rc::new(RefCell::new(State::new(url)));
     {

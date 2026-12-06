@@ -149,15 +149,33 @@ fn shared_buffer(value: &JsValue, cx: &mut Context) -> JsResult<bool> {
         .is_some_and(|b| shared(&b)))
 }
 
-/// Sets the author request header `name` to `value`, in the place of the first of that name.
+/// Sets the author request header `name` to `value`, in the place of the first of that name;
+/// the others go.
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
     match headers
-        .iter_mut()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .iter()
+        .position(|(n, _)| n.eq_ignore_ascii_case(name))
     {
-        Some(header) => header.1 = value,
+        Some(at) => {
+            headers[at].1 = value;
+            let mut index = 0;
+            headers.retain(|(n, _)| {
+                index += 1;
+                index <= at + 1 || !n.eq_ignore_ascii_case(name)
+            });
+        }
         None => headers.push((name.to_owned(), value)),
     }
+}
+
+/// The author request header `name`: its values joined with `, `, as the wire carries them.
+pub(super) fn combined(headers: &[(String, String)], name: &str) -> Option<String> {
+    let values: Vec<&str> = headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
 }
 
 pub(super) fn send(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
@@ -179,11 +197,7 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResu
     }
     if let Some(body) = body.filter(|_| method != "GET" && method != "HEAD") {
         with(&data, |x| {
-            let author = x
-                .headers
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
-                .map(|(_, v)| v.clone());
+            let author = combined(&x.headers, "content-type");
             match author {
                 Some(original) => {
                     if body.textual
@@ -261,7 +275,7 @@ fn send_synchronously(
 fn start(this: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<()> {
     let controller = native::construct_global(cx, "AbortController", &[])?;
     let signal = get(&controller.clone().into(), "signal", cx)?;
-    let (method, mut url, headers, body, credentials, preflight, generation) = with(data, |x| {
+    let (method, url, headers, body, credentials, preflight, generation) = with(data, |x| {
         x.controller = HeapVal::from_js_value(controller.into());
         (
             x.method.clone(),
@@ -274,9 +288,7 @@ fn start(this: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<()> {
             x.generation,
         )
     });
-    // The URL's own credentials are not sent yet (`docs/xhr.md`, step 3).
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
+    // The URL's credentials go with it: `fetch` answers a `401` with them.
     let mut pairs = Vec::with_capacity(headers.len());
     for (name, value) in &headers {
         pairs.push(native::array(cx, vec![js_text(name), js_text(value)]));
@@ -456,6 +468,15 @@ fn head_of(response: &JsValue, cx: &mut Context) -> JsResult<Response> {
 /// The `Content-Length` of a header list (the Fetch standard's "extract a length"): 0 when it
 /// has none, or values that disagree, or one that is not a number.
 fn length_of(headers: &[(String, String)]) -> u64 {
+    // The body is counted as it is read, decoded: the length of an encoded one says nothing of
+    // it, and progress is not computable (one of the two ways `xhr/progress-events-response-
+    // data-gzip` allows).
+    let encoded = headers.iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("content-encoding") && !v.trim().eq_ignore_ascii_case("identity")
+    });
+    if encoded {
+        return 0;
+    }
     let values: Vec<&str> = headers
         .iter()
         .filter(|(n, _)| n.eq_ignore_ascii_case("content-length"))

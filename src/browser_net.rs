@@ -513,6 +513,8 @@ pub(crate) struct State {
     web_page: bool,
     /// The host's own request is being made ([`as_host`]).
     host: bool,
+    /// The HTTP credentials that worked for the realm's pages.
+    pub auth: crate::network::fetch::auth::Cache,
     inbox: Option<Arc<Inbox>>,
     waiting: HashMap<u64, Waiting>,
     pub custom: HashMap<u64, custom::Custom>,
@@ -553,6 +555,7 @@ pub fn as_page<R>(
         origin: origin.to_owned(),
         what,
         preflight: false,
+        referrer: String::new(),
     };
     as_page_with(cx, client, f)
 }
@@ -585,6 +588,12 @@ pub(crate) fn guards_headers(cx: &Context) -> bool {
     let shared = crate::shared(cx);
     let state = shared.browser.borrow();
     state.web_page && !state.host
+}
+
+/// Whether the realm is a web page's ([`crate::Runtime::set_web_page`]): its `fetch` reads a
+/// response as Chromium does (`http` parser's `insecureHTTPParser`).
+pub(crate) fn web_page(cx: &Context) -> bool {
+    crate::shared(cx).browser.borrow().web_page
 }
 
 /// The page the `fetch` called now is sent for ([`as_page`]). Taken: whatever that `fetch` runs
