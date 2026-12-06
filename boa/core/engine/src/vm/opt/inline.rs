@@ -210,7 +210,7 @@ pub(super) fn snapshot_inline_callee(
         None
     };
 
-    let scanned = scan_for_t2(bytes)?;
+    let scanned = scan_for_t2(bytes, &[])?;
     let back_edges = scanned
         .decoded
         .iter()

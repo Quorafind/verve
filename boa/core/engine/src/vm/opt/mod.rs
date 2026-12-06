@@ -14,6 +14,8 @@ mod emit_call;
 #[cfg(target_arch = "x86_64")]
 mod emit_mem;
 #[cfg(target_arch = "x86_64")]
+mod for_of;
+#[cfg(target_arch = "x86_64")]
 mod graph;
 #[cfg(target_arch = "x86_64")]
 mod helpers;
@@ -583,6 +585,7 @@ fn lower_mir_to_opt_code(
                 has_str_concat = true;
                 has_other_side_effect = true;
             }
+            boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::StrictEq, _) => {}
             boa_mir::Op::CallRuntime(_, _)
             | boa_mir::Op::CallJs(_, _, _)
             | boa_mir::Op::CallNative(_, _, _)
@@ -627,6 +630,7 @@ fn lower_mir_to_opt_code(
             is_strict,
             direct_call_ok,
             has_alloc,
+            has_for_of_handlers: built.has_for_of_handlers,
             env_stack_idx: built.env_stack_idx,
             global_env_len: built.global_env_len,
             osr_pc,

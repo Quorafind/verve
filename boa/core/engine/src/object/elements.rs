@@ -192,7 +192,7 @@ impl Elements {
             kind = join_elements_kind(kind, val, false);
             let traced = value_to_element_traced(val);
             has_obj |= traced.is_gc_cell();
-            has_rc |= traced.is_external_leaf();
+            has_rc |= traced.needs_rc_finalizer();
             drop(slots[i].replace(traced));
         }
         if has_obj {
@@ -361,7 +361,7 @@ impl Elements {
     pub(crate) fn set_raw(self, idx: u32, val: TracedValue) {
         debug_assert!(!self.is_cow());
         let needs_wb = val.is_gc_cell();
-        let is_rc = val.is_external_leaf();
+        let is_rc = val.needs_rc_finalizer();
         // SAFETY: `self.0` is a live, non-forwarded `ElementsCell` while no GC runs.
         let slots = unsafe { elements_slice(self.0) };
         let prev = slots[idx as usize].replace(val);
@@ -511,7 +511,7 @@ impl Elements {
             if !slot.is_hole() {
                 let cloned = slot.clone();
                 has_obj |= cloned.is_gc_cell();
-                has_rc |= cloned.is_external_leaf();
+                has_rc |= cloned.needs_rc_finalizer();
                 drop(dst_slots[i].replace(cloned));
             }
         }
@@ -566,7 +566,7 @@ impl Elements {
             if !src.is_hole() {
                 let cloned = src.clone();
                 has_obj |= cloned.is_gc_cell();
-                has_rc |= cloned.is_external_leaf();
+                has_rc |= cloned.needs_rc_finalizer();
                 drop(dst.replace(cloned));
             }
         }

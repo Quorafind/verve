@@ -22,6 +22,7 @@ use crate::Context;
 use crate::vm::CodeBlock;
 use crate::vm::opcode::{Address, Bytecode, IndexOperand, Instruction, RegisterOperand};
 
+use super::for_of::{ForOfPlan, analyze_for_of_handlers};
 use super::snapshot::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
 
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
@@ -41,12 +42,14 @@ pub(crate) enum BuildFailure {
 }
 
 /// Output of bytecode-to-MIR graph construction prior to optimization and lowering.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct BuiltMir {
     pub(crate) func: Func,
     pub(crate) max_arg_count: u32,
     pub(crate) uses_this: bool,
     pub(crate) uses_env_chain: bool,
     pub(crate) is_pure_read_only: bool,
+    pub(crate) has_for_of_handlers: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) expected_fn: Option<CellPtr>,
@@ -166,6 +169,7 @@ pub(super) struct ScannedT2 {
     pub(super) reachable: Vec<u32>,
     pub(super) max_arg_count: u32,
     pub(super) pure_for_self_call: bool,
+    pub(super) for_of: ForOfPlan,
 }
 
 /// Attempts to build a verified MIR [`Func`] from `code` and optional live `fb_cell`.
@@ -179,12 +183,12 @@ pub(crate) fn build_mir_from_bytecode(
     if bytes.is_empty()
         || bytes.len() > MAX_T2_BYTECODE_LEN
         || code.register_count > MAX_T2_REGISTERS
-        || !code.handlers.is_empty()
     {
         return Err(BuildFailure::Unsupported);
     }
 
-    let scanned = scan_for_t2(bytes).ok_or(BuildFailure::Unsupported)?;
+    let scanned = scan_for_t2(bytes, &code.handlers).ok_or(BuildFailure::Unsupported)?;
+    let has_for_of_handlers = !scanned.for_of.loops.is_empty();
     let live_in = compute_reg_liveness(
         &scanned.decoded,
         &scanned.all_leaders,
@@ -204,6 +208,7 @@ pub(crate) fn build_mir_from_bytecode(
         snap,
         &scanned.reachable,
         live_in,
+        scanned.for_of,
     );
     ctx.caller_has_loop = has_loop;
     ctx.owned_str_append_pcs = find_owned_string_append_pcs(
@@ -220,6 +225,7 @@ pub(crate) fn build_mir_from_bytecode(
         uses_this: ctx.uses_this,
         uses_env_chain: ctx.uses_env_chain,
         is_pure_read_only: ctx.is_pure_read_only,
+        has_for_of_handlers,
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
         expected_fn: ctx.expected_fn,
@@ -289,8 +295,12 @@ pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u
 }
 
 /// Decodes bytecode for top-level T2 compilation, allowing unsupported opcodes inside non-entry
-/// cold blocks (e.g. `if (err) throw new Error(...)`) to truncate cleanly into `Deopt(Unreached)`.
-pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
+/// cold blocks (e.g. `if (err) throw new Error(...)`) to truncate cleanly into `Deopt(Unreached)`
+/// and permitting verified synchronous array `for-of` exception-closing handlers.
+pub(super) fn scan_for_t2(
+    bytes: &[u8],
+    handlers: &[crate::vm::code_block::Handler],
+) -> Option<ScannedT2> {
     let bc = Bytecode {
         bytes: bytes.to_vec().into_boxed_slice(),
     };
@@ -317,6 +327,14 @@ pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
         });
         pc = next_pc;
     }
+    let for_of = analyze_for_of_handlers(&decoded, handlers)?;
+    for spec in &for_of.loops {
+        leader_set.insert(spec.loop_pc);
+        leader_set.insert(spec.iter_val_pc);
+        if (spec.after_exit_pc as usize) < bytes.len() {
+            leader_set.insert(spec.after_exit_pc);
+        }
+    }
     let all_leaders: Vec<u32> = leader_set.into_iter().collect();
 
     // BFS from entry `pc = 0`, stopping propagation at unsupported opcodes in non-entry blocks.
@@ -325,7 +343,7 @@ pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
     reachable.insert(0u32);
     queue.push_back(0u32);
     let mut max_args = 0u32;
-    let mut pure_for_self_call = true;
+    let mut pure_for_self_call = for_of.loops.is_empty();
 
     while let Some(lpc) = queue.pop_front() {
         let pos = all_leaders.binary_search(&lpc).unwrap_or(0);
@@ -334,7 +352,20 @@ pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
         let end = next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
         let mut terminated = false;
         for item in &decoded[start..end] {
-            if !is_supported_instr(&item.instr) {
+            if let Some(&loop_id) = for_of.by_loop_pc.get(&item.pc) {
+                let spec = for_of.loops[loop_id];
+                if reachable.insert(spec.iter_val_pc) {
+                    queue.push_back(spec.iter_val_pc);
+                }
+                if (spec.after_exit_pc as usize) < bytes.len()
+                    && reachable.insert(spec.after_exit_pc)
+                {
+                    queue.push_back(spec.after_exit_pc);
+                }
+                terminated = true;
+                break;
+            }
+            if !is_supported_instr(&item.instr) && !for_of.is_managed_pc(item.pc) {
                 if lpc == 0 {
                     return None;
                 }
@@ -399,6 +430,7 @@ pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
         reachable: reachable_vec,
         max_arg_count: max_args,
         pure_for_self_call,
+        for_of,
     })
 }
 
@@ -899,7 +931,9 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::StoreObjectLiteral { dst, .. }
         | Instruction::StoreNewArray { dst }
         | Instruction::StoreArrayLiteral { dst, .. }
-        | Instruction::PopIntoRegister { dst } => (0, rb(dst)),
+        | Instruction::PopIntoRegister { dst }
+        | Instruction::IteratorDone { dst }
+        | Instruction::IteratorValue { dst } => (0, rb(dst)),
         Instruction::PushValueToArray { value, array } => (rb(value) | rb(array), 0),
         Instruction::SetAccumulator { src } => (rb(src), acc),
         Instruction::SetRegisterFromAccumulator { dst } => (acc, rb(dst)),
@@ -907,10 +941,12 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::SetName { src, .. }
         | Instruction::SetNameByLocator { src }
         | Instruction::PutLexicalValue { src, .. }
+        | Instruction::GetIterator { src }
         | Instruction::Throw { src } => (rb(src), 0),
         Instruction::Pop
         | Instruction::Jump { .. }
         | Instruction::JumpLoop { .. }
+        | Instruction::IteratorNext
         | Instruction::DefVar { .. } => (0, 0),
         Instruction::CheckReturn | Instruction::Return => (acc, 0),
         Instruction::GetPropertyByName { dst, value, .. }
@@ -1093,6 +1129,8 @@ pub(super) struct GraphCtx {
     /// Set of top-level `Add` instruction PCs proven to append onto a uniquely-owned local string
     /// accumulator (`let s = <str_lit>; loop { s += rhs; }`, unaliased while accumulating).
     pub(super) owned_str_append_pcs: FxHashSet<u32>,
+    /// Verified synchronous array `for-of` loop lowering plan for the outer function.
+    pub(super) for_of: ForOfPlan,
 }
 
 impl GraphCtx {
@@ -1106,12 +1144,13 @@ impl GraphCtx {
         snap: OptSnapshot,
         leaders: &[u32],
         live_in: FxHashMap<u32, u128>,
+        for_of: ForOfPlan,
     ) -> Self {
         let mut b = FuncBuilder::new();
         let entry_block = b.entry_block();
         let mut pc_to_block = FxHashMap::default();
         let mut block_params = FxHashMap::default();
-        let slot_count = reg_count + 1;
+        let slot_count = reg_count + 1 + for_of.extra_slots();
 
         for &pc in leaders {
             let bb = b.create_block();
@@ -1180,6 +1219,7 @@ impl GraphCtx {
             ctor_store_slots: None,
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
+            for_of,
         }
     }
 
@@ -1241,6 +1281,7 @@ impl GraphCtx {
             ctor_store_slots: None,
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
+            for_of: ForOfPlan::default(),
         }
     }
 
@@ -1282,12 +1323,20 @@ impl GraphCtx {
             ),
         };
         let live_mask = self.live_in.get(&pc).copied().unwrap_or(u128::MAX);
+        let base_slots = self.reg_count + 1;
+        let has_iters = self.inline_frame.is_none() && !self.for_of.loops.is_empty();
         let registers = self
             .state
             .iter()
             .enumerate()
             .map(|(i, &v)| {
-                if i < 128 && ((live_mask >> i) & 1) != 0 {
+                if i < base_slots {
+                    if i < 128 && ((live_mask >> i) & 1) != 0 {
+                        FsValue::Value(v)
+                    } else {
+                        FsValue::OptimizedOut
+                    }
+                } else if has_iters && self.for_of.is_active_at((i - base_slots) / 2, pc) {
                     FsValue::Value(v)
                 } else {
                     FsValue::OptimizedOut
@@ -1331,12 +1380,20 @@ impl GraphCtx {
         let dst_idx = usize::from(dst);
         let dst_reg = u16::try_from(u32::from(dst)).ok()?;
         let live_mask = self.live_in.get(&next_pc).copied().unwrap_or(u128::MAX);
+        let base_slots = self.reg_count + 1;
+        let has_iters = self.inline_frame.is_none() && !self.for_of.loops.is_empty();
         let registers = self
             .state
             .iter()
             .enumerate()
             .map(|(i, &v)| {
-                if i != dst_idx && i < 128 && ((live_mask >> i) & 1) != 0 {
+                if i < base_slots {
+                    if i != dst_idx && i < 128 && ((live_mask >> i) & 1) != 0 {
+                        FsValue::Value(v)
+                    } else {
+                        FsValue::OptimizedOut
+                    }
+                } else if has_iters && self.for_of.is_active_at((i - base_slots) / 2, next_pc) {
                     FsValue::Value(v)
                 } else {
                     FsValue::OptimizedOut
@@ -1404,7 +1461,7 @@ impl GraphCtx {
                 if item.pc >= next_pc_bound || terminated {
                     break;
                 }
-                if !is_supported_instr(&item.instr) {
+                if !is_supported_instr(&item.instr) && !self.for_of.is_managed_pc(item.pc) {
                     if !self.cur_block_is_header
                         && self.vstack.is_empty()
                         && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
@@ -1715,6 +1772,14 @@ impl GraphCtx {
                 argument_count,
                 slot,
             } => self.emit_construct_reg(dst, func, args_start, argument_count, slot, pc, next_pc),
+            Instruction::GetIterator { src } => {
+                self.emit_for_of_get_iterator(src, pc)?;
+                Ok(false)
+            }
+            Instruction::IteratorNext => self.emit_for_of_step(pc),
+            Instruction::IteratorValue { .. } if self.for_of.by_iter_val.contains_key(&pc) => {
+                Ok(false)
+            }
             Instruction::JumpIfNotEqual { address, lhs, rhs } => self
                 .emit_jump_not_eq(address, lhs, rhs, pc, next_pc)
                 .ok_or(BuildFailure::Unsupported),
@@ -2136,6 +2201,52 @@ impl GraphCtx {
         if has_id_only {
             self.emit_guard_identity_safe(lv, fs);
             return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
+        }
+        let has_str = l_ty == TypeSet::STRING
+            || r_ty == TypeSet::STRING
+            || (bits & compare_bits::STRING) != 0;
+        if has_str {
+            let t_raw = self.c_val(ConstVal::Raw(RawValue::TRUE));
+            let safe_bit_eq = l_ty == TypeSet::STRING
+                || r_ty == TypeSet::STRING
+                || (bits & compare_bits::NUMBER) == 0;
+            if safe_bit_eq {
+                let same = self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None);
+                let (eq_bb, slow_bb, merge_bb) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                let out = self.b.add_block_param(merge_bb, Repr::Bool, TypeSet::BOOL);
+                self.b.terminate(Terminator::Branch {
+                    cond: same,
+                    then_target: eq_bb,
+                    then_args: Vec::new(),
+                    else_target: slow_bb,
+                    else_args: Vec::new(),
+                });
+                self.b.switch_to_block(eq_bb);
+                let t_bool = self.c_val(ConstVal::Bool(true));
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![t_bool],
+                });
+                self.b.switch_to_block(slow_bb);
+                let raw_eq = self
+                    .b
+                    .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
+                let is_t = self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![is_t],
+                });
+                self.b.switch_to_block(merge_bb);
+                return Some(out);
+            }
+            let raw_eq = self
+                .b
+                .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
+            return Some(self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None));
         }
         self.emit_cmp_bool(RelCmp::StrictEq, lhs, rhs, slot, pc)
     }

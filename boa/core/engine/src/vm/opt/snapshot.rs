@@ -13,7 +13,7 @@ use crate::Context;
 use crate::JsValue;
 use crate::builtins::map::ordered_map::OrderedMap;
 use crate::builtins::set::ordered_set::OrderedSet;
-use crate::builtins::{Array, RegExp};
+use crate::builtins::{Array, Map, RegExp, Set};
 use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use crate::object::cell::{
     cell_function_home_object_ptr, cell_get_inobject_raw, cell_header, cell_is_function,
@@ -218,6 +218,15 @@ pub(crate) struct OptSnapshot {
     pub(crate) array_push_fn: Option<CellPtr>,
     pub(crate) array_pop_fn: Option<CellPtr>,
     pub(crate) regexp_exec_fn: Option<CellPtr>,
+    pub(crate) map_ctor_fn: Option<CellPtr>,
+    pub(crate) set_ctor_fn: Option<CellPtr>,
+    pub(crate) map_get_fn: Option<CellPtr>,
+    pub(crate) map_set_fn: Option<CellPtr>,
+    pub(crate) map_has_fn: Option<CellPtr>,
+    pub(crate) map_delete_fn: Option<CellPtr>,
+    pub(crate) set_add_fn: Option<CellPtr>,
+    pub(crate) set_has_fn: Option<CellPtr>,
+    pub(crate) set_delete_fn: Option<CellPtr>,
     pub(crate) bindings: Vec<BindingMeta>,
     pub(crate) string_literals: Vec<Option<JsString>>,
     pub(crate) empty_obj_shape: Option<AllocShape>,
@@ -333,6 +342,10 @@ impl OptSnapshot {
         let string_literals = snapshot_string_literals(code);
         let array_proto_obj = context.intrinsics().constructors().array().prototype();
         let regexp_proto_obj = context.intrinsics().constructors().regexp().prototype();
+        let map_ctor = context.intrinsics().constructors().map();
+        let set_ctor = context.intrinsics().constructors().set();
+        let map_proto_obj = map_ctor.prototype();
+        let set_proto_obj = set_ctor.prototype();
         let array_push_fn = snapshot_builtin_method(&array_proto_obj, "push", Array::push);
         let array_pop_fn = snapshot_builtin_method(&array_proto_obj, "pop", Array::pop);
         let regexp_exec_fn = snapshot_builtin_method(&regexp_proto_obj, "exec", RegExp::exec);
@@ -353,6 +366,15 @@ impl OptSnapshot {
             array_push_fn,
             array_pop_fn,
             regexp_exec_fn,
+            map_ctor_fn: Some(map_ctor.constructor().cell_ptr()),
+            set_ctor_fn: Some(set_ctor.constructor().cell_ptr()),
+            map_get_fn: snapshot_builtin_method(&map_proto_obj, "get", Map::get),
+            map_set_fn: snapshot_builtin_method(&map_proto_obj, "set", Map::set),
+            map_has_fn: snapshot_builtin_method(&map_proto_obj, "has", Map::has),
+            map_delete_fn: snapshot_builtin_method(&map_proto_obj, "delete", Map::delete),
+            set_add_fn: snapshot_builtin_method(&set_proto_obj, "add", Set::add),
+            set_has_fn: snapshot_builtin_method(&set_proto_obj, "has", Set::has),
+            set_delete_fn: snapshot_builtin_method(&set_proto_obj, "delete", Set::delete),
             bindings,
             string_literals,
             empty_obj_shape,

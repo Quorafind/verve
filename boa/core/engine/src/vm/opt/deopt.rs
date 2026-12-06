@@ -9,9 +9,11 @@ use rustc_hash::FxHashMap;
 
 use crate::Context;
 use crate::builtins::function::{OrdinaryFunction, callee_parts, enter_ordinary_function};
+use crate::builtins::iterable::StoredIteratorRecord;
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
 use crate::object::cell::{alloc_ordinary_cell_in, cell_set_inobject};
+use crate::object::protectors::ProtectorKind;
 use crate::object::shape::v2::TempRoot;
 use crate::object::{ErasedObjectData, JsObject, cell_to_js_object};
 use crate::value::JsValue;
@@ -221,12 +223,33 @@ fn apply_materialized_chain(
 
 fn write_frame_registers_and_pc(context: &mut Context, registers: Vec<JsValue>, pc: u32) {
     let reg_count = context.vm.frame().code_block.register_count as usize;
+    let extra_start = reg_count + 1;
+    let extra_len = registers.len().saturating_sub(extra_start);
+    let mut extra_iters = Vec::new();
     for (idx, js_val) in registers.into_iter().enumerate() {
-        let val = TracedValue::from_js_value(js_val);
         if idx < reg_count {
+            let val = TracedValue::from_js_value(js_val);
             context.vm.set_register_raw(idx, val);
         } else if idx == reg_count {
+            let val = TracedValue::from_js_value(js_val);
             context.vm.set_return_value_raw(val);
+        } else if extra_len >= 2 {
+            extra_iters.push(js_val);
+        }
+    }
+    if extra_iters.len() >= 2 {
+        let intact = context.protectors().is_intact(ProtectorKind::ArrayIterator);
+        for pair in extra_iters.chunks_exact(2) {
+            if let Some(arr) = pair[0].as_object()
+                && let Some(idx_i32) = pair[1].as_i32()
+                && idx_i32 >= 0
+            {
+                let mut rec = StoredIteratorRecord::new_inline_array_at(arr, idx_i32 as u64);
+                if !intact {
+                    rec = rec.into_rooted_with_context(context).into_stored();
+                }
+                context.vm.frame_mut().iterators.push(rec);
+            }
         }
     }
     context.vm.frame_mut().pc = pc;

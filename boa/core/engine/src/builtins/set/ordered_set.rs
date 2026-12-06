@@ -1,21 +1,30 @@
-//! Implements a set type that preserves insertion order.
+//! Implements a set type that preserves insertion order with zero-alloc empty state,
+//! single-probe tombstone removal, and zero-copy `RawValue` access.
 
 use crate::{
     JsData, JsValue,
-    builtins::map::ordered_map::{FastMapBuildHasher, MapKey},
-    heap::HeapVal,
+    builtins::map::ordered_map::{FastMapBuildHasher, canonicalize_raw_key},
+    heap::{HeapVal, RawValue, raw_same_value_zero},
     object::JsObject,
 };
 use boa_heap::{Trace, Visitor};
-use indexmap::IndexSet;
+use hashbrown::HashTable;
 use std::{cell::Cell, fmt::Debug, rc::Rc};
 
-/// A type wrapping `indexmap::IndexSet`
-#[derive(Default, JsData)]
+/// Insertion-ordered hash set backed by `hashbrown::HashTable<usize>` + dense `Vec<Option<HeapVal>>`.
+#[derive(JsData)]
 pub struct OrderedSet {
-    inner: IndexSet<MapKey, FastMapBuildHasher>,
+    table: HashTable<usize>,
+    entries: Vec<Option<HeapVal>>,
+    hasher: FastMapBuildHasher,
     lock: Option<Rc<Cell<u32>>>,
     empty_count: usize,
+}
+
+impl Default for OrderedSet {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Clone for OrderedSet {
@@ -23,7 +32,9 @@ impl Clone for OrderedSet {
         // See `OrderedMap::clone`: the source's iterators are not the copy's, and a copy that
         // carried the lock over could never compact.
         Self {
-            inner: self.inner.clone(),
+            table: self.table.clone(),
+            entries: self.entries.clone(),
+            hasher: self.hasher,
             lock: None,
             empty_count: self.empty_count,
         }
@@ -32,83 +43,119 @@ impl Clone for OrderedSet {
 
 impl Trace for OrderedSet {
     fn trace(&self, visitor: &mut Visitor) {
-        for v in &self.inner {
-            if let MapKey::Key(v) = v {
-                v.trace(visitor);
-            }
+        for v in self.entries.iter().flatten() {
+            v.trace(visitor);
         }
     }
 }
 
 impl Debug for OrderedSet {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
-        self.inner.fmt(formatter)
+        formatter
+            .debug_set()
+            .entries(self.entries.iter().flatten())
+            .finish()
     }
 }
 
 impl OrderedSet {
-    /// Creates a new empty `OrderedSet`.
+    /// Creates a new empty `OrderedSet` with zero heap allocations.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            table: HashTable::new(),
+            entries: Vec::new(),
+            hasher: FastMapBuildHasher::default(),
+            lock: None,
+            empty_count: 0,
+        }
     }
 
     /// Creates a new empty `OrderedSet` with the specified capacity.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            inner: IndexSet::with_capacity_and_hasher(capacity, FastMapBuildHasher::default()),
+            table: HashTable::with_capacity(capacity),
+            entries: Vec::with_capacity(capacity),
+            hasher: FastMapBuildHasher::default(),
             lock: None,
             empty_count: 0,
         }
     }
 
     /// Return the number of elements in the set, including empty elements.
-    ///
-    /// Computes in **O(1)** time.
     #[must_use]
     pub fn full_len(&self) -> usize {
-        self.inner.len()
+        self.entries.len()
     }
 
     /// Return the number of elements in the set.
-    ///
-    /// Computes in **O(1)** time.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.len() - self.empty_count
+        self.entries.len() - self.empty_count
     }
 
     /// Returns true if the set contains no elements.
-    ///
-    /// Computes in **O(1)** time.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Insert a value pair in the set.
-    ///
-    /// If an equivalent value already exists in the set, returns `false` leaving
-    /// original value in the set and without altering its insertion order.
-    ///
-    /// If no equivalent value existed in the set, returns `true` and inserts
-    /// the new value at the end of the set.
+    /// Insert a value in the set.
     ///
     /// Computes in **O(1)** time (amortized average).
     pub fn add(&mut self, value: JsValue) -> bool {
-        self.inner
-            .insert(MapKey::Key(HeapVal::from_js_value(value)))
+        let hash = self.hasher.hash_js_value(&value);
+        let entries = &self.entries;
+        if self
+            .table
+            .find(hash, |&i| {
+                entries[i]
+                    .as_ref()
+                    .is_some_and(|v| v.equals_js_value(&value))
+            })
+            .is_some()
+        {
+            return false;
+        }
+        let new_idx = self.entries.len();
+        self.entries.push(Some(HeapVal::from_js_value(value)));
+        let hasher = self.hasher;
+        let entries = &self.entries;
+        self.table.insert_unique(hash, new_idx, |&i| {
+            entries[i].as_ref().map_or(0, |v| hasher.hash_raw(v.raw()))
+        });
+        true
     }
 
-    /// Delete the `value` from the set and return true if successful
-    ///
-    /// The value is replaced by a tombstone, so the values after it keep their place in the
-    /// order; [`full_len`][Self::full_len] counts the tombstones, [`len`][Self::len] does not.
-    ///
-    /// Return `false` if `value` is not in set.
-    ///
-    /// Computes in **O(1)** time (amortized average).
+    /// Zero-copy raw insertion without boxing `JsValue` or materializing `StringCell`s.
+    #[inline]
+    pub(crate) fn add_raw(&mut self, value: RawValue) -> bool {
+        let value = canonicalize_raw_key(value);
+        let hash = self.hasher.hash_raw(value);
+        let entries = &self.entries;
+        if self
+            .table
+            .find(hash, |&i| {
+                entries[i]
+                    .as_ref()
+                    .is_some_and(|v| raw_same_value_zero(v.raw(), value))
+            })
+            .is_some()
+        {
+            return false;
+        }
+        let new_idx = self.entries.len();
+        self.entries.push(Some(HeapVal::clone_from_raw(value)));
+        let hasher = self.hasher;
+        let entries = &self.entries;
+        self.table.insert_unique(hash, new_idx, |&i| {
+            entries[i].as_ref().map_or(0, |v| hasher.hash_raw(v.raw()))
+        });
+        true
+    }
+
+    /// Delete the `value` from the set and return true if successful.
     pub fn delete(&mut self, value: &JsValue) -> bool {
         let deleted = self.delete_in_place(value);
         self.compact();
@@ -116,74 +163,107 @@ impl OrderedSet {
     }
 
     /// Deletes `value` and leaves a tombstone, never compacting.
-    ///
-    /// [`delete`][Self::delete] may compact, which moves the values a walker has not reached yet;
-    /// a caller that walks the set by index — `difference`, as the specification writes it over a
-    /// list of slots — has to keep the positions it is between fixed.
     pub(crate) fn delete_in_place(&mut self, value: &JsValue) -> bool {
-        let Some(idx) = self.inner.get_index_of(value) else {
+        if self.table.is_empty() {
+            return false;
+        }
+        let hash = self.hasher.hash_js_value(value);
+        let entries = &self.entries;
+        let Ok(entry) = self.table.find_entry(hash, |&i| {
+            entries[i]
+                .as_ref()
+                .is_some_and(|v| v.equals_js_value(value))
+        }) else {
             return false;
         };
-
-        // See `OrderedMap::remove`: `shift_remove` moved every value after the deleted one,
-        // making the deletion of half a set quadratic.
-        self.inner.insert(MapKey::Empty(self.empty_count));
+        let (idx, _) = entry.remove();
+        self.entries[idx] = None;
         self.empty_count += 1;
-        self.inner.swap_remove_index(idx).is_some()
+        true
     }
 
-    /// Removes all elements in the set, while preserving its capacity.
-    ///
-    /// See [`OrderedMap::clear`][crate::builtins::map::ordered_map::OrderedMap::clear]: a locked
-    /// set keeps its length and empties each value, which is what the specification describes, so
-    /// an iterator that is part-way through goes on to see values added after the `clear()`.
+    /// Zero-copy raw deletion (single hash probe, in-place tombstone).
+    #[inline]
+    pub(crate) fn delete_raw(&mut self, value: RawValue) -> bool {
+        if self.table.is_empty() {
+            return false;
+        }
+        let value = canonicalize_raw_key(value);
+        let hash = self.hasher.hash_raw(value);
+        let entries = &self.entries;
+        let Ok(entry) = self.table.find_entry(hash, |&i| {
+            entries[i]
+                .as_ref()
+                .is_some_and(|v| raw_same_value_zero(v.raw(), value))
+        }) else {
+            return false;
+        };
+        let (idx, _) = entry.remove();
+        self.entries[idx] = None;
+        self.empty_count += 1;
+        self.compact();
+        true
+    }
+
+    /// Removes all elements in the set, preserving index slots while locked.
     pub fn clear(&mut self) {
+        self.table.clear();
         if self.lock_count() == 0 {
-            self.inner.clear();
-            self.inner.shrink_to_fit();
+            self.entries.clear();
+            self.entries.shrink_to_fit();
             self.empty_count = 0;
             return;
         }
 
-        let len = self.inner.len();
-        self.inner = IndexSet::with_capacity_and_hasher(len, FastMapBuildHasher::default());
-        for index in 0..len {
-            self.inner.insert(MapKey::Empty(index));
+        for slot in &mut self.entries {
+            *slot = None;
         }
-        self.empty_count = len;
+        self.empty_count = self.entries.len();
     }
 
-    /// Checks if a given value is present in the set
-    ///
-    /// Return `true` if `value` is present in set, false otherwise.
-    ///
-    /// Computes in **O(n)** time (average).
+    /// Checks if a given value is present in the set.
     #[must_use]
     pub fn contains(&self, value: &JsValue) -> bool {
-        self.inner.contains(value)
+        if self.table.is_empty() {
+            return false;
+        }
+        let hash = self.hasher.hash_js_value(value);
+        self.table
+            .find(hash, |&i| {
+                self.entries[i]
+                    .as_ref()
+                    .is_some_and(|v| v.equals_js_value(value))
+            })
+            .is_some()
     }
 
-    /// Get a key-value pair by index
-    /// Valid indices are 0 <= `index` < `self.len()`
-    /// Computes in O(1) time.
+    /// Zero-copy raw membership test.
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains_raw(&self, value: RawValue) -> bool {
+        if self.table.is_empty() {
+            return false;
+        }
+        let value = canonicalize_raw_key(value);
+        let hash = self.hasher.hash_raw(value);
+        self.table
+            .find(hash, |&i| {
+                self.entries[i]
+                    .as_ref()
+                    .is_some_and(|v| raw_same_value_zero(v.raw(), value))
+            })
+            .is_some()
+    }
+
+    /// Get a value by index.
     #[must_use]
     pub fn get_index(&self, index: usize) -> Option<JsValue> {
-        if let MapKey::Key(value) = self.inner.get_index(index)? {
-            Some(value.to_js_value())
-        } else {
-            None
-        }
+        self.entries.get(index)?.as_ref().map(HeapVal::to_js_value)
     }
 
-    /// Return an iterator over the values of the set, in their order
+    /// Return an iterator over the values of the set, in their order.
     pub fn iter(&self) -> impl Iterator<Item = JsValue> {
-        self.inner.iter().filter_map(|v| {
-            if let MapKey::Key(v) = v {
-                Some(v.to_js_value())
-            } else {
-                None
-            }
-        })
+        self.entries.iter().flatten().map(HeapVal::to_js_value)
     }
 
     #[inline]
@@ -197,9 +277,7 @@ impl OrderedSet {
         Rc::clone(self.lock.get_or_insert_with(|| Rc::new(Cell::new(0))))
     }
 
-    /// Increases the lock counter and returns a lock object that will decrement the counter when dropped.
-    ///
-    /// This allows objects to be removed from the set during iteration without affecting the indexes until the iteration has completed.
+    /// Increases the lock counter.
     pub(crate) fn lock(&mut self) {
         let lock = self.lock.get_or_insert_with(|| Rc::new(Cell::new(0)));
         lock.set(lock.get() + 1);
@@ -219,18 +297,32 @@ impl OrderedSet {
         }
     }
 
-    /// Removes the tombstones once they outnumber the values that are left, as
-    /// [`OrderedMap`][crate::builtins::map::ordered_map::OrderedMap] does; an iterator releases the
-    /// lock when it runs to its end.
+    /// Removes tombstones once they outnumber live entries.
     fn compact(&mut self) {
-        if self.lock_count() == 0 && self.empty_count * 2 > self.inner.len() {
+        if self.lock_count() == 0 && self.empty_count * 2 > self.entries.len() {
             self.drop_tombstones();
         }
     }
 
     pub(crate) fn drop_tombstones(&mut self) {
-        self.inner.retain(|k| matches!(k, MapKey::Key(_)));
+        if self.empty_count == 0 {
+            return;
+        }
+        self.entries.retain(Option::is_some);
         self.empty_count = 0;
+        self.table.clear();
+        let hasher = self.hasher;
+        let entries = &self.entries;
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some(v) = entry {
+                let h = hasher.hash_raw(v.raw());
+                self.table.insert_unique(h, idx, |&i| {
+                    entries[i]
+                        .as_ref()
+                        .map_or(0, |ev| hasher.hash_raw(ev.raw()))
+                });
+            }
+        }
     }
 }
 

@@ -704,6 +704,20 @@ impl StoredIteratorRecord {
         })
     }
 
+    /// Restores an inline array iterator at `next_index` during T2 deoptimization.
+    #[inline]
+    #[must_use]
+    pub(crate) fn new_inline_array_at(array: JsObject, next_index: u64) -> Self {
+        Self {
+            iterator: HeapObj::from_js_object(array),
+            next_method: HeapVal::from_js_value(JsValue::undefined()),
+            done: false,
+            last_result: StoredLastResult::Value(HeapVal::from_js_value(JsValue::undefined())),
+            stepper: None,
+            inline_array_index: Some(next_index),
+        }
+    }
+
     /// Returns `true` if this record uses the allocation-free inline array iteration fast path.
     #[inline]
     #[must_use]

@@ -46,6 +46,8 @@ pub(crate) struct OptCode {
     pub(crate) is_strict: bool,
     pub(crate) direct_call_ok: bool,
     pub(crate) has_alloc: bool,
+    /// True when the compiled function contains lowered synchronous array `for-of` handlers.
+    pub(crate) has_for_of_handlers: bool,
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) osr_pc: Option<u32>,

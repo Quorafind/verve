@@ -50,7 +50,7 @@ impl HeapConfig {
         young_allocated: usize,
         promoted: usize,
     ) -> usize {
-        let min_budget = (self.gc_threshold_bytes / 2).max(1);
+        let min_budget = self.gc_threshold_bytes.max(1);
         let max_budget = self.gc_threshold_bytes.saturating_mul(8).max(min_budget);
         if young_allocated == 0 {
             return current.clamp(min_budget, max_budget);
