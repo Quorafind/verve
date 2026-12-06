@@ -1,6 +1,7 @@
 # XMLHttpRequest to the standard
 
-Status: 2026-12-06. Steps 1 to 3 done. Follows `docs/cors.md` and `docs/cookies.md`.
+Status: 2026-12-06. Steps 1 to 4 done; steps 5 to 8 (the rest of `xhr/`) in order of work.
+Follows `docs/cors.md` and `docs/cookies.md`.
 
 ## Where we are
 
@@ -232,14 +233,79 @@ Left for later:
      (`xhr/split-byte-order-mark`). `xhr/send-redirect` (302, `GET`) now and then reads another
      response's headers, on the baseline too: probably the same.
 
-Each step is measured on the `cors` and `loads` sets against the latest baseline, and kept only
-if nothing is lost.
+## The rest of `xhr/`
+
+After step 3 (`wpt-results/xhr-base-99d4a34`) the window's files fail 70 of 1337 subtests,
+and the 106 `.any.worker.html` files (and the `xmlhttprequest-timeout-worker-*` pages) run
+nothing: a browser page's `Worker` takes only `blob:` and `data:` scripts, as no worker host
+is set when the page loads after `install`, and a worker has no `importScripts` and no
+`XMLHttpRequest`. Steps 4 to 8 take what is left, smallest first.
+
+4. **Odds and ends of the window's request.** Done:
+   - `open`, `setRequestHeader`, `getResponseHeader` and `overrideMimeType` check their arity.
+   - A `shared` `WebAssembly.Memory` (it needs a `maximum`) is seen through a
+     `SharedArrayBuffer`, copied in and out as a plain memory's buffer is (wasmi has no
+     threads); one that grows gets a new buffer and the old keeps its length.
+   - `ProgressEventInit` is converted by WebIDL (a `boolean`, two finite `double`s), and the
+     members of the kernel's web classes (`dom_events::web_class`, `streams::web_class`) are
+     enumerable, as WebIDL and Node have them (`native::interface_members`).
+   - `native::text_of` makes a lone surrogate U+FFFD, as Node's bindings and a `USVString`
+     do: it wrote `\uD800` as six characters before, to files and URLs as well. The DOM keeps
+     U+FFFD too, so a `DOMString` with a lone surrogate does not round-trip
+     (`formdata/constructor-formelement` still fails on it).
+   - `verve::report` asks the host's `ErrorReporter` first (`Runtime::set_error_reporter`):
+     verve-dom fires `ErrorEvent` at the window for what a listener, a timer or a callback
+     throws, as it did for a script's own error; a listener that cancels it keeps it from the
+     console, and what the reporter's listeners throw goes to the console only (HTML's error
+     reporting mode). The kernel's `report` moved to `uncaught.rs`.
+   - `window.stop()` aborts the window's asynchronous requests: each fires `abort` in a task of
+     its own (the page keeps them in `State::xhrs`, pruned at each `send()`).
+   - `FileReader` (`bind/file_reader.rs`): the four reads, `abort()`, its events in a task of
+     their own (`loadstart`, `progress`, `load`, `loadend`), a text's encoding from the label,
+     the type's `charset` or a byte order mark.
+5. **Documents that are not fully active.** An `XMLHttpRequest` of a window whose iframe was
+   removed throws `InvalidStateError` from `open()` and `send()`, and its answer is never
+   read (`open-url-multi-window-2` to `6`). A `javascript:` iframe's document resolves URLs
+   against its creator's (`open-url-javascript-window`, `-2`, which time out today), and
+   `send-after-setting-document-domain` is looked at.
+6. **`FormData` to the standard.** `new FormData(null)` throws; a submitter is checked
+   (`TypeError` for one that is no submit button, `NotFoundError` for one of another form)
+   and its entry is in tree order, an image button's as `name.x`/`name.y`; iteration is live
+   (an entry removed or added while iterating counts); `append`/`set` with a file name take
+   only a `Blob`; the `formdata` event carries the `FormData` being built, and
+   `new FormData(form)` in its handler throws.
+7. **XML documents.** `responseXML` and `DOMParser` of an XML type build an XML document
+   (the elements, attributes and namespaces `roxmltree` reads; scripts never run), and
+   serializing one writes XML (`<test:test/>`), so a sent XML `Document` goes as
+   `application/xml;charset=UTF-8` (`responsexml-basic`, `abort-during-done`,
+   `responseXML-xml-scripting-support-disabled`, `template-element`,
+   `send-entity-body-document*`, `setrequestheader-content-type`, `send-content-type-string`,
+   `overridemimetype-open-state-force-xml`).
+8. **Workers.**
+   - A browser page's `Worker` fetches its `http(s)` script through the page's loader (the
+     worker host is set when a load starts, not only at `install`).
+   - `importScripts()` fetches and runs its scripts in order, synchronously, in the worker.
+   - A worker has `XMLHttpRequest`, `XMLHttpRequestUpload`, `ProgressEvent` and `FormData`:
+     the request part of `bind/xhr` without its documents (`responseXML` is `null`, no
+     `document` response type), asking through the worker's `fetch` with the worker's origin
+     and address.
+   - Then the `.any.worker.html` files run, `xmlhttprequest-timeout-worker-*` among them.
+
+Left for good, or for other plans:
+
+- `send-authentication-cors-setrequestheader-no-cred` expects `error` from a synchronous
+  request, which throws instead, as the standard and Chromium have it.
+- `sync-xhr-supported-by-permissions-policy` and `xmlhttprequest-sync-default-permissions-
+  policy` are tentative tests of `document.permissionsPolicy`.
+- `idlharness` needs `interfaces/` in the sparse checkout; it is added once the interfaces
+  are done.
+- `xhr/send-redirect` reads another response's headers now and then, on every runner.
+
+Each step is measured on the `xhr` and `cors` sets (the `frames` and `messages` sets too for
+a change to the DOM's events or documents) against the latest baseline, and kept only if
+nothing is lost.
 
 ## Left out
 
-- `XMLHttpRequest` in workers: a page's `Worker` cannot load an `http(s)` script yet, which
-  is a separate gap.
-- Real XML documents for `responseXML`: `DOMParser` builds an XML type's document with the
-  HTML parser; that is the DOM's to fix, and the XHR side only passes the type.
 - Upload progress finer than the whole body: the request body goes in one write, so `upload`
   hears one `progress` at its end.

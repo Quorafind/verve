@@ -128,3 +128,36 @@ fn a_memory_made_by_javascript_is_imported() {
     );
     assert_eq!(out, "99,42,42,true");
 }
+
+#[test]
+fn a_shared_memory_is_seen_through_a_shared_array_buffer() {
+    let mut rt = Runtime::with_clock(|| 0.);
+    load(
+        &mut rt,
+        r#"
+        (module
+          (import "js" "mem" (memory 1 2))
+          (func (export "poke") (param i32 i32) local.get 0 local.get 1 i32.store8))
+    "#,
+    );
+    let out = js(
+        &mut rt,
+        r#"
+        const named = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+        const mem = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+        const first = mem.buffer;
+        new Uint8Array(first)[5] = 7;
+        const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { js: { mem } });
+        instance.exports.poke(6, 42);
+        const seen = new Uint8Array(first)[6];
+        mem.grow(1);
+        [Object.prototype.toString.call(first), first instanceof SharedArrayBuffer, seen,
+         first.byteLength, mem.buffer.byteLength, new Uint8Array(mem.buffer)[5],
+         named(() => new WebAssembly.Memory({ initial: 1, shared: true }))].join()
+    "#,
+    );
+    assert_eq!(
+        out,
+        "[object SharedArrayBuffer],true,42,65536,131072,7,TypeError"
+    );
+}

@@ -549,6 +549,22 @@ fn run_classic(
 /// A script threw: `window` hears an `error` event, and unless a listener took it, the console
 /// does.
 pub(super) fn uncaught(context: &mut Context, error: &JsError, file: &str) {
+    let taken = verve::reporting(context, |context| tell_window(context, error, file));
+    if taken != Some(true) {
+        verve::report_to_console(context, error);
+    }
+}
+
+/// The runtime's [`verve::ErrorReporter`]: an error nobody caught, which a listener, a timer or
+/// a callback threw, is reported to the window as a script's is. Answers whether a listener took
+/// it.
+pub(crate) fn report_to_window(context: &mut Context, error: &JsError) -> bool {
+    tell_window(context, error, "")
+}
+
+/// Fires `error` at the window for `error`, thrown in `file`; answers whether a listener
+/// canceled it.
+fn tell_window(context: &mut Context, error: &JsError, file: &str) -> bool {
     let message = format!("Uncaught {}", verve::describe(context, error));
     let value = error.clone().into_opaque(context).unwrap_or_default();
     let window: JsValue = context.global_object().into();
@@ -558,10 +574,7 @@ pub(super) fn uncaught(context: &mut Context, error: &JsError, file: &str) {
         ("error", value),
     ];
     let outcome = events::fire(context, &window, "ErrorEvent", "error", &init);
-    let allowed = heard(context, outcome);
-    if allowed {
-        verve::report(context, error);
-    }
+    !heard(context, outcome)
 }
 
 fn import_map(doc: &Document, runtime: &mut verve::Runtime, text: &str) {

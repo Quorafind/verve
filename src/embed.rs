@@ -198,6 +198,13 @@ impl Runtime {
         *shared(&self.context).worker_host.borrow_mut() = host;
     }
 
+    /// Sets what hears an error nobody caught before the console does: a document's window fires
+    /// its `error` event, and a listener that cancels it keeps the error from the console. An
+    /// error the reporter's listeners throw goes to the console only. `None` takes it away.
+    pub fn set_error_reporter(&mut self, reporter: Option<crate::ErrorReporter>) {
+        shared(&self.context).error_reporter.set(reporter);
+    }
+
     /// Says whether the workers this realm starts from now on have Node. The default is `true`,
     /// as `verve run` has it. With `false` a worker is as a page without Node is: none of
     /// [`NODE_GLOBALS`] and no `require`, `import` of the web's kind only (no `node:` module, no

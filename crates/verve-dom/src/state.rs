@@ -248,6 +248,9 @@ pub struct State {
     pub mutation_queued: bool,
     pub frame_clock: FrameClock,
     pub frames: Vec<(u32, JsValue)>,
+    /// The `XMLHttpRequest`s whose asynchronous fetch is under way, with their documents:
+    /// `window.stop()` aborts a document's. Those done since are let go at the next `send()`.
+    pub xhrs: Vec<(crate::NodeId, JsValue)>,
     /// The timer that runs the next frame, on [`FrameClock::Timer`].
     pub frame_timer: Option<u32>,
     /// Every transition and animation the document runs.
@@ -404,6 +407,7 @@ impl State {
             mutation_queued: false,
             frame_clock: FrameClock::Timer,
             frames: Vec::new(),
+            xhrs: Vec::new(),
             frame_timer: None,
             animations: AnimationStore::default(),
             animation_records: HashMap::new(),

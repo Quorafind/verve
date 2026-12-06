@@ -891,7 +891,12 @@ const WINDOW_FUNCTIONS: &[Method] = &[
         Ok(JsValue::null())
     }),
     ("close", 0, |_, _, _| Ok(JsValue::undefined())),
-    ("stop", 0, |_, _, _| Ok(JsValue::undefined())),
+    ("stop", 0, |_, _, cx| {
+        // Of the loading it stops, the window's requests under way.
+        let document = super::frames::window_document(cx);
+        super::xhr::stop(cx, document)?;
+        Ok(JsValue::undefined())
+    }),
     ("focus", 0, |_, _, _| Ok(JsValue::undefined())),
     ("blur", 0, |_, _, _| Ok(JsValue::undefined())),
     ("print", 0, |_, _, _| Ok(JsValue::undefined())),

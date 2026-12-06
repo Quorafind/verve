@@ -51,6 +51,7 @@ pub(super) fn get_response_header(
     cx: &mut Context,
 ) -> JsResult<JsValue> {
     let data = data_of(this, cx)?;
+    super::required(args, 1, "getResponseHeader")?;
     let name = byte_string(&arg(args, 0), "getResponseHeader", cx)?;
     let value = with(&data, |x| {
         combined(&x.response.headers)

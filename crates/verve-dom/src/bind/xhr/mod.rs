@@ -28,6 +28,7 @@ mod response;
 mod send;
 
 pub(crate) use mime::Mime;
+pub(crate) use send::stop;
 
 /// The events of `XMLHttpRequestEventTarget`: of a request and of its `upload`.
 const TARGET_EVENTS: &[&str] = &[
@@ -179,6 +180,9 @@ struct Xhr {
     last_progress: Option<Instant>,
     #[boa_heap(ignore)]
     progress_loaded: Option<u64>,
+    /// The document of the window the request was made in.
+    #[boa_heap(ignore)]
+    document: crate::NodeId,
 }
 
 #[derive(Trace, JsData)]
@@ -232,6 +236,7 @@ fn construct(new_target: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<
         timer: 0,
         last_progress: None,
         progress_loaded: None,
+        document: super::frames::window_document(cx),
     };
     let data =
         JsObject::from_proto_and_data_in(None, XhrData(HeapRefCell::new(xhr)), cx.heap_mut());
@@ -248,6 +253,21 @@ fn byte_string(value: &JsValue, what: &str, cx: &mut Context) -> JsResult<String
         )));
     }
     Ok(text)
+}
+
+/// WebIDL's check of a call's arity: fewer arguments than the operation requires is a
+/// `TypeError`.
+pub(super) fn required(args: &[JsValue], count: usize, what: &str) -> JsResult<()> {
+    if args.len() >= count {
+        return Ok(());
+    }
+    let (noun, present) = (
+        if count == 1 { "argument" } else { "arguments" },
+        args.len(),
+    );
+    Err(type_error(format!(
+        "Failed to execute '{what}' on 'XMLHttpRequest': {count} {noun} required, but only {present} present."
+    )))
 }
 
 /// An HTTP token.
@@ -272,6 +292,7 @@ fn invalid_state(cx: &mut Context, message: &str) -> boa_engine::JsError {
 
 fn open(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let data = data_of(this, cx)?;
+    required(args, 2, "open")?;
     let method = byte_string(&arg(args, 0), "open", cx)?;
     if !is_token(&method) {
         return Err(dom_error(
@@ -369,6 +390,7 @@ const WHITESPACE: &[char] = &['\t', '\n', '\r', ' '];
 
 fn set_request_header(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let data = data_of(this, cx)?;
+    required(args, 2, "setRequestHeader")?;
     let name = byte_string(&arg(args, 0), "setRequestHeader", cx)?;
     let value = byte_string(&arg(args, 1), "setRequestHeader", cx)?;
     if with(&data, |x| x.state != State::Opened || x.send_invoked) {
@@ -405,6 +427,7 @@ fn set_request_header(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsR
 
 fn override_mime_type(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let data = data_of(this, cx)?;
+    required(args, 1, "overrideMimeType")?;
     let mime = arg_text(args, 0, cx)?;
     if with(&data, |x| matches!(x.state, State::Loading | State::Done)) {
         return Err(invalid_state(

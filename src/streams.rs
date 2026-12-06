@@ -305,8 +305,7 @@ pub(crate) fn web_class(
 ) -> JsResult<(JsObject, JsObject)> {
     let constructor = crate::native::constructor(context, name, length, construct);
     let prototype = object(context);
-    crate::native::methods(context, &prototype, methods)?;
-    crate::native::accessors(context, &prototype, accessors)?;
+    crate::native::interface_members(context, &prototype, methods, accessors)?;
     hidden(
         &prototype,
         js_string!("constructor"),

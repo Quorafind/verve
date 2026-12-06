@@ -87,6 +87,8 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
     // A page's workers are new realms: they have Node where the host says so, not because the
     // kernel's own default (`verve run`'s) is to give it.
     runtime.set_workers_node(options.workers_node);
+    // An error a listener, a timer or a callback throws is the window's `error` event first.
+    runtime.set_error_reporter(Some(load::report_to_window));
     runtime.set_import_base(Some(import_base(&state)));
     load::install_worker_source(runtime, &state);
     runtime.run_microtasks();
@@ -139,6 +141,7 @@ pub(crate) fn install_classes(context: &mut Context, options: &Options) -> JsRes
     bind::permissions::install(context)?;
     bind::observers::install(context)?;
     bind::xhr::install(context)?;
+    bind::file_reader::install(context)?;
     bind::animation::install(context)?;
     bind::traversal::install(context)?;
     bind::validation::install(context)?;

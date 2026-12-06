@@ -94,6 +94,7 @@ pub mod timing;
 #[cfg(feature = "typescript")]
 mod typescript;
 mod uncaught;
+pub use uncaught::{ErrorReporter, report, report_to_console, reporting};
 mod url;
 mod url_pattern;
 mod util;
@@ -285,6 +286,11 @@ struct Shared {
     jobs: Rc<jobs::Microtasks>,
     /// What the host says of the document and its origin, and how it fetches a worker's script.
     worker_host: RefCell<Option<WorkerHost>>,
+    /// What hears an uncaught error before the console: see [`Runtime::set_error_reporter`].
+    error_reporter: Cell<Option<ErrorReporter>>,
+    /// HTML's "in error reporting mode": an error the reporter's own listeners throw goes to the
+    /// console only.
+    reporting: Cell<bool>,
     /// Whether the workers this realm starts have Node: see [`Runtime::set_workers_node`].
     workers_node: std::cell::Cell<bool>,
     /// In a worker's own realm: its messages, coming and going.
@@ -519,6 +525,8 @@ impl Runtime {
             expose_gc: Cell::new(false),
             jobs: microtasks,
             worker_host: RefCell::new(None),
+            error_reporter: Cell::new(None),
+            reporting: Cell::new(false),
             workers_node: std::cell::Cell::new(true),
             port: RefCell::new(None),
             idb: RefCell::new(indexeddb::IdbState::default()),
@@ -1143,25 +1151,6 @@ pub(crate) fn console_line_at(
         eprintln!("[verve {level:?}] {text}");
     }
     state.console.borrow_mut().push(ConsoleLine { level, text });
-}
-
-/// An error nobody caught, written where an uncaught error goes: the console.
-pub fn report(context: &mut Context, error: &JsError) {
-    if vm::interrupted(error) {
-        return;
-    }
-    if domain::handle_error(context, error) {
-        return;
-    }
-    if shared(context).profile.borrow().is_some() {
-        process::uncaught(context, error);
-        return;
-    }
-    if process::heard_by_listeners(context, error) || process::report_to_host(context, error) {
-        return;
-    }
-    let line = uncaught::console_uncaught(context, "Uncaught", error);
-    process::after_uncaught(context, |_| line);
 }
 
 /// Where an error was thrown: the first few frames of its stack, enough to find the line.

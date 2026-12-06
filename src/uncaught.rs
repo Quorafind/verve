@@ -9,6 +9,60 @@ use boa_engine::{Context, JsError, JsObject, JsString, JsSymbol, JsValue, js_str
 use crate::native::{self, invoke, js_text};
 use crate::{Level, SourcePos, console_line, console_line_at, describe, shared, thrown_at};
 
+/// What a host does with an error nobody caught before the console has it: a window fires its
+/// `error` event, as HTML's "report an exception" does. Answers whether a listener took the
+/// error (canceled the event), which keeps it from the console. See
+/// [`crate::Runtime::set_error_reporter`].
+pub type ErrorReporter = fn(&mut Context, &JsError) -> bool;
+
+/// An error nobody caught (a listener's, a timer's, a callback's): heard by the host's
+/// [`ErrorReporter`] first, if it has one, then written where an uncaught error goes: the
+/// console.
+pub fn report(context: &mut Context, error: &JsError) {
+    if crate::vm::interrupted(error) {
+        return;
+    }
+    if let Some(reporter) = shared(context).error_reporter.get()
+        && reporting(context, |context| reporter(context, error)) == Some(true)
+    {
+        return;
+    }
+    report_to_console(context, error);
+}
+
+/// Runs `report` in HTML's "error reporting mode": an error that one of its listeners throws
+/// goes to the console without being reported to them again. `None` when the realm is in that
+/// mode already.
+pub fn reporting<R>(context: &mut Context, report: impl FnOnce(&mut Context) -> R) -> Option<R> {
+    if shared(context).reporting.replace(true) {
+        return None;
+    }
+    let result = report(context);
+    shared(context).reporting.set(false);
+    Some(result)
+}
+
+/// [`report`] past the host's [`ErrorReporter`]: for a host that has told its listeners already.
+pub fn report_to_console(context: &mut Context, error: &JsError) {
+    if crate::vm::interrupted(error) {
+        return;
+    }
+    if crate::domain::handle_error(context, error) {
+        return;
+    }
+    if shared(context).profile.borrow().is_some() {
+        crate::process::uncaught(context, error);
+        return;
+    }
+    if crate::process::heard_by_listeners(context, error)
+        || crate::process::report_to_host(context, error)
+    {
+        return;
+    }
+    let line = console_uncaught(context, "Uncaught", error);
+    crate::process::after_uncaught(context, |_| line);
+}
+
 /// Whether the first warning of the process has said how to trace warnings.
 static TRACE_HINT_SHOWN: AtomicBool = AtomicBool::new(false);
 
