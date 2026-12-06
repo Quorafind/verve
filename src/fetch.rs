@@ -126,13 +126,28 @@ fn make_classes(context: &mut Context) -> JsResult<Classes> {
 // ─── Headers ────────────────────────────────────────────────────────────────────────────────
 
 /// A header list: names in lower case, in the order they were added, and what may change it
-/// ([`Guard`]).
+/// ([`Guard`]). `spelled` keeps each name as it was first given: the standard's header list
+/// keeps it so, and a page's request goes out with it ([`header_spellings`]).
 #[derive(Trace, JsData)]
 struct Headers {
     #[boa_heap(ignore)]
     list: Vec<(String, String)>,
     #[boa_heap(ignore)]
     guard: Guard,
+    #[boa_heap(ignore)]
+    spelled: Vec<String>,
+}
+
+/// Keeps `name` as it was given, unless a spelling of it is kept already.
+fn spell(spelled: &mut Vec<String>, name: &str) {
+    if !spelled.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+        spelled.push(name.to_owned());
+    }
+}
+
+/// How the names of a request's headers were first given.
+pub(crate) fn header_spellings(headers: &JsObject) -> Vec<String> {
+    with_headers(headers, |h| h.spelled.clone())
 }
 
 fn headers_of(value: &JsValue) -> JsResult<JsObject> {
@@ -203,15 +218,21 @@ fn sorted(list: &[(String, String)]) -> Vec<(String, String)> {
     out
 }
 
+/// A header list and its names' spellings.
+type Filled = (Vec<(String, String)>, Vec<String>);
+
 /// Fills a header list from what `new Headers(init)` takes: another `Headers`, a list of
 /// pairs, or a record.
-fn fill_headers(init: &JsValue, context: &mut Context) -> JsResult<Vec<(String, String)>> {
+fn fill_headers(init: &JsValue, context: &mut Context) -> JsResult<Filled> {
     let mut list = Vec::new();
+    let mut spelled = Vec::new();
     if init.is_null_or_undefined() {
-        return Ok(list);
+        return Ok((list, spelled));
     }
     if let Ok(other) = headers_of(init) {
-        return Ok(with_headers(&other, |h| h.list.clone()));
+        return Ok(with_headers(&other, |h| {
+            (h.list.clone(), h.spelled.clone())
+        }));
     }
     let Some(object) = init.as_object() else {
         return Err(type_error("Headers: the init must be an object"));
@@ -238,12 +259,11 @@ fn fill_headers(init: &JsValue, context: &mut Context) -> JsResult<Vec<(String, 
                     "Headers: each header must be a [name, value] pair",
                 ));
             }
-            list.push((
-                header_name(&pair[0], context)?,
-                header_value(&pair[1], context)?,
-            ));
+            let name = header_name(&pair[0], context)?;
+            spell(&mut spelled, &text_of(&pair[0], context)?);
+            list.push((name, header_value(&pair[1], context)?));
         }
-        return Ok(list);
+        return Ok((list, spelled));
     }
     let keys = context
         .intrinsics()
@@ -259,9 +279,11 @@ fn fill_headers(init: &JsValue, context: &mut Context) -> JsResult<Vec<(String, 
     )?;
     for key in list_of(&keys, context)? {
         let value = object.get(key.to_property_key(context)?, context)?;
-        list.push((header_name(&key, context)?, header_value(&value, context)?));
+        let name = header_name(&key, context)?;
+        spell(&mut spelled, &text_of(&key, context)?);
+        list.push((name, header_value(&value, context)?));
     }
-    Ok(list)
+    Ok((list, spelled))
 }
 
 /// A `Headers` holding `list`, made from Rust.
@@ -271,7 +293,11 @@ fn new_headers(
     guard: Guard,
 ) -> JsResult<JsObject> {
     let proto = classes(context)?.headers_proto.to_js_object();
-    let data = Headers { list, guard };
+    let data = Headers {
+        list,
+        guard,
+        spelled: Vec::new(),
+    };
     Ok(JsObject::from_proto_and_data_in(
         Some(proto),
         data,
@@ -282,10 +308,11 @@ fn new_headers(
 fn construct_headers(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let proto = classes(context)?.headers_proto.to_js_object();
     let proto = prototype_for(this, "Headers", proto, context)?;
-    let list = fill_headers(&arg(args, 0), context)?;
+    let (list, spelled) = fill_headers(&arg(args, 0), context)?;
     let data = Headers {
         list,
         guard: Guard::None,
+        spelled,
     };
     Ok(JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut()).into())
 }
@@ -313,7 +340,9 @@ const HEADERS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             header_name(&arg(args, 0), cx)?,
             header_value(&arg(args, 1), cx)?,
         );
+        let given = text_of(&arg(args, 0), cx)?;
         with_headers(&headers, |h| {
+            spell(&mut h.spelled, &given);
             guard::append(h.guard, &mut h.list, name, value)
         })?;
         Ok(JsValue::undefined())
@@ -324,7 +353,11 @@ const HEADERS_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             header_name(&arg(args, 0), cx)?,
             header_value(&arg(args, 1), cx)?,
         );
-        with_headers(&headers, |h| guard::set(h.guard, &mut h.list, name, value))?;
+        let given = text_of(&arg(args, 0), cx)?;
+        with_headers(&headers, |h| {
+            spell(&mut h.spelled, &given);
+            guard::set(h.guard, &mut h.list, name, value)
+        })?;
         Ok(JsValue::undefined())
     }),
     ("delete", 1, |this, args, cx| {
@@ -774,6 +807,13 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     };
     // From another request, or from a URL.
     let from = request_of(&input).ok();
+    let mut spelled = from
+        .as_ref()
+        .map(|other| {
+            let r = other.downcast_ref::<Request>().expect("a Request");
+            header_spellings(&r.headers.to_js_object())
+        })
+        .unwrap_or_default();
     let (mut fields, mut headers, mut signal, mut body) = match &from {
         Some(other) => {
             let r = other.downcast_ref::<Request>().expect("a Request");
@@ -833,7 +873,7 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     }
     let given_headers = get(&init, "headers", context)?;
     if !given_headers.is_undefined() {
-        headers = fill_headers(&given_headers, context)?;
+        (headers, spelled) = fill_headers(&given_headers, context)?;
     }
     let given_signal = get(&init, "signal", context)?;
     if !given_signal.is_null_or_undefined() {
@@ -877,6 +917,7 @@ fn construct_request(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     }
     let guard = Guard::of_request(&fields.mode, context);
     let headers = new_headers(context, guard::filled(guard, headers), guard)?;
+    with_headers(&headers, |h| h.spelled = spelled);
     let data = Request {
         body,
         used: false,
@@ -1062,7 +1103,7 @@ fn make_response(
     if status_text.contains(['\r', '\n']) {
         return Err(type_error("Invalid statusText"));
     }
-    let mut headers = fill_headers(&get(init, "headers", context)?, context)?;
+    let (mut headers, _) = fill_headers(&get(init, "headers", context)?, context)?;
     let (body, implied) = extract_body(body, context)?;
     if !matches!(body, Body::Empty) && null_body_status(status) {
         return Err(type_error(format!(

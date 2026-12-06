@@ -17,6 +17,12 @@ use verve_dom::Options;
 /// - `/chunks?<n>`: `n` chunks of `ab`, 80 ms apart, with no length.
 /// - `/bytes?<type>&<hex>`: the bytes `hex` as `type` (`-` for no `Content-Type`).
 /// - `/split?<hex>,<hex>…`: each `hex` a chunk of its own, 50 ms apart, as `text/plain`.
+/// - `/once`: `once`, kept alive, then the connection is closed after 150 ms unread.
+/// - `/wire`: the request's header lines as they came, names in their case.
+/// - `/auth`: `401`, challenging for `Basic`, until a request carries `Authorization`; then
+///   what it carries.
+/// - `/asis?<name>`: a head as no strict parser takes it: lines that end in a bare LF (`lf`),
+///   cut short by the connection's end (`cut`), or with a NUL in a value (`nul`).
 /// - `/slow`: `late` after two seconds.
 /// - `/headers`: headers to combine and sort.
 fn answer(stream: TcpStream) {
@@ -24,12 +30,14 @@ fn answer(stream: TcpStream) {
     let mut first = String::new();
     reader.read_line(&mut first).unwrap_or_default();
     let mut headers = Vec::new();
+    let mut raw = Vec::new();
     let mut length = 0;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or_default() == 0 || line == "\r\n" {
             break;
         }
+        raw.push(line.trim_end().to_owned());
         if let Some((name, value)) = line.trim_end().split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().unwrap_or(0);
@@ -104,6 +112,46 @@ fn answer(stream: TcpStream) {
             }
             let _ = write!(stream, "0\r\n\r\n");
         }
+        "/once" => {
+            // Kept alive by its head, then hung up on without a word.
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 4\r\n\r\nonce"
+            );
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        "/wire" => reply(
+            &mut stream,
+            "content-type: text/plain\r\n",
+            raw.join("\n").as_bytes(),
+        ),
+        "/auth" => {
+            match headers
+                .iter()
+                .find_map(|h| h.strip_prefix("authorization: "))
+            {
+                Some(given) => reply(
+                    &mut stream,
+                    "content-type: text/plain\r\n",
+                    given.as_bytes(),
+                ),
+                None => {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Basic realm=\"t\"\r\ncontent-length: 4\r\nconnection: close\r\n\r\nnope"
+                    );
+                }
+            }
+        }
+        "/asis" => {
+            let head: &[u8] = match query {
+                "lf" => b"HTTP/1.1 200 YAY\nfoo-TEST: 1\nheya: , \x0b\x0c, 1\nno colon\nLen: \xe2\x80\xa6\ncontent-length: 2\n\nhi",
+                "cut" => b"HTTP/1.0 200 NANA\nCONTENT-LENGTH: 0\n",
+                _ => b"HTTP/1.1 200 OK\r\nA: b\0c\r\ncontent-length: 1\r\n\r\nx",
+            };
+            let _ = stream.write_all(head);
+        }
         "/slow" => {
             std::thread::sleep(Duration::from_secs(2));
             reply(&mut stream, "content-type: text/plain\r\n", b"late");
@@ -156,7 +204,8 @@ fn run(page: &mut Page) -> Vec<String> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(page.eval("done"), "true", "{}", page.console());
+    let so_far = page.eval("JSON.stringify(out)");
+    assert_eq!(page.eval("done"), "true", "{so_far} {}", page.console());
     serde_json::from_str(&page.eval("JSON.stringify(out)")).unwrap()
 }
 
@@ -640,5 +689,151 @@ fn a_synchronous_request_that_fails_throws_a_network_error() {
              done = true;"
         ));
         assert_eq!(run(&mut page), ["NetworkError 4 0", "NetworkError 4 0"]);
+    });
+}
+
+#[test]
+fn a_request_on_a_kept_connection_the_server_closed_is_sent_again() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "(async () => {
+                for (let i = 0; i < 2; i++) {
+                    const r = await fetch('/once').then((r) => r.text(), (e) => e.message);
+                    out.push(r);
+                }
+                done = true;
+             })();",
+        );
+        assert_eq!(run(&mut page), ["once", "once"]);
+    });
+}
+
+#[test]
+fn a_page_sends_its_header_names_as_given_and_its_user_agent() {
+    on_page(|| {
+        let (mut page, port) = page();
+        page.eval(
+            "const x = new XMLHttpRequest();
+             x.open('GET', '/wire');
+             x.setRequestHeader('X-Given-Case', 'v');
+             x.setRequestHeader('x-given-case', 'w');
+             x.setRequestHeader('X-Empty', '');
+             x.setRequestHeader('x-empty', '');
+             x.onload = () => {
+                const lines = x.responseText.split('\\n');
+                out.push(...lines.filter((l) => /^(x-given|x-empty|accept:|referer)/i.test(l)).map(JSON.stringify));
+                out.push(String(lines.includes('User-Agent: ' + navigator.userAgent)));
+                done = true;
+             };
+             x.send();",
+        );
+        let referer = format!("\"Referer: http://127.0.0.1:{port}/page\"");
+        assert_eq!(
+            run(&mut page),
+            [
+                "\"X-Given-Case: v, w\"",
+                "\"X-Empty: ,\"",
+                referer.as_str(),
+                "\"Accept: */*\"",
+                "true"
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_response_head_is_read_as_chromium_reads_one() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "const get = (what) => new Promise((resolve) => {
+                const x = new XMLHttpRequest();
+                x.open('GET', '/asis?' + what);
+                x.onloadend = () => resolve(x);
+                x.send();
+             });
+             (async () => {
+                let x = await get('lf');
+                out.push(x.status + ' ' + x.statusText + ' ' + x.responseText);
+                out.push(JSON.stringify(x.getAllResponseHeaders()));
+                x = await get('cut');
+                out.push(x.status + ' ' + x.statusText + ' ' + x.getResponseHeader('content-length'));
+                x = await get('nul');
+                out.push(String(x.status));
+                done = true;
+             })();",
+        );
+        assert_eq!(
+            run(&mut page),
+            [
+                "200 YAY hi",
+                "\"content-length: 2\\r\\nfoo-test: 1\\r\\nheya: , \\u000b\\f, 1\\r\\nlen: \u{e2}\u{80}\u{a6}\\r\\n\"",
+                "200 NANA 0",
+                "0",
+            ]
+        );
+    });
+}
+
+#[test]
+fn data_and_blob_addresses_answer_as_the_standard_says() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "const get = (url, range) => new Promise((resolve) => {
+                const x = new XMLHttpRequest();
+                x.open('GET', url);
+                if (range !== undefined) x.setRequestHeader('Range', range);
+                x.onloadend = () => resolve(x.status + ' ' + JSON.stringify(x.getAllResponseHeaders()) + ' ' + x.responseText);
+                x.send();
+             });
+             (async () => {
+                out.push(await get('data:,a%20b'));
+                out.push(await get('data:;base64,SGVsbG8=='));
+                const url = URL.createObjectURL(new Blob(['Hello, World!'], { type: 'text/x-hi' }));
+                out.push(await get(url));
+                out.push(await get(url, 'bytes=-6'));
+                out.push(await get(url, 'bytes=13-'));
+                done = true;
+             })();",
+        );
+        assert_eq!(
+            run(&mut page),
+            [
+                "200 \"content-type: text/plain;charset=US-ASCII\\r\\n\" a b",
+                "0 \"\" ",
+                "200 \"content-length: 13\\r\\ncontent-type: text/x-hi\\r\\n\" Hello, World!",
+                "206 \"content-length: 6\\r\\ncontent-range: bytes 7-12/13\\r\\ncontent-type: text/x-hi\\r\\n\" World!",
+                "0 \"\" ",
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_challenge_is_answered_with_the_credentials_open_was_given_and_they_are_kept() {
+    on_page(|| {
+        let (mut page, _) = page();
+        page.eval(
+            "const get = (user, password) => {
+                const x = new XMLHttpRequest();
+                x.open('GET', '/auth', false, user, password);
+                x.send();
+                out.push(x.status + ' ' + x.responseText + ' ' + x.responseURL.includes('@'));
+             };
+             get();
+             get('us er', 'p:ss');
+             get();
+             done = true;",
+        );
+        assert_eq!(
+            run(&mut page),
+            [
+                "401 nope false",
+                "200 Basic dXMgZXI6cDpzcw== false",
+                "200 Basic dXMgZXI6cDpzcw== false",
+            ]
+        );
     });
 }

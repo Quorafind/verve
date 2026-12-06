@@ -13,262 +13,8 @@ use boa_engine::{
 };
 use boa_heap::Trace;
 use std::cell::RefCell;
-#[derive(Debug)]
-struct Head {
-    method: String,
-    path: String,
-    status: u16,
-    reason: String,
-    version: u8,
-    headers: Vec<(String, String)>,
-    upgrade: bool,
-}
-enum Action {
-    Head(Head),
-    Body(Vec<u8>),
-    Trailers(Vec<(String, String)>),
-    End,
-}
-enum Mode {
-    Head,
-    Length(usize),
-    Size,
-    Chunk(usize),
-    ChunkEnd,
-    Trailers,
-    UntilClose,
-    End,
-    Upgraded,
-}
-struct Parser {
-    buffer: Vec<u8>,
-    mode: Mode,
-    response: bool,
-    head_request: bool,
-}
-impl Parser {
-    fn new(response: bool) -> Self {
-        Self {
-            buffer: Vec::new(),
-            mode: Mode::Head,
-            response,
-            head_request: false,
-        }
-    }
-    fn step(&mut self) -> Result<Option<Action>, String> {
-        match self.mode {
-            Mode::Head => {
-                let Some(end) = find(&self.buffer, b"\r\n\r\n") else {
-                    if self.buffer.len() > 16384 {
-                        return Err("HPE_HEADER_OVERFLOW".into());
-                    }
-                    return Ok(None);
-                };
-                if end + 4 > 16384 {
-                    return Err("HPE_HEADER_OVERFLOW".into());
-                }
-                let mut slots = [httparse::EMPTY_HEADER; 128];
-                let (method, path, status, reason, version, headers) = if self.response {
-                    let mut parsed = httparse::Response::new(&mut slots);
-                    parsed
-                        .parse(&self.buffer[..end + 4])
-                        .map_err(|_| "HPE_INVALID_HEADER_TOKEN")?;
-                    (
-                        String::new(),
-                        String::new(),
-                        parsed.code.unwrap_or(0),
-                        parsed.reason.unwrap_or("").to_owned(),
-                        parsed.version.unwrap_or(1),
-                        parsed
-                            .headers
-                            .iter()
-                            .map(|h| {
-                                (
-                                    h.name.to_owned(),
-                                    String::from_utf8_lossy(h.value).into_owned(),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    let mut parsed = httparse::Request::new(&mut slots);
-                    parsed
-                        .parse(&self.buffer[..end + 4])
-                        .map_err(|_| "HPE_INVALID_HEADER_TOKEN")?;
-                    (
-                        parsed.method.unwrap_or("").to_owned(),
-                        parsed.path.unwrap_or("").to_owned(),
-                        0,
-                        String::new(),
-                        parsed.version.unwrap_or(1),
-                        parsed
-                            .headers
-                            .iter()
-                            .map(|h| {
-                                (
-                                    h.name.to_owned(),
-                                    String::from_utf8_lossy(h.value).into_owned(),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                };
-                self.buffer.drain(..end + 4);
-                let lengths: Vec<_> = headers
-                    .iter()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                    .collect();
-                if lengths.len() > 1 {
-                    return Err("HPE_UNEXPECTED_CONTENT_LENGTH".into());
-                }
-                let length = lengths
-                    .first()
-                    .map(|(_, v)| v.parse::<usize>().map_err(|_| "HPE_INVALID_CONTENT_LENGTH"))
-                    .transpose()?;
-                let transfer = headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
-                    .map(|(_, v)| v.to_ascii_lowercase());
-                if transfer.is_some() && length.is_some() {
-                    return Err("HPE_UNEXPECTED_CONTENT_LENGTH".into());
-                }
-                if transfer.as_ref().is_some_and(|v| !v.ends_with("chunked")) {
-                    return Err("HPE_INVALID_TRANSFER_ENCODING".into());
-                }
-                let upgrade = (self.response && status == 101)
-                    || (!self.response
-                        && headers
-                            .iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case("upgrade")));
-                self.mode = if upgrade {
-                    Mode::Upgraded
-                } else if self.response
-                    && (self.head_request
-                        || (100..200).contains(&status)
-                        || status == 204
-                        || status == 304)
-                {
-                    Mode::End
-                } else if transfer.is_some() {
-                    Mode::Size
-                } else if let Some(length) = length {
-                    if length == 0 {
-                        Mode::End
-                    } else {
-                        Mode::Length(length)
-                    }
-                } else if self.response {
-                    Mode::UntilClose
-                } else {
-                    Mode::End
-                };
-                Ok(Some(Action::Head(Head {
-                    method,
-                    path,
-                    status,
-                    reason,
-                    version,
-                    headers,
-                    upgrade,
-                })))
-            }
-            Mode::Length(left) => {
-                if self.buffer.is_empty() {
-                    return Ok(None);
-                }
-                let size = left.min(self.buffer.len()).min(65536);
-                let bytes = self.buffer.drain(..size).collect();
-                self.mode = if size == left {
-                    Mode::End
-                } else {
-                    Mode::Length(left - size)
-                };
-                Ok(Some(Action::Body(bytes)))
-            }
-            Mode::Size => {
-                let Some(end) = find(&self.buffer, b"\r\n") else {
-                    if self.buffer.len() > 8192 {
-                        return Err("HPE_INVALID_CHUNK_SIZE".into());
-                    }
-                    return Ok(None);
-                };
-                let line = String::from_utf8_lossy(&self.buffer[..end]);
-                let size = usize::from_str_radix(line.split(';').next().unwrap_or(""), 16)
-                    .map_err(|_| "HPE_INVALID_CHUNK_SIZE")?;
-                self.buffer.drain(..end + 2);
-                self.mode = if size == 0 {
-                    Mode::Trailers
-                } else {
-                    Mode::Chunk(size)
-                };
-                self.step()
-            }
-            Mode::Chunk(left) => {
-                if self.buffer.is_empty() {
-                    return Ok(None);
-                }
-                let size = left.min(self.buffer.len()).min(65536);
-                let bytes = self.buffer.drain(..size).collect();
-                self.mode = if left == size {
-                    Mode::ChunkEnd
-                } else {
-                    Mode::Chunk(left - size)
-                };
-                Ok(Some(Action::Body(bytes)))
-            }
-            Mode::ChunkEnd => {
-                if self.buffer.len() < 2 {
-                    return Ok(None);
-                }
-                if !self.buffer.starts_with(b"\r\n") {
-                    return Err("HPE_INVALID_CHUNK_SIZE".into());
-                }
-                self.buffer.drain(..2);
-                self.mode = Mode::Size;
-                self.step()
-            }
-            Mode::Trailers => {
-                if self.buffer.starts_with(b"\r\n") {
-                    self.buffer.drain(..2);
-                    self.mode = Mode::End;
-                    return self.step();
-                }
-                let Some(end) = find(&self.buffer, b"\r\n\r\n") else {
-                    if self.buffer.len() > 16384 {
-                        return Err("HPE_HEADER_OVERFLOW".into());
-                    }
-                    return Ok(None);
-                };
-                let text = String::from_utf8_lossy(&self.buffer[..end]);
-                let mut headers = Vec::new();
-                for line in text.split("\r\n") {
-                    let Some((name, value)) = line.split_once(':') else {
-                        return Err("HPE_INVALID_HEADER_TOKEN".into());
-                    };
-                    headers.push((name.to_owned(), value.trim().to_owned()));
-                }
-                self.buffer.drain(..end + 4);
-                self.mode = Mode::End;
-                Ok(Some(Action::Trailers(headers)))
-            }
-            Mode::UntilClose => {
-                if self.buffer.is_empty() {
-                    return Ok(None);
-                }
-                let size = self.buffer.len().min(65536);
-                Ok(Some(Action::Body(self.buffer.drain(..size).collect())))
-            }
-            Mode::End => {
-                self.mode = Mode::Head;
-                Ok(Some(Action::End))
-            }
-            Mode::Upgraded => Ok(None),
-        }
-    }
-}
-fn find(bytes: &[u8], pattern: &[u8]) -> Option<usize> {
-    bytes.windows(pattern.len()).position(|v| v == pattern)
-}
+mod parser;
+use parser::{Action, Mode, Parser};
 #[derive(Trace, JsData)]
 struct Data {
     #[boa_heap(ignore)]
@@ -449,7 +195,13 @@ fn start_head(this: &JsValue, body: bool, cx: &mut Context) -> JsResult<Vec<u8>>
     line.push_str("\r\n");
     put(this, "headersSent", true, cx)?;
     put(this, "_header", js_text(&line), cx)?;
-    Ok(line.into_bytes())
+    // A header is a byte string, a character a byte, as Node writes it.
+    let latin1 = line.chars().all(|c| u32::from(c) <= 0xff);
+    Ok(if latin1 {
+        line.chars().map(|c| c as u8).collect()
+    } else {
+        line.into_bytes()
+    })
 }
 fn wire(this: &JsValue, bytes: Vec<u8>, callback: JsValue, cx: &mut Context) -> JsResult<()> {
     let socket = get(this, "socket", cx)?;
@@ -919,6 +671,12 @@ fn attach(socket: &JsValue, response: bool, server: JsValue, cx: &mut Context) -
         |_, _, sock: &HeapVal, cx| {
             let socket = &sock.to_js_value();
             let native = parser(socket, cx)?;
+            let cut = native
+                .downcast_ref::<Data>()
+                .is_some_and(|p| p.parser.borrow_mut().close());
+            if cut {
+                on_data(socket, Vec::new(), cx)?;
+            }
             let until_close = native
                 .downcast_ref::<Data>()
                 .is_some_and(|p| matches!(p.parser.borrow().mode, Mode::UntilClose));
@@ -1442,8 +1200,10 @@ fn request(args: &[JsValue], https: bool, cx: &mut Context) -> JsResult<JsValue>
     attach(&socket, true, JsValue::undefined(), cx)?;
     let native = parser(&socket, cx)?;
     let head_request = crate::print(&get(&req, "method", cx)?) == "HEAD";
+    let lenient = get(&options, "insecureHTTPParser", cx)?.to_boolean();
     if let Some(p) = native.downcast_ref::<Data>() {
-        p.parser.borrow_mut().head_request = head_request;
+        let mut parser = p.parser.borrow_mut();
+        (parser.head_request, parser.lenient) = (head_request, lenient);
     }
     let h = get(&options, "headers", cx)?;
     if let Some(h) = h.as_object() {
@@ -1738,25 +1498,4 @@ pub(crate) fn install(module: &JsObject, https: bool, cx: &mut Context) -> JsRes
     );
     module.set(js_string!("createServer"), create, false, cx)?;
     Ok(())
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn parser_streams_chunked_and_trailers() {
-        let mut p = Parser::new(true);
-        p.buffer.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-A: one\r\nX-A: two\r\n\r\n5\r\nhello\r\n0\r\nX-End: yes\r\n\r\n");
-        assert!(matches!(p.step().unwrap(), Some(Action::Head(_))));
-        assert!(matches!(p.step().unwrap(),Some(Action::Body(v)) if v==b"hello"));
-        assert!(matches!(p.step().unwrap(), Some(Action::Trailers(_))));
-        assert!(matches!(p.step().unwrap(), Some(Action::End)));
-    }
-    #[test]
-    fn parser_rejects_ambiguous_framing() {
-        let mut p = Parser::new(false);
-        p.buffer.extend_from_slice(
-            b"POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
-        );
-        assert!(p.step().is_err());
-    }
 }

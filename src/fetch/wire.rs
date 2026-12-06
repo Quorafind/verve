@@ -6,8 +6,8 @@ use boa_engine::heap::HeapObj;
 use boa_engine::{Context, JsObject, JsResult, JsValue};
 
 use super::{
-    Body, Request, Response, classes, headers_list, is_disturbed_or_locked, new_headers, read_all,
-    with_body,
+    Body, Request, Response, classes, header_spellings, headers_list, is_disturbed_or_locked,
+    new_headers, read_all, with_body,
 };
 use crate::native::type_error;
 
@@ -21,6 +21,11 @@ pub(crate) struct Outgoing {
     pub mode: String,
     pub credentials: String,
     pub headers: Vec<(String, String)>,
+    /// How the headers' names were first given, which a page's request goes out with.
+    pub spelled: Vec<String>,
+    /// The `Request`'s `referrer` (`about:client`, empty, or an address) and its policy.
+    pub referrer: String,
+    pub referrer_policy: String,
     pub body: OutgoingBody,
     pub signal: JsValue,
 }
@@ -61,6 +66,9 @@ pub(crate) fn outgoing(
         mode: r.fields.mode.clone(),
         credentials: r.fields.credentials.clone(),
         headers: headers_list(&r.headers.to_js_object()),
+        spelled: header_spellings(&r.headers.to_js_object()),
+        referrer: r.fields.referrer.clone(),
+        referrer_policy: r.fields.referrer_policy.clone(),
         body,
         signal: r.signal.to_js_value(),
     })

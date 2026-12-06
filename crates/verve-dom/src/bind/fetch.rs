@@ -87,12 +87,11 @@ pub(crate) fn xhr_fetch(
     let args = [js_text(url.as_str()), init];
     let call = |cx: &mut Context| verve::call(cx, &original, &JsValue::undefined(), &args);
     // The page's own request: the same-origin policy holds for it (`docs/cors.md`).
-    match page_origin(context) {
-        Some(origin) => {
+    match page_client(context, "XMLHttpRequest") {
+        Some(client) => {
             let client = verve::browser_net::PageClient {
-                origin,
-                what: "XMLHttpRequest",
                 preflight,
+                ..client
             };
             verve::browser_net::as_page_with(context, client, call)
         }
@@ -198,21 +197,27 @@ fn fetch_of(
     }
     let original = captures.original.to_js_object();
     // The page's own request: the same-origin policy holds for it (`docs/cors.md`).
-    match page_origin(context) {
-        Some(origin) => verve::browser_net::as_page(context, &origin, "fetch", |cx| {
-            original.call(this, &sent, cx)
-        }),
+    match page_client(context, "fetch") {
+        Some(client) => {
+            verve::browser_net::as_page_with(context, client, |cx| original.call(this, &sent, cx))
+        }
         None => original.call(this, &sent, context),
     }
 }
 
-/// The origin a page's request goes from: the running window's document's, as the origin
-/// header writes it. `None` without web security, where every request goes as it is.
-fn page_origin(context: &Context) -> Option<String> {
+/// The page a request goes from: the running window's document, its origin as the origin
+/// header writes it and its address as `Referer` does (an `about:blank` frame's is its
+/// creator's). `None` without web security, where every request goes as it is.
+fn page_client(context: &Context, what: &'static str) -> Option<verve::browser_net::PageClient> {
     let doc = super::frames::window_document(context);
     let state = shared(context);
     let state = state.borrow();
-    (!state.universal_access).then(|| state.document_origin(doc))
+    (!state.universal_access).then(|| verve::browser_net::PageClient {
+        origin: state.document_origin(doc),
+        what,
+        preflight: false,
+        referrer: state.document_url(state.origin_document(doc)).to_string(),
+    })
 }
 
 /// Whether a page with no origin (a document of a non-standard custom scheme) asks `url`, a
