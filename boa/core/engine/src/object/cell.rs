@@ -1062,10 +1062,10 @@ pub(crate) fn cell_get_inobject_raw(cell: CellPtr, idx: usize) -> Option<RawValu
 
 #[inline]
 pub(crate) fn cell_set_inobject(cell: CellPtr, idx: usize, val: TracedValue) {
-    let is_obj = val.is_object();
+    let needs_wb = val.is_gc_cell();
     let is_rc = val.is_external_leaf();
     drop(cell_ordinary_slot_ref(cell, idx).replace(val));
-    if is_obj {
+    if needs_wb {
         mark_dirty_cell(cell);
     } else if is_rc {
         let hdr = cell_header(cell);

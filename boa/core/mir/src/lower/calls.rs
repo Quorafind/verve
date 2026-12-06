@@ -90,6 +90,10 @@ impl Lowerer<'_, '_> {
             let ctor = self.clif_val(ctor_vid)?;
             return self.emit_generic_construct(ctor, rest, fs);
         }
+        if rt_fn == RuntimeFn::ConcatSlice {
+            let (args_ptr, arg_len) = self.pack_stack_args(args, "ConcatSlice")?;
+            return self.emit_runtime_call_raw(rt_fn, &[args_ptr, arg_len], fs);
+        }
         let raw_args: Vec<Value> = args
             .iter()
             .map(|&a| self.clif_val(a))
@@ -232,7 +236,7 @@ impl Lowerer<'_, '_> {
     }
 
     pub(super) fn emit_write_barrier(&mut self, owner: Value, value: Value) {
-        let is_obj = self.is_object_tag(value);
+        let is_gc = self.is_gc_cell_tag(value);
         let (chk_bb, immix_bb, side_bb, bmp_bb, wb_bb, inv_bb, call_bb, cont_bb) = (
             self.b.create_block(),
             self.b.create_block(),
@@ -243,7 +247,7 @@ impl Lowerer<'_, '_> {
             self.cold_block(),
             self.b.create_block(),
         );
-        self.b.ins().brif(is_obj, chk_bb, &[], cont_bb, &[]);
+        self.b.ins().brif(is_gc, chk_bb, &[], cont_bb, &[]);
 
         self.b.switch_to_block(chk_bb);
         let side_table = self.load_jcx_ptr(jit_context_offsets::SIDE_TABLE_BASE);

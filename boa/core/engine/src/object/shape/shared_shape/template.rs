@@ -235,24 +235,26 @@ impl ObjectTemplate {
         let len = u32::try_from(caps.len() + 1).expect("regexp match length fits in u32");
         let shape_root = TempRoot::new(shape);
         let elems = Elements::alloc_in(len, heap);
-        // SAFETY: `elems` was just allocated with `len` slots and no GC runs while populating it.
-        elems.set_raw(
-            0,
-            TracedValue::from_js_value(input.get_expect(start..end).into()),
-        );
-        for (i, cap) in caps.iter().copied().enumerate() {
-            if let Some((cs, ce)) = cap {
-                #[allow(clippy::cast_possible_truncation)]
-                elems.set_raw(
-                    i as u32 + 1,
-                    TracedValue::from_js_value(input.get_expect(cs..ce).into()),
-                );
-            } else {
-                #[allow(clippy::cast_possible_truncation)]
-                elems.set_raw(i as u32 + 1, TracedValue::undefined());
-            }
-        }
         let elem_root = TempRoot::new(elems.cell_ptr());
+        let is_latin1 = input.as_str().is_latin1();
+        let make_sub = |s: usize, e: usize, heap: &mut Heap| {
+            if is_latin1 && let Some(bytes) = input.as_str().as_latin1() {
+                crate::object::string_cell::alloc_traced_latin1_in(&bytes[s..e], heap)
+            } else {
+                TracedValue::from_string(input.get_expect(s..e))
+            }
+        };
+        let m0 = make_sub(start, end, heap);
+        Elements::from_cell(elem_root.cell_ptr()).set_raw(0, m0);
+        for (i, cap) in caps.iter().copied().enumerate() {
+            let val = if let Some((cs, ce)) = cap {
+                make_sub(cs, ce, heap)
+            } else {
+                TracedValue::undefined()
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            Elements::from_cell(elem_root.cell_ptr()).set_raw(i as u32 + 1, val);
+        }
 
         let slot_arr = SlotArray::alloc_in(3, heap);
         slot_arr.set(0, TracedValue::from_js_value(JsValue::from(start)));

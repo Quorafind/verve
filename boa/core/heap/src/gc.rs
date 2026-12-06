@@ -146,10 +146,14 @@ impl Visitor {
         self.readonly_cells.push(cell);
     }
 
-    /// Records a read-only NaN-boxed [`RawValue`]; traces object pointers (`ValueTag::Object`)
-    /// and implicitly pins any traced object for the current collection.
+    /// Records a read-only NaN-boxed [`RawValue`]; traces GC cell pointers (`OBJECT_TAG` and
+    /// `HEAP_STRING_TAG`) and implicitly pins any traced cell for the current collection.
     pub fn visit_raw_value(&mut self, value: RawValue) {
-        if let Some(addr) = value.is_object().then(|| value.as_pointer_addr()).flatten() {
+        if let Some(addr) = value
+            .is_gc_cell()
+            .then(|| value.as_pointer_addr())
+            .flatten()
+        {
             match CellPtr::from_addr(addr) {
                 Some(ptr) => {
                     self.cells.push(ptr);
@@ -162,11 +166,15 @@ impl Visitor {
     }
 
     /// Records a relocatable [`Cell<RawValue>`] slot inside a live heap cell so moving GC can
-    /// update relocated object pointers in place.
+    /// update relocated GC cell pointers in place.
     pub fn visit_raw_value_slot(&mut self, slot: RawValueSlotRef) {
         self.value_slots.push(slot);
         let value = slot.get();
-        if let Some(addr) = value.is_object().then(|| value.as_pointer_addr()).flatten() {
+        if let Some(addr) = value
+            .is_gc_cell()
+            .then(|| value.as_pointer_addr())
+            .flatten()
+        {
             match CellPtr::from_addr(addr) {
                 Some(ptr) => self.cells.push(ptr),
                 None => self.invalid_raw_targets.push(addr),
@@ -217,7 +225,7 @@ impl Visitor {
         self.ephemeron_value_slots.push((key, value, on_drop));
         if let Some(k) = key.get() {
             let raw = value.get();
-            if let Some(addr) = raw.is_object().then(|| raw.as_pointer_addr()).flatten() {
+            if let Some(addr) = raw.is_gc_cell().then(|| raw.as_pointer_addr()).flatten() {
                 match CellPtr::from_addr(addr) {
                     Some(v) => self.ephemerons.push((k, v)),
                     None => self.invalid_raw_targets.push(addr),
@@ -1532,7 +1540,7 @@ impl Heap {
             self.mark_cell(cell, work);
         }
         for slot in &root_visitor.value_slots {
-            if let Some(cell) = CellPtr::from_object_raw_value(slot.get()) {
+            if let Some(cell) = CellPtr::from_gc_raw_value(slot.get()) {
                 self.mark_cell(cell, work);
             }
         }
@@ -1545,7 +1553,7 @@ impl Heap {
         }
         let mut handle_roots = Vec::new();
         let mut collect_slot = |slot: &Cell<RawValue>| {
-            if let Some(ptr) = CellPtr::from_object_raw_value(slot.get()) {
+            if let Some(ptr) = CellPtr::from_gc_raw_value(slot.get()) {
                 handle_roots.push(ptr);
             }
         };

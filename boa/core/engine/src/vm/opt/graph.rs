@@ -16,7 +16,7 @@ use boa_mir::{
     ValueId,
 };
 use boa_string::JsString;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Context;
 use crate::vm::CodeBlock;
@@ -206,6 +206,13 @@ pub(crate) fn build_mir_from_bytecode(
         live_in,
     );
     ctx.caller_has_loop = has_loop;
+    ctx.owned_str_append_pcs = find_owned_string_append_pcs(
+        &scanned.decoded,
+        &scanned.all_leaders,
+        code.register_count as usize,
+        &ctx.snap,
+        &ctx.live_in,
+    );
     ctx.emit_blocks_in(&scanned.decoded, &scanned.all_leaders, &scanned.reachable)?;
     Ok(BuiltMir {
         func: ctx.b.finish(),
@@ -460,6 +467,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::LogicalAnd { .. }
                 | Instruction::LogicalOr { .. }
                 | Instruction::Coalesce { .. }
+                | Instruction::ConcatToString { .. }
         )
 }
 
@@ -618,6 +626,228 @@ pub(super) fn compute_reg_liveness(
     live_in
 }
 
+/// Conservatively identifies local virtual registers (`0..reg_count.min(128)`) that are
+/// initialized exclusively from a string literal and accumulated via `r = r + rhs` (`rhs != r`)
+/// with zero reads or aliases anywhere before the end of every loop containing that accumulation.
+///
+/// Such registers are provably unaliased inside the T2 frame when executing `r = r + rhs`, so
+/// `rt_t2_string_append_owned` can safely mutate a `refcount == 1` `RopeString` buffer in place.
+/// Identifies `Add` instruction PCs whose left-hand accumulator is proven to be a uniquely-owned
+/// local string (`let s = <str_lit>; loop { s += rhs; }`) that is never aliased before its
+/// accumulation loop ends.
+///
+/// Recognizes both direct self-adds (`Add(acc, acc, rhs)`) and Boa's standard local compound
+/// assignment sequence (`Move(tmp, acc); <rhs>; Add(tmp, tmp, rhs); Move(acc, tmp)` with `tmp`
+/// dead immediately after the write-back).
+pub(super) fn find_owned_string_append_pcs(
+    decoded: &[DecodedInst],
+    all_leaders: &[u32],
+    reg_count: usize,
+    snap: &OptSnapshot,
+    live_in: &FxHashMap<u32, u128>,
+) -> FxHashSet<u32> {
+    let n = reg_count.min(128);
+    let all_live = if n >= 127 {
+        u128::MAX
+    } else {
+        (1u128 << (n + 1)) - 1
+    };
+    let leader_set: FxHashSet<u32> = all_leaders.iter().copied().collect();
+
+    // Map instruction index -> (acc_reg, add_pc, is_pattern_b_load_idx, pattern_b_store_idx).
+    let mut acc_add_pcs: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut allowed_acc_write_idx = FxHashSet::default();
+    let mut allowed_acc_read_idx = FxHashSet::default();
+    let mut self_add_min_pc = [u32::MAX; 128];
+    let mut self_add_max_pc = [0u32; 128];
+
+    for (i, item) in decoded.iter().enumerate() {
+        let Some((NumBin::Add, (dst, lhs, rhs, _))) = as_num_bin(&item.instr) else {
+            continue;
+        };
+        let (dst_i, lhs_i, rhs_i) = (usize::from(dst), usize::from(lhs), usize::from(rhs));
+        if dst_i != lhs_i || rhs_i == lhs_i || dst_i >= n {
+            continue;
+        }
+        // Pattern B: `Move(tmp, acc); <rhs>; Add(tmp, tmp, rhs); Move(acc, tmp)`.
+        if let Some(next) = decoded.get(i + 1)
+            && !leader_set.contains(&item.pc)
+            && !leader_set.contains(&next.pc)
+            && let Instruction::Move {
+                dst: wb_dst,
+                src: wb_src,
+            } = next.instr
+            && usize::from(wb_src) == dst_i
+            && usize::from(wb_dst) != dst_i
+            && usize::from(wb_dst) < n
+        {
+            let acc_i = usize::from(wb_dst);
+            let tmp_bit = 1u128 << dst_i;
+            let acc_bit = 1u128 << acc_i;
+            let tmp_dead_after = decoded.get(i + 2).is_none_or(|after| {
+                let live = live_in.get(&after.pc).copied().unwrap_or(all_live);
+                (live & tmp_bit) == 0
+            });
+            if tmp_dead_after && rhs_i != acc_i {
+                let mut found_load = None;
+                let mut k = i;
+                while k > 0 {
+                    k -= 1;
+                    let prev = &decoded[k];
+                    if let Instruction::Move {
+                        dst: ld_dst,
+                        src: ld_src,
+                    } = prev.instr
+                        && usize::from(ld_dst) == dst_i
+                        && usize::from(ld_src) == acc_i
+                    {
+                        found_load = Some(k);
+                        break;
+                    }
+                    if leader_set.contains(&prev.pc)
+                        || branch_target(&prev.instr).is_some()
+                        || matches!(
+                            prev.instr,
+                            Instruction::Call { .. }
+                                | Instruction::CallSpread
+                                | Instruction::CallEval { .. }
+                                | Instruction::CallEvalSpread { .. }
+                                | Instruction::New { .. }
+                                | Instruction::NewSpread
+                                | Instruction::Return
+                                | Instruction::Throw { .. }
+                                | Instruction::ReThrow
+                        )
+                    {
+                        break;
+                    }
+                    let (r, w) = instr_reg_rw(&prev.instr, reg_count, all_live);
+                    if ((r | w) & (tmp_bit | acc_bit)) != 0 {
+                        break;
+                    }
+                }
+                if let Some(ld_idx) = found_load {
+                    acc_add_pcs[acc_i].push(item.pc);
+                    allowed_acc_read_idx.insert((acc_i, ld_idx));
+                    allowed_acc_write_idx.insert((acc_i, i + 1));
+                    self_add_min_pc[acc_i] = self_add_min_pc[acc_i].min(decoded[ld_idx].pc);
+                    self_add_max_pc[acc_i] = self_add_max_pc[acc_i].max(next.pc);
+                    continue;
+                }
+            }
+        }
+        // Pattern A: direct `Add(acc, acc, rhs)`.
+        acc_add_pcs[dst_i].push(item.pc);
+        allowed_acc_read_idx.insert((dst_i, i));
+        allowed_acc_write_idx.insert((dst_i, i));
+        self_add_min_pc[dst_i] = self_add_min_pc[dst_i].min(item.pc);
+        self_add_max_pc[dst_i] = self_add_max_pc[dst_i].max(item.pc);
+    }
+
+    let is_str_lit_store = |instr: &Instruction, reg: RegisterOperand| -> bool {
+        matches!(
+            *instr,
+            Instruction::StoreLiteral { dst, index }
+                if usize::from(dst) == usize::from(reg)
+                    && snap
+                        .string_literals
+                        .get(usize::from(index))
+                        .and_then(Option::as_ref)
+                        .is_some()
+        )
+    };
+
+    let mut str_lit_init = 0u128;
+    let mut bad_def = 0u128;
+    for (i, item) in decoded.iter().enumerate() {
+        if let Instruction::StoreLiteral { dst, index } = item.instr {
+            let b = reg_bit(dst, reg_count);
+            if snap
+                .string_literals
+                .get(usize::from(index))
+                .and_then(Option::as_ref)
+                .is_some()
+            {
+                str_lit_init |= b;
+            } else {
+                bad_def |= b;
+            }
+            continue;
+        }
+        if let Instruction::Move { dst, src } = item.instr {
+            let dst_i = usize::from(dst);
+            if dst_i < n {
+                if allowed_acc_write_idx.contains(&(dst_i, i)) {
+                    continue;
+                }
+                if i > 0
+                    && !leader_set.contains(&item.pc)
+                    && is_str_lit_store(&decoded[i - 1].instr, src)
+                {
+                    str_lit_init |= 1u128 << dst_i;
+                    continue;
+                }
+            }
+        }
+        let (_, writes) = instr_reg_rw(&item.instr, reg_count, all_live);
+        for acc_i in 0..n {
+            let bit = 1u128 << acc_i;
+            if (writes & bit) != 0 && !allowed_acc_write_idx.contains(&(acc_i, i)) {
+                bad_def |= bit;
+            }
+        }
+    }
+
+    let candidates = str_lit_init & !bad_def;
+    if candidates == 0 {
+        return FxHashSet::default();
+    }
+
+    let mut win_end = self_add_max_pc;
+    for item in decoded {
+        if let Some(target) = branch_target(&item.instr)
+            && target <= item.pc
+        {
+            for idx in 0..n {
+                if ((candidates >> idx) & 1) != 0
+                    && self_add_min_pc[idx] != u32::MAX
+                    && target <= self_add_max_pc[idx]
+                    && item.pc >= self_add_min_pc[idx]
+                {
+                    win_end[idx] = win_end[idx].max(item.pc);
+                }
+            }
+        }
+    }
+
+    let mut out = FxHashSet::default();
+    for idx in 0..n {
+        if ((candidates >> idx) & 1) == 0 || acc_add_pcs[idx].is_empty() {
+            continue;
+        }
+        let bit = 1u128 << idx;
+        let end_pc = win_end[idx];
+        let mut aliased = false;
+        for (i, item) in decoded.iter().enumerate() {
+            if item.pc > end_pc {
+                break;
+            }
+            if allowed_acc_read_idx.contains(&(idx, i)) {
+                continue;
+            }
+            let (reads, _) = instr_reg_rw(&item.instr, reg_count, all_live);
+            if (reads & bit) != 0 {
+                aliased = true;
+                break;
+            }
+        }
+        if !aliased {
+            out.extend(acc_add_pcs[idx].iter().copied());
+        }
+    }
+    out
+}
+
 fn reg_bit(r: RegisterOperand, reg_count: usize) -> u128 {
     let idx = usize::from(r);
     if idx < reg_count && idx < 128 {
@@ -765,6 +995,13 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::LogicalOr { value, .. }
         | Instruction::Coalesce { value, .. } => (rb(value), 0),
         Instruction::JumpIfNotEqual { lhs, rhs, .. } => (rb(lhs) | rb(rhs), 0),
+        Instruction::ConcatToString { dst, ref values } => {
+            let mut reads = 0u128;
+            for &v in values {
+                reads |= rb(v);
+            }
+            (reads, rb(dst))
+        }
         _ => (all_live, 0),
     }
 }
@@ -853,6 +1090,9 @@ pub(super) struct GraphCtx {
     pub(super) ctor_store_slots: Option<FxHashMap<u32, u32>>,
     /// Per-bytecode-PC backward register liveness bitmask (`bit i` = register `i` live, `bit reg_count` = accumulator).
     pub(super) live_in: FxHashMap<u32, u128>,
+    /// Set of top-level `Add` instruction PCs proven to append onto a uniquely-owned local string
+    /// accumulator (`let s = <str_lit>; loop { s += rhs; }`, unaliased while accumulating).
+    pub(super) owned_str_append_pcs: FxHashSet<u32>,
 }
 
 impl GraphCtx {
@@ -939,6 +1179,7 @@ impl GraphCtx {
             inline_is_ctor: false,
             ctor_store_slots: None,
             live_in,
+            owned_str_append_pcs: FxHashSet::default(),
         }
     }
 
@@ -999,6 +1240,7 @@ impl GraphCtx {
             inline_is_ctor: false,
             ctor_store_slots: None,
             live_in,
+            owned_str_append_pcs: FxHashSet::default(),
         }
     }
 
@@ -1273,6 +1515,20 @@ impl GraphCtx {
             Instruction::StoreFloat { dst, value } => self.emit_const_f64(dst, f64::from(value)),
             Instruction::StoreDouble { dst, value } => self.emit_const_f64(dst, value),
             Instruction::StoreLiteral { dst, index } => self.emit_store_literal(dst, index)?,
+            Instruction::ConcatToString { dst, ref values } => {
+                if values.len() > 64 {
+                    return Err(BuildFailure::Unsupported);
+                }
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let vals: Vec<ValueId> = values.iter().map(|&r| self.reg_val(r)).collect();
+                let res = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::ConcatSlice, vals),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, res, TypeSet::STRING);
+            }
             Instruction::GetArgument { index, dst } => {
                 let idx = u16::try_from(u32::from(index)).map_err(|_| BuildFailure::Unsupported)?;
                 let v = self.param_val(idx).ok_or(BuildFailure::Unsupported)?;
@@ -1605,14 +1861,20 @@ impl GraphCtx {
             && (non_num != 0 || l_str || r_str)
             && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
         {
-            self.is_pure_read_only = false;
             let after_fs = self.after_call_frame_state(next_pc, dst)?;
             let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
-            let res = self.b.emit_val(
-                Op::CallRuntime(RuntimeFn::AddGeneric, vec![lv, rv]),
-                Some(after_fs),
-            );
-            let res_ty = if l_str || r_str {
+            let is_owned_append =
+                self.inline_frame.is_none() && self.owned_str_append_pcs.contains(&pc);
+            let rt_fn = if is_owned_append {
+                self.is_pure_read_only = false;
+                RuntimeFn::StringAppendOwned
+            } else {
+                RuntimeFn::AddGeneric
+            };
+            let res = self
+                .b
+                .emit_val(Op::CallRuntime(rt_fn, vec![lv, rv]), Some(after_fs));
+            let res_ty = if l_str || r_str || is_owned_append {
                 TypeSet::STRING
             } else {
                 TypeSet::ANY_JS

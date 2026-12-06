@@ -85,6 +85,13 @@ pub(crate) fn build_osr_mir_from_bytecode(
         warm_for_cold_deopt,
         live_in,
     );
+    ctx.owned_str_append_pcs = super::graph::find_owned_string_append_pcs(
+        &decoded,
+        &all_leaders,
+        code.register_count as usize,
+        &ctx.snap,
+        &ctx.live_in,
+    );
     emit_osr_blocks(
         &mut ctx,
         &decoded,

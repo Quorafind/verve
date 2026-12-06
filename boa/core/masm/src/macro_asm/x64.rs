@@ -1,8 +1,9 @@
 //! x86-64 implementation of [`MacroAssembler`] and register role assignments.
 
 use boa_jit_abi::{
-    BIGINT_TAG, BOOLEAN_TAG, CELL_ALIGN, HOLE_BITS, INT32_TAG, NULL_BITS, OBJECT_TAG, POINTER_MASK,
-    RuntimeFn, STRING_TAG, SYMBOL_TAG, UNDEFINED_BITS, ValueTag, jit_context_offsets,
+    BIGINT_TAG, BOOLEAN_TAG, CELL_ALIGN, HEAP_STRING_TAG, HOLE_BITS, INT32_TAG, NULL_BITS,
+    OBJECT_TAG, POINTER_MASK, RuntimeFn, STRING_TAG, SYMBOL_TAG, UNDEFINED_BITS, ValueTag,
+    jit_context_offsets,
 };
 
 use crate::x64::{Cond, Gpr, Mem, X64};
@@ -335,6 +336,9 @@ impl MacroAssembler for X64MacroAssembler {
             ValueTag::Hole => self.emit_exact_bits_branch(v, HOLE_BITS, cond, scratch, target),
             ValueTag::Object => self.emit_tag_hi_branch(v, OBJECT_TAG, cond, scratch, target),
             ValueTag::String => self.emit_tag_hi_branch(v, STRING_TAG, cond, scratch, target),
+            ValueTag::HeapString => {
+                self.emit_tag_hi_branch(v, HEAP_STRING_TAG, cond, scratch, target);
+            }
             ValueTag::Symbol => self.emit_tag_hi_branch(v, SYMBOL_TAG, cond, scratch, target),
             ValueTag::BigInt => self.emit_tag_hi_branch(v, BIGINT_TAG, cond, scratch, target),
         }
@@ -344,16 +348,27 @@ impl MacroAssembler for X64MacroAssembler {
         if scratch != v {
             self.asm.mov_rr(scratch, v);
         }
-        // Tagged values occupy [INT32_TAG_HI..=BIGINT_TAG_HI]; subtracting INT32_TAG_HI
-        // wraps both positive and negative doubles (including -0.0 and CANONICAL_NAN) above the span.
+        // Tagged values occupy `HEAP_STRING_TAG (0x7FF7)` and `[INT32_TAG..=BIGINT_TAG]`;
+        // exclude `0x7FF7` first so it is never classified as an IEEE-754 double.
         self.asm.shr_imm(scratch, TAG_SHIFT);
-        self.asm.sub32_ri(scratch, tag_hi(INT32_TAG));
-        self.asm.cmp32_ri(scratch, TAGGED_HI_SPAN);
-        let x64_cond = match cond {
-            TagCond::Equal => Cond::A,
-            TagCond::NotEqual => Cond::Be,
-        };
-        self.asm.jcc(x64_cond, target);
+        match cond {
+            TagCond::Equal => {
+                let not_double = self.asm.new_label();
+                self.asm.cmp32_ri(scratch, tag_hi(HEAP_STRING_TAG));
+                self.asm.jcc(Cond::E, not_double);
+                self.asm.sub32_ri(scratch, tag_hi(INT32_TAG));
+                self.asm.cmp32_ri(scratch, TAGGED_HI_SPAN);
+                self.asm.jcc(Cond::A, target);
+                let _ = self.asm.bind(not_double);
+            }
+            TagCond::NotEqual => {
+                self.asm.cmp32_ri(scratch, tag_hi(HEAP_STRING_TAG));
+                self.asm.jcc(Cond::E, target);
+                self.asm.sub32_ri(scratch, tag_hi(INT32_TAG));
+                self.asm.cmp32_ri(scratch, TAGGED_HI_SPAN);
+                self.asm.jcc(Cond::Be, target);
+            }
+        }
     }
 
     fn box_int32(&mut self, dst: Gpr, src: Gpr) {

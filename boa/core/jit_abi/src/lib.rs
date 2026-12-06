@@ -7,6 +7,9 @@
 
 use core::mem::{offset_of, size_of};
 
+/// Upper-16-bit tag for GC-managed compact in-heap `StringCell` pointers (positive signaling `NaN`
+/// slot, never produced by `RawValue::from_f64` which canonicalizes all `NaN`s to `CANONICAL_NAN`).
+pub const HEAP_STRING_TAG: u64 = 0x7FF7_0000_0000_0000;
 /// Quiet canonical `NaN` bit pattern.
 pub const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
 /// Upper-16-bit tag for 32-bit signed integers.
@@ -129,6 +132,14 @@ pub const ELEMENTS_CAPACITY_OFFSET: usize = 8;
 pub const ELEMENTS_FLAGS_OFFSET: usize = 12;
 /// Byte offset of the first element word in `ElementsCell`.
 pub const ELEMENTS_DATA_OFFSET: usize = 16;
+/// Byte offset of `StringCellHeader::len` (`u32`, code-unit length).
+pub const STRING_CELL_LEN_OFFSET: usize = 8;
+/// Byte offset of `StringCellHeader::flags_and_hash` (`u32`, bit 0 = UTF-16, high 31 bits = hash).
+pub const STRING_CELL_FLAGS_OFFSET: usize = 12;
+/// Byte offset of inline Latin-1 / UTF-16 code units in `StringCell`.
+pub const STRING_CELL_DATA_OFFSET: usize = 16;
+/// `StringCellHeader::flags_and_hash` bit 0: code units are UTF-16 (`u16`) instead of Latin-1 (`u8`).
+pub const STRING_CELL_FLAG_UTF16: u32 = 1 << 0;
 /// Byte offset of `ShapeCell::instance_kind` (`&'static CellKind`).
 pub const SHAPE_INSTANCE_KIND_OFFSET: usize = 8;
 /// Byte offset of `ShapeCell::instance_type` (`InstanceType` / `u8`).
@@ -622,6 +633,8 @@ pub enum ValueTag {
     Symbol = 8,
     /// Pointer to a `BigInt` representation.
     BigInt = 9,
+    /// Pointer to a GC-managed compact in-heap `StringCell` (no external RC / no finalizer).
+    HeapString = 10,
 }
 
 /// NaN-boxed 64-bit value shared across the heap, JS stack frames, and JIT code.
@@ -694,6 +707,19 @@ impl RawValue {
         Self::from_tagged_addr(OBJECT_TAG, addr)
     }
 
+    /// Encodes a GC-managed in-heap `StringCell` address.
+    #[must_use]
+    pub const fn from_heap_string_addr(addr: usize) -> Option<Self> {
+        Self::from_tagged_addr(HEAP_STRING_TAG, addr)
+    }
+
+    /// Encodes a GC-managed cell address preserving `tag_bits` (`OBJECT_TAG` or `HEAP_STRING_TAG`).
+    #[must_use]
+    pub const fn from_gc_tagged_addr(tag_bits: u64, addr: usize) -> Option<Self> {
+        debug_assert!(tag_bits == OBJECT_TAG || tag_bits == HEAP_STRING_TAG);
+        Self::from_tagged_addr(tag_bits, addr)
+    }
+
     /// Encodes a string pointer address.
     #[must_use]
     pub const fn from_string_addr(addr: usize) -> Option<Self> {
@@ -732,6 +758,7 @@ impl RawValue {
                 _ => ValueTag::Float64,
             },
             OBJECT_TAG => ValueTag::Object,
+            HEAP_STRING_TAG => ValueTag::HeapString,
             STRING_TAG => ValueTag::String,
             SYMBOL_TAG => ValueTag::Symbol,
             BIGINT_TAG => ValueTag::BigInt,
@@ -739,16 +766,39 @@ impl RawValue {
         }
     }
 
-    /// Returns `true` if this value holds a tagged pointer (object, string, symbol, or `BigInt`).
+    /// Returns `true` if this value holds a tagged pointer (GC cell, string, symbol, or `BigInt`).
     #[must_use]
     pub const fn is_pointer(self) -> bool {
-        (self.0 & TAG_MASK) >= OBJECT_TAG && (self.0 & TAG_MASK) <= BIGINT_TAG
+        let t = self.0 & TAG_MASK;
+        t == HEAP_STRING_TAG || (t >= OBJECT_TAG && t <= BIGINT_TAG)
     }
 
-    /// Returns `true` if this value holds a heap object cell pointer.
+    /// Returns `true` if this value holds a heap object cell pointer (`OBJECT_TAG`).
     #[must_use]
     pub const fn is_object(self) -> bool {
         (self.0 & TAG_MASK) == OBJECT_TAG
+    }
+
+    /// Returns `true` if this value holds a GC-managed in-heap `StringCell` pointer.
+    #[must_use]
+    pub const fn is_heap_string(self) -> bool {
+        (self.0 & TAG_MASK) == HEAP_STRING_TAG
+    }
+
+    /// Returns `true` if this value holds any GC-managed cell pointer (`OBJECT_TAG` or
+    /// `HEAP_STRING_TAG`) that must be traced, relocated, and write-barriered by `boa_heap`.
+    #[must_use]
+    pub const fn is_gc_cell(self) -> bool {
+        let t = self.0 & TAG_MASK;
+        t == OBJECT_TAG || t == HEAP_STRING_TAG
+    }
+
+    /// Returns `true` if this value holds any string representation (`STRING_TAG` or
+    /// `HEAP_STRING_TAG`).
+    #[must_use]
+    pub const fn is_any_string(self) -> bool {
+        let t = self.0 & TAG_MASK;
+        t == STRING_TAG || t == HEAP_STRING_TAG
     }
 
     /// Returns `true` if this value is the internal `HOLE` sentinel.
@@ -1035,11 +1085,15 @@ pub enum RuntimeFn {
     ThrowStackOverflow = 13,
     /// Array `.length` assignment fast path with full spec fallback.
     SetArrayLength = 14,
+    /// Multi-part string concatenation (`ConcatToString` / fused `+` chain): `(raw_slice_ptr, len)`.
+    ConcatSlice = 15,
+    /// Owned-accumulator string append (`s += rhs` where `lhs` is SSA-proven uniquely owned).
+    StringAppendOwned = 16,
 }
 
 impl RuntimeFn {
     /// Total number of runtime helper entries in the dispatch table.
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 17;
 
     /// Returns the zero-based table slot index for this helper.
     #[must_use]

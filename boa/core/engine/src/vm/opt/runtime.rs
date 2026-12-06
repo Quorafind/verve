@@ -42,9 +42,9 @@ use super::code::OptCode;
 use super::deopt::{handle_t2_deopt, resume_deopted_direct_t2};
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{
-    rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_deoptimize, rt_t2_get_global_decl,
-    rt_t2_regexp_exec_bool, rt_t2_set_array_length, rt_t2_set_keyed_generic,
-    rt_t2_store_inobject_rc, rt_t2_write_barrier,
+    rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice, rt_t2_deoptimize,
+    rt_t2_get_global_decl, rt_t2_regexp_exec_bool, rt_t2_set_array_length, rt_t2_set_keyed_generic,
+    rt_t2_store_inobject_rc, rt_t2_string_append_owned, rt_t2_write_barrier,
 };
 use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
@@ -101,6 +101,8 @@ pub(crate) struct T2Trampolines {
     pub(crate) set_keyed: *const u8,
     pub(crate) regexp_exec_bool: *const u8,
     pub(crate) set_array_length: *const u8,
+    pub(crate) concat_slice: *const u8,
+    pub(crate) string_append_owned: *const u8,
 }
 
 impl T2Trampolines {
@@ -116,6 +118,8 @@ impl T2Trampolines {
             set_keyed: ptr::null(),
             regexp_exec_bool: ptr::null(),
             set_array_length: ptr::null(),
+            concat_slice: ptr::null(),
+            string_append_owned: ptr::null(),
         }
     }
 }
@@ -166,6 +170,16 @@ impl T2SafepointTrampoline {
     /// Emits and maps the shared `SetArrayLength` safepoint trampoline.
     pub(crate) fn new_set_array_length(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
         Self::new_for_target(live, rt_t2_set_array_length as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `ConcatSlice` safepoint trampoline.
+    pub(crate) fn new_concat_slice(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_concat_slice as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `StringAppendOwned` safepoint trampoline.
+    pub(crate) fn new_string_append_owned(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_string_append_owned as *const () as usize as u64)
     }
 
     pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
@@ -560,7 +574,7 @@ fn try_direct_regexp_exec(
 ) -> Option<u64> {
     let arg0_bits = *args_slice.first()?;
     let arg0_raw = RawValue::from_bits(arg0_bits);
-    if arg0_raw.tag() != ValueTag::String {
+    if !arg0_raw.is_any_string() {
         return None;
     }
     let callee_cell = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(callee_bits))?;
@@ -575,16 +589,26 @@ fn try_direct_regexp_exec(
     let rx_obj = cell_to_js_object::<ErasedObjectData>(this_cell)
         .downcast::<RegExp>()
         .ok()?;
+    let owned_input = if arg0_raw.tag() == ValueTag::HeapString {
+        Some(crate::object::string_cell::raw_to_js_string(arg0_raw)?)
+    } else {
+        None
+    };
     if context.heap.should_collect() {
         let _ = context.collect_heap_auto();
     }
-    let str_ptr = NonNull::new(ptr::with_exposed_provenance_mut(
-        arg0_raw.as_pointer_addr()?,
-    ))?;
-    // SAFETY: `arg0_raw` is a live `STRING_TAG` value kept alive by the caller's T2 frame;
-    // wrapping in `ManuallyDrop` borrows `&JsString` without touching refcount.
-    let input = unsafe { ManuallyDrop::new(JsString::from_raw(str_ptr)) };
-    match RegExp::abstract_builtin_exec(rx_obj, &input, context) {
+    let res = if let Some(ref owned) = owned_input {
+        RegExp::abstract_builtin_exec(rx_obj, owned, context)
+    } else {
+        let str_ptr = NonNull::new(ptr::with_exposed_provenance_mut(
+            arg0_raw.as_pointer_addr()?,
+        ))?;
+        // SAFETY: `arg0_raw` is a live `STRING_TAG` value kept alive by the caller's T2 frame;
+        // wrapping in `ManuallyDrop` borrows `&JsString` without touching refcount.
+        let input = unsafe { ManuallyDrop::new(JsString::from_raw(str_ptr)) };
+        RegExp::abstract_builtin_exec(rx_obj, &input, context)
+    };
+    match res {
         Ok(Some(arr)) => Some(
             arr.cell_ptr()
                 .to_raw_value()
@@ -860,6 +884,8 @@ pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeF
     table[RuntimeFn::SetKeyedGeneric.index()] = tramps.set_keyed;
     table[RuntimeFn::ToBoolean.index()] = tramps.regexp_exec_bool;
     table[RuntimeFn::SetArrayLength.index()] = tramps.set_array_length;
+    table[RuntimeFn::ConcatSlice.index()] = tramps.concat_slice;
+    table[RuntimeFn::StringAppendOwned.index()] = tramps.string_append_owned;
     table
 }
 

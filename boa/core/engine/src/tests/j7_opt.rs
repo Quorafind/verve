@@ -2837,3 +2837,140 @@ fn t2_o12_array_init_regexp_leaf_and_store_field_rc() {
         .expect("stress o12 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn t2_o13_string_cell_owned_rope_template_direct_batch_and_moving_gc() {
+    let script = r##"
+        // 1. Short dynamic `StringCell` allocation in nursery + in-object field store (no finalizer)
+        // + Float64/Bool concatenation + JSON.stringify + Map/Set key equivalence & hashing.
+        let objs = [];
+        const map = new Map();
+        for (let i = 0; i < 1500; i++) {
+            const key = "k" + i;
+            const flt = "f" + (i + 0.5);
+            const flg = "b" + ((i & 1) === 0);
+            const o = { id: i, k: key, f: flt, b: flg };
+            objs.push(o);
+            if (i < 200) map.set(key, i);
+            if (objs.length > 400) objs = objs.slice(200);
+        }
+        // Verify cross-representation lookup (`StringCell` key inserted, literal/computed lookup).
+        const mapHit = map.get("k0") + map.get("k199") + (map.has("k42") ? 10 : 0);
+        const jsonLen = JSON.stringify(objs[objs.length - 1]).length;
+        const boolEmpty = Boolean("" + "") ? 1 : 0;
+        const boolNonEmpty = Boolean("k" + 7) ? 1 : 0;
+
+        // 2. Uniquely-owned `Rope` in-place append (s += ...) + aliased counterexample safety.
+        function buildOwned(n) {
+            let s = "";
+            for (let i = 0; i < n; i++) s += "ab" + i;
+            return s.length + ":" + s.slice(0, 12) + ":" + s.slice(-8);
+        }
+        function buildAliased(n) {
+            let s = "";
+            let snap = "";
+            for (let i = 0; i < n; i++) {
+                s += "xy" + i;
+                if (i === 50) snap = s;
+            }
+            return snap.length + ":" + s.length + ":" + snap.slice(-6) + ":" + s.slice(-6);
+        }
+        const ownedRes = buildOwned(400);
+        const aliasedRes = buildAliased(120);
+
+        // 3. `ConcatToString` in T2 + TLAB-backed `DirectT2Batch` in `Array.prototype.map`
+        // (1,000 rows > 64 KiB, crossing multiple 32 KiB Immix TLAB blocks) + `.join('')`
+        // + custom `toString()` object fallback + UTF-16 template fallback.
+        const rows = new Array(1000);
+        for (let i = 0; i < rows.length; i++) rows[i] = i;
+        const tmplFn = (i) => `<tr><td>${i}</td><td>${i * 2}</td><td>item ${i}</td></tr>`;
+        const html = "<table>" + rows.map(tmplFn).join("") + "</table>";
+        const u16Html = [1, 2, 3].map((i) => `α${i}β`).join("|");
+        const objToStr = [{ toString() { return "OBJ"; } }].map((x) => `[${x}]`).join("");
+
+        // 4. `StringCell` inside RegExp `matchAll` captures and `.length` (`StringLength` intrinsic).
+        let capLen = 0;
+        for (const m of "foo@bar.com,baz@qux.com,hello@world.com".matchAll(/(\w+)@(\w+)\.com/g)) {
+            capLen += m[0].length + m[1].length * 10 + m[2].length * 100;
+        }
+        function strLenSum(arr) {
+            let total = 0;
+            for (let i = 0; i < arr.length; i++) total += arr[i].length;
+            return total;
+        }
+        const lenItems = [];
+        for (let i = 0; i < 80; i++) lenItems.push((i & 1) === 0 ? "s" + i : "static_str");
+        let lenSum = 0;
+        for (let r = 0; r < 30; r++) lenSum += strLenSum(lenItems);
+
+        globalThis.__o13_tmplFn = tmplFn;
+        globalThis.__o13_strLenSum = strLenSum;
+
+        [
+            mapHit,
+            jsonLen,
+            boolEmpty,
+            boolNonEmpty,
+            ownedRes,
+            aliasedRes,
+            html.length,
+            html.slice(0, 38),
+            html.slice(-24),
+            u16Html,
+            objToStr,
+            capLen,
+            lenSum,
+        ].join("#");
+    "##;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o13 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    def.jit_options_mut().threshold = 10;
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o13 eval");
+    assert_eq!(got_def, expected);
+
+    // Hard check: template callback compiled to T2 with `is_pure_alloc_string == true`.
+    let fval = def
+        .global_object()
+        .get(crate::js_string!("__o13_tmplFn"), &mut def)
+        .expect("global tmplFn");
+    let fobj = fval.as_object().expect("tmplFn obj");
+    let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("tmplFn fb");
+    let opt_cell = crate::vm::feedback::FeedbackVector::optimized_code(fb)
+        .expect("tmplFn must install T2 OptCode");
+    // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`.
+    let is_pure_str =
+        unsafe { crate::vm::opt::code::OptCode::from_cell(opt_cell).is_pure_alloc_string };
+    assert!(
+        is_pure_str,
+        "__o13_tmplFn must be marked is_pure_alloc_string"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o13 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o13 eval");
+    assert_eq!(got_stress, expected);
+}

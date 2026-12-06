@@ -191,7 +191,7 @@ impl Elements {
         for (i, val) in values.iter().enumerate() {
             kind = join_elements_kind(kind, val, false);
             let traced = value_to_element_traced(val);
-            has_obj |= traced.is_object();
+            has_obj |= traced.is_gc_cell();
             has_rc |= traced.is_external_leaf();
             drop(slots[i].replace(traced));
         }
@@ -221,7 +221,7 @@ impl Elements {
             .expect("ElementsCell byte size overflow");
         #[cfg(debug_assertions)]
         for &raw in values {
-            debug_assert!(!raw.is_object() && !raw.is_hole());
+            debug_assert!(!raw.is_gc_cell() && !raw.is_hole());
         }
         Some(Self(heap.alloc_dynamic_raw_lazy_fin(
             &ELEMENTS_CELL_SHAPE,
@@ -254,7 +254,7 @@ impl Elements {
         // SAFETY: `self.0` is live, writable, and has at least `values.len()` slots.
         let slots = unsafe { elements_slice(self.0) };
         for (slot, &raw) in slots.iter().zip(values.iter()) {
-            debug_assert!(!raw.is_object() && !raw.is_hole());
+            debug_assert!(!raw.is_gc_cell() && !raw.is_hole());
             let prev = slot.replace(TracedValue::clone_from_raw(raw));
             if !prev.is_hole() {
                 drop(prev);
@@ -360,7 +360,7 @@ impl Elements {
     #[inline]
     pub(crate) fn set_raw(self, idx: u32, val: TracedValue) {
         debug_assert!(!self.is_cow());
-        let is_obj = val.is_object();
+        let needs_wb = val.is_gc_cell();
         let is_rc = val.is_external_leaf();
         // SAFETY: `self.0` is a live, non-forwarded `ElementsCell` while no GC runs.
         let slots = unsafe { elements_slice(self.0) };
@@ -368,7 +368,7 @@ impl Elements {
         if !prev.is_hole() {
             drop(prev);
         }
-        if is_obj {
+        if needs_wb {
             mark_dirty_cell(self.0);
         } else if is_rc {
             note_elements_rc(self.0);
@@ -510,7 +510,7 @@ impl Elements {
             let slot = &src_slots[(start as usize) + i];
             if !slot.is_hole() {
                 let cloned = slot.clone();
-                has_obj |= cloned.is_object();
+                has_obj |= cloned.is_gc_cell();
                 has_rc |= cloned.is_external_leaf();
                 drop(dst_slots[i].replace(cloned));
             }
@@ -565,7 +565,7 @@ impl Elements {
         for (dst, src) in dst_slots.iter().zip(src_slots.iter()) {
             if !src.is_hole() {
                 let cloned = src.clone();
-                has_obj |= cloned.is_object();
+                has_obj |= cloned.is_gc_cell();
                 has_rc |= cloned.is_external_leaf();
                 drop(dst.replace(cloned));
             }
@@ -651,7 +651,7 @@ impl SparseEntry {
 
     fn has_heap_object(&self) -> bool {
         match self {
-            Self::Value(v) => v.is_object(),
+            Self::Value(v) => v.is_gc_cell(),
             Self::Descriptor(d) => d.has_heap_object(),
         }
     }
@@ -687,7 +687,7 @@ impl SparseElements {
             for (i, slot) in slots.iter().enumerate() {
                 if !slot.is_hole() {
                     let cloned = slot.clone();
-                    has_obj |= cloned.is_object();
+                    has_obj |= cloned.is_gc_cell();
                     let idx = u32::try_from(i).expect("dense element index fits in u32");
                     map.insert(idx, SparseEntry::Value(cloned));
                 }
