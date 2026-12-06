@@ -900,4 +900,50 @@ Key takeaways vs O5–O8 (`fb71b76e7`), O1–O4 (`6d4c63c84`), initial JIT v2 (J
 - **Eight of 14 P60 benchmarks now land within 0.3×–2.7× of V8**, and **12 of 14 within 0.3×–4.6×**: `oo` (**0.3×**, `0.8 ms`), `typed` (**1.1×**, `4.7 ms`), `json` (**1.4×**, `254.4 ms` vs O5–O8 `1,359.6 ms` = **5.34× faster**), `sort` (**1.8×**, `352.2 ms`), `splitjoin` (**1.9×**, `6.5 ms` vs `15.6 ms` = **2.40× faster**), `fib` (**2.0×**, `12.9 ms`), `closure` (**2.1×**, `39.6 ms`), `tokenize` (**2.7×**, `7.1 ms` vs `8.2 ms` = **1.15× faster**, **25× faster** than initial JIT v2 `178.2 ms`), `mapset` (**3.0×**, `13.4 ms` vs `30.7 ms` = **2.29× faster**), `regex` (**3.9×**, `7.7 ms` / best `6.5 ms` vs `12.9 ms` = **1.68× faster**), `concat` (**3.9×**, `3.9 ms`), and `alloc` (**4.6×**, `64.4 ms` / best `57.0 ms` vs `76.1 ms` = **1.18× faster**, **7.0× faster** than initial JIT v2 `450.1 ms`).
 - **All 5 Classic programs now sit within 4.6×–26× of V8** (4 of 5 within **4.6×–12×**, beating pre-v2 Cranelift JIT by **2.08×–10.5×**): `deltablue` plunges from `252.3 ms` to **182.6 ms** (best `175.8 ms`, **26× of V8**, **1.38× faster** than O5–O8, **8.17× faster** than initial JIT v2 `1,491.2 ms`), `splay` drops to **78.2 ms** (**6.1× of V8**, best `73.6 ms`), `richards` drops to **125.0 ms** (**12× of V8**, best `121.6 ms`, **19.7× faster** than initial JIT v2 `2,456.9 ms`), `raytrace` hits **75.3 ms** (**9.5× of V8**, **15.1× faster** than initial JIT v2 `1,139.1 ms`), and `navierstokes` holds at **17.9 ms** (**4.6× of V8**).
 
+### JIT v2 Optimization Pass (O12–O15): nursery `StringCell` & owned ropes, `HashTable` Map/Set & `for-of` lowering, derived ctor chain & nullable-phi SRA, loop predication, and zero-SipHash Immix GC
+
+Full end-to-end release benchmark pass on branch `jit-v2/main` (`edb3b1041`, covering O12 `b64700965`, O13 `ebe759bff`, O14 `3b13321ba`, and O15 `edb3b1041`). Highlights:
+- **O12 (`b64700965`)**: dense array literal / `new Array(n)` preallocation fast paths, zero-handle `RegExp` leaf execution & R2 JIT polish, and T2 `StoreFieldRc` / small-leaf inlining polish.
+- **O13 (`ebe759bff`)**: nursery-allocated `StringCell` (`ValueTag::HeapString`) with zero-finalizer fast paths, in-place owned `Rope` concatenation (`StringAppendOwned`), and TLAB-backed `DirectT2Batch` template/array/closure batch execution.
+- **O14 (`3b13321ba`)**: lowered synchronous dense-array `for-of` loops directly in T2 MIR (`for_of.rs`), open-addressed `HashTable` backing with thin T2 runtime helpers for `Map`/`Set`, and zero-finalizer `StringCell` `JSON.parse`.
+- **O15 (`edb3b1041`)**: explicit `super(...)` derived constructor-chain inlining (`DBUnaryConstraint`/`DBBinaryConstraint`/`DBScaleConstraint`), single-pass fused polymorphic `ProtoLoad + CallReg` dispatch (`TestShape` driving both devirtualization and GVN receiver-shape propagation) + multi-loop callee gating, multi-block nullable-Phi SRA (`merge_sra.rs`, eliminating `HitInfo` + nested `Vec3` in `RayScene.isOccluded` with Moving-GC-safe `Null` materialization), affine secondary-IV Loop Predication (`loop_pred.rs`, eliminating inner-loop `GuardBounds` and overflow checks in `FluidSolver.linSolve`), block-level `TypedArray.prototype.fill` + unified 2-hop dictionary prototype dispatch for `TypedArray`/`Array`, and Immix GC tuning (`16 MiB` threshold / `512`-block pool, zero-SipHash Immix-first `mark_cell`, and `BlockMap`/`BlockSet` evacuation + deduplicated `relocate_cell_list`).
+
+Build & conditions: `cargo build --release --bin verve --no-default-features --features wasm,jit` (default `lto = "fat"`, `codegen-units = 1`; **27,430,400 bytes**, +488,448 bytes / +1.81 % vs O9–O11 `26,941,952 bytes`, +592,384 bytes / +2.21 % vs pre-v2 P84 `26,838,016 bytes`), `--no-code-cache`, `--runs 5`, median (best) ms, against Node v22.21.1. Official `test262` differential regression (`BOA_TIER=t0` vs `BOA_TIER=t2-eager` with release `boa_tester`): `test/language` **23,724 / 23,724 (0 differences, 0 panics; 97.31 %)** and `test/built-ins` **23,812 / 23,812 (0 real differences, 0 panics; 96.72 %**; one known timing-sensitive `Atomics/notify/bigint/notify-all-on-loc.js` failed under `t0` only and passed 52/52 with 0 differences on re-run). Machine CPU load (`Get-Counter '\Processor(_Total)\% Processor Time'`, five 1 s samples): **7.2–10.3 %** before (median **8.6 %**), **11.1–17.7 %** after (median **15.9 %**).
+
+Classic suite (`run.sh --classic --runs 5`):
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `richards` | 10.4 (10.3) | 58.3 (56.6) | 4571.7 (4537.8) | 5.6× | 440× |
+| `deltablue` | 5.9 (5.5) | 50.9 (49.5) | 1917.1 (1907.1) | 8.6× | 325× |
+| `raytrace` | 5.7 (5.7) | 19.9 (19.4) | 1507.4 (1499.0) | 3.5× | 264× |
+| `navierstokes` | 3.9 (3.6) | 11.9 (11.4) | 529.8 (520.4) | 3.1× | 136× |
+| `splay` | 7.5 (7.5) | 18.8 (18.1) | 153.7 (152.8) | 2.5× | 20× |
+
+P60 throughput suite (`run.sh --runs 5`):
+
+| test | Node | Verve JIT | Verve interp | JIT / Node | interp / Node |
+|---|---|---|---|---|---|
+| `fib` | 5.6 (5.4) | 11.6 (11.4) | 583.6 (567.2) | 2.1× | 104× |
+| `alloc` | 8.7 (8.3) | 26.2 (24.9) | 278.7 (272.7) | 3.0× | 32× |
+| `concat` | 0.7 (0.7) | 0.9 (0.9) | 3.9 (3.9) | 1.3× | 5.6× |
+| `splitjoin` | 2.6 (2.5) | 4.1 (3.5) | 13.2 (12.8) | 1.6× | 5.1× |
+| `regex` | 1.7 (1.6) | 4.1 (3.9) | 4.8 (4.8) | 2.4× | 2.8× |
+| `json` | 143.1 (139.3) | 125.1 (124.3) | 205.9 (202.6) | 0.9× | 1.4× |
+| `sort` | 167.5 (164.0) | 301.9 (297.5) | 3861.2 (3823.4) | 1.8× | 23× |
+| `mapset` | 4.3 (3.7) | 5.4 (5.1) | 28.1 (26.9) | 1.3× | 6.5× |
+| `oo` | 2.8 (2.8) | 0.8 (0.8) | 1078.6 (1075.9) | 0.3× | 385× |
+| `typed` | 4.1 (4.0) | 4.4 (4.3) | 2267.7 (2255.2) | 1.1× | 553× |
+| `vdom` | 4.1 (3.7) | 9.9 (9.7) | 55.0 (54.5) | 2.4× | 13× |
+| `tokenize` | 2.6 (2.4) | 3.4 (3.3) | 101.1 (99.0) | 1.3× | 39× |
+| `template` | 0.1 (0.1) | 0.2 (0.1) | 0.7 (0.7) | 2.0× | 7.0× |
+| `closure` | 18.4 (17.6) | 22.8 (22.3) | 656.7 (653.2) | 1.2× | 36× |
+
+Scaling probes (`run.sh --scaling --runs 5`, 44 probes): **40 / 44 linear**, **3 / 44 suspicious** (`map-delete` `2.4 -> 14.3 ms = 6.0×` JIT matching Node's `2.1 -> 12.5 ms = 6.0×`, `set-add` `4.2 -> 28.6 ms = 6.8×` vs Node `3.1 -> 15.8 ms = 5.1×`, and `set-delete` `1.1 -> 6.4 ms = 5.8×` after O14 accelerated `Map`/`Set` JIT loops by 5×–9× across the L2/L3 cache boundary while interp stays `4.5×–4.6×` linear), and **1 / 44 super-linear** (`array-shift`, `n = 50000`, JIT `35.2 -> 918.8 ms` vs Node `41.1 -> 815.9 ms`). Notably, `exec-loop-latin1`/`exec-loop-unicode` drop to `0.2 -> 0.8 ms` (**4.0× linear**, **23× faster** than interp and faster than Node `0.6 -> 0.9 / 1.1 ms`), `map-set` runs `4.5 -> 22.3 ms` (matching/beating Node `5.2 -> 22.0 ms`), `json-stringify` beats Node (`2.4 -> 9.3 ms` vs `3.0 -> 11.9 ms`), and `json-stringify-longstring` runs **1.94× faster than Node** (`3.8 -> 14.2 ms` vs `7.2 -> 27.6 ms`).
+
+Key takeaways vs O9–O11 (`099164d17`), O1–O4 (`6d4c63c84`), initial JIT v2 (J0–J8), pre-v2 Boa (J0-1 / P84), and Node v22.21.1 (V8):
+- **All 14 / 14 P60 throughput benchmarks now land within 0.3×–3.0× of V8**, with **10 / 14 at or below 2.0×** and **two beating Node v22.21.1 outright**: `oo` (**0.3×**, `0.8 ms`), `json` (**0.9×**, `125.1 ms` vs Node `143.1 ms`, **2.03× faster** than O9–O11 `254.4 ms` and **8.88× faster** than initial JIT v2 `1,111.0 ms`), `typed` (**1.1×**, `4.4 ms`), `closure` (**1.2×**, `22.8 ms` vs `39.6 ms` = **1.74× faster**), `concat` (**1.3×**, `0.9 ms` vs `3.9 ms` = **4.33× faster**), `mapset` (**1.3×**, `5.4 ms` vs `13.4 ms` = **2.48× faster**), `tokenize` (**1.3×**, `3.4 ms` vs `7.1 ms` = **2.09× faster**), `splitjoin` (**1.6×**, `4.1 ms` vs `6.5 ms` = **1.59× faster**), `sort` (**1.8×**, `301.9 ms` vs `352.2 ms` = **1.17× faster**), and `template` (**2.0×**, best `0.1 ms` tied with V8, **3.5× faster** than O9–O11 `0.7 ms`). The remaining four P60 tests sit just above 2.0×: `fib` (**2.1×**, `11.6 ms`), `regex` (**2.4×**, `4.1 ms` vs `7.7 ms` = **1.88× faster**), `vdom` (**2.4×**, `9.9 ms` vs `39.0 ms` = **3.94× faster**), and `alloc` (**3.0×**, `26.2 ms` vs `64.4 ms` = **2.46× faster**).
+- **All 5 Classic programs now land inside single-digit ratios of V8 (`2.5×–8.6×`**, down from `4.6×–26×` in O9–O11, `3.4×–97×` in O1–O4, and `17×–257×` in initial JIT v2; **8.0×–33× faster** than pre-v2 Cranelift JIT): `splay` plunges from `78.2 ms` to **18.8 ms** (**2.5× of V8**, **4.16× faster** than O9–O11), `navierstokes` drops from `17.9 ms` to **11.9 ms** (**3.1× of V8**, **1.50× faster**; steady-state per-round solver runs `~4.2 ms` with the remainder being synchronous first-compile cost of `FluidSolver.step` on call #9 during the 2-round harness), `raytrace` plunges from `75.3 ms` to **19.9 ms** (**3.5× of V8**, **3.78× faster** than O9–O11 and **57.2× faster** than initial JIT v2 `1,139.1 ms`), `richards` drops from `125.0 ms` to **58.3 ms** (**5.6× of V8**, **2.14× faster** than O9–O11 and **42.1× faster** than initial JIT v2 `2,456.9 ms`), and `deltablue` plunges from `182.6 ms` to **50.9 ms** (**8.6× of V8**, **3.59× faster** than O9–O11 and **29.3× faster** than initial JIT v2 `1,491.2 ms`).
+
+
 
