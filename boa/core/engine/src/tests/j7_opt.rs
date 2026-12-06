@@ -2974,3 +2974,244 @@ fn t2_o13_string_cell_owned_rope_template_direct_batch_and_moving_gc() {
         .expect("stress o13 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn t2_o14_for_of_array_map_set_thin_helpers_and_moving_gc() {
+    let script = r##"
+        // 1. vdomDiff-shaped function: two sequential `for (const child of arr)` loops,
+        // `new Map()`, `Map.set/get/has/delete`, string `!==`/`===`, and recursive self-call.
+        function mkTree(round) {
+            const root = { tag: "div", key: "root", text: "", children: [] };
+            for (let s = 0; s < 5; s++) {
+                const sec = { tag: "section", key: "s" + s, text: "", children: [] };
+                for (let i = 0; i < 12; i++) {
+                    const idx = s * 12 + i;
+                    const chg = idx % 5 === 0 ? round : 0;
+                    sec.children.push({
+                        tag: "span",
+                        key: "s" + s + "-" + i,
+                        text: "item " + idx + "-" + chg,
+                        children: [],
+                    });
+                }
+                root.children.push(sec);
+            }
+            return root;
+        }
+        function diff(oldNode, newNode, path, patches) {
+            if (oldNode.tag !== newNode.tag || oldNode.key !== newNode.key) {
+                patches.push({ op: "replace", path });
+                return;
+            }
+            if (oldNode.text !== newNode.text) {
+                patches.push({ op: "text", path, value: newNode.text });
+            }
+            const oldByKey = new Map();
+            for (const child of oldNode.children) {
+                oldByKey.set(child.key, child);
+            }
+            for (const child of newNode.children) {
+                const old = oldByKey.get(child.key);
+                if (old === undefined) {
+                    patches.push({ op: "insert", path: path + "/" + child.key });
+                } else {
+                    diff(old, child, path + "/" + child.key, patches);
+                }
+            }
+        }
+        let prev = mkTree(0);
+        let totalPatches = 0;
+        for (let r = 1; r <= 4; r++) {
+            const next = mkTree(r);
+            const ps = [];
+            diff(prev, next, "", ps);
+            totalPatches += ps.length;
+            prev = next;
+        }
+
+        // 2. Nested `for-of`, dynamic push during iteration, holey array deopt fallback,
+        // and non-array iterable fallback (Set).
+        function sumNested(matrix) {
+            let acc = 0;
+            for (const row of matrix) {
+                for (const v of row) {
+                    acc += v === undefined ? 7 : v;
+                }
+            }
+            return acc;
+        }
+        let nestedSum = 0;
+        const mat = [[1, 2, 3], [4, 5], [], [6]];
+        for (let i = 0; i < 30; i++) nestedSum += sumNested(mat);
+        nestedSum += sumNested([[1, , 3], new Set([10, 20])]);
+
+        function mutateDuringForOf() {
+            const a = [1, 2];
+            let s = 0;
+            for (const x of a) {
+                s += x;
+                if (a.length < 4) a.push(x * 10);
+            }
+            return s;
+        }
+        let mutSum = 0;
+        for (let i = 0; i < 25; i++) mutSum += mutateDuringForOf();
+
+        // 3. `OrderedMap` / `OrderedSet` HashTable single-probe delete, `-0` == `+0`,
+        // `StringCell` <-> static string lookup, and locked clear/delete during iteration.
+        function mapSetStress(n) {
+            const m = new Map();
+            const s = new Set();
+            m.set(-0, 99);
+            s.add(-0);
+            for (let i = 0; i < n; i++) {
+                const k = "k" + i;
+                m.set(k, i);
+                s.add(k);
+                s.add(i);
+            }
+            let delCount = 0;
+            for (let i = 0; i < n; i += 2) {
+                if (m.delete("k" + i)) delCount++;
+                if (s.delete("k" + i)) delCount++;
+                if (s.delete(i)) delCount++;
+            }
+            let sum = m.get(+0) + (m.has("k1") ? 1 : 0) + (m.has("k0") ? 100 : 0) + (s.has(+0) ? 5 : 0);
+            for (const [k, v] of m) {
+                if (k === "k3") m.delete("k5");
+                sum += v;
+            }
+            return sum + delCount + m.size + s.size;
+        }
+        let msRes = 0;
+        for (let r = 0; r < 15; r++) msRes += mapSetStress(120);
+
+        // 4. `JSON.parse` nursery `StringCell` fast path + static-string zero-finalizer objects/arrays
+        // under repeated Moving-GC (both object properties and array elements, plus reviver path).
+        const jsonSrc = JSON.stringify(
+            Array.from({ length: 120 }, (_, i) => ({
+                id: i,
+                name: "item_" + i,
+                empty: "",
+                ch: "a",
+                tags: ["a", "tag_" + i, "b"],
+                nested: { x: i * 2, y: "yy_" + i },
+            }))
+        );
+        let jsonAcc = 0;
+        for (let r = 0; r < 6; r++) {
+            const parsed = JSON.parse(jsonSrc);
+            for (let i = 0; i < parsed.length; i++) {
+                const it = parsed[i];
+                if (it.name === "item_" + i && it.tags[1] === "tag_" + i && it.nested.y === "yy_" + i) {
+                    jsonAcc += it.id + it.tags.length;
+                }
+            }
+            if (r === 5) {
+                jsonAcc += JSON.stringify(parsed) === jsonSrc ? 1000 : -999999;
+            }
+        }
+        const revived = JSON.parse('{"a":"hello","b":["x","world"]}', (k, v) =>
+            k === "a" ? v + "!" : v
+        );
+        jsonAcc += revived.a === "hello!" && revived.b[1] === "world" ? 77 : -999999;
+
+        globalThis.__o14_diff = diff;
+        [totalPatches, nestedSum, mutSum, msRes, jsonAcc].join("|");
+    "##;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o14 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    def.jit_options_mut().threshold = 10;
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o14 eval");
+    assert_eq!(got_def, expected);
+
+    // Hard check: `diff` (containing two `for-of` loops with exception handlers) compiled to T2!
+    let fval = def
+        .global_object()
+        .get(crate::js_string!("__o14_diff"), &mut def)
+        .expect("global __o14_diff");
+    let fobj = fval.as_object().expect("__o14_diff obj");
+    let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("__o14_diff fb");
+    let opt_cell = crate::vm::feedback::FeedbackVector::optimized_code(fb).unwrap_or_else(|| {
+        let func = fobj
+            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .expect("ordinary fn");
+        let cb = func.codeblock();
+        let diag = crate::vm::opt::diagnose_code_block(&def, cb, Some(fb));
+        let flags = crate::vm::feedback::FeedbackVector::flags(fb);
+        panic!("__o14_diff must install T2 OptCode (flags={flags:#x}, diag={diag:?})");
+    });
+    // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`.
+    let has_for_of =
+        unsafe { crate::vm::opt::code::OptCode::from_cell(opt_cell).has_for_of_handlers };
+    assert!(has_for_of, "__o14_diff must report has_for_of_handlers");
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o14 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o14 eval");
+    assert_eq!(got_stress, expected);
+
+    // 4. Spec edge case: mutating `%ArrayIteratorPrototype%.return` before throwing inside T2 `for-of`.
+    let throw_script = r#"
+        let closed = 0;
+        function run(arr, mutate) {
+            let s = 0;
+            for (const x of arr) {
+                s += x;
+                if (mutate && x === 2) {
+                    Object.getPrototypeOf([][Symbol.iterator]()).return = function () {
+                        closed++;
+                        return { done: true };
+                    };
+                    throw new Error("stop");
+                }
+            }
+            return s;
+        }
+        let warm = 0;
+        for (let i = 0; i < 30; i++) warm += run([1, 2, 3], false);
+        let caught = "";
+        try {
+            run([1, 2, 3], true);
+        } catch (e) {
+            caught = e.message;
+        }
+        warm + ":" + caught + ":" + closed;
+    "#;
+    let mut t0_ctx = Context::default();
+    t0_ctx.jit_options_mut().apply_tier(TierMode::T0);
+    let t0_throw = t0_ctx
+        .eval(Source::from_bytes(throw_script))
+        .expect("t0 throw");
+    let mut t2_ctx = Context::default();
+    t2_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    t2_ctx.jit_options_mut().threshold = 10;
+    let t2_throw = t2_ctx
+        .eval(Source::from_bytes(throw_script))
+        .expect("t2 throw");
+    assert_eq!(t2_throw, t0_throw);
+}

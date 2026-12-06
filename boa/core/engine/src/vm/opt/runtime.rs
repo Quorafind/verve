@@ -43,8 +43,10 @@ use super::deopt::{handle_t2_deopt, resume_deopted_direct_t2};
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{
     rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice, rt_t2_deoptimize,
-    rt_t2_get_global_decl, rt_t2_regexp_exec_bool, rt_t2_set_array_length, rt_t2_set_keyed_generic,
-    rt_t2_store_inobject_rc, rt_t2_string_append_owned, rt_t2_write_barrier,
+    rt_t2_get_global_decl, rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set,
+    rt_t2_new_map, rt_t2_new_set, rt_t2_regexp_exec_bool, rt_t2_set_add, rt_t2_set_array_length,
+    rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic, rt_t2_store_inobject_rc,
+    rt_t2_strict_eq, rt_t2_string_append_owned, rt_t2_write_barrier,
 };
 use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
@@ -103,6 +105,8 @@ pub(crate) struct T2Trampolines {
     pub(crate) set_array_length: *const u8,
     pub(crate) concat_slice: *const u8,
     pub(crate) string_append_owned: *const u8,
+    pub(crate) new_map: *const u8,
+    pub(crate) new_set: *const u8,
 }
 
 impl T2Trampolines {
@@ -120,6 +124,8 @@ impl T2Trampolines {
             set_array_length: ptr::null(),
             concat_slice: ptr::null(),
             string_append_owned: ptr::null(),
+            new_map: ptr::null(),
+            new_set: ptr::null(),
         }
     }
 }
@@ -180,6 +186,16 @@ impl T2SafepointTrampoline {
     /// Emits and maps the shared `StringAppendOwned` safepoint trampoline.
     pub(crate) fn new_string_append_owned(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
         Self::new_for_target(live, rt_t2_string_append_owned as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `NewMap` safepoint trampoline.
+    pub(crate) fn new_map(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_new_map as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `NewSet` safepoint trampoline.
+    pub(crate) fn new_set(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_new_set as *const () as usize as u64)
     }
 
     pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
@@ -695,6 +711,7 @@ fn try_direct_t2_call(
         is_strict,
         is_pure,
         has_alloc,
+        has_for_of_handlers,
         env_idx,
         uses_env_chain,
         global_env_len,
@@ -723,6 +740,7 @@ fn try_direct_t2_call(
             opt.is_strict,
             opt.is_pure_read_only,
             opt.has_alloc,
+            opt.has_for_of_handlers,
             opt.env_stack_idx,
             opt.uses_env_chain,
             opt.global_env_len,
@@ -819,6 +837,9 @@ fn try_direct_t2_call(
     }
     if status == Status::Exception as u32 {
         context.vm.t2_rc_pin_pool.truncate(child_rc_base);
+        if has_for_of_handlers && !context.protectors().is_intact(ProtectorKind::ArrayIterator) {
+            close_invalidated_array_iter_on_throw(context);
+        }
         parent_exec.jcx.pending_exception = 1;
         return Some(UNDEFINED_BITS);
     }
@@ -886,6 +907,16 @@ pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeF
     table[RuntimeFn::SetArrayLength.index()] = tramps.set_array_length;
     table[RuntimeFn::ConcatSlice.index()] = tramps.concat_slice;
     table[RuntimeFn::StringAppendOwned.index()] = tramps.string_append_owned;
+    table[RuntimeFn::StrictEq.index()] = rt_t2_strict_eq as *const u8;
+    table[RuntimeFn::NewMap.index()] = tramps.new_map;
+    table[RuntimeFn::NewSet.index()] = tramps.new_set;
+    table[RuntimeFn::MapGet.index()] = rt_t2_map_get as *const u8;
+    table[RuntimeFn::MapSet.index()] = rt_t2_map_set as *const u8;
+    table[RuntimeFn::MapHas.index()] = rt_t2_map_has as *const u8;
+    table[RuntimeFn::MapDelete.index()] = rt_t2_map_delete as *const u8;
+    table[RuntimeFn::SetAdd.index()] = rt_t2_set_add as *const u8;
+    table[RuntimeFn::SetHas.index()] = rt_t2_set_has as *const u8;
+    table[RuntimeFn::SetDelete.index()] = rt_t2_set_delete as *const u8;
     table
 }
 
@@ -974,6 +1005,7 @@ struct OptLaunch {
     max_args: usize,
     uses_this: bool,
     has_alloc: bool,
+    has_for_of_handlers: bool,
     env_idx: Option<u32>,
     init_self_depth: u32,
 }
@@ -1032,6 +1064,7 @@ fn validate_opt_launch(context: &Context, opt_cell: CellPtr) -> Option<OptLaunch
             max_args: opt.max_arg_count as usize,
             uses_this: opt.uses_this,
             has_alloc: opt.has_alloc,
+            has_for_of_handlers: opt.has_for_of_handlers,
             env_idx: opt.env_stack_idx,
             init_self_depth,
         })
@@ -1159,9 +1192,36 @@ fn invoke_opt_code(
         }
         _ => {
             context.vm.t2_rc_pin_pool.truncate(rc_base);
+            if launch.has_for_of_handlers
+                && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
+            {
+                close_invalidated_array_iter_on_throw(context);
+            }
             Some(context.handle_throw())
         }
     }
+}
+
+/// Cold spec fallback: if a T2 frame with lowered array `for-of` loops threw after user code
+/// installed a custom `%ArrayIteratorPrototype%.return` (invalidating `ArrayIterator`), invoke it
+/// and ignore its result/error per ECMA-262 `IteratorClose` on `ThrowCompletion`.
+fn close_invalidated_array_iter_on_throw(context: &mut Context) {
+    let saved = context.vm.pending_exception.take();
+    let proto = context.intrinsics().objects().iterator_prototypes().array();
+    if let Ok(ret) = proto.get(crate::js_str!("return"), context)
+        && let Some(ret_fn) = ret.as_callable()
+        && let Ok(arr) = crate::builtins::Array::array_create(0, None, context)
+    {
+        let iter = crate::builtins::array::ArrayIterator::create_array_iterator_at(
+            arr.upcast(),
+            crate::property::PropertyNameKind::Value,
+            0,
+            false,
+            context,
+        );
+        drop(ret_fn.call(&iter.into(), &[], context));
+    }
+    context.vm.pending_exception = saved;
 }
 
 fn resolve_env_cell_bits(context: &Context, idx: u32) -> Option<u64> {

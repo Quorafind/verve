@@ -21,7 +21,8 @@ use boa_heap::{
 };
 
 use crate::object::string_cell::{
-    raw_strings_equal, raw_to_js_string, string_cell_len, string_cell_to_js_string,
+    raw_string_needs_drop, raw_strings_equal, raw_to_js_string, string_cell_len,
+    string_cell_to_js_string,
 };
 use crate::object::{ErasedObjectData, cell_to_js_object};
 use crate::value::inner::{
@@ -401,6 +402,21 @@ impl TracedValue {
     #[must_use]
     pub fn is_external_leaf(&self) -> bool {
         is_external_leaf_tag(self.tag())
+    }
+
+    /// Returns `true` if dropping this slot requires running external RC cleanup (non-static
+    /// `JsString`, `JsSymbol`, or `JsBigInt`). Static `JsString`s have a no-op `Drop`, so cells
+    /// storing only scalars, GC pointers, `StringCell`s, and static `JsString`s skip GC finalizer
+    /// registration.
+    #[inline]
+    #[must_use]
+    pub(crate) fn needs_rc_finalizer(&self) -> bool {
+        let raw = self.0.get();
+        match raw.tag() {
+            ValueTag::String => raw_string_needs_drop(raw),
+            ValueTag::Symbol | ValueTag::BigInt => true,
+            _ => false,
+        }
     }
 
     /// Returns the bare [`CellPtr`] if this slot holds an object.

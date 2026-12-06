@@ -196,6 +196,23 @@ pub(crate) fn string_cell_to_js_string(cell: CellPtr) -> JsString {
     JsString::from(s)
 }
 
+/// Returns `true` if a `ValueTag::String` [`RawValue`] holds a non-static `JsString` whose
+/// `Drop` releases reference-counted external memory (and thus requires a GC finalizer when
+/// stored in a lazy-finalizer heap cell). Static `JsString`s have a no-op `Drop`.
+#[inline]
+#[must_use]
+pub(crate) fn raw_string_needs_drop(raw: RawValue) -> bool {
+    let Some(addr) = raw.as_pointer_addr() else {
+        return false;
+    };
+    let Some(ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr)) else {
+        return false;
+    };
+    // SAFETY: `raw` is a live `STRING_TAG` `JsString`; `is_static()` reads only the vtable kind.
+    let s = unsafe { ManuallyDrop::new(JsString::from_raw(ptr)) };
+    !s.is_static()
+}
+
 /// Returns the UTF-16 code-unit length of any string [`RawValue`] (`String` or `HeapString`)
 /// in `O(1)` without flattening `RopeString`s.
 #[inline]

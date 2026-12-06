@@ -66,6 +66,14 @@ impl HeapVal {
         Self(TracedValue::from_cell_ptr(ptr))
     }
 
+    /// Clones a raw NaN-boxed value (retaining any external RC leaf) into an in-heap slot without
+    /// materializing `HeapString`s or creating `GlobalSlot` handles.
+    #[inline]
+    #[must_use]
+    pub(crate) fn clone_from_raw(raw: RawValue) -> Self {
+        Self(TracedValue::clone_from_raw(raw))
+    }
+
     /// Clones the stored slot out as a rooted [`JsValue`].
     #[inline]
     #[must_use]
@@ -140,7 +148,7 @@ impl HeapVal {
     #[inline]
     #[must_use]
     pub fn is_string(&self) -> bool {
-        self.0.tag() == ValueTag::String
+        self.0.raw().is_any_string()
     }
 
     /// Returns `true` if the stored value is a symbol.
@@ -339,72 +347,86 @@ impl From<JsValue> for HeapVal {
     }
 }
 
-impl PartialEq for HeapVal {
-    fn eq(&self, other: &Self) -> bool {
-        let lhs = self.0.raw();
-        let rhs = other.0.raw();
-        if lhs == rhs {
-            return true;
+/// Compares two raw NaN-boxed values under ECMAScript `SameValueZero` without cloning strings
+/// or materializing `StringCell`s.
+#[inline]
+#[must_use]
+pub(crate) fn raw_same_value_zero(lhs: RawValue, rhs: RawValue) -> bool {
+    if lhs == rhs {
+        return true;
+    }
+    match (lhs.tag(), rhs.tag()) {
+        (ValueTag::Undefined | ValueTag::Hole, ValueTag::Undefined | ValueTag::Hole) => true,
+        (ValueTag::Int32, ValueTag::Float64) => lhs
+            .as_i32()
+            .zip(rhs.as_f64())
+            .is_some_and(|(a, b)| Number::same_value_zero(f64::from(a), b)),
+        (ValueTag::Float64, ValueTag::Int32) => lhs
+            .as_f64()
+            .zip(rhs.as_i32())
+            .is_some_and(|(a, b)| Number::same_value_zero(a, f64::from(b))),
+        (ValueTag::Float64, ValueTag::Float64) => lhs
+            .as_f64()
+            .zip(rhs.as_f64())
+            .is_some_and(|(a, b)| Number::same_value_zero(a, b)),
+        (ValueTag::String | ValueTag::HeapString, ValueTag::String | ValueTag::HeapString) => {
+            crate::object::string_cell::raw_strings_equal(lhs, rhs)
         }
-        match (lhs.tag(), rhs.tag()) {
-            (ValueTag::Int32, ValueTag::Float64) => self
-                .0
-                .as_i32()
-                .zip(other.0.as_f64())
-                .is_some_and(|(a, b)| Number::same_value_zero(f64::from(a), b)),
-            (ValueTag::Float64, ValueTag::Int32) => self
-                .0
-                .as_f64()
-                .zip(other.0.as_i32())
-                .is_some_and(|(a, b)| Number::same_value_zero(a, f64::from(b))),
-            (ValueTag::Float64, ValueTag::Float64) => self
-                .0
-                .as_f64()
-                .zip(other.0.as_f64())
-                .is_some_and(|(a, b)| Number::same_value_zero(a, b)),
-            (ValueTag::String | ValueTag::HeapString, ValueTag::String | ValueTag::HeapString) => {
-                crate::object::string_cell::raw_strings_equal(lhs, rhs)
+        (ValueTag::Symbol, ValueTag::Symbol) => {
+            crate::value::inner::clone_symbol_leaf(lhs)
+                == crate::value::inner::clone_symbol_leaf(rhs)
+        }
+        (ValueTag::BigInt, ValueTag::BigInt) => crate::value::inner::clone_bigint_leaf(lhs)
+            .zip(crate::value::inner::clone_bigint_leaf(rhs))
+            .is_some_and(|(a, b)| JsBigInt::same_value_zero(&a, &b)),
+        _ => false,
+    }
+}
+
+/// Hashes a raw NaN-boxed value identically to [`HeapVal`]'s [`Hash`] implementation without
+/// cloning external strings or materializing `StringCell`s.
+#[inline]
+pub(crate) fn hash_raw_value<H: Hasher>(raw: RawValue, state: &mut H) {
+    match raw.tag() {
+        ValueTag::Undefined | ValueTag::Hole => hash_undefined(state),
+        ValueTag::Null => hash_null(state),
+        ValueTag::Bool => raw.as_bool().unwrap_or(false).hash(state),
+        ValueTag::Int32 => hash_number(f64::from(raw.as_i32().unwrap_or(0)), state),
+        ValueTag::Float64 => hash_number(raw.as_f64().unwrap_or(f64::NAN), state),
+        ValueTag::String | ValueTag::HeapString => {
+            crate::object::string_cell::raw_hash_js_str(raw, state);
+        }
+        ValueTag::Symbol => {
+            if let Some(s) = crate::value::inner::clone_symbol_leaf(raw) {
+                Hash::hash(&s, state);
             }
-            (ValueTag::Symbol, ValueTag::Symbol) => self.0.as_symbol() == other.0.as_symbol(),
-            (ValueTag::BigInt, ValueTag::BigInt) => self
-                .0
-                .as_bigint()
-                .zip(other.0.as_bigint())
-                .is_some_and(|(a, b)| JsBigInt::same_value_zero(&a, &b)),
-            _ => false,
         }
+        ValueTag::BigInt => {
+            if let Some(b) = crate::value::inner::clone_bigint_leaf(raw) {
+                b.hash(state);
+            }
+        }
+        ValueTag::Object => {
+            if let Some(cell) = cell_ptr_from_raw_value(raw) {
+                cell_identity_hash(cell).hash(state);
+            }
+        }
+    }
+}
+
+impl PartialEq for HeapVal {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        raw_same_value_zero(self.0.raw(), other.0.raw())
     }
 }
 
 impl Eq for HeapVal {}
 
 impl Hash for HeapVal {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self.0.tag() {
-            ValueTag::Undefined | ValueTag::Hole => hash_undefined(state),
-            ValueTag::Null => hash_null(state),
-            ValueTag::Bool => self.0.as_bool().unwrap_or(false).hash(state),
-            ValueTag::Int32 => hash_number(f64::from(self.0.as_i32().unwrap_or(0)), state),
-            ValueTag::Float64 => hash_number(self.0.as_f64().unwrap_or(f64::NAN), state),
-            ValueTag::String | ValueTag::HeapString => {
-                crate::object::string_cell::raw_hash_js_str(self.0.raw(), state);
-            }
-            ValueTag::Symbol => {
-                if let Some(s) = self.0.as_symbol() {
-                    Hash::hash(&s, state);
-                }
-            }
-            ValueTag::BigInt => {
-                if let Some(b) = self.0.as_bigint() {
-                    b.hash(state);
-                }
-            }
-            ValueTag::Object => {
-                if let Some(cell) = self.0.as_cell_ptr() {
-                    cell_identity_hash(cell).hash(state);
-                }
-            }
-        }
+        hash_raw_value(self.0.raw(), state);
     }
 }
 

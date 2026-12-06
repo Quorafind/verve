@@ -1063,7 +1063,7 @@ pub(crate) fn cell_get_inobject_raw(cell: CellPtr, idx: usize) -> Option<RawValu
 #[inline]
 pub(crate) fn cell_set_inobject(cell: CellPtr, idx: usize, val: TracedValue) {
     let needs_wb = val.is_gc_cell();
-    let is_rc = val.is_external_leaf();
+    let is_rc = val.needs_rc_finalizer();
     drop(cell_ordinary_slot_ref(cell, idx).replace(val));
     if needs_wb {
         mark_dirty_cell(cell);

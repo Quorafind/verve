@@ -81,6 +81,10 @@ pub(crate) struct BaselineEngine {
     #[cfg(target_arch = "x86_64")]
     t2_string_append_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
+    t2_new_map_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_new_set_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
     t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
     #[cfg(target_arch = "x86_64")]
     ic_stubs: IcStubCache,
@@ -126,6 +130,10 @@ impl BaselineEngine {
             t2_concat_slice_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_string_append_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_new_map_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_new_set_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_runtime_table: None,
             #[cfg(target_arch = "x86_64")]
@@ -291,6 +299,18 @@ impl BaselineEngine {
                 &mut self.t2_string_append_trampoline,
                 live,
                 T2SafepointTrampoline::new_string_append_owned,
+                unavail,
+            ),
+            new_map: ensure(
+                &mut self.t2_new_map_trampoline,
+                live,
+                T2SafepointTrampoline::new_map,
+                unavail,
+            ),
+            new_set: ensure(
+                &mut self.t2_new_set_trampoline,
+                live,
+                T2SafepointTrampoline::new_set,
                 unavail,
             ),
         }

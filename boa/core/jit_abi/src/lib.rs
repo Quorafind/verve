@@ -1089,11 +1089,31 @@ pub enum RuntimeFn {
     ConcatSlice = 15,
     /// Owned-accumulator string append (`s += rhs` where `lhs` is SSA-proven uniquely owned).
     StringAppendOwned = 16,
+    /// Allocation-free strict equality (`===`) supporting strings and `HeapString`s.
+    StrictEq = 17,
+    /// Zero-argument `new Map()` allocation helper.
+    NewMap = 18,
+    /// Zero-argument `new Set()` allocation helper.
+    NewSet = 19,
+    /// Zero-copy `Map.prototype.get(key)` helper.
+    MapGet = 20,
+    /// Zero-copy `Map.prototype.set(key, val)` helper.
+    MapSet = 21,
+    /// Zero-copy `Map.prototype.has(key)` helper.
+    MapHas = 22,
+    /// Single-probe `Map.prototype.delete(key)` helper.
+    MapDelete = 23,
+    /// Zero-copy `Set.prototype.add(val)` helper.
+    SetAdd = 24,
+    /// Zero-copy `Set.prototype.has(val)` helper.
+    SetHas = 25,
+    /// Single-probe `Set.prototype.delete(val)` helper.
+    SetDelete = 26,
 }
 
 impl RuntimeFn {
     /// Total number of runtime helper entries in the dispatch table.
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 27;
 
     /// Returns the zero-based table slot index for this helper.
     #[must_use]

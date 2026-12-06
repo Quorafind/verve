@@ -106,6 +106,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
         uses_this: ctx.uses_this,
         uses_env_chain: ctx.uses_env_chain,
         is_pure_read_only: ctx.is_pure_read_only,
+        has_for_of_handlers: false,
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
         expected_fn: ctx.expected_fn,
