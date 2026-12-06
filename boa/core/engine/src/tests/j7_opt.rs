@@ -385,7 +385,7 @@ fn t2_inlines_monomorphic_getters_setters_and_helpers_with_exact_deopt() {
         let of = obj
             .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
             .expect("ordinary fn");
-        let diag = crate::vm::opt::diagnose_code_block(&warm, of.codeblock(), fb);
+        let diag = crate::vm::opt::diagnose_code_block(&mut warm, of.codeblock(), fb);
         panic!("runBatch should have live inlined T2 OptCode installed; diag={diag:?}");
     }
 }
@@ -776,7 +776,7 @@ fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
         .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
         .expect("pushLoop fb");
     let pdiag = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
-        .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(pfb)));
+        .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(pfb)));
     let psfi = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
         .and_then(|(cb, _, _)| cb.sfi.get());
     let (p_deopts, p_attempts) = psfi.map_or((0, 0), |s| {
@@ -1223,7 +1223,7 @@ fn o3_nursery_alloc_sra_ctor_inline_and_deopt_materialization() {
             .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
             .expect("fn fb");
         let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
-            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)));
         assert!(
             crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
             "{name} should have live T2 OptCode (inv={}, flags={:#x}, diag={diag:?})",
@@ -1436,7 +1436,7 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
         let has_t2 = crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some()
             || crate::vm::feedback::FeedbackVector::osr_code(fb).is_some();
         let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
-            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)));
         assert!(
             has_t2,
             "{name} must compile to T2/OSR (inv={}, ticks={}, flags={:#x}, diag={diag:?})",
@@ -2030,7 +2030,7 @@ fn o7_arrays_strings_rc_stores_push_pop_for_of_and_regex_bool_t2() {
         let has_t2 = crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some()
             || crate::vm::feedback::FeedbackVector::osr_code(fb).is_some();
         let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
-            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)));
         assert!(
             has_t2,
             "{name} must compile to T2 (inv={}, ticks={}, flags={:#x}, diag={diag:?})",
@@ -3146,7 +3146,7 @@ fn t2_o14_for_of_array_map_set_thin_helpers_and_moving_gc() {
             .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
             .expect("ordinary fn");
         let cb = func.codeblock();
-        let diag = crate::vm::opt::diagnose_code_block(&def, cb, Some(fb));
+        let diag = crate::vm::opt::diagnose_code_block(&mut def, cb, Some(fb));
         let flags = crate::vm::feedback::FeedbackVector::flags(fb);
         panic!("__o14_diff must install T2 OptCode (flags={flags:#x}, diag={diag:?})");
     });
@@ -3428,11 +3428,9 @@ fn t2_o15_derived_ctor_poly_fusion_nullable_sra_and_loop_predication() {
         let fobj = fval.as_object().expect("obj");
         let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
             .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
-        let func = fobj
-            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
-            .expect("fn");
-        let mir =
-            crate::vm::opt::debug_optimized_mir(&def, func.codeblock(), fb).expect("build mir");
+        let (cb, _, _) =
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("cb");
+        let mir = crate::vm::opt::debug_optimized_mir(&mut def, &cb, fb).expect("build mir");
         if check_no_alloc {
             let allocs = mir
                 .blocks
@@ -3488,5 +3486,150 @@ fn t2_o15_derived_ctor_poly_fusion_nullable_sra_and_loop_predication() {
     let got_stress = stress
         .eval(Source::from_bytes(script))
         .expect("stress o15 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o16_perm_strings_fused_add_chains_and_pre_eval_object_literals() {
+    let script = r#"
+        function __o16_make_obj(i) {
+            return { tag: 'span', id: i, child: { x: i + 1, k: 'k' } };
+        }
+        function __o16_add_chain(a, i) {
+            return 's' + a + '-' + i;
+        }
+        function __o16_append_chain(n) {
+            let out = '';
+            for (let i = 0; i < n; i++) {
+                out += 'u_' + i + '@x ';
+            }
+            return out.length;
+        }
+        function __o16_grow_arr(n) {
+            const a = [];
+            for (let i = 0; i < n; i++) a.push(i);
+            return a[0] + a[n - 1] + a.length;
+        }
+        let sum = 0;
+        let last = '';
+        for (let i = 0; i < 60; i++) {
+            const o = __o16_make_obj(i);
+            sum += o.id + o.child.x + o.tag.length + o.child.k.length;
+            last = __o16_add_chain('v', i);
+        }
+        // Verify JS `+` ToPrimitive(default) semantics (`valueOf` before `toString`) on AddChain slow path.
+        const custom = { valueOf() { return 7; }, toString() { return 'BAD'; } };
+        const coerced = __o16_add_chain(custom, 9);
+        let appLen = 0;
+        for (let k = 0; k < 20; k++) appLen = __o16_append_chain(40);
+        const arrRes = __o16_grow_arr(2048);
+        sum + '|' + last + '|' + coerced + '|' + appLen + '|' + arrRes;
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o16 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o16 eval");
+    assert_eq!(got_def, expected);
+    assert_eq!(
+        def.heap.stats().large_objects,
+        0,
+        "2048-slot dense array must stay in ImmixSpace"
+    );
+
+    let inspect = |ctx: &mut Context, name: &str| {
+        let fval = ctx
+            .global_object()
+            .get(crate::js_string!(name), ctx)
+            .expect(name);
+        let fobj = fval.as_object().expect("obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        let (cb, _, _) =
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("cb");
+        crate::vm::opt::debug_optimized_mir(ctx, &cb, fb)
+            .unwrap_or_else(|e| panic!("build mir for {name} failed: {e}"))
+    };
+
+    let make_mir = inspect(&mut def, "__o16_make_obj");
+    let rc_or_wb = make_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                make_mir.insts[iid].op,
+                boa_mir::Op::StoreFieldRc(..)
+                    | boa_mir::Op::TestNotRc(..)
+                    | boa_mir::Op::StoreField(_, _, _, _, true)
+            )
+        })
+        .count();
+    assert_eq!(
+        rc_or_wb, 0,
+        "__o16_make_obj with PermSpace string literals and pre-evaluated child must have 0 RC stores/tests and 0 write barriers"
+    );
+
+    let chain_mir = inspect(&mut def, "__o16_add_chain");
+    let add_chains = chain_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                chain_mir.insts[iid].op,
+                boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::AddChain, ref args)
+                    if args.len() == 4
+            )
+        })
+        .count();
+    assert_eq!(
+        add_chains, 1,
+        "__o16_add_chain must fuse into 1 AddChain(4)"
+    );
+
+    let app_mir = inspect(&mut def, "__o16_append_chain");
+    let app_chains = app_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                app_mir.insts[iid].op,
+                boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::StringAppendChain, ref args)
+                    if args.len() == 4
+            )
+        })
+        .count();
+    assert_eq!(
+        app_chains, 1,
+        "__o16_append_chain must fuse into 1 StringAppendChain(4)"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o16 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o16 eval");
     assert_eq!(got_stress, expected);
 }

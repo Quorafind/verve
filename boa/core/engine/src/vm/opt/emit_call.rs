@@ -273,10 +273,17 @@ impl GraphCtx {
         dst: RegisterOperand,
         index: IndexOperand,
     ) -> Result<(), BuildFailure> {
+        let idx = usize::from(index);
+        if let Some(perm_raw) = self.snap.string_literal_raws.get(idx).copied().flatten() {
+            let v = self.c_val(ConstVal::Raw(perm_raw));
+            self.perm_str_vals.insert(v);
+            self.set_reg(dst, v, TypeSet::STRING);
+            return Ok(());
+        }
         let Some(s) = self
             .snap
             .string_literals
-            .get(usize::from(index))
+            .get(idx)
             .and_then(|o| o.as_ref())
             .cloned()
         else {

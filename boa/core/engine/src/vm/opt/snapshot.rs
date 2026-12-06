@@ -239,6 +239,8 @@ pub(crate) struct OptSnapshot {
     pub(crate) set_delete_fn: Option<CellPtr>,
     pub(crate) bindings: Vec<BindingMeta>,
     pub(crate) string_literals: Vec<Option<JsString>>,
+    /// Immortal `PermSpace` `StringCell` (`HEAP_STRING_TAG`) equivalents for short Latin-1 literals.
+    pub(crate) string_literal_raws: Vec<Option<RawValue>>,
     pub(crate) empty_obj_shape: Option<AllocShape>,
     pub(crate) object_literal_shapes: Vec<Option<AllocShape>>,
     pub(crate) empty_array_shape: Option<CellPtr>,
@@ -259,7 +261,7 @@ impl OptSnapshot {
     }
 
     pub(crate) fn capture(
-        context: &Context,
+        context: &mut Context,
         code: &CodeBlock,
         fb_cell: Option<CellPtr>,
         warm_for_cold_deopt: bool,
@@ -268,7 +270,7 @@ impl OptSnapshot {
     }
 
     pub(crate) fn capture_with_depth_and_env(
-        context: &Context,
+        context: &mut Context,
         code: &CodeBlock,
         fb_cell: Option<CellPtr>,
         depth: u8,
@@ -349,7 +351,7 @@ impl OptSnapshot {
         let (empty_obj_shape, object_literal_shapes) = snapshot_object_shapes(context, code);
         let (empty_array_shape, array_literals) =
             snapshot_array_shapes(array_base_shape, array_proto, code);
-        let string_literals = snapshot_string_literals(code);
+        let (string_literals, string_literal_raws) = snapshot_string_literals(context, code);
         let array_proto_obj = context.intrinsics().constructors().array().prototype();
         let regexp_proto_obj = context.intrinsics().constructors().regexp().prototype();
         let map_ctor = context.intrinsics().constructors().map();
@@ -387,6 +389,7 @@ impl OptSnapshot {
             set_delete_fn: snapshot_builtin_method(&set_proto_obj, "delete", Set::delete),
             bindings,
             string_literals,
+            string_literal_raws,
             empty_obj_shape,
             object_literal_shapes,
             empty_array_shape,
@@ -589,7 +592,7 @@ fn resolve_super_prop_slot(super_proto: CellPtr, name: &JsString) -> Option<Supe
 
 #[allow(clippy::too_many_arguments)]
 fn snapshot_inline_callees(
-    context: &Context,
+    context: &mut Context,
     call_entries: &[(u8, Option<CellPtr>)],
     ic_entries: &[IcPlan],
     super_meta: Option<&SuperMeta>,
@@ -599,7 +602,7 @@ fn snapshot_inline_callees(
     warm_for_cold_deopt: bool,
 ) -> FxHashMap<usize, InlineCallee> {
     let mut map = FxHashMap::default();
-    let mut try_add = |target: CellPtr| {
+    let mut try_add = |context: &mut Context, target: CellPtr| {
         if self_fn == Some(target) || map.contains_key(&target.addr()) {
             return;
         }
@@ -612,7 +615,7 @@ fn snapshot_inline_callees(
     if let Some(meta) = super_meta {
         for slot in meta.slots.iter().flatten() {
             if let Some(fn_cell) = slot.known_fn {
-                try_add(fn_cell);
+                try_add(context, fn_cell);
             }
         }
     }
@@ -620,7 +623,7 @@ fn snapshot_inline_callees(
         if cstate == call_state::MONOMORPHIC_FN
             && let Some(target) = ctarget
         {
-            try_add(target);
+            try_add(context, target);
         }
     }
     for plan in ic_entries {
@@ -632,7 +635,7 @@ fn snapshot_inline_callees(
                 ..
             }) => {
                 if let Some(fn_cell) = read_proto_load_fn(*holder, *slot_index, *in_object) {
-                    try_add(fn_cell);
+                    try_add(context, fn_cell);
                 }
             }
             IcPlan::Poly(entries) => {
@@ -645,7 +648,7 @@ fn snapshot_inline_callees(
                     } = *entry
                         && let Some(fn_cell) = read_proto_load_fn(holder, slot_index, in_object)
                     {
-                        try_add(fn_cell);
+                        try_add(context, fn_cell);
                     }
                 }
             }
@@ -656,7 +659,7 @@ fn snapshot_inline_callees(
 }
 
 fn snapshot_inline_ctors(
-    context: &Context,
+    context: &mut Context,
     call_entries: &[(u8, Option<CellPtr>)],
     self_fn: Option<CellPtr>,
     global_object: CellPtr,
@@ -754,14 +757,23 @@ fn snapshot_array_shapes(
     (empty_shape, literals)
 }
 
-fn snapshot_string_literals(code: &CodeBlock) -> Vec<Option<JsString>> {
-    code.constants
-        .iter()
-        .map(|c| match c {
-            Constant::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .collect()
+fn snapshot_string_literals(
+    context: &mut Context,
+    code: &CodeBlock,
+) -> (Vec<Option<JsString>>, Vec<Option<RawValue>>) {
+    let mut lits = Vec::with_capacity(code.constants.len());
+    let mut raws = Vec::with_capacity(code.constants.len());
+    for c in &code.constants {
+        if let Constant::String(s) = c {
+            let perm = context.intern_perm_latin1_string(s);
+            lits.push(Some(s.clone()));
+            raws.push(perm);
+        } else {
+            lits.push(None);
+            raws.push(None);
+        }
+    }
+    (lits, raws)
 }
 
 fn snapshot_builtin_method(

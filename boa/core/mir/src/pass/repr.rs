@@ -281,17 +281,51 @@ fn classify_inst(
             BoxAction::Keep
         }
         ReprOp::Other => match func.insts[iid].op {
+            Op::TestNotRc(val) => {
+                let rv = r(val);
+                let ty = eff_ty(rv, base, refined);
+                if !ty.is_empty()
+                    && !ty.intersects(TypeSet::STRING | TypeSet::SYMBOL | TypeSet::BIGINT)
+                {
+                    BoxAction::RewriteOp(Op::Const(ConstVal::Bool(true)))
+                } else {
+                    BoxAction::Keep
+                }
+            }
+            Op::GuardNotRc(val) => {
+                let rv = r(val);
+                let ty = eff_ty(rv, base, refined);
+                if !ty.is_empty()
+                    && !ty.intersects(TypeSet::STRING | TypeSet::SYMBOL | TypeSet::BIGINT)
+                {
+                    BoxAction::EliminateGuard
+                } else {
+                    BoxAction::Keep
+                }
+            }
             Op::StoreField(o, k, off, val, true) => {
-                let ty = eff_ty(r(val), base, refined);
-                if !ty.is_empty() && !ty.contains(TypeSet::OBJECT) {
+                let rv = r(val);
+                let ty = eff_ty(rv, base, refined);
+                let is_raw_const = matches!(def_op(func, rv), Some(Op::Const(ConstVal::Raw(_))));
+                if is_raw_const
+                    || (!ty.is_empty()
+                        && !ty.contains(TypeSet::OBJECT)
+                        && !ty.contains(TypeSet::STRING))
+                {
                     BoxAction::RewriteOp(Op::StoreField(o, k, off, val, false))
                 } else {
                     BoxAction::Keep
                 }
             }
             Op::StoreElement(o, idx, val, true) => {
-                let ty = eff_ty(r(val), base, refined);
-                if !ty.is_empty() && !ty.contains(TypeSet::OBJECT) {
+                let rv = r(val);
+                let ty = eff_ty(rv, base, refined);
+                let is_raw_const = matches!(def_op(func, rv), Some(Op::Const(ConstVal::Raw(_))));
+                if is_raw_const
+                    || (!ty.is_empty()
+                        && !ty.contains(TypeSet::OBJECT)
+                        && !ty.contains(TypeSet::STRING))
+                {
                     BoxAction::RewriteOp(Op::StoreElement(o, idx, val, false))
                 } else {
                     BoxAction::Keep

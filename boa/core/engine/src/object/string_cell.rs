@@ -94,9 +94,9 @@ pub(crate) fn alloc_latin1_string_cell_in<F: FnOnce(&mut [u8])>(
 ) -> CellPtr {
     debug_assert!(u32::try_from(len).is_ok());
     let total = align_up(STRING_CELL_DATA_OFFSET + len, CELL_ALIGN);
-    heap.alloc_dynamic_raw(&STRING_CELL_SHAPE, total, |base| {
-        // SAFETY: `base` is an 8-byte-aligned fresh allocation of `total` zeroed bytes with header
-        // already written at `+0`.
+    heap.alloc_dynamic_raw_dirty_lazy_fin(&STRING_CELL_SHAPE, total, |base| {
+        // SAFETY: `base` is an 8-byte-aligned fresh allocation of `total` bytes with header
+        // already written at `+0`; `len`, `flags`, and `bytes[..len]` are all overwritten here.
         #[allow(clippy::cast_possible_truncation, clippy::cast_ptr_alignment)]
         unsafe {
             base.add(STRING_CELL_LEN_OFFSET)
@@ -105,6 +105,27 @@ pub(crate) fn alloc_latin1_string_cell_in<F: FnOnce(&mut [u8])>(
             base.add(STRING_CELL_FLAGS_OFFSET).cast::<u32>().write(0);
             let dst = slice::from_raw_parts_mut(base.add(STRING_CELL_DATA_OFFSET), len);
             write(dst);
+        }
+    })
+}
+
+/// Allocates an immortal, non-moving Latin-1 `StringCell` in `PermSpace` for T2 string constants.
+#[inline]
+pub(crate) fn alloc_perm_latin1_string_cell_in(bytes: &[u8], heap: &mut Heap) -> CellPtr {
+    debug_assert!(u32::try_from(bytes.len()).is_ok());
+    let len = bytes.len();
+    let total = align_up(STRING_CELL_DATA_OFFSET + len, CELL_ALIGN);
+    heap.alloc_perm_dynamic_raw(&STRING_CELL_SHAPE, total, |base| {
+        // SAFETY: `base` is 8-byte aligned and writable for `total` bytes with header at `+0`.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_ptr_alignment)]
+        unsafe {
+            base.add(STRING_CELL_LEN_OFFSET)
+                .cast::<u32>()
+                .write(len as u32);
+            base.add(STRING_CELL_FLAGS_OFFSET).cast::<u32>().write(0);
+            if !bytes.is_empty() {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(STRING_CELL_DATA_OFFSET), len);
+            }
         }
     })
 }

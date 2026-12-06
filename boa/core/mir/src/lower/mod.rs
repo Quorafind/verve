@@ -12,9 +12,11 @@ mod ops;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
 use boa_jit_abi::{Status, jit_context_offsets};
 use cranelift_codegen::Context as ClifContext;
@@ -130,36 +132,49 @@ const _: () = {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOutput, LowerError> {
     let (isa, clif_func, meta) = prepare_clif(func, *options)?;
-    let mut ctx = ClifContext::for_function(clif_func);
-    let compiled = ctx
-        .compile(&*isa, &mut ControlPlane::default())
-        .map_err(|err| LowerError::Cranelift(format!("{:?}", err.inner)))?;
-    if !compiled.buffer.relocs().is_empty() {
-        return Err(LowerError::Cranelift(
-            "compiled code unexpectedly requires external relocations".to_owned(),
-        ));
-    }
-    let safepoints = compiled
-        .buffer
-        .user_stack_maps()
-        .iter()
-        .enumerate()
-        .map(|(idx, &(code_offset, _sp_to_fp, ref map))| {
-            let offsets: Box<[u32]> = map.entries().map(|(_ty, offset)| offset).collect();
-            let lazy_fs = meta.call_frame_states.get(idx).copied().flatten();
-            (code_offset, offsets, lazy_fs)
+    let compile_with = |ctx: &mut ClifContext| -> Result<LowerOutput, LowerError> {
+        ctx.clear();
+        ctx.func = clif_func;
+        let compiled = ctx
+            .compile(&*isa, &mut ControlPlane::default())
+            .map_err(|err| LowerError::Cranelift(format!("{:?}", err.inner)))?;
+        if !compiled.buffer.relocs().is_empty() {
+            return Err(LowerError::Cranelift(
+                "compiled code unexpectedly requires external relocations".to_owned(),
+            ));
+        }
+        let safepoints = compiled
+            .buffer
+            .user_stack_maps()
+            .iter()
+            .enumerate()
+            .map(|(idx, &(code_offset, _sp_to_fp, ref map))| {
+                let offsets: Box<[u32]> = map.entries().map(|(_ty, offset)| offset).collect();
+                let lazy_fs = meta.call_frame_states.get(idx).copied().flatten();
+                (code_offset, offsets, lazy_fs)
+            })
+            .collect();
+        let code = compiled.code_buffer().to_vec();
+        ctx.clear();
+        Ok(LowerOutput {
+            compiled: CompiledFunction {
+                code,
+                deopt_table: meta.deopt_table,
+                safepoints,
+                handlers: Vec::new(),
+                constants: meta.constants,
+                dependencies: meta.dependencies,
+            },
+            deopt_layouts: meta.deopt_layouts,
         })
-        .collect();
-    Ok(LowerOutput {
-        compiled: CompiledFunction {
-            code: compiled.code_buffer().to_vec(),
-            deopt_table: meta.deopt_table,
-            safepoints,
-            handlers: Vec::new(),
-            constants: meta.constants,
-            dependencies: meta.dependencies,
-        },
-        deopt_layouts: meta.deopt_layouts,
+    };
+    CLIF_CTX_CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            compile_with(&mut guard)
+        } else {
+            let mut fallback = ClifContext::new();
+            compile_with(&mut fallback)
+        }
     })
 }
 
@@ -178,6 +193,14 @@ pub fn lower_to_clif_text(func: &Func, options: &LowerOptions) -> Result<String,
     Ok(clif_func.display().to_string())
 }
 
+thread_local! {
+    static ISA_CACHE: RefCell<HashMap<(OptLevel, bool), OwnedTargetIsa>> =
+        RefCell::new(HashMap::new());
+    static CLIF_CTX_CACHE: RefCell<ClifContext> = RefCell::new(ClifContext::new());
+    static BUILDER_CTX_CACHE: RefCell<FunctionBuilderContext> =
+        RefCell::new(FunctionBuilderContext::new());
+}
+
 fn prepare_clif(
     func: &Func,
     options: LowerOptions,
@@ -185,9 +208,25 @@ fn prepare_clif(
     if options.verify_mir {
         verify(func).map_err(LowerError::VerifyFailed)?;
     }
-    let isa = build_isa(options)?;
+    let isa = cached_isa(options)?;
     let (clif_func, meta) = lower_to_clif(func, &*isa)?;
     Ok((isa, clif_func, meta))
+}
+
+fn cached_isa(options: LowerOptions) -> Result<OwnedTargetIsa, LowerError> {
+    let key = (options.opt_level, options.verify_clif);
+    ISA_CACHE.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            if let Some(isa) = map.get(&key) {
+                return Ok(Arc::clone(isa));
+            }
+            let isa = build_isa(options)?;
+            map.insert(key, Arc::clone(&isa));
+            Ok(isa)
+        } else {
+            build_isa(options)
+        }
+    })
 }
 
 fn build_isa(options: LowerOptions) -> Result<OwnedTargetIsa, LowerError> {
@@ -261,6 +300,7 @@ pub(super) struct Lowerer<'a, 'b> {
     pub(super) blocks: Vec<Option<Block>>,
     pub(super) values: Vec<Option<Value>>,
     pub(super) const_map: HashMap<HeapRef, usize>,
+    pub(super) deopt_dedup: HashMap<(FsId, DeoptReason), Block>,
     pub(super) pending_deopts: Vec<PendingDeopt>,
     pub(super) exception_block: Option<Block>,
     pub(super) sigs: SigCache,
@@ -274,32 +314,42 @@ fn lower_to_clif(func: &Func, isa: &dyn TargetIsa) -> Result<(Function, LowerMet
     sig.returns.push(AbiParam::new(I32));
 
     let mut clif_func = Function::with_name_signature(UserFuncName::default(), sig);
-    let mut bctx = FunctionBuilderContext::new();
-    let mut builder = FunctionBuilder::new(&mut clif_func, &mut bctx);
+    let mut build_with = |bctx: &mut FunctionBuilderContext| -> Result<LowerMeta, LowerError> {
+        let mut builder = FunctionBuilder::new(&mut clif_func, bctx);
 
-    let prologue = builder.create_block();
-    builder.append_block_params_for_function_params(prologue);
-    builder.switch_to_block(prologue);
-    let p = builder.block_params(prologue);
-    let (jcx, args_ptr, out_ret) = (p[0], p[1], p[2]);
+        let prologue = builder.create_block();
+        builder.append_block_params_for_function_params(prologue);
+        builder.switch_to_block(prologue);
+        let p = builder.block_params(prologue);
+        let (jcx, args_ptr, out_ret) = (p[0], p[1], p[2]);
 
-    let lowerer = Lowerer {
-        func,
-        b: builder,
-        call_conv,
-        ptr_ty,
-        jcx,
-        args_ptr,
-        out_ret,
-        blocks: vec![None; func.blocks.len()],
-        values: vec![None; func.values.len()],
-        const_map: HashMap::new(),
-        pending_deopts: Vec::new(),
-        exception_block: None,
-        sigs: SigCache::default(),
-        meta: LowerMeta::default(),
+        let lowerer = Lowerer {
+            func,
+            b: builder,
+            call_conv,
+            ptr_ty,
+            jcx,
+            args_ptr,
+            out_ret,
+            blocks: vec![None; func.blocks.len()],
+            values: vec![None; func.values.len()],
+            const_map: HashMap::new(),
+            deopt_dedup: HashMap::new(),
+            pending_deopts: Vec::new(),
+            exception_block: None,
+            sigs: SigCache::default(),
+            meta: LowerMeta::default(),
+        };
+        lowerer.run(isa)
     };
-    let meta = lowerer.run(isa)?;
+    let meta = BUILDER_CTX_CACHE.with(|cell| {
+        if let Ok(mut bctx) = cell.try_borrow_mut() {
+            build_with(&mut bctx)
+        } else {
+            let mut fallback = FunctionBuilderContext::new();
+            build_with(&mut fallback)
+        }
+    })?;
     Ok((clif_func, meta))
 }
 

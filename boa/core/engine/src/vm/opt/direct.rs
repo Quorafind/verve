@@ -189,6 +189,7 @@ impl DirectT2Callback {
         let mut table = build_runtime_table(T2Trampolines::null());
         table[RuntimeFn::AddGeneric.index()] = rt_direct_add_generic as *const u8;
         table[RuntimeFn::ConcatSlice.index()] = rt_direct_concat_slice as *const u8;
+        table[RuntimeFn::AddChain.index()] = rt_direct_concat_slice as *const u8;
         Self {
             callback,
             target: None,
