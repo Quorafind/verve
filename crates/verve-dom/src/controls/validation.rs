@@ -130,7 +130,7 @@ fn valid_email(text: &str) -> bool {
 }
 
 impl Dom {
-    fn tag_is(&self, id: NodeId, tag: &str) -> bool {
+    pub(crate) fn tag_is(&self, id: NodeId, tag: &str) -> bool {
         self.get(id).and_then(|n| n.tag()) == Some(tag)
     }
 

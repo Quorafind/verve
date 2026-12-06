@@ -1,6 +1,6 @@
 # XMLHttpRequest to the standard
 
-Status: 2026-12-06. Steps 1 to 5 done; steps 6 to 8 (the rest of `xhr/`) in order of work.
+Status: 2026-12-06. Steps 1 to 6 done; steps 7 and 8 (the rest of `xhr/`) in order of work.
 Follows `docs/cors.md` and `docs/cookies.md`.
 
 ## Where we are
@@ -275,12 +275,28 @@ is set when the page loads after `install`, and a worker has no `importScripts` 
      was such an address from the start gets its `about:blank` first.
    - `send-after-setting-document-domain` and `open-url-multi-window-6` open windows of their
      own with `window.open`, which the runner has not: left.
-6. **`FormData` to the standard.** `new FormData(null)` throws; a submitter is checked
-   (`TypeError` for one that is no submit button, `NotFoundError` for one of another form)
-   and its entry is in tree order, an image button's as `name.x`/`name.y`; iteration is live
-   (an entry removed or added while iterating counts); `append`/`set` with a file name take
-   only a `Blob`; the `formdata` event carries the `FormData` being built, and
-   `new FormData(form)` in its handler throws.
+6. **`FormData` to the standard.** Done:
+   - The kernel's `FormData` (`src/fetch/form_data.rs`): `new FormData(x)` with anything but
+     `undefined` is a `TypeError` (a host with a DOM reads a form before it); `append` and
+     `set` take WebIDL's overloads (two arguments at least, and with a file name only a
+     `Blob`); its iterators are a `FormData Iterator` over `%IteratorPrototype%` that reads
+     the entries as they are at each `next()`.
+   - A form's entry list (`bind/form_data.rs`, HTML's "constructing the entry list"): the
+     controls the form owns (`form=` ones included) in tree order, but no disabled one, none in
+     a `<datalist>`, and of the buttons only the submitter; an image button as `name.x` and
+     `name.y` (`x` and `y` with no name), a file input with no file as an empty `File`,
+     `_charset_` and `dirname`. Then the `formdata` event, with a `FormData` of them its
+     listeners may add to; `new FormData(form)` while it is heard is an `InvalidStateError`,
+     and `submit()` does nothing. `submit()` and a submission build the list too.
+   - `new FormData(form, submitter)`: a submitter that is no submit button is a `TypeError`,
+     one of another form a `NotFoundError`.
+   - A file input given files (`input.files = transfer.files`) holds those very `File`s, ones
+     a script made too (it kept none of them before); only files on disk have a path for the
+     page's submission to send.
+   - The coordinate an image button was clicked at is always 0, 0: a script's `MouseEvent`
+     dispatched at it is no activation here (`constructor-submitter-coordinate`). An unpaired
+     surrogate in a name is written as U+FFFD, as the DOM keeps text
+     (`constructor-formelement`).
 7. **XML documents.** `responseXML` and `DOMParser` of an XML type build an XML document
    (the elements, attributes and namespaces `roxmltree` reads; scripts never run), and
    serializing one writes XML (`<test:test/>`), so a sent XML `Document` goes as

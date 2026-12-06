@@ -1122,9 +1122,19 @@ fn form_of(context: &Context, id: NodeId) -> Option<NodeId> {
 
 /// The form submitted: its `submit` event, and — when nothing prevented it — the submission,
 /// which the drawer hears as a [`crate::Request::Submit`].
-pub(crate) fn queue_submit(context: &mut Context, form: NodeId) -> JsResult<()> {
+pub(crate) fn queue_submit(
+    context: &mut Context,
+    form: NodeId,
+    submitter: Option<NodeId>,
+) -> JsResult<()> {
+    // A form constructing its entry list (from its `formdata` event) submits nothing.
+    if super::form_data::constructing(context, form) {
+        return Ok(());
+    }
     let action = read_dom(context, |dom| dom.get_attr(form, "action")).unwrap_or_default();
     super::window::http_url(context, &action)?;
+    // What it submits, which its `formdata` event hears and may add to.
+    super::form_data::entry_list(context, form, submitter)?;
     shared(context)
         .borrow_mut()
         .requests
@@ -1133,17 +1143,20 @@ pub(crate) fn queue_submit(context: &mut Context, form: NodeId) -> JsResult<()> 
 }
 
 pub fn submit(context: &mut Context, form: NodeId, submitter: Option<NodeId>) -> JsResult<()> {
-    let submitter = submitter.map_or(JsValue::null(), |s| wrap(context, s));
+    if super::form_data::constructing(context, form) {
+        return Ok(());
+    }
+    let wrapped = submitter.map_or(JsValue::null(), |s| wrap(context, s));
     let allowed = fire_at(
         context,
         form,
         "SubmitEvent",
         "submit",
-        &[("submitter", submitter)],
+        &[("submitter", wrapped)],
         false,
     )?;
     if allowed {
-        queue_submit(context, form)?;
+        queue_submit(context, form, submitter)?;
     }
     Ok(())
 }

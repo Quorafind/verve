@@ -22,6 +22,7 @@ pub mod events;
 pub mod fetch;
 pub(crate) mod file_reader;
 pub mod fonts;
+pub(crate) mod form_data;
 pub(crate) mod frames;
 mod geometry;
 pub mod iframe;

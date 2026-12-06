@@ -251,6 +251,8 @@ pub struct State {
     /// The `XMLHttpRequest`s whose asynchronous fetch is under way, with their documents:
     /// `window.stop()` aborts a document's. Those done since are let go at the next `send()`.
     pub xhrs: Vec<(crate::NodeId, JsValue)>,
+    /// The forms constructing their entry list (in their `formdata` event).
+    pub forms_constructing: Vec<crate::NodeId>,
     /// The timer that runs the next frame, on [`FrameClock::Timer`].
     pub frame_timer: Option<u32>,
     /// Every transition and animation the document runs.
@@ -408,6 +410,7 @@ impl State {
             frame_clock: FrameClock::Timer,
             frames: Vec::new(),
             xhrs: Vec::new(),
+            forms_constructing: Vec::new(),
             frame_timer: None,
             animations: AnimationStore::default(),
             animation_records: HashMap::new(),
