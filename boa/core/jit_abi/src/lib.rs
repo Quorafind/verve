@@ -41,8 +41,23 @@ pub const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 pub const CELL_ALIGN: usize = 8;
 /// Low-bit marker placed in a cell header word during moving GC forwarding (J2b).
 pub const FORWARDING_BIT: usize = 1;
+/// Low-bit marker (`bit 1`) placed in `LargeSpace`/`PermSpace` cell headers.
+pub const IMMIX_PREFIX_SLAB_BIT: usize = 0x2;
 /// Low-bit marker (`bit 2`) in a cell header word denoting a heap-allocated `ShapeCell` pointer.
 pub const HEAP_SHAPE_BIT: usize = 0x4;
+
+/// Size and alignment in bytes of every `ImmixSpace` block (32 `KiB`).
+pub const IMMIX_BLOCK_SIZE: usize = 32 * 1024;
+/// Bitmask aligning any address inside an `ImmixSpace` block down to its block base.
+pub const IMMIX_BLOCK_MASK: usize = !(IMMIX_BLOCK_SIZE - 1);
+/// Byte offset inside an `ImmixSpace` block header storing `*const BlockSideTable`.
+pub const IMMIX_SIDE_TABLE_PTR_OFFSET: usize = 8;
+/// Number of `u64` words in a per-block cell bitmap (`32 KiB / 8 / 64 = 64`).
+pub const IMMIX_BITMAP_WORDS: usize = IMMIX_BLOCK_SIZE / CELL_ALIGN / 64;
+/// Byte offset of `BlockSideTable::mark_bitmap` (`#[repr(C)]`).
+pub const IMMIX_MARK_BITMAP_OFFSET: usize = 0;
+/// Byte offset of `BlockSideTable::logged_bitmap` (`#[repr(C)]`).
+pub const IMMIX_LOGGED_BITMAP_OFFSET: usize = IMMIX_BITMAP_WORDS * 8;
 
 /// Byte size of the flat 4-word `ObjectHeader` prefix shared by JIT v2 JS objects.
 pub const OBJECT_HEADER_SIZE: usize = 32;
@@ -1018,11 +1033,13 @@ pub enum RuntimeFn {
     ThrowTdzHole = 12,
     /// Stack overflow `RangeError`.
     ThrowStackOverflow = 13,
+    /// Array `.length` assignment fast path with full spec fallback.
+    SetArrayLength = 14,
 }
 
 impl RuntimeFn {
     /// Total number of runtime helper entries in the dispatch table.
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 15;
 
     /// Returns the zero-based table slot index for this helper.
     #[must_use]

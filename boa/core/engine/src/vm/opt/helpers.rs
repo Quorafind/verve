@@ -373,6 +373,102 @@ pub(super) extern "C" fn rt_t2_set_keyed_generic(
     UNDEFINED_BITS
 }
 
+/// Safepoint-protected `array.length = val` helper with zero-GC dense truncation fast path.
+pub(super) extern "C" fn rt_t2_set_array_length(
+    jcx: *mut JitContext,
+    obj_bits: u64,
+    val_bits: u64,
+) -> u64 {
+    // Zero-GC fast path: dense, extensible, non-prototype array with writable length truncated in place.
+    let val_raw = RawValue::from_bits(val_bits);
+    if let Some(new_len_i32) = val_raw.as_i32()
+        && let Ok(new_len) = u32::try_from(new_len_i32)
+        && let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(obj_bits))
+        && cell_is_array(obj_cell)
+    {
+        let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
+        if !obj.is_prototype_or_watched() && obj.array_length_writable() {
+            let old_len = obj.array_length();
+            if new_len == old_len {
+                return UNDEFINED_BITS;
+            }
+            if new_len < old_len {
+                let fast_done = {
+                    let guard = obj.borrow();
+                    if guard.extensible() && !guard.properties().is_dictionary_elements() {
+                        match guard.properties().dense_elements() {
+                            None => true,
+                            Some(handle) if !handle.is_cow() => {
+                                handle.truncate(new_len);
+                                true
+                            }
+                            Some(_) => false,
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if fast_done {
+                    obj.set_array_length(new_len);
+                    return UNDEFINED_BITS;
+                }
+            }
+        }
+    }
+
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: obj_bits,
+            this_bits: val_bits,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+    if context.heap.should_collect() {
+        let _ = context.collect_heap_auto();
+    }
+
+    // SAFETY: `opt_cell` is pinned by `_sp_guard`.
+    let is_strict = unsafe { OptCode::from_cell(opt_cell).is_strict };
+    let obj_val = TracedValue::clone_from_raw(RawValue::from_bits(obj_bits)).into_js_value();
+    let val = TracedValue::clone_from_raw(val_raw).into_js_value();
+    let res = (|| -> crate::JsResult<()> {
+        let obj = obj_val.to_object(context)?;
+        obj.set(
+            crate::string::StaticJsStrings::LENGTH,
+            val,
+            is_strict,
+            context,
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        context.vm.pending_exception = Some(err);
+        exec.jcx.pending_exception = 1;
+    }
+    UNDEFINED_BITS
+}
+
 /// Safepoint-protected allocation-free `RegExp.prototype.exec` for sites whose result is only
 /// compared against `null` / tested for truthiness: returns `TRUE_BITS` on match or `NULL_BITS`.
 pub(super) extern "C" fn rt_t2_regexp_exec_bool(

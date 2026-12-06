@@ -45,6 +45,7 @@ enum ConvKind {
     UnboxI32,
     BoxI32,
     I32ToF64,
+    U32ToF64,
 }
 
 impl Lowerer<'_, '_> {
@@ -80,6 +81,7 @@ impl Lowerer<'_, '_> {
             Op::BoxInt32(v) => Some(self.lower_conv(*v, ConvKind::BoxI32)?),
             Op::BoxFloat64(v) => Some(self.lower_box_f64(*v)?),
             Op::Int32ToFloat64(v) => Some(self.lower_conv(*v, ConvKind::I32ToF64)?),
+            Op::Uint32ToFloat64(v) => Some(self.lower_conv(*v, ConvKind::U32ToF64)?),
             Op::TruncateToInt32(v) => Some(self.lower_trunc_to_i32(*v)?),
             Op::AddI32(a, b, o) => Some(self.lower_i32_bin(I32Bin::Add, *a, *b, *o, fs)?),
             Op::SubI32(a, b, o) => Some(self.lower_i32_bin(I32Bin::Sub, *a, *b, *o, fs)?),
@@ -145,6 +147,7 @@ impl Lowerer<'_, '_> {
                 self.b.ins().bor(wide, tag)
             }
             ConvKind::I32ToF64 => self.b.ins().fcvt_from_sint(F64, x),
+            ConvKind::U32ToF64 => self.b.ins().fcvt_from_uint(F64, x),
         })
     }
 

@@ -24,9 +24,10 @@ use crate::moving::{
 };
 use crate::perm::PermSpace;
 use crate::raw::{
-    CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab, LARGE_THRESHOLD,
-    LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule, WeakSlotRef,
-    align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell, read_shape_instance_kind,
+    BLOCK_SIZE, CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab,
+    LARGE_THRESHOLD, LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule,
+    WeakSlotRef, align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell,
+    read_shape_instance_kind,
 };
 use crate::scope::{Local, Scope};
 use crate::stats::{HeapConfig, HeapStats};
@@ -1345,7 +1346,14 @@ impl Heap {
             root_visitor,
         );
 
-        self.immix.sweep_minor(self.config.max_pooled_blocks);
+        let max_pooled = if self.config.max_pooled_blocks > 0 {
+            self.config
+                .max_pooled_blocks
+                .max(self.young_budget / BLOCK_SIZE)
+        } else {
+            0
+        };
+        self.immix.sweep_minor(max_pooled);
         self.large.sweep_minor();
         self.prune_dead_pins();
 

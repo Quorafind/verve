@@ -44,7 +44,10 @@ impl BuildHasher for BlockAddrBuildHasher {
 
 pub(crate) type BlockMap<V> = HashMap<BlockAddr, V, BlockAddrBuildHasher>;
 
-use boa_jit_abi::{Bump, CELL_ALIGN};
+use boa_jit_abi::{
+    Bump, CELL_ALIGN, IMMIX_BITMAP_WORDS, IMMIX_BLOCK_MASK, IMMIX_BLOCK_SIZE,
+    IMMIX_LOGGED_BITMAP_OFFSET, IMMIX_MARK_BITMAP_OFFSET, IMMIX_SIDE_TABLE_PTR_OFFSET,
+};
 
 use crate::raw::{
     BITMAP_WORDS, BLOCK_MASK, BLOCK_SIZE, CellPtr, GlobalSlabPtr, IMMIX_HEADER_BYTES, LINE_SIZE,
@@ -70,20 +73,31 @@ impl BlockAddr {
 
 /// Per-block GC metadata stored outside the 32 `KiB` cell block.
 ///
-/// Marked `!Unpin` and mutated strictly through interior mutability (`Cell` / `RefCell`) so the
-/// block header's offset-8 `*const BlockSideTable` pointer stays valid across `HashMap` moves
-/// and GC/allocation updates.
+/// Marked `#[repr(C)]` and `!Unpin` and mutated strictly through interior mutability (`Cell` /
+/// `RefCell`) so the block header's offset-8 `*const BlockSideTable` pointer stays valid across
+/// `HashMap` moves and GC/allocation updates, and compiled T2 write barriers can read
+/// `mark_bitmap` / `logged_bitmap` directly at fixed ABI offsets.
+#[repr(C)]
 #[derive(Debug)]
 pub struct BlockSideTable {
     mark_bitmap: [Cell<u64>; BITMAP_WORDS],
+    logged_bitmap: [Cell<u64>; BITMAP_WORDS],
     alloc_bitmap: [Cell<u64>; BITMAP_WORDS],
     line_marks: [Cell<u8>; LINES_PER_BLOCK],
-    logged_bitmap: [Cell<u64>; BITMAP_WORDS],
     finalizer_bitmap: [Cell<u64>; BITMAP_WORDS],
     pinned_bitmap: RefCell<Rc<[Cell<u64>; BITMAP_WORDS]>>,
     finalizers: RefCell<Vec<u16>>,
     _pinned: PhantomPinned,
 }
+
+const _: () = {
+    assert!(BLOCK_SIZE == IMMIX_BLOCK_SIZE);
+    assert!(BLOCK_MASK == IMMIX_BLOCK_MASK);
+    assert!(BITMAP_WORDS == IMMIX_BITMAP_WORDS);
+    assert!(IMMIX_HEADER_BYTES == 2 * IMMIX_SIDE_TABLE_PTR_OFFSET);
+    assert!(core::mem::offset_of!(BlockSideTable, mark_bitmap) == IMMIX_MARK_BITMAP_OFFSET);
+    assert!(core::mem::offset_of!(BlockSideTable, logged_bitmap) == IMMIX_LOGGED_BITMAP_OFFSET);
+};
 
 impl Default for BlockSideTable {
     fn default() -> Self {

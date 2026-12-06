@@ -40,7 +40,6 @@ pub(crate) fn build_osr_mir_from_bytecode(
         || bytes.is_empty()
         || bytes.len() > MAX_T2_BYTECODE_LEN
         || code.register_count > MAX_T2_REGISTERS
-        || !code.handlers.is_empty()
     {
         return Err(BuildFailure::Unsupported);
     }
@@ -61,6 +60,18 @@ pub(crate) fn build_osr_mir_from_bytecode(
     let (reachable, max_arg_count) =
         collect_osr_region(&decoded, &all_leaders, loop_header_pc, max_backedge_pc)
             .ok_or(BuildFailure::Unsupported)?;
+    if !code.handlers.is_empty()
+        && code.handlers.iter().any(|h| {
+            let h_start = u32::from(h.start);
+            let h_end = u32::from(h.end);
+            reachable.iter().any(|&leader| {
+                let (blk, _) = block_slice(&decoded, &all_leaders, leader);
+                blk.iter().any(|d| d.pc >= h_start && d.pc < h_end)
+            })
+        })
+    {
+        return Err(BuildFailure::Unsupported);
+    }
 
     let live_in = compute_reg_liveness(&decoded, &all_leaders, code.register_count as usize);
     let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);

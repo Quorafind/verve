@@ -59,6 +59,7 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::BoxInt32(v)
         | Op::BoxFloat64(v)
         | Op::Int32ToFloat64(v)
+        | Op::Uint32ToFloat64(v)
         | Op::TruncateToInt32(v)
         | Op::LoadField(v, _, _, _)
         | Op::LoadTypedData(v, _)

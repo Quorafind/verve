@@ -191,10 +191,25 @@ pub(super) fn snapshot_inline_callee(
 
     let fb_cell = cell_function_feedback_cell(target_cell)
         .and_then(|fc| FeedbackCell::from_cell(fc).vector());
+    if fb_cell.is_some_and(|fb| {
+        (crate::vm::feedback::FeedbackVector::flags(fb)
+            & (boa_jit_abi::feedback_flags::NO_SPECULATION
+                | boa_jit_abi::feedback_flags::T2_FAILED))
+            != 0
+    }) {
+        return None;
+    }
     let callee_warm = warm_for_cold_deopt
         || fb_cell
             .is_some_and(|fb| crate::vm::feedback::FeedbackVector::invocation_count(fb) >= 16);
-    let snap = OptSnapshot::capture_with_depth(context, &code, fb_cell, depth + 1, callee_warm);
+    let snap = OptSnapshot::capture_with_depth_and_env(
+        context,
+        &code,
+        fb_cell,
+        depth + 1,
+        callee_warm,
+        env_cell,
+    );
     if !callee_snapshot_ready(&scanned, code.register_count as usize, &snap, callee_warm) {
         return None;
     }
@@ -235,6 +250,17 @@ pub(super) fn snapshot_inline_ctor(
         return CtorSnap::Unsupported;
     };
     if target_global != caller_global || !env_clean || !code.handlers.is_empty() {
+        return CtorSnap::Unsupported;
+    }
+    if cell_function_feedback_cell(target_cell)
+        .and_then(|fc| FeedbackCell::from_cell(fc).vector())
+        .is_some_and(|fb| {
+            (crate::vm::feedback::FeedbackVector::flags(fb)
+                & (boa_jit_abi::feedback_flags::NO_SPECULATION
+                    | boa_jit_abi::feedback_flags::T2_FAILED))
+                != 0
+        })
+    {
         return CtorSnap::Unsupported;
     }
     let bytes = &code.bytecode.bytes;
@@ -344,8 +370,14 @@ pub(super) fn snapshot_inline_ctor(
 
     let fb_cell = cell_function_feedback_cell(target_cell)
         .and_then(|fc| FeedbackCell::from_cell(fc).vector());
-    let snap =
-        OptSnapshot::capture_with_depth(context, &code, fb_cell, depth + 1, warm_for_cold_deopt);
+    let snap = OptSnapshot::capture_with_depth_and_env(
+        context,
+        &code,
+        fb_cell,
+        depth + 1,
+        warm_for_cold_deopt,
+        env_cell,
+    );
     if !ctor_snapshot_ready(&decoded, &snap, &store_slots) {
         return CtorSnap::Unsupported;
     }
@@ -985,11 +1017,9 @@ fn callee_snapshot_ready(
                                 .flatten()
                                 .is_some()
                                 || snap
-                                    .regexp_proto_dict_slots
+                                    .proto_dict_slots
                                     .get(usize::from(ic_index))
-                                    .copied()
-                                    .flatten()
-                                    .is_some()
+                                    .is_some_and(|v| !v.is_empty())
                                 || (!snap.array_shapes.is_empty()
                                     && snap
                                         .array_proto_dict_slots
@@ -1013,10 +1043,12 @@ fn callee_snapshot_ready(
                         return false;
                     }
                 }
-                Instruction::SetPropertyByName { slot, .. } => {
+                Instruction::SetPropertyByName { ic_index, slot, .. } => {
                     let ready = match snap.ic_entries.get(usize::from(slot)) {
                         Some(IcPlan::Poly(v)) => !v.is_empty(),
-                        Some(IcPlan::Mono(MonoIc::Uninitialized)) => allow_cold_deopt,
+                        Some(IcPlan::Mono(MonoIc::Uninitialized)) => {
+                            snap.is_length_ic(ic_index) || allow_cold_deopt
+                        }
                         Some(IcPlan::Mono(
                             MonoIc::OwnFixedStore { .. } | MonoIc::OwnDynamicStore { .. },
                         )) => true,

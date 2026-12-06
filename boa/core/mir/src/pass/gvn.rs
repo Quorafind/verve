@@ -307,6 +307,7 @@ fn canonicalize_op(op: &Op, replacements: &HashMap<ValueId, ValueId>) -> Op {
         | Op::BoxInt32(_)
         | Op::BoxFloat64(_)
         | Op::Int32ToFloat64(_)
+        | Op::Uint32ToFloat64(_)
         | Op::TruncateToInt32(_)
         | Op::SubI32(_, _, _)
         | Op::DivI32(_, _, _)

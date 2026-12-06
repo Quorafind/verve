@@ -2266,3 +2266,203 @@ fn o8_loop_sra_nested_sra_identity_deopt_and_moving_gc() {
         .expect("stress o8 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn o9_deopt_contagion_ushr_array_length_osr_wb_and_stack_const() {
+    let script = r#"
+        'use strict';
+
+        // 1. Ushr (`>>> 0`) with bit-31 set (SplayRng pattern) stays in T2 without deopt bailout.
+        class Rng {
+            constructor(seed) { this.state = seed >>> 0; }
+            nextInt() {
+                let x = this.state | 0;
+                x ^= x << 13;
+                x ^= x >>> 17;
+                x ^= x << 5;
+                this.state = x >>> 0;
+                return this.state;
+            }
+        }
+        function __o9_runRng(n) {
+            const r = new Rng(49734321);
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc += (r.nextInt() & 0xff);
+            }
+            return acc + ":" + r.state;
+        }
+        let rngRes = "";
+        for (let k = 0; k < 40; k++) rngRes = __o9_runRng(80);
+        globalThis.__o9_rngNext = Rng.prototype.nextInt;
+
+        // 2. Dense `array.length = write` truncation + RC drop + growth + readonly/RangeError + non-array.
+        function __o9_removeItem(list, target) {
+            let write = 0;
+            for (let i = 0; i < list.length; i++) {
+                if (list[i] !== target) list[write++] = list[i];
+            }
+            list.length = write;
+            return list.length;
+        }
+        let remSum = 0;
+        const dropTok = { id: -1 };
+        const keepA = { id: 1 }, keepB = { id: 2 }, keepC = { id: 3 };
+        for (let k = 0; k < 50; k++) {
+            const arr = [keepA, dropTok, keepB, dropTok, keepC];
+            remSum += __o9_removeItem(arr, dropTok) + arr.length;
+        }
+        // Also truncate string-bearing dense arrays to verify RC slot cleanup under Moving-GC.
+        function __o9_truncStrings(arr, n) {
+            arr.length = n;
+            return arr.length;
+        }
+        for (let k = 0; k < 40; k++) {
+            const sarr = ["a" + k, "b" + k, "c" + k, "d" + k];
+            remSum += __o9_truncStrings(sarr, 2);
+        }
+        function __o9_setLen(obj, n) {
+            obj.length = n;
+            return obj.length;
+        }
+        const growArr = [1, 2, 3];
+        for (let k = 0; k < 40; k++) {
+            __o9_setLen(growArr, 2);
+            __o9_setLen(growArr, 5);
+        }
+        let rangeErr = 0, roErr = 0;
+        try { __o9_setLen(growArr, -1); } catch (e) { if (e instanceof RangeError) rangeErr = 1; }
+        const roArr = [1, 2, 3];
+        Object.defineProperty(roArr, "length", { writable: false });
+        try { __o9_setLen(roArr, 1); } catch (e) { if (e instanceof TypeError) roErr = 1; }
+        const plainObj = { length: 10 };
+        const plainLen = __o9_setLen(plainObj, 42);
+
+        // 3. OSR loop BEFORE a `for..of` handler must compile to OSR; loop inside `try` must catch.
+        function __o9_osrBeforeForOf(n) {
+            const m = new Map();
+            let pre = 0;
+            for (let i = 0; i < n; i++) {
+                pre += (i & 7);
+                if (i < 20) m.set(i, i * 2);
+            }
+            let post = 0;
+            for (const [k, v] of m) post += k + v;
+            return pre + post;
+        }
+        const osrForOfRes = __o9_osrBeforeForOf(4000) + __o9_osrBeforeForOf(4000);
+
+        function __o9_tryLoop(n) {
+            let caught = 0;
+            try {
+                for (let i = 0; i < n; i++) {
+                    if (i === n - 1) throw new Error("inside-try");
+                }
+            } catch (e) {
+                caught = e.message.length;
+            }
+            return caught;
+        }
+        const tryRes = __o9_tryLoop(3000);
+
+        // 4. CJS-style IIFE FunctionEnvironment `StackConst` folding + mutation invalidation + closure isolation.
+        function makeCounterModule(base) {
+            const STEP = base;
+            let bias = 10;
+            class Node {
+                constructor(v, next) { this.v = v; this.next = next; }
+            }
+            function compute(n, mutateAt) {
+                let head = null;
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    if (i === mutateAt) bias = 100;
+                    head = new Node(STEP + bias + i, head);
+                    acc += head.v;
+                }
+                // Mutate surviving old-gen links to stress inline dual-bitmap write barrier.
+                let cur = head;
+                while (cur !== null && cur.next !== null) {
+                    const tmp = cur.next;
+                    cur.next = tmp.next;
+                    tmp.next = cur;
+                    cur = cur.next;
+                }
+                return acc;
+            }
+            return compute;
+        }
+        const modA = makeCounterModule(5);
+        const modB = makeCounterModule(50);
+        let cjsSum = 0;
+        for (let k = 0; k < 40; k++) {
+            cjsSum += modA(20, -1) + modB(20, -1);
+        }
+        const cjsMut = modA(20, 10) + modA(5, -1) + modB(5, -1);
+
+        [rngRes, remSum, rangeErr, roErr, plainLen, osrForOfRes, tryRes, cjsSum, cjsMut].join("|");
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o9 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o9 eval");
+    assert_eq!(got_def, expected);
+
+    for (name, want_osr) in [
+        ("__o9_rngNext", false),
+        ("__o9_removeItem", false),
+        ("__o9_osrBeforeForOf", true),
+    ] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let flags = crate::vm::feedback::FeedbackVector::flags(fb);
+        assert_eq!(
+            flags & boa_jit_abi::feedback_flags::NO_SPECULATION,
+            0,
+            "{name} must not bail out to NO_SPECULATION (flags={flags:#x})"
+        );
+        if want_osr {
+            assert!(
+                crate::vm::feedback::FeedbackVector::osr_code(fb).is_some(),
+                "{name} must compile pre-for-of loop to OSR T2"
+            );
+        } else {
+            assert!(
+                crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+                "{name} must keep live T2 OptCode (flags={flags:#x})"
+            );
+        }
+    }
+
+    // T2Eager + strict Moving-GC verification (validates inline dual-bitmap write barrier).
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o9 eval");
+    assert_eq!(got_eager, expected);
+
+    // DeoptStress::First mode.
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o9 eval");
+    assert_eq!(got_stress, expected);
+}

@@ -43,7 +43,8 @@ use super::deopt::{handle_t2_deopt, resume_deopted_direct_t2};
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{
     rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_deoptimize, rt_t2_get_global_decl,
-    rt_t2_regexp_exec_bool, rt_t2_set_keyed_generic, rt_t2_store_inobject_rc, rt_t2_write_barrier,
+    rt_t2_regexp_exec_bool, rt_t2_set_array_length, rt_t2_set_keyed_generic,
+    rt_t2_store_inobject_rc, rt_t2_write_barrier,
 };
 use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
@@ -54,7 +55,7 @@ pub(super) const MAX_DEOPT_SLOTS: usize = 256;
 /// yielding to the flat VM loop, preventing OS stack overflow on 1 `MiB` Windows threads.
 const MAX_T2_NATIVE_DEPTH: usize = 32;
 /// Maximum external RC leaves pinned per active T2 frame before soft-deoptimizing to drain them.
-const MAX_RC_PIN_POOL: usize = 1024;
+const MAX_RC_PIN_POOL: usize = 16384;
 
 /// Uniform C ABI entry signature emitted by `boa_mir::lower`.
 pub(super) type T2EntryFn = unsafe extern "C" fn(*mut JitContext, *const u64, *mut u64) -> u32;
@@ -99,6 +100,7 @@ pub(crate) struct T2Trampolines {
     pub(crate) array_push: *const u8,
     pub(crate) set_keyed: *const u8,
     pub(crate) regexp_exec_bool: *const u8,
+    pub(crate) set_array_length: *const u8,
 }
 
 impl T2Trampolines {
@@ -113,6 +115,7 @@ impl T2Trampolines {
             array_push: ptr::null(),
             set_keyed: ptr::null(),
             regexp_exec_bool: ptr::null(),
+            set_array_length: ptr::null(),
         }
     }
 }
@@ -158,6 +161,11 @@ impl T2SafepointTrampoline {
     /// Emits and maps the shared `ToBoolean` (`regexp_exec_bool`) safepoint trampoline.
     pub(crate) fn new_regexp_exec_bool(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
         Self::new_for_target(live, rt_t2_regexp_exec_bool as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `SetArrayLength` safepoint trampoline.
+    pub(crate) fn new_set_array_length(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_set_array_length as *const () as usize as u64)
     }
 
     pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
@@ -735,6 +743,7 @@ fn try_direct_t2_call(
     let mut child_exec = T2ExecCtx {
         jcx: JitContext {
             side_table_base: 1,
+            block_mask: boa_jit_abi::IMMIX_BLOCK_MASK,
             runtime_table: parent_exec.jcx.runtime_table,
             deopt_buf: parent_exec.jcx.deopt_buf,
             const_pool: const_pool_ptr,
@@ -845,6 +854,7 @@ pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeF
     table[RuntimeFn::GetKeyedGeneric.index()] = tramps.array_push;
     table[RuntimeFn::SetKeyedGeneric.index()] = tramps.set_keyed;
     table[RuntimeFn::ToBoolean.index()] = tramps.regexp_exec_bool;
+    table[RuntimeFn::SetArrayLength.index()] = tramps.set_array_length;
     table
 }
 
@@ -1043,6 +1053,7 @@ fn invoke_opt_code(
     let mut exec_ctx = T2ExecCtx {
         jcx: JitContext {
             side_table_base: 1,
+            block_mask: boa_jit_abi::IMMIX_BLOCK_MASK,
             runtime_table: table_ptr,
             deopt_buf: deopt_buf.as_mut_ptr() as usize,
             const_pool: launch.const_pool_ptr,

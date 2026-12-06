@@ -1,6 +1,10 @@
 //! Lowering of runtime, JS, and native calls, write-barrier slow paths, and post-call checks.
 
-use boa_jit_abi::{MAX_T2_SELF_RECURSION, RuntimeFn, Status, jit_context_offsets};
+use boa_jit_abi::{
+    FORWARDING_BIT, IMMIX_BLOCK_SIZE, IMMIX_LOGGED_BITMAP_OFFSET, IMMIX_MARK_BITMAP_OFFSET,
+    IMMIX_PREFIX_SLAB_BIT, IMMIX_SIDE_TABLE_PTR_OFFSET, MAX_T2_SELF_RECURSION, RuntimeFn, Status,
+    jit_context_offsets,
+};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I8, I32, I64};
 use cranelift_codegen::ir::{InstBuilder, SigRef, StackSlotData, StackSlotKind, Value};
@@ -9,6 +13,13 @@ use crate::index::{BuiltinId, FsId, ValueId};
 use crate::ir::{CallTarget, DeoptReason};
 
 use super::{LowerError, Lowerer, ValRes, jcx_offset};
+
+const WB_SPECIAL_MASK: i64 = 0x3;
+const BLOCK_OFF_MASK: i64 = 0x7FFF;
+const _: () = {
+    assert!((FORWARDING_BIT | IMMIX_PREFIX_SLAB_BIT) == 0x3);
+    assert!(IMMIX_BLOCK_SIZE - 1 == 0x7FFF);
+};
 
 impl Lowerer<'_, '_> {
     pub(super) fn lower_call_self(&mut self, args: &[ValueId], fs: FsId) -> ValRes {
@@ -189,8 +200,11 @@ impl Lowerer<'_, '_> {
 
     pub(super) fn emit_write_barrier(&mut self, owner: Value, value: Value) {
         let is_obj = self.is_object_tag(value);
-        let (chk_bb, wb_bb, inv_bb, call_bb, cont_bb) = (
-            self.cold_block(),
+        let (chk_bb, immix_bb, side_bb, bmp_bb, wb_bb, inv_bb, call_bb, cont_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
             self.cold_block(),
             self.cold_block(),
             self.cold_block(),
@@ -200,7 +214,48 @@ impl Lowerer<'_, '_> {
 
         self.b.switch_to_block(chk_bb);
         let side_table = self.load_jcx_ptr(jit_context_offsets::SIDE_TABLE_BASE);
-        self.br_nz(side_table, wb_bb, cont_bb);
+        self.br_nz(side_table, immix_bb, cont_bb);
+
+        // Fast inline Immix bitmap filter when `block_mask` is configured (all live engine runs);
+        // unit tests without real Immix blocks leave `block_mask == 0` and fall through to `wb_bb`.
+        self.b.switch_to_block(immix_bb);
+        let block_mask = self.load_jcx_ptr(jit_context_offsets::BLOCK_MASK);
+        self.br_nz(block_mask, side_bb, wb_bb);
+
+        self.b.switch_to_block(side_bb);
+        let owner_ptr = self.untag_pointer(owner);
+        let hdr = self.load_t(I64, owner_ptr, 0);
+        let special = self.b.ins().band_imm_s(hdr, WB_SPECIAL_MASK);
+        self.br_nz(special, wb_bb, bmp_bb);
+
+        self.b.switch_to_block(bmp_bb);
+        let block_base = self.b.ins().band(owner_ptr, block_mask);
+        let side_ptr = self.load_t(
+            self.ptr_ty,
+            block_base,
+            jcx_offset(IMMIX_SIDE_TABLE_PTR_OFFSET),
+        );
+        let test_bmp_bb = self.b.create_block();
+        self.br_nz(side_ptr, test_bmp_bb, cont_bb);
+
+        self.b.switch_to_block(test_bmp_bb);
+        let off = self.b.ins().band_imm_s(owner_ptr, BLOCK_OFF_MASK);
+        let word_idx = self.b.ins().ushr_imm_s(off, 9);
+        let word_byte = self.b.ins().ishl_imm_s(word_idx, 3);
+        let bit_idx = self.b.ins().ushr_imm_s(off, 3);
+        let bit_shift = self.b.ins().band_imm_s(bit_idx, 63);
+        let word_base = self.b.ins().iadd(side_ptr, word_byte);
+        let mark_word = self.load_t(I64, word_base, jcx_offset(IMMIX_MARK_BITMAP_OFFSET));
+        let shifted_mark = self.b.ins().ushr(mark_word, bit_shift);
+        let is_old = self.b.ins().band_imm_s(shifted_mark, 1);
+        let chk_logged_bb = self.b.create_block();
+        self.br_nz(is_old, chk_logged_bb, cont_bb);
+
+        self.b.switch_to_block(chk_logged_bb);
+        let log_word = self.load_t(I64, word_base, jcx_offset(IMMIX_LOGGED_BITMAP_OFFSET));
+        let shifted_log = self.b.ins().ushr(log_word, bit_shift);
+        let is_logged = self.b.ins().band_imm_s(shifted_log, 1);
+        self.br_nz(is_logged, cont_bb, wb_bb);
 
         self.b.switch_to_block(wb_bb);
         let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);

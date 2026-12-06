@@ -76,6 +76,37 @@ impl GraphCtx {
                 self.set_reg(dst, val, TypeSet::ANY_JS);
                 Ok(())
             }
+            BindingMeta::StackConst {
+                env_idx,
+                expected_ctx,
+                val,
+                validity,
+            } => {
+                if self.inline_frame.is_none() {
+                    if let Some(prev) = self.env_stack_idx
+                        && prev != env_idx
+                    {
+                        return Err(BuildFailure::Unsupported);
+                    }
+                    self.env_stack_idx = Some(env_idx);
+                }
+                let ctx_ref = self.consts.intern(expected_ctx);
+                self.b
+                    .emit_void(Op::GuardFunction(self.env_param, ctx_ref), Some(fs));
+                let v_ref = self.consts.intern(validity);
+                self.b.emit_void(Op::GuardValidity(v_ref), Some(fs));
+                let (v, ty) = match val {
+                    GlobalConstVal::Raw(raw) => {
+                        (self.c_val(ConstVal::Raw(raw)), raw_const_type_set(raw))
+                    }
+                    GlobalConstVal::Object(cell) => {
+                        let href = self.consts.intern(cell);
+                        (self.c_val(ConstVal::Heap(href)), TypeSet::OBJECT)
+                    }
+                };
+                self.set_reg(dst, v, ty);
+                Ok(())
+            }
             BindingMeta::StackDeclarative { env_idx, slot_idx } => {
                 if self.inline_frame.is_none() {
                     if let Some(prev) = self.env_stack_idx
@@ -205,20 +236,63 @@ impl GraphCtx {
                 self.set_reg(dst, val, TypeSet::ANY_JS);
                 return Ok(false);
             }
-            if let Some(rslot) = self
+            if let Some(candidates) = self
                 .snap
-                .regexp_proto_dict_slots
+                .proto_dict_slots
                 .get(usize::from(ic_index))
-                .copied()
-                .flatten()
+                .filter(|v| !v.is_empty())
+                .cloned()
             {
                 let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-                let rx_sref = self.consts.intern(self.snap.regexp_shape);
-                self.b.emit_void(Op::GuardShape(obj, rx_sref), Some(fs));
-                let proto_ref = self.consts.intern(self.snap.regexp_proto);
-                let proto_val = self.c_val(ConstVal::Heap(proto_ref));
-                let val = self.emit_dict_slot_load(proto_val, rslot, fs);
-                self.set_reg(dst, val, TypeSet::ANY_JS);
+                if candidates.len() == 1 {
+                    let (shape, proto, dslot) = candidates[0];
+                    let sref = self.consts.intern(shape);
+                    self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
+                    let proto_ref = self.consts.intern(proto);
+                    let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+                    let val = self.emit_dict_slot_load(proto_val, dslot, fs);
+                    self.set_reg(dst, val, TypeSet::ANY_JS);
+                    return Ok(false);
+                }
+                let merge_bb = self.b.create_block();
+                let out_val = self
+                    .b
+                    .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+                for (idx, (shape, proto, dslot)) in candidates.iter().copied().enumerate() {
+                    let is_last = idx + 1 == candidates.len();
+                    let sref = self.consts.intern(shape);
+                    if is_last {
+                        self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
+                        let proto_ref = self.consts.intern(proto);
+                        let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+                        let val = self.emit_dict_slot_load(proto_val, dslot, fs);
+                        self.b.terminate(Terminator::Jump {
+                            target: merge_bb,
+                            args: vec![val],
+                        });
+                    } else {
+                        let cond = self.b.emit_val(Op::TestShape(obj, sref), None);
+                        let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
+                        self.b.terminate(Terminator::Branch {
+                            cond,
+                            then_target: hit_bb,
+                            then_args: Vec::new(),
+                            else_target: miss_bb,
+                            else_args: Vec::new(),
+                        });
+                        self.b.switch_to_block(hit_bb);
+                        let proto_ref = self.consts.intern(proto);
+                        let proto_val = self.c_val(ConstVal::Heap(proto_ref));
+                        let val = self.emit_dict_slot_load(proto_val, dslot, fs);
+                        self.b.terminate(Terminator::Jump {
+                            target: merge_bb,
+                            args: vec![val],
+                        });
+                        self.b.switch_to_block(miss_bb);
+                    }
+                }
+                self.b.switch_to_block(merge_bb);
+                self.set_reg(dst, out_val, TypeSet::ANY_JS);
                 return Ok(false);
             }
             if !self.snap.array_shapes.is_empty()
@@ -448,6 +522,7 @@ impl GraphCtx {
         &mut self,
         value: RegisterOperand,
         object: RegisterOperand,
+        ic_index: IndexOperand,
         slot: IndexOperand,
         pc: u32,
         next_pc: u32,
@@ -473,6 +548,14 @@ impl GraphCtx {
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
         let wb = self.may_be_object(value);
         match self.ic_plan(slot) {
+            IcPlan::Mono(MonoIc::Uninitialized) if self.snap.is_length_ic(ic_index) => {
+                let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
+                let _ = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::SetArrayLength, vec![obj, val]),
+                    Some(post_fs),
+                );
+                Ok(false)
+            }
             IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
             IcPlan::Mono(MonoIc::OwnFixedStore { shape, slot_index }) => {
                 let sref = self.consts.intern(shape);

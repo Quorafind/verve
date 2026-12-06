@@ -79,6 +79,7 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::GuardValidity(_)
         | Op::GuardProtector(_)
         | Op::Int32ToFloat64(_)
+        | Op::Uint32ToFloat64(_)
         | Op::AddI32(_, _, _)
         | Op::SubI32(_, _, _)
         | Op::MulI32(_, _, _)
