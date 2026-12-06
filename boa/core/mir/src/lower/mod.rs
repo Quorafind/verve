@@ -13,6 +13,7 @@ mod ops;
 #[cfg(test)]
 mod tests;
 
+pub use fast_self::is_fast_self_eligible;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::error::Error;
