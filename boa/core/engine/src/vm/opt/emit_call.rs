@@ -4,14 +4,18 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 use boa_heap::{CellPtr, RawValue};
-use boa_jit_abi::{ELEMENTS_CAPACITY_OFFSET, OBJECT_ELEMENTS_OFFSET, RuntimeFn, call_state};
+use boa_jit_abi::{
+    ARRAY_FLAGS_OFFSET, ELEMENTS_CAPACITY_OFFSET, OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET,
+    ObjectFlags, RuntimeFn, call_state,
+};
 use boa_mir::{
-    CallTarget, ConstVal, FieldKind, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId, Repr,
-    Terminator, TypeSet,
+    BitOp, CallTarget, ConstVal, FieldKind, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId, Repr,
+    Terminator, TypeSet, ValueId,
 };
 use rustc_hash::FxHashMap;
 
 use crate::heap::TracedValue;
+use crate::object::elements::elements_shape_word;
 use crate::object::protectors::ProtectorKind;
 use crate::vm::opcode::{IndexOperand, Instruction, RegisterOperand};
 
@@ -360,24 +364,316 @@ impl GraphCtx {
         Ok(false)
     }
 
+    /// Picks the target dense array shape for transitioning an empty array on its first element.
+    fn target_packed_array_shape(&self, val_ty: TypeSet) -> Option<CellPtr> {
+        if val_ty == TypeSet::INT32 {
+            self.snap.packed_array_shapes[0]
+        } else if val_ty == TypeSet::DOUBLE {
+            self.snap.packed_array_shapes[1]
+        } else {
+            self.snap.packed_array_shapes[2]
+        }
+    }
+
+    /// Emits an inline TLAB `ElementsCell` allocation (`cap = 4`) + first element store for an
+    /// empty array (`len == 0 && elements == NULL`). When `target_shape` is `Some`, checks
+    /// `TestShape(arr, expected_shape)` and updates `arr`'s header shape to `target_shape`; when
+    /// `None`, checks `TestShape(arr, expected_shape)` without mutating the header shape.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_empty_array_tlab_push(
+        &mut self,
+        arr: ValueId,
+        val: ValueId,
+        val_wb: bool,
+        expected_shape: CellPtr,
+        target_shape: Option<CellPtr>,
+        fs: boa_mir::FsId,
+        slow_bb: boa_mir::BlockId,
+        done_bb: boa_mir::BlockId,
+        done_arg: Option<ValueId>,
+    ) {
+        let exp_ref = self.consts.intern(expected_shape);
+        let is_shape = self.b.emit_val(Op::TestShape(arr, exp_ref), None);
+        let chk_len = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_shape,
+            then_target: chk_len,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_len);
+        let len = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+        let zero = self.c_i32(0);
+        let is_zero = self.b.emit_val(Op::CmpI32(IntCmp::Eq, len, zero), None);
+        let chk_elems = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_zero,
+            then_target: chk_elems,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_elems);
+        let cur_elems = self.b.emit_val(
+            Op::LoadField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                Repr::Tagged,
+            ),
+            None,
+        );
+        let null_v = self.c_val(ConstVal::Null);
+        let is_null = self
+            .b
+            .emit_val(Op::CmpTaggedIdentity(cur_elems, null_v), None);
+        let chk_flags = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_null,
+            then_target: chk_flags,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_flags);
+        let oflags = self.b.emit_val(
+            Op::LoadField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_FLAGS_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let forbidden = self.c_i32(
+            (ObjectFlags::NOT_EXTENSIBLE.bits()
+                | ObjectFlags::IS_PROTOTYPE.bits()
+                | ObjectFlags::WATCHED.bits()) as i32,
+        );
+        let bad_o = self
+            .b
+            .emit_val(Op::BitOpI32(BitOp::And, oflags, forbidden), None);
+        let oflags_ok = self.b.emit_val(Op::CmpI32(IntCmp::Eq, bad_o, zero), None);
+        let chk_writable = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: oflags_ok,
+            then_target: chk_writable,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_writable);
+        let aflags = self.b.emit_val(
+            Op::LoadField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(ARRAY_FLAGS_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let one = self.c_i32(1);
+        let writable = self.b.emit_val(Op::BitOpI32(BitOp::And, aflags, one), None);
+        let aflags_ok = self
+            .b
+            .emit_val(Op::CmpI32(IntCmp::Ne, writable, zero), None);
+        let chk_rc = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: aflags_ok,
+            then_target: chk_rc,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_rc);
+        let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
+        let alloc_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: not_rc,
+            then_target: alloc_bb,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(alloc_bb);
+        let sw = self.c_val(ConstVal::Word(elements_shape_word()));
+        let new_elems = self.b.emit_val(Op::AllocElements(sw, 4), Some(fs));
+        // Store `val` into fresh `new_elems[0]` BEFORE attaching `new_elems` / updating `arr`'s
+        // shape & length so `arr` stays intact if the slow-path allocation triggers GC.
+        self.b
+            .emit_void(Op::StoreElement(new_elems, zero, val, val_wb), None);
+        if let Some(new_shape) = target_shape {
+            let tref = self.consts.intern(new_shape);
+            self.b.emit_void(Op::StoreHeaderShape(arr, tref), None);
+        }
+        self.b.emit_void(
+            Op::StoreField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                new_elems,
+                true,
+            ),
+            None,
+        );
+        let _ = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, one)), None);
+        self.b.terminate(Terminator::Jump {
+            target: done_bb,
+            args: done_arg.into_iter().collect(),
+        });
+    }
+
     pub(super) fn emit_push_value_to_array(
         &mut self,
         value: RegisterOperand,
         array: RegisterOperand,
+        pc: u32,
         next_pc: u32,
     ) -> Result<(), BuildFailure> {
         if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
             return Err(BuildFailure::Unsupported);
         }
         self.is_pure_read_only = false;
+        let pre_fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
         let arr = self.reg_val(array);
         let val = self.reg_val(value);
+        let val_ty = self.state_ty[usize::from(value)];
+        let val_wb = val_ty.contains(TypeSet::OBJECT);
+        let proto_ref = self.consts.intern(self.snap.array_proto);
+
+        let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
+
+        // Fast path A: already-dense array with backing store & spare capacity (`[a, b, c]`).
+        let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
+        let chk_elems = self.b.create_block();
+        let try_empty = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_arr,
+            then_target: chk_elems,
+            then_args: Vec::new(),
+            else_target: try_empty,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_elems);
+        let elems = self.b.emit_val(
+            Op::LoadField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                Repr::Tagged,
+            ),
+            None,
+        );
+        let null_v = self.c_val(ConstVal::Null);
+        let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
+        let chk_store = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_null,
+            then_target: slow_bb,
+            then_args: Vec::new(),
+            else_target: chk_store,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_store);
+        let store_ok = self.b.emit_val(Op::TestDenseStore(arr, elems, val), None);
+        let chk_cap = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: store_ok,
+            then_target: chk_cap,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_cap);
+        let len = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+        let cap = self.b.emit_val(
+            Op::LoadField(
+                elems,
+                FieldKind::Fixed,
+                u32_off(ELEMENTS_CAPACITY_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let in_cap = self.b.emit_val(Op::CmpI32(IntCmp::Ult, len, cap), None);
+        let fast_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: in_cap,
+            then_target: fast_bb,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(fast_bb);
+        self.b
+            .emit_void(Op::StoreElement(elems, len, val, val_wb), None);
+        let one = self.c_i32(1);
+        let new_len = self
+            .b
+            .emit_val(Op::AddI32(len, one, OnOverflow::Wrap), None);
+        let _ = self.b.emit_val(
+            Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, new_len)),
+            None,
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: Vec::new(),
+        });
+
+        // Fast path B: fresh empty array (`[]` -> `[v]`) allocated inline in TLAB.
+        self.b.switch_to_block(try_empty);
+        if let (Some(empty_shape), Some(target_shape)) = (
+            self.snap.empty_array_shape,
+            self.target_packed_array_shape(val_ty),
+        ) {
+            self.emit_empty_array_tlab_push(
+                arr,
+                val,
+                val_wb,
+                empty_shape,
+                Some(target_shape),
+                pre_fs,
+                slow_bb,
+                merge_bb,
+                None,
+            );
+        } else {
+            self.b.terminate(Terminator::Jump {
+                target: slow_bb,
+                args: Vec::new(),
+            });
+        }
+
+        self.b.switch_to_block(slow_bb);
         let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
         let _ = self.b.emit_val(
             Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![arr, val, mode]),
             Some(post_fs),
         );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: Vec::new(),
+        });
+
+        self.b.switch_to_block(merge_bb);
         Ok(())
     }
 
@@ -405,7 +701,8 @@ impl GraphCtx {
             .ok_or(BuildFailure::Unsupported)?;
         let arr = self.reg_val(this_reg);
         let val = self.state[arg_idx];
-        let val_wb = self.state_ty[arg_idx].contains(TypeSet::OBJECT);
+        let val_ty = self.state_ty[arg_idx];
+        let val_wb = val_ty.contains(TypeSet::OBJECT);
         let proto_ref = self.consts.intern(self.snap.array_proto);
 
         let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
@@ -415,11 +712,12 @@ impl GraphCtx {
 
         let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
         let chk_elems = self.b.create_block();
+        let try_empty = self.b.create_block();
         self.b.terminate(Terminator::Branch {
             cond: is_arr,
             then_target: chk_elems,
             then_args: Vec::new(),
-            else_target: slow_bb,
+            else_target: try_empty,
             else_args: Vec::new(),
         });
 
@@ -436,13 +734,61 @@ impl GraphCtx {
         let null_v = self.c_val(ConstVal::Null);
         let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
         let chk_store = self.b.create_block();
+        let try_reused_empty = self.b.create_block();
         self.b.terminate(Terminator::Branch {
             cond: is_null,
-            then_target: slow_bb,
+            then_target: try_reused_empty,
             then_args: Vec::new(),
             else_target: chk_store,
             else_args: Vec::new(),
         });
+
+        // Fast path for arrays truncated to `length = 0` (`elements == NULL`, already `PackedAny`).
+        self.b.switch_to_block(try_reused_empty);
+        if let Some(packed_any) = self.snap.packed_array_shapes[2] {
+            let boxed_one = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
+            self.emit_empty_array_tlab_push(
+                arr,
+                val,
+                val_wb,
+                packed_any,
+                None,
+                fs,
+                slow_bb,
+                merge_bb,
+                Some(boxed_one),
+            );
+        } else {
+            self.b.terminate(Terminator::Jump {
+                target: slow_bb,
+                args: Vec::new(),
+            });
+        }
+
+        // Fast path for fresh empty arrays (`ElementsKind::Empty`, `[]` -> `arr.push(v)`).
+        self.b.switch_to_block(try_empty);
+        if let (Some(empty_shape), Some(target_shape)) = (
+            self.snap.empty_array_shape,
+            self.target_packed_array_shape(val_ty),
+        ) {
+            let boxed_one = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
+            self.emit_empty_array_tlab_push(
+                arr,
+                val,
+                val_wb,
+                empty_shape,
+                Some(target_shape),
+                fs,
+                slow_bb,
+                merge_bb,
+                Some(boxed_one),
+            );
+        } else {
+            self.b.terminate(Terminator::Jump {
+                target: slow_bb,
+                args: Vec::new(),
+            });
+        }
 
         self.b.switch_to_block(chk_store);
         let store_ok = self.b.emit_val(Op::TestDenseStore(arr, elems, val), None);

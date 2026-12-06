@@ -515,7 +515,7 @@ fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
         for &iid in &func.blocks[bid].insts {
             let can_gc = func.insts[iid].op.effects().can_gc;
             match func.insts[iid].op {
-                Op::Allocate(_, _) => {
+                Op::Allocate(_, _) | Op::AllocElements(_, _) => {
                     young.clear();
                     young.extend(func.insts[iid].result);
                 }

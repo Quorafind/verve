@@ -49,6 +49,9 @@ use super::helpers::{
     rt_t2_set_keyed_generic, rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain,
     rt_t2_string_append_owned, rt_t2_write_barrier,
 };
+use super::native_call::{
+    NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline,
+};
 use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 
@@ -56,7 +59,7 @@ use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 pub(super) const MAX_DEOPT_SLOTS: usize = 384;
 /// Maximum nested T2 frames on the native stack (via `CallGeneric` / `host_call_depth`) before
 /// yielding to the flat VM loop, preventing OS stack overflow on 1 `MiB` Windows threads.
-const MAX_T2_NATIVE_DEPTH: usize = 32;
+const MAX_T2_NATIVE_DEPTH: usize = 48;
 /// Maximum external RC leaves pinned per active T2 frame before soft-deoptimizing to drain them.
 const MAX_RC_PIN_POOL: usize = 16384;
 
@@ -77,7 +80,7 @@ pub(crate) struct ActiveT2Safepoint {
 
 /// Execution context passed via `jcx: *mut JitContext` (`offset 0`) into compiled T2 machine code.
 #[repr(C)]
-pub(super) struct T2ExecCtx {
+pub(crate) struct T2ExecCtx {
     pub(super) jcx: JitContext,
     pub(super) context: *mut Context,
     pub(super) opt_cell: usize,
@@ -88,6 +91,20 @@ pub(super) struct T2ExecCtx {
     pub(super) rc_pin_spill: bool,
     pub(super) rc_pin_base: usize,
     pub(super) active_generic_iters: u32,
+    /// Head of the stack-allocated `NativeT2Link` chain for active native T2-to-T2 calls.
+    pub(super) native_sp_head: *const NativeT2Link,
+    /// Deepest `NativeT2Link` already mirrored into `Vm::shadow_stack` by a cold call transition.
+    pub(super) shadow_synced_head: *const NativeT2Link,
+    /// Active realm global object `RawValue` (traced and updated in place by Moving GC).
+    pub(super) cur_global_bits: core::cell::Cell<RawValue>,
+    /// Stable off-heap pointer to the active realm's `Protectors` intact bitmask (`u16`).
+    pub(super) protectors_mask_ptr: *const u16,
+    /// Stable off-heap pointer to the active realm's global environment poisoned byte (`u8`).
+    pub(super) global_env_poisoned_ptr: *const u8,
+    /// Current nested depth of native T2-to-T2 trampoline frames sharing this `T2ExecCtx`.
+    pub(super) fast_call_depth: u32,
+    /// Upper bound on `fast_call_depth` (`0` when stress/interrupt/limit checks force fallback).
+    pub(super) fast_call_limit: u32,
 }
 
 const T2_SF_PC_OFFSET: i32 = offset_of!(T2ExecCtx, safepoint_ret_pc) as i32;
@@ -148,9 +165,11 @@ pub(crate) struct T2SafepointTrampoline {
 }
 
 impl T2SafepointTrampoline {
-    /// Emits and maps the shared `CallGeneric` safepoint trampoline.
+    /// Emits and maps the shared native T2-to-T2 `CallGeneric` dispatch + safepoint trampoline.
     pub(crate) fn new_call_generic(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
-        Self::new_for_target(live, rt_t2_call_generic as *const () as usize as u64)
+        let region =
+            emit_native_t2_call_trampoline(live, rt_t2_call_generic as *const () as usize as u64)?;
+        Ok(Self { region })
     }
 
     /// Emits and maps the shared `AllocSlow` safepoint trampoline.
@@ -255,10 +274,45 @@ impl T2SafepointTrampoline {
     }
 }
 
+/// Traces and pins an active `OptCode`'s constant pool entries during Moving GC.
+pub(super) fn trace_opt_const_pool(opt_cell: CellPtr, visitor: &mut Visitor) {
+    // SAFETY: `opt_cell` is a live `ManagedCell<OptCode>` pinned for this collection.
+    let opt = unsafe { OptCode::from_cell(opt_cell) };
+    for slot in &opt.const_pool {
+        visitor.visit_raw_value(slot.get());
+    }
+}
+
+/// Traces and pins an active `OptCode`, its constant pool, and any Cranelift `user_stack_maps`
+/// tagged slots live at `(ret_pc, caller_sp)`.
+pub(super) fn trace_opt_safepoint(
+    opt_cell: CellPtr,
+    ret_pc: usize,
+    caller_sp: usize,
+    visitor: &mut Visitor,
+) {
+    visitor.visit_cell(opt_cell);
+    // SAFETY: `opt_cell` is a live `ManagedCell<OptCode>` pinned above for this collection.
+    let opt = unsafe { OptCode::from_cell(opt_cell) };
+    for slot in &opt.const_pool {
+        visitor.visit_raw_value(slot.get());
+    }
+    if let Some(rel) = ret_pc.checked_sub(opt.entry_ptr() as usize)
+        && let Ok(rel_u32) = u32::try_from(rel)
+        && let Ok(idx) = opt.safepoints.binary_search_by_key(&rel_u32, |(pc, _)| *pc)
+    {
+        for &slot_off in &opt.safepoints[idx].1 {
+            // SAFETY: Cranelift `user_stack_maps` guarantees `caller_sp + slot_off` is an
+            // 8-byte aligned `Repr::Tagged` stack slot in the suspended T2 frame.
+            let bits = unsafe { *((caller_sp + slot_off as usize) as *const u64) };
+            visitor.visit_raw_value(RawValue::from_bits(bits));
+        }
+    }
+}
+
 /// Traces and pins all live heap objects across active T2 safepoint frames during Moving GC.
 pub(crate) fn trace_active_t2_safepoints(active: &[ActiveT2Safepoint], visitor: &mut Visitor) {
     for sp in active {
-        visitor.visit_cell(sp.opt_cell);
         visitor.visit_raw_value(RawValue::from_bits(sp.callee_bits));
         visitor.visit_raw_value(RawValue::from_bits(sp.this_bits));
         if sp.argc > 0 && !sp.args_ptr.is_null() {
@@ -268,22 +322,7 @@ pub(crate) fn trace_active_t2_safepoints(active: &[ActiveT2Safepoint], visitor: 
                 visitor.visit_raw_value(RawValue::from_bits(bits));
             }
         }
-        // SAFETY: `sp.opt_cell` is a live `ManagedCell<OptCode>` pinned above for this collection.
-        let opt = unsafe { OptCode::from_cell(sp.opt_cell) };
-        for slot in &opt.const_pool {
-            visitor.visit_raw_value(slot.get());
-        }
-        if let Some(rel) = sp.ret_pc.checked_sub(opt.entry_ptr() as usize)
-            && let Ok(rel_u32) = u32::try_from(rel)
-            && let Ok(idx) = opt.safepoints.binary_search_by_key(&rel_u32, |(pc, _)| *pc)
-        {
-            for &slot_off in &opt.safepoints[idx].1 {
-                // SAFETY: Cranelift `user_stack_maps` guarantees `caller_sp + slot_off` is an
-                // 8-byte aligned `Repr::Tagged` stack slot in the suspended T2 frame.
-                let bits = unsafe { *((sp.caller_sp + slot_off as usize) as *const u64) };
-                visitor.visit_raw_value(RawValue::from_bits(bits));
-            }
-        }
+        trace_opt_safepoint(sp.opt_cell, sp.ret_pc, sp.caller_sp, visitor);
     }
 }
 
@@ -373,7 +412,7 @@ impl Drop for T2BumpRefreshGuard {
     }
 }
 
-extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, _bytes: u64) -> u64 {
+extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_cap: u64) -> u64 {
     // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
     // SAFETY: `exec.context` points to the live active `Context`.
@@ -386,6 +425,29 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, _bytes: u6
     let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
         return UNDEFINED_BITS;
     };
+    // Sentinel `shape_bits == 0` allocates a dense `ElementsCell` of `bytes_or_cap` slots.
+    if shape_bits == 0 {
+        let _sp_guard = T2SafepointGuard::push(
+            context,
+            ActiveT2Safepoint {
+                opt_cell,
+                ret_pc: exec.safepoint_ret_pc,
+                caller_sp: exec.safepoint_caller_sp,
+                callee_bits: UNDEFINED_BITS,
+                this_bits: UNDEFINED_BITS,
+                args_ptr: ptr::null(),
+                argc: 0,
+            },
+        );
+        if context.heap.should_collect() {
+            let _ = context.collect_heap_auto();
+        }
+        let cap = u32::try_from(bytes_or_cap).unwrap_or(4);
+        return crate::object::elements::Elements::alloc_in(cap, &mut context.heap)
+            .cell_ptr()
+            .to_raw_value()
+            .map_or(UNDEFINED_BITS, RawValue::to_bits);
+    }
     let Some(shape_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(shape_bits))
     else {
         return UNDEFINED_BITS;
@@ -475,6 +537,7 @@ extern "C" fn rt_t2_call_generic(
             argc,
         },
     );
+    let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
 
     // Fast path 2: direct `RegExp.prototype.exec(string)` avoiding `JsObject::call` and string clone.
     if let Some(res_bits) =
@@ -567,6 +630,7 @@ extern "C" fn rt_t2_construct_generic(
             argc,
         },
     );
+    let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
 
     let args_slice: &[u64] = if argc == 0 || args_ptr.is_null() {
         &[]
@@ -700,6 +764,35 @@ impl Drop for DirectShadowGuard {
     }
 }
 
+fn compute_fast_call_limit(context: &Context, parent_fast_depth: usize) -> u32 {
+    let opts = context.vm.jit_options;
+    if opts.deopt_stress != DeoptStress::Off
+        || context.vm.requests.is_some()
+        || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+    {
+        return 0;
+    }
+    let used_native = context
+        .vm
+        .active_t2_safepoints
+        .len()
+        .max(context.vm.host_call_depth)
+        .saturating_add(parent_fast_depth);
+    let rem_native = MAX_T2_NATIVE_DEPTH.saturating_sub(used_native);
+    let total_depth = context
+        .vm
+        .frames
+        .len()
+        .saturating_add(context.vm.active_t2_safepoints.len())
+        .saturating_add(parent_fast_depth);
+    let avail = context
+        .runtime_limits()
+        .recursion_limit()
+        .saturating_sub(total_depth);
+    let rem_rec = avail.saturating_sub(usize::from(super::inline::MAX_TOTAL_INLINE_DEPTH) + 1);
+    u32::try_from(rem_native.min(rem_rec)).unwrap_or(u32::MAX)
+}
+
 fn try_direct_t2_call(
     parent_exec: &mut T2ExecCtx,
     context: &mut Context,
@@ -708,12 +801,22 @@ fn try_direct_t2_call(
     args_ptr: *const u64,
     args_slice: &[u64],
 ) -> Option<u64> {
+    let parent_native_depth = parent_exec.fast_call_depth as usize;
     let opts = context.vm.jit_options;
     if opts.deopt_stress != DeoptStress::Off
         || context.vm.requests.is_some()
         || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
-        || context.vm.active_t2_safepoints.len() >= MAX_T2_NATIVE_DEPTH
-        || context.vm.host_call_depth >= MAX_T2_NATIVE_DEPTH
+        || context
+            .vm
+            .active_t2_safepoints
+            .len()
+            .saturating_add(parent_native_depth)
+            >= MAX_T2_NATIVE_DEPTH
+        || context
+            .vm
+            .host_call_depth
+            .saturating_add(parent_native_depth)
+            >= MAX_T2_NATIVE_DEPTH
     {
         return None;
     }
@@ -729,7 +832,8 @@ fn try_direct_t2_call(
         .vm
         .frames
         .len()
-        .saturating_add(context.vm.active_t2_safepoints.len());
+        .saturating_add(context.vm.active_t2_safepoints.len())
+        .saturating_add(parent_native_depth);
     let avail = context
         .runtime_limits()
         .recursion_limit()
@@ -767,6 +871,11 @@ fn try_direct_t2_call(
         {
             return None;
         }
+        let dep_mask = opt.fast.dep_protector_mask;
+        if dep_mask != 0 && (context.protectors().intact_mask() & dep_mask) != dep_mask {
+            opt.invalidate();
+            return None;
+        }
         if !opt.dependencies.is_empty() && !dependencies_intact(context, &opt.dependencies) {
             opt.invalidate();
             return None;
@@ -785,9 +894,9 @@ fn try_direct_t2_call(
             opt.env_stack_idx,
             opt.uses_env_chain,
             opt.global_env_len,
-            opt.realm_global.get(),
-            opt.cached_env_fn.get(),
-            opt.cached_env_ctx.get(),
+            opt.fast.realm_global.get(),
+            opt.fast.cached_env_fn.get(),
+            opt.fast.cached_env_ctx.get(),
             ptr::from_ref(opt.source_info.as_ref()),
         )
     };
@@ -827,8 +936,8 @@ fn try_direct_t2_call(
             // SAFETY: `opt_cell` is live; both fields are traced by `OptCode::trace` with WB.
             unsafe {
                 let opt = OptCode::from_cell(opt_cell);
-                opt.cached_env_fn.set(fn_raw);
-                opt.cached_env_ctx.set(RawValue::from_bits(bits));
+                opt.fast.cached_env_fn.set(fn_raw);
+                opt.fast.cached_env_ctx.set(RawValue::from_bits(bits));
             }
             boa_heap::mark_dirty_cell(opt_cell);
         }
@@ -839,7 +948,7 @@ fn try_direct_t2_call(
     let args_base = args_uninit.as_mut_ptr().cast::<u64>();
     let needed_args = max_args.min(MAX_T2_ARGS as usize);
     let copy_len = args_slice.len().min(needed_args);
-    // SAFETY: `needed_args <= MAX_T2_ARGS < THIS_PARAM_IDX < ENV_PARAM_IDX < ARGS_BUF_LEN`, and
+    // SAFETY: `needed_args <= MAX_T2_ARGS < ENV_PARAM_IDX < THIS_PARAM_IDX < ARGS_BUF_LEN`, and
     // compiled T2 code only reads `0..max_args`, `THIS_PARAM_IDX`, and `ENV_PARAM_IDX`.
     unsafe {
         if copy_len > 0 {
@@ -874,6 +983,16 @@ fn try_direct_t2_call(
 
     let init_self_depth =
         MAX_T2_SELF_RECURSION.saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
+    let cur_global_raw = cur_global.to_raw_value().unwrap_or(RawValue::UNDEFINED);
+    let prot_mask_ptr = context.protectors().intact_mask_ptr();
+    let env_poison_ptr = context
+        .vm
+        .frame()
+        .realm
+        .environment()
+        .global_poisoned_flag_ptr()
+        .unwrap_or(ptr::null());
+    let child_fast_limit = compute_fast_call_limit(context, parent_native_depth + 1);
     // Reuse parent's deopt buffer: only written on cold `Status::Deopt` and consumed before return.
     let child_rc_base = context.vm.t2_rc_pin_pool.len();
     let mut child_exec = T2ExecCtx {
@@ -897,6 +1016,13 @@ fn try_direct_t2_call(
         rc_pin_spill: false,
         rc_pin_base: child_rc_base,
         active_generic_iters: 0,
+        native_sp_head: ptr::null(),
+        shadow_synced_head: ptr::null(),
+        cur_global_bits: core::cell::Cell::new(cur_global_raw),
+        protectors_mask_ptr: prot_mask_ptr,
+        global_env_poisoned_ptr: env_poison_ptr,
+        fast_call_depth: 0,
+        fast_call_limit: child_fast_limit,
     };
 
     // Relay live TLAB bump window directly from caller to callee to avoid double sync/refresh on
@@ -915,7 +1041,10 @@ fn try_direct_t2_call(
             refresh_jit_bump(&mut child_exec, &context.heap);
         }
     }
+    let _native_shadow =
+        NativeShadowSyncGuard::sync_from(parent_exec, context, parent_exec.native_sp_head);
     let shadow_guard = DirectShadowGuard::push(context, source_info_ptr);
+    let exec_guard = T2ActiveExecGuard::push(context, &raw const child_exec);
 
     let mut out_ret = UNDEFINED_BITS;
     // SAFETY: `entry_ptr` points to verified Cranelift machine code matching `T2EntryFn`;
@@ -924,6 +1053,7 @@ fn try_direct_t2_call(
         let func: T2EntryFn = core::mem::transmute(entry_ptr);
         func(&raw mut child_exec.jcx, args_base, &raw mut out_ret)
     };
+    drop(exec_guard);
     drop(shadow_guard);
 
     if status == Status::Ok as u32 {
@@ -1284,6 +1414,23 @@ fn invoke_opt_code(
     let table_ptr = context.vm.baseline.ensure_t2_runtime_table_ptr();
     let rc_base = context.vm.t2_rc_pin_pool.len();
     let base_iter_len = context.vm.frame().iterators.len();
+    let cur_global_raw = context
+        .vm
+        .frame()
+        .realm
+        .global_object()
+        .cell_ptr()
+        .to_raw_value()
+        .unwrap_or(RawValue::UNDEFINED);
+    let prot_mask_ptr = context.protectors().intact_mask_ptr();
+    let env_poison_ptr = context
+        .vm
+        .frame()
+        .realm
+        .environment()
+        .global_poisoned_flag_ptr()
+        .unwrap_or(ptr::null());
+    let fast_call_limit = compute_fast_call_limit(context, 0);
     let mut deopt_buf = core::mem::MaybeUninit::<[u64; MAX_DEOPT_SLOTS]>::uninit();
     let mut exec_ctx = T2ExecCtx {
         jcx: JitContext {
@@ -1306,11 +1453,19 @@ fn invoke_opt_code(
         rc_pin_spill: false,
         rc_pin_base: rc_base,
         active_generic_iters: 0,
+        native_sp_head: ptr::null(),
+        shadow_synced_head: ptr::null(),
+        cur_global_bits: core::cell::Cell::new(cur_global_raw),
+        protectors_mask_ptr: prot_mask_ptr,
+        global_env_poisoned_ptr: env_poison_ptr,
+        fast_call_depth: 0,
+        fast_call_limit,
     };
     if launch.has_alloc {
         refresh_jit_bump(&mut exec_ctx, &context.heap);
     }
 
+    let exec_guard = T2ActiveExecGuard::push(context, &raw const exec_ctx);
     let mut out_ret = RawValue::UNDEFINED.to_bits();
     // SAFETY: `launch.entry_ptr` points to verified Cranelift machine code matching `T2EntryFn`;
     // `exec_ctx`, `args_ptr`, and `out_ret` remain live for the duration of the call.
@@ -1318,7 +1473,8 @@ fn invoke_opt_code(
         let func: T2EntryFn = core::mem::transmute(launch.entry_ptr);
         func(&raw mut exec_ctx.jcx, args_ptr, &raw mut out_ret)
     };
-    if launch.has_alloc {
+    drop(exec_guard);
+    if launch.has_alloc || exec_ctx.bump_start != 0 {
         sync_jit_bump(&mut exec_ctx, &mut context.heap);
     }
 

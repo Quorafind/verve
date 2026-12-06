@@ -139,6 +139,14 @@ static ELEMENTS_CELL_SHAPE: CellShape = CellShape {
     kind: &ELEMENTS_CELL_KIND,
 };
 
+/// Returns the constant header word (`&ELEMENTS_CELL_SHAPE as u64`) for inline T2 `ElementsCell`
+/// TLAB allocation.
+#[inline]
+#[must_use]
+pub(crate) fn elements_shape_word() -> u64 {
+    (&raw const ELEMENTS_CELL_SHAPE as usize) as u64
+}
+
 /// Handle to a variable-length in-heap `ElementsCell`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
