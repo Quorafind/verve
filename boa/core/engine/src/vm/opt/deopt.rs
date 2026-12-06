@@ -8,7 +8,9 @@ use boa_mir::{AllocId, ConstVal, DeoptReason, FsValue, Repr, VirtualObject};
 use rustc_hash::FxHashMap;
 
 use crate::Context;
-use crate::builtins::function::{OrdinaryFunction, callee_parts, enter_ordinary_function};
+use crate::builtins::function::{
+    OrdinaryFunction, callee_parts, enter_inlined_construct_frame, enter_ordinary_function,
+};
 use crate::builtins::iterable::StoredIteratorRecord;
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
@@ -169,6 +171,7 @@ struct MaterializedFrame {
     registers: Vec<JsValue>,
     pc: u32,
     after_call: Option<u32>,
+    is_construct: bool,
 }
 
 /// Applies an outer-to-inner chain of materialized frames: restores registers & `pc` on the
@@ -192,6 +195,10 @@ fn apply_materialized_chain(
                 .into());
         };
         let arg_count = inner.args.len();
+        let construct_this = inner
+            .is_construct
+            .then(|| inner.this_val.as_object())
+            .flatten();
         context.vm.stack.push(inner.this_val);
         context.vm.stack.push(callee_obj.clone());
         context
@@ -204,7 +211,11 @@ fn apply_materialized_chain(
                 .downcast_ref::<OrdinaryFunction>()
                 .ok_or_else(|| JsNativeError::typ().with_message("not a callable function"))?;
             let parts = callee_parts(&callee_obj, function, 1, arg_count, context)?;
-            enter_ordinary_function(context, &callee_obj, parts, arg_count)
+            if let Some(ref this_obj) = construct_this {
+                enter_inlined_construct_frame(context, &callee_obj, this_obj, parts, arg_count)
+            } else {
+                enter_ordinary_function(context, &callee_obj, parts, arg_count)
+            }
         })();
         if let Err(err) = setup_res {
             for _ in 0..(arg_count + 2) {
@@ -314,7 +325,7 @@ fn materialize_frame_chain_js(
     // Phase 2 (Moving-GC safe): walk `chain` inner-to-outer in exact lockstep with
     // `boa_mir::lower::deopt::collect_live_values`, sharing `cursor` and `mat_cache`.
     let mut cursor = 0usize;
-    let mut mat_cache: FxHashMap<AllocId, JsObject> = FxHashMap::default();
+    let mut mat_cache: FxHashMap<AllocId, JsValue> = FxHashMap::default();
     let mut frames_inner_to_outer = Vec::with_capacity(chain.len());
 
     for (depth_idx, fs) in chain.iter().enumerate() {
@@ -381,6 +392,10 @@ fn materialize_frame_chain_js(
         } else {
             None
         };
+        let is_construct = matches!(
+            fs.context,
+            FsValue::Const(ConstVal::Raw(r)) if r.to_bits() == RawValue::TRUE.to_bits()
+        );
         frames_inner_to_outer.push(MaterializedFrame {
             callee,
             this_val,
@@ -388,6 +403,7 @@ fn materialize_frame_chain_js(
             registers,
             pc: fs.bytecode_offset,
             after_call: fs.after_call.map(|r| u32::from(r.raw())),
+            is_construct,
         });
     }
 
@@ -401,7 +417,7 @@ fn resolve_fs_value(
     slots: &[JsValue],
     allocs: &[VirtualObject],
     opt_root: &TempRoot,
-    mat_cache: &mut FxHashMap<AllocId, JsObject>,
+    mat_cache: &mut FxHashMap<AllocId, JsValue>,
     context: &mut Context,
 ) -> JsValue {
     match fv {
@@ -421,7 +437,7 @@ fn resolve_fs_value(
         FsValue::Undefined | FsValue::OptimizedOut => JsValue::undefined(),
         FsValue::Materialize(aid) => {
             if let Some(existing) = mat_cache.get(&aid) {
-                return JsValue::from(existing.clone());
+                return existing.clone();
             }
             let Some(vobj) = allocs.get(aid.index()) else {
                 return JsValue::undefined();
@@ -437,9 +453,16 @@ fn resolve_fs_value(
                     field_fv, cursor, slots, allocs, opt_root, mat_cache, context,
                 ));
             }
-            if let Some(ex_obj) = existing_val.as_ref().and_then(JsValue::as_object) {
-                mat_cache.insert(aid, ex_obj.clone());
-                return JsValue::from(ex_obj.clone());
+            if let Some(ex_val) = existing_val.as_ref() {
+                if ex_val.is_null() {
+                    mat_cache.insert(aid, JsValue::null());
+                    return JsValue::null();
+                }
+                if let Some(ex_obj) = ex_val.as_object() {
+                    let out = JsValue::from(ex_obj.clone());
+                    mat_cache.insert(aid, out.clone());
+                    return out;
+                }
             }
             // Fetch the up-to-date (possibly GC-relocated) shape cell from `OptCode::const_pool`.
             // SAFETY: `opt_root` roots `OptCode` and its traced `const_pool`.
@@ -464,8 +487,9 @@ fn resolve_fs_value(
                     cell_set_inobject(obj.cell_ptr(), slot_idx, TracedValue::from_js_value(val));
                 }
             }
-            mat_cache.insert(aid, obj.clone());
-            JsValue::from(obj)
+            let out = JsValue::from(obj);
+            mat_cache.insert(aid, out.clone());
+            out
         }
     }
 }

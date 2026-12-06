@@ -328,6 +328,11 @@ fn emit_osr_blocks(
         ctx.cur_block_is_header = leader_pc == loop_header_pc;
         ctx.state = ctx.block_params[&bb].clone();
         ctx.state_ty.fill(TypeSet::ANY_JS);
+        for slot in &mut ctx.reg_known_fns {
+            *slot = None;
+        }
+        ctx.pending_poly_method = None;
+        ctx.in_osr_tail = false;
         ctx.vstack.clear();
 
         let (insts, next_leader) = block_slice(decoded, all_leaders, leader_pc);
@@ -347,7 +352,7 @@ fn emit_osr_blocks(
                 || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
                 || unfollowed_tail_loop;
             if force_tail_deopt {
-                if !in_tail {
+                if !in_tail || ctx.pending_poly_method.is_some() {
                     return Err(BuildFailure::Unsupported);
                 }
                 let fs = ctx.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
@@ -359,6 +364,7 @@ fn emit_osr_blocks(
                 break;
             }
             let saved_warm = ctx.warm_for_cold_deopt;
+            ctx.in_osr_tail = in_tail;
             if in_tail {
                 // Force uninitialized tail ICs to return `NeedsFeedback` so they emit
                 // `DeoptReason::Unreached` instead of `GuardFail` (preserving `osr_code` on exit).
@@ -366,10 +372,11 @@ fn emit_osr_blocks(
             }
             let emit_res = ctx.emit_instr(&item.instr, item.pc, item.next_pc, &insts[idx + 1..]);
             ctx.warm_for_cold_deopt = saved_warm;
+            ctx.in_osr_tail = false;
             match emit_res {
                 Ok(done) => terminated = done,
                 Err(BuildFailure::Unsupported | BuildFailure::NeedsFeedback)
-                    if in_tail && ctx.vstack.is_empty() =>
+                    if in_tail && ctx.vstack.is_empty() && ctx.pending_poly_method.is_none() =>
                 {
                     let fs = ctx.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
                     ctx.b.terminate(Terminator::Deopt {
@@ -383,7 +390,7 @@ fn emit_osr_blocks(
             }
         }
 
-        if !ctx.vstack.is_empty() {
+        if !ctx.vstack.is_empty() || ctx.pending_poly_method.is_some() {
             return Err(BuildFailure::Unsupported);
         }
         if !terminated {

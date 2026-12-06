@@ -211,6 +211,10 @@ pub(crate) fn build_mir_from_bytecode(
         scanned.for_of,
     );
     ctx.caller_has_loop = has_loop;
+    ctx.outer_bytecode_len = bytes.len();
+    if bytes.len() <= super::inline::MEDIUM_CALLER_BYTECODE_LEN {
+        ctx.inline_budget = super::inline::MAX_MEDIUM_CALLER_INLINE_BYTECODE;
+    }
     ctx.owned_str_append_pcs = find_owned_string_append_pcs(
         &scanned.decoded,
         &scanned.all_leaders,
@@ -234,7 +238,9 @@ pub(crate) fn build_mir_from_bytecode(
     })
 }
 
-pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32, bool)> {
+/// Decodes constructor bytecode, additionally permitting derived-class `SuperCall`,
+/// `SuperCallDerived`, and `BindThisValue` instructions for static constructor-chain inlining.
+pub(super) fn scan_ctor_bytecode(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u32>, u32)> {
     let bc = Bytecode {
         bytes: bytes.to_vec().into_boxed_slice(),
     };
@@ -242,30 +248,21 @@ pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u
     let mut leader_set = BTreeSet::new();
     leader_set.insert(0u32);
     let mut max_args = 0u32;
-    let mut pure_for_self_call = true;
 
     let mut pc = 0usize;
     while pc < bytes.len() {
         let (instr, next_pc) = bc.next_instruction(pc);
         let pc_u32 = u32::try_from(pc).ok()?;
         let next_u32 = u32::try_from(next_pc).ok()?;
-        if !is_supported_instr(&instr) {
+        let ctor_ok = is_supported_instr(&instr)
+            || matches!(
+                instr,
+                Instruction::SuperCall { .. }
+                    | Instruction::SuperCallDerived
+                    | Instruction::BindThisValue { .. }
+            );
+        if !ctor_ok {
             return None;
-        }
-        if matches!(
-            instr,
-            Instruction::SetPropertyByName { .. }
-                | Instruction::SetPropertyByValue { .. }
-                | Instruction::This { .. }
-                | Instruction::StoreEmptyObject { .. }
-                | Instruction::StoreObjectLiteral { .. }
-                | Instruction::InitInObjectSlot { .. }
-                | Instruction::StoreNewArray { .. }
-                | Instruction::StoreArrayLiteral { .. }
-                | Instruction::PushValueToArray { .. }
-                | Instruction::ConstructReg { .. }
-        ) {
-            pure_for_self_call = false;
         }
         if let Instruction::GetArgument { index, .. } = instr {
             let idx = u32::from(index);
@@ -291,7 +288,7 @@ pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u
     }
 
     let leaders: Vec<u32> = leader_set.into_iter().collect();
-    Some((decoded, leaders, max_args, pure_for_self_call))
+    Some((decoded, leaders, max_args))
 }
 
 /// Decodes bytecode for top-level T2 compilation, allowing unsupported opcodes inside non-entry
@@ -1063,7 +1060,30 @@ pub(super) enum InlineFrame {
         outer_fs: FsId,
         fn_href: HeapRef,
         raw_args: Vec<ValueId>,
+        is_construct: bool,
     },
+}
+
+/// Single `(receiver_shape -> prototype method)` entry for fused polymorphic method dispatch.
+#[derive(Clone, Copy)]
+pub(super) struct PolyMethodEntry {
+    pub(super) shape: CellPtr,
+    pub(super) validity: CellPtr,
+    pub(super) holder: CellPtr,
+    pub(super) slot_index: u32,
+    pub(super) in_object: bool,
+    pub(super) fn_cell: CellPtr,
+}
+
+/// Deferred polymorphic `GetPropertyByName(PolyIc ProtoLoad)` fused directly into its matching
+/// intra-block `CallReg` so a single `TestShape` chain drives both devirtualization and GVN shape
+/// propagation into each inlined method body.
+pub(super) struct PendingPolyMethod {
+    pub(super) dst: usize,
+    pub(super) recv_reg: usize,
+    pub(super) recv_val: ValueId,
+    pub(super) get_fs: FsId,
+    pub(super) entries: Vec<PolyMethodEntry>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -1073,6 +1093,7 @@ pub(super) struct GraphCtx {
     pub(super) max_arg_count: u32,
     pub(super) pure_for_self_call: bool,
     pub(super) caller_has_loop: bool,
+    pub(super) outer_bytecode_len: usize,
     pub(super) uses_this: bool,
     pub(super) uses_env_chain: bool,
     pub(super) is_pure_read_only: bool,
@@ -1094,6 +1115,12 @@ pub(super) struct GraphCtx {
     pub(super) state_ty: Vec<TypeSet>,
     /// Intra-block known candidate JS method cells loaded via mono/poly `ProtoLoad` ICs.
     pub(super) reg_known_fns: Vec<Option<Vec<CellPtr>>>,
+    /// Deferred polymorphic `ProtoLoad` waiting to fuse into its matching intra-block `CallReg`.
+    pub(super) pending_poly_method: Option<PendingPolyMethod>,
+    /// True while lowering an OSR post-loop tail block where `CallReg` forces a cold deopt.
+    pub(super) in_osr_tail: bool,
+    /// Cumulative outer-frame slot estimate guarding against exceeding `MAX_DEOPT_SLOTS`.
+    pub(super) inline_slot_depth: usize,
     /// Cached `Op::Param(i)` emitted in entry block.
     pub(super) params: Vec<ValueId>,
     /// Known scalar types for each formal parameter (`ANY_JS` at top level, caller types when inlined).
@@ -1124,6 +1151,8 @@ pub(super) struct GraphCtx {
     pub(super) inline_is_ctor: bool,
     /// Pre-validated `pc -> in-object slot index` map for `this.<prop> = val` inside an inlined ctor.
     pub(super) ctor_store_slots: Option<FxHashMap<u32, u32>>,
+    /// Active derived-constructor chain context (`super` stages + optional post-init tail-call switch).
+    pub(super) ctor_chain: Option<Box<super::inline::ActiveCtorChain>>,
     /// Per-bytecode-PC backward register liveness bitmask (`bit i` = register `i` live, `bit reg_count` = accumulator).
     pub(super) live_in: FxHashMap<u32, u128>,
     /// Set of top-level `Add` instruction PCs proven to append onto a uniquely-owned local string
@@ -1184,6 +1213,7 @@ impl GraphCtx {
             max_arg_count,
             pure_for_self_call,
             caller_has_loop: false,
+            outer_bytecode_len: 0,
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
@@ -1202,6 +1232,9 @@ impl GraphCtx {
             state: init_state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             reg_known_fns: vec![None; slot_count],
+            pending_poly_method: None,
+            in_osr_tail: false,
+            inline_slot_depth: 0,
             params,
             param_tys: vec![TypeSet::ANY_JS; max_arg_count as usize],
             this_param,
@@ -1217,6 +1250,7 @@ impl GraphCtx {
             inline_ret_ty: TypeSet::empty(),
             inline_is_ctor: false,
             ctor_store_slots: None,
+            ctor_chain: None,
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
             for_of,
@@ -1246,6 +1280,7 @@ impl GraphCtx {
             max_arg_count,
             pure_for_self_call: false,
             caller_has_loop: true,
+            outer_bytecode_len: 0,
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
@@ -1264,6 +1299,9 @@ impl GraphCtx {
             state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             reg_known_fns: vec![None; slot_count],
+            pending_poly_method: None,
+            in_osr_tail: false,
+            inline_slot_depth: 0,
             params,
             param_tys: vec![TypeSet::ANY_JS; max_arg_count as usize],
             this_param,
@@ -1279,6 +1317,7 @@ impl GraphCtx {
             inline_ret_ty: TypeSet::empty(),
             inline_is_ctor: false,
             ctor_store_slots: None,
+            ctor_chain: None,
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
             for_of: ForOfPlan::default(),
@@ -1308,18 +1347,30 @@ impl GraphCtx {
         if !self.vstack.is_empty() {
             return None;
         }
-        let (function, outer, this, args) = match self.inline_frame.as_ref() {
-            None => (FunctionRef::new(0), None, FsValue::Undefined, Vec::new()),
+        let (function, outer, this, args, context) = match self.inline_frame.as_ref() {
+            None => (
+                FunctionRef::new(0),
+                None,
+                FsValue::Undefined,
+                Vec::new(),
+                FsValue::Undefined,
+            ),
             Some(InlineFrame::Ctor { caller_fs }) => return Some(*caller_fs),
             Some(InlineFrame::Call {
                 outer_fs,
                 fn_href,
                 raw_args,
+                is_construct,
             }) => (
                 FunctionRef::new(fn_href.raw()),
                 Some(*outer_fs),
                 FsValue::Value(self.this_param),
                 raw_args.iter().map(|&v| FsValue::Value(v)).collect(),
+                if *is_construct {
+                    FsValue::Const(ConstVal::Raw(RawValue::TRUE))
+                } else {
+                    FsValue::Undefined
+                },
             ),
         };
         let live_mask = self.live_in.get(&pc).copied().unwrap_or(u128::MAX);
@@ -1350,7 +1401,7 @@ impl GraphCtx {
             this,
             args,
             registers,
-            context: FsValue::Undefined,
+            context,
             after_call: None,
         }))
     }
@@ -1363,18 +1414,30 @@ impl GraphCtx {
         if !self.vstack.is_empty() {
             return None;
         }
-        let (function, outer, this, args) = match self.inline_frame.as_ref() {
-            None => (FunctionRef::new(0), None, FsValue::Undefined, Vec::new()),
+        let (function, outer, this, args, context) = match self.inline_frame.as_ref() {
+            None => (
+                FunctionRef::new(0),
+                None,
+                FsValue::Undefined,
+                Vec::new(),
+                FsValue::Undefined,
+            ),
             Some(InlineFrame::Ctor { .. }) => return None,
             Some(InlineFrame::Call {
                 outer_fs,
                 fn_href,
                 raw_args,
+                is_construct,
             }) => (
                 FunctionRef::new(fn_href.raw()),
                 Some(*outer_fs),
                 FsValue::Value(self.this_param),
                 raw_args.iter().map(|&v| FsValue::Value(v)).collect(),
+                if *is_construct {
+                    FsValue::Const(ConstVal::Raw(RawValue::TRUE))
+                } else {
+                    FsValue::Undefined
+                },
             ),
         };
         let dst_idx = usize::from(dst);
@@ -1407,7 +1470,7 @@ impl GraphCtx {
             this,
             args,
             registers,
-            context: FsValue::Undefined,
+            context,
             after_call: Some(Reg::new(dst_reg)),
         }))
     }
@@ -1450,6 +1513,7 @@ impl GraphCtx {
             for slot in &mut self.reg_known_fns {
                 *slot = None;
             }
+            self.pending_poly_method = None;
             self.vstack.clear();
 
             let start = decoded.partition_point(|d| d.pc < leader_pc);
@@ -1461,9 +1525,20 @@ impl GraphCtx {
                 if item.pc >= next_pc_bound || terminated {
                     break;
                 }
-                if !is_supported_instr(&item.instr) && !self.for_of.is_managed_pc(item.pc) {
+                let ctor_special = self.inline_is_ctor
+                    && matches!(
+                        item.instr,
+                        Instruction::SuperCall { .. }
+                            | Instruction::SuperCallDerived
+                            | Instruction::BindThisValue { .. }
+                    );
+                if !(is_supported_instr(&item.instr)
+                    || self.for_of.is_managed_pc(item.pc)
+                    || ctor_special)
+                {
                     if !self.cur_block_is_header
                         && self.vstack.is_empty()
+                        && self.pending_poly_method.is_none()
                         && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
                     {
                         let fs = self.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
@@ -1476,11 +1551,12 @@ impl GraphCtx {
                     }
                     return Err(BuildFailure::Unsupported);
                 }
+                self.maybe_activate_ctor_tail_frame(item.pc);
                 terminated =
                     self.emit_instr(&item.instr, item.pc, item.next_pc, &block_slice[idx + 1..])?;
             }
 
-            if !self.vstack.is_empty() {
+            if !self.vstack.is_empty() || self.pending_poly_method.is_some() {
                 return Err(BuildFailure::Unsupported);
             }
             if !terminated {
@@ -1598,7 +1674,11 @@ impl GraphCtx {
             }
             Instruction::This { dst } => self.emit_this_load(dst),
             Instruction::GetFunctionObject { function_object } => {
-                self.emit_get_function_object(function_object)?;
+                if self.inline_is_ctor {
+                    self.emit_inlined_ctor_get_fn_obj(function_object)?;
+                } else {
+                    self.emit_get_function_object(function_object)?;
+                }
             }
             Instruction::GetHomeObject { function } => {
                 self.emit_get_home_object(function, pc)?;
@@ -1607,7 +1687,11 @@ impl GraphCtx {
                 return self.emit_is_object(value, pc);
             }
             Instruction::GetPrototype { object } => {
-                self.emit_get_prototype(object, pc)?;
+                if self.inline_is_ctor {
+                    self.emit_inlined_ctor_get_super_proto(object)?;
+                } else {
+                    self.emit_get_prototype(object, pc)?;
+                }
             }
             Instruction::SetAccumulator { src } => {
                 let s = usize::from(src);
@@ -1625,6 +1709,17 @@ impl GraphCtx {
             Instruction::PopIntoRegister { dst } => {
                 let (v, ty) = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
                 self.set_reg(dst, v, ty);
+            }
+            Instruction::SuperCall { argument_count } => {
+                self.emit_inlined_super_call(usize::from(argument_count))?;
+            }
+            Instruction::SuperCallDerived => {
+                self.emit_inlined_super_call_derived()?;
+            }
+            Instruction::BindThisValue { .. } => {
+                if !self.inline_is_ctor {
+                    return Err(BuildFailure::Unsupported);
+                }
             }
             Instruction::Pop => {
                 let _ = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
@@ -1687,7 +1782,7 @@ impl GraphCtx {
                 ic_index,
                 slot,
                 ..
-            } => self.emit_get_named(dst, value, ic_index, slot, pc),
+            } => self.emit_get_named(dst, value, ic_index, slot, pc, block_tail),
             Instruction::GetPropertyByNameWithThis {
                 dst,
                 value,

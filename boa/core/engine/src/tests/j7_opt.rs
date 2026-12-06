@@ -3215,3 +3215,278 @@ fn t2_o14_for_of_array_map_set_thin_helpers_and_moving_gc() {
         .expect("t2 throw");
     assert_eq!(t2_throw, t0_throw);
 }
+
+#[test]
+fn t2_o15_derived_ctor_poly_fusion_nullable_sra_and_loop_predication() {
+    let script = r##"
+        "use strict";
+        // 1. Multi-level derived constructors (explicit super + default SuperCallDerived + tail call + super.method).
+        const BASE_TAG = 7;
+        class NodeBase {
+            constructor(id) {
+                this.id = id;
+                this.tag = BASE_TAG;
+            }
+            score() {
+                return this.id + this.tag;
+            }
+        }
+        class NodeMid extends NodeBase {
+            constructor(id, scale, log) {
+                super(id);
+                this.scale = scale;
+                this.log = log;
+                this.register();
+            }
+            register() {
+                this.log.push(this.id);
+            }
+            score() {
+                return super.score() * this.scale;
+            }
+        }
+        class NodeDefaultLeaf extends NodeMid {}
+        class NodeScaleLeaf extends NodeMid {
+            constructor(id, scale, bias, log) {
+                super(id, scale, log);
+                this.bias = bias;
+            }
+            score() {
+                return super.score() + this.bias;
+            }
+        }
+        class NodeNegLeaf extends NodeMid {
+            score() {
+                return -super.score();
+            }
+        }
+        class NodeConstLeaf extends NodeMid {
+            score() {
+                return this.id * 3 + 1;
+            }
+        }
+        function buildAndScore(n) {
+            const log = [];
+            const items = [];
+            for (let i = 0; i < n; i++) {
+                const k = i & 3;
+                if (k === 0) items.push(new NodeDefaultLeaf(i, 2, log));
+                else if (k === 1) items.push(new NodeScaleLeaf(i, 2, 5, log));
+                else if (k === 2) items.push(new NodeNegLeaf(i, 3, log));
+                else items.push(new NodeConstLeaf(i, 1, log));
+            }
+            let sum = 0;
+            for (let i = 0; i < items.length; i++) {
+                sum += items[i].score();
+            }
+            return sum + log.length;
+        }
+        let ctorAcc = 0;
+        for (let r = 0; r < 35; r++) ctorAcc += buildAndScore(16);
+
+        // 2. Nullable-Phi SRA (`Hit | null` with nested Vec3 + null/object deopt materialization).
+        class Pt {
+            constructor(x, y) { this.x = x; this.y = y; }
+        }
+        class Hit {
+            constructor(d, pt) { this.d = d; this.pt = pt; }
+        }
+        class ShapeA {
+            constructor(k) { this.k = k; }
+            hit(v) {
+                if (v < 0) return null;
+                return new Hit(v * this.k, new Pt(v, v + 1));
+            }
+        }
+        class ShapeB {
+            constructor(k) { this.k = k; }
+            hit(v) {
+                if (v > 10) return null;
+                return new Hit(v + this.k, new Pt(v - 1, v));
+            }
+        }
+        const shapes = [new ShapeA(2), new ShapeB(3)];
+        function occluded(v, limit) {
+            for (let i = 0; i < shapes.length; i++) {
+                const h = shapes[i].hit(v);
+                if (h !== null && h.d < limit) return 1;
+            }
+            return 0;
+        }
+        let occAcc = 0;
+        for (let r = 0; r < 60; r++) {
+            occAcc += occluded(-1, 5) + occluded(2, 5) + occluded(12, 5) + occluded(3, 2);
+        }
+
+        // 3. Affine secondary-IV Loop Predication (normal, zero-trip n=0, and OOB deopt).
+        function stencil(arr, n, row) {
+            let acc = 0.0;
+            for (let j = 1; j <= n; j++) {
+                let idx = j * row + 1;
+                for (let i = 1; i <= n; i++) {
+                    const v = arr[idx - 1] + arr[idx + 1] + arr[idx - row] + arr[idx + row];
+                    arr[idx] = v * 0.25;
+                    acc += arr[idx];
+                    idx++;
+                }
+            }
+            return acc;
+        }
+        const grid = new Float64Array(64);
+        for (let i = 0; i < 64; i++) grid[i] = (i % 7) + 1.0;
+        let stenAcc = 0.0;
+        for (let r = 0; r < 40; r++) stenAcc += stencil(grid, 6, 8);
+        const zeroTrip = stencil(grid, 0, 8);
+        // Trigger preheader OOB deopt on a fresh copy function so `stencil`'s hot feedback stays clean.
+        function stencilOob(arr, n, row) {
+            let acc = 0.0;
+            for (let j = 1; j <= n; j++) {
+                let idx = j * row + 1;
+                for (let i = 1; i <= n; i++) {
+                    const v = arr[idx - 1] + arr[idx + 1] + arr[idx - row] + arr[idx + row];
+                    arr[idx] = v * 0.25;
+                    acc += arr[idx];
+                    idx++;
+                }
+            }
+            return acc;
+        }
+        for (let r = 0; r < 25; r++) stencilOob(grid, 6, 8);
+        const oobNan = Number.isNaN(stencilOob(new Float64Array(16), 6, 8));
+
+        // 4. Spec guard: mutating derived constructor [[Prototype]] via `Object.setPrototypeOf`.
+        class DynBase { constructor(x) { this.x = x; } }
+        class DynSub extends DynBase { constructor(x) { super(x); this.y = x + 1; } }
+        class AltBase { constructor(x) { this.x = x * 10; } }
+        function mkDyn(x) { return new DynSub(x); }
+        let dynSum = 0;
+        for (let i = 0; i < 35; i++) {
+            const o = mkDyn(i);
+            dynSum += o.x + o.y;
+        }
+        Object.setPrototypeOf(DynSub, AltBase);
+        const afterSwap = mkDyn(4);
+
+        // 5. TypedArray 2-hop dictionary prototype dispatch (`Float64Array.prototype` -> `%TypedArray%.prototype`)
+        //    coexisting with `Array.prototype.fill` + mid-prototype shadowing invalidation guard.
+        function fillAndSum(ta, arr, v) {
+            ta.fill(v);
+            arr.fill(v);
+            let s = 0;
+            for (let i = 0; i < ta.length; i++) s += ta[i] + arr[i];
+            return s;
+        }
+        const fta = new Float64Array(8);
+        const farr = [0, 0, 0, 0, 0, 0, 0, 0];
+        let fillAcc = 0;
+        for (let r = 0; r < 30; r++) fillAcc += fillAndSum(fta, farr, r & 3);
+        const origFill = Object.getOwnPropertyDescriptor(Float64Array.prototype, "fill");
+        Object.defineProperty(Float64Array.prototype, "fill", {
+            value: function () { return 777; },
+            configurable: true,
+        });
+        const shadowedFill = fillAndSum(fta, farr, 1);
+        if (origFill) {
+            Object.defineProperty(Float64Array.prototype, "fill", origFill);
+        } else {
+            delete Float64Array.prototype.fill;
+        }
+
+        globalThis.__o15_occ = occluded;
+        globalThis.__o15_sten = stencil;
+        [
+            ctorAcc,
+            occAcc,
+            Math.round(stenAcc * 1000),
+            zeroTrip,
+            oobNan,
+            dynSum,
+            afterSwap.x,
+            afterSwap.y,
+            fillAcc,
+            shadowedFill,
+        ].join("|");
+    "##;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o15 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    def.jit_options_mut().threshold = 10;
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o15 eval");
+    assert_eq!(got_def, expected);
+
+    for (name, check_no_alloc) in [("__o15_occ", true), ("__o15_sten", false)] {
+        let fval = def
+            .global_object()
+            .get(crate::js_string!(name), &mut def)
+            .expect(name);
+        let fobj = fval.as_object().expect("obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        let func = fobj
+            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .expect("fn");
+        let mir =
+            crate::vm::opt::debug_optimized_mir(&def, func.codeblock(), fb).expect("build mir");
+        if check_no_alloc {
+            let allocs = mir
+                .blocks
+                .iter_enumerated()
+                .flat_map(|(_, b)| b.insts.iter())
+                .filter(|&&iid| matches!(mir.insts[iid].op, boa_mir::Op::Allocate(_, _)))
+                .count();
+            assert_eq!(
+                allocs, 0,
+                "__o15_occ must scalar-replace all nullable Hit and nested Pt allocations"
+            );
+        } else {
+            let inner_bounds = mir
+                .blocks
+                .iter_enumerated()
+                .filter(|(_, b)| {
+                    b.insts
+                        .iter()
+                        .any(|&iid| matches!(mir.insts[iid].op, boa_mir::Op::StoreTypedRaw(..)))
+                })
+                .flat_map(|(_, b)| b.insts.iter())
+                .filter(|&&iid| {
+                    matches!(
+                        mir.insts[iid].op,
+                        boa_mir::Op::GuardBounds(..)
+                            | boa_mir::Op::AddI32(_, _, boa_mir::OnOverflow::Deopt)
+                            | boa_mir::Op::SubI32(_, _, boa_mir::OnOverflow::Deopt)
+                    )
+                })
+                .count();
+            assert_eq!(
+                inner_bounds, 0,
+                "__o15_sten inner loop must have zero GuardBounds and zero overflow Deopt checks"
+            );
+        }
+    }
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o15 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o15 eval");
+    assert_eq!(got_stress, expected);
+}

@@ -129,6 +129,12 @@ fn prototype_dynamic_reparenting_and_weak_user_cleanup() {
     assert!(!vc_after.is_valid());
 }
 
+fn collect_minor(context: &mut Context) {
+    let mut rv = boa_heap::Visitor::new();
+    context.trace_heap_roots(&mut rv);
+    context.heap_mut().collect_minor_with_roots_visitor(&rv);
+}
+
 #[test]
 fn prototype_validity_survives_generational_and_moving_gc() {
     let context = &mut Context::default();
@@ -137,28 +143,28 @@ fn prototype_validity_survives_generational_and_moving_gc() {
     let _leaf = eval_obj(context, "Object.create(p1)");
 
     // Promote p0/p1 and their ProtoInfo cells to the old generation.
-    context.heap_mut().collect_minor_auto();
-    context.heap_mut().collect_auto();
-    assert!(context.heap().verify_auto().is_ok());
+    collect_minor(context);
+    context.collect_heap();
+    assert!(context.verify_heap().is_ok());
 
     // Allocate a young ValidityCell inside old ProtoInfo (exercises dirty write barrier).
     let vc_cell = ensure_valid_cell(p1.cell_ptr(), context.heap_mut());
     let vc_root = TempRoot::new(vc_cell);
-    context.heap_mut().collect_minor_auto();
-    assert!(context.heap().verify_auto().is_ok());
+    collect_minor(context);
+    assert!(context.verify_heap().is_ok());
     assert!(ValidityCell::is_valid_cell(vc_root.cell_ptr()));
 
     // Spawn and drop a transient child prototype, then collect to verify dead weak-slot pruning.
     {
         let _tmp = eval_obj(context, "Object.create(Object.create(p0))");
     }
-    context.heap_mut().collect_auto();
-    assert!(context.heap().verify_auto().is_ok());
+    context.collect_heap();
+    assert!(context.verify_heap().is_ok());
 
     p0.set(js_string!("mutated"), 1, true, context)
         .expect("mutate p0");
     assert!(!ValidityCell::is_valid_cell(vc_root.cell_ptr()));
-    assert!(context.heap().verify_auto().is_ok());
+    assert!(context.verify_heap().is_ok());
 }
 
 #[test]
@@ -383,9 +389,9 @@ fn name_dictionary_crud_rehash_key_order_and_gc_verify() {
         dict_root = dict_insert_rooted(&dict_root, k, attrs, JsValue::from(i), context);
     }
 
-    context.heap_mut().collect_minor_auto();
-    context.heap_mut().collect_auto();
-    assert!(context.heap().verify_auto().is_ok());
+    collect_minor(context);
+    context.collect_heap();
+    assert!(context.verify_heap().is_ok());
 
     let dict = NameDictionary::from_cell(dict_root.cell_ptr());
     let slot_alpha = dict

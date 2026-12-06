@@ -13,6 +13,7 @@ use crate::Context;
 use crate::JsValue;
 use crate::builtins::map::ordered_map::OrderedMap;
 use crate::builtins::set::ordered_set::OrderedSet;
+use crate::builtins::typed_array::{TypedArray, TypedArrayKind};
 use crate::builtins::{Array, Map, RegExp, Set};
 use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use crate::object::cell::{
@@ -168,6 +169,15 @@ pub(crate) struct DictSlot {
 /// Intermediate prototype guard `(obj, shape, Option<(dict, version)>)` ensuring a key is absent.
 pub(crate) type ProtoMissingGuard = (CellPtr, CellPtr, Option<(CellPtr, u32)>);
 
+/// Dictionary-mode property inherited from a builtin prototype (1-hop or 2-hop via `mid_guard`).
+#[derive(Clone, Copy)]
+pub(crate) struct ProtoDictEntry {
+    pub(crate) inst_shape: CellPtr,
+    pub(crate) mid_guard: Option<ProtoMissingGuard>,
+    pub(crate) holder_proto: CellPtr,
+    pub(crate) dslot: DictSlot,
+}
+
 /// Backing storage location for a resolved `super.<prop>` data property on its holder.
 #[derive(Clone, Copy)]
 pub(crate) enum SuperSlotLoc {
@@ -208,7 +218,7 @@ pub(crate) struct OptSnapshot {
     pub(crate) global_object: CellPtr,
     pub(crate) global_dict_slots: Vec<Option<DictSlot>>,
     pub(crate) math_dict_slots: Vec<Option<DictSlot>>,
-    pub(crate) proto_dict_slots: Vec<Vec<(CellPtr, CellPtr, DictSlot)>>,
+    pub(crate) proto_dict_slots: Vec<Vec<ProtoDictEntry>>,
     pub(crate) array_shapes: Vec<CellPtr>,
     pub(crate) array_proto: CellPtr,
     pub(crate) array_proto_dict_slots: Vec<Option<DictSlot>>,
@@ -830,12 +840,12 @@ fn snapshot_proto_dict_slots(
         .collect()
 }
 
-/// Snapshots dictionary-mode data properties inherited from `Array.prototype` across all
-/// zero-own-property dense/empty `Array` transition shapes reachable from `array_base_shape`.
+/// Snapshots dictionary-mode data properties inherited from builtin prototypes (`RegExp`, `Map`,
+/// `Set`, and materialized concrete `TypedArray` subclasses via `%TypedArray%.prototype`).
 fn snapshot_builtin_proto_dict_slots(
     context: &Context,
     code: &CodeBlock,
-) -> Vec<Vec<(CellPtr, CellPtr, DictSlot)>> {
+) -> Vec<Vec<ProtoDictEntry>> {
     let mut pairs: Vec<(CellPtr, CellPtr)> = Vec::with_capacity(3);
     let rx_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
     let rx_proto = context
@@ -877,18 +887,129 @@ fn snapshot_builtin_proto_dict_slots(
         pairs.push((set_shape, set_proto));
     }
 
-    let mut merged: Vec<Vec<(CellPtr, CellPtr, DictSlot)>> = vec![Vec::new(); code.ic.len()];
+    let mut merged: Vec<Vec<ProtoDictEntry>> = vec![Vec::new(); code.ic.len()];
     for (shape, proto) in pairs {
         for (idx, dslot_opt) in snapshot_proto_dict_slots(code, shape, proto)
             .into_iter()
             .enumerate()
         {
             if let Some(dslot) = dslot_opt {
-                merged[idx].push((shape, proto, dslot));
+                merged[idx].push(ProtoDictEntry {
+                    inst_shape: shape,
+                    mid_guard: None,
+                    holder_proto: proto,
+                    dslot,
+                });
             }
         }
     }
+    snapshot_typed_array_proto_dict_slots(context, code, &mut merged);
     merged
+}
+
+fn snapshot_typed_array_proto_dict_slots(
+    context: &Context,
+    code: &CodeBlock,
+    merged: &mut [Vec<ProtoDictEntry>],
+) {
+    const KINDS: &[TypedArrayKind] = &[
+        TypedArrayKind::Int8,
+        TypedArrayKind::Uint8,
+        TypedArrayKind::Uint8Clamped,
+        TypedArrayKind::Int16,
+        TypedArrayKind::Uint16,
+        TypedArrayKind::Int32,
+        TypedArrayKind::Uint32,
+        TypedArrayKind::BigInt64,
+        TypedArrayKind::BigUint64,
+        #[cfg(feature = "float16")]
+        TypedArrayKind::Float16,
+        TypedArrayKind::Float32,
+        TypedArrayKind::Float64,
+    ];
+    let ctors = context.intrinsics().constructors();
+    let ta_proto = ctors.typed_array().prototype().cell_ptr();
+    let ta_proto_shape = cell_shape_ptr(ta_proto);
+    if !ShapeView::from_cell(ta_proto_shape).is_unique() {
+        return;
+    }
+    let Some(ta_dict) = cell_header(ta_proto).slots_ptr() else {
+        return;
+    };
+    let ta_base = context.root_shape.for_type::<TypedArray>().cell_ptr();
+    let mut ta_slots: Option<Vec<Option<DictSlot>>> = None;
+
+    for &kind in KINDS {
+        let mid_proto = (kind.standard_constructor())(ctors).prototype().cell_ptr();
+        // SAFETY: `ta_base` and `ek_shape` are live `ShapeCell`s under no-GC.
+        let Some(ek_shape) = unsafe { ShapeCell::from_cell(ta_base) }
+            .lookup_elements_kind_transition(kind.to_elements_kind())
+        else {
+            continue;
+        };
+        // SAFETY: `ek_shape` is a live `ShapeCell` under no-GC.
+        let Some(inst_shape) =
+            unsafe { ShapeCell::from_cell(ek_shape) }.lookup_prototype_transition(Some(mid_proto))
+        else {
+            continue;
+        };
+        let inst_view = ShapeView::from_cell(inst_shape);
+        if inst_view.is_unique() || inst_view.prototype_ptr() != Some(mid_proto) {
+            continue;
+        }
+        let mid_shape = cell_shape_ptr(mid_proto);
+        let mid_view = ShapeView::from_cell(mid_shape);
+        if mid_view.prototype_ptr() != Some(ta_proto) {
+            continue;
+        }
+        let mid_dict_opt = if mid_view.is_unique() {
+            let Some(dict) = cell_header(mid_proto).slots_ptr() else {
+                continue;
+            };
+            Some((dict, NameDictionary::from_cell(dict).version()))
+        } else {
+            None
+        };
+
+        let slots = ta_slots.get_or_insert_with(|| {
+            code.ic
+                .iter()
+                .map(|name| {
+                    let key = PropertyKey::String(name.clone());
+                    let (version, value_offset) =
+                        NameDictionary::from_cell(ta_dict).jit_data_slot_layout(&key)?;
+                    Some(DictSlot {
+                        shape: ta_proto_shape,
+                        dict: ta_dict,
+                        version,
+                        value_offset,
+                    })
+                })
+                .collect()
+        });
+        for (idx, (name, dslot_opt)) in code.ic.iter().zip(slots.iter().copied()).enumerate() {
+            let Some(dslot) = dslot_opt else {
+                continue;
+            };
+            let key = PropertyKey::String(name.clone());
+            if inst_view.lookup(&key).is_some() {
+                continue;
+            }
+            let shadowed = match mid_dict_opt {
+                Some((dict, _)) => NameDictionary::from_cell(dict).lookup(&key).is_some(),
+                None => mid_view.lookup(&key).is_some(),
+            };
+            if shadowed {
+                continue;
+            }
+            merged[idx].push(ProtoDictEntry {
+                inst_shape,
+                mid_guard: Some((mid_proto, mid_shape, mid_dict_opt)),
+                holder_proto: ta_proto,
+                dslot,
+            });
+        }
+    }
 }
 
 fn snapshot_array_proto_dict_slots(

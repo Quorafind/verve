@@ -5,7 +5,7 @@
 use core::cell::{Cell, Ref, RefCell};
 use core::hash::{BuildHasher, Hasher};
 use core::marker::PhantomPinned;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Fast multiplicative hasher for 32 `KiB`-aligned internal [`BlockAddr`] keys.
@@ -43,6 +43,14 @@ impl BuildHasher for BlockAddrBuildHasher {
 }
 
 pub(crate) type BlockMap<V> = HashMap<BlockAddr, V, BlockAddrBuildHasher>;
+pub(crate) type BlockSet = HashSet<BlockAddr, BlockAddrBuildHasher>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImmixMarkResult {
+    MarkedNew(usize),
+    AlreadyMarked,
+    NotInImmix,
+}
 
 use boa_jit_abi::{
     Bump, CELL_ALIGN, IMMIX_BITMAP_WORDS, IMMIX_BLOCK_MASK, IMMIX_BLOCK_SIZE,
@@ -633,23 +641,30 @@ impl ImmixSpace {
         }
     }
 
-    pub(crate) fn mark_with_size(
+    pub(crate) fn mark_with_size_status(
         &self,
         addr: usize,
         size_fn: impl FnOnce() -> usize,
-    ) -> Option<usize> {
-        let base = addr
-            .is_multiple_of(CELL_ALIGN)
-            .then_some(addr & BLOCK_MASK)?;
-        let table = &*self.blocks.get(&BlockAddr(base))?.side;
+    ) -> ImmixMarkResult {
+        if !addr.is_multiple_of(CELL_ALIGN) {
+            return ImmixMarkResult::NotInImmix;
+        }
+        let base = addr & BLOCK_MASK;
+        let Some(block) = self.blocks.get(&BlockAddr(base)) else {
+            return ImmixMarkResult::NotInImmix;
+        };
+        let table = &*block.side;
         let off = addr - base;
-        if !table.is_allocated(off) || table.is_marked(off) {
-            return None;
+        if !table.is_allocated(off) {
+            return ImmixMarkResult::NotInImmix;
+        }
+        if table.is_marked(off) {
+            return ImmixMarkResult::AlreadyMarked;
         }
         let size = size_fn();
         set_cell_bitmap_bit(&table.mark_bitmap, off, true);
         table.mark_lines_old(off, size);
-        Some(size)
+        ImmixMarkResult::MarkedNew(size)
     }
 
     pub(crate) fn prepare_gc(&mut self) {
