@@ -30,7 +30,7 @@ struct SetIteratorLock {
 
 impl SetIteratorLock {
     fn new(js_object: JsObject<OrderedSet>) -> Self {
-        let lock = js_object.borrow().data().lock_handle();
+        let lock = js_object.borrow_mut().data_mut().lock_handle();
         lock.set(lock.get() + 1);
         Self {
             set: Some(HeapObj::from_js_object(js_object)),

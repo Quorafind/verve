@@ -50,7 +50,9 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::GuardObject(v)
         | Op::GuardNotHole(v)
         | Op::GuardNotRc(v)
+        | Op::TestNotRc(v)
         | Op::GuardDenseArray(v)
+        | Op::TestDenseArray(v, _)
         | Op::GuardFunction(v, _)
         | Op::UnboxInt32(v)
         | Op::UnboxFloat64(v)
@@ -80,6 +82,7 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::LoadTypedElement(a, b, _)
         | Op::LoadTypedRaw(a, b, _) => (*a, *b) = (map(*a), map(*b)),
         Op::GuardDenseStore(a, b, c)
+        | Op::TestDenseStore(a, b, c)
         | Op::StoreElement(a, b, c, _)
         | Op::StoreTypedElement(a, b, c, _)
         | Op::StoreTypedRaw(a, b, c, _) => {
@@ -107,7 +110,10 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
             | IntrinsicOp::MathClz32I32(v)
             | IntrinsicOp::ArrayLength(v)
             | IntrinsicOp::StringLength(v) => *v = map(*v),
-            IntrinsicOp::StringConcat(a, b) | IntrinsicOp::MathImulI32(a, b) => {
+            IntrinsicOp::StringConcat(a, b)
+            | IntrinsicOp::MathImulI32(a, b)
+            | IntrinsicOp::SetArrayLength(a, b)
+            | IntrinsicOp::InitArrayHeader(a, b) => {
                 (*a, *b) = (map(*a), map(*b));
             }
         },

@@ -8,6 +8,7 @@ use boa_heap::{CellPtr, RawValue, Trace, Visitor, managed_payload_ref, raw_value
 use boa_masm::exec::ExecRegion;
 use boa_mir::lower::DeoptLayout;
 use boa_mir::{Dependency, FrameState, VirtualObject};
+use boa_string::JsString;
 
 use crate::heap::HeapOptCell;
 use crate::vm::source_info::SourceInfo;
@@ -22,6 +23,9 @@ use crate::vm::source_info::SourceInfo;
 pub(crate) struct OptCode {
     pub(crate) region: ExecRegion,
     pub(crate) const_pool: Box<[Cell<RawValue>]>,
+    /// Strong references keeping embedded `StoreLiteral` `JsString` raw pointers alive for the
+    /// lifetime of this `OptCode`.
+    pub(crate) string_consts: Box<[JsString]>,
     /// Realm global object cell traced by moving GC for O(1) same-realm checks in direct T2 calls.
     pub(crate) realm_global: Cell<RawValue>,
     pub(crate) deopt_layouts: Box<[DeoptLayout]>,

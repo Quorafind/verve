@@ -9,12 +9,13 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use boa_heap::{CellPtr, RawValue};
-use boa_jit_abi::{compare_bits, type_bits};
+use boa_jit_abi::{RuntimeFn, compare_bits, type_bits};
 use boa_mir::{
     BitOp, BlockId, ConstVal, DeoptReason, FloatCmp, FrameState, FsId, FsValue, Func, FuncBuilder,
     FunctionRef, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op, Reg, Repr, Terminator, TypeSet,
     ValueId,
 };
+use boa_string::JsString;
 use rustc_hash::FxHashMap;
 
 use crate::Context;
@@ -49,6 +50,7 @@ pub(crate) struct BuiltMir {
     pub(crate) env_stack_idx: Option<u32>,
     pub(crate) global_env_len: Option<usize>,
     pub(crate) consts: HeapConstPool,
+    pub(crate) string_consts: Vec<JsString>,
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +193,7 @@ pub(crate) fn build_mir_from_bytecode(
     let mut ctx = GraphCtx::new(
         code.register_count as usize,
         scanned.max_arg_count,
+        code.strict(),
         scanned.pure_for_self_call,
         warm_for_cold_deopt,
         snap,
@@ -207,6 +210,7 @@ pub(crate) fn build_mir_from_bytecode(
         env_stack_idx: ctx.env_stack_idx,
         global_env_len: ctx.global_env_len,
         consts: ctx.consts,
+        string_consts: ctx.string_consts,
     })
 }
 
@@ -236,6 +240,9 @@ pub(super) fn scan_and_validate(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<u
                 | Instruction::StoreEmptyObject { .. }
                 | Instruction::StoreObjectLiteral { .. }
                 | Instruction::InitInObjectSlot { .. }
+                | Instruction::StoreNewArray { .. }
+                | Instruction::StoreArrayLiteral { .. }
+                | Instruction::PushValueToArray { .. }
                 | Instruction::ConstructReg { .. }
         ) {
             pure_for_self_call = false;
@@ -329,6 +336,9 @@ pub(super) fn scan_for_t2(bytes: &[u8]) -> Option<ScannedT2> {
                     | Instruction::StoreEmptyObject { .. }
                     | Instruction::StoreObjectLiteral { .. }
                     | Instruction::InitInObjectSlot { .. }
+                    | Instruction::StoreNewArray { .. }
+                    | Instruction::StoreArrayLiteral { .. }
+                    | Instruction::PushValueToArray { .. }
                     | Instruction::ConstructReg { .. }
             ) {
                 pure_for_self_call = false;
@@ -397,6 +407,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::StoreInt32 { .. }
                 | Instruction::StoreFloat { .. }
                 | Instruction::StoreDouble { .. }
+                | Instruction::StoreLiteral { .. }
                 | Instruction::GetArgument { .. }
                 | Instruction::This { .. }
                 | Instruction::GetName { .. }
@@ -410,6 +421,9 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::StoreEmptyObject { .. }
                 | Instruction::StoreObjectLiteral { .. }
                 | Instruction::InitInObjectSlot { .. }
+                | Instruction::StoreNewArray { .. }
+                | Instruction::StoreArrayLiteral { .. }
+                | Instruction::PushValueToArray { .. }
                 | Instruction::CallReg { .. }
                 | Instruction::ConstructReg { .. }
                 | Instruction::SetAccumulator { .. }
@@ -629,13 +643,17 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::StoreInt32 { dst, .. }
         | Instruction::StoreFloat { dst, .. }
         | Instruction::StoreDouble { dst, .. }
+        | Instruction::StoreLiteral { dst, .. }
         | Instruction::GetArgument { dst, .. }
         | Instruction::This { dst }
         | Instruction::GetName { dst, .. }
         | Instruction::GetNameGlobal { dst, .. }
         | Instruction::StoreEmptyObject { dst }
         | Instruction::StoreObjectLiteral { dst, .. }
+        | Instruction::StoreNewArray { dst }
+        | Instruction::StoreArrayLiteral { dst, .. }
         | Instruction::PopIntoRegister { dst } => (0, rb(dst)),
+        Instruction::PushValueToArray { value, array } => (rb(value) | rb(array), 0),
         Instruction::SetAccumulator { src } => (rb(src), acc),
         Instruction::SetRegisterFromAccumulator { dst } => (acc, rb(dst)),
         Instruction::PushFromRegister { src } => (rb(src), 0),
@@ -739,12 +757,15 @@ pub(super) struct GraphCtx {
     pub(super) uses_this: bool,
     pub(super) uses_env_chain: bool,
     pub(super) is_pure_read_only: bool,
+    pub(super) outer_strict: bool,
+    pub(super) cur_strict: bool,
     pub(super) warm_for_cold_deopt: bool,
     pub(super) cur_block_is_header: bool,
     pub(super) env_stack_idx: Option<u32>,
     pub(super) global_env_len: Option<usize>,
     pub(super) snap: OptSnapshot,
     pub(super) consts: HeapConstPool,
+    pub(super) string_consts: Vec<JsString>,
     pub(super) pc_to_block: FxHashMap<u32, BlockId>,
     pub(super) block_params: FxHashMap<BlockId, Vec<ValueId>>,
     /// Current SSA values for virtual registers `0..reg_count` plus accumulator at `reg_count`.
@@ -784,9 +805,11 @@ pub(super) struct GraphCtx {
 }
 
 impl GraphCtx {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         reg_count: usize,
         max_arg_count: u32,
+        is_strict: bool,
         pure_for_self_call: bool,
         warm_for_cold_deopt: bool,
         snap: OptSnapshot,
@@ -833,12 +856,15 @@ impl GraphCtx {
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
+            outer_strict: is_strict,
+            cur_strict: is_strict,
             warm_for_cold_deopt,
             cur_block_is_header: true,
             env_stack_idx: None,
             global_env_len: None,
             snap,
             consts: HeapConstPool::default(),
+            string_consts: Vec::new(),
             pc_to_block,
             block_params,
             state: init_state,
@@ -866,6 +892,7 @@ impl GraphCtx {
         b: FuncBuilder,
         reg_count: usize,
         max_arg_count: u32,
+        is_strict: bool,
         snap: OptSnapshot,
         pc_to_block: FxHashMap<u32, BlockId>,
         block_params: FxHashMap<BlockId, Vec<ValueId>>,
@@ -885,12 +912,15 @@ impl GraphCtx {
             uses_this: false,
             uses_env_chain: false,
             is_pure_read_only: true,
+            outer_strict: is_strict,
+            cur_strict: is_strict,
             warm_for_cold_deopt,
             cur_block_is_header: true,
             env_stack_idx: None,
             global_env_len: None,
             snap,
             consts: HeapConstPool::default(),
+            string_consts: Vec::new(),
             pc_to_block,
             block_params,
             state,
@@ -1065,8 +1095,11 @@ impl GraphCtx {
             self.vstack.clear();
 
             let start = decoded.partition_point(|d| d.pc < leader_pc);
+            let end =
+                next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
+            let block_slice = &decoded[start..end];
             let mut terminated = false;
-            for item in &decoded[start..] {
+            for (idx, item) in block_slice.iter().enumerate() {
                 if item.pc >= next_pc_bound || terminated {
                     break;
                 }
@@ -1085,7 +1118,8 @@ impl GraphCtx {
                     }
                     return Err(BuildFailure::Unsupported);
                 }
-                terminated = self.emit_instr(&item.instr, item.pc, item.next_pc)?;
+                terminated =
+                    self.emit_instr(&item.instr, item.pc, item.next_pc, &block_slice[idx + 1..])?;
             }
 
             if !self.vstack.is_empty() {
@@ -1144,6 +1178,7 @@ impl GraphCtx {
         instr: &Instruction,
         pc: u32,
         next_pc: u32,
+        block_tail: &[DecodedInst],
     ) -> Result<bool, BuildFailure> {
         match *instr {
             Instruction::Move { dst, src } => {
@@ -1175,6 +1210,7 @@ impl GraphCtx {
             Instruction::StoreInt32 { dst, value } => self.emit_const_i32(dst, value),
             Instruction::StoreFloat { dst, value } => self.emit_const_f64(dst, f64::from(value)),
             Instruction::StoreDouble { dst, value } => self.emit_const_f64(dst, value),
+            Instruction::StoreLiteral { dst, index } => self.emit_store_literal(dst, index)?,
             Instruction::GetArgument { index, dst } => {
                 let idx = u16::try_from(u32::from(index)).map_err(|_| BuildFailure::Unsupported)?;
                 let v = self.param_val(idx).ok_or(BuildFailure::Unsupported)?;
@@ -1223,7 +1259,7 @@ impl GraphCtx {
                 });
                 return Ok(true);
             }
-            _ => return self.emit_mem_or_compute(instr, pc, next_pc),
+            _ => return self.emit_mem_or_compute(instr, pc, next_pc, block_tail),
         }
         Ok(false)
     }
@@ -1233,6 +1269,7 @@ impl GraphCtx {
         instr: &Instruction,
         pc: u32,
         next_pc: u32,
+        block_tail: &[DecodedInst],
     ) -> Result<bool, BuildFailure> {
         match *instr {
             Instruction::GetName { dst, binding_index } => {
@@ -1264,7 +1301,7 @@ impl GraphCtx {
                 object,
                 slot,
                 ..
-            } => self.emit_set_named(value, object, slot, pc),
+            } => self.emit_set_named(value, object, slot, pc, next_pc),
             Instruction::GetPropertyByValue {
                 dst,
                 key,
@@ -1285,7 +1322,7 @@ impl GraphCtx {
                 receiver,
                 object,
                 slot,
-            } => self.emit_set_keyed(value, key, receiver, object, slot, pc),
+            } => self.emit_set_keyed(value, key, receiver, object, slot, pc, next_pc),
             Instruction::StoreEmptyObject { dst } => {
                 self.emit_store_empty_object(dst, pc)?;
                 Ok(false)
@@ -1298,7 +1335,18 @@ impl GraphCtx {
                 value,
                 index,
             } => {
-                self.emit_init_in_object_slot(object, value, index, pc)?;
+                self.emit_init_in_object_slot(object, value, index, pc, next_pc)?;
+                Ok(false)
+            }
+            Instruction::StoreNewArray { dst } => {
+                self.emit_store_new_array(dst, pc)?;
+                Ok(false)
+            }
+            Instruction::StoreArrayLiteral { dst, index } => {
+                self.emit_store_array_literal(dst, index, pc)
+            }
+            Instruction::PushValueToArray { value, array } => {
+                self.emit_push_value_to_array(value, array, next_pc)?;
                 Ok(false)
             }
             Instruction::CallReg {
@@ -1317,6 +1365,7 @@ impl GraphCtx {
                 slot,
                 pc,
                 next_pc,
+                block_tail,
             ),
             Instruction::ConstructReg {
                 dst,
@@ -1365,7 +1414,7 @@ impl GraphCtx {
 
     fn emit_arith_or_bit(&mut self, instr: &Instruction, pc: u32, next_pc: u32) -> Option<bool> {
         if let Some((op, ops)) = as_num_bin(instr) {
-            return self.emit_num_bin(op, ops, pc);
+            return self.emit_num_bin(op, ops, pc, next_pc);
         }
         if let Some((op, ops)) = as_bit_op(instr) {
             self.emit_bit(op, ops, pc)?;
@@ -1444,17 +1493,44 @@ impl GraphCtx {
         self.box_set_f64(dst, c);
     }
 
-    fn emit_num_bin(&mut self, op: NumBin, ops: BinOperands, pc: u32) -> Option<bool> {
+    fn emit_num_bin(
+        &mut self,
+        op: NumBin,
+        ops: BinOperands,
+        pc: u32,
+        next_pc: u32,
+    ) -> Option<bool> {
         let (dst, lhs, rhs, slot) = ops;
         let fs = self.frame_state(pc)?;
         let bits = self.slot_bits(slot);
         let non_num = bits & (type_bits::STRING | type_bits::BIGINT | type_bits::OTHER);
+        let l_str = self.state_ty[usize::from(lhs)] == TypeSet::STRING;
+        let r_str = self.state_ty[usize::from(rhs)] == TypeSet::STRING;
+        if matches!(op, NumBin::Add)
+            && (non_num != 0 || l_str || r_str)
+            && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+        {
+            self.is_pure_read_only = false;
+            let after_fs = self.after_call_frame_state(next_pc, dst)?;
+            let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+            let res = self.b.emit_val(
+                Op::CallRuntime(RuntimeFn::AddGeneric, vec![lv, rv]),
+                Some(after_fs),
+            );
+            let res_ty = if l_str || r_str {
+                TypeSet::STRING
+            } else {
+                TypeSet::ANY_JS
+            };
+            self.set_reg(dst, res, res_ty);
+            return Some(false);
+        }
         let use_float = matches!(op, NumBin::Div)
             || (bits & (type_bits::DOUBLE | type_bits::INT32_OVERFLOWED)) != 0
             || self.state_ty[usize::from(lhs)] == TypeSet::DOUBLE
             || self.state_ty[usize::from(rhs)] == TypeSet::DOUBLE;
 
-        if non_num != 0 || (matches!(op, NumBin::Mod) && use_float) {
+        if non_num != 0 || l_str || r_str || (matches!(op, NumBin::Mod) && use_float) {
             self.b.terminate(Terminator::Deopt {
                 fs,
                 reason: DeoptReason::TypeMismatch,

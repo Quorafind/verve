@@ -6,33 +6,39 @@
 use boa_heap::{CellPtr, RawValue, ValueTag, cell_ptr_from_raw_value};
 use boa_jit_abi::{
     CONTEXT_SLOTS_OFFSET, ELEMENTS_CAPACITY_OFFSET, ElementsKind, FeedbackIcState,
-    INOBJECT_SLOTS_OFFSET, OBJECT_ELEMENTS_OFFSET, OBJECT_SLOTS_OFFSET, RuntimeFn,
+    INOBJECT_SLOTS_OFFSET, InstanceType, OBJECT_ELEMENTS_OFFSET, OBJECT_SLOTS_OFFSET, RuntimeFn,
     SLOT_ARRAY_DATA_OFFSET, SLOT_ARRAY_USED_OFFSET, call_state,
 };
 
 // Compile-time check that `boa_mir`'s `STRING_LENGTH_OFFSET` (40) matches `JsStringVTable::len`.
 const _: () = assert!(boa_string::JS_STRING_LEN_OFFSET == 40);
 use boa_mir::{
-    CallTarget, ConstVal, DeoptReason, FieldKind, HeapRef, IntCmp, IntrinsicOp, Op, ProtectorId,
-    Repr, Terminator, TypeSet, TypedArrayKind as MirTypedKind, ValueId,
+    CallTarget, ConstVal, DeoptReason, FieldKind, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op,
+    ProtectorId, Repr, Terminator, TypeSet, TypedArrayKind as MirTypedKind, ValueId,
 };
+use boa_string::JsString;
 use rustc_hash::FxHashMap;
 
 use crate::Context;
-use crate::object::cell::{cell_get_inobject_raw, cell_header, cell_is_function, cell_shape_ptr};
+use crate::builtins::{Array, RegExp};
+use crate::heap::TracedValue;
+use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
+use crate::object::cell::{
+    cell_get_inobject_raw, cell_header, cell_is_function, cell_shape_ptr, cell_try_downcast_ref,
+};
 use crate::object::dictionary::{NAME_DICT_VERSION_OFFSET, NameDictionary};
 use crate::object::protectors::ProtectorKind;
 use crate::object::shape::ShapeView;
 use crate::object::shape::v2::ShapeCell;
 use crate::object::slots::SlotArray;
 use crate::property::PropertyKey;
-use crate::vm::CodeBlock;
 use crate::vm::cache_ir::{CacheIrStub, FastStub, IcKind};
 use crate::vm::feedback::FeedbackVector;
-use crate::vm::opcode::{IndexOperand, RegisterOperand};
+use crate::vm::opcode::{IndexOperand, Instruction, RegisterOperand};
+use crate::vm::{CodeBlock, Constant};
 use boa_ast::scope::BindingLocatorScope;
 
-use super::graph::{BuildFailure, GraphCtx, InlineFrame};
+use super::graph::{BuildFailure, DecodedInst, GraphCtx, InlineFrame};
 use super::inline::{
     CtorSnap, InlineCallee, InlineOutcome, snapshot_inline_callee, snapshot_inline_ctor,
 };
@@ -186,9 +192,15 @@ pub(crate) struct OptSnapshot {
     pub(crate) global_env_len: Option<usize>,
     pub(crate) self_fn: Option<CellPtr>,
     pub(crate) math_fns: Vec<(MathIntrinsic, CellPtr)>,
+    pub(crate) array_push_fn: Option<CellPtr>,
+    pub(crate) array_pop_fn: Option<CellPtr>,
+    pub(crate) regexp_exec_fn: Option<CellPtr>,
     pub(crate) bindings: Vec<BindingMeta>,
+    pub(crate) string_literals: Vec<Option<JsString>>,
     pub(crate) empty_obj_shape: Option<AllocShape>,
     pub(crate) object_literal_shapes: Vec<Option<AllocShape>>,
+    pub(crate) empty_array_shape: Option<CellPtr>,
+    pub(crate) array_literals: Vec<Option<(CellPtr, CellPtr, u32)>>,
     pub(crate) inline_callees: FxHashMap<usize, InlineCallee>,
     pub(crate) inline_ctors: FxHashMap<usize, CtorSnap>,
 }
@@ -279,6 +291,14 @@ impl OptSnapshot {
             warm_for_cold_deopt,
         );
         let (empty_obj_shape, object_literal_shapes) = snapshot_object_shapes(context, code);
+        let (empty_array_shape, array_literals) =
+            snapshot_array_shapes(array_base_shape, array_proto, code);
+        let string_literals = snapshot_string_literals(code);
+        let array_proto_obj = context.intrinsics().constructors().array().prototype();
+        let regexp_proto_obj = context.intrinsics().constructors().regexp().prototype();
+        let array_push_fn = snapshot_builtin_method(&array_proto_obj, "push", Array::push);
+        let array_pop_fn = snapshot_builtin_method(&array_proto_obj, "pop", Array::pop);
+        let regexp_exec_fn = snapshot_builtin_method(&regexp_proto_obj, "exec", RegExp::exec);
         Self {
             fb_bits,
             ic_entries,
@@ -295,9 +315,15 @@ impl OptSnapshot {
             global_env_len,
             self_fn,
             math_fns: snapshot_math_fns(context),
+            array_push_fn,
+            array_pop_fn,
+            regexp_exec_fn,
             bindings,
+            string_literals,
             empty_obj_shape,
             object_literal_shapes,
+            empty_array_shape,
+            array_literals,
             inline_callees,
             inline_ctors,
         }
@@ -494,6 +520,65 @@ fn snapshot_object_shapes(
     (empty_shape, literal_shapes)
 }
 
+fn snapshot_array_shape_valid(shape: CellPtr) -> Option<CellPtr> {
+    // SAFETY: `shape` is a live `ShapeCell` under no-GC.
+    let sc = unsafe { ShapeCell::from_cell(shape) };
+    (sc.instance_type == InstanceType::Array
+        && !sc.is_dictionary()
+        && !sc.is_exclusive()
+        && sc.instance_words.get() == 5)
+        .then_some(shape)
+}
+
+type ArrayShapesSnapshot = (Option<CellPtr>, Vec<Option<(CellPtr, CellPtr, u32)>>);
+
+fn snapshot_array_shapes(
+    array_base_shape: CellPtr,
+    array_proto: CellPtr,
+    code: &CodeBlock,
+) -> ArrayShapesSnapshot {
+    let empty_shape = snapshot_array_shape_valid(array_base_shape);
+    let literals = code
+        .array_literals
+        .iter()
+        .map(|lit| {
+            let shape = lit
+                .cached_shape
+                .get(array_proto)
+                .and_then(snapshot_array_shape_valid)?;
+            let tpl = lit.elements_template.get()?;
+            let len = u32::try_from(lit.elements.len()).ok()?;
+            Some((shape, tpl, len))
+        })
+        .collect();
+    (empty_shape, literals)
+}
+
+fn snapshot_string_literals(code: &CodeBlock) -> Vec<Option<JsString>> {
+    code.constants
+        .iter()
+        .map(|c| match c {
+            Constant::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn snapshot_builtin_method(
+    proto: &crate::object::JsObject,
+    name: &str,
+    expected: NativeFunctionPointer,
+) -> Option<CellPtr> {
+    let key = PropertyKey::String(JsString::from(name));
+    let desc = proto.borrow().properties().get(&key)?;
+    let obj = desc.value()?.as_object()?;
+    let cell = obj.cell_ptr();
+    let matches = cell_try_downcast_ref::<NativeFunctionObject>(cell)
+        .and_then(|nf| nf.f.as_fn_ptr())
+        .is_some_and(|fp| core::ptr::fn_addr_eq(fp, expected));
+    matches.then_some(cell)
+}
+
 fn snapshot_dict_slots(code: &CodeBlock, obj_cell: CellPtr) -> Vec<Option<DictSlot>> {
     let shape = cell_shape_ptr(obj_cell);
     if !ShapeView::from_cell(shape).is_unique() {
@@ -649,7 +734,7 @@ fn snapshot_math_fns(context: &Context) -> Vec<(MathIntrinsic, CellPtr)> {
     ];
     let mut out = Vec::with_capacity(specs.len());
     for (name, kind) in specs {
-        let key = PropertyKey::String(crate::JsString::from(name));
+        let key = PropertyKey::String(JsString::from(name));
         if let Some(desc) = math.borrow().properties().get(&key)
             && let Some(val) = desc.value()
             && let Some(obj) = val.as_object()
@@ -1236,6 +1321,7 @@ impl GraphCtx {
         object: RegisterOperand,
         slot: IndexOperand,
         pc: u32,
+        next_pc: u32,
     ) -> Result<bool, BuildFailure> {
         if let Some(slot_index) = self
             .ctor_store_slots
@@ -1245,7 +1331,9 @@ impl GraphCtx {
             let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
             let (obj, val) = (self.reg_val(object), self.reg_val(value));
             let off = fixed_slot_off(slot_index)?;
-            self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+            if self.may_be_rc(value) {
+                self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+            }
             let wb = self.may_be_object(value);
             self.b
                 .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
@@ -1260,7 +1348,7 @@ impl GraphCtx {
             IcPlan::Mono(MonoIc::OwnFixedStore { shape, slot_index }) => {
                 let sref = self.consts.intern(shape);
                 self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
-                self.emit_fixed_store_unchecked(obj, val, slot_index, wb, fs)?;
+                self.emit_fixed_store_unchecked(obj, value, val, slot_index, wb, fs, next_pc)?;
                 Ok(false)
             }
             IcPlan::Mono(MonoIc::OwnDynamicStore {
@@ -1273,7 +1361,6 @@ impl GraphCtx {
                 Ok(false)
             }
             IcPlan::Poly(entries) => {
-                self.b.emit_void(Op::GuardNotRc(val), Some(fs));
                 let merge_bb = self.b.create_block();
                 for entry in entries {
                     let Some(shape) = entry.shape_cell() else {
@@ -1292,7 +1379,9 @@ impl GraphCtx {
                     self.b.switch_to_block(hit_bb);
                     match entry {
                         MonoIc::OwnFixedStore { slot_index, .. } => {
-                            self.emit_fixed_store_unchecked(obj, val, slot_index, wb, fs)?;
+                            self.emit_fixed_store_unchecked(
+                                obj, value, val, slot_index, wb, fs, next_pc,
+                            )?;
                         }
                         MonoIc::OwnDynamicStore { dynamic_index, .. } => {
                             self.emit_dynamic_store_unchecked(obj, val, dynamic_index, wb, fs)?;
@@ -1316,23 +1405,96 @@ impl GraphCtx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_fixed_store_unchecked(
         &mut self,
         obj: ValueId,
+        val_reg: RegisterOperand,
         val: ValueId,
         slot_index: u32,
         wb: bool,
         fs: boa_mir::FsId,
+        next_pc: u32,
     ) -> Result<(), BuildFailure> {
         let off = fixed_slot_off(slot_index)?;
+        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+            let old = self.b.emit_val(
+                Op::LoadField(obj, FieldKind::Fixed, off, Repr::Tagged),
+                None,
+            );
+            self.b.emit_void(Op::GuardNotRc(old), Some(fs));
+            if self.may_be_rc(val_reg) {
+                self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+            }
+            self.b
+                .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+            return Ok(());
+        }
+        let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
+        let slot_i32 = i32::try_from(slot_index).map_err(|_| BuildFailure::Unsupported)?;
+        if self.state_ty[usize::from(val_reg)] == TypeSet::STRING {
+            let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
+            let _ = self.b.emit_val(
+                Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
+                Some(post_fs),
+            );
+            return Ok(());
+        }
         let old = self.b.emit_val(
             Op::LoadField(obj, FieldKind::Fixed, off, Repr::Tagged),
             None,
         );
-        self.b.emit_void(Op::GuardNotRc(old), Some(fs));
-        self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+        let old_not_rc = self.b.emit_val(Op::TestNotRc(old), None);
+        let (fast_bb, slow_bb, merge_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        if self.may_be_rc(val_reg) {
+            let chk_val = self.b.create_block();
+            self.b.terminate(Terminator::Branch {
+                cond: old_not_rc,
+                then_target: chk_val,
+                then_args: Vec::new(),
+                else_target: slow_bb,
+                else_args: Vec::new(),
+            });
+            self.b.switch_to_block(chk_val);
+            let val_not_rc = self.b.emit_val(Op::TestNotRc(val), None);
+            self.b.terminate(Terminator::Branch {
+                cond: val_not_rc,
+                then_target: fast_bb,
+                then_args: Vec::new(),
+                else_target: slow_bb,
+                else_args: Vec::new(),
+            });
+        } else {
+            self.b.terminate(Terminator::Branch {
+                cond: old_not_rc,
+                then_target: fast_bb,
+                then_args: Vec::new(),
+                else_target: slow_bb,
+                else_args: Vec::new(),
+            });
+        }
+        self.b.switch_to_block(fast_bb);
         self.b
             .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: Vec::new(),
+        });
+        self.b.switch_to_block(slow_bb);
+        let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
+        let _ = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
+            Some(post_fs),
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: Vec::new(),
+        });
+        self.b.switch_to_block(merge_bb);
         Ok(())
     }
 
@@ -1439,6 +1601,7 @@ impl GraphCtx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_set_keyed(
         &mut self,
         value: RegisterOperand,
@@ -1447,6 +1610,7 @@ impl GraphCtx {
         object: RegisterOperand,
         slot: IndexOperand,
         pc: u32,
+        next_pc: u32,
     ) -> Result<bool, BuildFailure> {
         self.is_pure_read_only = false;
         if u32::from(receiver) != u32::from(object) {
@@ -1457,6 +1621,129 @@ impl GraphCtx {
         match self.ic_plan(slot) {
             IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
             IcPlan::Mono(MonoIc::DenseElementStore) => {
+                if !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.cur_strict == self.outer_strict
+                {
+                    self.b.emit_void(
+                        Op::GuardProtector(ProtectorId::new(ProtectorKind::NoElements as u16)),
+                        Some(fs),
+                    );
+                    let key_val = self.reg_val(key);
+                    let idx = self.guard_unbox_i32(key, fs);
+                    let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
+                    let proto_ref = self.consts.intern(self.snap.array_proto);
+                    let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
+
+                    let is_arr = self.b.emit_val(Op::TestDenseArray(obj, proto_ref), None);
+                    let chk_elems = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond: is_arr,
+                        then_target: chk_elems,
+                        then_args: Vec::new(),
+                        else_target: slow_bb,
+                        else_args: Vec::new(),
+                    });
+
+                    self.b.switch_to_block(chk_elems);
+                    let elems = self.b.emit_val(
+                        Op::LoadField(
+                            obj,
+                            FieldKind::Fixed,
+                            u32_off(OBJECT_ELEMENTS_OFFSET),
+                            Repr::Tagged,
+                        ),
+                        None,
+                    );
+                    let null_v = self.c_val(ConstVal::Null);
+                    let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
+                    let chk_bounds = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond: is_null,
+                        then_target: slow_bb,
+                        then_args: Vec::new(),
+                        else_target: chk_bounds,
+                        else_args: Vec::new(),
+                    });
+
+                    self.b.switch_to_block(chk_bounds);
+                    let cap = self.b.emit_val(
+                        Op::LoadField(
+                            elems,
+                            FieldKind::Fixed,
+                            u32_off(ELEMENTS_CAPACITY_OFFSET),
+                            Repr::Int32,
+                        ),
+                        None,
+                    );
+                    let in_cap = self.b.emit_val(Op::CmpI32(IntCmp::Ult, idx, cap), None);
+                    let chk_len = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond: in_cap,
+                        then_target: chk_len,
+                        then_args: Vec::new(),
+                        else_target: slow_bb,
+                        else_args: Vec::new(),
+                    });
+
+                    self.b.switch_to_block(chk_len);
+                    let len = self
+                        .b
+                        .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(obj)), None);
+                    let in_len = self.b.emit_val(Op::CmpI32(IntCmp::Ult, idx, len), None);
+                    let chk_store = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond: in_len,
+                        then_target: chk_store,
+                        then_args: Vec::new(),
+                        else_target: slow_bb,
+                        else_args: Vec::new(),
+                    });
+
+                    self.b.switch_to_block(chk_store);
+                    let store_ok = self.b.emit_val(Op::TestDenseStore(obj, elems, val), None);
+                    let chk_old = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond: store_ok,
+                        then_target: chk_old,
+                        then_args: Vec::new(),
+                        else_target: slow_bb,
+                        else_args: Vec::new(),
+                    });
+
+                    self.b.switch_to_block(chk_old);
+                    let old = self.b.emit_val(Op::LoadElement(elems, idx), None);
+                    let old_not_rc = self.b.emit_val(Op::TestNotRc(old), None);
+                    let fast_bb = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond: old_not_rc,
+                        then_target: fast_bb,
+                        then_args: Vec::new(),
+                        else_target: slow_bb,
+                        else_args: Vec::new(),
+                    });
+
+                    self.b.switch_to_block(fast_bb);
+                    let wb = self.may_be_object(value);
+                    self.b
+                        .emit_void(Op::StoreElement(elems, idx, val, wb), None);
+                    self.b.terminate(Terminator::Jump {
+                        target: merge_bb,
+                        args: Vec::new(),
+                    });
+
+                    self.b.switch_to_block(slow_bb);
+                    let _ = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::SetKeyedGeneric, vec![obj, key_val, val]),
+                        Some(post_fs),
+                    );
+                    self.b.terminate(Terminator::Jump {
+                        target: merge_bb,
+                        args: Vec::new(),
+                    });
+
+                    self.b.switch_to_block(merge_bb);
+                    return Ok(false);
+                }
                 self.b.emit_void(Op::GuardDenseArray(obj), Some(fs));
                 let elems = self.b.emit_val(
                     Op::LoadField(
@@ -1525,6 +1812,7 @@ impl GraphCtx {
         slot: IndexOperand,
         pc: u32,
         next_pc: u32,
+        block_tail: &[DecodedInst],
     ) -> Result<bool, BuildFailure> {
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (cstate, ctarget) = self
@@ -1554,6 +1842,53 @@ impl GraphCtx {
                 .find(|&(_, cell)| cell == target_cell)
             {
                 self.emit_math_intrinsic(math_op, dst, func, target_cell, (start, argc), fs)?;
+                return Ok(false);
+            }
+
+            // Fast path 1b: inline `Array.prototype.push(v)` (1 arg) with cold slow-path fallback.
+            if argc == 1
+                && self.snap.array_push_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                self.emit_inline_array_push(dst, this_reg, func, start, target_cell, fs, next_pc)?;
+                return Ok(false);
+            }
+
+            // Fast path 1c: inline `Array.prototype.pop()` (0 args) with cold fallback.
+            if argc == 0
+                && self.snap.array_pop_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                self.emit_inline_array_pop(dst, this_reg, func, target_cell, fs, next_pc)?;
+                return Ok(false);
+            }
+
+            // Fast path 1d: allocation-free `RegExp.prototype.exec(s)` when match result is only
+            // compared against `null` / tested for truthiness and dead afterward.
+            if argc == 1
+                && self.snap.regexp_exec_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                && is_result_only_null_or_bool_tested(
+                    block_tail,
+                    dst,
+                    &self.live_in,
+                    self.reg_count,
+                )
+            {
+                self.is_pure_read_only = false;
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let this_val = self.reg_val(this_reg);
+                let input_val = self.state[start];
+                let ret = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::ToBoolean, vec![this_val, input_val]),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, ret, TypeSet::ANY_JS);
                 return Ok(false);
             }
 
@@ -1679,21 +2014,474 @@ impl GraphCtx {
         Ok(false)
     }
 
+    pub(super) fn emit_store_literal(
+        &mut self,
+        dst: RegisterOperand,
+        index: IndexOperand,
+    ) -> Result<(), BuildFailure> {
+        let Some(s) = self
+            .snap
+            .string_literals
+            .get(usize::from(index))
+            .and_then(|o| o.as_ref())
+            .cloned()
+        else {
+            return Err(BuildFailure::Unsupported);
+        };
+        let tv = TracedValue::from_js_value(s.clone().into());
+        let raw = tv.raw();
+        drop(tv);
+        self.string_consts.push(s);
+        let v = self.c_val(ConstVal::Raw(raw));
+        self.set_reg(dst, v, TypeSet::STRING);
+        Ok(())
+    }
+
+    pub(super) fn emit_store_new_array(
+        &mut self,
+        dst: RegisterOperand,
+        pc: u32,
+    ) -> Result<(), BuildFailure> {
+        let shape = self
+            .snap
+            .empty_array_shape
+            .ok_or(BuildFailure::Unsupported)?;
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let sref = self.consts.intern(shape);
+        let arr = self.b.emit_val(Op::Allocate(sref, 5), Some(fs));
+        let zero = self.c_i32(0);
+        let _ = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::InitArrayHeader(arr, zero)), None);
+        self.set_reg(dst, arr, TypeSet::OBJECT);
+        Ok(())
+    }
+
+    pub(super) fn emit_store_array_literal(
+        &mut self,
+        dst: RegisterOperand,
+        index: IndexOperand,
+        pc: u32,
+    ) -> Result<bool, BuildFailure> {
+        let Some((shape, tpl_elems, len)) = self
+            .snap
+            .array_literals
+            .get(usize::from(index))
+            .copied()
+            .flatten()
+        else {
+            return self.emit_cold_unreached_or_needs_fb(pc);
+        };
+        let len_i32 = i32::try_from(len).map_err(|_| BuildFailure::Unsupported)?;
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let sref = self.consts.intern(shape);
+        let tref = self.consts.intern(tpl_elems);
+        let arr = self.b.emit_val(Op::Allocate(sref, 5), Some(fs));
+        let len_v = self.c_i32(len_i32);
+        let _ = self.b.emit_val(
+            Op::Intrinsic(IntrinsicOp::InitArrayHeader(arr, len_v)),
+            None,
+        );
+        let tpl_val = self.c_val(ConstVal::Heap(tref));
+        self.b.emit_void(
+            Op::StoreField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                tpl_val,
+                true,
+            ),
+            None,
+        );
+        self.set_reg(dst, arr, TypeSet::OBJECT);
+        Ok(false)
+    }
+
+    pub(super) fn emit_push_value_to_array(
+        &mut self,
+        value: RegisterOperand,
+        array: RegisterOperand,
+        next_pc: u32,
+    ) -> Result<(), BuildFailure> {
+        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+            return Err(BuildFailure::Unsupported);
+        }
+        self.is_pure_read_only = false;
+        let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
+        let arr = self.reg_val(array);
+        let val = self.reg_val(value);
+        let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
+        let _ = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![arr, val, mode]),
+            Some(post_fs),
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inline_array_push(
+        &mut self,
+        dst: RegisterOperand,
+        this_reg: RegisterOperand,
+        func: RegisterOperand,
+        arg_idx: usize,
+        target_cell: CellPtr,
+        fs: boa_mir::FsId,
+        next_pc: u32,
+    ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
+        let callee = self.reg_val(func);
+        let fref = self.consts.intern(target_cell);
+        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        self.b.emit_void(
+            Op::GuardProtector(ProtectorId::new(ProtectorKind::NoElements as u16)),
+            Some(fs),
+        );
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let arr = self.reg_val(this_reg);
+        let val = self.state[arg_idx];
+        let val_wb = self.state_ty[arg_idx].contains(TypeSet::OBJECT);
+        let proto_ref = self.consts.intern(self.snap.array_proto);
+
+        let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
+        let res = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+
+        let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
+        let chk_elems = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_arr,
+            then_target: chk_elems,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_elems);
+        let elems = self.b.emit_val(
+            Op::LoadField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                Repr::Tagged,
+            ),
+            None,
+        );
+        let null_v = self.c_val(ConstVal::Null);
+        let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
+        let chk_store = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_null,
+            then_target: slow_bb,
+            then_args: Vec::new(),
+            else_target: chk_store,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_store);
+        let store_ok = self.b.emit_val(Op::TestDenseStore(arr, elems, val), None);
+        let chk_cap = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: store_ok,
+            then_target: chk_cap,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_cap);
+        let len = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+        let cap = self.b.emit_val(
+            Op::LoadField(
+                elems,
+                FieldKind::Fixed,
+                u32_off(ELEMENTS_CAPACITY_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let in_cap = self.b.emit_val(Op::CmpI32(IntCmp::Ult, len, cap), None);
+        let fast_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: in_cap,
+            then_target: fast_bb,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(fast_bb);
+        self.b
+            .emit_void(Op::StoreElement(elems, len, val, val_wb), None);
+        let one = self.c_i32(1);
+        let new_len = self
+            .b
+            .emit_val(Op::AddI32(len, one, OnOverflow::Wrap), None);
+        let _ = self.b.emit_val(
+            Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, new_len)),
+            None,
+        );
+        let boxed = self.b.emit_val(Op::BoxInt32(new_len), None);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![boxed],
+        });
+
+        self.b.switch_to_block(slow_bb);
+        let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
+        let slow_res = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![arr, val, mode]),
+            Some(after_fs),
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![slow_res],
+        });
+
+        self.b.switch_to_block(merge_bb);
+        self.set_reg(dst, res, TypeSet::ANY_JS);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inline_array_pop(
+        &mut self,
+        dst: RegisterOperand,
+        this_reg: RegisterOperand,
+        func: RegisterOperand,
+        target_cell: CellPtr,
+        fs: boa_mir::FsId,
+        next_pc: u32,
+    ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
+        let callee = self.reg_val(func);
+        let fref = self.consts.intern(target_cell);
+        self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+        self.b.emit_void(
+            Op::GuardProtector(ProtectorId::new(ProtectorKind::NoElements as u16)),
+            Some(fs),
+        );
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let arr = self.reg_val(this_reg);
+        let proto_ref = self.consts.intern(self.snap.array_proto);
+
+        let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
+        let res = self
+            .b
+            .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
+
+        let is_arr = self.b.emit_val(Op::TestDenseArray(arr, proto_ref), None);
+        let chk_elems = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_arr,
+            then_target: chk_elems,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_elems);
+        let elems = self.b.emit_val(
+            Op::LoadField(
+                arr,
+                FieldKind::Fixed,
+                u32_off(OBJECT_ELEMENTS_OFFSET),
+                Repr::Tagged,
+            ),
+            None,
+        );
+        let null_v = self.c_val(ConstVal::Null);
+        let is_null = self.b.emit_val(Op::CmpTaggedIdentity(elems, null_v), None);
+        let chk_store = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_null,
+            then_target: slow_bb,
+            then_args: Vec::new(),
+            else_target: chk_store,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_store);
+        // An `Int32` dummy value checks `!NOT_EXTENSIBLE | !IS_PROTOTYPE | !WATCHED`, writable
+        // `length`, and `!COW` uniformly across all 6 dense `ElementsKind`s.
+        let dummy_i32 = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
+        let store_ok = self
+            .b
+            .emit_val(Op::TestDenseStore(arr, elems, dummy_i32), None);
+        let chk_len = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: store_ok,
+            then_target: chk_len,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_len);
+        let len = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::ArrayLength(arr)), None);
+        let zero = self.c_i32(0);
+        let gt0 = self.b.emit_val(Op::CmpI32(IntCmp::Gt, len, zero), None);
+        let chk_cap = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: gt0,
+            then_target: chk_cap,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_cap);
+        let cap = self.b.emit_val(
+            Op::LoadField(
+                elems,
+                FieldKind::Fixed,
+                u32_off(ELEMENTS_CAPACITY_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let le_cap = self.b.emit_val(Op::CmpI32(IntCmp::Le, len, cap), None);
+        let load_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: le_cap,
+            then_target: load_bb,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(load_bb);
+        let one = self.c_i32(1);
+        let new_len = self
+            .b
+            .emit_val(Op::SubI32(len, one, OnOverflow::Wrap), None);
+        let val = self.b.emit_val(Op::LoadElement(elems, new_len), None);
+        let hole = self.c_val(ConstVal::Hole);
+        let is_hole = self.b.emit_val(Op::CmpTaggedIdentity(val, hole), None);
+        let chk_rc = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: is_hole,
+            then_target: slow_bb,
+            then_args: Vec::new(),
+            else_target: chk_rc,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_rc);
+        let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
+        let fast_bb = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: not_rc,
+            then_target: fast_bb,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(fast_bb);
+        self.b
+            .emit_void(Op::StoreElement(elems, new_len, hole, false), None);
+        let _ = self.b.emit_val(
+            Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, new_len)),
+            None,
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![val],
+        });
+
+        self.b.switch_to_block(slow_bb);
+        let slow_res = self.b.emit_val(
+            Op::CallJs(CallTarget::Known(fref), arr, Vec::new()),
+            Some(after_fs),
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![slow_res],
+        });
+
+        self.b.switch_to_block(merge_bb);
+        self.set_reg(dst, res, TypeSet::ANY_JS);
+        Ok(())
+    }
+
     pub(super) fn emit_init_in_object_slot(
         &mut self,
         object: RegisterOperand,
         value: RegisterOperand,
         index: IndexOperand,
         pc: u32,
+        next_pc: u32,
     ) -> Result<(), BuildFailure> {
         self.is_pure_read_only = false;
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
-        let off = fixed_slot_off(u32::from(index))?;
-        self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+        let slot_idx = u32::from(index);
+        let off = fixed_slot_off(slot_idx)?;
         let wb = self.may_be_object(value);
+        if !self.may_be_rc(value) {
+            self.b
+                .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+            return Ok(());
+        }
+        if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {
+            self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+            self.b
+                .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+            return Ok(());
+        }
+        let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
+        let slot_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
+        if self.state_ty[usize::from(value)] == TypeSet::STRING {
+            let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
+            let _ = self.b.emit_val(
+                Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
+                Some(post_fs),
+            );
+            return Ok(());
+        }
+        let not_rc = self.b.emit_val(Op::TestNotRc(val), None);
+        let (fast_bb, slow_bb, merge_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.terminate(Terminator::Branch {
+            cond: not_rc,
+            then_target: fast_bb,
+            then_args: Vec::new(),
+            else_target: slow_bb,
+            else_args: Vec::new(),
+        });
+        self.b.switch_to_block(fast_bb);
         self.b
             .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: Vec::new(),
+        });
+        self.b.switch_to_block(slow_bb);
+        let slot_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(slot_i32)));
+        let _ = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::SetNamedGeneric, vec![obj, slot_raw, val]),
+            Some(post_fs),
+        );
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: Vec::new(),
+        });
+        self.b.switch_to_block(merge_bb);
         Ok(())
     }
 
@@ -1874,6 +2662,11 @@ impl GraphCtx {
         ty.contains(TypeSet::OBJECT)
     }
 
+    fn may_be_rc(&self, reg: RegisterOperand) -> bool {
+        let ty = self.state_ty[usize::from(reg)];
+        ty.intersects(TypeSet::STRING | TypeSet::SYMBOL | TypeSet::BIGINT)
+    }
+
     fn guard_unbox_i32_val(&mut self, v: ValueId, fs: boa_mir::FsId) -> ValueId {
         self.b.emit_void(Op::GuardInt32(v), Some(fs));
         self.b.emit_val(Op::UnboxInt32(v), None)
@@ -1899,4 +2692,99 @@ fn dynamic_slot_off(dynamic_index: u32) -> Result<u32, BuildFailure> {
                 .ok_or(BuildFailure::Unsupported)?,
         )
         .ok_or(BuildFailure::Unsupported)
+}
+
+/// Checks whether a `RegExp.prototype.exec` result stored in `dst` is consumed solely by a
+/// same-block `null` comparison or boolean test within the next few instructions and is dead
+/// thereafter (e.g. `const m = re.exec(s); if (m === null) ...`).
+fn is_result_only_null_or_bool_tested(
+    block_tail: &[DecodedInst],
+    dst: RegisterOperand,
+    live_in: &FxHashMap<u32, u128>,
+    reg_count: usize,
+) -> bool {
+    let is_dead_at = |pc: u32, reg: usize| -> bool {
+        if reg >= reg_count || reg >= 128 {
+            return false;
+        }
+        let mask = live_in.get(&pc).copied().unwrap_or(u128::MAX);
+        ((mask >> reg) & 1) == 0
+    };
+    let mut tracked = usize::from(dst);
+    let mut null_mask: u128 = 0;
+    for item in block_tail.iter().take(4) {
+        match item.instr {
+            Instruction::StoreNull { dst: nd } => {
+                let n = usize::from(nd);
+                if n == tracked {
+                    return true;
+                }
+                if n < 128 {
+                    null_mask |= 1u128 << n;
+                }
+            }
+            Instruction::Move { dst: md, src: ms } => {
+                let (d, s) = (usize::from(md), usize::from(ms));
+                if d < 128 {
+                    if s < 128 && ((null_mask >> s) & 1) != 0 {
+                        null_mask |= 1u128 << d;
+                    } else {
+                        null_mask &= !(1u128 << d);
+                    }
+                }
+                if s == tracked {
+                    if !is_dead_at(item.next_pc, tracked) {
+                        return false;
+                    }
+                    tracked = d;
+                } else if d == tracked {
+                    return true;
+                }
+            }
+            Instruction::StrictEq {
+                dst: cd, lhs, rhs, ..
+            }
+            | Instruction::StrictNotEq {
+                dst: cd, lhs, rhs, ..
+            }
+            | Instruction::Eq {
+                dst: cd, lhs, rhs, ..
+            }
+            | Instruction::NotEq {
+                dst: cd, lhs, rhs, ..
+            } => {
+                let (l, r, d) = (usize::from(lhs), usize::from(rhs), usize::from(cd));
+                let l_null = l < 128 && ((null_mask >> l) & 1) != 0;
+                let r_null = r < 128 && ((null_mask >> r) & 1) != 0;
+                if (l == tracked && r_null) || (r == tracked && l_null) {
+                    return d == tracked || is_dead_at(item.next_pc, tracked);
+                }
+                return false;
+            }
+            Instruction::JumpIfNotEqual { address, lhs, rhs } => {
+                let (l, r) = (usize::from(lhs), usize::from(rhs));
+                let l_null = l < 128 && ((null_mask >> l) & 1) != 0;
+                let r_null = r < 128 && ((null_mask >> r) & 1) != 0;
+                if (l == tracked && r_null) || (r == tracked && l_null) {
+                    return is_dead_at(item.next_pc, tracked)
+                        && is_dead_at(u32::from(address), tracked);
+                }
+                return false;
+            }
+            Instruction::JumpIfTrue { address, value }
+            | Instruction::JumpIfFalse { address, value }
+            | Instruction::JumpIfNullOrUndefined { address, value } => {
+                if usize::from(value) == tracked {
+                    return is_dead_at(item.next_pc, tracked)
+                        && is_dead_at(u32::from(address), tracked);
+                }
+                return false;
+            }
+            Instruction::LogicalNot { value } => {
+                return usize::from(value) == tracked;
+            }
+            _ => return false,
+        }
+    }
+    false
 }

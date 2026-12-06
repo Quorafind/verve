@@ -727,7 +727,8 @@ fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
         const desc = Object.getOwnPropertyDescriptor(m, "index");
         const keys = Object.keys(m).join(",");
 
-        // 4. Loop calling Array.prototype.push stops OSR retry spinning after attempt budget.
+        // 4. Loop calling Array.prototype.push now compiles directly to OSR T2 (since O7),
+        //    while an unsupported loop (e.g. `delete`) caps OSR retries and sets `OSR_FAILED`.
         var pushLoop = function () {
             let out = [];
             for (let i = 0; i < 4000; i++) {
@@ -737,13 +738,23 @@ fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
             return out.length;
         };
         const pLen = pushLoop();
+        var osrCapLoop = function () {
+            const tmp = { k: 1 };
+            let s = 0;
+            for (let i = 0; i < 4000; i++) {
+                delete tmp.z;
+                s += i & 1;
+            }
+            return s;
+        };
+        const capSum = osrCapLoop();
 
         [
             s0, String(s1), s2, a.length, 0 in a, a[2].x,
             sc, protoReads,
             m[0], m[1], m[2], m.index, m.input, String(m.groups),
             desc.writable, desc.enumerable, desc.configurable, keys,
-            pLen,
+            pLen, capSum,
         ].join("|")
     "#;
 
@@ -764,10 +775,33 @@ fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
     let pfb = crate::object::cell::cell_function_feedback_cell(pobj.cell_ptr())
         .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
         .expect("pushLoop fb");
+    let pdiag = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
+        .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(pfb)));
+    let psfi = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
+        .and_then(|(cb, _, _)| cb.sfi.get());
+    let (p_deopts, p_attempts) = psfi.map_or((0, 0), |s| {
+        let r = crate::vm::sfi::SharedFunctionInfo::from_cell(s);
+        (r.deopt_count.get(), r.opt_attempts.get())
+    });
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(pfb).is_some(),
+        "pushLoop should compile directly to OSR T2 (ticks={}, flags={:#x}, deopts={p_deopts}, attempts={p_attempts}, diag={pdiag:?})",
+        crate::vm::feedback::FeedbackVector::profiler_ticks(pfb),
+        crate::vm::feedback::FeedbackVector::flags(pfb),
+    );
+
+    let cf = def
+        .global_object()
+        .get(crate::JsString::from("osrCapLoop"), &mut def)
+        .expect("osrCapLoop");
+    let cobj = cf.as_object().expect("osrCapLoop obj");
+    let cfb = crate::object::cell::cell_function_feedback_cell(cobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("osrCapLoop fb");
     assert_ne!(
-        crate::vm::feedback::FeedbackVector::flags(pfb) & boa_jit_abi::feedback_flags::OSR_FAILED,
+        crate::vm::feedback::FeedbackVector::flags(cfb) & boa_jit_abi::feedback_flags::OSR_FAILED,
         0,
-        "pushLoop must cap OSR retries and set OSR_FAILED instead of spinning"
+        "osrCapLoop must cap OSR retries and set OSR_FAILED instead of spinning"
     );
 
     let mut gc_ctx = Context::default();
@@ -1810,4 +1844,221 @@ fn o6_multiframe_inline_deopt_poly_devirt_branching_ctor_and_construct_generic()
         .eval(Source::from_bytes(script))
         .expect("eager moving-gc o6 eval");
     assert_eq!(got_eager, expected);
+}
+
+#[test]
+fn o7_arrays_strings_rc_stores_push_pop_for_of_and_regex_bool_t2() {
+    let script = r#"
+        'use strict';
+
+        // 1. StoreNewArray, StoreArrayLiteral, PushValueToArray, Array.prototype.{push,pop},
+        //    StoreLiteral, String+Int32 Add, and RC object literal / fixed slot stores in T2.
+        function buildAndDrain(n) {
+            const stack = [];
+            const cow = [1, 2, 3, 4];
+            cow[0] = n;
+            const dyn = [n, n + 1, "lit_" + n];
+            let total = cow[0] + cow[3] + dyn.length;
+            for (let i = 0; i < n; i++) {
+                const item = { id: i, tag: "k" + i, rev: i + "_v", extra: "x" + "y" };
+                item.tag = "m" + i;
+                stack.push(item);
+            }
+            while (stack.length > 0) {
+                const popped = stack.pop();
+                total += popped.id + popped.tag.length + popped.rev.length + popped.extra.length;
+            }
+            const emptyPop = stack.pop();
+            return total + (emptyPop === undefined ? 1 : 0);
+        }
+
+        // 2. Holey `new Array(N)` write + growth + COW + widening + out-of-bounds + custom proto setter.
+        function fillHoley(n) {
+            const a = new Array(n);
+            for (let i = 0; i < n; i++) {
+                a[i] = i * 2 + 1;
+            }
+            let sum = 0;
+            for (let i = 0; i < a.length; i++) sum += a[i];
+            a[n] = "tail";
+            return sum + a.length + a[n].length;
+        }
+        function testCustomProtoSetter() {
+            let hits = 0;
+            const proto = { set 0(v) { hits += v; } };
+            const a = new Array(3);
+            Object.setPrototypeOf(a, proto);
+            function setAt0(arr, v) { arr[0] = v; }
+            const warm = [1, 2, 3];
+            for (let i = 0; i < 40; i++) setAt0(warm, i);
+            setAt0(a, 7);
+            return hits + ":" + warm[0];
+        }
+        function testReadonlyLengthPushPop() {
+            function doPush(a, v) { return a.push(v); }
+            function doPop(a) { return a.pop(); }
+            const w = [1, 2];
+            for (let i = 0; i < 40; i++) {
+                doPush(w, i);
+                doPop(w);
+            }
+            const ro = [10, 20];
+            Object.defineProperty(ro, "length", { writable: false });
+            let errPush = 0, errPop = 0;
+            try { doPush(ro, 30); } catch (e) { errPush = 1; }
+            try { doPop(ro); } catch (e) { errPop = 1; }
+            return errPush + ":" + errPop + ":" + ro.length;
+        }
+
+        // 3. Dead match-array elimination for `RegExp.prototype.exec` (`tokenize` pattern) vs live match.
+        const TOK_RE = /[A-Za-z]+|\d+|\s+|[^\w\s]/y;
+        function countTokens(text) {
+            let count = 0;
+            let pos = 0;
+            while (pos < text.length) {
+                TOK_RE.lastIndex = pos;
+                const m = TOK_RE.exec(text);
+                if (m === null) {
+                    pos++;
+                    continue;
+                }
+                pos = TOK_RE.lastIndex;
+                count++;
+            }
+            return count;
+        }
+        function firstToken(text) {
+            TOK_RE.lastIndex = 0;
+            const m = TOK_RE.exec(text);
+            return m === null ? "" : m[0];
+        }
+
+        // 4. OrderedMap / OrderedSet fast hasher + lazy lock + single-probe remove + iteration.
+        function exerciseMapSet() {
+            const m = new Map();
+            const s = new Set();
+            for (let i = 0; i < 120; i++) {
+                m.set("k" + i, i * 3);
+                s.add("k" + i);
+            }
+            for (let i = 0; i < 120; i += 2) {
+                m.delete("k" + i);
+                s.delete("k" + i);
+            }
+            let sum = 0;
+            let seen = 0;
+            for (const [k, v] of m) {
+                if (seen === 5) m.delete("k13");
+                if (s.has(k)) sum += v;
+                seen++;
+            }
+            const emptyMap = new Map();
+            emptyMap.set("a", 1);
+            emptyMap.clear();
+            return sum + ":" + m.size + ":" + s.size + ":" + emptyMap.size;
+        }
+
+        // 5. Allocation-free `for..of` on plain arrays (empty, dense, sparse, shrink, spread, custom return).
+        function exerciseForOf() {
+            let acc = 0;
+            const empty = [];
+            for (let r = 0; r < 50; r++) {
+                for (const x of empty) acc += x;
+            }
+            const dense = [10, 20, 30, 40];
+            for (const x of dense) acc += x;
+            const sparse = new Array(3);
+            sparse[1] = 5;
+            for (const x of sparse) acc += (x === undefined ? 1 : x);
+            const shrink = [1, 2, 3, 4];
+            for (const x of shrink) {
+                acc += x;
+                if (x === 2) shrink.length = 2;
+            }
+            const spread = [...dense];
+            acc += spread.length;
+            let retCalled = 0;
+            const proto = Object.getPrototypeOf([][Symbol.iterator]());
+            for (const x of [1, 2, 3]) {
+                if (x === 1) {
+                    proto.return = function() { retCalled++; return { done: true }; };
+                    break;
+                }
+            }
+            delete proto.return;
+            return acc + ":" + retCalled;
+        }
+
+        let r1 = 0;
+        for (let r = 0; r < 40; r++) r1 += buildAndDrain(45);
+        let r2 = 0;
+        for (let r = 0; r < 40; r++) r2 += fillHoley(80);
+        const r3 = testCustomProtoSetter();
+        const r4 = testReadonlyLengthPushPop();
+        const sample = "let x = 123 + foo(bar, 456); ".repeat(40);
+        let r5 = 0;
+        for (let r = 0; r < 40; r++) r5 += countTokens(sample);
+        const r5Live = firstToken("hello world");
+        const r6 = exerciseMapSet();
+        const r7 = exerciseForOf();
+
+        globalThis.__o7_buildAndDrain = buildAndDrain;
+        globalThis.__o7_fillHoley = fillHoley;
+        globalThis.__o7_countTokens = countTokens;
+
+        r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + r5Live + "|" + r6 + "|" + r7;
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o7 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o7 eval");
+    assert_eq!(got_def, expected);
+
+    for name in ["__o7_buildAndDrain", "__o7_fillHoley", "__o7_countTokens"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        let has_t2 = crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some()
+            || crate::vm::feedback::FeedbackVector::osr_code(fb).is_some();
+        let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+        assert!(
+            has_t2,
+            "{name} must compile to T2 (inv={}, ticks={}, flags={:#x}, diag={diag:?})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+            crate::vm::feedback::FeedbackVector::profiler_ticks(fb),
+            crate::vm::feedback::FeedbackVector::flags(fb),
+        );
+    }
+
+    // T2Eager + Moving-GC strict verification.
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o7 eval");
+    assert_eq!(got_eager, expected);
+
+    // DeoptStress::First mode.
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o7 eval");
+    assert_eq!(got_stress, expected);
 }

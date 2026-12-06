@@ -1197,6 +1197,41 @@ impl PropertiesViewMut<'_> {
         true
     }
 
+    /// Removes and returns the last element from a non-dictionary `ArrayObjectCell` and decrements
+    /// `length`. Caller guarantees the array is a plain extensible dense array with `NoElements`
+    /// intact and writable `length`.
+    pub(crate) fn pop_dense_array_in(&mut self, heap: &mut Heap) -> Option<JsValue> {
+        let obj_ptr = self.cell.cell_ptr();
+        if !cell_is_array(obj_ptr) || self.as_view().elements_kind() == ElementsKind::Dictionary {
+            return None;
+        }
+        let len = cell_array_length(obj_ptr);
+        if len == 0 {
+            return Some(JsValue::undefined());
+        }
+        let new_len = len - 1;
+        let existing = Elements::from_raw_value(cell_header(obj_ptr).elements_raw());
+        let popped = if let Some(elems) = existing {
+            let cap = elems.capacity();
+            if new_len < cap {
+                let writable = if elems.is_cow() {
+                    self.ensure_dense_writable_in(cap, heap)
+                } else {
+                    elems
+                };
+                writable.take_slot(new_len).unwrap_or_default()
+            } else {
+                JsValue::undefined()
+            }
+        } else {
+            JsValue::undefined()
+        };
+        let live_obj = self.cell.cell_ptr();
+        cell_set_array_length(live_obj, new_len);
+        notify_elements_mutation(live_obj);
+        Some(popped)
+    }
+
     /// Appends a hole (`RawValue::HOLE`) to an `ArrayObjectCell` literal without degrading to
     /// dictionary storage: promotes `Empty`/`Packed*` to `Holey*` and increments `length`.
     pub(crate) fn push_elision_in(&mut self, heap: &mut Heap) -> bool {
