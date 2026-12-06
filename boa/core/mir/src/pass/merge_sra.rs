@@ -114,7 +114,7 @@ pub(crate) fn run_merge_phi_sra_once(func: &mut Func) -> PassStats {
     PassStats::default()
 }
 
-fn is_const_null(func: &Func, v: ValueId) -> bool {
+pub(super) fn is_const_null(func: &Func, v: ValueId) -> bool {
     matches!(
         func.values[v].def,
         Def::Inst(iid)
@@ -516,7 +516,7 @@ fn simulate_merge_alloc(
 }
 
 /// Returns `true` if `bid` is dominated by a null-exclusion edge proving `target_val !== null`.
-fn is_proven_non_null(
+pub(super) fn is_proven_non_null(
     func: &Func,
     dom: &DomTree,
     in_edges: &[Vec<(BlockId, Vec<ValueId>)>],

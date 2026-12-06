@@ -44,30 +44,62 @@ impl ByteCompiler<'_> {
     }
 
     pub(crate) fn compile_object_literal(&mut self, literal: &ObjectLiteral, dst: &Register) {
+        const MAX_PRE_EVAL_OBJECT_LITERAL_PROPS: usize = 16;
         if let Some(keys) = self.try_extract_fast_object_keys(literal) {
             let site_idx = u32::try_from(self.object_literals.len()).expect("object literal count");
             self.object_literals
                 .push(crate::vm::ObjectLiteralSite::new(keys));
-            self.bytecode
-                .emit_store_object_literal(dst.variable(), site_idx.into());
-            for (slot, prop) in literal.properties().iter().enumerate() {
-                let value = self.register_allocator.alloc();
-                match prop {
-                    PropertyDefinition::IdentifierReference(id) => {
-                        self.access_get(Access::Variable { name: *id }, &value);
+            if literal.properties().len() <= MAX_PRE_EVAL_OBJECT_LITERAL_PROPS {
+                // Evaluate all property expressions before allocating the object so nested calls
+                // or allocations cannot intervene between `StoreObjectLiteral` and `InitInObjectSlot`
+                // (enables 100% young write-barrier elimination and avoids premature old promotion).
+                let mut vals = Vec::with_capacity(literal.properties().len());
+                for prop in literal.properties() {
+                    let value = self.register_allocator.alloc();
+                    match prop {
+                        PropertyDefinition::IdentifierReference(id) => {
+                            self.access_get(Access::Variable { name: *id }, &value);
+                        }
+                        PropertyDefinition::Property(PropertyName::Literal(_), expr) => {
+                            self.compile_expr(expr, &value);
+                        }
+                        _ => unreachable!("verified by try_extract_fast_object_keys"),
                     }
-                    PropertyDefinition::Property(PropertyName::Literal(_), expr) => {
-                        self.compile_expr(expr, &value);
-                    }
-                    _ => unreachable!("verified by try_extract_fast_object_keys"),
+                    vals.push(value);
                 }
-                let slot = u32::try_from(slot).expect("fast literal slot fits in u32");
-                self.bytecode.emit_init_in_object_slot(
-                    dst.variable(),
-                    value.variable(),
-                    slot.into(),
-                );
-                self.register_allocator.dealloc(value);
+                self.bytecode
+                    .emit_store_object_literal(dst.variable(), site_idx.into());
+                for (slot, value) in vals.into_iter().enumerate() {
+                    let slot = u32::try_from(slot).expect("fast literal slot fits in u32");
+                    self.bytecode.emit_init_in_object_slot(
+                        dst.variable(),
+                        value.variable(),
+                        slot.into(),
+                    );
+                    self.register_allocator.dealloc(value);
+                }
+            } else {
+                self.bytecode
+                    .emit_store_object_literal(dst.variable(), site_idx.into());
+                for (slot, prop) in literal.properties().iter().enumerate() {
+                    let value = self.register_allocator.alloc();
+                    match prop {
+                        PropertyDefinition::IdentifierReference(id) => {
+                            self.access_get(Access::Variable { name: *id }, &value);
+                        }
+                        PropertyDefinition::Property(PropertyName::Literal(_), expr) => {
+                            self.compile_expr(expr, &value);
+                        }
+                        _ => unreachable!("verified by try_extract_fast_object_keys"),
+                    }
+                    let slot = u32::try_from(slot).expect("fast literal slot fits in u32");
+                    self.bytecode.emit_init_in_object_slot(
+                        dst.variable(),
+                        value.variable(),
+                        slot.into(),
+                    );
+                    self.register_allocator.dealloc(value);
+                }
             }
             return;
         }

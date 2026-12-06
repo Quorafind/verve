@@ -844,7 +844,7 @@ impl Heap {
         total_bytes: usize,
         init: F,
     ) -> CellPtr {
-        self.alloc_dynamic_raw_inner(shape, total_bytes, true, init)
+        self.alloc_dynamic_raw_inner(shape, total_bytes, true, true, init)
     }
 
     /// Like [`Self::alloc_dynamic_raw`], but skips eager `ImmixSpace` finalizer registration so
@@ -860,7 +860,24 @@ impl Heap {
         total_bytes: usize,
         init: F,
     ) -> CellPtr {
-        self.alloc_dynamic_raw_inner(shape, total_bytes, false, init)
+        self.alloc_dynamic_raw_inner(shape, total_bytes, false, true, init)
+    }
+
+    /// Like [`Self::alloc_dynamic_raw_lazy_fin`], but skips pre-zeroing bytes `CELL_ALIGN..total_bytes`.
+    ///
+    /// Callers must initialize every payload field/slot read by `trace`, `finalize`, or mutators
+    /// inside `init` (backing memory may retain recycled bytes from dead cells).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shape.kind.size` is not `SizeRule::Dynamic`, `total_bytes < 8`, or the size rule disagrees.
+    pub fn alloc_dynamic_raw_dirty_lazy_fin<F: FnOnce(*mut u8)>(
+        &mut self,
+        shape: &'static CellShape,
+        total_bytes: usize,
+        init: F,
+    ) -> CellPtr {
+        self.alloc_dynamic_raw_inner(shape, total_bytes, false, false, init)
     }
 
     #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -869,6 +886,7 @@ impl Heap {
         shape: &'static CellShape,
         total_bytes: usize,
         register_immix_fin: bool,
+        zero_payload: bool,
         init: F,
     ) -> CellPtr {
         assert!(matches!(shape.kind.size, SizeRule::Dynamic(_)) && total_bytes >= CELL_ALIGN);
@@ -878,7 +896,11 @@ impl Heap {
             shape.kind.finalize.is_some(),
         );
         let cell = self.alloc_in_space(register_immix_fin && fin, fin, aligned, true, |m, o| {
-            m.write_raw_cell(o, CellHeader::new(shape), total_bytes, init)
+            if zero_payload {
+                m.write_raw_cell(o, CellHeader::new(shape), total_bytes, init)
+            } else {
+                m.write_raw_cell_dirty(o, CellHeader::new(shape), total_bytes, init)
+            }
         });
         assert_eq!(cell.as_cell_ref().byte_size(), aligned);
         cell

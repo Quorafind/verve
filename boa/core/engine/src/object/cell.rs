@@ -34,6 +34,7 @@ use crate::builtins::{
     array::ARRAY_EXOTIC_INTERNAL_METHODS,
     array_buffer::{ArrayBuffer, BufferObject, SharedArrayBuffer},
     function::{CONSTRUCTOR_INTERNAL_METHODS, FUNCTION_INTERNAL_METHODS, OrdinaryFunction},
+    map::ordered_map::OrderedMap,
     typed_array::{TypedArray, TypedArrayKind, object::TYPED_ARRAY_EXOTIC_INTERNAL_METHODS},
 };
 use crate::heap::{HeapRefCell, HeapVal, TracedValue};
@@ -66,6 +67,8 @@ pub(crate) const DATA_VIEW_INOBJECT_START_WORDS: u16 = 8;
 /// Word size of [`FunctionObjectCell`] (0 inline property slots).
 pub(crate) const FUNCTION_INOBJECT_START_WORDS: u16 =
     (size_of::<FunctionObjectCell>() / CELL_ALIGN) as u16;
+/// Word size (`40 / 8`) of [`MapObjectCell`] (0 inline property slots).
+pub(crate) const MAP_INOBJECT_START_WORDS: u16 = 5;
 /// Word size (`56 / 8`) of [`NativeObjectCell`] (0 inline slots).
 pub(crate) const NATIVE_INOBJECT_START_WORDS: u16 = 7;
 
@@ -203,6 +206,17 @@ impl<T: NativeObject> NativeCellData for NativeBox<T> {
     }
 }
 
+/// 40-byte heap cell for JavaScript `Map` objects with lazy off-heap `OrderedMap` allocation.
+///
+/// Unpopulated maps (including T2 inline TLAB `Op::Allocate(map_shape, 5)` instances, which
+/// initialize word 4 to `UNDEFINED_BITS`) store `0` or `UNDEFINED_BITS` in `inner`, avoiding
+/// off-heap `Box` allocation and GC finalizer registration until the first mutable access.
+#[repr(C)]
+pub(crate) struct MapObjectCell {
+    pub(crate) header: ObjectHeader,
+    pub(crate) inner: Cell<usize>,
+}
+
 /// 56-byte fixed non-generic heap cell for all builtin, exotic, and host native objects.
 #[repr(C)]
 pub(crate) struct NativeObjectCell {
@@ -218,6 +232,7 @@ const _: () = {
     type Ta = TypedArrayObjectCell;
     type Dv = DataViewObjectCell;
     type FnObj = FunctionObjectCell;
+    type MapObj = MapObjectCell;
     type Nat = NativeObjectCell;
     assert!(
         size_of::<Ord>() == OBJECT_HEADER_SIZE
@@ -273,6 +288,12 @@ const _: () = {
             && offset_of!(FnObj, initial_shape) == FUNCTION_INITIAL_SHAPE_OFFSET
             && offset_of!(FnObj, home_object) == FUNCTION_HOME_OBJECT_OFFSET
             && offset_of!(FnObj, data) == FUNCTION_FLAT_PREFIX_SIZE
+    );
+    assert!(
+        size_of::<MapObj>() == 40
+            && align_of::<MapObj>() == CELL_ALIGN
+            && offset_of!(MapObj, header) == 0
+            && offset_of!(MapObj, inner) == OBJECT_HEADER_SIZE
     );
     assert!(
         size_of::<Nat>() == 56 && align_of::<Nat>() == CELL_ALIGN && offset_of!(Nat, header) == 0
@@ -440,6 +461,64 @@ pub(crate) static ORDINARY_OBJECT_CELL_KIND: CellKind = CellKind {
     type_id: TypeId::of::<OrdinaryObjectCell>,
 };
 
+#[inline]
+fn map_cell_inner_ptr(cell: CellPtr) -> Option<*mut HeapRefCell<OrderedMap<JsValue>>> {
+    // SAFETY: Caller verified `cell` is a live `MapObjectCell`.
+    let raw = unsafe { cell_prefix_ref::<MapObjectCell>(cell) }
+        .inner
+        .get();
+    if raw == 0 || (raw as u64) == boa_jit_abi::UNDEFINED_BITS {
+        None
+    } else {
+        Some(raw as *mut HeapRefCell<OrderedMap<JsValue>>)
+    }
+}
+
+#[inline]
+fn map_cell_ensure_inner<'a>(cell: CellPtr) -> &'a HeapRefCell<OrderedMap<JsValue>> {
+    if let Some(ptr) = map_cell_inner_ptr(cell) {
+        // SAFETY: `ptr` came from `Box::into_raw` and lives until `finalize_map_object_cell`.
+        return unsafe { &*ptr };
+    }
+    let ptr = Box::into_raw(Box::new(HeapRefCell::new(OrderedMap::new())));
+    // SAFETY: Caller verified `cell` is a live `MapObjectCell`; pointer is freed by finalizer.
+    unsafe { cell_prefix_ref::<MapObjectCell>(cell) }
+        .inner
+        .set(ptr as usize);
+    register_cell_finalizer(cell);
+    // SAFETY: Just allocated via `Box::into_raw`.
+    unsafe { &*ptr }
+}
+
+fn trace_map_object_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
+    let ptr = cell.cell_ptr();
+    // SAFETY: Invoked by STW GC on a live, initialized `MapObjectCell`.
+    unsafe { cell_prefix_ref::<MapObjectCell>(ptr) }
+        .header
+        .trace(visitor);
+    if let Some(inner) = map_cell_inner_ptr(ptr) {
+        // SAFETY: Non-empty `MapObjectCell` owns `inner` until finalization.
+        unsafe { &*inner }.trace(visitor);
+    }
+}
+
+fn finalize_map_object_cell(cell: CellRef<'_>) {
+    let ptr = cell.cell_ptr();
+    if let Some(inner) = map_cell_inner_ptr(ptr) {
+        // SAFETY: Invoked at most once on a dead/tearing-down `MapObjectCell` before sweep.
+        unsafe {
+            cell_prefix_ref::<MapObjectCell>(ptr).inner.set(0);
+            drop(Box::from_raw(inner));
+        }
+    }
+}
+
+pub(crate) static MAP_OBJECT_CELL_KIND: CellKind = fixed_cell_kind::<MapObjectCell>(
+    "MapObjectCell",
+    trace_map_object_cell,
+    Some(finalize_map_object_cell),
+);
+
 fn trace_native_object_cell(cell: CellRef<'_>, visitor: &mut Visitor) {
     // SAFETY: Invoked by STW GC on a live, initialized `NativeObjectCell`.
     let obj = unsafe { cell_prefix_ref::<NativeObjectCell>(cell.cell_ptr()) };
@@ -575,6 +654,12 @@ pub(crate) fn cell_is_data_view(cell: CellPtr) -> bool {
 #[must_use]
 pub(crate) fn cell_is_function(cell: CellPtr) -> bool {
     cell_shape(cell).instance_type == InstanceType::Function
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cell_is_map(cell: CellPtr) -> bool {
+    cell_shape(cell).instance_type == InstanceType::Map
 }
 
 #[inline]
@@ -1029,7 +1114,9 @@ pub(crate) fn cell_vtable(cell: CellPtr) -> &'static InternalObjectMethods {
             }
         }
         InstanceType::Array => &ARRAY_EXOTIC_INTERNAL_METHODS,
-        InstanceType::ArrayBuffer | InstanceType::DataView => &ORDINARY_INTERNAL_METHODS,
+        InstanceType::ArrayBuffer | InstanceType::DataView | InstanceType::Map => {
+            &ORDINARY_INTERNAL_METHODS
+        }
         InstanceType::TypedArray => &TYPED_ARRAY_EXOTIC_INTERNAL_METHODS,
         InstanceType::Function => {
             let is_ctor = cell_function_sfi(cell).is_some_and(|sfi| {
@@ -1058,6 +1145,7 @@ pub(crate) fn cell_type_name(cell: CellPtr) -> &'static str {
         InstanceType::TypedArray => core::any::type_name::<TypedArray>(),
         InstanceType::DataView => core::any::type_name::<DataView>(),
         InstanceType::Function => core::any::type_name::<OrdinaryFunction>(),
+        InstanceType::Map => core::any::type_name::<OrderedMap<JsValue>>(),
         _ => cell_native_ref(cell).data.data_type_name(),
     }
 }
@@ -1161,6 +1249,12 @@ pub(crate) fn cell_layout_for_type<T: NativeObject>(
             InstanceType::Function,
             FUNCTION_INOBJECT_START_WORDS,
         )
+    } else if id == TypeId::of::<OrderedMap<JsValue>>() {
+        (
+            &MAP_OBJECT_CELL_KIND,
+            InstanceType::Map,
+            MAP_INOBJECT_START_WORDS,
+        )
     } else {
         (
             &NATIVE_OBJECT_CELL_KIND,
@@ -1207,6 +1301,37 @@ pub(crate) fn alloc_array_cell_in(
         // SAFETY: `base` is 8-byte aligned and writable for 40 bytes at verified ABI offsets.
         unsafe {
             ObjectHeader::init_fields_raw(base, RawValue::NULL, RawValue::NULL, flags);
+            write_field(base, ARRAY_LENGTH_OFFSET, Cell::new(length));
+            write_field(base, ARRAY_FLAGS_OFFSET, Cell::new(ARRAY_LENGTH_WRITABLE));
+        }
+    })
+}
+
+/// Allocates a 40B [`ArrayObjectCell`] initialized directly with pre-rooted `slots` and `elements`
+/// pointers (`TempRoot`-protected across allocation), eliminating separate setter write barriers.
+#[must_use]
+pub(crate) fn alloc_array_cell_with_backing_in(
+    shape_root: &TempRoot,
+    flags: ObjectFlags,
+    length: u32,
+    slots_root: &TempRoot,
+    elems_root: &TempRoot,
+    heap: &mut Heap,
+) -> CellPtr {
+    let shape = shape_root.cell_ptr();
+    heap.alloc_heap_shaped_raw_lazy_fin(shape, size_of::<ArrayObjectCell>(), |base| {
+        // Re-read rooted pointers AFTER heap allocation (which may have triggered moving GC).
+        let slots_raw = slots_root
+            .cell_ptr()
+            .to_raw_value()
+            .expect("SlotArrayCell fits in RawValue");
+        let elems_raw = elems_root
+            .cell_ptr()
+            .to_raw_value()
+            .expect("ElementsCell fits in RawValue");
+        // SAFETY: `base` is 8-byte aligned and writable for 40 bytes at verified ABI offsets.
+        unsafe {
+            ObjectHeader::init_fields_raw(base, slots_raw, elems_raw, flags);
             write_field(base, ARRAY_LENGTH_OFFSET, Cell::new(length));
             write_field(base, ARRAY_FLAGS_OFFSET, Cell::new(ARRAY_LENGTH_WRITABLE));
         }
@@ -1305,6 +1430,39 @@ pub(crate) fn alloc_function_cell_in(
     }
 }
 
+/// Allocates a 40B [`MapObjectCell`] with lazy off-heap [`OrderedMap`] allocation.
+///
+/// Empty maps skip off-heap `Box` allocation and GC finalizer registration entirely.
+#[must_use]
+pub(crate) fn alloc_map_cell_in(
+    shape: CellPtr,
+    flags: ObjectFlags,
+    data: Option<OrderedMap<JsValue>>,
+    heap: &mut Heap,
+) -> CellPtr {
+    match data {
+        Some(map) if !map.is_empty() => {
+            let ptr = Box::into_raw(Box::new(HeapRefCell::new(map))) as usize;
+            let cell = heap.alloc_heap_shaped_raw(shape, size_of::<MapObjectCell>(), |base| {
+                // SAFETY: `base` is 8-byte aligned and writable for 40 bytes.
+                unsafe {
+                    ObjectHeader::init_fields_raw(base, RawValue::NULL, RawValue::NULL, flags);
+                    write_field(base, OBJECT_HEADER_SIZE, Cell::new(ptr));
+                }
+            });
+            mark_dirty_cell(cell);
+            cell
+        }
+        _ => heap.alloc_heap_shaped_raw_lazy_fin(shape, size_of::<MapObjectCell>(), |base| {
+            // SAFETY: `base` is 8-byte aligned and writable for 40 bytes.
+            unsafe {
+                ObjectHeader::init_fields_raw(base, RawValue::NULL, RawValue::NULL, flags);
+                write_field(base, OBJECT_HEADER_SIZE, Cell::new(0usize));
+            }
+        }),
+    }
+}
+
 /// Allocates the fixed-layout or native heap cell matching `T`.
 #[must_use]
 pub(crate) fn alloc_object_cell_in<T: NativeObject>(
@@ -1368,6 +1526,8 @@ pub(crate) fn alloc_object_cell_in<T: NativeObject>(
         )
     } else if id == TypeId::of::<OrdinaryFunction>() {
         alloc_function_cell_in(shape, flags, take_typed(data), heap)
+    } else if id == TypeId::of::<OrderedMap<JsValue>>() {
+        alloc_map_cell_in(shape, flags, Some(take_typed(data)), heap)
     } else {
         let vtable = data.internal_methods();
         alloc_native_cell_in(shape, flags, vtable, data, heap)
@@ -1404,6 +1564,69 @@ thread_local! {
         Box::leak(Box::new(core::array::from_fn(|_| RefCell::new(OrdinaryObject))));
     static ARRAY_ZST_POOL: &'static [RefCell<Array>; 16] =
         Box::leak(Box::new(core::array::from_fn(|_| RefCell::new(Array))));
+    static EMPTY_MAP_POOL: &'static [HeapRefCell<OrderedMap<JsValue>>; 16] =
+        Box::leak(Box::new(core::array::from_fn(|_| HeapRefCell::new(OrderedMap::new()))));
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn cell_map_get_raw(cell: CellPtr, key: RawValue) -> Result<Option<RawValue>, ()> {
+    if !cell_is_map(cell) {
+        return Err(());
+    }
+    let Some(ptr) = map_cell_inner_ptr(cell) else {
+        return Ok(None);
+    };
+    // SAFETY: Verified non-empty `MapObjectCell`; pointer lives until finalization.
+    let map = unsafe { &*ptr }.borrow();
+    Ok(map.get_raw(key))
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_map_has_raw(cell: CellPtr, key: RawValue) -> Option<bool> {
+    if !cell_is_map(cell) {
+        return None;
+    }
+    let Some(ptr) = map_cell_inner_ptr(cell) else {
+        return Some(false);
+    };
+    // SAFETY: Verified non-empty `MapObjectCell`; pointer lives until finalization.
+    let map = unsafe { &*ptr }.borrow();
+    Some(map.contains_raw(key))
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_map_delete_raw(cell: CellPtr, key: RawValue) -> Option<bool> {
+    if !cell_is_map(cell) {
+        return None;
+    }
+    let Some(ptr) = map_cell_inner_ptr(cell) else {
+        return Some(false);
+    };
+    // SAFETY: Verified non-empty `MapObjectCell`; pointer lives until finalization.
+    let mut map = unsafe { &*ptr }.borrow_mut();
+    let removed = map.remove_raw(key);
+    if removed {
+        mark_dirty_cell(cell);
+    }
+    Some(removed)
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_map_set_raw(cell: CellPtr, key: RawValue, val: RawValue) -> bool {
+    if !cell_is_map(cell) {
+        return false;
+    }
+    let mut map = map_cell_ensure_inner(cell).borrow_mut();
+    map.insert_raw(key, val);
+    mark_dirty_cell(cell);
+    true
 }
 
 #[inline]
@@ -1416,6 +1639,7 @@ pub(crate) fn cell_is<U: NativeObject>(cell: CellPtr) -> bool {
         InstanceType::TypedArray => TypeId::of::<U>() == TypeId::of::<TypedArray>(),
         InstanceType::DataView => TypeId::of::<U>() == TypeId::of::<DataView>(),
         InstanceType::Function => TypeId::of::<U>() == TypeId::of::<OrdinaryFunction>(),
+        InstanceType::Map => TypeId::of::<U>() == TypeId::of::<OrderedMap<JsValue>>(),
         _ => cell_native_ref(cell).data.data_type_id() == TypeId::of::<U>(),
     }
 }
@@ -1486,10 +1710,31 @@ fn cell_downcast_ref_inner<'a, U: NativeObject>(
                 coerce_any(f).downcast_ref::<U>().expect("OrdinaryFunction")
             }))
         }
+        InstanceType::Map if TypeId::of::<U>() == TypeId::of::<OrderedMap<JsValue>>() => {
+            if let Some(ptr) = map_cell_inner_ptr(cell) {
+                // SAFETY: Verified non-empty `MapObjectCell`; pointer lives until finalization.
+                let rc = unsafe { &*ptr };
+                let g = if fallible {
+                    rc.try_borrow().ok()?
+                } else {
+                    rc.borrow()
+                };
+                Some(Ref::map(g, |m| {
+                    coerce_any(m).downcast_ref::<U>().expect("OrderedMap")
+                }))
+            } else {
+                let pool = EMPTY_MAP_POOL.with(|p| *p);
+                let g = pool.iter().find_map(|s| s.try_borrow().ok())?;
+                Some(Ref::map(g, |m| {
+                    coerce_any(m).downcast_ref::<U>().expect("OrderedMap")
+                }))
+            }
+        }
         InstanceType::ArrayBuffer
         | InstanceType::TypedArray
         | InstanceType::DataView
-        | InstanceType::Function => None,
+        | InstanceType::Function
+        | InstanceType::Map => None,
         _ => {
             let rc = cell_native_ref(cell)
                 .data
@@ -1543,10 +1788,23 @@ fn cell_downcast_mut_inner<'a, U: NativeObject>(
                     .expect("OrdinaryFunction")
             }))
         }
+        InstanceType::Map if TypeId::of::<U>() == TypeId::of::<OrderedMap<JsValue>>() => {
+            let rc = map_cell_ensure_inner(cell);
+            let g = if fallible {
+                rc.try_borrow_mut().ok()?
+            } else {
+                rc.borrow_mut()
+            };
+            mark_dirty_cell(cell);
+            Some(RefMut::map(g, |m| {
+                coerce_any_mut(m).downcast_mut::<U>().expect("OrderedMap")
+            }))
+        }
         InstanceType::ArrayBuffer
         | InstanceType::TypedArray
         | InstanceType::DataView
-        | InstanceType::Function => None,
+        | InstanceType::Function
+        | InstanceType::Map => None,
         _ => {
             let rc = cell_native_ref(cell)
                 .data

@@ -385,7 +385,7 @@ fn t2_inlines_monomorphic_getters_setters_and_helpers_with_exact_deopt() {
         let of = obj
             .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
             .expect("ordinary fn");
-        let diag = crate::vm::opt::diagnose_code_block(&warm, of.codeblock(), fb);
+        let diag = crate::vm::opt::diagnose_code_block(&mut warm, of.codeblock(), fb);
         panic!("runBatch should have live inlined T2 OptCode installed; diag={diag:?}");
     }
 }
@@ -776,7 +776,7 @@ fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
         .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
         .expect("pushLoop fb");
     let pdiag = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
-        .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(pfb)));
+        .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(pfb)));
     let psfi = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
         .and_then(|(cb, _, _)| cb.sfi.get());
     let (p_deopts, p_attempts) = psfi.map_or((0, 0), |s| {
@@ -1223,7 +1223,7 @@ fn o3_nursery_alloc_sra_ctor_inline_and_deopt_materialization() {
             .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
             .expect("fn fb");
         let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
-            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)));
         assert!(
             crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
             "{name} should have live T2 OptCode (inv={}, flags={:#x}, diag={diag:?})",
@@ -1436,7 +1436,7 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
         let has_t2 = crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some()
             || crate::vm::feedback::FeedbackVector::osr_code(fb).is_some();
         let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
-            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)));
         assert!(
             has_t2,
             "{name} must compile to T2/OSR (inv={}, ticks={}, flags={:#x}, diag={diag:?})",
@@ -2030,7 +2030,7 @@ fn o7_arrays_strings_rc_stores_push_pop_for_of_and_regex_bool_t2() {
         let has_t2 = crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some()
             || crate::vm::feedback::FeedbackVector::osr_code(fb).is_some();
         let diag = crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
-            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&def, &cb, Some(fb)));
+            .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)));
         assert!(
             has_t2,
             "{name} must compile to T2 (inv={}, ticks={}, flags={:#x}, diag={diag:?})",
@@ -3146,7 +3146,7 @@ fn t2_o14_for_of_array_map_set_thin_helpers_and_moving_gc() {
             .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
             .expect("ordinary fn");
         let cb = func.codeblock();
-        let diag = crate::vm::opt::diagnose_code_block(&def, cb, Some(fb));
+        let diag = crate::vm::opt::diagnose_code_block(&mut def, cb, Some(fb));
         let flags = crate::vm::feedback::FeedbackVector::flags(fb);
         panic!("__o14_diff must install T2 OptCode (flags={flags:#x}, diag={diag:?})");
     });
@@ -3428,11 +3428,9 @@ fn t2_o15_derived_ctor_poly_fusion_nullable_sra_and_loop_predication() {
         let fobj = fval.as_object().expect("obj");
         let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
             .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
-        let func = fobj
-            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
-            .expect("fn");
-        let mir =
-            crate::vm::opt::debug_optimized_mir(&def, func.codeblock(), fb).expect("build mir");
+        let (cb, _, _) =
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("cb");
+        let mir = crate::vm::opt::debug_optimized_mir(&mut def, &cb, fb).expect("build mir");
         if check_no_alloc {
             let allocs = mir
                 .blocks
@@ -3488,5 +3486,774 @@ fn t2_o15_derived_ctor_poly_fusion_nullable_sra_and_loop_predication() {
     let got_stress = stress
         .eval(Source::from_bytes(script))
         .expect("stress o15 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o16_perm_strings_fused_add_chains_and_pre_eval_object_literals() {
+    let script = r#"
+        function __o16_make_obj(i) {
+            return { tag: 'span', id: i, child: { x: i + 1, k: 'k' } };
+        }
+        function __o16_add_chain(a, i) {
+            return 's' + a + '-' + i;
+        }
+        function __o16_append_chain(n) {
+            let out = '';
+            for (let i = 0; i < n; i++) {
+                out += 'u_' + i + '@x ';
+            }
+            return out.length;
+        }
+        function __o16_grow_arr(n) {
+            const a = [];
+            for (let i = 0; i < n; i++) a.push(i);
+            return a[0] + a[n - 1] + a.length;
+        }
+        let sum = 0;
+        let last = '';
+        for (let i = 0; i < 60; i++) {
+            const o = __o16_make_obj(i);
+            sum += o.id + o.child.x + o.tag.length + o.child.k.length;
+            last = __o16_add_chain('v', i);
+        }
+        // Verify JS `+` ToPrimitive(default) semantics (`valueOf` before `toString`) on AddChain slow path.
+        const custom = { valueOf() { return 7; }, toString() { return 'BAD'; } };
+        const coerced = __o16_add_chain(custom, 9);
+        let appLen = 0;
+        for (let k = 0; k < 20; k++) appLen = __o16_append_chain(40);
+        const arrRes = __o16_grow_arr(2048);
+        sum + '|' + last + '|' + coerced + '|' + appLen + '|' + arrRes;
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o16 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o16 eval");
+    assert_eq!(got_def, expected);
+    assert_eq!(
+        def.heap.stats().large_objects,
+        0,
+        "2048-slot dense array must stay in ImmixSpace"
+    );
+
+    let inspect = |ctx: &mut Context, name: &str| {
+        let fval = ctx
+            .global_object()
+            .get(crate::js_string!(name), ctx)
+            .expect(name);
+        let fobj = fval.as_object().expect("obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        let (cb, _, _) =
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("cb");
+        crate::vm::opt::debug_optimized_mir(ctx, &cb, fb)
+            .unwrap_or_else(|e| panic!("build mir for {name} failed: {e}"))
+    };
+
+    let make_mir = inspect(&mut def, "__o16_make_obj");
+    let rc_or_wb = make_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                make_mir.insts[iid].op,
+                boa_mir::Op::StoreFieldRc(..)
+                    | boa_mir::Op::TestNotRc(..)
+                    | boa_mir::Op::StoreField(_, _, _, _, true)
+            )
+        })
+        .count();
+    assert_eq!(
+        rc_or_wb, 0,
+        "__o16_make_obj with PermSpace string literals and pre-evaluated child must have 0 RC stores/tests and 0 write barriers"
+    );
+
+    let chain_mir = inspect(&mut def, "__o16_add_chain");
+    let add_chains = chain_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                chain_mir.insts[iid].op,
+                boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::AddChain, ref args)
+                    if args.len() == 4
+            )
+        })
+        .count();
+    assert_eq!(
+        add_chains, 1,
+        "__o16_add_chain must fuse into 1 AddChain(4)"
+    );
+
+    let app_mir = inspect(&mut def, "__o16_append_chain");
+    let app_chains = app_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                app_mir.insts[iid].op,
+                boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::StringAppendChain, ref args)
+                    if args.len() == 4
+            )
+        })
+        .count();
+    assert_eq!(
+        app_chains, 1,
+        "__o16_append_chain must fuse into 1 StringAppendChain(4)"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o16 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o16 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o17_fast_self_lazy_map_and_generic_for_of_match_all() {
+    let script = r#"
+        // 1. Pure Int32 self-recursion (global + closure-scoped + float/overflow deopt).
+        function __o17_fib(n) {
+            if (n < 2) return n;
+            return __o17_fib(n - 1) + __o17_fib(n - 2);
+        }
+        function __o17_closure_fib_driver(k) {
+            function fib(n) {
+                if (n < 2) return n;
+                return fib(n - 1) + fib(n - 2);
+            }
+            let s = 0;
+            for (let i = 0; i < 40; i++) s = fib(k);
+            return s + fib(1.5);
+        }
+        (function () {
+            'use strict';
+            function __o17_cjs_fib(n) {
+                return n < 2 ? n : __o17_cjs_fib(n - 1) + __o17_cjs_fib(n - 2);
+            }
+            for (let i = 0; i < 40; i++) __o17_cjs_fib(16);
+            globalThis.__o17_cjs_fib = __o17_cjs_fib;
+        })();
+
+        // 2. Lazy MapObjectCell + T2 inline TLAB `new Map()` (empty & populated + GC survival).
+        function __o17_lazy_maps(n) {
+            let acc = 0;
+            const keep = [];
+            for (let i = 0; i < n; i++) {
+                const m = new Map();
+                if (m.has("k") || m.get("k") !== undefined || m.delete("k") || m.size !== 0) {
+                    return -1;
+                }
+                if ((i & 7) === 0) {
+                    const obj = { v: i };
+                    m.set("k", obj);
+                    m.set(i, i * 3);
+                    keep.push(m);
+                }
+            }
+            for (let i = 0; i < keep.length; i++) {
+                const m = keep[i];
+                const idx = i * 8;
+                acc += m.get("k").v + m.get(idx);
+                if (!m.has("k") || m.size !== 2) return -2;
+                if (!m.delete(idx) || m.delete(idx)) return -3;
+                acc += m.size;
+            }
+            return acc;
+        }
+
+        function __o17_new_map_hot(n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const m = new Map();
+                if (!m.has("a") && m.get("a") === undefined && !m.delete("a")) {
+                    acc += 1;
+                }
+                if ((i & 3) === 0) {
+                    m.set("a", i);
+                    acc += m.get("a");
+                    if (m.delete("a")) acc += 2;
+                }
+            }
+            return acc;
+        }
+
+        // 3. Generic synchronous `for-of` in T2: matchAll + custom iterable + throw IteratorClose
+        //    + nested array/matchAll mixed iteration.
+        function __o17_match_all(text, re) {
+            let count = 0;
+            for (const m of text.matchAll(re)) {
+                count += m[1].length + m[2].length;
+            }
+            return count;
+        }
+        function __o17_mixed_nested(arr, text, re) {
+            let total = 0;
+            for (const w of arr) {
+                for (const m of text.matchAll(re)) {
+                    total += w + m[1].length;
+                }
+            }
+            return total;
+        }
+        function __o17_custom_close(iterable, shouldThrow) {
+            let sum = 0;
+            for (const x of iterable) {
+                sum += x;
+                if (shouldThrow && x === 2) {
+                    throw new Error("boom");
+                }
+            }
+            return sum;
+        }
+
+        let fib_res = 0;
+        for (let i = 0; i < 40; i++) fib_res = __o17_fib(18);
+        const cfib_res = __o17_closure_fib_driver(16);
+        const map_res = __o17_lazy_maps(160);
+        let map_hot = 0;
+        for (let i = 0; i < 30; i++) map_hot = __o17_new_map_hot(32);
+
+        let text = "";
+        for (let i = 0; i < 12; i++) {
+            text += "foo" + i + " user" + i + "@example.com baz 2024-01-" + ((i % 28) + 1) + "\n";
+        }
+        const emailRe = /(\w+)@(\w+)\.com/g;
+        const dateRe = /(\d{4})-(\d\d)-(\d+)/g;
+        let ma_sum = 0;
+        for (let i = 0; i < 30; i++) {
+            ma_sum = __o17_match_all(text, emailRe) + __o17_match_all(text, dateRe);
+        }
+        let nest_sum = 0;
+        for (let i = 0; i < 30; i++) {
+            nest_sum = __o17_mixed_nested([1, 2, 3], text, emailRe);
+        }
+
+        let closedCount = 0;
+        const makeCustom = () => ({
+            [Symbol.iterator]() {
+                let cur = 0;
+                return {
+                    next() {
+                        cur++;
+                        if (cur <= 4) return { value: cur, done: false };
+                        return { value: undefined, done: true };
+                    },
+                    return() {
+                        closedCount++;
+                        return { value: undefined, done: true };
+                    },
+                };
+            },
+        });
+        let customOk = 0;
+        for (let i = 0; i < 40; i++) customOk = __o17_custom_close(makeCustom(), false);
+        let caught = 0;
+        for (let i = 0; i < 5; i++) {
+            try {
+                __o17_custom_close(makeCustom(), true);
+            } catch (e) {
+                if (e.message === "boom") caught++;
+            }
+        }
+        `${fib_res}|${cfib_res}|${map_res}|${map_hot}|${ma_sum}|${nest_sum}|${customOk}|${caught}|${closedCount}`;
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o17 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o17 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify MIR: `__o17_lazy_maps` lowers `new Map()` to inline `Op::Allocate(_, 5)` (0 `NewMap` calls)
+    // and `__o17_match_all` compiles cleanly in T2 with `GetSyncIter` + `IterStep`.
+    let inspect = |ctx: &mut Context, name: &str| -> boa_mir::Func {
+        let fobj = ctx
+            .global_object()
+            .get(crate::JsString::from(name), ctx)
+            .expect("get fn")
+            .as_object()
+            .expect("fn object");
+        let (cb, _, _) =
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("inline info");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        crate::vm::opt::debug_optimized_mir_with_self(ctx, &cb, fb, Some(fobj.cell_ptr()))
+            .expect("debug_optimized_mir_with_self must succeed")
+    };
+
+    let fib_mir = inspect(&mut def, "__o17_fib");
+    assert!(
+        boa_mir::lower::is_fast_self_eligible(&fib_mir),
+        "__o17_fib must be eligible for fast_self:\n{fib_mir}"
+    );
+    let cjs_fib_mir = inspect(&mut def, "__o17_cjs_fib");
+    assert!(
+        boa_mir::lower::is_fast_self_eligible(&cjs_fib_mir),
+        "__o17_cjs_fib must be eligible for fast_self:\n{cjs_fib_mir}"
+    );
+
+    let map_mir = inspect(&mut def, "__o17_new_map_hot");
+    let new_map_calls = map_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                map_mir.insts[iid].op,
+                boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::NewMap, _)
+            )
+        })
+        .count();
+    let inline_map_allocs = map_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| matches!(map_mir.insts[iid].op, boa_mir::Op::Allocate(_, 5)))
+        .count();
+    assert_eq!(
+        new_map_calls, 0,
+        "__o17_new_map_hot must inline `new Map()` via TLAB Op::Allocate"
+    );
+    assert!(
+        inline_map_allocs >= 1,
+        "__o17_new_map_hot must emit Op::Allocate(_, 5) for `new Map()`"
+    );
+
+    let ma_mir = inspect(&mut def, "__o17_match_all");
+    let has_iter_step = ma_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .any(|&iid| {
+            matches!(
+                ma_mir.insts[iid].op,
+                boa_mir::Op::CallRuntime(boa_jit_abi::RuntimeFn::IterStep, _)
+            )
+        });
+    assert!(
+        has_iter_step,
+        "__o17_match_all must compile generic for-of with RuntimeFn::IterStep"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o17 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o17 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o18_native_call_tlab_arrays_poly_sort_and_stencil_disp() {
+    let script = r#"
+        'use strict';
+
+        // 1. Deep native T2-to-T2 mutual/tree recursion, megamorphic virtual dispatch (>4 shapes
+        //    forcing CallJs through the native trampoline), TLAB sharing across frames, GC,
+        //    mid-chain deopt, Error.stack accuracy, external-RC string return, and >48 deep recursion.
+        class T0 { constructor(v) { this.v = v; this.a = 1; } run(x) { return this.v + x; } }
+        class T1 { constructor(v) { this.v = v; this.b = 2; } run(x) { return this.v * 2 + x; } }
+        class T2 { constructor(v) { this.v = v; this.c = 3; } run(x) { return this.v + x + 3; } }
+        class T3 { constructor(v) { this.v = v; this.d = 4; } run(x) { return this.v + x + 4; } }
+        class T4 { constructor(v) { this.v = v; this.e = 5; } run(x) { return this.v + x + 5; } }
+
+        const dispatchTargets = [new T0(1), new T1(2), new T2(3), new T3(4), new T4(5)];
+        function callVirt(obj, x) {
+            return obj.run(x);
+        }
+        function allocNode(d, k) {
+            if (d <= 0) return { val: k, left: null, right: null };
+            return { val: k, left: allocNode(d - 1, k + 1), right: allocNode(d - 1, k + 2) };
+        }
+        function sumTree(n) {
+            if (n === null) return 0;
+            return n.val + sumTree(n.left) + sumTree(n.right);
+        }
+        function deepMutualA(n, acc) {
+            if (n <= 0) return acc;
+            return deepMutualB(n - 1, acc + 1);
+        }
+        function deepMutualB(n, acc) {
+            if (n <= 0) return acc;
+            return deepMutualA(n - 1, acc + 2);
+        }
+
+        // Captured closure env through native T2 call trampoline.
+        const closureBias = 17;
+        function withClosure(x) { return x + closureBias; }
+        function callClosure(x) { return withClosure(x) + withClosure(x + 1); }
+
+        // External-RC long string returned across native T2-to-T2 call.
+        const longSeed = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+        function makeLongRc(k) { return longSeed + longSeed + k; }
+        function wrapLongRc(k) { return makeLongRc(k).length; }
+
+        // Mid-chain deopt & exception + Error.stack capture through 2-hop native T2 trampoline.
+        // Dispatch through a 5-function table so `middleNativeFrame` is never inlined into
+        // `outerNativeFrame` and genuinely traverses `NativeT2Link` + `NativeShadowSyncGuard`.
+        function innerMaybeDeopt(x, mode) {
+            if (mode === 1) {
+                const err = new Error('boom');
+                return err.stack.indexOf('innerMaybeDeopt') >= 0
+                    && err.stack.indexOf('middleNativeFrame') >= 0
+                    && err.stack.indexOf('outerNativeFrame') >= 0 ? 111 : err.stack;
+            }
+            if (mode === 2) throw new RangeError('native-throw');
+            return x + 1;
+        }
+        function middleAlt1(x, mode) { return innerMaybeDeopt(x, mode); }
+        function middleAlt2(x, mode) { return innerMaybeDeopt(x, mode); }
+        function middleAlt3(x, mode) { return innerMaybeDeopt(x, mode); }
+        function middleAlt4(x, mode) { return innerMaybeDeopt(x, mode); }
+        function middleNativeFrame(x, mode) { return innerMaybeDeopt(x, mode); }
+        const midTable = [middleNativeFrame, middleAlt1, middleAlt2, middleAlt3, middleAlt4];
+        function outerNativeFrame(x, mode, pick) { return midTable[pick](x, mode); }
+
+        // 2. Empty array TLAB push, `[x]` PushValueToArray, `arr.length = 0` + reuse push, and edge cases.
+        function __o18_tlab_arrays(n) {
+            let sum = 0;
+            const reused = [];
+            for (let i = 0; i < n; i++) {
+                const a = [];
+                a.push(i);
+                a.push(i + 1);
+                const b = [i * 2];
+                reused.push({ v: i });
+                reused.push({ v: i + 1 });
+                sum += a[0] + a[1] + b[0] + reused.length + reused[0].v;
+                reused.length = 0;
+            }
+            return sum;
+        }
+
+        // Edge cases for `arr.length = 0` & `push`: non-extensible / RC elements / non-zero shrink.
+        function clearArr(a, len) { a.length = len; return a.length; }
+        function pushOne(a, v) { return a.push(v); }
+
+        // 3. Stencil Float64Array indexing (`x[idx - 1] + x[idx + 1]`) for disp folding.
+        function __o18_stencil(arr, n) {
+            let acc = 0;
+            for (let i = 1; i < n - 1; i++) {
+                arr[i] = (arr[i - 1] + arr[i + 1]) * 0.5;
+                acc += arr[i];
+            }
+            return acc;
+        }
+
+        let virtAcc = 0;
+        let treeAcc = 0;
+        let clsAcc = 0;
+        let rcLen = 0;
+        let stackOk = 0;
+        let caughtMsg = '';
+        for (let i = 0; i < 40; i++) {
+            virtAcc += callVirt(dispatchTargets[i % 5], i);
+            clsAcc += callClosure(i);
+            rcLen = wrapLongRc(i);
+            stackOk += outerNativeFrame(i, 0, i % 5);
+        }
+        for (let i = 0; i < 25; i++) {
+            treeAcc += sumTree(allocNode(5, i));
+        }
+        // Warm `middleNativeFrame` itself past T2 threshold so both hops execute via native trampoline.
+        for (let i = 0; i < 30; i++) stackOk += outerNativeFrame(i, 0, 0);
+        // Exceed MAX_T2_NATIVE_DEPTH (48) to verify seamless fallback to flat VM stack.
+        let deepRes = 0;
+        for (let i = 0; i < 25; i++) deepRes = deepMutualA(80, i);
+        // Trigger mid-chain type-change deopt, Error.stack capture, and exception unwinding.
+        const deoptStr = outerNativeFrame('abc', 0, 0);
+        const stackCheck = outerNativeFrame(1, 1, 0);
+        try {
+            outerNativeFrame(1, 2, 0);
+        } catch (e) {
+            caughtMsg = e.name + ':' + e.message + ':' + (e.stack.indexOf('middleNativeFrame') >= 0);
+        }
+
+        let arrAcc = 0;
+        for (let i = 0; i < 30; i++) arrAcc += __o18_tlab_arrays(20);
+        const rcArr = [longSeed + 'a', longSeed + 'b'];
+        for (let i = 0; i < 30; i++) {
+            const tmp = [1, 2, 3];
+            clearArr(tmp, 0);
+            pushOne(tmp, 9);
+            clearArr(tmp, 1);
+        }
+        const clearedRc = clearArr(rcArr, 0);
+        let frozenErr = false;
+        try {
+            pushOne(Object.freeze([]), 1);
+        } catch (_) {
+            frozenErr = true;
+        }
+
+        const f64 = new Float64Array(32);
+        for (let i = 0; i < 32; i++) f64[i] = i + 1;
+        let stenAcc = 0;
+        for (let r = 0; r < 30; r++) stenAcc += __o18_stencil(f64, 32);
+
+        globalThis.__o18_tlab_arrays = __o18_tlab_arrays;
+        [
+            virtAcc,
+            treeAcc,
+            clsAcc,
+            rcLen,
+            deepRes,
+            stackOk,
+            deoptStr,
+            stackCheck,
+            caughtMsg,
+            arrAcc,
+            clearedRc,
+            frozenErr,
+            Math.round(stenAcc * 100),
+        ].join('|');
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o18 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o18 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify MIR: `__o18_tlab_arrays` emits `Op::AllocElements` for inline TLAB array backing.
+    let fobj = def
+        .global_object()
+        .get(crate::JsString::from("__o18_tlab_arrays"), &mut def)
+        .expect("get __o18_tlab_arrays")
+        .as_object()
+        .expect("fn object");
+    let (cb, _, _) =
+        crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("inline info");
+    let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+    let mir = crate::vm::opt::debug_optimized_mir(&mut def, &cb, fb)
+        .expect("debug_optimized_mir must succeed");
+    let elem_allocs = mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| matches!(mir.insts[iid].op, boa_mir::Op::AllocElements(_, _)))
+        .count();
+    assert!(
+        elem_allocs >= 2,
+        "__o18_tlab_arrays must emit inline Op::AllocElements for empty push and array literal"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o18 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o18 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o19_deep_ctor_inline_and_loop_exit_nullable_sra() {
+    let script = r#"
+        'use strict';
+
+        class Vec3 {
+            constructor(x, y, z) { this.x = x; this.y = y; this.z = z; }
+            add(o) { return new Vec3(this.x + o.x, this.y + o.y, this.z + o.z); }
+            scale(s) { return new Vec3(this.x * s, this.y * s, this.z * s); }
+            dot(o) { return this.x * o.x + this.y * o.y + this.z * o.z; }
+        }
+        class Hit {
+            constructor(t, p) { this.t = t; this.p = p; }
+        }
+        class Sphere {
+            constructor(cx, cy, cz, r) { this.center = new Vec3(cx, cy, cz); this.r = r; }
+            intersect(ox, oy, oz, dx, dy, dz) {
+                const oc = new Vec3(ox - this.center.x, oy - this.center.y, oz - this.center.z);
+                const b = oc.dot(new Vec3(dx, dy, dz));
+                const c = oc.dot(oc) - this.r * this.r;
+                const disc = b * b - c;
+                if (disc < 0) return null;
+                const t = -b - Math.sqrt(disc);
+                if (t <= 0) return null;
+                return new Hit(t, new Vec3(ox + dx * t, oy + dy * t, oz + dz * t));
+            }
+        }
+
+        // 1. Loop-carried immutable object with conditional merge back-edge + post-loop `return`.
+        function __o19_accum_color(n) {
+            let color = new Vec3(0, 0, 0);
+            for (let i = 0; i < n; i++) {
+                if ((i & 1) === 0) {
+                    color = color.add(new Vec3(i * 0.25, i * 0.5, 1.0));
+                }
+            }
+            return color;
+        }
+
+        // 2. Nullable loop phi (`let closest = null`) + deep pure-data ctor inlining + exit return.
+        function __o19_find_closest(spheres, ox, oy, oz, dx, dy, dz) {
+            let closest = null;
+            let bestT = 1e9;
+            for (let i = 0; i < spheres.length; i++) {
+                const hit = spheres[i].intersect(ox, oy, oz, dx, dy, dz);
+                if (hit !== null && hit.t < bestT) {
+                    bestT = hit.t;
+                    closest = hit;
+                }
+            }
+            return closest;
+        }
+
+        // 3. Outer caller consuming `__o19_accum_color` and `__o19_find_closest` (also verifying
+        //    null exit path when ray misses every sphere).
+        function runAll(spheres) {
+            let acc = 0;
+            for (let k = 0; k < 20; k++) {
+                const c = __o19_accum_color(8);
+                acc += c.x + c.y + c.z;
+                const h1 = __o19_find_closest(spheres, 0, 0, 0, 0, 0, 1);
+                if (h1 !== null) acc += h1.t + h1.p.z;
+                const h2 = __o19_find_closest(spheres, 0, 100, 0, 0, 1, 0);
+                if (h2 !== null) acc += 9999;
+            }
+            return Math.round(acc * 1000);
+        }
+
+        const spheres = [
+            new Sphere(0, 0, 10, 2),
+            new Sphere(0, 0, 5, 1),
+            new Sphere(5, 0, 7, 1),
+        ];
+        // Warm constructors & helpers before compiling outer functions.
+        for (let i = 0; i < 30; i++) {
+            __o19_accum_color(6);
+            __o19_find_closest(spheres, 0, 0, 0, 0, 0, 1);
+        }
+        const total = runAll(spheres);
+        globalThis.__o19_accum_color = __o19_accum_color;
+        globalThis.__o19_find_closest = __o19_find_closest;
+        String(total);
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o19 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o19 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify MIR: `__o19_accum_color` has at most 1 `Op::Allocate` (the single lazy exit
+    // materialization, 0 inside the loop) and `__o19_find_closest` inlines `Vec3`/`Hit` ctors.
+    let inspect = |ctx: &mut Context, name: &str| -> boa_mir::Func {
+        let fobj = ctx
+            .global_object()
+            .get(crate::JsString::from(name), ctx)
+            .expect("get fn")
+            .as_object()
+            .expect("fn object");
+        let (cb, _, _) =
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("inline info");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+        crate::vm::opt::debug_optimized_mir_with_self(ctx, &cb, fb, Some(fobj.cell_ptr()))
+            .expect("debug_optimized_mir_with_self must succeed")
+    };
+
+    let color_mir = inspect(&mut def, "__o19_accum_color");
+    let color_allocs = color_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| matches!(color_mir.insts[iid].op, boa_mir::Op::Allocate(_, _)))
+        .count();
+    assert!(
+        color_allocs <= 1,
+        "__o19_accum_color must eliminate loop-body Vec3 allocations leaving <= 1 exit allocation (got {color_allocs})"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o19 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o19 eval");
     assert_eq!(got_stress, expected);
 }

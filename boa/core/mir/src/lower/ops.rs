@@ -111,7 +111,9 @@ impl Lowerer<'_, '_> {
             Op::StoreTypedRaw(p, i, v, k) => {
                 self.lower_store_typed_element(*p, *i, *v, *k, false)?
             }
-            Op::Allocate(s, w) => Some(self.lower_allocate(*s, *w, req_fs(fs)?)?),
+            Op::Allocate(s, w) => Some(self.lower_allocate(*s, *w)?),
+            Op::AllocElements(sw, cap) => Some(self.lower_alloc_elements(*sw, *cap)?),
+            Op::StoreHeaderShape(o, s) => self.lower_store_header_shape(*o, *s)?,
             Op::CallSelf(a) => Some(self.lower_call_self(a, req_fs(fs)?)?),
             Op::CallJs(t, r, a) => Some(self.lower_call_js(*t, *r, a, req_fs(fs)?)?),
             Op::CallRuntime(f, a) => Some(self.lower_call_runtime(*f, a, req_fs(fs)?)?),

@@ -38,8 +38,9 @@ pub const LINE_SIZE: usize = 256;
 pub const LINES_PER_BLOCK: usize = BLOCK_SIZE / LINE_SIZE;
 /// Bitmask aligning any address inside an `ImmixSpace` block down to its block base.
 pub const BLOCK_MASK: usize = !(BLOCK_SIZE - 1);
-/// Maximum byte size routed to `ImmixSpace`; larger cells go to `LargeSpace` (8 `KiB`).
-pub const LARGE_THRESHOLD: usize = 8 * 1024;
+/// Maximum byte size routed to `ImmixSpace`; larger cells go to `LargeSpace` (16 `KiB` + 256 B,
+/// covering 2048-slot dense `ElementsCell`s without hitting global `LargeSpace` malloc/free).
+pub const LARGE_THRESHOLD: usize = 16 * 1024 + 256;
 /// Number of `u64` words in a per-block bitmap with 1 bit per 8 bytes (64).
 pub const BITMAP_WORDS: usize = BLOCK_SIZE / CELL_ALIGN / 64;
 /// Byte size of the leading header reserved in every `ImmixSpace` block: offset `0..8` holds the
@@ -1200,7 +1201,7 @@ impl RawRegion {
         CellPtr(NonNull::new(hdr).expect("non-null"))
     }
 
-    fn zero_slot(&mut self, offset: usize, aligned: usize) -> *mut u64 {
+    fn slot_ptr(&mut self, offset: usize, aligned: usize) -> *mut u64 {
         assert!(offset.is_multiple_of(CELL_ALIGN) && aligned.is_multiple_of(CELL_ALIGN));
         assert!(
             offset
@@ -1208,11 +1209,16 @@ impl RawRegion {
                 .is_some_and(|e| e <= self.layout.size())
         );
         // SAFETY: `[offset..offset + aligned)` lies in bounds and is 8-byte word-aligned.
+        unsafe { self.ptr.as_ptr().add(offset / CELL_ALIGN) }
+    }
+
+    fn zero_slot(&mut self, offset: usize, aligned: usize) -> *mut u64 {
+        let dst = self.slot_ptr(offset, aligned);
+        // SAFETY: `[offset..offset + aligned)` lies in bounds and is 8-byte word-aligned.
         unsafe {
-            let dst = self.ptr.as_ptr().add(offset / CELL_ALIGN);
             dst.write_bytes(0, aligned / CELL_ALIGN);
-            dst
         }
+        dst
     }
 
     pub(crate) fn write_fixed<T: 'static>(
@@ -1270,6 +1276,30 @@ impl RawRegion {
         debug_assert_eq!(cell.read_header_word(), header.0.as_ptr() as usize);
         cell
     }
+
+    /// Writes `header` at `off` and invokes `init` without pre-zeroing `[CELL_ALIGN..total)`.
+    ///
+    /// Backing memory originates from `alloc_zeroed` and therefore holds initialized bytes (either
+    /// zeros or previous recycled cell bytes); `init` must overwrite every readable payload byte.
+    pub(crate) fn write_raw_cell_dirty<F: FnOnce(*mut u8)>(
+        &mut self,
+        off: usize,
+        header: CellHeader,
+        total: usize,
+        init: F,
+    ) -> CellPtr {
+        assert!(total >= CELL_ALIGN);
+        let dst = self.slot_ptr(off, align_up(total, CELL_ALIGN));
+        // SAFETY: `dst` is 8-byte aligned, backed by initialized `RawRegion` memory, and sized for
+        // `total`; `init` receives the cell base pointer with `+0..8` set to `header`.
+        let cell = unsafe {
+            dst.cast::<CellHeader>().write(header);
+            init(dst.cast::<u8>());
+            CellPtr(NonNull::new_unchecked(dst.cast()))
+        };
+        debug_assert_eq!(cell.read_header_word(), header.0.as_ptr() as usize);
+        cell
+    }
 }
 
 impl Drop for RawRegion {
@@ -1280,6 +1310,7 @@ impl Drop for RawRegion {
 }
 
 #[cfg(test)]
+#[allow(clippy::large_stack_arrays)]
 mod tests {
     use core::mem::size_of;
 
@@ -1307,7 +1338,7 @@ mod tests {
 
     struct LargePayload {
         id: u64,
-        bytes: [u8; 10 * 1024],
+        bytes: [u8; LARGE_THRESHOLD + 64],
     }
 
     impl Trace for LargePayload {
@@ -1328,7 +1359,7 @@ mod tests {
         let immix_b = heap.alloc_managed_raw(PayloadB { code: 7 });
         let large_cell = heap.alloc_managed_raw(LargePayload {
             id: 999,
-            bytes: [0x5C; 10 * 1024],
+            bytes: [0x5C; LARGE_THRESHOLD + 64],
         });
         let perm_a = heap.alloc_perm(
             managed_shape::<PayloadA>(),
@@ -1427,7 +1458,7 @@ mod tests {
     #[repr(C)]
     struct LargeBigCell {
         prefix: Prefix,
-        blob: [u8; 10 * 1024],
+        blob: [u8; LARGE_THRESHOLD + 64],
     }
 
     impl Trace for LargeBigCell {
@@ -1450,7 +1481,7 @@ mod tests {
                 tag: 0x2222,
                 flags: 2,
             },
-            blob: [0xEE; 10 * 1024],
+            blob: [0xEE; LARGE_THRESHOLD + 64],
         });
         let perm = heap.alloc_perm(
             managed_shape::<BigCell>(),

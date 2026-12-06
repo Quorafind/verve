@@ -79,11 +79,19 @@ pub(crate) struct BaselineEngine {
     #[cfg(target_arch = "x86_64")]
     t2_concat_slice_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
+    t2_add_chain_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
     t2_string_append_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_string_append_chain_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
     t2_new_map_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
     t2_new_set_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_get_sync_iter_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_iter_step_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
     t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
     #[cfg(target_arch = "x86_64")]
@@ -129,11 +137,19 @@ impl BaselineEngine {
             #[cfg(target_arch = "x86_64")]
             t2_concat_slice_trampoline: None,
             #[cfg(target_arch = "x86_64")]
+            t2_add_chain_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
             t2_string_append_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_string_append_chain_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_new_map_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_new_set_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_get_sync_iter_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_iter_step_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_runtime_table: None,
             #[cfg(target_arch = "x86_64")]
@@ -295,10 +311,22 @@ impl BaselineEngine {
                 T2SafepointTrampoline::new_concat_slice,
                 unavail,
             ),
+            add_chain: ensure(
+                &mut self.t2_add_chain_trampoline,
+                live,
+                T2SafepointTrampoline::new_add_chain,
+                unavail,
+            ),
             string_append_owned: ensure(
                 &mut self.t2_string_append_trampoline,
                 live,
                 T2SafepointTrampoline::new_string_append_owned,
+                unavail,
+            ),
+            string_append_chain: ensure(
+                &mut self.t2_string_append_chain_trampoline,
+                live,
+                T2SafepointTrampoline::new_string_append_chain,
                 unavail,
             ),
             new_map: ensure(
@@ -311,6 +339,18 @@ impl BaselineEngine {
                 &mut self.t2_new_set_trampoline,
                 live,
                 T2SafepointTrampoline::new_set,
+                unavail,
+            ),
+            get_sync_iter: ensure(
+                &mut self.t2_get_sync_iter_trampoline,
+                live,
+                T2SafepointTrampoline::new_get_sync_iter,
+                unavail,
+            ),
+            iter_step: ensure(
+                &mut self.t2_iter_step_trampoline,
+                live,
+                T2SafepointTrampoline::new_iter_step,
                 unavail,
             ),
         }

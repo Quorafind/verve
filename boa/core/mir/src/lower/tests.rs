@@ -134,7 +134,8 @@ fn constant_pool_deduplicates_and_dependencies_are_recorded() {
             .dependencies
             .contains(&Dependency::Protector(ProtectorId::new(2)))
     );
-    assert_eq!(out.deopt_layouts.len(), 2);
+    // Both guards share `(fs, DeoptReason::Invalidated)` and deduplicate to a single cold exit.
+    assert_eq!(out.deopt_layouts.len(), 1);
 }
 
 #[test]

@@ -174,10 +174,20 @@ pub(super) struct ScannedT2 {
 
 /// Attempts to build a verified MIR [`Func`] from `code` and optional live `fb_cell`.
 pub(crate) fn build_mir_from_bytecode(
-    context: &Context,
+    context: &mut Context,
     code: &CodeBlock,
     fb_cell: Option<CellPtr>,
     warm_for_cold_deopt: bool,
+) -> Result<BuiltMir, BuildFailure> {
+    build_mir_from_bytecode_with_self(context, code, fb_cell, warm_for_cold_deopt, None)
+}
+
+pub(crate) fn build_mir_from_bytecode_with_self(
+    context: &mut Context,
+    code: &CodeBlock,
+    fb_cell: Option<CellPtr>,
+    warm_for_cold_deopt: bool,
+    self_fn_override: Option<CellPtr>,
 ) -> Result<BuiltMir, BuildFailure> {
     let bytes = &code.bytecode.bytes;
     if bytes.is_empty()
@@ -194,7 +204,15 @@ pub(crate) fn build_mir_from_bytecode(
         &scanned.all_leaders,
         code.register_count as usize,
     );
-    let snap = OptSnapshot::capture(context, code, fb_cell, warm_for_cold_deopt);
+    let snap = OptSnapshot::capture_with_depth_and_env(
+        context,
+        code,
+        fb_cell,
+        0,
+        warm_for_cold_deopt,
+        None,
+        self_fn_override,
+    );
     let has_loop = scanned
         .decoded
         .iter()
@@ -690,6 +708,41 @@ pub(super) fn find_owned_string_append_pcs(
     let mut self_add_min_pc = [u32::MAX; 128];
     let mut self_add_max_pc = [0u32; 128];
 
+    let is_reg_dead_from = |start_idx: usize, rbit: u128| -> bool {
+        for cur in &decoded[start_idx..] {
+            if leader_set.contains(&cur.pc) {
+                let live = live_in.get(&cur.pc).copied().unwrap_or(all_live);
+                return (live & rbit) == 0;
+            }
+            let (r, w) = instr_reg_rw(&cur.instr, reg_count, all_live);
+            if (r & rbit) != 0 {
+                return false;
+            }
+            if (w & rbit) != 0 {
+                return true;
+            }
+            if matches!(
+                cur.instr,
+                Instruction::Return | Instruction::Throw { .. } | Instruction::ReThrow
+            ) {
+                return true;
+            }
+            if let Some(target) = branch_target(&cur.instr) {
+                let t_live = live_in.get(&target).copied().unwrap_or(all_live);
+                if (t_live & rbit) != 0 {
+                    return false;
+                }
+                if matches!(
+                    cur.instr,
+                    Instruction::Jump { .. } | Instruction::JumpLoop { .. }
+                ) {
+                    return true;
+                }
+            }
+        }
+        true
+    };
+
     for (i, item) in decoded.iter().enumerate() {
         let Some((NumBin::Add, (dst, lhs, rhs, _))) = as_num_bin(&item.instr) else {
             continue;
@@ -713,10 +766,7 @@ pub(super) fn find_owned_string_append_pcs(
             let acc_i = usize::from(wb_dst);
             let tmp_bit = 1u128 << dst_i;
             let acc_bit = 1u128 << acc_i;
-            let tmp_dead_after = decoded.get(i + 2).is_none_or(|after| {
-                let live = live_in.get(&after.pc).copied().unwrap_or(all_live);
-                (live & tmp_bit) == 0
-            });
+            let tmp_dead_after = is_reg_dead_from(i + 2, tmp_bit);
             if tmp_dead_after && rhs_i != acc_i {
                 let mut found_load = None;
                 let mut k = i;
@@ -786,10 +836,31 @@ pub(super) fn find_owned_string_append_pcs(
         )
     };
 
+    // Straight-line entry prologue end: instructions strictly before the first branch or
+    // non-zero basic-block leader execute unconditionally once before any loop or merge.
+    let mut entry_end_pc = u32::MAX;
+    for item in decoded {
+        if item.pc > 0 && leader_set.contains(&item.pc) {
+            entry_end_pc = item.pc;
+            break;
+        }
+        if branch_target(&item.instr).is_some()
+            || matches!(
+                item.instr,
+                Instruction::Return | Instruction::Throw { .. } | Instruction::ReThrow
+            )
+        {
+            entry_end_pc = item.next_pc;
+            break;
+        }
+    }
+
     let mut str_lit_init = 0u128;
+    let mut init_pc = [0u32; 128];
     let mut bad_def = 0u128;
     for (i, item) in decoded.iter().enumerate() {
         if let Instruction::StoreLiteral { dst, index } = item.instr {
+            let dst_i = usize::from(dst);
             let b = reg_bit(dst, reg_count);
             if snap
                 .string_literals
@@ -797,6 +868,12 @@ pub(super) fn find_owned_string_append_pcs(
                 .and_then(Option::as_ref)
                 .is_some()
             {
+                if dst_i < n && item.pc < entry_end_pc {
+                    // Entry-prologue literal initialization kills any earlier prologue temp reuse
+                    // (e.g. `GetArgument` borrowing the same register before `let out = ""`).
+                    bad_def &= !b;
+                    init_pc[dst_i] = item.pc;
+                }
                 str_lit_init |= b;
             } else {
                 bad_def |= b;
@@ -813,7 +890,12 @@ pub(super) fn find_owned_string_append_pcs(
                     && !leader_set.contains(&item.pc)
                     && is_str_lit_store(&decoded[i - 1].instr, src)
                 {
-                    str_lit_init |= 1u128 << dst_i;
+                    let b = 1u128 << dst_i;
+                    if item.pc < entry_end_pc {
+                        bad_def &= !b;
+                        init_pc[dst_i] = item.pc;
+                    }
+                    str_lit_init |= b;
                     continue;
                 }
             }
@@ -855,9 +937,13 @@ pub(super) fn find_owned_string_append_pcs(
             continue;
         }
         let bit = 1u128 << idx;
+        let start_pc = init_pc[idx];
         let end_pc = win_end[idx];
         let mut aliased = false;
         for (i, item) in decoded.iter().enumerate() {
+            if item.pc < start_pc {
+                continue;
+            }
             if item.pc > end_pc {
                 break;
             }
@@ -1158,6 +1244,9 @@ pub(super) struct GraphCtx {
     /// Set of top-level `Add` instruction PCs proven to append onto a uniquely-owned local string
     /// accumulator (`let s = <str_lit>; loop { s += rhs; }`, unaliased while accumulating).
     pub(super) owned_str_append_pcs: FxHashSet<u32>,
+    /// SSA `ValueId`s known to hold immortal `PermSpace` `StringCell`s (`HEAP_STRING_TAG`):
+    /// neither external RC leaves nor young GC pointers (skip `TestNotRc`, `StoreFieldRc`, and WB).
+    pub(super) perm_str_vals: FxHashSet<ValueId>,
     /// Verified synchronous array `for-of` loop lowering plan for the outer function.
     pub(super) for_of: ForOfPlan,
 }
@@ -1253,6 +1342,7 @@ impl GraphCtx {
             ctor_chain: None,
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
+            perm_str_vals: FxHashSet::default(),
             for_of,
         }
     }
@@ -1320,6 +1410,7 @@ impl GraphCtx {
             ctor_chain: None,
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
+            perm_str_vals: FxHashSet::default(),
             for_of: ForOfPlan::default(),
         }
     }
@@ -1456,7 +1547,10 @@ impl GraphCtx {
                     } else {
                         FsValue::OptimizedOut
                     }
-                } else if has_iters && self.for_of.is_active_at((i - base_slots) / 2, next_pc) {
+                } else if i != dst_idx
+                    && has_iters
+                    && self.for_of.is_active_at((i - base_slots) / 2, next_pc)
+                {
                     FsValue::Value(v)
                 } else {
                     FsValue::OptimizedOut
@@ -1839,7 +1933,7 @@ impl GraphCtx {
                 self.emit_store_array_literal(dst, index, pc)
             }
             Instruction::PushValueToArray { value, array } => {
-                self.emit_push_value_to_array(value, array, next_pc)?;
+                self.emit_push_value_to_array(value, array, pc, next_pc)?;
                 Ok(false)
             }
             Instruction::CallReg {

@@ -1,6 +1,7 @@
 //! Unit tests and 3,000-step full-moving randomized graph oracle for J2b-2 moving GC and pinning.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::large_stack_arrays)]
 
 use core::cell::{Cell, RefCell};
 use core::mem::size_of;
@@ -92,7 +93,7 @@ struct LargeRelocNode {
     id: u64,
     child: Member<ManagedCell<MovableNode>>,
     #[boa_heap(ignore)]
-    blob: [u8; 16 * 1024],
+    blob: [u8; LARGE_THRESHOLD + 64],
     #[boa_heap(ignore)]
     _drop: DropCounter,
 }
@@ -103,7 +104,7 @@ impl LargeRelocNode {
         Self {
             id,
             child: Member::null(),
-            blob: [0xA5; 16 * 1024],
+            blob: [0xA5; LARGE_THRESHOLD + 64],
             _drop: DropCounter {
                 count: Rc::clone(drops),
                 log: log.map(|l| (Rc::clone(l), id)),

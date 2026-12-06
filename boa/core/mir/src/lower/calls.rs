@@ -90,7 +90,10 @@ impl Lowerer<'_, '_> {
             let ctor = self.clif_val(ctor_vid)?;
             return self.emit_generic_construct(ctor, rest, fs);
         }
-        if rt_fn == RuntimeFn::ConcatSlice {
+        if matches!(
+            rt_fn,
+            RuntimeFn::ConcatSlice | RuntimeFn::AddChain | RuntimeFn::StringAppendChain
+        ) {
             let (args_ptr, arg_len) = self.pack_stack_args(args, "ConcatSlice")?;
             return self.emit_runtime_call_raw(rt_fn, &[args_ptr, arg_len], fs);
         }
@@ -176,6 +179,24 @@ impl Lowerer<'_, '_> {
         Ok((args_ptr, arg_len))
     }
 
+    /// Emits a pure GC-safepoint call to `RuntimeFn::AllocSlow` without exception or lazy-deopt
+    /// checks (`rt_t2_alloc_slow` only triggers GC + heap allocation and never throws or deopts).
+    pub(super) fn emit_alloc_slow_call(&mut self, extra_args: &[Value]) -> Value {
+        let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        let fn_ptr = self.load_t(
+            self.ptr_ty,
+            table,
+            jcx_offset(RuntimeFn::AllocSlow.table_byte_offset()),
+        );
+        let sig_ref = self.runtime_call_sig(extra_args.len());
+        let mut call_args = Vec::with_capacity(extra_args.len() + 1);
+        call_args.push(self.jcx);
+        call_args.extend_from_slice(extra_args);
+        let call = self.b.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+        self.meta.call_frame_states.push(None);
+        self.b.inst_results(call)[0]
+    }
+
     pub(super) fn emit_runtime_call_raw(
         &mut self,
         rt_fn: RuntimeFn,
@@ -237,9 +258,9 @@ impl Lowerer<'_, '_> {
 
     pub(super) fn emit_write_barrier(&mut self, owner: Value, value: Value) {
         let is_gc = self.is_gc_cell_tag(value);
-        let (chk_bb, immix_bb, side_bb, bmp_bb, wb_bb, inv_bb, call_bb, cont_bb) = (
+        let (chk_bb, no_mask_bb, side_bb, bmp_bb, wb_bb, inv_bb, call_bb, cont_bb) = (
             self.b.create_block(),
-            self.b.create_block(),
+            self.cold_block(),
             self.b.create_block(),
             self.b.create_block(),
             self.cold_block(),
@@ -249,15 +270,15 @@ impl Lowerer<'_, '_> {
         );
         self.b.ins().brif(is_gc, chk_bb, &[], cont_bb, &[]);
 
-        self.b.switch_to_block(chk_bb);
-        let side_table = self.load_jcx_ptr(jit_context_offsets::SIDE_TABLE_BASE);
-        self.br_nz(side_table, immix_bb, cont_bb);
-
         // Fast inline Immix bitmap filter when `block_mask` is configured (all live engine runs);
-        // unit tests without real Immix blocks leave `block_mask == 0` and fall through to `wb_bb`.
-        self.b.switch_to_block(immix_bb);
+        // unit tests without real Immix blocks leave `block_mask == 0` and check `side_table_base`.
+        self.b.switch_to_block(chk_bb);
         let block_mask = self.load_jcx_ptr(jit_context_offsets::BLOCK_MASK);
-        self.br_nz(block_mask, side_bb, wb_bb);
+        self.br_nz(block_mask, side_bb, no_mask_bb);
+
+        self.b.switch_to_block(no_mask_bb);
+        let side_table = self.load_jcx_ptr(jit_context_offsets::SIDE_TABLE_BASE);
+        self.br_nz(side_table, wb_bb, cont_bb);
 
         self.b.switch_to_block(side_bb);
         let owner_ptr = self.untag_pointer(owner);
@@ -272,10 +293,6 @@ impl Lowerer<'_, '_> {
             block_base,
             jcx_offset(IMMIX_SIDE_TABLE_PTR_OFFSET),
         );
-        let test_bmp_bb = self.b.create_block();
-        self.br_nz(side_ptr, test_bmp_bb, cont_bb);
-
-        self.b.switch_to_block(test_bmp_bb);
         let off = self.b.ins().band_imm_s(owner_ptr, BLOCK_OFF_MASK);
         let word_idx = self.b.ins().ushr_imm_s(off, 9);
         let word_byte = self.b.ins().ishl_imm_s(word_idx, 3);
@@ -283,16 +300,11 @@ impl Lowerer<'_, '_> {
         let bit_shift = self.b.ins().band_imm_s(bit_idx, 63);
         let word_base = self.b.ins().iadd(side_ptr, word_byte);
         let mark_word = self.load_t(I64, word_base, jcx_offset(IMMIX_MARK_BITMAP_OFFSET));
-        let shifted_mark = self.b.ins().ushr(mark_word, bit_shift);
-        let is_old = self.b.ins().band_imm_s(shifted_mark, 1);
-        let chk_logged_bb = self.b.create_block();
-        self.br_nz(is_old, chk_logged_bb, cont_bb);
-
-        self.b.switch_to_block(chk_logged_bb);
         let log_word = self.load_t(I64, word_base, jcx_offset(IMMIX_LOGGED_BITMAP_OFFSET));
-        let shifted_log = self.b.ins().ushr(log_word, bit_shift);
-        let is_logged = self.b.ins().band_imm_s(shifted_log, 1);
-        self.br_nz(is_logged, cont_bb, wb_bb);
+        let unlogged_old = self.b.ins().band_not(mark_word, log_word);
+        let shifted = self.b.ins().ushr(unlogged_old, bit_shift);
+        let need_wb = self.b.ins().band_imm_s(shifted, 1);
+        self.br_nz(need_wb, wb_bb, cont_bb);
 
         self.b.switch_to_block(wb_bb);
         let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);

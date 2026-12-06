@@ -166,6 +166,10 @@ pub struct Context {
     /// Declared before `heap` so its weak table drops before `heap` tears down.
     pub(crate) private_elements: boa_heap::HeapWeakMap,
 
+    /// Cache of short Latin-1 string literals interned as immortal `PermSpace` `StringCell`s
+    /// for T2 constants so object-field stores bypass `TestNotRc` / `StoreFieldRc` / finalizers.
+    perm_string_cache: rustc_hash::FxHashMap<JsString, boa_heap::RawValue>,
+
     /// Garbage-collected heap for this context. Declared last so every rooted/weak handle on
     /// `Context` (`vm`, `kept_alive`, `finalization_registries`, `job_executor`, `module_loader`,
     /// `data`, `private_elements`) drops before `heap` tears down its slabs and spaces.
@@ -223,6 +227,30 @@ impl Context {
     #[must_use]
     pub fn builder() -> ContextBuilder {
         ContextBuilder::default()
+    }
+
+    /// Interns a short Latin-1 string literal as an immortal `PermSpace` `StringCell` (`HEAP_STRING_TAG`)
+    /// so T2 stores avoid external-RC refcount/finalizer overhead and write barriers.
+    ///
+    /// Allocates strictly in `PermSpace` (never triggers GC or relocates cells).
+    pub(crate) fn intern_perm_latin1_string(&mut self, s: &JsString) -> Option<boa_heap::RawValue> {
+        const MAX_PERM_INTERN_ENTRIES: usize = 4096;
+        let js_str = s.as_str();
+        let bytes = js_str.as_latin1()?;
+        if bytes.len() > crate::object::string_cell::MAX_HEAP_STRING_BYTES {
+            return None;
+        }
+        if let Some(&raw) = self.perm_string_cache.get(s) {
+            return Some(raw);
+        }
+        if self.perm_string_cache.len() >= MAX_PERM_INTERN_ENTRIES {
+            return None;
+        }
+        let cell =
+            crate::object::string_cell::alloc_perm_latin1_string_cell_in(bytes, &mut self.heap);
+        let raw = cell.to_heap_string_raw_value()?;
+        self.perm_string_cache.insert(s.clone(), raw);
+        Some(raw)
     }
 
     /// Evaluates the given source by compiling down to bytecode, then interpreting the
@@ -1500,6 +1528,7 @@ impl ContextBuilder {
             can_block: self.can_block,
             data: HostDefined::default(),
             private_elements: boa_heap::HeapWeakMap::new(),
+            perm_string_cache: rustc_hash::FxHashMap::default(),
             heap,
         };
 

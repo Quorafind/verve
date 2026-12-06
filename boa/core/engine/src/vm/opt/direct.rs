@@ -189,6 +189,7 @@ impl DirectT2Callback {
         let mut table = build_runtime_table(T2Trampolines::null());
         table[RuntimeFn::AddGeneric.index()] = rt_direct_add_generic as *const u8;
         table[RuntimeFn::ConcatSlice.index()] = rt_direct_concat_slice as *const u8;
+        table[RuntimeFn::AddChain.index()] = rt_direct_concat_slice as *const u8;
         Self {
             callback,
             target: None,
@@ -300,6 +301,14 @@ impl DirectT2Callback {
             last_deopt_id: u32::MAX,
             rc_pin_spill: false,
             rc_pin_base: 0,
+            active_generic_iters: 0,
+            native_sp_head: ptr::null(),
+            shadow_synced_head: ptr::null(),
+            cur_global_bits: Cell::new(RawValue::UNDEFINED),
+            protectors_mask_ptr: ptr::null(),
+            global_env_poisoned_ptr: ptr::null(),
+            fast_call_depth: 0,
+            fast_call_limit: 0,
         };
         Some(DirectT2Batch {
             entry_ptr: target.entry_ptr,
@@ -525,6 +534,14 @@ fn invoke_direct(
         last_deopt_id: u32::MAX,
         rc_pin_spill: false,
         rc_pin_base: 0,
+        active_generic_iters: 0,
+        native_sp_head: ptr::null(),
+        shadow_synced_head: ptr::null(),
+        cur_global_bits: Cell::new(RawValue::UNDEFINED),
+        protectors_mask_ptr: ptr::null(),
+        global_env_poisoned_ptr: ptr::null(),
+        fast_call_depth: 0,
+        fast_call_limit: 0,
     };
 
     let mut out_ret = RawValue::UNDEFINED.to_bits();

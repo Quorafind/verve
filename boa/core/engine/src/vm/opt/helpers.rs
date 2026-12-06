@@ -2,11 +2,14 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-use core::mem::ManuallyDrop;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::{self, NonNull};
 
-use boa_heap::{CellPtr, RawValue, ValueTag};
-use boa_jit_abi::{HOLE_BITS, JitContext, NULL_BITS, ObjectFlags, UNDEFINED_BITS};
+use boa_heap::{CellPtr, RawValue, ValueTag, align_up};
+use boa_jit_abi::{
+    Bump, CELL_ALIGN, HOLE_BITS, JitContext, NULL_BITS, ObjectFlags, STRING_CELL_DATA_OFFSET,
+    UNDEFINED_BITS,
+};
 use boa_string::{JsStr, JsStrVariant, JsString, StaticJsStrings};
 
 use crate::builtins::map::ordered_map::OrderedMap;
@@ -16,7 +19,8 @@ use crate::builtins::{Array, RegExp};
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
 use crate::object::cell::{
-    alloc_native_cell_in, cell_downcast_mut, cell_downcast_ref, cell_is_array, cell_set_inobject,
+    alloc_map_cell_in, alloc_native_cell_in, cell_downcast_mut, cell_downcast_ref, cell_is_array,
+    cell_map_delete_raw, cell_map_get_raw, cell_map_has_raw, cell_map_set_raw, cell_set_inobject,
 };
 use crate::object::internal_methods::ORDINARY_INTERNAL_METHODS;
 use crate::object::protectors::ProtectorKind;
@@ -88,7 +92,19 @@ pub(super) extern "C" fn rt_t2_store_inobject_rc(
     UNDEFINED_BITS
 }
 
+#[inline]
+fn bump_can_fit_latin1_string(bump: &Bump, len: usize) -> bool {
+    let total = align_up(STRING_CELL_DATA_OFFSET + len, CELL_ALIGN);
+    bump.cursor != 0
+        && len <= MAX_HEAP_STRING_BYTES
+        && bump
+            .cursor
+            .checked_add(total)
+            .is_some_and(|n| n <= bump.limit)
+}
+
 /// Allocates a Latin-1 string result into the active T2 nursery TLAB when `total_len <= 256`,
+/// writing directly into TLAB without intermediate stack zeroing/copying on the fast path, and
 /// falling back to a safepoint-protected `alloc_latin1_string_cell_in` on TLAB overflow.
 #[inline]
 fn finish_latin1_heap_string(
@@ -113,13 +129,19 @@ fn finish_latin1_heap_string(
     if bytes_len > MAX_HEAP_STRING_BYTES {
         return None;
     }
-    let mut stack_buf = [0u8; MAX_HEAP_STRING_BYTES];
-    write(&mut stack_buf[..bytes_len]);
-    if let Some(raw) = try_bump_alloc_latin1_string_cell(&mut exec.jcx.bump, bytes_len, |dst| {
-        dst.copy_from_slice(&stack_buf[..bytes_len]);
-    }) {
-        return Some(raw.to_bits());
+    if bump_can_fit_latin1_string(&exec.jcx.bump, bytes_len) {
+        return try_bump_alloc_latin1_string_cell(&mut exec.jcx.bump, bytes_len, write)
+            .map(RawValue::to_bits);
     }
+    // Cold path: TLAB full -> materialize bytes into an uninitialized stack buffer before
+    // syncing bump / triggering potential Moving GC so young source `HeapString`s stay safe.
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
+    // SAFETY: `write` writes all `bytes_len` bytes before we read them; `u8` has no drop glue.
+    let initialized: &[u8] = unsafe {
+        let dst = core::slice::from_raw_parts_mut(stack_buf.as_mut_ptr().cast::<u8>(), bytes_len);
+        write(dst);
+        core::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), bytes_len)
+    };
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
         sync_jit_bump(exec, &mut context.heap);
@@ -141,9 +163,72 @@ fn finish_latin1_heap_string(
         },
     );
     let cell = alloc_latin1_string_cell_in(bytes_len, &mut context.heap, |dst| {
-        dst.copy_from_slice(&stack_buf[..bytes_len]);
+        dst.copy_from_slice(initialized);
     });
     cell.to_heap_string_raw_value().map(RawValue::to_bits)
+}
+
+/// Encodes `raws` into `stack_buf` without pre-zeroing unused tail bytes.
+///
+/// Returns `(Some(written), true)` when all operands are primitive/Latin-1 and fit within
+/// `MAX_HEAP_STRING_BYTES`, `(None, true)` when all operands are primitive/string but overflow
+/// `MAX_HEAP_STRING_BYTES` or contain UTF-16, and `(None, false)` if any operand requires JS
+/// `ToPrimitive`/`ToString` coercion.
+#[inline]
+fn pack_latin1_parts(
+    raws: &[u64],
+    stack_buf: &mut [MaybeUninit<u8>; MAX_HEAP_STRING_BYTES],
+) -> (Option<usize>, bool) {
+    let mut written = 0usize;
+    let mut ibuf = [0u8; 12];
+    let mut rbuf = ryu_js::Buffer::new();
+    let mut all_fast_latin1 = true;
+    let dst_base = stack_buf.as_mut_ptr().cast::<u8>();
+    for &bits in raws {
+        let raw = RawValue::from_bits(bits);
+        if raw.is_any_string() {
+            if all_fast_latin1 {
+                if raw_string_len(raw).is_none_or(|n| written + n > MAX_HEAP_STRING_BYTES) {
+                    all_fast_latin1 = false;
+                } else {
+                    // SAFETY: No GC runs while reading string slices; `written + b.len() <= MAX_HEAP_STRING_BYTES`.
+                    let ok = unsafe {
+                        with_raw_js_str(raw, |s| match s.variant() {
+                            JsStrVariant::Latin1(b) => {
+                                ptr::copy_nonoverlapping(
+                                    b.as_ptr(),
+                                    dst_base.add(written),
+                                    b.len(),
+                                );
+                                written += b.len();
+                                true
+                            }
+                            JsStrVariant::Utf16(_) => false,
+                        })
+                        .unwrap_or(false)
+                    };
+                    if !ok {
+                        all_fast_latin1 = false;
+                    }
+                }
+            }
+        } else if let Some(b) = primitive_to_ascii(raw, &mut ibuf, &mut rbuf) {
+            if all_fast_latin1 {
+                if written + b.len() <= MAX_HEAP_STRING_BYTES {
+                    // SAFETY: `written + b.len() <= MAX_HEAP_STRING_BYTES`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(b.as_ptr(), dst_base.add(written), b.len());
+                    }
+                    written += b.len();
+                } else {
+                    all_fast_latin1 = false;
+                }
+            }
+        } else {
+            return (None, false);
+        }
+    }
+    (all_fast_latin1.then_some(written), true)
 }
 
 /// Formats a primitive non-string operand (`Int32`/`Float64`/`Bool`/`Null`/`Undefined`) into an
@@ -288,58 +373,20 @@ pub(super) extern "C" fn rt_direct_concat_slice(
     }
     // SAFETY: Caller packed `count` valid `u64` raw values onto its stack slot.
     let raws = unsafe { core::slice::from_raw_parts(raws_ptr, count) };
-    let mut stack_buf = [0u8; MAX_HEAP_STRING_BYTES];
-    let mut written = 0usize;
-    let mut ibuf = [0u8; 12];
-    let mut rbuf = ryu_js::Buffer::new();
-    let mut ok = true;
-    for &bits in raws {
-        let raw = RawValue::from_bits(bits);
-        if raw.is_any_string() {
-            if raw_string_len(raw).is_none_or(|n| written + n > MAX_HEAP_STRING_BYTES) {
-                ok = false;
-                break;
-            }
-            // SAFETY: No GC runs while reading string slices into `stack_buf`.
-            let copied = unsafe {
-                with_raw_js_str(raw, |s| {
-                    let JsStrVariant::Latin1(b) = s.variant() else {
-                        return false;
-                    };
-                    stack_buf[written..written + b.len()].copy_from_slice(b);
-                    written += b.len();
-                    true
-                })
-                .unwrap_or(false)
-            };
-            if !copied {
-                ok = false;
-                break;
-            }
-        } else if let Some(b) = primitive_to_ascii(raw, &mut ibuf, &mut rbuf) {
-            if written + b.len() > MAX_HEAP_STRING_BYTES {
-                ok = false;
-                break;
-            }
-            stack_buf[written..written + b.len()].copy_from_slice(b);
-            written += b.len();
-        } else {
-            ok = false;
-            break;
-        }
-    }
-    if ok {
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
+    if let (Some(written), true) = pack_latin1_parts(raws, &mut stack_buf) {
+        // SAFETY: `pack_latin1_parts` initialized `stack_buf[..written]`.
+        let slice =
+            unsafe { core::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), written) };
         if written == 0 {
             return crate::value::inner::pack_string_leaf(StaticJsStrings::EMPTY_STRING).to_bits();
         }
         if written == 1 {
-            return crate::value::inner::pack_string_leaf(StaticJsStrings::latin1_char(
-                stack_buf[0],
-            ))
-            .to_bits();
+            return crate::value::inner::pack_string_leaf(StaticJsStrings::latin1_char(slice[0]))
+                .to_bits();
         }
         if let Some(raw) = try_bump_alloc_latin1_string_cell(&mut exec.jcx.bump, written, |dst| {
-            dst.copy_from_slice(&stack_buf[..written]);
+            dst.copy_from_slice(slice);
         }) {
             return raw.to_bits();
         }
@@ -515,15 +562,33 @@ pub(super) extern "C" fn rt_t2_add_generic(
     }
 }
 
-/// Safepoint-protected multi-part string concatenation (`ConcatToString` / fused `+` chains).
-///
-/// Fast path handles any number of `AnyString | Int32 | Float64 | Bool | Null | Undefined` parts
-/// in a single pass with zero intermediate `JsString` allocations, landing results `<= 256B`
-/// Latin-1 directly in the nursery `StringCell` TLAB.
+/// Safepoint-protected multi-part string concatenation (`ConcatToString` template literals).
 pub(super) extern "C" fn rt_t2_concat_slice(
     jcx: *mut JitContext,
     raws_ptr: *const u64,
     count: usize,
+) -> u64 {
+    concat_slice_impl(jcx, raws_ptr, count, false)
+}
+
+/// Safepoint-protected multi-part fused `+` chain concatenation (`a + b + c + ...`).
+///
+/// Shares the zero-alloc Latin-1 TLAB fast path with `rt_t2_concat_slice` for primitives/strings,
+/// and falls back to strict left-associative JS `add()` (`ToPrimitive(default)`) for objects.
+pub(super) extern "C" fn rt_t2_add_chain(
+    jcx: *mut JitContext,
+    raws_ptr: *const u64,
+    count: usize,
+) -> u64 {
+    concat_slice_impl(jcx, raws_ptr, count, true)
+}
+
+#[inline]
+fn concat_slice_impl(
+    jcx: *mut JitContext,
+    raws_ptr: *const u64,
+    count: usize,
+    is_add_chain: bool,
 ) -> u64 {
     // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
@@ -535,62 +600,24 @@ pub(super) extern "C" fn rt_t2_concat_slice(
     // SAFETY: Caller packed `count` valid `u64` raw values onto its stack slot.
     let raws = unsafe { core::slice::from_raw_parts(raws_ptr, count) };
 
-    let mut stack_buf = [0u8; MAX_HEAP_STRING_BYTES];
-    let mut written = 0usize;
-    let mut ibuf = [0u8; 12];
-    let mut rbuf = ryu_js::Buffer::new();
-    let mut all_fast_latin1 = true;
-    let mut all_prim_or_str = true;
-    for &bits in raws {
-        let raw = RawValue::from_bits(bits);
-        if raw.is_any_string() {
-            if all_fast_latin1 {
-                if raw_string_len(raw).is_none_or(|n| written + n > MAX_HEAP_STRING_BYTES) {
-                    all_fast_latin1 = false;
-                } else {
-                    // SAFETY: No GC runs while probing and copying into `stack_buf`.
-                    let status = unsafe {
-                        with_raw_js_str(raw, |s| match s.variant() {
-                            JsStrVariant::Latin1(b) => {
-                                stack_buf[written..written + b.len()].copy_from_slice(b);
-                                written += b.len();
-                                true
-                            }
-                            JsStrVariant::Utf16(_) => false,
-                        })
-                        .unwrap_or(false)
-                    };
-                    if !status {
-                        all_fast_latin1 = false;
-                    }
-                }
-            }
-        } else if let Some(b) = primitive_to_ascii(raw, &mut ibuf, &mut rbuf) {
-            if all_fast_latin1 {
-                if written + b.len() <= MAX_HEAP_STRING_BYTES {
-                    stack_buf[written..written + b.len()].copy_from_slice(b);
-                    written += b.len();
-                } else {
-                    all_fast_latin1 = false;
-                }
-            }
-        } else {
-            all_fast_latin1 = false;
-            all_prim_or_str = false;
-            break;
-        }
-    }
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
+    let (fast_len, all_prim_or_str) = pack_latin1_parts(raws, &mut stack_buf);
 
-    if all_fast_latin1
-        && let Some(bits) = finish_latin1_heap_string(exec, context, written, |dst| {
-            dst.copy_from_slice(&stack_buf[..written]);
-        })
-    {
-        return bits;
+    if let Some(written) = fast_len {
+        // SAFETY: `pack_latin1_parts` initialized `stack_buf[..written]`.
+        let slice =
+            unsafe { core::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), written) };
+        if let Some(bits) = finish_latin1_heap_string(exec, context, written, |dst| {
+            dst.copy_from_slice(slice);
+        }) {
+            return bits;
+        }
     }
 
     if all_prim_or_str {
         // Long Latin-1 (>256B) or UTF-16: single-buffer external `JsString`, zero GC.
+        let mut ibuf = [0u8; 12];
+        let mut rbuf = ryu_js::Buffer::new();
         let mut is_utf16 = false;
         let mut total_len = 0usize;
         for &bits in raws {
@@ -651,7 +678,7 @@ pub(super) extern "C" fn rt_t2_concat_slice(
         return bits;
     }
 
-    // Slow path: root all inputs as `JsValue` before syncing bump / invoking `to_string`.
+    // Slow path: root all inputs as `JsValue` before syncing bump / invoking JS coercions.
     let rooted: Vec<JsValue> = raws
         .iter()
         .map(|&bits| TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value())
@@ -678,6 +705,26 @@ pub(super) extern "C" fn rt_t2_concat_slice(
             argc: 0,
         },
     );
+    if is_add_chain {
+        let mut iter = rooted.into_iter();
+        let mut acc = iter.next().unwrap_or_else(JsValue::undefined);
+        for v in iter {
+            match acc.add(&v, context) {
+                Ok(next) => acc = next,
+                Err(err) => {
+                    context.vm.pending_exception = Some(err);
+                    exec.jcx.pending_exception = 1;
+                    return UNDEFINED_BITS;
+                }
+            }
+        }
+        let traced = TracedValue::from_js_value(acc);
+        let bits = traced.to_bits();
+        if is_external_rc_bits(bits) {
+            pin_rc_return(exec, context, traced);
+        }
+        return bits;
+    }
     let mut parts = Vec::with_capacity(rooted.len());
     for v in rooted {
         match v.to_string(context) {
@@ -837,6 +884,114 @@ pub(super) extern "C" fn rt_t2_string_append_owned(
     }
 
     rt_t2_add_generic(jcx, lhs_bits, rhs_bits)
+}
+
+/// Safepoint-protected helper for fused `s += (p1 + p2 + ...)` where `raws[0]` is an SSA-proven
+/// uniquely-owned string accumulator and `raws[1..]` are the concatenated RHS parts.
+///
+/// Packs all Latin-1 primitive/string RHS parts directly into an uninitialized stack buffer and
+/// appends them in place into `raws[0]`'s buffered `Rope` with zero intermediate `StringCell`s.
+pub(super) extern "C" fn rt_t2_string_append_chain(
+    jcx: *mut JitContext,
+    raws_ptr: *const u64,
+    count: usize,
+) -> u64 {
+    if count < 2 {
+        return if count == 1 {
+            // SAFETY: Caller packed `count` valid `u64` raw values.
+            unsafe { *raws_ptr }
+        } else {
+            UNDEFINED_BITS
+        };
+    }
+    // SAFETY: Caller packed `count` valid `u64` raw values onto its stack slot.
+    let raws = unsafe { core::slice::from_raw_parts(raws_ptr, count) };
+    let lhs_bits = raws[0];
+    let rhs_parts = &raws[1..];
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
+    if let (Some(written), true) = pack_latin1_parts(rhs_parts, &mut stack_buf) {
+        if written == 0 && RawValue::from_bits(lhs_bits).is_any_string() {
+            return lhs_bits;
+        }
+        // SAFETY: `pack_latin1_parts` initialized `stack_buf[..written]`.
+        let rhs_bytes =
+            unsafe { core::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), written) };
+        let lhs_raw = RawValue::from_bits(lhs_bits);
+        if lhs_raw.tag() == ValueTag::String
+            && let Some(addr) = lhs_raw.as_pointer_addr()
+            && let Some(lhs_ptr) = NonNull::new(ptr::with_exposed_provenance_mut(addr))
+        {
+            // SAFETY: `lhs_raw` is owned by `t2_rc_pin_pool` and SSA-proven unaliased.
+            let lhs_owned = unsafe { JsString::from_raw(lhs_ptr) };
+            match lhs_owned.try_append_str_in_place(JsStr::latin1(rhs_bytes)) {
+                Ok(same) => return crate::value::inner::pack_string_leaf(same).to_bits(),
+                Err(untouched) => {
+                    let lhs_ref = ManuallyDrop::new(untouched);
+                    if lhs_ref.len() + written >= 64 {
+                        let rope = JsString::new_appended_rope(
+                            (*lhs_ref).clone(),
+                            JsStr::latin1(rhs_bytes),
+                        );
+                        let traced = TracedValue::from_string(rope);
+                        let bits = traced.to_bits();
+                        pin_rc_return(exec, context, traced);
+                        return bits;
+                    }
+                    if let Some(total) = lhs_ref
+                        .len()
+                        .checked_add(written)
+                        .filter(|&n| n <= MAX_HEAP_STRING_BYTES)
+                        && let Some(lb) = lhs_ref.as_str().as_latin1()
+                        && let Some(bits) = finish_latin1_heap_string(exec, context, total, |dst| {
+                            dst[..lb.len()].copy_from_slice(lb);
+                            dst[lb.len()..].copy_from_slice(rhs_bytes);
+                        })
+                    {
+                        return bits;
+                    }
+                }
+            }
+        } else if lhs_raw.tag() == ValueTag::HeapString {
+            // SAFETY: No GC runs while reading `lhs_raw` before `finish_latin1_heap_string` / `new_appended_rope`.
+            let res = unsafe {
+                with_raw_js_str(lhs_raw, |ls| {
+                    if ls.len() + written >= 64 {
+                        let rope = JsString::new_appended_rope(
+                            JsString::from(ls),
+                            JsStr::latin1(rhs_bytes),
+                        );
+                        let traced = TracedValue::from_string(rope);
+                        let bits = traced.to_bits();
+                        pin_rc_return(exec, context, traced);
+                        return Some(bits);
+                    }
+                    let lb = ls.as_latin1()?;
+                    let total = lb.len() + written;
+                    finish_latin1_heap_string(exec, context, total, |dst| {
+                        dst[..lb.len()].copy_from_slice(lb);
+                        dst[lb.len()..].copy_from_slice(rhs_bytes);
+                    })
+                })
+                .flatten()
+            };
+            if let Some(bits) = res {
+                return bits;
+            }
+        }
+    }
+
+    // Fallback: compute fused RHS with full JS `+` semantics, then append to `lhs`.
+    // SAFETY: `raws_ptr.add(1)` points to `count - 1` valid `u64` raw values.
+    let rhs_bits = concat_slice_impl(jcx, unsafe { raws_ptr.add(1) }, count - 1, true);
+    if exec.jcx.pending_exception != 0 {
+        return UNDEFINED_BITS;
+    }
+    rt_t2_string_append_owned(jcx, lhs_bits, rhs_bits)
 }
 
 /// Safepoint-protected slow path for `Array.prototype.push(v)` (`mode = 0`) and
@@ -1327,13 +1482,7 @@ pub(super) extern "C" fn rt_t2_new_map(jcx: *mut JitContext) -> u64 {
         .cell_ptr();
     let shape =
         ShapeCell::transition_change_prototype_in(base_shape, Some(proto), &mut context.heap);
-    let cell = alloc_native_cell_in(
-        shape,
-        ObjectFlags::EMPTY,
-        &ORDINARY_INTERNAL_METHODS,
-        OrderedMap::<JsValue>::new(),
-        &mut context.heap,
-    );
+    let cell = alloc_map_cell_in(shape, ObjectFlags::EMPTY, None, &mut context.heap);
     cell.to_raw_value()
         .map_or(UNDEFINED_BITS, RawValue::to_bits)
 }
@@ -1414,18 +1563,17 @@ pub(super) extern "C" fn rt_t2_map_get(jcx: *mut JitContext, map_bits: u64, key_
             "method `Map.prototype.get` called on incompatible receiver",
         );
     };
-    let Some(map) = cell_downcast_ref::<OrderedMap<JsValue>>(cell) else {
+    let Ok(opt_val) = cell_map_get_raw(cell, RawValue::from_bits(key_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Map.prototype.get` called on incompatible receiver",
         );
     };
-    let Some(val) = map.get_raw(RawValue::from_bits(key_bits)) else {
+    let Some(val) = opt_val else {
         return UNDEFINED_BITS;
     };
     let bits = val.to_bits();
-    drop(map);
     if is_external_rc_bits(bits) {
         pin_rc_return(exec, context, TracedValue::clone_from_raw(val));
     }
@@ -1452,14 +1600,17 @@ pub(super) extern "C" fn rt_t2_map_set(
             "method `Map.prototype.set` called on incompatible receiver",
         );
     };
-    let Some(mut map) = cell_downcast_mut::<OrderedMap<JsValue>>(cell) else {
+    if !cell_map_set_raw(
+        cell,
+        RawValue::from_bits(key_bits),
+        RawValue::from_bits(val_bits),
+    ) {
         return set_collection_type_error(
             exec,
             context,
             "method `Map.prototype.set` called on incompatible receiver",
         );
-    };
-    map.insert_raw(RawValue::from_bits(key_bits), RawValue::from_bits(val_bits));
+    }
     map_bits
 }
 
@@ -1477,14 +1628,14 @@ pub(super) extern "C" fn rt_t2_map_has(jcx: *mut JitContext, map_bits: u64, key_
             "method `Map.prototype.has` called on incompatible receiver",
         );
     };
-    let Some(map) = cell_downcast_ref::<OrderedMap<JsValue>>(cell) else {
+    let Some(found) = cell_map_has_raw(cell, RawValue::from_bits(key_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Map.prototype.has` called on incompatible receiver",
         );
     };
-    if map.contains_raw(RawValue::from_bits(key_bits)) {
+    if found {
         RawValue::TRUE.to_bits()
     } else {
         RawValue::FALSE.to_bits()
@@ -1509,14 +1660,14 @@ pub(super) extern "C" fn rt_t2_map_delete(
             "method `Map.prototype.delete` called on incompatible receiver",
         );
     };
-    let Some(mut map) = cell_downcast_mut::<OrderedMap<JsValue>>(cell) else {
+    let Some(removed) = cell_map_delete_raw(cell, RawValue::from_bits(key_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Map.prototype.delete` called on incompatible receiver",
         );
     };
-    if map.remove_raw(RawValue::from_bits(key_bits)) {
+    if removed {
         RawValue::TRUE.to_bits()
     } else {
         RawValue::FALSE.to_bits()
@@ -1605,5 +1756,200 @@ pub(super) extern "C" fn rt_t2_set_delete(
         RawValue::TRUE.to_bits()
     } else {
         RawValue::FALSE.to_bits()
+    }
+}
+
+/// Safepoint-protected synchronous `GetIterator(src)` for non-array `for-of` loops in T2.
+///
+/// Pushes the resulting `StoredIteratorRecord` onto the active VM frame's GC-traced `iterators`
+/// stack and returns a negative `Int32` sentinel `-(slot + 1)` so array loops (`>= 0`) and
+/// generic synchronous iterators (`< 0`) share the same virtual `idx` slot.
+pub(super) extern "C" fn rt_t2_get_sync_iter(jcx: *mut JitContext, src_bits: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: src_bits,
+            this_bits: UNDEFINED_BITS,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+
+    let src = TracedValue::clone_from_raw(RawValue::from_bits(src_bits)).into_js_value();
+    let rec = match src.get_iterator(crate::builtins::iterable::IteratorHint::Sync, context) {
+        Ok(r) => r.into_stored(),
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            return UNDEFINED_BITS;
+        }
+    };
+    let iters = &mut context.vm.frame_mut().iterators;
+    let slot = iters.len();
+    iters.push(rec);
+    exec.active_generic_iters = exec.active_generic_iters.saturating_add(1);
+    let neg_id = i32::try_from(slot)
+        .ok()
+        .and_then(|s| s.checked_add(1))
+        .and_then(i32::checked_neg)
+        .unwrap_or(-1);
+    RawValue::from_i32(neg_id).to_bits()
+}
+
+/// Safepoint-protected synchronous `IteratorStep + IteratorValue` for non-array `for-of` loops.
+///
+/// Uses the zero-result-object `RegExp::try_fast_iterator_step_cell` path for `matchAll` and
+/// falls back to full `IteratorRecord::step` + `value` for any other built-in or user iterator.
+/// Returns `HOLE_BITS` when exhausted (popping the iterator unless code invalidation triggers a
+/// deopt to `IteratorDone`), or the next yielded value otherwise.
+pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return HOLE_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: UNDEFINED_BITS,
+            this_bits: UNDEFINED_BITS,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+
+    let slot = RawValue::from_bits(neg_slot_bits)
+        .as_i32()
+        .filter(|&n| n < 0)
+        .and_then(|n| usize::try_from(-i64::from(n) - 1).ok());
+    let Some(slot) = slot else {
+        return HOLE_BITS;
+    };
+    let iter_len = context.vm.frame().iterators.len();
+    if slot >= iter_len {
+        return HOLE_BITS;
+    }
+
+    // Ultra-fast path: `RegExpStringIterator` (e.g. `str.matchAll(re)`) under intact `RegExpExec`
+    // protector — zero `{value, done}` object, zero `JsObject` root wrapper, direct match cell.
+    if let Some(rec) = context.vm.frame().iterators.get(slot)
+        && matches!(
+            rec.stepper(),
+            Some(crate::builtins::iterable::Stepper::RegExpString)
+        )
+    {
+        let iter_cell = rec.iterator_cell_ptr();
+        match RegExp::try_fast_iterator_step_cell(iter_cell, context) {
+            crate::builtins::regexp::FastIterStep::Next(cell) => {
+                if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                    rec_mut.finish_unboxed_cell_step(Some(cell));
+                }
+                return cell
+                    .to_raw_value()
+                    .map_or(UNDEFINED_BITS, RawValue::to_bits);
+            }
+            crate::builtins::regexp::FastIterStep::Done => {
+                if slot + 1 == context.vm.frame().iterators.len() {
+                    drop(context.vm.frame_mut().iterators.pop());
+                } else {
+                    drop(context.vm.frame_mut().iterators.remove(slot));
+                }
+                exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+                return HOLE_BITS;
+            }
+            crate::builtins::regexp::FastIterStep::Fallback => {}
+        }
+    }
+
+    // General path: any other built-in stepper or user-defined `.next()` iterator.
+    let stored = if slot + 1 == context.vm.frame().iterators.len() {
+        context.vm.frame_mut().iterators.pop()
+    } else {
+        Some(context.vm.frame_mut().iterators.remove(slot))
+    };
+    let Some(stored) = stored else {
+        return HOLE_BITS;
+    };
+    let mut iter = stored.into_rooted_with_context(context);
+
+    match iter.step(context) {
+        Err(err) => {
+            // Spec: abrupt completion from `IteratorStep` does NOT call `IteratorClose`.
+            exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            UNDEFINED_BITS
+        }
+        Ok(true) => {
+            // If user `.next()` invalidated this T2 code, keep the completed record on the frame
+            // stack so deopt at `IteratorDone` sees `done = true` cleanly; otherwise pop now.
+            // SAFETY: `code_invalidated` points to `OptCode::invalidated` while `exec` is live.
+            let invalidated = exec.jcx.code_invalidated != 0
+                && unsafe { *(exec.jcx.code_invalidated as *const u8) != 0 };
+            if invalidated {
+                let iters = &mut context.vm.frame_mut().iterators;
+                if slot <= iters.len() {
+                    iters.insert(slot, iter.into_stored());
+                } else {
+                    iters.push(iter.into_stored());
+                }
+            } else {
+                exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+            }
+            HOLE_BITS
+        }
+        Ok(false) => match iter.value(context) {
+            Err(err) => {
+                exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+                context.vm.pending_exception = Some(err);
+                exec.jcx.pending_exception = 1;
+                UNDEFINED_BITS
+            }
+            Ok(val) => {
+                let iters = &mut context.vm.frame_mut().iterators;
+                if slot <= iters.len() {
+                    iters.insert(slot, iter.into_stored());
+                } else {
+                    iters.push(iter.into_stored());
+                }
+                let traced = TracedValue::from_js_value(val);
+                let bits = traced.to_bits();
+                if is_external_rc_bits(bits) {
+                    pin_rc_return(exec, context, traced);
+                }
+                bits
+            }
+        },
     }
 }

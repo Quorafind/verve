@@ -230,6 +230,16 @@ fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState, added_pure
                     },
                 );
                 record_known_object(state, added_pure, res);
+            } else if let Op::StoreHeaderShape(obj, shape) = inst.op {
+                let root_obj = resolve_root(obj, &state.replacements);
+                state.mem_table.insert(
+                    Op::GuardShape(root_obj, shape),
+                    MemEntry {
+                        result: None,
+                        reads: AliasSet::from_kinds(AliasKinds::GLOBAL),
+                    },
+                );
+                record_known_object(state, added_pure, root_obj);
             }
             kept.push(iid);
             continue;
@@ -326,6 +336,8 @@ fn canonicalize_op(op: &Op, replacements: &HashMap<ValueId, ValueId>) -> Op {
         | Op::LoadTypedRaw(_, _, _)
         | Op::StoreTypedRaw(_, _, _, _)
         | Op::Allocate(_, _)
+        | Op::AllocElements(_, _)
+        | Op::StoreHeaderShape(_, _)
         | Op::CallSelf(_)
         | Op::CallJs(_, _, _)
         | Op::CallRuntime(_, _)
