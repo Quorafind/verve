@@ -2,6 +2,7 @@
 //! cross-CGU `CellPtr::is_managed`, `HeapWeakMap` value-drop callbacks, GC epoch, and thresholds.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::large_stack_arrays)]
 
 use core::any::TypeId;
 use core::cell::RefCell;
@@ -44,7 +45,7 @@ struct ExactLineManaged {
 struct LargeManaged {
     id: u64,
     #[boa_heap(ignore)]
-    blob: [u8; 10 * 1024],
+    blob: [u8; LARGE_THRESHOLD + 64],
 }
 
 #[repr(C)]
@@ -80,7 +81,7 @@ fn alloc_all_three_spaces(heap: &mut Heap, seed: u64) -> (CellPtr, CellPtr, Cell
     let immix = heap.alloc_managed_raw(SmallManaged { id: seed });
     let large = heap.alloc_managed_raw(LargeManaged {
         id: seed + 1,
-        blob: [0xAB; 10 * 1024],
+        blob: [0xAB; LARGE_THRESHOLD + 64],
     });
     let perm = heap.alloc_perm(
         managed_shape::<SmallManaged>(),
@@ -821,7 +822,7 @@ struct DirtyImmixOwner {
 struct DirtyLargeOwner {
     child: core::cell::Cell<crate::HeapValue>,
     #[boa_heap(ignore)]
-    _pad: [u8; 10 * 1024],
+    _pad: [u8; LARGE_THRESHOLD + 64],
 }
 
 fn write_child_cell(cell: &core::cell::Cell<crate::HeapValue>, target: CellPtr, heap: &Heap) {
@@ -857,7 +858,7 @@ fn setup_promoted_owners(
     });
     let large = heap.alloc_managed_raw(DirtyLargeOwner {
         child: Cell::new(crate::HeapValue::undefined()),
-        _pad: [0u8; 10 * 1024],
+        _pad: [0u8; LARGE_THRESHOLD + 64],
     });
     let perm = heap.alloc_perm(
         managed_shape::<DirtyImmixOwner>(),
@@ -1214,9 +1215,9 @@ fn alloc_dynamic_and_perm_dynamic_survive_move_all_and_reclaim() {
     let dead_arr = heap.alloc_dynamic(&DYN_SLOT_SHAPE, 16 + 4 * 8, |body| {
         body[..8].copy_from_slice(&4u64.to_ne_bytes());
     });
-    // LargeSpace dynamic array (cap = 1500 -> 12016B > 8 KiB).
-    let large_arr = heap.alloc_dynamic(&DYN_SLOT_SHAPE, 16 + 1500 * 8, |body| {
-        body[..8].copy_from_slice(&1500u64.to_ne_bytes());
+    // LargeSpace dynamic array (cap = 2200 -> 17616B > LARGE_THRESHOLD).
+    let large_arr = heap.alloc_dynamic(&DYN_SLOT_SHAPE, 16 + 2200 * 8, |body| {
+        body[..8].copy_from_slice(&2200u64.to_ne_bytes());
     });
     assert_eq!(heap.space_of(live_arr), Some(CellSpace::Immix));
     assert_eq!(heap.space_of(large_arr), Some(CellSpace::Large));

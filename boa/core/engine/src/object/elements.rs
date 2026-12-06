@@ -139,6 +139,14 @@ static ELEMENTS_CELL_SHAPE: CellShape = CellShape {
     kind: &ELEMENTS_CELL_KIND,
 };
 
+/// Returns the constant header word (`&ELEMENTS_CELL_SHAPE as u64`) for inline T2 `ElementsCell`
+/// TLAB allocation.
+#[inline]
+#[must_use]
+pub(crate) fn elements_shape_word() -> u64 {
+    (&raw const ELEMENTS_CELL_SHAPE as usize) as u64
+}
+
 /// Handle to a variable-length in-heap `ElementsCell`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,8 +172,9 @@ impl Elements {
             .and_then(|n| n.checked_add(ELEMENTS_DATA_OFFSET))
             .expect("ElementsCell byte size overflow");
         Self(
-            heap.alloc_dynamic_raw_lazy_fin(&ELEMENTS_CELL_SHAPE, total, |base| {
-                // SAFETY: `base` is 8-byte aligned and writable for `total` bytes.
+            heap.alloc_dynamic_raw_dirty_lazy_fin(&ELEMENTS_CELL_SHAPE, total, |base| {
+                // SAFETY: `base` is 8-byte aligned and writable for `total` bytes; `init_elements_raw`
+                // initializes every header field and all `capacity` element slots.
                 unsafe { init_elements_raw(base, capacity) };
             }),
         )
@@ -223,7 +232,7 @@ impl Elements {
         for &raw in values {
             debug_assert!(!raw.is_gc_cell() && !raw.is_hole());
         }
-        Some(Self(heap.alloc_dynamic_raw_lazy_fin(
+        Some(Self(heap.alloc_dynamic_raw_dirty_lazy_fin(
             &ELEMENTS_CELL_SHAPE,
             total,
             |base| {
@@ -554,25 +563,50 @@ impl Elements {
             return Self::alloc_in(new_cap, heap);
         }
         let old_root = TempRoot::new(old.0);
-        let grown = Self::alloc_in(new_cap, heap);
-        let live_old = Self(old_root.cell_ptr());
-        // SAFETY: Both `live_old` and `grown` are live and no GC runs during copy.
-        let src_slots = unsafe { elements_slice(live_old.0) };
-        // SAFETY: `grown` was allocated with `new_cap >= old_cap`.
-        let dst_slots = unsafe { elements_slice(grown.0) };
-        let mut has_obj = false;
+        let total = (new_cap as usize)
+            .checked_mul(size_of::<TracedValue>())
+            .and_then(|n| n.checked_add(ELEMENTS_DATA_OFFSET))
+            .expect("ElementsCell byte size overflow");
         let mut has_rc = false;
-        for (dst, src) in dst_slots.iter().zip(src_slots.iter()) {
-            if !src.is_hole() {
-                let cloned = src.clone();
-                has_obj |= cloned.is_gc_cell();
-                has_rc |= cloned.needs_rc_finalizer();
-                drop(dst.replace(cloned));
-            }
-        }
-        if has_obj {
-            mark_dirty_cell(grown.0);
-        }
+        let grown =
+            Self(
+                heap.alloc_dynamic_raw_dirty_lazy_fin(&ELEMENTS_CELL_SHAPE, total, |base| {
+                    let live_old = Self(old_root.cell_ptr());
+                    let old_has_rc = live_old.flags().contains(ElementsFlags::HAS_RC);
+                    // SAFETY: `base` is 8-byte aligned and writable for `total` bytes; both `live_old`
+                    // and `base` are live and immobile while no GC runs inside this closure.
+                    #[allow(clippy::cast_ptr_alignment)]
+                    unsafe {
+                        base.add(ELEMENTS_CAPACITY_OFFSET)
+                            .cast::<u32>()
+                            .write(new_cap);
+                        base.add(ELEMENTS_FLAGS_OFFSET)
+                            .cast::<Cell<u32>>()
+                            .write(Cell::new(ElementsFlags::empty().bits()));
+                        let dst_data = base.add(ELEMENTS_DATA_OFFSET).cast::<TracedValue>();
+                        let src_slots = elements_slice(live_old.0);
+                        let copy_len = src_slots.len();
+                        if old_has_rc {
+                            for (i, src) in src_slots.iter().enumerate() {
+                                if src.is_hole() {
+                                    dst_data.add(i).write(TracedValue::hole());
+                                } else {
+                                    let cloned = src.clone();
+                                    has_rc |= cloned.needs_rc_finalizer();
+                                    dst_data.add(i).write(cloned);
+                                }
+                            }
+                        } else {
+                            // Fast path: source has no external RC leaves, so raw bit-copying preserves
+                            // all primitives, GC cell pointers, and `HOLE` sentinels in one pass.
+                            core::ptr::copy_nonoverlapping(src_slots.as_ptr(), dst_data, copy_len);
+                        }
+                        for i in copy_len..(new_cap as usize) {
+                            dst_data.add(i).write(TracedValue::hole());
+                        }
+                    }
+                }),
+            );
         if has_rc {
             note_elements_rc(grown.0);
         }

@@ -1,6 +1,7 @@
 //! Comprehensive unit tests and randomized differential graph oracle for `boa_heap`.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::large_stack_arrays)]
 
 use core::cell::Cell;
 use core::mem::size_of;
@@ -68,7 +69,7 @@ struct LargeNode {
     id: u64,
     child: Cell<Option<CellPtr>>,
     guard: Cell<Option<DropGuard>>,
-    payload: [u8; 16 * 1024],
+    payload: [u8; LARGE_THRESHOLD + 64],
 }
 
 static LARGE_KIND: CellKind = CellKind {
@@ -362,7 +363,7 @@ fn large_space_alloc_survive_and_reclaim_16kib() {
             id: 1,
             child: Cell::new(None),
             guard: Cell::new(None),
-            payload: [0xAA; 16 * 1024],
+            payload: [0xAA; LARGE_THRESHOLD + 64],
         },
     );
     let drop_me = heap.alloc_fixed(
@@ -372,10 +373,10 @@ fn large_space_alloc_survive_and_reclaim_16kib() {
             id: 2,
             child: Cell::new(None),
             guard: Cell::new(None),
-            payload: [0xBB; 16 * 1024],
+            payload: [0xBB; LARGE_THRESHOLD + 64],
         },
     );
-    let dyn_large = alloc_dyn_array(&mut heap, 77, 1500);
+    let dyn_large = alloc_dyn_array(&mut heap, 77, 2200);
 
     assert_eq!(heap.space_of(keep), Some(CellSpace::Large));
     assert_eq!(heap.space_of(drop_me), Some(CellSpace::Large));
@@ -669,7 +670,7 @@ fn finalizers_run_once_on_death_and_all_remaining_on_heap_drop() {
                 id: 3,
                 child: Cell::new(None),
                 guard: mk_guard(3),
-                payload: [0; 16 * 1024],
+                payload: [0; LARGE_THRESHOLD + 64],
             },
         );
         let large_live = heap.alloc_fixed(
@@ -679,7 +680,7 @@ fn finalizers_run_once_on_death_and_all_remaining_on_heap_drop() {
                 id: 4,
                 child: Cell::new(None),
                 guard: mk_guard(4),
-                payload: [0; 16 * 1024],
+                payload: [0; LARGE_THRESHOLD + 64],
             },
         );
         let _perm_fin = heap.alloc_perm(
@@ -934,7 +935,7 @@ impl GraphOracle {
                         counter: Rc::clone(&self.finalized_count),
                         log: Some((Rc::clone(&self.finalized_ids), id as u64)),
                     })),
-                    payload: [0; 16 * 1024],
+                    payload: [0; LARGE_THRESHOLD + 64],
                 },
             );
             (p, NodeKind::Large, 1)

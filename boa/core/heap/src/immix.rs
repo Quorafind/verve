@@ -93,7 +93,7 @@ pub struct BlockSideTable {
     alloc_bitmap: [Cell<u64>; BITMAP_WORDS],
     line_marks: [Cell<u8>; LINES_PER_BLOCK],
     finalizer_bitmap: [Cell<u64>; BITMAP_WORDS],
-    pinned_bitmap: RefCell<Rc<[Cell<u64>; BITMAP_WORDS]>>,
+    pinned_bitmap: RefCell<Option<Rc<[Cell<u64>; BITMAP_WORDS]>>>,
     finalizers: RefCell<Vec<u16>>,
     _pinned: PhantomPinned,
 }
@@ -123,7 +123,7 @@ impl BlockSideTable {
             line_marks: [const { Cell::new(LINE_FREE) }; LINES_PER_BLOCK],
             logged_bitmap: [const { Cell::new(0) }; BITMAP_WORDS],
             finalizer_bitmap: [const { Cell::new(0) }; BITMAP_WORDS],
-            pinned_bitmap: RefCell::new(Rc::new([const { Cell::new(0) }; BITMAP_WORDS])),
+            pinned_bitmap: RefCell::new(None),
             finalizers: RefCell::new(Vec::new()),
             _pinned: PhantomPinned,
         }
@@ -289,7 +289,10 @@ impl BlockSideTable {
     /// Returns `true` if the J2b pinned bit is set for `offset`.
     #[must_use]
     pub fn is_pinned(&self, offset: usize) -> bool {
-        Self::test(&self.pinned_bitmap.borrow(), offset)
+        self.pinned_bitmap
+            .borrow()
+            .as_ref()
+            .is_some_and(|bm| Self::test(bm, offset))
     }
 
     /// Sets or clears the J2b pinned bit for `offset`.
@@ -298,11 +301,18 @@ impl BlockSideTable {
     }
 
     pub(crate) fn set_pinned_cell(&self, offset: usize, value: bool) {
-        set_cell_bitmap_bit(&self.pinned_bitmap.borrow(), offset, value);
+        if value {
+            let mut slot = self.pinned_bitmap.borrow_mut();
+            let bm = slot.get_or_insert_with(|| Rc::new([const { Cell::new(0) }; BITMAP_WORDS]));
+            set_cell_bitmap_bit(bm, offset, true);
+        } else if let Some(bm) = self.pinned_bitmap.borrow().as_ref() {
+            set_cell_bitmap_bit(bm, offset, false);
+        }
     }
 
     pub(crate) fn pinned_bitmap_rc(&self) -> Rc<[Cell<u64>; BITMAP_WORDS]> {
-        Rc::clone(&self.pinned_bitmap.borrow())
+        let mut slot = self.pinned_bitmap.borrow_mut();
+        Rc::clone(slot.get_or_insert_with(|| Rc::new([const { Cell::new(0) }; BITMAP_WORDS])))
     }
 
     pub(crate) fn copy_marks_to_alloc(&self) {
@@ -328,8 +338,38 @@ impl BlockSideTable {
             for word in &self.finalizer_bitmap {
                 word.set(0);
             }
-            *self.pinned_bitmap.borrow_mut() = Rc::new([const { Cell::new(0) }; BITMAP_WORDS]);
+            if self.pinned_bitmap.borrow().is_some() {
+                *self.pinned_bitmap.borrow_mut() = None;
+            }
             self.finalizers.borrow_mut().clear();
+        }
+    }
+
+    /// Fast reset for a young block with zero marked cells (`!has_any_marked()`), skipping
+    /// redundant `mark_bitmap` / `finalizer_bitmap` zeroing when already clean.
+    pub(crate) fn clear_dead_young(&self) {
+        debug_assert!(!self.has_any_marked());
+        for word in &self.alloc_bitmap {
+            word.set(0);
+        }
+        for line in &self.line_marks {
+            line.set(LINE_FREE);
+        }
+        for word in &self.logged_bitmap {
+            if word.get() != 0 {
+                word.set(0);
+            }
+        }
+        if self.finalizers.borrow().is_empty() {
+            debug_assert!(self.finalizer_bitmap.iter().all(|w| w.get() == 0));
+        } else {
+            for word in &self.finalizer_bitmap {
+                word.set(0);
+            }
+            self.finalizers.borrow_mut().clear();
+        }
+        if self.pinned_bitmap.borrow().is_some() {
+            *self.pinned_bitmap.borrow_mut() = None;
         }
     }
 
@@ -345,7 +385,11 @@ impl BlockSideTable {
         self.alloc_bitmap.iter().all(|c| c.get() == 0)
             && self.line_marks.iter().all(|c| c.get() == LINE_FREE)
             && self.logged_bitmap.iter().all(|c| c.get() == 0)
-            && self.pinned_bitmap.borrow().iter().all(|c| c.get() == 0)
+            && self
+                .pinned_bitmap
+                .borrow()
+                .as_ref()
+                .is_none_or(|bm| bm.iter().all(|c| c.get() == 0))
             && self.finalizers.borrow().is_empty()
     }
 }
@@ -616,9 +660,10 @@ impl ImmixSpace {
             );
             // JIT inline TLAB allocations carry no external RC leaves on creation; any subsequent
             // RC store lazily registers the cell via `register_cell_finalizer`.
-            b.side.record_alloc(addr - base, size, false);
+            set_cell_bitmap_bit(&b.side.alloc_bitmap, addr - base, true);
             addr += size;
         }
+        b.side.mark_lines_young(start - base, end - start);
         if !b.has_young {
             b.has_young = true;
             self.young_blocks.push(id);
@@ -735,14 +780,23 @@ impl ImmixSpace {
             let keep = {
                 let b = self.blocks.get_mut(&id).expect("young block exists");
                 b.has_young = false;
-                b.side.copy_marks_to_alloc();
-                b.side.clear_young_lines();
-                b.classify_after_sweep(
-                    id,
-                    max_pooled,
-                    &mut self.free_blocks,
-                    &mut self.recyclable_blocks,
-                )
+                if b.side.has_any_marked() {
+                    b.side.copy_marks_to_alloc();
+                    b.side.clear_young_lines();
+                    b.classify_after_sweep(
+                        id,
+                        max_pooled,
+                        &mut self.free_blocks,
+                        &mut self.recyclable_blocks,
+                    )
+                } else if self.free_blocks.len() < max_pooled {
+                    b.side.clear_dead_young();
+                    (b.next_scan_line, b.in_free_pool) = (0, true);
+                    self.free_blocks.push(id);
+                    true
+                } else {
+                    false
+                }
             };
             if !keep {
                 self.blocks.remove(&id);

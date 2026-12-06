@@ -235,11 +235,10 @@ fn facade_value_and_object_8byte_nan_boxed_roundtrip_and_refcount() {
     assert_eq!(fv_int.to_heap_value(context.no_gc()).as_i32(), Some(-12345));
 
     // Objects pack an 8-byte aligned RawGlobalSlot under OBJECT_TAG and keep targets alive.
-    let (facade_val, cell_ptr) = context.scope(|context, scope| {
+    let facade_val = context.scope(|context, scope| {
         let cell = context.alloc_managed(scope, EngineCell::new(77, &drops));
         let no_gc = context.no_gc();
-        let fv = FacadeValue::from_gc(context.heap(), cell.get(no_gc));
-        (fv, cell.cell_ptr())
+        FacadeValue::from_gc(context.heap(), cell.get(no_gc))
     });
 
     assert!(facade_val.is_object());
@@ -258,7 +257,10 @@ fn facade_value_and_object_8byte_nan_boxed_roundtrip_and_refcount() {
 
     context.collect_heap();
     assert!(context.verify_heap().is_ok());
-    assert!(context.heap().is_live(cell_ptr));
+    let live_ptr = facade_obj
+        .cell_ptr(context.no_gc())
+        .expect("live cell pointer after moving GC");
+    assert!(context.heap().is_live(live_ptr));
     {
         let no_gc = context.no_gc();
         let gc = facade_val
@@ -271,7 +273,7 @@ fn facade_value_and_object_8byte_nan_boxed_roundtrip_and_refcount() {
                 .map(|c| c.as_ref().value().label),
             Some(77)
         );
-        assert_eq!(facade_obj.cell_ptr(no_gc), Some(cell_ptr));
+        assert_eq!(facade_obj.cell_ptr(no_gc), Some(live_ptr));
     }
 
     // Dropping handles decrements refcount without `&mut Context`; zero triggers collection & reuse.
@@ -285,7 +287,7 @@ fn facade_value_and_object_8byte_nan_boxed_roundtrip_and_refcount() {
 
     context.collect_heap();
     assert!(context.verify_heap().is_ok());
-    assert!(!context.heap().is_live(cell_ptr));
+    assert!(!context.heap().is_live(live_ptr));
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 
     // A fresh FacadeObject reuses the freed RawGlobalSlot without growing slab capacity.

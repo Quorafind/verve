@@ -1,6 +1,7 @@
 //! Unit tests and 3,000-step randomized generational graph oracle for J2a sticky minor GC.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::large_stack_arrays)]
 
 use core::cell::{Cell, RefCell};
 use core::mem::size_of;
@@ -137,7 +138,7 @@ struct LargeCellNode {
     _id: u64,
     child: Cell<Option<CellPtr>>,
     guard: Cell<Option<DropCounter>>,
-    payload: [u8; 16 * 1024],
+    payload: [u8; LARGE_THRESHOLD + 64],
 }
 
 static LARGE_KIND: CellKind = CellKind {
@@ -182,7 +183,7 @@ fn alloc_large_node(
                 count: Rc::clone(drops),
                 log: log.map(|l| (Rc::clone(l), id)),
             })),
-            payload: [0x5A; 16 * 1024],
+            payload: [0x5A; LARGE_THRESHOLD + 64],
         },
     )
 }

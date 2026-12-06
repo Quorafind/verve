@@ -164,6 +164,7 @@ pub(super) struct InlineCallee {
     pub(super) reg_count: usize,
     pub(super) max_arg_count: u32,
     pub(super) bytecode_len: usize,
+    pub(super) invocation_count: u32,
     flags: u8,
     pub(super) env_cell: Option<CellPtr>,
     pub(super) decoded: Vec<DecodedInst>,
@@ -203,7 +204,7 @@ impl InlineCallee {
 /// Captures a zero-GC [`InlineCallee`] snapshot if `target_cell` is a small, same-realm,
 /// ordinary JS function safe to inline with multi-frame `FrameState.outer` materialization.
 pub(super) fn snapshot_inline_callee(
-    context: &Context,
+    context: &mut Context,
     target_cell: CellPtr,
     caller_global: CellPtr,
     depth: u8,
@@ -267,11 +268,21 @@ pub(super) fn snapshot_inline_callee(
     if back_edges >= 2 {
         return None;
     }
+    let fb_cell = cell_function_feedback_cell(target_cell)
+        .and_then(|fc| FeedbackCell::from_cell(fc).vector());
+    if fb_cell.is_some_and(|fb| {
+        (crate::vm::feedback::FeedbackVector::flags(fb)
+            & (boa_jit_abi::feedback_flags::NO_SPECULATION
+                | boa_jit_abi::feedback_flags::T2_FAILED))
+            != 0
+    }) {
+        return None;
+    }
     let has_loop = back_edges > 0;
-    let has_call = scanned
-        .decoded
-        .iter()
-        .any(|d| matches!(d.instr, Instruction::CallReg { .. }));
+    let has_call = scanned.decoded.iter().any(|d| match d.instr {
+        Instruction::CallReg { slot, .. } => !is_fast_builtin_call_site(fb_cell, u32::from(slot)),
+        _ => false,
+    });
     let is_small_leaf = !has_loop && !has_call && bytes.len() <= SMALL_LEAF_MAX_LEN;
     if !is_small_leaf && depth >= MAX_INLINE_DEPTH {
         return None;
@@ -287,19 +298,8 @@ pub(super) fn snapshot_inline_callee(
         return None;
     }
 
-    let fb_cell = cell_function_feedback_cell(target_cell)
-        .and_then(|fc| FeedbackCell::from_cell(fc).vector());
-    if fb_cell.is_some_and(|fb| {
-        (crate::vm::feedback::FeedbackVector::flags(fb)
-            & (boa_jit_abi::feedback_flags::NO_SPECULATION
-                | boa_jit_abi::feedback_flags::T2_FAILED))
-            != 0
-    }) {
-        return None;
-    }
-    let callee_warm = warm_for_cold_deopt
-        || fb_cell
-            .is_some_and(|fb| crate::vm::feedback::FeedbackVector::invocation_count(fb) >= 16);
+    let invocation_count = fb_cell.map_or(0, crate::vm::feedback::FeedbackVector::invocation_count);
+    let callee_warm = warm_for_cold_deopt || invocation_count >= 16;
     let snap = OptSnapshot::capture_with_depth_and_env(
         context,
         &code,
@@ -327,6 +327,7 @@ pub(super) fn snapshot_inline_callee(
         reg_count: code.register_count as usize,
         max_arg_count: scanned.max_arg_count,
         bytecode_len: bytes.len(),
+        invocation_count,
         flags,
         env_cell,
         decoded: scanned.decoded,
@@ -335,6 +336,43 @@ pub(super) fn snapshot_inline_callee(
         live_in,
         snap: Box::new(snap),
     })
+}
+
+/// Returns `true` when a `CallReg` feedback slot is monomorphically bound to a zero-overhead
+/// T2-lowered builtin (`Array.prototype.push`/`pop` or `Math.*`), preserving `is_small_leaf`.
+fn is_fast_builtin_call_site(fb_cell: Option<CellPtr>, slot: u32) -> bool {
+    use crate::builtins::{Array, Math};
+    use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
+    use crate::object::cell::cell_try_downcast_ref;
+    use crate::vm::feedback::FeedbackVector;
+
+    let Some(fb) = fb_cell else {
+        return false;
+    };
+    let (state, target_opt, _) = FeedbackVector::call_feedback(fb, slot);
+    if state != call_state::MONOMORPHIC_FN {
+        return false;
+    }
+    let Some(target) = target_opt else {
+        return false;
+    };
+    let Some(fp) =
+        cell_try_downcast_ref::<NativeFunctionObject>(target).and_then(|nf| nf.f.as_fn_ptr())
+    else {
+        return false;
+    };
+    let builtins: [NativeFunctionPointer; 9] = [
+        Array::push,
+        Array::pop,
+        Math::abs,
+        Math::sqrt,
+        Math::floor,
+        Math::ceil,
+        Math::trunc,
+        Math::imul,
+        Math::clz32,
+    ];
+    builtins.iter().any(|&b| core::ptr::fn_addr_eq(fp, b))
 }
 
 /// Maximum static class inheritance depth (`Derived -> ... -> Base`) inlined by T2.
@@ -354,13 +392,13 @@ struct RawCtorStage {
 /// Captures a zero-GC [`CtorSnap`] if `target_cell` is a small, same-realm, acyclic
 /// base or derived class constructor chain whose `this.<prop> = ...` transition chain is warmed up.
 pub(super) fn snapshot_inline_ctor(
-    context: &Context,
+    context: &mut Context,
     target_cell: CellPtr,
     caller_global: CellPtr,
     depth: u8,
     warm_for_cold_deopt: bool,
 ) -> CtorSnap {
-    if depth >= MAX_INLINE_DEPTH {
+    if depth >= MAX_TOTAL_INLINE_DEPTH {
         return CtorSnap::Unsupported;
     }
 
@@ -527,7 +565,7 @@ pub(super) fn snapshot_inline_ctor(
         vec![(FxHashMap::default(), None); raw_stages.len()];
     for idx in (0..raw_stages.len()).rev() {
         let stage = &raw_stages[idx];
-        let allow_tail = tail_eligible_idx == Some(idx);
+        let allow_tail = depth < MAX_INLINE_DEPTH && tail_eligible_idx == Some(idx);
         match analyze_ctor_stage(
             &stage.code,
             &stage.decoded,
@@ -1827,10 +1865,26 @@ impl GraphCtx {
         {
             return Ok(InlineOutcome::NotInlined);
         }
+        // Sort polymorphic candidates by observed `invocation_count` descending so the hottest
+        // targets are dispatched first and claim inline budget before cold arms.
+        let mut sorted_candidates: Vec<CellPtr> = candidates.to_vec();
+        sorted_candidates.sort_by(|a, b| {
+            let ha = self
+                .snap
+                .inline_callees
+                .get(&a.addr())
+                .map_or(0, |c| c.invocation_count);
+            let hb = self
+                .snap
+                .inline_callees
+                .get(&b.addr())
+                .map_or(0, |c| c.invocation_count);
+            hb.cmp(&ha)
+        });
         let mut eligible: Vec<CellPtr> = Vec::new();
         let mut needed_budget = 0usize;
         let mut all_candidates_covered = true;
-        for &cand in candidates {
+        for cand in sorted_candidates {
             if eligible.contains(&cand) {
                 continue;
             }
@@ -1978,7 +2032,24 @@ impl GraphCtx {
             .add_block_param(merge_bb, Repr::Tagged, TypeSet::ANY_JS);
         let mut merged_ty = TypeSet::empty();
 
-        for entry in pending.entries {
+        // Sort polymorphic method arms by callee `invocation_count` descending so the hottest
+        // receiver shapes match earliest and take priority in `inline_budget`.
+        let mut entries = pending.entries;
+        entries.sort_by(|a, b| {
+            let ha = self
+                .snap
+                .inline_callees
+                .get(&a.fn_cell.addr())
+                .map_or(0, |c| c.invocation_count);
+            let hb = self
+                .snap
+                .inline_callees
+                .get(&b.fn_cell.addr())
+                .map_or(0, |c| c.invocation_count);
+            hb.cmp(&ha)
+        });
+
+        for entry in entries {
             let sref = self.consts.intern(entry.shape);
             let cond = self.b.emit_val(Op::TestShape(this_val, sref), None);
             let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
@@ -2225,7 +2296,7 @@ impl GraphCtx {
         pc_span: (u32, u32),
         fs: FsId,
     ) -> Result<InlineOutcome, BuildFailure> {
-        if self.inline_depth >= MAX_INLINE_DEPTH || !self.vstack.is_empty() {
+        if self.inline_depth >= MAX_TOTAL_INLINE_DEPTH || !self.vstack.is_empty() {
             return Ok(InlineOutcome::NotInlined);
         }
         let Some(CtorSnap::Ready(mut ctor)) = self.snap.inline_ctors.remove(&target_cell.addr())
@@ -2233,6 +2304,12 @@ impl GraphCtx {
             return Ok(InlineOutcome::NotInlined);
         };
         let has_tail = ctor.stages.iter().any(|s| s.tail_call_pc.is_some());
+        if has_tail && self.inline_depth >= MAX_INLINE_DEPTH {
+            self.snap
+                .inline_ctors
+                .insert(target_cell.addr(), CtorSnap::Ready(ctor));
+            return Ok(InlineOutcome::NotInlined);
+        }
         let (_pc, next_pc) = pc_span;
         let caller_after_fs = if has_tail {
             if matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })) {

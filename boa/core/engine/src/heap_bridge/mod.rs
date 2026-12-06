@@ -95,6 +95,10 @@ impl Vm {
                 visitor,
             );
         }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if !self.active_t2_execs.is_empty() {
+            crate::vm::opt::native_call::trace_active_t2_execs(&self.active_t2_execs, visitor);
+        }
     }
 }
 
