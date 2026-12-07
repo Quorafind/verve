@@ -4,8 +4,6 @@
 //! names (CSS Scoping Module Level 1). Which tree a declaration comes from also decides the
 //! cascade between it and one from another tree: [`Precedence`].
 
-use std::collections::HashMap;
-
 use super::calc::length;
 use super::cascade::{Precedence, Rank, Style};
 use super::layer;
@@ -20,6 +18,7 @@ use super::sheet::{Declaration, ScopeBound};
 use super::styler::{BucketEntry, Styler};
 use super::values::ROOT_FONT_SIZE;
 use crate::dom::{Dom, NodeId};
+use crate::fxhash::FxHashMap;
 
 /// How far a compound's subject reaches beyond the tree its sheet is in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,9 +164,9 @@ impl Compound {
 #[derive(Clone, Default)]
 pub(super) struct ScopeIndex {
     /// The `:host` rules of each shadow root's sheets, by the root.
-    host_rules: HashMap<NodeId, Vec<BucketEntry>>,
+    host_rules: FxHashMap<NodeId, Vec<BucketEntry>>,
     /// The `::slotted` rules of each shadow root's sheets, by the root.
-    slotted_rules: HashMap<NodeId, Vec<BucketEntry>>,
+    slotted_rules: FxHashMap<NodeId, Vec<BucketEntry>>,
     /// The `::part` rules, which reach into a shadow tree from outside.
     part_rules: Vec<BucketEntry>,
 }
@@ -317,14 +316,28 @@ pub(super) struct Matched<'a> {
 }
 
 impl<'a> Matched<'a> {
+    pub(super) fn clear(&mut self, part_pool: &mut Vec<Vec<(Rank, &'a Declaration)>>) {
+        self.element.clear();
+        for (_, mut vec) in self.parts.drain(..) {
+            vec.clear();
+            part_pool.push(vec);
+        }
+        self.pointer = false;
+    }
+
     /// The declarations for `part`, in the order they are met.
-    fn part(&mut self, part: PseudoElement) -> &mut Vec<(Rank, &'a Declaration)> {
+    fn part(
+        &mut self,
+        part: PseudoElement,
+        part_pool: &mut Vec<Vec<(Rank, &'a Declaration)>>,
+    ) -> &mut Vec<(Rank, &'a Declaration)> {
         let at = self
             .parts
             .iter()
             .position(|(found, _)| *found == part)
             .unwrap_or_else(|| {
-                self.parts.push((part, Vec::new()));
+                let vec = part_pool.pop().unwrap_or_default();
+                self.parts.push((part, vec));
                 self.parts.len() - 1
             });
         &mut self.parts[at].1
@@ -343,7 +356,7 @@ fn ancestor_container_bounds(
     dom: &Dom,
     id: NodeId,
     env: &Environment,
-    containers: &HashMap<NodeId, ContainerBox>,
+    containers: &FxHashMap<NodeId, ContainerBox>,
 ) -> (f32, f32) {
     let mut anc = dom.flat_parent(id);
     while let Some(p) = anc {
@@ -384,7 +397,7 @@ pub(super) fn record_container_box(
     id: NodeId,
     style: &Style,
     env: &Environment,
-    containers: &mut HashMap<NodeId, ContainerBox>,
+    containers: &mut FxHashMap<NodeId, ContainerBox>,
 ) {
     let tracks_block = match style
         .get("container-type")
@@ -457,7 +470,7 @@ fn matches_container_queries(
     dom: &Dom,
     id: NodeId,
     queries: &[ContainerQuery],
-    containers: &HashMap<NodeId, ContainerBox>,
+    containers: &FxHashMap<NodeId, ContainerBox>,
 ) -> bool {
     for query in queries {
         let mut anc = dom.flat_parent(id);
@@ -490,7 +503,7 @@ fn matches_container_queries(
 pub(super) fn query_container_sizes(
     dom: &Dom,
     id: NodeId,
-    containers: &HashMap<NodeId, ContainerBox>,
+    containers: &FxHashMap<NodeId, ContainerBox>,
 ) -> (Option<f32>, Option<f32>) {
     if containers.is_empty() {
         return (None, None);
@@ -566,18 +579,21 @@ fn match_scopes(dom: &Dom, id: NodeId, scopes: &[ScopeBound]) -> Option<(Option<
     Some((active_root, active_hops))
 }
 
-/// The declarations of the rules that match `id`, with those written for a part of it kept
-/// apart. When `want_parts` is false, pseudo-element rules are skipped completely.
-pub(super) fn matched_rules<'a>(
+/// Populates `matched` with the declarations of the rules that match `id`, reusing its buffers.
+/// When `want_parts` is false, pseudo-element rules are skipped completely.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matched_rules_into<'a>(
     dom: &Dom,
     styler: &'a Styler,
     id: NodeId,
     want_parts: bool,
     include_starting: bool,
     cache: &mut MatchCache,
-    containers: &HashMap<NodeId, ContainerBox>,
-) -> Matched<'a> {
-    let mut matched = Matched::default();
+    containers: &FxHashMap<NodeId, ContainerBox>,
+    matched: &mut Matched<'a>,
+    part_pool: &mut Vec<Vec<(Rank, &'a Declaration)>>,
+) {
+    matched.clear(part_pool);
     let matching = MatchContext::default();
     let tree = dom.root_of(id);
     let same_tree = styler.is_single_tree(tree);
@@ -636,7 +652,8 @@ pub(super) fn matched_rules<'a>(
         };
         if matched_sel {
             push_matched_declarations(
-                &mut matched,
+                matched,
+                part_pool,
                 entry,
                 selector,
                 tree,
@@ -652,11 +669,11 @@ pub(super) fn matched_rules<'a>(
             matched.pointer = selector.matches_with(dom, id, &probe);
         }
     });
-    matched
 }
 
 fn push_matched_declarations<'a>(
     matched: &mut Matched<'a>,
+    part_pool: &mut Vec<Vec<(Rank, &'a Declaration)>>,
     entry: &'a super::styler::RuleEntry,
     selector: &Selector,
     tree: NodeId,
@@ -669,7 +686,7 @@ fn push_matched_declarations<'a>(
     let inner =
         matches!(selector.subject().reach, Reach::Host | Reach::Slotted) && entry.tree != tree;
     let declarations = match selector.pseudo_element() {
-        Some(part) => matched.part(part),
+        Some(part) => matched.part(part, part_pool),
         None => &mut matched.element,
     };
     for declaration in &entry.rule.declarations {

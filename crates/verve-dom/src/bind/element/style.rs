@@ -1,11 +1,16 @@
 //! What an element hands out as `style` and `dataset`: proxies onto the arena's inline style and `data-*` attributes.
 //! A CSSOM style rule's `style` is the same `CSSStyleDeclaration` over the rule's declarations.
 
-use boa_engine::{Context, JsObject, JsResult, JsValue, object::builtins::JsProxyBuilder};
-use verve::native::{self, arg, arg_text, get, js_text, text_of, type_error};
+use std::borrow::Cow;
+
+use boa_engine::{
+    Context, JsObject, JsResult, JsString, JsValue,
+    object::{LegacyPlatformObject, builtins::JsProxyBuilder},
+};
+use verve::native::{self, arg, arg_text, js_text, text_of, type_error};
 
 use crate::bind::node::{read_dom, with_dom};
-use crate::bind::{Kind, Method, call_method, handle_of, native_instance, opt_string, set};
+use crate::bind::{Accessor, Handle, Kind, Method, handle_of, native_instance, opt_string, set};
 use crate::cssom::{Decl, checked_value, shown_value};
 use crate::dom::{NodeId, camel_name, css_name};
 use crate::state::shared;
@@ -19,14 +24,55 @@ enum Block {
     Rule(u32),
 }
 
+fn block_of_object(object: &JsObject) -> Option<Block> {
+    let handle = object.downcast_ref::<Handle>()?;
+    match handle.kind {
+        Kind::Style => Some(Block::Inline(handle.id)),
+        Kind::RuleStyle => Some(Block::Rule(handle.id)),
+        _ => None,
+    }
+}
+
 fn block_of(this: &JsValue) -> JsResult<Block> {
-    if let Some(id) = handle_of(this, Kind::Style) {
-        return Ok(Block::Inline(id));
+    this.as_object()
+        .and_then(|obj| block_of_object(&obj))
+        .ok_or_else(|| type_error("Illegal invocation: not a CSSStyleDeclaration"))
+}
+
+fn length_of(context: &Context, block: Block) -> usize {
+    match block {
+        Block::Inline(id) => read_dom(context, |dom| dom.get(id).map_or(0, |n| n.style().len())),
+        Block::Rule(id) => shared(context).borrow().cssom.decls(id).map_or(0, Vec::len),
     }
-    if let Some(id) = handle_of(this, Kind::RuleStyle) {
-        return Ok(Block::Rule(id));
+}
+
+fn item_at(context: &Context, block: Block, at: usize) -> Option<String> {
+    match block {
+        Block::Inline(id) => read_dom(context, |dom| {
+            dom.get(id)
+                .and_then(|n| n.style().get(at))
+                .map(|(k, _)| k.to_string())
+        }),
+        Block::Rule(id) => shared(context)
+            .borrow()
+            .cssom
+            .decls(id)
+            .and_then(|decls| decls.get(at))
+            .map(|d| d.name.clone()),
     }
-    Err(type_error("Illegal invocation: not a CSSStyleDeclaration"))
+}
+
+fn is_important(context: &Context, block: Block, name: &str) -> bool {
+    match block {
+        Block::Inline(id) => read_dom(context, |dom| {
+            dom.get(id).is_some_and(|n| n.has_important(name))
+        }),
+        Block::Rule(id) => shared(context)
+            .borrow()
+            .cssom
+            .decls(id)
+            .is_some_and(|decls| decls.iter().any(|d| d.name == name && d.important)),
+    }
 }
 
 /// Its declarations: each property's name, value as kept, and whether it is `!important`.
@@ -164,9 +210,7 @@ pub(super) const STYLE_METHODS: &[Method] = &[
     ("getPropertyPriority", 1, |this, args, cx| {
         let block = block_of(this)?;
         let name = arg_text(args, 0, cx)?;
-        let important = entries(cx, block)
-            .iter()
-            .any(|d| d.name == name && d.important);
+        let important = is_important(cx, block, &name);
         Ok(js_text(if important { "important" } else { "" }))
     }),
     ("removeProperty", 1, |this, args, cx| {
@@ -181,14 +225,149 @@ pub(super) const STYLE_METHODS: &[Method] = &[
     ("item", 1, |this, args, cx| {
         let block = block_of(this)?;
         let at = arg(args, 0).to_number(cx)? as usize;
-        Ok(js_text(
-            &entries(cx, block)
-                .get(at)
-                .map(|d| d.name.clone())
-                .unwrap_or_default(),
-        ))
+        Ok(js_text(&item_at(cx, block, at).unwrap_or_default()))
     }),
 ];
+
+pub(super) const STYLE_ACCESSORS: &[Accessor] = &[
+    (
+        "cssText",
+        Some(|this, _, cx| {
+            let block = block_of(this)?;
+            Ok(js_text(&css_text(cx, block)))
+        }),
+        Some(|this, args, cx| {
+            let block = block_of(this)?;
+            let value = arg(args, 0);
+            let text = if value.is_null_or_undefined() {
+                String::new()
+            } else {
+                text_of(&value, cx)?
+            };
+            set_css_text(cx, block, &text);
+            Ok(JsValue::undefined())
+        }),
+    ),
+    (
+        "length",
+        Some(|this, _, cx| {
+            let block = block_of(this)?;
+            Ok(length_of(cx, block).into())
+        }),
+        None,
+    ),
+    (
+        "parentRule",
+        Some(|this, _, cx| {
+            let block = block_of(this)?;
+            Ok(match block {
+                Block::Inline(_) => JsValue::null(),
+                Block::Rule(id) => crate::bind::cssom::rule_object(cx, id),
+            })
+        }),
+        None,
+    ),
+];
+
+/// A property's name as the arena keeps it: `backgroundColor` is `background-color`, while a
+/// name already lowercase or containing `-` avoids allocating a copy.
+fn css_property_cow(name: &str) -> Cow<'_, str> {
+    if name.contains('-') || !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(css_name(name))
+    }
+}
+
+fn contains_important(value: &str) -> bool {
+    value.as_bytes().contains(&b'!') && value.to_ascii_lowercase().contains("!important")
+}
+
+struct StyleProperties;
+
+impl LegacyPlatformObject for StyleProperties {
+    const UNENUMERABLE_NAMED: bool = true;
+    const INDEXED: bool = true;
+    const NAMED: bool = true;
+    const NAMED_SETTER: bool = true;
+
+    fn length(object: &JsObject, context: &mut Context) -> JsResult<u32> {
+        let Some(block) = block_of_object(object) else {
+            return Ok(0);
+        };
+        Ok(u32::try_from(length_of(context, block)).unwrap_or(u32::MAX))
+    }
+
+    fn get_index(object: &JsObject, index: u32, context: &mut Context) -> JsResult<JsValue> {
+        let Some(block) = block_of_object(object) else {
+            return Ok(JsValue::undefined());
+        };
+        Ok(item_at(context, block, index as usize)
+            .map_or(JsValue::undefined(), |name| js_text(&name)))
+    }
+
+    fn supports_name(
+        _object: &JsObject,
+        name: &JsString,
+        _context: &mut Context,
+    ) -> JsResult<bool> {
+        let name = name.to_std_string_escaped();
+        Ok(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    }
+
+    fn get_named(
+        object: &JsObject,
+        name: &JsString,
+        context: &mut Context,
+    ) -> JsResult<Option<JsValue>> {
+        let Some(block) = block_of_object(object) else {
+            return Ok(None);
+        };
+        let name = name.to_std_string_escaped();
+        let property = css_property_cow(&name);
+        let value = value_of(context, block, &property)
+            .map(|value| shown_value(&property, &value))
+            .unwrap_or_default();
+        Ok(Some(js_text(&value)))
+    }
+
+    fn set_named(
+        object: &JsObject,
+        name: &JsString,
+        value: JsValue,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let Some(block) = block_of_object(object) else {
+            return Ok(());
+        };
+        let name = name.to_std_string_escaped();
+        let value = if value.is_null_or_undefined() {
+            String::new()
+        } else {
+            text_of(&value, context)?
+        };
+        if name == "cssText" {
+            set_css_text(context, block, &value);
+            return Ok(());
+        }
+        let property = css_property_cow(&name);
+        if value.trim().is_empty() {
+            put(context, block, &property, "", false);
+        // A value with its own `!important` is not one `style.x` takes.
+        } else if !contains_important(&value)
+            && let Some(checked) = match block {
+                Block::Inline(_) => checked_value(&property, &value),
+                Block::Rule(id) => shared(context)
+                    .borrow()
+                    .cssom
+                    .check_declaration(id, &property, &value),
+            }
+        {
+            put(context, block, &property, &checked, false);
+        }
+        Ok(())
+    }
+}
 
 /// An element's `style`: every property readable and writable by its camel-cased name
 /// (`style.backgroundColor`), by its CSS name through the methods, and as `cssText`.
@@ -204,118 +383,18 @@ pub fn declaration_proxy(
     kind: Kind,
     id: u32,
 ) -> JsResult<JsValue> {
-    let target = native_instance(context, class, kind, id);
-    let proxy = JsProxyBuilder::new(target)
-        .get(style_get)
-        .set(style_set)
-        .has(style_has)
-        .build(context)?;
-    Ok(JsObject::from(proxy).into())
-}
-
-/// A property's name as the arena keeps it: `backgroundColor` is `background-color`, and a name
-/// with a dash is a CSS one already.
-fn css_property(name: String) -> String {
-    if name.contains('-') {
-        name
-    } else {
-        css_name(&name)
-    }
-}
-
-/// The proxy's `get` trap: a method, `cssText`, `length`, an index or a property by its name.
-fn style_get(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let target = arg(args, 0);
-    let key = arg(args, 1);
-    let Some(name) = key.as_string() else {
-        return match target.as_object() {
-            Some(object) => object.get(key.to_property_key(cx)?, cx),
-            None => Ok(JsValue::undefined()),
-        };
-    };
-    let name = name.to_std_string_escaped();
-    let Ok(block) = block_of(&target) else {
-        return Ok(JsValue::undefined());
-    };
-    if STYLE_METHODS.iter().any(|(m, _, _)| *m == name)
-        || name == "constructor"
-        || name == "toString"
-    {
-        let method = get(&target, &name, cx)?;
-        if name == "constructor" {
-            return Ok(method);
-        }
-        return call_method(&method, "bind", &[target], cx);
-    }
-    match name.as_str() {
-        "cssText" => return Ok(js_text(&css_text(cx, block))),
-        "length" => return Ok(entries(cx, block).len().into()),
-        "parentRule" => {
-            return Ok(match block {
-                Block::Inline(_) => JsValue::null(),
-                Block::Rule(id) => crate::bind::cssom::rule_object(cx, id),
-            });
-        }
-        _ => {}
-    }
-    if let Ok(index) = name.parse::<usize>() {
-        return Ok(entries(cx, block)
-            .get(index)
-            .map_or(JsValue::undefined(), |d| js_text(&d.name)));
-    }
-    let property = css_property(name);
-    Ok(js_text(
-        &value_of(cx, block, &property)
-            .map(|value| shown_value(&property, &value))
-            .unwrap_or_default(),
-    ))
-}
-
-/// The proxy's `set` trap: `cssText`, or one property.
-fn style_set(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
-    let target = arg(args, 0);
-    let Some(name) = arg(args, 1).as_string() else {
-        return Ok(true.into());
-    };
-    let name = name.to_std_string_escaped();
-    let Ok(block) = block_of(&target) else {
-        return Ok(true.into());
-    };
-    let value = arg(args, 2);
-    let value = if value.is_null_or_undefined() {
-        String::new()
-    } else {
-        text_of(&value, cx)?
-    };
-    if name == "cssText" {
-        set_css_text(cx, block, &value);
-    } else {
-        let property = css_property(name);
-        if value.trim().is_empty() {
-            put(cx, block, &property, "", false);
-        // A value with its own `!important` is not one `style.x` takes.
-        } else if !value.to_ascii_lowercase().contains("!important")
-            && let Some(value) = match block {
-                Block::Inline(_) => checked_value(&property, &value),
-                Block::Rule(id) => shared(cx)
-                    .borrow()
-                    .cssom
-                    .check_declaration(id, &property, &value),
-            }
-        {
-            put(cx, block, &property, &value, false);
-        }
-    }
-    Ok(true.into())
-}
-
-/// The proxy's `has` trap: a name that could be a property.
-fn style_has(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let Some(name) = arg(args, 1).as_string() else {
-        return Ok(false.into());
-    };
-    let name = name.to_std_string_escaped();
-    Ok((!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).into())
+    let prototype = crate::state::class_prototype(context, class);
+    let object = JsObject::from_proto_and_data_legacy_platform_in::<StyleProperties, _, _>(
+        prototype,
+        Handle {
+            kind,
+            id,
+            target: crate::bind::computed::Target::default(),
+            serial: 0,
+        },
+        context.heap_mut(),
+    );
+    Ok(object.into())
 }
 
 /// The `data-*` attribute the dataset name `name` stands for; `None` for a name no attribute

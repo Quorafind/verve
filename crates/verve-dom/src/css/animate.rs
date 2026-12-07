@@ -1124,14 +1124,11 @@ impl AnimationStore {
             .filter(|p| *p != "all")
             .collect();
         if wanted.iter().any(|(p, _, _)| p == "all") {
-            let prev_plain = previous.plain();
-            let base_plain = base.plain();
-            let changed = |p: &&String| prev_plain.get(*p) != base_plain.get(*p);
             properties.extend(
-                base_plain
-                    .keys()
-                    .chain(prev_plain.keys())
-                    .filter(changed)
+                base.plain_iter()
+                    .map(|(p, _)| p)
+                    .chain(previous.plain_iter().map(|(p, _)| p))
+                    .filter(|p| previous.get(*p) != base.get(*p))
                     .map(String::as_str),
             );
         }

@@ -105,24 +105,11 @@ impl Impact {
         if std::ptr::eq(before, after) {
             return Impact::None;
         }
-        let (before, after) = (before.plain(), after.plain());
         let mut worst = Impact::None;
-        for (name, value) in before {
-            if after.get(name) != Some(value) {
-                worst = worst.max(Impact::of(name));
-                if worst == Impact::Layout {
-                    return Impact::Layout;
-                }
-            }
-        }
-        for name in after.keys() {
-            if !before.contains_key(name) {
-                worst = worst.max(Impact::of(name));
-                if worst == Impact::Layout {
-                    return Impact::Layout;
-                }
-            }
-        }
+        before.for_each_plain_diff(after, |name| {
+            worst = worst.max(Impact::of(name));
+            worst != Impact::Layout
+        });
         worst
     }
 }

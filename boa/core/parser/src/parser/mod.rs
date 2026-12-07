@@ -134,6 +134,12 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         }
     }
 
+    /// Returns the full validated UTF-8 source slice when the underlying reader exposes it.
+    #[inline]
+    pub fn utf8_source(&self) -> Option<&str> {
+        self.cursor.utf8_source()
+    }
+
     /// Parse the full input as a [ECMAScript Script][spec] into the boa AST representation without source text.
     /// The resulting `Script` can be compiled into boa bytecode and executed in the boa vm.
     ///
@@ -147,7 +153,34 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         scope: &Scope,
         interner: &mut Interner,
     ) -> ParseResult<boa_ast::Script> {
-        self.parse_script_with_source(scope, interner).map(|x| x.0)
+        self.cursor.set_goal(InputElement::HashbangOrRegExp);
+        let mut ast = ScriptParser::new(false).parse_ast(&mut self.cursor, interner)?;
+        if let Err(reason) = ast.analyze_scope(scope, interner) {
+            return Err(Error::scope_analysis(reason));
+        }
+        Ok(ast)
+    }
+
+    /// Parse the full input as a [ECMAScript Script][spec] into the boa AST representation,
+    /// skipping eager UTF-16 `SourceText` materialization when [`Self::utf8_source`] is available.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+    ///
+    /// [spec]: https://tc39.es/ecma262/#prod-Script
+    pub fn parse_script_with_lazy_source(
+        &mut self,
+        scope: &Scope,
+        interner: &mut Interner,
+    ) -> ParseResult<(boa_ast::Script, Option<boa_ast::SourceText>)> {
+        let ast = self.parse_script(scope, interner)?;
+        let source = if self.cursor.utf8_source().is_some() {
+            None
+        } else {
+            Some(self.cursor.take_source())
+        };
+        Ok((ast, source))
     }
 
     /// Parse the full input as a [ECMAScript Script][spec] into the boa AST representation with source text.
@@ -163,11 +196,8 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         scope: &Scope,
         interner: &mut Interner,
     ) -> ParseResult<ScriptParseOutput> {
-        self.cursor.set_goal(InputElement::HashbangOrRegExp);
-        let (mut ast, source) = ScriptParser::new(false).parse(&mut self.cursor, interner)?;
-        if let Err(reason) = ast.analyze_scope(scope, interner) {
-            return Err(Error::scope_analysis(reason));
-        }
+        let ast = self.parse_script(scope, interner)?;
+        let source = self.cursor.take_source();
         Ok((ast, source))
     }
 
@@ -187,7 +217,37 @@ impl<'a, R: ReadChar> Parser<'a, R> {
     where
         R: ReadChar,
     {
-        self.parse_module_with_source(scope, interner).map(|x| x.0)
+        self.cursor.set_goal(InputElement::HashbangOrRegExp);
+        let mut module = ModuleParser::parse_ast(&mut self.cursor, interner)?;
+        if let Err(reason) = module.analyze_scope(scope, interner) {
+            return Err(Error::scope_analysis(reason));
+        }
+        Ok(module)
+    }
+
+    /// Parse the full input as an [ECMAScript Module][spec] into the boa AST representation,
+    /// skipping eager UTF-16 `SourceText` materialization when [`Self::utf8_source`] is available.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+    ///
+    /// [spec]: https://tc39.es/ecma262/#prod-Module
+    pub fn parse_module_with_lazy_source(
+        &mut self,
+        scope: &Scope,
+        interner: &mut Interner,
+    ) -> ParseResult<(boa_ast::Module, Option<boa_ast::SourceText>)>
+    where
+        R: ReadChar,
+    {
+        let module = self.parse_module(scope, interner)?;
+        let source = if self.cursor.utf8_source().is_some() {
+            None
+        } else {
+            Some(self.cursor.take_source())
+        };
+        Ok((module, source))
     }
 
     /// Parse the full input as an [ECMAScript Module][spec] into the boa AST representation with source text.
@@ -206,11 +266,8 @@ impl<'a, R: ReadChar> Parser<'a, R> {
     where
         R: ReadChar,
     {
-        self.cursor.set_goal(InputElement::HashbangOrRegExp);
-        let (mut module, source) = ModuleParser.parse(&mut self.cursor, interner)?;
-        if let Err(reason) = module.analyze_scope(scope, interner) {
-            return Err(Error::scope_analysis(reason));
-        }
+        let module = self.parse_module(scope, interner)?;
+        let source = self.cursor.take_source();
         Ok((module, source))
     }
 
@@ -328,15 +385,12 @@ impl ScriptParser {
     const fn new(direct_eval: bool) -> Self {
         Self { direct_eval }
     }
-}
 
-impl<R> TokenParser<R> for ScriptParser
-where
-    R: ReadChar,
-{
-    type Output = ScriptParseOutput;
-
-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+    fn parse_ast<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<boa_ast::Script> {
         let stmts =
             ScriptBody::new(true, cursor.strict(), self.direct_eval).parse(cursor, interner)?;
         let script = boa_ast::Script::new(stmts);
@@ -362,6 +416,18 @@ where
             }
         }
 
+        Ok(script)
+    }
+}
+
+impl<R> TokenParser<R> for ScriptParser
+where
+    R: ReadChar,
+{
+    type Output = ScriptParseOutput;
+
+    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        let script = self.parse_ast(cursor, interner)?;
         let source = cursor.take_source();
         Ok((script, source))
     }
@@ -464,13 +530,11 @@ where
 #[derive(Debug, Clone, Copy)]
 struct ModuleParser;
 
-impl<R> TokenParser<R> for ModuleParser
-where
-    R: ReadChar,
-{
-    type Output = ModuleParseOutput;
-
-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+impl ModuleParser {
+    fn parse_ast<R: ReadChar>(
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<boa_ast::Module> {
         cursor.set_module();
 
         let module = boa_ast::Module::new(ModuleItemList.parse(cursor, interner)?);
@@ -567,6 +631,18 @@ where
             ));
         }
 
+        Ok(module)
+    }
+}
+
+impl<R> TokenParser<R> for ModuleParser
+where
+    R: ReadChar,
+{
+    type Output = ModuleParseOutput;
+
+    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        let module = Self::parse_ast(cursor, interner)?;
         let source = cursor.take_source();
         Ok((module, source))
     }

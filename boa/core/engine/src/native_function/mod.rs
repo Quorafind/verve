@@ -82,6 +82,9 @@ pub struct NativeFunctionObject {
     /// The kind of the function constructor if it is a constructor.
     pub(crate) constructor: Option<ConstructorKind>,
 
+    /// If `true`, ordinary `[[Call]]` forwards the receiver `this` even when `constructor.is_some()`.
+    pub(crate) call_with_this: bool,
+
     /// The [`Realm`] in which the function is defined, or `None` if the realm is uninitialized.
     pub(crate) realm: Option<Realm>,
 }
@@ -355,7 +358,7 @@ pub(crate) fn call_native_direct(
     // vm, but we'll eventually have to combine the native stack with the vm stack.
     context.check_runtime_limits()?;
 
-    let (function, name, is_constructor, mut realm_to_swap) = {
+    let (function, name, is_constructor, call_with_this, mut realm_to_swap) = {
         let native = obj
             .downcast_ref::<NativeFunctionObject>()
             .expect("the object should be a native function object");
@@ -368,6 +371,7 @@ pub(crate) fn call_native_direct(
             native.f.clone(),
             native.name.clone(),
             native.constructor.is_some(),
+            native.call_with_this,
             swap,
         )
     };
@@ -387,8 +391,9 @@ pub(crate) fn call_native_direct(
         context.swap_realm(swap);
     }
     let prev_active = context.vm.native_active_function.replace(obj.clone());
+    let prev_constructing = std::mem::replace(&mut context.vm.native_constructing, false);
 
-    let result = if is_constructor {
+    let result = if is_constructor && !call_with_this {
         function.call(&JsValue::undefined(), args, context)
     } else {
         function.call(this, args, context)
@@ -396,6 +401,7 @@ pub(crate) fn call_native_direct(
     .map_err(|err| err.inject_realm(context.realm().clone()));
     context.sample_native_return();
 
+    context.vm.native_constructing = prev_constructing;
     context.vm.native_active_function = prev_active;
     if let Some(ref mut swap) = realm_to_swap {
         context.swap_realm(swap);
@@ -452,6 +458,7 @@ fn native_function_construct(
         f: function,
         name,
         constructor,
+        call_with_this: _,
         realm,
     } = obj
         .downcast_ref::<NativeFunctionObject>()
@@ -474,7 +481,11 @@ fn native_function_construct(
         context.vm.caller_realm.replace(calling)
     };
     context.swap_realm(&mut realm);
-    context.vm.native_active_function = Some(this_function_object);
+    let prev_active = context
+        .vm
+        .native_active_function
+        .replace(this_function_object);
+    let prev_constructing = std::mem::replace(&mut context.vm.native_constructing, true);
 
     let new_target = context.vm.stack.pop();
     let args = context
@@ -513,7 +524,8 @@ fn native_function_construct(
         });
     context.sample_native_return();
 
-    context.vm.native_active_function = None;
+    context.vm.native_constructing = prev_constructing;
+    context.vm.native_active_function = prev_active;
     context.swap_realm(&mut realm);
     context.vm.caller_realm = prev_caller;
 

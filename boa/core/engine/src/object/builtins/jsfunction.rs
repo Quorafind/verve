@@ -138,6 +138,7 @@ impl JsFunction {
                     f: NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
                     name: js_string!(),
                     constructor: constructor.then_some(ConstructorKind::Base),
+                    call_with_this: false,
                     realm: None,
                 },
                 heap,

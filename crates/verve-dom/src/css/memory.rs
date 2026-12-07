@@ -1,9 +1,10 @@
 //! What the computed styles take, for a host's memory trace.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::cascade::{Computed, Style};
+use crate::fxhash::FxHashMap;
 
 /// What a table of computed styles holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,7 +23,7 @@ pub struct StyleMemory {
 }
 
 /// About what a map costs: its table, and a pair of `String`s with their text for each entry.
-fn bytes_of(map: &HashMap<String, String>) -> u64 {
+fn bytes_of(map: &FxHashMap<String, String>) -> u64 {
     let pair = 2 * std::mem::size_of::<String>() as u64 + 1;
     map.iter()
         .map(|(k, v)| pair + (k.len() + v.len()) as u64 + 16)
@@ -70,9 +71,16 @@ impl Computed {
                 continue;
             }
             out.maps += 1;
-            // The custom properties a style shares with others are held once.
-            let bytes = bytes_of(style.plain());
-            out.entries += style.plain().len() as u64;
+            // The inherited and custom layers a style shares with others are held once.
+            let bytes = bytes_of(style.own());
+            out.entries += style.own().len() as u64;
+            style.visit_inherited_layer(|at, entries, inh_bytes| {
+                if shared.insert(at) {
+                    out.entries += entries;
+                    out.bytes += inh_bytes;
+                    out.distinct_bytes += inh_bytes;
+                }
+            });
             style.visit_custom_layers(|at, entries, custom_bytes| {
                 if shared.insert(at) {
                     out.entries += entries;

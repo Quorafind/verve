@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use super::tree::{Tree, ViewKind};
+use super::tree::{CloneText, Tree, ViewKind};
 
 const TAG_UNDEFINED: u8 = 0;
 const TAG_NULL: u8 = 1;
@@ -24,6 +24,7 @@ const TAG_ERROR: u8 = 14;
 const TAG_MAP: u8 = 15;
 const TAG_SET: u8 = 16;
 const TAG_SEEN: u8 = 17;
+const TAG_STRING_LATIN1: u8 = 18;
 
 /// How deep a clone is read: far past anything a script builds on purpose, and well inside the
 /// stack a thread has.
@@ -108,18 +109,24 @@ impl Tree {
             Self::Bool(true) => out.push(TAG_TRUE),
             Self::Number(number) => write_float(out, TAG_NUMBER, *number)?,
             Self::Date(time) => write_float(out, TAG_DATE, *time)?,
-            Self::String(units) => {
-                out.push(TAG_STRING);
-                write_units(out, units)?;
-            }
+            Self::String(text) => match text {
+                CloneText::Latin1(bytes) => {
+                    out.push(TAG_STRING_LATIN1);
+                    write_bytes(out, bytes)?;
+                }
+                CloneText::Utf16(units) => {
+                    out.push(TAG_STRING);
+                    write_units(out, units)?;
+                }
+            },
             Self::BigInt(text) => {
                 out.push(TAG_BIGINT);
                 write_bytes(out, text.as_bytes())?;
             }
             Self::RegExp { source, flags } => {
                 out.push(TAG_REGEXP);
-                write_units(out, source)?;
-                write_units(out, flags)?;
+                write_clone_text(out, source)?;
+                write_clone_text(out, flags)?;
             }
             Self::ArrayBuffer(bytes) => {
                 out.push(TAG_ARRAY_BUFFER);
@@ -204,12 +211,13 @@ impl Tree {
             TAG_FALSE => Self::Bool(false),
             TAG_TRUE => Self::Bool(true),
             TAG_NUMBER => Self::Number(read_number(bytes, at)?),
-            TAG_STRING => Self::String(read_units(bytes, at)?),
+            TAG_STRING => Self::String(CloneText::Utf16(read_units(bytes, at)?)),
+            TAG_STRING_LATIN1 => Self::String(CloneText::Latin1(read_bytes(bytes, at)?)),
             TAG_BIGINT => Self::BigInt(read_text(bytes, at)?),
             TAG_DATE => Self::Date(read_number(bytes, at)?),
             TAG_REGEXP => Self::RegExp {
-                source: read_units(bytes, at)?,
-                flags: read_units(bytes, at)?,
+                source: read_clone_text(bytes, at)?,
+                flags: read_clone_text(bytes, at)?,
             },
             TAG_ARRAY_BUFFER => Self::ArrayBuffer(read_bytes(bytes, at)?),
             TAG_VIEW => {
@@ -289,11 +297,32 @@ fn write_list(out: &mut Vec<u8>, tag: u8, items: &[Tree]) -> Read<()> {
     Ok(())
 }
 
-fn write_fields(out: &mut Vec<u8>, tag: u8, fields: &[(Vec<u16>, Tree)]) -> Read<()> {
+fn write_clone_text(out: &mut Vec<u8>, text: &CloneText) -> Read<()> {
+    match text {
+        CloneText::Latin1(bytes) => {
+            out.push(0);
+            write_bytes(out, bytes)
+        }
+        CloneText::Utf16(units) => {
+            out.push(1);
+            write_units(out, units)
+        }
+    }
+}
+
+fn read_clone_text(bytes: &[u8], at: &mut usize) -> Read<CloneText> {
+    match take(bytes, at, 1)?[0] {
+        0 => Ok(CloneText::Latin1(read_bytes(bytes, at)?)),
+        1 => Ok(CloneText::Utf16(read_units(bytes, at)?)),
+        tag => Err(CloneBytesError::UnknownTag { tag, at: *at - 1 }),
+    }
+}
+
+fn write_fields(out: &mut Vec<u8>, tag: u8, fields: &[(CloneText, Tree)]) -> Read<()> {
     out.push(tag);
     write_count(out, fields.len())?;
     for (name, value) in fields {
-        write_units(out, name)?;
+        write_clone_text(out, name)?;
         value.write_to(out)?;
     }
     Ok(())
@@ -353,10 +382,15 @@ fn read_list(bytes: &[u8], at: &mut usize, depth: usize) -> Read<Vec<Tree>> {
         .collect()
 }
 
-fn read_fields(bytes: &[u8], at: &mut usize, depth: usize) -> Read<Vec<(Vec<u16>, Tree)>> {
+fn read_fields(bytes: &[u8], at: &mut usize, depth: usize) -> Read<Vec<(CloneText, Tree)>> {
     let count = read_count(bytes, at)?;
     (0..count)
-        .map(|_| Ok((read_units(bytes, at)?, Tree::read_nested(bytes, at, depth)?)))
+        .map(|_| {
+            Ok((
+                read_clone_text(bytes, at)?,
+                Tree::read_nested(bytes, at, depth)?,
+            ))
+        })
         .collect()
 }
 

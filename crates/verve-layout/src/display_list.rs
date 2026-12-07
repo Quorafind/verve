@@ -22,6 +22,8 @@ use crate::gradient::Gradient;
 use crate::inline::DecorationStyle;
 use crate::mask::MaskItem;
 use crate::measure::{FontKey, Glyphs};
+pub use crate::paint_items::PaintItems;
+use crate::paint_items::{reframe, segment_needs_reframe};
 use crate::transform::Affine2D;
 
 /// A colour as red, green, blue and alpha, each in `0..=1`.
@@ -32,8 +34,8 @@ pub type Rgba = [f32; 4];
 pub struct DisplayList {
     /// Different for every list a process makes, so two lists with one number are one list.
     pub revision: u64,
-    /// Shared: the list a scroll makes from another copies none of the items, chunks and specs.
-    pub items: Arc<Vec<PaintItem>>,
+    /// Shared: the list a scroll or chunk repaint makes shares unchanged chunk segments.
+    pub items: PaintItems,
     /// The gradients that [`Fill::Raster`] refers to, for the renderer to rasterise.
     pub rasters: Arc<Vec<RasterSpec>>,
     /// The page's own scroll container, where a wheel ends when nothing under the pointer takes
@@ -87,25 +89,6 @@ pub struct Chunk {
     pub(crate) entry: Arc<Vec<crate::paint::Effect>>,
 }
 
-/// Sets the frame a picture item shows to what `frame_of` says of its key.
-fn reframe(item: &mut PaintItem, frame_of: &dyn Fn(ImageKey) -> Option<u32>) {
-    match item {
-        PaintItem::Image { image, frame, .. } => {
-            if let Some(at) = frame_of(*image) {
-                *frame = at;
-            }
-        }
-        PaintItem::Box(item) => item.background.iter_mut().for_each(|fill| {
-            if let Fill::Picture { image, frame, .. } = fill
-                && let Some(at) = frame_of(*image)
-            {
-                *frame = at;
-            }
-        }),
-        _ => {}
-    }
-}
-
 impl DisplayList {
     /// The chunks of the list, or none when they do not cover its items.
     pub fn chunks(&self) -> &[Chunk] {
@@ -120,17 +103,53 @@ impl DisplayList {
         if covers { &self.chunks } else { &[] }
     }
 
+    /// Items belonging to chunk `at`, zero-copy when chunk-segmented.
+    pub(crate) fn chunk_items(&self, at: usize) -> Option<&[PaintItem]> {
+        let chunks = self.chunks();
+        let segs = self.items.segments();
+        if chunks.len() == segs.len() {
+            return segs.get(at).map(Arc::as_ref);
+        }
+        let chunk = chunks.get(at)?;
+        if segs.len() == 1 {
+            return segs[0].get(chunk.range.clone());
+        }
+        None
+    }
+
     /// The list with the pictures in `frames` showing the frame they are given, under a revision
     /// of its own: what the renderer makes of a list when an animation moves on.
     pub fn with_frames(&self, frames: &std::collections::HashMap<ImageKey, u32>) -> DisplayList {
         let mut list = self.clone();
         list.revision = crate::engine::next_revision();
-        for item in Arc::make_mut(&mut list.items) {
-            reframe(item, &|key| frames.get(&key).copied());
+        let segs = self.items.segments();
+        let aligned = self.chunks().len() == segs.len() && !segs.is_empty();
+        let mut next_segs = Vec::with_capacity(segs.len());
+        let mut touched_segs = Vec::new();
+        for (idx, seg) in segs.iter().enumerate() {
+            if segment_needs_reframe(seg, frames) {
+                let mut owned = seg.to_vec();
+                for item in &mut owned {
+                    reframe(item, &|key| frames.get(&key).copied());
+                }
+                next_segs.push(Arc::from(owned));
+                touched_segs.push(idx);
+            } else {
+                next_segs.push(Arc::clone(seg));
+            }
         }
-        // The pictures changed, so no chunk is the one a cache of chunks has.
-        for chunk in Arc::make_mut(&mut list.chunks) {
-            chunk.revision = crate::engine::next_revision();
+        if !touched_segs.is_empty() {
+            list.items = PaintItems::from_segments(next_segs);
+        }
+        let chunks = Arc::make_mut(&mut list.chunks);
+        if aligned {
+            for idx in touched_segs {
+                chunks[idx].revision = crate::engine::next_revision();
+            }
+        } else {
+            for chunk in chunks {
+                chunk.revision = crate::engine::next_revision();
+            }
         }
         list
     }
@@ -164,18 +183,7 @@ impl DisplayList {
         y: f32,
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
     ) -> Option<NodeId> {
-        self.placed(offset_of).into_iter().rev().find_map(|placed| {
-            let hitbox = placed.hitbox()?;
-            let (px, py) = match placed.transform {
-                Some(m) => {
-                    let inv = Affine2D { m }.inverse()?;
-                    let pt = inv.map_point(x, y);
-                    (pt[0], pt[1])
-                }
-                None => (x, y),
-            };
-            hitbox.bounds.contains(px, py).then_some(hitbox.node)
-        })
+        crate::hit_test::hit_test(self, x, y, offset_of)
     }
 
     /// Every hitbox in paint order (later covers earlier), in window coordinates: moved by the
@@ -267,54 +275,105 @@ impl DisplayList {
         // What each open effect had before it.
         let mut open: Vec<Under> = Vec::new();
         let mut now = Under::OUTSIDE;
-        let mut chunks = self.chunks().iter().peekable();
-        let mut at = 0;
-        while at < self.items.len() {
-            if let Some(window) = window {
-                while chunks.next_if(|chunk| chunk.range.start < at).is_some() {}
-                if let Some(chunk) = chunks.next_if(|chunk| chunk.range.start == at)
+        let chunks = self.chunks();
+        let segs = self.items.segments();
+        if !chunks.is_empty() && chunks.len() == segs.len() {
+            for (seg_idx, (chunk, seg)) in chunks.iter().zip(segs.iter()).enumerate() {
+                if let Some(window) = window
                     && chunk.cullable
                     && !chunk.is_seen(&now, &window)
                 {
-                    at = chunk.range.end;
                     continue;
                 }
+                let base = chunk.range.start;
+                for (local_idx, item) in seg.iter().enumerate() {
+                    self.walk_step(
+                        item,
+                        base + local_idx,
+                        (seg_idx, local_idx),
+                        (&mut open, &mut now, &mut walk),
+                        offset_of,
+                        keep,
+                    );
+                }
             }
-            let item = &self.items[at];
-            at += 1;
-            match item {
-                PaintItem::PushClip { .. }
-                | PaintItem::PushScroll { .. }
-                | PaintItem::PushOpacity(_)
-                | PaintItem::PushMask(_)
-                | PaintItem::PushTransform(_)
-                | PaintItem::PushFilter(_)
-                | PaintItem::PushBlendMode(_)
-                | PaintItem::PushTextClip { .. } => {
-                    open.push(now);
-                    self.push_effect(item, at - 1, &mut now, &mut walk, offset_of);
+            return walk;
+        }
+        let mut chunks_iter = chunks.iter().peekable();
+        let mut global = 0usize;
+        for (seg_idx, seg) in segs.iter().enumerate() {
+            let mut local = 0usize;
+            while local < seg.len() {
+                if let Some(window) = window {
+                    while chunks_iter.next_if(|c| c.range.start < global).is_some() {}
+                    if let Some(chunk) = chunks_iter.next_if(|c| c.range.start == global)
+                        && chunk.cullable
+                        && !chunk.is_seen(&now, &window)
+                    {
+                        let skip = chunk.range.end - global;
+                        global = chunk.range.end;
+                        local = local.saturating_add(skip);
+                        continue;
+                    }
                 }
-                PaintItem::PopClip
-                | PaintItem::PopScroll
-                | PaintItem::PopOpacity
-                | PaintItem::PopMask
-                | PaintItem::PopTransform
-                | PaintItem::PopFilter
-                | PaintItem::PopBlendMode
-                | PaintItem::PopTextClip => {
-                    now = open.pop().unwrap_or(Under::OUTSIDE);
-                }
-                item if !keep(item) => {}
-                item => walk.placed.push(self.place_item(item, &now)),
+                let item = &seg[local];
+                self.walk_step(
+                    item,
+                    global,
+                    (seg_idx, local),
+                    (&mut open, &mut now, &mut walk),
+                    offset_of,
+                    keep,
+                );
+                local += 1;
+                global += 1;
             }
         }
         walk
+    }
+
+    fn walk_step<'a>(
+        &'a self,
+        item: &'a PaintItem,
+        global_index: usize,
+        item_loc: (usize, usize),
+        state: (&mut Vec<Under>, &mut Under, &mut Walk<'a>),
+        offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
+        keep: &dyn Fn(&PaintItem) -> bool,
+    ) {
+        let (open, now, walk) = state;
+        match item {
+            PaintItem::PushClip { .. }
+            | PaintItem::PushScroll { .. }
+            | PaintItem::PushOpacity(_)
+            | PaintItem::PushMask(_)
+            | PaintItem::PushTransform(_)
+            | PaintItem::PushFilter(_)
+            | PaintItem::PushBlendMode(_)
+            | PaintItem::PushTextClip { .. } => {
+                open.push(*now);
+                self.push_effect(item, global_index, item_loc, now, walk, offset_of);
+            }
+            PaintItem::PopClip
+            | PaintItem::PopScroll
+            | PaintItem::PopOpacity
+            | PaintItem::PopMask
+            | PaintItem::PopTransform
+            | PaintItem::PopFilter
+            | PaintItem::PopBlendMode
+            | PaintItem::PopTextClip => {
+                *now = open.pop().unwrap_or(Under::OUTSIDE);
+            }
+            item if !keep(item) => {}
+            item => walk.placed.push(self.place_item(item, now)),
+        }
     }
 
     fn push_effect<'a>(
         &'a self,
         item: &'a PaintItem,
         item_index: usize,
+        item_loc: (usize, usize),
         now: &mut Under,
         walk: &mut Walk<'a>,
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
@@ -363,30 +422,33 @@ impl DisplayList {
             }
             PaintItem::PushFilter(filter) => {
                 let fshift = self.scroll_shift(&filter.scrolls, offset_of);
-                now.filter = Some((item_index, fshift));
+                now.filter = Some((item_loc, fshift));
             }
             PaintItem::PushBlendMode(mode) => now.blend_mode = *mode,
-            PaintItem::PushTextClip { .. } => now.text_clip = Some((item_index, now.shift)),
+            PaintItem::PushTextClip { .. } => now.text_clip = Some((item_loc, now.shift)),
             _ => {}
         }
     }
 
     fn place_item<'a>(&'a self, item: &'a PaintItem, now: &Under) -> Placed<'a> {
-        let filter = now.filter.and_then(|(idx, fshift)| match &self.items[idx] {
-            PaintItem::PushFilter(filter) => Some((
-                Rect::new(
-                    filter.bounds.x - fshift[0],
-                    filter.bounds.y - fshift[1],
-                    filter.bounds.width,
-                    filter.bounds.height,
-                ),
-                filter.filters.as_slice(),
-            )),
-            _ => None,
-        });
+        let segs = self.items.segments();
+        let filter = now
+            .filter
+            .and_then(|((si, li), fshift)| match &segs[si][li] {
+                PaintItem::PushFilter(filter) => Some((
+                    Rect::new(
+                        filter.bounds.x - fshift[0],
+                        filter.bounds.y - fshift[1],
+                        filter.bounds.width,
+                        filter.bounds.height,
+                    ),
+                    filter.filters.as_slice(),
+                )),
+                _ => None,
+            });
         let text_clip = now
             .text_clip
-            .and_then(|(idx, tshift)| match &self.items[idx] {
+            .and_then(|((si, li), tshift)| match &segs[si][li] {
                 PaintItem::PushTextClip { bounds, fills } => Some((
                     Rect::new(
                         bounds.x - tshift[0],
@@ -420,7 +482,7 @@ impl DisplayList {
     }
 
     /// Combined scroll shift for a list of enclosing scroll-frame nodes.
-    fn scroll_shift(
+    pub(crate) fn scroll_shift(
         &self,
         scrolls: &[NodeId],
         offset_of: &dyn Fn(NodeId) -> Option<[f32; 2]>,
@@ -634,8 +696,8 @@ struct Under {
     mask: Option<usize>,
     transform: Option<[f32; 6]>,
     blend_mode: BlendMode,
-    filter: Option<(usize, [f32; 2])>,
-    text_clip: Option<(usize, [f32; 2])>,
+    filter: Option<((usize, usize), [f32; 2])>,
+    text_clip: Option<((usize, usize), [f32; 2])>,
 }
 
 impl Under {
@@ -802,7 +864,7 @@ pub struct ResolvedScroller {
 }
 
 /// The part two rectangles share; zero-sized when they share none.
-fn meet(a: Rect, b: Rect) -> Rect {
+pub(crate) fn meet(a: Rect, b: Rect) -> Rect {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
     let right = (a.x + a.width).min(b.x + b.width);
@@ -1383,9 +1445,11 @@ mod frames {
 
     fn with_bounds(list: &DisplayList) -> DisplayList {
         let mut list = list.clone();
-        if let PaintItem::Image { bounds, .. } = &mut Arc::make_mut(&mut list.items)[0] {
-            bounds.x = 5.;
-        }
+        list.items.mutate_at(0, |item| {
+            if let PaintItem::Image { bounds, .. } = item {
+                bounds.x = 5.;
+            }
+        });
         list
     }
 

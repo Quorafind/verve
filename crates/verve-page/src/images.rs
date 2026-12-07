@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use verve_dom::canvas::{CanvasFrame, ImageBytes, decode, is_svg, unpremultiply};
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    DisplayList, Fill, ImageFrames, ImageKey, ImageTable, PaintItem, canvas_key, key_for_url,
+    DisplayList, Fill, ImageFrames, ImageKey, ImageTable, PaintItem, PaintItems, canvas_key,
+    key_for_url,
 };
 
 use crate::MemoryFields;
@@ -86,9 +87,9 @@ pub struct PageImages {
     /// When the list last changed: the pictures it draws far from the window are let go of once it
     /// has been still for [`RELEASE_AFTER`].
     list_changed: Instant,
-    /// Whether the items the last list was made of draw a picture: the same items (a scroll
-    /// changes a list and not its items) are looked at once.
-    pictured: Option<(Arc<Vec<PaintItem>>, bool)>,
+    /// Cached full-list image keys for the last `PaintItems` allocation: a scroll changes a
+    /// `DisplayList` without changing its items, so full-page image scanning happens once per paint.
+    listed_cache: Option<(PaintItems, HashSet<ImageKey>)>,
     /// When (by `clock`) each decoded key stopped being named.
     idle: HashMap<ImageKey, u64>,
     clock: u64,
@@ -120,7 +121,7 @@ impl PageImages {
             hidden: None,
             listed: HashSet::new(),
             list_changed: Instant::now(),
-            pictured: None,
+            listed_cache: None,
             idle: HashMap::new(),
             clock: 0,
             published: Arc::new(ImageTable::default()),
@@ -150,11 +151,18 @@ impl PageImages {
         (list, viewport): (Option<&DisplayList>, (f32, f32)),
     ) {
         if let Some(list) = list {
-            // Which pictures are near the window depends on the scroll, but a list with none is
-            // not walked for each scroll of a page of thousands of rows.
-            if self.draws_pictures(list) {
+            // Full-list image keys depend only on `list.items`, not on scroll offsets, so scroll
+            // frames reuse `listed_cache` in O(1) and only scan chunks near the viewport.
+            self.refresh_listed_cache(list);
+            let has_pictures = self
+                .listed_cache
+                .as_ref()
+                .is_some_and(|(_, keys)| !keys.is_empty());
+            if has_pictures {
                 self.named = names_in(list, viewport);
-                self.listed = names_in(list, (0., 0.));
+                if let Some((_, keys)) = &self.listed_cache {
+                    self.listed.clone_from(keys);
+                }
             } else {
                 self.named.clear();
                 self.listed.clear();
@@ -229,27 +237,39 @@ impl PageImages {
         self.changed |= self.decoded.len() + self.vectors.len() != before;
     }
 
-    /// Whether the items of `list` draw a picture, looked at once for the same items.
-    fn draws_pictures(&mut self, list: &DisplayList) -> bool {
-        if let Some((items, any)) = &self.pictured
-            && Arc::ptr_eq(items, &list.items)
+    fn refresh_listed_cache(&mut self, list: &DisplayList) {
+        if let Some((items, _)) = &self.listed_cache
+            && items.ptr_eq(&list.items)
         {
-            return *any;
+            return;
         }
-        let any = list.items.iter().any(|item| match item {
-            PaintItem::Image { .. } => true,
-            PaintItem::Box(item) => item
-                .background
-                .iter()
-                .any(|fill| picture_of(fill).is_some()),
-            PaintItem::PushMask(mask) => mask
-                .layers
-                .iter()
-                .any(|layer| layer.fills.iter().any(|fill| picture_of(fill).is_some())),
-            _ => false,
-        });
-        self.pictured = Some((Arc::clone(&list.items), any));
-        any
+        let mut keys = HashSet::new();
+        for item in list.items.iter() {
+            match item {
+                PaintItem::Image { image, .. } => {
+                    keys.insert(*image);
+                }
+                PaintItem::Box(item) => {
+                    keys.extend(item.background.iter().filter_map(picture_of));
+                }
+                PaintItem::PushMask(mask) => {
+                    for layer in &mask.layers {
+                        keys.extend(layer.fills.iter().filter_map(picture_of));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.listed_cache = Some((list.items.clone(), keys));
+    }
+
+    /// Whether the items of `list` draw a picture, looked at once for the same items.
+    #[cfg(test)]
+    fn draws_pictures(&mut self, list: &DisplayList) -> bool {
+        self.refresh_listed_cache(list);
+        self.listed_cache
+            .as_ref()
+            .is_some_and(|(_, keys)| !keys.is_empty())
     }
 
     /// Gives the table the pixels of the canvases the list names, at the generation it names, and
@@ -370,7 +390,7 @@ impl PageImages {
         self.clocks.clear();
         self.patched = None;
         self.listed.clear();
-        self.pictured = None;
+        self.listed_cache = None;
         self.idle.clear();
         self.published = Arc::new(ImageTable::default());
         self.changed = true;
@@ -584,7 +604,8 @@ fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
     let mut named = HashSet::new();
     let near = (viewport.0 > 0. && viewport.1 > 0.)
         .then(|| Rect::new(-viewport.0, -viewport.1, viewport.0 * 3., viewport.1 * 3.));
-    for placed in list.placed(&|_| None) {
+    let (placed_items, masks) = list.placed_masked(&|_| None, near);
+    for placed in placed_items {
         let (bounds, keys): (Rect, Vec<ImageKey>) = match placed.item {
             PaintItem::Image { image, bounds, .. } => (*bounds, vec![*image]),
             PaintItem::Box(item) => (
@@ -593,6 +614,9 @@ fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
             ),
             _ => continue,
         };
+        if keys.is_empty() {
+            continue;
+        }
         let mut at = Rect::new(
             bounds.x - placed.shift[0],
             bounds.y - placed.shift[1],
@@ -606,7 +630,7 @@ fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
             named.extend(keys);
         }
     }
-    for mask in list.placed_masked(&|_| None, None).1 {
+    for mask in masks {
         let (item, shift) = (mask.item, mask.shift);
         let at = Rect::new(
             item.bounds.x - shift[0],
@@ -841,9 +865,11 @@ mod tests {
     #[test]
     fn only_the_pictures_within_a_viewport_of_the_window_are_named() {
         let mut list = list_naming(&["http://h/near.png", "http://h/far.png"]);
-        if let PaintItem::Image { bounds, .. } = &mut std::sync::Arc::make_mut(&mut list.items)[1] {
-            *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
-        }
+        list.items.mutate_at(1, |item| {
+            if let PaintItem::Image { bounds, .. } = item {
+                *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
+            }
+        });
         let named = names_in(&list, (100., 100.));
         assert!(named.contains(&key_for_url("http://h/near.png")));
         assert!(!named.contains(&key_for_url("http://h/far.png")));
@@ -921,9 +947,11 @@ mod tests {
         let mut list = list_naming(&["http://h/far.png"]);
         settle(&mut images, &page, &list);
         assert_eq!(images.table().0.len(), 1);
-        if let PaintItem::Image { bounds, .. } = &mut std::sync::Arc::make_mut(&mut list.items)[0] {
-            *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
-        }
+        list.items.mutate_at(0, |item| {
+            if let PaintItem::Image { bounds, .. } = item {
+                *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
+            }
+        });
         images.sync(&page, &HashMap::new(), (Some(&list), (100., 100.)));
         assert_eq!(images.table().0.len(), 1);
         assert!(images.next_release().is_some());

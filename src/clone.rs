@@ -106,6 +106,9 @@ impl Cloned {
     }
 }
 
-fn field(name: &str, value: &str) -> (Vec<u16>, Tree) {
-    (tree::utf16(name), Tree::String(tree::utf16(value)))
+fn field(name: &str, value: &str) -> (tree::CloneText, Tree) {
+    (
+        tree::CloneText::from_str(name),
+        Tree::String(tree::CloneText::from_str(value)),
+    )
 }
