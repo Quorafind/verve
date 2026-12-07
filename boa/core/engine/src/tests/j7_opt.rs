@@ -4968,3 +4968,181 @@ fn t2_o22_thin_wb_cross_tlab_young_branchless_push_and_direct_concat() {
         .expect("stress o22 eval");
     assert_eq!(got_stress, expected);
 }
+
+#[test]
+fn t2_o23_lcg_toint32_holey_sort_has_rc_store_regexp_unroll_and_scaled_bce() {
+    let script = r#"
+        // 1. LCG `|f| < 2^63` bit-op range + exact ECMA-262 ToInt32 boundary (`2^63 + 2048`, NaN, Inf).
+        function lcgFill(n) {
+            const a = new Array(n);
+            let x = 12345;
+            for (let i = 0; i < a.length; i++) {
+                x = (x * 1103515245 + 12345) & 0x7fffffff;
+                a[i] = x;
+            }
+            return a;
+        }
+        function bitBoundary(v) {
+            return v & 0x7fffffff;
+        }
+        let lcgSum = 0;
+        for (let r = 0; r < 6; r++) {
+            const arr = lcgFill(256);
+            arr.sort((p, q) => p - q);
+            lcgSum = (lcgSum + arr[0] + arr[127] + arr[255]) | 0;
+        }
+        let bbAcc = 0;
+        for (let i = 0; i < 30; i++) {
+            bbAcc = (bbAcc + bitBoundary(12345.9 * 1103515245)) | 0;
+        }
+        // `2^63 + 2048` has low 32 bits == 2048 (must deopt cleanly and NOT saturate).
+        const bigBoundary = bitBoundary(9223372036854775808.0 + 2048.0);
+        const negBigBoundary = bitBoundary(-(9223372036854775808.0 + 2048.0));
+        const nanBoundary = bitBoundary(NaN);
+        const infBoundary = bitBoundary(Infinity);
+
+        // 2. Holey arrays with real holes + `undefined` must sort per ECMA-262 spec.
+        const holey = new Array(6);
+        holey[0] = 30;
+        holey[2] = undefined;
+        holey[4] = 10;
+        holey[5] = 20;
+        holey.sort((p, q) => p - q);
+        const holeyCheck =
+            holey[0] === 10 &&
+            holey[1] === 20 &&
+            holey[2] === 30 &&
+            holey[3] === undefined &&
+            !(4 in holey) &&
+            !(5 in holey);
+
+        // 3. Hoisted `fast_reg` map/filter/reduce over pre-sized `new Array(N)` + HAS_RC store/push.
+        function mapFilterReduce(n) {
+            const vals = new Array(n);
+            for (let i = 0; i < vals.length; i++) vals[i] = i;
+            const scale = 3;
+            return vals
+                .map((v) => v * scale + 1)
+                .filter((v) => (v & 3) === 0)
+                .reduce((acc, v) => acc + v, 0);
+        }
+        let mfrSum = 0;
+        for (let r = 0; r < 4; r++) mfrSum += mapFilterReduce(1200);
+
+        function rcOverwriteAndPush() {
+            const arr = [];
+            for (let i = 0; i < 64; i++) arr.push("str_" + i + "_long_external_payload");
+            for (let i = 0; i < 32; i++) arr[i] = i * 2;
+            arr.push("tail");
+            return arr[0] + arr[31] + arr[64].length;
+        }
+        let rcSum = 0;
+        for (let r = 0; r < 25; r++) rcSum += rcOverwriteAndPush();
+
+        // 4. `StoreRegexp` inside T2-compiled function with dead-value `matchAll` loop.
+        function countRegexMatches(s) {
+            let c = 0;
+            for (const m of s.matchAll(/(\w+)@(\w+)\.com/g)) c++;
+            c += s.replace(/\d{4}-\d\d-\d+/g, "D").length;
+            return c;
+        }
+        let reText = "";
+        for (let i = 0; i < 40; i++) reText += "u" + i + "@ex.com 2026-12-07\n";
+        let reSum = 0;
+        for (let r = 0; r < 25; r++) reSum += countRegexMatches(reText);
+
+        // 5. Scaled affine BCE (`setBnd`), float clamp (`advect`), and 4x unrolled stencil (`linSolve`)
+        // across tail lengths `0..=17` plus negative-stride & NaN deopt safety.
+        function setBndLike(x, n, row) {
+            for (let i = 1; i <= n; i++) {
+                x[i * row] = x[1 + i * row];
+                x[n + 1 + i * row] = x[n + i * row];
+            }
+            return x[row] + x[n + 1 + n * row];
+        }
+        function stencilRun(n) {
+            const x = new Float64Array(n + 2);
+            const x0 = new Float64Array(n + 2);
+            for (let i = 0; i < n + 2; i++) {
+                x[i] = i * 0.25;
+                x0[i] = i * 0.5;
+            }
+            let acc = 0.0;
+            for (let i = 1; i <= n; i++) {
+                x[i] = (x0[i] + 0.5 * (x[i - 1] + x[i + 1])) * 0.5;
+                acc += x[i];
+            }
+            return acc;
+        }
+        function clampLookup(arr, x, limit) {
+            if (x < 0.5) x = 0.5;
+            else if (x > limit) x = limit;
+            const i0 = x | 0;
+            return arr[i0] + arr[i0 + 1];
+        }
+        let numSum = 0;
+        const grid = new Float64Array(64);
+        for (let i = 0; i < 64; i++) grid[i] = i + 1;
+        for (let r = 0; r < 25; r++) {
+            numSum += setBndLike(grid, 6, 8);
+            numSum += clampLookup(grid, r * 0.7 - 2.0, 50.5);
+        }
+        // NaN clamp & negative stride edge cases must still match interpreter exactly.
+        const nanClamp = clampLookup(grid, NaN, 50.5);
+        const negStrideArr = new Float64Array(16);
+        negStrideArr[0] = 7;
+        const negStrideOut = setBndLike(negStrideArr, 0, -4);
+        let tailSum = 0;
+        for (let len = 0; len <= 17; len++) {
+            for (let r = 0; r < 4; r++) tailSum += stencilRun(len);
+        }
+
+        [
+            lcgSum,
+            bbAcc,
+            bigBoundary,
+            negBigBoundary,
+            nanBoundary,
+            infBoundary,
+            holeyCheck ? 1 : 0,
+            mfrSum,
+            rcSum,
+            reSum,
+            Math.round(numSum * 100),
+            Math.round(nanClamp * 100),
+            Math.round(negStrideOut * 100),
+            Math.round(tailSum * 1000),
+        ].join(",");
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o23 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o23 eval");
+    assert_eq!(got_def, expected);
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o23 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o23 eval");
+    assert_eq!(got_stress, expected);
+}

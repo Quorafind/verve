@@ -1438,19 +1438,46 @@ impl GraphCtx {
 
                     self.b.switch_to_block(chk_store);
                     let store_ok = self.b.emit_val(Op::TestDenseStore(obj, elems, val), None);
-                    let chk_old = self.b.create_block();
+                    let chk_rc = self.b.create_block();
                     self.b.terminate(Terminator::Branch {
                         cond: store_ok,
-                        then_target: chk_old,
+                        then_target: chk_rc,
                         then_args: Vec::new(),
                         else_target: slow_bb,
+                        else_args: Vec::new(),
+                    });
+
+                    // Skip `LoadElement + TestNotRc` completely when `ElementsFlags::HAS_RC` is
+                    // clear (all numeric/object arrays), avoiding an 8B RAM read per store.
+                    self.b.switch_to_block(chk_rc);
+                    let eflags = self.b.emit_val(
+                        Op::LoadField(
+                            elems,
+                            FieldKind::Fixed,
+                            u32_off(ELEMENTS_FLAGS_OFFSET),
+                            Repr::Int32,
+                        ),
+                        None,
+                    );
+                    let rc_bit = self.c_i32(2);
+                    let has_rc = self
+                        .b
+                        .emit_val(Op::BitOpI32(BitOp::And, eflags, rc_bit), None);
+                    let zero = self.c_i32(0);
+                    let no_rc = self.b.emit_val(Op::CmpI32(IntCmp::Eq, has_rc, zero), None);
+                    let chk_old = self.b.create_block();
+                    let fast_bb = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond: no_rc,
+                        then_target: fast_bb,
+                        then_args: Vec::new(),
+                        else_target: chk_old,
                         else_args: Vec::new(),
                     });
 
                     self.b.switch_to_block(chk_old);
                     let old = self.b.emit_val(Op::LoadElement(elems, idx), None);
                     let old_not_rc = self.b.emit_val(Op::TestNotRc(old), None);
-                    let fast_bb = self.b.create_block();
                     self.b.terminate(Terminator::Branch {
                         cond: old_not_rc,
                         then_target: fast_bb,

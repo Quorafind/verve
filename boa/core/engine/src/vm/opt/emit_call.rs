@@ -272,17 +272,12 @@ impl GraphCtx {
         Ok(false)
     }
 
-    pub(super) fn emit_store_literal(
-        &mut self,
-        dst: RegisterOperand,
-        index: IndexOperand,
-    ) -> Result<(), BuildFailure> {
+    fn emit_string_const_val(&mut self, index: IndexOperand) -> Result<ValueId, BuildFailure> {
         let idx = usize::from(index);
         if let Some(perm_raw) = self.snap.string_literal_raws.get(idx).copied().flatten() {
             let v = self.c_val(ConstVal::Raw(perm_raw));
             self.perm_str_vals.insert(v);
-            self.set_reg(dst, v, TypeSet::STRING);
-            return Ok(());
+            return Ok(v);
         }
         let Some(s) = self
             .snap
@@ -297,8 +292,38 @@ impl GraphCtx {
         let raw = tv.raw();
         drop(tv);
         self.string_consts.push(s);
-        let v = self.c_val(ConstVal::Raw(raw));
+        Ok(self.c_val(ConstVal::Raw(raw)))
+    }
+
+    pub(super) fn emit_store_literal(
+        &mut self,
+        dst: RegisterOperand,
+        index: IndexOperand,
+    ) -> Result<(), BuildFailure> {
+        let v = self.emit_string_const_val(index)?;
         self.set_reg(dst, v, TypeSet::STRING);
+        Ok(())
+    }
+
+    pub(super) fn emit_store_regexp(
+        &mut self,
+        dst: RegisterOperand,
+        pattern_index: IndexOperand,
+        flags_index: IndexOperand,
+        next_pc: u32,
+    ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
+        let pat = self.emit_string_const_val(pattern_index)?;
+        let flg = self.emit_string_const_val(flags_index)?;
+        let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(2)));
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let re = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![pat, flg, mode]),
+            Some(after_fs),
+        );
+        self.set_reg(dst, re, TypeSet::OBJECT);
         Ok(())
     }
 

@@ -1084,11 +1084,36 @@ pub(super) extern "C" fn rt_t2_array_push_slow(
             argc: 0,
         },
     );
+    let mode = RawValue::from_bits(mode_bits).as_i32().unwrap_or(0);
+    if mode == 2 {
+        // `StoreRegexp` literal construction: extract immutable `JsString` handles before any GC.
+        let pat_js = TracedValue::clone_from_raw(RawValue::from_bits(arr_bits)).into_js_value();
+        let flg_js = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
+        if context.heap.should_collect() {
+            let _ = context.collect_heap_auto();
+        }
+        let (Some(pat), Some(flg)) = (pat_js.as_string(), flg_js.as_string()) else {
+            return UNDEFINED_BITS;
+        };
+        return match crate::object::JsRegExp::new(pat.clone(), flg.clone(), context) {
+            Ok(re) => {
+                let obj: crate::JsObject = re.into();
+                obj.cell_ptr()
+                    .to_raw_value()
+                    .map_or(UNDEFINED_BITS, RawValue::to_bits)
+            }
+            Err(err) => {
+                context.vm.pending_exception = Some(err);
+                exec.jcx.pending_exception = 1;
+                UNDEFINED_BITS
+            }
+        };
+    }
     if context.heap.should_collect() {
         let _ = context.collect_heap_auto();
     }
 
-    let is_literal_push = RawValue::from_bits(mode_bits).as_i32() == Some(1);
+    let is_literal_push = mode == 1;
     let val = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
     if is_literal_push {
         if let Some(arr_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(arr_bits)) {

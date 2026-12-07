@@ -27,6 +27,9 @@ enum AffineOffset {
     Zero,
     Add(ValueId),
     Sub(ValueId),
+    Mul(ValueId),
+    MulAdd(ValueId, ValueId),
+    MulSub(ValueId, ValueId),
 }
 
 #[derive(Clone, Copy)]
@@ -43,6 +46,7 @@ struct PredicatedCheck {
     offset: AffineOffset,
     len: ValueId,
     arith_iid: Option<InstId>,
+    mul_iid: Option<InstId>,
 }
 
 enum PreFsSource {
@@ -192,7 +196,7 @@ fn analyze_loop(
             if val_in_loop(len_val) {
                 continue;
             }
-            if let Some((iv_idx, offset, arith_iid)) =
+            if let Some((iv_idx, offset, arith_iid, mul_iid)) =
                 match_affine_iv(func, &iv_by_param, &val_in_loop, idx_val)
             {
                 checks.push(PredicatedCheck {
@@ -201,6 +205,7 @@ fn analyze_loop(
                     offset,
                     len: len_val,
                     arith_iid,
+                    mul_iid,
                 });
             }
         }
@@ -319,37 +324,104 @@ fn collect_linear_ivs(
     Some((ivs, iv_by_param))
 }
 
+fn match_scaled_iv(
+    func: &Func,
+    iv_by_param: &HashMap<ValueId, usize>,
+    val_in_loop: &impl Fn(ValueId) -> bool,
+    val: ValueId,
+) -> Option<(usize, ValueId, InstId)> {
+    let Def::Inst(iid) = func.values[val].def else {
+        return None;
+    };
+    let Op::MulI32(a, b, ovf) = func.insts[iid].op else {
+        return None;
+    };
+    if ovf == OnOverflow::Wrap {
+        return None;
+    }
+    if let Some(&iv_idx) = iv_by_param.get(&a)
+        && !val_in_loop(b)
+    {
+        return Some((iv_idx, b, iid));
+    }
+    if let Some(&iv_idx) = iv_by_param.get(&b)
+        && !val_in_loop(a)
+    {
+        return Some((iv_idx, a, iid));
+    }
+    None
+}
+
 fn match_affine_iv(
     func: &Func,
     iv_by_param: &HashMap<ValueId, usize>,
     val_in_loop: &impl Fn(ValueId) -> bool,
     val: ValueId,
-) -> Option<(usize, AffineOffset, Option<InstId>)> {
+) -> Option<(usize, AffineOffset, Option<InstId>, Option<InstId>)> {
     if let Some(&iv_idx) = iv_by_param.get(&val) {
-        return Some((iv_idx, AffineOffset::Zero, None));
+        return Some((iv_idx, AffineOffset::Zero, None, None));
+    }
+    if let Some((iv_idx, stride, mul_iid)) = match_scaled_iv(func, iv_by_param, val_in_loop, val) {
+        return Some((iv_idx, AffineOffset::Mul(stride), None, Some(mul_iid)));
     }
     let Def::Inst(iid) = func.values[val].def else {
         return None;
     };
     match func.insts[iid].op {
-        Op::AddI32(a, b, _) => {
+        Op::AddI32(a, b, ovf) => {
             if let Some(&iv_idx) = iv_by_param.get(&a)
                 && !val_in_loop(b)
             {
-                return Some((iv_idx, AffineOffset::Add(b), Some(iid)));
+                return Some((iv_idx, AffineOffset::Add(b), Some(iid), None));
             }
             if let Some(&iv_idx) = iv_by_param.get(&b)
                 && !val_in_loop(a)
             {
-                return Some((iv_idx, AffineOffset::Add(a), Some(iid)));
+                return Some((iv_idx, AffineOffset::Add(a), Some(iid), None));
+            }
+            if ovf != OnOverflow::Wrap {
+                if let Some((iv_idx, stride, mul_iid)) =
+                    match_scaled_iv(func, iv_by_param, val_in_loop, a)
+                    && !val_in_loop(b)
+                {
+                    return Some((
+                        iv_idx,
+                        AffineOffset::MulAdd(stride, b),
+                        Some(iid),
+                        Some(mul_iid),
+                    ));
+                }
+                if let Some((iv_idx, stride, mul_iid)) =
+                    match_scaled_iv(func, iv_by_param, val_in_loop, b)
+                    && !val_in_loop(a)
+                {
+                    return Some((
+                        iv_idx,
+                        AffineOffset::MulAdd(stride, a),
+                        Some(iid),
+                        Some(mul_iid),
+                    ));
+                }
             }
             None
         }
-        Op::SubI32(a, b, _) => {
+        Op::SubI32(a, b, ovf) => {
             if let Some(&iv_idx) = iv_by_param.get(&a)
                 && !val_in_loop(b)
             {
-                return Some((iv_idx, AffineOffset::Sub(b), Some(iid)));
+                return Some((iv_idx, AffineOffset::Sub(b), Some(iid), None));
+            }
+            if ovf != OnOverflow::Wrap
+                && let Some((iv_idx, stride, mul_iid)) =
+                    match_scaled_iv(func, iv_by_param, val_in_loop, a)
+                && !val_in_loop(b)
+            {
+                return Some((
+                    iv_idx,
+                    AffineOffset::MulSub(stride, b),
+                    Some(iid),
+                    Some(mul_iid),
+                ));
             }
             None
         }
@@ -618,6 +690,11 @@ fn apply_loop_rewrites(
                 func.insts[iid].fs = None;
                 stats.simplified += 1;
             }
+            Op::MulI32(a, b, OnOverflow::Deopt) => {
+                func.insts[iid].op = Op::MulI32(a, b, OnOverflow::NoOverflow);
+                func.insts[iid].fs = None;
+                stats.simplified += 1;
+            }
             _ => {}
         }
     }
@@ -630,6 +707,83 @@ fn apply_loop_rewrites(
     stats
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_affine_endpoints(
+    func: &mut Func,
+    guard_bb: BlockId,
+    pre_fs: FsId,
+    offset: AffineOffset,
+    v0: ValueId,
+    v_last: ValueId,
+    checked_strides: &mut HashSet<ValueId>,
+    max_pos_const: &mut Option<ValueId>,
+) -> (ValueId, ValueId) {
+    fn emit_pair(
+        func: &mut Func,
+        guard_bb: BlockId,
+        pre_fs: FsId,
+        mk: fn(ValueId, ValueId, OnOverflow) -> Op,
+        a0: ValueId,
+        a1: ValueId,
+        b: ValueId,
+    ) -> (ValueId, ValueId) {
+        let i32_res = Some((Repr::Int32, TypeSet::INT32));
+        let e0 = push_inst(
+            func,
+            guard_bb,
+            mk(a0, b, OnOverflow::Deopt),
+            Some(pre_fs),
+            i32_res,
+        );
+        let e1 = push_inst(
+            func,
+            guard_bb,
+            mk(a1, b, OnOverflow::Deopt),
+            Some(pre_fs),
+            i32_res,
+        );
+        (e0, e1)
+    }
+
+    let (scale, add_sub) = match offset {
+        AffineOffset::Zero => return (v0, v_last),
+        AffineOffset::Add(d) => {
+            return emit_pair(func, guard_bb, pre_fs, Op::AddI32, v0, v_last, d);
+        }
+        AffineOffset::Sub(d) => {
+            return emit_pair(func, guard_bb, pre_fs, Op::SubI32, v0, v_last, d);
+        }
+        AffineOffset::Mul(s) => (s, None),
+        AffineOffset::MulAdd(s, d) => (s, Some((true, d))),
+        AffineOffset::MulSub(s, d) => (s, Some((false, d))),
+    };
+    if checked_strides.insert(scale) {
+        let i32_res = Some((Repr::Int32, TypeSet::INT32));
+        let max_pos = *max_pos_const.get_or_insert_with(|| {
+            push_inst(
+                func,
+                guard_bb,
+                Op::Const(ConstVal::Int32(i32::MAX)),
+                None,
+                i32_res,
+            )
+        });
+        let _ = push_inst(
+            func,
+            guard_bb,
+            Op::GuardBounds(scale, max_pos),
+            Some(pre_fs),
+            None,
+        );
+    }
+    let (m0, m1) = emit_pair(func, guard_bb, pre_fs, Op::MulI32, v0, v_last, scale);
+    match add_sub {
+        None => (m0, m1),
+        Some((true, d)) => emit_pair(func, guard_bb, pre_fs, Op::AddI32, m0, m1, d),
+        Some((false, d)) => emit_pair(func, guard_bb, pre_fs, Op::SubI32, m0, m1, d),
+    }
+}
+
 fn emit_endpoint_checks(
     func: &mut Func,
     guard_bb: BlockId,
@@ -639,6 +793,8 @@ fn emit_endpoint_checks(
     iv_last: &HashMap<usize, ValueId>,
 ) -> (HashSet<InstId>, HashSet<InstId>) {
     let mut seen_checks: HashSet<(usize, AffineOffset, ValueId)> = HashSet::new();
+    let mut checked_strides: HashSet<ValueId> = HashSet::new();
+    let mut max_pos_const: Option<ValueId> = None;
     let mut remove_guards: HashSet<InstId> = HashSet::new();
     let mut wrap_arith: HashSet<InstId> = HashSet::new();
     for c in checks {
@@ -646,89 +802,38 @@ fn emit_endpoint_checks(
         if let Some(aiid) = c.arith_iid {
             wrap_arith.insert(aiid);
         }
+        if let Some(miid) = c.mul_iid {
+            wrap_arith.insert(miid);
+        }
         if !seen_checks.insert((c.iv_idx, c.offset, c.len)) {
             continue;
         }
         let v0 = ivs[c.iv_idx].init;
         let v_last = iv_last[&c.iv_idx];
-        match c.offset {
-            AffineOffset::Zero => {
-                let _ = push_inst(
-                    func,
-                    guard_bb,
-                    Op::GuardBounds(v0, c.len),
-                    Some(pre_fs),
-                    None,
-                );
-                let _ = push_inst(
-                    func,
-                    guard_bb,
-                    Op::GuardBounds(v_last, c.len),
-                    Some(pre_fs),
-                    None,
-                );
-            }
-            AffineOffset::Add(d) => {
-                let lo = push_inst(
-                    func,
-                    guard_bb,
-                    Op::AddI32(v0, d, OnOverflow::Deopt),
-                    Some(pre_fs),
-                    Some((Repr::Int32, TypeSet::INT32)),
-                );
-                let _ = push_inst(
-                    func,
-                    guard_bb,
-                    Op::GuardBounds(lo, c.len),
-                    Some(pre_fs),
-                    None,
-                );
-                let hi = push_inst(
-                    func,
-                    guard_bb,
-                    Op::AddI32(v_last, d, OnOverflow::Deopt),
-                    Some(pre_fs),
-                    Some((Repr::Int32, TypeSet::INT32)),
-                );
-                let _ = push_inst(
-                    func,
-                    guard_bb,
-                    Op::GuardBounds(hi, c.len),
-                    Some(pre_fs),
-                    None,
-                );
-            }
-            AffineOffset::Sub(d) => {
-                let lo = push_inst(
-                    func,
-                    guard_bb,
-                    Op::SubI32(v0, d, OnOverflow::Deopt),
-                    Some(pre_fs),
-                    Some((Repr::Int32, TypeSet::INT32)),
-                );
-                let _ = push_inst(
-                    func,
-                    guard_bb,
-                    Op::GuardBounds(lo, c.len),
-                    Some(pre_fs),
-                    None,
-                );
-                let hi = push_inst(
-                    func,
-                    guard_bb,
-                    Op::SubI32(v_last, d, OnOverflow::Deopt),
-                    Some(pre_fs),
-                    Some((Repr::Int32, TypeSet::INT32)),
-                );
-                let _ = push_inst(
-                    func,
-                    guard_bb,
-                    Op::GuardBounds(hi, c.len),
-                    Some(pre_fs),
-                    None,
-                );
-            }
-        }
+        let (lo, hi) = emit_affine_endpoints(
+            func,
+            guard_bb,
+            pre_fs,
+            c.offset,
+            v0,
+            v_last,
+            &mut checked_strides,
+            &mut max_pos_const,
+        );
+        let _ = push_inst(
+            func,
+            guard_bb,
+            Op::GuardBounds(lo, c.len),
+            Some(pre_fs),
+            None,
+        );
+        let _ = push_inst(
+            func,
+            guard_bb,
+            Op::GuardBounds(hi, c.len),
+            Some(pre_fs),
+            None,
+        );
     }
     (remove_guards, wrap_arith)
 }

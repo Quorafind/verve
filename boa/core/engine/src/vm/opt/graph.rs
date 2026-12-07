@@ -475,6 +475,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::StoreFloat { .. }
                 | Instruction::StoreDouble { .. }
                 | Instruction::StoreLiteral { .. }
+                | Instruction::StoreRegexp { .. }
                 | Instruction::GetArgument { .. }
                 | Instruction::This { .. }
                 | Instruction::GetFunctionObject { .. }
@@ -1061,6 +1062,7 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::StoreFloat { dst, .. }
         | Instruction::StoreDouble { dst, .. }
         | Instruction::StoreLiteral { dst, .. }
+        | Instruction::StoreRegexp { dst, .. }
         | Instruction::GetArgument { dst, .. }
         | Instruction::This { dst }
         | Instruction::GetFunctionObject {
@@ -1810,6 +1812,11 @@ impl GraphCtx {
             Instruction::StoreFloat { dst, value } => self.emit_const_f64(dst, f64::from(value)),
             Instruction::StoreDouble { dst, value } => self.emit_const_f64(dst, value),
             Instruction::StoreLiteral { dst, index } => self.emit_store_literal(dst, index)?,
+            Instruction::StoreRegexp {
+                dst,
+                pattern_index,
+                flags_index,
+            } => self.emit_store_regexp(dst, pattern_index, flags_index, next_pc)?,
             Instruction::ConcatToString { dst, ref values } => {
                 if values.len() > 64 {
                     return Err(BuildFailure::Unsupported);
@@ -2258,9 +2265,10 @@ impl GraphCtx {
             let abs_f = self
                 .b
                 .emit_val(Op::Intrinsic(IntrinsicOp::MathAbsF64(f)), None);
-            // `2^52`: strictly inside exact `i64` truncation (`TruncateToInt32`) range; NaN / Inf /
-            // huge floats compare false and deoptimize to T1/T0 for full ECMA-262 `ToInt32`.
-            let limit = self.c_f64(4_503_599_627_370_496.0);
+            // `2^63`: every finite `f64` with `|f| < 2^63` has `|trunc(f)| <= 2^63 - 1024 <= i64::MAX`,
+            // so `TruncateToInt32(f)` (`fcvt_to_sint(I64) as i32`) is 100% bit-exact with ECMA-262
+            // `ToInt32(f)`. NaN / Inf / `|f| >= 2^63` compare false and deoptimize to T1/T0.
+            let limit = self.c_f64(9_223_372_036_854_775_808.0);
             let in_range = self
                 .b
                 .emit_val(Op::CmpF64(FloatCmp::Lt, abs_f, limit), None);
