@@ -2049,93 +2049,154 @@ impl GraphCtx {
             hb.cmp(&ha)
         });
 
+        // Group shapes sharing identical `(fn_cell, holder, in_object, slot_index)` while keeping
+        // the hottest targets first so large/budget-tight inherited methods share a single inlined
+        // body instead of blowing `inline_budget` across subclasses.
+        let mut groups: Vec<Vec<super::graph::PolyMethodEntry>> = Vec::new();
         for entry in entries {
-            let sref = self.consts.intern(entry.shape);
-            let cond = self.b.emit_val(Op::TestShape(this_val, sref), None);
-            let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
-            self.b.terminate(Terminator::Branch {
-                cond,
-                then_target: hit_bb,
-                then_args: Vec::new(),
-                else_target: miss_bb,
-                else_args: Vec::new(),
-            });
-            self.b.switch_to_block(hit_bb);
-
-            let (vref, href) = (
-                self.consts.intern(entry.validity),
-                self.consts.intern(entry.holder),
-            );
-            self.b.emit_void(Op::GuardValidity(vref), Some(get_fs));
-            let hval = self.c_val(ConstVal::Heap(href));
-            let loaded_fn = if entry.in_object {
-                let off = fixed_slot_off(entry.slot_index)?;
-                self.b.emit_val(
-                    Op::LoadField(hval, FieldKind::Fixed, off, Repr::Tagged),
-                    None,
-                )
+            if let Some(list) = groups.iter_mut().find(|list| {
+                let rep = list[0];
+                rep.fn_cell == entry.fn_cell
+                    && rep.holder == entry.holder
+                    && rep.in_object == entry.in_object
+                    && rep.slot_index == entry.slot_index
+            }) {
+                list.push(entry);
             } else {
-                self.emit_load_dynamic_slot(hval, entry.slot_index, get_fs)?
-            };
-
-            let fn_cell = entry.fn_cell;
-            let can_inline = self.inline_depth < MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
-                && self.vstack.is_empty()
-                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
-                && !self.inline_stack.contains(&fn_cell.addr())
-                && self.snap.self_fn != Some(fn_cell)
-                && self
+                groups.push(vec![entry]);
+            }
+        }
+        let unshared_cost: usize = groups
+            .iter()
+            .map(|list| {
+                let per_arm = self
                     .snap
                     .inline_callees
-                    .get(&fn_cell.addr())
-                    .is_some_and(|c| {
-                        let cost = if c.is_small_leaf() {
+                    .get(&list[0].fn_cell.addr())
+                    .map_or(0, |c| {
+                        if c.is_small_leaf() {
                             c.bytecode_len / 2
                         } else {
                             c.bytecode_len
-                        };
-                        (c.is_small_leaf() || self.inline_depth < MAX_INLINE_DEPTH)
-                            && !self.skip_loop_callee(
-                                c.has_loop(),
-                                c.has_multi_loop(),
-                                c.bytecode_len,
-                            )
-                            && self.can_fit_deopt_slots(c.reg_count, argc)
-                            && cost <= self.inline_budget
+                        }
                     });
+                per_arm.saturating_mul(list.len())
+            })
+            .sum();
 
-            if can_inline && let Some(callee) = self.snap.inline_callees.remove(&fn_cell.addr()) {
-                let fref = self.consts.intern(fn_cell);
-                self.b
-                    .emit_void(Op::GuardFunction(loaded_fn, fref), Some(get_fs));
-                if let Some((ret_val, ret_ty)) = self.emit_inlined_callee_body(
-                    callee,
-                    fn_cell,
-                    fref,
+        for group in groups {
+            let rep = group[0];
+            let share_body = group.len() >= 2
+                && self
+                    .snap
+                    .inline_callees
+                    .get(&rep.fn_cell.addr())
+                    .is_none_or(|c| c.bytecode_len > 48 || unshared_cost > self.inline_budget);
+            if share_body {
+                let all_same_validity = group.iter().all(|e| e.validity == rep.validity);
+                let group_hit_bb = self.b.create_block();
+                let mut next_miss_bb = group_hit_bb;
+                for entry in &group {
+                    let sref = self.consts.intern(entry.shape);
+                    let cond = self.b.emit_val(Op::TestShape(this_val, sref), None);
+                    let miss_bb = self.b.create_block();
+                    if all_same_validity {
+                        self.b.terminate(Terminator::Branch {
+                            cond,
+                            then_target: group_hit_bb,
+                            then_args: Vec::new(),
+                            else_target: miss_bb,
+                            else_args: Vec::new(),
+                        });
+                    } else {
+                        let arm_bb = self.b.create_block();
+                        self.b.terminate(Terminator::Branch {
+                            cond,
+                            then_target: arm_bb,
+                            then_args: Vec::new(),
+                            else_target: miss_bb,
+                            else_args: Vec::new(),
+                        });
+                        self.b.switch_to_block(arm_bb);
+                        let vref = self.consts.intern(entry.validity);
+                        self.b.emit_void(Op::GuardValidity(vref), Some(get_fs));
+                        self.b.terminate(Terminator::Jump {
+                            target: group_hit_bb,
+                            args: Vec::new(),
+                        });
+                    }
+                    self.b.switch_to_block(miss_bb);
+                    next_miss_bb = miss_bb;
+                }
+                self.b.switch_to_block(group_hit_bb);
+                if all_same_validity {
+                    let vref = self.consts.intern(rep.validity);
+                    self.b.emit_void(Op::GuardValidity(vref), Some(get_fs));
+                }
+                let href = self.consts.intern(rep.holder);
+                let hval = self.c_val(ConstVal::Heap(href));
+                let loaded_fn = if rep.in_object {
+                    let off = fixed_slot_off(rep.slot_index)?;
+                    self.b.emit_val(
+                        Op::LoadField(hval, FieldKind::Fixed, off, Repr::Tagged),
+                        None,
+                    )
+                } else {
+                    self.emit_load_dynamic_slot(hval, rep.slot_index, get_fs)?
+                };
+                self.emit_fused_poly_arm_call(
+                    rep.fn_cell,
+                    loaded_fn,
                     this_val,
                     &raw_args,
                     &raw_arg_tys,
-                    get_fs,
-                    outer_fs,
-                )? {
-                    merged_ty = merged_ty.union(ret_ty);
-                    self.b.terminate(Terminator::Jump {
-                        target: merge_bb,
-                        args: vec![ret_val],
-                    });
-                }
-            } else {
-                merged_ty = TypeSet::ANY_JS;
-                let fallback_ret = self.b.emit_val(
-                    Op::CallJs(CallTarget::Dynamic(loaded_fn), this_val, raw_args.clone()),
-                    Some(outer_fs),
-                );
-                self.b.terminate(Terminator::Jump {
-                    target: merge_bb,
-                    args: vec![fallback_ret],
-                });
+                    (get_fs, outer_fs),
+                    merge_bb,
+                    &mut merged_ty,
+                )?;
+                self.b.switch_to_block(next_miss_bb);
+                continue;
             }
-            self.b.switch_to_block(miss_bb);
+            for entry in group {
+                let sref = self.consts.intern(entry.shape);
+                let cond = self.b.emit_val(Op::TestShape(this_val, sref), None);
+                let (hit_bb, miss_bb) = (self.b.create_block(), self.b.create_block());
+                self.b.terminate(Terminator::Branch {
+                    cond,
+                    then_target: hit_bb,
+                    then_args: Vec::new(),
+                    else_target: miss_bb,
+                    else_args: Vec::new(),
+                });
+                self.b.switch_to_block(hit_bb);
+
+                let (vref, href) = (
+                    self.consts.intern(entry.validity),
+                    self.consts.intern(entry.holder),
+                );
+                self.b.emit_void(Op::GuardValidity(vref), Some(get_fs));
+                let hval = self.c_val(ConstVal::Heap(href));
+                let loaded_fn = if entry.in_object {
+                    let off = fixed_slot_off(entry.slot_index)?;
+                    self.b.emit_val(
+                        Op::LoadField(hval, FieldKind::Fixed, off, Repr::Tagged),
+                        None,
+                    )
+                } else {
+                    self.emit_load_dynamic_slot(hval, entry.slot_index, get_fs)?
+                };
+                self.emit_fused_poly_arm_call(
+                    entry.fn_cell,
+                    loaded_fn,
+                    this_val,
+                    &raw_args,
+                    &raw_arg_tys,
+                    (get_fs, outer_fs),
+                    merge_bb,
+                    &mut merged_ty,
+                )?;
+                self.b.switch_to_block(miss_bb);
+            }
         }
 
         self.b.terminate(Terminator::Deopt {
@@ -2150,6 +2211,75 @@ impl GraphCtx {
         };
         self.set_reg(dst, merged_res, final_ty);
         Ok(InlineOutcome::Continued)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fused_poly_arm_call(
+        &mut self,
+        fn_cell: CellPtr,
+        loaded_fn: ValueId,
+        this_val: ValueId,
+        raw_args: &[ValueId],
+        raw_arg_tys: &[TypeSet],
+        fs_pair: (FsId, FsId),
+        merge_bb: BlockId,
+        merged_ty: &mut TypeSet,
+    ) -> Result<(), BuildFailure> {
+        let (get_fs, outer_fs) = fs_pair;
+        let argc = raw_args.len();
+        let can_inline = self.inline_depth < MAX_INLINE_DEPTH + SMALL_LEAF_EXTRA_DEPTH
+            && self.vstack.is_empty()
+            && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            && !self.inline_stack.contains(&fn_cell.addr())
+            && self.snap.self_fn != Some(fn_cell)
+            && self
+                .snap
+                .inline_callees
+                .get(&fn_cell.addr())
+                .is_some_and(|c| {
+                    let cost = if c.is_small_leaf() {
+                        c.bytecode_len / 2
+                    } else {
+                        c.bytecode_len
+                    };
+                    (c.is_small_leaf() || self.inline_depth < MAX_INLINE_DEPTH)
+                        && !self.skip_loop_callee(c.has_loop(), c.has_multi_loop(), c.bytecode_len)
+                        && self.can_fit_deopt_slots(c.reg_count, argc)
+                        && cost <= self.inline_budget
+                });
+
+        if can_inline && let Some(callee) = self.snap.inline_callees.remove(&fn_cell.addr()) {
+            let fref = self.consts.intern(fn_cell);
+            self.b
+                .emit_void(Op::GuardFunction(loaded_fn, fref), Some(get_fs));
+            if let Some((ret_val, ret_ty)) = self.emit_inlined_callee_body(
+                callee,
+                fn_cell,
+                fref,
+                this_val,
+                raw_args,
+                raw_arg_tys,
+                get_fs,
+                outer_fs,
+            )? {
+                *merged_ty = merged_ty.union(ret_ty);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![ret_val],
+                });
+            }
+        } else {
+            *merged_ty = TypeSet::ANY_JS;
+            let fallback_ret = self.b.emit_val(
+                Op::CallJs(CallTarget::Dynamic(loaded_fn), this_val, raw_args.to_vec()),
+                Some(outer_fs),
+            );
+            self.b.terminate(Terminator::Jump {
+                target: merge_bb,
+                args: vec![fallback_ret],
+            });
+        }
+        Ok(())
     }
 
     #[inline]

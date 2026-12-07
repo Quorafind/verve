@@ -898,14 +898,14 @@ impl Lowerer<'_, '_> {
     ) -> Result<(Value, i32), LowerError> {
         if !tagged_base && let Def::Inst(iid) = self.func.values[idx].def {
             let fold = match self.func.insts[iid].op {
-                Op::AddI32(lhs, rhs, crate::OnOverflow::Deopt) => {
+                Op::AddI32(lhs, rhs, crate::OnOverflow::Deopt | crate::OnOverflow::NoOverflow) => {
                     if let Some(k) = self.const_i32(rhs) {
                         Some((lhs, i64::from(k)))
                     } else {
                         self.const_i32(lhs).map(|k| (rhs, i64::from(k)))
                     }
                 }
-                Op::SubI32(lhs, rhs, crate::OnOverflow::Deopt) => {
+                Op::SubI32(lhs, rhs, crate::OnOverflow::Deopt | crate::OnOverflow::NoOverflow) => {
                     self.const_i32(rhs).map(|k| (lhs, -i64::from(k)))
                 }
                 _ => None,

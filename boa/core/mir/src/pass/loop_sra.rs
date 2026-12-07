@@ -536,6 +536,7 @@ fn analyze_local_alloc(
             if hits {
                 match inst.op {
                     Op::StoreField(o, FieldKind::Fixed, off, val, _)
+                    | Op::StoreFieldChecked(o, off, val, _, false)
                         if o == obj
                             && bid == alloc_blk
                             && val != obj
@@ -640,7 +641,10 @@ fn simulate_local_alloc(
     for &iid in &func.blocks[alloc_blk].insts[start..] {
         let inst = &func.insts[iid];
         match inst.op {
-            Op::StoreField(o, FieldKind::Fixed, off, val, _) if o == obj => {
+            Op::StoreField(o, FieldKind::Fixed, off, val, _)
+            | Op::StoreFieldChecked(o, off, val, _, false)
+                if o == obj =>
+            {
                 slots.insert(off, val);
             }
             Op::LoadField(o, FieldKind::Fixed, off, Repr::Tagged) if o == obj => {

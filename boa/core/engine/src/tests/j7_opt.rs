@@ -3567,6 +3567,7 @@ fn o16_perm_strings_fused_add_chains_and_pre_eval_object_literals() {
             matches!(
                 make_mir.insts[iid].op,
                 boa_mir::Op::StoreFieldRc(..)
+                    | boa_mir::Op::StoreFieldChecked(..)
                     | boa_mir::Op::TestNotRc(..)
                     | boa_mir::Op::StoreField(_, _, _, _, true)
             )
@@ -4256,4 +4257,249 @@ fn o19_deep_ctor_inline_and_loop_exit_nullable_sra() {
         .eval(Source::from_bytes(script))
         .expect("stress o19 eval");
     assert_eq!(got_stress, expected);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn t2_o20_fast_call_no_overflow_checked_store_and_poly_group() {
+    use crate::vm::TierMode;
+
+    let script = r#"
+        globalThis.gFactor = 7;
+
+        class Base {
+            constructor(a, b) {
+                this.a = a;
+                this.b = b;
+                this.tag = 0;
+            }
+            // Shared medium-sized inherited method (>48 bytes) across multiple subclasses.
+            compute(x, y) {
+                let s = this.a * x + this.b * y + gFactor;
+                if (s > 100) {
+                    s = s - 17;
+                } else {
+                    s = s + 13;
+                }
+                this.tag = (s & 1023);
+                return s + this.tag;
+            }
+            superStep(k) {
+                return this.a + k * gFactor;
+            }
+        }
+        class Sub1 extends Base {
+            constructor(a, b, c) {
+                super(a, b);
+                this.c = c;
+            }
+            superStep(k) {
+                return super.superStep(k) + this.c;
+            }
+        }
+        class Sub2 extends Base {
+            constructor(a, b, d) {
+                super(a, b);
+                this.d = d;
+            }
+        }
+        class Sub3 extends Base {
+            constructor(a, b, e) {
+                super(a, b);
+                this.e = e;
+            }
+        }
+
+        // O20-4: polymorphic method call with OwnFixedLoad field argument + shared-body grouping.
+        function __o20_poly_caller(list, argHolder) {
+            let acc = 0;
+            for (let i = 0; i < list.length; i++) {
+                acc += list[i].compute(argHolder.x, argHolder.y);
+            }
+            return acc;
+        }
+
+        // O20-1: super.method() + global dict load (`gFactor`) must stay OPT_FAST_OK.
+        function __o20_super_caller(s1) {
+            let acc = 0;
+            for (let i = 0; i < 16; i++) {
+                acc += s1.superStep(i);
+            }
+            return acc;
+        }
+
+        // O20-2: NoOverflow displacement folding vs explicit `(x + k) | 0` wrap semantics.
+        function __o20_stencil(arr, n) {
+            let sum = 0;
+            for (let i = 1; i < n - 1; i++) {
+                arr[i] = 0.25 * (arr[i - 1] + arr[i + 1]) + 0.5 * arr[i];
+                sum += arr[i];
+            }
+            return sum;
+        }
+        function __o20_wrap_edge(arr, idx) {
+            const wrapped = (idx + (-1)) | 0;
+            return wrapped < 0 ? wrapped : arr[wrapped];
+        }
+
+        // O20-3: StoreFieldChecked degrades to pure StoreField for scalars & handles external RC strings.
+        function __o20_store_scalar(o, n) {
+            for (let i = 0; i < n; i++) {
+                o.a = i;
+                o.b = i + 1;
+            }
+            return o.a + o.b;
+        }
+        function __o20_store_rc(o, s1, s2, n) {
+            for (let i = 0; i < n; i++) {
+                o.tag = (i & 1) === 0 ? s1 : s2;
+            }
+            return o.tag.length;
+        }
+
+        const list = [
+            new Base(1, 2),
+            new Sub1(2, 3, 4),
+            new Sub2(3, 4, 5),
+            new Sub3(4, 5, 6),
+        ];
+        const holder = { x: 3, y: 5 };
+        const s1 = new Sub1(10, 20, 30);
+        const buf = new Float64Array(32);
+        for (let i = 0; i < buf.length; i++) buf[i] = i * 0.5;
+        const longA = "a".repeat(120);
+        const longB = "b".repeat(140);
+
+        let total = 0;
+        for (let r = 0; r < 60; r++) {
+            total += __o20_poly_caller(list, holder);
+            total += __o20_super_caller(s1);
+            total += Math.round(__o20_stencil(buf, 32) * 100);
+            total += __o20_store_scalar(list[0], 10);
+            total += __o20_store_rc(list[1], longA, longB, 8);
+        }
+        const wrapCheck = __o20_wrap_edge(buf, -2147483648);
+        globalThis.__o20_poly_caller = __o20_poly_caller;
+        globalThis.__o20_super_caller = __o20_super_caller;
+        globalThis.__o20_store_scalar = __o20_store_scalar;
+        globalThis.__o20_sub1_step = Sub1.prototype.superStep;
+        globalThis.__o20_base_compute = Base.prototype.compute;
+        globalThis.__o20_s1 = s1;
+        String(total) + ":" + String(wrapCheck);
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o20 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o20 eval");
+    assert_eq!(got_def, expected);
+
+    // O20-1: verify `Sub1.prototype.superStep` (uses `super` + global `gFactor`) has `OPT_FAST_OK`.
+    for fn_name in ["__o20_sub1_step", "__o20_base_compute"] {
+        let fobj = def
+            .global_object()
+            .get(crate::JsString::from(fn_name), &mut def)
+            .expect(fn_name)
+            .as_object()
+            .expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        let opt_cell = crate::vm::feedback::FeedbackVector::optimized_code(fb).expect("opt_code");
+        // SAFETY: `opt_cell` is a live `OptCode` cell rooted by `fb`.
+        let flags = unsafe {
+            crate::vm::opt::code::OptCode::from_cell(opt_cell)
+                .fast
+                .flags
+        };
+        assert_ne!(
+            flags & crate::vm::opt::code::OPT_FAST_OK,
+            0,
+            "{fn_name} must unlock OPT_FAST_OK (flags={flags:#x})"
+        );
+    }
+
+    // O20-1 soundness: adding a new global lexical binding resizes `GlobalEnvironment::bindings`
+    // and invalidates `bindings_len_validity`, so subsequent calls must deopt & observe shadowing.
+    let shadow_script = r#"
+        let gFactor = 100;
+        __o20_super_caller(__o20_s1);
+    "#;
+    let expected_shadow = interp
+        .eval(Source::from_bytes(shadow_script))
+        .expect("t0 o20 shadow");
+    let got_shadow = def
+        .eval(Source::from_bytes(shadow_script))
+        .expect("default o20 shadow");
+    assert_eq!(got_shadow, expected_shadow);
+
+    // O20-3: `__o20_store_scalar` stores only Int32 values into fields previously written with Int32,
+    // so after warming `escape.rs` / `StoreFieldChecked` leaves zero `TestNotRc`/`StoreFieldRc`.
+    let scalar_fobj = def
+        .global_object()
+        .get(crate::JsString::from("__o20_store_scalar"), &mut def)
+        .expect("scalar fn")
+        .as_object()
+        .expect("fn obj");
+    let (cb, _, _) =
+        crate::object::cell::cell_function_inline_info(scalar_fobj.cell_ptr()).expect("cb");
+    let fb = crate::object::cell::cell_function_feedback_cell(scalar_fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+    let scalar_mir = crate::vm::opt::debug_optimized_mir_with_self(
+        &mut def,
+        &cb,
+        fb,
+        Some(scalar_fobj.cell_ptr()),
+    )
+    .expect("mir");
+    let legacy_diamonds = scalar_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                scalar_mir.insts[iid].op,
+                boa_mir::Op::TestNotRc(..) | boa_mir::Op::StoreFieldRc(..)
+            )
+        })
+        .count();
+    assert_eq!(
+        legacy_diamonds, 0,
+        "__o20_store_scalar must not emit legacy TestNotRc/StoreFieldRc diamond CFG"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o20 eval");
+    assert_eq!(got_eager, expected);
+    let got_eager_shadow = eager
+        .eval(Source::from_bytes(shadow_script))
+        .expect("eager moving-gc o20 shadow");
+    assert_eq!(got_eager_shadow, expected_shadow);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o20 eval");
+    assert_eq!(got_stress, expected);
+    let got_stress_shadow = stress
+        .eval(Source::from_bytes(shadow_script))
+        .expect("stress o20 shadow");
+    assert_eq!(got_stress_shadow, expected_shadow);
 }

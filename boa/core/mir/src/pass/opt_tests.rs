@@ -445,7 +445,7 @@ fn range_branch_narrowing_isolates_then_and_else_subtrees() {
     assert_eq!(
         count_ops_in(&func, then_bb, |op| matches!(
             op,
-            Op::AddI32(_, _, OnOverflow::Wrap)
+            Op::AddI32(_, _, OnOverflow::NoOverflow)
         )),
         1
     );
@@ -504,7 +504,10 @@ fn range_ushr_and_string_length_eliminate_overflow_and_bounds() {
         0
     );
     assert_eq!(
-        count_ops(&func, |op| matches!(op, Op::MulI32(_, _, OnOverflow::Wrap))),
+        count_ops(&func, |op| matches!(
+            op,
+            Op::MulI32(_, _, OnOverflow::NoOverflow)
+        )),
         1
     );
 }

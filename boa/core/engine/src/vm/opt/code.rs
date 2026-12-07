@@ -22,6 +22,8 @@ pub(crate) const OPT_FAST_OK: u32 = 1 << 0;
 pub(crate) const OPT_FAST_NEEDS_ENV: u32 = 1 << 1;
 /// `OptFastHeader::flags` bit 2: callee uses `this` in sloppy mode (requires `OBJECT_TAG` receiver).
 pub(crate) const OPT_FAST_SLOPPY_THIS: u32 = 1 << 2;
+/// `OptFastHeader::flags` bit 3: callee is pinned to a specific function identity (`cached_env_fn`).
+pub(crate) const OPT_FAST_PIN_FN: u32 = 1 << 3;
 
 /// Fixed 64-byte `#[repr(C)]` hot header placed at offset `0` of [`OptCode`] (cell offset `+8`
 /// inside `ManagedCell<OptCode>`) so the native T2-to-T2 call trampoline reads every dispatch

@@ -979,7 +979,7 @@ fn lower_inner_i32_bin(
 ) -> Result<Value, LowerError> {
     let (xv, yv) = (inner_val(values, x)?, inner_val(values, y)?);
     match ov {
-        OnOverflow::Wrap => Ok(match kind {
+        OnOverflow::Wrap | OnOverflow::NoOverflow => Ok(match kind {
             0 => b.ins().iadd(xv, yv),
             1 => b.ins().isub(xv, yv),
             _ => b.ins().imul(xv, yv),
@@ -1037,7 +1037,7 @@ fn lower_inner_divmod(
                 b.ins().sdiv(xv, yv)
             })
         }
-        OnOverflow::Wrap => {
+        OnOverflow::Wrap | OnOverflow::NoOverflow => {
             let (div_bb, trap_bb, done_bb) = (b.create_block(), b.create_block(), b.create_block());
             b.set_cold_block(trap_bb);
             b.append_block_param(done_bb, I32);

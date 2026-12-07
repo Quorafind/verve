@@ -293,11 +293,11 @@ impl RangeAnalyzer {
             }
             let bound = self.header_upper_guard(func, header, *src, param);
             match (ovf, bound) {
-                (OnOverflow::Deopt, Some(hi)) => {
+                (OnOverflow::Deopt | OnOverflow::NoOverflow, Some(hi)) => {
                     let next = min_i64(hi.saturating_add(step.max), IntRange::I32_MAX);
                     upper = upper.map(|u| max_i64(u, next));
                 }
-                (OnOverflow::Deopt, None) => upper = None,
+                (OnOverflow::Deopt | OnOverflow::NoOverflow, None) => upper = None,
                 (OnOverflow::Wrap, Some(hi))
                     if hi.saturating_add(step.max) <= IntRange::I32_MAX =>
                 {
@@ -357,11 +357,11 @@ impl RangeAnalyzer {
             };
             let bound = self.header_lower_guard(func, header, *src, param, init, dec_range);
             match (ovf, bound) {
-                (OnOverflow::Deopt, Some(lo)) => {
+                (OnOverflow::Deopt | OnOverflow::NoOverflow, Some(lo)) => {
                     let next = max_i64(lo.saturating_sub(dec_range.max), IntRange::I32_MIN);
                     lower = lower.map(|l| min_i64(l, next));
                 }
-                (OnOverflow::Deopt, None) => lower = None,
+                (OnOverflow::Deopt | OnOverflow::NoOverflow, None) => lower = None,
                 (OnOverflow::Wrap, Some(lo))
                     if lo.saturating_sub(dec_range.max) >= IntRange::I32_MIN =>
                 {
@@ -533,21 +533,21 @@ impl RangeAnalyzer {
             return done(
                 self.get(a).add(self.get(b)),
                 o,
-                Op::AddI32(a, b, OnOverflow::Wrap),
+                Op::AddI32(a, b, OnOverflow::NoOverflow),
             );
         }
         if let Op::SubI32(a, b, o) = *op {
             return done(
                 self.get(a).sub(self.get(b)),
                 o,
-                Op::SubI32(a, b, OnOverflow::Wrap),
+                Op::SubI32(a, b, OnOverflow::NoOverflow),
             );
         }
         if let Op::MulI32(a, b, o) = *op {
             return done(
                 self.get(a).mul(self.get(b)),
                 o,
-                Op::MulI32(a, b, OnOverflow::Wrap),
+                Op::MulI32(a, b, OnOverflow::NoOverflow),
             );
         }
         if let Op::Const(ConstVal::Int32(k)) = *op {

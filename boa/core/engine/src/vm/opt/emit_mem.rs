@@ -340,7 +340,12 @@ impl GraphCtx {
             return Err(BuildFailure::Unsupported);
         }
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-        self.global_env_len = Some(env_len);
+        if let Some(validity) = self.snap.global_env_validity {
+            let validity_ref = self.consts.intern(validity);
+            self.b.emit_void(Op::GuardValidity(validity_ref), Some(fs));
+        } else {
+            self.global_env_len = Some(env_len);
+        }
         let val = self.emit_dict_slot_load(obj, gslot, fs);
         self.set_reg(dst, val, TypeSet::ANY_JS);
         Ok(false)
@@ -600,7 +605,11 @@ impl GraphCtx {
         pc: u32,
         fuse_ctx: Option<(usize, &[DecodedInst])>,
     ) -> Result<bool, BuildFailure> {
-        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let fs = if let Some(ref pending) = self.pending_poly_method {
+            pending.get_fs
+        } else {
+            self.frame_state(pc).ok_or(BuildFailure::Unsupported)?
+        };
         match self.ic_plan(slot) {
             IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
             IcPlan::Mono(MonoIc::OwnFixedLoad { shape, slot_index }) => {
@@ -709,6 +718,7 @@ impl GraphCtx {
                         recv_reg,
                         block_tail,
                         &self.live_in,
+                        &self.snap.ic_entries,
                     )
                 {
                     self.pending_poly_method = Some(PendingPolyMethod {
@@ -1218,57 +1228,10 @@ impl GraphCtx {
             return Ok(());
         }
         let _ = next_pc;
-        let old = self.b.emit_val(
-            Op::LoadField(obj, FieldKind::Fixed, off, Repr::Tagged),
+        self.b.emit_void(
+            Op::StoreFieldChecked(obj, off, val, wb, self.may_be_rc(val_reg)),
             None,
         );
-        let old_not_rc = self.b.emit_val(Op::TestNotRc(old), None);
-        let (fast_bb, slow_bb, merge_bb) = (
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-        );
-        if self.may_be_rc(val_reg) {
-            let chk_val = self.b.create_block();
-            self.b.terminate(Terminator::Branch {
-                cond: old_not_rc,
-                then_target: chk_val,
-                then_args: Vec::new(),
-                else_target: slow_bb,
-                else_args: Vec::new(),
-            });
-            self.b.switch_to_block(chk_val);
-            let val_not_rc = self.b.emit_val(Op::TestNotRc(val), None);
-            self.b.terminate(Terminator::Branch {
-                cond: val_not_rc,
-                then_target: fast_bb,
-                then_args: Vec::new(),
-                else_target: slow_bb,
-                else_args: Vec::new(),
-            });
-        } else {
-            self.b.terminate(Terminator::Branch {
-                cond: old_not_rc,
-                then_target: fast_bb,
-                then_args: Vec::new(),
-                else_target: slow_bb,
-                else_args: Vec::new(),
-            });
-        }
-        self.b.switch_to_block(fast_bb);
-        self.b
-            .emit_void(Op::StoreField(obj, FieldKind::Fixed, off, val, wb), None);
-        self.b.terminate(Terminator::Jump {
-            target: merge_bb,
-            args: Vec::new(),
-        });
-        self.b.switch_to_block(slow_bb);
-        self.b.emit_void(Op::StoreFieldRc(obj, off, val), None);
-        self.b.terminate(Terminator::Jump {
-            target: merge_bb,
-            args: Vec::new(),
-        });
-        self.b.switch_to_block(merge_bb);
         Ok(())
     }
 
@@ -1717,15 +1680,17 @@ pub(super) fn fixed_slot_off(slot_index: u32) -> Result<u32, BuildFailure> {
 }
 
 /// Returns `true` if `block_tail` reaches a `CallReg { this == recv_reg, func == dst }` within
-/// a short sequence of pure, non-throwing, non-deopting argument setup instructions, and `dst` is
-/// never read after that `CallReg`.
+/// a short sequence of pure, non-throwing argument setup instructions (including monomorphic
+/// `OwnFixedLoad` field reads that safely deopt back to `pending.get_fs`), and `dst` is never
+/// read after that `CallReg`.
 fn can_fuse_poly_method_call(
     dst: usize,
     recv_reg: usize,
     block_tail: &[DecodedInst],
     live_in: &rustc_hash::FxHashMap<u32, u128>,
+    ic_entries: &[IcPlan],
 ) -> bool {
-    for (idx, item) in block_tail.iter().take(10).enumerate() {
+    for (idx, item) in block_tail.iter().take(12).enumerate() {
         match item.instr {
             Instruction::CallReg {
                 dst: call_dst,
@@ -1758,6 +1723,24 @@ fn can_fuse_poly_method_call(
             Instruction::Move { dst: d, src } => {
                 let (di, si) = (usize::from(d), usize::from(src));
                 if di == dst || di == recv_reg || si == dst {
+                    return false;
+                }
+            }
+            Instruction::GetPropertyByName {
+                dst: d,
+                value: v,
+                slot,
+                ..
+            } => {
+                let (di, vi) = (usize::from(d), usize::from(v));
+                if di == dst
+                    || di == recv_reg
+                    || vi == dst
+                    || !matches!(
+                        ic_entries.get(usize::from(slot)),
+                        Some(IcPlan::Mono(MonoIc::OwnFixedLoad { .. }))
+                    )
+                {
                     return false;
                 }
             }

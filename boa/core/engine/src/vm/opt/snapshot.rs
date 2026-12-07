@@ -225,6 +225,7 @@ pub(crate) struct OptSnapshot {
     pub(crate) string_proto: CellPtr,
     pub(crate) string_proto_dict_slots: Vec<Option<DictSlot>>,
     pub(crate) global_env_len: Option<usize>,
+    pub(crate) global_env_validity: Option<CellPtr>,
     pub(crate) self_fn: Option<CellPtr>,
     pub(crate) math_fns: Vec<(MathIntrinsic, CellPtr)>,
     pub(crate) array_push_fn: Option<CellPtr>,
@@ -322,7 +323,7 @@ impl OptSnapshot {
             .map(|name| *name == crate::js_str!("length"))
             .collect();
         let global_object = context.global_object().cell_ptr();
-        let (global_dict_slots, global_env_len) =
+        let (global_dict_slots, global_env_len, global_env_validity) =
             snapshot_global_dict_slots(context, code, global_object);
         let math_cell = context.intrinsics().objects().math().cell_ptr();
         let math_dict_slots = snapshot_dict_slots(code, math_cell);
@@ -400,6 +401,7 @@ impl OptSnapshot {
             string_proto,
             string_proto_dict_slots,
             global_env_len,
+            global_env_validity,
             self_fn,
             math_fns: snapshot_math_fns(context),
             array_push_fn,
@@ -1141,13 +1143,22 @@ fn snapshot_global_dict_slots(
     context: &Context,
     code: &CodeBlock,
     global_cell: CellPtr,
-) -> (Vec<Option<DictSlot>>, Option<usize>) {
+) -> (Vec<Option<DictSlot>>, Option<usize>, Option<CellPtr>) {
     let env = context.vm.frame().realm.environment();
     if env.poisoned() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     }
-    let env_len = env.kind().as_global().map(|g| g.bindings().borrow().len());
-    (snapshot_dict_slots(code, global_cell), env_len)
+    let (env_len, env_validity) = env.kind().as_global().map_or((None, None), |g| {
+        (
+            Some(g.bindings().borrow().len()),
+            g.bindings_len_validity_cell(),
+        )
+    });
+    (
+        snapshot_dict_slots(code, global_cell),
+        env_len,
+        env_validity,
+    )
 }
 
 fn snapshot_math_fns(context: &Context) -> Vec<(MathIntrinsic, CellPtr)> {
