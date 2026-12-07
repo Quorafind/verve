@@ -435,6 +435,7 @@ fn compile_and_install_osr(
     Some(opt_ptr)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn ensure_packed_array_shapes(context: &mut Context) {
     use crate::object::shape::v2::ShapeCell;
     use boa_jit_abi::ElementsKind;
@@ -456,6 +457,7 @@ fn ensure_packed_array_shapes(context: &mut Context) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn ensure_frame_stack_const_validities(context: &mut Context) {
     let mut fn_envs = Vec::new();
     {
