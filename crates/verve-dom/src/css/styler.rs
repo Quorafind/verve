@@ -377,11 +377,6 @@ impl Features {
             .any(|target| target.matches(dom, parent, sibling))
     }
 
-    /// Whether changing `property` on an element can propagate to descendants via CSS inheritance.
-    pub(super) fn propagates_to_children(&self, property: &str) -> bool {
-        self.inherit_all || is_inherited(property) || self.explicit_inherits.contains(property)
-    }
-
     /// Whether the style of what is beside and below `id` may follow a change of the answer
     /// `id` gives to `:has()`, `:empty` or `:active`.
     pub(super) fn is_anchor(&self, dom: &Dom, id: NodeId) -> bool {
@@ -737,50 +732,8 @@ impl Styler {
             emit(list, false);
         }
         let classes = node.classes();
-        if classes.len() <= 1 {
-            if let Some(class) = classes.first()
-                && let Some(list) = self.buckets.classes.get(class.as_ref())
-            {
-                emit(list, false);
-            }
-        } else if classes.len() <= 8 {
-            for (i, class) in classes.iter().enumerate() {
-                if let Some(list) = self.buckets.classes.get(class.as_ref())
-                    && !classes[..i].iter().any(|prev| prev == class)
-                {
-                    emit(list, false);
-                }
-            }
-        } else {
-            let mut seen_ptrs = [0usize; 16];
-            let mut seen_len = 0usize;
-            let mut overflow: Option<FxHashSet<usize>> = None;
-            for class in classes {
-                let Some(list) = self.buckets.classes.get(class.as_ref()) else {
-                    continue;
-                };
-                if list.is_empty() {
-                    continue;
-                }
-                let ptr = list.as_ptr() as usize;
-                if let Some(set) = &mut overflow {
-                    if !set.insert(ptr) {
-                        continue;
-                    }
-                } else if seen_ptrs[..seen_len].contains(&ptr) {
-                    continue;
-                } else if seen_len < seen_ptrs.len() {
-                    seen_ptrs[seen_len] = ptr;
-                    seen_len += 1;
-                } else {
-                    let mut set: FxHashSet<usize> = seen_ptrs.into_iter().collect();
-                    if !set.insert(ptr) {
-                        continue;
-                    }
-                    overflow = Some(set);
-                }
-                emit(list, false);
-            }
+        if !classes.is_empty() {
+            self.for_each_class_candidate(classes, |list| emit(list, false));
         }
         if !self.buckets.attrs.is_empty() {
             for (name, _) in node.attrs() {
@@ -794,6 +747,54 @@ impl Styler {
         }
         if counting {
             profile::count(profile::Counter::Candidates, count);
+        }
+    }
+
+    fn for_each_class_candidate(&self, classes: &[Arc<str>], mut emit: impl FnMut(&[BucketEntry])) {
+        if classes.len() == 1 {
+            if let Some(list) = self.buckets.classes.get(classes[0].as_ref()) {
+                emit(list);
+            }
+            return;
+        }
+        if classes.len() <= 8 {
+            for (i, class) in classes.iter().enumerate() {
+                if let Some(list) = self.buckets.classes.get(class.as_ref())
+                    && !classes[..i].iter().any(|prev| prev == class)
+                {
+                    emit(list);
+                }
+            }
+            return;
+        }
+        let mut seen_ptrs = [0usize; 16];
+        let mut seen_len = 0usize;
+        let mut overflow: Option<FxHashSet<usize>> = None;
+        for class in classes {
+            let Some(list) = self.buckets.classes.get(class.as_ref()) else {
+                continue;
+            };
+            if list.is_empty() {
+                continue;
+            }
+            let ptr = list.as_ptr() as usize;
+            if let Some(set) = &mut overflow {
+                if !set.insert(ptr) {
+                    continue;
+                }
+            } else if seen_ptrs[..seen_len].contains(&ptr) {
+                continue;
+            } else if seen_len < seen_ptrs.len() {
+                seen_ptrs[seen_len] = ptr;
+                seen_len += 1;
+            } else {
+                let mut set: FxHashSet<usize> = seen_ptrs.into_iter().collect();
+                if !set.insert(ptr) {
+                    continue;
+                }
+                overflow = Some(set);
+            }
+            emit(list);
         }
     }
 }
