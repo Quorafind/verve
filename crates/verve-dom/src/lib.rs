@@ -39,6 +39,7 @@ pub mod dom;
 mod drag;
 mod editing;
 pub mod field;
+pub(crate) mod fxhash;
 pub mod html;
 mod ime;
 mod inner_text;
