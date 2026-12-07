@@ -220,15 +220,19 @@ const fn is_const_not_hole(val: Option<&ConstVal>) -> bool {
 fn fold_i32(pair: Option<(i32, i32)>, ovf: OnOverflow, kind: I32Op) -> Option<ConstVal> {
     let (x, y) = pair?;
     let out = match (kind, ovf) {
-        (I32Op::Add, OnOverflow::Wrap) => Some(x.wrapping_add(y)),
+        (I32Op::Add, OnOverflow::Wrap | OnOverflow::NoOverflow) => Some(x.wrapping_add(y)),
         (I32Op::Add, OnOverflow::Deopt) => x.checked_add(y),
-        (I32Op::Sub, OnOverflow::Wrap) => Some(x.wrapping_sub(y)),
+        (I32Op::Sub, OnOverflow::Wrap | OnOverflow::NoOverflow) => Some(x.wrapping_sub(y)),
         (I32Op::Sub, OnOverflow::Deopt) => x.checked_sub(y),
-        (I32Op::Mul, OnOverflow::Wrap) => Some(x.wrapping_mul(y)),
+        (I32Op::Mul, OnOverflow::Wrap | OnOverflow::NoOverflow) => Some(x.wrapping_mul(y)),
         (I32Op::Mul, OnOverflow::Deopt) => x.checked_mul(y),
-        (I32Op::Div, OnOverflow::Wrap) => (y != 0).then(|| x.wrapping_div(y)),
+        (I32Op::Div, OnOverflow::Wrap | OnOverflow::NoOverflow) => {
+            (y != 0).then(|| x.wrapping_div(y))
+        }
         (I32Op::Div, OnOverflow::Deopt) => x.checked_div(y),
-        (I32Op::Mod, OnOverflow::Wrap) => (y != 0).then(|| x.wrapping_rem(y)),
+        (I32Op::Mod, OnOverflow::Wrap | OnOverflow::NoOverflow) => {
+            (y != 0).then(|| x.wrapping_rem(y))
+        }
         (I32Op::Mod, OnOverflow::Deopt) => x.checked_rem(y),
     };
     out.map(ConstVal::Int32)

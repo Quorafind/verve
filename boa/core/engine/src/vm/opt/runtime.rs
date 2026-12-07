@@ -56,7 +56,7 @@ use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 
 /// Maximum number of deoptimization buffer slots supported per exit point.
-pub(super) const MAX_DEOPT_SLOTS: usize = 384;
+pub(super) const MAX_DEOPT_SLOTS: usize = 512;
 /// Maximum nested T2 frames on the native stack (via `CallGeneric` / `host_call_depth`) before
 /// yielding to the flat VM loop, preventing OS stack overflow on 1 `MiB` Windows threads.
 const MAX_T2_NATIVE_DEPTH: usize = 48;

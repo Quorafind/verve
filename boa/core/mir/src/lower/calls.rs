@@ -229,6 +229,18 @@ impl Lowerer<'_, '_> {
         off: u32,
         val: ValueId,
     ) -> Result<Option<Value>, LowerError> {
+        let obj_v = self.clif_val(obj)?;
+        let val_v = self.clif_val(val)?;
+        self.emit_store_field_rc_raw(obj_v, off, val_v)?;
+        Ok(None)
+    }
+
+    fn emit_store_field_rc_raw(
+        &mut self,
+        obj_v: Value,
+        off: u32,
+        val_v: Value,
+    ) -> Result<(), LowerError> {
         #[allow(clippy::cast_possible_truncation)]
         let base = boa_jit_abi::INOBJECT_SLOTS_OFFSET as u32;
         let slot_idx = off
@@ -238,8 +250,6 @@ impl Lowerer<'_, '_> {
             .ok_or_else(|| {
                 LowerError::Cranelift(format!("StoreFieldRc invalid in-object offset {off}"))
             })?;
-        let obj_v = self.clif_val(obj)?;
-        let val_v = self.clif_val(val)?;
         let slot_raw = self.iconst64(boa_jit_abi::RawValue::from_i32(slot_idx).to_bits());
         let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
         let fn_ptr = self.load_t(
@@ -253,6 +263,58 @@ impl Lowerer<'_, '_> {
             .ins()
             .call_indirect(sig_ref, fn_ptr, &[self.jcx, obj_v, slot_raw, val_v]);
         self.meta.call_frame_states.push(None);
+        Ok(())
+    }
+
+    /// Lowers a single-op RC-checked fixed in-object store: keeps the hot path linear and puts
+    /// the rare external-RC `SetNamedGeneric` fallback in a cold out-of-line block.
+    pub(super) fn lower_store_field_checked(
+        &mut self,
+        obj: ValueId,
+        off: u32,
+        val: ValueId,
+        wb: bool,
+        check_val: bool,
+    ) -> Result<Option<Value>, LowerError> {
+        let obj_v = self.clif_val(obj)?;
+        let val_v = self.clif_val(val)?;
+        let ptr = self.untag_pointer(obj_v);
+        let disp = i32::try_from(off).map_err(|_| {
+            LowerError::Cranelift(format!("StoreFieldChecked offset overflow {off}"))
+        })?;
+        let old_v = self.load_t(I64, ptr, disp);
+        let old_top = self.b.ins().ushr_imm_s(old_v, 48);
+        let old_diff = self.b.ins().iadd_imm_s(old_top, -0x7FFD);
+        let mut ok = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, old_diff, 2);
+        if check_val {
+            let val_top = self.b.ins().ushr_imm_s(val_v, 48);
+            let val_diff = self.b.ins().iadd_imm_s(val_top, -0x7FFD);
+            let val_ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThan, val_diff, 2);
+            ok = self.b.ins().band(ok, val_ok);
+        }
+        let fast_bb = self.b.create_block();
+        let slow_bb = self.cold_block();
+        let done_bb = self.b.create_block();
+        self.b.ins().brif(ok, fast_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(fast_bb);
+        self.store_t(val_v, ptr, disp);
+        if wb {
+            self.emit_write_barrier(obj_v, val_v);
+        }
+        self.b.ins().jump(done_bb, &[]);
+
+        self.b.switch_to_block(slow_bb);
+        self.emit_store_field_rc_raw(obj_v, off, val_v)?;
+        self.b.ins().jump(done_bb, &[]);
+
+        self.b.switch_to_block(done_bb);
         Ok(None)
     }
 

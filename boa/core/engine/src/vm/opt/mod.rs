@@ -500,6 +500,11 @@ fn alloc_opt_code_in_heap(
             && let Some(raw) = fn_root.cell_ptr().to_raw_value()
         {
             opt_ref.expected_fn.set(raw);
+            if (opt_ref.fast.flags & code::OPT_FAST_PIN_FN) != 0
+                && (opt_ref.fast.flags & code::OPT_FAST_NEEDS_ENV) == 0
+            {
+                opt_ref.fast.cached_env_fn.set(raw);
+            }
         }
         for (slot, root) in opt_ref.const_pool.iter().zip(&const_roots) {
             if let Some(raw) = root.cell_ptr().to_raw_value() {
@@ -646,6 +651,7 @@ fn lower_mir_to_opt_code(
             )
             | boa_mir::Op::StoreField(_, _, _, _, _)
             | boa_mir::Op::StoreFieldRc(_, _, _)
+            | boa_mir::Op::StoreFieldChecked(_, _, _, _, _)
             | boa_mir::Op::StoreHeaderShape(_, _)
             | boa_mir::Op::StoreElement(_, _, _, _)
             | boa_mir::Op::StoreTypedElement(_, _, _, _)
@@ -676,7 +682,7 @@ fn lower_mir_to_opt_code(
         && !cb.is_derived_constructor()
         && !cb.in_class_field_initializer()
         && !cb.has_binding_identifier()
-        && (!cb.has_function_scope() || !built.uses_env_chain)
+        && (!cb.has_function_scope() || built.env_stack_idx.is_none())
         && !(built.uses_this && cb.this_mode == crate::builtins::function::ThisMode::Lexical);
     let mut dep_protector_mask = 0u16;
     let mut unknown_protector = false;
@@ -700,11 +706,7 @@ fn lower_mir_to_opt_code(
     let inv_ptr = core::ptr::from_ref(invalidated.as_ref()) as usize;
     let source_info_ptr = core::ptr::from_ref(source_info.as_ref()) as usize;
     let mut fast_flags = 0u32;
-    if direct_call_ok
-        && built.expected_fn.is_none()
-        && built.global_env_len.is_none()
-        && !unknown_protector
-    {
+    if direct_call_ok && built.global_env_len.is_none() && !unknown_protector {
         fast_flags |= code::OPT_FAST_OK;
     }
     if built.env_stack_idx.is_some() || built.uses_env_chain {
@@ -712,6 +714,9 @@ fn lower_mir_to_opt_code(
     }
     if built.uses_this && !is_strict {
         fast_flags |= code::OPT_FAST_SLOPPY_THIS;
+    }
+    if built.expected_fn.is_some() {
+        fast_flags |= code::OPT_FAST_PIN_FN;
     }
     #[allow(clippy::cast_possible_truncation)]
     let clamped_max_args = built.max_arg_count.min(graph::MAX_T2_ARGS) as u16;
@@ -939,6 +944,8 @@ pub(crate) fn debug_optimized_mir_with_self(
     fb_cell: Option<CellPtr>,
     self_fn: Option<CellPtr>,
 ) -> Result<boa_mir::Func, String> {
+    let global_env = context.vm.frame().realm.environment().clone();
+    DeclarativeEnvironment::ensure_global_const_validities(&global_env, &mut context.heap);
     let mut built = graph::build_mir_from_bytecode_with_self(context, cb, fb_cell, true, self_fn)
         .map_err(|r| {
         format!(

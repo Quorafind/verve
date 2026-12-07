@@ -609,12 +609,12 @@ fn apply_loop_rewrites(
     for &iid in wrap_arith {
         match func.insts[iid].op {
             Op::AddI32(a, b, OnOverflow::Deopt) => {
-                func.insts[iid].op = Op::AddI32(a, b, OnOverflow::Wrap);
+                func.insts[iid].op = Op::AddI32(a, b, OnOverflow::NoOverflow);
                 func.insts[iid].fs = None;
                 stats.simplified += 1;
             }
             Op::SubI32(a, b, OnOverflow::Deopt) => {
-                func.insts[iid].op = Op::SubI32(a, b, OnOverflow::Wrap);
+                func.insts[iid].op = Op::SubI32(a, b, OnOverflow::NoOverflow);
                 func.insts[iid].fs = None;
                 stats.simplified += 1;
             }

@@ -26,8 +26,8 @@ use crate::vm::Lent;
 use crate::vm::source_info::SourceInfo;
 
 use super::code::{
-    OPT_CELL_PAYLOAD_OFFSET, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_SLOPPY_THIS, OptCode,
-    OptFastHeader,
+    OPT_CELL_PAYLOAD_OFFSET, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN,
+    OPT_FAST_SLOPPY_THIS, OptCode, OptFastHeader,
 };
 use super::deopt::resume_deopted_direct_t2;
 use super::runtime::{
@@ -527,6 +527,12 @@ pub(super) fn emit_native_t2_call_trampoline(
     asm.jmp(l_fast_enter);
 
     let _ = asm.bind(l_env_none);
+    let l_env_none_ok = asm.new_label();
+    asm.test32_ri(Gpr::Rax, OPT_FAST_PIN_FN);
+    asm.jcc(Cond::E, l_env_none_ok);
+    asm.cmp_rm(callee_reg, Mem::disp(Gpr::R10, opt_cached_fn_off));
+    asm.jcc(Cond::Ne, l_fallback);
+    let _ = asm.bind(l_env_none_ok);
     asm.mov_ri64(Gpr::R11, UNDEFINED_BITS);
 
     // 8. Fast enter: establish aligned trampoline frame, populate `args_buf` & `NativeT2Link`.

@@ -99,6 +99,9 @@ impl Lowerer<'_, '_> {
             Op::LoadField(o, k, off, r) => Some(self.lower_load_field(*o, *k, *off, *r)?),
             Op::StoreField(o, k, off, v, wb) => self.lower_store_field(*o, *k, *off, *v, *wb)?,
             Op::StoreFieldRc(o, off, v) => self.lower_store_field_rc(*o, *off, *v)?,
+            Op::StoreFieldChecked(o, off, v, wb, cv) => {
+                self.lower_store_field_checked(*o, *off, *v, *wb, *cv)?
+            }
             Op::LoadElement(o, i) => Some(self.lower_load_element(*o, *i)?),
             Op::StoreElement(o, i, v, wb) => self.lower_store_element(*o, *i, *v, *wb)?,
             Op::LoadTypedElement(o, i, k) => Some(self.lower_load_typed_element(*o, *i, *k, true)?),
@@ -196,7 +199,7 @@ impl Lowerer<'_, '_> {
     ) -> ValRes {
         let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
         match overflow {
-            OnOverflow::Wrap => Ok(match kind {
+            OnOverflow::Wrap | OnOverflow::NoOverflow => Ok(match kind {
                 I32Bin::Add => self.b.ins().iadd(x, y),
                 I32Bin::Sub => self.b.ins().isub(x, y),
                 I32Bin::Mul => self.b.ins().imul(x, y),
@@ -251,7 +254,7 @@ impl Lowerer<'_, '_> {
                 self.emit_guard_check(safe, req_fs(fs)?, DeoptReason::DivisionByZero)?;
                 Ok(self.emit_sdiv_or_srem(is_rem, x, y))
             }
-            OnOverflow::Wrap => {
+            OnOverflow::Wrap | OnOverflow::NoOverflow => {
                 let (div_bb, trap_bb, done_bb) = (
                     self.b.create_block(),
                     self.cold_block(),

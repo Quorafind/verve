@@ -15,6 +15,9 @@ pub(crate) struct GlobalEnvironment {
     #[boa_heap(ignore)]
     mutated: RefCell<Vec<bool>>,
     slot_validities: HeapRefCell<Vec<Option<HeapValidityCell>>>,
+    /// Invalidated whenever `bindings` grows via `Realm::resize_global_env`, allowing T2 global
+    /// dictionary loads to guard global declarative binding count via `Op::GuardValidity`.
+    bindings_len_validity: HeapRefCell<Option<HeapValidityCell>>,
     /// Stable off-heap byte (`0` = clean, `1` = poisoned) for O(1) T2 native-call env guards.
     #[boa_heap(ignore)]
     poisoned_flag: Box<Cell<u8>>,
@@ -27,8 +30,22 @@ impl GlobalEnvironment {
             bindings: HeapRefCell::new(Vec::new()),
             mutated: RefCell::new(Vec::new()),
             slot_validities: HeapRefCell::new(Vec::new()),
+            bindings_len_validity: HeapRefCell::new(None),
             poisoned_flag: Box::new(Cell::new(0)),
         }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_bindings_len_validity(&self) {
+        if let Some(vc) = self.bindings_len_validity.borrow_mut().take() {
+            vc.invalidate();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bindings_len_validity_cell(&self) -> Option<CellPtr> {
+        let vc = self.bindings_len_validity.borrow().as_ref()?.cell_ptr()?;
+        ValidityCell::is_valid_cell(vc).then_some(vc)
     }
 
     #[inline]
@@ -89,7 +106,7 @@ impl GlobalEnvironment {
         owner: &HeapBox<DeclarativeEnvironment>,
         heap: &mut Heap,
     ) {
-        let needed: Vec<usize> = {
+        let (needed, need_len_validity): (Vec<usize>, bool) = {
             let Some(global) = owner.kind().as_global() else {
                 return;
             };
@@ -108,12 +125,25 @@ impl GlobalEnvironment {
                     out.push(idx);
                 }
             }
-            out
+            let need_len = !global
+                .bindings_len_validity
+                .borrow()
+                .as_ref()
+                .is_some_and(HeapValidityCell::is_valid);
+            (out, need_len)
         };
-        if needed.is_empty() {
+        if needed.is_empty() && !need_len_validity {
             return;
         }
         let mut touched = false;
+        if need_len_validity {
+            let vc = ValidityCell::new_in(heap);
+            let Some(global) = owner.kind().as_global() else {
+                return;
+            };
+            *global.bindings_len_validity.borrow_mut() = Some(HeapValidityCell::from_cell_ptr(vc));
+            touched = true;
+        }
         for idx in needed {
             let vc = ValidityCell::new_in(heap);
             let Some(global) = owner.kind().as_global() else {
