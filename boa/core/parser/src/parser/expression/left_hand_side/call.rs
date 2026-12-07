@@ -117,17 +117,33 @@ where
     type Output = ast::Expression;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        enum CallTailKind {
+            OpenParen,
+            Dot,
+            OpenBracket,
+            Template(boa_ast::PositionGroup),
+        }
+
         let mut lhs = self.call;
 
-        while let Some(token) = cursor.peek(0, interner)?.cloned() {
+        while let Some(token) = cursor.peek(0, interner)? {
+            let tail = match token.kind() {
+                TokenKind::Punctuator(Punctuator::OpenParen) => CallTailKind::OpenParen,
+                TokenKind::Punctuator(Punctuator::Dot) => CallTailKind::Dot,
+                TokenKind::Punctuator(Punctuator::OpenBracket) => CallTailKind::OpenBracket,
+                TokenKind::TemplateNoSubstitution { .. } | TokenKind::TemplateMiddle { .. } => {
+                    CallTailKind::Template(token.start_group())
+                }
+                _ => break,
+            };
             let lhs_span_start = lhs.span().start();
-            match token.kind() {
-                TokenKind::Punctuator(Punctuator::OpenParen) => {
+            match tail {
+                CallTailKind::OpenParen => {
                     let (args, args_span) = Arguments::new(self.allow_yield, self.allow_await)
                         .parse(cursor, interner)?;
                     lhs = Call::new(lhs, args, args_span).into();
                 }
-                TokenKind::Punctuator(Punctuator::Dot) => {
+                CallTailKind::Dot => {
                     cursor.advance(interner);
 
                     let token = cursor.next(interner).or_abrupt()?;
@@ -172,7 +188,7 @@ where
 
                     lhs = ast::Expression::PropertyAccess(access);
                 }
-                TokenKind::Punctuator(Punctuator::OpenBracket) => {
+                CallTailKind::OpenBracket => {
                     cursor.advance(interner);
                     let idx = Expression::new(true, self.allow_yield, self.allow_await)
                         .parse(cursor, interner)?;
@@ -180,17 +196,16 @@ where
                     lhs =
                         ast::Expression::PropertyAccess(SimplePropertyAccess::new(lhs, idx).into());
                 }
-                TokenKind::TemplateNoSubstitution { .. } | TokenKind::TemplateMiddle { .. } => {
+                CallTailKind::Template(start_group) => {
                     lhs = TaggedTemplateLiteral::new(
                         self.allow_yield,
                         self.allow_await,
-                        token.start_group(),
+                        start_group,
                         lhs,
                     )
                     .parse(cursor, interner)?
                     .into();
                 }
-                _ => break,
             }
         }
 

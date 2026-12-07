@@ -644,13 +644,19 @@ fn folder_of(captured: &JsValue) -> PathBuf {
 /// Its first line stays the file's, so a line number in an error is the line in the file. A byte
 /// order mark and a `#!` line, which Node reads as nothing, are left out.
 pub(crate) fn wrapper(source: &str) -> String {
+    const PREFIX: &str = "(function (exports, require, module, __filename, __dirname) { ";
+    const SUFFIX: &str = "\n})";
     let source = source.trim_start_matches('\u{feff}');
     let source = if source.starts_with("#!") {
         source.find('\n').map_or("", |at| &source[at..])
     } else {
         source
     };
-    format!("(function (exports, require, module, __filename, __dirname) {{ {source}\n}})")
+    let mut wrapped = String::with_capacity(PREFIX.len() + source.len() + SUFFIX.len());
+    wrapped.push_str(PREFIX);
+    wrapped.push_str(source);
+    wrapped.push_str(SUFFIX);
+    wrapped
 }
 
 /// A module's own `require`, resolving relative names against `folder`, with `resolve`
@@ -867,10 +873,16 @@ pub(crate) fn module_module(context: &mut Context, _: &str) -> JsResult<JsValue>
                     Ok(array(cx, lookup_paths(&folder)))
                 }),
                 ("wrap", 1, |_, args, cx| {
+                    const PREFIX: &str =
+                        "(function (exports, require, module, __filename, __dirname) { ";
+                    const SUFFIX: &str = "\n});";
                     let source = arg_text(args, 0, cx)?;
-                    Ok(js_text(&format!(
-                        "(function (exports, require, module, __filename, __dirname) {{ {source}\n}});"
-                    )))
+                    let mut wrapped =
+                        String::with_capacity(PREFIX.len() + source.len() + SUFFIX.len());
+                    wrapped.push_str(PREFIX);
+                    wrapped.push_str(&source);
+                    wrapped.push_str(SUFFIX);
+                    Ok(js_text(&wrapped))
                 }),
                 ("syncBuiltinESMExports", 0, |_, _, context| {
                     let loader = crate::shared(context).esm.clone();
