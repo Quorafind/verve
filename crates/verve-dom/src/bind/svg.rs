@@ -1,14 +1,14 @@
 //! The members SVG elements have beyond `Element`'s: `ownerSVGElement`, `getBBox`, `createSVGPoint`
 //! and the rest, answered as a document without a renderer can (zero lengths, identity matrices).
 
-use boa_engine::JsValue;
-use verve::native::{self};
+use boa_engine::{Context, JsResult, JsValue, js_string, property::PropertyDescriptor};
+use verve::native::{self, arg_text, closure, js_text};
 
 use super::element::{painted, rect_object};
-use super::node::{read_dom, wrap_opt};
+use super::node::{read_dom, with_dom, wrap_opt};
 use super::{Accessor, Method, node_of, set};
 use crate::Rect;
-use crate::dom::Namespace;
+use crate::dom::{Namespace, NodeId};
 
 pub const SVG_ACCESSORS: &[Accessor] = &[
     (
@@ -81,3 +81,54 @@ pub const SVG_SVG_METHODS: &[Method] = &[
     ("unsuspendRedraw", 1, |_, _, _| Ok(JsValue::undefined())),
     ("forceRedraw", 0, |_, _, _| Ok(JsValue::undefined())),
 ];
+
+/// Builds an `SVGAnimatedString`-shaped object synced with the SVG `<a>` element's `href`
+/// (falling back to `xlink:href` on reads).
+fn animated_href(id: NodeId, context: &mut Context) -> JsResult<JsValue> {
+    let animated = native::object(context);
+    let get_href =
+        |_: &JsValue, _: &[JsValue], id: &NodeId, cx: &mut Context| -> JsResult<JsValue> {
+            let value = read_dom(cx, |dom| {
+                dom.get_attr(*id, "href")
+                    .or_else(|| dom.get_attr(*id, "xlink:href"))
+                    .unwrap_or_default()
+            });
+            Ok(js_text(&value))
+        };
+    let set_href =
+        |_: &JsValue, args: &[JsValue], id: &NodeId, cx: &mut Context| -> JsResult<JsValue> {
+            let value = arg_text(args, 0, cx)?;
+            with_dom(cx, |dom| dom.set_attr(*id, "href", &value));
+            Ok(JsValue::undefined())
+        };
+    let base_get = closure(context, "get baseVal", 0, get_href, id);
+    let base_set = closure(context, "set baseVal", 1, set_href, id);
+    let anim_get = closure(context, "get animVal", 0, get_href, id);
+    animated.define_property_or_throw(
+        js_string!("baseVal"),
+        PropertyDescriptor::builder()
+            .get(base_get)
+            .set(base_set)
+            .enumerable(true)
+            .configurable(true),
+        context,
+    )?;
+    animated.define_property_or_throw(
+        js_string!("animVal"),
+        PropertyDescriptor::builder()
+            .get(anim_get)
+            .enumerable(true)
+            .configurable(true),
+        context,
+    )?;
+    Ok(animated.into())
+}
+
+pub const SVG_A_ACCESSORS: &[Accessor] = &[(
+    "href",
+    Some(|this, _, cx| {
+        let id = node_of(this)?;
+        animated_href(id, cx)
+    }),
+    None,
+)];

@@ -10,6 +10,7 @@
 //! matching capability it retains the original asynchronous `error`, then `close` (1006),
 //! refusal. The host's `requestUrl` remains independent of these capabilities.
 
+mod broadcast;
 mod remote;
 
 use std::sync::Arc;
@@ -29,6 +30,8 @@ use crate::dom_events::{
     new_event_of, set_handler, web_class, with_target,
 };
 use crate::native::{arg, arg_text, closure, get, hidden, js_text, object, text_of, type_error};
+pub(crate) use broadcast::{BroadcastHub, next_isolate_id};
+pub use broadcast::{RealmActiveCheck, set_realm_active_check};
 pub use remote::{PortEnd, PortEvent, remote_port_pair};
 
 /// The classes, and the broadcast channels open in this realm.
@@ -39,7 +42,7 @@ pub(crate) struct Messaging {
     port_proto: HeapObj,
     pub(crate) broadcast_channel: HeapObj,
     pub(crate) websocket: HeapObj,
-    channels: HeapRefCell<Vec<HeapObj>>,
+    channels: HeapRefCell<Vec<(u64, HeapObj)>>,
     /// The ports driven by an end that lives in another isolate; see [`adopt_port`].
     remotes: HeapRefCell<Vec<(HeapObj, PortEnd)>>,
 }
@@ -155,17 +158,164 @@ pub(crate) fn make_classes(
 
 // ─── MessagePort ────────────────────────────────────────────────────────────────────────────
 
+fn frozen_ports(ports: Vec<JsObject>, context: &mut Context) -> JsValue {
+    let arr = crate::native::array(context, ports.into_iter().map(JsValue::from).collect());
+    if let Some(obj) = arr.as_object() {
+        let _ = obj.set_integrity_level(boa_engine::object::IntegrityLevel::Frozen, context);
+    }
+    arr
+}
+
+fn make_trusted_message_event(
+    context: &mut Context,
+    data: JsValue,
+    origin: &str,
+    origin_value: Option<crate::origin::OriginValue>,
+    source: JsValue,
+    ports: JsValue,
+) -> JsResult<JsObject> {
+    let class = dom(context)?.message_event.to_js_object();
+    let ports = if ports.is_undefined() {
+        frozen_ports(Vec::new(), context)
+    } else {
+        ports
+    };
+    let fields = [
+        ("origin", js_text(origin)),
+        ("source", source),
+        ("ports", ports),
+    ];
+    let event = new_event_of(context, &class, "message", &fields)?;
+    crate::dom_events::set_event_field(&event, "data", data);
+    crate::dom_events::set_event_trusted(&event, true);
+    if let Some(origin_value) = origin_value {
+        crate::dom_events::set_event_origin(&event, origin_value);
+    }
+    Ok(event)
+}
+
 fn new_port(proto: &JsObject, context: &mut Context) -> JsObject {
     let data = TargetData::new(
         Kind::Port {
             other: None,
             started: false,
             closed: false,
-            queue: Vec::new(),
+            detached: false,
+            world: crate::world::current_world(context),
+            transferred_to: None,
+            queue: std::collections::VecDeque::new(),
         },
         context.heap_mut(),
     );
     JsObject::from_proto_and_data_in(proto.clone(), data, context.heap_mut())
+}
+
+/// Allocates a fresh `MessagePort` inside `target_world`.
+pub(crate) fn make_port_in_world(
+    target_world: crate::WorldId,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    if target_world == crate::world::current_world(context) {
+        let proto = dom(context)?.messaging.port_proto.to_js_object();
+        return Ok(new_port(&proto, context));
+    }
+    crate::world::in_world(context, target_world, |cx| {
+        let proto = dom(cx)?.messaging.port_proto.to_js_object();
+        Ok(new_port(&proto, cx))
+    })
+}
+
+/// Whether `port` has already been detached by a transfer.
+pub(crate) fn is_port_detached(port: &JsObject) -> bool {
+    port.downcast_ref::<TargetData>()
+        .is_some_and(|data| match &*data.kind.borrow() {
+            Kind::Port { detached, .. } => *detached,
+            _ => false,
+        })
+}
+
+fn port_world(port: &JsObject) -> crate::WorldId {
+    port.downcast_ref::<TargetData>()
+        .and_then(|data| match &*data.kind.borrow() {
+            Kind::Port { world, .. } => Some(*world),
+            _ => None,
+        })
+        .unwrap_or(crate::MAIN_WORLD)
+}
+
+/// Follows any in-isolate transfer chain from `port` to the active replacement port.
+fn resolve_transferred(port: &JsObject) -> JsObject {
+    let mut current = port.clone();
+    for _ in 0..1024 {
+        let next =
+            current
+                .downcast_ref::<TargetData>()
+                .and_then(|data| match &*data.kind.borrow() {
+                    Kind::Port { transferred_to, .. } => {
+                        transferred_to.as_ref().map(HeapObj::to_js_object)
+                    }
+                    _ => None,
+                });
+        match next {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    current
+}
+
+/// Atomically transfers `old_port`'s entanglement, pending queue, and any remote [`PortEnd`]
+/// onto `new_port`, marking `old_port` detached and forwarding in-flight messages to `new_port`.
+pub(crate) fn complete_port_transfer(
+    old_port: &JsObject,
+    new_port: &JsObject,
+    context: &mut Context,
+) -> JsResult<()> {
+    let (old_world, peer, queued) = with_target(&old_port.clone().into(), |data| match &mut *data
+        .kind
+        .borrow_mut()
+    {
+        Kind::Port {
+            other,
+            detached,
+            world,
+            transferred_to,
+            queue,
+            ..
+        } => {
+            *detached = true;
+            *transferred_to = Some(HeapObj::from_js_object(new_port.clone()));
+            (*world, other.take(), std::mem::take(queue))
+        }
+        _ => (crate::MAIN_WORLD, None, std::collections::VecDeque::new()),
+    })?;
+    let new_world = port_world(new_port);
+    with_target(&new_port.clone().into(), |data| {
+        if let Kind::Port { queue, .. } = &mut *data.kind.borrow_mut() {
+            queue.extend(queued);
+        }
+    })?;
+    let remote = if old_world == crate::world::current_world(context) {
+        take_end(&old_port.clone().into(), context)
+    } else {
+        crate::world::in_world(context, old_world, |cx| {
+            take_end(&old_port.clone().into(), cx)
+        })
+    };
+    if let Some(end) = remote {
+        if new_world == crate::world::current_world(context) {
+            attach(new_port, end, context)?;
+        } else {
+            crate::world::in_world(context, new_world, |cx| attach(new_port, end, cx))?;
+        }
+        return Ok(());
+    }
+    if let Some(peer) = peer {
+        let peer_obj = peer.to_js_object();
+        entangle(new_port, &peer_obj)?;
+        entangle(&peer_obj, new_port)?;
+    }
+    Ok(())
 }
 
 fn entangle(port: &JsObject, with: &JsObject) -> JsResult<()> {
@@ -176,104 +326,178 @@ fn entangle(port: &JsObject, with: &JsObject) -> JsResult<()> {
     })
 }
 
-/// `postMessage`'s second argument: a transfer list, or `{ transfer }`.
-fn transfer_of(value: &JsValue, context: &mut Context) -> JsResult<JsValue> {
+/// Parses `MessagePort.postMessage`'s second argument (`sequence<object>` or
+/// `StructuredSerializeOptions { transfer }`) per WebIDL.
+fn parse_port_transfer(value: &JsValue, context: &mut Context) -> JsResult<Vec<JsValue>> {
     if value.is_null_or_undefined() {
-        return Ok(JsValue::undefined());
+        return Ok(Vec::new());
     }
-    if value.as_object().is_some_and(|o| o.is_array()) {
-        return Ok(value.clone());
+    let Some(obj) = value.as_object() else {
+        return Err(type_error(
+            "Failed to execute 'postMessage' on 'MessagePort': parameter 2 is not of type 'StructuredSerializeOptions'.",
+        ));
+    };
+    let iter = obj.get(boa_engine::JsSymbol::iterator(), context)?;
+    if !iter.is_null_or_undefined() {
+        return crate::dom_events::iterate_sequence(value, context);
     }
-    get(value, "transfer", context)
+    let transfer = obj.get(js_string!("transfer"), context)?;
+    if transfer.is_undefined() {
+        return Ok(Vec::new());
+    }
+    crate::dom_events::iterate_sequence(&transfer, context)
 }
 
-/// A copy of `message`, as it crosses to whoever hears it.
-fn copy(message: &JsValue, transfer: &JsValue, context: &mut Context) -> JsResult<JsValue> {
-    crate::web::structured_clone(message, transfer, context)
-}
-
-/// Hears `data` on `port` as a task of its own: dispatched now if the port is started, kept
-/// until it is otherwise. `args` is the message, then the ports that came with it, if any.
-fn deliver(
+/// Dispatches the single oldest queued message from `port`'s FIFO port message queue (following
+/// any transfer chain) as a task of its own.
+fn drain_one(
     _: &JsValue,
-    args: &[JsValue],
+    _: &[JsValue],
     port: &HeapObj,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let port = &port.to_js_object();
-    let (data, ports) = (arg(args, 0), arg(args, 1));
-    let ready = with_target(&port.clone().into(), |target| {
-        match &mut *target.kind.borrow_mut() {
-            Kind::Port { closed: true, .. } => false,
-            Kind::Port {
-                started: false,
-                queue,
-                ..
-            } => {
-                queue.push((
-                    HeapVal::from_js_value(data.clone()),
-                    HeapVal::from_js_value(ports.clone()),
-                ));
-                false
+    let port = resolve_transferred(&port.to_js_object());
+    let target_world = port_world(&port);
+    let dispatch_here = |cx: &mut Context| -> JsResult<()> {
+        let next = with_target(&port.clone().into(), |target| {
+            match &mut *target.kind.borrow_mut() {
+                Kind::Port {
+                    closed: false,
+                    detached: false,
+                    started: true,
+                    queue,
+                    ..
+                } => queue.pop_front(),
+                _ => None,
             }
-            _ => true,
+        })?;
+        if let Some((data, ports)) = next {
+            let event = make_trusted_message_event(
+                cx,
+                data.into_js_value(),
+                "",
+                None,
+                JsValue::null(),
+                ports.into_js_value(),
+            )?;
+            dispatch(&port, &event, cx)?;
         }
-    })?;
-    if ready {
-        let class = dom(context)?.message_event.to_js_object();
-        let mut fields = vec![("data", data)];
-        if !ports.is_undefined() {
-            fields.push(("ports", ports));
-        }
-        let event = new_event_of(context, &class, "message", &fields)?;
-        dispatch(port, &event, context)?;
+        Ok(())
+    };
+    if target_world == crate::world::current_world(context) {
+        dispatch_here(context)?;
+    } else {
+        crate::world::in_world(context, target_world, dispatch_here)?;
     }
     Ok(JsValue::undefined())
 }
 
-fn later(context: &mut Context, port: &JsObject, data: JsValue, ports: JsValue) {
+fn schedule_drain(context: &mut Context, port: &JsObject) {
     let fire = closure(
         context,
         "",
-        1,
-        deliver,
+        0,
+        drain_one,
         HeapObj::from_js_object(port.clone()),
     );
-    crate::set_timeout(context, fire.into(), 0., false, vec![data, ports]);
+    crate::set_timeout(context, fire.into(), 0., false, Vec::new());
+}
+
+/// Appends `(data, ports)` to `port`'s FIFO message queue and, if `port` is already started,
+/// schedules one task to drain the next message in order.
+fn enqueue_port(
+    context: &mut Context,
+    port: &JsObject,
+    data: JsValue,
+    ports: JsValue,
+) -> JsResult<()> {
+    let port = resolve_transferred(port);
+    let started = with_target(&port.clone().into(), |target| {
+        match &mut *target.kind.borrow_mut() {
+            Kind::Port { closed: true, .. } | Kind::Port { detached: true, .. } => false,
+            Kind::Port { started, queue, .. } => {
+                queue.push_back((HeapVal::from_js_value(data), HeapVal::from_js_value(ports)));
+                *started
+            }
+            _ => false,
+        }
+    })?;
+    if started {
+        schedule_drain(context, &port);
+    }
+    Ok(())
 }
 
 fn start_port(this: &JsValue, context: &mut Context) -> JsResult<()> {
-    let queued = with_target(this, |data| match &mut *data.kind.borrow_mut() {
+    let pending = with_target(this, |data| match &mut *data.kind.borrow_mut() {
         Kind::Port { started, queue, .. } if !*started => {
             *started = true;
-            std::mem::take(queue)
+            queue.len()
         }
-        _ => Vec::new(),
+        _ => 0,
     })?;
-    let port = this.as_object().expect("a port");
-    for (data, ports) in queued {
-        later(context, &port, data.into_js_value(), ports.into_js_value());
+    if pending > 0 {
+        let port = this.as_object().expect("a port");
+        for _ in 0..pending {
+            schedule_drain(context, &port);
+        }
     }
     Ok(())
 }
 
 const PORT_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("postMessage", 2, |this, args, cx| {
-        let transfer = transfer_of(&arg(args, 1), cx)?;
-        if post_remote(this, &arg(args, 0), &transfer, cx)? {
-            return Ok(JsValue::undefined());
+        if args.is_empty() {
+            return Err(type_error(
+                "Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.",
+            ));
         }
-        let data = copy(&arg(args, 0), &transfer, cx)?;
-        let other = with_target(this, |data| match &*data.kind.borrow() {
+        let me = this
+            .as_object()
+            .ok_or_else(|| type_error("Illegal invocation"))?;
+        let (closed_or_detached, peer) = with_target(this, |data| match &*data.kind.borrow() {
             Kind::Port {
                 other,
-                closed: false,
+                closed,
+                detached,
                 ..
-            } => other.as_ref().map(HeapObj::to_js_object),
-            _ => None,
-        })?;
-        if let Some(other) = other {
-            later(cx, &other, data, JsValue::undefined());
+            } => Ok((
+                *closed || *detached,
+                other.as_ref().map(HeapObj::to_js_object),
+            )),
+            _ => Err(type_error("Illegal invocation")),
+        })??;
+        let transfer_items = parse_port_transfer(&arg(args, 1), cx)?;
+        if post_remote(this, &arg(args, 0), &transfer_items, cx)? {
+            return Ok(JsValue::undefined());
+        }
+        let doomed = peer.as_ref().is_some_and(|p| {
+            transfer_items
+                .iter()
+                .filter_map(JsValue::as_object)
+                .any(|item| JsObject::equals(&item, p))
+        });
+        let target_world = match &peer {
+            Some(p) if !closed_or_detached && !doomed => port_world(p),
+            _ => crate::world::current_world(cx),
+        };
+        let (data, new_ports) = crate::web::structured_clone_transfer(
+            &arg(args, 0),
+            &transfer_items,
+            target_world,
+            Some(&me),
+            cx,
+        )?;
+        if !closed_or_detached
+            && !doomed
+            && let Some(peer) = peer
+        {
+            let ports = if target_world == crate::world::current_world(cx) {
+                frozen_ports(new_ports, cx)
+            } else {
+                crate::world::in_world(cx, target_world, |cx| frozen_ports(new_ports, cx))
+            };
+            enqueue_port(cx, &peer, data, ports)?;
         }
         Ok(JsValue::undefined())
     }),
@@ -315,18 +539,29 @@ pub fn window_message(
     transfer: &JsValue,
     context: &mut Context,
 ) -> JsResult<(JsValue, Vec<JsObject>)> {
-    let list = if transfer.is_null_or_undefined() {
+    let target = crate::world::current_world(context);
+    window_message_for_world(message, transfer, target, context)
+}
+
+/// Like [`window_message`], running transfer-list validation in the caller's (current) realm and
+/// producing the cloned value and replacement `MessagePort`s inside `target_world`.
+///
+/// # Errors
+///
+/// `TypeError` for a non-iterable transfer list, or `DataCloneError` for untransferable/unclonable
+/// values.
+pub fn window_message_for_world(
+    message: &JsValue,
+    transfer: &JsValue,
+    target_world: crate::WorldId,
+    context: &mut Context,
+) -> JsResult<(JsValue, Vec<JsObject>)> {
+    let list = if transfer.is_undefined() {
         Vec::new()
     } else {
-        crate::dom_events::iterate(transfer, context)?
+        crate::dom_events::iterate_sequence(transfer, context)?
     };
-    let ports = (list.iter())
-        .filter_map(JsValue::as_object)
-        .filter(crate::dom_events::is_port)
-        .collect();
-    let list = boa_engine::object::builtins::JsArray::from_iter(list, context);
-    let copy = crate::web::structured_clone(message, &list.into(), context)?;
-    Ok((copy, ports))
+    crate::web::structured_clone_transfer(message, &list, target_world, None, context)
 }
 
 /// Fires `message` at the running realm's window: a `MessageEvent` of the realm's own class with
@@ -339,21 +574,12 @@ pub fn fire_window_message(
     context: &mut Context,
     data: JsValue,
     origin: &str,
+    origin_value: Option<crate::origin::OriginValue>,
     source: JsValue,
     ports: Vec<JsObject>,
 ) -> JsResult<()> {
-    let class = dom(context)?.message_event.to_js_object();
-    let ports = boa_engine::object::builtins::JsArray::from_iter(
-        ports.into_iter().map(JsValue::from),
-        context,
-    );
-    let fields = [
-        ("data", data),
-        ("origin", js_text(origin)),
-        ("source", source),
-        ("ports", ports.into()),
-    ];
-    let event = new_event_of(context, &class, "message", &fields)?;
+    let ports = frozen_ports(ports, context);
+    let event = make_trusted_message_event(context, data, origin, origin_value, source, ports)?;
     let window: JsValue = context.global_object().into();
     crate::dom_events::dispatch_value(&window, &event, context)?;
     Ok(())
@@ -432,8 +658,14 @@ pub fn release_port(port: &JsValue, context: &mut Context) -> JsResult<PortEnd> 
         return Err(type_error("Value is not a MessagePort"));
     }
     let open = with_target(port, |data| match &mut *data.kind.borrow_mut() {
-        Kind::Port { closed, other, .. } if !*closed => {
+        Kind::Port {
+            closed,
+            detached,
+            other,
+            ..
+        } if !*detached && !*closed => {
             *closed = true;
+            *detached = true;
             Some(other.take())
         }
         _ => None,
@@ -465,7 +697,14 @@ fn unreleasable(items: &[JsValue], except: Option<&JsValue>) -> Option<(usize, &
             return Some((at, "does not have a transferable type"));
         };
         let open = with_target(item, |data| {
-            matches!(&*data.kind.borrow(), Kind::Port { closed: false, .. })
+            matches!(
+                &*data.kind.borrow(),
+                Kind::Port {
+                    closed: false,
+                    detached: false,
+                    ..
+                }
+            )
         });
         if !open.unwrap_or(false) {
             return Some((at, "has already been transferred or closed"));
@@ -498,44 +737,47 @@ pub fn can_release(items: &[JsValue]) -> bool {
 fn post_remote(
     this: &JsValue,
     message: &JsValue,
-    transfer: &JsValue,
+    items: &[JsValue],
     context: &mut Context,
 ) -> JsResult<bool> {
     if with_end(this, context, |_| ()).is_none() {
         return Ok(false);
     }
     let data = Cloned::from_value(message, context)?;
-    let items = if transfer.is_null_or_undefined() {
-        Vec::new()
-    } else {
-        crate::dom_events::iterate(transfer, context)?
-    };
-    if let Some((at, why)) = unreleasable(&items, Some(this)) {
+    if let Some((at, why)) = unreleasable(items, Some(this)) {
         let message = format!("Value at index {at} {why}.");
         return Err(dom_exception_error(context, &message, "DataCloneError"));
     }
     let mut ports = Vec::new();
-    for item in &items {
+    for item in items {
         ports.push(release_port(item, context)?);
     }
     with_end(this, context, |end| end.send(data, ports));
     Ok(true)
 }
 
-/// Whether any port of this realm is driven by a remote end.
+/// Whether any port of this realm is driven by a remote end, or a cross-isolate broadcast waits.
 pub(crate) fn active(context: &Context) -> bool {
-    crate::world::every_world::<HeapBox<crate::dom_events::Dom>>(context)
-        .iter()
-        .any(|dom| !dom.messaging.remotes.borrow().is_empty())
+    has_pending(context)
+        || crate::world::every_world::<HeapBox<crate::dom_events::Dom>>(context)
+            .iter()
+            .any(|dom| !dom.messaging.remotes.borrow().is_empty())
 }
 
-/// Hears what the remote ends have sent the ports of this realm. Answers whether any message
-/// came.
+/// Whether a cross-isolate broadcast message is queued for this isolate right now.
+pub(crate) fn has_pending(context: &Context) -> bool {
+    let state = crate::shared(context);
+    state.broadcast.borrow().has_pending(state.isolate_id)
+}
+
+/// Hears what remote port ends and cross-isolate `BroadcastChannel`s sent to this isolate.
+/// Answers whether any message came.
 pub(crate) fn poll(context: &mut Context) -> bool {
     let mut any = false;
     for world in crate::world::live_worlds(context) {
         any |= crate::world::in_world(context, world, poll_world);
     }
+    any |= poll_broadcasts(context);
     any
 }
 
@@ -565,6 +807,33 @@ fn poll_world(context: &mut Context) -> bool {
     any
 }
 
+/// Delivers queued cross-isolate `BroadcastChannel` messages to this isolate's worlds.
+fn poll_broadcasts(context: &mut Context) -> bool {
+    let pending = {
+        let state = crate::shared(context);
+        state.broadcast.borrow().drain_for(state.isolate_id)
+    };
+    if pending.is_empty() {
+        return false;
+    }
+    let live = crate::world::live_worlds(context);
+    for (channel_id, world, msg) in pending {
+        if !live.contains(&world) {
+            continue;
+        }
+        crate::world::in_world(context, world, |cx| {
+            let Some(channel) = find_channel(cx, channel_id) else {
+                return;
+            };
+            if let Err(error) = dispatch_broadcast(&channel, &msg.data, &msg.origin, cx) {
+                crate::report(cx, &error);
+            }
+            let _ = cx.run_jobs();
+        });
+    }
+    true
+}
+
 /// The other end closed: nothing comes through this port again.
 fn close_port(port: &JsObject) {
     with_target(&port.clone().into(), |data| {
@@ -581,15 +850,47 @@ fn hear(port: &JsObject, data: &Cloned, ends: Vec<PortEnd>, context: &mut Contex
         let data = data.to_value(context)?;
         let mut ports = Vec::new();
         for end in ends {
-            ports.push(adopt_port(end, context)?);
+            if let Some(obj) = adopt_port(end, context)?.as_object() {
+                ports.push(obj);
+            }
         }
-        let ports = crate::native::array(context, ports);
-        deliver(
-            &JsValue::undefined(),
-            &[data, ports],
-            &HeapObj::from_js_object(port.clone()),
-            context,
-        )
+        let ports = frozen_ports(ports, context);
+        let port = resolve_transferred(port);
+        let ready = with_target(&port.clone().into(), |target| {
+            match &mut *target.kind.borrow_mut() {
+                Kind::Port { closed: true, .. } | Kind::Port { detached: true, .. } => false,
+                Kind::Port {
+                    started: false,
+                    queue,
+                    ..
+                } => {
+                    queue.push_back((
+                        HeapVal::from_js_value(data.clone()),
+                        HeapVal::from_js_value(ports.clone()),
+                    ));
+                    false
+                }
+                Kind::Port {
+                    started: true,
+                    queue,
+                    ..
+                } if !queue.is_empty() => {
+                    queue.push_back((
+                        HeapVal::from_js_value(data.clone()),
+                        HeapVal::from_js_value(ports.clone()),
+                    ));
+                    schedule_drain(context, &port);
+                    false
+                }
+                _ => true,
+            }
+        })?;
+        if ready {
+            let event =
+                make_trusted_message_event(context, data, "", None, JsValue::null(), ports)?;
+            dispatch(&port, &event, context)?;
+        }
+        Ok::<(), boa_engine::JsError>(())
     })();
     if let Err(error) = heard {
         crate::report(context, &error);
@@ -600,6 +901,20 @@ fn hear(port: &JsObject, data: &Cloned, ends: Vec<PortEnd>, context: &mut Contex
 }
 
 // ─── BroadcastChannel ───────────────────────────────────────────────────────────────────────
+
+fn broadcast_origin(context: &mut Context) -> crate::origin::OriginValue {
+    crate::origin::current_origin(context).unwrap_or(crate::origin::OriginValue::Opaque(0))
+}
+
+fn find_channel(context: &Context, id: u64) -> Option<JsObject> {
+    let dom = crate::world::realm_data::<HeapBox<crate::dom_events::Dom>>(context)?;
+    dom.messaging
+        .channels
+        .borrow()
+        .iter()
+        .find(|(cid, _)| *cid == id)
+        .map(|(_, obj)| obj.to_js_object())
+}
 
 fn make_channel(
     prototype: &JsObject,
@@ -612,8 +927,21 @@ fn make_channel(
         ));
     }
     let name = arg_text(args, 0, context)?;
+    let origin = broadcast_origin(context);
+    let world = crate::world::current_world(context);
+    let id = {
+        let state = crate::shared(context);
+        state.broadcast.borrow().register(
+            name.clone(),
+            origin,
+            state.isolate_id,
+            world,
+            Arc::clone(&state.wake),
+        )
+    };
     let data = TargetData::new(
         Kind::Channel {
+            id,
             name,
             closed: false,
         },
@@ -624,37 +952,78 @@ fn make_channel(
     dom.messaging
         .channels
         .borrow_mut()
-        .push(HeapObj::from_js_object(channel.clone()));
+        .push((id, HeapObj::from_js_object(channel.clone())));
     dom.mark_dirty();
     Ok(channel)
 }
 
-fn channel_state(this: &JsValue) -> JsResult<(String, bool)> {
+fn channel_state(this: &JsValue) -> JsResult<(u64, String, bool)> {
     with_target(this, |data| match &*data.kind.borrow() {
-        Kind::Channel { name, closed } => Ok((name.clone(), *closed)),
+        Kind::Channel { id, name, closed } => Ok((*id, name.clone(), *closed)),
         _ => Err(type_error("Illegal invocation")),
     })?
 }
 
+fn dispatch_broadcast(
+    channel: &JsObject,
+    data: &Cloned,
+    origin: &crate::origin::OriginValue,
+    context: &mut Context,
+) -> JsResult<()> {
+    if channel_state(&channel.clone().into())?.2 || !broadcast::is_realm_active(context) {
+        return Ok(());
+    }
+    let value = data.to_value(context)?;
+    let origin_text = origin.serialize();
+    let ports = frozen_ports(Vec::new(), context);
+    let event = make_trusted_message_event(
+        context,
+        value,
+        &origin_text,
+        Some(origin.clone()),
+        JsValue::null(),
+        ports,
+    )?;
+    dispatch(channel, &event, context)?;
+    Ok(())
+}
+
+#[derive(Clone, Trace)]
+struct LocalBroadcast {
+    channel: HeapObj,
+    #[boa_heap(ignore)]
+    world: crate::WorldId,
+    #[boa_heap(ignore)]
+    data: Cloned,
+    #[boa_heap(ignore)]
+    origin: crate::origin::OriginValue,
+}
+
 fn deliver_broadcast(
     _: &JsValue,
-    args: &[JsValue],
-    channel: &HeapObj,
+    _: &[JsValue],
+    local: &LocalBroadcast,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let channel = &channel.to_js_object();
-    if channel_state(&channel.clone().into())?.1 {
-        return Ok(JsValue::undefined());
+    let channel = local.channel.to_js_object();
+    if local.world == crate::world::current_world(context) {
+        dispatch_broadcast(&channel, &local.data, &local.origin, context)?;
+    } else if crate::world::live_worlds(context).contains(&local.world) {
+        crate::world::in_world(context, local.world, |cx| {
+            dispatch_broadcast(&channel, &local.data, &local.origin, cx)
+        })?;
     }
-    let class = dom(context)?.message_event.to_js_object();
-    let event = new_event_of(context, &class, "message", &[("data", arg(args, 0))])?;
-    dispatch(channel, &event, context)?;
     Ok(JsValue::undefined())
 }
 
 const CHANNEL_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("postMessage", 1, |this, args, cx| {
-        let (name, closed) = channel_state(this)?;
+        let (id, name, closed) = channel_state(this)?;
+        if args.is_empty() {
+            return Err(type_error(
+                "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
+            ));
+        }
         if closed {
             return Err(dom_exception_error(
                 cx,
@@ -662,50 +1031,66 @@ const CHANNEL_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
                 "InvalidStateError",
             ));
         }
-        let me = this.as_object().expect("a channel");
-        let listeners: Vec<JsObject> = dom(cx)?
-            .messaging
-            .channels
-            .borrow()
-            .iter()
-            .filter(|c| !c.equals_js_object(&me))
-            .map(HeapObj::to_js_object)
-            .collect();
-        for channel in listeners {
-            if channel_state(&channel.clone().into())?.0 != name {
+        let cloned = Cloned::from_value(&arg(args, 0), cx)?;
+        if !broadcast::is_realm_active(cx) {
+            return Ok(JsValue::undefined());
+        }
+        let origin = broadcast_origin(cx);
+        let local_targets = {
+            let state = crate::shared(cx);
+            state
+                .broadcast
+                .borrow()
+                .post(id, &name, &origin, state.isolate_id, cloned.clone())
+        };
+        let here = crate::world::current_world(cx);
+        let live = crate::world::live_worlds(cx);
+        for (target_id, target_world) in local_targets {
+            if !live.contains(&target_world) {
                 continue;
             }
-            let data = copy(&arg(args, 0), &JsValue::undefined(), cx)?;
-            let fire = closure(
-                cx,
-                "",
-                1,
-                deliver_broadcast,
-                HeapObj::from_js_object(channel),
-            );
-            crate::set_timeout(cx, fire.into(), 0., false, vec![data]);
+            let channel = if target_world == here {
+                find_channel(cx, target_id)
+            } else {
+                crate::world::in_world(cx, target_world, |cx| find_channel(cx, target_id))
+            };
+            let Some(channel) = channel else {
+                continue;
+            };
+            let payload = LocalBroadcast {
+                channel: HeapObj::from_js_object(channel),
+                world: target_world,
+                data: cloned.clone(),
+                origin: origin.clone(),
+            };
+            let fire = closure(cx, "", 0, deliver_broadcast, payload);
+            crate::set_timeout(cx, fire.into(), 0., false, Vec::new());
         }
         Ok(JsValue::undefined())
     }),
     ("close", 0, |this, _, cx| {
-        with_target(this, |data| {
-            if let Kind::Channel { closed, .. } = &mut *data.kind.borrow_mut() {
+        let id = with_target(this, |data| match &mut *data.kind.borrow_mut() {
+            Kind::Channel { id, closed, .. } => {
                 *closed = true;
+                Some(*id)
             }
+            _ => None,
         })?;
-        let me = this.as_object().expect("a channel");
-        dom(cx)?
-            .messaging
-            .channels
-            .borrow_mut()
-            .retain(|c| !c.equals_js_object(&me));
+        if let Some(id) = id {
+            crate::shared(cx).broadcast.borrow().unregister(id);
+            dom(cx)?
+                .messaging
+                .channels
+                .borrow_mut()
+                .retain(|(cid, _)| *cid != id);
+        }
         Ok(JsValue::undefined())
     }),
 ];
 
 const CHANNEL_ACCESSORS: &[(&str, NativeFunctionPointer, Option<NativeFunctionPointer>)] = &[(
     "name",
-    |this, _, _| Ok(js_text(&channel_state(this)?.0)),
+    |this, _, _| Ok(js_text(&channel_state(this)?.1)),
     None,
 )];
 

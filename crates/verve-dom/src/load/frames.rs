@@ -302,6 +302,34 @@ impl State {
         self.origin_text(&self.document_url(self.origin_document(doc)))
     }
 
+    /// Persistent opaque origin identity for `doc`, allocated once per document.
+    pub(crate) fn opaque_id_for(&mut self, doc: NodeId) -> u64 {
+        *self
+            .opaque_origins
+            .entry(doc)
+            .or_insert_with(verve::origin::fresh_opaque_id)
+    }
+
+    /// The structured WHATWG origin of `doc` (tuple or persistent opaque identity), for the
+    /// `Origin` API (`Origin.from(window)` and `Origin.from(messageEvent)`).
+    pub(crate) fn document_origin_value(&mut self, doc: NodeId) -> verve::origin::OriginValue {
+        if self.sandboxed(doc, "allow-same-origin") {
+            return verve::origin::OriginValue::Opaque(self.opaque_id_for(doc));
+        }
+        let origin_doc = self.origin_document(doc);
+        let url = self.document_url(origin_doc);
+        match url.origin() {
+            url::Origin::Tuple(scheme, host, port) => verve::origin::OriginValue::Tuple {
+                scheme,
+                host: host.to_string(),
+                port,
+            },
+            url::Origin::Opaque(_) => {
+                verve::origin::OriginValue::Opaque(self.opaque_id_for(origin_doc))
+            }
+        }
+    }
+
     /// The origin of `url`, written: `file://` for a local page's, as Chromium writes it.
     pub(crate) fn origin_text(&self, url: &Url) -> String {
         if url.scheme() == "file" {

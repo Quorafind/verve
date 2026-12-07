@@ -36,6 +36,7 @@ pub mod node;
 mod node_subtypes;
 pub mod numeric;
 pub mod observers;
+pub(crate) mod origin;
 pub mod permissions;
 pub mod platform;
 pub mod range;
@@ -86,6 +87,7 @@ pub type Accessor = (
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     ClassList,
+    SandboxList,
     Style,
     /// `getComputedStyle`'s answer, read-only.
     Computed,

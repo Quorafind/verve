@@ -73,6 +73,7 @@ mod node;
 mod node_url;
 #[cfg(feature = "npm")]
 pub mod npm;
+pub mod origin;
 mod os;
 mod package_json;
 mod path;
@@ -268,8 +269,12 @@ struct Shared {
     /// How deep in `console.group` the next line is written.
     console_depth: std::cell::Cell<usize>,
     echo: bool,
+    /// Process-unique identifier of this runtime isolate (for same- vs cross-isolate broadcast).
+    isolate_id: u64,
     /// What each `URL.createObjectURL` address stands for: shared with this realm's workers.
     blobs: RefCell<blob::BlobStore>,
+    /// Shared `BroadcastChannel` hub for this isolate, its frames, and the workers it spawns.
+    broadcast: RefCell<messaging::BroadcastHub>,
     /// The workers this realm started.
     network: RefCell<network::State>,
     /// The host's say over `fetch`: see [`browser_net`].
@@ -514,7 +519,9 @@ impl Runtime {
             console_counts: RefCell::new(HashMap::new()),
             console_depth: std::cell::Cell::new(0),
             echo: std::env::var_os("VERVE_ECHO").is_some(),
+            isolate_id: messaging::next_isolate_id(),
             blobs: RefCell::new(blob::BlobStore::default()),
+            broadcast: RefCell::new(messaging::BroadcastHub::default()),
             network: RefCell::new(network::State::default()),
             browser: RefCell::default(),
             fs_io: RefCell::default(),
@@ -937,7 +944,9 @@ impl Runtime {
         let woken = state.wake.is_set();
         // A worker's, on this realm's clock.
         let worker = worker::next_due(&self.context, woken).map(|wait| self.now() + wait);
-        let worker = if worker_threads::has_pending(&self.context) {
+        let worker = if worker_threads::has_pending(&self.context)
+            || messaging::has_pending(&self.context)
+        {
             Some(self.now())
         } else {
             worker

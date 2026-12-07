@@ -86,10 +86,20 @@ pub(crate) enum Kind {
         other: Option<HeapObj>,
         started: bool,
         closed: bool,
-        /// Messages that came before the port was started.
-        queue: Vec<(HeapVal, HeapVal)>,
+        /// Detached (neutered) after being transferred; cannot be transferred again or post.
+        detached: bool,
+        /// The world/realm that owns this port (used for cross-world message delivery).
+        #[boa_heap(ignore)]
+        world: crate::WorldId,
+        /// When transferred within the same isolate, points to the replacement port so in-flight
+        /// messages follow the transfer chain.
+        transferred_to: Option<HeapObj>,
+        /// FIFO port message queue: all messages delivered to this port wait here in order until
+        /// the port is started and each drain task dispatches the front entry.
+        queue: std::collections::VecDeque<(HeapVal, HeapVal)>,
     },
     Channel {
+        id: u64,
         name: String,
         closed: bool,
     },
@@ -159,6 +169,10 @@ struct EventState {
     path: Vec<HeapVal>,
     /// What an event derived from `Event` adds: `detail`, `data`, `code`…
     fields: Vec<(String, HeapVal)>,
+    /// The real sender origin carried by a host-dispatched `MessageEvent`, consulted by
+    /// `Origin.from(event)`. Script-constructed `MessageEvent`s leave this `None`.
+    #[boa_heap(ignore)]
+    origin: Option<crate::origin::OriginValue>,
 }
 #[derive(Trace, JsData)]
 struct EventData(HeapRefCell<EventState>);
@@ -366,8 +380,11 @@ fn make_classes(context: &mut Context) -> JsResult<Dom> {
         "MessageEvent",
         1,
         |p, a, cx| {
-            let ports = crate::native::array(cx, Vec::new());
-            make_event(
+            let empty = crate::native::array(cx, Vec::new());
+            if let Some(obj) = empty.as_object() {
+                let _ = obj.set_integrity_level(boa_engine::object::IntegrityLevel::Frozen, cx);
+            }
+            make_event_as(
                 p,
                 a,
                 &[
@@ -375,8 +392,9 @@ fn make_classes(context: &mut Context) -> JsResult<Dom> {
                     ("origin", js_text("")),
                     ("lastEventId", js_text("")),
                     ("source", JsValue::null()),
-                    ("ports", ports),
+                    ("ports", empty),
                 ],
+                message_event_member,
                 cx,
             )
         },
@@ -608,6 +626,48 @@ fn progress_member(name: &str, value: JsValue, context: &mut Context) -> JsResul
     Ok(number.into())
 }
 
+/// A `MessageEventInit` member as WebIDL converts it: `ports` becomes a frozen array copy.
+fn message_event_member(name: &str, value: JsValue, context: &mut Context) -> JsResult<JsValue> {
+    if name == "ports" {
+        let items = iterate_sequence(&value, context)?;
+        let frozen = crate::native::array(context, items);
+        if let Some(obj) = frozen.as_object() {
+            let _ = obj.set_integrity_level(boa_engine::object::IntegrityLevel::Frozen, context);
+        }
+        return Ok(frozen);
+    }
+    Ok(value)
+}
+
+/// Strict WebIDL `sequence<T>` iteration via `[Symbol.iterator]` (throws `TypeError` for
+/// primitives, `null`, and non-iterable array-like objects such as `{ length: 1 }`).
+pub(crate) fn iterate_sequence(value: &JsValue, context: &mut Context) -> JsResult<Vec<JsValue>> {
+    let Some(object) = value.as_object() else {
+        return Err(type_error("The provided value is not iterable."));
+    };
+    let iterator_fn = object.get(JsSymbol::iterator(), context)?;
+    if !iterator_fn.is_callable() {
+        return Err(type_error("The provided value is not iterable."));
+    }
+    let iterator = crate::call(context, &iterator_fn, value, &[])?;
+    let Some(iter_obj) = iterator.as_object() else {
+        return Err(type_error("Iterator result is not an object."));
+    };
+    let next_fn = iter_obj.get(js_string!("next"), context)?;
+    let mut items = Vec::new();
+    loop {
+        let step = crate::call(context, &next_fn, &iterator, &[])?;
+        let Some(step_obj) = step.as_object() else {
+            return Err(type_error("Iterator result is not an object."));
+        };
+        if step_obj.get(js_string!("done"), context)?.to_boolean() {
+            break;
+        }
+        items.push(step_obj.get(js_string!("value"), context)?);
+    }
+    Ok(items)
+}
+
 /// [`make_event`] with each given member of `init` converted by `convert` to its WebIDL type.
 fn make_event_as(
     prototype: &JsObject,
@@ -650,6 +710,7 @@ fn make_event_as(
         trusted: false,
         path: Vec::new(),
         fields: own,
+        origin: None,
     };
     let data = EventData(HeapRefCell::new(state));
     Ok(JsObject::from_proto_and_data_in(
@@ -837,6 +898,34 @@ pub(crate) fn new_event_of(
         dict.set(JsString::from(*key), value.clone(), false, context)?;
     }
     class.construct(&[js_text(kind), dict.into()], None, context)
+}
+
+/// Records the real origin of a host-dispatched `MessageEvent` for `Origin.from(event)`.
+pub(crate) fn set_event_origin(event: &JsObject, origin: crate::origin::OriginValue) {
+    if let Some(data) = event.downcast_ref::<EventData>() {
+        data.0.borrow_mut().origin = Some(origin);
+    }
+}
+
+/// Marks whether `event` was dispatched by the host (`isTrusted`).
+pub(crate) fn set_event_trusted(event: &JsObject, trusted: bool) {
+    if let Some(data) = event.downcast_ref::<EventData>() {
+        data.0.borrow_mut().trusted = trusted;
+    }
+}
+
+/// Directly sets a derived event field (preserving `undefined`, unlike `EventInit` defaults).
+pub(crate) fn set_event_field(event: &JsObject, name: &str, value: JsValue) {
+    if let Some(data) = event.downcast_ref::<EventData>() {
+        set_field(&mut data.0.borrow_mut(), name, value);
+    }
+}
+
+/// Reads the real origin attached to a host-dispatched `MessageEvent`, if any.
+pub(crate) fn event_origin(value: &JsValue) -> Option<crate::origin::OriginValue> {
+    let object = value.as_object()?;
+    let data = object.downcast_ref::<EventData>()?;
+    data.0.borrow().origin.clone()
 }
 
 // ─── EventTarget ────────────────────────────────────────────────────────────────────────────

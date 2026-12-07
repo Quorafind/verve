@@ -77,6 +77,11 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
     verve::dom_events::set_world_counterpart(context, |target, cx| {
         Ok(bind::node_id(target).map(|id| bind::node::wrap(cx, id)))
     });
+    verve::origin::set_host_origin_extractor(context, bind::origin::extract);
+    verve::messaging::set_realm_active_check(context, |cx| {
+        let doc = bind::frames::window_document(cx);
+        crate::state::shared(cx).borrow().fully_active(doc)
+    });
     install_classes(context, &options).map_err(|error| verve::describe(context, &error))?;
     let storage = options.storage;
     if let Some(storage) = storage {
