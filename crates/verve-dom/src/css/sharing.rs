@@ -287,7 +287,9 @@ fn sibling_hash(
         data.attrs.len().hash(&mut hasher);
         for (k, v) in &data.attrs {
             k.as_ref().hash(&mut hasher);
-            v.as_ref().hash(&mut hasher);
+            if k.as_ref() != "style" || !data.style_attr_dirty {
+                v.as_ref().hash(&mut hasher);
+            }
         }
         data.classes.len().hash(&mut hasher);
         for c in &data.classes {

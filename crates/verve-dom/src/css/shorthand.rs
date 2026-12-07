@@ -70,14 +70,40 @@ pub(super) fn note_var(style: &mut Style, longhand: &str, varied: bool) {
 
 fn sides(style: &mut Style, key: &str, value: &str) {
     let varied = value.contains("var(");
-    for (side, v) in SIDES.iter().zip(box_sides(value)) {
-        let name = if key == "inset" {
-            (*side).to_owned()
-        } else {
-            format!("{key}-{side}")
-        };
-        note_var(style, &name, varied);
-        style.insert(name, v);
+    let targets: [&'static str; 4] = match key {
+        "padding" => [
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ],
+        "margin" => ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+        "inset" => ["top", "right", "bottom", "left"],
+        "scroll-margin" => [
+            "scroll-margin-top",
+            "scroll-margin-right",
+            "scroll-margin-bottom",
+            "scroll-margin-left",
+        ],
+        "scroll-padding" => [
+            "scroll-padding-top",
+            "scroll-padding-right",
+            "scroll-padding-bottom",
+            "scroll-padding-left",
+        ],
+        _ => {
+            for (side, v) in SIDES.iter().zip(box_sides(value)) {
+                let name = format!("{key}-{side}");
+                note_var(style, &name, varied);
+                style.insert(name, v);
+            }
+            style.insert(key.to_owned(), value.to_owned());
+            return;
+        }
+    };
+    for (name, v) in targets.into_iter().zip(box_sides(value)) {
+        note_var(style, name, varied);
+        style.insert(name.to_owned(), v);
     }
     style.insert(key.to_owned(), value.to_owned());
 }
@@ -123,59 +149,141 @@ fn container(style: &mut Style, key: &str, value: &str) {
 }
 
 fn border_sides(style: &mut Style, key: &str, value: &str) {
-    let part = key.trim_start_matches("border-");
     let varied = value.contains("var(");
-    for (side, v) in SIDES.iter().zip(box_sides(value)) {
-        let name = format!("border-{side}-{part}");
-        note_var(style, &name, varied);
-        style.insert(name, v);
+    let targets: [&'static str; 4] = match key {
+        "border-width" => [
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+        ],
+        "border-style" => [
+            "border-top-style",
+            "border-right-style",
+            "border-bottom-style",
+            "border-left-style",
+        ],
+        "border-color" => [
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ],
+        _ => {
+            let part = key.trim_start_matches("border-");
+            for (side, v) in SIDES.iter().zip(box_sides(value)) {
+                let name = format!("border-{side}-{part}");
+                note_var(style, &name, varied);
+                style.insert(name, v);
+            }
+            style.insert(key.to_owned(), value.to_owned());
+            return;
+        }
+    };
+    for (name, v) in targets.into_iter().zip(box_sides(value)) {
+        note_var(style, name, varied);
+        style.insert(name.to_owned(), v);
     }
     style.insert(key.to_owned(), value.to_owned());
 }
 
+const BORDER_ALL_SIDES: [(&str, &str, &str, &str); 4] = [
+    (
+        "border-top",
+        "border-top-width",
+        "border-top-style",
+        "border-top-color",
+    ),
+    (
+        "border-right",
+        "border-right-width",
+        "border-right-style",
+        "border-right-color",
+    ),
+    (
+        "border-bottom",
+        "border-bottom-width",
+        "border-bottom-style",
+        "border-bottom-color",
+    ),
+    (
+        "border-left",
+        "border-left-width",
+        "border-left-style",
+        "border-left-color",
+    ),
+];
+
 fn border(style: &mut Style, key: &str, value: &str) {
     let (width, line, color) = border_parts(value);
     let varied = value.contains("var(");
-    let targets: Vec<String> = match key {
-        "border" => SIDES.iter().map(|s| format!("border-{s}")).collect(),
-        other => vec![other.to_owned()],
+    let single: Option<(&str, &str, &str, &str)> = match key {
+        "border-top" => Some(BORDER_ALL_SIDES[0]),
+        "border-right" => Some(BORDER_ALL_SIDES[1]),
+        "border-bottom" => Some(BORDER_ALL_SIDES[2]),
+        "border-left" => Some(BORDER_ALL_SIDES[3]),
+        "outline" => Some(("outline", "outline-width", "outline-style", "outline-color")),
+        _ => None,
     };
-    for target in &targets {
-        for (part, text) in [("width", &width), ("style", &line), ("color", &color)] {
-            let name = format!("{target}-{part}");
-            note_var(style, &name, varied);
-            style.insert(name, text.clone());
-        }
-        style.insert(target.clone(), value.to_owned());
+    if let Some((target, w_name, s_name, c_name)) = single {
+        note_var(style, w_name, varied);
+        style.insert(w_name.to_owned(), width);
+        note_var(style, s_name, varied);
+        style.insert(s_name.to_owned(), line);
+        note_var(style, c_name, varied);
+        style.insert(c_name.to_owned(), color);
+        style.insert(target.to_owned(), value.to_owned());
+        return;
     }
     if key == "border" {
-        for (part, text) in [("width", width), ("style", line), ("color", color)] {
-            let name = format!("border-{part}");
-            note_var(style, &name, varied);
-            style.insert(name, text);
+        for (target, w_name, s_name, c_name) in BORDER_ALL_SIDES {
+            note_var(style, w_name, varied);
+            style.insert(w_name.to_owned(), width.clone());
+            note_var(style, s_name, varied);
+            style.insert(s_name.to_owned(), line.clone());
+            note_var(style, c_name, varied);
+            style.insert(c_name.to_owned(), color.clone());
+            style.insert(target.to_owned(), value.to_owned());
         }
-        style.insert("border".into(), value.to_owned());
+        note_var(style, "border-width", varied);
+        style.insert("border-width".to_owned(), width);
+        note_var(style, "border-style", varied);
+        style.insert("border-style".to_owned(), line);
+        note_var(style, "border-color", varied);
+        style.insert("border-color".to_owned(), color);
+        style.insert("border".to_owned(), value.to_owned());
+        return;
     }
+    for (part, text) in [("width", &width), ("style", &line), ("color", &color)] {
+        let name = format!("{key}-{part}");
+        note_var(style, &name, varied);
+        style.insert(name, text.clone());
+    }
+    style.insert(key.to_owned(), value.to_owned());
 }
 
 fn radius(style: &mut Style, key: &str, value: &str) {
+    const CORNERS: [&str; 4] = [
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ];
     let varied = value.contains("var(");
-    let corners = ["top-left", "top-right", "bottom-right", "bottom-left"];
     let (horiz_raw, vert_raw) = match value.split_once('/') {
         Some((h, v)) => (h, Some(v)),
         None => (value, None),
     };
     let horiz = box_sides(horiz_raw);
     let vert = vert_raw.map(box_sides);
-    for (idx, corner) in corners.iter().enumerate() {
-        let name = format!("border-{corner}-radius");
-        note_var(style, &name, varied);
+    for (idx, name) in CORNERS.into_iter().enumerate() {
+        note_var(style, name, varied);
         let h = &horiz[idx];
         let combined = match &vert {
             Some(vs) if &vs[idx] != h => format!("{h} {}", vs[idx]),
             _ => h.clone(),
         };
-        style.insert(name, combined);
+        style.insert(name.to_owned(), combined);
     }
     style.insert(key.to_owned(), value.to_owned());
 }

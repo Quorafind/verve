@@ -1,22 +1,68 @@
-//! A node's properties after the cascade: what a `HashMap<String, String>` of them would hold,
-//! with the custom properties kept apart and shared.
+//! A node's properties after the cascade: non-inherited own properties, copy-on-write shared
+//! inherited properties, and copy-on-write overlay custom properties.
 //!
-//! A theme sets a thousand custom properties on one element and every element below inherits
-//! them unchanged, so a style holds them as an `Arc` it shares with its parent: an element that
-//! declares none of its own copies none of them, and comparing or hashing two styles that share
-//! them reads none of them either. An element that sets one gets a map of its own (copy on
-//! write). Asking for a property, in either kind, is as for a map.
+//! A theme sets hundreds of custom properties and dozens of inherited properties (`font-family`,
+//! `color`, `line-height`…) on an ancestor and most descendants inherit them unchanged. Keeping
+//! both inherited ordinary properties and custom properties behind `Arc` lets `inherit_from()`
+//! run in O(1) with zero allocations, and lets style equality and hashing skip shared layers.
 
-use std::collections::{HashMap, HashSet, hash_map};
+use std::collections::{HashMap, hash_map};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Index;
 use std::sync::{Arc, OnceLock, Weak};
 
+use super::values::is_plain_inherited;
+use crate::fxhash::{FxHashMap, FxHashSet};
+
 /// Maximum overlay chain depth before flattening custom properties into a fresh root layer.
 const MAX_OVERLAY_DEPTH: u8 = 8;
 /// Minimum inherited custom-property count to justify allocating an overlay layer instead of cloning.
 const MIN_OVERLAY_PARENT_LEN: usize = 8;
+
+/// Copy-on-write table of ordinary CSS inherited properties (`color`, `font-*`, `line-height`, …)
+/// shared across parents and children that do not override them.
+#[derive(Default)]
+struct InheritedProps {
+    map: FxHashMap<String, String>,
+    sum_hash: OnceLock<u64>,
+}
+
+impl Clone for InheritedProps {
+    fn clone(&self) -> Self {
+        Self {
+            map: self.map.clone(),
+            sum_hash: OnceLock::new(),
+        }
+    }
+}
+
+impl InheritedProps {
+    fn sum_hash(&self) -> u64 {
+        *self.sum_hash.get_or_init(|| {
+            self.map
+                .iter()
+                .map(|(k, v)| entry_hash(k, v))
+                .fold(0u64, u64::wrapping_add)
+        })
+    }
+
+    fn eq_inherited(a: &Arc<InheritedProps>, b: &Arc<InheritedProps>) -> bool {
+        Arc::ptr_eq(a, b)
+            || (a.map.len() == b.map.len() && a.sum_hash() == b.sum_hash() && a.map == b.map)
+    }
+
+    fn layer_bytes(&self) -> (u64, u64) {
+        let pair = 2 * std::mem::size_of::<String>() as u64 + 1;
+        let bytes = self
+            .map
+            .iter()
+            .map(|(k, v)| pair + (k.len() + v.len()) as u64 + 16)
+            .sum::<u64>()
+            + 48;
+        (self.map.len() as u64, bytes)
+    }
+}
 
 /// The custom properties of a style, stored as an immutable parent chain with a small local delta
 /// (`own`) so setting a few `--*` variables on a descendant never clones hundreds of theme variables.
@@ -24,7 +70,7 @@ const MIN_OVERLAY_PARENT_LEN: usize = 8;
 struct Customs {
     parent: Option<Arc<Customs>>,
     /// Local overrides (`Some(v)`) or tombstones (`None`, removing a parent entry).
-    own: HashMap<String, Option<String>>,
+    own: FxHashMap<String, Option<String>>,
     depth: u8,
     /// Cached `(logical_len, sum_of_entry_hashes)` across the full chain.
     summary: OnceLock<(usize, u64)>,
@@ -71,9 +117,9 @@ impl Customs {
         hash.wrapping_add(len as u64)
     }
 
-    fn flatten(&self) -> HashMap<String, Option<String>> {
-        let mut out = HashMap::with_capacity(self.len());
-        let mut seen: HashSet<&str> = HashSet::new();
+    fn flatten(&self) -> FxHashMap<String, Option<String>> {
+        let mut out = FxHashMap::with_capacity_and_hasher(self.len(), Default::default());
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
         let mut cur = Some(self);
         while let Some(layer) = cur {
             for (key, value) in &layer.own {
@@ -90,7 +136,7 @@ impl Customs {
 
     fn effective_entries(&self) -> Vec<(&String, &String)> {
         let mut out = Vec::with_capacity(self.len());
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
         let mut cur = Some(self);
         while let Some(layer) = cur {
             for (key, value) in &layer.own {
@@ -230,7 +276,7 @@ const MAX_CUSTOMS_POOL_BUCKETS: usize = 512;
 
 #[derive(Default)]
 pub(super) struct CustomsPool {
-    by_summary: HashMap<(usize, u64), Vec<Weak<Customs>>>,
+    by_summary: FxHashMap<(usize, u64), Vec<Weak<Customs>>>,
 }
 
 impl CustomsPool {
@@ -276,16 +322,38 @@ impl CustomsPool {
 }
 
 /// A node's properties, after the cascade.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Style {
-    plain: HashMap<String, String>,
-    /// `None` is none at all, which most nodes of a page without a theme have.
+    /// Non-inherited ordinary properties (and transient `\u{0}` sentinel keys during cascade).
+    own: FxHashMap<String, String>,
+    /// Inherited ordinary properties, shared copy-on-write with the parent.
+    inherited: Option<Arc<InheritedProps>>,
+    /// Custom properties (`--*`), shared copy-on-write with the parent.
     custom: Option<Arc<Customs>>,
     /// The custom properties set or removed since this style was made: only these can be
     /// declared by the node itself, and so only these need working out.
     touched: Vec<String>,
+    /// Cached sum-hash of `own` entries; cleared on any mutation of `own`.
+    own_hash: OnceLock<u64>,
 }
 
+impl Clone for Style {
+    fn clone(&self) -> Self {
+        let own_hash = OnceLock::new();
+        if let Some(&h) = self.own_hash.get() {
+            let _ = own_hash.set(h);
+        }
+        Self {
+            own: self.own.clone(),
+            inherited: self.inherited.clone(),
+            custom: self.custom.clone(),
+            touched: self.touched.clone(),
+            own_hash,
+        }
+    }
+}
+
+#[inline]
 fn is_custom(name: &str) -> bool {
     name.starts_with("--")
 }
@@ -297,17 +365,20 @@ impl Style {
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            plain: HashMap::with_capacity(capacity),
+            own: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
             ..Self::default()
         }
     }
 
-    /// What a child inherits of it as to custom properties: all of them, shared.
-    pub(super) fn with_shared_customs(&self, capacity: usize) -> Self {
+    /// O(1) zero-allocation child style inheriting both ordinary inherited properties and custom
+    /// properties from `self` by sharing their `Arc` layers copy-on-write.
+    pub(super) fn inherit_from(&self) -> Self {
         Self {
-            plain: HashMap::with_capacity(capacity),
+            own: FxHashMap::default(),
+            inherited: self.inherited.clone(),
             custom: self.custom.clone(),
             touched: Vec::new(),
+            own_hash: OnceLock::new(),
         }
     }
 
@@ -315,8 +386,10 @@ impl Style {
         let name = name.as_ref();
         if is_custom(name) {
             self.custom.as_deref()?.get(name)
+        } else if is_plain_inherited(name) {
+            self.inherited.as_deref()?.map.get(name)
         } else {
-            self.plain.get(name)
+            self.own.get(name)
         }
     }
 
@@ -331,15 +404,121 @@ impl Style {
                 .entry(name.to_owned())
                 .or_insert_with(|| Some(existing));
             entry.as_mut()
+        } else if is_plain_inherited(name) {
+            if !self.inherited.as_deref()?.map.contains_key(name) {
+                return None;
+            }
+            self.inherited_mut().map.get_mut(name)
         } else {
-            self.plain.get_mut(name)
+            self.own_hash = OnceLock::new();
+            self.own.get_mut(name)
         }
     }
 
-    /// The ordinary properties, to change in place: the custom ones, which a style shares with
-    /// its parent, are asked for by name.
-    pub(super) fn plain_iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut String)> {
-        self.plain.iter_mut()
+    /// Mutable iterator over non-inherited own properties (invalidates `own_hash`).
+    pub(super) fn own_iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut String)> {
+        self.own_hash = OnceLock::new();
+        self.own.iter_mut()
+    }
+
+    /// Whether this style holds any inherited ordinary properties.
+    #[inline]
+    pub(super) fn has_inherited(&self) -> bool {
+        self.inherited.as_deref().is_some_and(|i| !i.map.is_empty())
+    }
+
+    /// Mutable iterator over inherited ordinary properties (triggers copy-on-write if shared).
+    pub(super) fn inherited_iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut String)> {
+        self.inherited_mut().map.iter_mut()
+    }
+
+    /// Whether `self` and `other` share the exact same `Arc` of inherited ordinary properties.
+    #[inline]
+    pub(super) fn shares_inherited_with(&self, other: &Self) -> bool {
+        match (&self.inherited, &other.inherited) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Whether `self` and `other` have equal inherited ordinary properties.
+    pub(super) fn same_inherited(&self, other: &Self) -> bool {
+        match (&self.inherited, &other.inherited) {
+            (None, None) => true,
+            (Some(a), Some(b)) => InheritedProps::eq_inherited(a, b),
+            (Some(only), None) | (None, Some(only)) => only.map.is_empty(),
+        }
+    }
+
+    /// Read-only view of non-inherited own properties.
+    #[inline]
+    pub(super) fn own(&self) -> &FxHashMap<String, String> {
+        &self.own
+    }
+
+    /// Iterator over all ordinary (non-custom) properties: own + inherited.
+    pub fn plain_iter(&self) -> impl Iterator<Item = (&String, &String)> + '_ {
+        self.own.iter().chain(
+            self.inherited
+                .as_deref()
+                .into_iter()
+                .flat_map(|i| i.map.iter()),
+        )
+    }
+
+    /// Calls `visit(property_name)` for each ordinary (non-custom) property whose value differs
+    /// between `self` and `other` (including properties present in only one style). Stops early
+    /// and returns `false` if `visit` returns `false`; skips the inherited layer in O(1) when
+    /// both styles share the same `Arc<InheritedProps>`.
+    pub fn for_each_plain_diff(&self, other: &Self, mut visit: impl FnMut(&str) -> bool) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        for (name, value) in &self.own {
+            if other.own.get(name) != Some(value) && !visit(name) {
+                return false;
+            }
+        }
+        for name in other.own.keys() {
+            if !self.own.contains_key(name) && !visit(name) {
+                return false;
+            }
+        }
+        if self.shares_inherited_with(other) {
+            return true;
+        }
+        match (&self.inherited, &other.inherited) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                for (name, value) in &a.map {
+                    if b.map.get(name) != Some(value) && !visit(name) {
+                        return false;
+                    }
+                }
+                for name in b.map.keys() {
+                    if !a.map.contains_key(name) && !visit(name) {
+                        return false;
+                    }
+                }
+            }
+            (Some(only), None) | (None, Some(only)) => {
+                for name in only.map.keys() {
+                    if !visit(name) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Iterator over inherited ordinary properties only.
+    pub(super) fn inherited_iter(&self) -> impl Iterator<Item = (&String, &String)> + '_ {
+        self.inherited
+            .as_deref()
+            .into_iter()
+            .flat_map(|i| i.map.iter())
     }
 
     pub fn into_keys(self) -> impl Iterator<Item = String> {
@@ -363,8 +542,16 @@ impl Style {
                 Some(prev) => prev,
                 None => from_parent,
             }
+        } else if is_plain_inherited(&name) {
+            if let Some(existing) = self.inherited.as_deref().and_then(|i| i.map.get(&name))
+                && *existing == value
+            {
+                return Some(value);
+            }
+            self.inherited_mut().map.insert(name, value)
         } else {
-            self.plain.insert(name, value)
+            self.own_hash = OnceLock::new();
+            self.own.insert(name, value)
         }
     }
 
@@ -384,13 +571,29 @@ impl Style {
                 layer.own.remove(name);
             }
             Some(prev)
+        } else if is_plain_inherited(name) {
+            if self
+                .inherited
+                .as_deref()
+                .is_none_or(|i| !i.map.contains_key(name))
+            {
+                return None;
+            }
+            let removed = self.inherited_mut().map.remove(name);
+            if self.inherited.as_deref().is_some_and(|i| i.map.is_empty()) {
+                self.inherited = None;
+            }
+            removed
         } else {
-            self.plain.remove(name)
+            self.own_hash = OnceLock::new();
+            self.own.remove(name)
         }
     }
 
     pub fn len(&self) -> usize {
-        self.plain.len() + self.custom.as_deref().map_or(0, Customs::len)
+        self.own.len()
+            + self.inherited.as_deref().map_or(0, |i| i.map.len())
+            + self.custom.as_deref().map_or(0, Customs::len)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -403,7 +606,7 @@ impl Style {
             Some(c) if c.parent.is_none() => CustomIter::Flat(c.own.iter()),
             Some(c) => CustomIter::Layered(c.effective_entries().into_iter()),
         };
-        self.plain.iter().chain(custom_iter)
+        self.plain_iter().chain(custom_iter)
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> + '_ {
@@ -416,7 +619,16 @@ impl Style {
 
     /// Keeps the properties `keep` says yes to.
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut String) -> bool) {
-        self.plain.retain(|key, value| keep(key, value));
+        self.own_hash = OnceLock::new();
+        self.own.retain(|key, value| keep(key, value));
+        if self.has_inherited() {
+            self.inherited_mut()
+                .map
+                .retain(|key, value| keep(key, value));
+            if self.inherited.as_deref().is_some_and(|i| i.map.is_empty()) {
+                self.inherited = None;
+            }
+        }
         let Some(custom) = &self.custom else { return };
         let entries: Vec<(String, String)> = custom
             .effective_entries()
@@ -443,6 +655,17 @@ impl Style {
                     }
                 }
             }
+        }
+    }
+
+    /// Visits this style's shared inherited layer `(addr, entries, bytes)` for memory accounting.
+    pub(super) fn visit_inherited_layer(&self, mut visit: impl FnMut(usize, u64, u64)) {
+        if let Some(layer) = self.inherited.as_ref()
+            && !layer.map.is_empty()
+        {
+            let addr = Arc::as_ptr(layer) as usize;
+            let (entries, bytes) = layer.layer_bytes();
+            visit(addr, entries, bytes);
         }
     }
 
@@ -473,14 +696,29 @@ impl Style {
         pool.intern(&mut self.custom);
     }
 
-    /// Keeps the ordinary properties `keep` says yes to, and leaves the custom ones alone.
-    pub(super) fn retain_plain(&mut self, mut keep: impl FnMut(&String) -> bool) {
-        self.plain.retain(|key, _| keep(key));
+    /// Keeps only non-inherited own properties `keep` says yes to (never clones `inherited`).
+    pub(super) fn retain_own(&mut self, mut keep: impl FnMut(&String) -> bool) {
+        let before = self.own.len();
+        self.own.retain(|key, _| keep(key));
+        if self.own.len() != before {
+            self.own_hash = OnceLock::new();
+        }
     }
 
-    /// The ordinary properties, those that are not custom ones.
-    pub fn plain(&self) -> &HashMap<String, String> {
-        &self.plain
+    /// Keeps the ordinary properties `keep` says yes to, and leaves the custom ones alone.
+    pub(super) fn retain_plain(&mut self, mut keep: impl FnMut(&String) -> bool) {
+        self.own_hash = OnceLock::new();
+        self.own.retain(|key, _| keep(key));
+        let drop_any = self
+            .inherited
+            .as_deref()
+            .is_some_and(|i| i.map.keys().any(|k| !keep(k)));
+        if drop_any {
+            self.inherited_mut().map.retain(|key, _| keep(key));
+            if self.inherited.as_deref().is_some_and(|i| i.map.is_empty()) {
+                self.inherited = None;
+            }
+        }
     }
 
     /// The names of the custom properties set or removed since the style was made.
@@ -490,6 +728,15 @@ impl Style {
 
     pub(super) fn clear_touched(&mut self) {
         self.touched.clear();
+    }
+
+    fn inherited_mut(&mut self) -> &mut InheritedProps {
+        let arc = self
+            .inherited
+            .get_or_insert_with(|| Arc::new(InheritedProps::default()));
+        let props = Arc::make_mut(arc);
+        props.sum_hash = OnceLock::new();
+        props
     }
 
     fn customs_layer_mut(&mut self) -> &mut Customs {
@@ -506,7 +753,7 @@ impl Style {
             {
                 Customs {
                     parent: Some(Arc::clone(shared)),
-                    own: HashMap::new(),
+                    own: FxHashMap::default(),
                     depth: shared.depth + 1,
                     summary: OnceLock::new(),
                 }
@@ -526,14 +773,26 @@ impl Style {
         owned
     }
 
-    /// A number the properties come to, whatever order they are held in; the custom ones are
-    /// worked out once for all the styles that share them.
+    fn own_sum_hash(&self) -> u64 {
+        *self.own_hash.get_or_init(|| {
+            self.own
+                .iter()
+                .map(|(key, value)| entry_hash(key, value))
+                .fold(0u64, u64::wrapping_add)
+        })
+    }
+
+    /// A number the properties come to, whatever order they are held in; own, inherited, and
+    /// custom layers each cache their contribution.
     pub(super) fn content_hash(&self) -> u64 {
-        let plain = self
-            .plain
-            .iter()
-            .map(|(key, value)| entry_hash(key, value))
-            .fold(self.plain.len() as u64, u64::wrapping_add);
+        let own_sum = self.own_sum_hash();
+        let (inh_len, inh_sum) = self
+            .inherited
+            .as_deref()
+            .map_or((0usize, 0u64), |i| (i.map.len(), i.sum_hash()));
+        let plain = ((self.own.len() + inh_len) as u64)
+            .wrapping_add(own_sum)
+            .wrapping_add(inh_sum);
         let custom = self.custom.as_deref().map_or(0, Customs::content_hash);
         plain.wrapping_add(custom.rotate_left(17))
     }
@@ -545,7 +804,18 @@ fn entry_hash(key: &str, value: &str) -> u64 {
 
 impl PartialEq for Style {
     fn eq(&self, other: &Self) -> bool {
-        self.plain == other.plain && self.same_customs(other)
+        if self.own.len() != other.own.len()
+            || !self.same_inherited(other)
+            || !self.same_customs(other)
+        {
+            return false;
+        }
+        if let (Some(&ha), Some(&hb)) = (self.own_hash.get(), other.own_hash.get())
+            && ha != hb
+        {
+            return false;
+        }
+        self.own == other.own
     }
 }
 
@@ -593,7 +863,15 @@ impl IntoIterator for Style {
     type IntoIter = std::vec::IntoIter<(String, String)>;
 
     fn into_iter(self) -> Self::IntoIter {
-        let mut all: Vec<(String, String)> = self.plain.into_iter().collect();
+        let mut all: Vec<(String, String)> = self.own.into_iter().collect();
+        if let Some(inherited) = self.inherited {
+            match Arc::try_unwrap(inherited) {
+                Ok(owned) => all.extend(owned.map),
+                Err(shared) => {
+                    all.extend(shared.map.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+            }
+        }
         if let Some(custom) = self.custom {
             if custom.parent.is_none() {
                 match Arc::try_unwrap(custom) {
@@ -642,6 +920,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inherited_cow_shares_parent_and_forks_on_override() {
+        let mut parent = Style::new();
+        parent.insert("color".into(), "rgb(1, 2, 3)".into());
+        parent.insert("font-size".into(), "14px".into());
+        parent.insert("padding-left".into(), "8px".into());
+
+        let mut child = parent.inherit_from();
+        assert!(child.shares_inherited_with(&parent));
+        assert_eq!(child.get("color").map(String::as_str), Some("rgb(1, 2, 3)"));
+        assert_eq!(child.get("padding-left"), None);
+
+        // Inserting the same inherited value keeps sharing the parent Arc.
+        child.insert("color".into(), "rgb(1, 2, 3)".into());
+        assert!(child.shares_inherited_with(&parent));
+
+        // Non-inherited own property keeps sharing the parent inherited Arc.
+        child.insert("margin-top".into(), "4px".into());
+        assert!(child.shares_inherited_with(&parent));
+
+        // Overriding an inherited property forks COW without affecting parent.
+        child.insert("color".into(), "rgb(9, 8, 7)".into());
+        assert!(!child.shares_inherited_with(&parent));
+        assert_eq!(
+            parent.get("color").map(String::as_str),
+            Some("rgb(1, 2, 3)")
+        );
+        assert_eq!(child.get("color").map(String::as_str), Some("rgb(9, 8, 7)"));
+        assert_eq!(child.get("font-size").map(String::as_str), Some("14px"));
+    }
+
+    #[test]
     fn custom_overlay_chain_matches_flat_style_across_overrides_tombstones_and_flatten() {
         let mut root = Style::new();
         for i in 0..24 {
@@ -650,8 +959,7 @@ mod tests {
         root.insert("color".into(), "rgb(1, 2, 3)".into());
 
         // Share `root`'s custom map across a chain deeper than MAX_OVERLAY_DEPTH.
-        let mut cur = root.with_shared_customs(4);
-        cur.insert("color".into(), "rgb(1, 2, 3)".into());
+        let mut cur = root.inherit_from();
         let _keep_root_shared = root.clone();
 
         let mut expected = HashMap::new();
@@ -659,8 +967,7 @@ mod tests {
             expected.insert(format!("--v{i}"), format!("val-{i}"));
         }
         for step in 0..=(MAX_OVERLAY_DEPTH as usize + 2) {
-            let mut next = cur.with_shared_customs(4);
-            next.insert("color".into(), "rgb(1, 2, 3)".into());
+            let mut next = cur.inherit_from();
             let _keep_parent_shared = cur.clone();
 
             let k_override = format!("--v{}", step % 24);
@@ -696,8 +1003,7 @@ mod tests {
         }
 
         // Re-inserting a tombstoned key and mutating via `get_mut` must keep hash/equality exact.
-        let mut edited = cur.with_shared_customs(4);
-        edited.insert("color".into(), "rgb(1, 2, 3)".into());
+        let mut edited = cur.inherit_from();
         let _keep_cur = cur.clone();
         edited.insert("--v0".into(), "restored".into());
         expected.insert("--v0".into(), "restored".into());

@@ -1113,16 +1113,9 @@ fn generated_changes(
 /// marker is no part of the lines, so its colour is read when it is painted) and what a box's
 /// repaint covers.
 fn paints_only(before: &verve_dom::css::Style, after: &verve_dom::css::Style) -> bool {
-    if std::ptr::eq(before, after) {
-        return true;
-    }
-    let (before, after) = (before.plain(), after.plain());
-    before
-        .iter()
-        .filter(|(name, value)| after.get(*name) != Some(*value))
-        .map(|(name, _)| name)
-        .chain(after.keys().filter(|name| !before.contains_key(*name)))
-        .all(|name| name.as_str() == "color" || Impact::of(name) <= Impact::Paint)
+    before.for_each_plain_diff(after, |name| {
+        name == "color" || Impact::of(name) <= Impact::Paint
+    })
 }
 
 /// What changed of the canvases and media surfaces on show: `None` when a canvas or a

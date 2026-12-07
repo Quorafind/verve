@@ -1,10 +1,10 @@
 //! An element's `classList`: a `DOMTokenList` over the node's classes.
 
-use boa_engine::{Context, JsObject, JsResult, JsValue, object::builtins::JsProxyBuilder};
+use boa_engine::{Context, JsObject, JsResult, JsValue, object::LegacyPlatformObject};
 use verve::native::{arg, arg_text, js_text, text_of, type_error};
 
 use crate::bind::node::{read_dom, with_dom};
-use crate::bind::{Accessor, Kind, Method, call_method, dom_error, handle_of, native_instance};
+use crate::bind::{Accessor, Handle, Kind, Method, dom_error, handle_of};
 use crate::dom::NodeId;
 
 fn class_args(args: &[JsValue], context: &mut Context) -> JsResult<Vec<String>> {
@@ -167,33 +167,45 @@ pub(super) const CLASS_LIST_ACCESSORS: &[Accessor] = &[
     ),
 ];
 
+struct ClassListProperties;
+
+impl LegacyPlatformObject for ClassListProperties {
+    const INDEXED: bool = true;
+
+    fn length(object: &JsObject, context: &mut Context) -> JsResult<u32> {
+        let Some(handle) = object.downcast_ref::<Handle>() else {
+            return Ok(0);
+        };
+        let id = handle.id;
+        let len = read_dom(context, |dom| dom.get(id).map_or(0, |n| n.classes().len()));
+        Ok(u32::try_from(len).unwrap_or(u32::MAX))
+    }
+
+    fn get_index(object: &JsObject, index: u32, context: &mut Context) -> JsResult<JsValue> {
+        let Some(handle) = object.downcast_ref::<Handle>() else {
+            return Ok(JsValue::undefined());
+        };
+        let id = handle.id;
+        Ok(read_dom(context, |dom| {
+            dom.get(id)
+                .and_then(|n| n.classes().get(index as usize).cloned())
+        })
+        .map_or(JsValue::undefined(), |c| js_text(&c)))
+    }
+}
+
 /// An element's `classList`: indexable (`el.classList[0]`) and iterable, as a browser's is.
 pub(super) fn class_list(context: &mut Context, id: NodeId) -> JsResult<JsValue> {
-    let target = native_instance(context, "DOMTokenList", Kind::ClassList, id);
-    let proxy = JsProxyBuilder::new(target)
-        .get(|_, args, cx| {
-            let target = arg(args, 0);
-            let key = arg(args, 1);
-            if let Some(name) = key.as_string() {
-                let name = name.to_std_string_escaped();
-                if let Ok(index) = name.parse::<usize>() {
-                    let id = handle_of(&target, Kind::ClassList).unwrap_or_default();
-                    return Ok(read_dom(cx, |dom| {
-                        dom.get(id).and_then(|n| n.classes().get(index).cloned())
-                    })
-                    .map_or(JsValue::undefined(), |c| js_text(&c)));
-                }
-            }
-            let value = match target.as_object() {
-                Some(object) => object.get(key.to_property_key(cx)?, cx)?,
-                None => JsValue::undefined(),
-            };
-            // A method called through the list: on the list itself.
-            if value.is_callable() && key.as_string().is_some() {
-                return call_method(&value, "bind", &[target], cx);
-            }
-            Ok(value)
-        })
-        .build(context)?;
-    Ok(JsObject::from(proxy).into())
+    let prototype = crate::state::class_prototype(context, "DOMTokenList");
+    let object = JsObject::from_proto_and_data_legacy_platform_in::<ClassListProperties, _, _>(
+        prototype,
+        Handle {
+            kind: Kind::ClassList,
+            id,
+            target: crate::bind::computed::Target::default(),
+            serial: 0,
+        },
+        context.heap_mut(),
+    );
+    Ok(object.into())
 }

@@ -31,7 +31,7 @@ mod class_list;
 use class_list::*;
 
 mod style;
-use style::{STYLE_METHODS, dataset_proxy};
+use style::{STYLE_ACCESSORS, STYLE_METHODS, dataset_proxy};
 pub use style::{declaration_proxy, style_proxy};
 
 mod form;
@@ -525,7 +525,7 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         "classList",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            class_list(cx, id)
+            super::live::same_object(this, "classList", cx, |cx| class_list(cx, id))
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
@@ -736,9 +736,9 @@ fn selector_list(
     args: &[JsValue],
     context: &mut Context,
     method: &str,
-) -> JsResult<crate::css::SelectorList> {
+) -> JsResult<std::sync::Arc<crate::css::SelectorList>> {
     let selector = arg_text(args, 0, context)?;
-    crate::css::SelectorList::parse(&selector).map_err(|error| {
+    crate::dom::parse_selector_cached(&selector).map_err(|error| {
         dom_error(
             context,
             &format!("Failed to execute '{method}' on 'Element': {}", error.0),
@@ -1003,7 +1003,7 @@ const STYLED_ACCESSORS: &[Accessor] = &[
         "style",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            style_proxy(cx, id)
+            super::live::same_object(this, "style", cx, |cx| style_proxy(cx, id))
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
@@ -1016,7 +1016,7 @@ const STYLED_ACCESSORS: &[Accessor] = &[
         "dataset",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            dataset_proxy(cx, id)
+            super::live::same_object(this, "dataset", cx, |cx| dataset_proxy(cx, id))
         }),
         None,
     ),

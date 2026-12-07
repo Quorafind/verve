@@ -306,8 +306,8 @@ fn apply_all(
         }
         CssKeyword::Unset => {
             style.retain_plain(|k| keep(k));
-            for (k, v) in inherited.plain() {
-                if !keep(k) && !k.starts_with('\u{0}') && is_inherited(k) {
+            for (k, v) in inherited.inherited_iter() {
+                if !keep(k) && !k.starts_with('\u{0}') {
                     style.insert(k.clone(), v.clone());
                 }
             }
@@ -315,7 +315,7 @@ fn apply_all(
         }
         CssKeyword::Inherit => {
             style.retain_plain(|k| keep(k));
-            for (k, v) in inherited.plain() {
+            for (k, v) in inherited.plain_iter() {
                 if !keep(k) && !k.starts_with('\u{0}') {
                     style.insert(k.clone(), v.clone());
                 }
@@ -323,8 +323,8 @@ fn apply_all(
         }
         CssKeyword::Revert | CssKeyword::RevertLayer => {
             let mut keys: HashSet<String> = style
-                .plain()
-                .keys()
+                .plain_iter()
+                .map(|(k, _)| k)
                 .filter(|k| !keep(k) && !k.starts_with('\u{0}'))
                 .cloned()
                 .collect();
@@ -423,13 +423,22 @@ pub(super) fn resolve_variables(style: &mut Style, inherited: &Style) {
     });
     let mut resolutions: Vec<(String, Option<String>, bool)> =
         too_long.map(|name| (name.clone(), None, false)).collect();
-    resolutions.extend(
-        style
-            .plain()
-            .iter()
-            .filter(|(_, value)| value.contains("var("))
-            .map(|(key, value)| (key.clone(), substitute(value, &*style, 0), true)),
-    );
+    if style.shares_inherited_with(inherited) {
+        resolutions.extend(
+            style
+                .own()
+                .iter()
+                .filter(|(_, value)| value.contains("var("))
+                .map(|(key, value)| (key.clone(), substitute(value, &*style, 0), true)),
+        );
+    } else {
+        resolutions.extend(
+            style
+                .plain_iter()
+                .filter(|(_, value)| value.contains("var("))
+                .map(|(key, value)| (key.clone(), substitute(value, &*style, 0), true)),
+        );
+    }
     let mut reopen = Vec::new();
     for (key, resolved, varied) in resolutions {
         match resolved {
@@ -469,14 +478,14 @@ pub(super) fn resolve_variables(style: &mut Style, inherited: &Style) {
         }
     }
     map_waiting_logical(style);
-    style.retain_plain(|k| !k.starts_with('\u{0}'));
+    style.retain_own(|k| !k.starts_with('\u{0}'));
 }
 
 /// The logical shorthands with a `var()` in them, mapped now that the `var()` is read: their two
 /// values, or none (invalid at computed-value time, so what they set is unset).
 fn map_waiting_logical(style: &mut Style) {
     let waiting: Vec<(String, String)> = style
-        .plain()
+        .own()
         .iter()
         .filter(|(key, _)| key.starts_with(LOGICAL))
         .map(|(key, text)| (key[LOGICAL.len()..].to_owned(), text.clone()))

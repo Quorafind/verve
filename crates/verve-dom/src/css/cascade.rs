@@ -24,7 +24,7 @@ use super::selector::MatchCache;
 use super::sharing::{SharedSibling, SiblingCache, SiblingProbe};
 use super::sheet::Declaration;
 use super::styler::{Features, Styler};
-use super::values::{absolutize_inherited_lengths, is_inherited};
+use super::values::absolutize_inherited_lengths;
 use crate::dom::marks::Touch;
 use crate::dom::{Dom, Namespace, Node, NodeId};
 use crate::fxhash::FxHashMap;
@@ -551,19 +551,22 @@ impl<'a> Pass<'a> {
 /// inheritance (custom properties, CSS inherited properties, and any property explicitly declared
 /// `inherit` in the active stylesheets).
 fn same_propagated_style(old: &Style, new: &Style, features: &Features) -> bool {
-    if !old.same_customs(new) {
+    if !old.same_customs(new) || !old.same_inherited(new) {
         return false;
     }
     if features.inherit_all {
-        return old.plain() == new.plain();
+        return old.own() == new.own();
     }
-    for (key, value) in old.plain() {
-        if features.propagates_to_children(key) && new.plain().get(key) != Some(value) {
+    if features.explicit_inherits.is_empty() {
+        return true;
+    }
+    for (key, value) in old.own() {
+        if features.explicit_inherits.contains(key) && new.own().get(key) != Some(value) {
             return false;
         }
     }
-    for (key, value) in new.plain() {
-        if features.propagates_to_children(key) && old.plain().get(key) != Some(value) {
+    for (key, value) in new.own() {
+        if features.explicit_inherits.contains(key) && old.own().get(key) != Some(value) {
             return false;
         }
     }
@@ -903,11 +906,11 @@ impl<'a> Walk<'a> {
         key: &mut Shared,
         inherited: &Arc<Style>,
         rules: &[(Rank, &Declaration)],
-        inline: &[Declaration],
-        hints: &[Declaration],
+        extra: (&[Declaration], &[Declaration]),
         cascading: Cascading,
         container: (Option<f32>, Option<f32>),
     ) -> bool {
+        let (inline, hints) = extra;
         if inline.len() + hints.len() > MAX_SHARED_INLINE {
             return false;
         }
@@ -944,6 +947,71 @@ impl<'a> Walk<'a> {
         self.styled_with(id, inherited, wanted, false)
     }
 
+    fn probe_sibling(
+        &mut self,
+        id: NodeId,
+        node: &crate::dom::Node,
+        inherited: &Arc<Style>,
+        root: bool,
+    ) -> SiblingProbe {
+        self.siblings.probe(
+            self.dom,
+            self.styler,
+            &mut self.cache,
+            id,
+            node,
+            inherited,
+            root,
+            (
+                self.root_font_size.to_bits(),
+                self.root_line_height.to_bits(),
+            ),
+        )
+    }
+
+    fn match_element_rules(
+        &mut self,
+        id: NodeId,
+        want_parts: bool,
+        include_starting: bool,
+    ) -> (Matched<'a>, Vec<Vec<(Rank, &'a Declaration)>>) {
+        let mut matched = std::mem::take(&mut self.matched);
+        let mut part_pool = std::mem::take(&mut self.part_pool);
+        {
+            let _time = profile::time(Phase::Matching);
+            matched_rules_into(
+                self.dom,
+                self.styler,
+                id,
+                want_parts,
+                include_starting,
+                &mut self.cache,
+                &self.containers,
+                &mut matched,
+                &mut part_pool,
+            );
+        }
+        matched.element.sort_by_key(|a| a.0);
+        (matched, part_pool)
+    }
+
+    fn record_container_state(&mut self, id: NodeId, style: &Style) -> bool {
+        let size_container = is_size_container(style);
+        if self.styler.has_container_queries || size_container {
+            if size_container {
+                self.saw_container = true;
+            }
+            record_container_box(
+                self.dom,
+                id,
+                style,
+                self.styler.environment(),
+                &mut self.containers,
+            );
+        }
+        size_container
+    }
+
     fn styled_with(
         &mut self,
         id: NodeId,
@@ -961,19 +1029,7 @@ impl<'a> Walk<'a> {
         profile::element();
         let root = id == self.dom.html || self.dom.is_iframe_document_root(id);
         let pending_sibling = if matches!(wanted, Parts::Matching) && !include_starting {
-            match self.siblings.probe(
-                self.dom,
-                self.styler,
-                &mut self.cache,
-                id,
-                node,
-                inherited,
-                root,
-                (
-                    self.root_font_size.to_bits(),
-                    self.root_line_height.to_bits(),
-                ),
-            ) {
+            match self.probe_sibling(id, node, inherited, root) {
                 SiblingProbe::Hit(hit) => {
                     return Styled {
                         style: hit.style,
@@ -989,26 +1045,10 @@ impl<'a> Walk<'a> {
         };
         let inline = inline_declarations(node);
         let hints = hints::presentational(self.dom, id, node);
-        let styler = self.styler;
-        let want_parts = !matches!(wanted, Parts::No);
-        let mut matched = std::mem::take(&mut self.matched);
-        let mut part_pool = std::mem::take(&mut self.part_pool);
-        {
-            let _time = profile::time(Phase::Matching);
-            matched_rules_into(
-                self.dom,
-                styler,
-                id,
-                want_parts,
-                include_starting,
-                &mut self.cache,
-                &self.containers,
-                &mut matched,
-                &mut part_pool,
-            );
-        }
-        matched.element.sort_by_key(|a| a.0);
-        let has_revert = (styler.revert && matched.element.iter().any(|(_, d)| says_revert(d)))
+        let (mut matched, mut part_pool) =
+            self.match_element_rules(id, !matches!(wanted, Parts::No), include_starting);
+        let has_revert = (self.styler.revert
+            && matched.element.iter().any(|(_, d)| says_revert(d)))
             || inline.iter().any(says_revert);
         let cascading = Cascading {
             root,
@@ -1025,19 +1065,7 @@ impl<'a> Walk<'a> {
             root,
             container,
         );
-        let size_container = is_size_container(&style);
-        if styler.has_container_queries || size_container {
-            if size_container {
-                self.saw_container = true;
-            }
-            record_container_box(
-                self.dom,
-                id,
-                &style,
-                styler.environment(),
-                &mut self.containers,
-            );
-        }
+        let size_container = self.record_container_state(id, &style);
         let parts = {
             let _time = profile::time(Phase::Parts);
             self.wanted_parts(
@@ -1085,7 +1113,12 @@ impl<'a> Walk<'a> {
         let lookup = profile::time(Phase::SharedLookup);
         let mut key = std::mem::take(&mut self.shared_scratch);
         let shareable = self.fill_shared_key(
-            &mut key, inherited, matched, inline, hints, cascading, container,
+            &mut key,
+            inherited,
+            matched,
+            (inline, hints),
+            cascading,
+            container,
         );
         let found = shareable.then(|| self.shared.get(&key)).flatten();
         drop(lookup);
@@ -1261,7 +1294,7 @@ impl<'a> Walk<'a> {
             let _time = profile::time(Phase::Variables);
             if varied
                 || !self.styler.properties.is_empty()
-                || style.plain().keys().any(|key| key.starts_with('\u{0}'))
+                || style.own().keys().any(|key| key.starts_with('\u{0}'))
             {
                 resolve_variables(&mut style, inherited);
             }
@@ -1272,6 +1305,7 @@ impl<'a> Walk<'a> {
             let _time = profile::time(Phase::Colors);
             normalize_colors(
                 &mut style,
+                inherited,
                 env.dark,
                 &mut self.memo,
                 &mut self.used_color_scheme,
@@ -1292,7 +1326,7 @@ impl<'a> Walk<'a> {
         );
         {
             let _time = profile::time(Phase::Absolutize);
-            absolutize_inherited_lengths(&mut style, font_size, root_font);
+            absolutize_inherited_lengths(&mut style, inherited, font_size, root_font);
         }
         style.clear_touched();
         style.intern_customs(&mut self.memo.customs);
@@ -1372,23 +1406,21 @@ impl<'a> Walk<'a> {
             container_width: container.0,
             container_height: container.1,
         };
-        compute_math(style, metrics, env, &mut self.memo, &mut self.used_viewport);
+        compute_math(
+            style,
+            inherited,
+            metrics,
+            env,
+            &mut self.memo,
+            &mut self.used_viewport,
+        );
         (font_size, line_height)
     }
 }
 
 /// The properties of a parent a child takes unless something says otherwise.
 fn inheritable(parent: &Style) -> Style {
-    // Sized for what is passed down; the custom properties, which are most of it, are shared.
-    let mut out = parent.with_shared_customs(parent.plain().len());
-    out.extend(
-        parent
-            .plain()
-            .iter()
-            .filter(|(key, _)| is_inherited(key))
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
-    out
+    parent.inherit_from()
 }
 
 /// The declarations of an element's `style` attribute.
