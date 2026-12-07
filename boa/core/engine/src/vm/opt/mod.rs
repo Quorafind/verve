@@ -289,7 +289,7 @@ fn compile_and_install_t2(
     let warm_for_cold_deopt = if context.vm.jit_options.tier == TierMode::T2Eager {
         invocs >= 8 || ticks >= T2_OSR_TICK_THRESHOLD
     } else {
-        invocs >= T2_INVOCATION_THRESHOLD + 4 || ticks >= T2_OSR_TICK_THRESHOLD + 2
+        invocs >= T2_INVOCATION_THRESHOLD + 4 || ticks >= T2_OSR_TICK_THRESHOLD
     };
     let mut built = match graph::build_mir_from_bytecode(
         context,
