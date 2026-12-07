@@ -187,12 +187,14 @@ fn the_text_of_a_clipping_block_is_inside_its_clip_and_scroll_frame() {
             .iter()
             .position(|item| matches!(item, PaintItem::Glyphs { .. }))
             .expect("glyphs");
-        let opened = items[..at]
+        let opened = items
             .iter()
+            .take(at)
             .filter(|item| matches!(item, PaintItem::PushClip { .. }))
             .count();
-        let closed = items[..at]
+        let closed = items
             .iter()
+            .take(at)
             .filter(|item| matches!(item, PaintItem::PopClip))
             .count();
         assert_eq!(opened - closed, 1, "inside the clip of the scroller");

@@ -573,6 +573,7 @@ pub(crate) fn install_patch(
     for (index, props) in patch.looks {
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
+        tree.record_node_features(index);
     }
     restore_settled_styles(tree);
     let mut dirty: HashSet<usize> = HashSet::new();
@@ -590,6 +591,7 @@ pub(crate) fn install_patch(
         }
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
+        tree.record_node_features(index);
         mark_dirty_ancestors(tree, index, &mut dirty);
     }
     for Reread {
@@ -664,6 +666,7 @@ fn install_one_reread(
     }
     tree.boxes[index].props = props;
     tree.boxes[index].shed_style();
+    tree.record_node_features(index);
     let _ = tree.taffy.set_node_context(taffy, Some(ifc));
     mark_dirty_ancestors(tree, index, dirty);
 }

@@ -499,6 +499,7 @@ impl LayoutEngine {
         for (index, props) in patches {
             state.tree.boxes[index].props = props;
             state.tree.boxes[index].shed_style();
+            state.tree.record_node_features(index);
         }
         if touched_svg {
             state.drawings = None;
@@ -781,7 +782,7 @@ impl LayoutEngine {
         } else {
             self.adopt(DisplayList {
                 revision: 0,
-                items: items.into(),
+                items,
                 chunks: chunks.into(),
                 ..(**list_ref).clone()
             })
@@ -831,38 +832,14 @@ impl LayoutEngine {
             }
             (None, None, None)
         } else {
-            let selection = match blocks.as_deref() {
-                Some(blocks) => self.selection_boxes(snapshot, blocks, &ranks),
-                None => HashMap::new(),
-            };
-            let caret = editable_caret(snapshot, &*self.measurer, &tree, self.selection);
-            let text = Text {
-                measurer: &*self.measurer,
+            let (drawings, list, caret_box) = self.paint_fresh_list(
                 snapshot,
-                selection: &selection,
-                caret,
-            };
-            let drawings = svg::drawings(
-                snapshot,
-                &tree,
-                &laid,
-                &placed,
-                &mut self.svg_cache,
-                &mut self.svg_drawings,
-            );
-            let (built, rebuilt, reused) = list_for(
-                &tree,
-                &laid,
-                &scrollers,
-                &placed,
-                &text,
-                &drawings,
+                (&tree, &laid, &scrollers, &placed),
+                blocks.as_deref(),
+                &ranks,
                 before.as_deref(),
             );
-            self.stats.rebuilt_chunks = rebuilt;
-            self.stats.reused_chunks = reused;
-            let list = self.adopt(built);
-            (Some(drawings), Some(list), caret.map(|c| c.box_index))
+            (Some(drawings), Some(list), caret_box)
         };
         let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
         let located = build_located(&tree, &laid, &placed, blocks, drawings.as_ref());
@@ -890,5 +867,40 @@ impl LayoutEngine {
         });
         self.measurer.finish_layout();
         true
+    }
+
+    fn paint_fresh_list(
+        &mut self,
+        snapshot: &Snapshot,
+        (tree, laid, scrollers, placed): (&BoxTree, &Laid, &Scrollers, &Placed),
+        blocks: Option<&[Placement]>,
+        ranks: &OnceLock<HashMap<NodeId, usize>>,
+        before: Option<&DisplayList>,
+    ) -> (HashMap<usize, Drawing>, Arc<DisplayList>, Option<usize>) {
+        let selection = match blocks {
+            Some(blocks) => self.selection_boxes(snapshot, blocks, ranks),
+            None => HashMap::new(),
+        };
+        let caret = editable_caret(snapshot, &*self.measurer, tree, self.selection);
+        let text = Text {
+            measurer: &*self.measurer,
+            snapshot,
+            selection: &selection,
+            caret,
+        };
+        let drawings = svg::drawings(
+            snapshot,
+            tree,
+            laid,
+            placed,
+            &mut self.svg_cache,
+            &mut self.svg_drawings,
+        );
+        let (built, rebuilt, reused) =
+            list_for(tree, laid, scrollers, placed, &text, &drawings, before);
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = reused;
+        let list = self.adopt(built);
+        (drawings, list, caret.map(|c| c.box_index))
     }
 }

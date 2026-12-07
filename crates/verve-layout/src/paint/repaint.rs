@@ -130,7 +130,7 @@ pub(crate) fn repaint(
         };
         let at = chunks.iter().position(|chunk| chunk.id == id)?;
         let next = chunks.get(at + 1)?;
-        if pictured(&before.items[chunks[at].range.clone()]) {
+        if before.chunk_items(at).is_none_or(pictured) {
             return None;
         }
         painter.open = chunks[at].entry.to_vec();
@@ -196,7 +196,7 @@ impl Painter<'_> {
             None if items.is_empty() => Some(None),
             Some(at) if alone && !items.is_empty() => {
                 let next = chunks.get(at + 1)?;
-                (self.open == *next.entry && !pictured(&before.items[chunks[at].range.clone()]))
+                (self.open == *next.entry && before.chunk_items(at).is_some_and(|s| !pictured(s)))
                     .then_some(Some((at, items)))
             }
             _ => None,
