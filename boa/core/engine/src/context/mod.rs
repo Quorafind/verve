@@ -523,6 +523,13 @@ impl Context {
         self.vm.frame().realm.intrinsics()
     }
 
+    /// Returns `true` when the currently executing native function was invoked via `[[Construct]]`.
+    #[inline]
+    #[must_use]
+    pub const fn is_native_construct(&self) -> bool {
+        self.vm.native_constructing
+    }
+
     /// Returns the currently active realm's global protector cells.
     #[inline]
     #[must_use]
