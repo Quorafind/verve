@@ -16,6 +16,7 @@ use crate::{
     parser::{
         AllowAwait, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
         expression::{BindingIdentifier, Initializer},
+        preparser::{PreParseOutcome, try_preparse_function_body},
         statement::{ArrayBindingPattern, ObjectBindingPattern, StatementList},
     },
     source::ReadChar,
@@ -460,15 +461,16 @@ impl FunctionStatementList {
     pub(in crate::parser) fn parse_full_input(&mut self, parse_full_input: bool) {
         self.parse_full_input = parse_full_input;
     }
-}
 
-impl<R> TokenParser<R> for FunctionStatementList
-where
-    R: ReadChar,
-{
-    type Output = AstFunctionBody;
-
-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+    /// Parses a function body, attempting zero-AST lazy pre-parsing when `preparse_params` is
+    /// `Some`, the cursor has `lazy_preparse` enabled, and the IIFE heuristic does not force eager parsing.
+    pub(in crate::parser) fn parse_maybe_lazy<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+        preparse_params: Option<&[Sym]>,
+    ) -> ParseResult<AstFunctionBody> {
+        let force_eager = cursor.take_eager_next_function();
         let start = if self.parse_full_input {
             cursor
                 .peek(0, interner)?
@@ -479,6 +481,42 @@ where
                 .span()
                 .start()
         };
+
+        if let Some(param_names) = preparse_params
+            && !force_eager
+            && !self.parse_full_input
+            && !self.allow_yield.0
+            && !self.allow_await.0
+            && cursor.lazy_preparse()
+            && let Some((full_utf8, start_byte, start_pos, start_linear_pos)) =
+                cursor.utf8_preparse_state()
+        {
+            match try_preparse_function_body(
+                full_utf8,
+                start_byte,
+                start_pos,
+                start_linear_pos,
+                cursor.strict(),
+                param_names,
+                interner,
+            ) {
+                PreParseOutcome::Parsed {
+                    lazy,
+                    end_byte,
+                    end_pos,
+                    end_linear_pos,
+                    close_end_pos,
+                } => {
+                    cursor.fast_forward_utf8(end_byte, end_pos, end_linear_pos);
+                    return Ok(AstFunctionBody::new_lazy(
+                        lazy,
+                        Span::new(start, close_end_pos),
+                    ));
+                }
+                PreParseOutcome::SyntaxError(err) => return Err(err),
+                PreParseOutcome::Bailout => {}
+            }
+        }
 
         let (body, end) = StatementList::new(
             self.allow_yield,
@@ -514,5 +552,16 @@ where
         };
 
         Ok(AstFunctionBody::new(body, Span::new(start, end)))
+    }
+}
+
+impl<R> TokenParser<R> for FunctionStatementList
+where
+    R: ReadChar,
+{
+    type Output = AstFunctionBody;
+
+    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        self.parse_maybe_lazy(cursor, interner, None)
     }
 }

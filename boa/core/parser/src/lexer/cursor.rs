@@ -76,11 +76,16 @@ impl<R> Cursor<R> {
 impl<R: ReadChar> Cursor<R> {
     /// Creates a new Lexer cursor.
     pub(super) fn new(inner: R) -> Self {
+        Self::new_at(inner, Position::new(1, 1), LinearPosition::new(0))
+    }
+
+    /// Creates a new Lexer cursor starting at a specific source `pos` and `linear_pos`.
+    pub(super) fn new_at(inner: R, pos: Position, linear_pos: LinearPosition) -> Self {
         let collect_source = inner.full_utf8_str().is_none();
         Self {
             iter: inner,
-            pos: Position::new(1, 1),
-            linear_pos: 0,
+            pos,
+            linear_pos: linear_pos.pos(),
             strict: false,
             module: false,
             collect_source,
@@ -91,6 +96,40 @@ impl<R: ReadChar> Cursor<R> {
                 SourceText::with_capacity(0)
             },
         }
+    }
+
+    /// Returns `(full_utf8, byte_offset, pos, linear_pos)` when backed by a validated UTF-8 slice
+    /// and no characters are buffered in `peeked`.
+    #[inline]
+    pub(super) fn utf8_state(&self) -> Option<(&str, usize, Position, LinearPosition)> {
+        if self.peeked[0].is_some() {
+            return None;
+        }
+        let full = self.iter.full_utf8_str()?;
+        Some((
+            full,
+            self.iter.utf8_byte_offset(),
+            self.pos,
+            LinearPosition::new(self.linear_pos),
+        ))
+    }
+
+    /// Fast-forwards a UTF-8 slice cursor to `(byte_offset, pos, linear_pos)` after pre-parsing.
+    #[inline]
+    pub(super) fn fast_forward_utf8(
+        &mut self,
+        byte_offset: usize,
+        pos: Position,
+        linear_pos: LinearPosition,
+    ) {
+        let ok = self.iter.seek_utf8_byte_offset(byte_offset);
+        debug_assert!(
+            ok,
+            "fast_forward_utf8 called on non-UTF8SliceInput or invalid offset"
+        );
+        self.peeked = [None; 4];
+        self.pos = pos;
+        self.linear_pos = linear_pos.pos();
     }
 
     /// Returns the full validated UTF-8 source slice when available, allowing callers to build

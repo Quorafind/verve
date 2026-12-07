@@ -80,6 +80,17 @@ impl<'a> UTF8SliceInput<'a> {
         }
     }
 
+    /// Creates a new `UTF8SliceInput` from a validated UTF-8 `&str` without re-validating UTF-8.
+    #[inline]
+    #[must_use]
+    pub const fn from_utf8_str(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+            full_utf8: Some(s),
+        }
+    }
+
     #[inline]
     fn next_byte(&mut self) -> Option<u8> {
         let &b = self.bytes.get(self.pos)?;
@@ -131,6 +142,19 @@ impl ReadChar for UTF8SliceInput<'_> {
     #[inline]
     fn utf8_byte_offset(&self) -> usize {
         self.pos
+    }
+
+    #[inline]
+    fn seek_utf8_byte_offset(&mut self, offset: usize) -> bool {
+        if let Some(full) = self.full_utf8
+            && offset <= full.len()
+            && full.is_char_boundary(offset)
+        {
+            self.pos = offset;
+            true
+        } else {
+            false
+        }
     }
 }
 

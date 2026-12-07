@@ -19,7 +19,7 @@ use crate::{
     },
     source::ReadChar,
 };
-use ast::operations::{bound_names, lexically_declared_names};
+use ast::operations::{bound_names, contains_invalid_object_literal, lexically_declared_names};
 use boa_ast::{
     self as ast, Expression, Punctuator, Span, Spanned, StatementList,
     declaration::Variable,
@@ -27,7 +27,7 @@ use boa_ast::{
     operations::{ContainsSymbol, contains},
     statement::Return,
 };
-use boa_interner::Interner;
+use boa_interner::{Interner, Sym};
 
 /// Arrow function parsing.
 ///
@@ -127,9 +127,13 @@ where
             "arrow function",
             interner,
         )?;
+        let param_bound_names = bound_names(&params);
+        let preparse_params = (!params.has_expressions()).then_some(param_bound_names.as_slice());
+
         let arrow = cursor.arrow();
         cursor.set_arrow(true);
-        let body = ConciseBody::new(self.allow_in).parse(cursor, interner)?;
+        let body =
+            ConciseBody::new(self.allow_in).parse_maybe_lazy(cursor, interner, preparse_params)?;
         cursor.set_arrow(arrow);
 
         // Early Error: It is a Syntax Error if ConciseBodyContainsUseStrict of ConciseBody is true
@@ -145,7 +149,7 @@ where
         // also occurs in the LexicallyDeclaredNames of ConciseBody.
         // https://tc39.es/ecma262/#sec-arrow-function-definitions-static-semantics-early-errors
         name_in_lexically_declared_names(
-            &bound_names(&params),
+            &param_bound_names,
             &lexically_declared_names(&body),
             params_start_position,
             interner,
@@ -181,22 +185,31 @@ impl ConciseBody {
             allow_in: allow_in.into(),
         }
     }
-}
 
-impl<R> TokenParser<R> for ConciseBody
-where
-    R: ReadChar,
-{
-    type Output = ast::function::FunctionBody;
-
-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+    fn parse_maybe_lazy<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+        preparse_params: Option<&[Sym]>,
+    ) -> ParseResult<ast::function::FunctionBody> {
         let stmts = if let TokenKind::Punctuator(Punctuator::OpenBlock) =
             cursor.peek(0, interner).or_abrupt()?.kind()
         {
-            FunctionBody::new(false, false, "arrow function").parse(cursor, interner)?
+            FunctionBody::new(false, false, "arrow function").parse_maybe_lazy(
+                cursor,
+                interner,
+                preparse_params,
+            )?
         } else {
+            let _ = cursor.take_eager_next_function();
             let expression = ExpressionBody::new(self.allow_in, false).parse(cursor, interner)?;
             let span = expression.span();
+            if contains_invalid_object_literal(&expression) {
+                return Err(Error::lex(LexError::Syntax(
+                    "invalid object literal in arrow function body".into(),
+                    span.start(),
+                )));
+            }
             ast::function::FunctionBody::new(
                 StatementList::new(
                     [ast::Statement::Return(Return::new(expression.into())).into()],
@@ -208,6 +221,17 @@ where
         };
 
         Ok(stmts)
+    }
+}
+
+impl<R> TokenParser<R> for ConciseBody
+where
+    R: ReadChar,
+{
+    type Output = ast::function::FunctionBody;
+
+    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        self.parse_maybe_lazy(cursor, interner, None)
     }
 }
 

@@ -577,7 +577,8 @@ impl CodeBlock {
             && self.length == code.length
             && self.parameter_length == code.parameter_length
             && self.this_mode == code.this_mode
-            && self.expected_properties == code.expected_properties
+            && (self.expected_properties == code.expected_properties
+                || self.expected_properties == 0)
             && self.name() == code.name()
             && code.lazy.is_none()
     }

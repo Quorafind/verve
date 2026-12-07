@@ -19,7 +19,10 @@ use crate::{
 };
 use ast::{
     Keyword,
-    operations::{ContainsSymbol, bound_names, contains, lexically_declared_names},
+    operations::{
+        ContainsSymbol, bound_names, contains, contains_invalid_object_literal,
+        lexically_declared_names,
+    },
 };
 use boa_ast::{
     self as ast, Punctuator, Span, Spanned, StatementList,
@@ -194,6 +197,12 @@ where
         } else {
             let expression = ExpressionBody::new(self.allow_in, true).parse(cursor, interner)?;
             let span = expression.span();
+            if contains_invalid_object_literal(&expression) {
+                return Err(Error::lex(LexError::Syntax(
+                    "invalid object literal in async arrow function body".into(),
+                    span.start(),
+                )));
+            }
             ast::function::FunctionBody::new(
                 StatementList::new(
                     [ast::Statement::Return(Return::new(expression.into())).into()],

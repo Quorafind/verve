@@ -111,6 +111,21 @@ impl<R> Lexer<R> {
         }
     }
 
+    /// Creates a new lexer starting at a specific source `pos` and `linear_pos`.
+    pub(crate) fn new_at(
+        reader: R,
+        pos: boa_ast::Position,
+        linear_pos: boa_ast::LinearPosition,
+    ) -> Self
+    where
+        R: ReadChar,
+    {
+        Self {
+            cursor: Cursor::new_at(reader, pos, linear_pos),
+            goal_symbol: InputElement::default(),
+        }
+    }
+
     /// Handles lexing of a token starting '/' with the '/' already being consumed.
     /// This could be a divide symbol or the start of a regex.
     ///
@@ -420,6 +435,28 @@ impl<R> Lexer<R> {
         R: ReadChar,
     {
         self.cursor.utf8_source()
+    }
+
+    #[inline]
+    pub(super) fn utf8_state(
+        &self,
+    ) -> Option<(&str, usize, boa_ast::Position, boa_ast::LinearPosition)>
+    where
+        R: ReadChar,
+    {
+        self.cursor.utf8_state()
+    }
+
+    #[inline]
+    pub(super) fn fast_forward_utf8(
+        &mut self,
+        byte_offset: usize,
+        pos: boa_ast::Position,
+        linear_pos: boa_ast::LinearPosition,
+    ) where
+        R: ReadChar,
+    {
+        self.cursor.fast_forward_utf8(byte_offset, pos, linear_pos);
     }
 
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText
