@@ -183,12 +183,17 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
 
     cursor.expect(Punctuator::CloseParen, c.error_context(), interner)?;
 
+    let param_bound_names = bound_names(&params);
+    let preparse_params =
+        (!c.body_allow_yield() && !c.body_allow_await() && !params.has_expressions())
+            .then_some(param_bound_names.as_slice());
+
     let body = FunctionBody::new(
         c.body_allow_yield(),
         c.body_allow_await(),
         c.error_context(),
     )
-    .parse(cursor, interner)?;
+    .parse_maybe_lazy(cursor, interner, preparse_params)?;
 
     // If the source text matched by FormalParameters is strict mode code,
     // the Early Error rules for UniqueFormalParameters : FormalParameters are applied.
@@ -229,7 +234,7 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
     // It is a Syntax Error if any element of the BoundNames of FormalParameters
     // also occurs in the LexicallyDeclaredNames of FunctionBody.
     name_in_lexically_declared_names(
-        &bound_names(&params),
+        &param_bound_names,
         &lexically_declared_names(&body),
         params_start_position,
         interner,

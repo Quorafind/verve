@@ -49,6 +49,80 @@ fn cached_js_string(
         .clone()
 }
 
+/// Performs on-demand scope analysis for a single function whose body was lazily pre-parsed and
+/// has just been materialized into a full AST on first call.
+///
+/// `parent_scope` must be the already-analyzed, finalized lexical scope enclosing this function
+/// (or its `name_scope` for a named function expression).
+///
+/// # Errors
+/// Returns an error if scope analysis fails.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn analyze_lazy_function_scope(
+    body: &mut FunctionBody,
+    parameters: &mut FormalParameterList,
+    parent_scope: &Scope,
+    strict: bool,
+    arrow: bool,
+    in_eval: bool,
+    in_with: bool,
+    force_function_scope: bool,
+    interner: &Interner,
+) -> Result<FunctionScopes, &'static str> {
+    let mut scopes = FunctionScopes::default();
+    let mut collector = BindingCollectorVisitor {
+        strict,
+        eval: false,
+        in_arrow: arrow,
+        scope: parent_scope.clone(),
+        interner,
+        sym_cache: FxHashMap::default(),
+    };
+    if let ControlFlow::Break(reason) = collector.visit_function_like(
+        body,
+        parameters,
+        &mut scopes,
+        None,
+        &mut None,
+        strict,
+        arrow,
+    ) {
+        return Err(reason);
+    }
+
+    let contains_direct_eval = contains(parameters, ContainsSymbol::DirectEval)
+        || contains(body, ContainsSymbol::DirectEval);
+    let mut escape = BindingEscapeAnalyzer {
+        scope: parent_scope.clone(),
+        direct_eval: in_eval,
+        with: in_with,
+        interner,
+    };
+    if let ControlFlow::Break(reason) = escape.visit_function_like(
+        parameters,
+        body,
+        &mut scopes,
+        None,
+        contains_direct_eval,
+        arrow,
+    ) {
+        return Err(reason);
+    }
+
+    let mut indexer = ScopeIndexVisitor {
+        index: parent_scope.scope_index(),
+    };
+    let _ = indexer.visit_function_like(
+        body,
+        parameters,
+        &mut scopes,
+        &mut None,
+        arrow,
+        force_function_scope,
+    );
+    Ok(scopes)
+}
+
 /// Collect bindings and fill the scopes with them.
 ///
 /// # Errors
@@ -311,7 +385,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -323,7 +399,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -335,7 +413,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -347,7 +427,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -359,7 +441,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_mut(),
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -371,7 +455,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_mut(),
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -383,7 +469,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_mut(),
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -395,7 +483,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_mut(),
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -407,7 +497,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            true,
         )
     }
 
@@ -419,7 +511,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            true,
         )
     }
 
@@ -486,7 +580,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
                     &mut node.parameters,
                     &mut node.body,
                     &mut node.scopes,
+                    None,
                     node.contains_direct_eval,
+                    false,
                 )
             }
             ClassElement::FieldDefinition(field) | ClassElement::StaticFieldDefinition(field) => {
@@ -513,7 +609,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
                     &mut FormalParameterList::default(),
                     &mut node.body,
                     &mut node.scopes,
+                    None,
                     contains_direct_eval,
+                    false,
                 )
             }
         }
@@ -528,7 +626,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -594,8 +694,32 @@ impl BindingEscapeAnalyzer<'_> {
         parameters: &mut FormalParameterList,
         body: &mut FunctionBody,
         scopes: &mut FunctionScopes,
+        name_scope: Option<&mut Scope>,
         contains_direct_eval: bool,
+        arrow: bool,
     ) -> ControlFlow<&'static str> {
+        if let Some(lazy) = body.lazy() {
+            if let Some(name_scope) = name_scope {
+                if self.direct_eval || contains_direct_eval {
+                    name_scope.escape_all_bindings();
+                }
+                std::mem::swap(&mut self.scope, name_scope);
+                for &sym in &lazy.referenced_idents {
+                    self.scope.access_binding_sym(sym, true, self.interner);
+                }
+                std::mem::swap(&mut self.scope, name_scope);
+                name_scope.reorder_binding_indices();
+            } else {
+                for &sym in &lazy.referenced_idents {
+                    self.scope.access_binding_sym(sym, true, self.interner);
+                }
+            }
+            if arrow && (lazy.contains_super || lazy.contains_new_target) {
+                self.scope
+                    .mark_super_or_new_target_in_enclosing_function_scope();
+            }
+            return ControlFlow::Continue(());
+        }
         let direct_eval_old = self.direct_eval;
         self.direct_eval = contains_direct_eval || self.direct_eval;
         if self.direct_eval {
@@ -1256,6 +1380,19 @@ impl BindingCollectorVisitor<'_> {
         arrow: bool,
     ) -> ControlFlow<&'static str> {
         let strict = self.strict || strict;
+        if let Some(lazy) = body.lazy() {
+            if arrow && lazy.contains_this {
+                self.scope.escape_this_in_enclosing_function_scope();
+            }
+            if let Some(name) = name {
+                let scope = Scope::new(self.scope.clone(), false);
+                let sym = name.sym();
+                let name = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                scope.create_immutable_binding_with_sym(sym, name, strict);
+                *name_scope = Some(scope);
+            }
+            return ControlFlow::Continue(());
+        }
         let old_in_arrow = self.in_arrow;
         self.in_arrow = arrow;
 
@@ -1773,6 +1910,11 @@ impl ScopeIndexVisitor {
                 self.index += 1;
             }
             scope.set_index(self.index);
+        }
+
+        if body.is_lazy() {
+            self.index = index;
+            return ControlFlow::Continue(());
         }
 
         if force_function_scope || !scopes.function_scope().all_bindings_local() {
