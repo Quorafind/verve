@@ -4,9 +4,18 @@
 //! containing block, before any scrolling, sticking or `transform`. [`crate::place`] turns them
 //! into what is on the screen.
 
-use taffy::style_helpers::length;
+use std::collections::HashMap;
 
-use crate::props::{Follow, Position};
+use taffy::style_helpers::length;
+use taffy::{
+    GridPlacement, GridTemplateComponent, MaxTrackSizingFunction, MinMax, MinTrackSizingFunction,
+    RepetitionCount,
+};
+use verve_dom::Rect;
+
+use crate::inline::Ifc;
+use crate::layout_tree::LayoutTree;
+use crate::props::{AnchorSide, Follow, IntrinsicSize, Position, VerticalPadding, default_svg_box};
 use crate::tree::BoxTree;
 
 /// Where taffy put each box, by box index.
@@ -42,13 +51,26 @@ impl Laid {
 /// Lays the tree out, puts right what taffy gets wrong (a percentage `padding-top`), places the
 /// boxes that follow a ghost where it stood, and reads the result.
 pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
+    let _ = resolve_subgrids(tree);
     tree.compute();
     let mut laid = read(tree);
+    if resolve_multicol(tree, &laid) {
+        tree.compute();
+        laid = read(tree);
+    }
     if resolve_percent_padding(tree, &laid) {
         tree.compute();
         laid = read(tree);
     }
+    if size_intrinsic_widths(tree, &laid) {
+        tree.compute();
+        laid = read(tree);
+    }
     if size_shrink_to_fit_flex(tree, &laid) {
+        tree.compute();
+        laid = read(tree);
+    }
+    if resolve_anchor_positions(tree, &laid) {
         tree.compute();
         laid = read(tree);
     }
@@ -89,7 +111,8 @@ fn hoist_floats(tree: &mut BoxTree, laid: &Laid) -> bool {
     }
     let mut moves: Vec<(taffy::NodeId, taffy::NodeId, Vec<taffy::NodeId>, bool)> = Vec::new();
     for (parent, node) in tree.boxes.iter().enumerate() {
-        if node.props.display.is_flex_or_grid() || node.children.len() < 2 {
+        let children = tree.children(parent);
+        if node.props.display.is_flex_or_grid() || children.len() < 2 {
             continue;
         }
         let [_, right, _, left] = laid.border[parent];
@@ -100,16 +123,16 @@ fn hoist_floats(tree: &mut BoxTree, laid: &Laid) -> bool {
             props.float && !props.position.is_out_of_flow()
         };
         let mut at = 0;
-        while at < node.children.len() {
-            let holder = node.children[at];
+        while at < children.len() {
+            let holder = children[at] as usize;
             at += 1;
             let lines = match &tree.inline[holder] {
                 Some(lines) if tree.boxes[holder].anonymous => lines,
                 _ => continue,
             };
-            let group: Vec<usize> = node.children[at..]
+            let group: Vec<usize> = children[at..]
                 .iter()
-                .copied()
+                .map(|&c| c as usize)
                 .take_while(|child| floated(*child))
                 .collect();
             if group.is_empty() {
@@ -181,7 +204,7 @@ fn read(tree: &BoxTree) -> Laid {
             laid.extent.push([0.; 2]);
             continue;
         };
-        let at = match (tree.atom_at[index], node.parent) {
+        let at = match (tree.atom_at[index], node.parent()) {
             // An atomic inline is where its line put it, in the content box of its block, moved
             // by its `left`/`top` when it is relative (taffy laid it out alone, so it did not).
             (Some(inside), Some(parent)) => {
@@ -195,7 +218,7 @@ fn read(tree: &BoxTree) -> Laid {
                 ]
             }
             _ => {
-                let base = node.parent.map_or([0.; 2], |parent| laid.origin[parent]);
+                let base = node.parent().map_or([0.; 2], |parent| laid.origin[parent]);
                 [base[0] + layout.location.x, base[1] + layout.location.y]
             }
         };
@@ -268,12 +291,16 @@ fn shifted_children(
     index: usize,
     layout: &taffy::Layout,
 ) -> Option<([f32; 2], [f32; 2])> {
-    let children = &tree.boxes[index].children;
-    if !children.iter().any(|&c| offset_of(tree, c) != [0.; 2]) {
+    let children = tree.children(index);
+    if !children
+        .iter()
+        .any(|&c| offset_of(tree, c as usize) != [0.; 2])
+    {
         return None;
     }
     let (mut flow, mut shifted) = ([0.; 2], [0.; 2]);
     for &child in children {
+        let child = child as usize;
         let Ok(at) = tree.taffy.layout(tree.boxes[child].taffy) else {
             continue;
         };
@@ -326,7 +353,7 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
         .map(|node| (node, node.props.padding_percent))
         .filter(|(_, shares)| *shares != [None; 2])
     {
-        let basis = node.parent.map_or(tree.viewport.0, |parent| {
+        let basis = node.parent().map_or(tree.viewport.0, |parent| {
             let [_, right, _, left] = laid.border[parent];
             let [_, pad_right, _, pad_left] = laid.padding[parent];
             let inner = laid.size[parent][0] - left - right;
@@ -336,15 +363,24 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
                 inner - pad_left - pad_right
             }
         });
+        let resolve_side = |side: VerticalPadding| match side {
+            VerticalPadding::Percent(share) => (share * basis).max(0.),
+            VerticalPadding::Calc(idx) => node
+                .props
+                .calcs()
+                .get(idx as usize)
+                .map_or(0., |expr| expr.eval(basis))
+                .max(0.),
+        };
         let Ok(current) = tree.taffy.style(node.taffy) else {
             continue;
         };
         let mut style = current.clone();
-        if let Some(share) = shares[0] {
-            style.padding.top = length(share * basis);
+        if let Some(side) = shares[0] {
+            style.padding.top = length(resolve_side(side));
         }
-        if let Some(share) = shares[1] {
-            style.padding.bottom = length(share * basis);
+        if let Some(side) = shares[1] {
+            style.padding.bottom = length(resolve_side(side));
         }
         if style != *current {
             changed |= tree.taffy.set_style(node.taffy, style).is_ok();
@@ -353,26 +389,98 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
     changed
 }
 
-fn resolve_lpa(dim: taffy::LengthPercentageAuto, basis: f32) -> f32 {
-    let raw = dim.into_raw();
-    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
-        raw.value()
-    } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
-        raw.value() * basis
-    } else {
-        0.
-    }
+fn resolve_lpa(taffy: &LayoutTree<Ifc>, dim: taffy::LengthPercentageAuto, basis: f32) -> f32 {
+    taffy.resolve_compact(dim.into_raw(), basis).unwrap_or(0.)
 }
 
-fn resolve_opt_dim(dim: taffy::Dimension, basis: f32) -> Option<f32> {
-    let raw = dim.into_raw();
-    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
-        Some(raw.value())
-    } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
-        Some(raw.value() * basis)
-    } else {
-        None
+fn resolve_opt_dim(taffy: &LayoutTree<Ifc>, dim: taffy::Dimension, basis: f32) -> Option<f32> {
+    taffy.resolve_compact(dim.into_raw(), basis)
+}
+
+/// Resolves CSS Sizing Level 3 intrinsic width keywords (`min-content`, `max-content`,
+/// `fit-content`) bottom-up so nested intrinsic-width boxes measure accurately.
+fn size_intrinsic_widths(tree: &mut BoxTree, laid: &Laid) -> bool {
+    let targets: Vec<usize> = (0..tree.boxes.len())
+        .rev()
+        .filter(|&i| tree.boxes[i].props.intrinsic_width.is_some())
+        .collect();
+    if targets.is_empty() {
+        return false;
     }
+    let mut changed = false;
+    for index in targets {
+        let Some(target) = measure_intrinsic_width(tree, laid, index) else {
+            continue;
+        };
+        let taffy_node = tree.boxes[index].taffy;
+        let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
+            continue;
+        };
+        let mut style = current;
+        style.size.width = length(target);
+        changed |= tree.taffy.set_style(taffy_node, style).is_ok();
+    }
+    changed
+}
+
+fn measure_intrinsic_width(tree: &mut BoxTree, laid: &Laid, index: usize) -> Option<f32> {
+    let kind = tree.boxes[index].props.intrinsic_width?;
+    let taffy_node = tree.boxes[index].taffy;
+    let current = tree.taffy.style(taffy_node).ok()?.clone();
+    let out_of_flow = tree.boxes[index].props.position.is_out_of_flow();
+    let cb_w = tree.boxes[index]
+        .parent()
+        .map_or(tree.viewport.0, |parent| {
+            let [_, br, _, bl] = laid.border[parent];
+            let inner = laid.size[parent][0] - bl - br;
+            if out_of_flow {
+                inner.max(0.)
+            } else {
+                let [_, pr, _, pl] = laid.padding[parent];
+                (inner - pl - pr).max(0.)
+            }
+        });
+    let margin_h = resolve_lpa(&tree.taffy, current.margin.left, cb_w)
+        + resolve_lpa(&tree.taffy, current.margin.right, cb_w);
+    let insets_h = if out_of_flow {
+        resolve_lpa(&tree.taffy, current.inset.left, cb_w)
+            + resolve_lpa(&tree.taffy, current.inset.right, cb_w)
+    } else {
+        0.
+    };
+    let avail = (cb_w - insets_h - margin_h).max(0.);
+    let [_, br, _, bl] = laid.border[index];
+    let [_, pr, _, pl] = laid.padding[index];
+    let around_h = bl + br + pl + pr;
+    let measure_at = |tree: &mut BoxTree, space: taffy::AvailableSpace| -> f32 {
+        tree.layout_alone(index, space);
+        tree.taffy.layout(taffy_node).map_or(around_h, |l| {
+            let measured_around = l.border.left + l.border.right + l.padding.left + l.padding.right;
+            (l.size.width - measured_around).max(0.) + around_h
+        })
+    };
+    let mut fit = match kind {
+        IntrinsicSize::Min => measure_at(tree, taffy::AvailableSpace::MinContent),
+        IntrinsicSize::Max => measure_at(tree, taffy::AvailableSpace::MaxContent),
+        IntrinsicSize::Fit => {
+            let min_w = measure_at(tree, taffy::AvailableSpace::MinContent);
+            let max_w = measure_at(tree, taffy::AvailableSpace::MaxContent);
+            max_w.min(avail).max(min_w)
+        }
+    };
+    let border_box = current.box_sizing == taffy::BoxSizing::BorderBox;
+    let extra = if border_box { 0. } else { around_h };
+    if let Some(max_lim) = resolve_opt_dim(&tree.taffy, current.max_size.width, cb_w) {
+        fit = fit.min(max_lim + extra);
+    }
+    if let Some(min_lim) = resolve_opt_dim(&tree.taffy, current.min_size.width, cb_w) {
+        fit = fit.max(min_lim + extra);
+    }
+    Some(if border_box {
+        fit
+    } else {
+        (fit - around_h).max(0.)
+    })
 }
 
 /// Out-of-flow shrink-to-fit containers that hold a row flex box with a definite-basis growing
@@ -392,14 +500,16 @@ fn shrink_to_fit_flex_roots(tree: &BoxTree) -> Vec<usize> {
         {
             continue;
         }
-        let has_growing_basis = node.children.iter().any(|&child| {
+        let has_growing_basis = tree.children(index).iter().any(|&child| {
+            let child = child as usize;
             tree.taffy.style(tree.boxes[child].taffy).is_ok_and(|cs| {
+                let raw = cs.flex_basis.into_raw();
                 !tree.boxes[child].props.position.is_out_of_flow()
                     && cs.flex_grow > 0.
-                    && matches!(
-                        cs.flex_basis.into_raw().tag(),
+                    && (matches!(
+                        raw.tag(),
                         taffy::CompactLength::LENGTH_TAG | taffy::CompactLength::PERCENT_TAG
-                    )
+                    ) || raw.is_calc())
             })
         });
         if !has_growing_basis {
@@ -423,7 +533,7 @@ fn shrink_to_fit_flex_roots(tree: &BoxTree) -> Vec<usize> {
             if !cur_style.size.width.is_auto() {
                 break;
             }
-            at = cur_node.parent;
+            at = cur_node.parent();
         }
     }
     roots
@@ -444,14 +554,14 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid) -> bool {
         let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
             continue;
         };
-        let cb_w = tree.boxes[root].parent.map_or(tree.viewport.0, |parent| {
+        let cb_w = tree.boxes[root].parent().map_or(tree.viewport.0, |parent| {
             let [_, br, _, bl] = laid.border[parent];
             (laid.size[parent][0] - bl - br).max(0.)
         });
-        let left_in = resolve_lpa(current.inset.left, cb_w);
-        let right_in = resolve_lpa(current.inset.right, cb_w);
-        let margin_h =
-            resolve_lpa(current.margin.left, cb_w) + resolve_lpa(current.margin.right, cb_w);
+        let left_in = resolve_lpa(&tree.taffy, current.inset.left, cb_w);
+        let right_in = resolve_lpa(&tree.taffy, current.inset.right, cb_w);
+        let margin_h = resolve_lpa(&tree.taffy, current.margin.left, cb_w)
+            + resolve_lpa(&tree.taffy, current.margin.right, cb_w);
         let avail = (cb_w - left_in - right_in - margin_h).max(0.);
 
         tree.layout_alone(root, taffy::AvailableSpace::MinContent);
@@ -467,10 +577,10 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid) -> bool {
         } else {
             bl + br + pl + pr
         };
-        if let Some(max_lim) = resolve_opt_dim(current.max_size.width, cb_w) {
+        if let Some(max_lim) = resolve_opt_dim(&tree.taffy, current.max_size.width, cb_w) {
             fit = fit.min(max_lim + extra);
         }
-        if let Some(min_lim) = resolve_opt_dim(current.min_size.width, cb_w) {
+        if let Some(min_lim) = resolve_opt_dim(&tree.taffy, current.min_size.width, cb_w) {
             fit = fit.max(min_lim + extra);
         }
         let target = if current.box_sizing == taffy::BoxSizing::BorderBox {
@@ -485,6 +595,307 @@ fn size_shrink_to_fit_flex(tree: &mut BoxTree, laid: &Laid) -> bool {
     true
 }
 
+/// Resolves `grid-template-columns: subgrid` / `grid-template-rows: subgrid` by slicing the
+/// parent grid's explicit tracks over the subgrid's placed span (CSS Grid Layout Level 2).
+fn resolve_subgrids(tree: &mut BoxTree) -> bool {
+    let mut changed = false;
+    for index in 0..tree.boxes.len() {
+        let subgrid = tree.boxes[index].props.subgrid;
+        if subgrid == [false; 2] {
+            continue;
+        }
+        let Some(parent) = tree.boxes[index].parent() else {
+            continue;
+        };
+        if !matches!(
+            tree.boxes[parent].props.display,
+            crate::props::Display::Grid | crate::props::Display::InlineGrid
+        ) {
+            continue;
+        }
+        let Ok(parent_style) = tree.taffy.style(tree.boxes[parent].taffy).cloned() else {
+            continue;
+        };
+        let taffy_node = tree.boxes[index].taffy;
+        let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
+            continue;
+        };
+        let mut style = current.clone();
+        if subgrid[0] {
+            let expanded = expand_grid_tracks(&parent_style.grid_template_columns);
+            let (s, e) = subgrid_slice_range(&current.grid_column, expanded.len());
+            if e > s {
+                style.grid_template_columns = expanded[s..e]
+                    .iter()
+                    .copied()
+                    .map(GridTemplateComponent::Single)
+                    .collect();
+                if style.gap.width.into_raw().value() == 0. {
+                    style.gap.width = parent_style.gap.width;
+                }
+            }
+        }
+        if subgrid[1] {
+            let expanded = expand_grid_tracks(&parent_style.grid_template_rows);
+            let (s, e) = subgrid_slice_range(&current.grid_row, expanded.len());
+            if e > s {
+                style.grid_template_rows = expanded[s..e]
+                    .iter()
+                    .copied()
+                    .map(GridTemplateComponent::Single)
+                    .collect();
+                if style.gap.height.into_raw().value() == 0. {
+                    style.gap.height = parent_style.gap.height;
+                }
+            }
+        }
+        if style != current {
+            changed |= tree.taffy.set_style(taffy_node, style).is_ok();
+        }
+    }
+    changed
+}
+
+fn expand_grid_tracks(
+    components: &[GridTemplateComponent<String>],
+) -> Vec<taffy::TrackSizingFunction> {
+    let mut out = Vec::new();
+    for comp in components {
+        match comp {
+            GridTemplateComponent::Single(track) => out.push(*track),
+            GridTemplateComponent::Repeat(rep) => {
+                if let RepetitionCount::Count(n) = rep.count {
+                    for _ in 0..n {
+                        out.extend(rep.tracks.iter().copied());
+                    }
+                } else {
+                    out.extend(rep.tracks.iter().copied());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn subgrid_slice_range(line: &taffy::Line<GridPlacement<String>>, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let resolve_line = |p: &GridPlacement<String>| -> Option<usize> {
+        match p {
+            GridPlacement::Line(l) => {
+                let raw = l.as_i16();
+                if raw > 0 {
+                    Some((raw as usize).saturating_sub(1).min(total))
+                } else if raw < 0 {
+                    Some(((total as i32 + 1) + i32::from(raw)).clamp(0, total as i32) as usize)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let span_of = |p: &GridPlacement<String>| -> Option<usize> {
+        match p {
+            GridPlacement::Span(n) => Some(*n as usize),
+            _ => None,
+        }
+    };
+    let start = resolve_line(&line.start).unwrap_or(0);
+    let end = resolve_line(&line.end)
+        .or_else(|| span_of(&line.end).map(|s| (start + s).min(total)))
+        .or_else(|| span_of(&line.start).map(|s| (start + s).min(total)))
+        .unwrap_or(total);
+    if end > start {
+        (start, end)
+    } else {
+        (0, total)
+    }
+}
+
+/// Resolves CSS Multi-column containers (`column-count` / `column-width` / `column-gap`) into
+/// balanced equal-width grid columns sized against each container's available inline width.
+fn resolve_multicol(tree: &mut BoxTree, laid: &Laid) -> bool {
+    let mut changed = false;
+    for index in 0..tree.boxes.len() {
+        let Some(mc) = tree.boxes[index].props.multicol() else {
+            continue;
+        };
+        let [_, br, _, bl] = laid.border[index];
+        let [_, pr, _, pl] = laid.padding[index];
+        let avail_w = (laid.size[index][0] - bl - br - pl - pr).max(0.);
+        let cols = match (mc.count, mc.width) {
+            (Some(n), None) => (n as usize).max(1),
+            (None, Some(w)) => {
+                if avail_w > 0. {
+                    ((avail_w + mc.gap) / (w + mc.gap)).floor().max(1.) as usize
+                } else {
+                    1
+                }
+            }
+            (Some(n), Some(w)) => {
+                let by_w = if avail_w > 0. {
+                    ((avail_w + mc.gap) / (w + mc.gap)).floor().max(1.) as usize
+                } else {
+                    1
+                };
+                by_w.min((n as usize).max(1))
+            }
+            (None, None) => continue,
+        };
+        let flow_children = tree
+            .children(index)
+            .iter()
+            .filter(|&&c| !tree.boxes[c as usize].props.position.is_out_of_flow())
+            .count();
+        let rows = flow_children.div_ceil(cols).max(1);
+        let taffy_node = tree.boxes[index].taffy;
+        let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
+            continue;
+        };
+        let mut style = current.clone();
+        let col_track = GridTemplateComponent::Single(MinMax {
+            min: MinTrackSizingFunction::length(0.),
+            max: MaxTrackSizingFunction::fr(1.),
+        });
+        let row_track = GridTemplateComponent::Single(MinMax {
+            min: MinTrackSizingFunction::auto(),
+            max: MaxTrackSizingFunction::auto(),
+        });
+        style.grid_template_columns = vec![col_track; cols];
+        style.grid_template_rows = vec![row_track; rows];
+        style.grid_auto_flow = taffy::GridAutoFlow::Column;
+        style.gap.width = length(mc.gap);
+        if style != current {
+            changed |= tree.taffy.set_style(taffy_node, style).is_ok();
+        }
+    }
+    changed
+}
+
+/// Resolves CSS Anchor Positioning (`anchor-name`, `position-anchor`, `anchor()`) insets
+fn anchor_edge_coord(anc: Rect, side: AnchorSide, is_vert: bool) -> f32 {
+    if is_vert {
+        match side {
+            AnchorSide::Top | AnchorSide::Start | AnchorSide::Left => anc.y,
+            AnchorSide::Bottom | AnchorSide::End | AnchorSide::Right => anc.y + anc.height,
+            AnchorSide::Center => anc.y + anc.height * 0.5,
+            AnchorSide::Percent(p) => anc.y + anc.height * p,
+        }
+    } else {
+        match side {
+            AnchorSide::Left | AnchorSide::Start | AnchorSide::Top => anc.x,
+            AnchorSide::Right | AnchorSide::End | AnchorSide::Bottom => anc.x + anc.width,
+            AnchorSide::Center => anc.x + anc.width * 0.5,
+            AnchorSide::Percent(p) => anc.x + anc.width * p,
+        }
+    }
+}
+
+fn apply_anchor_insets(
+    spec: &crate::props::AnchorSpec,
+    anchors: &HashMap<String, Rect>,
+    cb: Rect,
+    style: &mut taffy::Style,
+) -> (bool, bool) {
+    let (mut resolved_x, mut resolved_y) = (false, false);
+    for (side_idx, opt) in spec.insets.iter().enumerate() {
+        let Some(inset) = opt else { continue };
+        let target_name = inset
+            .anchor_name
+            .as_deref()
+            .or(spec.position_anchor.as_deref());
+        let resolved_px = if let Some(&anc) = target_name.and_then(|n| anchors.get(n)) {
+            let edge = anchor_edge_coord(anc, inset.side, side_idx == 0 || side_idx == 2);
+            Some(match side_idx {
+                0 => edge - cb.y,
+                1 => (cb.x + cb.width) - edge,
+                2 => (cb.y + cb.height) - edge,
+                _ => edge - cb.x,
+            })
+        } else {
+            inset.fallback
+        };
+        if let Some(px) = resolved_px {
+            match side_idx {
+                0 => {
+                    style.inset.top = length(px);
+                    resolved_y = true;
+                }
+                1 => {
+                    style.inset.right = length(px);
+                    resolved_x = true;
+                }
+                2 => {
+                    style.inset.bottom = length(px);
+                    resolved_y = true;
+                }
+                _ => {
+                    style.inset.left = length(px);
+                    resolved_x = true;
+                }
+            }
+        }
+    }
+    (resolved_x, resolved_y)
+}
+
+/// against the anchor boxes' laid-out rectangles and updates out-of-flow inset styles.
+fn resolve_anchor_positions(tree: &mut BoxTree, laid: &Laid) -> bool {
+    let mut anchors: HashMap<String, Rect> = HashMap::new();
+    let mut targets: Vec<usize> = Vec::new();
+    for (i, node) in tree.boxes.iter().enumerate() {
+        let Some(spec) = node.props.anchor() else {
+            continue;
+        };
+        if let Some(name) = &spec.anchor_name {
+            let ([x, y], [w, h]) = (laid.origin[i], laid.size[i]);
+            anchors.insert(name.clone(), Rect::new(x, y, w, h));
+        }
+        if node.props.position.is_out_of_flow() && spec.insets.iter().any(Option::is_some) {
+            targets.push(i);
+        }
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for index in targets {
+        let Some(spec) = tree.boxes[index].props.anchor().cloned() else {
+            continue;
+        };
+        let cb = match tree.boxes[index].parent() {
+            None => Rect::new(0., 0., tree.viewport.0, tree.viewport.1),
+            Some(parent) => {
+                let ([bt, _, _, bl], [cw, ch]) = (laid.border[parent], laid.client(parent));
+                Rect::new(
+                    laid.origin[parent][0] + bl,
+                    laid.origin[parent][1] + bt,
+                    cw,
+                    ch,
+                )
+            }
+        };
+        let taffy_node = tree.boxes[index].taffy;
+        let Ok(current) = tree.taffy.style(taffy_node).cloned() else {
+            continue;
+        };
+        let mut style = current.clone();
+        let (resolved_x, resolved_y) = apply_anchor_insets(&spec, &anchors, cb, &mut style);
+        if resolved_x {
+            tree.boxes[index].follows_ghost[0] = false;
+        }
+        if resolved_y {
+            tree.boxes[index].follows_ghost[1] = false;
+        }
+        if style != current {
+            changed |= tree.taffy.set_style(taffy_node, style).is_ok();
+        }
+    }
+    changed
+}
+
 /// Taffy's block layout ignores `margin-top: auto` / `margin-bottom: auto` on an out-of-flow box
 /// even when both `top` and `bottom` insets are definite (CSS 2.1 §10.6.4). Resolve those vertical
 /// auto margins against the containing block's padding-box height so `top: 0; bottom: 0; margin: auto`
@@ -494,7 +905,7 @@ fn resolve_abs_vertical_auto_margins(tree: &mut BoxTree, laid: &Laid) -> bool {
     for (index, node) in tree.boxes.iter().enumerate() {
         if !node.props.position.is_out_of_flow()
             || node
-                .parent
+                .parent()
                 .is_some_and(|p| tree.boxes[p].props.display.is_flex_or_grid())
         {
             continue;
@@ -508,25 +919,25 @@ fn resolve_abs_vertical_auto_margins(tree: &mut BoxTree, laid: &Laid) -> bool {
         {
             continue;
         }
-        let (cb_w, cb_h) = node.parent.map_or(tree.viewport, |parent| {
+        let (cb_w, cb_h) = node.parent().map_or(tree.viewport, |parent| {
             let [bt, br, bb, bl] = laid.border[parent];
             (
                 (laid.size[parent][0] - bl - br).max(0.),
                 (laid.size[parent][1] - bt - bb).max(0.),
             )
         });
-        let top_in = resolve_lpa(current.inset.top, cb_h);
-        let bottom_in = resolve_lpa(current.inset.bottom, cb_h);
+        let top_in = resolve_lpa(&tree.taffy, current.inset.top, cb_h);
+        let bottom_in = resolve_lpa(&tree.taffy, current.inset.bottom, cb_h);
         let top_auto = current.margin.top.is_auto();
         let bottom_auto = current.margin.bottom.is_auto();
         let fixed_margin = if top_auto {
             0.
         } else {
-            resolve_lpa(current.margin.top, cb_w)
+            resolve_lpa(&tree.taffy, current.margin.top, cb_w)
         } + if bottom_auto {
             0.
         } else {
-            resolve_lpa(current.margin.bottom, cb_w)
+            resolve_lpa(&tree.taffy, current.margin.bottom, cb_w)
         };
         let free = cb_h - top_in - bottom_in - laid.size[index][1] - fixed_margin;
         let mut style = current.clone();
@@ -575,7 +986,7 @@ fn scale_ratio_heights(tree: &mut BoxTree, laid: &Laid) -> bool {
             Follow::Width(ratio) => [content[1] * ratio, content[1]],
             Follow::Natural(size) => {
                 // A percentage limit is of the content width of the block the picture is in.
-                let basis = node.parent.map(|parent| {
+                let basis = node.parent().map(|parent| {
                     let [_, right, _, left] = laid.border[parent];
                     let [_, pad_right, _, pad_left] = laid.padding[parent];
                     (laid.size[parent][0] - left - right - pad_left - pad_right).max(0.)
@@ -583,7 +994,9 @@ fn scale_ratio_heights(tree: &mut BoxTree, laid: &Laid) -> bool {
                 let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
                 let limit = |dim: taffy::Dimension, share: Option<f32>, side: usize| {
                     let raw = dim.into_raw();
-                    let px = if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+                    let px = if raw.is_calc() {
+                        tree.taffy.resolve_calc(raw.calc_value(), share?)
+                    } else if raw.tag() == taffy::CompactLength::LENGTH_TAG {
                         raw.value()
                     } else if raw.tag() == taffy::CompactLength::PERCENT_TAG {
                         raw.value() * share?
@@ -603,6 +1016,17 @@ fn scale_ratio_heights(tree: &mut BoxTree, laid: &Laid) -> bool {
                         limit(style.max_size.height, None, 1),
                     ],
                 )
+            }
+            Follow::SvgAuto(ratio) => {
+                if node.atomic {
+                    continue;
+                }
+                match (content[0] > 0.01, content[1] > 0.01) {
+                    (true, true) => continue,
+                    (true, false) => [content[0], content[0] / ratio],
+                    (false, true) => [content[1] * ratio, content[1]],
+                    (false, false) => default_svg_box(ratio),
+                }
             }
             Follow::Nothing => continue,
         };
@@ -678,7 +1102,7 @@ fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
     let mut moved = false;
     for index in 0..tree.boxes.len() {
         let node = &tree.boxes[index];
-        let (Some(ghost), Some(flat)) = (node.ghost, node.flat_parent) else {
+        let (Some(ghost), Some(flat)) = (node.ghost(), node.flat_parent()) else {
             continue;
         };
         let Ok(stand_in) = tree.taffy.layout(ghost) else {
@@ -693,7 +1117,7 @@ fn follow_ghosts(tree: &mut BoxTree, laid: &Laid) -> bool {
             laid.origin[flat][0] + location.x,
             laid.origin[flat][1] + location.y,
         ];
-        let pad_origin = node.parent.map_or([0.; 2], |parent| {
+        let pad_origin = node.parent().map_or([0.; 2], |parent| {
             [
                 laid.origin[parent][0] + laid.border[parent][3],
                 laid.origin[parent][1] + laid.border[parent][0],
@@ -720,7 +1144,7 @@ pub(crate) fn counted_boxes(tree: &BoxTree) -> Vec<usize> {
     let mut counts = vec![true; tree.boxes.len()];
     let mut counted = Vec::new();
     for (index, node) in tree.boxes.iter().enumerate() {
-        let inherited = node.parent.is_none_or(|parent| {
+        let inherited = node.parent().is_none_or(|parent| {
             counts[parent] && (!tree.boxes[parent].props.clips() || Some(parent) == tree.html)
         });
         counts[index] = inherited && node.props.position != Position::Fixed;

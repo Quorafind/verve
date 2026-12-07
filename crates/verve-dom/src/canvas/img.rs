@@ -14,7 +14,7 @@ use boa_engine::{Context, JsObject, JsResult, JsValue};
 use verve::native::{self, arg, closure, js_text, text_of};
 
 use crate::Request;
-use crate::bind::element::{Reflect, absolute_url};
+use crate::bind::element::absolute_url;
 use crate::bind::node::{read_dom, with_dom};
 use crate::bind::{self, Accessor, Method, node_of};
 use crate::canvas::image::{ElementImage, Keep, Status, image_size};
@@ -61,22 +61,11 @@ pub const IMAGE_ACCESSORS: &[Accessor] = &[
 pub const IMAGE_METHODS: &[Method] = &[("decode", 0, |this, _, cx| {
     decode_promise(cx, node_of(this)?)
 })];
-pub const IMAGE_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("srcset", "srcset", Reflect::Text),
-    ("sizes", "sizes", Reflect::Text),
-    ("alt", "alt", Reflect::Text),
-    ("loading", "loading", Reflect::Keyword("eager")),
-    ("decoding", "decoding", Reflect::Keyword("auto")),
-    ("crossOrigin", "crossorigin", Reflect::Text),
-    ("useMap", "usemap", Reflect::Text),
-    ("isMap", "ismap", Reflect::Flag),
-    ("referrerPolicy", "referrerpolicy", Reflect::Text),
-];
 
 fn source(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let id = node_of(this)?;
     let value = read_dom(context, |dom| dom.get_attr(id, "src")).unwrap_or_default();
-    Ok(js_text(&absolute_url(context, value)))
+    Ok(js_text(&absolute_url(context, id, value)))
 }
 
 /// Setting the source starts the load at once, as in a browser, so its events are due.
@@ -96,7 +85,8 @@ fn set_source(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 pub(crate) fn sync(state: &mut State, node: NodeId) {
     let chosen = super::sources::current(state, node);
     let density = chosen.as_ref().map_or(1., |(_, density)| *density);
-    let wanted = chosen.and_then(|(source, _)| resolve(&state.base_url(), &source));
+    let base = state.document_base(state.dom.node_document(node));
+    let wanted = chosen.and_then(|(source, _)| resolve(&base, &source));
     let named = state
         .images
         .nodes
@@ -147,7 +137,9 @@ pub(crate) fn start_load(state: &mut State, url: &str, keep: Keep) -> Status {
             Status::Broken
         }
         None => {
-            state.requests.push(Request::Image(url.to_owned()));
+            if state.images.loading.insert(url.to_owned()) {
+                state.requests.push(Request::Image(url.to_owned()));
+            }
             Status::Loading
         }
     }
@@ -183,15 +175,17 @@ pub(crate) fn resolve(document: &url::Url, source: &str) -> Option<String> {
 /// A `decode()` promise waiting for its image.
 type Waiting = Vec<(NodeId, WeakJsObject)>;
 
-/// The loader's answer for `url`: the elements naming it are loaded or broken, the events they
-/// are owed are queued, and the `decode()` promises waiting on them come back to be settled.
+/// The loader's answer for `url`: the elements waiting for it are loaded or broken, the events
+/// they are owed are queued, and the `decode()` promises waiting on them come back to be settled.
+/// An element that already has its answer is owed nothing more.
 pub(crate) fn settle(state: &mut State, url: &str, outcome: Status) -> Waiting {
+    state.images.loading.remove(url);
     let mut waiting = Vec::new();
     for (node, img) in state
         .images
         .nodes
         .iter_mut()
-        .filter(|(_, img)| img.url.as_deref() == Some(url))
+        .filter(|(_, img)| img.url.as_deref() == Some(url) && img.status == Status::Loading)
     {
         state.images.events.push((*node, outcome));
         img.status = outcome;
@@ -235,9 +229,21 @@ pub(crate) fn flush_events(context: &mut Context) {
 fn fire_event(_: &JsValue, args: &[JsValue], _: &(), context: &mut Context) -> JsResult<JsValue> {
     let node = arg(args, 0).as_number().unwrap_or_default() as NodeId;
     let name = text_of(&arg(args, 1), context)?;
-    if shared(context).borrow().dom.exists(node) {
-        bind::events::fire_at(context, node, "Event", &name, &[], true)?;
+    let fired = if shared(context).borrow().dom.exists(node) {
+        bind::events::fire_at(context, node, "Event", &name, &[], true)
+    } else {
+        Ok(false)
+    };
+    // Heard: the element goes back to being kept by what refers to it, unless a listener
+    // started another load.
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    let loading = (state.images.nodes.get(&node)).is_some_and(|img| img.status == Status::Loading);
+    if !loading {
+        state.images.kept.remove(&node);
     }
+    drop(state);
+    fired?;
     Ok(JsValue::undefined())
 }
 
@@ -273,6 +279,15 @@ pub(crate) fn report(context: &mut Context, node: NodeId) -> Report {
             natural,
         }
     };
+    if report.status == Status::Loading
+        && let Some(wrapper) = bind::node::existing_wrapper(context, node)
+    {
+        shared(context)
+            .borrow_mut()
+            .images
+            .kept
+            .insert(node, wrapper);
+    }
     flush_events(context);
     report
 }
@@ -346,7 +361,7 @@ fn wait_for(context: &mut Context, node: NodeId) -> JsResult<JsValue> {
     );
     let weak = pending.downgrade();
     if let Some(wrapper) = bind::node::existing_wrapper(context, node) {
-        verve::dom_events::hold(&wrapper, |held| held.push(pending));
+        verve::dom_events::hold(&wrapper, |held| held.push(pending.into()));
     }
     let state = shared(context);
     let mut state = state.borrow_mut();
@@ -376,7 +391,9 @@ fn settle_promise(
         return Ok(());
     };
     if let Some(wrapper) = bind::node::existing_wrapper(context, node) {
-        verve::dom_events::hold(&wrapper, |held| held.retain(|object| *object != pending));
+        verve::dom_events::hold(&wrapper, |held| {
+            held.retain(|object| !object.equals_js_object(&pending));
+        });
     }
     let (resolve, reject) = {
         let data = pending

@@ -131,10 +131,17 @@ impl Tree {
                     at: out.len(),
                 });
             }
-            Self::View { kind, bytes } => {
+            Self::View {
+                kind,
+                bytes,
+                byte_offset,
+                byte_length,
+            } => {
                 out.push(TAG_VIEW);
                 out.push(kind.number());
                 write_bytes(out, bytes)?;
+                write_count(out, *byte_offset)?;
+                write_count(out, *byte_length)?;
             }
             Self::Blob { .. } => self.write_blob(out)?,
             Self::Array(items) => write_list(out, TAG_ARRAY, items)?,
@@ -205,11 +212,19 @@ impl Tree {
                 flags: read_units(bytes, at)?,
             },
             TAG_ARRAY_BUFFER => Self::ArrayBuffer(read_bytes(bytes, at)?),
-            TAG_VIEW => Self::View {
-                kind: ViewKind::from_number(take(bytes, at, 1)?[0])
-                    .ok_or(CloneBytesError::UnknownViewKind { at: *at - 1 })?,
-                bytes: read_bytes(bytes, at)?,
-            },
+            TAG_VIEW => {
+                let kind = ViewKind::from_number(take(bytes, at, 1)?[0])
+                    .ok_or(CloneBytesError::UnknownViewKind { at: *at - 1 })?;
+                let data = read_bytes(bytes, at)?;
+                let byte_offset = read_count(bytes, at)?;
+                let byte_length = read_count(bytes, at)?;
+                Self::View {
+                    kind,
+                    bytes: data,
+                    byte_offset,
+                    byte_length,
+                }
+            }
             TAG_BLOB => Self::read_blob(bytes, at)?,
             TAG_ARRAY => Self::Array(read_list(bytes, at, depth + 1)?),
             TAG_OBJECT => Self::Object(read_fields(bytes, at, depth + 1)?),

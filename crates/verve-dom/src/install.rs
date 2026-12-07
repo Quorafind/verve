@@ -1,10 +1,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use boa_engine::{Context, JsResult, js_string};
 
-use crate::state::{Shared, SheetOwner, SheetRecord, State, shared};
+use crate::state::{Shared, SheetOwner, SheetRecord, State};
 use crate::{Document, Environment, Options, bind, css, editing, load, schemes};
+
+/// Process-wide parsed user-agent stylesheet shared across documents via `Arc<Rule>`.
+fn user_agent_sheet() -> css::Sheet {
+    static SHEET: OnceLock<css::Sheet> = OnceLock::new();
+    SHEET
+        .get_or_init(|| css::Sheet::parse(css::USER_AGENT_SHEET))
+        .clone()
+}
 
 /// Gives the runtime a document: `window` (the global object, made a `Window`), `document`,
 /// and the classes and functions of the web platform (see the README for the list). Answers
@@ -19,6 +28,12 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         .map_err(|e| e.to_string())?;
     // A page reads no local file until a `file:` document has started loading.
     runtime.set_local_modules(false);
+    // A page may not set the headers only the browser sets, nor read `Set-Cookie`.
+    runtime.set_web_page(true);
+    // What `navigator.userAgent` answers is what the page's requests are sent with.
+    if let Some(agent) = &options.user_agent {
+        runtime.set_user_agent(agent.clone());
+    }
     let context = runtime.context();
     let state: Shared = Rc::new(RefCell::new(State::new(url)));
     {
@@ -34,15 +49,19 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
         s.title_fallback = options.title.clone();
         s.navigator = (options.user_agent.clone(), options.language.clone());
         s.schemes = schemes::Schemes::new(&options.standard_schemes, &options.secure_schemes);
+        s.framing_allowed = options.framing_allowed.clone();
+        s.universal_access = !options.web_security;
         s.load.loader = options.loader.take().map(Rc::from);
         s.cookies = options.cookies.take().map(Rc::from);
         s.permissions = options.permissions.take().map(Rc::from);
+        s.media.autoplay_policy = options.autoplay_policy;
+        s.media.can_play = options.media_can_play.take();
         s.load.active = s.load.loader.is_some();
         let document = s.dom.document;
         if options.user_agent_sheet {
             s.sheets.push(SheetRecord {
                 owner: SheetOwner::UserAgent,
-                sheet: css::Sheet::parse(css::USER_AGENT_SHEET),
+                sheet: user_agent_sheet(),
                 tree: document,
             });
         }
@@ -58,6 +77,11 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
     verve::dom_events::set_world_counterpart(context, |target, cx| {
         Ok(bind::node_id(target).map(|id| bind::node::wrap(cx, id)))
     });
+    verve::origin::set_host_origin_extractor(context, bind::origin::extract);
+    verve::messaging::set_realm_active_check(context, |cx| {
+        let doc = bind::frames::window_document(cx);
+        crate::state::shared(cx).borrow().fully_active(doc)
+    });
     install_classes(context, &options).map_err(|error| verve::describe(context, &error))?;
     let storage = options.storage;
     if let Some(storage) = storage {
@@ -68,8 +92,12 @@ pub fn install(runtime: &mut verve::Runtime, mut options: Options) -> Result<Doc
     // A page's workers are new realms: they have Node where the host says so, not because the
     // kernel's own default (`verve run`'s) is to give it.
     runtime.set_workers_node(options.workers_node);
+    // An error a listener, a timer or a callback throws is the window's `error` event first.
+    runtime.set_error_reporter(Some(load::report_to_window));
     runtime.set_import_base(Some(import_base(&state)));
     load::install_worker_source(runtime, &state);
+    // Its workers have `XMLHttpRequest`.
+    runtime.set_worker_setup(Some(crate::worker::install));
     runtime.run_microtasks();
     Document::of(runtime).ok_or_else(|| "the document did not install".to_owned())
 }
@@ -116,14 +144,19 @@ pub(crate) fn install_classes(context: &mut Context, options: &Options) -> JsRes
     bind::fetch::install(context)?;
     load::install(context)?;
     bind::platform::install(context)?;
+    bind::mse::install(context)?;
     bind::permissions::install(context)?;
     bind::observers::install(context)?;
     bind::xhr::install(context)?;
+    bind::file_reader::install(context)?;
     bind::animation::install(context)?;
     bind::traversal::install(context)?;
+    bind::validation::install(context)?;
+    bind::numeric::install(context)?;
     bind::events::install_handlers(context)?;
+    bind::install_constants(context)?;
     editing::install(context)?;
-    let document_id = shared(context).borrow().dom.document;
+    let document_id = bind::frames::window_document(context);
     let document = bind::node::wrap(context, document_id);
     context.register_global_property(
         js_string!("document"),

@@ -1045,7 +1045,7 @@ fn a_script_in_a_template_runs_when_its_content_is_put_in_the_page() {
     let mut page = loaded(&[], &html);
     assert_eq!(page.log(), ["tpl", "tpl"]);
     let copy = format!(
-        "{LOG}<script>var s = document.createElement('script'); s.text = `__log.push(\"1\")`; document.body.append(s); document.body.append(s.cloneNode(true));</script>"
+        "{LOG}<body><script>var s = document.createElement('script'); s.text = `__log.push(\"1\")`; document.body.append(s); document.body.append(s.cloneNode(true));</script>"
     );
     let mut page = loaded(&[], &copy);
     assert_eq!(page.log(), ["1"]);
@@ -1236,4 +1236,19 @@ fn a_picture_a_style_names_is_fetched_even_when_the_embedder_asked_for_requests_
             .images
             .contains_key("app://page/m.svg")
     );
+}
+
+#[test]
+fn an_empty_script_the_parser_made_runs_when_it_is_given_text() {
+    let html = format!(
+        "{LOG}<script id=none></script><script id=blank> </script>\
+         <script for=window event=onclick>__log.push('click')</script>\
+         <script for=' WINDOW ' event='onload()'>__log.push('load')</script>\
+         <script>\
+         for (const id of ['none', 'blank']) \
+           document.getElementById(id).appendChild(document.createTextNode(`__log.push('${{id}}')`));\
+         </script>"
+    );
+    let mut page = loaded(&[], &html);
+    assert_eq!(page.log(), ["load", "none"]);
 }

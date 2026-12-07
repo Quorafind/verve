@@ -15,17 +15,15 @@
 use boa_engine::{
     Context, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
     object::FunctionObjectBuilder,
-    property::{Attribute, PropertyDescriptor},
+    object::builtins::JsProxyBuilder,
+    property::{Attribute, PropertyDescriptor, PropertyKey},
 };
 use verve::native::{
-    self, arg, arg_text, function, get, hidden, illegal_constructor, js_text, list_of, text_of,
-    type_error,
+    self, arg, arg_text, function, get, hidden, illegal_constructor, js_text, text_of, type_error,
 };
 
 use super::node::{read_dom, with_dom, wrap, wrap_opt};
-use super::{
-    Accessor, Kind, Method, handle_instance, handle_of, native_instance, node_of, opt_string, set,
-};
+use super::{Accessor, Kind, Method, handle_of, native_instance, node_of, opt_string, set};
 use crate::dom::{NodeId, ShadowMode, SlotAssignment};
 use crate::state::shared;
 
@@ -39,36 +37,124 @@ pub use dom_geometry::{identity_matrix, make_rect, new_point};
 
 pub use super::attr::attr_object;
 
-/// `element.attributes`: an array of `Attr`s with a named node map's methods, each also under
-/// its name, as `attributes.href`.
+/// `element.attributes`: a live `[SameObject]` `NamedNodeMap` proxy over the element's attributes,
+/// supporting indexed access (`attributes[0]`), `length`, named lookup (`attributes.href`), and
+/// iteration while reflecting mutations immediately (e.g. `removeAttributeNode` loops).
 pub fn attributes(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
     let id = node_of(this)?;
-    let pairs = read_dom(context, |dom| dom.attributes(id));
-    let mut items = Vec::new();
-    for (name, value) in &pairs {
-        items.push(attr_object(
-            context,
-            this,
-            name,
-            value,
-            &JsValue::undefined(),
-        )?);
+    super::live::same_object(this, "__attributes", context, |cx| {
+        let target = native_instance(cx, "NamedNodeMap", Kind::Plain, id);
+        hidden(&target, js_string!("__owner"), wrap(cx, id), cx)?;
+        let proxy = JsProxyBuilder::new(target)
+            .get(attr_map_get)
+            .has(attr_map_has)
+            .own_keys(attr_map_own_keys)
+            .get_own_property_descriptor(attr_map_get_own_descriptor)
+            .build(cx)?;
+        Ok(JsObject::from(proxy).into())
+    })
+}
+
+fn attr_map_id(target: &JsValue) -> NodeId {
+    handle_of(target, Kind::Plain).unwrap_or_default()
+}
+
+fn attr_map_index(key: &PropertyKey) -> Option<usize> {
+    match key {
+        PropertyKey::Index(i) => Some(i.get() as usize),
+        _ => None,
     }
-    let list = native::array(context, items.clone());
-    if let Some(object) = list.as_object() {
-        let prototype = crate::state::class_prototype(context, "NamedNodeMap");
-        object.set_prototype_in(Some(prototype), context.heap_mut());
-        hidden(&object, js_string!("__owner"), this.clone(), context)?;
-        for ((name, _), attr) in pairs.iter().zip(items) {
-            if name.parse::<u32>().is_ok()
-                || object.has_own_property(JsString::from(name.as_str()), context)?
-            {
-                continue;
-            }
-            hidden(&object, JsString::from(name.as_str()), attr, context)?;
+}
+
+fn attr_map_get(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let target_val = arg(args, 0);
+    let target = target_val.as_object().expect("a proxy's target");
+    let key = arg(args, 1).to_property_key(cx)?;
+    let id = attr_map_id(&target_val);
+    if let Some(at) = attr_map_index(&key) {
+        let pairs = read_dom(cx, |dom| dom.attributes(id));
+        let Some((name, value)) = pairs.get(at) else {
+            return Ok(JsValue::undefined());
+        };
+        let owner = wrap(cx, id);
+        return attr_object(cx, &owner, name, value, &JsValue::undefined());
+    }
+    if key == PropertyKey::from(js_string!("length")) {
+        let len = read_dom(cx, |dom| dom.attributes(id).len());
+        return Ok(len.into());
+    }
+    let found = target.get(key.clone(), cx)?;
+    if !found.is_undefined() {
+        return Ok(found);
+    }
+    if let PropertyKey::String(name) = &key {
+        let name_str = name.to_std_string_escaped();
+        let pairs = read_dom(cx, |dom| dom.attributes(id));
+        if let Some((attr_name, value)) = pairs
+            .iter()
+            .find(|(n, _)| n == &name_str || n.eq_ignore_ascii_case(&name_str))
+        {
+            let owner = wrap(cx, id);
+            return attr_object(cx, &owner, attr_name, value, &JsValue::undefined());
         }
     }
-    Ok(list)
+    Ok(JsValue::undefined())
+}
+
+fn attr_map_has(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let target_val = arg(args, 0);
+    let target = target_val.as_object().expect("a proxy's target");
+    let key = arg(args, 1).to_property_key(cx)?;
+    let id = attr_map_id(&target_val);
+    if let Some(at) = attr_map_index(&key) {
+        let len = read_dom(cx, |dom| dom.attributes(id).len());
+        return Ok((at < len).into());
+    }
+    if key == PropertyKey::from(js_string!("length")) || target.has_property(key.clone(), cx)? {
+        return Ok(true.into());
+    }
+    if let PropertyKey::String(name) = &key {
+        let name_str = name.to_std_string_escaped();
+        let has = read_dom(cx, |dom| {
+            dom.attributes(id)
+                .iter()
+                .any(|(n, _)| n == &name_str || n.eq_ignore_ascii_case(&name_str))
+        });
+        return Ok(has.into());
+    }
+    Ok(false.into())
+}
+
+fn attr_map_own_keys(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let id = attr_map_id(&arg(args, 0));
+    let len = read_dom(cx, |dom| dom.attributes(id).len());
+    let keys: Vec<JsValue> = (0..len).map(|i| js_text(&i.to_string())).collect();
+    Ok(native::array(cx, keys))
+}
+
+fn attr_map_get_own_descriptor(
+    _: &JsValue,
+    args: &[JsValue],
+    cx: &mut Context,
+) -> JsResult<JsValue> {
+    let target_val = arg(args, 0);
+    let key = arg(args, 1).to_property_key(cx)?;
+    let Some(at) = attr_map_index(&key) else {
+        return Ok(JsValue::undefined());
+    };
+    let id = attr_map_id(&target_val);
+    let pairs = read_dom(cx, |dom| dom.attributes(id));
+    let Some((name, value)) = pairs.get(at) else {
+        return Ok(JsValue::undefined());
+    };
+    let owner = wrap(cx, id);
+    let attr = attr_object(cx, &owner, name, value, &JsValue::undefined())?;
+    let descriptor = native::object(cx);
+    set(&descriptor, "value", attr, cx)?;
+    set(&descriptor, "writable", false, cx)?;
+    set(&descriptor, "enumerable", true, cx)?;
+    set(&descriptor, "configurable", true, cx)?;
+    Ok(descriptor.into())
 }
 
 const NAMED_NODE_MAP_METHODS: &[Method] = &[
@@ -86,10 +172,14 @@ const NAMED_NODE_MAP_METHODS: &[Method] = &[
     }),
     ("getNamedItem", 1, |this, args, cx| {
         let name = arg_text(args, 0, cx)?;
-        for attr in list_of(this, cx)? {
-            if text_of(&get(&attr, "name", cx)?, cx)?.eq_ignore_ascii_case(&name) {
-                return Ok(attr);
-            }
+        let owner = get(this, "__owner", cx)?;
+        let id = node_of(&owner)?;
+        let pairs = read_dom(cx, |dom| dom.attributes(id));
+        if let Some((attr_name, value)) = pairs
+            .iter()
+            .find(|(n, _)| n == &name || n.eq_ignore_ascii_case(&name))
+        {
+            return attr_object(cx, &owner, attr_name, value, &JsValue::undefined());
         }
         Ok(JsValue::null())
     }),
@@ -102,11 +192,7 @@ const NAMED_NODE_MAP_METHODS: &[Method] = &[
     }),
     ("setNamedItem", 1, |this, args, cx| {
         let owner = get(this, "__owner", cx)?;
-        let attr = arg(args, 0);
-        let name = get(&attr, "name", cx)?;
-        let value = get(&attr, "value", cx)?;
-        super::call_method(&owner, "setAttribute", &[name, value], cx)?;
-        Ok(JsValue::null())
+        super::call_method(&owner, "setAttributeNode", &[arg(args, 0)], cx)
     }),
 ];
 
@@ -132,10 +218,22 @@ const ATTRIBUTE_METHODS: &[Method] = &[
         }
     }),
     ("setAttributeNode", 1, |this, args, cx| {
+        let id = node_of(this)?;
         let attr = arg(args, 0);
         let name = get(&attr, "name", cx)?;
+        let name_str = text_of(&name, cx)?;
         let value = get(&attr, "value", cx)?;
         super::call_method(this, "setAttribute", &[name, value], cx)?;
+        if let Some(obj) = attr.as_object() {
+            let serial = with_dom(cx, |dom| dom.attr_number(id, &name_str));
+            if let Some(mut handle) = obj.downcast_mut::<super::Handle>()
+                && handle.kind == Kind::Attr
+            {
+                handle.id = id;
+                handle.serial = serial;
+            }
+            let _ = obj.set(js_string!("ownerElement"), this.clone(), false, cx);
+        }
         Ok(JsValue::null())
     }),
     ("removeAttributeNode", 1, super::attr::remove_attribute_node),
@@ -250,8 +348,8 @@ pub fn attach_shadow(this: &JsValue, args: &[JsValue], context: &mut Context) ->
     let root_object = object.as_object().expect("a shadow root");
     // The host keeps its root alive, and the root its host.
     if let Some(host_object) = this.as_object() {
-        verve::dom_events::hold(&host_object, |held| held.push(root_object.clone()));
-        verve::dom_events::hold(&root_object, |held| held.push(host_object.clone()));
+        verve::dom_events::hold(&host_object, |held| held.push(root_object.clone().into()));
+        verve::dom_events::hold(&root_object, |held| held.push(host_object.clone().into()));
     }
     Ok(object)
 }
@@ -326,333 +424,14 @@ const SHADOW_ROOT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "adoptedStyleSheets",
-        Some(|this, _, cx| adopted_sheets(node_of(this)?, cx)),
-        Some(|this, args, cx| set_adopted_sheets(node_of(this)?, "ShadowRoot", &arg(args, 0), cx)),
+        Some(|this, _, cx| super::cssom::adopted_sheets(node_of(this)?, cx)),
+        Some(|this, args, cx| {
+            super::cssom::set_adopted_sheets(node_of(this)?, "ShadowRoot", &arg(args, 0), cx)
+        }),
     ),
 ];
 
-// ─── The CSSOM ──────────────────────────────────────────────────────────────────────────────
-
-fn rule_object(context: &mut Context, rule: &str, sheet: &JsValue) -> JsResult<JsValue> {
-    let object = native::object(context);
-    set(&object, "cssText", js_text(rule), context)?;
-    if let Some(brace) = rule.find('{') {
-        let selector = rule[..brace].trim();
-        set(&object, "selectorText", js_text(selector), context)?;
-        let body = rule[brace + 1..].trim_end().trim_end_matches('}').trim();
-        let style = native::object(context);
-        set(&style, "cssText", js_text(body), context)?;
-        for declaration in crate::css::declarations(body) {
-            let value = js_text(&declaration.value);
-            set(&style, &declaration.name, value.clone(), context)?;
-            let camel = crate::dom::camel_name(&declaration.name);
-            set(&style, &camel, value, context)?;
-        }
-        let get_value = function(context, "getPropertyValue", 1, |this, args, cx| {
-            let name = arg_text(args, 0, cx)?;
-            let value = get(this, &name, cx)?;
-            Ok(if value.is_undefined() {
-                js_text("")
-            } else {
-                value
-            })
-        });
-        set(&style, "getPropertyValue", get_value, context)?;
-        set(&object, "style", style, context)?;
-        let kind = if selector.starts_with("@media") {
-            4
-        } else if selector.starts_with('@') {
-            0
-        } else {
-            1
-        };
-        set(&object, "type", kind, context)?;
-        if kind == 4 {
-            set(
-                &object,
-                "conditionText",
-                js_text(selector.trim_start_matches("@media").trim()),
-                context,
-            )?;
-        }
-    } else {
-        set(
-            &object,
-            "type",
-            if rule.starts_with("@import") { 3 } else { 0 },
-            context,
-        )?;
-    }
-    set(&object, "parentStyleSheet", sheet.clone(), context)?;
-    Ok(object.into())
-}
-
-/// The element's rules, changed by `f`, written back as its text.
-fn change_element_rules(context: &mut Context, id: NodeId, f: impl FnOnce(&mut Vec<String>)) {
-    with_dom(context, |dom| {
-        let mut rules = crate::css::split_rules(&dom.text_content(id));
-        f(&mut rules);
-        dom.set_text(id, &rules.join("\n"));
-    });
-}
-
-fn sheet_rules(this: &JsValue, context: &mut Context) -> JsResult<Vec<String>> {
-    if let Some(id) = handle_of(this, Kind::Sheet) {
-        return Ok(crate::css::split_rules(&read_dom(context, |dom| {
-            dom.text_content(id)
-        })));
-    }
-    if let Some(id) = handle_of(this, Kind::Constructed) {
-        let rules = shared(context)
-            .borrow()
-            .constructed_sheets
-            .get(&id)
-            .cloned()
-            .unwrap_or_default();
-        return Ok(rules
-            .iter()
-            .flat_map(|r| crate::css::split_rules(r))
-            .collect());
-    }
-    Err(type_error("Illegal invocation: not a CSSStyleSheet"))
-}
-
-/// Changes a sheet's rules: a `<style>`'s text, or a made sheet's list.
-fn change_rules(
-    this: &JsValue,
-    context: &mut Context,
-    f: impl FnOnce(&mut Vec<String>),
-) -> JsResult<()> {
-    if let Some(id) = handle_of(this, Kind::Sheet) {
-        change_element_rules(context, id, f);
-        return Ok(());
-    }
-    if let Some(id) = handle_of(this, Kind::Constructed) {
-        let state = shared(context);
-        let mut state = state.borrow_mut();
-        if let Some(rules) = state.constructed_sheets.get_mut(&id) {
-            let mut split: Vec<String> = rules
-                .iter()
-                .flat_map(|r| crate::css::split_rules(r))
-                .collect();
-            f(&mut split);
-            *rules = split;
-        }
-        state.sheets_changed();
-        return Ok(());
-    }
-    Err(type_error("Illegal invocation: not a CSSStyleSheet"))
-}
-
-const SHEET_ACCESSORS: &[Accessor] = &[
-    (
-        "cssRules",
-        Some(|this, _, cx| {
-            let rules = sheet_rules(this, cx)?;
-            let mut out = Vec::new();
-            for rule in rules {
-                out.push(rule_object(cx, &rule, this)?);
-            }
-            Ok(native::array(cx, out))
-        }),
-        None,
-    ),
-    (
-        "rules",
-        Some(|this, _, cx| {
-            let rules = sheet_rules(this, cx)?;
-            let mut out = Vec::new();
-            for rule in rules {
-                out.push(rule_object(cx, &rule, this)?);
-            }
-            Ok(native::array(cx, out))
-        }),
-        None,
-    ),
-    (
-        "ownerNode",
-        Some(|this, _, cx| {
-            let id = handle_of(this, Kind::Sheet);
-            Ok(wrap_opt(cx, id))
-        }),
-        None,
-    ),
-    ("href", Some(|_, _, _| Ok(JsValue::null())), None),
-    ("type", Some(|_, _, _| Ok(js_text("text/css"))), None),
-    ("title", Some(|_, _, _| Ok(JsValue::null())), None),
-    (
-        "parentStyleSheet",
-        Some(|_, _, _| Ok(JsValue::null())),
-        None,
-    ),
-    ("ownerRule", Some(|_, _, _| Ok(JsValue::null())), None),
-    (
-        "disabled",
-        Some(|_, _, _| Ok(false.into())),
-        Some(|_, _, _| Ok(JsValue::undefined())),
-    ),
-    (
-        "media",
-        Some(|_, _, cx| {
-            let media = native::array(cx, Vec::new());
-            if let Some(object) = media.as_object() {
-                set(&object, "mediaText", js_text(""), cx)?;
-            }
-            Ok(media)
-        }),
-        None,
-    ),
-];
-
-const SHEET_METHODS: &[Method] = &[
-    ("insertRule", 2, |this, args, cx| {
-        let rule = arg_text(args, 0, cx)?;
-        let at = match arg(args, 1) {
-            i if i.is_undefined() => 0,
-            i => i.to_number(cx)? as usize,
-        };
-        let mut placed = 0;
-        change_rules(this, cx, |rules| {
-            placed = at.min(rules.len());
-            rules.insert(placed, rule);
-        })?;
-        Ok(placed.into())
-    }),
-    ("deleteRule", 1, |this, args, cx| {
-        let at = arg(args, 0).to_number(cx)? as usize;
-        change_rules(this, cx, |rules| {
-            if at < rules.len() {
-                rules.remove(at);
-            }
-        })?;
-        Ok(JsValue::undefined())
-    }),
-    ("addRule", 2, |this, args, cx| {
-        let selector = arg_text(args, 0, cx)?;
-        let body = arg_text(args, 1, cx)?;
-        change_rules(this, cx, |rules| {
-            rules.push(format!("{selector} {{ {body} }}"))
-        })?;
-        Ok((-1).into())
-    }),
-    ("removeRule", 1, |this, args, cx| {
-        super::call_method(this, "deleteRule", args, cx)
-    }),
-    ("replaceSync", 1, |this, args, cx| {
-        let css = arg_text(args, 0, cx)?;
-        change_rules(this, cx, |rules| *rules = crate::css::split_rules(&css))?;
-        Ok(JsValue::undefined())
-    }),
-    ("replace", 1, |this, args, cx| {
-        let css = arg_text(args, 0, cx)?;
-        change_rules(this, cx, |rules| *rules = crate::css::split_rules(&css))?;
-        native::settled(Ok(this.clone()), cx)
-    }),
-];
-
-/// The sheet of a `<style>` element: the same object each time it is asked for.
-fn element_sheet(context: &mut Context, id: NodeId) -> JsResult<JsValue> {
-    let element = wrap(context, id);
-    let Some(element_object) = element.as_object() else {
-        return Ok(JsValue::null());
-    };
-    let key = js_string!("__sheet");
-    let known = element_object.get(key.clone(), context)?;
-    if known.is_object() {
-        return Ok(known);
-    }
-    let sheet = native_instance(context, "CSSStyleSheet", Kind::Sheet, id);
-    hidden(&element_object, key, sheet.clone(), context)?;
-    Ok(sheet.into())
-}
-
-pub const STYLE_ELEMENT_ACCESSORS: &[Accessor] = &[(
-    "sheet",
-    Some(|this, _, cx| {
-        let id = node_of(this)?;
-        // Only a `<style>` in a document has a sheet.
-        if !read_dom(cx, |dom| dom.document_of(id).is_some()) {
-            return Ok(JsValue::null());
-        }
-        element_sheet(cx, id)
-    }),
-    None,
-)];
-
-/// `document.styleSheets`: every `<style>` in the document's, in order.
-pub fn style_sheets(context: &mut Context) -> JsResult<JsValue> {
-    let ids: Vec<NodeId> = read_dom(context, |dom| {
-        dom.style_sheets().into_iter().map(|(id, _)| id).collect()
-    });
-    let mut out = Vec::new();
-    for id in ids {
-        out.push(element_sheet(context, id)?);
-    }
-    let list = native::array(context, out);
-    if let Some(object) = list.as_object() {
-        let item = function(context, "item", 1, |this, args, cx| {
-            let at = arg(args, 0).to_number(cx)? as u32;
-            match this.as_object() {
-                Some(list) => list.get(at, cx),
-                None => Ok(JsValue::null()),
-            }
-        });
-        hidden(&object, js_string!("item"), item, context)?;
-    }
-    Ok(list)
-}
-
-/// `adoptedStyleSheets` of the tree rooted at `tree` (a document or a shadow root).
-pub fn adopted_sheets(tree: NodeId, context: &mut Context) -> JsResult<JsValue> {
-    let sheets: Vec<JsValue> = shared(context)
-        .borrow()
-        .adopted
-        .get(&tree)
-        .map(|list| list.iter().map(|(_, s)| s.clone().into()).collect())
-        .unwrap_or_default();
-    Ok(native::array(context, sheets))
-}
-
-/// Sets the `adoptedStyleSheets` of the tree rooted at `tree`; `owner` names its class in the
-/// error.
-pub fn set_adopted_sheets(
-    tree: NodeId,
-    owner: &str,
-    given: &JsValue,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let mut adopted = Vec::new();
-    for sheet in list_of(given, context)? {
-        match (handle_of(&sheet, Kind::Constructed), sheet.as_object()) {
-            (Some(id), Some(object)) => adopted.push((id, object)),
-            _ => {
-                return Err(type_error(format!(
-                    "Failed to set the 'adoptedStyleSheets' property on '{owner}': Failed to convert value to 'CSSStyleSheet'."
-                )));
-            }
-        }
-    }
-    let state = shared(context);
-    let mut state = state.borrow_mut();
-    state.adopted.insert(tree, adopted);
-    state.sheets_changed();
-    Ok(JsValue::undefined())
-}
-
-fn construct_sheet(
-    new_target: &JsValue,
-    _: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let id = {
-        let state = shared(context);
-        let mut state = state.borrow_mut();
-        let id = state.id();
-        state.constructed_sheets.insert(id, Vec::new());
-        id
-    };
-    Ok(handle_instance(new_target, Kind::Constructed, id, context)?.into())
-}
+// ─── The CSS namespace ─────────────────────────────────────────────────────────────────────
 
 const CSS_FUNCTIONS: &[Method] = &[
     // CSS.escape, as the CSSOM writes it.
@@ -682,39 +461,121 @@ const CSS_FUNCTIONS: &[Method] = &[
         Ok(js_text(&out))
     }),
     ("supports", 2, |_, args, cx| {
-        // A selector is supported when it parses; a declaration, always.
-        let first = arg_text(args, 0, cx)?;
-        if let Some(selector) = first
-            .trim()
-            .strip_prefix("selector(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            return Ok(crate::css::SelectorList::parse(selector).is_ok().into());
+        if args.len() >= 2 && !args[1].is_undefined() {
+            let prop = arg_text(args, 0, cx)?;
+            let val = arg_text(args, 1, cx)?;
+            return Ok(crate::css::supports::declaration_supported(&prop, &val).into());
         }
-        Ok(true.into())
+        let condition = arg_text(args, 0, cx)?;
+        let trimmed = condition.trim();
+        let supported = if trimmed.starts_with('(')
+            || trimmed.to_ascii_lowercase().starts_with("not")
+            || trimmed.to_ascii_lowercase().starts_with("selector(")
+        {
+            crate::css::supports::evaluate(trimmed)
+        } else {
+            // `CSS.supports("display: grid")` (single argument without outer parens).
+            crate::css::supports::evaluate(&format!("({trimmed})"))
+        };
+        Ok(supported.into())
     }),
-    ("registerProperty", 1, |_, _, _| Ok(JsValue::undefined())),
+    ("registerProperty", 1, |_, args, cx| {
+        let Some(def) = args.first().and_then(JsValue::as_object) else {
+            return Ok(JsValue::undefined());
+        };
+        let def_val: JsValue = def.into();
+        let name = get(&def_val, "name", cx)?
+            .as_string()
+            .map(|s| s.to_std_string_escaped())
+            .unwrap_or_default();
+        if !name.starts_with("--") || name.len() <= 2 {
+            return Ok(JsValue::undefined());
+        }
+        let syntax = get(&def_val, "syntax", cx)?
+            .as_string()
+            .map(|s| s.to_std_string_escaped())
+            .unwrap_or_else(|| "*".to_owned());
+        let inherits = get(&def_val, "inherits", cx)?.to_boolean();
+        let initial = get(&def_val, "initialValue", cx)?;
+        let initial_decl = if !initial.is_undefined() && !initial.is_null() {
+            let val = initial.to_string(cx)?.to_std_string_escaped();
+            format!("initial-value: {val};")
+        } else {
+            String::new()
+        };
+        let css = format!(
+            "@property {name} {{ syntax: \"{}\"; inherits: {}; {initial_decl} }}",
+            syntax.replace('"', "\\\""),
+            if inherits { "true" } else { "false" }
+        );
+        let shared_state = shared(cx);
+        let mut state = shared_state.borrow_mut();
+        state.put_sheet(
+            crate::state::SheetOwner::Embedder(format!("__verve_property_{name}")),
+            &css,
+        );
+        Ok(JsValue::undefined())
+    }),
 ];
 
 // ─── Geometry ───────────────────────────────────────────────────────────────────────────────
 
 // ─── Media, animations, drag and drop ───────────────────────────────────────────────────────
 
-/// An empty `TimeRanges`.
-pub fn empty_ranges(context: &mut Context) -> JsResult<JsValue> {
+/// A `TimeRanges` object backed by normalized `(start, end)` intervals in seconds.
+pub fn time_ranges(context: &mut Context, intervals: &[(f64, f64)]) -> JsResult<JsValue> {
     let ranges = native::object(context);
-    set(&ranges, "length", 0, context)?;
-    for name in ["start", "end"] {
-        let f = function(context, name, 1, |_, _, cx| {
-            Err(super::dom_error(
-                cx,
-                "The index provided is out of range.",
-                "IndexSizeError",
-            ))
-        });
-        set(&ranges, name, f, context)?;
+    let mut flat = Vec::with_capacity(intervals.len() * 2);
+    for &(start, end) in intervals {
+        flat.push(start);
+        flat.push(end);
     }
+    set(&ranges, "length", intervals.len() as u32, context)?;
+    let start_fn = native::closure(
+        context,
+        "start",
+        1,
+        |_, args, data: &Vec<f64>, cx| range_bound(data, args, cx, false),
+        flat.clone(),
+    );
+    let end_fn = native::closure(
+        context,
+        "end",
+        1,
+        |_, args, data: &Vec<f64>, cx| range_bound(data, args, cx, true),
+        flat,
+    );
+    set(&ranges, "start", start_fn, context)?;
+    set(&ranges, "end", end_fn, context)?;
     Ok(ranges.into())
+}
+
+fn range_bound(
+    flat: &[f64],
+    args: &[JsValue],
+    cx: &mut Context,
+    is_end: bool,
+) -> JsResult<JsValue> {
+    let raw = native::arg(args, 0).to_number(cx)?;
+    if !raw.is_finite() || raw < 0. {
+        return Err(super::dom_error(
+            cx,
+            "The index provided is out of range.",
+            "IndexSizeError",
+        ));
+    }
+    let idx = raw.trunc() as usize;
+    let slot = idx
+        .checked_mul(2)
+        .and_then(|base| base.checked_add(usize::from(is_end)));
+    let Some(&value) = slot.and_then(|pos| flat.get(pos)) else {
+        return Err(super::dom_error(
+            cx,
+            "The index provided is out of range.",
+            "IndexSizeError",
+        ));
+    };
+    Ok(value.into())
 }
 
 // ─── Element constructors ───────────────────────────────────────────────────────────────────
@@ -859,34 +720,7 @@ fn install_nodes_and_registry(context: &mut Context) -> JsResult<()> {
 }
 
 fn install_cssom(context: &mut Context) -> JsResult<()> {
-    simple_class(
-        context,
-        "StyleSheet",
-        illegal_constructor,
-        None,
-        &[],
-        &[],
-        true,
-    )?;
-    simple_class(
-        context,
-        "CSSStyleSheet",
-        construct_sheet,
-        Some("StyleSheet"),
-        SHEET_METHODS,
-        SHEET_ACCESSORS,
-        true,
-    )?;
-    for name in [
-        "CSSRule",
-        "CSSStyleRule",
-        "CSSMediaRule",
-        "StyleSheetList",
-        "CSSRuleList",
-        "MediaList",
-    ] {
-        simple_class(context, name, illegal_constructor, None, &[], &[], true)?;
-    }
+    super::cssom::install(context)?;
     let css = native::object(context);
     for (name, length, f) in CSS_FUNCTIONS {
         let made = function(context, name, *length, *f);

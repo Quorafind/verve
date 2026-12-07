@@ -63,6 +63,31 @@ fn review_variables_cycles_fallback_and_expansion_limit() {
 }
 
 #[test]
+fn a_computed_style_has_the_properties_the_engine_knows_and_no_others() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+            (() => {
+                const div = document.createElement('div');
+                div.style.color = 'red';
+                document.body.appendChild(div);
+                const cs = getComputedStyle(div);
+                const names = ['color', 'grid-template-columns', 'gridTemplateColumns', 'cssFloat',
+                    'getPropertyValue', 'length', 'cssText', 'toString', 'no-such-property',
+                    'noSuchProperty', '--custom', ''];
+                const out = names.map(name => (name in cs) ? 1 : 0).join('');
+                return [out, 0 in cs, cs.length + 1 in cs, cs[0] === cs.item(0)].join('|');
+            })()
+        "#
+            ),
+            "111111110000|true|false|true"
+        );
+    });
+}
+
+#[test]
 fn the_font_shorthand_opens_into_its_longhands_after_var() {
     on_page(|| {
         let mut page = Page::new(Options::default());
@@ -245,6 +270,14 @@ fn hover_from_the_pointer_and_media_from_the_viewport_restyle() {
         let update = page.document.update();
         assert_eq!(update.snapshot.style(main, "font-size"), Some("12px"));
         assert_eq!(page.eval("heard.join(',') + ' ' + innerWidth"), "true 500");
+        // Viewport units in a query are of this viewport.
+        assert_eq!(
+            page.eval(
+                "['(width: 100vw)', '(width: 100vi)', '(max-width: 60vw)', '(height: 100vb)'] \
+                 .map((q) => matchMedia(q).matches).join()"
+            ),
+            "true,true,false,true"
+        );
         // A sheet added later restyles what it matches.
         page.eval("const s = document.createElement('style'); s.textContent = '#para { text-decoration: underline }'; document.head.append(s)");
         let update = page.document.update();
@@ -610,5 +643,32 @@ fn bucket_keys_hover_granularity_and_chains_match_oracle() {
         assert!(!page.document.hover_sensitive(plain));
         assert!(page.document.hover_sensitive(btn));
         assert!(page.document.restyle_disagreements().is_empty());
+    });
+}
+
+#[test]
+fn headings_defaults_and_indeterminate_controls_match_their_pseudo_classes() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                document.body.innerHTML =
+                    '<h1></h1><h3></h3><h7></h7><form><input type=checkbox checked><input type=radio name=r>' +
+                    '<input type=radio name=r><button type=button></button><button></button><input type=submit>' +
+                    '<select><option>a<option selected>b</select></form><progress></progress><progress value=1></progress>' +
+                    '<details open></details><details></details><p></p>';
+                const which = (selector) => [...document.body.querySelectorAll(selector)]
+                    .map((e) => e.localName + (e.type ? ':' + e.type : '')).join(' ');
+                const box = document.createElement('input');
+                box.type = 'checkbox';
+                box.indeterminate = true;
+                document.body.append(box);
+                [which(':heading'), which(':heading(3, 4)'), which(':default'), which(':indeterminate'),
+                 which(':open'), which(':local-link'), document.querySelectorAll(':heading(0)').length].join('|')
+            "#
+            ),
+            "h1 h3|h3|input:checkbox button:submit option|input:radio input:radio progress input:checkbox|details||0"
+        );
     });
 }

@@ -52,6 +52,19 @@ impl Rect {
 }
 
 impl crate::Document {
+    /// The content box the layout provider keeps for `node` (its border box less borders and
+    /// padding: where a media element or a control draws itself), laid out afresh first if the
+    /// document changed. A provider that does not answer it gives the border box.
+    pub fn content_rect(&self, node: crate::NodeId) -> Option<Rect> {
+        let hook = self.laid().box_query_hook.clone();
+        if let Some(hook) = hook
+            && let crate::BoxAnswer::Rect(found) = hook(crate::BoxQuery::Content(node))
+        {
+            return found;
+        }
+        self.rect(node)
+    }
+
     /// The box the layout provider (or the drawer, through [`Document::set_layout`](crate::Document::set_layout))
     /// keeps for `node`, laid out afresh first if the document changed: `None` for a node with no box.
     pub fn rect(&self, node: crate::NodeId) -> Option<Rect> {

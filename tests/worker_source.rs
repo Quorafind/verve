@@ -8,9 +8,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use verve::{Runtime, WorkerHost, WorkerScript};
+use verve::{FetchedWorkerScript, Runtime, WorkerHost, WorkerScript, WorkerScriptKind};
 
-type Pending = Rc<RefCell<Vec<(String, WorkerScript)>>>;
+type Pending = Rc<RefCell<Vec<(String, WorkerScriptKind, WorkerScript)>>>;
 
 /// The origin of an address as a host with the standard schemes `app`, `http` and `https` says
 /// it: a scheme and a host in lower case, and `null` for any other address.
@@ -32,8 +32,8 @@ fn realm_at(document: &str) -> (Runtime, Pending) {
     rt.set_worker_host(Some(WorkerHost {
         document: Rc::new(move || Some(document.clone())),
         origin: Rc::new(origin),
-        source: Rc::new(move |url, done| {
-            held.borrow_mut().push((url.to_string(), done));
+        source: Rc::new(move |url, kind, done| {
+            held.borrow_mut().push((url.to_string(), kind, done));
         }),
     }));
     rt.eval("globalThis.heard = [];").unwrap();
@@ -68,9 +68,11 @@ fn a_relative_script_is_fetched_and_the_early_messages_arrive_in_order() {
         "globalThis.w = new Worker('w.js'); w.onmessage = (e) => heard.push(e.data);
          w.postMessage(1); w.postMessage(2); w.postMessage(3);",
     );
-    let (url, done) = pending.borrow_mut().pop().unwrap();
+    let (url, _, done) = pending.borrow_mut().pop().unwrap();
     assert_eq!(url, "app://host/dir/w.js");
-    done(Ok("onmessage = (e) => postMessage(e.data);".to_owned()));
+    done(Ok("onmessage = (e) => postMessage(e.data);"
+        .to_owned()
+        .into()));
     beat(&mut rt, "heard.length == 3");
     assert_eq!(js(&mut rt, "heard.join()"), "1,2,3");
 }
@@ -82,7 +84,7 @@ fn the_page_cannot_move_the_documents_address_by_replacing_its_location() {
         &mut rt,
         "globalThis.location = { href: 'http://other.test/x/index.html' }; new Worker('w.js');",
     );
-    let (url, _) = pending.borrow_mut().pop().unwrap();
+    let (url, _, _) = pending.borrow_mut().pop().unwrap();
     assert_eq!(url, "app://host/dir/w.js");
     let out = js(
         &mut rt,
@@ -144,7 +146,7 @@ fn a_script_that_does_not_come_fires_an_error_event_at_the_worker_and_nothing_ru
         "globalThis.w = new Worker('/gone.js');
          w.onerror = (e) => heard.push([e.type, e.constructor.name, e.target === w, e.currentTarget === w, e.isTrusted].join());",
     );
-    let (_, done) = pending.borrow_mut().pop().unwrap();
+    let (_, _, done) = pending.borrow_mut().pop().unwrap();
     done(Err("404".to_owned()));
     beat(&mut rt, "heard.length == 1");
     assert_eq!(js(&mut rt, "heard[0]"), "error,Event,true,true,true");
@@ -161,7 +163,7 @@ fn removing_an_error_listener_removes_it_and_leaves_a_message_listener_of_the_sa
          w.removeEventListener('error', f);
          w.addEventListener('error', () => heard.push('other'));",
     );
-    let (_, done) = pending.borrow_mut().pop().unwrap();
+    let (_, _, done) = pending.borrow_mut().pop().unwrap();
     done(Err("404".to_owned()));
     beat(&mut rt, "heard.length == 1");
     assert_eq!(js(&mut rt, "heard.join()"), "other");
@@ -174,8 +176,8 @@ fn removing_an_error_listener_removes_it_and_leaves_a_message_listener_of_the_sa
          w.addEventListener('message', f); w.addEventListener('error', f);
          w.removeEventListener('error', f); w.postMessage(1);",
     );
-    let (_, done) = pending.borrow_mut().pop().unwrap();
-    done(Ok("onmessage = () => postMessage(2);".to_owned()));
+    let (_, _, done) = pending.borrow_mut().pop().unwrap();
+    done(Ok("onmessage = () => postMessage(2);".to_owned().into()));
     beat(&mut rt, "heard.length == 1");
     assert_eq!(js(&mut rt, "heard.join()"), "message");
 }
@@ -187,8 +189,8 @@ fn a_worker_terminated_before_its_script_arrives_never_starts() {
         &mut rt,
         "globalThis.w = new Worker('w.js'); w.onmessage = (e) => heard.push(e.data); w.terminate();",
     );
-    let (_, done) = pending.borrow_mut().pop().unwrap();
-    done(Ok("postMessage('started');".to_owned()));
+    let (_, _, done) = pending.borrow_mut().pop().unwrap();
+    done(Ok("postMessage('started');".to_owned().into()));
     std::thread::sleep(Duration::from_millis(300));
     rt.run_workers();
     assert_eq!(js(&mut rt, "heard.length"), "0");
@@ -203,21 +205,22 @@ fn a_module_worker_at_a_host_address_loads_static_and_dynamic_same_origin_import
          w.onmessage = (e) => heard.push(e.data);
          w.onerror = () => heard.push('error');",
     );
-    let (url, done) = pending.borrow_mut().pop().unwrap();
+    let (url, _, done) = pending.borrow_mut().pop().unwrap();
     assert_eq!(url, "app://host/dir/w.mjs");
     done(Ok("import { base } from './dep.mjs';
          const lazy = await import('./lazy.mjs');
          postMessage(import.meta.url + '|' + (base + lazy.extra));"
-        .to_owned()));
+        .to_owned()
+        .into()));
 
     // Pump until the worker asks for dep.mjs and lazy.mjs, answering each via the host hook.
     for _ in 0..80 {
         rt.wait_for_workers(Duration::from_millis(50));
         rt.run_workers();
-        while let Some((req, reply)) = pending.borrow_mut().pop() {
+        while let Some((req, _, reply)) = pending.borrow_mut().pop() {
             match req.as_str() {
-                "app://host/dir/dep.mjs" => reply(Ok("export const base = 40;".to_owned())),
-                "app://host/dir/lazy.mjs" => reply(Ok("export const extra = 2;".to_owned())),
+                "app://host/dir/dep.mjs" => reply(Ok("export const base = 40;".to_owned().into())),
+                "app://host/dir/lazy.mjs" => reply(Ok("export const extra = 2;".to_owned().into())),
                 other => reply(Err(format!("unexpected {other}"))),
             }
         }
@@ -236,8 +239,8 @@ fn a_module_worker_at_a_host_address_refuses_cross_origin_imports() {
         "globalThis.w = new Worker('w.mjs', { type: 'module' });
          w.onerror = () => heard.push('error');",
     );
-    let (_, done) = pending.borrow_mut().pop().unwrap();
-    done(Ok("import 'http://other.test/bad.mjs';".to_owned()));
+    let (_, _, done) = pending.borrow_mut().pop().unwrap();
+    done(Ok("import 'http://other.test/bad.mjs';".to_owned().into()));
     beat(&mut rt, "heard.length == 1");
     assert_eq!(js(&mut rt, "heard[0]"), "error");
     assert!(pending.borrow().is_empty());
@@ -345,4 +348,90 @@ fn a_script_that_cannot_be_read_is_an_error_event_not_a_throw() {
     );
     beat(&mut rt, "heard.length == 2");
     assert_eq!(js(&mut rt, "heard.slice().sort().join()"), "blob,file");
+}
+
+#[test]
+fn import_scripts_supports_cross_origin_blob_and_redirected_worker_url() {
+    let (mut rt, pending) = realm_at("http://a.test/dir/index.html");
+    rt.set_worker_permissions(verve::Permissions::all());
+    js(
+        &mut rt,
+        r#"
+        globalThis.pageBlob = URL.createObjectURL(new Blob(["self.fromPageBlob = 10;"], { type: "text/javascript" }));
+        globalThis.w = new Worker("redirect.js");
+        w.onmessage = (e) => heard.push(e.data);
+        "#,
+    );
+    let (url, kind, done) = pending.borrow_mut().pop().unwrap();
+    assert_eq!(url, "http://a.test/dir/redirect.js");
+    assert_eq!(kind, WorkerScriptKind::SameOrigin);
+    let page_blob = js(&mut rt, "pageBlob");
+    // Final URL after redirect updates the worker's `location.href`.
+    done(Ok(FetchedWorkerScript {
+        text: format!(
+            r#"
+            const ownBlob = URL.createObjectURL(new Blob(["self.fromOwnBlob = 5;"]));
+            importScripts({page_blob:?}, ownBlob, "http://b.test/cross.js");
+            URL.revokeObjectURL(ownBlob);
+            let revoked = "ok";
+            try {{ importScripts(ownBlob); }} catch (e) {{ revoked = e.name; }}
+            postMessage([location.href, self.fromPageBlob, self.fromOwnBlob, self.fromCross, revoked].join("|"));
+            "#
+        ),
+        url: Some(url::Url::parse("http://a.test/sub/final.js").unwrap()),
+    }));
+
+    for _ in 0..80 {
+        rt.wait_for_workers(Duration::from_millis(50));
+        rt.run_workers();
+        while let Some((req, req_kind, reply)) = pending.borrow_mut().pop() {
+            assert_eq!(req, "http://b.test/cross.js");
+            assert_eq!(req_kind, WorkerScriptKind::Classic);
+            reply(Ok("self.fromCross = 27;".to_owned().into()));
+        }
+        if js(&mut rt, "heard.length == 1") == "true" {
+            break;
+        }
+    }
+    assert_eq!(
+        js(&mut rt, "heard[0]"),
+        "http://a.test/sub/final.js|10|5|27|NetworkError"
+    );
+
+    // Without outbound worker permissions, cross-origin http(s) importScripts is refused.
+    let (mut confined, pending) = realm_at("http://a.test/index.html");
+    js(
+        &mut confined,
+        r#"
+        globalThis.w = new Worker("w.js");
+        w.onmessage = (e) => heard.push(e.data);
+        "#,
+    );
+    let (_, _, done) = pending.borrow_mut().pop().unwrap();
+    done(Ok(
+        "try { importScripts('http://b.test/x.js'); postMessage('ok'); } catch (e) { postMessage(e.name); }"
+            .to_owned()
+            .into(),
+    ));
+    beat(&mut confined, "heard.length == 1");
+    assert_eq!(js(&mut confined, "heard[0]"), "NetworkError");
+    assert!(pending.borrow().is_empty());
+
+    // A module worker refuses importScripts() with TypeError.
+    let (mut mod_rt, pending) = realm_at("http://a.test/index.html");
+    js(
+        &mut mod_rt,
+        r#"
+        globalThis.w = new Worker("m.mjs", { type: "module" });
+        w.onmessage = (e) => heard.push(e.data);
+        "#,
+    );
+    let (_, _, done) = pending.borrow_mut().pop().unwrap();
+    done(Ok(
+        "try { importScripts('data:text/javascript,1'); postMessage('ok'); } catch (e) { postMessage(e.name); }"
+            .to_owned()
+            .into(),
+    ));
+    beat(&mut mod_rt, "heard.length == 1");
+    assert_eq!(js(&mut mod_rt, "heard[0]"), "TypeError");
 }

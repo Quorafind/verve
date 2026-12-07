@@ -1,135 +1,92 @@
-//! Markup both ways: read into nodes of [`crate::dom`] (`innerHTML`, `DOMParser`,
-//! `insertAdjacentHTML`), and nodes written out (`innerHTML`, `outerHTML`, `XMLSerializer`).
+//! Markup both ways: read into nodes of [`crate::dom`] (a page as it loads, `innerHTML`,
+//! `DOMParser`, `document.write`), and nodes written out (`innerHTML`, `outerHTML`,
+//! `XMLSerializer`).
 //!
-//! Not the HTML standard's whole tree builder, but the parts pages lean on: tags, attributes,
-//! comments, doctypes and character references; raw text inside `<script>`, `<style>`,
-//! `<textarea>` and `<title>`; the end tags HTML implies (a `<p>` closed by the block that
-//! follows it, an `<li>` by the next, table rows and cells, options); a `<tbody>` put round rows
-//! written straight into a `<table>`; `<html>`, `<head>` and `<body>` of a whole document going
-//! to the document's own; and SVG and MathML read as foreign content, in their namespaces, where
-//! `<x/>` closes itself. No script runs and no style loads: a `<script>` is kept as an inert
-//! element, as one set through `innerHTML` is in a browser.
-//!
-//! Lifted from su-editor's Obsidian host.
+//! Reading is the HTML standard's parser: [`tokenizer`] turns the markup into tokens and
+//! [`tree`] builds the tree from them, insertion mode by insertion mode. No script runs here:
+//! a page's parse stops after each `<script>` it completes, for the page to run it
+//! ([`StreamParser`]); everywhere else a `<script>` is kept inert, as one set through
+//! `innerHTML` is in a browser.
 
 mod entities;
-mod markup;
+mod tokenizer;
+mod tree;
 mod write;
 
 use entities::named;
-use markup::{Tag, cdata, comment, declaration};
 pub use write::{inner, inner_xml, outer, outer_xml};
 
-use crate::dom::{Dom, Namespace, NodeId, NodeKind, ShadowMode, SlotAssignment};
+use crate::dom::{Dom, Namespace, NodeId};
+use tokenizer::Tokenizer;
+use tree::{Reserved, TreeBuilder};
 
 const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
-    "wbr", "param", "keygen", "frame",
+    "wbr", "param", "keygen", "frame", "basefont", "bgsound",
 ];
 
-/// Elements whose content is text up to their end tag, and whether references in it are read.
+/// Elements whose content is written out as it is, and whether references in it are read
+/// (`textarea` and `title` are escaped when written).
 fn raw_text(tag: &str) -> Option<bool> {
     match tag {
-        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => Some(false),
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript"
+        | "plaintext" => Some(false),
         "textarea" | "title" => Some(true),
         _ => None,
     }
 }
 
-/// The elements whose start closes an open `<p>`.
-const CLOSES_P: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "center",
-    "details",
-    "dialog",
-    "dir",
-    "div",
-    "dl",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hgroup",
-    "hr",
-    "main",
-    "menu",
-    "nav",
-    "ol",
-    "p",
-    "pre",
-    "section",
-    "summary",
-    "table",
-    "ul",
-    "search",
-    "listing",
-];
-
-/// What the parse puts the markup in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Context {
-    /// A fragment of a page: `innerHTML`. `<html>`, `<head>` and `<body>` are ignored.
-    Fragment,
-    /// A whole document's `<html>`: what `DOMParser` and `document.write` read.
-    Document {
-        html: NodeId,
-        head: NodeId,
-        body: NodeId,
-    },
-}
-
-/// Reads `markup` into `parent`, after what is already there, as `innerHTML` does.
+/// Reads `markup` into `parent`, after what is already there, as `innerHTML` does: as the
+/// inside of `parent`, when it is an element, or else of a `<body>`.
 pub fn parse_into(dom: &mut Dom, parent: NodeId, markup: &str) {
-    let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
-    parse_with_context(dom, parent, parent, markup, Context::Fragment);
+    parse_fragment(dom, parent, parent, markup);
 }
 
-/// Reads `markup` into `parent` using `context_element` for the initial namespace and tag
-/// (HTML fragment parsing: `svg.innerHTML = '<path .../><path .../>'` parses in the SVG
-/// namespace so self-closing foreign tags close instead of nesting).
+/// Reads `markup` into `parent` as the inside of `context_element` would be read (HTML's
+/// fragment parsing algorithm): `svg.innerHTML = '<path/>'` reads SVG, `tr.innerHTML` cells.
+/// A shadow root's markup is read as its host's.
 pub fn parse_fragment(dom: &mut Dom, parent: NodeId, context_element: NodeId, markup: &str) {
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
-    parse_with_context(dom, parent, context_element, markup, Context::Fragment);
+    let context = dom.shadow_host(context_element).unwrap_or(context_element);
+    let mut parser = Parser::new(TreeBuilder::fragment(dom, parent, context));
+    parser.read_all(dom, markup);
 }
 
 /// Same, for a fragment whose scripts run when it is put in a page (a range's contextual
 /// fragment; `innerHTML`'s never do).
 pub fn parse_runnable(dom: &mut Dom, parent: NodeId, markup: &str) {
-    let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
     parse_into(dom, parent, markup);
     dom.let_scripts_run(parent);
 }
 
-/// The three a whole document's markup goes between, when `document` has them.
-fn document_context(dom: &Dom, document: NodeId) -> Option<(Context, NodeId)> {
-    let html = dom
-        .children(document)
-        .iter()
-        .copied()
-        .find(|c| dom.get(*c).and_then(|n| n.tag()) == Some("html"))?;
-    let head = dom.first_tag(html, "head").unwrap_or(html);
-    let body = dom.first_tag(html, "body").unwrap_or(html);
-    Some((Context::Document { html, head, body }, body))
+/// The `<html>`, `<head>` and `<body>` a document was made with, which its parse puts the
+/// markup's in.
+fn reserved(dom: &Dom, document: NodeId) -> Reserved {
+    let child = |parent: NodeId, tag: &str| {
+        dom.children(parent).iter().copied().find(|c| {
+            dom.get(*c)
+                .is_some_and(|n| n.namespace == Namespace::Html && n.tag() == Some(tag))
+        })
+    };
+    let html = child(document, "html");
+    Reserved {
+        html,
+        head: html.and_then(|html| child(html, "head")),
+        body: html.and_then(|html| child(html, "body")),
+    }
 }
 
 /// Reads a whole page into a document made with [`Dom::create_html_document`].
 pub fn parse_document(dom: &mut Dom, document: NodeId, markup: &str) {
     let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
-    let Some((context, body)) = document_context(dom, document) else {
-        return parse_into(dom, document, markup);
-    };
-    parse(dom, body, markup, context);
+    let reserved = reserved(dom, document);
+    let mut parser = Parser::new(TreeBuilder::document(document, reserved, false));
+    parser.read_all(dom, markup);
+}
+
+/// A processing instruction node, `<?target data>`.
+fn process_instruction_node(dom: &mut Dom, target: &str, data: &str) -> NodeId {
+    dom.create_processing_instruction(target, data)
 }
 
 /// What a [`StreamParser`] needs of its caller.
@@ -141,6 +98,61 @@ pub enum Step {
     Script(NodeId),
     /// The markup has ended and been read to the end.
     Done,
+}
+
+/// The tokenizer and tree builder of one parse, the tokenizer put in the states the tree
+/// builder asks for between tokens.
+struct Parser {
+    tokenizer: Tokenizer,
+    builder: TreeBuilder,
+}
+
+impl Parser {
+    fn new(builder: TreeBuilder) -> Self {
+        let mut parser = Self {
+            tokenizer: Tokenizer::default(),
+            builder,
+        };
+        parser.apply_state();
+        parser
+    }
+
+    fn apply_state(&mut self) {
+        if let Some(state) = self.builder.next_state.take() {
+            self.tokenizer.state = state;
+        }
+    }
+
+    /// Reads `text` as far as it goes (to its end, when `eof`, the end of the file): answers
+    /// how much of it was read and, in a page's parse, the `<script>` just completed.
+    fn scan(&mut self, dom: &mut Dom, text: &str, eof: bool) -> (usize, Option<NodeId>) {
+        let mut pos = 0;
+        loop {
+            let cdata = self.builder.cdata_allowed();
+            let Some(token) = self.tokenizer.next(text, &mut pos, eof, cdata) else {
+                break;
+            };
+            self.builder.process(dom, token);
+            self.apply_state();
+            if let Some(script) = self.builder.paused.take() {
+                return (pos, Some(script));
+            }
+        }
+        (pos, None)
+    }
+
+    fn read_all(&mut self, dom: &mut Dom, markup: &str) {
+        let markup = normalize_newlines(markup);
+        self.scan(dom, &markup, true);
+        self.finish(dom);
+    }
+
+    /// The parse is over: the child lists it filled are shrunk to fit, its interning tables
+    /// dropped, and the arena trimmed.
+    fn finish(&mut self, dom: &mut Dom) {
+        self.builder.finish(dom);
+        dom.shrink_after_parse();
+    }
 }
 
 /// A whole page read as it arrives, stopping at each `<script>` so the page can run it before the
@@ -156,25 +168,42 @@ pub struct StreamParser {
     /// written, which neither the parser reading nor a write at the point changes.
     tail: usize,
     eof: bool,
+    /// The last chunk fed ended with a CR: a LF starting the next is part of its newline.
+    after_cr: bool,
+}
+
+/// `markup` with its newlines normalized, as HTML's input stream preprocessing does: each CR LF
+/// pair, and each CR on its own, becomes a LF.
+fn normalize_newlines(markup: &str) -> std::borrow::Cow<'_, str> {
+    if !markup.contains('\r') {
+        return std::borrow::Cow::Borrowed(markup);
+    }
+    std::borrow::Cow::Owned(markup.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 impl StreamParser {
-    /// A parse into `document`'s `<html>` (a document made with [`Dom::create_html_document`]).
+    /// A parse into `document` (a document made with [`Dom::create_html_document`]).
     pub fn new(dom: &Dom, document: NodeId) -> Self {
-        let (context, parent) =
-            document_context(dom, document).unwrap_or((Context::Fragment, document));
+        let builder = TreeBuilder::document(document, reserved(dom, document), true);
         Self {
-            parser: Parser::new(dom, parent, context),
+            parser: Parser::new(builder),
             text: String::new(),
             inserted: 0,
             tail: 0,
             eof: false,
+            after_cr: false,
         }
     }
 
-    /// More of the markup has arrived.
+    /// More of the markup has arrived. Its newlines are normalized as they come: a CR LF split
+    /// between two chunks is still one newline.
     pub fn feed(&mut self, chunk: &str) {
-        self.text.push_str(chunk);
+        let chunk = match chunk.strip_prefix('\n') {
+            Some(rest) if self.after_cr => rest,
+            _ => chunk,
+        };
+        self.after_cr = chunk.ends_with('\r');
+        self.text.push_str(&normalize_newlines(chunk));
     }
 
     /// The markup has ended.
@@ -184,17 +213,18 @@ impl StreamParser {
 
     /// Reads on to the next `<script>`, or as far as the markup given goes.
     pub fn step(&mut self, dom: &mut Dom) -> Step {
-        let feed = Feed {
-            pause: true,
-            eof: self.eof,
-        };
-        let (used, script) = self.parser.scan(dom, &self.text, feed);
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
+        let (used, script) = self.parser.scan(dom, &self.text, self.eof);
         self.text.drain(..used);
         self.inserted = self.inserted.saturating_sub(used);
         self.tail = self.tail.min(self.inserted);
         match script {
             Some(script) => Step::Script(script),
-            None if self.eof && self.text.is_empty() => Step::Done,
+            None if self.eof && self.text.is_empty() => {
+                self.parser.finish(dom);
+                self.text = String::new();
+                Step::Done
+            }
             None => Step::NeedMore,
         }
     }
@@ -202,7 +232,8 @@ impl StreamParser {
     /// `document.write` while a script runs: the text goes in at the insertion point, after
     /// what earlier writes put there.
     pub fn insert(&mut self, text: &str) {
-        self.text.insert_str(self.inserted - self.tail, text);
+        let text = normalize_newlines(text);
+        self.text.insert_str(self.inserted - self.tail, &text);
         self.inserted += text.len();
     }
 
@@ -221,720 +252,24 @@ impl StreamParser {
     /// as far as it goes: a script it writes runs before `document.write` returns. What lies
     /// after the point is an outer script's text, read when that script is done.
     pub fn step_inserted(&mut self, dom: &mut Dom) -> Step {
-        let feed = Feed {
-            pause: true,
-            eof: false,
-        };
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
         let point = self.inserted - self.tail;
-        let (used, script) = self.parser.scan(dom, &self.text[..point], feed);
+        let (used, script) = self.parser.scan(dom, &self.text[..point], false);
         self.text.drain(..used);
         self.inserted -= used;
         script.map_or(Step::NeedMore, Step::Script)
     }
 }
 
-struct Open {
-    id: NodeId,
-    tag: String,
-    namespace: Namespace,
-}
-
-fn open_stack(dom: &Dom, parent: NodeId, context_element: NodeId) -> Vec<Open> {
-    let parent_namespace = dom.get(context_element).map_or(Namespace::Html, |n| {
-        if n.is_element() {
-            n.namespace
-        } else {
-            Namespace::Html
-        }
-    });
-    vec![Open {
-        id: parent,
-        tag: dom
-            .get(context_element)
-            .and_then(|n| n.tag())
-            .unwrap_or("")
-            .to_owned(),
-        namespace: parent_namespace,
-    }]
-}
-
-/// How far a parse reads, and what it stops for.
-#[derive(Clone, Copy)]
-struct Feed {
-    /// Stop after a `<script>` element is complete: the page runs it before reading on.
-    pause: bool,
-    /// No more markup will come: what is unfinished is finished as it stands.
-    eof: bool,
-}
-
-/// A parse in progress: the open elements and where the markup is being put. It reads what it is
-/// given as far as it can, and is picked up where it stopped.
-struct Parser {
-    stack: Vec<Open>,
-    /// In a whole document, what comes before `<body>` that belongs in `<head>` goes there.
-    in_body: bool,
-    context: Context,
-}
-
-fn parse(dom: &mut Dom, parent: NodeId, markup: &str, context: Context) {
-    parse_with_context(dom, parent, parent, markup, context);
-}
-
-fn parse_with_context(
-    dom: &mut Dom,
-    parent: NodeId,
-    context_element: NodeId,
-    markup: &str,
-    context: Context,
-) {
-    let mut parser = Parser::new_in(dom, parent, context_element, context);
-    parser.scan(
-        dom,
-        markup,
-        Feed {
-            pause: false,
-            eof: true,
-        },
-    );
-}
-
-impl Parser {
-    fn new(dom: &Dom, parent: NodeId, context: Context) -> Self {
-        Self::new_in(dom, parent, parent, context)
-    }
-
-    fn new_in(dom: &Dom, parent: NodeId, context_element: NodeId, context: Context) -> Self {
-        Self {
-            stack: open_stack(dom, parent, context_element),
-            in_body: !matches!(context, Context::Document { .. }),
-            context,
-        }
-    }
-
-    /// A whole document's own `<html>`, `<head>` and `<body>`: what they say lands on the
-    /// elements the document has, and what is written before the body goes to the head.
-    /// Answers whether the tag was one of them and is done with.
-    fn route(
-        stack: &mut Vec<Open>,
-        in_body: &mut bool,
-        context: Context,
-        dom: &mut Dom,
-        name: &str,
-        attrs: &str,
-    ) -> bool {
-        if let Context::Document { html, head, body } = context {
-            match name {
-                "html" => {
-                    set_attrs(dom, html, attrs, Namespace::Html, true);
-                    return true;
-                }
-                "head" if !*in_body => {
-                    set_attrs(dom, head, attrs, Namespace::Html, true);
-                    stack.truncate(1);
-                    stack[0] = Open {
-                        id: head,
-                        tag: "head".into(),
-                        namespace: Namespace::Html,
-                    };
-                    return true;
-                }
-                "body" => {
-                    set_attrs(dom, body, attrs, Namespace::Html, true);
-                    *in_body = true;
-                    stack.truncate(1);
-                    stack[0] = Open {
-                        id: body,
-                        tag: "body".into(),
-                        namespace: Namespace::Html,
-                    };
-                    return true;
-                }
-                "head" => return true,
-                tag if !*in_body
-                    && matches!(
-                        tag,
-                        "meta" | "title" | "link" | "style" | "script" | "base" | "noscript"
-                    ) =>
-                {
-                    // What belongs in `<head>` before the body goes there, whether or not
-                    // `<head>` was written; once there, it stays (this arm, not the next).
-                    #[allow(
-                        clippy::collapsible_if,
-                        clippy::collapsible_match,
-                        reason = "a guard on the arm would send a tag met with `<head>` already open on to the next arm, which opens the body"
-                    )]
-                    if stack[0].id != head {
-                        stack.truncate(1);
-                        stack[0] = Open {
-                            id: head,
-                            tag: "head".into(),
-                            namespace: Namespace::Html,
-                        };
-                    }
-                }
-                _ if !*in_body => {
-                    *in_body = true;
-                    stack.truncate(1);
-                    stack[0] = Open {
-                        id: body,
-                        tag: "body".into(),
-                        namespace: Namespace::Html,
-                    };
-                }
-                _ => {}
-            }
-        } else if matches!(name, "html" | "head" | "body") {
-            return true;
-        }
-        false
-    }
-
-    /// Reads `text` as far as it goes, into the open elements: answers how much of it was read
-    /// and, when `feed` pauses at scripts, the `<script>` that was just completed.
-    fn scan(&mut self, dom: &mut Dom, text: &str, feed: Feed) -> (usize, Option<NodeId>) {
-        let context = self.context;
-        let stack = &mut self.stack;
-        let in_body = &mut self.in_body;
-        let total = text.len();
-        let mut rest = text;
-        while !rest.is_empty() {
-            let Some(lt) = rest.find('<') else {
-                push_text(dom, stack, rest, true, context, in_body);
-                rest = "";
-                break;
-            };
-            if lt > 0 {
-                push_text(dom, stack, &rest[..lt], true, context, in_body);
-            }
-            rest = &rest[lt..];
-            if let Some(after) = rest.strip_prefix("<!--") {
-                let Some(next) = comment(dom, stack, after, feed.eof) else {
-                    break;
-                };
-                rest = next;
-                continue;
-            }
-            if let Some(after) = rest.strip_prefix("<![CDATA[") {
-                rest = cdata(dom, stack, after, context, in_body);
-                continue;
-            }
-            if rest.starts_with("<!") || rest.starts_with("<?") {
-                rest = declaration(dom, stack, context, rest);
-                continue;
-            }
-            // `<` not followed by a tag name is text.
-            let opens_tag = rest[1..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '/');
-            if !opens_tag {
-                push_text(dom, stack, "<", false, context, in_body);
-                rest = &rest[1..];
-                continue;
-            }
-            match tag(dom, stack, in_body, context, rest, feed) {
-                Tag::Read(next) => rest = next,
-                Tag::Wait(at) => {
-                    rest = at;
-                    break;
-                }
-                Tag::Script(next, element) => return (total - next.len(), Some(element)),
-            }
-        }
-        (total - rest.len(), None)
-    }
-}
-
-/// The tag at the start of `rest`, an end tag or the start of an element, with what the tag
-/// brings (a raw text element's text, a `<script>` the page runs).
-fn tag<'a>(
-    dom: &mut Dom,
-    stack: &mut Vec<Open>,
-    in_body: &mut bool,
-    context: Context,
-    mut rest: &'a str,
-    feed: Feed,
-) -> Tag<'a> {
-    let Some(gt) = find_tag_end(rest) else {
-        // An unclosed tag at the end is dropped, as a browser drops it; before the end it
-        // waits for the rest of the markup.
-        return Tag::Wait(if feed.eof { "" } else { rest });
-    };
-    let tag_start = rest;
-    let inside = &rest[1..gt];
-    rest = &rest[gt + 1..];
-    if let Some(name) = inside.strip_prefix('/') {
-        let name = name
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        close(dom, stack, &name, context, in_body);
-        return Tag::Read(rest);
-    }
-    let self_closing = inside.trim_end().ends_with('/');
-    let inside = inside.trim_end().trim_end_matches('/');
-    let (raw_name, attrs) = split_name(inside);
-    let name = raw_name.to_ascii_lowercase();
-    if Parser::route(stack, in_body, context, dom, &name, attrs) {
-        return Tag::Read(rest);
-    }
-    let start = Start {
-        name: &name,
-        attrs,
-        self_closing,
-        tag_start,
-        rest,
-    };
-    open_element(dom, stack, context, &start, feed)
-}
-
-/// A start tag, read: its name and attributes, and the markup from its `<` and after it.
-struct Start<'n, 'a> {
-    name: &'n str,
-    attrs: &'a str,
-    self_closing: bool,
-    tag_start: &'a str,
-    rest: &'a str,
-}
-
-/// The namespace a start tag's element is in, from the element it is put in.
-fn namespace_of(stack: &[Open], name: &str) -> Namespace {
-    match (stack.last().map(|o| o.namespace), name) {
-        (_, "svg") => Namespace::Svg,
-        (_, "math") => Namespace::MathMl,
-        // HTML inside SVG's `foreignObject` is HTML again.
-        (Some(Namespace::Svg), _) if stack.last().is_some_and(|o| o.tag == "foreignobject") => {
-            Namespace::Html
-        }
-        (Some(ns @ (Namespace::Svg | Namespace::MathMl)), _) => ns,
-        _ => Namespace::Html,
-    }
-}
-
-/// The element a start tag opens: it goes in the tree and, unless it is empty, on the stack; a
-/// raw text element takes its text with it.
-fn open_element<'a>(
-    dom: &mut Dom,
-    stack: &mut Vec<Open>,
-    context: Context,
-    start: &Start<'_, 'a>,
-    feed: Feed,
-) -> Tag<'a> {
-    let (name, attrs, rest) = (start.name, start.attrs, start.rest);
-    let namespace = namespace_of(stack, name);
-    if namespace == Namespace::Html {
-        imply_end_tags(stack, name);
-    }
-    // Rows written straight into a table are in a body of it.
-    if namespace == Namespace::Html
-        && name == "tr"
-        && stack.last().is_some_and(|o| o.tag == "table")
-    {
-        let tbody = dom.create_element("tbody");
-        dom.append(current(stack), tbody);
-        stack.push(Open {
-            id: tbody,
-            tag: "tbody".into(),
-            namespace,
-        });
-    }
-    if open_shadow_template(dom, stack, context, name, attrs) {
-        return Tag::Read(rest);
-    }
-    if namespace == Namespace::Html
-        && raw_text(name).is_some()
-        && !feed.eof
-        && find_end_tag(rest, name) == rest.len()
-    {
-        // The element's text has not all arrived.
-        return Tag::Wait(start.tag_start);
-    }
-    let element = dom.create_element_ns(name, namespace);
-    mark_made_by_parser(dom, stack, element, name, namespace, feed);
-    set_attrs(dom, element, attrs, namespace, false);
-    dom.append(current(stack), element);
-    let closes = if namespace == Namespace::Html {
-        VOID.contains(&name)
-    } else {
-        start.self_closing
-    };
-    if closes {
-        return Tag::Read(rest);
-    }
-    if namespace == Namespace::Html
-        && let Some(decode_refs) = raw_text(name)
-    {
-        let rest = fill_raw_text(dom, element, name, decode_refs, rest);
-        if feed.pause && name == "script" && !stack.iter().any(|o| o.tag == "template") {
-            return Tag::Script(rest, element);
-        }
-        return Tag::Read(rest);
-    }
-    stack.push(Open {
-        id: element,
-        tag: name.to_owned(),
-        namespace,
-    });
-    Tag::Read(rest)
-}
-
-/// What the parser notes of the element it made. A script of the page's own parse has its
-/// "already started" flag set, for the parser runs it itself, except in a template: there it
-/// never runs, and runs when put in a page, as it does in a browser. A `<link>` the page's
-/// parser made may hold back scripts.
-fn mark_made_by_parser(
-    dom: &mut Dom,
-    stack: &[Open],
-    element: NodeId,
-    name: &str,
-    namespace: Namespace,
-    feed: Feed,
-) {
-    if namespace != Namespace::Html {
-        return;
-    }
-    let in_template = stack.iter().any(|o| o.tag == "template");
-    if name == "script" && !(feed.pause && in_template) {
-        dom.mark_started(element);
-    }
-    if name == "link" && feed.pause {
-        dom.mark_parser_made(element);
-    }
-}
-
-/// Puts the text of a raw text element (up to its end tag, whatever it holds) in `element`, and
-/// answers the markup after the end tag.
-fn fill_raw_text<'a>(
-    dom: &mut Dom,
-    element: NodeId,
-    name: &str,
-    decode_refs: bool,
-    rest: &'a str,
-) -> &'a str {
-    let end = find_end_tag(rest, name);
-    let content = &rest[..end];
-    let text = if decode_refs {
-        decode(content)
-    } else {
-        content.to_owned()
-    };
-    // A newline right after `<textarea>` or `<pre>` is not part of its text.
-    let text = if name == "textarea" {
-        text.strip_prefix('\n').unwrap_or(&text).to_owned()
-    } else {
-        text
-    };
-    if !text.is_empty() {
-        let node = dom.create_text(&text);
-        dom.append(element, node);
-    }
-    rest[end..].find('>').map_or("", |gt| &rest[end + gt + 1..])
-}
-
-fn current(stack: &[Open]) -> NodeId {
-    stack.last().expect("the parent is always open").id
-}
-
-/// Where `</name` begins in `text`, or its end.
-fn find_end_tag(text: &str, name: &str) -> usize {
-    let needle = format!("</{name}");
-    let mut from = 0;
-    while let Some(at) = text[from..].find('<') {
-        let at = from + at;
-        if text
-            .get(at..at + needle.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(&needle))
-        {
-            let after = text[at + needle.len()..].chars().next();
-            if after.is_none_or(|c| c == '>' || c.is_whitespace() || c == '/') {
-                return at;
-            }
-        }
-        from = at + 1;
-    }
-    text.len()
-}
-
-/// Closes what starting `tag` implies is over.
-fn imply_end_tags(stack: &mut Vec<Open>, tag: &str) {
-    let open = |stack: &Vec<Open>, names: &[&str], fence: &[&str]| -> Option<usize> {
-        for (i, o) in stack.iter().enumerate().rev() {
-            if i == 0 {
-                return None;
-            }
-            if o.namespace != Namespace::Html {
-                return None;
-            }
-            if names.contains(&o.tag.as_str()) {
-                return Some(i);
-            }
-            if fence.contains(&o.tag.as_str())
-                || (names == ["p"].as_slice() && CLOSES_P.contains(&o.tag.as_str()))
-            {
-                return None;
-            }
-        }
-        None
-    };
-    let scope_fence: &[&str] = &[
-        "table", "td", "th", "caption", "template", "html", "applet", "marquee", "object", "button",
-    ];
-    if CLOSES_P.contains(&tag)
-        && let Some(at) = open(stack, &["p"], scope_fence)
-    {
-        stack.truncate(at);
-    }
-    let close_nearest = |stack: &mut Vec<Open>, names: &[&str], fence: &[&str]| {
-        if let Some(at) = open(stack, names, fence) {
-            stack.truncate(at);
-        }
-    };
-    match tag {
-        "li" => close_nearest(stack, &["li"], &["ul", "ol", "menu", "table", "div"]),
-        "dt" | "dd" => close_nearest(stack, &["dt", "dd"], &["dl", "table", "div"]),
-        "option" => close_nearest(stack, &["option"], &["select", "datalist", "optgroup"]),
-        "optgroup" => close_nearest(stack, &["option", "optgroup"], &["select"]),
-        "tr" => close_nearest(
-            stack,
-            &["tr", "td", "th"],
-            &["table", "thead", "tbody", "tfoot"],
-        ),
-        "td" | "th" => close_nearest(stack, &["td", "th"], &["tr", "table"]),
-        "thead" | "tbody" | "tfoot" => close_nearest(
-            stack,
-            &[
-                "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup",
-            ],
-            &["table"],
-        ),
-        "caption" | "colgroup" => close_nearest(stack, &["caption", "colgroup"], &["table"]),
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-            if stack.last().is_some_and(|o| {
-                matches!(o.tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-            }) =>
-        {
-            stack.pop();
-        }
-        _ => {}
-    }
-}
-
-/// An end tag: closes the nearest open element of that name, and what is open inside it.
-fn close(dom: &mut Dom, stack: &mut Vec<Open>, name: &str, context: Context, in_body: &mut bool) {
-    if let Context::Document { body, .. } = context {
-        match name {
-            "head" => {
-                *in_body = true;
-                stack.truncate(1);
-                stack[0] = Open {
-                    id: body,
-                    tag: "body".into(),
-                    namespace: Namespace::Html,
-                };
-                return;
-            }
-            "body" | "html" => return,
-            _ => {}
-        }
-    }
-    let at = stack
-        .iter()
-        .rposition(|o| {
-            o.tag == name || (o.namespace != Namespace::Html && o.tag.eq_ignore_ascii_case(name))
-        })
-        .filter(|at| *at > 0);
-    match at {
-        Some(at) => stack.truncate(at),
-        // `</p>` with no `<p>` open is an empty paragraph; `</br>` a `<br>`.
-        None if name == "p" || name == "br" => {
-            let element = dom.create_element(name);
-            dom.append(current(stack), element);
-        }
-        None => {}
-    }
-}
-
-fn find_tag_end(text: &str) -> Option<usize> {
-    let mut quote = None;
-    for (i, c) in text.char_indices().skip(1) {
-        match (quote, c) {
-            (None, '"' | '\'') => {
-                // A quote only opens a value after `=`.
-                let before = text[..i].trim_end();
-                if before.ends_with('=') {
-                    quote = Some(c);
-                }
-            }
-            (Some(q), c) if c == q => quote = None,
-            (None, '>') => return Some(i),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_name(inside: &str) -> (String, &str) {
-    let end = inside
-        .find(|c: char| c.is_whitespace())
-        .unwrap_or(inside.len());
-    (inside[..end].to_owned(), &inside[end..])
-}
-
-/// Opens the shadow root a `<template shadowrootmode>` of a page stands for, as the shadow root
-/// of the element it is in. Answers whether `name` was one.
-fn open_shadow_template(
-    dom: &mut Dom,
-    stack: &mut Vec<Open>,
-    context: Context,
-    name: &str,
-    attrs: &str,
-) -> bool {
-    if !matches!(context, Context::Document { .. }) || name != "template" {
-        return false;
-    }
-    let Some(root) = declarative_shadow(dom, current(stack), attrs) else {
-        return false;
-    };
-    let namespace = Namespace::Html;
-    stack.push(Open {
-        id: root,
-        tag: name.to_owned(),
-        namespace,
-    });
-    true
-}
-
-/// The shadow root `<template shadowrootmode=…>` attributes `host`, if it takes one.
-fn declarative_shadow(dom: &mut Dom, host: NodeId, attrs: &str) -> Option<NodeId> {
-    let attrs = parse_attrs(attrs);
-    let attr = |name: &str| attrs.iter().find(|(key, _)| key.eq_ignore_ascii_case(name));
-    let mode = ShadowMode::parse(&attr("shadowrootmode")?.1.to_ascii_lowercase())?;
-    if !dom.can_host_shadow(host) {
-        return None;
-    }
-    let delegates = attr("shadowrootdelegatesfocus").is_some();
-    dom.attach_shadow(host, mode, delegates, SlotAssignment::Named)
-}
-
-fn set_attrs(dom: &mut Dom, element: NodeId, attrs: &str, namespace: Namespace, only_new: bool) {
-    for (key, value) in parse_attrs(attrs) {
-        let key = if namespace == Namespace::Html {
-            key.to_ascii_lowercase()
-        } else {
-            svg_attribute_case(&key)
-        };
-        if only_new && dom.get_attr(element, &key).is_some() {
-            continue;
-        }
-        // The first of two attributes of one name wins.
-        if !only_new && dom.get(element).is_some_and(|n| n.attr(&key).is_some()) {
-            continue;
-        }
-        dom.set_attr(element, &key, &value);
-    }
-}
-
-fn svg_attribute_case(name: &str) -> String {
-    SVG_ATTRIBUTES
-        .iter()
-        .find(|t| t.eq_ignore_ascii_case(name))
-        .map_or_else(|| name.to_owned(), |t| (*t).to_owned())
-}
-
-fn parse_attrs(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == '/') {
-            i += 1;
-        }
-        let start = i;
-        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '=' && chars[i] != '/' {
-            i += 1;
-        }
-        let name: String = chars[start..i].iter().collect();
-        if name.is_empty() {
-            i += 1;
-            continue;
-        }
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        let mut value = String::new();
-        if i < chars.len() && chars[i] == '=' {
-            i += 1;
-            while i < chars.len() && chars[i].is_whitespace() {
-                i += 1;
-            }
-            if i < chars.len() && (chars[i] == '"' || chars[i] == '\'') {
-                let quote = chars[i];
-                i += 1;
-                let start = i;
-                while i < chars.len() && chars[i] != quote {
-                    i += 1;
-                }
-                value = chars[start..i].iter().collect();
-                i += 1;
-            } else {
-                let start = i;
-                while i < chars.len() && !chars[i].is_whitespace() {
-                    i += 1;
-                }
-                value = chars[start..i].iter().collect();
-            }
-        }
-        out.push((name, decode(&value)));
-    }
-    out
-}
-
-fn push_text(
-    dom: &mut Dom,
-    stack: &mut Vec<Open>,
-    raw: &str,
-    references: bool,
-    context: Context,
-    in_body: &mut bool,
-) {
-    let text = if references {
-        decode(raw)
-    } else {
-        raw.to_owned()
-    };
-    if text.is_empty() {
-        return;
-    }
-    // Text before `<body>` that is not just space starts the body.
-    if let Context::Document { body, .. } = context
-        && !*in_body
-    {
-        if text.trim().is_empty() {
-            return;
-        }
-        *in_body = true;
-        stack.truncate(1);
-        stack[0] = Open {
-            id: body,
-            tag: "body".into(),
-            namespace: Namespace::Html,
-        };
-    }
-    let parent = current(stack);
-    // Next to a text node already there, the text joins it, as a parser's does.
-    if let Some(last) = dom.children(parent).last().copied()
-        && dom.get(last).is_some_and(|n| n.is_text())
-    {
-        dom.append_text(last, &text);
-        return;
-    }
-    let node = dom.create_text(&text);
-    dom.append(parent, node);
-}
-
 /// Character references read: `&amp;`, `&#39;`, `&#x1F600;`, the named ones.
 pub fn decode(text: &str) -> String {
+    decode_references(text, false)
+}
+
+/// The character references of `text` read, in text (`attribute` false) or in an attribute's
+/// value, where a name without its `;` that runs on into a letter, digit or `=` is not one
+/// (`?a=1&copy=2` keeps its `&copy`).
+fn decode_references(text: &str, attribute: bool) -> String {
     if !text.contains('&') {
         return text.to_owned();
     }
@@ -942,54 +277,87 @@ pub fn decode(text: &str) -> String {
     let mut rest = text;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
-        rest = &rest[amp..];
-        let mut end = rest.len().min(40);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let window = &rest[1..end];
-        let semi = window.find(';');
-        let entity = semi.map(|s| &window[..s]);
-        let decoded = entity.and_then(|entity| {
-            if let Some(number) = entity.strip_prefix('#') {
-                let code = match number.strip_prefix(['x', 'X']) {
-                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                    None => number.parse().ok(),
-                }?;
-                let code = if code == 0 || code > 0x10ffff {
-                    0xfffd
-                } else {
-                    code
-                };
-                return char::from_u32(code).map(String::from);
+        let after = &rest[amp + 1..];
+        match reference(after, attribute) {
+            Some((chars, used)) => {
+                out.push_str(&chars);
+                rest = &after[used..];
             }
-            named(entity).map(str::to_owned)
-        });
-        match (decoded, semi) {
-            (Some(text), Some(semi)) => {
-                out.push_str(&text);
-                rest = &rest[1 + semi + 1..];
-            }
-            _ => {
-                // The old five are read without their `;` too.
-                let legacy = ["amp", "lt", "gt", "quot", "nbsp"]
-                    .iter()
-                    .find(|name| window.starts_with(*name));
-                match legacy {
-                    Some(name) => {
-                        out.push_str(named(name).expect("a known name"));
-                        rest = &rest[1 + name.len()..];
-                    }
-                    None => {
-                        out.push('&');
-                        rest = &rest[1..];
-                    }
-                }
+            None => {
+                out.push('&');
+                rest = after;
             }
         }
     }
     out.push_str(rest);
     out
+}
+
+/// The character reference `text` starts with, `text` being what follows a `&`: what it stands
+/// for and how much of `text` it takes. A name is the longest one of HTML's list the text
+/// starts with; a number is read in full, its `;` optional.
+fn reference(text: &str, attribute: bool) -> Option<(String, usize)> {
+    if let Some(number) = text.strip_prefix('#') {
+        let hex = number.starts_with(['x', 'X']);
+        let start = if hex { 2 } else { 1 };
+        let body = &text[start..];
+        let digits = body
+            .bytes()
+            .take_while(|b| {
+                if hex {
+                    b.is_ascii_hexdigit()
+                } else {
+                    b.is_ascii_digit()
+                }
+            })
+            .count();
+        if digits == 0 {
+            return None;
+        }
+        let code =
+            u32::from_str_radix(&body[..digits], if hex { 16 } else { 10 }).unwrap_or(u32::MAX);
+        let used = start + digits + usize::from(body[digits..].starts_with(';'));
+        return Some((numeric_reference(code).to_string(), used));
+    }
+    let run = text.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    if run == 0 {
+        return None;
+    }
+    if text[run..].starts_with(';')
+        && let Some(chars) = named(&text[..=run])
+    {
+        return Some((chars.to_owned(), run + 1));
+    }
+    // The old names are read without their `;`, the longest that fits.
+    for len in (1..=run.min(32)).rev() {
+        let Some(chars) = named(&text[..len]) else {
+            continue;
+        };
+        let next = text[len..].chars().next();
+        if attribute && next.is_some_and(|c| c == '=' || c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        return Some((chars.to_owned(), len));
+    }
+    None
+}
+
+/// The character `&#code;` stands for: what is no character is U+FFFD, and the C1 controls
+/// are read as windows-1252 has them, as pages that wrote them meant.
+fn numeric_reference(code: u32) -> char {
+    const C1: [u32; 32] = [
+        0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039,
+        0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+        0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+    ];
+    let code = match code {
+        0x80..=0x9f => C1[(code - 0x80) as usize],
+        other => other,
+    };
+    match code {
+        0 => '\u{fffd}',
+        other => char::from_u32(other).unwrap_or('\u{fffd}'),
+    }
 }
 
 fn escape(text: &str, attribute: bool) -> String {
@@ -1113,6 +481,21 @@ const SVG_ATTRIBUTES: &[&str] = &[
 /// An element's name as written out and as `tagName` answers it: an HTML element's in upper
 /// case (when `upper`), a foreign one's in its own case.
 pub fn qualified_name(dom: &Dom, id: NodeId, upper: bool) -> String {
+    let local = local_name(dom, id);
+    let name = match dom.prefix(id) {
+        Some(prefix) => format!("{prefix}:{local}"),
+        None => local,
+    };
+    let html = dom.get(id).is_some_and(|n| n.namespace == Namespace::Html);
+    if upper && html && dom.in_html_document(id) {
+        name.to_ascii_uppercase()
+    } else {
+        name
+    }
+}
+
+/// The element's local name (`localName`): SVG's in their case.
+pub fn local_name(dom: &Dom, id: NodeId) -> String {
     let Some(node) = dom.get(id) else {
         return String::new();
     };
@@ -1120,8 +503,6 @@ pub fn qualified_name(dom: &Dom, id: NodeId, upper: bool) -> String {
         return String::new();
     };
     match node.namespace {
-        Namespace::Html if upper => tag.to_ascii_uppercase(),
-        Namespace::Html => tag.to_owned(),
         Namespace::Svg => svg_case(SVG_TAGS, tag).into_owned(),
         _ => tag.to_owned(),
     }
@@ -1136,7 +517,29 @@ fn svg_case<'a>(table: &[&'static str], name: &'a str) -> std::borrow::Cow<'a, s
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::dom::NodeKind;
+
+    #[test]
+    fn references_are_read_as_html_reads_them() {
+        assert_eq!(
+            decode("&AElig &AElig; &notin; &notit; &amp &ampx"),
+            "Æ Æ ∉ ¬it; & &x"
+        );
+        assert_eq!(
+            decode("&#x80;&#150;&#0;&#xD800;&#x110000;&#65"),
+            "€–\u{fffd}\u{fffd}\u{fffd}A"
+        );
+        assert_eq!(decode("&# &#x; &unknown; &"), "&# &#x; &unknown; &");
+        assert_eq!(decode("&NotNestedGreaterGreater;"), "\u{2aa2}\u{338}");
+        assert_eq!(
+            decode_references("?a=1&copy=2&not;x&notx", true),
+            "?a=1&copy=2¬x&notx"
+        );
+        assert_eq!(decode_references("&copy &copy", true), "© ©");
+    }
 
     #[test]
     fn markup_round_trips() {
@@ -1250,7 +653,10 @@ mod tests {
         assert_eq!(inner(&dom, body), "<p>x</p>");
         parser.feed("ss=a>y</div><script>un");
         assert_eq!(parser.step(&mut dom), Step::NeedMore);
-        assert_eq!(inner(&dom, body), "<p>x</p><div class=\"a\">y</div>");
+        assert_eq!(
+            inner(&dom, body),
+            "<p>x</p><div class=\"a\">y</div><script>un</script>"
+        );
         parser.feed("finished</script>");
         parser.finish();
         assert!(matches!(parser.step(&mut dom), Step::Script(_)));
@@ -1269,7 +675,7 @@ mod tests {
     #[test]
     fn a_copy_of_a_script_that_has_run_has_run_and_a_template_script_has_not() {
         let (mut dom, mut parser, body) = streamed(&[
-            "<script>one</script><template><script>two</script></template><link rel=x><p>c</p>",
+            "<body><script>one</script><template><script>two</script></template><link rel=x><p>c</p>",
         ]);
         parser.finish();
         let Step::Script(first) = parser.step(&mut dom) else {
@@ -1284,5 +690,55 @@ mod tests {
         assert!(!dom.is_started(again));
         let link = dom.query(body, "link").unwrap();
         assert!(dom.is_parser_made(link));
+    }
+
+    #[test]
+    fn parser_shares_identical_element_data_and_short_text_with_cow_isolation() {
+        let mut dom = Dom::new();
+        let root = dom.create_element("div");
+        parse_into(
+            &mut dom,
+            root,
+            "<span class=\"comhead\" data-k=\"v\">reply</span>\
+             <span class=\"comhead\" data-k=\"v\">reply</span>",
+        );
+        let kids = dom.children(root).to_vec();
+        assert_eq!(kids.len(), 2);
+        let a = dom.get(kids[0]).expect("first span");
+        let b = dom.get(kids[1]).expect("second span");
+        let ea = a.element_data().expect("a element_data");
+        let eb = b.element_data().expect("b element_data");
+        assert!(
+            Arc::ptr_eq(ea, eb),
+            "identical parser-created elements should share ElementData"
+        );
+        let ta = dom.children(kids[0])[0];
+        let tb = dom.children(kids[1])[0];
+        let (NodeKind::Text(sa), NodeKind::Text(sb)) = (
+            &dom.get(ta).expect("a text").kind,
+            &dom.get(tb).expect("b text").kind,
+        ) else {
+            panic!("expected text nodes");
+        };
+        assert!(
+            Arc::ptr_eq(sa, sb),
+            "repeated short text nodes should share Arc<str>"
+        );
+
+        // Mutating one element clones on write without affecting its sibling.
+        dom.set_attr(kids[0], "data-k", "changed");
+        assert_eq!(dom.get_attr(kids[0], "data-k").as_deref(), Some("changed"));
+        assert_eq!(dom.get_attr(kids[1], "data-k").as_deref(), Some("v"));
+        let ea2 = dom
+            .get(kids[0])
+            .expect("first span")
+            .element_data()
+            .expect("a2");
+        let eb2 = dom
+            .get(kids[1])
+            .expect("second span")
+            .element_data()
+            .expect("b2");
+        assert!(!Arc::ptr_eq(ea2, eb2));
     }
 }

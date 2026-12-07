@@ -1,0 +1,17 @@
+[package]
+name = "verve-gpu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Cross-platform wgpu-backed WebGPU and WebGL 1/2 engine for Verve, with a zero-dependency GLSL ES to WGSL translator and offscreen canvas readback."
+publish = false
+
+[dependencies]
+wgpu = { version = "29.0.4", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "gles", "wgsl"] }
+naga = { version = "29.0.4", default-features = false, features = ["wgsl-in", "wgsl-out"] }
+bytemuck = "1.25"
+pollster = "0.4"
+half = "2.7"
+
+[lints]
+workspace = true

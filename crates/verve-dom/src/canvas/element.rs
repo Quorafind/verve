@@ -11,7 +11,7 @@ use crate::bind::node::read_dom;
 use crate::bind::{Accessor, Kind, Method, dom_error, node_of};
 use crate::canvas::context2d::{Canvas2d, CanvasOwner};
 use crate::canvas::pixels::{DEFAULT_JPEG_QUALITY, Encoded, ImageType, encode};
-use crate::canvas::store::{CanvasId, canvas_object};
+use crate::canvas::store::{CanvasId, ContextMode, canvas_object};
 use crate::canvas::{Axis, element_dimension, element_size, write_dimension};
 use crate::state::shared;
 
@@ -53,43 +53,80 @@ fn set_size(
     let state = shared(context);
     let mut state = state.borrow_mut();
     let store = &mut state.canvas;
-    if let Some(canvas) = store
-        .elements
-        .get(&node)
-        .and_then(|id| store.canvases.get_mut(id))
-    {
-        canvas.resize_side(axis, value);
+    if let Some(id) = store.elements.get(&node).copied() {
+        store.resize_canvas_side(id, axis, value);
     }
     Ok(JsValue::undefined())
 }
 
-/// The canvas behind an element, made on first use with the size its attributes give.
-fn canvas_of(this: &JsValue, context: &mut Context, alpha: bool) -> JsResult<CanvasId> {
+/// The 2D/bitmaprenderer canvas behind an element, made on first use with the size its attributes
+/// give; returns `None` if the element is already locked to a different context mode.
+fn canvas_of_2d(
+    this: &JsValue,
+    context: &mut Context,
+    mode: ContextMode,
+    alpha: bool,
+) -> JsResult<Option<CanvasId>> {
     let node = node_of(this)?;
     let (width, height) = read_dom(context, |dom| element_size(dom, node));
     let state = shared(context);
     let mut state = state.borrow_mut();
-    if let Some(id) = state.canvas.elements.get(&node) {
-        return Ok(*id);
+    if let Some(&id) = state.canvas.elements.get(&node) {
+        let locked = state.canvas.modes.get(&id).copied();
+        if locked.is_some_and(|existing| existing != mode) {
+            return Ok(None);
+        }
+        state.canvas.modes.insert(id, mode);
+        return Ok(Some(id));
     }
     let canvas = Canvas2d::new(CanvasOwner::Element(node), width, height, alpha);
     let id = state.canvas.add_canvas(canvas);
+    state.canvas.modes.insert(id, mode);
     state.canvas.elements.insert(node, id);
-    Ok(id)
+    Ok(Some(id))
 }
 
-/// `getContext(kind, options)`: a 2D context, a bitmap renderer, or `null` for the kinds that
-/// need a GPU, as on a machine without one: libraries fall back.
+/// `getContext(kind, options)`: a 2D, bitmaprenderer, WebGPU, or WebGL context, enforcing the
+/// HTML canvas context-mode lock (`null` when the canvas already holds an incompatible context).
 fn get_context(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let kind = arg_text(args, 0, context)?;
     let options = arg(args, 1);
-    let class = match kind.as_str() {
-        "2d" => (Kind::Context2d, "CanvasRenderingContext2D"),
-        "bitmaprenderer" => (Kind::BitmapRenderer, "ImageBitmapRenderingContext"),
+    #[cfg(feature = "gpu")]
+    match kind.as_str() {
+        "webgpu" => {
+            let node = node_of(this)?;
+            let size = read_dom(context, |dom| element_size(dom, node));
+            return Ok(crate::canvas::webgpu::context_for_element(
+                node, size, context,
+            ));
+        }
+        "webgl" | "experimental-webgl" => {
+            let node = node_of(this)?;
+            let size = read_dom(context, |dom| element_size(dom, node));
+            return crate::canvas::webgl::context_for_element(node, size, false, &options, context);
+        }
+        "webgl2" => {
+            let node = node_of(this)?;
+            let size = read_dom(context, |dom| element_size(dom, node));
+            return crate::canvas::webgl::context_for_element(node, size, true, &options, context);
+        }
+        _ => {}
+    }
+    let (mode, class) = match kind.as_str() {
+        "2d" => (
+            ContextMode::TwoD,
+            (Kind::Context2d, "CanvasRenderingContext2D"),
+        ),
+        "bitmaprenderer" => (
+            ContextMode::BitmapRenderer,
+            (Kind::BitmapRenderer, "ImageBitmapRenderingContext"),
+        ),
         _ => return Ok(JsValue::null()),
     };
     let alpha = flag_option(&options, "alpha", true, context)?;
-    let id = canvas_of(this, context, alpha)?;
+    let Some(id) = canvas_of_2d(this, context, mode, alpha)? else {
+        return Ok(JsValue::null());
+    };
     if kind == "2d" {
         let frequently = flag_option(&options, "willReadFrequently", false, context)?;
         if let Some(canvas) = shared(context).borrow_mut().canvas.canvases.get_mut(&id) {
@@ -142,12 +179,10 @@ pub fn exported_pixmap(
         return Ok(Pixmap::new(blank_size.0, blank_size.1));
     };
     // The borrow ends before an error is built, which may run script.
-    let (tainted, pixels) = {
+    let (pixels, tainted) = {
         let state = shared(context);
-        let state = state.borrow();
-        let canvas = state.canvas.canvases.get(&id);
-        let tainted = canvas.is_some_and(|canvas| canvas.tainted);
-        (tainted, canvas.and_then(|canvas| canvas.pixmap.clone()))
+        let mut state = state.borrow_mut();
+        state.canvas.export_canvas(id).unwrap_or((None, false))
     };
     if tainted {
         let message = format!(

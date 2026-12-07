@@ -77,6 +77,7 @@ pub(crate) fn fetch(
     let cookies = credentials.as_deref() != Some("omit");
     let main = MainNet::for_request(context, Arc::clone(session), (bypass, cookies));
     let how = InternalFetch {
+        client: None,
         net: Some(Rc::new(main) as Rc<dyn BrowserNet>),
         resource_type: ResourceType::Other,
         initiator: None,

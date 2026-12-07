@@ -27,12 +27,38 @@ pub fn parent(
         return Ok(None);
     };
     let composed = verve::dom_events::is_composed(event);
+    let (main, framed) = read_dom(context, |dom| {
+        (id == dom.document, dom.iframe_host(id).is_some())
+    });
+    if main {
+        // The window's, seen from a frame's world; the running world's own global otherwise,
+        // which an isolated world's listeners find their counterpart of.
+        let window = if super::frames::in_frame(context) {
+            verve::world_global(context, verve::MAIN_WORLD)
+        } else {
+            Some(context.global_object())
+        };
+        return Ok(window.map(JsValue::from));
+    }
+    // A frame's document is heard by its window, which code sees through its `WindowProxy`; a
+    // window never made has no listener.
+    if framed {
+        let host = {
+            let state = shared(context);
+            let state = state.borrow();
+            state
+                .load
+                .frames
+                .world_of(id)
+                .and(state.dom.iframe_host(id))
+        };
+        return Ok(host.map(|iframe| {
+            super::window_proxy::proxy(context, super::window_proxy::Browsing::Frame(iframe)).into()
+        }));
+    }
     let next = {
         let state = shared(context);
         let state = state.borrow();
-        if id == state.dom.document {
-            return Ok(Some(context.global_object().into()));
-        }
         // A slotted node is heard by its slot before the host it is drawn in.
         match state.dom.assigned_slot(id).or_else(|| state.dom.parent(id)) {
             Some(parent) => Some(parent),
@@ -372,7 +398,7 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-fn register_base_events(context: &mut Context) -> JsResult<()> {
+pub(crate) fn register_base_events(context: &mut Context) -> JsResult<()> {
     let classes = verve::dom_events::classes(context)?;
     {
         let world = verve::current_world(context);
@@ -610,6 +636,11 @@ pub fn fire_with(
     let event = constructor.construct(&[js_text(kind), dict.into()], None, context)?;
     verve::dom_events::set_trusted(&event.clone().into(), trusted)?;
     prepare(context, &event)?;
+    // `window.event` is the event being dispatched; a worker has none.
+    if crate::state::shared(context).borrow().worker {
+        let outcome = verve::dom_events::dispatch_value(target, &event, context);
+        return Ok((outcome?, event));
+    }
     let global = context.global_object();
     let previous = global.get(js_string!("event"), context)?;
     global.set(js_string!("event"), event.clone(), false, context)?;
@@ -793,51 +824,22 @@ pub fn set_checked(context: &mut Context, id: NodeId, on: bool) {
                 .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
         });
         if let Some(node) = dom.get_mut(id) {
-            node.checked = on;
-            node.dirty_checked = true;
+            node.set_checked(on);
+            node.set_dirty_checked(true);
         }
         if radio && on {
-            for other in radio_group(dom, id) {
+            for other in dom.radio_group(id) {
                 if other != id
                     && let Some(node) = dom.get_mut(other)
                 {
-                    node.checked = false;
-                    node.dirty_checked = true;
+                    node.set_checked(false);
+                    node.set_dirty_checked(true);
                 }
             }
         }
     });
 }
 
-/// The radio buttons of `id`'s group: the same `name`, in the same form (or none).
-fn radio_group(dom: &crate::dom::Dom, id: NodeId) -> Vec<NodeId> {
-    let Some(name) = dom.get_attr(id, "name").filter(|n| !n.is_empty()) else {
-        return vec![id];
-    };
-    let form = |n: NodeId| {
-        let mut at = dom.parent(n);
-        while let Some(p) = at {
-            if dom.get(p).and_then(|x| x.tag()) == Some("form") {
-                return Some(p);
-            }
-            at = dom.parent(p);
-        }
-        None
-    };
-    let own_form = form(id);
-    let root = own_form.unwrap_or_else(|| dom.root_of(id));
-    dom.descendants(root)
-        .into_iter()
-        .filter(|n| {
-            dom.get(*n).is_some_and(|x| {
-                x.tag() == Some("input")
-                    && x.attr("type")
-                        .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-                    && x.attr("name") == Some(name.as_str())
-            }) && form(*n) == own_form
-        })
-        .collect()
-}
 /// What a click did to a checkbox or radio before it was heard: the tick of each box of the
 /// group (a radio's group is all its buttons) and whether the checkbox was in the middle state.
 type Ticked = (Vec<(NodeId, bool)>, bool);
@@ -849,21 +851,21 @@ fn tick(context: &mut Context, node: NodeId, kind: Activation) -> Ticked {
     let radio = kind == Activation::Radio;
     let (was, dash) = read_dom(context, |dom| {
         let group: Vec<(NodeId, bool)> = if radio {
-            radio_group(dom, node)
+            dom.radio_group(node)
                 .into_iter()
-                .map(|n| (n, dom.get(n).is_some_and(|x| x.checked)))
+                .map(|n| (n, dom.get(n).is_some_and(|x| x.checked())))
                 .collect()
         } else {
-            vec![(node, dom.get(node).is_some_and(|x| x.checked))]
+            vec![(node, dom.get(node).is_some_and(|x| x.checked()))]
         };
-        (group, dom.get(node).is_some_and(|x| x.indeterminate))
+        (group, dom.get(node).is_some_and(|x| x.indeterminate()))
     });
     let on = radio || !was.iter().any(|(n, checked)| *n == node && *checked);
     set_checked(context, node, on);
     if !radio && dash {
         with_dom(context, |dom| {
             if let Some(found) = dom.get_mut(node) {
-                found.indeterminate = false;
+                found.set_indeterminate(false);
             }
             dom.mark(node);
         });
@@ -884,11 +886,11 @@ fn untick_or_fire(
         with_dom(context, |dom| {
             for (node, checked) in &was {
                 if let Some(n) = dom.get_mut(*node) {
-                    n.checked = *checked;
+                    n.set_checked(*checked);
                 }
             }
             if let Some(n) = dom.get_mut(activator) {
-                n.indeterminate = dash;
+                n.set_indeterminate(dash);
             }
             dom.mark(activator);
         });
@@ -898,7 +900,7 @@ fn untick_or_fire(
         dom.get(activator).is_some_and(|n| {
             was.iter()
                 .find(|(x, _)| *x == activator)
-                .is_none_or(|(_, c)| *c != n.checked)
+                .is_none_or(|(_, c)| *c != n.checked())
         })
     });
     if changed {
@@ -1079,13 +1081,24 @@ fn toggle_details(context: &mut Context, summary: NodeId, trusted: bool) -> JsRe
 /// A click on a link: a download, a new window or a navigation, by its `download` and `target`.
 fn follow_link(context: &mut Context, link: NodeId) -> JsResult<()> {
     let href = read_dom(context, |dom| dom.get_attr(link, "href")).unwrap_or_default();
-    let resolved = shared(context)
-        .borrow()
-        .url
-        .join(&href)
-        .map(|u| u.to_string())
-        .unwrap_or(href);
+    let parsed = shared(context).borrow().parse_url_for(link, &href);
     let target = read_dom(context, |dom| dom.get_attr(link, "target")).unwrap_or_default();
+    // A link in a frame's document takes that frame (or its parent's, for `_parent`) along.
+    let frame = read_dom(context, |dom| {
+        let own = dom.iframe_host(dom.node_document(link));
+        match target.trim().to_ascii_lowercase().as_str() {
+            "" | "_self" => own,
+            "_parent" => own.and_then(|host| dom.iframe_host(dom.node_document(host))),
+            _ => None,
+        }
+    });
+    if let (Some(iframe), Ok(url)) = (frame, &parsed)
+        && read_dom(context, |dom| dom.get_attr(link, "download")).is_none()
+    {
+        crate::load::frame_go(context, iframe, url.clone());
+        return Ok(());
+    }
+    let resolved = parsed.map(|u| u.to_string()).unwrap_or(href);
     let download = read_dom(context, |dom| dom.get_attr(link, "download"));
     if let Some(name) = download {
         let filename = (!name.is_empty()).then_some(name);
@@ -1102,30 +1115,31 @@ fn follow_link(context: &mut Context, link: NodeId) -> JsResult<()> {
     Ok(())
 }
 
+/// The form `id` acts on: itself when it is one, else its form owner.
 fn form_of(context: &Context, id: NodeId) -> Option<NodeId> {
     read_dom(context, |dom| {
-        if let Some(named) = dom.get_attr(id, "form") {
-            return dom
-                .descendants(dom.document)
-                .into_iter()
-                .find(|n| dom.get_attr(*n, "id").as_deref() == Some(named.as_str()));
+        if dom.get(id).and_then(|n| n.tag()) == Some("form") {
+            return Some(id);
         }
-        let mut at = Some(id);
-        while let Some(node) = at {
-            if dom.get(node).and_then(|n| n.tag()) == Some("form") {
-                return Some(node);
-            }
-            at = dom.parent(node);
-        }
-        None
+        dom.form_owner(id)
     })
 }
 
 /// The form submitted: its `submit` event, and — when nothing prevented it — the submission,
 /// which the drawer hears as a [`crate::Request::Submit`].
-pub(crate) fn queue_submit(context: &mut Context, form: NodeId) -> JsResult<()> {
+pub(crate) fn queue_submit(
+    context: &mut Context,
+    form: NodeId,
+    submitter: Option<NodeId>,
+) -> JsResult<()> {
+    // A form constructing its entry list (from its `formdata` event) submits nothing.
+    if super::form_data::constructing(context, form) {
+        return Ok(());
+    }
     let action = read_dom(context, |dom| dom.get_attr(form, "action")).unwrap_or_default();
     super::window::http_url(context, &action)?;
+    // What it submits, which its `formdata` event hears and may add to.
+    super::form_data::entry_list(context, form, submitter)?;
     shared(context)
         .borrow_mut()
         .requests
@@ -1134,17 +1148,20 @@ pub(crate) fn queue_submit(context: &mut Context, form: NodeId) -> JsResult<()> 
 }
 
 pub fn submit(context: &mut Context, form: NodeId, submitter: Option<NodeId>) -> JsResult<()> {
-    let submitter = submitter.map_or(JsValue::null(), |s| wrap(context, s));
+    if super::form_data::constructing(context, form) {
+        return Ok(());
+    }
+    let wrapped = submitter.map_or(JsValue::null(), |s| wrap(context, s));
     let allowed = fire_at(
         context,
         form,
         "SubmitEvent",
         "submit",
-        &[("submitter", submitter)],
+        &[("submitter", wrapped)],
         false,
     )?;
     if allowed {
-        queue_submit(context, form)?;
+        queue_submit(context, form, submitter)?;
     }
     Ok(())
 }

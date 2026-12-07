@@ -261,6 +261,21 @@ always agree with one another.
   native thing — `verve-dom`'s one object per DOM node — keeps its objects this way, so a node a
   script let go of is collected and then freed.
 
+- `boa_engine`, `object/internal_methods/legacy_platform.rs`: WebIDL legacy platform objects
+  (§3.9), the objects with an indexed or named property getter. A host implements
+  `object::LegacyPlatformObject` (constants for `[LegacyOverrideBuiltIns]`,
+  `[LegacyUnenumerableNamedProperties]` and which getters, setters and deleters exist; methods
+  for the length, the indexed getter/setter and the named getter/setter/deleter and names) and
+  makes the object with `JsObject::from_proto_and_data_legacy_platform::<H, _, _>`, which gives
+  it the WebIDL `[[GetOwnProperty]]`, `[[Set]]`, `[[DefineOwnProperty]]`, `[[Delete]]`,
+  `[[PreventExtensions]]` and `[[OwnPropertyKeys]]` over its ordinary ones. A `Proxy` cannot do
+  this for `document`, a `<form>` or a `<select>`: the object must stay itself (`===`, its
+  listeners, its other worlds). Every lookup on such an object is marked not cacheable, so
+  neither the inline caches nor the JIT's sites remember a shape whose properties depend on the
+  host's tree. `ordinary_set` is split so `ordinary_set_with_own_descriptor` takes the own
+  descriptor that `[[Set]]` finds with named properties ignored. Verve's `verve-dom` uses it for
+  `document.name`, `form.name`/`form[i]` and `select[i]`.
+
 - `boa_string`, `str.rs`: `JsStr::index_of` starts at `from_index` instead of skipping that many
   windows from the front. `Windows` implements `next` only, so `skip(n)` walked n windows one at a
   time and every search from a position cost O(position) — 40k-part `split` 2,297 ms, 200k parts
@@ -858,3 +873,24 @@ Rebase onto the next release tag when Su moves to it, and drop what upstream has
   to the realm's global scope in the withdrawn state via `Scope::append_withdrawn`, so
   `Script::evaluate` instantiates globals and enforces redeclaration errors identically to a fresh
   parse. Non-strict scripts with Annex B.3.2.2 block-level function declarations remain skipped.
+- `boa_engine`, `vm/mod.rs`, `native_function/mod.rs`, `context/mod.rs` (frames):
+  `Context::caller_realm()` answers the realm of the code that called the native function now
+  running, when that function belongs to another realm (`Context::realm()` is then the
+  function's); else the running realm. A call into a function of another realm keeps the
+  caller's realm in `Vm::caller_realm` and gives the old value back after; a call within one
+  realm clears it for its time, so a native function called from a native one of its own realm
+  answers its own. One `Option` moved in and out per native call. Verve's `verve-dom` uses it for
+  the `source` and `origin` of a message one window posts to another.
+- `boa_engine`, `object/internal_methods/host_exotic.rs`, `object/mod.rs`, `realm.rs`,
+  `context/mod.rs` (frames): host exotic objects and a realm's own global `this`. A host
+  describes a kind of object with the `HostExotic` trait and makes one with
+  `JsObject::from_proto_and_data_host_exotic::<H, _, _>(prototype, data)`: a vtable per `H`, made
+  at compile time as `LegacyPlatformObject`'s is. For each property operation the host first names
+  an object to forward it to (`HostExotic::forward_to`); Boa runs that object's own internal method
+  (a getter or setter of it sees that object as `this` when the receiver was the exotic object),
+  else the host's own method answers. `[[SetPrototypeOf]]`, `[[IsExtensible]]` and
+  `[[PreventExtensions]]` are always the host's. Unlike a `Proxy`, no invariant is checked against
+  a target, and no lookup on such an object is inline cached. `Context::create_realm_with_this`
+  makes a realm whose global `this` (top-level `this`, `globalThis`, a sloppy function's `this`) is
+  an object the host made before the realm (`Realm::create` is `create_with_this(.., None)`).
+  `verve-dom` uses both for HTML's `WindowProxy` (`bind/window_proxy.rs`).

@@ -901,8 +901,10 @@ fn the_overlay_answers_for_what_it_holds() {
             "thing of pkg",
             "ENOENT|true",
             "write:ENOTSUP",
-            "promise:packed bytes",
+            // Stream events go through `process.nextTick`, which runs before promise jobs: Node
+            // ends the stream before `fs.promises.readFile` settles too.
             "stream:packed bytes",
+            "promise:packed bytes",
         ]
     );
 }

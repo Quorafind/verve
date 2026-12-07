@@ -13,7 +13,7 @@ use crate::canvas::element::{export_arguments, exported_pixmap};
 use crate::canvas::image::{decode, pixmap_of, premultiply};
 use crate::canvas::pixels::{Encoded, encode, image_data_pixels};
 use crate::canvas::source::source_pixmap;
-use crate::canvas::store::{canvas_object, read_canvas, this_handle};
+use crate::canvas::store::{ContextMode, canvas_object, this_handle};
 use crate::canvas::{Axis, finite_numbers};
 use crate::state::shared;
 
@@ -91,11 +91,15 @@ pub const OFFSCREEN_ACCESSORS: &[Accessor] = &[
 ];
 
 fn offscreen_size(this: &JsValue, context: &mut Context, axis: Axis) -> JsResult<JsValue> {
-    let class = (Kind::Offscreen, "OffscreenCanvas");
-    let size = read_canvas(this, context, class, |canvas| match axis {
-        Axis::Width => canvas.width,
-        Axis::Height => canvas.height,
-    })?;
+    let id = this_handle(this, Kind::Offscreen, "OffscreenCanvas")?;
+    let size = shared(context)
+        .borrow()
+        .canvas
+        .canvas_size(id)
+        .map(|(w, h)| match axis {
+            Axis::Width => w,
+            Axis::Height => h,
+        });
     Ok(size.unwrap_or(0).into())
 }
 
@@ -107,19 +111,49 @@ fn set_offscreen_size(
 ) -> JsResult<JsValue> {
     let id = this_handle(this, Kind::Offscreen, "OffscreenCanvas")?;
     let value = arg(args, 0).to_u32(context)?;
-    if let Some(canvas) = shared(context).borrow_mut().canvas.canvases.get_mut(&id) {
-        canvas.resize_side(axis, value);
-    }
+    shared(context)
+        .borrow_mut()
+        .canvas
+        .resize_canvas_side(id, axis, value);
     Ok(JsValue::undefined())
 }
 
-/// `getContext('2d')`; the other kinds need a GPU.
+/// `OffscreenCanvas.getContext(kind, options)`: enforces single-mode context locking.
 fn offscreen_context(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let id = this_handle(this, Kind::Offscreen, "OffscreenCanvas")?;
-    Ok(match arg_text(args, 0, context)?.as_str() {
-        "2d" => canvas_object(context, id, (Kind::Context2d, "CanvasRenderingContext2D")).into(),
-        _ => JsValue::null(),
-    })
+    let kind = arg_text(args, 0, context)?;
+    #[cfg(feature = "gpu")]
+    match kind.as_str() {
+        "webgpu" => {
+            return Ok(crate::canvas::webgpu::context_for_offscreen(id, context));
+        }
+        "webgl" | "experimental-webgl" => {
+            return crate::canvas::webgl::context_for_offscreen(id, false, &arg(args, 1), context);
+        }
+        "webgl2" => {
+            return crate::canvas::webgl::context_for_offscreen(id, true, &arg(args, 1), context);
+        }
+        _ => {}
+    }
+    let mode = match kind.as_str() {
+        "2d" => ContextMode::TwoD,
+        _ => return Ok(JsValue::null()),
+    };
+    let allowed = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        match state.canvas.modes.get(&id).copied() {
+            Some(existing) if existing != mode => false,
+            _ => {
+                state.canvas.modes.insert(id, mode);
+                true
+            }
+        }
+    };
+    if !allowed {
+        return Ok(JsValue::null());
+    }
+    Ok(canvas_object(context, id, (Kind::Context2d, "CanvasRenderingContext2D")).into())
 }
 
 /// `convertToBlob({ type, quality })`: a promise of the blob.

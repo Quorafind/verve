@@ -171,7 +171,7 @@ impl Dom {
             .into_iter()
             .any(|n| match self.get(n).map(|k| &k.kind) {
                 Some(NodeKind::Text(t)) => !t.is_empty(),
-                Some(NodeKind::Element(tag)) => matches!(tag.as_str(), "img" | "hr" | "input"),
+                Some(NodeKind::Element(tag)) => matches!(&**tag, "img" | "hr" | "input"),
                 _ => false,
             })
     }

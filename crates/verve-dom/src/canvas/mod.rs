@@ -21,7 +21,13 @@ pub use self::effects::blur_pixels;
 mod element;
 #[cfg(feature = "canvas")]
 mod fonts;
+#[cfg(feature = "gpu")]
+pub(crate) mod gpu_store;
 mod image;
+#[cfg(feature = "gpu")]
+pub(crate) mod webgl;
+#[cfg(feature = "gpu")]
+pub(crate) mod webgpu;
 pub use self::image::{premultiply, unpremultiply};
 mod img;
 pub mod sources;
@@ -64,7 +70,7 @@ pub(crate) use image::ImageStore;
 pub use image::{
     DecodeError, DecodedImage, ImageBytes, decode, image_size, is_ratio_only_svg, is_svg,
 };
-pub(crate) use img::{IMAGE_ACCESSORS, IMAGE_METHODS, IMAGE_REFLECTED, flush_events};
+pub(crate) use img::{IMAGE_ACCESSORS, IMAGE_METHODS, flush_events};
 #[cfg(feature = "canvas")]
 pub(crate) use install::install;
 #[cfg(feature = "canvas")]
@@ -121,10 +127,12 @@ impl Axis {
 
 /// The size a `<canvas>` element's attributes give.
 pub(crate) fn element_size(dom: &Dom, node: NodeId) -> (u32, u32) {
+    // HTML's rules for non-negative integers, up to 2³¹−1: `" 7px"` is 7, `"-0"` is 0.
     let side = |axis: Axis, default| {
-        let attribute = dom.get_attr(node, axis.attribute());
-        attribute
-            .and_then(|value| value.parse().ok())
+        dom.get_attr(node, axis.attribute())
+            .and_then(|value| crate::bind::element::parse_non_negative(&value))
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n <= i32::MAX as u32)
             .unwrap_or(default)
     };
     (
@@ -158,6 +166,19 @@ pub(crate) fn write_dimension(
 ) -> JsResult<(NodeId, u32)> {
     let node = node_of(this)?;
     let value = arg(args, 0).to_u32(context)?;
+    // An `unsigned long` past 2³¹−1 writes the default instead: a canvas's own size, else 0.
+    let value = if value <= i32::MAX as u32 {
+        value
+    } else if read_dom(context, |dom| {
+        dom.get(node).and_then(|n| n.tag()) == Some("canvas")
+    }) {
+        match axis {
+            Axis::Width => DEFAULT_WIDTH,
+            Axis::Height => DEFAULT_HEIGHT,
+        }
+    } else {
+        0
+    };
     with_dom(context, |dom| {
         dom.set_attr(node, axis.attribute(), &value.to_string())
     });
@@ -180,6 +201,7 @@ pub(crate) fn forget(state: &mut State, gone: &HashSet<NodeId>) {
     #[cfg(feature = "canvas")]
     state.canvas.forget_elements(gone);
     state.images.nodes.retain(|node, _| !gone.contains(node));
+    state.images.kept.retain(|node, _| !gone.contains(node));
     state.images.retain_referenced();
 }
 

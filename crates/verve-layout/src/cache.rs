@@ -6,6 +6,7 @@
 //! reparsing dozens of CSS declarations and locking the measurer on every unchanged box.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use verve_dom::css::Style;
@@ -30,7 +31,7 @@ struct TextEntry {
 #[derive(Default)]
 pub(crate) struct LayoutCache {
     env: ([u32; 2], u32, u64),
-    props: HashMap<PropsKey, (Weak<Style>, BoxProps)>,
+    props: HashMap<PropsKey, (Weak<Style>, Rc<BoxProps>)>,
     text: HashMap<TextKey, TextEntry>,
 }
 
@@ -49,20 +50,20 @@ impl LayoutCache {
         }
     }
 
-    /// Returns a cloned [`BoxProps`] if `style` was already parsed for `(initial, blockify, in_grid)`.
+    /// Returns a shared [`Rc<BoxProps>`] if `style` was already parsed for `(initial, blockify, in_grid)`.
     pub(crate) fn get_props(
         &self,
         style: &Arc<Style>,
         initial: Display,
         blockify: bool,
         in_grid: bool,
-    ) -> Option<BoxProps> {
+    ) -> Option<Rc<BoxProps>> {
         let ptr = Arc::as_ptr(style);
         let (weak, cached) = self
             .props
             .get(&(ptr as usize, initial, blockify, in_grid))?;
         if Weak::as_ptr(weak) == ptr && weak.strong_count() > 0 {
-            Some(cached.clone())
+            Some(Rc::clone(cached))
         } else {
             None
         }
@@ -74,7 +75,7 @@ impl LayoutCache {
         initial: Display,
         blockify: bool,
         in_grid: bool,
-        props: &BoxProps,
+        props: &Rc<BoxProps>,
     ) {
         if self.props.len() >= MAX_ENTRIES {
             self.props.retain(|_, (weak, _)| weak.strong_count() > 0);
@@ -84,7 +85,7 @@ impl LayoutCache {
         }
         let key = (Arc::as_ptr(style) as usize, initial, blockify, in_grid);
         self.props
-            .insert(key, (Arc::downgrade(style), props.clone()));
+            .insert(key, (Arc::downgrade(style), Rc::clone(props)));
     }
 
     /// Returns a shared [`Arc<TextStyle>`] if `style` was already resolved for `(rtl, lang)`.
@@ -145,6 +146,7 @@ pub(crate) fn is_cacheable_box(
         Some(
             "img"
                 | "video"
+                | "audio"
                 | "canvas"
                 | "iframe"
                 | "embed"

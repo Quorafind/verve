@@ -371,9 +371,7 @@ fn parse(url: &Url, line: &str, source: Source, cross_site: bool, now: f64) -> O
     // Max-Age wins over Expires.
     let expires = match parsed.max_age() {
         Some(age) => Some(now + age.whole_seconds() as f64),
-        None => parsed
-            .expires_datetime()
-            .map(|at| at.unix_timestamp() as f64),
+        None => verve_dom::cookie_expires(line).map(|at| at as f64),
     };
     Some(Cookie {
         name: name.to_owned(),

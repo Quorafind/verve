@@ -3,21 +3,8 @@
 use boa_engine::{JsValue, js_string};
 use verve::native::{arg, arg_text, get, hidden, js_text};
 
-use super::Reflect;
 use crate::bind::node::{read_dom, with_dom};
 use crate::bind::{Accessor, Method, call_method, node_of, opt_string};
-
-pub(super) const MEDIA_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("src", "src", Reflect::Url),
-    ("autoplay", "autoplay", Reflect::Flag),
-    ("loop", "loop", Reflect::Flag),
-    ("controls", "controls", Reflect::Flag),
-    ("defaultMuted", "muted", Reflect::Flag),
-    ("preload", "preload", Reflect::Keyword("auto")),
-    ("poster", "poster", Reflect::Url),
-    ("crossOrigin", "crossorigin", Reflect::Text),
-    ("playsInline", "playsinline", Reflect::Flag),
-];
 
 pub(super) const DIALOG_METHODS: &[Method] = &[
     ("show", 0, |this, _, cx| {
@@ -27,7 +14,10 @@ pub(super) const DIALOG_METHODS: &[Method] = &[
     }),
     ("showModal", 0, |this, _, cx| {
         let id = node_of(this)?;
-        with_dom(cx, |dom| dom.set_attr(id, "open", ""));
+        with_dom(cx, |dom| {
+            dom.set_attr(id, "open", "");
+            dom.push_top_layer(id);
+        });
         Ok(JsValue::undefined())
     }),
     ("close", 1, |this, args, cx| {
@@ -38,7 +28,10 @@ pub(super) const DIALOG_METHODS: &[Method] = &[
         {
             hidden(&object, js_string!("__returnValue"), js_text(&value), cx)?;
         }
-        with_dom(cx, |dom| dom.remove_attr(id, "open"));
+        with_dom(cx, |dom| {
+            dom.remove_attr(id, "open");
+            dom.remove_top_layer(id);
+        });
         if was_open {
             crate::bind::events::fire(cx, this, "Event", "close", &[])?;
         }
@@ -68,42 +61,36 @@ pub(super) const DIALOG_ACCESSORS: &[Accessor] = &[(
     }),
 )];
 
-pub(super) const OPEN_REFLECTED: &[(&str, &str, Reflect)] = &[("open", "open", Reflect::Flag)];
+/// A progress bar's maximum and current value, by HTML's rules: the maximum is its `max` when
+/// that is a positive number, else 1; the value its `value` when that is a number, kept between
+/// 0 and the maximum; `None` for an indeterminate bar, one with no `value` attribute.
+fn progress_numbers(dom: &crate::dom::Dom, id: crate::dom::NodeId) -> (f64, Option<f64>) {
+    let parsed = |name: &str| {
+        dom.get_attr(id, name)
+            .map(|text| crate::bind::element::parse_float(&text))
+    };
+    let max = parsed("max").flatten().filter(|n| *n > 0.).unwrap_or(1.);
+    let value = parsed("value").map(|n| n.unwrap_or(0.).max(0.).min(max));
+    (max, value)
+}
 
 pub(super) const PROGRESS_ACCESSORS: &[Accessor] = &[
     (
         "value",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| {
-                dom.get_attr(id, "value")
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(0.)
-            })
-            .into())
+            Ok(read_dom(cx, |dom| progress_numbers(dom, id).1.unwrap_or(0.)).into())
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
             let value = arg(args, 0).to_number(cx)?;
-            with_dom(cx, |dom| dom.set_attr(id, "value", &value.to_string()));
-            Ok(JsValue::undefined())
-        }),
-    ),
-    (
-        "max",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| {
-                dom.get_attr(id, "max")
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(1.)
-            })
-            .into())
-        }),
-        Some(|this, args, cx| {
-            let id = node_of(this)?;
-            let value = arg(args, 0).to_number(cx)?;
-            with_dom(cx, |dom| dom.set_attr(id, "max", &value.to_string()));
+            if !value.is_finite() {
+                return Err(verve::native::type_error(
+                    "The provided double value is non-finite.",
+                ));
+            }
+            let text = crate::controls::range_drag::js_number(value);
+            with_dom(cx, |dom| dom.set_attr(id, "value", &text));
             Ok(JsValue::undefined())
         }),
     ),
@@ -111,17 +98,8 @@ pub(super) const PROGRESS_ACCESSORS: &[Accessor] = &[
         "position",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| {
-                let value = dom
-                    .get_attr(id, "value")
-                    .and_then(|v| v.parse::<f64>().ok());
-                let max = dom
-                    .get_attr(id, "max")
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(1.);
-                value.map_or(-1., |v| v / max)
-            })
-            .into())
+            let (max, value) = read_dom(cx, |dom| progress_numbers(dom, id));
+            Ok(value.map_or(-1., |value| value / max).into())
         }),
         None,
     ),

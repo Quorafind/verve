@@ -26,6 +26,30 @@ pub(crate) fn new_signal(context: &mut Context) -> JsResult<JsObject> {
     ))
 }
 
+/// A fresh `AbortSignal` that follows `parent` (if given), mirroring Fetch's "create a dependent
+/// abort signal" for `Request` construction and cloning. Throws `TypeError` if `parent` is not an
+/// `AbortSignal`.
+pub(crate) fn dependent_signal(
+    parent: Option<&JsValue>,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    let Some(source) = parent else {
+        return new_signal(context);
+    };
+    let (aborted, reason) = signal_state(source)?;
+    let result = new_signal(context)?;
+    if aborted {
+        abort(&result, reason, context)?;
+    } else {
+        with_target(source, |data| {
+            if let Kind::Signal { dependents, .. } = &mut *data.kind.borrow_mut() {
+                dependents.push(HeapObj::from_js_object(result.clone()));
+            }
+        })?;
+    }
+    Ok(result)
+}
+
 fn signal_state(this: &JsValue) -> JsResult<(bool, JsValue)> {
     with_target(this, |data| match &*data.kind.borrow() {
         Kind::Signal {

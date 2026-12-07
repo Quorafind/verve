@@ -44,7 +44,7 @@ impl Document {
     ) {
         let changed = bind::node::with_dom(runtime.context(), |dom| {
             bind::element::ensure_draft(dom, node);
-            let Some(draft) = dom.get_mut(node).and_then(|n| n.draft.as_mut()) else {
+            let Some(draft) = dom.get_mut(node).and_then(|n| n.draft_mut()) else {
                 return false;
             };
             let before = draft.text().to_owned();
@@ -68,8 +68,8 @@ impl Document {
         let node_id = node;
         let state = self.state.borrow();
         let node = state.dom.get(node)?;
-        let draft = node.draft.clone()?;
-        if !node.dirty_value {
+        let draft = node.draft()?.clone();
+        if !node.dirty_value() {
             return Some(Draft::new(state.dom.value(node_id)));
         }
         Some(draft)

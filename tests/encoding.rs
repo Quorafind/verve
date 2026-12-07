@@ -61,6 +61,24 @@ fn bytes_and_text_answer_as_a_browser_and_node_do() {
             "threw",
         ),
         ("new TextDecoder().encoding", "utf-8"),
+        // Every encoding of the Encoding Standard, streaming included.
+        (
+            "new TextDecoder('sjis').decode(new Uint8Array([0x82, 0xa0, 0x41]))",
+            "あA",
+        ),
+        ("new TextDecoder('ms932').encoding", "shift_jis"),
+        (
+            "(() => { const d = new TextDecoder('euc-kr'); return d.decode(new Uint8Array([0xb0]), { stream: true }) + d.decode(new Uint8Array([0xa1])) })()",
+            "가",
+        ),
+        (
+            "(() => { try { new TextDecoder('iso-2022-kr') } catch (e) { return e.name } })()",
+            "RangeError",
+        ),
+        (
+            "Object.getOwnPropertyNames(new TextDecoder()).length + ',' + typeof Object.getOwnPropertyDescriptor(TextDecoder.prototype, 'fatal').get",
+            "0,function",
+        ),
         // Buffer: a Uint8Array, with Node's encodings.
         ("Buffer.from('hello').toString('base64')", "aGVsbG8="),
         ("Buffer.from('aGVsbG8=', 'base64').toString()", "hello"),

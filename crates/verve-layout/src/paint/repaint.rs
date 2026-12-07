@@ -22,7 +22,7 @@ impl Painter<'_> {
             if self.kind(at) != Kind::Flow || node.props.float {
                 return None;
             }
-            let parent = node.flat_parent?;
+            let parent = node.flat_parent()?;
             if self.is_chunk_parent(parent) {
                 return Some(at);
             }
@@ -39,17 +39,26 @@ impl Painter<'_> {
         }
         let mut up = Some(top);
         while let Some(at) = up {
-            if tree.boxes[at].props.opacity < 1. {
+            let props = &tree.boxes[at].props;
+            if props.opacity < 1.
+                || props.transform().is_some()
+                || !props.paint.filters().is_empty()
+                || !props.paint.backdrop_filters().is_empty()
+                || props.paint.blend_mode != crate::effects::BlendMode::Normal
+                || props.paint.clip_shape().is_some()
+                || props.paint.clip_text
+                || props.paint.border_image().is_some()
+            {
                 return false;
             }
-            up = tree.boxes[at].flat_parent;
+            up = tree.boxes[at].flat_parent();
         }
         let mut stack = vec![top];
         while let Some(at) = stack.pop() {
             if self.is_chunk_parent(at) || tree.boxes[at].props.draws_itself {
                 return false;
             }
-            stack.extend(tree.boxes[at].children.iter().copied());
+            stack.extend(tree.children(at).iter().map(|&c| c as usize));
         }
         true
     }
@@ -61,7 +70,8 @@ impl Painter<'_> {
     fn is_flow_only(&self, top: usize) -> bool {
         let mut stack = vec![top];
         while let Some(at) = stack.pop() {
-            for &child in &self.tree.boxes[at].children {
+            for &child in self.tree.children(at) {
+                let child = child as usize;
                 if self.kind(child) != Kind::Flow || self.tree.boxes[child].props.float {
                     return false;
                 }
@@ -75,8 +85,12 @@ impl Painter<'_> {
 /// Whether items hold a picture or a rasterised gradient, which the list's tables are keyed to.
 fn pictured(items: &[PaintItem]) -> bool {
     items.iter().any(|item| match item {
-        PaintItem::Image { .. } => true,
-        PaintItem::Box { background, .. } => background
+        PaintItem::Image { .. }
+        | PaintItem::Video { .. }
+        | PaintItem::BorderImage(_)
+        | PaintItem::PushTextClip { .. } => true,
+        PaintItem::Box(item) => item
+            .background
             .iter()
             .any(|fill| matches!(fill, Fill::Raster(_) | Fill::Picture { .. })),
         PaintItem::PushMask(mask) => mask.layers.iter().any(|layer| {

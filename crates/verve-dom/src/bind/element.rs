@@ -7,44 +7,48 @@
 //! `offset*` are `geometry`'s.
 
 use boa_engine::heap::HeapVal;
-use boa_engine::{
-    Context, JsObject, JsResult, JsString, JsValue, js_string, property::PropertyDescriptor,
-};
-use verve::native::{self, arg, arg_text, closure, get, js_text, text_of};
+use boa_engine::{Context, JsResult, JsValue, js_string};
+use verve::native::{self, arg, arg_text, closure, get, js_text};
 
 use super::geometry::{self, Part};
 use super::node::{read_dom, with_dom, wrap, wrap_opt};
 use super::{Accessor, Method, dom_error, node_id, node_of, opt_string};
-use crate::dom::{NodeId, ShadowMode};
+use crate::dom::{Dom, NodeId, NodeKind, ShadowMode};
 use crate::state::shared;
 use crate::{Align, Rect};
 
 mod install;
 pub use install::install;
 
+mod reflect;
+pub(crate) use form::form_of;
+use reflect::parse_integer;
+pub(crate) use reflect::{parse_float, parse_non_negative};
+
+mod reflected;
+
 mod class_list;
 use class_list::*;
 
 mod style;
-pub use style::style_proxy;
 use style::{STYLE_METHODS, dataset_proxy};
+pub use style::{declaration_proxy, style_proxy};
 
 mod form;
-pub(crate) use form::form_controls;
 use form::{
-    BUTTON_ACCESSORS, BUTTON_REFLECTED, FIELD_ACCESSORS, FIELD_METHODS, FORM_ACCESSORS,
-    FORM_METHODS, FORM_REFLECTED, INPUT_ACCESSORS, INPUT_REFLECTED, LABEL_ACCESSORS,
-    OPTION_ACCESSORS, OPTION_REFLECTED, SELECT_ACCESSORS, SELECT_METHODS, SELECT_REFLECTED,
-    TEXTAREA_ACCESSORS, TEXTAREA_REFLECTED,
+    BUTTON_ACCESSORS, FIELD_ACCESSORS, FIELD_METHODS, FORM_ACCESSORS, FORM_METHODS,
+    INPUT_ACCESSORS, LABEL_ACCESSORS, OPTION_ACCESSORS, SELECT_ACCESSORS, SELECT_METHODS,
+    TEXTAREA_ACCESSORS,
 };
 pub use form::{ensure_draft, input_type, label_control, option_selected, set_option_selected};
+pub(crate) use form::{form_controls, form_elements};
 
 mod widgets;
 use widgets::*;
 
 mod anchor;
 pub use anchor::url_parts;
-use anchor::{ANCHOR_ACCESSORS, ANCHOR_METHODS, ANCHOR_REFLECTED};
+use anchor::{ANCHOR_ACCESSORS, ANCHOR_METHODS};
 
 mod table;
 use table::*;
@@ -114,6 +118,12 @@ pub fn html_class(tag: &str) -> &'static str {
         "track" => "HTMLTrackElement",
         "menu" => "HTMLMenuElement",
         "datalist" => "HTMLDataListElement",
+        "param" => "HTMLParamElement",
+        "marquee" => "HTMLMarqueeElement",
+        "frameset" => "HTMLFrameSetElement",
+        "frame" => "HTMLFrameElement",
+        "dir" => "HTMLDirectoryElement",
+        "font" => "HTMLFontElement",
         "applet" | "bgsound" | "blink" | "isindex" | "keygen" | "multicol" | "nextid"
         | "spacer" => "HTMLUnknownElement",
         _ => "HTMLElement",
@@ -153,6 +163,12 @@ const PLAIN_HTML_CLASSES: &[&str] = &[
     "HTMLTrackElement",
     "HTMLMenuElement",
     "HTMLDataListElement",
+    "HTMLParamElement",
+    "HTMLMarqueeElement",
+    "HTMLFrameSetElement",
+    "HTMLFrameElement",
+    "HTMLDirectoryElement",
+    "HTMLFontElement",
     "HTMLUnknownElement",
     "HTMLSourceElement",
     "HTMLOptGroupElement",
@@ -421,125 +437,11 @@ pub fn scroll_to(
 
 // ─── Reflected attributes ───────────────────────────────────────────────────────────────────
 
-/// `value` resolved against the document's address; as written when it cannot be.
-pub(crate) fn absolute_url(context: &Context, value: String) -> String {
-    let base = shared(context).borrow().base_url();
-    base.join(&value).map_or(value, |url| url.to_string())
-}
-
-/// How a property reflects its attribute.
-#[derive(Clone, Copy)]
-pub enum Reflect {
-    /// The attribute's text, `""` when absent.
-    Text,
-    /// Whether the attribute is there.
-    Flag,
-    /// A whole number, with a default when absent or not a number.
-    Number(i32),
-    /// An address, resolved against the document's.
-    Url,
-    /// One of a set of keywords, lower-cased, with a default.
-    Keyword(&'static str),
-}
-
-/// What a reflected property captures: its attribute's name, and how it reflects it.
-#[derive(Clone)]
-struct Reflected(JsString, Reflect);
-
-// SAFETY: a string and a plain enum hold no garbage-collected value that needs tracing.
-impl boa_heap::Trace for Reflected {
-    #[inline]
-    fn trace(&self, _visitor: &mut boa_heap::Visitor) {}
-}
-
-/// Puts a property on `prototype` for each `(property, attribute, how)`.
-pub fn reflect(
-    context: &mut Context,
-    prototype: &JsObject,
-    list: &[(&str, &str, Reflect)],
-) -> JsResult<()> {
-    for (property, attribute, how) in list {
-        let captures = Reflected(JsString::from(*attribute), *how);
-        let getter = closure(
-            context,
-            &format!("get {property}"),
-            0,
-            reflected_get,
-            captures.clone(),
-        );
-        let setter = closure(
-            context,
-            &format!("set {property}"),
-            0,
-            reflected_set,
-            captures,
-        );
-        prototype.define_property_or_throw(
-            JsString::from(*property),
-            PropertyDescriptor::builder()
-                .get(getter)
-                .set(setter)
-                .enumerable(true)
-                .configurable(true),
-            context,
-        )?;
-    }
-    Ok(())
-}
-
-fn reflected_get(
-    this: &JsValue,
-    _: &[JsValue],
-    r: &Reflected,
-    cx: &mut Context,
-) -> JsResult<JsValue> {
-    let id = node_of(this)?;
-    let name = r.0.to_std_string_escaped();
-    let value = read_dom(cx, |dom| dom.get_attr(id, &name));
-    Ok(match r.1 {
-        Reflect::Text => js_text(&value.unwrap_or_default()),
-        Reflect::Flag => value.is_some().into(),
-        Reflect::Number(default) => value
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .unwrap_or(default)
-            .into(),
-        Reflect::Url => js_text(&value.map_or(String::new(), |v| absolute_url(cx, v))),
-        Reflect::Keyword(default) => js_text(
-            &value
-                .map(|v| v.to_ascii_lowercase())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| default.to_owned()),
-        ),
-    })
-}
-
-fn reflected_set(
-    this: &JsValue,
-    args: &[JsValue],
-    r: &Reflected,
-    cx: &mut Context,
-) -> JsResult<JsValue> {
-    let id = node_of(this)?;
-    let name = r.0.to_std_string_escaped();
-    let value = arg(args, 0);
-    if let Reflect::Flag = r.1 {
-        let on = value.to_boolean();
-        with_dom(cx, |dom| {
-            if on {
-                dom.set_attr(id, &name, "")
-            } else {
-                dom.remove_attr(id, &name)
-            }
-        });
-    } else {
-        let value = if let Reflect::Number(_) = r.1 {
-            (value.to_number(cx)? as i64).to_string()
-        } else {
-            text_of(&value, cx)?
-        };
-        with_dom(cx, |dom| dom.set_attr(id, &name, &value));
-    }
-    Ok(JsValue::undefined())
+/// `value` resolved against the document's address, its query in the document's encoding; as
+/// written when it cannot be.
+pub(crate) fn absolute_url(context: &Context, node: NodeId, value: String) -> String {
+    let parsed = shared(context).borrow().parse_url_for(node, &value);
+    parsed.map_or(value, |url| url.to_string())
 }
 
 // ─── Element ────────────────────────────────────────────────────────────────────────────────
@@ -566,7 +468,7 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| {
             let id = node_of(this)?;
             Ok(js_text(&read_dom(cx, |dom| {
-                crate::html::qualified_name(dom, id, false)
+                crate::html::local_name(dom, id)
             })))
         }),
         None,
@@ -575,14 +477,20 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         "namespaceURI",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(
-                read_dom(cx, |dom| dom.get(id).and_then(|n| n.namespace.uri()))
-                    .map_or(JsValue::null(), js_text),
-            )
+            Ok(read_dom(cx, |dom| dom.namespace_uri(id).map(str::to_owned))
+                .map_or(JsValue::null(), |uri| js_text(&uri)))
         }),
         None,
     ),
-    ("prefix", Some(|_, _, _| Ok(JsValue::null())), None),
+    (
+        "prefix",
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            Ok(read_dom(cx, |dom| dom.prefix(id).map(str::to_owned))
+                .map_or(JsValue::null(), |prefix| js_text(&prefix)))
+        }),
+        None,
+    ),
     (
         "id",
         Some(|this, _, cx| {
@@ -778,7 +686,8 @@ pub fn set_inner_html(context: &mut Context, id: NodeId, markup: &str) {
     with_dom(context, |dom| {
         dom.empty(target);
         let fragment = dom.create_fragment();
-        crate::html::parse_fragment(dom, fragment, target, markup);
+        // A template's markup is read as the inside of the template, into its content.
+        crate::html::parse_fragment(dom, fragment, id, markup);
         dom.append(target, fragment);
     });
 }
@@ -950,12 +859,42 @@ const ELEMENT_METHODS: &[Method] = &[
             place.to_ascii_lowercase().as_str(),
             "beforebegin" | "afterend"
         );
+        let ctx = if outer {
+            // Beside the element is its parent's: no parent, or the document, takes nothing.
+            let parent = read_dom(cx, |dom| {
+                dom.parent(id).filter(|parent| {
+                    !matches!(
+                        dom.get(*parent).map(|n| &n.kind),
+                        Some(crate::dom::NodeKind::Document)
+                    )
+                })
+            });
+            match parent {
+                Some(parent) => parent,
+                _ => {
+                    return Err(dom_error(
+                        cx,
+                        "Failed to execute 'insertAdjacentHTML' on 'Element': The element has no parent.",
+                        "NoModificationAllowedError",
+                    ));
+                }
+            }
+        } else {
+            id
+        };
         let fragment = with_dom(cx, |dom| {
             let fragment = dom.create_fragment();
-            let ctx = if outer {
-                dom.parent(id).unwrap_or(id)
-            } else {
-                id
+            // Markup put beside `<body>` or `<head>`, or in a fragment, reads as in a `<body>`,
+            // not as the start of a page.
+            let ctx = match dom.get(ctx) {
+                Some(node)
+                    if !node.is_element()
+                        || (node.tag() == Some("html")
+                            && node.namespace == crate::dom::Namespace::Html) =>
+                {
+                    dom.create_element("body")
+                }
+                _ => ctx,
             };
             crate::html::parse_fragment(dom, fragment, ctx, &markup);
             fragment
@@ -1114,7 +1053,7 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
-            let value = opt_string(args, 0, cx)?.unwrap_or_default();
+            let value = null_to_empty(args, cx)?;
             set_inner_text(cx, id, &value);
             Ok(JsValue::undefined())
         }),
@@ -1125,7 +1064,18 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
             let id = node_of(this)?;
             Ok(js_text(&super::computed::rendered_text(cx, id)))
         }),
-        None,
+        Some(|this, args, cx| {
+            let id = node_of(this)?;
+            let value = null_to_empty(args, cx)?;
+            if !with_dom(cx, |dom| set_outer_text(dom, id, &value)) {
+                return Err(dom_error(
+                    cx,
+                    "Failed to set the 'outerText' property on 'HTMLElement': The element has no parent.",
+                    "NoModificationAllowedError",
+                ));
+            }
+            Ok(JsValue::undefined())
+        }),
     ),
     (
         "tabIndex",
@@ -1134,7 +1084,8 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
             Ok(read_dom(cx, |dom| {
                 let node = dom.get(id);
                 node.and_then(|n| n.attr("tabindex"))
-                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .and_then(parse_integer)
+                    .and_then(|n| i32::try_from(n).ok())
                     .unwrap_or_else(|| {
                         let natural = node.and_then(|n| n.tag()).is_some_and(|t| {
                             matches!(
@@ -1149,7 +1100,7 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
-            let value = arg(args, 0).to_number(cx)? as i64;
+            let value = arg(args, 0).to_i32(cx)?;
             with_dom(cx, |dom| dom.set_attr(id, "tabindex", &value.to_string()));
             Ok(JsValue::undefined())
         }),
@@ -1214,29 +1165,6 @@ const HTML_ELEMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| geometry::offset_parent(this, cx)),
         None,
     ),
-    (
-        "inert",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| dom.get_attr(id, "inert").is_some()).into())
-        }),
-        None,
-    ),
-];
-
-const HTML_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("title", "title", Reflect::Text),
-    ("lang", "lang", Reflect::Text),
-    ("dir", "dir", Reflect::Keyword("")),
-    ("hidden", "hidden", Reflect::Flag),
-    ("accessKey", "accesskey", Reflect::Text),
-    ("autofocus", "autofocus", Reflect::Flag),
-    ("nonce", "nonce", Reflect::Text),
-    ("inputMode", "inputmode", Reflect::Text),
-    ("enterKeyHint", "enterkeyhint", Reflect::Text),
-    ("autocapitalize", "autocapitalize", Reflect::Text),
-    ("translate", "translate", Reflect::Flag),
-    ("popover", "popover", Reflect::Text),
 ];
 
 const HTML_ELEMENT_METHODS: &[Method] = &[
@@ -1253,18 +1181,84 @@ const HTML_ELEMENT_METHODS: &[Method] = &[
     ("togglePopover", 0, |_, _, _| Ok(false.into())),
 ];
 
+/// A `[LegacyNullToEmptyString] DOMString` argument: null is the empty string, anything else
+/// (`undefined` too) its string.
+fn null_to_empty(args: &[JsValue], context: &mut Context) -> JsResult<String> {
+    let value = arg(args, 0);
+    if value.is_null() {
+        return Ok(String::new());
+    }
+    Ok(value.to_string(context)?.to_std_string_escaped())
+}
+
+/// HTML's "rendered text fragment": the lines of `text` as text nodes, with a `<br>` for each
+/// line break in it (a CR LF pair, a CR, or a LF).
+fn rendered_text_fragment(dom: &mut Dom, text: &str) -> NodeId {
+    let fragment = dom.create_fragment();
+    let mut rest = text;
+    loop {
+        let end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+        if end > 0 {
+            let run = dom.create_text(&rest[..end]);
+            dom.append(fragment, run);
+        }
+        rest = &rest[end..];
+        if rest.is_empty() {
+            return fragment;
+        }
+        rest = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
+        let br = dom.create_element("br");
+        dom.append(fragment, br);
+    }
+}
+
 fn set_inner_text(context: &mut Context, id: NodeId, value: &str) {
     with_dom(context, |dom| {
         dom.empty(id);
-        for (i, line) in value.split('\n').enumerate() {
-            if i > 0 {
-                let br = dom.create_element("br");
-                dom.append(id, br);
-            }
-            if !line.is_empty() {
-                let run = dom.create_text(line);
-                dom.append(id, run);
-            }
+        if !value.is_empty() {
+            let fragment = rendered_text_fragment(dom, value);
+            dom.insert_before(id, fragment, None);
         }
     });
+}
+
+/// The `outerText` setter: `id` is replaced by the rendered text fragment of `value` (an empty
+/// text when that has nothing), which joins the text nodes on either side. Answers whether
+/// `id` had a parent to be replaced in.
+fn set_outer_text(dom: &mut Dom, id: NodeId, value: &str) -> bool {
+    let Some(parent) = dom.parent(id) else {
+        return false;
+    };
+    let next = dom.sibling(id, 1, false);
+    let previous = dom.sibling(id, -1, false);
+    let fragment = rendered_text_fragment(dom, value);
+    if dom.children(fragment).is_empty() {
+        let empty = dom.create_text("");
+        dom.append(fragment, empty);
+    }
+    dom.detach(id);
+    dom.insert_before(parent, fragment, next);
+    if let Some(before) = next.and_then(|next| dom.sibling(next, -1, false)) {
+        merge_with_next_text(dom, before);
+    }
+    if let Some(previous) = previous {
+        merge_with_next_text(dom, previous);
+    }
+    true
+}
+
+/// HTML's "merge with the next text node": when `node` and the node after it are both text,
+/// the second's data joins the first's and the second goes.
+fn merge_with_next_text(dom: &mut Dom, node: NodeId) {
+    let is_text =
+        |dom: &Dom, id: NodeId| matches!(dom.get(id).map(|n| &n.kind), Some(NodeKind::Text(_)));
+    if !is_text(dom, node) {
+        return;
+    }
+    let Some(next) = dom.sibling(node, 1, false).filter(|n| is_text(dom, *n)) else {
+        return;
+    };
+    let data = dom.text_content(next);
+    dom.replace_data(node, usize::MAX, 0, &data);
+    dom.detach(next);
 }

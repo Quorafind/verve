@@ -14,8 +14,7 @@ use boa_engine::{
     property::{Attribute, PropertyDescriptor},
 };
 use verve::native::{
-    self, arg, arg_text, closure, function, get, illegal_constructor, js_text, list_of, text_of,
-    type_error,
+    self, arg, arg_text, closure, function, get, illegal_constructor, js_text, text_of, type_error,
 };
 
 use super::node::read_dom;
@@ -31,7 +30,7 @@ use crate::state::{FrameClock, shared};
 /// Goes to `href`: within the page (only the fragment differs) the address changes and
 /// `hashchange` is heard; anywhere else, the embedder is asked.
 pub(crate) fn http_url(context: &mut Context, href: &str) -> JsResult<url::Url> {
-    let resolved = shared(context).borrow().base_url().join(href).ok();
+    let resolved = shared(context).borrow().parse_url(href).ok();
     match resolved {
         Some(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
         _ => Err(dom_error(
@@ -83,10 +82,24 @@ fn refuse(context: &mut Context, url: &url::Url) -> bool {
 }
 
 pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()> {
-    let resolved = shared(context).borrow().base_url().join(href).ok();
+    let doc = super::frames::window_document(context);
+    let resolved = shared(context).borrow().parse_url_for(doc, href).ok();
     let Some(new) = resolved else {
         return Err(dom_error(context, "目标地址无效", "SyntaxError"));
     };
+    // A frame's window goes elsewhere in its frame; a fragment of its own address only moves it.
+    if let Some(iframe) = read_dom(context, |dom| dom.iframe_host(doc)) {
+        let old = window_url(context);
+        let (mut a, mut b) = (old.clone(), new.clone());
+        a.set_fragment(None);
+        b.set_fragment(None);
+        if a == b && new.fragment().is_some() {
+            shared(context).borrow_mut().load.frames.move_to(doc, new);
+        } else {
+            crate::load::frame_go(context, iframe, new);
+        }
+        return Ok(());
+    }
     let old = shared(context).borrow().url.clone();
     let same_page = {
         let mut a = old.clone();
@@ -152,8 +165,14 @@ pub fn navigate(context: &mut Context, href: &str, replace: bool) -> JsResult<()
     Ok(())
 }
 
+/// The address of the document of the running world's window: a frame's own in a frame's realm.
+fn window_url(context: &Context) -> url::Url {
+    let doc = super::frames::window_document(context);
+    shared(context).borrow().document_url(doc)
+}
+
 fn location_part(part: &str, context: &Context) -> String {
-    let url = shared(context).borrow().url.clone();
+    let url = window_url(context);
     if part == "origin" {
         return shared(context).borrow().schemes.origin_of(&url);
     }
@@ -171,7 +190,7 @@ macro_rules! location_accessor {
             Some(|_, _, cx| Ok(js_text(&location_part($name, cx)))),
             Some(|_, args, cx| {
                 let value = arg_text(args, 0, cx)?;
-                let mut url = shared(cx).borrow().url.clone();
+                let mut url = window_url(cx);
                 let change: fn(&mut url::Url, &str) = $set;
                 change(&mut url, &value);
                 navigate(cx, url.as_str(), false)?;
@@ -184,7 +203,7 @@ macro_rules! location_accessor {
 const LOCATION_ACCESSORS: &[Accessor] = &[
     (
         "href",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.as_str()))),
+        Some(|_, _, cx| Ok(js_text(window_url(cx).as_str()))),
         Some(|_, args, cx| {
             let href = arg_text(args, 0, cx)?;
             navigate(cx, &href, false)?;
@@ -236,6 +255,13 @@ const LOCATION_METHODS: &[Method] = &[
         Ok(JsValue::undefined())
     }),
     ("reload", 0, |_, _, cx| {
+        let doc = super::frames::window_document(cx);
+        let frame = read_dom(cx, |dom| dom.iframe_host(doc));
+        if let Some(iframe) = frame {
+            let url = window_url(cx);
+            crate::load::frame_go(cx, iframe, url);
+            return Ok(JsValue::undefined());
+        }
         shared(cx)
             .borrow_mut()
             .requests
@@ -243,7 +269,7 @@ const LOCATION_METHODS: &[Method] = &[
         Ok(JsValue::undefined())
     }),
     ("toString", 0, |_, _, cx| {
-        Ok(js_text(shared(cx).borrow().url.as_str()))
+        Ok(js_text(window_url(cx).as_str()))
     }),
 ];
 
@@ -263,10 +289,13 @@ fn same_but_query_and_fragment(a: &url::Url, b: &url::Url) -> bool {
 fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsResult<JsValue> {
     let state_value = arg(args, 0);
     let url = opt_string(args, 2, context)?;
+    if super::frames::in_frame(context) {
+        return change_frame_address(context, url.as_deref());
+    }
     let state = shared(context);
     let mut state = state.borrow_mut();
     let new = match url {
-        Some(url) => match state.base_url().join(&url) {
+        Some(url) => match state.parse_url(&url) {
             Ok(new)
                 if state.schemes.same_origin(&new, &state.url)
                     || same_but_query_and_fragment(&new, &state.url) =>
@@ -298,6 +327,34 @@ fn change_history(context: &mut Context, args: &[JsValue], replace: bool) -> JsR
     Ok(JsValue::undefined())
 }
 
+/// `pushState` and `replaceState` in a frame's window: its document's address changes, within its
+/// origin. A frame keeps no history of its own yet.
+fn change_frame_address(context: &mut Context, url: Option<&str>) -> JsResult<JsValue> {
+    let Some(url) = url else {
+        return Ok(JsValue::undefined());
+    };
+    let doc = super::frames::window_document(context);
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    let old = state.document_url(doc);
+    match state.parse_url_for(doc, url) {
+        Ok(new)
+            if state.schemes.same_origin(&new, &old) || same_but_query_and_fragment(&new, &old) =>
+        {
+            state.load.frames.move_to(doc, new);
+            Ok(JsValue::undefined())
+        }
+        _ => {
+            drop(state);
+            Err(dom_error(
+                context,
+                "Failed to execute 'pushState' on 'History': A history state object with URL cannot be created in a document with a different origin.",
+                "SecurityError",
+            ))
+        }
+    }
+}
+
 /// Moves `delta` through the history, as `history.go` does: the address and state of the entry
 /// gone to, and `popstate`, a task later.
 pub(crate) fn traverse(context: &mut Context, delta: i64) -> JsResult<JsValue> {
@@ -311,7 +368,7 @@ pub(crate) fn traverse(context: &mut Context, delta: i64) -> JsResult<JsValue> {
             state.history_at = to as usize;
             let (value, url) = state.history[to as usize].clone();
             if let Ok(url) = url::Url::parse(&url) {
-                state.url = url;
+                state.set_url(url);
             }
             state.touch();
             Some(value)
@@ -764,42 +821,6 @@ pub fn media_changed(context: &mut Context) -> JsResult<()> {
 
 // ─── The window's functions ─────────────────────────────────────────────────────────────────
 
-fn post_message(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let clone = context
-        .global_object()
-        .get(js_string!("structuredClone"), context)?;
-    let data = verve::call(context, &clone, &JsValue::undefined(), &[arg(args, 0)])?;
-    let origin = location_part("origin", context);
-    let deliver = closure(
-        context,
-        "message",
-        0,
-        |_, _, (data, origin): &(HeapVal, JsString), cx| {
-            let global: JsValue = cx.global_object().into();
-            let event = verve::dom_events::classes(cx)?;
-            let _ = event;
-            let class = cx.global_object().get(js_string!("MessageEvent"), cx)?;
-            let Some(class) = class.as_object() else {
-                return Ok(JsValue::undefined());
-            };
-            let init = super::dictionary(
-                cx,
-                &[
-                    ("data", data.to_js_value()),
-                    ("origin", origin.clone().into()),
-                    ("source", global.clone()),
-                ],
-            )?;
-            let message = class.construct(&[js_text("message"), init.into()], None, cx)?;
-            verve::dom_events::dispatch_value(&global, &message, cx)?;
-            Ok(JsValue::undefined())
-        },
-        (HeapVal::from_js_value(data), JsString::from(origin)),
-    );
-    verve::set_timeout(context, deliver.into(), 0., false, Vec::new());
-    Ok(JsValue::undefined())
-}
-
 const WINDOW_FUNCTIONS: &[Method] = &[
     ("matchMedia", 1, match_media),
     ("getComputedStyle", 2, |_, args, cx| {
@@ -820,7 +841,7 @@ const WINDOW_FUNCTIONS: &[Method] = &[
         super::element::scroll_to(root, args, cx, true)
     }),
     ("getSelection", 0, |_, _, cx| super::range::selection(cx)),
-    ("postMessage", 2, post_message),
+    ("postMessage", 2, super::messages::post_message),
     ("alert", 1, |_, args, cx| {
         let message = opt_string(args, 0, cx)?.unwrap_or_default();
         shared(cx)
@@ -850,8 +871,8 @@ const WINDOW_FUNCTIONS: &[Method] = &[
         let url = opt_string(args, 0, cx)?.unwrap_or_default();
         let name = opt_string(args, 1, cx)?.unwrap_or_default();
         let features = opt_string(args, 2, cx)?.unwrap_or_default();
-        let base = shared(cx).borrow().base_url();
-        let Ok(resolved) = base.join(&url) else {
+        let parsed = shared(cx).borrow().parse_url(&url);
+        let Ok(resolved) = parsed else {
             let message = format!(
                 "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '{url}'."
             );
@@ -869,7 +890,12 @@ const WINDOW_FUNCTIONS: &[Method] = &[
         Ok(JsValue::null())
     }),
     ("close", 0, |_, _, _| Ok(JsValue::undefined())),
-    ("stop", 0, |_, _, _| Ok(JsValue::undefined())),
+    ("stop", 0, |_, _, cx| {
+        // Of the loading it stops, the window's requests under way.
+        let document = super::frames::window_document(cx);
+        super::xhr::stop(cx, document)?;
+        Ok(JsValue::undefined())
+    }),
     ("focus", 0, |_, _, _| Ok(JsValue::undefined())),
     ("blur", 0, |_, _, _| Ok(JsValue::undefined())),
     ("print", 0, |_, _, _| Ok(JsValue::undefined())),
@@ -932,9 +958,14 @@ const WINDOW_ACCESSORS: &[Accessor] = &[
     ("screenY", Some(|_, _, _| Ok(0.into())), None),
     ("screenLeft", Some(|_, _, _| Ok(0.into())), None),
     ("screenTop", Some(|_, _, _| Ok(0.into())), None),
+    // The origin of the window's document: a frame's `about:srcdoc` has its parent's, a
+    // sandboxed frame's is opaque.
     (
         "origin",
-        Some(|_, _, cx| Ok(js_text(&location_part("origin", cx)))),
+        Some(|_, _, cx| {
+            let doc = super::frames::window_document(cx);
+            Ok(js_text(&shared(cx).borrow().document_origin(doc)))
+        }),
         None,
     ),
 ];
@@ -1052,107 +1083,6 @@ fn install_navigator(context: &mut Context, options: &crate::Options) -> JsResul
     Ok(())
 }
 
-/// `new FormData(form, submitter)`: Verve's `FormData`, filled from the form's controls as a
-/// submission would send them.
-fn install_form_data(context: &mut Context) -> JsResult<()> {
-    let original = context
-        .global_object()
-        .get(js_string!("FormData"), context)?;
-    let Some(original) = original.as_object() else {
-        return Ok(());
-    };
-    let proxy = JsProxyBuilder::new(original)
-        .construct(|_, args, cx| {
-            let target = arg(args, 0)
-                .as_object()
-                .ok_or_else(|| type_error("no FormData"))?;
-            let given = list_of(&arg(args, 1), cx)?;
-            let new_target = arg(args, 2);
-            let form = given.first().and_then(super::node_id);
-            let submitter = given.get(1).and_then(super::node_id);
-            let made = target.construct(&[], new_target.as_object().as_ref(), cx)?;
-            if let Some(form) = form {
-                for (name, value) in form_entries(cx, form, submitter) {
-                    super::call_method(
-                        &made.clone().into(),
-                        "append",
-                        &[js_text(&name), js_text(&value)],
-                        cx,
-                    )?;
-                }
-            }
-            Ok(made.into())
-        })
-        .build(context)?;
-    context.register_global_property(
-        js_string!("FormData"),
-        JsObject::from(proxy),
-        Attribute::WRITABLE | Attribute::CONFIGURABLE,
-    )?;
-    Ok(())
-}
-
-/// What a form submits: each named, enabled control's value — boxes only when ticked, a
-/// select's chosen options, the submitter when it has a name.
-pub fn form_entries(
-    context: &Context,
-    form: crate::dom::NodeId,
-    submitter: Option<crate::dom::NodeId>,
-) -> Vec<(String, String)> {
-    read_dom(context, |dom| {
-        if dom.get(form).and_then(|n| n.tag()) != Some("form") {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for control in dom.descendants(form) {
-            let Some(node) = dom.get(control) else {
-                continue;
-            };
-            let Some(name) = node.attr("name").filter(|n| !n.is_empty()) else {
-                continue;
-            };
-            if dom.is_disabled(control) {
-                continue;
-            }
-            match node.tag() {
-                Some("input") => {
-                    let kind = super::element::input_type(dom, control);
-                    match kind.as_str() {
-                        "checkbox" | "radio" => {
-                            if node.checked {
-                                out.push((
-                                    name.to_owned(),
-                                    node.attr("value").unwrap_or("on").to_owned(),
-                                ));
-                            }
-                        }
-                        "submit" | "image" | "button" | "reset" => {
-                            if submitter == Some(control) {
-                                out.push((name.to_owned(), dom.value(control)));
-                            }
-                        }
-                        "file" => {}
-                        _ => out.push((name.to_owned(), dom.value(control))),
-                    }
-                }
-                Some("button") if submitter == Some(control) => {
-                    out.push((name.to_owned(), node.attr("value").unwrap_or("").to_owned()));
-                }
-                Some("textarea") => out.push((name.to_owned(), dom.value(control))),
-                Some("select") => {
-                    for option in dom.options(control) {
-                        if super::element::option_selected(dom, option) {
-                            out.push((name.to_owned(), dom.option_value(option)));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
-    })
-}
-
 pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> {
     install_window_global(context)?;
     install_location_and_history(context)?;
@@ -1161,7 +1091,7 @@ pub fn install(context: &mut Context, options: &crate::Options) -> JsResult<()> 
     install_media_query_list(context)?;
     install_screen(context)?;
     install_navigator(context, options)?;
-    install_form_data(context)?;
+    super::form_data::install(context)?;
     Ok(())
 }
 
@@ -1183,8 +1113,10 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
     )?;
     extend_prototype(context, &window, FRAME_FUNCTIONS, &[])?;
     verve::dom_events::install_window_target(context)?;
+    verve::dom_events::set_window_proxies(context, super::window_proxy::window_of_proxy);
     let global = context.global_object();
     global.set_prototype_in(Some(window), context.heap_mut());
+    super::named::install(context)?;
     for name in ["window", "self", "top", "parent", "frames"] {
         global.define_property_or_throw(
             JsString::from(name),
@@ -1199,7 +1131,6 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
     for (name, value) in [
         ("opener", JsValue::null()),
         ("frameElement", JsValue::null()),
-        ("length", 0.into()),
         ("closed", false.into()),
         ("crossOriginIsolated", false.into()),
         ("name", js_text("")),
@@ -1216,6 +1147,16 @@ fn install_window_global(context: &mut Context) -> JsResult<()> {
             context,
         )?;
     }
+    // How many frames the window's document holds.
+    let length = verve::native::function(context, "length", 0, super::frames::length);
+    global.define_property_or_throw(
+        js_string!("length"),
+        PropertyDescriptor::builder()
+            .get(length)
+            .enumerable(true)
+            .configurable(true),
+        context,
+    )?;
     define_secure_context(context, &global)?;
     Ok(())
 }

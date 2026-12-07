@@ -87,7 +87,7 @@ pub(crate) fn stream_class(name: &str, cx: &mut Context) -> JsResult<JsObject> {
 pub(crate) fn init_socket(target: &JsObject, args: &[JsValue], cx: &mut Context) -> JsResult<()> {
     let duplex = stream_class("Duplex", cx)?;
     let original = arg(args, 0);
-    let options = object(cx);
+    let options = JsObject::with_null_proto_in(cx.heap_mut());
     for name in [
         "highWaterMark",
         "readableHighWaterMark",

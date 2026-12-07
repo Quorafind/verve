@@ -34,18 +34,23 @@ use boa_heap::Trace;
 use std::io::Write;
 use std::rc::Rc;
 
+use super::cors::{Cors, Tainting};
 use crate::browser_net::{
     BrowserNet, Decision, Gate, NetError, NetEvent, RequestHead, ResourceType, ResponseDecision,
     ResponseHead, Route, fresh_id, gate,
 };
 use crate::fetch::{Fetched, FetchedBody, OutgoingBody};
-use crate::native::{
-    HeapResolvers, arg, closure, get, hidden, invoke, js_text, list_of, object, text_of,
-};
-use crate::streams::{error_value, pending, reject, resolve, when};
+use crate::native::{HeapResolvers, arg, closure, get, invoke, js_text, list_of, object, text_of};
+use crate::streams::{error_value, pending, reject, when};
 
-/// How long a kept-alive connection may sit unused before it is closed, as undici's default.
-const IDLE_MS: u32 = 4_000;
+mod agent;
+pub(crate) mod auth;
+mod cookies;
+mod local;
+mod policy;
+mod referrer;
+
+use policy::{blocked, cors_redirect, preflight_of, preflighted};
 
 /// The most redirects one fetch follows, as the standard says.
 const MAX_REDIRECTS: u32 = 20;
@@ -67,6 +72,24 @@ pub struct InternalFetch {
     pub resource_type: ResourceType,
     /// The origin of the page that makes it.
     pub initiator: Option<String>,
+    /// The web page whose script or document makes it: with one, the same-origin policy holds
+    /// (`docs/cors.md`). `None` for Node's `fetch`, a host's own requests and a page without
+    /// web security.
+    pub client: Option<PageClient>,
+}
+
+/// The web page a request is made for.
+#[derive(Clone, Debug)]
+pub struct PageClient {
+    /// Its origin, written (`null` for an opaque one).
+    pub origin: String,
+    /// What asks, as the console names it: `fetch`, `XMLHttpRequest`, `script`, `font`...
+    pub what: &'static str,
+    /// A cross-origin request is preflighted even when simple (the standard's
+    /// use-CORS-preflight flag): an `XMLHttpRequest` whose `upload` has a listener.
+    pub preflight: bool,
+    /// The page's address, which its requests are referred from (`Referer`); empty for none.
+    pub referrer: String,
 }
 
 impl InternalFetch {
@@ -76,6 +99,7 @@ impl InternalFetch {
             net: crate::browser_net::runtime_net(cx),
             resource_type: ResourceType::Xhr,
             initiator: None,
+            client: crate::browser_net::page_client(cx),
         }
     }
 }
@@ -112,13 +136,46 @@ struct Hop {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     redirect: Redirect,
-    /// Redirects followed so far; also which request's events are this hop's.
+    /// Redirects followed so far.
     redirects: u32,
+    /// Which request's events are current: grows with each redirect and each preflight
+    /// answered, so a late event of an earlier request is ignored.
+    sends: u32,
+    /// The request out now is the CORS preflight of this hop's.
+    preflight: bool,
+    /// The redirect count at which this request's preflight was answered: the hop goes.
+    preflighted: Option<u32>,
     /// Answered and read to the end, failed, cancelled or aborted: nothing more to do.
     done: bool,
     /// The message is paused because the body's queue is full.
     paused: bool,
     decoders: Vec<Decoder>,
+    /// The same-origin policy, for a page's request.
+    cors: Option<Cors>,
+    /// Its credentials mode is `omit`.
+    omit: bool,
+    /// The request as it last went on the wire, on a connection from the pool (`reused`); it
+    /// is sent once more if that connection was closed under it ([`agent::retry`]).
+    wire: Vec<(String, String)>,
+    reused: bool,
+    retried: bool,
+    /// For a page's request, how its headers' names were given: they go out so, and the
+    /// browser's own as Chromium writes them ([`agent::spelled`]).
+    spelled: Option<Vec<String>>,
+    /// For a page's request, what its `Referer` is decided by at each hop.
+    referrer: Option<referrer::Referrer>,
+    /// The credentials its URL had, taken out of it, and whether a `401` asked for them: the
+    /// hop then goes with them ([`auth`]).
+    auth: Option<auth::Credentials>,
+    authenticating: bool,
+}
+
+impl Hop {
+    /// Whether this hop carries cookies and keeps those its response sets: a page's request as
+    /// its policy says, any other unless its mode is `omit`, a preflight never.
+    fn credentials(&self) -> bool {
+        !self.preflight && self.cors.as_ref().map_or(!self.omit, Cors::credentials)
+    }
 }
 #[derive(Trace, JsData)]
 struct Fetch {
@@ -149,21 +206,64 @@ fn begin(
     how: InternalFetch,
     cx: &mut Context,
 ) -> JsResult<()> {
-    let outgoing = crate::fetch::outgoing(input, init, cx)?;
+    let allow_credentials = how
+        .client
+        .as_ref()
+        .is_some_and(|c| c.what == "XMLHttpRequest");
+    let outgoing = crate::fetch::outgoing(input, init, allow_credentials, cx)?;
     let signal = outgoing.signal.clone();
     if get(&signal, "aborted", cx)?.to_boolean() {
         let reason = get(&signal, "reason", cx)?;
+        if let OutgoingBody::Stream(stream) = &outgoing.body {
+            let _ = crate::streams::cancel_stream(cx, stream, reason.clone());
+        }
         reject(resolvers, reason, cx);
         return Ok(());
     }
-    let url = url::Url::parse(&outgoing.url)
+    let mut url = url::Url::parse(&outgoing.url)
         .map_err(|_| crate::native::type_error(format!("Invalid URL: {}", outgoing.url)))?;
-    let head = request_head(&outgoing, &url, how.resource_type, how.initiator.clone());
+    let credentials = auth::of_url(&mut url);
+    let referrer = how.client.as_ref().and_then(|client| {
+        referrer::Referrer::of(
+            &outgoing.referrer,
+            &outgoing.referrer_policy,
+            &client.referrer,
+        )
+    });
+    let mut head = request_head(&outgoing, &url, how.resource_type, how.initiator.clone());
+    head.referrer = referrer
+        .as_ref()
+        .and_then(|r| r.header(&url))
+        .unwrap_or_default();
     if let Some(net) = how.net.clone().filter(|net| net.custom(&url)) {
+        // A page's request: the same-origin policy decides before the host is asked.
+        let opaque = match &how.client {
+            Some(client) => {
+                let follow = !matches!(outgoing.redirect.as_str(), "manual" | "error");
+                let mut cors = Cors::new(
+                    &client.origin,
+                    &outgoing.mode,
+                    &outgoing.credentials,
+                    follow,
+                )
+                .asked_by(client.what)
+                .forced(client.preflight);
+                match cors.custom(&url, &net.cors_schemes()) {
+                    Ok(opaque) => opaque,
+                    Err(message) => {
+                        policy::refuse(&message, resolvers, cx);
+                        return Ok(());
+                    }
+                }
+            }
+            None => false,
+        };
         let body = outgoing.body;
-        return crate::browser_net::begin_custom(net, head, body, signal, resolvers.clone(), cx);
+        let answer = (signal, resolvers.clone(), opaque);
+        return crate::browser_net::begin_custom(net, head, body, answer, cx);
     }
-    if answered_without_network(&outgoing.method, &url, how.net.as_ref(), resolvers, cx)? {
+    let asked = (outgoing.method.as_str(), outgoing.headers.as_slice());
+    if local::answered_without_network(asked, &url, how.net.as_ref(), resolvers, cx)? {
         return Ok(());
     }
     let redirect = match outgoing.redirect.as_str() {
@@ -171,6 +271,17 @@ fn begin(
         "error" => Redirect::Error,
         _ => Redirect::Follow,
     };
+    let cors = how.client.as_ref().map(|client| {
+        let follow = redirect == Redirect::Follow;
+        Cors::new(
+            &client.origin,
+            &outgoing.mode,
+            &outgoing.credentials,
+            follow,
+        )
+        .asked_by(client.what)
+        .forced(client.preflight)
+    });
     let fetch = JsObject::from_proto_and_data_in(
         None,
         Fetch {
@@ -187,9 +298,21 @@ fn begin(
                 body: None,
                 redirect,
                 redirects: 0,
+                sends: 0,
+                preflight: false,
+                preflighted: None,
                 done: false,
                 paused: false,
                 decoders: Vec::new(),
+                cors,
+                omit: outgoing.credentials == "omit",
+                wire: Vec::new(),
+                reused: false,
+                retried: false,
+                spelled: crate::browser_net::web_page(cx).then_some(outgoing.spelled),
+                referrer,
+                auth: credentials,
+                authenticating: false,
             },
             gate: how.net.map(|net| Gate {
                 net,
@@ -256,78 +379,8 @@ fn request_head(
         resource_type,
         referrer: String::new(),
         initiator,
+        credentials: outgoing.credentials != "omit",
     }
-}
-
-/// Answers a `data:` or `blob:` address, and rejects any scheme but `http(s)`, without a network;
-/// `false` when the address is for the network.
-fn answered_without_network(
-    method: &str,
-    url: &url::Url,
-    net: Option<&Rc<dyn BrowserNet>>,
-    resolvers: &ResolvingFunctions,
-    cx: &mut Context,
-) -> JsResult<bool> {
-    match url.scheme() {
-        "http" | "https" => return Ok(false),
-        "data" => answer(crate::encoding::data_url(url), url, resolvers, cx)?,
-        "blob" => {
-            let found = (method == "GET")
-                .then(|| crate::shared(cx).blobs.borrow().get(url.as_str()).cloned())
-                .flatten();
-            let local = found
-                .map(|bytes| (String::new(), bytes))
-                .ok_or_else(|| "invalid method or blob URL not found".to_owned());
-            answer(local, url, resolvers, cx)?;
-        }
-        scheme => {
-            let cause = plain_error(cx, &format!("unknown scheme '{scheme}:'"), None);
-            let reason = match net {
-                Some(net) => {
-                    let error = NetError::from_code(-302);
-                    gate::failure(cx, net.failure_style(), cause, &error)
-                }
-                None => fetch_failed(cx, cause),
-            };
-            reject(resolvers, reason, cx);
-        }
-    }
-    Ok(true)
-}
-
-/// A `data:` or `blob:` address answered: its type and bytes, or why it cannot be.
-fn answer(
-    local: Result<(String, Vec<u8>), String>,
-    url: &url::Url,
-    resolvers: &ResolvingFunctions,
-    cx: &mut Context,
-) -> JsResult<()> {
-    match local {
-        Ok((kind, bytes)) => {
-            let mut headers = vec![("content-length".to_owned(), bytes.len().to_string())];
-            if !kind.is_empty() {
-                headers.insert(0, ("content-type".to_owned(), kind));
-            }
-            let response = crate::fetch::fetched_response(
-                Fetched {
-                    status: 200,
-                    status_text: "OK".into(),
-                    headers,
-                    url: url.as_str().to_owned(),
-                    redirected: false,
-                    body: Some(FetchedBody::Bytes(bytes)),
-                },
-                cx,
-            )?;
-            resolve(resolvers, response.into(), cx);
-        }
-        Err(message) => {
-            let cause = plain_error(cx, &message, None);
-            let reason = fetch_failed(cx, cause);
-            reject(resolvers, reason, cx);
-        }
-    }
-    Ok(())
 }
 
 /// Sends this hop's request; whatever stops it from going out fails the fetch.
@@ -339,15 +392,46 @@ fn send(fetch: &JsObject, cx: &mut Context) {
 }
 
 fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
-    let (url, method, headers, body, hop) = with(fetch, |f| {
+    if with(fetch, |f| {
+        f.hop.cors.is_some() && policy::is_bad_port(&f.hop.url)
+    }) {
+        let url = with(fetch, |f| f.hop.url.clone());
+        blocked(fetch, &format!("Fetch to '{url}' blocked: unsafe port"), cx);
+        return Ok(());
+    }
+    let policy = with(fetch, |f| {
+        let hop = &mut f.hop;
+        let cors = hop.cors.as_mut()?;
+        Some(cors.enter(&hop.url).map(|()| cors.clone()))
+    });
+    let cors = match policy {
+        Some(Err(message)) => {
+            blocked(fetch, &message, cx);
+            return Ok(());
+        }
+        Some(Ok(cors)) => Some(cors),
+        None => None,
+    };
+    let (url, method, mut headers, body, hop) = with(fetch, |f| {
         (
             f.hop.url.clone(),
             f.hop.method.clone(),
             f.hop.headers.clone(),
             f.hop.body.clone(),
-            f.hop.redirects,
+            f.hop.sends,
         )
     });
+    if let Some(cors) = &cors {
+        cors.outgoing(&method, &mut headers);
+    }
+    // The browser's own `Referer`, for this hop's address: a page may set none.
+    let referer = with(fetch, |f| {
+        referrer::Referrer::hop(&mut f.hop.referrer, &url)
+    });
+    headers.retain(|(name, _)| name != "referer");
+    if let Some(referer) = referer {
+        headers.push(("referer".to_owned(), referer));
+    }
     let https = url.scheme() == "https";
     let host = url
         .host_str()
@@ -371,13 +455,29 @@ fn start(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
         super::tcp::put(&refusal, "resource", js_text(&resource), cx)?;
         return Err(JsError::from_opaque(refusal));
     }
-    let agent = with(fetch, |f| f.gate.as_ref().and_then(|g| g.net.user_agent()));
+    // A page's request goes as `navigator.userAgent` says, as a browser's does.
+    let agent = with(fetch, |f| f.gate.as_ref().and_then(|g| g.net.user_agent()))
+        .or_else(|| crate::browser_net::web_page(cx).then(|| crate::navigator::agent_of(cx)));
+    if let Some(mut asked) = preflight_of(fetch, cx) {
+        // The network's own request: the host is not asked about it. It is referred as the
+        // request it asks for is.
+        asked.extend(headers.iter().filter(|(n, _)| n == "referer").cloned());
+        with(fetch, |f| f.hop.preflight = true);
+        let wire = wire_list(&asked, "OPTIONS", None, agent.as_deref());
+        return dispatch(fetch, wire, cx);
+    }
+    let credentials = with(fetch, |f| f.hop.credentials());
+    if credentials {
+        cookies::attach(&url, &mut headers, cx);
+    }
+    auth::attach(fetch, &url, &mut headers, cx);
     let wire = wire_list(&headers, &method, body.as_deref(), agent.as_deref());
     // A request the host watches waits for its say before it is sent.
     let watch = with(fetch, |f| {
         let gate = f.gate.as_mut()?;
         gate.head.url = url.to_string();
         gate.head.method = method;
+        gate.head.credentials = credentials;
         gate.head.headers = wire.clone();
         gate.response = None;
         Some((Rc::clone(&gate.net), gate.head.clone()))
@@ -434,7 +534,12 @@ fn redirect_to(fetch: &JsObject, to: &str, cx: &mut Context) {
             return Err("redirect count exceeded".to_owned());
         }
         hop.redirects += 1;
+        hop.sends += 1;
         hop.url = next;
+        hop.retried = false;
+        // The credentials were the address's: the next one has its own, if any.
+        hop.auth = auth::of_url(&mut hop.url);
+        hop.authenticating = false;
         Ok(())
     });
     match moved {
@@ -462,11 +567,16 @@ fn note_redirect(fetch: &JsObject, response: ResponseHead, to: &str, cx: &mut Co
 /// Puts the request on the wire with these headers.
 fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> JsResult<()> {
     let (url, method, body, hop) = with(fetch, |f| {
+        let preflight = f.hop.preflight;
         (
             f.hop.url.clone(),
-            f.hop.method.clone(),
-            f.hop.body.clone(),
-            f.hop.redirects,
+            if preflight {
+                "OPTIONS".to_owned()
+            } else {
+                f.hop.method.clone()
+            },
+            if preflight { None } else { f.hop.body.clone() },
+            f.hop.sends,
         )
     });
     let https = url.scheme() == "https";
@@ -479,16 +589,23 @@ fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> 
         .port_or_known_default()
         .unwrap_or(if https { 443 } else { 80 });
     let module = crate::modules::node_module(cx, if https { "https" } else { "http" })?;
-    let agent = agent(&module, cx)?;
-    let options = object(cx);
+    let agent = agent::agent(&module, cx)?;
+    let options = JsObject::with_null_proto_in(cx.heap_mut());
     let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
-    let headers = header_object(&wire, cx)?;
+    let headers = with(fetch, |f| agent::spelled(&wire, f.hop.spelled.as_deref()));
+    let headers = header_object(&headers, cx)?;
     for (key, value) in [
         ("protocol", js_text(&format!("{}:", url.scheme()))),
         ("hostname", js_text(&host)),
         ("port", port.into()),
         ("path", js_text(if path.is_empty() { "/" } else { path })),
         ("method", js_text(&method)),
+        ("__exactMethod", true.into()),
+        ("__exactHeaders", true.into()),
+        (
+            "insecureHTTPParser",
+            crate::browser_net::web_page(cx).into(),
+        ),
         ("agent", agent),
         ("headers", headers.into()),
     ] {
@@ -513,8 +630,10 @@ fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> 
         );
         invoke(&request, "on", &[js_text(event), listener.into()], cx)?;
     }
+    let reused = get(&request, "reusedSocket", cx)?.to_boolean();
+    with(fetch, |f| (f.hop.wire, f.hop.reused) = (wire, reused));
     // A connection from the pool is in use again: its idle timer stops.
-    if get(&request, "reusedSocket", cx)?.to_boolean() {
+    if reused {
         let socket = get(&request, "socket", cx)?;
         invoke(&socket, "setTimeout", &[0.into()], cx)?;
     }
@@ -603,56 +722,25 @@ fn wire_list(
 
 /// The headers as the plain object `http.request` takes.
 fn header_object(list: &[(String, String)], cx: &mut Context) -> JsResult<JsObject> {
-    let headers = object(cx);
+    let headers = JsObject::with_null_proto_in(cx.heap_mut());
     for (name, value) in list {
         headers.set(JsString::from(name.as_str()), js_text(value), false, cx)?;
     }
     Ok(headers)
 }
 
-/// The agent `fetch` keeps per module: kept-alive connections, closed after [`IDLE_MS`] unused.
-fn agent(module: &JsValue, cx: &mut Context) -> JsResult<JsValue> {
-    let kept = get(module, "__fetchAgent", cx)?;
-    if kept.is_object() {
-        return Ok(kept);
-    }
-    let class = get(module, "Agent", cx)?
-        .as_object()
-        .ok_or_else(|| crate::native::type_error("Agent"))?;
-    let options = object(cx);
-    options.set(js_string!("keepAlive"), true, false, cx)?;
-    let agent = class.construct(&[options.into()], None, cx)?;
-    // Undici's proxy rules: the realm's proxy, `HTTP_PROXY` standing in for `HTTPS_PROXY`.
-    hidden(&agent, js_string!("__proxyRealm"), js_text("fetch"), cx)?;
-    let agent: JsValue = agent.into();
-    let free = crate::native::function(cx, "", 1, |_, args, cx| {
-        let socket = arg(args, 0);
-        if !get(&socket, "__fetchIdle", cx)?.to_boolean() {
-            if let Some(target) = socket.as_object() {
-                hidden(&target, js_string!("__fetchIdle"), true, cx)?;
-            }
-            let idle = crate::native::function(cx, "", 0, |this, _, cx| {
-                // Still in the pool, unused: closed. One back at work keeps going.
-                if get(this, "__httpRequest", cx)?.is_undefined() {
-                    invoke(this, "destroy", &[], cx)?;
-                }
-                Ok(JsValue::undefined())
-            });
-            invoke(&socket, "on", &[js_text("timeout"), idle.into()], cx)?;
-        }
-        invoke(&socket, "setTimeout", &[IDLE_MS.into()], cx)?;
-        Ok(JsValue::undefined())
-    });
-    invoke(&agent, "on", &[js_text("free"), free.into()], cx)?;
-    if let Some(target) = module.as_object() {
-        hidden(&target, js_string!("__fetchAgent"), agent.clone(), cx)?;
-    }
-    Ok(agent)
+/// A `Location` value, a byte string, read as UTF-8 when its bytes are, as undici and Chromium
+/// read one.
+fn utf8_location(value: &str) -> String {
+    let bytes: Option<Vec<u8>> = value.chars().map(|c| u8::try_from(c).ok()).collect();
+    bytes
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_else(|| value.to_owned())
 }
 
 /// Whether a listener belongs to a hop the fetch has moved past, or to a fetch already over.
 fn stale(fetch: &JsObject, hop: u32) -> bool {
-    with(fetch, |f| f.hop.done || f.hop.redirects != hop)
+    with(fetch, |f| f.hop.done || f.hop.sends != hop)
 }
 
 fn on_request_error(
@@ -663,6 +751,10 @@ fn on_request_error(
 ) -> JsResult<JsValue> {
     let fetch = &fetch.to_js_object();
     if !stale(fetch, *hop) {
+        if let Some(wire) = agent::retry(fetch, &arg(args, 0), cx)? {
+            dispatch(fetch, wire, cx)?;
+            return Ok(JsValue::undefined());
+        }
         let cause = undici_cause(arg(args, 0), cx)?;
         fail(fetch, cause, cx);
     }
@@ -692,7 +784,10 @@ fn on_response(
     for pair in list_of(&get(&message, "rawHeaders", cx)?, cx)?.chunks_exact(2) {
         headers.push((
             text_of(&pair[0], cx)?.to_ascii_lowercase(),
-            text_of(&pair[1], cx)?.trim().to_owned(),
+            // Only HTTP white space: a `\x0b` or `\x0c` is part of the value.
+            text_of(&pair[1], cx)?
+                .trim_matches([' ', '\t', '\r', '\n'])
+                .to_owned(),
         ));
     }
     let head = ResponseHead {
@@ -700,6 +795,10 @@ fn on_response(
         status_text,
         headers,
     };
+    if with(fetch, |f| f.hop.preflight) {
+        preflighted(fetch, &message, &head, cx)?;
+        return Ok(JsValue::undefined());
+    }
     let watch = with(fetch, |f| {
         f.gate.as_ref().map(|g| (Rc::clone(&g.net), g.head.clone()))
     });
@@ -755,11 +854,27 @@ fn proceed(
     head: ResponseHead,
     cx: &mut Context,
 ) -> JsResult<()> {
+    cookies::keep(fetch, &head, cx);
+    if auth::again(fetch, &head) {
+        drain(message, cx)?;
+        send(fetch, cx);
+        return Ok(());
+    }
+    auth::remember(fetch, &head, cx);
+    let refused = with(fetch, |f| {
+        let cors = f.hop.cors.as_ref()?;
+        cors.check(&f.hop.url, &head.headers).err()
+    });
+    if let Some(refusal) = refused {
+        drain(message, cx)?;
+        blocked(fetch, &refusal, cx);
+        return Ok(());
+    }
     let location = head
         .headers
         .iter()
         .find(|(n, _)| n == "location")
-        .map(|(_, v)| v.clone());
+        .map(|(_, v)| utf8_location(v));
     let mode = with(fetch, |f| f.hop.redirect);
     if let Some(location) = location.filter(|_| matches!(head.status, 301 | 302 | 303 | 307 | 308))
     {
@@ -773,6 +888,16 @@ fn proceed(
             }
             Redirect::Follow => {
                 drain(message, cx)?;
+                if let Some(refusal) = cors_redirect(fetch, &location) {
+                    blocked(fetch, &refusal, cx);
+                    return Ok(());
+                }
+                // A redirect's `Referrer-Policy` is the request's from then on.
+                with(fetch, |f| {
+                    if let Some(referrer) = &mut f.hop.referrer {
+                        referrer.adopt(&head.headers);
+                    }
+                });
                 match follow(fetch, head.status, &location) {
                     Ok(()) => {
                         let to = with(fetch, |f| f.hop.url.to_string());
@@ -815,6 +940,7 @@ fn follow(fetch: &JsObject, status: u16, location: &str) -> Result<(), String> {
             return Err("redirect count exceeded".into());
         }
         hop.redirects += 1;
+        hop.sends += 1;
         if ((status == 301 || status == 302) && hop.method == "POST")
             || (status == 303 && hop.method != "GET" && hop.method != "HEAD")
         {
@@ -840,6 +966,10 @@ fn follow(fetch: &JsObject, status: u16, location: &str) -> Result<(), String> {
             });
         }
         hop.url = next;
+        hop.retried = false;
+        // The credentials were the address's: the next one has its own, if any.
+        hop.auth = auth::of_url(&mut hop.url);
+        hop.authenticating = false;
         Ok(())
     })
 }
@@ -857,14 +987,41 @@ fn respond(
         headers,
     } = head.clone();
     watch(fetch, cx, |gate| gate.started(head));
-    let (method, mut url, redirects) = with(fetch, |f| {
-        (f.hop.method.clone(), f.hop.url.clone(), f.hop.redirects)
+    let (method, mut url, redirects, cors, manual) = with(fetch, |f| {
+        (
+            f.hop.method.clone(),
+            f.hop.url.clone(),
+            f.hop.redirects,
+            f.hop.cors.clone(),
+            f.hop.redirect == Redirect::Manual,
+        )
     });
     url.set_fragment(None);
-    let null_body = method == "HEAD" || matches!(status, 101 | 103 | 204 | 205 | 304);
+    let redirect = manual && matches!(status, 301 | 302 | 303 | 307 | 308);
+    let kind = match &cors {
+        None => "basic",
+        Some(_) if redirect => "opaqueredirect",
+        Some(cors) => match cors.tainting {
+            Tainting::Basic => "basic",
+            Tainting::Cors => "cors",
+            Tainting::Opaque => "opaque",
+        },
+    };
+    // An opaque response, or an opaque redirect, shows the page nothing.
+    let hidden = matches!(kind, "opaque" | "opaqueredirect");
+    let (status, status_text, headers) = match &cors {
+        _ if hidden => (0, String::new(), Vec::new()),
+        Some(cors) => (status, status_text, cors.visible_headers(headers)),
+        None => (status, status_text, headers),
+    };
+    let null_body = hidden || method == "HEAD" || matches!(status, 101 | 103 | 204 | 205 | 304);
     let body = if null_body {
         drain(message, cx)?;
         finish(fetch, cx)?;
+        if hidden {
+            // Nobody reads an opaque body: its connection closes rather than read it through.
+            teardown(fetch, cx)?;
+        }
         watch(fetch, cx, Gate::completed);
         None
     } else {
@@ -875,7 +1032,7 @@ fn respond(
             .collect::<Vec<_>>()
             .join(",");
         let decoders = Decoder::chain(&encodings);
-        let source = object(cx);
+        let source = JsObject::with_null_proto_in(cx.heap_mut());
         let pull = closure(
             cx,
             "pull",
@@ -910,11 +1067,16 @@ fn respond(
     };
     let response = crate::fetch::fetched_response(
         Fetched {
+            kind,
             status,
             status_text,
             headers,
-            url: url.to_string(),
-            redirected: redirects > 0,
+            url: if kind == "opaque" {
+                String::new()
+            } else {
+                url.to_string()
+            },
+            redirected: redirects > 0 && kind != "opaque",
             body,
         },
         cx,

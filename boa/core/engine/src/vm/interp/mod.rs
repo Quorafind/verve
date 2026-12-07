@@ -320,7 +320,12 @@ impl Context {
 
         loop {
             env_fp = self.vm.frame().env_fp;
-            let pc = self.vm.frame().pc;
+            // The caller is suspended just past the call that threw, so its `pc` is where the
+            // next instruction starts: -1 to look in the call itself. Looking at `pc` misses a
+            // handler whose range ends with the call (an async function whose body ends with a
+            // call whose value is discarded never rejected its promise) and finds one whose
+            // range starts right after it.
+            let pc = self.vm.frame().pc.saturating_sub(1);
             let exit_early = self.vm.frame().exit_early();
 
             if self.vm.handle_exception_at(pc) {

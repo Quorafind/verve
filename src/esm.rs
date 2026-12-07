@@ -591,11 +591,7 @@ impl Loader {
             && !self.captured_blobs.borrow().contains_key(url.as_str())
         {
             // This hook runs while import() executes, before script code can revoke the URL.
-            let bytes = crate::shared(context)
-                .blobs
-                .borrow()
-                .get(url.as_str())
-                .cloned();
+            let bytes = crate::shared(context).blobs.borrow().bytes(url.as_str());
             let Some(bytes) = bytes else {
                 if self.web() {
                     return Err(coded_type_error(
@@ -756,13 +752,7 @@ impl Loader {
                     .borrow()
                     .get(url.as_str())
                     .cloned()
-                    .or_else(|| {
-                        crate::shared(context)
-                            .blobs
-                            .borrow()
-                            .get(url.as_str())
-                            .cloned()
-                    });
+                    .or_else(|| crate::shared(context).blobs.borrow().bytes(url.as_str()));
                 let bytes = bytes.ok_or_else(|| {
                     if self.web() {
                         return coded_type_error(

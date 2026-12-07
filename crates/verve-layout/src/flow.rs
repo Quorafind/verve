@@ -6,17 +6,18 @@
 //! between them goes into an *anonymous* box of its own, as CSS says; in a flex or grid container
 //! each such run is an item. A run that is nothing but collapsible white space makes no box.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use verve_dom::NodeId;
-use verve_dom::css::{ContentItem, PseudoElement};
+use verve_dom::css::PseudoElement;
 
 use crate::fonts::Platform;
 use crate::grid::Areas;
 use crate::inline::style::{self, Env, TextDecoration};
 use crate::inline::{Collector, Parts, Plan, has_content};
 use crate::marker::{self, Look};
-use crate::props::{BoxProps, Display, effective_display};
+use crate::props::{BoxProps, Display, Position, effective_display, is_float_keyword};
 use crate::tree::{BoxNode, Builder};
 
 /// Whether the owning container blockifies direct children and whether it is a grid container.
@@ -45,11 +46,13 @@ pub(crate) enum Step {
     /// Text, the start or end of an inline element, a break, generated text.
     Inline(Plan),
     /// An atomic inline: a box that sits in a line.
-    Atomic(NodeId, Box<BoxProps>),
+    Atomic(NodeId, Rc<BoxProps>),
     /// A box of its own in the flow.
-    Block(NodeId, Box<BoxProps>),
+    Block(NodeId, Rc<BoxProps>),
     /// A float or an out-of-flow box.
-    Aside(NodeId, Box<BoxProps>),
+    Aside(NodeId, Rc<BoxProps>),
+    /// An internal table box (`table-cell`, `table-row`, etc.) outside an explicit `<table>`.
+    TablePart(NodeId),
 }
 
 impl Builder<'_> {
@@ -124,7 +127,7 @@ impl Builder<'_> {
         {
             return None;
         }
-        let areas = (!props.grid_areas.is_empty()).then(|| props.grid_areas.clone());
+        let areas = props.grid_areas().cloned();
         let mut steps = Vec::new();
         let item = props.display == Display::ListItem;
         if item {
@@ -181,7 +184,7 @@ impl Builder<'_> {
         &mut self,
         owner_node: NodeId,
         steps: Vec<Step>,
-        mut atomic: impl FnMut(&mut Self, NodeId, Box<BoxProps>) -> Option<usize>,
+        mut atomic: impl FnMut(&mut Self, NodeId, Rc<BoxProps>) -> Option<usize>,
         clips: impl FnOnce(&Self) -> bool,
     ) -> Parts {
         let snapshot = self.snapshot;
@@ -204,7 +207,7 @@ impl Builder<'_> {
                         collector.plan(&Plan::Atomic { node, box_index }, self.cache);
                     }
                 }
-                Step::Block(..) | Step::Aside(..) => {}
+                Step::Block(..) | Step::Aside(..) | Step::TablePart(_) => {}
             }
         }
         let webkit_box = snapshot
@@ -250,13 +253,33 @@ impl Builder<'_> {
         steps: &mut Vec<Step>,
     ) {
         let display = effective_display(self.snapshot, child, mode.flex);
+        if !mode.flex && display.is_table_internal() {
+            let style = self.snapshot.node_style(child);
+            let position = Position::parse(
+                style
+                    .and_then(|s| s.get("position"))
+                    .map_or("static", String::as_str),
+            );
+            let float = !position.is_out_of_flow()
+                && is_float_keyword(
+                    style
+                        .and_then(|s| s.get("float"))
+                        .map_or("none", String::as_str),
+                );
+            if !position.is_out_of_flow() && !float {
+                steps.push(Step::TablePart(child));
+                return;
+            }
+        }
         if display == Display::Inline {
             self.inline_element(child, mode, areas, steps);
         } else if display == Display::Contents {
             // It makes no box, but its `::before` and `::after` are made, in its parent's content.
-            self.generated(child, PseudoElement::Before, (mode, areas), steps);
-            self.flatten(child, mode, areas, steps);
-            self.generated(child, PseudoElement::After, (mode, areas), steps);
+            if !crate::replaced::has_no_inner_boxes(self.snapshot, child) {
+                self.generated(child, PseudoElement::Before, (mode, areas), steps);
+                self.flatten(child, mode, areas, steps);
+                self.generated(child, PseudoElement::After, (mode, areas), steps);
+            }
         } else if display.is_transparent() {
             self.flatten(child, mode, areas, steps);
         } else if display.has_box() {
@@ -267,11 +290,10 @@ impl Builder<'_> {
                 props.display,
                 Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
             );
-            let boxed = Box::new(props);
             steps.push(match (out_of_flow, atomic) {
-                (true, _) => Step::Aside(child, boxed),
-                (false, true) => Step::Atomic(child, boxed),
-                (false, false) => Step::Block(child, boxed),
+                (true, _) => Step::Aside(child, props),
+                (false, true) => Step::Atomic(child, props),
+                (false, false) => Step::Block(child, props),
             });
         }
     }
@@ -287,6 +309,7 @@ impl Builder<'_> {
         match tag {
             Some("br") => steps.push(Step::Inline(Plan::Break)),
             Some("wbr") => steps.push(Step::Inline(Plan::WordBreak)),
+            _ if crate::replaced::has_no_inner_boxes(self.snapshot, node) => {}
             _ => {
                 steps.push(Step::Inline(Plan::Open(node)));
                 self.generated(node, PseudoElement::Before, (mode, areas), steps);
@@ -366,22 +389,15 @@ impl Builder<'_> {
     }
 
     /// The text the generated box `node` shows: what `content` makes of it, in its own style.
-    fn generated_text(&self, node: NodeId, steps: &mut Vec<Step>) {
+    fn generated_text(&mut self, node: NodeId, steps: &mut Vec<Step>) {
         let Some(key) = self.snapshot.pseudo_source(node) else {
             return;
         };
         let Some(pseudo) = self.snapshot.pseudo.get(&key) else {
             return;
         };
-        let mut text = String::new();
-        for item in &pseudo.content {
-            match item {
-                ContentItem::Text(piece) => text.push_str(piece),
-                ContentItem::OpenQuote => text.push('\u{201C}'),
-                ContentItem::CloseQuote => text.push('\u{201D}'),
-                ContentItem::Image(_) => {}
-            }
-        }
+        let text =
+            marker::resolve_content_quotes(&pseudo.content, &pseudo.style, &mut self.quote_depth);
         if !text.is_empty() {
             steps.push(Step::Inline(Plan::Generated {
                 owner: node,
@@ -414,7 +430,33 @@ impl Builder<'_> {
         let mut run: Vec<Step> = Vec::new();
         let mut deferred: Vec<Step> = Vec::new();
         let mut open: Vec<NodeId> = Vec::new();
+        let mut table_parts: Vec<NodeId> = Vec::new();
         for step in steps {
+            if let Step::TablePart(node) = step {
+                if table_parts.is_empty() {
+                    run.extend(open.iter().map(|_| Step::Inline(Plan::Pause)));
+                    let before = std::mem::take(&mut run);
+                    self.flush(
+                        owner,
+                        owner_node,
+                        (before, std::mem::take(&mut deferred)),
+                        out,
+                    );
+                } else if !self.has_content(&run) {
+                    run.clear();
+                }
+                table_parts.push(node);
+                continue;
+            }
+            if !table_parts.is_empty() {
+                let whitespace_only = matches!(&step, Step::Inline(plan) if !has_content(self.snapshot, std::slice::from_ref(plan)));
+                if whitespace_only {
+                    run.push(step);
+                    continue;
+                }
+                self.flush_anonymous_table(owner, std::mem::take(&mut table_parts), out);
+                run.extend(open.iter().map(|n| Step::Inline(Plan::Resume(*n))));
+            }
             match step {
                 Step::Inline(Plan::Open(node)) => {
                     open.push(node);
@@ -426,7 +468,7 @@ impl Builder<'_> {
                 }
                 Step::Inline(_) | Step::Atomic(..) => run.push(step),
                 Step::Aside(..) if self.has_content(&run) => deferred.push(step),
-                Step::Aside(node, props) => self.make_box(node, *props, Some(owner), out),
+                Step::Aside(node, props) => self.make_box(node, props, Some(owner), out),
                 Step::Block(node, props) => {
                     // The inline elements that are open end before the block and begin again
                     // after it.
@@ -438,12 +480,43 @@ impl Builder<'_> {
                         (before, std::mem::take(&mut deferred)),
                         out,
                     );
-                    self.make_box(node, *props, Some(owner), out);
+                    self.make_box(node, props, Some(owner), out);
                     run.extend(open.iter().map(|n| Step::Inline(Plan::Resume(*n))));
                 }
+                Step::TablePart(_) => unreachable!(),
             }
         }
+        if !table_parts.is_empty() {
+            self.flush_anonymous_table(owner, table_parts, out);
+            run.clear();
+        }
         self.flush(owner, owner_node, (run, deferred), out);
+    }
+
+    fn flush_anonymous_table(&mut self, owner: usize, nodes: Vec<NodeId>, out: &mut Vec<usize>) {
+        let holder = self.anonymous_table_box(owner);
+        self.containers.push((holder, false, false));
+        let mut children = Vec::new();
+        self.populate_anonymous_table(&nodes, holder, &mut children);
+        self.containers.pop();
+        self.box_children[holder] = children;
+        out.push(holder);
+    }
+
+    fn anonymous_table_box(&mut self, owner: usize) -> usize {
+        let index = self.boxes.len();
+        let node = self.boxes[owner].node;
+        self.boxes.push(BoxNode::new(
+            node,
+            Rc::new(BoxProps::anonymous_table()),
+            Some(owner),
+            Some(owner),
+            [false; 2],
+            true,
+            None,
+        ));
+        self.box_children.push(Vec::new());
+        index
     }
 
     /// Whether a run of steps makes lines.
@@ -469,12 +542,12 @@ impl Builder<'_> {
             let holder = self.anonymous_box(owner);
             let mut children = Vec::new();
             self.fill(holder, owner_node, run, &mut children);
-            self.boxes[holder].children = children;
+            self.box_children[holder] = children;
             out.push(holder);
         }
         for step in deferred {
             if let Step::Aside(node, props) = step {
-                self.make_box(node, *props, Some(owner), out);
+                self.make_box(node, props, Some(owner), out);
             }
         }
     }
@@ -482,19 +555,16 @@ impl Builder<'_> {
     fn anonymous_box(&mut self, owner: usize) -> usize {
         let index = self.boxes.len();
         let node = self.boxes[owner].node;
-        self.boxes.push(BoxNode {
+        self.boxes.push(BoxNode::new(
             node,
-            props: BoxProps::anonymous(),
-            taffy: taffy::NodeId::new(0),
-            parent: Some(owner),
-            flat_parent: Some(owner),
-            children: Vec::new(),
-            ghost: None,
-            follows_ghost: [false; 2],
-            anonymous: true,
-            atomic: false,
-            pseudo_of: None,
-        });
+            BoxProps::anonymous_rc(),
+            Some(owner),
+            Some(owner),
+            [false; 2],
+            true,
+            None,
+        ));
+        self.box_children.push(Vec::new());
         index
     }
 
@@ -513,7 +583,7 @@ impl Builder<'_> {
             steps,
             |builder, node, props| {
                 let mut made = Vec::new();
-                builder.make_box(node, *props, Some(holder), &mut made);
+                builder.make_box(node, props, Some(holder), &mut made);
                 let &index = made.first()?;
                 builder.boxes[index].atomic = true;
                 children.push(index);
@@ -527,7 +597,7 @@ impl Builder<'_> {
     /// Whether the block an anonymous box is in clips its overflow.
     fn owner_clips(&self, holder: usize) -> bool {
         self.boxes[holder]
-            .parent
+            .parent()
             .is_some_and(|parent| self.boxes[holder].anonymous && self.boxes[parent].props.clips())
     }
 }
@@ -562,10 +632,7 @@ fn propagated(env: &Env, node: NodeId) -> Vec<TextDecoration> {
 fn blocks_decoration(env: &Env, node: NodeId) -> bool {
     let snapshot = env.snapshot;
     let display = snapshot.style(node, "display").unwrap_or("").trim();
-    let floats = !matches!(
-        snapshot.style(node, "float").unwrap_or("none").trim(),
-        "none" | ""
-    );
+    let floats = is_float_keyword(snapshot.style(node, "float").unwrap_or("none"));
     let out_of_flow = matches!(
         snapshot.style(node, "position").unwrap_or("static").trim(),
         "absolute" | "fixed"

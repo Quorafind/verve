@@ -1669,7 +1669,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
             }),
             ("resolveObjectURL", 1, |_, args, cx| {
                 let url = arg_text(args, 0, cx)?;
-                let bytes = crate::shared(cx).blobs.borrow().get(&url).cloned();
+                let bytes = crate::shared(cx).blobs.borrow().bytes(&url);
                 match bytes {
                     Some(bytes) => {
                         let data = JsUint8Array::from_iter(bytes, cx)?;

@@ -68,13 +68,13 @@ const REFUSED: [&str; 7] = [
 /// What Verve makes of the sample `name`, given what Electron made of it. They agree on all but
 /// these, each a difference of the clone and not of IPC:
 ///
-/// - a view crosses with its own bytes, not the whole `ArrayBuffer` behind it at its offset;
+/// - Verve allocates each `Buffer.from` its own backing buffer rather than slicing Node's 8 KiB pool;
 /// - a hole in an array comes out `undefined`, and an array's own non-index properties are lost;
 /// - `delete error.stack` leaves the stack the engine computes; and
 /// - a boxed number is an empty object and a boxed string an object of its characters.
 fn as_verve(name: &str, mut shape: Value) -> Value {
     match name {
-        "buffer" | "float32Offset" | "uint8Window" | "dataView" => {
+        "buffer" => {
             shape["bufferByteLength"] = shape["byteLength"].clone();
             shape["byteOffset"] = json!(0);
         }

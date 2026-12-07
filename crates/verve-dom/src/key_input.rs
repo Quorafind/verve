@@ -156,6 +156,9 @@ impl Document {
             self.insert_into(runtime, target, &key.key, "insertText");
         } else if allowed && self.takes_select_keys(target) {
             self.select_typed(runtime, target, &key.key);
+        } else if allowed && self.is_media_controls(target) {
+            let acted = self.media_key(runtime, target, &key.key, key.modifiers);
+            self.acted(acted);
         }
     }
 
@@ -200,6 +203,12 @@ impl Document {
                 let moved = self.range_key(runtime, target, &key.key);
                 self.acted(moved);
             }
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End"
+                if self.is_media_controls(target) =>
+            {
+                let acted = self.media_key(runtime, target, &key.key, key.modifiers);
+                self.acted(acted);
+            }
             "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | "PageUp"
             | "PageDown" | " "
                 if self.takes_select_keys(target) =>
@@ -220,7 +229,7 @@ impl Document {
             "a" | "A" if field && chord => {
                 bind::node::with_dom(runtime.context(), |dom| {
                     bind::element::ensure_draft(dom, target);
-                    if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft.as_mut()) {
+                    if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft_mut()) {
                         draft.select_all();
                     }
                 });
@@ -375,7 +384,7 @@ impl Document {
             let Some(node) = dom.get_mut(field) else {
                 return false;
             };
-            let Some(draft) = node.draft.as_mut() else {
+            let Some(draft) = node.draft_mut() else {
                 return false;
             };
             let mut text = if single_line {
@@ -431,7 +440,7 @@ impl Document {
         let before = self.draft_before(field);
         let changed = bind::node::with_dom(runtime.context(), |dom| {
             bind::element::ensure_draft(dom, field);
-            let Some(draft) = dom.get_mut(field).and_then(|n| n.draft.as_mut()) else {
+            let Some(draft) = dom.get_mut(field).and_then(|n| n.draft_mut()) else {
                 return false;
             };
             match (backward, word) {
@@ -459,7 +468,7 @@ fn move_caret(runtime: &mut verve::Runtime, target: NodeId, key: &Key, word: boo
     let shift = key.modifiers.shift;
     bind::node::with_dom(runtime.context(), |dom| {
         bind::element::ensure_draft(dom, target);
-        if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft.as_mut()) {
+        if let Some(draft) = dom.get_mut(target).and_then(|n| n.draft_mut()) {
             match (key.key.as_str(), shift, word) {
                 ("ArrowLeft", false, false) => draft.left(),
                 ("ArrowLeft", false, true) => draft.word_left(),

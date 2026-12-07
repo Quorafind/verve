@@ -9,7 +9,8 @@ use boa_engine::realm::Realm;
 use boa_engine::{Context, JsObject, JsResult, JsValue, js_string};
 use boa_heap::Trace;
 
-use super::{EventData, EventState, Kind, Listener, TargetData, call_listener, dom, holder};
+use super::invoke::{ListenerCall, call_listener};
+use super::{EventData, EventState, dom, holder};
 use crate::clone::Cloned;
 use crate::world::{
     current_world, in_realm, in_world, realm_data, set_realm_data, world_global, world_of_global,
@@ -104,9 +105,15 @@ fn class_prototype(name: &str, context: &Context) -> Option<JsObject> {
         .map(|n| n.prototype.to_js_object())
 }
 
+/// Whether code of the worlds `a` and `b` sees the same objects: the same world, or the page's
+/// realms (the window's and its frames'), which share theirs and hear an event as it is.
+pub(super) fn same_objects(context: &Context, a: crate::WorldId, b: crate::WorldId) -> bool {
+    a == b || crate::world::object_world(context, a) == crate::world::object_world(context, b)
+}
+
 /// Calls `listener` in its own world for `event`, dispatched in another, at `this`.
 pub(super) fn call_in_world(
-    listener: &Listener,
+    listener: &ListenerCall,
     this: &JsValue,
     kind: &str,
     event: &JsObject,
@@ -129,7 +136,7 @@ struct Source {
 }
 
 fn call_mirrored(
-    listener: &Listener,
+    listener: &ListenerCall,
     this: &JsValue,
     kind: &str,
     event: &JsObject,
@@ -209,47 +216,30 @@ fn translate(state: &mut EventState, from: &Realm, context: &mut Context) -> JsR
             Err(_) => Ok(JsValue::null()),
         }
     };
-    state.target = HeapVal::from_js_value(same(&state.target.to_js_value(), context)?);
-    state.current = HeapVal::from_js_value(same(&state.current.to_js_value(), context)?);
-    let mut path = Vec::with_capacity(state.path.len());
-    for item in &state.path {
-        if let Some(item) = counterpart(&item.to_js_value(), context)? {
-            path.push(HeapVal::from_js_value(item));
+    // Rooted copies first: a structured clone can run script (getters), the collector can run
+    // then, and `state` is a Rust value it neither sees nor updates. Its heap references are
+    // written back only once nothing runs any more.
+    let target = state.target.to_js_value();
+    let current = state.current.to_js_value();
+    let items: Vec<JsValue> = state.path.iter().map(HeapVal::to_js_value).collect();
+    let values: Vec<JsValue> = state.fields.iter().map(|(_, v)| v.to_js_value()).collect();
+    let target = same(&target, context)?;
+    let current = same(&current, context)?;
+    let mut path = Vec::with_capacity(items.len());
+    for item in &items {
+        if let Some(item) = counterpart(item, context)? {
+            path.push(item);
         }
     }
-    state.path = path;
-    for (_, value) in &mut state.fields {
-        *value = HeapVal::from_js_value(mine(&value.to_js_value(), context)?);
+    let values = values
+        .iter()
+        .map(|value| mine(value, context))
+        .collect::<JsResult<Vec<_>>>()?;
+    state.target = HeapVal::from_js_value(target);
+    state.current = HeapVal::from_js_value(current);
+    state.path = path.into_iter().map(HeapVal::from_js_value).collect();
+    for ((_, slot), value) in state.fields.iter_mut().zip(values) {
+        *slot = HeapVal::from_js_value(value);
     }
     Ok(())
-}
-
-/// A new target on `prototype` that a host knows by `id` — a node of its document — allocated in
-/// `heap`. See [`super::host_id`] and [`super::hold`].
-pub fn host_target_in(prototype: JsObject, id: u64, heap: &mut boa_engine::heap::Heap) -> JsObject {
-    let kind = Kind::Host {
-        id,
-        held: Vec::new(),
-    };
-    let data = TargetData::new(kind, heap);
-    JsObject::from_proto_and_data_in(prototype, data, heap)
-}
-
-/// [`host_target_in`] for a node that has an object in another world already: `sibling`, which the
-/// new one shares its listeners with, as every world's objects for a node hear the same events.
-pub fn host_target_beside_in(
-    prototype: JsObject,
-    id: u64,
-    sibling: &JsObject,
-    heap: &mut boa_engine::heap::Heap,
-) -> JsObject {
-    let kind = Kind::Host {
-        id,
-        held: Vec::new(),
-    };
-    let data = match sibling.downcast_ref::<TargetData>() {
-        Some(sibling) => sibling.sharing(kind),
-        None => TargetData::new(kind, heap),
-    };
-    JsObject::from_proto_and_data_in(prototype, data, heap)
 }

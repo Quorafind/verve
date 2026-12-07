@@ -9,12 +9,15 @@
 mod atoms;
 mod background;
 mod cache;
+mod calc_expr;
 mod chunks;
 mod controls;
 mod display_list;
 mod edit;
+mod effects;
 mod engine;
 mod engine_helpers;
+mod engine_paint;
 mod engine_query;
 mod flow;
 pub mod fonts;
@@ -26,6 +29,7 @@ mod impact;
 mod incremental;
 mod inline;
 mod layout;
+mod layout_tree;
 mod marker;
 mod mask;
 mod measure;
@@ -33,6 +37,7 @@ mod paint;
 mod paint_style;
 mod place;
 mod props;
+mod props_anchor;
 mod replaced;
 mod shadow;
 mod shaping;
@@ -43,13 +48,17 @@ mod transform;
 mod tree;
 mod value;
 
-pub use controls::{BULLET, ControlKind, ControlLook, DateKind, PLACEHOLDER, SelectOption};
+pub use controls::{
+    BULLET, ControlKind, ControlLook, DateKind, MediaBarState, PLACEHOLDER, SelectOption,
+};
 pub use display_list::{
-    AppRegionKind, Border, BorderLine, Chunk, ChunkId, Cursor, DecorationKind, DisplayList, Fill,
-    ImageKey, ObjectFit, PaintItem, Placed, PlacedMask, RasterSpec, ResolvedHitbox,
-    ResolvedScroller, Rgba, Shadow, VectorSpec,
+    AppRegionKind, Border, BorderImageItem, BorderLine, BoxItem, Chunk, ChunkId, ControlItem,
+    Cursor, DecorationKind, DisplayList, Fill, FilterItem, ImageKey, ObjectFit, PaintItem, Placed,
+    PlacedMask, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba, Shadow, TransformItem,
+    VectorSpec,
 };
 pub use edit::Edits;
+pub use effects::{BlendMode, BorderImageRepeat, ClipPathShape, FilterOp};
 pub use engine::LayoutEngine;
 pub use fonts::{FontRegistry, Platform};
 pub use gradient::{
@@ -65,6 +74,10 @@ pub use inline::{
 };
 pub use marker::{Bullet, Symbol};
 pub use mask::{Composite, MaskItem, MaskLayer};
-pub use measure::{FontKey, FontMetrics, HeadlessMeasurer, PlacedGlyph, ShapedRun, TextMeasurer};
+pub use measure::{
+    FaceDescriptors, FontKey, FontMetrics, FontRequest, GlyphBuf, Glyphs, HeadlessMeasurer,
+    PlacedGlyph, ShapedRun, Slant, TextMeasurer,
+};
 pub use smooth::{Glides, Smooth};
 pub use svg::rasterize as rasterize_svg;
+pub use transform::Affine2D;

@@ -10,17 +10,25 @@ use crate::display_list::{ImageKey, ObjectFit};
 use crate::images::{canvas_key, key_for_url};
 use crate::value::{Dim, Units, length_percent, words};
 
-/// The picture a replaced element shows: an `<img>`'s, or a `<video>`'s poster.
+/// Whether a replaced element paints a static/canvas image key or a live per-node video surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplacedKind {
+    Picture(ImageKey),
+    Video,
+}
+
+/// The picture or video surface a replaced element shows: an `<img>`, a `<canvas>`, or a `<video>`
+/// (live video frame once ready, otherwise its `poster`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Replaced {
-    pub key: ImageKey,
-    /// The picture's size in CSS pixels (its pixels over its density).
+    pub kind: ReplacedKind,
+    /// The surface's intrinsic size in CSS pixels (its pixels over its density).
     pub natural: [f32; 2],
     pub fit: ObjectFit,
     pub position: [Pos; 2],
 }
 
-/// The picture of the replaced element `node` once its bytes have arrived.
+/// The picture or live video surface of the replaced element `node` once ready.
 pub(crate) fn read_picture(
     snapshot: &Snapshot,
     node: NodeId,
@@ -35,6 +43,21 @@ pub(crate) fn read_picture(
             (url.as_str(), *density)
         }
         "video" => {
+            if let Some(media) = snapshot.media.get(&node)
+                && media.ready_state >= 2
+                && media.width > 0
+                && media.height > 0
+            {
+                let style = |property: &str| snapshot.style(node, property);
+                return Some(Replaced {
+                    kind: ReplacedKind::Video,
+                    natural: [media.width as f32, media.height as f32],
+                    fit: object_fit(style("object-fit").unwrap_or("contain")),
+                    position: style("object-position")
+                        .and_then(|text| position(text, units))
+                        .unwrap_or([Pos::CENTER; 2]),
+                });
+            }
             let source = snapshot.dom.get(node)?.attr("poster")?;
             poster = verve_dom::canvas::sources::resolve_against(&snapshot.base_url, source)?;
             (poster.as_str(), 1.)
@@ -46,7 +69,7 @@ pub(crate) fn read_picture(
     let density = density.max(0.01);
     let style = |property: &str| snapshot.style(node, property);
     Some(Replaced {
-        key: key_for_url(url),
+        kind: ReplacedKind::Picture(key_for_url(url)),
         natural: [width as f32 / density, height as f32 / density],
         fit: object_fit(style("object-fit").unwrap_or("fill")),
         position: style("object-position")
@@ -55,12 +78,44 @@ pub(crate) fn read_picture(
     })
 }
 
-/// Whether `node` shows a picture and nothing of what is inside it: a drawing, or a canvas (its
-/// children are the fallback of a browser with no canvas). Elements that draw their own content
-/// (P32's form controls) are added here, not beside the caller.
+/// Whether `node` is an atomic inline when its `display` is `inline`, as in a browser: a replaced
+/// element (`<img>`, `<video>`, `<canvas>`, `<iframe>`, the outer `<svg>`) or a form control,
+/// never an inline box around its children (it would hold none, and show nothing). `<object>`
+/// and `<embed>` are left out: their children are fallback content a page shows.
+pub(crate) fn is_atomic_inline(snapshot: &Snapshot, node: NodeId) -> bool {
+    let Some(found) = snapshot.dom.get(node) else {
+        return false;
+    };
+    let html = found.namespace == verve_dom::dom::Namespace::Html;
+    crate::svg::is_root(snapshot, node)
+        || (html
+            && matches!(
+                found.tag(),
+                Some(
+                    "img"
+                        | "video"
+                        | "audio"
+                        | "canvas"
+                        | "iframe"
+                        | "input"
+                        | "select"
+                        | "textarea"
+                        | "button"
+                        | "progress"
+                        | "meter"
+                )
+            ))
+        || crate::controls::draws_itself(snapshot, node)
+}
+
+/// Whether `node` shows its own media/drawing surface and none of its fallback child boxes
+/// (`<svg>`, `<canvas>`, `<video>`, `<audio>`, or self-drawing form controls).
 pub(crate) fn has_no_inner_boxes(snapshot: &Snapshot, node: NodeId) -> bool {
     crate::svg::is_root(snapshot, node)
-        || snapshot.dom.get(node).and_then(|n| n.tag()) == Some("canvas")
+        || matches!(
+            snapshot.dom.get(node).and_then(|n| n.tag()),
+            Some("canvas" | "video" | "audio")
+        )
         || crate::controls::draws_itself(snapshot, node)
 }
 
@@ -70,7 +125,7 @@ fn read_surface(snapshot: &Snapshot, node: NodeId, units: &Units) -> Option<Repl
     let frame = snapshot.canvases.get(&node)?;
     let style = |property: &str| snapshot.style(node, property);
     Some(Replaced {
-        key: canvas_key(node, frame.generation),
+        kind: ReplacedKind::Picture(canvas_key(node, frame.generation)),
         natural: [frame.width as f32, frame.height as f32],
         fit: object_fit(style("object-fit").unwrap_or("fill")),
         position: style("object-position")

@@ -7,8 +7,7 @@ use boa_engine::{Context, JsResult, JsValue};
 use tiny_skia::Pixmap;
 
 use crate::bind::{Kind, handle_of, node_id};
-use crate::canvas::context2d::Canvas2d;
-use crate::canvas::store::{CanvasStore, warn_video_once};
+use crate::canvas::store::{CanvasId, CanvasStore, warn_video_once};
 use crate::dom::NodeId;
 use crate::state::{State, shared};
 
@@ -23,23 +22,27 @@ pub struct Source {
 pub fn source_pixmap(value: &JsValue, context: &mut Context) -> JsResult<Option<Source>> {
     let state = shared(context);
     let mut state = state.borrow_mut();
-    let store = &state.canvas;
     if let Some(id) = handle_of(value, Kind::Bitmap) {
-        let pixmap = store.bitmaps.get(&id).cloned();
+        let pixmap = state.canvas.bitmaps.get(&id).cloned();
         return Ok(pixmap.map(|pixmap| Source {
             pixmap,
             tainted: false,
         }));
     }
     if let Some(id) = handle_of(value, Kind::Offscreen) {
-        return Ok(store.canvases.get(&id).and_then(copy_canvas));
+        return Ok(copy_canvas_id(&mut state.canvas, id));
     }
     let Some(node) = node_id(value) else {
         return Ok(None);
     };
     let tag = state.dom.get(node).and_then(|node| node.tag());
     Ok(match tag {
-        Some("canvas") => element_canvas(store, node).and_then(copy_canvas),
+        Some("canvas") => state
+            .canvas
+            .elements
+            .get(&node)
+            .copied()
+            .and_then(|id| copy_canvas_id(&mut state.canvas, id)),
         Some("img") => image_source(&mut state, node),
         Some("video" | "audio") => {
             warn_video_once(&mut state, context);
@@ -49,22 +52,24 @@ pub fn source_pixmap(value: &JsValue, context: &mut Context) -> JsResult<Option<
     })
 }
 
-fn element_canvas(store: &CanvasStore, node: NodeId) -> Option<&Canvas2d> {
-    store.canvases.get(store.elements.get(&node)?)
-}
-
 /// A copy of the canvas's pixels, so drawing it into itself reads what it was.
-fn copy_canvas(canvas: &Canvas2d) -> Option<Source> {
+fn copy_canvas_id(store: &mut CanvasStore, id: CanvasId) -> Option<Source> {
+    let (pixmap, tainted) = store.export_canvas(id)?;
     Some(Source {
-        pixmap: Arc::new(canvas.pixmap.clone()?),
-        tainted: canvas.tainted,
+        pixmap: Arc::new(pixmap?),
+        tainted,
     })
 }
 
 fn image_source(state: &mut State, node: NodeId) -> Option<Source> {
     let url = state.images.nodes.get(&node)?.url.clone()?;
     state.images.natural(&url)?;
-    let tainted = state.images.is_tainted(&url);
+    // An image of another origin taints the canvas, unless this element asked for it with
+    // `crossorigin` and the server allowed it: the same bytes drawn from an element without
+    // the attribute still taint.
+    let allowed =
+        state.images.cors.contains(&url) && state.dom.get_attr(node, "crossorigin").is_some();
+    let tainted = state.images.is_tainted(&url) && !allowed;
     let pixmap = state.images.pixmap(&url)?;
     Some(Source { pixmap, tainted })
 }

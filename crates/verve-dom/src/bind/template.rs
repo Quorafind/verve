@@ -36,7 +36,7 @@ pub fn template_target(context: &mut Context, id: NodeId) -> Option<NodeId> {
         // The template keeps its content alive.
         let template = wrap(context, id).as_object().expect("an element");
         let content = wrap(context, fragment).as_object().expect("a fragment");
-        verve::dom_events::hold(&template, |held| held.push(content.clone()));
+        verve::dom_events::hold(&template, |held| held.push(content.clone().into()));
     }
     with_dom(context, |dom| {
         let children = dom.children(id).to_vec();

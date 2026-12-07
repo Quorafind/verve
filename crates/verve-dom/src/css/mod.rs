@@ -50,13 +50,17 @@
 //! selector engine of its own.
 
 mod animate;
+mod apply;
 mod bloom;
 mod boxes;
 mod calc;
 mod cascade;
 mod color;
+pub(crate) mod color_value;
 mod counters;
 mod easing;
+mod grammar;
+mod hints;
 mod interpolate;
 mod layer;
 mod logical;
@@ -69,36 +73,46 @@ mod pseudo;
 mod reach;
 mod scope;
 mod selector;
+mod serialize;
 mod sheet;
 mod shorthand;
 mod style;
 mod styler;
+pub(crate) mod supports;
 mod syntax;
 mod transform;
+mod validity;
 mod values;
 
 pub(crate) use animate::{
     AnimationStore, Direction, Event as AnimationEvent, Fill, Keyframes,
     Outcome as AnimationOutcome, PlayState, Timing,
 };
+pub use animate::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 pub use calc::{LengthCalc, angle, length, length_calc, number};
 pub(crate) use cascade::style_of_part;
 pub use cascade::{Computed, Origin, Refreshed, Style, style_of};
 pub use color::{color, color_with};
+pub(crate) use color_value::checked as checked_color;
 pub(crate) use easing::Easing;
+pub(crate) use grammar::checked as checked_grammar;
 pub(crate) use logical::computed as logical_computed;
 pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;
 pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
 pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
-pub use sheet::{Declaration, Sheet, declarations, split_rules};
+pub(crate) use serialize::{
+    box_sides, computed as computed_text, sides_text, specified as specified_text,
+};
+pub(crate) use sheet::valid_float_value;
+pub use sheet::{Declaration, FontFaceRule, Sheet, declarations, split_rules};
 pub use styler::Styler;
 pub(crate) use syntax::family_names;
 pub use syntax::{
     call_arguments, font_families, function_name, function_parts, split_slices, split_trimmed,
     unquote, words,
 };
-pub use transform::{TransformArgument, TransformFunction, transform_list};
+pub use transform::{TransformArgument, TransformFunction, parse_angle_rad, transform_list};
 pub(crate) use values::{
     ROOT_FONT_SIZE, computed_lengths, font_longhands, font_size_px, value_or_initial,
 };
@@ -196,5 +210,71 @@ mod tests {
         assert!(MediaQuery::new("(prefers-color-scheme: dark)").matches(&env));
         assert!(MediaQuery::new("print, (width < 600px)").matches(&env));
         assert!(!MediaQuery::new("not all and (prefers-color-scheme: dark)").matches(&env));
+        assert!(MediaQuery::new("(400px <= width < 600px)").matches(&env));
+        assert!(!MediaQuery::new("(500px < width < 600px)").matches(&env));
+        assert!(!MediaQuery::new("(100px < width < 400px)").matches(&env));
+        assert!(!MediaQuery::new("(400px < width > 600px)").matches(&env));
+    }
+
+    #[test]
+    fn phase_a1_cascade_supports_nesting_values_and_cjk() {
+        assert!(supports::evaluate("(display: grid) and (not (foo: bar))"));
+        assert!(!supports::evaluate("(display: grid) and (foo: bar)"));
+        assert!(supports::evaluate("selector(:has(> a))"));
+        assert!(!supports::evaluate("(display: subgrid)"));
+        assert!(supports::evaluate("(grid-template-columns: subgrid)"));
+        assert!(!supports::evaluate("(grid-template-columns: masonry)"));
+        assert!(supports::evaluate("(top: anchor(bottom))"));
+        assert!(!supports::evaluate("(width: anchor-size(width))"));
+        assert!(supports::evaluate("(animation-timeline: scroll())"));
+        assert!(!supports::evaluate("(animation-timeline: view())"));
+        assert!(supports::evaluate("(-webkit-background-clip: text)"));
+        assert!(supports::evaluate("(color: oklch(0.6 0.2 30))"));
+        assert!(!supports::evaluate("(color: not-a-color)"));
+        assert!(supports::evaluate("(opacity: 0.5)"));
+        assert!(supports::evaluate("(opacity: 50%)"));
+        assert!(!supports::evaluate("(opacity: bogus)"));
+        assert!(supports::evaluate("(mix-blend-mode: multiply)"));
+        assert!(!supports::evaluate("(mix-blend-mode: bogus)"));
+        assert!(supports::evaluate("(z-index: 10)"));
+        assert!(!supports::evaluate("(z-index: 1.5)"));
+
+        let mut dom = Dom::new();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "id", "parent");
+        let child = dom.create_element("div");
+        dom.set_attr(child, "id", "child");
+        dom.append(dom.body, parent);
+        dom.append(parent, child);
+        dom.set_target_fragment(Some("child"));
+
+        let sheet = Sheet::parse(
+            r#"
+            #parent {
+                width: 200px;
+                & > #child {
+                    color: light-dark(rgb(0, 128, 0), rgb(255, 0, 0));
+                    width: calc(100px * sin(90deg));
+                    background-color: rgb(from red calc(r * 0.5) g b);
+                }
+                @media (width >= 1000px) {
+                    height: 50px;
+                }
+            }
+            :is(#child, :unknown-future(1)) { margin-top: 12px; }
+            #child:target { padding-left: 8px; }
+            @supports (not-a-prop: 1px) { #child { width: 999px; } }
+            "#,
+        );
+        let computed = Computed::cascade(&dom, &styler(&sheet));
+        assert_eq!(computed.get(parent, "height"), Some("50px"));
+        assert_eq!(computed.get(child, "color"), Some("rgb(0, 128, 0)"));
+        assert_eq!(computed.get(child, "width"), Some("100px"));
+        assert_eq!(
+            computed.get(child, "background-color"),
+            Some("color(srgb 0.5 0 0)")
+        );
+        assert_eq!(computed.get(child, "margin-top"), Some("12px"));
+        assert_eq!(computed.get(child, "padding-left"), Some("8px"));
     }
 }

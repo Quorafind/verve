@@ -31,7 +31,7 @@ use crate::WakeSlot;
 mod custom;
 pub(crate) mod gate;
 
-pub use crate::network::fetch::{InternalFetch, fetch_internal};
+pub use crate::network::fetch::{InternalFetch, PageClient, fetch_internal};
 pub(crate) use custom::begin as begin_custom;
 pub(crate) use gate::Gate;
 
@@ -89,6 +89,10 @@ pub struct RequestHead {
     pub referrer: String,
     /// The origin of the page that made the request, when the host said which.
     pub initiator: Option<String>,
+    /// Whether the request carries cookies and keeps those its response sets, as its
+    /// credentials mode and the same-origin policy decide (`docs/cookies.md`). A host that
+    /// attaches cookies itself heeds it.
+    pub credentials: bool,
 }
 
 /// A response's status line and headers.
@@ -287,6 +291,15 @@ pub trait BrowserNet {
         decide.decide(ResponseDecision::Continue(response));
     }
 
+    /// The schemes [`BrowserNet::custom`] answers whose answers a page of another origin may
+    /// read (Electron's `corsEnabled` privilege). Such a request goes as Electron 39.8.10 sends
+    /// it: no `Origin`, no preflight, no `Access-Control-Allow-Origin` asked for. A page's `cors`
+    /// request for another custom scheme of another origin is refused before the host is asked
+    /// ([`cross_scheme_refusal`]); in `no-cors` mode its answer is opaque. The default is none.
+    fn cors_schemes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A request moved or ended. Nothing is awaited.
     fn notify(&self, _event: NetEvent, _cx: &mut Context) {}
 
@@ -305,6 +318,21 @@ pub trait BrowserNet {
     fn user_agent(&self) -> Option<String> {
         None
     }
+
+    /// The realm waits in a nested beat ([`crate::Focus`]) from now on: a synchronous request,
+    /// with the realm's tasks held until it ends. What the host says of the requests made in it
+    /// (their ids are above `mark`) has to reach the realm by its [`Responder`]s and
+    /// [`Decider`]s now, not in a task of the realm's. The default does nothing.
+    fn focus_begin(&self, _mark: u64, _context: &mut Context) {}
+
+    /// One beat of that wait: the host sends on what the realm asked of other threads, and hears
+    /// what they said of the wait's requests. Answers how many things it heard.
+    fn focus_beat(&self, _context: &mut Context) -> usize {
+        0
+    }
+
+    /// The wait is over: what the host heard for it and has not passed on yet, it passes on now.
+    fn focus_end(&self, _context: &mut Context) {}
 }
 
 // ─── What a host says back ──────────────────────────────────────────────────────────────────
@@ -340,6 +368,14 @@ impl Inbox {
 
     fn is_empty(&self) -> bool {
         self.queue.lock().is_ok_and(|queue| queue.is_empty())
+    }
+
+    /// Puts `held` back in front of what came since, in its order.
+    fn requeue(&self, mut held: VecDeque<(u64, Inbound)>) {
+        if let Ok(mut queue) = self.queue.lock() {
+            held.append(&mut queue);
+            *queue = held;
+        }
     }
 }
 
@@ -425,6 +461,35 @@ pub(crate) fn fresh_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The cookies a realm's requests carry: the embedder's jar, which `document.cookie` reads too.
+/// A request that includes credentials gets its `Cookie` header from [`CookieJar::header`]
+/// before the host is asked about it, and each `Set-Cookie` of its response goes to
+/// [`CookieJar::store`] once the host has seen the head (`docs/cookies.md`). Shared across the
+/// realm and the workers it starts.
+pub trait CookieJar: Send + Sync {
+    /// The `Cookie` header of a request for `url`: the `name=value` pairs of the cookies it
+    /// carries, `HttpOnly` ones included, joined with `; `; empty for none.
+    fn header(&self, url: &url::Url) -> String;
+
+    /// The response to a request for `url` said `Set-Cookie: line`: stored if the jar takes it.
+    fn store(&self, url: &url::Url, line: &str);
+}
+
+/// Why a page's `cors` request for a scheme no page of another origin may read is refused, as
+/// the console says it after `has been blocked by CORS policy: `. `cors_schemes` are the custom
+/// ones that may be read ([`BrowserNet::cors_schemes`]). Chromium's list also names its own
+/// `chrome:` schemes, which Verve has not.
+pub fn cross_scheme_refusal(cors_schemes: &[String]) -> String {
+    let mut schemes: Vec<&str> = cors_schemes.iter().map(String::as_str).collect();
+    schemes.extend(["data", "http", "https"]);
+    schemes.sort_unstable();
+    schemes.dedup();
+    format!(
+        "Cross origin requests are only supported for protocol schemes: {}.",
+        schemes.join(", ")
+    )
+}
+
 /// What is waiting for a host's decision.
 pub(crate) enum Waiting {
     Request(RequestThen),
@@ -440,6 +505,17 @@ pub(crate) type ResponseThen = Box<dyn FnOnce(Option<ResponseDecision>, &mut Con
 #[derive(Default)]
 pub(crate) struct State {
     pub net: Option<Rc<dyn BrowserNet>>,
+    /// The cookies the realm's requests carry.
+    pub jar: Option<Arc<dyn CookieJar>>,
+    /// The page whose script or document is calling `fetch` now ([`as_page`]).
+    page: Option<PageClient>,
+    /// The realm is a web page's: its `Request`s and `Response`s guard their headers
+    /// ([`crate::Runtime::set_web_page`]).
+    web_page: bool,
+    /// The host's own request is being made ([`as_host`]).
+    host: bool,
+    /// The HTTP credentials that worked for the realm's pages.
+    pub auth: crate::network::fetch::auth::Cache,
     inbox: Option<Arc<Inbox>>,
     waiting: HashMap<u64, Waiting>,
     pub custom: HashMap<u64, custom::Custom>,
@@ -463,6 +539,73 @@ fn inbox(cx: &Context) -> Arc<Inbox> {
             wake: Arc::clone(wake),
         })
     }))
+}
+
+/// Runs `f`, in which the realm's `fetch` sends what it is asked for as a request of the web
+/// page whose origin is `origin` (written, `null` for an opaque one), made by `what` (`fetch`,
+/// `XMLHttpRequest`, `script`... as the console names it): the same-origin policy holds for it
+/// (`docs/cors.md`). A host's DOM calls the page's `fetch` this way, and whatever stands in the
+/// global's place (the host's own `fetch`) is still the one called.
+pub fn as_page<R>(
+    cx: &mut Context,
+    origin: &str,
+    what: &'static str,
+    f: impl FnOnce(&mut Context) -> R,
+) -> R {
+    let client = PageClient {
+        origin: origin.to_owned(),
+        what,
+        preflight: false,
+        referrer: String::new(),
+    };
+    as_page_with(cx, client, f)
+}
+
+/// [`as_page`], for the page `client` says, with its flags.
+pub fn as_page_with<R>(
+    cx: &mut Context,
+    client: PageClient,
+    f: impl FnOnce(&mut Context) -> R,
+) -> R {
+    let before = crate::shared(cx).browser.borrow_mut().page.replace(client);
+    let result = f(cx);
+    crate::shared(cx).browser.borrow_mut().page = before;
+    result
+}
+
+/// Runs `f`, in which the realm's `fetch` makes the host's own request, a DOM's load: the
+/// `Request` it makes keeps the headers the host set, those a page may not set included (a
+/// media load's `Accept-Encoding: identity`), as the browser's own requests do in Chromium.
+pub fn as_host<R>(cx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
+    let before = std::mem::replace(&mut crate::shared(cx).browser.borrow_mut().host, true);
+    let result = f(cx);
+    crate::shared(cx).browser.borrow_mut().host = before;
+    result
+}
+
+/// Whether a `Request` or `Response` made now guards its headers: in a web page's realm, when
+/// the request is not the host's own.
+pub(crate) fn guards_headers(cx: &Context) -> bool {
+    let shared = crate::shared(cx);
+    let state = shared.browser.borrow();
+    state.web_page && !state.host
+}
+
+/// Whether the realm is a web page's ([`crate::Runtime::set_web_page`]): its `fetch` reads a
+/// response as Chromium does (`http` parser's `insecureHTTPParser`).
+pub(crate) fn web_page(cx: &Context) -> bool {
+    crate::shared(cx).browser.borrow().web_page
+}
+
+/// The page the `fetch` called now is sent for ([`as_page`]). Taken: whatever that `fetch` runs
+/// (a getter of its init, a DOM load it starts) fetches as itself.
+pub(crate) fn page_client(cx: &Context) -> Option<PageClient> {
+    crate::shared(cx).browser.borrow_mut().page.take()
+}
+
+/// The realm's cookie jar.
+pub(crate) fn cookie_jar(cx: &Context) -> Option<Arc<dyn CookieJar>> {
+    crate::shared(cx).browser.borrow().jar.clone()
 }
 
 /// The hook the realm's own `fetch` goes through.
@@ -491,36 +634,76 @@ pub(crate) fn deliver(cx: &mut Context) -> usize {
             return heard;
         };
         heard += 1;
-        match what {
-            Inbound::Request(decision) => {
-                let waiting = crate::shared(cx)
-                    .browser
-                    .borrow_mut()
-                    .waiting
-                    .remove(&ticket);
-                if let Some(Waiting::Request(then)) = waiting {
-                    then(decision, cx);
-                }
-            }
-            Inbound::Response(decision) => {
-                let waiting = crate::shared(cx)
-                    .browser
-                    .borrow_mut()
-                    .waiting
-                    .remove(&ticket);
-                if let Some(Waiting::Response(then)) = waiting {
-                    then(decision, cx);
-                }
-            }
-            reply => custom::heard(ticket, reply, cx),
-        }
-        // A job that fails reports itself; there is nothing for this beat to do about it.
-        let _ = cx.run_jobs();
+        hear(ticket, what, cx);
     }
     if !inbox.is_empty() {
         crate::shared(cx).wake.wake();
     }
     heard
+}
+
+/// [`deliver`] for a nested beat ([`crate::Focus`]): only what is said of tickets after `mark`
+/// is heard; the rest goes to `held`, in its order.
+pub(crate) fn deliver_after(
+    mark: u64,
+    held: &mut VecDeque<(u64, Inbound)>,
+    cx: &mut Context,
+) -> usize {
+    let Some(inbox) = crate::shared(cx).browser.borrow().inbox.clone() else {
+        return 0;
+    };
+    let mut heard = 0;
+    while heard < PER_BEAT {
+        let Some((ticket, what)) = inbox.pop() else {
+            break;
+        };
+        if ticket <= mark {
+            held.push_back((ticket, what));
+            continue;
+        }
+        heard += 1;
+        hear(ticket, what, cx);
+    }
+    heard
+}
+
+/// Puts what a nested beat held back in front of the inbox, for the next ordinary beat.
+pub(crate) fn put_back(held: VecDeque<(u64, Inbound)>, cx: &Context) {
+    if held.is_empty() {
+        return;
+    }
+    if let Some(inbox) = crate::shared(cx).browser.borrow().inbox.clone() {
+        inbox.requeue(held);
+    }
+}
+
+/// What a host said of `ticket`, to what waits for it; then the microtasks that queued.
+fn hear(ticket: u64, what: Inbound, cx: &mut Context) {
+    match what {
+        Inbound::Request(decision) => {
+            let waiting = crate::shared(cx)
+                .browser
+                .borrow_mut()
+                .waiting
+                .remove(&ticket);
+            if let Some(Waiting::Request(then)) = waiting {
+                then(decision, cx);
+            }
+        }
+        Inbound::Response(decision) => {
+            let waiting = crate::shared(cx)
+                .browser
+                .borrow_mut()
+                .waiting
+                .remove(&ticket);
+            if let Some(Waiting::Response(then)) = waiting {
+                then(decision, cx);
+            }
+        }
+        reply => custom::heard(ticket, reply, cx),
+    }
+    // A job that fails reports itself; there is nothing for this beat to do about it.
+    let _ = cx.run_jobs();
 }
 
 impl crate::Runtime {
@@ -529,6 +712,20 @@ impl crate::Runtime {
     /// away. Requests already under way finish as they began.
     pub fn set_browser_net(&mut self, net: Option<Rc<dyn BrowserNet>>) {
         crate::shared(&self.context).browser.borrow_mut().net = net;
+    }
+
+    /// Says whether this realm is a web page's. A page's `Request` drops the headers only the
+    /// browser may set (`Cookie`, `Host`, `Origin`, `Sec-*`...) and its `Response` drops
+    /// `Set-Cookie`, as the Fetch standard's guards have it; Node's realm, like undici, forbids
+    /// nothing, and that is the default. The host's own requests ([`as_host`]) are not guarded.
+    pub fn set_web_page(&mut self, on: bool) {
+        crate::shared(&self.context).browser.borrow_mut().web_page = on;
+    }
+
+    /// Gives this realm's requests (and its workers') the cookies of `jar`, as [`CookieJar`]
+    /// describes; `None` sends them without.
+    pub fn set_cookie_jar(&mut self, jar: Option<Arc<dyn CookieJar>>) {
+        crate::shared(&self.context).browser.borrow_mut().jar = jar;
     }
 }
 

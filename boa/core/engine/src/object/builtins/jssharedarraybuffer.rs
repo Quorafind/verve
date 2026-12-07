@@ -110,6 +110,15 @@ impl JsSharedArrayBuffer {
         src.to_vec()
     }
 
+    /// Stores `bytes` from the start of this [`JsSharedArrayBuffer`], each byte with `SeqCst`
+    /// ordering; bytes past its length are left out.
+    pub fn store(&self, bytes: &[u8]) {
+        let obj = self.borrow();
+        for (to, from) in obj.data().bytes(Ordering::SeqCst).iter().zip(bytes) {
+            to.store(*from, Ordering::SeqCst);
+        }
+    }
+
     /// Gets the raw buffer of this `JsSharedArrayBuffer`.
     #[inline]
     #[must_use]

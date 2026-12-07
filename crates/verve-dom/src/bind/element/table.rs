@@ -3,7 +3,6 @@
 use boa_engine::{Context, JsResult, JsValue};
 use verve::native::arg;
 
-use super::Reflect;
 use crate::bind::node::{read_dom, with_dom, wrap, wrap_opt};
 use crate::bind::{Accessor, Method, dom_error, node_of};
 use crate::dom::{Dom, NodeId};
@@ -344,11 +343,3 @@ pub(super) const CELL_ACCESSORS: &[Accessor] = &[(
     }),
     None,
 )];
-
-pub(super) const CELL_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("colSpan", "colspan", Reflect::Number(1)),
-    ("rowSpan", "rowspan", Reflect::Number(1)),
-    ("headers", "headers", Reflect::Text),
-    ("scope", "scope", Reflect::Text),
-    ("abbr", "abbr", Reflect::Text),
-];

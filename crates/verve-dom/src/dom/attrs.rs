@@ -1,7 +1,6 @@
 //! A node's attributes, classes and inline style: written, read and logged for the observers.
 
-use super::{AttrChange, Dom, Mutation, Namespace, Node, NodeId, parse_style};
-use crate::field::Draft;
+use super::{AttrChange, Dom, Mutation, Namespace, NodeId, parse_style};
 
 impl Dom {
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
@@ -10,50 +9,73 @@ impl Dom {
         } else {
             name.to_owned()
         };
+        if name == "form" {
+            self.unlink_form(id);
+        }
+        self.renamed(id, &name, Some(value));
         let old = if self.record_mutations || self.watch_attrs {
             self.get_attr(id, &name)
         } else {
             None
         };
+        let old_type = self.input_type_before(id, &name);
         let Some(node) = self.node_mut(id) else {
             return;
         };
         let mut saw_inherit = false;
         match name.as_str() {
             "class" => {
-                node.classes = value.split_whitespace().map(str::to_owned).collect();
-                // An empty `class=""` is an attribute still.
-                upsert(&mut node.attrs, "class", "");
+                // The text as written, and the classes it names: split at ASCII whitespace only.
+                let data = node.element_mut();
+                data.set_classes_vec(class_words(value).map(str::to_owned).collect());
+                data.upsert_attr("class", value);
             }
             "style" => {
                 let (style, important) = parse_style(value);
                 saw_inherit = style
                     .iter()
                     .any(|(_, v)| v.trim().eq_ignore_ascii_case("inherit"));
-                node.style = style;
-                node.important = important;
-                upsert(&mut node.attrs, "style", "");
+                let data = node.element_mut();
+                data.set_style_vecs(style, important);
+                // The attribute keeps its text as written; the declarations are what it says.
+                data.upsert_attr("style", value);
             }
-            "value" if node.draft.is_some() => {
-                // The default value: what the field shows until something is typed or set.
-                upsert(&mut node.attrs, &name, value);
-                if !node.dirty_value {
-                    node.draft = Some(Draft::new(value));
+            "value" if node.draft().is_some() => {
+                // The default value: what the field shows until something is typed or set. The
+                // caret stays where it is, as far as the new text goes.
+                node.element_mut().upsert_attr(&name, value);
+                if !node.dirty_value()
+                    && let Some(draft) = node.draft_mut()
+                {
+                    draft.reset_text(value);
                 }
             }
             "checked" if node.tag() == Some("input") => {
-                upsert(&mut node.attrs, &name, value);
-                if !node.dirty_checked {
-                    node.checked = true;
+                node.element_mut().upsert_attr(&name, value);
+                if !node.dirty_checked() {
+                    node.set_checked(true);
                 }
             }
-            _ => upsert(&mut node.attrs, &name, value),
+            _ => node.element_mut().upsert_attr(&name, value),
         }
         if saw_inherit {
             self.inline_inherit = true;
         }
+        if let Some(old_type) = old_type {
+            self.input_type_changed(id, &old_type);
+        }
+        if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
+            self.nonces.insert(id, value.to_owned());
+        }
+        if name == "selected" {
+            self.option_selected_attr_changed(id, true);
+        }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
-            self.detach_iframe_document(id);
+            // A `javascript:` address runs in the document the frame shows, which stays.
+            if !self.is_javascript_iframe(id) {
+                self.detach_iframe_document(id);
+            }
+            self.note_iframe_navigation(id);
         }
         self.note_slot_input(Some(&name));
         if name == "style" {
@@ -69,6 +91,14 @@ impl Dom {
         });
     }
 
+    /// The type an `<input>` has before its `type` attribute (`name`) changes; `None` for any
+    /// other change.
+    fn input_type_before(&self, id: NodeId, name: &str) -> Option<String> {
+        let node = self.get(id)?;
+        (name == "type" && node.namespace == Namespace::Html && node.tag() == Some("input"))
+            .then(|| crate::controls::input_value::type_of(node.attr("type")))
+    }
+
     fn log_attr(&mut self, id: NodeId, name: &str, old: Option<String>, new: Option<String>) {
         if self.watch_attrs {
             let name = name.to_owned();
@@ -81,38 +111,77 @@ impl Dom {
         }
     }
 
+    /// Records initial `on*` event-handler attributes on parser-created elements when
+    /// `watch_attrs` is active so disconnected `innerHTML` fragments still install handlers.
+    pub(crate) fn log_parsed_handlers(&mut self, id: NodeId, data: &super::ElementData) {
+        if !self.watch_attrs {
+            return;
+        }
+        for (name, value) in &data.attrs {
+            if name.len() > 2 && name.starts_with("on") {
+                self.attr_log.push(AttrChange {
+                    node: id,
+                    name: name.to_string(),
+                    old: None,
+                    new: Some(value.to_string()),
+                });
+            }
+        }
+    }
+
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let name = if self.get(id).is_some_and(|n| n.namespace == Namespace::Html) {
             name.to_ascii_lowercase()
         } else {
             name.to_owned()
         };
+        if name == "form" {
+            self.unlink_form(id);
+        }
         let old = self.get_attr(id, &name);
         if old.is_none() {
             return;
         }
+        self.renamed(id, &name, None);
+        let old_type = self.input_type_before(id, &name);
         self.attr_ids.forget(id, &name);
         if let Some(node) = self.node_mut(id) {
             match name.as_str() {
-                "class" => node.classes.clear(),
-                "style" => {
-                    node.style.clear();
-                    node.important.clear();
+                "class" => node.element_mut().clear_classes(),
+                "style" => node.element_mut().clear_style(),
+                "checked" if node.tag() == Some("input") && !node.dirty_checked() => {
+                    node.set_checked(false);
                 }
-                "checked" if node.tag() == Some("input") && !node.dirty_checked => {
-                    node.checked = false
+                "value" if !node.dirty_value() && node.tag() == Some("input") => {
+                    if let Some(draft) = node.draft_mut() {
+                        draft.reset_text("");
+                    }
                 }
                 _ => {}
             }
-            node.attrs.retain(|(key, _)| *key != name);
+            node.element_mut().remove_attr(&name);
+            node.prune_empty_element();
             if name == "style" {
                 self.mark_style(id);
             } else {
                 self.mark(id);
             }
         }
+        if let Some(old_type) = old_type {
+            self.input_type_changed(id, &old_type);
+        }
+        if name == "nonce" && self.get(id).is_some_and(|n| n.is_element()) {
+            self.nonces.insert(id, String::new());
+        }
+        if name == "selected" {
+            self.option_selected_attr_changed(id, false);
+        }
         if matches!(name.as_str(), "src" | "srcdoc") && !self.is_blank_iframe(id) {
-            self.detach_iframe_document(id);
+            // A `javascript:` address runs in the document the frame shows, which stays.
+            if !self.is_javascript_iframe(id) {
+                self.detach_iframe_document(id);
+            }
+            self.note_iframe_navigation(id);
         }
         self.note_slot_input(Some(&name));
         self.log_attr(id, &name, old.clone(), None);
@@ -123,7 +192,7 @@ impl Dom {
         });
     }
 
-    /// The attribute as `getAttribute` answers it, `class` and `style` included.
+    /// The attribute as `getAttribute` answers it.
     pub fn get_attr(&self, id: NodeId, name: &str) -> Option<String> {
         let node = self.get(id)?;
         let lower;
@@ -133,26 +202,46 @@ impl Dom {
         } else {
             name
         };
-        match name {
-            "class" => node.attr("class").map(|_| node.classes.join(" ")),
-            "style" => node.attr("style").map(|_| style_text(node)),
-            other => node.attr(other).map(str::to_owned),
+        node.attr(name).map(str::to_owned)
+    }
+
+    /// The element's cryptographic nonce: what its `nonce` attribute last held, or a script
+    /// last set as its `nonce`; `""` for neither.
+    pub fn nonce(&self, id: NodeId) -> String {
+        match self.nonces.get(&id) {
+            Some(nonce) => nonce.clone(),
+            None => self.get_attr(id, "nonce").unwrap_or_default(),
         }
     }
 
-    /// Every attribute, `class` and `style` as their text, in the order they were set.
+    /// Sets the element's cryptographic nonce, leaving its `nonce` attribute as it is.
+    pub fn set_nonce(&mut self, id: NodeId, nonce: &str) {
+        self.nonces.insert(id, nonce.to_owned());
+    }
+
+    /// Every attribute, in the order they were set.
     pub fn attributes(&self, id: NodeId) -> Vec<(String, String)> {
         let Some(node) = self.get(id) else {
             return Vec::new();
         };
-        node.attrs
+        node.attrs()
             .iter()
-            .map(|(key, value)| match key.as_str() {
-                "class" => (key.clone(), node.classes.join(" ")),
-                "style" => (key.clone(), style_text(node)),
-                _ => (key.clone(), value.clone()),
-            })
+            .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect()
+    }
+
+    /// The inline declarations as `style.cssText` writes them.
+    pub fn style_text(&self, id: NodeId) -> String {
+        self.get(id)
+            .map(|node| written_style(node.style(), node.important()))
+            .unwrap_or_default()
+    }
+
+    /// `style.cssText = text`: the declarations `text` holds, the attribute set to them as
+    /// CSSOM writes them.
+    pub fn set_style_text(&mut self, id: NodeId, text: &str) {
+        let (style, important) = parse_style(text);
+        self.set_attr(id, "style", &written_style(&style, &important));
     }
 
     /// Changes the classes with `f`, as one change to the `class` attribute.
@@ -161,12 +250,17 @@ impl Dom {
         let Some(node) = self.node_mut(id) else {
             return;
         };
-        let before = node.classes.clone();
-        f(&mut node.classes);
-        if node.classes == before && node.attr("class").is_some() {
+        let mut classes: Vec<String> = node.classes().iter().map(|c| c.to_string()).collect();
+        f(&mut classes);
+        // DOMTokenList's update steps: the attribute is written as the classes say, even when
+        // they are as they were; an element with no attribute and no classes is left alone.
+        if node.attr("class").is_none() && classes.is_empty() {
             return;
         }
-        upsert(&mut node.attrs, "class", "");
+        let text = classes.join(" ");
+        let data = node.element_mut();
+        data.set_classes_vec(classes);
+        data.upsert_attr("class", &text);
         self.mark(id);
         self.record(Mutation::Attributes {
             target: id,
@@ -213,25 +307,22 @@ impl Dom {
             if node.style_value(property).is_none() {
                 return;
             }
-            node.style.retain(|(k, _)| k != property);
-            node.important.retain(|k| k != property);
+            node.element_mut().remove_style_prop(property);
         } else {
             if node.style_value(property) == Some(value)
-                && node.important.iter().any(|k| k == property) == important
+                && node.has_important(property) == important
             {
                 return;
             }
             // Setting a property that is there takes it from its place to the end, as
             // CSSOM's "set a CSS declaration" does, so the later of two names in one logical
             // group (`margin-left`, `margin-inline-start`) wins.
-            node.style.retain(|(k, _)| k != property);
-            node.style.push((property.to_owned(), value.to_owned()));
-            node.important.retain(|k| k != property);
-            if important {
-                node.important.push(property.to_owned());
-            }
+            node.element_mut()
+                .set_style_prop(property, value, important);
         }
-        upsert(&mut node.attrs, "style", "");
+        // A change through the CSSOM writes the attribute anew.
+        let written = written_style(node.style(), node.important());
+        node.element_mut().upsert_attr("style", &written);
         if value.trim().eq_ignore_ascii_case("inherit") {
             self.inline_inherit = true;
         }
@@ -244,19 +335,18 @@ impl Dom {
     }
 }
 
-pub(super) fn upsert(list: &mut Vec<(String, String)>, key: &str, value: &str) {
-    match list.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = value.to_owned(),
-        None => list.push((key.to_owned(), value.to_owned())),
-    }
-}
-
 /// The inline style as `style="…"` writes it.
-fn style_text(node: &Node) -> String {
-    node.style
+fn written_style<K, V, I>(style: &[(K, V)], important: &[I]) -> String
+where
+    K: AsRef<str>,
+    V: AsRef<str>,
+    I: AsRef<str>,
+{
+    style
         .iter()
         .map(|(k, v)| {
-            if node.important.contains(k) {
+            let (k, v) = (k.as_ref(), v.as_ref());
+            if important.iter().any(|i| i.as_ref() == k) {
                 format!("{k}: {v} !important;")
             } else {
                 format!("{k}: {v};")
@@ -264,4 +354,27 @@ fn style_text(node: &Node) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The classes `value` names: its words between runs of ASCII whitespace.
+impl Dom {
+    /// The attribute `name` of `id` is about to become `value` (`None`: to go): an `id` or a
+    /// `name` moves the arena's counts of what names an element.
+    fn renamed(&mut self, id: NodeId, name: &str, value: Option<&str>) {
+        if !super::named_values::is_naming(name) || !self.get(id).is_some_and(|n| n.is_element()) {
+            return;
+        }
+        if let Some(old) = self.get(id).and_then(|n| n.attr(name)).map(str::to_owned) {
+            self.named_values.remove(&old);
+        }
+        if let Some(value) = value {
+            self.named_values.add(value);
+        }
+    }
+}
+
+pub(crate) fn class_words(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(['\t', '\n', '\x0C', '\r', ' '])
+        .filter(|word| !word.is_empty())
 }

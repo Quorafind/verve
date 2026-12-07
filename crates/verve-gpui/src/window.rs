@@ -4,7 +4,6 @@
 //! are not; [`Reporter`] tells the main process what became of it. A window is made hidden and
 //! shown by [`open`] once it has its frame, place and limits, so it never appears in any other.
 
-use crate::GpuiMeasurer;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
@@ -19,16 +18,17 @@ use gpui::{
 use verve_electron::Hub;
 use verve_electron::ids::{ContentsId, WindowId};
 use verve_electron::msg::{
-    Display, FromShell, Rect, TitleBarStyle, ToRendererInput, ToShell, WindowEvent, WindowOp,
-    WindowOptions,
+    Display, FromShell, PageEvent, Rect, TitleBarStyle, ToRendererInput, ToShell, WindowEvent,
+    WindowOp, WindowOptions,
 };
 use verve_layout::{DisplayList, ImageTable};
+use verve_page::{HoverNotice, VideoFrameTable};
+use verve_webview::{
+    AppRegion, DomView, GpuiMeasurer, Shown, drag_area_without, regions_of, white,
+};
 
-use crate::app_region::AppRegion;
-use crate::dom_view::{DomView, Shown, white};
-use crate::input::KeyRoute;
 use crate::platform::{self, Native, Target};
-use crate::report::Reporter;
+use crate::report::{KeyRoute, Reporter};
 use crate::shell::{Inbox, Item};
 
 /// How long the main process may take to answer a close before a second try closes the window
@@ -65,7 +65,7 @@ pub(crate) struct Window {
     /// what the drag area is made of again when a pop-up opens or closes.
     regions: Rc<RefCell<Vec<AppRegion>>>,
     /// The place of the open pop-up, which the system's drag area leaves out.
-    hole: Rc<Cell<Option<verve_electron::msg::Rect>>>,
+    hole: Rc<Cell<Option<verve_dom::Rect>>>,
     /// The token of the frame asked for the page and not sent yet; 0 for none.
     frame_asked: Rc<Cell<u64>>,
     /// The last token given.
@@ -254,7 +254,11 @@ impl Window {
             view.set_echo(Arc::new(measurer), jobs);
             view.on_input(Rc::new(move |input| told_jobs.set(told.input(input))));
             view.on_keys(Rc::new(move |down, key| route.send(down, key)));
-            view.on_report(Rc::new(move |event| {
+            view.on_hover(Rc::new(move |notice| {
+                let event = match notice {
+                    HoverNotice::CursorChanged(name) => PageEvent::CursorChanged(name),
+                    HoverNotice::UpdateTargetUrl(url) => PageEvent::UpdateTargetUrl(url),
+                };
                 seen.from_shell(FromShell::Page { contents, event });
             }));
             // The page has the keyboard from the start; a click on it takes it back.
@@ -266,7 +270,7 @@ impl Window {
                 // A pop-up over a drag area is not part of it, while it is open.
                 if shared_hole.replace(popup) != popup {
                     let regions = shared_regions.borrow();
-                    native.set_drag_area(crate::app_region::drag_area_without(&regions, popup));
+                    native.set_drag_area(drag_area_without(&regions, popup));
                 }
                 if let Some(look) = native.looked(window) {
                     painted.sync(look);
@@ -533,7 +537,7 @@ impl Window {
             return;
         }
         verve_electron::trace::mark(verve_electron::trace::Point::FirstList);
-        let regions = crate::app_region::regions_of(&list);
+        let regions = regions_of(&list);
         if *self.listed.borrow() != regions {
             self.listed.replace(regions.clone());
             self.set_app_regions(regions, cx);
@@ -584,6 +588,15 @@ impl Window {
         });
     }
 
+    /// Hands the window the latest live video frame table without rebuilding its display list.
+    pub fn show_videos(&self, table: Arc<VideoFrameTable>, cx: &mut AsyncApp) {
+        let _ = self.handle.update(cx, |view, _, cx| {
+            if view.show_videos(table) {
+                cx.notify();
+            }
+        });
+    }
+
     /// What the window draws now: its display list, how big the page was drawn, the color under
     /// it and the pictures the list names. `None` for a window that is gone.
     pub fn look(&self, cx: &mut AsyncApp) -> Option<Look> {
@@ -603,7 +616,7 @@ impl Window {
     /// Sets the regions the window is dragged by.
     pub fn set_app_regions(&self, regions: Vec<AppRegion>, cx: &mut AsyncApp) {
         self.regions.replace(regions.clone());
-        let area = crate::app_region::drag_area_without(&regions, self.hole.get());
+        let area = drag_area_without(&regions, self.hole.get());
         self.native.set_drag_area(area);
         self.show(move |view| view.set_app_regions(regions), cx);
     }

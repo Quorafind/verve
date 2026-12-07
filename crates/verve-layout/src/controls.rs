@@ -16,13 +16,13 @@ use std::sync::Arc;
 
 use taffy::Dimension;
 use taffy::style_helpers::{TaffyAuto, length};
-use verve_dom::css::{Style, color_with};
+use verve_dom::css::{PseudoElement, Style, color_with};
 use verve_dom::{NodeId, Rect, Snapshot};
 
 use crate::display_list::Rgba;
 use crate::inline::query::x_at;
 use crate::inline::{Fragment, InlineLayout, LineBox, TextFragment};
-use crate::measure::TextMeasurer;
+use crate::measure::{FontRequest, Glyphs, TextMeasurer};
 use crate::props::{BaselineRule, BoxProps};
 use crate::value::{Units, pixels};
 
@@ -114,6 +114,20 @@ pub enum ControlKind {
         /// (top, right, bottom, left). The button is as high as the room that is left.
         inset: [f32; 4],
     },
+    /// Built-in HTML5 `<video controls>` / `<audio controls>` playback bar.
+    MediaBar(MediaBarState),
+}
+
+/// Visual state painted by the built-in HTML5 media control bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaBarState {
+    pub is_video: bool,
+    pub paused: bool,
+    pub muted: bool,
+    pub current_time: f64,
+    pub duration: f64,
+    pub buffered_end: f64,
+    pub volume: f64,
 }
 
 /// One option of a [`ControlKind::Select`].
@@ -315,12 +329,38 @@ pub(crate) fn shown_text(snapshot: &Snapshot, node: NodeId) -> Option<(String, A
     if text.is_empty()
         && let Some(hint) = placeholder.filter(|hint| !hint.is_empty())
     {
-        let mut style = base;
-        let [r, g, b] = PLACEHOLDER_BYTES;
-        style.insert("color".into(), format!("rgb({r}, {g}, {b})"));
-        return Some((hint.to_owned(), Arc::new(style)));
+        return Some((hint.to_owned(), placeholder_style(snapshot, node, base)));
     }
     Some((text, plain))
+}
+
+fn placeholder_style(snapshot: &Snapshot, node: NodeId, mut style: Style) -> Arc<Style> {
+    let [r, g, b] = PLACEHOLDER_BYTES;
+    style.insert("color".into(), format!("rgb({r}, {g}, {b})"));
+    if let Some(pseudo) = snapshot.pseudo.get(&(node, PseudoElement::Placeholder)) {
+        let host_color = snapshot.style(node, "color");
+        for (k, v) in pseudo.style.iter() {
+            if k == "color" {
+                let same_as_default_host =
+                    host_color == Some(v.as_str()) && matches!(v.as_str(), "rgb(0, 0, 0)" | "#000");
+                if !same_as_default_host {
+                    style.insert(k.to_owned(), v.to_owned());
+                }
+            } else if matches!(
+                k.as_str(),
+                "opacity"
+                    | "font-style"
+                    | "font-weight"
+                    | "font-size"
+                    | "font-family"
+                    | "letter-spacing"
+                    | "text-transform"
+            ) {
+                style.insert(k.to_owned(), v.to_owned());
+            }
+        }
+    }
+    Arc::new(style)
 }
 
 /// A file input's content height: 5px and 1.2 times its font size (21px at 13.3333px).
@@ -609,7 +649,7 @@ pub(crate) fn empty_glyphs(
     }
     let size = font_size(snapshot, node);
     let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
-    let font = measurer.resolve(&families, 400., false);
+    let font = measurer.resolve(&families, FontRequest::default());
     let metrics = measurer.metrics(font, size);
     // The line of the text the field will hold: the inline layout's own, which is the font's
     // normal line unrounded (the rounded one is what a field's height is made of).
@@ -631,7 +671,7 @@ pub(crate) fn empty_glyphs(
         font,
         size,
         color,
-        glyphs: Arc::from(Vec::new()),
+        glyphs: Glyphs::default(),
     })
 }
 
@@ -682,7 +722,7 @@ fn text_width(
     size: f32,
 ) -> f32 {
     let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
-    let font = measurer.resolve(&families, 400., false);
+    let font = measurer.resolve(&families, FontRequest::default());
     measurer.shape(text, font, size).width
 }
 
@@ -696,7 +736,7 @@ fn select_width(
     list: bool,
 ) -> f32 {
     let families = crate::fonts::split_families(snapshot.style(node, "font-family").unwrap_or(""));
-    let font = measurer.resolve(&families, 400., false);
+    let font = measurer.resolve(&families, FontRequest::default());
     let dom = &snapshot.dom;
     let widest = dom
         .options(node)
@@ -769,6 +809,37 @@ pub(crate) fn is_plain(snapshot: &Snapshot, node: NodeId) -> bool {
     )
 }
 
+/// Whether `node` is a `<video controls>` or `<audio controls>` and should paint a built-in bar.
+pub(crate) fn media_bar_kind(snapshot: &Snapshot, node: NodeId) -> Option<ControlKind> {
+    let found = snapshot.dom.get(node)?;
+    found.attr("controls")?;
+    let is_video = match found.tag()? {
+        "video" => true,
+        "audio" => false,
+        _ => return None,
+    };
+    let state = snapshot.media.get(&node);
+    let duration = state
+        .and_then(|m| m.duration)
+        .filter(|d| d.is_finite() && *d > 0.)
+        .unwrap_or(0.);
+    let buffered_end = state
+        .and_then(|m| m.buffered.iter().map(|(_, e)| *e).reduce(f64::max))
+        .filter(|e| e.is_finite() && *e >= 0.)
+        .unwrap_or(0.);
+    Some(ControlKind::MediaBar(MediaBarState {
+        is_video,
+        paused: state.is_none_or(|m| m.pending_paused.unwrap_or(m.paused)),
+        muted: state.map_or(found.attr("muted").is_some(), |m| m.settings.muted),
+        current_time: state.map_or(0., |m| {
+            m.pending_seek_time.unwrap_or(m.current_time).max(0.)
+        }),
+        duration,
+        buffered_end,
+        volume: state.map_or(1., |m| m.settings.volume.clamp(0., 1.)),
+    }))
+}
+
 /// The [`ControlKind`] of `node`, if the shell draws something beside its box and text. A text
 /// field's rectangles are laid out from `lines` (its text, shaped) with the content origin.
 pub(crate) fn kind_of(
@@ -789,11 +860,11 @@ pub(crate) fn kind_of(
             return Some(text_field(snapshot, node, lines, origin));
         }
         Sort::Checkbox => ControlKind::Checkbox {
-            checked: found.checked,
-            indeterminate: found.indeterminate,
+            checked: found.checked(),
+            indeterminate: found.indeterminate(),
         },
         Sort::Radio => ControlKind::Radio {
-            checked: found.checked,
+            checked: found.checked(),
         },
         Sort::Select => ControlKind::Select {
             options: options_of(snapshot, node),
@@ -914,7 +985,7 @@ fn text_field(
         multiline,
         focused,
     };
-    let Some(draft) = found.and_then(|n| n.draft.as_ref()) else {
+    let Some(draft) = found.and_then(|n| n.draft()) else {
         return none;
     };
     let field = Field::of(snapshot, node, lines, draft.text());
@@ -954,7 +1025,7 @@ pub(crate) fn field_selection(
     lines: &InlineLayout,
 ) -> Vec<Rect> {
     let dom = &snapshot.dom;
-    let Some(draft) = dom.get(node).and_then(|found| found.draft.as_ref()) else {
+    let Some(draft) = dom.get(node).and_then(|found| found.draft()) else {
         return Vec::new();
     };
     let selection = draft.selection();
@@ -972,7 +1043,7 @@ pub(crate) fn field_hit(
     lines: &InlineLayout,
     (x, y): (f32, f32),
 ) -> Option<(usize, usize)> {
-    let draft = snapshot.dom.get(node)?.draft.as_ref()?;
+    let draft = snapshot.dom.get(node)?.draft()?;
     Some(Field::of(snapshot, node, Some(lines), draft.text()).hit(x, y))
 }
 
@@ -984,7 +1055,7 @@ pub(crate) fn caret_spot(
     lines: Option<&InlineLayout>,
 ) -> Option<Rect> {
     let dom = &snapshot.dom;
-    let draft = dom.get(node)?.draft.as_ref()?;
+    let draft = dom.get(node)?.draft()?;
     if dom.focused != Some(node) {
         return None;
     }
@@ -1064,12 +1135,10 @@ impl<'a> Field<'a> {
                 line.fragments
                     .iter()
                     .filter_map(move |fragment| match fragment {
-                        // The ellipsis of `text-overflow` is generated text of the field too: it has
-                        // two stops, both at byte 0.
+                        // The ellipsis of `text-overflow` is generated text of the field too;
+                        // skip synthesized markers that do not map to value characters.
                         Fragment::Text(text)
-                            if text.generated
-                                && text.node == owner
-                                && !(text.stops.len() == 2 && text.stops[1].byte == 0) =>
+                            if text.generated && text.node == owner && !text.is_marker() =>
                         {
                             Some((at, line, text))
                         }
@@ -1085,7 +1154,7 @@ impl<'a> Field<'a> {
         // The last piece that ends at or before the caret, with the line it is on.
         let mut before: Option<(usize, usize, Spot)> = None;
         for (index, line, piece) in self.pieces() {
-            let (Some(first), Some(last)) = (piece.stops.first(), piece.stops.last()) else {
+            let (Some(first), Some(last)) = (piece.first_stop(), piece.last_stop()) else {
                 continue;
             };
             let (first, last) = (first.byte as usize, last.byte as usize);
@@ -1172,16 +1241,16 @@ impl<'a> Field<'a> {
         let Some(&(_, _, piece)) = near else {
             let behind = pieces.iter().rev().find(|(at, ..)| *at < row);
             let from = behind.map_or((0, row), |(at, _, p)| {
-                (p.stops.last().map_or(0, |s| s.byte as usize), row - at)
+                (p.last_stop().map_or(0, |s| s.byte as usize), row - at)
             });
             let spot = self.after_breaks(from.0, from.1);
             return (self.value_byte(spot), self.value_byte(spot));
         };
         let local = x - piece.x;
-        let nearest = (piece.stops.iter())
+        let nearest = (piece.stops())
             .min_by(|a, b| (a.x - local).abs().total_cmp(&(b.x - local).abs()))
             .map_or(0, |stop| stop.byte as usize);
-        let last = piece.stops.last().map_or(0, |stop| stop.byte as usize);
+        let last = piece.last_stop().map_or(0, |stop| stop.byte as usize);
         // A line that ends in a break: its end is before the break, not after it.
         let nearest = if nearest == last
             && last > 0
@@ -1194,7 +1263,7 @@ impl<'a> Field<'a> {
         } else {
             nearest
         };
-        let before = piece.stops.iter().rev().find(|stop| stop.x <= local);
+        let before = piece.stops().rev().find(|stop| stop.x <= local);
         let mut under = before.map_or(0, |stop| stop.byte as usize);
         if under >= last {
             under = if self
@@ -1204,12 +1273,7 @@ impl<'a> Field<'a> {
             {
                 last
             } else {
-                piece
-                    .stops
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .map_or(0, |s| s.byte as usize)
+                piece.stops().rev().nth(1).map_or(0, |s| s.byte as usize)
             };
         }
         (self.value_byte(nearest), self.value_byte(under))
@@ -1263,7 +1327,7 @@ impl<'a> Field<'a> {
         let (from, to) = (self.shown_byte(from), self.shown_byte(to));
         self.pieces()
             .filter_map(|(_, line, piece)| {
-                let (first, last) = (piece.stops.first()?, piece.stops.last()?);
+                let (first, last) = (piece.first_stop()?, piece.last_stop()?);
                 let (low, high) = (from.max(first.byte as usize), to.min(last.byte as usize));
                 (high > low).then(|| {
                     let (x0, x1) = (piece.x + x_at(piece, low), piece.x + x_at(piece, high));

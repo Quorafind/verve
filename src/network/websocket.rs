@@ -159,6 +159,7 @@ fn receive(target: &JsObject, bytes: Vec<u8>, cx: &mut Context) -> JsResult<()> 
                 let class = dom(cx)?.message_event.to_js_object();
                 let event =
                     new_event_of(cx, &class, "message", &[("data", js_text(text.as_str()))])?;
+                crate::dom_events::set_event_trusted(&event, true);
                 dispatch(target, &event, cx)?;
             }
             Ok(Message::Binary(bytes)) => {
@@ -175,6 +176,7 @@ fn receive(target: &JsObject, bytes: Vec<u8>, cx: &mut Context) -> JsResult<()> 
                 };
                 let class = dom(cx)?.message_event.to_js_object();
                 let event = new_event_of(cx, &class, "message", &[("data", data)])?;
+                crate::dom_events::set_event_trusted(&event, true);
                 dispatch(target, &event, cx)?;
             }
             Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}

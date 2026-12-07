@@ -92,7 +92,7 @@ c</div>
         let Fragment::Text(first) = &lines.lines[0].fragments[0] else {
             panic!("text");
         };
-        assert_eq!(first.stops.len(), 6);
+        assert_eq!(first.stops_len(), 6);
         assert_eq!(lines.width, 20.);
     });
 }
@@ -337,7 +337,7 @@ fn text_overflow_ellipsis_cuts_the_line_and_adds_the_mark() {
             r#"<div id="d" style="width:30px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">abcdefgh</div>"#,
         );
         let lines = page.engine.inline_layout(page.node("d")).expect("lines");
-        let [line] = lines.lines.as_slice() else {
+        let [line] = &*lines.lines else {
             panic!("one line");
         };
         let widths: Vec<(f32, f32, bool)> = line
@@ -535,7 +535,7 @@ fn bolder_is_taken_once_and_a_percentage_line_height_is_of_the_element_that_wrot
             panic!("text");
         };
         // 400 and bolder is 700, however many elements it is inherited through.
-        assert_eq!(text.run.font, verve_layout::FontKey(700 << 1));
+        assert_eq!(text.font, verve_layout::FontKey(700 << 1));
         assert_eq!(height_of(&page, "c"), 20.);
     });
 }

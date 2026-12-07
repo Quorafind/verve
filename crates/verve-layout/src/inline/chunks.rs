@@ -5,32 +5,97 @@
 //! `word-break` and `white-space` add to those places and take from them. A chunk is what lies
 //! between two places: the line builder puts it on a line whole, or starts a new line for it.
 
-use super::breaks::{WordBreak, opportunities, splits_letters};
+use super::breaks::{Hyphens, WordBreak, hyphenation_points, opportunities, splits_letters};
 use super::ifc::{Item, Span, TextItem};
 use super::space::WhiteSpace;
 use super::style::TextStyle;
 
-/// A piece of a chunk.
+/// A piece of a chunk (16 bytes).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Piece {
-    /// Characters `a..b` of the text item with this index.
+    /// Processed UTF-8 bytes `a..b` of [`super::ifc::Ifc::texts`]`[item]`.
     Text {
-        item: usize,
-        a: usize,
-        b: usize,
+        item: u32,
+        a: u32,
+        b: u32,
     },
-    Open(usize),
-    Close(usize),
-    Atomic(usize),
+    Open(u32),
+    Close(u32),
+    Atomic(u32),
     Break,
 }
 
-/// What lies between two places a line may break.
+/// Bit flags packed into [`ChunkMeta::flags`].
+const FLAG_FORCED: u8 = 1 << 0;
+const FLAG_SOFT_HYPHEN: u8 = 1 << 1;
+
+/// Metadata for one chunk inside a flattened [`ChunkPool`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct ChunkMeta {
+    start: u32,
+    end: u32,
+    flags: u8,
+}
+
+/// Borrowed view of one chunk inside a [`ChunkPool`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChunkRef<'a> {
+    pub pieces: &'a [Piece],
+    /// A forced break ends the chunk.
+    pub forced: bool,
+    /// This chunk ended at a soft hyphenation opportunity (`hyphens: auto` or U+00AD);
+    /// if a line breaks immediately after it, a visible `'-'` is appended.
+    pub soft_hyphen: bool,
+}
+
+/// Owned chunk used only when an overflowing chunk must be split inside a word.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Chunk {
     pub pieces: Vec<Piece>,
-    /// A forced break ends the chunk.
     pub forced: bool,
+    pub soft_hyphen: bool,
+}
+
+impl Chunk {
+    pub(crate) fn as_ref(&self) -> ChunkRef<'_> {
+        ChunkRef {
+            pieces: &self.pieces,
+            forced: self.forced,
+            soft_hyphen: self.soft_hyphen,
+        }
+    }
+}
+
+/// Flattened storage for all chunks of an [`super::ifc::Ifc`]: two contiguous allocations instead
+/// of one heap `Vec<Piece>` per chunk. Dropped once layout settles and rebuilt on demand if the
+/// IFC is ever re-measured or re-laid out.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ChunkPool {
+    pieces: Box<[Piece]>,
+    spans: Box<[ChunkMeta]>,
+}
+
+impl ChunkPool {
+    pub(crate) fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<ChunkRef<'_>> {
+        let meta = *self.spans.get(index)?;
+        Some(ChunkRef {
+            pieces: &self.pieces[meta.start as usize..meta.end as usize],
+            forced: meta.flags & FLAG_FORCED != 0,
+            soft_hyphen: meta.flags & FLAG_SOFT_HYPHEN != 0,
+        })
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = ChunkRef<'_>> {
+        self.spans.iter().map(|meta| ChunkRef {
+            pieces: &self.pieces[meta.start as usize..meta.end as usize],
+            forced: meta.flags & FLAG_FORCED != 0,
+            soft_hyphen: meta.flags & FLAG_SOFT_HYPHEN != 0,
+        })
+    }
 }
 
 /// The character before a place, and what decides whether a line may break after it.
@@ -44,13 +109,19 @@ struct Before {
 
 /// What reading the content has come to.
 struct Builder<'a> {
-    /// The elements of the content, and the style of the block that holds it.
+    /// The text items and elements of the content, and the style of the block that holds it.
+    texts: &'a [TextItem],
     spans: &'a [Span],
     root: &'a TextStyle,
     /// The elements open now, innermost last.
-    open: Vec<usize>,
-    out: Vec<Chunk>,
-    current: Chunk,
+    open: Vec<u32>,
+    /// Flattened pieces of all completed chunks plus the current chunk at `[cur_start..]`.
+    pieces: Vec<Piece>,
+    /// Completed chunk metadata.
+    chunk_spans: Vec<ChunkMeta>,
+    /// Start index in `pieces` of the chunk currently being built.
+    cur_start: usize,
+    cur_flags: u8,
     /// Starts of elements that wait for the next character to say which chunk they open.
     pending: Vec<Piece>,
     /// Where the string read so far ends, and which opportunity is next.
@@ -62,12 +133,17 @@ struct Builder<'a> {
     opportunities: Vec<usize>,
 }
 
-/// The chunks of `items`.
-pub(crate) fn build(items: &[Item], spans: &[Span], root: &TextStyle) -> Vec<Chunk> {
+/// The flattened chunks of `items`.
+pub(crate) fn build(
+    items: &[Item],
+    texts: &[TextItem],
+    spans: &[Span],
+    root: &TextStyle,
+) -> ChunkPool {
     let mut text = String::new();
     for item in items {
-        match item {
-            Item::Text(t) => text.push_str(&t.processed.text),
+        match *item {
+            Item::Text(idx) => text.push_str(&texts[idx as usize].processed.text),
             Item::Atomic(_) => text.push('\u{FFFC}'),
             Item::Break => text.push('\n'),
             Item::WordBreak => text.push('\u{200B}'),
@@ -75,11 +151,14 @@ pub(crate) fn build(items: &[Item], spans: &[Span], root: &TextStyle) -> Vec<Chu
         }
     }
     let mut builder = Builder {
+        texts,
         spans,
         root,
         open: Vec::new(),
-        out: Vec::new(),
-        current: Chunk::default(),
+        pieces: Vec::new(),
+        chunk_spans: Vec::new(),
+        cur_start: 0,
+        cur_flags: 0,
         pending: Vec::new(),
         at: 0,
         next: 0,
@@ -87,31 +166,33 @@ pub(crate) fn build(items: &[Item], spans: &[Span], root: &TextStyle) -> Vec<Chu
         word_break: false,
         opportunities: opportunities(&text),
     };
-    for (index, item) in items.iter().enumerate() {
-        builder.read(index, item);
+    for &item in items {
+        builder.read(item);
     }
     builder.finish()
 }
 
 impl Builder<'_> {
-    fn read(&mut self, index: usize, item: &Item) {
+    fn cur_is_empty(&self) -> bool {
+        self.pieces.len() == self.cur_start
+    }
+
+    fn read(&mut self, item: Item) {
         match item {
             Item::Open(span) => {
-                self.open.push(*span);
-                self.pending.push(Piece::Open(*span));
+                self.open.push(span);
+                self.pending.push(Piece::Open(span));
             }
             Item::Close(span) => {
                 self.open.pop();
-                let pending = std::mem::take(&mut self.pending);
-                self.current.pieces.extend(pending);
-                self.current.pieces.push(Piece::Close(*span));
+                self.flush_pending();
+                self.pieces.push(Piece::Close(span));
             }
             Item::Break => {
-                let pending = std::mem::take(&mut self.pending);
-                self.current.pieces.extend(pending);
-                self.current.pieces.push(Piece::Break);
-                self.current.forced = true;
-                self.out.push(std::mem::take(&mut self.current));
+                self.flush_pending();
+                self.pieces.push(Piece::Break);
+                self.cur_flags |= FLAG_FORCED;
+                self.end_chunk();
                 self.at += 1;
                 self.before = None;
             }
@@ -121,12 +202,12 @@ impl Builder<'_> {
             }
             Item::Atomic(atom) => {
                 let breaks = self.boundary('\u{FFFC}');
-                self.start(breaks, Piece::Atomic(*atom));
+                self.start(breaks, Piece::Atomic(atom));
                 self.at += '\u{FFFC}'.len_utf8();
                 let holder = self
                     .open
                     .last()
-                    .map_or(self.root, |span| &*self.spans[*span].style);
+                    .map_or(self.root, |&span| &*self.spans[span as usize].style);
                 self.before = Some(Before {
                     ch: '\u{FFFC}',
                     wraps: holder.white_space.wraps(),
@@ -134,27 +215,63 @@ impl Builder<'_> {
                     keeps_spaces: false,
                 });
             }
-            Item::Text(text) => self.text(index, text),
+            Item::Text(text_idx) => self.text(text_idx),
         }
     }
 
-    fn text(&mut self, index: usize, text: &TextItem) {
+    fn flush_pending(&mut self) {
+        if !self.pending.is_empty() {
+            self.pieces.append(&mut self.pending);
+        }
+    }
+
+    fn text(&mut self, text_idx: u32) {
+        let text = &self.texts[text_idx as usize];
         let style = &text.style;
-        for (at, ch) in text.chars.iter().enumerate() {
-            let breaks = self.boundary(*ch);
+        let auto_breaks = if style.hyphens == Hyphens::Auto
+            && style.white_space.wraps()
+            && style.word_break == WordBreak::Normal
+        {
+            auto_hyphen_byte_indices(&text.processed.text)
+        } else {
+            Vec::new()
+        };
+        let mut auto_idx = 0usize;
+        for (byte, ch) in text.processed.text.char_indices() {
+            let mut breaks = self.boundary(ch);
+            let mut is_soft_hyphen = false;
+            if auto_breaks.get(auto_idx) == Some(&byte) {
+                auto_idx += 1;
+                if !breaks {
+                    breaks = true;
+                    is_soft_hyphen = true;
+                }
+            }
+            if !breaks
+                && style.hyphens != Hyphens::None
+                && style.white_space.wraps()
+                && self.before.is_some_and(|b| b.ch == '\u{00AD}')
+            {
+                breaks = true;
+                is_soft_hyphen = true;
+            }
+            let end = byte + ch.len_utf8();
             let piece = Piece::Text {
-                item: index,
-                a: at,
-                b: at + 1,
+                item: text_idx,
+                a: byte as u32,
+                b: end as u32,
             };
-            if !breaks && self.extend_text(index, at) {
+            if !breaks && self.extend_text(text_idx, byte as u32, end as u32) {
                 self.at += ch.len_utf8();
-                self.note(*ch, style.white_space, style.word_break);
+                self.note(ch, style.white_space, style.word_break);
                 continue;
+            }
+            if is_soft_hyphen && !self.cur_is_empty() {
+                self.cur_flags |= FLAG_SOFT_HYPHEN;
             }
             self.start(breaks, piece);
             self.at += ch.len_utf8();
-            self.note(*ch, style.white_space, style.word_break);
+            self.note(ch, style.white_space, style.word_break);
         }
     }
 
@@ -202,14 +319,14 @@ impl Builder<'_> {
 
     /// Adds the character to the text piece before it when that piece is of the same item and
     /// ends where this character starts. Answers whether it did.
-    fn extend_text(&mut self, index: usize, at: usize) -> bool {
-        if !self.pending.is_empty() {
-            let pending = std::mem::take(&mut self.pending);
-            self.current.pieces.extend(pending);
+    fn extend_text(&mut self, text_idx: u32, byte: u32, end: u32) -> bool {
+        self.flush_pending();
+        if self.cur_is_empty() {
+            return false;
         }
-        match self.current.pieces.last_mut() {
-            Some(Piece::Text { item, b, .. }) if *item == index && *b == at => {
-                *b = at + 1;
+        match self.pieces.last_mut() {
+            Some(Piece::Text { item, b, .. }) if *item == text_idx && *b == byte => {
+                *b = end;
                 true
             }
             _ => false,
@@ -218,22 +335,58 @@ impl Builder<'_> {
 
     /// Puts `piece` at the start of a new chunk when `breaks`, and in the current one otherwise.
     fn start(&mut self, breaks: bool, piece: Piece) {
-        if breaks && !self.current.pieces.is_empty() {
-            self.out.push(std::mem::take(&mut self.current));
+        if breaks && !self.cur_is_empty() {
+            self.end_chunk();
         }
-        let pending = std::mem::take(&mut self.pending);
-        self.current.pieces.extend(pending);
-        self.current.pieces.push(piece);
+        self.flush_pending();
+        self.pieces.push(piece);
     }
 
-    fn finish(mut self) -> Vec<Chunk> {
-        let pending = std::mem::take(&mut self.pending);
-        self.current.pieces.extend(pending);
-        if !self.current.pieces.is_empty() {
-            self.out.push(self.current);
-        }
-        self.out
+    /// Closes the current chunk into `chunk_spans`.
+    fn end_chunk(&mut self) {
+        let start = self.cur_start as u32;
+        let end = self.pieces.len() as u32;
+        self.chunk_spans.push(ChunkMeta {
+            start,
+            end,
+            flags: self.cur_flags,
+        });
+        self.cur_start = self.pieces.len();
+        self.cur_flags = 0;
     }
+
+    fn finish(mut self) -> ChunkPool {
+        self.flush_pending();
+        if !self.cur_is_empty() {
+            self.end_chunk();
+        }
+        ChunkPool {
+            pieces: self.pieces.into_boxed_slice(),
+            spans: self.chunk_spans.into_boxed_slice(),
+        }
+    }
+}
+
+/// Computes ascending UTF-8 byte indices inside `text` where `hyphens: auto` may hyphenate
+/// contiguous ASCII alphabetic words.
+fn auto_hyphen_byte_indices(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            for offset in hyphenation_points(&text[start..i]) {
+                out.push(start + offset);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -254,6 +407,7 @@ mod tests {
             white_space,
             word_break,
             overflow_wrap: crate::inline::breaks::OverflowWrap::Normal,
+            hyphens: Hyphens::Manual,
             align: TextAlign::Start,
             indent: crate::value::Dim::Px(0.),
             transform: Transform::None,
@@ -266,46 +420,47 @@ mod tests {
             ellipsis: false,
             line_clamp: None,
             decorations: Vec::new(),
-            shadow: None,
+            shadows: Vec::new(),
+            default_paint: Arc::new(TextPaint {
+                color: [0., 0., 0., 1.],
+                decorations: Vec::new(),
+                shadows: Vec::new(),
+            }),
             select_none: false,
         })
     }
 
-    fn text_item(text: &str, style: &Arc<TextStyle>, flow: &mut Flow) -> Vec<Item> {
-        process(text, style.white_space, Transform::None, 8, flow)
-            .into_iter()
-            .map(|segment| match segment {
-                Segment::Newline(_) => Item::Break,
+    fn push_text(
+        text: &str,
+        style: &Arc<TextStyle>,
+        flow: &mut Flow,
+        items: &mut Vec<Item>,
+        texts: &mut Vec<TextItem>,
+    ) {
+        for segment in process(text, style.white_space, Transform::None, 8, flow) {
+            match segment {
+                Segment::Newline(_) => items.push(Item::Break),
                 Segment::Text(processed) => {
                     let run = HeadlessMeasurer.shape(&processed.text, style.font, style.size);
-                    let chars: Vec<char> = processed.text.chars().collect();
-                    let (stops, shifts) =
-                        crate::inline::ifc::stops_of(&run, &processed, &chars, 0., 0.);
-                    Item::Text(TextItem {
-                        node: 1,
-                        generated: false,
-                        bullet: None,
-                        span: None,
-                        style: style.clone(),
-                        paint: Arc::new(TextPaint {
-                            color: [0., 0., 0., 1.],
-                            decorations: Vec::new(),
-                            shadow: None,
-                        }),
+                    let idx = texts.len() as u32;
+                    texts.push(TextItem::new(
+                        1,
+                        false,
+                        None,
+                        None,
+                        style.clone(),
+                        Arc::clone(&style.default_paint),
                         processed,
-                        chars,
-                        order: crate::inline::ifc::glyph_order(&run),
                         run,
-                        stops,
-                        shifts,
-                        source_len: text.len() as u32,
-                    })
+                        text.len() as u32,
+                    ));
+                    items.push(Item::Text(idx));
                 }
-            })
-            .collect()
+            }
+        }
     }
 
-    fn texts(items: &[Item], chunks: &[Chunk]) -> Vec<String> {
+    fn render_chunks(texts: &[TextItem], chunks: &ChunkPool) -> Vec<String> {
         chunks
             .iter()
             .map(|chunk| {
@@ -313,12 +468,9 @@ mod tests {
                     .pieces
                     .iter()
                     .map(|piece| match piece {
-                        Piece::Text { item, a, b } => {
-                            let Item::Text(text) = &items[*item] else {
-                                return String::new();
-                            };
-                            text.chars[*a..*b].iter().collect()
-                        }
+                        Piece::Text { item, a, b } => texts[*item as usize].processed.text
+                            [*a as usize..*b as usize]
+                            .to_owned(),
                         Piece::Break => "<br>".to_owned(),
                         Piece::Atomic(_) => "[]".to_owned(),
                         Piece::Open(_) => "<".to_owned(),
@@ -331,9 +483,11 @@ mod tests {
 
     fn chunked(text: &str, white_space: WhiteSpace, word_break: WordBreak) -> Vec<String> {
         let style = style(white_space, word_break);
-        let items = text_item(text, &style, &mut Flow::new());
-        let chunks = build(&items, &[], &style);
-        texts(&items, &chunks)
+        let mut items = Vec::new();
+        let mut texts = Vec::new();
+        push_text(text, &style, &mut Flow::new(), &mut items, &mut texts);
+        let chunks = build(&items, &texts, &[], &style);
+        render_chunks(&texts, &chunks)
     }
 
     #[test]
@@ -392,12 +546,14 @@ mod tests {
     fn an_element_boundary_without_a_space_is_no_place() {
         let plain = style(WhiteSpace::Normal, WordBreak::Normal);
         let mut flow = Flow::new();
-        let mut items = text_item("foo", &plain, &mut flow);
+        let mut items = Vec::new();
+        let mut texts = Vec::new();
+        push_text("foo", &plain, &mut flow, &mut items, &mut texts);
         items.push(Item::Open(0));
-        items.extend(text_item("bar baz", &plain, &mut flow));
+        push_text("bar baz", &plain, &mut flow, &mut items, &mut texts);
         items.push(Item::Close(0));
-        let chunks = build(&items, &[], &plain);
-        assert_eq!(texts(&items, &chunks), vec!["foo<bar ", "baz>"]);
+        let chunks = build(&items, &texts, &[], &plain);
+        assert_eq!(render_chunks(&texts, &chunks), vec!["foo<bar ", "baz>"]);
     }
 
     #[test]
@@ -405,33 +561,38 @@ mod tests {
         let plain = style(WhiteSpace::Normal, WordBreak::Normal);
         let mut flow = Flow::new();
         let mut items = vec![Item::Open(0)];
-        items.extend(text_item("foo ", &plain, &mut flow));
+        let mut texts = Vec::new();
+        push_text("foo ", &plain, &mut flow, &mut items, &mut texts);
         items.push(Item::Close(0));
-        items.extend(text_item("bar", &plain, &mut flow));
-        let chunks = build(&items, &[], &plain);
-        assert_eq!(texts(&items, &chunks), vec!["<foo >", "bar"]);
+        push_text("bar", &plain, &mut flow, &mut items, &mut texts);
+        let chunks = build(&items, &texts, &[], &plain);
+        assert_eq!(render_chunks(&texts, &chunks), vec!["<foo >", "bar"]);
     }
 
     #[test]
     fn an_atomic_inline_is_a_chunk_of_its_own() {
         let plain = style(WhiteSpace::Normal, WordBreak::Normal);
         let mut flow = Flow::new();
-        let mut items = text_item("a", &plain, &mut flow);
+        let mut items = Vec::new();
+        let mut texts = Vec::new();
+        push_text("a", &plain, &mut flow, &mut items, &mut texts);
         items.push(Item::Atomic(0));
-        items.extend(text_item("b", &plain, &mut flow));
-        let chunks = build(&items, &[], &plain);
-        assert_eq!(texts(&items, &chunks), vec!["a", "[]", "b"]);
+        push_text("b", &plain, &mut flow, &mut items, &mut texts);
+        let chunks = build(&items, &texts, &[], &plain);
+        assert_eq!(render_chunks(&texts, &chunks), vec!["a", "[]", "b"]);
     }
 
     #[test]
     fn a_word_break_opportunity_cuts_a_word() {
         let plain = style(WhiteSpace::Normal, WordBreak::Normal);
         let mut flow = Flow::new();
-        let mut items = text_item("ab", &plain, &mut flow);
+        let mut items = Vec::new();
+        let mut texts = Vec::new();
+        push_text("ab", &plain, &mut flow, &mut items, &mut texts);
         items.push(Item::WordBreak);
-        items.extend(text_item("cd", &plain, &mut flow));
-        let chunks = build(&items, &[], &plain);
-        assert_eq!(texts(&items, &chunks), vec!["ab", "cd"]);
+        push_text("cd", &plain, &mut flow, &mut items, &mut texts);
+        let chunks = build(&items, &texts, &[], &plain);
+        assert_eq!(render_chunks(&texts, &chunks), vec!["ab", "cd"]);
     }
 
     #[test]
@@ -443,9 +604,10 @@ mod tests {
         ] {
             let style = style(mode, WordBreak::Normal);
             let mut items = vec![Item::Atomic(0), Item::Atomic(1)];
-            items.extend(text_item("a", &style, &mut Flow::new()));
-            let chunks = build(&items, &[], &style);
-            let got = texts(&items, &chunks);
+            let mut texts = Vec::new();
+            push_text("a", &style, &mut Flow::new(), &mut items, &mut texts);
+            let chunks = build(&items, &texts, &[], &style);
+            let got = render_chunks(&texts, &chunks);
             assert_eq!(got.len(), want.len(), "{mode:?}: {got:?}");
             assert_eq!(got.concat(), want.concat());
         }

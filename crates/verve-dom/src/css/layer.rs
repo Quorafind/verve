@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use super::cascade::Precedence;
+use super::cascade::{Origin, Precedence};
 use super::sheet::{LAYERLESS, Sheet};
 use crate::dom::NodeId;
 
@@ -138,32 +138,55 @@ pub(super) fn key(layer: u32, important: bool, count: u32) -> u32 {
     }
 }
 
-/// What each property was set to by the declarations applied so far, for `revert-layer`.
+/// What each property was set to by the declarations applied so far, for `revert` / `revert-layer`.
 #[derive(Default)]
 pub(super) struct History {
-    by_property: HashMap<String, Vec<(Place, String)>>,
+    by_property: HashMap<String, Vec<(Place, Option<String>)>>,
 }
 
 /// The origin, importance and layer a declaration comes from.
 pub(super) type Place = (Precedence, u32);
 
 impl History {
-    /// Notes that `property` was set to `value` from `place`.
-    pub(super) fn record(&mut self, property: &str, place: Place, value: &str) {
+    /// Notes that `property` was set to `value` (`None` when reset/removed) from `place`.
+    pub(super) fn record(&mut self, property: &str, place: Place, value: Option<&str>) {
         self.by_property
             .entry(property.to_owned())
             .or_default()
-            .push((place, value.to_owned()));
+            .push((place, value.map(str::to_owned)));
     }
 
     /// What `property` was before the layer at `place`: what the declarations of that layer
-    /// and of any above it are taken back from, or `None` when nothing set it below — from the
-    /// user agent's, say, since a rule of another origin is under every layer.
+    /// and of any above it are taken back from, or `None` when nothing set it below.
     pub(super) fn revert(&mut self, property: &str, place: Place) -> Option<&str> {
         let history = self.by_property.entry(property.to_owned()).or_default();
         while history.last().is_some_and(|(at, _)| *at >= place) {
             history.pop();
         }
-        history.last().map(|(_, value)| value.as_str())
+        history.last().and_then(|(_, value)| value.as_deref())
+    }
+
+    /// What `property` was in origins below `origin` (e.g. Author -> User/UA, User -> UA).
+    pub(super) fn revert_origin(&mut self, property: &str, origin: Origin) -> Option<&str> {
+        let history = self.by_property.entry(property.to_owned()).or_default();
+        while history
+            .last()
+            .is_some_and(|(at, _)| !keep_under_origin(at.0, origin))
+        {
+            history.pop();
+        }
+        history.last().and_then(|(_, value)| value.as_deref())
+    }
+
+    pub(super) fn properties(&self) -> Vec<String> {
+        self.by_property.keys().cloned().collect()
+    }
+}
+
+fn keep_under_origin(precedence: Precedence, origin: Origin) -> bool {
+    match origin {
+        Origin::Author => matches!(precedence, Precedence::UserAgent | Precedence::User),
+        Origin::User => matches!(precedence, Precedence::UserAgent),
+        Origin::UserAgent => false,
     }
 }

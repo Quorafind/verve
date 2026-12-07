@@ -48,6 +48,130 @@ impl OverflowWrap {
     }
 }
 
+/// CSS's `hyphens`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Hyphens {
+    None,
+    Manual,
+    Auto,
+}
+
+impl Hyphens {
+    pub(crate) fn parse(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "none" => Self::None,
+            "auto" => Self::Auto,
+            _ => Self::Manual,
+        }
+    }
+}
+
+/// Computes automatic hyphenation break offsets (in bytes, relative to `word`) for English/Latin
+fn is_ascii_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+}
+
+fn is_inseparable_cluster(a: u8, b: u8) -> bool {
+    matches!(
+        (a, b),
+        (b'c' | b's' | b't' | b'p' | b'w', b'h')
+            | (b'c', b'k')
+            | (b'n', b'g')
+            | (b'q', b'u')
+            | (b't' | b'd' | b'c' | b'b' | b'p' | b'g' | b'f', b'r')
+            | (b'p' | b'c' | b'b' | b'f' | b'g' | b's', b'l')
+            | (b's', b't' | b'p' | b'k' | b'c')
+    )
+}
+
+fn mark_affix_breaks(lower: &[u8], marks: &mut [bool]) -> usize {
+    const PREFIXES: &[&[u8]] = &[
+        b"counter", b"inter", b"super", b"trans", b"under", b"multi", b"over", b"anti", b"auto",
+        b"pre", b"pro", b"sub", b"dis", b"non", b"mis", b"out", b"un", b"in", b"im", b"re", b"de",
+        b"ex",
+    ];
+    const SUFFIXES: &[&[u8]] = &[
+        b"tion", b"sion", b"ment", b"ness", b"less", b"able", b"ible", b"ious", b"eous", b"ing",
+        b"ity", b"ous", b"ful", b"ize", b"ise", b"ate", b"ive", b"al", b"ic", b"ly",
+    ];
+    let len = lower.len();
+    let mut prefix_end = 0usize;
+    for pref in PREFIXES {
+        if lower.starts_with(pref) && len >= pref.len() + 3 {
+            marks[pref.len()] = true;
+            prefix_end = pref.len();
+            break;
+        }
+    }
+    let mut tail = len;
+    while tail >= 5 {
+        let Some(cut) = SUFFIXES.iter().find_map(|suf| {
+            (tail >= suf.len() + 2 && lower[..tail].ends_with(suf))
+                .then_some(tail - suf.len())
+                .filter(|&cut| cut >= 2 && cut + 2 <= len)
+        }) else {
+            break;
+        };
+        marks[cut] = true;
+        tail = cut;
+    }
+    prefix_end
+}
+
+/// words using common affix boundaries and syllable (VC-CV / V-CV) heuristics.
+/// Preserves at least 2 characters before the first break and 2 characters after the last break.
+pub(crate) fn hyphenation_points(word: &str) -> Vec<usize> {
+    let bytes = word.as_bytes();
+    let len = bytes.len();
+    if len < 5 || !bytes.iter().all(|b| b.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+    let mut marks = vec![false; len];
+    let prefix_end = mark_affix_breaks(&lower, &mut marks);
+
+    // Syllable heuristics across the remaining stem: VC-CV and V-CV.
+    let mut i = prefix_end.max(1);
+    while i + 2 < len {
+        if is_ascii_vowel(lower[i]) {
+            let mut c = i + 1;
+            while c < len && !is_ascii_vowel(lower[c]) {
+                c += 1;
+            }
+            if c < len {
+                let consonants = c - (i + 1);
+                let cut = if consonants == 1 {
+                    Some(i + 1)
+                } else if consonants >= 2 {
+                    let mut cut = c - 1;
+                    if cut > i + 1 && is_inseparable_cluster(lower[cut - 1], lower[cut]) {
+                        cut -= 1;
+                    }
+                    Some(cut)
+                } else {
+                    None
+                };
+                if let Some(cut) = cut.filter(|&cut| cut >= 2 && cut + 2 <= len) {
+                    marks[cut] = true;
+                }
+                i = c;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let mut out = Vec::new();
+    let mut last = 0usize;
+    for (idx, &flag) in marks.iter().enumerate() {
+        if flag && idx >= 2 && idx + 2 <= len && (last == 0 || idx - last >= 2) {
+            out.push(idx);
+            last = idx;
+        }
+    }
+    out
+}
+
 /// The byte positions of `text` where UAX #14 allows a break (before the character that starts
 /// there), ascending, without the end of the text. A break the standard demands is in the list
 /// too.

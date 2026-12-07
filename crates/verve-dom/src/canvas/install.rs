@@ -109,7 +109,13 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     }
     let create = function(context, "createImageBitmap", 1, create_image_bitmap);
     let writable = Attribute::WRITABLE | Attribute::CONFIGURABLE;
-    context.register_global_property(js_string!("createImageBitmap"), create, writable)
+    context.register_global_property(js_string!("createImageBitmap"), create, writable)?;
+    #[cfg(feature = "gpu")]
+    {
+        crate::canvas::webgpu::install(context)?;
+        crate::canvas::webgl::install(context)?;
+    }
+    Ok(())
 }
 
 /// `new Path2D()`, `new Path2D(path)` and `new Path2D(svgPathData)`.

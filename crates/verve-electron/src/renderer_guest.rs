@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use verve::isolate::{Guest, InterruptHandle, Outbox as IsolateOutbox};
 use verve::{Level, Runtime};
-use verve_dom::{Document, FrameClock, LoadEvent, Options};
+use verve_dom::{AutoplayPolicy, Document, FrameClock, LoadEvent, Options};
 
 use crate::api::{self, ipc_renderer::Outbox};
 use crate::beat;
@@ -26,11 +26,10 @@ use crate::msg::{
     DragInput, EditCommand, FromRenderer, PageEvent, RendererView, ToRenderer, ToRendererInput,
     WebPreferences,
 };
-use crate::page_images::PageImages;
-use crate::page_layout::PageLayout;
 use crate::renderer_net::{self, RendererNet};
 use crate::renderer_permissions::PagePermissions;
 use crate::{page_script, preload, probe};
+use verve_page::{MediaFetchBroker, PageImages, PageLayout, VideoFrameTable};
 
 /// How long a quiet page waits before running a one-shot GC + detached-DOM sweep and returning
 /// freed heap pages to the operating system.
@@ -47,6 +46,10 @@ pub struct RendererGuest {
     images: PageImages,
     /// What answers the page's `<video>` and `<audio>`.
     media: Box<dyn MediaBackend>,
+    /// Page-thread byte broker for active media sources.
+    media_broker: MediaFetchBroker,
+    /// Last published live video frame table.
+    published_videos: Arc<VideoFrameTable>,
     /// Everything the page has to tell the main process, in the order it happened: console lines,
     /// lifecycle, requests and IPC. It leaves as one job after each job the page runs.
     outbox: Outbox,
@@ -99,14 +102,17 @@ impl RendererGuest {
         crate::trace::mark(crate::trace::Point::RendererRuntime);
         let outbox = api::ipc_renderer::outbox(runtime.context());
         set_up_process(&mut runtime, &outbox);
-        let network = renderer_net::install(&mut runtime, hub, &prefs, &outbox);
+        let lane = hub.lane_of(contents);
+        let network = renderer_net::install(&mut runtime, (hub, lane), &prefs, &outbox);
         let permissions = PagePermissions::new(Arc::clone(&network.session), &outbox, generation);
         let loader = ElectronLoader::new(
             hub.overlay(),
             hub.protocol_calls(),
             network.session,
             network.privileged.clone(),
-        );
+        )
+        .with_web_security(prefs.web_security);
+        let media: Box<dyn MediaBackend> = Box::new(Unsupported::new());
         let document = verve_dom::install(
             &mut runtime,
             Options {
@@ -122,6 +128,12 @@ impl RendererGuest {
                 // A page's workers are new realms: they have Node only where `webPreferences`
                 // say so, and not because the page's own realm keeps it for a preload.
                 workers_node: preload::workers_have_node(&prefs),
+                // Electron's default autoplay policy is `no-user-gesture-required`.
+                autoplay_policy: AutoplayPolicy::AllowAll,
+                media_can_play: Some(media.capability_checker()),
+                // `webSecurity: false`: the page's frames reach into each other whatever their
+                // origins.
+                web_security: prefs.web_security,
                 ..Options::default()
             },
         )
@@ -134,7 +146,9 @@ impl RendererGuest {
             document,
             layout,
             images: PageImages::new(),
-            media: Box::new(Unsupported),
+            media,
+            media_broker: MediaFetchBroker::new(),
+            published_videos: Arc::new(VideoFrameTable::default()),
             outbox,
             contents,
             generation,
@@ -222,6 +236,8 @@ impl RendererGuest {
     /// Lets work finished on another thread — a socket, a worker — wake the isolate.
     pub fn set_waker(&mut self, waker: verve::Waker) {
         self.images.set_waker(waker.clone());
+        self.media_broker.set_waker(Some(waker.clone()));
+        self.media.set_waker(Some(waker.clone()));
         self.runtime.set_waker(Some(waker));
     }
 
@@ -261,7 +277,8 @@ impl RendererGuest {
                 code,
                 world,
                 user_gesture,
-            } => self.execute_javascript(call, &code, world, user_gesture),
+                frame,
+            } => self.execute_javascript(call, &code, (world, frame), user_gesture),
             ToRenderer::InsertCss { key, css, user } => {
                 page_script::insert_css(&mut self.runtime, &key, &css, user);
             }
@@ -292,12 +309,33 @@ impl RendererGuest {
     }
 
     /// Runs `code` in `world` (as a person's gesture if asked) and settles `call` with the result.
-    fn execute_javascript(&mut self, call: u64, code: &str, world: i32, user_gesture: bool) {
+    fn execute_javascript(
+        &mut self,
+        call: u64,
+        code: &str,
+        (world, frame): (i32, Option<u32>),
+        user_gesture: bool,
+    ) {
+        // A frame other than the main one runs it in its document's realm, made if need be.
+        let target = match frame {
+            None => Some(None),
+            Some(frame) => self
+                .document
+                .frame_world(&mut self.runtime, frame)
+                .map(Some),
+        };
         let runtime = &mut self.runtime;
+        let mut run = || match target {
+            Some(None) => page_script::run(runtime, code, world),
+            Some(Some(world)) => page_script::run_in(runtime, code, world),
+            None => Err(boa_engine::JsError::from_opaque(
+                boa_engine::JsValue::undefined(),
+            )),
+        };
         let ran = if user_gesture {
-            (self.document).with_activation(|| page_script::run(runtime, code, world))
+            (self.document).with_activation(run)
         } else {
-            page_script::run(runtime, code, world)
+            run()
         };
         // A `window.open` is heard before the script's result, as it is in Electron, where it
         // has been done by then; a navigation after it, as a page that has gone away says nothing.
@@ -336,21 +374,20 @@ impl RendererGuest {
         probe::evaluate(&mut self.runtime, code)
     }
 
-    /// Answers the media commands the page gave: this host plays nothing, so a source fails with
-    /// `MEDIA_ERR_SRC_NOT_SUPPORTED`.
+    /// Answers the media commands the page gave through the configured [`MediaBackend`].
     fn serve_media(&mut self) {
-        for command in self.document.take_media_commands() {
-            for update in self.media.handle(&command) {
-                let sent = self.document.media_update(
-                    &mut self.runtime,
-                    command.node,
-                    command.generation,
-                    update,
-                );
-                if let Err(error) = sent {
-                    crate::log::stderr!("electron: a media answer was refused: {error}");
-                }
-            }
+        let _ = self.media.tick(Instant::now());
+        let (activity, error) = verve_page::pump_media(
+            &self.document,
+            &mut self.runtime,
+            &self.media_broker,
+            self.media.as_mut(),
+        );
+        if activity {
+            self.document.pump_loads(&mut self.runtime);
+        }
+        if let Some(error) = error {
+            crate::log::stderr!("electron: a media answer was refused: {error}");
         }
     }
 
@@ -570,7 +607,7 @@ impl RendererGuest {
     }
 
     fn queue(&mut self, requests: Vec<verve_dom::Request>) {
-        let (scrolls, requests) = crate::page_layout::split_scrolls(requests);
+        let (scrolls, requests) = verve_page::split_scrolls(requests);
         {
             let mut outbox = self.outbox.borrow_mut();
             for request in requests {
@@ -635,6 +672,7 @@ impl RendererGuest {
                 }
                 LoadEvent::Icons(icons) => PageEvent::FaviconUpdated(icons),
                 LoadEvent::FirstPaintable => PageEvent::FirstPaintable,
+                LoadEvent::Frame(event) => PageEvent::Frame(event),
             };
             // With the console lines and requests, in the order they happened.
             self.tell(FromRenderer::Lifecycle(event));
@@ -698,8 +736,7 @@ impl Guest for RendererGuest {
             .saturating_sub(self.loader.waiting());
         // A decoder that cannot wake the page is asked after.
         let decoding = self.images.pending() > 0 && !self.images.wakes();
-        let soon = ((self.document.is_loading() && unasked > 0) || decoding)
-            .then_some(Duration::from_millis(5));
+        let soon = (unasked > 0 || decoding).then_some(Duration::from_millis(5));
         // An animated picture on show wakes the page at the end of its frame, by a timer.
         let frame = self.images.next_frame(Instant::now());
         let release = self.images.next_release();
@@ -747,6 +784,11 @@ impl Guest for RendererGuest {
         );
         let (images, new_images) = self.images.table();
         let (list, moved) = self.images.animate(&list, Instant::now());
+        let latest_videos = self.media.snapshot_frames();
+        let new_videos = !self.published_videos.same_seqs(&latest_videos);
+        if new_videos {
+            self.published_videos = Arc::new(latest_videos);
+        }
         let open_select = self.document.take_open_select();
         // The shell sends frames while the view says the page wants them, so a page that is out
         // of sight wants none, and a change of what it wants is published.
@@ -758,6 +800,7 @@ impl Guest for RendererGuest {
             || changed
             || new_list
             || new_images
+            || new_videos
             || moved
             || open_select.is_some()
             || wants_frame
@@ -776,6 +819,7 @@ impl Guest for RendererGuest {
             drop_effect: self.drop_effect,
             display_list: Some(list),
             images,
+            videos: Arc::clone(&self.published_videos),
             open_select,
         })
     }

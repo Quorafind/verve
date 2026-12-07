@@ -21,6 +21,36 @@ use crate::trace;
 use crate::tree::{BoxTree, Builder};
 use crate::value::{Units, pixels};
 
+/// Whether `old` -> `new` only advances a same-size `<canvas>` generation key without changing
+/// any CSS paint/composite style on `node`.
+pub(crate) fn canvas_frame_only(
+    old: &BoxProps,
+    new: &BoxProps,
+    old_snap: &Snapshot,
+    new_snap: &Snapshot,
+    node: NodeId,
+) -> bool {
+    if crate::impact::Impact::between(old_snap.styles.style(node), new_snap.styles.style(node))
+        != crate::impact::Impact::None
+    {
+        return false;
+    }
+    let (Some(a), Some(b)) = (old.picture(), new.picture()) else {
+        return false;
+    };
+    let (crate::replaced::ReplacedKind::Picture(ka), crate::replaced::ReplacedKind::Picture(kb)) =
+        (a.kind, b.kind)
+    else {
+        return false;
+    };
+    let slot = crate::images::canvas_slot(ka);
+    slot.is_some()
+        && slot == crate::images::canvas_slot(kb)
+        && a.natural == b.natural
+        && a.fit == b.fit
+        && a.position == b.position
+}
+
 /// Whether a box's looks are all that change between two props, and in a way the painter's chunks
 /// do not depend on: not whether the box is a group of its own (opacity) and not an outline,
 /// which is painted at the end of the stacking context it is in.
@@ -29,12 +59,14 @@ pub(crate) fn calm(old: &BoxProps, new: &BoxProps) -> bool {
     let clip_kept = !old.clips() || old.paint.same_corners(&new.paint);
     clip_kept
         && old.opacity == new.opacity
-        && old.paint.mask.is_none()
-        && new.paint.mask.is_none()
-        && old.paint.clip_path == new.paint.clip_path
+        && old.paint.mask().is_none()
+        && new.paint.mask().is_none()
+        && old.paint.clip_path() == new.paint.clip_path()
+        && old.paint.clip_shape().is_none()
+        && new.paint.clip_shape().is_none()
         && old.input.visible == new.input.visible
-        && old.paint.outline.is_none()
-        && new.paint.outline.is_none()
+        && old.paint.outline().is_none()
+        && new.paint.outline().is_none()
 }
 
 pub(crate) fn list_for(
@@ -48,11 +80,13 @@ pub(crate) fn list_for(
 ) -> (DisplayList, usize, usize) {
     let _span = trace::span("layout", "display_list");
     let paint::Painted {
-        items,
+        mut items,
         rasters,
         vectors,
         marks,
     } = paint::build(tree, laid, placed, text, drawings);
+    // The list is kept until the page paints again: what the vector's growth left over goes.
+    items.shrink_to_fit();
     let root = tree
         .html
         .filter(|html| placed.frame[*html])
@@ -66,6 +100,7 @@ pub(crate) fn list_for(
             .iter()
             .map(|&index| (index, placed.offset[index], placed.frame[index])),
     );
+    let sticky_scrolls = sticky_scrollers(tree, placed);
     let list = DisplayList {
         revision: 0,
         items: items.into(),
@@ -74,8 +109,42 @@ pub(crate) fn list_for(
         root,
         chunks: chunks.into(),
         scrolls,
+        sticky_scrolls: sticky_scrolls.into(),
     };
     (list, rebuilt, reused)
+}
+
+/// Scroll-frame nodes that enclose at least one `position: sticky` box.
+fn sticky_scrollers(tree: &BoxTree, placed: &Placed) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    for node in &tree.boxes {
+        if node.props.position != crate::props::Position::Sticky {
+            continue;
+        }
+        let mut at = node.parent();
+        let mut found = None;
+        while let Some(cur) = at {
+            if Some(cur) != tree.html && tree.boxes[cur].props.is_scroll_container() {
+                if placed.frame[cur] {
+                    found = Some(tree.boxes[cur].node);
+                }
+                break;
+            }
+            at = tree.boxes[cur].parent();
+        }
+        if found.is_none()
+            && let Some(html) = tree.html
+            && placed.frame[html]
+        {
+            found = Some(tree.boxes[html].node);
+        }
+        if let Some(scroller) = found
+            && !out.contains(&scroller)
+        {
+            out.push(scroller);
+        }
+    }
+    out
 }
 
 /// Whether `built` differs from `old` in chunks, item count, or scroll table.
@@ -295,7 +364,7 @@ fn caret_fallback(
     let mut at = Some(node);
     let box_index = loop {
         let cur = at?;
-        if let Some(&index) = tree.by_node.get(&cur) {
+        if let Some(index) = tree.box_of(cur) {
             break index;
         }
         at = dom.flat_parent(cur);

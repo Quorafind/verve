@@ -20,7 +20,23 @@ use crate::native::{
     ClassSpec, HeapResolvers, arg, array, class, closure, exports, function, get, hidden, invoke,
     js_text, object,
 };
-use crate::{Millis, Timer, hooks, shared};
+use crate::{Millis, hooks, shared};
+
+/// A timer `setTimeout` or `setInterval` started.
+pub(crate) struct Timer {
+    pub(crate) due: Millis,
+    pub(crate) repeat: Option<Millis>,
+    pub(crate) callback: JsValue,
+    pub(crate) args: Vec<JsValue>,
+    /// Whether it keeps a process waiting for it: Node's `ref()` and `unref()`.
+    pub(crate) refed: bool,
+    /// Whether a host that holds timers back (a page out of sight) holds this one: the page's own
+    /// `setTimeout` and `setInterval`, which is all a browser's background throttling holds. The
+    /// ones the runtime sets for its messages, events and loads are not.
+    pub(crate) throttle: bool,
+    /// The world that set it: discarding the world clears it.
+    pub(crate) world: crate::WorldId,
+}
 
 /// The error an aborted timer rejects with: Node's `AbortError`, `cause` the signal's reason.
 fn abort_error(signal: &JsValue, context: &mut Context) -> JsResult<JsValue> {
@@ -463,9 +479,18 @@ pub fn set_timeout_as(
             args,
             refed: true,
             throttle,
+            world: crate::world::current_world(context),
         },
     );
     id
+}
+
+/// Clears every timer `world` set: the world is discarded.
+pub(crate) fn clear_world(context: &Context, world: crate::WorldId) {
+    shared(context)
+        .timers
+        .borrow_mut()
+        .retain(|_, timer| timer.world != world);
 }
 
 /// Whether the timer `id` keeps a process waiting for it; see `Timeout.unref()`.

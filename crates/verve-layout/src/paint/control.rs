@@ -5,7 +5,7 @@ use verve_dom::Rect;
 
 use super::{Effect, Painter};
 use crate::controls;
-use crate::display_list::PaintItem;
+use crate::display_list::{ControlItem, PaintItem};
 
 impl Painter<'_> {
     /// The control item of the box `index`, whose border box is `rect`, if it has one. A control
@@ -14,6 +14,18 @@ impl Painter<'_> {
     pub(super) fn control(&mut self, index: usize, rect: Rect) {
         let snapshot = self.text.snapshot;
         let node = self.tree.boxes[index].node;
+        if let Some(kind) = controls::media_bar_kind(snapshot, node) {
+            let content = crate::svg::content_box(rect, self.laid, index);
+            if content.width > 0. && content.height > 0. {
+                self.items.push(PaintItem::Control(Box::new(ControlItem {
+                    node,
+                    bounds: content,
+                    kind,
+                    look: controls::look(snapshot, node),
+                })));
+            }
+            return;
+        }
         if !controls::draws_itself(snapshot, node)
             || controls::is_text_field(snapshot, node)
             || controls::list_pitch(snapshot, node).is_some()
@@ -25,12 +37,12 @@ impl Painter<'_> {
         let Some(kind) = controls::kind_of(snapshot, node, lines, [0.; 2]) else {
             return;
         };
-        self.items.push(PaintItem::Control {
+        self.items.push(PaintItem::Control(Box::new(ControlItem {
             node,
             bounds: rect,
             kind,
             look: controls::look(snapshot, node),
-        });
+        })));
     }
 
     /// The caret and the composition of the text field `index` (or the shaded rows of a list
@@ -66,12 +78,12 @@ impl Painter<'_> {
             rect
         };
         self.enter(wanted);
-        self.items.push(PaintItem::Control {
+        self.items.push(PaintItem::Control(Box::new(ControlItem {
             node,
             bounds,
             kind,
             look: controls::look(snapshot, node),
-        });
+        })));
         let measurer = self.text.measurer;
         self.items
             .extend(controls::empty_glyphs(snapshot, measurer, node, origin));

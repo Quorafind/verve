@@ -42,6 +42,8 @@ pub(super) struct RendererSlot {
     generation: Arc<AtomicU64>,
     isolate: Mutex<Option<Isolate<RendererGuest>>>,
     view: Mutex<Option<RendererView>>,
+    /// What the page hears while it waits in a synchronous request.
+    lane: Arc<super::lane::Lane>,
     /// Whether the main process was told the page's process is gone.
     gone: AtomicBool,
     /// Whether the shell hands the page's keys to the main process first (`before-input-event`).
@@ -132,6 +134,11 @@ impl Hub {
         lock(&self.renderers).get(&contents).cloned()
     }
 
+    /// What page `contents` hears while it waits in a synchronous request.
+    pub(crate) fn lane_of(&self, contents: ContentsId) -> Option<Arc<super::lane::Lane>> {
+        Some(Arc::clone(&self.slot(contents)?.lane))
+    }
+
     /// Starts the isolate that renders page `contents`, which the app has just given a window,
     /// with `prefs`. A thread that cannot be made leaves the page registered with no isolate:
     /// its window still exists — a window whose page never ran — and the main process is told
@@ -147,6 +154,7 @@ impl Hub {
             prefs,
             isolate: Mutex::new(None),
             view: Mutex::new(None),
+            lane: Arc::default(),
             gone: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
             intercept_keys: AtomicBool::new(false),
@@ -291,6 +299,14 @@ impl Hub {
         self.log_to_renderer(contents, &msg);
         let replaced =
             matches!(msg, ToRenderer::Load { .. }) && self.renew_for_navigation(contents);
+        // An answer the page waits for in a synchronous request cannot wait for a job.
+        let msg = match self.slot(contents) {
+            Some(slot) => match slot.lane.divert(msg) {
+                Some(msg) => msg,
+                None => return replaced,
+            },
+            None => msg,
+        };
         self.on_renderer(contents, move |guest| guest.apply(msg));
         replaced
     }
@@ -452,6 +468,7 @@ mod tests {
             drop_effect: None,
             display_list: None,
             images: std::sync::Arc::default(),
+            videos: std::sync::Arc::default(),
             open_select: None,
         }
     }

@@ -5,7 +5,7 @@
 use super::{
     JsPrototype, NativeObject, ObjectGuard, ObjectGuardMut, PrivateName,
     cell::{
-        alloc_object_cell_in, alloc_ordinary_cell_in, cell_array_length,
+        alloc_native_cell_in, alloc_object_cell_in, alloc_ordinary_cell_in, cell_array_length,
         cell_array_length_writable, cell_downcast_mut as raw_cell_downcast_mut,
         cell_downcast_ref as raw_cell_downcast_ref, cell_header, cell_is as raw_cell_is,
         cell_is_array as raw_cell_is_array, cell_layout_for_type, cell_set_array_length,
@@ -295,6 +295,34 @@ impl JsObject {
         data: T,
     ) -> Self {
         with_fallback_heap(|heap| Self::from_proto_and_data_in(prototype, data, heap))
+    }
+
+    /// [`JsObject::from_proto_and_data`] with internal methods other than the data's own: a
+    /// legacy platform object's (see [`crate::object::LegacyPlatformObject`]) or a host exotic
+    /// object's. `T` must be a host's native data (not one of the engine's own object kinds),
+    /// whose cell keeps its internal methods.
+    pub(crate) fn from_proto_and_data_with_methods_in<O: Into<Option<Self>>, T: NativeObject>(
+        prototype: O,
+        data: T,
+        internal_methods: &'static InternalObjectMethods,
+        heap: &mut boa_heap::Heap,
+    ) -> Self {
+        let prototype = prototype.into();
+        let (kind, itype, ekind, start) = cell_layout_for_type(&data);
+        debug_assert!(
+            matches!(itype, boa_jit_abi::InstanceType::Boxed),
+            "only a native object's cell keeps its own internal methods"
+        );
+        let shape = ShapeCell::unique_fixed_in(
+            kind,
+            itype,
+            ekind,
+            start,
+            prototype.as_ref().map(JsObject::cell_ptr),
+            heap,
+        );
+        let cell = alloc_native_cell_in(shape, ObjectFlags::EMPTY, internal_methods, data, heap);
+        cell_to_js_object::<T>(cell).upcast()
     }
 
     /// Creates a new object in `heap` with the provided prototype and object data.

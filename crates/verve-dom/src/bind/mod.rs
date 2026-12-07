@@ -13,19 +13,30 @@ pub mod attr;
 pub mod caret;
 pub mod clipboard;
 pub mod computed;
+pub mod cssom;
 pub mod custom;
 pub mod data_transfer;
 pub mod document;
 pub mod element;
 pub mod events;
 pub mod fetch;
+pub(crate) mod file_reader;
 pub mod fonts;
+pub(crate) mod form_data;
+pub(crate) mod frames;
 mod geometry;
 pub mod iframe;
+mod legacy;
 pub mod live;
+mod messages;
+pub mod mse;
+mod named;
 pub mod navigation;
 pub mod node;
+mod node_subtypes;
+pub mod numeric;
 pub mod observers;
+pub(crate) mod origin;
 pub mod permissions;
 pub mod platform;
 pub mod range;
@@ -35,7 +46,9 @@ pub mod slot;
 pub mod svg;
 pub mod template;
 pub mod traversal;
+pub mod validation;
 pub mod window;
+pub(crate) mod window_proxy;
 pub mod xhr;
 
 use boa_engine::{
@@ -74,14 +87,24 @@ pub type Accessor = (
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     ClassList,
+    SandboxList,
     Style,
     /// `getComputedStyle`'s answer, read-only.
     Computed,
     Dataset,
-    /// The sheet of a `<style>` element, by the element's id.
+    /// A CSSOM sheet (a `<style>`'s, or a `new CSSStyleSheet()`), by its number in the CSSOM.
     Sheet,
-    /// A `new CSSStyleSheet()`, by its number.
-    Constructed,
+    /// A CSSOM rule, by its number.
+    Rule,
+    /// A sheet's or a rule's `cssRules`, by the sheet's or rule's number.
+    RuleList,
+    /// A CSSOM rule's `style`, by the rule's number.
+    RuleStyle,
+    /// A sheet's, an `@media`'s or an `@import`'s `media`, by its number.
+    MediaList,
+    /// One block of an `@font-feature-values` rule (`rule.styleset`): the rule's number times
+    /// eight, and the block's kind.
+    FeatureMap,
     /// A `CanvasRenderingContext2D`, by the canvas it draws into.
     #[cfg(feature = "canvas")]
     Context2d,
@@ -103,6 +126,76 @@ pub enum Kind {
     /// An `ImageBitmapRenderingContext`, by the canvas it shows.
     #[cfg(feature = "canvas")]
     BitmapRenderer,
+    /// WebGPU host object handles backed by `verve_gpu::webgpu::WebGpuEngine`.
+    #[cfg(feature = "gpu")]
+    Gpu,
+    #[cfg(feature = "gpu")]
+    GpuAdapter,
+    #[cfg(feature = "gpu")]
+    GpuDevice,
+    #[cfg(feature = "gpu")]
+    GpuQueue,
+    #[cfg(feature = "gpu")]
+    GpuBuffer,
+    #[cfg(feature = "gpu")]
+    GpuTexture,
+    #[cfg(feature = "gpu")]
+    GpuTextureView,
+    #[cfg(feature = "gpu")]
+    GpuSampler,
+    #[cfg(feature = "gpu")]
+    GpuBindGroupLayout,
+    #[cfg(feature = "gpu")]
+    GpuBindGroup,
+    #[cfg(feature = "gpu")]
+    GpuPipelineLayout,
+    #[cfg(feature = "gpu")]
+    GpuShaderModule,
+    #[cfg(feature = "gpu")]
+    GpuRenderPipeline,
+    #[cfg(feature = "gpu")]
+    GpuComputePipeline,
+    #[cfg(feature = "gpu")]
+    GpuCommandEncoder,
+    #[cfg(feature = "gpu")]
+    GpuRenderPassEncoder,
+    #[cfg(feature = "gpu")]
+    GpuComputePassEncoder,
+    #[cfg(feature = "gpu")]
+    GpuCommandBuffer,
+    #[cfg(feature = "gpu")]
+    GpuQuerySet,
+    #[cfg(feature = "gpu")]
+    GpuCanvasContext,
+    /// WebGL 1/2 rendering contexts and GL object handles.
+    #[cfg(feature = "gpu")]
+    WebGlContext,
+    #[cfg(feature = "gpu")]
+    WebGl2Context,
+    #[cfg(feature = "gpu")]
+    WebGlBuffer,
+    #[cfg(feature = "gpu")]
+    WebGlTexture,
+    #[cfg(feature = "gpu")]
+    WebGlShader,
+    #[cfg(feature = "gpu")]
+    WebGlProgram,
+    #[cfg(feature = "gpu")]
+    WebGlFramebuffer,
+    #[cfg(feature = "gpu")]
+    WebGlRenderbuffer,
+    #[cfg(feature = "gpu")]
+    WebGlVertexArrayObject,
+    #[cfg(feature = "gpu")]
+    WebGlSampler,
+    #[cfg(feature = "gpu")]
+    WebGlUniformLocation,
+    #[cfg(feature = "gpu")]
+    WebGlSync,
+    #[cfg(feature = "gpu")]
+    WebGlQuery,
+    #[cfg(feature = "gpu")]
+    WebGlTransformFeedback,
     /// An instance whose state is all in its own properties.
     Plain,
     /// An `Attr`: `id` is its element (`NONE` once it was taken off), `serial` its attribute.
@@ -357,4 +450,82 @@ pub fn dictionary(context: &mut Context, pairs: &[(&str, JsValue)]) -> JsResult<
         object.set(JsString::from(*key), value.clone(), false, context)?;
     }
     Ok(object)
+}
+
+/// WebIDL constants of interfaces that have no installer of their own to put them on.
+const CONSTANTS: &[(&str, &[(&str, i32)])] = &[
+    (
+        "Range",
+        &[
+            ("START_TO_START", 0),
+            ("START_TO_END", 1),
+            ("END_TO_END", 2),
+            ("END_TO_START", 3),
+        ],
+    ),
+    (
+        "CSSRule",
+        &[
+            ("STYLE_RULE", 1),
+            ("CHARSET_RULE", 2),
+            ("IMPORT_RULE", 3),
+            ("MEDIA_RULE", 4),
+            ("FONT_FACE_RULE", 5),
+            ("PAGE_RULE", 6),
+            ("KEYFRAMES_RULE", 7),
+            ("KEYFRAME_RULE", 8),
+            ("MARGIN_RULE", 9),
+            ("NAMESPACE_RULE", 10),
+            ("COUNTER_STYLE_RULE", 11),
+            ("SUPPORTS_RULE", 12),
+            ("FONT_FEATURE_VALUES_RULE", 14),
+        ],
+    ),
+    (
+        "KeyboardEvent",
+        &[
+            ("DOM_KEY_LOCATION_STANDARD", 0),
+            ("DOM_KEY_LOCATION_LEFT", 1),
+            ("DOM_KEY_LOCATION_RIGHT", 2),
+            ("DOM_KEY_LOCATION_NUMPAD", 3),
+        ],
+    ),
+    (
+        "HTMLMediaElement",
+        &[
+            ("NETWORK_EMPTY", 0),
+            ("NETWORK_IDLE", 1),
+            ("NETWORK_LOADING", 2),
+            ("NETWORK_NO_SOURCE", 3),
+            ("HAVE_NOTHING", 0),
+            ("HAVE_METADATA", 1),
+            ("HAVE_CURRENT_DATA", 2),
+            ("HAVE_FUTURE_DATA", 3),
+            ("HAVE_ENOUGH_DATA", 4),
+        ],
+    ),
+];
+
+/// Puts each interface's constants on its interface object and its prototype, read-only and
+/// enumerable, as WebIDL does: `Range.START_TO_END` and `range.START_TO_END` alike.
+pub(crate) fn install_constants(context: &mut Context) -> JsResult<()> {
+    for (class, constants) in CONSTANTS {
+        let Some((interface, prototype)) = crate::state::class_of(context, class) else {
+            continue;
+        };
+        for (name, value) in *constants {
+            for target in [&interface, &prototype] {
+                target.define_property_or_throw(
+                    JsString::from(*name),
+                    PropertyDescriptor::builder()
+                        .value(*value)
+                        .writable(false)
+                        .enumerable(true)
+                        .configurable(false),
+                    context,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }

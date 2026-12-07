@@ -5,16 +5,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::animate::Keyframes;
+use super::apply::says_revert;
 use super::bloom::bit_positions;
-use super::cascade::{Origin, says_revert_layer};
+use super::cascade::Origin;
 use super::layer::LayerOrder;
-use super::logical::{maybe_logical, physical};
+use super::logical::{WritingMode, maybe_logical, physical};
 use super::media::Environment;
 use super::profile;
 use super::pseudo::PseudoElement;
 use super::scope::{Reach, ScopeIndex};
 use super::selector::{Combinator, Compound, Pseudo, Visit};
-use super::sheet::{Declaration, Rule, Sheet};
+use super::sheet::{Declaration, RegisteredProperty, Rule, Sheet};
 use super::shorthand::longhands;
 use super::values::is_inherited;
 use crate::dom::{Dom, Node, NodeId, NodeKind};
@@ -155,8 +156,8 @@ pub struct Styler {
     uses_ancestors: bool,
     /// How many layers the sheets declare: the order between two layers is their numbering.
     pub(super) layers: u32,
-    /// Whether any declaration says `revert-layer`: the history it needs is kept only then.
-    pub(super) revert_layer: bool,
+    /// Whether any declaration says `revert` or `revert-layer`: the history it needs is kept only then.
+    pub(super) revert: bool,
     /// The parts of elements the rules are about — `::before`, `::-webkit-scrollbar-thumb` —
     /// which are worked out beside each element. A page that says nothing about them pays
     /// nothing for them.
@@ -168,6 +169,12 @@ pub struct Styler {
     features: Features,
     /// Every `@keyframes` the sheets declare, by name; a later one of the same name wins.
     keyframes: HashMap<String, Arc<Keyframes>>,
+    /// Every valid `@property` definition across active sheets, keyed by custom property name.
+    pub(super) properties: HashMap<String, RegisteredProperty>,
+    /// Whether any active rule is enclosed in a `@container` query.
+    pub(super) has_container_queries: bool,
+    /// Whether any active rule is enclosed in a `@starting-style` block.
+    pub(super) has_starting_style: bool,
 }
 
 /// A sibling compound on the right side of `+` or `~`, optionally bounded by a `>` parent shape.
@@ -306,10 +313,16 @@ impl Features {
                     };
                     note_inherit(&decl.name);
                     if maybe_logical(&decl.name) {
-                        for rtl in [false, true] {
-                            if let Some(mapped) = physical(&decl.name, "inherit", rtl) {
-                                for (phys, _) in mapped {
-                                    note_inherit(&phys);
+                        for wm in [
+                            WritingMode::HorizontalTb,
+                            WritingMode::VerticalRl,
+                            WritingMode::VerticalLr,
+                        ] {
+                            for rtl in [false, true] {
+                                if let Some(mapped) = physical(&decl.name, "inherit", rtl, wm) {
+                                    for (phys, _) in mapped {
+                                        note_inherit(&phys);
+                                    }
                                 }
                             }
                         }
@@ -391,6 +404,9 @@ impl Styler {
         for (_, sheet, _) in sheets {
             out.keyframes
                 .extend(sheet.keyframes.iter().map(|(n, k)| (n.clone(), k.clone())));
+            for prop in &sheet.properties {
+                out.properties.insert(prop.name.clone(), prop.clone());
+            }
         }
         let mut class_freq: HashMap<&str, usize> = HashMap::new();
         for (_, sheet, _) in sheets {
@@ -419,9 +435,20 @@ impl Styler {
                         _ => None,
                     });
                 }
-                out.revert_layer |= rule.declarations.iter().any(says_revert_layer);
+                out.revert |= rule.declarations.iter().any(says_revert);
+                out.has_container_queries |= !rule.containers.is_empty();
+                out.has_starting_style |= rule.starting;
                 out.features.note_declarations(&rule.declarations);
                 out.focus_within |= rule.selectors.says(&|p| matches!(p, Pseudo::FocusWithin));
+                for scope in &rule.scopes {
+                    for list in scope.root.iter().chain(scope.limit.iter()) {
+                        for selector in &list.0 {
+                            selector.visit(false, false, &mut |visit, in_has| {
+                                out.features.note(visit, in_has);
+                            });
+                        }
+                    }
+                }
                 for selector in &rule.selectors.0 {
                     selector.visit(true, false, &mut |visit, in_has| {
                         out.features.note(visit, in_has);
@@ -603,17 +630,18 @@ impl Styler {
         if let Some(list) = node.attr("id").and_then(|id| self.buckets.ids.get(id)) {
             emit(list, false);
         }
-        for (i, class) in node.classes.iter().enumerate() {
-            if node.classes[..i].iter().any(|prev| prev == class) {
+        let classes = node.classes();
+        for (i, class) in classes.iter().enumerate() {
+            if classes[..i].iter().any(|prev| prev == class) {
                 continue;
             }
-            if let Some(list) = self.buckets.classes.get(class.as_str()) {
+            if let Some(list) = self.buckets.classes.get(class.as_ref()) {
                 emit(list, false);
             }
         }
         if !self.buckets.attrs.is_empty() {
-            for (name, _) in &node.attrs {
-                if let Some(list) = self.buckets.attrs.get(name.as_str()) {
+            for (name, _) in node.attrs() {
+                if let Some(list) = self.buckets.attrs.get(name.as_ref()) {
                     emit(list, false);
                 }
             }
@@ -628,6 +656,6 @@ impl Styler {
 }
 
 fn is_document_root(dom: &Dom, node: &Node) -> bool {
-    node.parent
+    node.parent()
         .is_some_and(|p| matches!(dom.get(p).map(|n| &n.kind), Some(NodeKind::Document)))
 }

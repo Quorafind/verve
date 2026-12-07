@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 
 use super::animate::Keyframes;
-use super::media::{Environment, MediaQuery};
+use super::media::{ContainerQuery, Environment, MediaQuery};
 use super::selector::{Pseudo, SelectorList};
-use super::syntax::{matching_brace, split_outside, strip_comments};
+use super::supports;
+use super::syntax::{matching_brace, split_outside, split_slices, strip_comments};
 
 /// One declaration of a rule or an inline style.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,35 +25,63 @@ pub struct Declaration {
 pub fn declarations(text: &str) -> Vec<Declaration> {
     split_outside(text, ';')
         .into_iter()
-        .filter_map(|declaration| {
-            let (name, value) = declaration.split_once(':')?;
-            let name = name.trim();
-            let name = if name.starts_with("--") {
-                name.to_owned()
-            } else {
-                name.to_ascii_lowercase()
-            };
-            let mut value = value.trim();
-            let mut important = false;
-            if let Some(at) = value.to_ascii_lowercase().rfind("!important")
-                && value[at + "!important".len()..].trim().is_empty()
-            {
-                important = true;
-                value = value[..at].trim();
-            }
-            (!name.is_empty() && (!value.is_empty() || name.starts_with("--"))).then(|| {
-                Declaration {
-                    name,
-                    value: value.to_owned(),
-                    important,
-                }
-            })
-        })
+        .filter_map(|declaration| parse_declaration(&declaration))
         .collect()
+}
+
+fn parse_declaration(declaration: &str) -> Option<Declaration> {
+    let (name, value) = declaration.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('@') {
+        return None;
+    }
+    let name = if name.starts_with("--") {
+        name.to_owned()
+    } else {
+        name.to_ascii_lowercase()
+    };
+    let mut value = value.trim();
+    let mut important = false;
+    if let Some(at) = value.to_ascii_lowercase().rfind("!important")
+        && value[at + "!important".len()..].trim().is_empty()
+    {
+        important = true;
+        value = value[..at].trim();
+    }
+    if name == "float" && !valid_float_value(value) {
+        return None;
+    }
+    (!value.is_empty() || name.starts_with("--")).then(|| Declaration {
+        name,
+        value: value.to_owned(),
+        important,
+    })
+}
+
+pub(crate) fn valid_float_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.contains("var(")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("left")
+        || trimmed.eq_ignore_ascii_case("right")
+        || trimmed.eq_ignore_ascii_case("inline-start")
+        || trimmed.eq_ignore_ascii_case("inline-end")
+        || trimmed.eq_ignore_ascii_case("inherit")
+        || trimmed.eq_ignore_ascii_case("initial")
+        || trimmed.eq_ignore_ascii_case("unset")
+        || trimmed.eq_ignore_ascii_case("revert")
+        || trimmed.eq_ignore_ascii_case("revert-layer")
 }
 
 /// The place of a rule that is in no layer: it beats every layer of its importance.
 pub(super) const LAYERLESS: u32 = u32::MAX;
+
+/// Enclosing `@scope (<root>) [to (<limit>)]` boundary (CSS Cascading 6).
+#[derive(Clone, Debug)]
+pub(super) struct ScopeBound {
+    pub(super) root: Option<SelectorList>,
+    pub(super) limit: Option<SelectorList>,
+}
 
 /// A style rule of a sheet, with the media queries and the layer it is in.
 #[derive(Clone, Debug)]
@@ -60,6 +89,12 @@ pub(super) struct Rule {
     pub(super) selectors: SelectorList,
     pub(super) declarations: Vec<Declaration>,
     pub(super) media: Vec<MediaQuery>,
+    /// Enclosing `@container` size queries, outermost first.
+    pub(super) containers: Vec<ContainerQuery>,
+    /// Enclosing `@scope` boundaries, outermost first.
+    pub(super) scopes: Vec<ScopeBound>,
+    /// Whether this rule is inside a `@starting-style` block.
+    pub(super) starting: bool,
     /// The `@layer` it is in, as a place in its sheet's [`Sheet::layers`]; [`LAYERLESS`] when it
     /// is in none.
     pub(super) layer: u32,
@@ -69,16 +104,69 @@ pub(super) struct Rule {
     pub(super) required: Vec<Vec<u64>>,
 }
 
+/// A CSS `@property` (CSS Properties and Values API 1) registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredProperty {
+    pub name: String,
+    pub syntax: String,
+    pub inherits: bool,
+    pub initial_value: Option<String>,
+}
+
+/// A `@font-face` rule: one face of a family, and where its font comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFaceRule {
+    /// Its descriptors as written, by lower-case name: `font-family`, `src`, `unicode-range`…
+    descriptors: Vec<(String, String)>,
+}
+
+impl FontFaceRule {
+    /// The rule whose body is `body`; `None` without a family or a source, which make no face.
+    fn parse(body: &str) -> Option<Self> {
+        let descriptors: Vec<(String, String)> = declarations(body)
+            .into_iter()
+            .map(|d| (d.name.to_ascii_lowercase(), d.value.trim().to_owned()))
+            .collect();
+        let rule = Self { descriptors };
+        (rule.descriptor("font-family").is_some() && rule.descriptor("src").is_some())
+            .then_some(rule)
+    }
+
+    /// The value of the descriptor `name` (lower case), the last given; `None` when absent or
+    /// empty.
+    pub fn descriptor(&self, name: &str) -> Option<&str> {
+        self.descriptors
+            .iter()
+            .rev()
+            .find(|(given, value)| given == name && !value.is_empty())
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Every descriptor, by lower-case name, in the order written.
+    pub fn descriptors(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.descriptors
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+}
+
 /// One stylesheet: a `<style>`'s text, an adopted sheet, the embedder's own.
 #[derive(Clone, Debug, Default)]
 pub struct Sheet {
     id: u64,
+    /// The address it was fetched from, which its `url()`s are relative to; `None` for one in the
+    /// page (a `<style>`, an adopted sheet), whose are relative to the document's.
+    base: Option<url::Url>,
+    /// Its `@font-face` rules, in order.
+    font_faces: Vec<Arc<FontFaceRule>>,
     pub(super) rules: Vec<Arc<Rule>>,
     /// Every layer it declares, by its full name (`a`, then `a.b`), in the order it declares
     /// them. A layer written without a name is `<n>`, `n` being its number in the sheet.
     pub(super) layers: Vec<String>,
     /// Every `@keyframes` it declares, by name.
     pub(super) keyframes: HashMap<String, Arc<Keyframes>>,
+    /// Every valid `@property` rule declared in this sheet.
+    pub(super) properties: Vec<RegisteredProperty>,
     /// The text it was read from, comments and all: what the CSSOM shows.
     source: String,
 }
@@ -90,11 +178,30 @@ impl Sheet {
         parser.block(&strip_comments(text), &[], "");
         Self {
             id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
+            base: None,
+            font_faces: parser.font_faces,
             rules: parser.rules,
             layers: parser.layers,
             keyframes: parser.keyframes,
+            properties: parser.properties,
             source,
         }
+    }
+
+    /// The sheet as fetched from `url`, which its `url()`s are relative to.
+    pub(crate) fn with_base(mut self, url: url::Url) -> Self {
+        self.base = Some(url);
+        self
+    }
+
+    /// The address its `url()`s are relative to, when it is not the document's.
+    pub(crate) fn base(&self) -> Option<&url::Url> {
+        self.base.as_ref()
+    }
+
+    /// Its `@font-face` rules, in order.
+    pub(crate) fn font_faces(&self) -> &[Arc<FontFaceRule>] {
+        &self.font_faces
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -113,9 +220,12 @@ impl Sheet {
         self.rules.is_empty()
     }
 
-    /// Whether this sheet contributes any rules, layers or `@keyframes` to the cascade.
+    /// Whether this sheet contributes any rules, layers, `@keyframes` or `@property` to the cascade.
     pub(crate) fn has_effect(&self) -> bool {
-        !self.rules.is_empty() || !self.keyframes.is_empty() || !self.layers.is_empty()
+        !self.rules.is_empty()
+            || !self.keyframes.is_empty()
+            || !self.layers.is_empty()
+            || !self.properties.is_empty()
     }
 
     /// Whether any rule's `@media` applicability flips between `before` and `after`.
@@ -164,6 +274,11 @@ struct SheetParser {
     rules: Vec<Arc<Rule>>,
     layers: Vec<String>,
     keyframes: HashMap<String, Arc<Keyframes>>,
+    properties: Vec<RegisteredProperty>,
+    font_faces: Vec<Arc<FontFaceRule>>,
+    containers: Vec<ContainerQuery>,
+    scopes: Vec<ScopeBound>,
+    starting_depth: usize,
     anonymous: usize,
 }
 
@@ -243,10 +358,36 @@ impl SheetParser {
                         .insert(name.to_owned(), Arc::new(Keyframes::parse(body)));
                 }
             }
-            // What it supports is what it was given; a document block is all documents.
-            "supports" | "document" | "-moz-document" | "scope" | "starting-style" => {
-                self.block(body, media, path)
+            "property" => {
+                if let Some(reg) = parse_at_property(condition, body) {
+                    self.properties.push(reg);
+                }
             }
+            // A face is the page's whatever media it is under: it loads only when text uses it.
+            "font-face" => {
+                if let Some(rule) = FontFaceRule::parse(body) {
+                    self.font_faces.push(Arc::new(rule));
+                }
+            }
+            "container" => {
+                self.containers.push(ContainerQuery::parse(condition));
+                self.block(body, media, path);
+                self.containers.pop();
+            }
+            "scope" => {
+                if let Some(bound) = parse_scope_prelude(condition) {
+                    self.scopes.push(bound);
+                    self.block(body, media, path);
+                    self.scopes.pop();
+                }
+            }
+            "starting-style" => {
+                self.starting_depth += 1;
+                self.block(body, media, path);
+                self.starting_depth -= 1;
+            }
+            "supports" if supports::evaluate(condition) => self.block(body, media, path),
+            "document" | "-moz-document" => self.block(body, media, path),
             _ => {}
         }
     }
@@ -255,6 +396,20 @@ impl SheetParser {
         let Ok(selectors) = SelectorList::parse(prelude) else {
             return;
         };
+        if !body.contains('{') {
+            self.push_rule(selectors, declarations(body), media, path);
+            return;
+        }
+        self.parse_style_body(prelude, &selectors, body, media, path, 0);
+    }
+
+    fn push_rule(
+        &mut self,
+        selectors: SelectorList,
+        declarations: Vec<Declaration>,
+        media: &[MediaQuery],
+        path: &str,
+    ) {
         let selector_pointer = selectors
             .0
             .iter()
@@ -271,12 +426,157 @@ impl SheetParser {
         };
         self.rules.push(Arc::new(Rule {
             selectors,
-            declarations: declarations(body),
+            declarations,
             media: media.to_vec(),
+            containers: self.containers.clone(),
+            scopes: self.scopes.clone(),
+            starting: self.starting_depth > 0,
             layer,
             selector_pointer,
             required,
         }));
+    }
+
+    fn parse_style_body(
+        &mut self,
+        parent: &str,
+        selectors: &SelectorList,
+        body: &str,
+        media: &[MediaQuery],
+        path: &str,
+        depth: usize,
+    ) {
+        if depth >= 32 {
+            return;
+        }
+        let mut pending = Vec::new();
+        let mut had_nested = false;
+        let mut rest = body;
+        while !rest.trim().is_empty() {
+            match next_body_stop(rest) {
+                Some((at, b';')) => {
+                    let item = rest[..at].trim();
+                    if let Some(decl) = parse_declaration(item) {
+                        pending.push(decl);
+                    }
+                    rest = &rest[at + 1..];
+                }
+                Some((open, b'{')) => {
+                    if !pending.is_empty() {
+                        self.push_rule(
+                            selectors.clone(),
+                            std::mem::take(&mut pending),
+                            media,
+                            path,
+                        );
+                    }
+                    had_nested = true;
+                    let prelude = rest[..open].trim();
+                    let close = matching_brace(rest, open).unwrap_or(rest.len());
+                    let inner = &rest[open + 1..close.min(rest.len())];
+                    if let Some(at_rule) = prelude.strip_prefix('@') {
+                        self.nested_at_rule(at_rule, inner, parent, selectors, media, path, depth);
+                    } else if !prelude.is_empty() {
+                        let expanded = expand_nested_selector(parent, prelude);
+                        if let Ok(nested_sel) = SelectorList::parse(&expanded) {
+                            if !inner.contains('{') {
+                                self.push_rule(nested_sel, declarations(inner), media, path);
+                            } else {
+                                self.parse_style_body(
+                                    &expanded,
+                                    &nested_sel,
+                                    inner,
+                                    media,
+                                    path,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                    rest = rest.get(close + 1..).unwrap_or("");
+                }
+                _ => {
+                    if let Some(decl) = parse_declaration(rest.trim()) {
+                        pending.push(decl);
+                    }
+                    break;
+                }
+            }
+        }
+        if !pending.is_empty() || !had_nested {
+            self.push_rule(selectors.clone(), pending, media, path);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nested_at_rule(
+        &mut self,
+        at_rule: &str,
+        body: &str,
+        parent: &str,
+        selectors: &SelectorList,
+        media: &[MediaQuery],
+        path: &str,
+        depth: usize,
+    ) {
+        let (name, condition) = at_rule_parts(at_rule);
+        match name.to_ascii_lowercase().as_str() {
+            "media" => {
+                let mut inner = media.to_vec();
+                inner.push(MediaQuery::new(condition));
+                self.parse_style_body(parent, selectors, body, &inner, path, depth + 1);
+            }
+            "supports" if supports::evaluate(condition) => {
+                self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+            }
+            "container" => {
+                self.containers.push(ContainerQuery::parse(condition));
+                self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+                self.containers.pop();
+            }
+            "layer" => {
+                let named = condition.trim();
+                let name = if named.is_empty() {
+                    self.anonymous += 1;
+                    format!("<{}>", self.anonymous)
+                } else {
+                    named.to_owned()
+                };
+                let inside = format!("{path}{name}");
+                self.declare(&inside);
+                self.parse_style_body(
+                    parent,
+                    selectors,
+                    body,
+                    media,
+                    &format!("{inside}."),
+                    depth + 1,
+                );
+            }
+            "keyframes" | "-webkit-keyframes" => {
+                let name = condition.trim().trim_matches(['"', '\'']);
+                if !name.is_empty() {
+                    self.keyframes
+                        .insert(name.to_owned(), Arc::new(Keyframes::parse(body)));
+                }
+            }
+            "scope" => {
+                if let Some(bound) = parse_scope_prelude(condition) {
+                    self.scopes.push(bound);
+                    self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+                    self.scopes.pop();
+                }
+            }
+            "starting-style" => {
+                self.starting_depth += 1;
+                self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+                self.starting_depth -= 1;
+            }
+            "document" | "-moz-document" => {
+                self.parse_style_body(parent, selectors, body, media, path, depth + 1);
+            }
+            _ => {}
+        }
     }
 
     /// The place of the layer `name` (`"a.b"`) among the sheet's, declared now when nothing
@@ -304,4 +604,292 @@ fn at_rule_parts(at_rule: &str) -> (&str, &str) {
         .find(|c: char| c.is_whitespace() || c == '(')
         .unwrap_or(at_rule.len());
     (&at_rule[..end], &at_rule[end..])
+}
+
+/// Parses `@scope [(<root>)] [to (<limit>)]` prelude.
+fn parse_scope_prelude(prelude: &str) -> Option<ScopeBound> {
+    let mut rest = prelude.trim();
+    if rest.is_empty() {
+        return Some(ScopeBound {
+            root: None,
+            limit: None,
+        });
+    }
+    let root = if rest.starts_with('(') {
+        let close = super::syntax::matching_parenthesis(rest, 0)?;
+        let inner = rest[1..close].trim();
+        let parsed = SelectorList::parse(inner).ok()?;
+        rest = rest[close + 1..].trim();
+        Some(parsed)
+    } else {
+        None
+    };
+    if rest.is_empty() {
+        return Some(ScopeBound { root, limit: None });
+    }
+    let after_to = rest
+        .get(..2)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("to"))
+        .and_then(|_| {
+            let tail = &rest[2..];
+            tail.starts_with(|c: char| c.is_whitespace() || c == '(')
+                .then(|| tail.trim_start())
+        })?;
+    if !after_to.starts_with('(') {
+        return None;
+    }
+    let close = super::syntax::matching_parenthesis(after_to, 0)?;
+    if !after_to[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let limit = SelectorList::parse(after_to[1..close].trim()).ok()?;
+    Some(ScopeBound {
+        root,
+        limit: Some(limit),
+    })
+}
+
+/// Finds the first top-level `;` or `{` outside strings, parentheses, brackets and escapes.
+fn next_body_stop(text: &str) -> Option<(usize, u8)> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (at, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => depth = (depth - 1).max(0),
+            (None, ';') if depth == 0 => return Some((at, b';')),
+            (None, '{') if depth == 0 => return Some((at, b'{')),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Desugars a nested selector (`& > #child`, `.inner`, `&:hover`) against its parent selector list.
+fn expand_nested_selector(parent: &str, child: &str) -> String {
+    let parent_trimmed = parent.trim();
+    let parents: Vec<&str> = split_slices(parent_trimmed, |c| c == ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let children: Vec<&str> = split_slices(child.trim(), |c| c == ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_pseudo_element = parent_trimmed.contains("::");
+    let simple_single = parents.len() == 1
+        && !has_pseudo_element
+        && !parents[0].contains(|c: char| c.is_whitespace() || matches!(c, '>' | '+' | '~'));
+
+    let mut out = Vec::new();
+    if has_pseudo_element {
+        for p in &parents {
+            for c in &children {
+                match replace_ampersand(c, p) {
+                    Some(s) => out.push(s),
+                    None => out.push(format!("{p} {c}")),
+                }
+            }
+        }
+    } else {
+        let parent_ref = if simple_single {
+            parents[0].to_owned()
+        } else {
+            format!(":is({parent_trimmed})")
+        };
+        for c in &children {
+            match replace_ampersand(c, &parent_ref) {
+                Some(s) => out.push(s),
+                None => out.push(format!("{parent_ref} {c}")),
+            }
+        }
+    }
+    out.join(", ")
+}
+
+/// Replaces bare `&` tokens (outside strings, brackets and escapes) with `replacement`.
+fn replace_ampersand(selector: &str, replacement: &str) -> Option<String> {
+    let mut out = String::with_capacity(selector.len() + replacement.len());
+    let mut replaced = false;
+    let mut bracket = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in selector.chars() {
+        if escaped {
+            out.push(c);
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => {
+                out.push(c);
+                escaped = true;
+            }
+            (Some(q), c) if c == q => {
+                out.push(c);
+                quote = None;
+            }
+            (Some(_), _) => out.push(c),
+            (None, '"' | '\'') => {
+                out.push(c);
+                quote = Some(c);
+            }
+            (None, '[') => {
+                bracket += 1;
+                out.push(c);
+            }
+            (None, ']') => {
+                bracket = bracket.saturating_sub(1);
+                out.push(c);
+            }
+            (None, '&') if bracket == 0 => {
+                out.push_str(replacement);
+                replaced = true;
+            }
+            _ => out.push(c),
+        }
+    }
+    replaced.then_some(out)
+}
+
+/// Parses an `@property --name { syntax: "..."; inherits: true|false; initial-value: ...; }` rule.
+pub(crate) fn parse_at_property(condition: &str, body: &str) -> Option<RegisteredProperty> {
+    let name = condition.trim();
+    if !name.starts_with("--") || name.len() <= 2 || name.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let mut syntax: Option<String> = None;
+    let mut inherits: Option<bool> = None;
+    let mut initial_value: Option<String> = None;
+    for decl in declarations(body) {
+        match decl.name.as_str() {
+            "syntax" => {
+                let raw = decl.value.trim();
+                let unquoted = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+                syntax = Some(unquoted.trim().to_owned());
+            }
+            "inherits" => match decl.value.trim().to_ascii_lowercase().as_str() {
+                "true" => inherits = Some(true),
+                "false" => inherits = Some(false),
+                _ => return None,
+            },
+            "initial-value" => {
+                initial_value = Some(decl.value.trim().to_owned());
+            }
+            _ => {}
+        }
+    }
+    let syntax = syntax?;
+    let inherits = inherits?;
+    if syntax != "*" && initial_value.is_none() {
+        return None;
+    }
+    if let Some(init) = initial_value.as_deref()
+        && !matches_property_syntax(&syntax, init)
+    {
+        return None;
+    }
+    Some(RegisteredProperty {
+        name: name.to_owned(),
+        syntax,
+        inherits,
+        initial_value,
+    })
+}
+
+/// Basic CSS Properties & Values syntax validation for `@property` values.
+pub(super) fn matches_property_syntax(syntax: &str, value: &str) -> bool {
+    let syntax = syntax.trim();
+    let value = value.trim();
+    if syntax == "*" {
+        return true;
+    }
+    if value.is_empty() {
+        return false;
+    }
+    for alt in syntax.split('|') {
+        let token = alt.trim().trim_end_matches(['+', '#']);
+        if match_single_syntax(token, value) {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_single_syntax(token: &str, value: &str) -> bool {
+    match token {
+        "*" => true,
+        "<length>" => is_length_value(value),
+        "<percentage>" => value
+            .strip_suffix('%')
+            .is_some_and(|n| n.trim().parse::<f32>().is_ok()),
+        "<length-percentage>" => {
+            is_length_value(value)
+                || value
+                    .strip_suffix('%')
+                    .is_some_and(|n| n.trim().parse::<f32>().is_ok())
+        }
+        "<number>" => value.parse::<f32>().is_ok(),
+        "<integer>" => value.parse::<i64>().is_ok(),
+        "<color>" => super::color::color(value).is_some(),
+        "<angle>" => {
+            let lower = value.to_ascii_lowercase();
+            ["deg", "rad", "grad", "turn"].iter().any(|u| {
+                lower
+                    .strip_suffix(u)
+                    .is_some_and(|n| n.parse::<f32>().is_ok())
+            }) || value == "0"
+        }
+        "<time>" => {
+            let lower = value.to_ascii_lowercase();
+            ["ms", "s"].iter().any(|u| {
+                lower
+                    .strip_suffix(u)
+                    .is_some_and(|n| n.parse::<f32>().is_ok())
+            })
+        }
+        "<custom-ident>"
+        | "<string>"
+        | "<url>"
+        | "<image>"
+        | "<transform-function>"
+        | "<transform-list>"
+        | "<resolution>" => !value.is_empty(),
+        literal => literal.eq_ignore_ascii_case(value),
+    }
+}
+
+fn is_length_value(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower == "0"
+        || lower.starts_with("calc(")
+        || lower.starts_with("min(")
+        || lower.starts_with("max(")
+        || lower.starts_with("clamp(")
+    {
+        return true;
+    }
+    const UNITS: &[&str] = &[
+        "px", "em", "rem", "vw", "vh", "vmin", "vmax", "svw", "svh", "lvw", "lvh", "dvw", "dvh",
+        "cm", "mm", "in", "pt", "pc", "q", "ch", "ex", "lh", "rlh", "cqw", "cqh", "cqi", "cqb",
+    ];
+    UNITS.iter().any(|u| {
+        lower
+            .strip_suffix(u)
+            .is_some_and(|n| !n.is_empty() && n.parse::<f32>().is_ok())
+    })
 }

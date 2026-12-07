@@ -23,7 +23,7 @@ fn page(html: &str) -> Laid {
 fn boxes_of(page: &Laid, id: &str) -> Vec<PaintItem> {
     page.items_of(id)
         .into_iter()
-        .filter(|item| matches!(item, PaintItem::Box { .. }))
+        .filter(|item| matches!(item, PaintItem::Box(_)))
         .collect()
 }
 
@@ -75,29 +75,19 @@ fn a_box_paints_its_background_border_radius_and_shadow() {
                 border-radius:10px;box-shadow:0 2px 4px rgba(0,0,0,.5)"></div>"##,
         );
         let items = boxes_of(&page, "b");
-        let [
-            PaintItem::Box {
-                bounds,
-                radii,
-                background,
-                border,
-                shadows,
-                ..
-            },
-        ] = items.as_slice()
-        else {
+        let [PaintItem::Box(b)] = items.as_slice() else {
             panic!("one box item, got {items:?}");
         };
-        assert_eq!(*bounds, Rect::new(0., 0., 104., 54.));
-        assert_eq!(*radii, [10.; 4]);
-        assert_eq!(*background, vec![Fill::Color([1., 0., 0., 1.])]);
-        assert_eq!(border.widths, [2.; 4]);
-        assert_eq!(border.colors, [[0., 0., 1., 1.]; 4]);
-        assert_eq!(border.styles, [BorderLine::Solid; 4]);
-        assert_eq!(shadows.len(), 1);
-        assert_eq!(shadows[0].offset, [0., 2.]);
-        assert_eq!(shadows[0].blur, 4.);
-        assert_eq!(shadows[0].color, [0., 0., 0., 0.5]);
+        assert_eq!(b.bounds, Rect::new(0., 0., 104., 54.));
+        assert_eq!(b.radii, [10.; 4]);
+        assert_eq!(b.background, vec![Fill::Color([1., 0., 0., 1.])]);
+        assert_eq!(b.border.widths, [2.; 4]);
+        assert_eq!(b.border.colors, [[0., 0., 1., 1.]; 4]);
+        assert_eq!(b.border.styles, [BorderLine::Solid; 4]);
+        assert_eq!(b.shadows.len(), 1);
+        assert_eq!(b.shadows[0].offset, [0., 2.]);
+        assert_eq!(b.shadows[0].blur, 4.);
+        assert_eq!(b.shadows[0].color, [0., 0., 0., 0.5]);
     });
 }
 
@@ -110,21 +100,15 @@ fn the_canvas_takes_the_bodys_background_when_the_root_has_none() {
         );
         let body = page.snapshot.dom.body;
         let items = page.list().items.clone();
-        let Some(PaintItem::Box {
-            node,
-            bounds,
-            background,
-            ..
-        }) = items.first()
-        else {
+        let Some(PaintItem::Box(b)) = items.first() else {
             panic!("the first item is the canvas, got {:?}", items.first());
         };
-        assert_eq!(*node, body);
-        assert_eq!(*bounds, Rect::new(0., 0., 800., 600.));
-        assert_eq!(*background, vec![Fill::Color([0., 1., 0., 1.])]);
+        assert_eq!(b.node, body);
+        assert_eq!(b.bounds, Rect::new(0., 0., 800., 600.));
+        assert_eq!(b.background, vec![Fill::Color([0., 1., 0., 1.])]);
         let for_body = items
             .iter()
-            .filter(|item| matches!(item, PaintItem::Box { node, .. } if *node == body))
+            .filter(|item| matches!(item, PaintItem::Box(b) if b.node == body))
             .count();
         assert_eq!(for_body, 1, "the body does not paint the background again");
     });
@@ -140,12 +124,12 @@ fn overflow_hidden_clips_what_is_inside_it() {
         let items = page.list().items.clone();
         let own = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == page.node("p")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == page.node("p")),
         );
         let push = position_of(&items, |i| matches!(i, PaintItem::PushClip { .. }));
         let child = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == page.node("c")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == page.node("c")),
         );
         let pop = position_of(&items, |i| matches!(i, PaintItem::PopClip));
         assert!(own < push && push < child && child < pop, "{items:?}");
@@ -221,16 +205,16 @@ fn a_masked_box_and_its_descendants_are_in_a_mask_group() {
         let items = laid.list().items.clone();
         let own = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("b")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == laid.node("b")),
         );
         let push = position_of(&items, |i| matches!(i, PaintItem::PushMask(_)));
         let masked = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("m")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == laid.node("m")),
         );
         let inner = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == laid.node("mc")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == laid.node("mc")),
         );
         let pop = position_of(&items, |i| *i == PaintItem::PopMask);
         assert!(
@@ -291,11 +275,11 @@ fn opacity_groups_a_context_and_siblings_are_separate_groups() {
         let push = position_of(&items, |i| *i == PaintItem::PushOpacity(0.5));
         let own = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == page.node("o")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == page.node("o")),
         );
         let inner = position_of(
             &items,
-            |i| matches!(i, PaintItem::Box { node, .. } if *node == page.node("oc")),
+            |i| matches!(i, PaintItem::Box(b) if b.node == page.node("oc")),
         );
         let pop = position_of(&items, |i| *i == PaintItem::PopOpacity);
         assert!(push < own && own < inner && inner < pop, "{items:?}");
@@ -451,8 +435,8 @@ fn an_outline_waits_for_its_own_context_not_an_inner_one() {
         let items = page.list().items.clone();
         let pop = position_of(&items, |i| *i == PaintItem::PopOpacity);
         let outline = position_of(&items, |i| {
-            matches!(i, PaintItem::Box { node, bounds, .. }
-                if *node == page.node("ol") && bounds.x == -3.)
+            matches!(i, PaintItem::Box(b)
+                if b.node == page.node("ol") && b.bounds.x == -3.)
         });
         assert!(pop < outline, "the outline is outside the group: {items:?}");
     });
@@ -554,10 +538,14 @@ fn the_page_follows_a_document_that_changes_and_rests_when_it_does_not() {
 fn what_cannot_be_laid_out_is_counted_and_left_alone() {
     on_page(|| {
         let page = page(
-            r#"<div id="m" style="width:calc(100% - 10px);height:10px"></div>
-               <div id="r" style="transform:rotate(10deg);width:20px;height:10px"></div>"#,
+            r#"<div id="m" style="width:anchor-size(width);height:10px"></div>
+               <div id="r" style="transform:rotateX(10deg);width:20px;height:10px"></div>"#,
         );
-        assert_eq!(page.rect("m")[2], 800., "a mixed calc() falls back to auto");
+        assert_eq!(
+            page.rect("m")[2],
+            800.,
+            "an unsupported length function falls back to auto"
+        );
         assert_eq!(page.rect("r"), [0., 10., 20., 10.]);
         assert!(page.engine.unsupported() >= 2);
     });
@@ -571,7 +559,7 @@ fn gradients_the_shell_can_paint_stay_linear_and_the_rest_are_rasterised() {
                <div id="rad" style="width:100px;height:50px;background-image:radial-gradient(circle, red, blue)"></div>"#,
         );
         let fills = |id: &str| match boxes_of(&page, id).as_slice() {
-            [PaintItem::Box { background, .. }] => background.clone(),
+            [PaintItem::Box(b)] => b.background.clone(),
             other => panic!("{id}: {other:?}"),
         };
         assert_eq!(
@@ -602,12 +590,12 @@ fn an_outline_is_a_box_outside_the_border_box_that_takes_no_room() {
         assert_eq!(page.rect("ol"), [0., 0., 100., 50.]);
         assert_eq!(page.rect("next")[1], 50.);
         let outline = boxes_of(&page, "ol");
-        let [PaintItem::Box { bounds, border, .. }] = outline.as_slice() else {
+        let [PaintItem::Box(b)] = outline.as_slice() else {
             panic!("the outline is the only box item: {outline:?}");
         };
-        assert_eq!(*bounds, Rect::new(-5., -5., 110., 60.));
-        assert_eq!(border.widths, [3.; 4]);
-        assert_eq!(border.colors[0], [1., 0., 0., 1.]);
+        assert_eq!(b.bounds, Rect::new(-5., -5., 110., 60.));
+        assert_eq!(b.border.widths, [3.; 4]);
+        assert_eq!(b.border.colors[0], [1., 0., 0., 1.]);
     });
 }
 
@@ -825,9 +813,7 @@ fn cached_props_invalidate_on_viewport_root_font_and_respect_container_direction
         let pill_boxes = list
             .items
             .iter()
-            .filter(
-                |item| matches!(item, PaintItem::Box { border, .. } if border.widths == [2.; 4]),
-            )
+            .filter(|item| matches!(item, PaintItem::Box(b) if b.border.widths == [2.; 4]))
             .count();
         assert_eq!(pill_boxes, 1);
     });
@@ -861,7 +847,7 @@ fn clip_path_inset_clips_a_box_and_its_shadows() {
         let box_clip = placed
             .iter()
             .find_map(|item| match item.item {
-                PaintItem::Box { node: n, .. } if *n == node => item.clip,
+                PaintItem::Box(b) if b.node == node => item.clip,
                 _ => None,
             })
             .expect("clipped box");
@@ -960,5 +946,379 @@ fn canvas_inside_blank_iframe_lays_out_and_paints_in_iframe_bounds() {
             matches!((first, second), (Some((a, _)), Some((b, rect))) if a != b && rect == Rect::new(0., 0., 400., 300.)),
             "expected canvas generation to advance on redraw: first={first:?}, second={second:?}"
         );
+    });
+}
+
+#[test]
+fn floated_nav_pills_with_block_links_shrink_to_fit_and_align_right() {
+    on_page(|| {
+        let page = page(
+            r##"<style>
+                 body { margin: 0; font-size: 16px; }
+                 [class*="span"] { float: left; margin-left: 20px; }
+                 .span15 { width: 600px; }
+                 @media (min-width: 768px) and (max-width: 979px) {
+                   .span15 { float: none; display: block; width: auto; margin-left: 180px; }
+                 }
+                 .filters { float: right; margin: 0; padding: 0; list-style: none; }
+                 .nav-pills:before, .nav-pills:after { display: table; content: ""; }
+                 .nav-pills:after { clear: both; }
+                 .nav-pills > li { float: left; }
+                 .nav-pills > li > a { display: block; padding: 8px 12px; margin-right: 2px; line-height: 14px; }
+               </style>
+               <div id="wrap" class="span15">
+                 <ul id="filters" class="filters nav-pills">
+                   <li id="li0"><a id="a0" href="#">top 10</a></li>
+                   <li id="li1"><a id="a1" href="#">top 20</a></li>
+                   <li id="li2"><a id="a2" href="#">all</a></li>
+                 </ul>
+               </div>"##,
+        );
+        // Default test viewport is 800px wide, so the `@media (min-width: 768px) and (max-width: 979px)`
+        // rule applies: `.span15` is `width: auto; margin-left: 180px` -> x=180, width=620, right=800.
+        let wrap = page.rect("wrap");
+        let filters = page.rect("filters");
+        let li0 = page.rect("li0");
+        let li1 = page.rect("li1");
+        let li2 = page.rect("li2");
+        let a0 = page.rect("a0");
+        assert!(
+            (wrap[0] - 180.).abs() < 0.5 && (wrap[2] - 620.).abs() < 0.5,
+            "wrap={wrap:?}"
+        );
+        // All three floated `li` items must share one horizontal row and shrink to their block `a`.
+        assert!(
+            (li0[1] - li1[1]).abs() < 0.5 && (li1[1] - li2[1]).abs() < 0.5,
+            "rows: {li0:?} {li1:?} {li2:?}"
+        );
+        assert!(
+            a0[2] < 100.,
+            "block link inside float must shrink-to-fit, got {a0:?}"
+        );
+        assert!(
+            (li0[0] + li0[2] - li1[0]).abs() < 0.5,
+            "li1 should follow li0: {li0:?} {li1:?}"
+        );
+        assert!(
+            (li1[0] + li1[2] - li2[0]).abs() < 0.5,
+            "li2 should follow li1: {li1:?} {li2:?}"
+        );
+        // Right-floated `ul.filters` must hug the right edge of `.span15` (x=800).
+        let right = filters[0] + filters[2];
+        assert!(
+            (right - (wrap[0] + wrap[2])).abs() < 1.,
+            "filters right={right}, wrap={wrap:?}"
+        );
+        assert!(
+            filters[2] < 300.,
+            "filters width should shrink to its pills, got {filters:?}"
+        );
+    });
+}
+
+#[test]
+fn shrink_to_fit_ancestors_do_not_stretch_nested_block_leaves() {
+    on_page(|| {
+        let page = page(
+            r#"<style>body { margin: 0; font-size: 16px; line-height: 20px; }</style>
+               <div id="abs" style="position:absolute;top:0;left:0">
+                 <div id="abs_child">hello</div>
+               </div>
+               <div style="display:flex;flex-direction:column;align-items:flex-start;width:400px">
+                 <div id="flex_item"><div id="flex_child">world</div></div>
+               </div>
+               <div id="capped" style="float:left;max-width:24px">
+                 <div id="wrapped" style="overflow-wrap:break-word">abcdefgh</div>
+               </div>"#,
+        );
+        let abs = page.rect("abs");
+        let flex_item = page.rect("flex_item");
+        let capped = page.rect("capped");
+        let wrapped = page.rect("wrapped");
+        // HeadlessMeasurer uses 0.5em = 8px per char: "hello" / "world" = 40px, not 800px / 400px.
+        assert!(
+            (abs[2] - 40.).abs() < 1.,
+            "abs should shrink-to-fit, got {abs:?}"
+        );
+        assert!(
+            (flex_item[2] - 40.).abs() < 1.,
+            "flex_item should shrink-to-fit, got {flex_item:?}"
+        );
+        // 8 chars * 8px = 64px wrapped into 24px -> 3 lines -> 60px tall.
+        assert!((capped[2] - 24.).abs() < 1., "capped width: {capped:?}");
+        assert!(
+            wrapped[3] >= 59.,
+            "wrapped block inside capped float must wrap height: {wrapped:?}"
+        );
+    });
+}
+
+#[test]
+fn html_table_presentational_hints_center_and_auto_columns_match_hn_layout() {
+    on_page(|| {
+        let page = page(
+            r##"<style>body { margin: 0; font-size: 16px; line-height: 20px; }</style>
+               <center>
+                 <table id="hnmain" border="0" cellpadding="0" cellspacing="0" width="85%" bgcolor="#f6f6ef">
+                   <tr>
+                     <td id="bar" bgcolor="#ff6600">
+                       <table id="nav" border="0" cellpadding="0" cellspacing="0" width="100%">
+                         <tr>
+                           <td id="logo" style="width:18px;padding-right:4px">Y</td>
+                           <td id="links">Hacker News</td>
+                           <td id="login" style="text-align:right">login</td>
+                         </tr>
+                       </table>
+                     </td>
+                   </tr>
+                   <tr style="height:10px"></tr>
+                   <tr>
+                     <td>
+                       <table id="list" border="0" cellpadding="0" cellspacing="0">
+                         <tr>
+                           <td id="rank" align="right" valign="top">1.</td>
+                           <td id="vote" valign="top">^</td>
+                           <td id="title">Story Title</td>
+                         </tr>
+                       </table>
+                     </td>
+                   </tr>
+                 </table>
+               </center>"##,
+        );
+        // 85% of 800px = 680px, horizontally centred inside `<center>` at x = (800 - 680) / 2 = 60.
+        let main = page.rect("hnmain");
+        assert!(
+            (main[0] - 60.).abs() < 1. && (main[2] - 680.).abs() < 1.,
+            "hnmain={main:?}"
+        );
+        // Presentational `bgcolor` must produce a painted background and `table` resets `<center>` text-align.
+        assert_eq!(
+            page.snapshot.style(page.node("bar"), "background-color"),
+            Some("rgb(255, 102, 0)")
+        );
+        // Explicit-width logo column (22px) must not absorb free space from `<table width="100%">`.
+        let logo = page.rect("logo");
+        let links = page.rect("links");
+        assert!(
+            logo[2] <= 24.,
+            "fixed logo cell should stay compact: {logo:?}"
+        );
+        assert!(
+            (links[0] - (logo[0] + logo[2])).abs() < 1.,
+            "links follow logo: {logo:?} {links:?}"
+        );
+        // Empty `<tr style="height:10px">` adds a 10px vertical gap before the list row.
+        let bar = page.rect("bar");
+        let list = page.rect("list");
+        assert!(
+            (list[1] - (bar[1] + bar[3]) - 10.).abs() < 1.,
+            "bar={bar:?} list={list:?}"
+        );
+        // Auto-width inner table shrinks to its content: narrow rank & vote columns hug the title.
+        let rank = page.rect("rank");
+        let vote = page.rect("vote");
+        let title = page.rect("title");
+        assert!(
+            list[2] < 200.,
+            "auto-width table must shrink-to-fit: {list:?}"
+        );
+        assert!(
+            (rank[0] - main[0]).abs() < 1.,
+            "rank starts at left of table: {rank:?} {main:?}"
+        );
+        assert!(
+            rank[2] < 30. && vote[2] < 30.,
+            "narrow columns: {rank:?} {vote:?}"
+        );
+        assert!(
+            (title[0] - (vote[0] + vote[2])).abs() < 1.,
+            "title hugs vote: {vote:?} {title:?}"
+        );
+    });
+}
+
+#[test]
+fn mixed_calc_min_max_clamp_resolve_across_block_flex_and_grid() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="width:400px">
+                 <div id="lin" style="width:calc(50% - 20px);height:10px"></div>
+                 <div id="neg" style="width:calc(50% - 300px);height:10px"></div>
+                 <div id="min1" style="width:min(50%, 180px);height:10px"></div>
+                 <div id="max1" style="width:max(20%, 100px);height:10px"></div>
+                 <div id="cl1" style="width:clamp(50px, 50%, 180px);height:10px"></div>
+                 <div id="nest" style="width:calc(min(50%, 200px) - 2rem);height:10px"></div>
+                 <div id="vpad" style="width:100px;padding-top:calc(10% + 5px);height:10px"></div>
+                 <div id="mneg" style="width:60px;margin-left:calc(10% - 30px);height:10px"></div>
+                 <div style="display:flex;width:400px">
+                   <div id="fx" style="flex:0 0 calc(50% - 10px);height:10px"></div>
+                 </div>
+                 <div style="display:grid;grid-template-columns:200px 200px;width:400px">
+                   <div id="gr" style="width:calc(50% + 15px);height:10px"></div>
+                 </div>
+               </div>
+               <div style="width:80px">
+                 <div id="cl_lo" style="width:clamp(50px, 50%, 180px);height:10px"></div>
+               </div>"#,
+        );
+        assert_eq!(page.engine.unsupported(), 0);
+        assert!(
+            (page.rect("lin")[2] - 180.).abs() < 0.5,
+            "{:?}",
+            page.rect("lin")
+        );
+        assert!(
+            (page.rect("neg")[2] - 0.).abs() < 0.5,
+            "{:?}",
+            page.rect("neg")
+        );
+        assert!(
+            (page.rect("min1")[2] - 180.).abs() < 0.5,
+            "{:?}",
+            page.rect("min1")
+        );
+        assert!(
+            (page.rect("max1")[2] - 100.).abs() < 0.5,
+            "{:?}",
+            page.rect("max1")
+        );
+        assert!(
+            (page.rect("cl1")[2] - 180.).abs() < 0.5,
+            "{:?}",
+            page.rect("cl1")
+        );
+        assert!(
+            (page.rect("cl_lo")[2] - 50.).abs() < 0.5,
+            "{:?}",
+            page.rect("cl_lo")
+        );
+        assert!(
+            (page.rect("nest")[2] - 168.).abs() < 0.5,
+            "{:?}",
+            page.rect("nest")
+        );
+        // padding-top = 10% of 400 + 5 = 45, total border-box height = 45 + 10 = 55.
+        assert!(
+            (page.rect("vpad")[3] - 55.).abs() < 0.5,
+            "{:?}",
+            page.rect("vpad")
+        );
+        // margin-left = 10% of 400 - 30 = +10.
+        assert!(
+            (page.rect("mneg")[0] - 10.).abs() < 0.5,
+            "{:?}",
+            page.rect("mneg")
+        );
+        assert!(
+            (page.rect("fx")[2] - 190.).abs() < 0.5,
+            "{:?}",
+            page.rect("fx")
+        );
+        // 50% of 200px grid track + 15px = 115px.
+        assert!(
+            (page.rect("gr")[2] - 115.).abs() < 0.5,
+            "{:?}",
+            page.rect("gr")
+        );
+    });
+}
+
+#[test]
+fn intrinsic_width_keywords_size_boxes_and_clamp_to_available_space() {
+    on_page(|| {
+        // HeadlessMeasurer uses 8px per glyph at 16px font-size.
+        // "AA BBBB" -> min-content = 32px ("BBBB"), max-content = 56px (7 chars).
+        let page = page(
+            r#"<div style="width:200px;font-size:16px">
+                 <div id="min_w" style="width:min-content">AA BBBB</div>
+                 <div id="max_w" style="width:max-content">AA BBBB</div>
+                 <div id="fit_wide" style="width:fit-content">AA BBBB</div>
+                 <div id="fit_center" style="width:fit-content;margin:0 auto">ABCD</div>
+                 <div id="fit_bb" style="width:fit-content;padding:0 10px;box-sizing:border-box">ABCD</div>
+                 <div id="fit_max" style="width:fit-content;max-width:40px">AA BBBB</div>
+               </div>
+               <div style="width:44px;font-size:16px">
+                 <div id="fit_narrow" style="width:fit-content">AA BBBB</div>
+               </div>"#,
+        );
+        assert_eq!(page.engine.unsupported(), 0);
+        assert!(
+            (page.rect("min_w")[2] - 32.).abs() < 0.5,
+            "{:?}",
+            page.rect("min_w")
+        );
+        assert!(
+            (page.rect("max_w")[2] - 56.).abs() < 0.5,
+            "{:?}",
+            page.rect("max_w")
+        );
+        assert!(
+            (page.rect("fit_wide")[2] - 56.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_wide")
+        );
+        // Centred 32px box inside 200px container -> x = 84.
+        assert!(
+            (page.rect("fit_center")[2] - 32.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_center")
+        );
+        assert!(
+            (page.rect("fit_center")[0] - 84.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_center")
+        );
+        // Border-box fit-content with 10px horizontal padding -> 32 + 20 = 52px.
+        assert!(
+            (page.rect("fit_bb")[2] - 52.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_bb")
+        );
+        // Clamped by max-width: 40px.
+        assert!(
+            (page.rect("fit_max")[2] - 40.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_max")
+        );
+        // Narrow 44px container clamps fit-content between min (32) and max (56) -> 44px.
+        assert!(
+            (page.rect("fit_narrow")[2] - 44.).abs() < 0.5,
+            "{:?}",
+            page.rect("fit_narrow")
+        );
+    });
+}
+
+#[test]
+fn incremental_restyle_between_fixed_calc_and_intrinsic_width() {
+    on_page(|| {
+        let mut page = page(
+            r#"<div style="width:400px;font-size:16px">
+                 <div id="t" style="width:100px;height:20px">ABCD</div>
+               </div>"#,
+        );
+        assert!((page.rect("t")[2] - 100.).abs() < 0.5);
+
+        for (css, want) in [
+            ("calc(50% - 20px)", 180.),
+            ("fit-content", 32.),
+            ("min(50%, 120px)", 120.),
+            ("80px", 80.),
+        ] {
+            page.runtime
+                .eval(&format!(
+                    "document.getElementById('t').style.width = '{css}'"
+                ))
+                .expect("script runs");
+            let update = page.document.update();
+            assert!(page.engine.update(&update.snapshot, &update.changes));
+            page.snapshot = update.snapshot;
+            assert!(
+                (page.rect("t")[2] - want).abs() < 0.5,
+                "after width={css}: got {:?}, want {want}",
+                page.rect("t")
+            );
+        }
     });
 }

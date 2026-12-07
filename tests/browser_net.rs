@@ -533,6 +533,7 @@ fn a_fetch_the_host_makes_takes_its_own_hook_and_none_means_the_realms_own_ways(
         net,
         resource_type: verve::browser_net::ResourceType::Other,
         initiator: Some("app://bundle".into()),
+        client: None,
     };
     let url = JsValue::from(js_string!("app://bundle/echo"));
     let answered = fetch_internal(

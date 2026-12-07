@@ -30,6 +30,13 @@ pub fn set_world_modules(context: &Context, world: WorldId, rules: ModuleRules) 
     shared(context).esm.set_world_rules(world, rules);
 }
 
+/// What a host gives the realm of every worker a realm starts beyond the runtime's own — the
+/// web platform's classes a page's workers have, `XMLHttpRequest` say — run on the worker's
+/// thread once its realm is made and before its script. It is given the worker's own address
+/// (`None` for one made from a path); what it answers wrong is written to the page's console.
+/// See [`Runtime::set_worker_setup`].
+pub type WorkerSetup = fn(&mut Runtime, Option<&url::Url>) -> Result<(), String>;
+
 /// Node's globals: what a realm without Node does not have, and what a page's embedder takes
 /// off the page when it has none. See [`Runtime::set_workers_node`].
 pub const NODE_GLOBALS: [&str; 5] = [
@@ -51,13 +58,35 @@ pub type ConsoleSink = Box<dyn Fn(Level, &str, Option<&SourcePos>)>;
 /// [`Runtime::set_module_source`].
 pub type ModuleSource = Rc<dyn Fn(&url::Url) -> Option<Rc<str>>>;
 
+/// What a worker script fetch is for: `SameOrigin` for a worker's entry script or an ES module
+/// dependency (must stay on the page's origin after redirects); `Classic` for `importScripts()`
+/// (fetched `no-cors`: cross-origin addresses and redirects are allowed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerScriptKind {
+    SameOrigin,
+    Classic,
+}
+
+/// A fetched worker script: its text, and its final address after any redirect (when known).
+#[derive(Clone, Debug)]
+pub struct FetchedWorkerScript {
+    pub text: String,
+    pub url: Option<url::Url>,
+}
+
+impl From<String> for FetchedWorkerScript {
+    fn from(text: String) -> Self {
+        Self { text, url: None }
+    }
+}
+
 /// Fetches the script of a worker at one of the host's own addresses (`app://`, `https://`).
 /// The answer comes later, on the realm's thread, through the [`WorkerScript`]. See
 /// [`Runtime::set_worker_host`].
-pub type WorkerSource = Rc<dyn Fn(&url::Url, WorkerScript)>;
+pub type WorkerSource = Rc<dyn Fn(&url::Url, WorkerScriptKind, WorkerScript)>;
 
-/// What a [`WorkerSource`] calls with the script's text, or with why there is none.
-pub type WorkerScript = Box<dyn FnOnce(Result<String, String>)>;
+/// What a [`WorkerSource`] calls with the fetched script, or with why there is none.
+pub type WorkerScript = Box<dyn FnOnce(Result<FetchedWorkerScript, String>)>;
 
 /// What `new Worker(url)` asks of the host that owns the page: where the document is, what an
 /// origin is, and how to fetch a script from the host's own addresses.
@@ -198,6 +227,13 @@ impl Runtime {
         *shared(&self.context).worker_host.borrow_mut() = host;
     }
 
+    /// Sets what hears an error nobody caught before the console does: a document's window fires
+    /// its `error` event, and a listener that cancels it keeps the error from the console. An
+    /// error the reporter's listeners throw goes to the console only. `None` takes it away.
+    pub fn set_error_reporter(&mut self, reporter: Option<crate::ErrorReporter>) {
+        shared(&self.context).error_reporter.set(reporter);
+    }
+
     /// Says whether the workers this realm starts from now on have Node. The default is `true`,
     /// as `verve run` has it. With `false` a worker is as a page without Node is: none of
     /// [`NODE_GLOBALS`] and no `require`, `import` of the web's kind only (no `node:` module, no
@@ -207,6 +243,13 @@ impl Runtime {
     /// inherited, and the worker has a global `require`. Workers of such a worker are the same.
     pub fn set_workers_node(&mut self, on: bool) {
         shared(&self.context).workers_node.set(on);
+    }
+
+    /// Says what the realm of every worker this realm starts from now on is set up with (see
+    /// [`WorkerSetup`]); `None`, the default, for the runtime's own alone. Workers of such a
+    /// worker are the same.
+    pub fn set_worker_setup(&mut self, setup: Option<WorkerSetup>) {
+        shared(&self.context).worker_setup.set(setup);
     }
 
     /// Says whether the page this realm runs may load local files as modules. With `false`,

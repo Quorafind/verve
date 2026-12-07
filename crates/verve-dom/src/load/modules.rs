@@ -143,7 +143,14 @@ fn need(
                 script: node,
                 url: key,
             };
-            net::start(context, url.clone(), Destination::Module, wait);
+            // A module script is always fetched `cors`: the server must allow another origin.
+            let attribute = shared(context).borrow().dom.get_attr(node, "crossorigin");
+            let cors = match super::CorsMode::of_attribute(attribute.as_deref()) {
+                super::CorsMode::NoCors => super::CorsMode::Cors { credentials: false },
+                cors => cors,
+            };
+            let to = (url.clone(), Destination::Module);
+            net::start_as(context, to, Vec::new(), (cors, Some(node)), wait);
         }
         Some(edges) => {
             for edge in edges {
@@ -198,7 +205,7 @@ pub(super) fn fetched(
         && result.status < 400
     {
         // What it imports is relative to where it ended up, not to where it was asked for.
-        let source: std::rc::Rc<str> = net::decoded_text(&bytes).into();
+        let source: std::rc::Rc<str> = crate::charset::read_module(&bytes).into();
         edges = edges_of(&source, &result.url, &map);
         let state = doc.state.borrow();
         let mut cache = state.load.modules.borrow_mut();
@@ -259,10 +266,15 @@ fn redirected(doc: &Document, runtime: &mut verve::Runtime, asked: &str, found: 
     runtime.set_import_map(Some(map));
 }
 
-/// Runs a module script whose graph is in.
-pub(super) fn run(doc: &Document, runtime: &mut verve::Runtime, script: &Script) {
-    // The main world's, whichever world is running when the document gets to it.
-    let running = runtime.enter_world(verve::MAIN_WORLD);
+/// Runs a module script whose graph is in, in `world`, its document's window's.
+pub(super) fn run(
+    doc: &Document,
+    runtime: &mut verve::Runtime,
+    script: &Script,
+    world: verve::WorldId,
+) {
+    // Its window's world's, whichever world is running when the document gets to it.
+    let running = runtime.enter_world(world);
     let mut timed = verve::timing::scope(
         "module-run",
         || script.url.as_ref().map_or_else(String::new, Url::to_string),
@@ -277,7 +289,10 @@ pub(super) fn run(doc: &Document, runtime: &mut verve::Runtime, script: &Script)
             runtime.import_module(found.as_ref().unwrap_or(url).as_str(), None)
         }
         None => {
-            let base = doc.state.borrow().base_url();
+            let base = {
+                let state = doc.state.borrow();
+                state.document_base(state.dom.node_document(script.node))
+            };
             let mut name = base.clone();
             name.set_fragment(Some(&format!("module-{}", script.node)));
             runtime.load_esm(Path::new(name.as_str()), &script.text)

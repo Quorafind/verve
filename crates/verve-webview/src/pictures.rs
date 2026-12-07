@@ -1,0 +1,1027 @@
+//! The pictures a window has given GPUI: rasterised gradients and the pictures a page loaded.
+//!
+//! The pictures a page loaded come from the renderer's [`ImageTable`] (decoded, straight-alpha
+//! BGRA) and are made into a `RenderImage` the first time a frame draws them. A picture the table
+//! replaces with another is made again, and one that leaves the table (the renderer lets go of the
+//! ones far from the window once its list is still) is given up at once. One that a frame did not
+//! draw is kept, the least recently drawn going first, within a byte budget, so that scrolling
+//! back does not upload it again; an SVG drawn at a size no frame draws is given up as a
+//! gradient is.
+//!
+//! A gradient the GPUI painter has no shader for ([`verve_layout::RasterSpec`]) is drawn here, once
+//! for the window's scale, into straight-alpha BGRA, which is what GPUI's sprite pipeline blends.
+//! The picture of a box that is faded is a copy with only its alpha channel scaled; a picture keeps
+//! one such copy, for the opacity it was last drawn at. A picture that a frame did not draw is
+//! given up at the end of that frame, and what is given up reaches GPUI's atlas a frame later
+//! ([`Pictures::take_retired`]), when no scene refers to it any more.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::Hasher as _;
+use std::sync::Arc;
+
+use gpui::{RenderImage, TextSystem};
+use verve_dom::{NodeId, Rect};
+use verve_layout::{
+    BlendMode, BorderLine, DisplayList, FilterOp, ImageFrames, ImageKey, ImageTable, RasterSpec,
+    Rgba, VectorSpec, canvas_slot,
+};
+use verve_page::{VideoFrame, VideoFrameTable};
+
+mod effect_key;
+
+use effect_key::{
+    hash_commands, hash_filters, hash_mask_plan, hash_paint, hash_rect_shifted,
+    hash_viewport_if_clipped,
+};
+
+use crate::effects_bake;
+use crate::glyph_raster::GlyphRasterizer;
+use crate::plan::{Command, MaskPlan, Paint, TextClipPlan};
+use crate::raster;
+use crate::screenshot::{GlyphCtx, filter_margin};
+
+/// The pictures of one window.
+#[derive(Default)]
+pub(crate) struct Pictures {
+    by_gradient: HashMap<(ImageKey, u32), Picture>,
+    by_page: HashMap<ImageKey, (Arc<ImageFrames>, Picture)>,
+    /// SVG pictures by key and the size in pixels they were drawn at.
+    by_vector: HashMap<(ImageKey, u32, u32), Picture>,
+    /// Live video textures indexed by DOM `NodeId` and monotonic frame sequence number.
+    by_video: HashMap<NodeId, (u64, Picture)>,
+    /// Offscreen effect groups (mask, filter, transform, blend, backdrop-filter, text-clip,
+    /// elliptical fill, rounded clip, opacity, styled border, border image, shadow cutout) made
+    /// into pictures, keyed by shift-normalized content hash with bounded idle retention.
+    by_mask: HashMap<u64, BakedEntry>,
+    /// Lazy software glyph rasterizer for offscreen text effects.
+    glyphs: GlyphRasterizer,
+    table: Arc<ImageTable>,
+    videos: Arc<VideoFrameTable>,
+    retired: Vec<Arc<RenderImage>>,
+    /// What the window's pictures tell the memory trace, when a hook is registered.
+    mem: Option<Box<dyn crate::hooks::MemorySink>>,
+}
+
+/// A mask group as GPUI's picture, and where its top left is in device pixels.
+#[derive(Clone)]
+pub(crate) struct Baked {
+    pub image: Arc<RenderImage>,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Cached offscreen bake storing coordinates relative to its anchor's integer device shift.
+struct BakedEntry {
+    baked: Option<Baked>,
+    drawn: bool,
+    idle: u32,
+}
+
+struct Picture {
+    plain: Arc<RenderImage>,
+    /// The copy for an opacity below 1, and the opacity's bits.
+    faded: Option<(u32, Arc<RenderImage>)>,
+    drawn: bool,
+    /// How many frames in a row have not drawn it.
+    idle: u32,
+}
+
+/// How many bytes of pixels the page pictures that a frame did not draw are kept for, the least
+/// recently drawn going first: scrolling a picture out of the window and back must not make the
+/// window copy and upload its pixels again, but a page of hundreds of pictures must not be held
+/// whole.
+const IDLE_BYTES: usize = 16 << 20;
+
+/// An SVG is not drawn larger than this many pixels a side, or in more than this many in all.
+const MOST_SIDE: u32 = 8192;
+const MOST_PIXELS: u64 = 64 << 20;
+
+impl Pictures {
+    /// The picture of `spec` for a window at `scale`, shown at `opacity`.
+    pub(crate) fn get(
+        &mut self,
+        spec: &RasterSpec,
+        scale: f32,
+        opacity: f32,
+    ) -> Option<Arc<RenderImage>> {
+        let id = (spec.key, scale as u32);
+        let picture = match self.by_gradient.entry(id) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => slot.insert(Picture {
+                plain: Arc::new(draw(spec, scale)?),
+                faded: None,
+                drawn: false,
+                idle: 0,
+            }),
+        };
+        shown(picture, opacity, &mut self.retired)
+    }
+
+    /// Whether offscreen software glyph rasterization is available on this platform.
+    pub(crate) fn glyphs_available(&mut self) -> bool {
+        self.glyphs.is_available()
+    }
+
+    /// The picture of a mask group (see [`crate::masked`]) for a window at `scale`: made when
+    /// none was made from the same shapes, mask, pictures and scale, kept while frames draw it.
+    pub(crate) fn masked(
+        &mut self,
+        list: &DisplayList,
+        (mask, group): (&MaskPlan, &[Command]),
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        let (dev_shift, shift) = anchor_shift([mask.bounds.x, mask.bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 1, group, shift);
+        hash_mask_plan(
+            &mut hasher,
+            list,
+            &self.table,
+            &self.videos,
+            mask,
+            shift,
+            scale,
+        );
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            crate::masked::bake(list, table, videos, group, mask, scale, ctx)
+        })
+    }
+
+    /// Cached offscreen bake of a CSS `filter` group.
+    pub(crate) fn filtered(
+        &mut self,
+        list: &DisplayList,
+        (bounds, filters, group): (Rect, &[FilterOp], &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let margin = filter_margin(filters);
+        let expanded = expand_rect(bounds, margin);
+        let view_pad = expand_rect(viewport, margin);
+        let mut hasher = self.effect_hasher(list, scale, 2, group, shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        hash_viewport_if_clipped(&mut hasher, view_pad, expanded, shift, scale);
+        hash_filters(&mut hasher, filters);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_filter(
+                list, table, videos, bounds, filters, group, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a non-translation 2D `transform` group.
+    pub(crate) fn transformed(
+        &mut self,
+        list: &DisplayList,
+        (matrix, group): ([f32; 6], &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let shift = [0., 0.];
+        let mut hasher = self.effect_hasher(list, scale, 3, group, shift);
+        matrix.map(f32::to_bits).hash(&mut hasher);
+        if let Some(raw) = effects_bake::commands_bounds(group) {
+            let transformed = effects_bake::transform_rect(raw, matrix);
+            hash_viewport_if_clipped(&mut hasher, viewport, transformed, shift, scale);
+        } else {
+            hash_rect_shifted(&mut hasher, viewport, shift, scale);
+        }
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, [0, 0], |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_transform(list, table, videos, matrix, group, viewport, scale, ctx)
+        })
+    }
+
+    /// Cached offscreen bake of a `backdrop-filter` region against intersecting prior commands.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn backdrop_filtered(
+        &mut self,
+        list: &DisplayList,
+        (under, bounds, radii, filters): (&[Command], Rect, [f32; 4], &[FilterOp]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 4, under, shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii.map(f32::to_bits).hash(&mut hasher);
+        hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+        hash_filters(&mut hasher, filters);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_backdrop_filter(
+                list, table, videos, under, bounds, radii, filters, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a `mix-blend-mode` group against intersecting prior commands.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn blended(
+        &mut self,
+        list: &DisplayList,
+        (under, mode, group): (&[Command], BlendMode, &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let full = effects_bake::commands_bounds(group);
+        let anchor = full.map_or([0., 0.], |b| [b.x, b.y]);
+        let (dev_shift, shift) = anchor_shift(anchor, scale);
+        let mut hasher = self.effect_hasher(list, scale, 5, group, shift);
+        hash_commands(
+            &mut hasher,
+            list,
+            &self.table,
+            &self.videos,
+            under,
+            shift,
+            scale,
+        );
+        (mode as u8).hash(&mut hasher);
+        if let Some(bounds) = full {
+            hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+        } else {
+            hash_rect_shifted(&mut hasher, viewport, shift, scale);
+        }
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_blend(
+                list, table, videos, under, mode, group, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a `background-clip: text` group.
+    pub(crate) fn text_clipped(
+        &mut self,
+        list: &DisplayList,
+        (plan, group): (&Arc<TextClipPlan>, &[Command]),
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        let (dev_shift, shift) = anchor_shift([plan.bounds.x, plan.bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 6, group, shift);
+        hash_rect_shifted(&mut hasher, plan.bounds, shift, scale);
+        hash_commands(
+            &mut hasher,
+            list,
+            &self.table,
+            &self.videos,
+            &plan.fills,
+            shift,
+            scale,
+        );
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_text_clip(list, table, videos, plan, group, scale, ctx)
+        })
+    }
+
+    /// Cached offscreen bake of a single elliptical `border-radius: rx / ry` fill.
+    pub(crate) fn elliptical_fill(
+        &mut self,
+        list: &DisplayList,
+        (bounds, radii_x, radii_y, paint): (Rect, [f32; 4], [f32; 4], &Paint),
+        scale: f32,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 7, &[], shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii_x.map(f32::to_bits).hash(&mut hasher);
+        radii_y.map(f32::to_bits).hash(&mut hasher);
+        hash_paint(&mut hasher, list, &self.table, paint);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
+            effects_bake::bake_elliptical_fill(
+                list, table, videos, bounds, radii_x, radii_y, paint, scale,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a rounded clip group (`overflow: hidden` with `border-radius`).
+    pub(crate) fn rounded_clipped(
+        &mut self,
+        list: &DisplayList,
+        (bounds, radii, group): (Rect, [f32; 4], &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 8, group, shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii.map(f32::to_bits).hash(&mut hasher);
+        hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_rounded_clip(
+                list, table, videos, bounds, radii, group, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of an isolated group-opacity compositing scope.
+    pub(crate) fn opacity_group(
+        &mut self,
+        list: &DisplayList,
+        (alpha, group): (f32, &[Command]),
+        viewport: Rect,
+        scale: f32,
+        text_system: Option<&Arc<TextSystem>>,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let full = effects_bake::commands_bounds(group);
+        let anchor = full.map_or([0., 0.], |b| [b.x, b.y]);
+        let (dev_shift, shift) = anchor_shift(anchor, scale);
+        let mut hasher = self.effect_hasher(list, scale, 9, group, shift);
+        alpha.to_bits().hash(&mut hasher);
+        if let Some(bounds) = full {
+            hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+        } else {
+            hash_rect_shifted(&mut hasher, viewport, shift, scale);
+        }
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
+            let ctx = glyphs.is_available().then_some(GlyphCtx {
+                rasterizer: glyphs,
+                text_system,
+                scale,
+            });
+            effects_bake::bake_opacity_group(
+                list, table, videos, alpha, group, viewport, scale, ctx,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a complex styled border.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn styled_border(
+        &mut self,
+        list: &DisplayList,
+        bounds: Rect,
+        radii: [f32; 4],
+        widths: [f32; 4],
+        colors: [Rgba; 4],
+        styles: [BorderLine; 4],
+        scale: f32,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 10, &[], shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii.map(f32::to_bits).hash(&mut hasher);
+        widths.map(f32::to_bits).hash(&mut hasher);
+        colors.map(|c| c.map(f32::to_bits)).hash(&mut hasher);
+        styles.map(|s| s as u8).hash(&mut hasher);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
+            effects_bake::bake_styled_border(
+                list, table, videos, bounds, radii, widths, colors, styles, scale,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of a 9-slice `border-image`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn border_image(
+        &mut self,
+        list: &DisplayList,
+        bounds: Rect,
+        widths: [f32; 4],
+        paint: &Paint,
+        slice: [f32; 4],
+        fill_center: bool,
+        scale: f32,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let mut hasher = self.effect_hasher(list, scale, 11, &[], shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        widths.map(f32::to_bits).hash(&mut hasher);
+        slice.map(f32::to_bits).hash(&mut hasher);
+        fill_center.hash(&mut hasher);
+        hash_paint(&mut hasher, list, &self.table, paint);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
+            effects_bake::bake_border_image(
+                list,
+                table,
+                videos,
+                bounds,
+                widths,
+                paint,
+                slice,
+                fill_center,
+                scale,
+            )
+        })
+    }
+
+    /// Cached offscreen bake of an outer drop shadow with interior cutout.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shadow_cutout(
+        &mut self,
+        list: &DisplayList,
+        bounds: Rect,
+        radii: [f32; 4],
+        (offset, blur, spread, color): ([f32; 2], f32, f32, Rgba),
+        viewport: Rect,
+        scale: f32,
+    ) -> Option<Baked> {
+        use std::hash::Hash;
+        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let reach = blur.max(0.).ceil() + 2.;
+        let shape = Rect::new(
+            bounds.x + offset[0] - spread - reach,
+            bounds.y + offset[1] - spread - reach,
+            bounds.width + 2. * (spread + reach),
+            bounds.height + 2. * (spread + reach),
+        );
+        let mut hasher = self.effect_hasher(list, scale, 12, &[], shift);
+        hash_rect_shifted(&mut hasher, bounds, shift, scale);
+        radii.map(f32::to_bits).hash(&mut hasher);
+        offset.map(f32::to_bits).hash(&mut hasher);
+        (blur.to_bits(), spread.to_bits()).hash(&mut hasher);
+        color.map(f32::to_bits).hash(&mut hasher);
+        hash_viewport_if_clipped(&mut hasher, viewport, shape, shift, scale);
+        let key = hasher.finish();
+        self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
+            effects_bake::bake_shadow_cutout(
+                list, table, videos, bounds, radii, offset, blur, spread, color, viewport, scale,
+            )
+        })
+    }
+
+    fn effect_hasher(
+        &self,
+        list: &DisplayList,
+        scale: f32,
+        tag: u8,
+        commands: &[Command],
+        shift: [f32; 2],
+    ) -> std::collections::hash_map::DefaultHasher {
+        use std::hash::Hash;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (tag, scale.to_bits()).hash(&mut hasher);
+        hash_commands(
+            &mut hasher,
+            list,
+            &self.table,
+            &self.videos,
+            commands,
+            shift,
+            scale,
+        );
+        hasher
+    }
+
+    fn bake_cached_shifted(
+        &mut self,
+        key: u64,
+        dev_shift: [i32; 2],
+        make: impl FnOnce(
+            &ImageTable,
+            &VideoFrameTable,
+            &mut GlyphRasterizer,
+        ) -> Option<crate::masked::Baked>,
+    ) -> Option<Baked> {
+        let table = &self.table;
+        let videos = &self.videos;
+        let glyphs = &mut self.glyphs;
+        let made = self.by_mask.entry(key).or_insert_with(|| {
+            let baked = make(table, videos, glyphs)
+                .and_then(pixmap_to_baked)
+                .map(|mut b| {
+                    b.x -= dev_shift[0];
+                    b.y -= dev_shift[1];
+                    b
+                });
+            BakedEntry {
+                baked,
+                drawn: false,
+                idle: 0,
+            }
+        });
+        made.drawn = true;
+        made.idle = 0;
+        made.baked.as_ref().map(|b| Baked {
+            image: Arc::clone(&b.image),
+            x: b.x + dev_shift[0],
+            y: b.y + dev_shift[1],
+        })
+    }
+
+    /// The pictures the page has decoded, as of now.
+    pub(crate) fn set_table(&mut self, table: Arc<ImageTable>) {
+        // What the renderer has let go of (a picture far from the window, once the list was still)
+        // is given up here at once, and its pixels with it.
+        let gone: Vec<ImageKey> = self
+            .by_page
+            .keys()
+            .filter(|key| table.get(**key).is_none())
+            .copied()
+            .collect();
+        for key in gone {
+            if let Some((_, mut picture)) = self.by_page.remove(&key) {
+                picture.give_up(&mut self.retired);
+            }
+        }
+        self.table = table;
+    }
+
+    /// Updates the current video frame snapshot table without invalidating the display list or
+    /// layout plan. Returns `true` when any node's frame sequence changed or left the table.
+    pub(crate) fn set_videos(&mut self, table: Arc<VideoFrameTable>) -> bool {
+        if Arc::ptr_eq(&self.videos, &table) || self.videos.same_seqs(&table) {
+            return false;
+        }
+        let stale: Vec<NodeId> = self
+            .by_video
+            .iter()
+            .filter(|(node, (seq, _))| table.get(**node).is_none_or(|frame| frame.seq != *seq))
+            .map(|(node, _)| *node)
+            .collect();
+        for node in stale {
+            if let Some((_, mut picture)) = self.by_video.remove(&node) {
+                picture.give_up(&mut self.retired);
+            }
+        }
+        self.videos = table;
+        true
+    }
+
+    /// Returns the GPU sprite image for the latest video frame of `node` at `opacity`.
+    pub(crate) fn video(&mut self, node: NodeId, opacity: f32) -> Option<Arc<RenderImage>> {
+        let frame = Arc::clone(self.videos.get(node)?);
+        let stale = self
+            .by_video
+            .get(&node)
+            .is_some_and(|(seen_seq, _)| *seen_seq != frame.seq);
+        if stale && let Some((_, mut old)) = self.by_video.remove(&node) {
+            old.give_up(&mut self.retired);
+        }
+        let entry = match self.by_video.entry(node) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let plain = Arc::new(video_picture(&frame)?);
+                slot.insert((
+                    frame.seq,
+                    Picture {
+                        plain,
+                        faded: None,
+                        drawn: false,
+                        idle: 0,
+                    },
+                ))
+            }
+        };
+        shown(&mut entry.1, opacity, &mut self.retired)
+    }
+
+    /// The picture under `key` for a place `pixels` wide and high (in window pixels), shown at
+    /// `opacity`: the pixels the page has for it if it has them, else the drawing in `vectors` or
+    /// the table, rasterised at that size.
+    pub(crate) fn page(
+        &mut self,
+        key: ImageKey,
+        opacity: f32,
+        vectors: &[VectorSpec],
+        pixels: [f32; 2],
+    ) -> Option<Arc<RenderImage>> {
+        if let Some(picture) = self.image(key, opacity) {
+            return Some(picture);
+        }
+        let source = vectors
+            .iter()
+            .find(|spec| spec.key == key)
+            .map(|spec| Arc::clone(&spec.source))
+            .or_else(|| self.table.vector(key).cloned())?;
+        let (width, height) = crate::screenshot::clamp_svg_raster_size(pixels[0], pixels[1]);
+        if width > MOST_SIDE
+            || height > MOST_SIDE
+            || u64::from(width) * u64::from(height) > MOST_PIXELS
+        {
+            return None;
+        }
+        // One size of a drawing at a time: the others were for a size it no longer has.
+        let others: Vec<(ImageKey, u32, u32)> = self
+            .by_vector
+            .keys()
+            .filter(|seen| seen.0 == key && (seen.1, seen.2) != (width, height))
+            .copied()
+            .collect();
+        for other in others {
+            if let Some(mut old) = self.by_vector.remove(&other) {
+                old.give_up(&mut self.retired);
+            }
+        }
+        let picture = match self.by_vector.entry((key, width, height)) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                // The sprite pipeline blends straight alpha, and the drawing is already BGRA.
+                let bytes = verve_layout::rasterize_svg(&source, width, height)?;
+                let image = image::RgbaImage::from_raw(width, height, bytes)?;
+                slot.insert(Picture {
+                    plain: Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
+                    faded: None,
+                    drawn: false,
+                    idle: 0,
+                })
+            }
+        };
+        shown(picture, opacity, &mut self.retired)
+    }
+
+    /// The picture the page loaded under `key`, shown at `opacity`; `None` before it is decoded.
+    pub(crate) fn image(&mut self, key: ImageKey, opacity: f32) -> Option<Arc<RenderImage>> {
+        let frames = Arc::clone(self.table.get(key)?);
+        let stale = self
+            .by_page
+            .get(&key)
+            .is_some_and(|(seen, _)| !Arc::ptr_eq(seen, &frames));
+        if stale && let Some((_, mut old)) = self.by_page.remove(&key) {
+            old.give_up(&mut self.retired);
+        }
+        // A canvas that has a newer surface lets go of the older one at once: nothing draws it
+        // again, and each is as big as the canvas.
+        if let Some(slot) = canvas_slot(key) {
+            let older: Vec<ImageKey> = self
+                .by_page
+                .keys()
+                .filter(|seen| **seen != key && canvas_slot(**seen) == Some(slot))
+                .copied()
+                .collect();
+            for old in older {
+                if let Some((_, mut picture)) = self.by_page.remove(&old) {
+                    picture.give_up(&mut self.retired);
+                }
+            }
+        }
+        let entry = match self.by_page.entry(key) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let plain = Arc::new(page_picture(&frames)?);
+                slot.insert((
+                    frames,
+                    Picture {
+                        plain,
+                        faded: None,
+                        drawn: false,
+                        idle: 0,
+                    },
+                ))
+            }
+        };
+        shown(&mut entry.1, opacity, &mut self.retired)
+    }
+
+    /// The frame was drawn: the pictures it did not draw are given up.
+    pub(crate) fn end_frame(&mut self) {
+        let retired = &mut self.retired;
+        self.by_mask.retain(|_, entry| {
+            if std::mem::take(&mut entry.drawn) {
+                entry.idle = 0;
+                return true;
+            }
+            if entry.baked.is_none() {
+                return false;
+            }
+            entry.idle = entry.idle.saturating_add(1);
+            true
+        });
+        let mut idle_masks: Vec<(u64, u32, usize)> = self
+            .by_mask
+            .iter()
+            .filter(|(_, entry)| entry.idle > 0)
+            .map(|(key, entry)| {
+                let bytes = entry.baked.as_ref().map_or(0, |b| bytes_of(&b.image));
+                (*key, entry.idle, bytes)
+            })
+            .collect();
+        idle_masks.sort_by_key(|(_, idle, _)| *idle);
+        let mut held_masks = 0;
+        for (key, _, bytes) in idle_masks {
+            held_masks += bytes;
+            if held_masks > IDLE_BYTES
+                && let Some(entry) = self.by_mask.remove(&key)
+                && let Some(baked) = entry.baked
+            {
+                retired.push(baked.image);
+            }
+        }
+        self.by_gradient
+            .retain(|_, picture| picture.keep(retired, 0));
+        // A drawing of a size or a text that a frame did not draw is no use to the next.
+        self.by_vector.retain(|_, picture| picture.keep(retired, 0));
+        self.by_video
+            .retain(|_, (_, picture)| picture.keep(retired, 0));
+        self.by_page
+            .retain(|_, (_, picture)| picture.keep(retired, u32::MAX));
+        let mut idle: Vec<(ImageKey, u32, usize)> = self
+            .by_page
+            .iter()
+            .filter(|(_, (_, picture))| picture.idle > 0)
+            .map(|(key, (_, picture))| (*key, picture.idle, weight(picture)))
+            .collect();
+        idle.sort_by_key(|(_, idle, _)| *idle);
+        let mut held = 0;
+        for (key, _, bytes) in idle {
+            held += bytes;
+            if held > IDLE_BYTES
+                && let Some((_, mut picture)) = self.by_page.remove(&key)
+            {
+                picture.give_up(&mut self.retired);
+            }
+        }
+        self.say_memory();
+    }
+
+    /// Says what the pictures hold to the memory trace, if it is on and a second has gone: the
+    /// pixels this window keeps for GPUI (each a copy of what the page decoded) by kind.
+    fn say_memory(&mut self) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static WINDOWS: AtomicU32 = AtomicU32::new(0);
+        if !crate::hooks::memory_enabled() {
+            return;
+        }
+        if self.mem.is_none() {
+            let n = WINDOWS.fetch_add(1, Ordering::Relaxed);
+            self.mem = crate::hooks::make_memory_source(format!("pictures {n}"));
+        }
+        let Some(source) = self.mem.as_ref().filter(|source| source.due()) else {
+            return;
+        };
+        let sum = |all: &mut dyn Iterator<Item = &Picture>| -> (u64, u64) {
+            all.fold((0, 0), |(n, bytes), picture| {
+                (n + 1, bytes + weight(picture) as u64)
+            })
+        };
+        let (gradients, gradient_bytes) = sum(&mut self.by_gradient.values());
+        let (pages, page_bytes) = sum(&mut self.by_page.values().map(|(_, picture)| picture));
+        let (vectors, vector_bytes) = sum(&mut self.by_vector.values());
+        let (videos, video_bytes) = sum(&mut self.by_video.values().map(|(_, picture)| picture));
+        let retired: u64 = self
+            .retired
+            .iter()
+            .map(|image| bytes_of(image) as u64)
+            .sum();
+        source.set(vec![
+            ("gradients", gradients),
+            ("gradient_bytes", gradient_bytes),
+            ("pages", pages),
+            ("page_bytes", page_bytes),
+            ("vectors", vectors),
+            ("vector_bytes", vector_bytes),
+            ("videos", videos),
+            ("video_bytes", video_bytes),
+            ("retired_bytes", retired),
+        ]);
+    }
+
+    /// The pictures given up before this frame, for it to give back to GPUI.
+    pub(crate) fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired)
+    }
+
+    /// Drops every cached GPU/CPU picture immediately and returns them to GPUI's sprite atlas.
+    pub(crate) fn clear_all(&mut self, window: &mut gpui::Window) {
+        for (_, mut picture) in self.by_gradient.drain() {
+            picture.give_up(&mut self.retired);
+        }
+        for (_, (_, mut picture)) in self.by_page.drain() {
+            picture.give_up(&mut self.retired);
+        }
+        for (_, mut picture) in self.by_vector.drain() {
+            picture.give_up(&mut self.retired);
+        }
+        for (_, (_, mut picture)) in self.by_video.drain() {
+            picture.give_up(&mut self.retired);
+        }
+        for (_, entry) in self.by_mask.drain() {
+            if let Some(baked) = entry.baked {
+                self.retired.push(baked.image);
+            }
+        }
+        self.by_gradient.shrink_to_fit();
+        self.by_page.shrink_to_fit();
+        self.by_vector.shrink_to_fit();
+        self.by_video.shrink_to_fit();
+        self.by_mask.shrink_to_fit();
+        self.table = Arc::new(ImageTable::default());
+        self.videos = Arc::new(VideoFrameTable::default());
+        for image in self.retired.drain(..) {
+            let _ = window.drop_image(image);
+        }
+        self.retired.shrink_to_fit();
+        crate::screenshot::clear_vector_cache();
+    }
+}
+
+fn pixmap_to_baked(baked: crate::masked::Baked) -> Option<Baked> {
+    let (width, height) = (baked.pixmap.width(), baked.pixmap.height());
+    let mut bytes = baked.pixmap.take();
+    // Premultiplied RGBA to the straight-alpha BGRA of GPUI's sprites.
+    verve_dom::canvas::unpremultiply(&mut bytes);
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let image = image::RgbaImage::from_raw(width, height, bytes)?;
+    Some(Baked {
+        image: Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
+        x: baked.x,
+        y: baked.y,
+    })
+}
+
+/// Computes the integer device-pixel shift `(sx, sy)` and corresponding logical shift `(dx, dy)`
+/// so coordinates normalize to `[0, 1/scale)` while preserving subpixel alignment.
+fn anchor_shift(anchor: [f32; 2], scale: f32) -> ([i32; 2], [f32; 2]) {
+    let sx = (anchor[0] * scale).floor() as i32;
+    let sy = (anchor[1] * scale).floor() as i32;
+    ([sx, sy], [sx as f32 / scale, sy as f32 / scale])
+}
+
+fn expand_rect(rect: Rect, margin: f32) -> Rect {
+    Rect::new(
+        rect.x - margin,
+        rect.y - margin,
+        rect.width + 2. * margin,
+        rect.height + 2. * margin,
+    )
+}
+
+fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
+}
+
+impl Picture {
+    /// Whether the picture is kept: a frame drew it, or fewer than `grace` frames have not.
+    fn keep(&mut self, retired: &mut Vec<Arc<RenderImage>>, grace: u32) -> bool {
+        if std::mem::take(&mut self.drawn) {
+            self.idle = 0;
+            return true;
+        }
+        self.idle += 1;
+        let keep = self.idle <= grace;
+        if !keep {
+            self.give_up(retired);
+        }
+        keep
+    }
+
+    fn give_up(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        retired.push(Arc::clone(&self.plain));
+        retired.extend(self.faded.take().map(|(_, faded)| faded));
+    }
+}
+
+/// The picture ready to draw at `opacity`: the plain one, or the copy for that opacity.
+fn shown(
+    picture: &mut Picture,
+    opacity: f32,
+    retired: &mut Vec<Arc<RenderImage>>,
+) -> Option<Arc<RenderImage>> {
+    picture.drawn = true;
+    if opacity >= 1. {
+        return Some(Arc::clone(&picture.plain));
+    }
+    let bits = opacity.to_bits();
+    if let Some((seen, faded)) = &picture.faded
+        && *seen == bits
+    {
+        return Some(Arc::clone(faded));
+    }
+    let faded = Arc::new(fade(&picture.plain, opacity)?);
+    let old = picture.faded.replace((bits, Arc::clone(&faded)));
+    retired.extend(old.map(|(_, old)| old));
+    Some(faded)
+}
+
+/// The bytes of pixels of `image`, all its frames.
+fn weight(picture: &Picture) -> usize {
+    let faded = picture
+        .faded
+        .as_ref()
+        .map_or(0, |(_, faded)| bytes_of(faded));
+    bytes_of(&picture.plain) + faded
+}
+
+fn bytes_of(image: &RenderImage) -> usize {
+    (0..image.frame_count())
+        .map(|at| {
+            let size = image.size(at);
+            size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4
+        })
+        .sum()
+}
+
+/// What the page decoded, as a GPUI picture with all its frames.
+fn page_picture(frames: &ImageFrames) -> Option<RenderImage> {
+    let all: Option<Vec<image::Frame>> = frames
+        .frames
+        .iter()
+        .map(|(bytes, _)| {
+            let image = image::RgbaImage::from_raw(frames.width, frames.height, bytes.to_vec())?;
+            Some(image::Frame::new(image))
+        })
+        .collect();
+    let all = all.filter(|all| !all.is_empty())?;
+    Some(RenderImage::new(all))
+}
+
+/// Converts a single decoded straight-alpha BGRA video frame into a GPUI sprite image.
+fn video_picture(frame: &VideoFrame) -> Option<RenderImage> {
+    let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels.to_vec())?;
+    Some(RenderImage::new(vec![image::Frame::new(image)]))
+}
+
+/// `spec` drawn at `scale`, as straight-alpha BGRA.
+fn draw(spec: &RasterSpec, scale: f32) -> Option<RenderImage> {
+    let drawn = raster::rasterize(spec, scale);
+    let mut bytes = drawn.rgba;
+    // The raster is premultiplied, as CSS mixes colors; the sprite pipeline wants straight alpha.
+    verve_dom::canvas::unpremultiply(&mut bytes);
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let image = image::RgbaImage::from_raw(drawn.width, drawn.height, bytes)?;
+    Some(RenderImage::new(vec![image::Frame::new(image)]))
+}
+
+/// A copy of `plain` that shows through at `opacity`: only the alpha channel changes.
+fn fade(plain: &RenderImage, opacity: f32) -> Option<RenderImage> {
+    let mut faded = Vec::new();
+    for at in 0..plain.frame_count() {
+        let size = plain.size(at);
+        let mut bytes = plain.as_bytes(at)?.to_vec();
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel[3] = (f32::from(pixel[3]) * opacity).round() as u8;
+        }
+        let image = image::RgbaImage::from_raw(
+            u32::try_from(size.width.0).ok()?,
+            u32::try_from(size.height.0).ok()?,
+            bytes,
+        )?;
+        faded.push(image::Frame::from_parts(
+            image,
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(100, 1),
+        ));
+    }
+    Some(RenderImage::new(faded))
+}
+
+#[cfg(test)]
+mod tests;

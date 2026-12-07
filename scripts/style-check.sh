@@ -111,7 +111,7 @@ while IFS= read -r hit; do
 done < <(sources | xargs grep -nE '(//|/\*).*\b(TODO|FIXME|XXX)\b' | grep -vE '\bP[0-9]{2}\b' || true)
 
 # 4. New crates take the workspace lints.
-for crate in verve-napi verve-electron verve-gpui verve-layout; do
+for crate in verve-napi verve-page verve-webview verve-browser verve-electron verve-gpui verve-layout; do
     manifest="crates/$crate/Cargo.toml"
     [ -f "$manifest" ] || continue
     grep -qE '^\[lints\]' "$manifest" && grep -qE '^workspace *= *true' "$manifest" ||

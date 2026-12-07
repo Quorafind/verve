@@ -11,42 +11,17 @@
 //! `verve-layout` makes on the page's own thread ([`DomElement`](dom_element)), and the
 //! [`AppRegion`]s the window is dragged by are the list's own hitboxes.
 
-mod app_region;
 mod capture;
-mod controls;
-mod cursor;
 mod dialog;
-mod dom_element;
-mod dom_view;
-mod drop;
-#[cfg(windows)]
-mod dwrite_fonts;
-mod echo;
-mod font_name;
-mod frame_stats;
 mod frame_timer;
-mod gpu_warm;
-mod ime;
-mod input;
 pub(crate) mod inspector;
-pub mod keymap;
-mod link;
-mod masked;
 mod menu;
 mod native;
-mod picker;
-mod pictures;
-mod plan;
 mod platform;
-mod popup;
-mod raster;
 mod report;
-pub mod screenshot;
 mod shell;
 mod shortcut;
-mod text_measurer;
 mod tray;
-mod wheel;
 mod window;
 
 use std::path::PathBuf;
@@ -60,16 +35,48 @@ use verve_electron::hub::{Program, ShellPort};
 use verve_electron::ids::WindowId;
 use verve_electron::msg::{AppEvent, ToShell};
 
-pub use app_region::{AppRegion, drag_area};
-pub use text_measurer::GpuiMeasurer;
+pub use verve_webview::{AppRegion, GpuiMeasurer, drag_area, keymap, prewarm_gpu, screenshot};
 
 use crate::capture::Capture;
 use crate::shell::{Inbox, Item, Shell};
 
-/// Starts warming the GPU driver on another thread; call it as early as the process knows a
-/// window will open (see the `gpu_warm` module). `VERVE_GPU_PREWARM=0` turns it off.
-pub fn prewarm_gpu() {
-    gpu_warm::start();
+struct ElectronMemorySink(verve_electron::memtrace::Source);
+
+impl verve_webview::hooks::MemorySink for ElectronMemorySink {
+    fn due(&self) -> bool {
+        self.0.due()
+    }
+
+    fn set(&self, fields: Vec<(&'static str, u64)>) {
+        self.0.set(fields);
+    }
+}
+
+fn install_webview_hooks() {
+    use verve_webview::hooks::{Hooks, MemorySink, TextTrace};
+    verve_webview::hooks::install(Hooks {
+        on_paint: || {
+            verve_electron::memtrace::PAINTS.fetch_add(1, Ordering::Relaxed);
+        },
+        on_text_trace: |point| {
+            use verve_electron::trace::Point;
+            let mapped = match point {
+                TextTrace::FirstResolve => Point::FirstResolve,
+                TextTrace::ResolveDone => Point::ResolveDone,
+                TextTrace::MetricsDone => Point::MetricsDone,
+                TextTrace::ShapeStart => Point::ShapeStart,
+                TextTrace::FirstShaped => Point::FirstShaped,
+                TextTrace::LayoutFinished => Point::LayoutFinished,
+            };
+            verve_electron::trace::mark(mapped);
+        },
+        log_stderr: |args| verve_electron::log::stderr_line(args),
+        memory_enabled: verve_electron::memtrace::enabled,
+        make_memory_source: |name| {
+            verve_electron::memtrace::source(name)
+                .map(|source| Box::new(ElectronMemorySink(source)) as Box<dyn MemorySink>)
+        },
+    });
 }
 
 /// What an embedder can do to the shell besides what the Hub sends it.
@@ -121,6 +128,7 @@ fn run_inner(
     screenshot: Option<PathBuf>,
     early: Option<Program>,
 ) -> i32 {
+    install_webview_hooks();
     let failed = Arc::new(AtomicBool::new(false));
     let capture_failed = Arc::clone(&failed);
     let (wake, woken) = async_channel::bounded(1);
@@ -166,7 +174,7 @@ fn run_inner(
     application.run(move |cx: &mut App| {
         verve_electron::trace::mark(verve_electron::trace::Point::ShellRunning);
         verve_electron::memtrace::count_thread_messages();
-        gpu_warm::finish();
+        verve_webview::finish_gpu_prewarm();
         if app.exit_code().is_some() {
             cx.quit();
             return;
@@ -278,14 +286,6 @@ impl ShellPort for Port {
         self.inbox.wake();
     }
 }
-
-#[cfg(test)]
-mod hit_tests;
-
-#[cfg(test)]
-mod bench;
-#[cfg(test)]
-mod support_tests;
 
 #[cfg(test)]
 mod tests {
