@@ -492,32 +492,81 @@ pub(crate) fn fs_mentions_val(func: &Func, root: FsId, target: ValueId) -> bool 
     false
 }
 
-fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
-    let mut simplified = 0usize;
+fn compute_young_in_sets(func: &Func, dom: &DomTree) -> Vec<Option<HashSet<ValueId>>> {
     let n = func.blocks.len();
-    let mut reach_preds = vec![0usize; n];
-    let mut single_pred = vec![None; n];
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for &bid in dom.rpo() {
-        func.blocks[bid].term.visit_edges(|dst, _| {
-            let idx = dst.index();
-            reach_preds[idx] += 1;
-            single_pred[idx] = Some(bid);
-        });
+        func.blocks[bid]
+            .term
+            .visit_edges(|dst, _| preds[dst.index()].push(bid));
     }
-    let mut exit_young: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
+
+    // Standard forward must-analysis (set intersection across all reachable predecessors):
+    // an allocation stays in `young` at block entry iff it is guaranteed young on EVERY incoming
+    // path (preserving young across non-GC diamonds like `if/else` in constructors while clearing
+    // whenever any predecessor calls a non-TLAB GC-capable helper or loops back).
+    let mut in_young: Vec<Option<HashSet<ValueId>>> = vec![None; n];
+    let mut out_young: Vec<Option<HashSet<ValueId>>> = vec![None; n];
+    for _ in 0..8 {
+        let mut changed = false;
+        for &bid in dom.rpo() {
+            let entry_set = if bid == func.entry || preds[bid.index()].is_empty() {
+                HashSet::new()
+            } else {
+                let mut acc: Option<HashSet<ValueId>> = None;
+                let mut any_unvisited = false;
+                for &p in &preds[bid.index()] {
+                    if let Some(ref po) = out_young[p.index()] {
+                        match &mut acc {
+                            None => acc = Some(po.clone()),
+                            Some(cur) => cur.retain(|v| po.contains(v)),
+                        }
+                    } else {
+                        any_unvisited = true;
+                    }
+                }
+                if any_unvisited {
+                    HashSet::new()
+                } else {
+                    acc.unwrap_or_default()
+                }
+            };
+            let mut young = entry_set.clone();
+            for &iid in &func.blocks[bid].insts {
+                let op = &func.insts[iid].op;
+                if matches!(op, Op::Allocate(_, _) | Op::AllocElements(_, _)) {
+                    // Retain previously allocated young objects across adjacent TLAB allocations;
+                    // `rt_t2_alloc_slow` conservatively marks all live safepoint objects dirty if
+                    // a slow-path TLAB refill actually triggers a GC cycle.
+                    young.extend(func.insts[iid].result);
+                } else if op.effects().can_gc {
+                    young.clear();
+                }
+            }
+            if in_young[bid.index()].as_ref() != Some(&entry_set)
+                || out_young[bid.index()].as_ref() != Some(&young)
+            {
+                in_young[bid.index()] = Some(entry_set);
+                out_young[bid.index()] = Some(young);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    in_young
+}
+
+fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
+    let mut in_young = compute_young_in_sets(func, dom);
+    let mut simplified = 0usize;
     for &bid in dom.rpo() {
-        let mut young: HashSet<ValueId> = if reach_preds[bid.index()] == 1
-            && let Some(pred) = single_pred[bid.index()]
-        {
-            exit_young[pred.index()].clone()
-        } else {
-            HashSet::new()
-        };
+        let mut young = in_young[bid.index()].take().unwrap_or_default();
         for &iid in &func.blocks[bid].insts {
             let can_gc = func.insts[iid].op.effects().can_gc;
             match func.insts[iid].op {
                 Op::Allocate(_, _) | Op::AllocElements(_, _) => {
-                    young.clear();
                     young.extend(func.insts[iid].result);
                 }
                 Op::StoreField(o, kind, off, val, true) => {
@@ -573,7 +622,6 @@ fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
                 _ => {}
             }
         }
-        exit_young[bid.index()] = young;
     }
     simplified
 }

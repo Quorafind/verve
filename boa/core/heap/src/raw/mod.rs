@@ -908,6 +908,33 @@ pub fn mark_dirty_cell(cell: CellPtr) {
     }
 }
 
+/// Generational write barrier for storing `target` into `owner`: skips scalar values and edges
+/// pointing to already-marked old-generation `ImmixSpace` cells (old->old edges need not enter
+/// the minor-GC remembered set).
+#[inline]
+pub fn mark_dirty_edge(owner: CellPtr, target: RawValue) {
+    let Some(target_cell) = gc_cell_ptr_from_raw_value(target) else {
+        return;
+    };
+    let target_hdr = target_cell.read_header_word();
+    if (target_hdr & FORWARDING_BIT) != 0 {
+        return;
+    }
+    if (target_hdr & PREFIX_SLAB_BIT) == 0 {
+        let block_base = target_cell.0.as_ptr().map_addr(|addr| addr & BLOCK_MASK);
+        let off = target_cell.addr() & (BLOCK_SIZE - 1);
+        // SAFETY: Every live `ImmixSpace` block stores its `*const BlockSideTable` at `+8`.
+        let side_ptr = unsafe { block_base.cast::<*const BlockSideTable>().add(1).read() };
+        // SAFETY: Non-null `side_ptr` points to the live `BlockSideTable` for this block.
+        if let Some(side) = unsafe { side_ptr.as_ref() }
+            && side.is_marked(off)
+        {
+            return;
+        }
+    }
+    mark_dirty_cell(owner);
+}
+
 /// Idempotently registers a live `ImmixSpace` cell for GC finalization on death.
 ///
 /// Used by lazy-finalizer cell families (such as `OrdinaryObjectCell` and `ElementsCell`) that

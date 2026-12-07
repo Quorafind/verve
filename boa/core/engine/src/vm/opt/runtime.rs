@@ -412,6 +412,29 @@ impl Drop for T2BumpRefreshGuard {
     }
 }
 
+/// Conservatively marks all live `Object` cells in the suspended T2 frame's `user_stack_maps`
+/// dirty when a slow-path TLAB allocation triggers GC. This preserves generational write-barrier
+/// soundness when `escape.rs` retains young-object sets across adjacent `Allocate`/`AllocElements`
+/// instructions on the fast path.
+#[cold]
+fn dirty_live_t2_objects_after_gc(opt_cell: CellPtr, ret_pc: usize, caller_sp: usize) {
+    // SAFETY: `opt_cell` is pinned for the duration of the active T2 execution frame.
+    let opt = unsafe { OptCode::from_cell(opt_cell) };
+    if let Some(rel) = ret_pc.checked_sub(opt.entry_ptr() as usize)
+        && let Ok(rel_u32) = u32::try_from(rel)
+        && let Ok(idx) = opt.safepoints.binary_search_by_key(&rel_u32, |(pc, _)| *pc)
+    {
+        for &slot_off in &opt.safepoints[idx].1 {
+            // SAFETY: Cranelift `user_stack_maps` guarantees `caller_sp + slot_off` holds a live
+            // 8-byte aligned `Repr::Tagged` value in the suspended T2 frame.
+            let bits = unsafe { *((caller_sp + slot_off as usize) as *const u64) };
+            if let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(bits)) {
+                boa_heap::mark_dirty_cell(cell);
+            }
+        }
+    }
+}
+
 extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_cap: u64) -> u64 {
     // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
@@ -425,6 +448,7 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_c
     let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
         return UNDEFINED_BITS;
     };
+    let gc_before = context.heap.stats().collections;
     // Sentinel `shape_bits == 0` allocates a dense `ElementsCell` of `bytes_or_cap` slots.
     if shape_bits == 0 {
         let _sp_guard = T2SafepointGuard::push(
@@ -443,10 +467,18 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_c
             let _ = context.collect_heap_auto();
         }
         let cap = u32::try_from(bytes_or_cap).unwrap_or(4);
-        return crate::object::elements::Elements::alloc_in(cap, &mut context.heap)
+        let out = crate::object::elements::Elements::alloc_in(cap, &mut context.heap)
             .cell_ptr()
             .to_raw_value()
             .map_or(UNDEFINED_BITS, RawValue::to_bits);
+        if context.heap.stats().collections != gc_before {
+            dirty_live_t2_objects_after_gc(
+                opt_cell,
+                exec.safepoint_ret_pc,
+                exec.safepoint_caller_sp,
+            );
+        }
+        return out;
     }
     let Some(shape_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(shape_bits))
     else {
@@ -479,6 +511,9 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_c
         }
         _ => alloc_ordinary_cell_in(live_shape, ObjectFlags::EMPTY, &mut context.heap),
     };
+    if context.heap.stats().collections != gc_before {
+        dirty_live_t2_objects_after_gc(opt_cell, exec.safepoint_ret_pc, exec.safepoint_caller_sp);
+    }
     obj_cell
         .to_raw_value()
         .map_or(UNDEFINED_BITS, RawValue::to_bits)

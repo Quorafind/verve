@@ -1622,9 +1622,8 @@ pub(crate) fn cell_map_set_raw(cell: CellPtr, key: RawValue, val: RawValue) -> b
     }
     let mut map = map_cell_ensure_inner(cell).borrow_mut();
     map.insert_raw(key, val);
-    if key.is_gc_cell() || val.is_gc_cell() {
-        mark_dirty_cell(cell);
-    }
+    boa_heap::mark_dirty_edge(cell, key);
+    boa_heap::mark_dirty_edge(cell, val);
     true
 }
 
@@ -1640,9 +1639,7 @@ pub(crate) fn cell_set_add_raw(cell: CellPtr, val: RawValue) -> Option<bool> {
         .as_any_refcell()
         .downcast_ref::<HeapRefCell<NativeSlot<crate::builtins::set::ordered_set::OrderedSet>>>()?;
     let added = rc.borrow_mut().inner.add_raw(val);
-    if val.is_gc_cell() {
-        mark_dirty_cell(cell);
-    }
+    boa_heap::mark_dirty_edge(cell, val);
     Some(added)
 }
 

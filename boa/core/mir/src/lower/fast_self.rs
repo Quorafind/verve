@@ -1195,6 +1195,7 @@ fn build_wrapper_clif(
             args_ptr,
             out_ret,
             mode: super::EntryMode::Standard,
+            inline_immix_wb: false,
             blocks: vec![None; func.blocks.len()],
             values: vec![None; func.values.len()],
             const_map: HashMap::new(),
