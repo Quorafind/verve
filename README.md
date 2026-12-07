@@ -47,11 +47,11 @@ A zero-Electron, zero-Chromium multi-tab web browser built directly on `verve` (
 
 Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, stripped release build with Cranelift JIT) against **Electron 39.8.10**:
 
-### Footprint & Obsidian 1.9.14 Real-App Comparison
+### Footprint & Obsidian 1.9.14 Real-App Comparison (v0.1.0 Baseline)
 
 | Metric | Verve Electron | Electron 39.8.10 | Difference |
 |---|---:|---:|---|
-| Runtime binary footprint | **38.37 MiB** (1 file) | 325.63 MiB (74 files) | **8.5× smaller (−88.2%)** |
+| Runtime binary footprint | **38.37 MiB** (v0.1.0) / **44.79 MiB** (v2 + JIT v2 & N-API) | 325.63 MiB (74 files) | **7.3×–8.5× smaller** |
 | Obsidian 1.9.14 total app footprint | **65.80 MiB** | 353.06 MiB | **5.4× smaller (−81.4%)** |
 | Obsidian 1.9.14 startup to note ready (median of 5) | **561 ms** (best 545 ms) | 668 ms | **16.0% faster** |
 | Obsidian 1.9.14 idle memory | **249.6 MiB** | 436.9 MiB | **43% less RAM** |
@@ -68,7 +68,42 @@ Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, stripped release build wit
 | CJK + Emoji + SVG + Async I/O stress (`cjk-js-stress.asar`) | **378 ms** | 542 ms | **−30.3%** |
 | 2,000-row large DOM (`list2000.asar`) | **502 ms** | 558 ms | **−10.0%** |
 
-> **JS throughput (JIT v2 O19)**: With JIT v2's 3-tier pipeline (`T0` + `T1` + `T2` Cranelift SSA optimizer + Immix generational GC), all 14/14 P60 throughput benchmarks run within **0.3×–2.5× of Node.js v22 (V8)** (with 5/14 beating V8 outright), and all 5 Classic benchmarks within **2.4×–6.7× of V8**, with **0 differences** across 47,536 official `test262` differential tests (`docs/electron/perf-js.md`). Native JIT v2 codegen currently targets `x86_64` and falls back cleanly to the T0 interpreter on `aarch64`.
+### Verve CLI (`v0.2.0`, JIT v2 O19) vs Node.js `v22.21.1` (V8)
+
+Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, `--no-code-cache`, median of 5 runs; full methodology and logs in [docs/electron/perf-js.md](docs/electron/perf-js.md)):
+
+#### P60 JS Throughput Suite (14/14 within 0.3×–2.5× of V8; 5/14 faster than Node.js)
+
+| Benchmark | Node.js v22 (V8) | Verve JIT v2 | Verve T0 Interp | JIT / Node |
+|---|---:|---:|---:|---:|
+| `oo` (1M method calls) | 2.8 ms | **0.8 ms** | 1,106.7 ms | **0.3× (3.5× faster)** |
+| `template` (1k-row table) | 0.2 ms | **0.1 ms** | 0.7 ms | **0.5× (2.0× faster)** |
+| `concat` (20k appends) | 0.7 ms | **0.4 ms** | 3.9 ms | **0.6× (1.8× faster)** |
+| `fib` (`fib(30)`) | 5.4 ms | **4.7 ms** | 576.5 ms | **0.9× (1.1× faster)** |
+| `json` (5.4 MB parse/stringify) | 140.7 ms | **126.0 ms** | 211.5 ms | **0.9× (1.1× faster)** |
+| `typed` (1M × 5 TypedArray) | 4.2 ms | **4.7 ms** | 3,371.3 ms | **1.1×** |
+| `closure` (1M map/filter/reduce) | 18.5 ms | **21.8 ms** | 659.0 ms | **1.2×** |
+| `splitjoin` (20k parts) | 2.7 ms | **3.4 ms** | 13.9 ms | **1.3×** |
+| `mapset` (20k Map/Set churn) | 4.0 ms | **5.2 ms** | 30.0 ms | **1.3×** |
+| `tokenize` (200 KB sticky regex) | 2.5 ms | **3.3 ms** | 108.0 ms | **1.3×** |
+| `sort` (1M numbers) | 168.9 ms | **305.4 ms** | 6,070.0 ms | **1.8×** |
+| `regex` (5k lines) | 1.7 ms | **3.7 ms** | 4.9 ms | **2.2×** |
+| `vdom` (2k-node diff × 5) | 4.0 ms | **8.7 ms** | 55.7 ms | **2.2×** |
+| `alloc` (300k objects) | 9.2 ms | **23.0 ms** | 284.0 ms | **2.5×** |
+
+#### Classic Benchmarks & Runtime Comparison
+
+| Benchmark / Dimension | Node.js v22 (V8) | Verve v0.2.0 (JIT v2) | Comparison |
+|---|---:|---:|---|
+| `splay` / `navierstokes` / `raytrace` | 8.6 / 3.9 / 5.9 ms | **20.6 / 9.7 / 20.6 ms** | **2.4× / 2.5× / 3.5× of V8** |
+| `richards` / `deltablue` | 10.6 / 6.1 ms | **46.9 / 41.0 ms** | **4.4× / 6.7× of V8** |
+| Cold start (`-e 0`, showcase bench) | ~67 ms | **~30 ms** | **~2.2× faster cold start** |
+| Distribution footprint (win32-x64) | ~80+ MiB (Node + npm) | **31.38 MiB** (single binary) | **Single file, zero C++ runtime** |
+| Native TypeScript (`.ts/.mts/.cts`) | Experimental / flag | **Zero-config built-in (`oxc`)** | Strip + auto transform fallback |
+| Package installer & permissions | External `npm`, permissive default | **Built-in `verve install`, zero-trust default** | Never runs lifecycle scripts |
+| `test262` JIT differential (`t0` vs `t2-eager`) | — | **47,536 / 47,536 (0 diffs, 0 panics)** | Verified across `language` & `built-ins` |
+
+> Note: Native JIT v2 codegen currently targets `x86_64` and falls back cleanly to the T0 interpreter on `aarch64`.
 
 ---
 
