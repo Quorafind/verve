@@ -181,6 +181,14 @@ impl SharedFunctionInfo {
         Self::from_cell(sfi_cell).tier.set(tier);
     }
 
+    /// Returns the number of T2 deoptimizations recorded for this SFI.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn deopt_count(&self) -> u16 {
+        self.deopt_count.get()
+    }
+
     /// Increments and returns the saturating deoptimization count recorded for this SFI.
     #[inline]
     #[allow(dead_code)]

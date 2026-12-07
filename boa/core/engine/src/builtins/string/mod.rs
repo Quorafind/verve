@@ -23,7 +23,7 @@ use crate::{
     value::IntegerOrInfinity,
 };
 use boa_macros::utf16;
-use boa_string::{JsStr as BoaJsStr, JsStrVariant};
+use boa_string::JsStrVariant;
 
 use cow_utils::CowUtils;
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
@@ -2018,7 +2018,8 @@ impl String {
             return Ok(Array::create_array_from_list([this_str.into()], context).into());
         }
 
-        // Fast path: Latin-1 haystack with 1-byte Latin-1 separator using SWAR byte scan.
+        // Fast path: Latin-1 haystack with 1-byte Latin-1 separator using SWAR byte scan + nursery
+        // `StringCell` direct fill into `ElementsCell` (zero per-piece `JsString` malloc/finalizer).
         if separator_length == 1
             && let (JsStrVariant::Latin1(hay), JsStrVariant::Latin1(sep)) = (
                 this_str.as_str().variant(),
@@ -2026,28 +2027,51 @@ impl String {
             )
         {
             let needle = sep[0];
-            let mut substrings = Vec::new();
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
             let mut start = 0usize;
             while let Some(rel) = find_byte(&hay[start..], needle) {
                 let pos = start + rel;
-                let piece = if pos - start <= 16 {
-                    JsString::from(BoaJsStr::latin1(&hay[start..pos]))
-                } else {
-                    this_str.slice(start, pos)
-                };
-                substrings.push(JsValue::from(piece));
-                if substrings.len() == lim {
-                    return Ok(Array::create_array_from_list(substrings, context).into());
+                ranges.push((start, pos));
+                if ranges.len() == lim {
+                    break;
                 }
                 start = pos + 1;
             }
-            let tail = if hay.len() - start <= 16 {
-                JsString::from(BoaJsStr::latin1(&hay[start..]))
-            } else {
-                this_str.slice(start, hay.len())
-            };
-            substrings.push(JsValue::from(tail));
-            return Ok(Array::create_array_from_list(substrings, context).into());
+            if ranges.len() < lim {
+                ranges.push((start, hay.len()));
+            }
+            if let Ok(count) = u32::try_from(ranges.len()) {
+                let elems = crate::object::elements::Elements::alloc_in(count, &mut context.heap);
+                let elem_root = crate::object::shape::v2::TempRoot::new(elems.cell_ptr());
+                for (i, &(s, e)) in ranges.iter().enumerate() {
+                    let tv = if e - s <= crate::object::string_cell::MAX_HEAP_STRING_BYTES {
+                        crate::object::string_cell::alloc_traced_latin1_in(
+                            &hay[s..e],
+                            &mut context.heap,
+                        )
+                    } else {
+                        crate::heap::TracedValue::from_string(this_str.slice(s, e))
+                    };
+                    #[allow(clippy::cast_possible_truncation)]
+                    crate::object::elements::Elements::from_cell(elem_root.cell_ptr())
+                        .set_raw(i as u32, tv);
+                }
+                let final_elems =
+                    crate::object::elements::Elements::from_cell(elem_root.cell_ptr());
+                return Ok(context
+                    .vm
+                    .realm()
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .create_array_in(
+                        count,
+                        Some(final_elems),
+                        boa_jit_abi::ElementsKind::PackedAny,
+                        &mut context.heap,
+                    )
+                    .into());
+            }
         }
 
         // 11. Let substrings be a new empty List.

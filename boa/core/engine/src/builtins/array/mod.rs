@@ -1256,7 +1256,7 @@ impl Array {
                 JsStrVariant::Latin1(b) => b,
                 JsStrVariant::Utf16(_) => return None,
             };
-            let mut out = Vec::<u8>::with_capacity(est_len);
+            let mut out = boa_string::Latin1JsStringBuilder::with_capacity(est_len);
             for k in 0..len_u32 {
                 if k > 0 && !sep_bytes.is_empty() {
                     out.extend_from_slice(sep_bytes);
@@ -1300,7 +1300,9 @@ impl Array {
                     _ => return None,
                 }
             }
-            return Some(JsString::from(boa_string::JsStr::latin1(&out)));
+            // SAFETY: Every byte written into `out` originated from validated Latin-1 strings or
+            // ASCII representations of numbers/booleans.
+            return Some(unsafe { out.build_as_latin1() });
         }
 
         let mut out = Vec::<u16>::with_capacity(est_len);

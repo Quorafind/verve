@@ -871,6 +871,17 @@ impl StoredIteratorRecord {
         }
     }
 
+    /// Returns the raw `(key, value)` pair of the last unboxed entry step without materializing
+    /// `StringCell`s into external `JsString`s.
+    #[inline]
+    #[must_use]
+    pub(crate) fn unboxed_raw_entry(&self) -> Option<(boa_heap::RawValue, boa_heap::RawValue)> {
+        match &self.last_result {
+            StoredLastResult::Entry(key, value) => Some((key.raw(), value.raw())),
+            _ => None,
+        }
+    }
+
     /// Returns the rooted last step if it was made without a result object.
     #[inline]
     #[must_use]
@@ -899,6 +910,23 @@ impl StoredIteratorRecord {
             Some(ptr) => HeapVal::from_cell_ptr(ptr),
             None => HeapVal::undefined(),
         });
+    }
+
+    /// Records the outcome of a zero-materialization raw stepper advance in place.
+    #[inline]
+    pub(crate) fn finish_unboxed_raw_step(
+        &mut self,
+        step: Option<(boa_heap::RawValue, Option<boa_heap::RawValue>)>,
+    ) {
+        self.done = step.is_none();
+        self.last_result = match step {
+            Some((key, Some(value))) => StoredLastResult::Entry(
+                HeapVal::clone_from_raw(key),
+                HeapVal::clone_from_raw(value),
+            ),
+            Some((val, None)) => StoredLastResult::Value(HeapVal::clone_from_raw(val)),
+            None => StoredLastResult::Value(HeapVal::undefined()),
+        };
     }
 
     /// Records the outcome of a built-in stepper advance in place without invoking JS.

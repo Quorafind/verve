@@ -384,6 +384,42 @@ impl Elements {
         }
     }
 
+    /// Overwrites a known non-RC slot `idx` with an unmanaged primitive [`RawValue`] (`Int32`,
+    /// `Float64`, `Bool`, `Null`, `Undefined`), bypassing RC drop and write barriers.
+    ///
+    /// Caller must ensure `!self.is_cow()`, `idx < self.capacity()`, and that neither the old slot
+    /// nor `raw` holds a GC pointer or external RC leaf.
+    #[inline]
+    pub(crate) fn set_raw_primitive_fast(self, idx: u32, raw: RawValue) {
+        debug_assert!(!self.is_cow());
+        debug_assert!(!raw.is_gc_cell() && !raw.is_hole());
+        // SAFETY: `self.0` is a live `ElementsCell`; `idx < capacity`; neither old nor new is RC.
+        #[allow(clippy::cast_ptr_alignment)]
+        unsafe {
+            let base = self.0.as_ptr().add(ELEMENTS_DATA_OFFSET).cast::<RawValue>();
+            base.add(idx as usize).write(raw);
+        }
+    }
+
+    /// Exposes `[0..len]` of a non-COW numeric `ElementsCell` as a mutable [`RawValue`] slice
+    /// for zero-copy in-place sorting while no GC runs and no external RC leaves exist.
+    ///
+    /// # Safety
+    /// Caller must guarantee `!self.is_cow()`, `len <= self.capacity() as usize`, no GC runs for
+    /// `'a`, every slot in `0..len` holds an unmanaged primitive (`Int32`/`Float64`, no RC/GC
+    /// cell), and every value written back is also an unmanaged primitive.
+    #[inline]
+    #[allow(clippy::cast_ptr_alignment)]
+    pub(crate) unsafe fn as_primitive_raws_mut<'a>(self, len: usize) -> &'a mut [RawValue] {
+        debug_assert!(!self.is_cow());
+        debug_assert!(len <= self.capacity() as usize);
+        // SAFETY: Forwarded from caller; `TracedValue` and `RawValue` share identical 8B layout.
+        unsafe {
+            let ptr = self.0.as_ptr().add(ELEMENTS_DATA_OFFSET).cast::<RawValue>();
+            slice::from_raw_parts_mut(ptr, len)
+        }
+    }
+
     /// Clears slot `idx` to [`RawValue::HOLE`], releasing any previous external RC leaf.
     /// Caller must ensure `!self.is_cow()` and `idx < self.capacity()`.
     #[inline]

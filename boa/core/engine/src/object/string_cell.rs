@@ -300,11 +300,36 @@ pub(crate) fn raw_eq_js_str(raw: RawValue, other: JsStr<'_>) -> bool {
     unsafe { with_raw_js_str(raw, |s| s == other).unwrap_or(false) }
 }
 
+/// Returns the cached non-zero 31-bit content hash of a live `StringCell`, computing and
+/// storing it in the high 31 bits of `flags_and_hash` on first access.
+#[inline]
+#[must_use]
+pub(crate) fn string_cell_hash31(cell: CellPtr) -> u32 {
+    // SAFETY: Caller guarantees `cell` is a live, immobile `StringCell`.
+    let hdr = unsafe { cell_prefix_ref::<StringCellHeader>(cell) };
+    let fh = hdr.flags_and_hash.get();
+    let cached = fh >> 1;
+    if cached != 0 {
+        return cached;
+    }
+    // SAFETY: No GC runs during `fast_hash31`.
+    let h31 = unsafe { string_cell_as_js_str(cell) }.fast_hash31();
+    hdr.flags_and_hash.set((fh & 1) | (h31 << 1));
+    h31
+}
+
 /// Hashes a string [`RawValue`] (`String` or `HeapString`) using [`JsStr`]'s canonical `Hash`
-/// without cloning any `JsString`, ensuring identical hashes for `String` and `HeapString`.
+/// without cloning any `JsString`, using the cached 31-bit hash on `StringCell`s in `O(1)`.
 #[inline]
 pub(crate) fn raw_hash_js_str<H: core::hash::Hasher>(raw: RawValue, state: &mut H) {
     use core::hash::Hash;
+    if raw.tag() == ValueTag::HeapString
+        && let Some(cell) = heap_string_ptr_from_raw_value(raw)
+    {
+        state.write_usize(string_cell_len(cell));
+        state.write_u32(string_cell_hash31(cell));
+        return;
+    }
     // SAFETY: No GC runs inside the hash closure.
     unsafe {
         let _ = with_raw_js_str(raw, |s| s.hash(state));
@@ -312,12 +337,37 @@ pub(crate) fn raw_hash_js_str<H: core::hash::Hasher>(raw: RawValue, state: &mut 
 }
 
 /// Compares two string [`RawValue`]s (`String` or `HeapString`) for ECMAScript code-unit equality
-/// without cloning any `JsString`.
+/// without cloning any `JsString`, fast-rejecting on length and cached `StringCell` hashes.
 #[inline]
 #[must_use]
 pub(crate) fn raw_strings_equal(lhs: RawValue, rhs: RawValue) -> bool {
     if lhs.to_bits() == rhs.to_bits() {
         return true;
+    }
+    if lhs.tag() == ValueTag::HeapString
+        && rhs.tag() == ValueTag::HeapString
+        && let (Some(lc), Some(rc)) = (
+            heap_string_ptr_from_raw_value(lhs),
+            heap_string_ptr_from_raw_value(rhs),
+        )
+    {
+        // SAFETY: Both cells are live and immobile while no GC runs.
+        let (lh, rh) = unsafe {
+            (
+                cell_prefix_ref::<StringCellHeader>(lc),
+                cell_prefix_ref::<StringCellHeader>(rc),
+            )
+        };
+        if lh.len != rh.len {
+            return false;
+        }
+        let lhash = lh.flags_and_hash.get() >> 1;
+        let rhash = rh.flags_and_hash.get() >> 1;
+        if lhash != 0 && rhash != 0 && lhash != rhash {
+            return false;
+        }
+        // SAFETY: No GC runs during comparison.
+        return unsafe { string_cell_as_js_str(lc) == string_cell_as_js_str(rc) };
     }
     // SAFETY: No GC runs inside the comparison closure.
     unsafe {

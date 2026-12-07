@@ -4503,3 +4503,277 @@ fn t2_o20_fast_call_no_overflow_checked_store_and_poly_group() {
         .expect("stress o20 shadow");
     assert_eq!(got_stress_shadow, expected_shadow);
 }
+
+#[test]
+fn t2_o21_fast_reg_sort_closure_regex_split_join_hash_and_map_entry_for_of() {
+    let script = r##"
+        // 1. O21-A: FastReg comparator + zero-copy in-place stable merge sort (incl. mid-sort deopt).
+        function testSort() {
+            const arr = new Array(1500);
+            let s = 12345;
+            for (let i = 0; i < arr.length; i++) {
+                s = (s * 1103515245 + 12345) & 0x7fffffff;
+                arr[i] = (s % 401) - 200;
+            }
+            const cmp = (a, b) => a - b;
+            arr.sort(cmp);
+            let acc = 0;
+            for (let i = 1; i < arr.length; i++) {
+                if (arr[i] < arr[i - 1]) return -999;
+                acc += arr[i] * ((i & 7) + 1);
+            }
+            // Mid-sort deopt when comparator flips to floating/side-effecting mode.
+            let flips = 0;
+            const deoptArr = [9, 3, 7, 1, 8, 2, 6, 4, 5, 0, 12, 11, 10, -5, -1, 15, 14, 13, 19, 18,
+                              17, 16, 25, 24, 23, 22, 21, 20, 31, 30, 29, 28, 27, 26, 35, 34, 33, 32];
+            deoptArr.sort((a, b) => {
+                flips++;
+                if (flips === 40) return (a - b) + 0.5 - 0.5;
+                return a - b;
+            });
+            for (let i = 1; i < deoptArr.length; i++) {
+                if (deoptArr[i] < deoptArr[i - 1]) return -888;
+            }
+            globalThis.__o21_sort_cmp = cmp;
+            return acc + deoptArr[0] + deoptArr[deoptArr.length - 1];
+        }
+
+        // 2. O21-A: FastReg map/filter/reduce chain with >= 1024 direct ElementsCell allocation
+        // and dynamic Int32 -> Float64 / Object kind transitions.
+        function testClosure(scale) {
+            const data = new Array(1200);
+            for (let i = 0; i < data.length; i++) data[i] = i;
+            const mapFn = (v) => v * scale + 1;
+            const fltFn = (v) => (v & 3) === 0;
+            const redFn = (acc, v) => acc + v;
+            const res = data.map(mapFn).filter(fltFn).reduce(redFn, 0);
+            const mixed = data.map((v) => (v === 1050 ? v + 0.5 : v));
+            const objs = data.map((v) => (v === 1100 ? { n: v } : v));
+            globalThis.__o21_map_fn = mapFn;
+            return res + Math.round(mixed[1050] * 10) + objs[1100].n;
+        }
+
+        // 3. O21-B: RegExp literal replace (Latin-1 incl. non-ASCII 0xE9, global + single + zero-width),
+        // dead-value matchAll & live-value matchAll.
+        function testRegex() {
+            const hay = "caf\u00e9 123 foo 4567 bar 89 baz 01234";
+            const r1 = hay.replace(/\d+/g, "D");
+            const r2 = hay.replace(/\d+/, "X");
+            const r3 = "abc".replace(/\d+/g, "Z");
+            const r4 = "ab".replace(/(?:)/g, "|");
+            const re = /[a-z]+/g;
+            let deadCnt = 0;
+            for (const _ of "alpha beta gamma delta epsilon".matchAll(re)) {
+                deadCnt++;
+            }
+            let liveLen = 0;
+            for (const m of "alpha beta gamma delta".matchAll(/[a-z]+/g)) {
+                liveLen += m[0].length;
+            }
+            return r1 + "#" + r2 + "#" + r3 + "#" + r4 + "#" + deadCnt + "#" + liveLen;
+        }
+
+        // 4. O21-B: Single-byte Latin-1 split into nursery StringCells + Latin-1 join builder.
+        function testSplitJoin() {
+            const parts = [];
+            for (let i = 0; i < 600; i++) parts.push("caf\u00e9_" + i);
+            const s = parts.join("a");
+            const split = s.split("a");
+            const rejoined = split.join("-");
+            const edge = "a,,b,".split(",").join("|");
+            const longSeg = "x".repeat(300) + "," + "y".repeat(300);
+            const longSplit = longSeg.split(",");
+            return split.length + ":" + rejoined.length + ":" + edge + ":" + longSplit[0].length + ":" + longSplit[1].length;
+        }
+
+        // 5. O21-C: StringCell 31-bit hash parity with JsString, Map/Set raw ops, and T2 `for (const [k, v] of m)`.
+        function __o21_map_sum_val(m) {
+            let sum = 0;
+            for (const [k, v] of m) {
+                sum += v;
+            }
+            return sum;
+        }
+        function __o21_map_sum_key(m) {
+            let len = 0;
+            for (const [k, v] of m) {
+                len += k.length;
+            }
+            return len;
+        }
+        function testMapSet() {
+            const m = new Map();
+            const s = new Set();
+            for (let i = 0; i < 400; i++) {
+                const k = "k" + i;
+                m.set(k, i);
+                s.add(k);
+                s.add(i);
+            }
+            // Verify lookup parity between freshly constructed nursery StringCells and literal/sliced JsStrings.
+            const longKey = "long_prefix_".repeat(30) + "end";
+            m.set(longKey, 777);
+            s.add(longKey);
+            const utf16Key = "key_\u4e2d\u6587";
+            m.set(utf16Key, 888);
+            for (let i = 0; i < 400; i += 2) {
+                m.delete("k" + i);
+                s.delete(i);
+            }
+            let sumV = 0;
+            let sumK = 0;
+            for (let r = 0; r < 60; r++) {
+                sumV += __o21_map_sum_val(m);
+                sumK += __o21_map_sum_key(m);
+            }
+            // Non-Map iterable falling back cleanly via ITER_STEP_DEOPT_BITS -> loop_pc.
+            const pairs = [[1, 10], [2, 20], [3, 30]];
+            const nonMapSum = __o21_map_sum_val(pairs);
+            let badThrew = 0;
+            try {
+                __o21_map_sum_val([123]);
+            } catch (e) {
+                if (e instanceof TypeError) badThrew = 1;
+            }
+            // Re-warm on `Map` after intentional non-Map deopt so T2 re-installs cleanly.
+            for (let r = 0; r < 30; r++) {
+                sumV += __o21_map_sum_val(m);
+            }
+            globalThis.__o21_map_sum_val = __o21_map_sum_val;
+            globalThis.__o21_map_ref = m;
+            return (
+                sumV
+                + ":" + sumK
+                + ":" + nonMapSum
+                + ":" + badThrew
+                + ":" + m.get("k1")
+                + ":" + m.get(longKey)
+                + ":" + m.get(utf16Key)
+                + ":" + s.has(longKey)
+                + ":" + s.size
+            );
+        }
+
+        let rSort = 0;
+        let rCls = 0;
+        let rReg = "";
+        let rSj = "";
+        for (let i = 0; i < 40; i++) {
+            rSort = testSort();
+            rCls = testClosure(3);
+            rReg = testRegex();
+            rSj = testSplitJoin();
+        }
+        const rMs = testMapSet();
+        rSort + "|" + rCls + "|" + rReg + "|" + rSj + "|" + rMs;
+    "##;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o21 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o21 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify `fast_reg_entry` compiled for comparator and closure callback, and `__o21_map_sum_val` compiled to T2.
+    for fn_name in ["__o21_sort_cmp", "__o21_map_fn"] {
+        let fobj = def
+            .global_object()
+            .get(crate::JsString::from(fn_name), &mut def)
+            .expect(fn_name)
+            .as_object()
+            .expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        let opt_cell =
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).unwrap_or_else(|| {
+                panic!(
+                    "{fn_name} missing opt_code (flags={:#x}, inv={})",
+                    crate::vm::feedback::FeedbackVector::flags(fb),
+                    crate::vm::feedback::FeedbackVector::invocation_count(fb),
+                )
+            });
+        // SAFETY: `opt_cell` is a live `OptCode` cell rooted by `fb`.
+        let has_fast_reg =
+            unsafe { crate::vm::opt::code::OptCode::from_cell(opt_cell).fast_reg_entry != 0 };
+        assert!(has_fast_reg, "{fn_name} must compile a FastReg entry");
+    }
+    {
+        let fobj = def
+            .global_object()
+            .get(crate::JsString::from("__o21_map_sum_val"), &mut def)
+            .expect("map_sum_val")
+            .as_object()
+            .expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        if crate::vm::feedback::FeedbackVector::optimized_code(fb).is_none() {
+            let (cb, _, _) =
+                crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("cb");
+            panic!(
+                "__o21_map_sum_val must compile to T2 OptCode (flags={:#x}, inv={})\n{}",
+                crate::vm::feedback::FeedbackVector::flags(fb),
+                crate::vm::feedback::FeedbackVector::invocation_count(fb),
+                &*cb,
+            );
+        }
+    }
+
+    // Protector invalidation soundness: patching `Array.prototype[Symbol.iterator]` must deopt
+    // `__o21_map_sum_val` and observe custom destructuring on Map entry arrays!
+    let proto_script = r#"
+        let calls = 0;
+        const orig = Array.prototype[Symbol.iterator];
+        Array.prototype[Symbol.iterator] = function() {
+            calls++;
+            return orig.call(this);
+        };
+        const m2 = new Map([["a", 10], ["b", 20]]);
+        const s = __o21_map_sum_val(m2);
+        Array.prototype[Symbol.iterator] = orig;
+        s + ":" + calls;
+    "#;
+    let expected_proto = interp
+        .eval(Source::from_bytes(proto_script))
+        .expect("t0 o21 proto");
+    let got_proto = def
+        .eval(Source::from_bytes(proto_script))
+        .expect("default o21 proto");
+    assert_eq!(got_proto, expected_proto);
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o21 eval");
+    assert_eq!(got_eager, expected);
+    let got_eager_proto = eager
+        .eval(Source::from_bytes(proto_script))
+        .expect("eager moving-gc o21 proto");
+    assert_eq!(got_eager_proto, expected_proto);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o21 eval");
+    assert_eq!(got_stress, expected);
+    let got_stress_proto = stress
+        .eval(Source::from_bytes(proto_script))
+        .expect("stress o21 proto");
+    assert_eq!(got_stress_proto, expected_proto);
+}

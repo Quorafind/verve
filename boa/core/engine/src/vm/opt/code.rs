@@ -92,6 +92,10 @@ pub(crate) struct OptCode {
     /// Heap-boxed source info at a stable address for zero-alloc `ShadowStack` entries in direct T2 calls.
     pub(crate) source_info: Box<SourceInfo>,
     pub(crate) stress_hits: Cell<u32>,
+    /// Optional 16-byte-aligned register-passed pure read-only entry inside `region` (`0` = none).
+    pub(crate) fast_reg_entry: usize,
+    /// True when `fast_reg_entry`'s 4th register carries `env_bits` instead of `a2`.
+    pub(crate) fast_reg_uses_env: bool,
     pub(crate) dependencies: Box<[Dependency]>,
 }
 

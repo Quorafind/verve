@@ -7,7 +7,7 @@ use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MemFlagsData, SigRef, 
 use crate::index::{AllocId, FsId, ValueId};
 use crate::ir::{DeoptReason, FsValue, Func, Repr};
 
-use super::{DeoptLayout, LowerError, Lowerer, PendingDeopt, ValRes, jcx_offset};
+use super::{DeoptLayout, EntryMode, LowerError, Lowerer, PendingDeopt, ValRes, jcx_offset};
 
 impl Lowerer<'_, '_> {
     pub(super) fn register_deopt(
@@ -24,6 +24,25 @@ impl Lowerer<'_, '_> {
         reason: DeoptReason,
         call_ret: Option<Value>,
     ) -> Result<Block, LowerError> {
+        if let EntryMode::FastReg {
+            ref mut deopt_hole_bb,
+            ..
+        } = self.mode
+        {
+            if let Some(bb) = *deopt_hole_bb {
+                return Ok(bb);
+            }
+            let bb = self.b.create_block();
+            self.b.set_cold_block(bb);
+            if let EntryMode::FastReg {
+                ref mut deopt_hole_bb,
+                ..
+            } = self.mode
+            {
+                *deopt_hole_bb = Some(bb);
+            }
+            return Ok(bb);
+        }
         if call_ret.is_none()
             && let Some(&existing) = self.deopt_dedup.get(&(fs, reason))
         {

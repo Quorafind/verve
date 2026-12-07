@@ -1245,7 +1245,7 @@ impl RegExp {
             return None;
         }
         let slots = SlotArray::from_raw_value(cell_header(rx_cell).slots.get())?;
-        let raw_li = slots.get(0).raw();
+        let raw_li = slots.get_raw(0);
         let last_index = raw_li.as_i32()?.max(0) as usize;
         let rx_ref = cell_try_downcast_ref::<Self>(rx_cell)?;
         let flags = rx_ref.flags;
@@ -1256,7 +1256,7 @@ impl RegExp {
         if start > input.len() {
             drop(rx_ref);
             if global || sticky {
-                slots.set(0, TracedValue::from_js_value(JsValue::new(0)));
+                slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(0));
             }
             return Some(false);
         }
@@ -1268,19 +1268,117 @@ impl RegExp {
             matcher::FastMatchRange::Matched(_, end) => {
                 drop(rx_ref);
                 if global || sticky {
-                    slots.set(0, TracedValue::from_js_value(JsValue::new(end)));
+                    if let Ok(end_i32) = i32::try_from(end) {
+                        slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(end_i32));
+                    } else {
+                        slots.set(0, TracedValue::from_js_value(JsValue::new(end)));
+                    }
                 }
                 Some(true)
             }
             matcher::FastMatchRange::NoMatch => {
                 drop(rx_ref);
                 if global || sticky {
-                    slots.set(0, TracedValue::from_js_value(JsValue::new(0)));
+                    slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(0));
                 }
                 Some(false)
             }
             matcher::FastMatchRange::Fallback => None,
         }
+    }
+
+    /// Zero-allocation fast step for `RegExpStringIterator` when the loop body never reads the
+    /// yielded match array (e.g. `for (const m of s.matchAll(re)) count++`): advances `lastIndex`
+    /// via R2 JIT `find_range_fast` without allocating any match array, elements, slots, or strings.
+    #[inline]
+    pub(crate) fn try_fast_iterator_step_discard_cell(
+        iter_cell: CellPtr,
+        context: &mut Context,
+    ) -> FastIterStep {
+        if !context.protectors().is_intact(ProtectorKind::RegExpExec) {
+            return FastIterStep::Fallback;
+        }
+        let template_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
+        let (global, unicode, rx_global, sticky, start, found, slots) = {
+            let Some(iter_ref) = cell_try_downcast_ref::<RegExpStringIterator>(iter_cell) else {
+                return FastIterStep::Fallback;
+            };
+            if iter_ref.is_completed() {
+                return FastIterStep::Done;
+            }
+            let Some((rx_cell, input_ref, global, unicode)) = iter_ref.fast_step_fields() else {
+                return FastIterStep::Fallback;
+            };
+            if cell_shape_ptr(rx_cell) != template_shape {
+                return FastIterStep::Fallback;
+            }
+            let Some(slots) = SlotArray::from_raw_value(cell_header(rx_cell).slots.get()) else {
+                return FastIterStep::Fallback;
+            };
+            let Some(last_index) = slots.get_raw(0).as_i32().map(|v| v.max(0) as usize) else {
+                return FastIterStep::Fallback;
+            };
+            let Some(rx_ref) = cell_try_downcast_ref::<Self>(rx_cell) else {
+                return FastIterStep::Fallback;
+            };
+            let flags = rx_ref.flags;
+            let rx_global = flags.contains(RegExpFlags::GLOBAL);
+            let sticky = flags.contains(RegExpFlags::STICKY);
+            let start = if rx_global || sticky { last_index } else { 0 };
+            let found = match rx_ref.matcher.find_range_fast(
+                input_ref,
+                start,
+                &mut context.vm.regex_bt_stack,
+            ) {
+                matcher::FastMatchRange::Matched(s, e) => Some((s, e)),
+                matcher::FastMatchRange::NoMatch => None,
+                matcher::FastMatchRange::Fallback => return FastIterStep::Fallback,
+            };
+            (global, unicode, rx_global, sticky, start, found, slots)
+        };
+
+        let Some((m_start, m_end)) = found else {
+            if rx_global || sticky {
+                slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(0));
+            }
+            if let Some(mut iter_mut) = cell_try_downcast_mut::<RegExpStringIterator>(iter_cell) {
+                iter_mut.mark_completed();
+            }
+            return FastIterStep::Done;
+        };
+
+        let next_li = if !global {
+            if let Some(mut iter_mut) = cell_try_downcast_mut::<RegExpStringIterator>(iter_cell) {
+                iter_mut.mark_completed();
+            }
+            (rx_global || sticky).then_some(m_end)
+        } else if m_start == m_end {
+            let this_index = if rx_global || sticky { m_end } else { start };
+            let next_index = {
+                let Some(iter_ref) = cell_try_downcast_ref::<RegExpStringIterator>(iter_cell)
+                else {
+                    return FastIterStep::Fallback;
+                };
+                let Some((_, input_ref, _, _)) = iter_ref.fast_step_fields() else {
+                    return FastIterStep::Fallback;
+                };
+                advance_string_index(input_ref, this_index as u64, unicode) as usize
+            };
+            Some(next_index)
+        } else if rx_global || sticky {
+            Some(m_end)
+        } else {
+            None
+        };
+        if let Some(li) = next_li {
+            if let Ok(li_i32) = i32::try_from(li) {
+                slots.set_raw_primitive_in_place(0, boa_heap::RawValue::from_i32(li_i32));
+            } else {
+                slots.set(0, TracedValue::from_js_value(JsValue::new(li)));
+            }
+        }
+        // Return `iter_cell` as a non-null sentinel (caller discards the value when `mode == 1`).
+        FastIterStep::Next(iter_cell)
     }
 
     /// Zero-`RawGlobalSlot`, stack-capture-buffer fast path for `RegExpStringIterator` stepping.
@@ -1310,7 +1408,7 @@ impl RegExp {
             let Some(slots) = SlotArray::from_raw_value(cell_header(rx_cell).slots.get()) else {
                 return FastIterStep::Fallback;
             };
-            let Some(last_index) = slots.get(0).raw().as_i32().map(|v| v.max(0) as usize) else {
+            let Some(last_index) = slots.get_raw(0).as_i32().map(|v| v.max(0) as usize) else {
                 return FastIterStep::Fallback;
             };
             let Some(rx_ref) = cell_try_downcast_ref::<Self>(rx_cell) else {
@@ -1986,8 +2084,15 @@ impl RegExp {
             if let CallableOrString::ReplaceValue(ref repl_str) = replace_value
                 && !repl_str.contains(b'$')
             {
-                let (result, next_last_index) =
-                    matcher.replace_literal(&s, repl_str, global, sticky, full_unicode, start);
+                let (result, next_last_index) = matcher.replace_literal(
+                    &s,
+                    repl_str,
+                    global,
+                    sticky,
+                    full_unicode,
+                    start,
+                    &mut context.vm.regex_bt_stack,
+                );
                 if global || sticky {
                     write_fast_last_index(&rx, next_last_index);
                 }

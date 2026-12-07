@@ -122,6 +122,7 @@ pub(super) fn try_lower_and_compile(
             dependencies: meta.dependencies,
         },
         deopt_layouts: meta.deopt_layouts,
+        fast_reg_offset: None,
     }))
 }
 
@@ -1193,6 +1194,7 @@ fn build_wrapper_clif(
             jcx,
             args_ptr,
             out_ret,
+            mode: super::EntryMode::Standard,
             blocks: vec![None; func.blocks.len()],
             values: vec![None; func.values.len()],
             const_map: HashMap::new(),

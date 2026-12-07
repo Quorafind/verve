@@ -19,7 +19,7 @@ use thin_vec::ThinVec;
 
 use crate::{
     JsNativeError, JsResult, JsString, JsValue,
-    string::{CodePoint, CommonJsStringBuilder, JsStrVariant},
+    string::{CodePoint, CommonJsStringBuilder, JsStrVariant, Latin1JsStringBuilder},
 };
 
 use super::advance_string_index;
@@ -338,6 +338,7 @@ impl CompiledMatcher {
 
     /// Scans `input` and builds the literal replacement (containing no `$` substitutions) in a
     /// single pass, returning `(result, next_last_index)`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn replace_literal(
         &self,
         input: &JsString,
@@ -346,9 +347,18 @@ impl CompiledMatcher {
         sticky: bool,
         full_unicode: bool,
         start: usize,
+        bt_buf: &mut Vec<u64>,
     ) -> (JsString, usize) {
         match self {
             Self::Fast(fast) => {
+                if let (JsStrVariant::Latin1(hay), JsStrVariant::Latin1(repl)) =
+                    (input.as_str().variant(), replacement.as_str().variant())
+                    && let Some(jit) = get_or_compile_jit(fast)
+                    && let Some(done) =
+                        replace_literal_latin1_jit(input, hay, repl, global, start, jit, bt_buf)
+                {
+                    return done;
+                }
                 replace_literal_loop(input, replacement, global, full_unicode, start, |pos| {
                     find_fast(fast, input, pos, sticky)
                 })
@@ -628,6 +638,62 @@ fn find_regress_units(
         return None;
     }
     Some(m)
+}
+
+/// Allocation-free R2 JIT scan + single-buffer `Latin1JsStringBuilder` replacement for Latin-1
+/// subject and literal Latin-1 replacement without `$` substitutions.
+fn replace_literal_latin1_jit(
+    input: &JsString,
+    hay: &[u8],
+    repl: &[u8],
+    global: bool,
+    start: usize,
+    jit: &JitRegex,
+    bt_buf: &mut Vec<u64>,
+) -> Option<(JsString, usize)> {
+    let first = jit
+        .find_range_latin1_with_bt(hay, start, DEFAULT_MAX_STEPS, bt_buf)
+        .ok()?;
+    let Some((f_start, f_end)) = first else {
+        return Some((input.clone(), 0));
+    };
+    let mut out = Latin1JsStringBuilder::with_capacity(hay.len());
+    out.extend_from_slice(&hay[..f_start]);
+    out.extend_from_slice(repl);
+    let mut next_source = f_end;
+    if !global {
+        if next_source < hay.len() {
+            out.extend_from_slice(&hay[next_source..]);
+        }
+        // SAFETY: Both `hay` and `repl` are validated Latin-1 slices.
+        return Some((unsafe { out.build_as_latin1() }, next_source));
+    }
+    let mut pos = if f_start == next_source {
+        next_source + 1
+    } else {
+        next_source
+    };
+    while pos <= hay.len() {
+        let found = jit
+            .find_range_latin1_with_bt(hay, pos, DEFAULT_MAX_STEPS, bt_buf)
+            .ok()?;
+        let Some((m_start, m_end)) = found else {
+            break;
+        };
+        out.extend_from_slice(&hay[next_source..m_start]);
+        out.extend_from_slice(repl);
+        next_source = m_end;
+        pos = if m_start == next_source {
+            next_source + 1
+        } else {
+            next_source
+        };
+    }
+    if next_source < hay.len() {
+        out.extend_from_slice(&hay[next_source..]);
+    }
+    // SAFETY: Both `hay` and `repl` are validated Latin-1 slices.
+    Some((unsafe { out.build_as_latin1() }, 0))
 }
 
 fn replace_literal_loop(
