@@ -57,21 +57,24 @@ pub(in crate::parser) use {
 /// Matches the ECMAScript operator precedence table from `ShortCircuitExpression` through
 /// `MultiplicativeExpression`, preserving Boa's right-associative `||` AST shape and early errors
 /// for unparenthesized `??` mixed with `||` or `&&`.
-const BP_COALESCE: u8 = 1;
+pub(in crate::parser) const BP_COALESCE: u8 = 1;
 const BP_BOOL_OR: u8 = 3;
 const BP_BOOL_AND: u8 = 5;
 const BP_BIT_OR: u8 = 7;
 const BP_BIT_XOR: u8 = 9;
 const BP_BIT_AND: u8 = 11;
 const BP_EQUALITY: u8 = 13;
-const BP_RELATIONAL: u8 = 15;
+pub(in crate::parser) const BP_RELATIONAL: u8 = 15;
 const BP_SHIFT: u8 = 17;
 const BP_ADDITIVE: u8 = 19;
 const BP_MULTIPLICATIVE: u8 = 21;
 
 /// Maps an infix operator token to `(lbp, rbp, BinaryOp)`.
 #[inline]
-const fn infix_binding_power(kind: &TokenKind, allow_in: bool) -> Option<(u8, u8, BinaryOp)> {
+pub(in crate::parser) const fn infix_binding_power(
+    kind: &TokenKind,
+    allow_in: bool,
+) -> Option<(u8, u8, BinaryOp)> {
     match kind {
         TokenKind::Punctuator(p) => match *p {
             Punctuator::Coalesce => Some((

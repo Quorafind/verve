@@ -95,6 +95,26 @@ where
     impl<'ast> Visitor<'ast> for ContainsVisitor {
         type BreakTy = ();
 
+        fn visit_function_body(&mut self, node: &'ast FunctionBody) -> ControlFlow<Self::BreakTy> {
+            if let Some(lazy) = node.lazy() {
+                let matched = match self.0 {
+                    ContainsSymbol::DirectEval => lazy.contains_direct_eval,
+                    ContainsSymbol::This => lazy.contains_this,
+                    ContainsSymbol::Super
+                    | ContainsSymbol::SuperProperty
+                    | ContainsSymbol::SuperCall => lazy.contains_super,
+                    ContainsSymbol::NewTarget => lazy.contains_new_target,
+                    _ => false,
+                };
+                return if matched {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                };
+            }
+            node.visit_with(self)
+        }
+
         fn visit_with(&mut self, node: &'ast With) -> ControlFlow<Self::BreakTy> {
             self.visit_expression(node.expression())?;
             node.statement().visit_with(self)
@@ -722,6 +742,12 @@ impl<'ast, T: IdentList> Visitor<'ast> for LexicallyDeclaredNamesVisitor<'_, T> 
     }
 
     fn visit_function_body(&mut self, node: &'ast FunctionBody) -> ControlFlow<Self::BreakTy> {
+        if let Some(lazy) = node.lazy() {
+            for &sym in &lazy.top_level_lex_names {
+                self.0.add(sym, false);
+            }
+            return ControlFlow::Continue(());
+        }
         top_level_lexicals(node.statement_list(), self.0);
         ControlFlow::Continue(())
     }

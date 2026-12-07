@@ -345,6 +345,7 @@ impl Module {
 
         let mut parser = Parser::new(src);
         parser.set_identifier(context.next_parser_identifier());
+        parser.set_lazy_preparse(true);
         let (module, source) =
             parser.parse_module_with_lazy_source(realm.scope(), context.interner_mut())?;
 

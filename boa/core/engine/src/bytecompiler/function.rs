@@ -285,7 +285,7 @@ impl FunctionCompiler {
     }
 
     fn ctor_expected_properties(&self, body: &FunctionBody) -> u16 {
-        if self.arrow || self.method || self.r#async || self.generator {
+        if self.arrow || self.method || self.r#async || self.generator || body.is_lazy() {
             return 0;
         }
         let mut seen = FxHashSet::default();
@@ -355,6 +355,56 @@ impl FunctionCompiler {
         interner: &mut Interner,
         heap: &mut boa_heap::Heap,
     ) -> HeapBox<CodeBlock> {
+        let materialized;
+        let (parameters, body, scopes) = if let Some(lazy) = body.lazy() {
+            let body_span =
+                boa_ast::LinearSpan::new(lazy.start_linear_pos, lazy.body_linear_pos_end);
+            let source_js =
+                SpannedSourceText::new(self.spanned_source_text.source_text(), Some(body_span))
+                    .to_js_string()
+                    .expect("lazy function body source text must be available");
+            let owned_utf8;
+            let body_str = match source_js.as_str().variant() {
+                crate::string::JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
+                    std::str::from_utf8(bytes).expect("ASCII is valid UTF-8")
+                }
+                _ => {
+                    owned_utf8 = source_js.to_std_string_lossy();
+                    owned_utf8.as_str()
+                }
+            };
+            let mut parsed_body = boa_parser::Parser::parse_lazy_function_body(
+                body_str,
+                lazy.start_pos,
+                lazy.start_linear_pos,
+                self.strict,
+                self.generator,
+                self.r#async,
+                0,
+                interner,
+            )
+            .expect("pre-parsed function body must re-parse cleanly");
+            let mut cloned_params = parameters.clone();
+            let parent_scope = self.name_scope.as_ref().unwrap_or(&lexical_environment);
+            let body_strict = self.strict || parsed_body.strict();
+            let analyzed_scopes = boa_ast::scope_analyzer::analyze_lazy_function_scope(
+                &mut parsed_body,
+                &mut cloned_params,
+                parent_scope,
+                body_strict,
+                self.arrow,
+                contains_direct_eval,
+                self.in_with,
+                self.force_function_scope,
+                interner,
+            )
+            .expect("pre-parsed function body must pass scope analysis");
+            materialized = (cloned_params, parsed_body, analyzed_scopes);
+            (&materialized.0, &materialized.1, &materialized.2)
+        } else {
+            (parameters, body, scopes)
+        };
+
         self.strict = self.strict || body.strict();
 
         let length = parameters.length();

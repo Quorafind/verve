@@ -82,8 +82,14 @@ where
 
         cursor.expect(Punctuator::CloseParen, "function expression", interner)?;
 
-        let body =
-            FunctionBody::new(false, false, "function expression").parse(cursor, interner)?;
+        let param_bound_names = bound_names(&params);
+        let preparse_params = (!params.has_expressions()).then_some(param_bound_names.as_slice());
+
+        let body = FunctionBody::new(false, false, "function expression").parse_maybe_lazy(
+            cursor,
+            interner,
+            preparse_params,
+        )?;
 
         // Early Error: If the source code matching FormalParameters is strict mode code,
         // the Early Error rules for UniqueFormalParameters : FormalParameters are applied.
@@ -128,7 +134,7 @@ where
         // also occurs in the LexicallyDeclaredNames of FunctionBody.
         // https://tc39.es/ecma262/#sec-function-definitions-static-semantics-early-errors
         name_in_lexically_declared_names(
-            &bound_names(&params),
+            &param_bound_names,
             &lexically_declared_names(&body),
             params_start_position,
             interner,

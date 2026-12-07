@@ -269,6 +269,70 @@ where
         self.lexer.utf8_source()
     }
 
+    /// Returns `(full_utf8, byte_offset, pos, linear_pos)` only when no lookahead tokens are
+    /// buffered ahead of the underlying UTF-8 lexer cursor.
+    #[inline]
+    pub(super) fn utf8_preparse_state(
+        &self,
+    ) -> Option<(&str, usize, boa_ast::Position, LinearPosition)> {
+        if self.read_index != self.write_index {
+            return None;
+        }
+        self.lexer.utf8_state()
+    }
+
+    /// Returns `(full_utf8, byte_offset, pos, linear_pos)` when at most one non-line-terminator
+    /// token (currently at `peek(0)`) has been lexed into the lookahead ring.
+    #[inline]
+    pub(super) fn utf8_state_after_peek0(
+        &self,
+    ) -> Option<(&str, usize, boa_ast::Position, LinearPosition)> {
+        let len = self.write_index.wrapping_sub(self.read_index) & PEEK_BUF_MASK;
+        if len == 1
+            || (len == 2
+                && matches!(
+                    self.peeked[self.read_index].as_ref().map(Token::kind),
+                    Some(TokenKind::LineTerminator)
+                ))
+        {
+            self.lexer.utf8_state()
+        } else {
+            None
+        }
+    }
+
+    /// Fast-forwards the underlying UTF-8 lexer cursor past a pre-parsed function body.
+    #[inline]
+    pub(super) fn fast_forward_utf8(
+        &mut self,
+        byte_offset: usize,
+        pos: boa_ast::Position,
+        linear_pos: LinearPosition,
+    ) {
+        debug_assert_eq!(self.read_index, self.write_index);
+        self.lexer.fast_forward_utf8(byte_offset, pos, linear_pos);
+        self.last_linear_pos = linear_pos;
+    }
+
+    /// Clears any buffered lookahead tokens and rewinds/seeks the underlying UTF-8 lexer to an
+    /// exact saved `(byte_offset, pos, linear_pos)`.
+    #[inline]
+    pub(super) fn reset_to_utf8(
+        &mut self,
+        byte_offset: usize,
+        pos: boa_ast::Position,
+        linear_pos: LinearPosition,
+    ) {
+        while self.read_index != self.write_index {
+            self.peeked[self.read_index] = None;
+            self.read_index = (self.read_index + 1) & PEEK_BUF_MASK;
+        }
+        self.read_index = 0;
+        self.write_index = 0;
+        self.lexer.fast_forward_utf8(byte_offset, pos, linear_pos);
+        self.last_linear_pos = linear_pos;
+    }
+
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.lexer.take_source()
     }

@@ -376,8 +376,22 @@ where
                     .span()
             }
             _ => {
-                let expression = Expression::new(true, self.allow_yield, self.allow_await)
-                    .parse(cursor, interner)?;
+                // IIFE heuristic: parenthesized functions such as `(function() { ... })()` or
+                // `((module) => { ... })(...)` are typically invoked immediately; parse the
+                // immediate wrapped function eagerly while still lazily pre-parsing inner functions.
+                let set_eager = matches!(
+                    next.kind(),
+                    TokenKind::Keyword((Keyword::Function | Keyword::Async, false))
+                        | TokenKind::Punctuator(Punctuator::OpenParen)
+                );
+                let prev_eager = cursor.eager_next_function();
+                if set_eager {
+                    cursor.set_eager_next_function(true);
+                }
+                let expression_res = Expression::new(true, self.allow_yield, self.allow_await)
+                    .parse(cursor, interner);
+                cursor.set_eager_next_function(prev_eager);
+                let expression = expression_res?;
                 expressions.push(InnerExpression::Expression(expression));
 
                 let next = cursor.peek(0, interner).or_abrupt()?;
