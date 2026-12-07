@@ -246,7 +246,7 @@ fn last_of(object: &JsObject) -> Option<Last> {
 
 /// The document of the window `object` (a `WindowProxy`) stands for: the one its frame shows, or
 /// the last one it showed.
-fn document_of(context: &Context, object: &JsObject) -> Option<NodeId> {
+pub(crate) fn document_of(context: &Context, object: &JsObject) -> Option<NodeId> {
     showing(context, object).or_else(|| last_of(object).map(|last| last.doc))
 }
 

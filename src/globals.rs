@@ -5,8 +5,8 @@
 use crate::wasm;
 use crate::{
     Level, clear_timer_native, console_group, console_label, console_line, console_time, crypto,
-    dom_events, encoding, fetch, indexeddb, intl, log, messaging, microtask, navigator, process,
-    set_timer, shared, streams, url, url_pattern, web, worker, zlib,
+    dom_events, encoding, fetch, indexeddb, intl, log, messaging, microtask, navigator, origin,
+    process, set_timer, shared, streams, url, url_pattern, web, worker, zlib,
 };
 use boa_engine::{
     Context, JsNativeError, JsResult, JsString, JsValue, NativeFunction, js_string,
@@ -150,6 +150,7 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
     intl::install(context)?;
     encoding::install(context)?;
     url::install(context)?;
+    origin::install(context)?;
     url_pattern::install(context)?;
     web::install(context)?;
     crypto::install(context)?;

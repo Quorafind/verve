@@ -6,23 +6,56 @@
 use std::rc::Rc;
 
 use boa_engine::{
-    Context, JsResult, JsString, JsValue, js_string, native_function::NativeFunctionPointer,
-    property::Attribute,
+    Context, JsObject, JsResult, JsString, JsValue, js_string,
+    native_function::NativeFunctionPointer, property::Attribute,
 };
 
 use super::Fetcher;
 use crate::dom_events::{dom_exception_error, illegal, web_class};
+use crate::origin::{OriginValue, fresh_opaque_id};
 use crate::shared;
 
 /// What the worker's global scope keeps: its address, whether it is a module worker, and how it
 /// fetches what it imports.
-#[derive(Default)]
 pub(crate) struct Scope {
     /// The worker's own address, which `location` reads and what it imports resolves against:
     /// `None` for one made from a path (a `file:` module worker).
     pub base: Option<url::Url>,
     pub module: bool,
     pub fetcher: Option<Rc<Fetcher>>,
+    /// Stable opaque origin identity used when the worker has an opaque origin (e.g. `data:`).
+    pub opaque_id: u64,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self {
+            base: None,
+            module: false,
+            fetcher: None,
+            opaque_id: fresh_opaque_id(),
+        }
+    }
+}
+
+/// Returns the worker global scope's origin if `object` is the running worker's global object.
+pub(crate) fn origin_value_of(object: &JsObject, context: &Context) -> Option<OriginValue> {
+    if !JsObject::equals(object, &context.global_object()) {
+        return None;
+    }
+    let state = shared(context);
+    let port = state.port.borrow();
+    let port = port.as_ref()?;
+    if let Some(base) = &port.scope.base
+        && let url::Origin::Tuple(scheme, host, port_num) = base.origin()
+    {
+        return Some(OriginValue::Tuple {
+            scheme,
+            host: host.to_string(),
+            port: port_num,
+        });
+    }
+    Some(OriginValue::Opaque(port.scope.opaque_id))
 }
 
 /// Gives the worker's global object its classes and `location`.

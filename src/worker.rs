@@ -14,7 +14,7 @@
 //! host set [`crate::Runtime::set_worker_host`], an address of the page's own origin that the
 //! host fetches (`app://`, `https://`).
 
-mod scope;
+pub(crate) mod scope;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ use crate::{Level, Runtime, shared};
 pub(crate) struct WorkerSlot {
     pub id: u32,
     pub object: JsObject,
-    to: Sender<ToWorker>,
+    to: Arc<std::sync::Mutex<Sender<ToWorker>>>,
     from: Receiver<FromWorker>,
     /// What came back and the page has not heard yet.
     heard: VecDeque<FromWorker>,
@@ -75,6 +75,7 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
     runtime.set_proxy_env(grant.proxy);
     let context = runtime.context();
     *shared(context).blobs.borrow_mut() = grant.blobs;
+    *shared(context).broadcast.borrow_mut() = grant.broadcast;
     shared(context)
         .code_cache_protection
         .borrow_mut()
@@ -197,11 +198,15 @@ fn remove_listener(
 
 /// A `message` event carrying `data`, heard by `target`'s `onmessage` and its listeners.
 fn dispatch_message(target: &JsObject, data: JsValue, context: &mut Context) {
-    let proto = context.intrinsics().constructors().object().prototype();
-    let event = JsObject::with_object_proto_in(proto, context.heap_mut());
-    let _ = event.set(js_string!("type"), js_string!("message"), false, context);
-    let _ = event.set(js_string!("data"), data, false, context);
-    let _ = event.set(js_string!("target"), target.clone(), false, context);
+    let Ok(dom) = crate::dom_events::dom(context) else {
+        return;
+    };
+    let class = dom.message_event.to_js_object();
+    let Ok(event) = crate::dom_events::new_event_of(context, &class, "message", &[]) else {
+        return;
+    };
+    crate::dom_events::set_event_field(&event, "data", data);
+    crate::dom_events::address_event(&event, &target.clone().into());
     let mut handlers = Vec::new();
     if let Ok(handler) = target.get(js_string!("onmessage"), context)
         && handler.is_callable()
@@ -223,6 +228,7 @@ fn dispatch_message(target: &JsObject, data: JsValue, context: &mut Context) {
             crate::report(context, &error);
         }
     }
+    crate::dom_events::finish_event(&event);
 }
 
 /// A plain `Event` of type `error` on the `Worker` `target`, heard by its `onerror` and its
@@ -262,6 +268,7 @@ fn dispatch_error(target: &JsObject, context: &mut Context) {
 /// What a page says to its worker.
 enum ToWorker {
     Message(Cloned),
+    Wake,
     Terminate,
 }
 
@@ -341,6 +348,8 @@ struct Grant {
     cookie_jar: Option<Arc<dyn crate::browser_net::CookieJar>>,
     /// The `blob:` URL store shared with the page that started the worker.
     blobs: crate::blob::BlobStore,
+    /// The `BroadcastChannel` hub shared with the page that started the worker.
+    broadcast: crate::messaging::BroadcastHub,
 }
 
 /// How a worker fetches the scripts it imports beyond its own (`app://`, `http://`,
@@ -449,6 +458,10 @@ struct Launch {
     grant: Grant,
     /// The page's waker, told whenever the worker sends it something.
     wake: Arc<crate::WakeSlot>,
+    /// Weak reference back to the worker's own `ToWorker` sender so cross-isolate events
+    /// (`BroadcastChannel`, remote `MessagePort`) can wake a sleeping worker without preventing
+    /// clean disconnect when the page drops the worker.
+    self_wake: std::sync::Weak<std::sync::Mutex<Sender<ToWorker>>>,
 }
 
 /// Fetches an `http:`/`https:` script or ES module on a worker thread, honoring the worker's
@@ -584,6 +597,7 @@ fn worker_thread(
         page_origin,
         grant,
         wake,
+        self_wake,
     } = launch;
     let out = Outbox { out, wake };
     let startup = Startup(&progress);
@@ -618,6 +632,23 @@ fn worker_thread(
             return;
         }
     };
+    struct UnregisterBroadcast(crate::messaging::BroadcastHub, u64);
+    impl Drop for UnregisterBroadcast {
+        fn drop(&mut self) {
+            self.0.unregister_isolate(self.1);
+        }
+    }
+    let _unregister_broadcast = {
+        let state = shared(runtime.context());
+        UnregisterBroadcast(state.broadcast.borrow().clone(), state.isolate_id)
+    };
+    runtime.set_waker(Some(Arc::new(move || {
+        if let Some(tx) = self_wake.upgrade()
+            && let Ok(tx) = tx.lock()
+        {
+            let _ = tx.send(ToWorker::Wake);
+        }
+    })));
     let fetcher = std::rc::Rc::new(Fetcher {
         mode: module_fetch,
         hosted,
@@ -630,11 +661,23 @@ fn worker_thread(
         progress: Arc::clone(&progress),
     });
     let base = url::Url::parse(&url).ok();
+    let opaque_id = match base.as_ref() {
+        Some(parsed) if parsed.scheme() == "blob" => match shared(runtime.context())
+            .blobs
+            .borrow()
+            .origin(parsed.as_str())
+        {
+            Some(crate::origin::OriginValue::Opaque(id)) => id,
+            _ => crate::origin::fresh_opaque_id(),
+        },
+        _ => crate::origin::fresh_opaque_id(),
+    };
     if let Some(port) = shared(runtime.context()).port.borrow_mut().as_mut() {
         port.scope = scope::Scope {
             base: base.clone(),
             module,
             fetcher: Some(std::rc::Rc::clone(&fetcher)),
+            opaque_id,
         };
     }
     if let Some(setup) = setup
@@ -716,6 +759,7 @@ fn worker_thread(
         for message in messages {
             match message {
                 ToWorker::Terminate => return,
+                ToWorker::Wake => {}
                 ToWorker::Message(cloned) => {
                     match cloned.to_value(runtime.context()) {
                         Ok(data) => {
@@ -776,9 +820,16 @@ fn flush(runtime: &mut Runtime, out: &Outbox, progress: &Progress) -> bool {
     for cloned in outbox {
         let _ = out.send(FromWorker::Message(cloned));
     }
-    let next = runtime
-        .next_due()
-        .map_or(0, |due| (epoch_ms() + (due - runtime.now()).max(0.)) as u64);
+    let busy = is_working(runtime.context(), Duration::from_secs(3600))
+        || crate::network::active(runtime.context())
+        || crate::messaging::active(runtime.context());
+    let next = if busy {
+        epoch_ms() as u64
+    } else {
+        runtime
+            .next_due()
+            .map_or(0, |due| (epoch_ms() + (due - runtime.now()).max(0.)) as u64)
+    };
     progress.next_timer.store(next, Ordering::SeqCst);
     if closed {
         let _ = out.send(FromWorker::Closed);
@@ -1036,6 +1087,7 @@ fn grant_of(context: &Context) -> Grant {
         setup: state.worker_setup.get(),
         cookie_jar: state.browser.borrow().jar.clone(),
         blobs: state.blobs.borrow().clone(),
+        broadcast: state.broadcast.borrow().clone(),
         trusted: network.trusted.clone(),
         proxy: network.proxy.as_ref().map(|(env, _)| env.clone()),
     }
@@ -1087,6 +1139,8 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         name.to_string(context)?.to_std_string_escaped()
     };
     let (to, inbox) = mpsc::channel();
+    let to = Arc::new(std::sync::Mutex::new(to));
+    let self_wake = Arc::downgrade(&to);
     let (out, from) = mpsc::channel();
     let progress = Arc::new(Progress::starting());
     // What names the script in a stack trace, and what a module worker's imports start from: the
@@ -1123,6 +1177,7 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         page_origin,
         grant: grant_of(context),
         wake: shared(context).wake.clone(),
+        self_wake,
     };
     let start = Start {
         launch,
@@ -1178,7 +1233,11 @@ const WORKER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         let workers = state.workers.borrow();
         if let Some(slot) = workers.iter().find(|w| w.id == id && !w.closed) {
             slot.progress.pending.fetch_add(1, Ordering::SeqCst);
-            if slot.to.send(ToWorker::Message(cloned)).is_err() {
+            let sent = slot
+                .to
+                .lock()
+                .is_ok_and(|tx| tx.send(ToWorker::Message(cloned)).is_ok());
+            if !sent {
                 slot.progress.pending.fetch_sub(1, Ordering::SeqCst);
             }
         }
@@ -1190,7 +1249,9 @@ const WORKER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
             let mut workers = state.workers.borrow_mut();
             if let Some(slot) = workers.iter().find(|w| w.id == id) {
                 slot.progress.cancelled.store(true, Ordering::SeqCst);
-                let _ = slot.to.send(ToWorker::Terminate);
+                if let Ok(tx) = slot.to.lock() {
+                    let _ = tx.send(ToWorker::Terminate);
+                }
             }
             workers.retain(|w| w.id != id);
         }
@@ -1360,11 +1421,12 @@ pub(crate) fn wait(page: &Context, timeout: Duration) -> bool {
         // before it stops counting as at work, so one seen idle has already sent all it will.
         let working = is_working(page, timeout.saturating_sub(started.elapsed()));
         gather(page);
-        if shared(page)
-            .workers
-            .borrow()
-            .iter()
-            .any(|w| !w.heard.is_empty())
+        if crate::messaging::has_pending(page)
+            || shared(page)
+                .workers
+                .borrow()
+                .iter()
+                .any(|w| !w.heard.is_empty())
         {
             return true;
         }

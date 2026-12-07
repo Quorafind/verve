@@ -97,6 +97,13 @@ fn with_url<R>(this: &JsValue, f: impl FnOnce(&url::Url) -> R) -> JsResult<R> {
     Ok(f(&data.url.borrow()))
 }
 
+/// The underlying parsed URL of a `URL` instance, or `None` for any other value.
+pub(crate) fn url_of(value: &JsValue) -> Option<url::Url> {
+    let object = value.as_object()?;
+    let data = object.downcast_ref::<UrlData>()?;
+    Some(data.url.borrow().clone())
+}
+
 /// Changes the URL, and — when its query may have changed — the pairs of its `searchParams`.
 fn change_url(this: &JsValue, f: impl FnOnce(&mut url::Url)) -> JsResult<()> {
     let object = this.as_object().ok_or_else(|| type_error("not a URL"))?;
@@ -308,7 +315,12 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
     // A Blob's URL: `blob:<origin>/<uuid>` per WHATWG File API, falling back to `null` when
     // there is no document origin (Node/Worker without a tuple origin).
     ("createObjectURL", 1, |_, args, cx| {
-        let origin = blob_origin(cx);
+        let creator_origin = crate::origin::current_origin(cx);
+        let origin = creator_origin
+            .as_ref()
+            .map(crate::origin::OriginValue::serialize)
+            .unwrap_or_else(|| blob_origin(cx));
+        let stored_origin = creator_origin.or(Some(crate::origin::OriginValue::Opaque(0)));
         let id = blob_uuid();
         let url = format!("blob:{origin}/{id}");
         let blob = arg(args, 0);
@@ -322,7 +334,10 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
                 None => String::new(),
             };
             let shared = crate::shared(cx);
-            shared.blobs.borrow().insert(url.clone(), bytes, kind);
+            shared
+                .blobs
+                .borrow()
+                .insert(url.clone(), bytes, kind, stored_origin);
         }
         Ok(js_text(&url))
     }),

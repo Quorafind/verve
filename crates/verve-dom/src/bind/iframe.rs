@@ -202,8 +202,9 @@ pub(crate) fn content_window(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let id = node_of(this)?;
-    if with_dom(context, |dom| dom.ensure_iframe_document(id)).is_none() {
+    if !read_dom(context, |dom| dom.is_connected_iframe(id)) {
         return Ok(JsValue::null());
     }
+    let _ = with_dom(context, |dom| dom.ensure_iframe_document(id));
     Ok(super::window_proxy::proxy(context, super::window_proxy::Browsing::Frame(id)).into())
 }

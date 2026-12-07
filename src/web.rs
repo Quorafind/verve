@@ -45,43 +45,85 @@ fn made_by(this: &JsValue, context: &mut Context) -> JsResult<JsObject> {
 // ─── structuredClone ────────────────────────────────────────────────────────────────────────
 
 /// `structuredClone(value, { transfer })`, and what `postMessage` copies a message with.
-/// `transfer` is the transfer list, or `undefined`: its `ArrayBuffer`s are copied and then
-/// detached, as moved; a `MessagePort` in it crosses as itself.
+/// `transfer` is the transfer list, or `undefined`.
 pub(crate) fn structured_clone(
     value: &JsValue,
     transfer: &JsValue,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let list = if transfer.is_null_or_undefined() {
+    let list = if transfer.is_undefined() {
         Vec::new()
     } else {
-        crate::dom_events::iterate(transfer, context)?
+        crate::dom_events::iterate_sequence(transfer, context)?
     };
-    let mut seen: Vec<(JsObject, JsObject)> = Vec::new();
-    let mut moved: Vec<JsObject> = Vec::new();
-    for (at, item) in list.iter().enumerate() {
-        let object = item.as_object();
-        if let Some(buffer) = object
-            .as_ref()
-            .filter(|o| JsArrayBuffer::from_object((*o).clone()).is_ok())
-        {
+    let world = crate::world::current_world(context);
+    structured_clone_transfer(value, &list, world, None, context).map(|(copy, _)| copy)
+}
+
+/// WHATWG `StructuredSerializeWithTransfer` + `StructuredDeserializeWithTransfer` within one
+/// isolate (possibly across realms/worlds).
+///
+/// Validates all transferables before mutating anything; on success detaches transferred
+/// `ArrayBuffer`s and transfers each `MessagePort` into `target_world`, returning the cloned
+/// value and the newly created replacement `MessagePort`s in transfer-list order.
+pub(crate) fn structured_clone_transfer(
+    value: &JsValue,
+    transfer: &[JsValue],
+    target_world: crate::WorldId,
+    forbid_port: Option<&JsObject>,
+    context: &mut Context,
+) -> JsResult<(JsValue, Vec<JsObject>)> {
+    let mut moved_buffers: Vec<JsObject> = Vec::new();
+    let mut moved_ports: Vec<JsObject> = Vec::new();
+    for (at, item) in transfer.iter().enumerate() {
+        let Some(object) = item.as_object() else {
+            return Err(clone_error_at(
+                context,
+                &format!("Value at index {at} does not have a transferable type."),
+            ));
+        };
+        if let Ok(buffer) = JsArrayBuffer::from_object(object.clone()) {
             // Memory a native addon lent (Node-API external buffers) stays with it: Node marks
             // such buffers untransferable.
-            if JsArrayBuffer::from_object(buffer.clone()).is_ok_and(|b| b.is_external()) {
+            if buffer.is_external() {
                 return Err(clone_error_at(
                     context,
                     "Cannot transfer object of unsupported type.",
                 ));
             }
-            if moved.iter().any(|b| JsObject::equals(b, buffer)) {
+            if buffer.to_vec().is_none() {
+                return Err(clone_error_at(
+                    context,
+                    &format!("ArrayBuffer at index {at} is already detached."),
+                ));
+            }
+            if moved_buffers.iter().any(|b| JsObject::equals(b, &object)) {
                 return Err(clone_error_at(
                     context,
                     &format!("ArrayBuffer at index {at} is a duplicate of an earlier ArrayBuffer."),
                 ));
             }
-            moved.push(buffer.clone());
-        } else if let Some(port) = object.filter(crate::dom_events::is_port) {
-            seen.push((port.clone(), port));
+            moved_buffers.push(object);
+        } else if crate::dom_events::is_port(&object) {
+            if forbid_port.is_some_and(|p| JsObject::equals(p, &object)) {
+                return Err(clone_error_at(
+                    context,
+                    "Cannot transfer the source MessagePort.",
+                ));
+            }
+            if crate::messaging::is_port_detached(&object) {
+                return Err(clone_error_at(
+                    context,
+                    &format!("MessagePort at index {at} is already detached."),
+                ));
+            }
+            if moved_ports.iter().any(|p| JsObject::equals(p, &object)) {
+                return Err(clone_error_at(
+                    context,
+                    &format!("MessagePort at index {at} is a duplicate of an earlier MessagePort."),
+                ));
+            }
+            moved_ports.push(object);
         } else {
             return Err(clone_error_at(
                 context,
@@ -89,13 +131,53 @@ pub(crate) fn structured_clone(
             ));
         }
     }
-    let copy = clone_value(value, &mut seen, context)?;
-    for buffer in moved {
+
+    let mut new_ports = Vec::with_capacity(moved_ports.len());
+    let mut seen: Vec<(JsObject, JsObject)> = Vec::with_capacity(moved_ports.len());
+    for old_port in &moved_ports {
+        let fresh = crate::messaging::make_port_in_world(target_world, context)?;
+        seen.push((old_port.clone(), fresh.clone()));
+        new_ports.push(fresh);
+    }
+
+    let here = crate::world::current_world(context);
+    let copy = if target_world == here {
+        clone_value(value, &mut seen, context)?
+    } else {
+        match crate::world::in_world(context, target_world, |cx| {
+            clone_value(value, &mut seen, cx)
+        }) {
+            Ok(copy) => copy,
+            Err(err) => {
+                // Re-throw `DataCloneError` in the caller's realm so `instanceof DOMException`
+                // and `.name === "DataCloneError"` match the sender's realm.
+                let is_data_clone = err.as_opaque().and_then(JsValue::as_object).and_then(|o| {
+                    o.downcast_ref::<crate::dom_events::DomExceptionData>()
+                        .map(|d| (d.name.clone(), d.message.clone()))
+                });
+                if let Some((name, message)) = is_data_clone
+                    && name == "DataCloneError"
+                {
+                    return Err(crate::dom_events::dom_exception_error(
+                        context,
+                        &message,
+                        "DataCloneError",
+                    ));
+                }
+                return Err(err);
+            }
+        }
+    };
+
+    for buffer in moved_buffers {
         if let Ok(buffer) = JsArrayBuffer::from_object(buffer) {
             let _ = buffer.detach(&JsValue::undefined());
         }
     }
-    Ok(copy)
+    for (old_port, new_port) in moved_ports.iter().zip(&new_ports) {
+        crate::messaging::complete_port_transfer(old_port, new_port, context)?;
+    }
+    Ok((copy, new_ports))
 }
 
 pub(crate) fn clone_error_at(context: &mut Context, message: &str) -> JsError {
@@ -208,7 +290,9 @@ fn clone_value(
         return Ok(copy.into());
     }
     if let Ok(buffer) = JsArrayBuffer::from_object(source.clone()) {
-        let bytes = buffer.to_vec().unwrap_or_default();
+        let Some(bytes) = buffer.to_vec() else {
+            return Err(clone_error_at(context, "ArrayBuffer is detached."));
+        };
         let copy = JsUint8Array::from_iter(bytes, context)?.buffer(context)?;
         let copy = copy.as_object().ok_or_else(|| type_error("not a buffer"))?;
         seen.push((source.clone(), copy.clone()));
@@ -648,9 +732,15 @@ pub fn install(context: &mut Context) -> JsResult<()> {
                 "Failed to execute 'structuredClone' on 'Window': 1 argument required, but only 0 present.",
             ));
         }
-        let transfer = match arg(args, 1).as_object() {
-            Some(options) => options.get(js_string!("transfer"), cx)?,
-            None => JsValue::undefined(),
+        let options = arg(args, 1);
+        let transfer = if options.is_null_or_undefined() {
+            JsValue::undefined()
+        } else if let Some(options) = options.as_object() {
+            options.get(js_string!("transfer"), cx)?
+        } else {
+            return Err(type_error(
+                "Failed to execute 'structuredClone' on 'Window': The provided value is not of type 'StructuredSerializeOptions'.",
+            ));
         };
         structured_clone(&arg(args, 0), &transfer, cx)
     });

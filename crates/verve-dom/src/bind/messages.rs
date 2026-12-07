@@ -47,8 +47,15 @@ pub(super) fn post_across(
     match target {
         Some(target) => post(context, target, sender, args),
         None => {
-            let (wanted, _) = options(args, context)?;
+            if args.is_empty() {
+                return Err(verve::native::type_error(
+                    "Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.",
+                ));
+            }
+            let (wanted, transfer) = options(args, context)?;
             check_origin(context, &wanted)?;
+            let message = arg(args, 0);
+            let _ = verve::messaging::window_message(&message, &transfer, context)?;
             Ok(())
         }
     }
@@ -60,6 +67,8 @@ pub(super) fn post_across(
 struct Posted {
     data: HeapVal,
     origin: String,
+    #[boa_heap(ignore)]
+    origin_value: verve::origin::OriginValue,
     source: HeapVal,
     ports: Vec<HeapObj>,
     wanted: Option<String>,
@@ -70,21 +79,36 @@ struct Posted {
 /// Posts `args` (the message, then `targetOrigin` and `transfer`, or a dictionary of them) from
 /// the window of the world `sender` to the window of the world `target`.
 fn post(context: &mut Context, target: WorldId, sender: WorldId, args: &[JsValue]) -> JsResult<()> {
+    if args.is_empty() {
+        return Err(verve::native::type_error(
+            "Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.",
+        ));
+    }
     let (wanted, transfer) = options(args, context)?;
+    let checked = check_origin(context, &wanted)?;
+    let message = arg(args, 0);
+    let (data, ports) =
+        verve::messaging::window_message_for_world(&message, &transfer, target, context)?;
     let from = window_document(context, sender);
     let to = window_document(context, target);
-    let origin = shared(context).borrow().document_origin(from);
-    let wanted = match check_origin(context, &wanted)? {
+    let (origin, origin_value) = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        (
+            state.document_origin(from),
+            state.document_origin_value(from),
+        )
+    };
+    let wanted = match checked {
         Some(wanted) if wanted == "/" => Some(origin.clone()),
         wanted => wanted,
     };
     let source = super::window_proxy::seen_by(context, to, from);
-    let message = arg(args, 0);
     verve::in_world(context, target, |context| {
-        let (data, ports) = verve::messaging::window_message(&message, &transfer, context)?;
         let posted = Posted {
             data: HeapVal::from_js_value(data),
             origin,
+            origin_value,
             source: HeapVal::from_js_value(source),
             ports: ports.into_iter().map(HeapObj::from).collect(),
             wanted,
@@ -170,6 +194,7 @@ fn deliver(
         context,
         posted.data.to_js_value(),
         &posted.origin,
+        Some(posted.origin_value.clone()),
         posted.source.to_js_value(),
         posted.ports.iter().map(HeapObj::to_js_object).collect(),
     )?;

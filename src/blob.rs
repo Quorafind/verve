@@ -8,11 +8,13 @@ use std::sync::{Arc, Mutex};
 
 use boa_engine::Context;
 
+use crate::origin::OriginValue;
+
 /// Thread-safe `blob:` URL store shared between a realm and the workers it spawns, so a blob URL
 /// created on the page or in a worker can be read via `importScripts`, `fetch`, or `new Worker`.
 #[derive(Clone, Default)]
 pub(crate) struct BlobStore {
-    inner: Arc<Mutex<HashMap<String, (Vec<u8>, String)>>>,
+    inner: Arc<Mutex<HashMap<String, (Vec<u8>, String, Option<OriginValue>)>>>,
 }
 
 impl BlobStore {
@@ -20,9 +22,15 @@ impl BlobStore {
         url.split('#').next().unwrap_or(url)
     }
 
-    pub(crate) fn insert(&self, url: String, bytes: Vec<u8>, kind: String) {
+    pub(crate) fn insert(
+        &self,
+        url: String,
+        bytes: Vec<u8>,
+        kind: String,
+        origin: Option<OriginValue>,
+    ) {
         if let Ok(mut map) = self.inner.lock() {
-            map.insert(url, (bytes, kind));
+            map.insert(url, (bytes, kind, origin));
         }
     }
 
@@ -33,7 +41,11 @@ impl BlobStore {
     }
 
     pub(crate) fn get(&self, url: &str) -> Option<(Vec<u8>, String)> {
-        self.inner.lock().ok()?.get(Self::key(url)).cloned()
+        self.inner
+            .lock()
+            .ok()?
+            .get(Self::key(url))
+            .map(|(bytes, kind, _)| (bytes.clone(), kind.clone()))
     }
 
     pub(crate) fn bytes(&self, url: &str) -> Option<Vec<u8>> {
@@ -41,7 +53,16 @@ impl BlobStore {
             .lock()
             .ok()?
             .get(Self::key(url))
-            .map(|(bytes, _)| bytes.clone())
+            .map(|(bytes, _, _)| bytes.clone())
+    }
+
+    /// Returns the creator's [`OriginValue`] recorded when this `blob:` URL was minted, if any.
+    pub(crate) fn origin(&self, url: &str) -> Option<OriginValue> {
+        self.inner
+            .lock()
+            .ok()?
+            .get(Self::key(url))
+            .and_then(|(_, _, origin)| origin.clone())
     }
 }
 

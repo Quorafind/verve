@@ -287,6 +287,9 @@ pub struct State {
     pub open_documents: HashMap<NodeId, crate::html::StreamParser>,
     /// Each document's HTTP `Last-Modified` timestamp in milliseconds since the Unix epoch.
     pub last_modified: HashMap<NodeId, f64>,
+    /// Persistent opaque origin identity per document (`data:`, `about:blank`, sandboxed frames),
+    /// kept stable for the lifetime of the document and distinct after navigation/reload.
+    pub opaque_origins: HashMap<NodeId, u64>,
     pub fullscreen: Option<NodeId>,
     pub fonts: Fonts,
     /// Whether the window is out of sight (minimized, hidden): `document.hidden`.
@@ -433,6 +436,7 @@ impl State {
             iframe_load_queued: false,
             open_documents: HashMap::new(),
             last_modified: HashMap::new(),
+            opaque_origins: HashMap::new(),
             fullscreen: None,
             fonts: Default::default(),
             hidden: false,

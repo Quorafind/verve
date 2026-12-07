@@ -14,7 +14,8 @@ use super::{
     HTML_ELEMENT_ACCESSORS, HTML_ELEMENT_METHODS, INPUT_ACCESSORS, LABEL_ACCESSORS,
     OPTION_ACCESSORS, PLAIN_HTML_CLASSES, PROGRESS_ACCESSORS, ROW_ACCESSORS, ROW_METHODS,
     SECTION_ACCESSORS, SECTION_METHODS, SELECT_ACCESSORS, SELECT_METHODS, STYLE_METHODS,
-    STYLED_ACCESSORS, SVG_CLASSES, TABLE_ACCESSORS, TABLE_METHODS, TEXTAREA_ACCESSORS, list_node,
+    STYLED_ACCESSORS, SVG_CLASSES, TABLE_ACCESSORS, TABLE_METHODS, TEXTAREA_ACCESSORS, list_tokens,
+    sandbox_list,
 };
 use crate::bind::node::{
     CHILD_NODE_ACCESSORS, CHILD_NODE_METHODS, PARENT_NODE_ACCESSORS, PARENT_NODE_METHODS, read_dom,
@@ -341,6 +342,23 @@ const EXTRA_ACCESSORS: &[(&str, &[Accessor])] = &[
                 Some(crate::bind::iframe::content_document),
                 None,
             ),
+            (
+                "sandbox",
+                Some(
+                    (|this, _, cx| {
+                        let id = node_of(this)?;
+                        sandbox_list(cx, id)
+                    }) as boa_engine::native_function::NativeFunctionPointer,
+                ),
+                Some(
+                    (|this, args, cx| {
+                        let id = node_of(this)?;
+                        let value = arg_text(args, 0, cx)?;
+                        with_dom(cx, |dom| dom.set_attr(id, "sandbox", &value));
+                        Ok(JsValue::undefined())
+                    }) as boa_engine::native_function::NativeFunctionPointer,
+                ),
+            ),
         ],
     ),
     (
@@ -380,6 +398,8 @@ fn install_svg_classes(context: &mut Context) -> JsResult<()> {
     }
     let svg_svg = crate::state::class_prototype(context, "SVGSVGElement");
     extend_prototype(context, &svg_svg, crate::bind::svg::SVG_SVG_METHODS, &[])?;
+    let svg_a = crate::state::class_prototype(context, "SVGAElement");
+    extend_prototype(context, &svg_a, &[], crate::bind::svg::SVG_A_ACCESSORS)?;
     bare_interface(context, "MathMLElement", "Element")?;
     Ok(())
 }
@@ -407,12 +427,7 @@ fn install_handouts(context: &mut Context) -> JsResult<()> {
             "values",
             0,
             |this, _, _: &(), cx| {
-                let id = list_node(this)?;
-                let classes = read_dom(cx, |dom| {
-                    dom.get(id)
-                        .map(|n| n.classes().to_vec())
-                        .unwrap_or_default()
-                });
+                let classes = list_tokens(cx, this)?;
                 let items: Vec<JsValue> = classes.iter().map(|c| js_text(c)).collect();
                 let list = native::array(cx, items);
                 call_method(&list, "values", &[], cx)
