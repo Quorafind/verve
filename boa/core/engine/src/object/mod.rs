@@ -299,6 +299,7 @@ pub struct FunctionObjectBuilder<'realm> {
     realm: &'realm Realm,
     function: NativeFunction,
     constructor: Option<ConstructorKind>,
+    call_with_this: bool,
     name: JsString,
     length: usize,
 }
@@ -312,6 +313,7 @@ impl<'realm> FunctionObjectBuilder<'realm> {
             realm,
             function,
             constructor: None,
+            call_with_this: false,
             name: js_string!(),
             length: 0,
         }
@@ -350,6 +352,14 @@ impl<'realm> FunctionObjectBuilder<'realm> {
         self
     }
 
+    /// Specify whether ordinary `[[Call]]` forwards the receiver `this` even when `constructor(true)`.
+    #[inline]
+    #[must_use]
+    pub const fn call_with_this(mut self, yes: bool) -> Self {
+        self.call_with_this = yes;
+        self
+    }
+
     /// Build the function object.
     #[must_use]
     pub fn build(self) -> JsFunction {
@@ -365,6 +375,7 @@ impl<'realm> FunctionObjectBuilder<'realm> {
             f: self.function,
             name: self.name.clone(),
             constructor: self.constructor,
+            call_with_this: self.call_with_this,
             realm: Some(self.realm.clone()),
         };
         let object = if heap.is_live(template.shape().cell_ptr()) {
@@ -855,6 +866,7 @@ impl<'ctx> ConstructorBuilder<'ctx> {
                 f: self.function,
                 name: self.name.clone(),
                 constructor: self.kind,
+                call_with_this: false,
                 realm: Some(self.context.realm().clone()),
             };
             let ctor_proto = if let Some(proto) = self.custom_prototype.take() {

@@ -14,7 +14,7 @@
 use boa_engine::{
     Context, JsBigInt, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
     native_function::NativeFunctionPointer,
-    object::builtins::{JsArray, JsArrayBuffer, JsTypedArray, JsUint8Array},
+    object::builtins::{JsArray, JsArrayBuffer, JsTypedArray},
     property::PropertyDescriptor,
 };
 
@@ -92,7 +92,7 @@ fn describe_received(value: &JsValue) -> String {
 // ─── Encodings ───────────────────────────────────────────────────────────────────────────────
 
 /// An encoding's one name: `utf8`, `ucs2`, `latin1`, `ascii`, `hex`, `base64`, `base64url`.
-fn encoding_name(name: &str) -> Option<&'static str> {
+pub(crate) fn encoding_name(name: &str) -> Option<&'static str> {
     Some(match name.to_ascii_lowercase().as_str() {
         "utf8" | "utf-8" => "utf8",
         "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => "ucs2",
@@ -168,6 +168,8 @@ pub(crate) fn string_bytes(text: &JsString, encoding: &str) -> Vec<u8> {
 
 /// The bytes read as text in `encoding`.
 pub(crate) fn bytes_string(data: &[u8], encoding: &str) -> JsString {
+    use boa_engine::string::JsStr;
+
     match encoding {
         "ucs2" => {
             let units: Vec<u16> = data
@@ -176,23 +178,28 @@ pub(crate) fn bytes_string(data: &[u8], encoding: &str) -> JsString {
                 .collect();
             JsString::from(units.as_slice())
         }
-        "latin1" => {
-            let units: Vec<u16> = data.iter().map(|b| u16::from(*b)).collect();
-            JsString::from(units.as_slice())
-        }
+        "latin1" => JsString::from(JsStr::latin1(data)),
         "ascii" => {
-            let units: Vec<u16> = data.iter().map(|b| u16::from(b & 0x7f)).collect();
-            JsString::from(units.as_slice())
+            if data.is_ascii() {
+                JsString::from(JsStr::latin1(data))
+            } else {
+                let masked: Vec<u8> = data.iter().map(|b| b & 0x7f).collect();
+                JsString::from(JsStr::latin1(&masked))
+            }
         }
-        "hex" => JsString::from(
-            data.iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-                .as_str(),
-        ),
+        "hex" => {
+            let hex = crate::encoding::hex_bytes(data);
+            JsString::from(JsStr::latin1(&hex))
+        }
         "base64" => JsString::from(base64(data, false).as_str()),
         "base64url" => JsString::from(base64(data, true).as_str()),
-        _ => JsString::from(String::from_utf8_lossy(data).as_ref()),
+        _ => {
+            if data.is_ascii() {
+                JsString::from(JsStr::latin1(data))
+            } else {
+                JsString::from(String::from_utf8_lossy(data).as_ref())
+            }
+        }
     }
 }
 
@@ -302,7 +309,7 @@ fn buffer_prototype(context: &mut Context) -> JsResult<JsObject> {
 
 /// A `Uint8Array` of `bytes`, made a `Buffer`.
 pub(crate) fn make(context: &mut Context, bytes: Vec<u8>) -> JsResult<JsValue> {
-    let array: JsObject = JsUint8Array::from_iter(bytes, context)?.into();
+    let array: JsObject = crate::encoding::uint8_array_from_slice(context, &bytes)?.into();
     as_buffer(context, &array)?;
     Ok(array.into())
 }
@@ -314,11 +321,13 @@ pub(crate) fn as_buffer(context: &mut Context, array: &JsObject) -> JsResult<()>
 }
 
 fn is_uint8(value: &JsValue) -> bool {
+    use boa_engine::builtins::typed_array::TypedArrayKind;
+
     value
         .as_object()
         .and_then(|o| JsTypedArray::from_object(o).ok())
         .and_then(|t| t.kind())
-        .is_some_and(|k| matches!(format!("{k:?}").as_str(), "Uint8" | "Uint8Clamped"))
+        .is_some_and(|k| matches!(k, TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped))
 }
 
 pub(crate) fn is_buffer(value: &JsValue, context: &mut Context) -> JsResult<bool> {
@@ -1672,7 +1681,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
                 let bytes = crate::shared(cx).blobs.borrow().bytes(&url);
                 match bytes {
                     Some(bytes) => {
-                        let data = JsUint8Array::from_iter(bytes, cx)?;
+                        let data = crate::encoding::uint8_array_from_slice(cx, &bytes)?;
                         let list = JsArray::from_iter([data.into()], cx);
                         Ok(crate::native::construct_global(cx, "Blob", &[list.into()])?.into())
                     }

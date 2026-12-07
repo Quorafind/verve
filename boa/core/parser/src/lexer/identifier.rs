@@ -8,6 +8,28 @@ use boa_ast::PositionGroup;
 use boa_interner::Interner;
 use icu_properties::props::{IdContinue, IdStart};
 use icu_properties::{CodePointSetData, CodePointSetDataBorrowed};
+
+/// Lookup table for ASCII `IdentifierStart` characters (`A-Z`, `a-z`, `_`, `$`).
+pub(super) const ASCII_ID_START: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut b = 0u8;
+    while b < 128 {
+        table[b as usize] = b.is_ascii_alphabetic() || b == b'_' || b == b'$';
+        b += 1;
+    }
+    table
+};
+
+/// Lookup table for ASCII `IdentifierPart` characters (`A-Z`, `a-z`, `0-9`, `_`, `$`).
+pub(super) const ASCII_ID_PART: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut b = 0u8;
+    while b < 128 {
+        table[b as usize] = b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        b += 1;
+    }
+    table
+};
 /// Identifier lexing.
 ///
 /// More information:
@@ -33,9 +55,13 @@ impl Identifier {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-names-and-keywords
+    #[inline]
     pub(super) fn is_identifier_start(ch: u32) -> bool {
         const ID_START: CodePointSetDataBorrowed<'static> = CodePointSetData::new::<IdStart>();
-        matches!(ch, 0x0024 /* $ */ | 0x005F /* _ */) || ID_START.contains32(ch)
+        if ch < 128 {
+            return ASCII_ID_START[ch as usize];
+        }
+        ID_START.contains32(ch)
     }
 
     /// Checks if a character is `IdentifierPart` as per ECMAScript standards.
@@ -44,13 +70,14 @@ impl Identifier {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-names-and-keywords
+    #[inline]
     fn is_identifier_part(ch: u32) -> bool {
         const ID_CONTINUE: CodePointSetDataBorrowed<'static> =
             CodePointSetData::new::<IdContinue>();
-        matches!(
-            ch,
-            0x0024 /* $ */ | 0x005F /* _ */ | 0x200C /* <ZWNJ> */ | 0x200D /* <ZWJ> */
-        ) || ID_CONTINUE.contains32(ch)
+        if ch < 128 {
+            return ASCII_ID_PART[ch as usize];
+        }
+        matches!(ch, 0x200C /* <ZWNJ> */ | 0x200D /* <ZWJ> */) || ID_CONTINUE.contains32(ch)
     }
 }
 
@@ -64,6 +91,34 @@ impl<R> Tokenizer<R> for Identifier {
     where
         R: ReadChar,
     {
+        if self.init.is_ascii() && self.init != '\\' {
+            let fast_kind = cursor
+                .take_ascii_ident_slice(self.init as u8)
+                .map(|ident| match ident.parse() {
+                    Ok(keyword) => TokenKind::Keyword((keyword, false)),
+                    Err(_) if ident == "true" => {
+                        TokenKind::BooleanLiteral((true, ContainsEscapeSequence(false)))
+                    }
+                    Err(_) if ident == "false" => {
+                        TokenKind::BooleanLiteral((false, ContainsEscapeSequence(false)))
+                    }
+                    Err(_) if ident == "null" => {
+                        TokenKind::NullLiteral(ContainsEscapeSequence(false))
+                    }
+                    Err(_) => TokenKind::IdentifierName((
+                        interner.get_or_intern(ident),
+                        ContainsEscapeSequence(false),
+                    )),
+                });
+            if let Some(token_kind) = fast_kind {
+                return Ok(Token::new_by_position_group(
+                    token_kind,
+                    start_pos,
+                    cursor.pos_group(),
+                ));
+            }
+        }
+
         let (identifier_name, contains_escaped_chars) =
             Self::take_identifier_name(cursor, start_pos, self.init)?;
 
