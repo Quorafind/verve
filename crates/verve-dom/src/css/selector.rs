@@ -1,10 +1,10 @@
 //! Selectors: what a rule's prelude says, and which elements match it.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use super::pseudo::PseudoElement;
 use super::scope::{Aside, Reach};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 mod form_state;
 mod parse;
@@ -148,9 +148,9 @@ pub struct MatchContext {
 #[derive(Default)]
 pub(super) struct MatchMemo {
     // Lives for one query: it is not reused after the nodes, the styles or the scope change.
-    states: HashMap<(usize, NodeId, usize, u8), bool>,
-    relative: HashMap<(usize, NodeId), bool>,
-    nth: HashMap<(usize, NodeId, String), HashMap<NodeId, i32>>,
+    states: FxHashMap<(usize, NodeId, usize, u8), bool>,
+    relative: FxHashMap<(usize, NodeId), bool>,
+    nth: FxHashMap<(usize, NodeId, String), FxHashMap<NodeId, i32>>,
 }
 
 #[derive(Default)]
@@ -349,7 +349,7 @@ impl Selector {
                     _ => pending.extend(dom.children(at).iter().copied()),
                 }
             }
-            let mut seen = HashSet::new();
+            let mut seen = FxHashSet::default();
             frontier = Vec::new();
             while let Some(at) = pending.pop() {
                 if !seen.insert(at) {

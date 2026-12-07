@@ -2,12 +2,11 @@
 //! needs an ancestor with `.messageBar` is turned down for an element none of whose ancestors
 //! has the class, without walking them.
 
-use std::collections::HashMap;
-
 use crate::dom::{Dom, Node, NodeId};
 
 const WORDS: usize = 16;
-const BITS: u64 = (WORDS * 64) as u64;
+const BIT_COUNT: usize = WORDS * 64;
+const BITS: u64 = BIT_COUNT as u64;
 
 /// What a name is, so that a class and a tag of the same text are two tokens.
 #[derive(Clone, Copy)]
@@ -40,17 +39,10 @@ pub(super) fn bit_positions(token: u64) -> [u16; 2] {
     ]
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Bloom([u64; WORDS]);
 
 impl Bloom {
-    fn add(&mut self, token: u64) {
-        for bit in bit_positions(token) {
-            let bit = usize::from(bit);
-            self.0[bit >> 6] |= 1 << (bit & 63);
-        }
-    }
-
     /// Whether the precomputed bit positions may have been added: `false` is sure.
     #[inline]
     pub(super) fn may_have_bits(&self, bit0: u16, bit1: u16) -> bool {
@@ -65,51 +57,193 @@ impl Bloom {
         let [bit0, bit1] = bit_positions(token);
         self.may_have_bits(bit0, bit1)
     }
+}
 
-    fn add_node(&mut self, node: &Node) {
-        if let Some(tag) = node.tag() {
-            self.add(token(Kind::Tag, tag));
-        }
-        if let Some(id) = node.attr("id") {
-            self.add(token(Kind::Id, id));
-        }
-        for class in node.classes() {
-            self.add(token(Kind::Class, class));
+/// Incremental counting Bloom filter maintained along the current ancestor element chain.
+///
+/// Sibling visits reuse the current filter in O(1); stepping down or backtracking adjusts only
+/// the pushed/popped ancestor elements without per-node `HashMap` entries or 128-byte copies.
+pub(super) struct Ancestors {
+    bloom: Bloom,
+    counts: [u16; BIT_COUNT],
+    /// Current ancestor element chain from outermost to innermost (top == current `parent_element`).
+    nodes: Vec<NodeId>,
+    /// Flat log of bit positions incremented for each node in `nodes`.
+    pushed_bits: Vec<u16>,
+    /// Start offset into `pushed_bits` for each entry in `nodes`.
+    marks: Vec<usize>,
+    /// Reusable scratch chain when synchronizing across branches or tree boundaries.
+    scratch: Vec<NodeId>,
+}
+
+impl Default for Ancestors {
+    fn default() -> Self {
+        Self {
+            bloom: Bloom::default(),
+            counts: [0u16; BIT_COUNT],
+            nodes: Vec::new(),
+            pushed_bits: Vec::new(),
+            marks: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 }
 
-/// The filters of the nodes of one pass, by node.
-#[derive(Default)]
-pub(super) struct Ancestors(HashMap<NodeId, Bloom>);
-
 impl Ancestors {
-    /// What the elements above `id` (its parent, and its parent's, up) have.
+    /// Synchronizes the counting Bloom stack so it represents all ancestor elements above `id`
+    /// (`dom.parent_element(id)` and up).
     pub(super) fn of(&mut self, dom: &Dom, id: NodeId) -> &Bloom {
-        if !self.0.contains_key(&id) {
-            let mut chain = vec![id];
-            let mut at = dom.parent_element(id);
-            while let Some(node) = at {
-                if self.0.contains_key(&node) {
-                    break;
-                }
-                chain.push(node);
-                at = dom.parent_element(node);
+        let want = dom.parent_element(id);
+        if self.nodes.last().copied() == want {
+            return &self.bloom;
+        }
+        let Some(parent) = want else {
+            self.clear();
+            return &self.bloom;
+        };
+        // Fast path 1: stepping down one level into a child of the current stack top.
+        if dom.parent_element(parent) == self.nodes.last().copied() {
+            self.push_node(dom, parent);
+            return &self.bloom;
+        }
+        // Fast path 2: backtracking to an ancestor already on the stack.
+        if let Some(pos) = self.nodes.iter().rposition(|&n| n == parent) {
+            self.pop_to(pos + 1);
+            return &self.bloom;
+        }
+        // General case: synchronize to the lowest common ancestor along `dom.parent_element`.
+        self.scratch.clear();
+        let mut cur = Some(parent);
+        let mut keep = 0usize;
+        while let Some(node) = cur {
+            if let Some(pos) = self.nodes.iter().rposition(|&n| n == node) {
+                keep = pos + 1;
+                break;
             }
-            for node in chain.into_iter().rev() {
-                let bloom = match dom.parent_element(node) {
-                    Some(parent) => {
-                        let mut bloom = self.0.get(&parent).copied().unwrap_or_default();
-                        if let Some(parent) = dom.get(parent) {
-                            bloom.add_node(parent);
-                        }
-                        bloom
-                    }
-                    None => Bloom::default(),
-                };
-                self.0.insert(node, bloom);
+            self.scratch.push(node);
+            cur = dom.parent_element(node);
+        }
+        self.pop_to(keep);
+        while let Some(node) = self.scratch.pop() {
+            self.push_node(dom, node);
+        }
+        &self.bloom
+    }
+
+    #[inline]
+    fn push_bit(&mut self, bit: u16) {
+        let idx = usize::from(bit);
+        let count = &mut self.counts[idx];
+        if *count == 0 {
+            self.bloom.0[idx >> 6] |= 1u64 << (idx & 63);
+        }
+        *count = count.saturating_add(1);
+        self.pushed_bits.push(bit);
+    }
+
+    fn push_token(&mut self, tok: u64) {
+        let [b0, b1] = bit_positions(tok);
+        self.push_bit(b0);
+        self.push_bit(b1);
+    }
+
+    fn push_node(&mut self, dom: &Dom, id: NodeId) {
+        self.marks.push(self.pushed_bits.len());
+        self.nodes.push(id);
+        if let Some(node) = dom.get(id) {
+            self.add_node(node);
+        }
+    }
+
+    fn add_node(&mut self, node: &Node) {
+        if let Some(tag) = node.tag() {
+            self.push_token(token(Kind::Tag, tag));
+        }
+        if let Some(id) = node.attr("id") {
+            self.push_token(token(Kind::Id, id));
+        }
+        for class in node.classes() {
+            self.push_token(token(Kind::Class, class));
+        }
+    }
+
+    fn pop_to(&mut self, target_len: usize) {
+        if target_len >= self.nodes.len() {
+            return;
+        }
+        let bit_mark = self.marks[target_len];
+        for &bit in &self.pushed_bits[bit_mark..] {
+            let idx = usize::from(bit);
+            let count = &mut self.counts[idx];
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.bloom.0[idx >> 6] &= !(1u64 << (idx & 63));
             }
         }
-        &self.0[&id]
+        self.pushed_bits.truncate(bit_mark);
+        self.marks.truncate(target_len);
+        self.nodes.truncate(target_len);
+    }
+
+    fn clear(&mut self) {
+        self.pop_to(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_bloom(dom: &Dom, id: NodeId) -> Bloom {
+        let mut bloom = Bloom::default();
+        let mut cur = dom.parent_element(id);
+        while let Some(anc) = cur {
+            if let Some(node) = dom.get(anc) {
+                if let Some(tag) = node.tag() {
+                    for b in bit_positions(token(Kind::Tag, tag)) {
+                        let b = usize::from(b);
+                        bloom.0[b >> 6] |= 1 << (b & 63);
+                    }
+                }
+                if let Some(eid) = node.attr("id") {
+                    for b in bit_positions(token(Kind::Id, eid)) {
+                        let b = usize::from(b);
+                        bloom.0[b >> 6] |= 1 << (b & 63);
+                    }
+                }
+                for class in node.classes() {
+                    for b in bit_positions(token(Kind::Class, class)) {
+                        let b = usize::from(b);
+                        bloom.0[b >> 6] |= 1 << (b & 63);
+                    }
+                }
+            }
+            cur = dom.parent_element(anc);
+        }
+        bloom
+    }
+
+    #[test]
+    fn incremental_bloom_matches_reference_across_branches_and_backtracking() {
+        let mut dom = Dom::new();
+        let a = dom.create_element("section");
+        dom.set_attr(a, "id", "sec");
+        dom.set_attr(a, "class", "outer shared");
+        let a1 = dom.create_element("div");
+        dom.set_attr(a1, "class", "inner shared");
+        let a1c = dom.create_element("span");
+        let b = dom.create_element("article");
+        dom.set_attr(b, "class", "branch-b");
+        let b1 = dom.create_element("p");
+        dom.append(dom.body, a);
+        dom.append(a, a1);
+        dom.append(a1, a1c);
+        dom.append(dom.body, b);
+        dom.append(b, b1);
+
+        let mut anc = Ancestors::default();
+        for node in [dom.html, dom.body, a, a1, a1c, b, b1, a1c, dom.html, b1] {
+            assert_eq!(*anc.of(&dom, node), reference_bloom(&dom, node));
+        }
     }
 }

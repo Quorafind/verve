@@ -1,12 +1,12 @@
 //! The rules of every sheet, indexed so that an element is matched only against the rules that
 //! could apply to it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::animate::Keyframes;
 use super::apply::says_revert;
-use super::bloom::bit_positions;
+use super::bloom::{Bloom, bit_positions};
 use super::cascade::Origin;
 use super::layer::LayerOrder;
 use super::logical::{WritingMode, maybe_logical, physical};
@@ -19,6 +19,7 @@ use super::sheet::{Declaration, RegisteredProperty, Rule, Sheet};
 use super::shorthand::longhands;
 use super::values::is_inherited;
 use crate::dom::{Dom, Node, NodeId, NodeKind};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum RuleKey {
@@ -121,10 +122,24 @@ impl BucketEntry {
 struct Buckets {
     any: Vec<BucketEntry>,
     root: Vec<BucketEntry>,
-    ids: HashMap<String, Vec<BucketEntry>>,
-    classes: HashMap<String, Vec<BucketEntry>>,
-    tags: HashMap<String, Vec<BucketEntry>>,
-    attrs: HashMap<String, Vec<BucketEntry>>,
+    ids: FxHashMap<String, Vec<BucketEntry>>,
+    classes: FxHashMap<String, Vec<BucketEntry>>,
+    tags: FxHashMap<String, Vec<BucketEntry>>,
+    attrs: FxHashMap<String, Vec<BucketEntry>>,
+}
+
+impl Buckets {
+    fn push(&mut self, key: RuleKey, entry: BucketEntry) {
+        let list = match key {
+            RuleKey::Any => &mut self.any,
+            RuleKey::Root => &mut self.root,
+            RuleKey::Id(name) => self.ids.entry(name).or_default(),
+            RuleKey::Class(name) => self.classes.entry(name).or_default(),
+            RuleKey::Tag(name) => self.tags.entry(name).or_default(),
+            RuleKey::Attr(name) => self.attrs.entry(name).or_default(),
+        };
+        list.push(entry);
+    }
 }
 
 /// A rule of a sheet: where it comes from, its place in the order of all rules, and the tree
@@ -147,6 +162,10 @@ pub(super) struct RuleEntry {
 pub struct Styler {
     pub(super) rules: Vec<RuleEntry>,
     buckets: Buckets,
+    /// Subset of `buckets` whose selector can differ between identical siblings under the same
+    /// parent (`+`/`~`, `:nth-*`, `:has()`, `:dir()`, `:scope`, or `@scope`).
+    sibling_buckets: Buckets,
+    has_sibling_buckets: bool,
     scope: ScopeIndex,
     env: Environment,
     /// If every author rule belongs to a single tree, that tree's root: allows skipping per-rule
@@ -168,9 +187,9 @@ pub struct Styler {
     /// What the selectors of the rules reach beyond the element they are about.
     features: Features,
     /// Every `@keyframes` the sheets declare, by name; a later one of the same name wins.
-    keyframes: HashMap<String, Arc<Keyframes>>,
+    keyframes: FxHashMap<String, Arc<Keyframes>>,
     /// Every valid `@property` definition across active sheets, keyed by custom property name.
-    pub(super) properties: HashMap<String, RegisteredProperty>,
+    pub(super) properties: FxHashMap<String, RegisteredProperty>,
     /// Whether any active rule is enclosed in a `@container` query.
     pub(super) has_container_queries: bool,
     /// Whether any active rule is enclosed in a `@starting-style` block.
@@ -408,7 +427,7 @@ impl Styler {
                 out.properties.insert(prop.name.clone(), prop.clone());
             }
         }
-        let mut class_freq: HashMap<&str, usize> = HashMap::new();
+        let mut class_freq: FxHashMap<&str, usize> = FxHashMap::default();
         for (_, sheet, _) in sheets {
             for rule in &sheet.rules {
                 if !rule.media.iter().all(|m| m.matches(env)) {
@@ -473,10 +492,11 @@ impl Styler {
         tree: NodeId,
         rule: &Arc<Rule>,
         layer: u32,
-        class_freq: &HashMap<&str, usize>,
+        class_freq: &FxHashMap<&str, usize>,
     ) {
         let index = self.rules.len();
         let author = origin == Origin::Author;
+        let has_scopes = !rule.scopes.is_empty();
         for (k, selector) in rule.selectors.0.iter().enumerate() {
             let required = &rule.required[k];
             if !required.is_empty() {
@@ -508,15 +528,13 @@ impl Styler {
                 if subject.foreign {
                     continue;
                 }
-                let list = match selector.key_with(class_freq) {
-                    RuleKey::Any => &mut self.buckets.any,
-                    RuleKey::Root => &mut self.buckets.root,
-                    RuleKey::Id(name) => self.buckets.ids.entry(name).or_default(),
-                    RuleKey::Class(name) => self.buckets.classes.entry(name).or_default(),
-                    RuleKey::Tag(name) => self.buckets.tags.entry(name).or_default(),
-                    RuleKey::Attr(name) => self.buckets.attrs.entry(name).or_default(),
-                };
-                list.push(entry);
+                let key = selector.key_with(class_freq);
+                if (has_scopes || selector.is_sibling_sensitive()) && !matches!(key, RuleKey::Root)
+                {
+                    self.sibling_buckets.push(key.clone(), entry);
+                    self.has_sibling_buckets = true;
+                }
+                self.buckets.push(key, entry);
             } else {
                 self.scope.add(tree, entry, reach);
             }
@@ -534,8 +552,9 @@ impl Styler {
     /// How the rules are filed and what they read, as lines of text: for the benchmark.
     #[doc(hidden)]
     pub fn report(&self) -> String {
-        let count =
-            |lists: &HashMap<String, Vec<BucketEntry>>| lists.values().map(Vec::len).sum::<usize>();
+        let count = |lists: &FxHashMap<String, Vec<BucketEntry>>| {
+            lists.values().map(Vec::len).sum::<usize>()
+        };
         let any = &self.buckets.any;
         let selector = |entry: &BucketEntry| {
             &self.rules[entry.rule as usize].rule.selectors.0[entry.selector as usize]
@@ -599,6 +618,93 @@ impl Styler {
         self.single_tree == Some(tree)
     }
 
+    #[inline]
+    fn entry_passes_bloom(&self, cand: BucketEntry, bloom: Option<&Bloom>) -> bool {
+        let Some(bloom) = bloom else {
+            return true;
+        };
+        if cand.has_req() && !bloom.may_have_bits(cand.bit0(), cand.bit1()) {
+            return false;
+        }
+        if cand.has_multi_req() {
+            let entry = &self.rules[cand.rule as usize];
+            if !entry.rule.required[cand.selector as usize][1..]
+                .iter()
+                .all(|token| bloom.may_have(*token))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether any universal (`any`) sibling-sensitive rule passes the ancestor Bloom filter of
+    /// the current parent. Computed once per parent and reused across all its children.
+    pub(super) fn any_sibling_sensitive_active(&self, bloom: Option<&Bloom>) -> bool {
+        self.has_sibling_buckets
+            && self
+                .sibling_buckets
+                .any
+                .iter()
+                .any(|&cand| self.entry_passes_bloom(cand, bloom))
+    }
+
+    /// Whether any sibling-sensitive rule could candidate-match `node` under the current parent's
+    /// ancestor Bloom filter. Returning `false` proves two identical siblings under this parent
+    /// match the exact same rule set.
+    pub(super) fn may_match_sibling_sensitive(
+        &self,
+        node: &Node,
+        bloom: Option<&Bloom>,
+        any_active: bool,
+    ) -> bool {
+        if !self.has_sibling_buckets {
+            return false;
+        }
+        if any_active {
+            return true;
+        }
+        let check = |list: &[BucketEntry]| {
+            list.iter()
+                .any(|&cand| self.entry_passes_bloom(cand, bloom))
+        };
+        if !self.sibling_buckets.tags.is_empty()
+            && let Some(list) = node
+                .tag()
+                .and_then(|tag| self.sibling_buckets.tags.get(tag))
+            && check(list)
+        {
+            return true;
+        }
+        if !self.sibling_buckets.ids.is_empty()
+            && let Some(list) = node
+                .attr("id")
+                .and_then(|id| self.sibling_buckets.ids.get(id))
+            && check(list)
+        {
+            return true;
+        }
+        if !self.sibling_buckets.classes.is_empty() {
+            for class in node.classes() {
+                if let Some(list) = self.sibling_buckets.classes.get(class.as_ref())
+                    && check(list)
+                {
+                    return true;
+                }
+            }
+        }
+        if !self.sibling_buckets.attrs.is_empty() {
+            for (name, _) in node.attrs() {
+                if let Some(list) = self.sibling_buckets.attrs.get(name.as_ref())
+                    && check(list)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Visits every candidate selector that could apply to `id` without allocating.
     /// `from_scope` is true for cross-tree candidates (`:host`, `::slotted`, `::part`).
     pub(super) fn for_each_candidate(
@@ -631,11 +737,48 @@ impl Styler {
             emit(list, false);
         }
         let classes = node.classes();
-        for (i, class) in classes.iter().enumerate() {
-            if classes[..i].iter().any(|prev| prev == class) {
-                continue;
+        if classes.len() <= 1 {
+            if let Some(class) = classes.first()
+                && let Some(list) = self.buckets.classes.get(class.as_ref())
+            {
+                emit(list, false);
             }
-            if let Some(list) = self.buckets.classes.get(class.as_ref()) {
+        } else if classes.len() <= 8 {
+            for (i, class) in classes.iter().enumerate() {
+                if let Some(list) = self.buckets.classes.get(class.as_ref())
+                    && !classes[..i].iter().any(|prev| prev == class)
+                {
+                    emit(list, false);
+                }
+            }
+        } else {
+            let mut seen_ptrs = [0usize; 16];
+            let mut seen_len = 0usize;
+            let mut overflow: Option<FxHashSet<usize>> = None;
+            for class in classes {
+                let Some(list) = self.buckets.classes.get(class.as_ref()) else {
+                    continue;
+                };
+                if list.is_empty() {
+                    continue;
+                }
+                let ptr = list.as_ptr() as usize;
+                if let Some(set) = &mut overflow {
+                    if !set.insert(ptr) {
+                        continue;
+                    }
+                } else if seen_ptrs[..seen_len].contains(&ptr) {
+                    continue;
+                } else if seen_len < seen_ptrs.len() {
+                    seen_ptrs[seen_len] = ptr;
+                    seen_len += 1;
+                } else {
+                    let mut set: FxHashSet<usize> = seen_ptrs.into_iter().collect();
+                    if !set.insert(ptr) {
+                        continue;
+                    }
+                    overflow = Some(set);
+                }
                 emit(list, false);
             }
         }
