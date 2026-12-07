@@ -826,6 +826,94 @@ impl JsObject {
         Ok(properties)
     }
 
+    /// Fast path for reading an ordinary object's own enumerable string-keyed data properties
+    /// directly from its shared shape and in/out-of-object slots without allocating descriptors or
+    /// running JS lookups. Returns `None` if the object is non-ordinary, dictionary-mode, has
+    /// indexed properties, or contains any enumerable string accessor.
+    #[must_use]
+    pub fn try_ordinary_enumerable_data_entries(&self) -> Option<Vec<(crate::JsString, JsValue)>> {
+        use crate::object::{
+            cell::{cell_get_inobject, cell_header, cell_is_ordinary, cell_shape},
+            shape::v2::{PropertyKind, SlotLocation, borrow_descriptors},
+            slots::SlotArray,
+        };
+        use boa_jit_abi::ElementsKind;
+
+        let cell = self.cell_ptr();
+        if !cell_is_ordinary(cell) {
+            return None;
+        }
+        let shape = cell_shape(cell);
+        if shape.is_dictionary() || shape.elements_kind != ElementsKind::Empty {
+            return None;
+        }
+        let count = shape.property_count();
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let desc_ptr = shape.descriptors_ptr()?;
+        let entries = borrow_descriptors(desc_ptr).borrow_entries(count);
+        for entry in &*entries {
+            if entry.details.attributes.enumerable()
+                && matches!(entry.key, PropertyKey::String(_))
+                && entry.details.kind != PropertyKind::Data
+            {
+                return None;
+            }
+        }
+        let slots = SlotArray::from_raw_value(cell_header(cell).slots_raw());
+        let mut out = Vec::with_capacity(count as usize);
+        for entry in &*entries {
+            if !entry.details.attributes.enumerable() {
+                continue;
+            }
+            let PropertyKey::String(ref key) = entry.key else {
+                continue;
+            };
+            let val = match entry.details.location {
+                SlotLocation::InObject(idx) => {
+                    cell_get_inobject(cell, usize::from(idx)).to_js_value()
+                }
+                SlotLocation::OutOfObject(idx) => slots?.get(idx).to_js_value(),
+            };
+            out.push((key.clone(), val));
+        }
+        Some(out)
+    }
+
+    /// Fast path for reading a dense ordinary `Array` with no holes directly into a `Vec<JsValue>`.
+    /// Returns `None` for non-arrays, dictionary-mode arrays, or sparse arrays with holes.
+    #[must_use]
+    pub fn try_dense_array_elements(&self) -> Option<Vec<JsValue>> {
+        use crate::object::{
+            cell::{cell_array_length, cell_header, cell_is_array, cell_shape},
+            elements::Elements,
+        };
+        use boa_jit_abi::ElementsKind;
+
+        let cell = self.cell_ptr();
+        if !cell_is_array(cell) {
+            return None;
+        }
+        let shape = cell_shape(cell);
+        if shape.is_dictionary() || shape.elements_kind == ElementsKind::Dictionary {
+            return None;
+        }
+        let len = cell_array_length(cell);
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let elems = Elements::from_raw_value(cell_header(cell).elements_raw())?;
+        if elems.capacity() < len {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len as usize);
+        for k in 0..len {
+            out.push(elems.get_js_value(k)?);
+        }
+        Some(out)
+    }
+
     /// Abstract operation `GetMethod ( V, P )`
     ///
     /// Retrieves the value of a specific property, when the value of the property is expected to be a function.

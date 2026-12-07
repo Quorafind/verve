@@ -4,7 +4,6 @@
 use std::ffi::{c_char, c_void};
 
 use boa_engine::heap::HeapObj;
-use boa_engine::object::builtins::JsProxy;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{
@@ -72,58 +71,9 @@ fn invoke_napi_callback(
     })
 }
 
-/// Creates a JS function backed by a N-API callback, wrapped in a `JsProxy` so `apply` vs
-/// `construct` accurately populates `new.target` and allocates fresh instances on `new`.
-fn build_proxy_handler(
-    cap: CallbackCapture,
-    default_proto: JsObject,
-    cx: &mut Context,
-) -> JsResult<JsObject> {
-    let apply_trap = NativeFunction::from_copy_closure_with_captures(
-        |_handler, trap_args, cap: &CallbackCapture, cx| {
-            let receiver = trap_args.get(1).cloned().unwrap_or_else(JsValue::undefined);
-            let call_args = extract_arg_array(trap_args.get(2), cx)?;
-            invoke_napi_callback(*cap, receiver, call_args, JsValue::undefined(), cx)
-        },
-        cap,
-    );
-    let construct_trap = NativeFunction::from_copy_closure_with_captures(
-        |_handler, trap_args, (cap, default_proto): &(CallbackCapture, HeapObj), cx| {
-            let call_args = extract_arg_array(trap_args.get(1), cx)?;
-            let new_target = trap_args.get(2).cloned().unwrap_or_else(JsValue::undefined);
-            let inst_proto = new_target
-                .as_object()
-                .and_then(|nt| nt.get(js_string!("prototype"), cx).ok())
-                .and_then(|v| v.as_object())
-                .unwrap_or_else(|| default_proto.to_js_object());
-            let instance = JsObject::from_proto_and_data_in(Some(inst_proto), (), cx.heap_mut());
-            let res =
-                invoke_napi_callback(*cap, instance.clone().into(), call_args, new_target, cx)?;
-            if res.is_object() {
-                Ok(res)
-            } else {
-                Ok(instance.into())
-            }
-        },
-        (cap, HeapObj::from_js_object(default_proto)),
-    );
-    let realm = cx.realm().clone();
-    let apply_fn: JsObject = FunctionObjectBuilder::new(&realm, apply_trap)
-        .name(js_string!("apply"))
-        .length(3)
-        .build_in(cx.heap_mut())
-        .into();
-    let construct_fn: JsObject = FunctionObjectBuilder::new(&realm, construct_trap)
-        .name(js_string!("construct"))
-        .length(3)
-        .build_in(cx.heap_mut())
-        .into();
-    let handler = JsObject::with_null_proto_in(cx.heap_mut());
-    handler.set(js_string!("apply"), apply_fn, false, cx)?;
-    handler.set(js_string!("construct"), construct_fn, false, cx)?;
-    Ok(handler)
-}
-
+/// Creates a native JS function backed by a N-API callback without `JsProxy` indirection:
+/// ordinary calls forward `this` directly while `new` invocations receive `new.target` and
+/// construct a fresh instance using `new.target.prototype` (falling back to `proto`).
 pub(crate) fn make_callback_function(
     e: &NapiEnv,
     name: &str,
@@ -139,20 +89,50 @@ pub(crate) fn make_callback_function(
     let obj_proto = cx.intrinsics().constructors().object().prototype();
     let proto = JsObject::with_object_proto_in(obj_proto, cx.heap_mut());
     let realm = cx.realm().clone();
-    let target: JsObject = FunctionObjectBuilder::new(
+    let fun: JsObject = FunctionObjectBuilder::new(
         &realm,
         NativeFunction::from_copy_closure_with_captures(
-            |this, args, cap: &CallbackCapture, cx| {
-                invoke_napi_callback(*cap, this.clone(), args.to_vec(), JsValue::undefined(), cx)
+            |this, args, (cap, default_proto): &(CallbackCapture, HeapObj), cx| {
+                if cx.is_native_construct() {
+                    let new_target = this.clone();
+                    let inst_proto = new_target
+                        .as_object()
+                        .and_then(|nt| nt.get(js_string!("prototype"), cx).ok())
+                        .and_then(|v| v.as_object())
+                        .unwrap_or_else(|| default_proto.to_js_object());
+                    let instance =
+                        JsObject::from_proto_and_data_in(Some(inst_proto), (), cx.heap_mut());
+                    let res = invoke_napi_callback(
+                        *cap,
+                        instance.clone().into(),
+                        args.to_vec(),
+                        new_target,
+                        cx,
+                    )?;
+                    if res.is_object() {
+                        Ok(res)
+                    } else {
+                        Ok(instance.into())
+                    }
+                } else {
+                    invoke_napi_callback(
+                        *cap,
+                        this.clone(),
+                        args.to_vec(),
+                        JsValue::undefined(),
+                        cx,
+                    )
+                }
             },
-            cap,
+            (cap, HeapObj::from_js_object(proto.clone())),
         ),
     )
     .name(JsString::from(name))
     .constructor(true)
+    .call_with_this(true)
     .build_in(cx.heap_mut())
     .into();
-    target.define_property_or_throw(
+    fun.define_property_or_throw(
         js_string!("prototype"),
         PropertyDescriptor::builder()
             .value(proto.clone())
@@ -161,32 +141,16 @@ pub(crate) fn make_callback_function(
             .configurable(false),
         cx,
     )?;
-
-    let handler = build_proxy_handler(cap, proto.clone(), cx)?;
-    let proxy: JsObject =
-        JsProxy::from_target_and_handler_in(target, handler, cx.heap_mut()).into();
     proto.define_property_or_throw(
         js_string!("constructor"),
         PropertyDescriptor::builder()
-            .value(proxy.clone())
+            .value(fun.clone())
             .writable(true)
             .enumerable(false)
             .configurable(true),
         cx,
     )?;
-    Ok(proxy)
-}
-
-fn extract_arg_array(val: Option<&JsValue>, cx: &mut Context) -> JsResult<Vec<JsValue>> {
-    let Some(obj) = val.and_then(JsValue::as_object) else {
-        return Ok(Vec::new());
-    };
-    let len = obj.get(js_string!("length"), cx)?.to_length(cx)? as usize;
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        out.push(obj.get(i, cx)?);
-    }
-    Ok(out)
+    Ok(fun)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_function(

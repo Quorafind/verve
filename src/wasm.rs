@@ -61,7 +61,16 @@ pub(crate) struct Wasm {
 /// The buffer JavaScript sees a memory through.
 #[derive(Clone)]
 enum View {
-    Plain(JsArrayBuffer),
+    /// Zero-copy `ArrayBuffer` pointing directly at `wasmi::Memory`'s backing store; detached and
+    /// replaced whenever the memory grows (pointer or length changes) or when `Wasm` drops.
+    External {
+        buffer: JsArrayBuffer,
+        ptr: *mut u8,
+        len: usize,
+    },
+    /// Copied `ArrayBuffer` kept only when an already-accessed `WebAssembly.Memory` is imported
+    /// into another instance so pre-existing JS views keep observing the imported memory.
+    Copy(JsArrayBuffer),
     /// A `shared` memory's: never detached, and made again only when the memory grows.
     Shared(JsSharedArrayBuffer),
 }
@@ -69,8 +78,18 @@ enum View {
 impl View {
     fn value(&self) -> JsValue {
         match self {
-            Self::Plain(buffer) => buffer.clone().into(),
+            Self::External { buffer, .. } | Self::Copy(buffer) => buffer.clone().into(),
             Self::Shared(buffer) => buffer.clone().into(),
+        }
+    }
+}
+
+impl Drop for Wasm {
+    fn drop(&mut self) {
+        for view in self.views.get_mut().iter_mut().flatten() {
+            if let View::External { buffer, .. } = view {
+                let _ = buffer.detach(&JsValue::undefined());
+            }
         }
     }
 }
@@ -191,9 +210,10 @@ fn sync_in(wasm: &Wasm, store: &mut StoreContextMut<'_, HostData>) {
     let memories = wasm.memories.borrow();
     let views = wasm.views.borrow();
     for (memory, view) in memories.iter().zip(views.iter()) {
-        let to = memory.data_mut(&mut *store);
         match view {
-            Some(View::Plain(view)) => {
+            Some(View::External { .. }) | None => {}
+            Some(View::Copy(view)) => {
+                let to = memory.data_mut(&mut *store);
                 if let Some(from) = view.data()
                     && from.len() == to.len()
                 {
@@ -201,12 +221,12 @@ fn sync_in(wasm: &Wasm, store: &mut StoreContextMut<'_, HostData>) {
                 }
             }
             Some(View::Shared(view)) => {
+                let to = memory.data_mut(&mut *store);
                 let from = view.to_vec();
                 if from.len() == to.len() {
                     to.copy_from_slice(&from);
                 }
             }
-            None => {}
         }
     }
 }
@@ -215,23 +235,27 @@ fn sync_in(wasm: &Wasm, store: &mut StoreContextMut<'_, HostData>) {
 /// that has grown gets a buffer of its own, the old one detached.
 fn sync_out(
     wasm: &Wasm,
-    store: &StoreContextMut<'_, HostData>,
+    store: &mut StoreContextMut<'_, HostData>,
     context: &mut Context,
 ) -> JsResult<()> {
     let memories = wasm.memories.borrow();
     let mut views = wasm.views.borrow_mut();
     for (at, memory) in memories.iter().enumerate() {
-        let data = memory.data(store);
+        let data = memory.data_mut(&mut *store);
+        let (data_ptr, data_len) = (data.as_mut_ptr(), data.len());
         match &views[at] {
-            Some(View::Plain(view)) => {
+            Some(View::External { ptr, len, .. }) if *ptr == data_ptr && *len == data_len => {
+                continue;
+            }
+            Some(View::Copy(view)) => {
                 if let Some(mut into) = view.data_mut()
-                    && into.len() == data.len()
+                    && into.len() == data_len
                 {
                     into.copy_from_slice(data);
                     continue;
                 }
             }
-            Some(View::Shared(view)) if view.byte_length() == data.len() => {
+            Some(View::Shared(view)) if view.byte_length() == data_len => {
                 view.store(data);
                 continue;
             }
@@ -240,17 +264,23 @@ fn sync_out(
         views[at] = Some(match views[at].take() {
             // A shared memory that grew: a new buffer over it, the old one left as it was.
             Some(View::Shared(_)) => {
-                let buffer = JsSharedArrayBuffer::new(data.len(), context)?;
+                let buffer = JsSharedArrayBuffer::new(data_len, context)?;
                 buffer.store(data);
                 View::Shared(buffer)
             }
             old => {
-                if let Some(View::Plain(old)) = old {
+                if let Some(View::External { buffer: old, .. } | View::Copy(old)) = old {
                     let _ = old.detach(&JsValue::undefined());
                 }
-                let block =
-                    boa_engine::object::builtins::AlignedVec::from_iter(64, data.iter().copied());
-                View::Plain(JsArrayBuffer::from_byte_block(block, context)?)
+                // SAFETY: `WasmState` keeps this `Rc<Wasm>` (and thus `wasmi::Store`) alive for
+                // the realm's lifetime, `Wasm::drop` detaches all `View::External` buffers before
+                // freeing `store`, and any `memory.grow` detaches this buffer before returning to JS.
+                let buffer = unsafe { JsArrayBuffer::from_external(data_ptr, data_len, context)? };
+                View::External {
+                    buffer,
+                    ptr: data_ptr,
+                    len: data_len,
+                }
             }
         });
     }
@@ -403,7 +433,7 @@ fn call_export(
         // SAFETY: the pointer is the `context` this call was made with and stays valid for the
         // duration of `call_export`; `guard` restores the previous pointer even on unwind.
         let context = unsafe { &mut *context_ptr };
-        let synced = sync_out(&wasm, &*guard.store, context);
+        let synced = sync_out(&wasm, guard.store, context);
         let out: Result<JsResult<JsValue>, wasmi::Error> = match called {
             Ok(()) => Ok(synced.and_then(|()| {
                 let values = results
@@ -456,7 +486,7 @@ fn host_function(store: &mut Store<HostData>, ty: FuncType, import: usize) -> Fu
                 return Err(wasmi::Error::new("the instance is gone"));
             };
             let function = caller.data().imports[import].clone();
-            let ctx = caller.as_context_mut();
+            let mut ctx = caller.as_context_mut();
             let mut args = Vec::new();
             for param in params {
                 match js_of(param, &ctx, wasm_id, context) {
@@ -464,7 +494,7 @@ fn host_function(store: &mut Store<HostData>, ty: FuncType, import: usize) -> Fu
                     Err(error) => return Err(throw(context, error)),
                 }
             }
-            if let Err(error) = sync_out(&wasm, &ctx, context) {
+            if let Err(error) = sync_out(&wasm, &mut ctx, context) {
                 return Err(throw(context, error));
             }
             // While JavaScript runs, a call back into the module goes through this caller.
@@ -643,7 +673,10 @@ fn instantiate(module: &Module, imports: &JsValue, context: &mut Context) -> JsR
                             sync_in(&from, &mut s);
                             memory.data(&s).to_vec()
                         })?;
-                        let view = from.views.borrow_mut()[at].take();
+                        let view = from.views.borrow_mut()[at].take().map(|v| match v {
+                            View::External { buffer, .. } => View::Copy(buffer),
+                            other => other,
+                        });
                         Some((wanted, data, view))
                     }
                     None => None,
@@ -795,8 +828,8 @@ fn instantiate(module: &Module, imports: &JsValue, context: &mut Context) -> JsR
     // Its memories' buffers, as they are once made.
     {
         let mut store = wasm.store.borrow_mut();
-        let ctx = store.as_context_mut();
-        sync_out(&wasm, &ctx, context)?;
+        let mut ctx = store.as_context_mut();
+        sync_out(&wasm, &mut ctx, context)?;
     }
     let _ = exports.set_integrity_level(boa_engine::object::IntegrityLevel::Frozen, context);
     let object = with_proto(context, "Instance")?;
@@ -969,8 +1002,8 @@ fn construct_memory(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     wasm.views.borrow_mut().push(view);
     {
         let mut store = wasm.store.borrow_mut();
-        let ctx = store.as_context_mut();
-        sync_out(&wasm, &ctx, context)?;
+        let mut ctx = store.as_context_mut();
+        sync_out(&wasm, &mut ctx, context)?;
     }
     Ok(handle(context, "Memory", id, "__memory", 0)?.into())
 }
@@ -1069,7 +1102,7 @@ const MEMORY_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[("grow", 1, |t
         let grown = memory.grow(&mut store, delta);
         // SAFETY: the pointer is `cx`, not used otherwise inside this closure.
         let context = unsafe { &mut *context_ptr };
-        sync_out(&wasm, &store, context).map(|()| grown)
+        sync_out(&wasm, &mut store, context).map(|()| grown)
     })??;
     match grown {
         Ok(old) => Ok(old.into()),
