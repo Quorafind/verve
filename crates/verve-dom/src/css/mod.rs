@@ -74,6 +74,7 @@ mod reach;
 mod scope;
 mod selector;
 mod serialize;
+mod sharing;
 mod sheet;
 mod shorthand;
 mod style;

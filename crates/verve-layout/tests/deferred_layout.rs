@@ -754,7 +754,7 @@ fn clip_path_paints_incrementally_and_canvas_frame_uses_in_place_fast_path() {
             let dom = document.dom();
             dom.query(dom.document, "#c").unwrap()
         };
-        let canvas_image_key = |items: &[PaintItem]| {
+        let canvas_image_key = |items: &verve_layout::PaintItems| {
             items.iter().find_map(|item| match item {
                 PaintItem::Image { node, image, .. } if *node == canvas_id => Some(*image),
                 _ => None,

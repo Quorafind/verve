@@ -4,12 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::ROOT_FONT_SIZE;
-use super::apply::{apply, says_revert};
+use super::apply::{apply, resolve_variables, says_revert};
 use super::boxes::Boxes;
 use super::calc::{Metrics, length};
 use super::hints;
 use super::layer::Place;
-use super::logical::{LOGICAL, WritingMode, physical};
 use super::media::Environment;
 use super::post::{
     Memo, compute_font_size, compute_line_height, compute_math, normalize_colors,
@@ -18,16 +17,17 @@ use super::post::{
 use super::profile::{self, Phase};
 use super::pseudo::{PseudoBox, PseudoElement};
 use super::reach::{self, RootMode};
-use super::scope::{ContainerBox, matched_rules, query_container_sizes, record_container_box};
-use super::selector::MatchCache;
-use super::sheet::Declaration;
-use super::shorthand::{expansion, pending};
-use super::styler::{Features, Styler};
-use super::values::{
-    MAX_VARIABLE_BYTES, absolutize_inherited_lengths, is_inherited, resolve_custom_into, substitute,
+use super::scope::{
+    ContainerBox, Matched, matched_rules_into, query_container_sizes, record_container_box,
 };
+use super::selector::MatchCache;
+use super::sharing::{SharedSibling, SiblingCache, SiblingProbe};
+use super::sheet::Declaration;
+use super::styler::{Features, Styler};
+use super::values::absolutize_inherited_lengths;
 use crate::dom::marks::Touch;
 use crate::dom::{Dom, Namespace, Node, NodeId};
+use crate::fxhash::FxHashMap;
 
 /// Where a sheet comes from, which decides first between two declarations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -508,7 +508,7 @@ impl Computed {
                 .markers
                 .entry(Arc::as_ptr(style))
                 .or_insert_with(|| {
-                    let marker = pass.walk.part_style_shared(Vec::new(), style, (None, None));
+                    let marker = pass.walk.part_style_shared(&[], style, (None, None));
                     (Arc::clone(style), marker)
                 })
                 .1
@@ -526,23 +526,23 @@ struct Pass<'a> {
     walk: Walk<'a>,
     /// What the text nodes under a node all come to, the same inheritable part of it, held
     /// with the parent so its address stays its own.
-    texts: HashMap<*const Style, (Arc<Style>, Arc<Style>)>,
+    texts: FxHashMap<*const Style, (Arc<Style>, Arc<Style>)>,
     /// Whether an old style is the new one, by the two: the rows of a list are all compared
     /// with the same pair. Both are held, so that their addresses stay their own.
     compared: Compared,
     /// The `::marker` style of the list items that no rule is written for: it is a function of
     /// the item's style, so the items that share a style share it.
     /// The item's style is held with it, so that its address stands for it all the pass.
-    markers: HashMap<*const Style, (Arc<Style>, Arc<Style>)>,
+    markers: FxHashMap<*const Style, (Arc<Style>, Arc<Style>)>,
 }
 
 impl<'a> Pass<'a> {
     fn new(dom: &'a Dom, styler: &'a Styler, root_metrics: (f32, f32), memo: Memo) -> Self {
         Self {
             walk: Walk::new_with_memo(dom, styler, root_metrics, memo),
-            texts: HashMap::new(),
-            compared: Compared::new(),
-            markers: HashMap::new(),
+            texts: FxHashMap::default(),
+            compared: Compared::default(),
+            markers: FxHashMap::default(),
         }
     }
 }
@@ -551,19 +551,22 @@ impl<'a> Pass<'a> {
 /// inheritance (custom properties, CSS inherited properties, and any property explicitly declared
 /// `inherit` in the active stylesheets).
 fn same_propagated_style(old: &Style, new: &Style, features: &Features) -> bool {
-    if !old.same_customs(new) {
+    if !old.same_customs(new) || !old.same_inherited(new) {
         return false;
     }
     if features.inherit_all {
-        return old.plain() == new.plain();
+        return old.own() == new.own();
     }
-    for (key, value) in old.plain() {
-        if features.propagates_to_children(key) && new.plain().get(key) != Some(value) {
+    if features.explicit_inherits.is_empty() {
+        return true;
+    }
+    for (key, value) in old.own() {
+        if features.explicit_inherits.contains(key) && new.own().get(key) != Some(value) {
             return false;
         }
     }
-    for (key, value) in new.plain() {
-        if features.propagates_to_children(key) && old.plain().get(key) != Some(value) {
+    for (key, value) in new.own() {
+        if features.explicit_inherits.contains(key) && old.own().get(key) != Some(value) {
             return false;
         }
     }
@@ -572,7 +575,7 @@ fn same_propagated_style(old: &Style, new: &Style, features: &Features) -> bool 
 
 /// What a pass has compared already: two styles by their addresses, held so that the addresses
 /// stay their own, and whether they are equal.
-type Compared = HashMap<(usize, usize), (Arc<Style>, Arc<Style>, bool)>;
+type Compared = FxHashMap<(usize, usize), (Arc<Style>, Arc<Style>, bool)>;
 
 /// Whether the style `old` is the one `new`, by address or else by content, remembering the answer
 /// for the pair: the rows of a list are all compared with the same two.
@@ -585,7 +588,7 @@ fn is_same_style(compared: &mut Compared, old: &Arc<Style>, new: &Arc<Style>) ->
 }
 
 /// The map in `pool` equal to `style`, or `style` made shared and added to it.
-fn intern(pool: &mut HashMap<u64, Vec<Arc<Style>>>, style: Style) -> Arc<Style> {
+fn intern(pool: &mut FxHashMap<u64, Vec<Arc<Style>>>, style: Style) -> Arc<Style> {
     let same = pool.entry(style.content_hash()).or_default();
     if let Some(found) = same.iter().find(|found| ***found == style) {
         return Arc::clone(found);
@@ -775,29 +778,35 @@ struct Walk<'a> {
     memo: Memo,
     /// The styles of this pass, by what is in them: elements that come out the same (the rows of
     /// a list) share one map. Nothing changes a map once it is shared.
-    pool: HashMap<u64, Vec<Arc<Style>>>,
+    pool: FxHashMap<u64, Vec<Arc<Style>>>,
     /// What elements with the same parent style, the same declarations and nothing of their own
     /// (no inline style) came to: they are the same style, worked out once. The parent's style is
     /// held with it, so that its address stays its own.
-    shared: HashMap<Shared, (Arc<Style>, Arc<Style>, f32, f32)>,
+    shared: FxHashMap<Shared, (Arc<Style>, Arc<Style>, f32, f32)>,
     /// What pseudo-element parts with the same host element style and declarations came to
     /// (for instance a universal `::selection` rule matched on every element).
-    part_shared: HashMap<PartShared, (Arc<Style>, Arc<Style>)>,
+    part_shared: FxHashMap<PartShared, (Arc<Style>, Arc<Style>)>,
     /// Whether any `font-size` or math function in this pass read viewport units.
     used_viewport: bool,
     /// Whether any color in this pass read `light-dark()`.
     used_color_scheme: bool,
     /// Resolved size containers computed so far during this top-down walk (`@container` & `cq*`).
-    containers: HashMap<NodeId, ContainerBox>,
+    containers: FxHashMap<NodeId, ContainerBox>,
     /// Whether any element walked in this pass established a size container.
     saw_container: bool,
+    /// Reusable selector-matching buffer across elements.
+    matched: Matched<'a>,
+    part_pool: Vec<Vec<(Rank, &'a Declaration)>>,
+    shared_scratch: Shared,
+    part_shared_scratch: PartShared,
+    siblings: SiblingCache,
 }
 
 /// Maximum inline declarations on an element that still participate in [`Walk::shared`].
 const MAX_SHARED_INLINE: usize = 4;
 
 /// What a style made by [`Walk::compute`] depends on, for elements with no or few inline styles.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Default, PartialEq, Eq, Hash)]
 struct Shared {
     /// The address of the style they inherit.
     parent: usize,
@@ -819,7 +828,7 @@ struct Shared {
 }
 
 /// What a pseudo-element style made by [`Walk::part_style_shared`] depends on.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Default, PartialEq, Eq, Hash)]
 struct PartShared {
     element: usize,
     rules: Vec<(Rank, usize)>,
@@ -877,54 +886,130 @@ impl<'a> Walk<'a> {
             root_font_size,
             root_line_height,
             memo,
-            pool: HashMap::new(),
-            shared: HashMap::new(),
-            part_shared: HashMap::new(),
+            pool: FxHashMap::default(),
+            shared: FxHashMap::default(),
+            part_shared: FxHashMap::default(),
             used_viewport: false,
             used_color_scheme: false,
-            containers: HashMap::new(),
+            containers: FxHashMap::default(),
             saw_container: false,
+            matched: Matched::default(),
+            part_pool: Vec::new(),
+            shared_scratch: Shared::default(),
+            part_shared_scratch: PartShared::default(),
+            siblings: SiblingCache::default(),
         }
     }
 
-    fn shared_key(
+    fn fill_shared_key(
         &self,
+        key: &mut Shared,
         inherited: &Arc<Style>,
         rules: &[(Rank, &Declaration)],
-        inline: &[Declaration],
-        hints: &[Declaration],
+        extra: (&[Declaration], &[Declaration]),
         cascading: Cascading,
         container: (Option<f32>, Option<f32>),
-    ) -> Option<Shared> {
-        (inline.len() + hints.len() <= MAX_SHARED_INLINE).then(|| Shared {
-            parent: Arc::as_ptr(inherited) as usize,
-            rules: rules
+    ) -> bool {
+        let (inline, hints) = extra;
+        if inline.len() + hints.len() > MAX_SHARED_INLINE {
+            return false;
+        }
+        key.parent = Arc::as_ptr(inherited) as usize;
+        key.rules.clear();
+        key.rules.extend(
+            rules
                 .iter()
-                .map(|(rank, declaration)| (*rank, std::ptr::from_ref(*declaration) as usize))
-                .collect(),
-            inline: inline
+                .map(|(rank, declaration)| (*rank, std::ptr::from_ref(*declaration) as usize)),
+        );
+        key.inline.clear();
+        key.inline.extend(
+            inline
                 .iter()
-                .map(|d| (d.name.clone(), d.value.clone(), d.important))
-                .collect(),
-            hints: hints
-                .iter()
-                .map(|d| (d.name.clone(), d.value.clone()))
-                .collect(),
-            root: cascading.root,
-            hidden: cascading.hidden,
-            revert: cascading.revert,
-            root_font_size: self.root_font_size.to_bits(),
-            root_line_height: self.root_line_height.to_bits(),
-            container_size: (
-                container.0.map_or(u32::MAX, f32::to_bits),
-                container.1.map_or(u32::MAX, f32::to_bits),
-            ),
-        })
+                .map(|d| (d.name.clone(), d.value.clone(), d.important)),
+        );
+        key.hints.clear();
+        key.hints
+            .extend(hints.iter().map(|d| (d.name.clone(), d.value.clone())));
+        key.root = cascading.root;
+        key.hidden = cascading.hidden;
+        key.revert = cascading.revert;
+        key.root_font_size = self.root_font_size.to_bits();
+        key.root_line_height = self.root_line_height.to_bits();
+        key.container_size = (
+            container.0.map_or(u32::MAX, f32::to_bits),
+            container.1.map_or(u32::MAX, f32::to_bits),
+        );
+        true
     }
 
     /// The style of one node from what it `inherited`, with those of its `wanted` parts.
     fn styled(&mut self, id: NodeId, inherited: &Arc<Style>, wanted: Parts) -> Styled {
         self.styled_with(id, inherited, wanted, false)
+    }
+
+    fn probe_sibling(
+        &mut self,
+        id: NodeId,
+        node: &crate::dom::Node,
+        inherited: &Arc<Style>,
+        root: bool,
+    ) -> SiblingProbe {
+        self.siblings.probe(
+            self.dom,
+            self.styler,
+            &mut self.cache,
+            id,
+            node,
+            inherited,
+            root,
+            (
+                self.root_font_size.to_bits(),
+                self.root_line_height.to_bits(),
+            ),
+        )
+    }
+
+    fn match_element_rules(
+        &mut self,
+        id: NodeId,
+        want_parts: bool,
+        include_starting: bool,
+    ) -> (Matched<'a>, Vec<Vec<(Rank, &'a Declaration)>>) {
+        let mut matched = std::mem::take(&mut self.matched);
+        let mut part_pool = std::mem::take(&mut self.part_pool);
+        {
+            let _time = profile::time(Phase::Matching);
+            matched_rules_into(
+                self.dom,
+                self.styler,
+                id,
+                want_parts,
+                include_starting,
+                &mut self.cache,
+                &self.containers,
+                &mut matched,
+                &mut part_pool,
+            );
+        }
+        matched.element.sort_by_key(|a| a.0);
+        (matched, part_pool)
+    }
+
+    fn record_container_state(&mut self, id: NodeId, style: &Style) -> bool {
+        let size_container = is_size_container(style);
+        if self.styler.has_container_queries || size_container {
+            if size_container {
+                self.saw_container = true;
+            }
+            record_container_box(
+                self.dom,
+                id,
+                style,
+                self.styler.environment(),
+                &mut self.containers,
+            );
+        }
+        size_container
     }
 
     fn styled_with(
@@ -941,59 +1026,75 @@ impl<'a> Walk<'a> {
                 parts: Vec::new(),
             };
         };
+        profile::element();
+        let root = id == self.dom.html || self.dom.is_iframe_document_root(id);
+        let pending_sibling = if matches!(wanted, Parts::Matching) && !include_starting {
+            match self.probe_sibling(id, node, inherited, root) {
+                SiblingProbe::Hit(hit) => {
+                    return Styled {
+                        style: hit.style,
+                        pointer: hit.pointer,
+                        parts: hit.parts,
+                    };
+                }
+                SiblingProbe::Miss(pending) => Some(pending),
+                SiblingProbe::Ineligible => None,
+            }
+        } else {
+            None
+        };
         let inline = inline_declarations(node);
         let hints = hints::presentational(self.dom, id, node);
-        let styler = self.styler;
-        profile::element();
-        let want_parts = !matches!(wanted, Parts::No);
-        let mut matched = {
-            let _time = profile::time(Phase::Matching);
-            matched_rules(
-                self.dom,
-                styler,
-                id,
-                want_parts,
-                include_starting,
-                &mut self.cache,
-                &self.containers,
-            )
-        };
-        matched.element.sort_by_key(|a| a.0);
-        let root = id == self.dom.html || self.dom.is_iframe_document_root(id);
+        let (mut matched, mut part_pool) =
+            self.match_element_rules(id, !matches!(wanted, Parts::No), include_starting);
+        let has_revert = (self.styler.revert
+            && matched.element.iter().any(|(_, d)| says_revert(d)))
+            || inline.iter().any(says_revert);
         let cascading = Cascading {
             root,
             hidden: node.attr("hidden").is_some() && node.namespace == Namespace::Html,
-            revert: styler.revert || inline.iter().any(says_revert),
+            revert: has_revert,
         };
         let container = query_container_sizes(self.dom, id, &self.containers);
         let style = self.resolve_element_style(
             inherited,
-            matched.element,
+            &matched.element,
             &inline,
             &hints,
             cascading,
             root,
             container,
         );
-        if styler.has_container_queries || is_size_container(&style) {
-            if is_size_container(&style) {
-                self.saw_container = true;
-            }
-            record_container_box(
-                self.dom,
-                id,
-                &style,
-                styler.environment(),
-                &mut self.containers,
-            );
-        }
+        let size_container = self.record_container_state(id, &style);
         let parts = {
             let _time = profile::time(Phase::Parts);
-            self.wanted_parts(node, matched.parts, wanted, &style, container)
+            self.wanted_parts(
+                node,
+                &mut matched.parts,
+                &mut part_pool,
+                wanted,
+                &style,
+                container,
+            )
         };
+        let pointer = matched.pointer;
+        self.matched = matched;
+        self.part_pool = part_pool;
+        if let Some(pending) = pending_sibling
+            && !size_container
+        {
+            self.siblings.insert(
+                pending,
+                SharedSibling {
+                    style: Arc::clone(&style),
+                    pointer,
+                    parts: parts.clone(),
+                },
+            );
+        }
         Styled {
             style,
-            pointer: matched.pointer,
+            pointer,
             parts,
         }
     }
@@ -1002,7 +1103,7 @@ impl<'a> Walk<'a> {
     fn resolve_element_style<'b>(
         &mut self,
         inherited: &Arc<Style>,
-        mut matched: Vec<(Rank, &'b Declaration)>,
+        matched: &[(Rank, &'b Declaration)],
         inline: &'b [Declaration],
         hints: &'b [Declaration],
         cascading: Cascading,
@@ -1010,32 +1111,45 @@ impl<'a> Walk<'a> {
         container: (Option<f32>, Option<f32>),
     ) -> Arc<Style> {
         let lookup = profile::time(Phase::SharedLookup);
-        let shared = self.shared_key(inherited, &matched, inline, hints, cascading, container);
-        let found = shared.as_ref().and_then(|key| self.shared.get(key));
+        let mut key = std::mem::take(&mut self.shared_scratch);
+        let shareable = self.fill_shared_key(
+            &mut key,
+            inherited,
+            matched,
+            (inline, hints),
+            cascading,
+            container,
+        );
+        let found = shareable.then(|| self.shared.get(&key)).flatten();
         drop(lookup);
         if let Some((_, style, font_size, line_height)) = found {
+            let style = Arc::clone(style);
             if root {
                 self.root_font_size = *font_size;
                 self.root_line_height = *line_height;
             }
-            return Arc::clone(style);
+            self.shared_scratch = key;
+            return style;
         }
-        if !hints.is_empty() || !inline.is_empty() {
-            matched.extend(
+        let (style, font_size, line_height) = if !hints.is_empty() || !inline.is_empty() {
+            let mut combined = Vec::with_capacity(matched.len() + hints.len() + inline.len());
+            combined.extend_from_slice(matched);
+            combined.extend(
                 hints
                     .iter()
                     .enumerate()
                     .map(|(i, declaration)| (Rank::presentational(i), declaration)),
             );
-            matched.extend(
+            combined.extend(
                 inline
                     .iter()
                     .map(|declaration| (Rank::inline(declaration.important), declaration)),
             );
-            matched.sort_by_key(|a| a.0);
-        }
-        let (style, font_size, line_height) =
-            self.compute(matched, inherited, cascading, container);
+            combined.sort_by_key(|a| a.0);
+            self.compute(&combined, inherited, cascading, container)
+        } else {
+            self.compute(matched, inherited, cascading, container)
+        };
         if root {
             self.root_font_size = font_size;
             self.root_line_height = line_height;
@@ -1044,7 +1158,7 @@ impl<'a> Walk<'a> {
             let _time = profile::time(Phase::Interning);
             intern(&mut self.pool, style)
         };
-        if let Some(key) = shared {
+        if shareable {
             self.shared.insert(
                 key,
                 (
@@ -1054,6 +1168,8 @@ impl<'a> Walk<'a> {
                     line_height,
                 ),
             );
+        } else {
+            self.shared_scratch = key;
         }
         style
     }
@@ -1063,14 +1179,15 @@ impl<'a> Walk<'a> {
     fn wanted_parts(
         &mut self,
         node: &Node,
-        matched: Vec<(PseudoElement, Vec<(Rank, &Declaration)>)>,
+        matched: &mut Vec<(PseudoElement, Vec<(Rank, &'a Declaration)>)>,
+        part_pool: &mut Vec<Vec<(Rank, &'a Declaration)>>,
         wanted: Parts,
         style: &Arc<Style>,
         container: (Option<f32>, Option<f32>),
     ) -> Vec<(PseudoElement, Arc<Style>)> {
         let mut parts = Vec::new();
-        for (part, mut declarations) in matched {
-            let wanted = match wanted {
+        for (part, mut declarations) in matched.drain(..) {
+            let is_wanted = match wanted {
                 Parts::No => false,
                 // A reset like `*, ::before, ::after { box-sizing: border-box }` is about every
                 // element, but a generated box with no `content` is no box.
@@ -1081,15 +1198,20 @@ impl<'a> Walk<'a> {
                 }
                 Parts::Only(only) => part == only,
             };
-            if wanted {
+            if is_wanted {
                 declarations.sort_by_key(|a| a.0);
-                parts.push((part, self.part_style_shared(declarations, style, container)));
+                parts.push((
+                    part,
+                    self.part_style_shared(&declarations, style, container),
+                ));
             }
+            declarations.clear();
+            part_pool.push(declarations);
         }
         if let Parts::Only(only) = wanted
             && parts.is_empty()
         {
-            parts.push((only, self.part_style_shared(Vec::new(), style, container)));
+            parts.push((only, self.part_style_shared(&[], style, container)));
         }
         parts
     }
@@ -1098,29 +1220,33 @@ impl<'a> Walk<'a> {
     /// rules written for the part, shared across elements with the same host style and rules.
     fn part_style_shared(
         &mut self,
-        declarations: Vec<(Rank, &Declaration)>,
+        declarations: &[(Rank, &Declaration)],
         element: &Arc<Style>,
         container: (Option<f32>, Option<f32>),
     ) -> Arc<Style> {
-        let key = PartShared {
-            element: Arc::as_ptr(element) as usize,
-            rules: declarations
+        let has_revert = self.styler.revert && declarations.iter().any(|(_, d)| says_revert(d));
+        let mut key = std::mem::take(&mut self.part_shared_scratch);
+        key.element = Arc::as_ptr(element) as usize;
+        key.rules.clear();
+        key.rules.extend(
+            declarations
                 .iter()
-                .map(|(rank, declaration)| (*rank, std::ptr::from_ref(*declaration) as usize))
-                .collect(),
-            revert: self.styler.revert,
-            root_font_size: self.root_font_size.to_bits(),
-            root_line_height: self.root_line_height.to_bits(),
-            container_size: (
-                container.0.map_or(u32::MAX, f32::to_bits),
-                container.1.map_or(u32::MAX, f32::to_bits),
-            ),
-        };
+                .map(|(rank, declaration)| (*rank, std::ptr::from_ref(*declaration) as usize)),
+        );
+        key.revert = has_revert;
+        key.root_font_size = self.root_font_size.to_bits();
+        key.root_line_height = self.root_line_height.to_bits();
+        key.container_size = (
+            container.0.map_or(u32::MAX, f32::to_bits),
+            container.1.map_or(u32::MAX, f32::to_bits),
+        );
         if let Some((_, style)) = self.part_shared.get(&key) {
-            return Arc::clone(style);
+            let style = Arc::clone(style);
+            self.part_shared_scratch = key;
+            return style;
         }
         let cascading = Cascading {
-            revert: self.styler.revert,
+            revert: has_revert,
             ..Cascading::default()
         };
         let made = self.compute(declarations, element, cascading, container).0;
@@ -1134,7 +1260,7 @@ impl<'a> Walk<'a> {
     /// its font and line height in pixels.
     fn compute(
         &mut self,
-        matched: Vec<(Rank, &Declaration)>,
+        matched: &[(Rank, &Declaration)],
         inherited: &Style,
         cascading: Cascading,
         container: (Option<f32>, Option<f32>),
@@ -1168,7 +1294,7 @@ impl<'a> Walk<'a> {
             let _time = profile::time(Phase::Variables);
             if varied
                 || !self.styler.properties.is_empty()
-                || style.plain().keys().any(|key| key.starts_with('\u{0}'))
+                || style.own().keys().any(|key| key.starts_with('\u{0}'))
             {
                 resolve_variables(&mut style, inherited);
             }
@@ -1179,6 +1305,7 @@ impl<'a> Walk<'a> {
             let _time = profile::time(Phase::Colors);
             normalize_colors(
                 &mut style,
+                inherited,
                 env.dark,
                 &mut self.memo,
                 &mut self.used_color_scheme,
@@ -1199,7 +1326,7 @@ impl<'a> Walk<'a> {
         );
         {
             let _time = profile::time(Phase::Absolutize);
-            absolutize_inherited_lengths(&mut style, font_size, root_font);
+            absolutize_inherited_lengths(&mut style, inherited, font_size, root_font);
         }
         style.clear_touched();
         style.intern_customs(&mut self.memo.customs);
@@ -1279,23 +1406,21 @@ impl<'a> Walk<'a> {
             container_width: container.0,
             container_height: container.1,
         };
-        compute_math(style, metrics, env, &mut self.memo, &mut self.used_viewport);
+        compute_math(
+            style,
+            inherited,
+            metrics,
+            env,
+            &mut self.memo,
+            &mut self.used_viewport,
+        );
         (font_size, line_height)
     }
 }
 
 /// The properties of a parent a child takes unless something says otherwise.
 fn inheritable(parent: &Style) -> Style {
-    // Sized for what is passed down; the custom properties, which are most of it, are shared.
-    let mut out = parent.with_shared_customs(parent.plain().len());
-    out.extend(
-        parent
-            .plain()
-            .iter()
-            .filter(|(key, _)| is_inherited(key))
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
-    out
+    parent.inherit_from()
 }
 
 /// The declarations of an element's `style` attribute.
@@ -1308,149 +1433,6 @@ fn inline_declarations(node: &Node) -> Vec<Declaration> {
             important: node.has_important(name),
         })
         .collect()
-}
-
-/// The custom properties of `style` with a `var()` in them, taken out of it: the ones the node
-/// declares, since what it inherits is resolved already.
-fn take_own_customs(style: &mut Style) -> HashMap<String, String> {
-    let mut names: Vec<String> = style.touched().to_vec();
-    names.sort_unstable();
-    names.dedup();
-    let varied: Vec<String> = names
-        .into_iter()
-        .filter(|name| style.get(name).is_some_and(|value| value.contains("var(")))
-        .collect();
-    varied
-        .into_iter()
-        .filter_map(|name| style.remove(&name).map(|value| (name, value)))
-        .collect()
-}
-
-/// Whether `property`, once a `var()` in it is read, may be several words of a shorthand's,
-/// which can be told apart only then.
-fn is_reopened_shorthand(property: &str) -> bool {
-    matches!(
-        property,
-        "transition"
-            | "animation"
-            | "background"
-            | "mask"
-            | "list-style"
-            | "margin"
-            | "padding"
-            | "inset"
-            | "border"
-            | "border-top"
-            | "border-right"
-            | "border-bottom"
-            | "border-left"
-            | "border-width"
-            | "border-style"
-            | "border-color"
-            | "border-radius"
-            | "outline"
-            | "grid-template"
-    )
-}
-
-/// `var()` resolved against what `style` holds, custom properties included; a value that
-/// cannot be falls back to what it inherits, if it is inherited.
-fn resolve_variables(style: &mut Style, inherited: &Style) {
-    // What a node inherits is resolved already (no `var()` left in a custom property): a custom
-    // property is substituted on the node that declares it, and its children take that value.
-    // So only the custom properties with a `var()` in them are the node's own to work out, among
-    // themselves (a cycle makes them invalid) and against the rest, which are as they are. The
-    // other properties then read `style` itself.
-    let own = take_own_customs(style);
-    if !own.is_empty() {
-        resolve_custom_into(&own, style);
-    }
-    // Only the node's own custom properties can be too long to be substituted: they are dropped,
-    // as they are when resolved.
-    let too_long = style.touched().iter().filter(|name| {
-        style
-            .get(name)
-            .is_some_and(|value| value.len() > MAX_VARIABLE_BYTES)
-    });
-    let mut resolutions: Vec<(String, Option<String>, bool)> =
-        too_long.map(|name| (name.clone(), None, false)).collect();
-    resolutions.extend(
-        style
-            .plain()
-            .iter()
-            .filter(|(_, value)| value.contains("var("))
-            .map(|(key, value)| (key.clone(), substitute(value, &*style, 0), true)),
-    );
-    let mut reopen = Vec::new();
-    for (key, resolved, varied) in resolutions {
-        match resolved {
-            Some(value) => {
-                // What a `var()` stood for may be several words of a shorthand's, which can be
-                // told apart only now.
-                if varied && is_reopened_shorthand(&key) {
-                    reopen.push((key.clone(), value.clone()));
-                }
-                style.insert(key, value);
-            }
-            None => {
-                style.remove(&key);
-                if !key.starts_with("--")
-                    && is_inherited(&key)
-                    && let Some(value) = inherited.get(&key)
-                {
-                    style.insert(key, value.clone());
-                }
-            }
-        }
-    }
-    for (key, value) in reopen {
-        if let Some(expand) = expansion(&key) {
-            // Only the longhands nothing declared after the shorthand take what it comes to.
-            let mut opened = Style::new();
-            expand(&mut opened, &key, &value);
-            for (longhand, text) in opened {
-                // A longhand is the shorthand's to set when it marked it last.
-                let marked = style
-                    .get(&pending(&longhand))
-                    .is_some_and(|owner| owner.is_empty() || *owner == key);
-                if longhand == key || marked {
-                    style.insert(longhand, text);
-                }
-            }
-        }
-    }
-    map_waiting_logical(style);
-    style.retain_plain(|k| !k.starts_with('\u{0}'));
-}
-
-/// The logical shorthands with a `var()` in them, mapped now that the `var()` is read: their two
-/// values, or none (invalid at computed-value time, so what they set is unset).
-fn map_waiting_logical(style: &mut Style) {
-    let waiting: Vec<(String, String)> = style
-        .plain()
-        .iter()
-        .filter(|(key, _)| key.starts_with(LOGICAL))
-        .map(|(key, text)| (key[LOGICAL.len()..].to_owned(), text.clone()))
-        .collect();
-    for (name, text) in waiting {
-        let mut chars = text.chars();
-        let rtl = chars.next() == Some('1');
-        let wm = chars
-            .next()
-            .map_or(WritingMode::HorizontalTb, WritingMode::from_code);
-        let value = chars.as_str();
-        let names = physical(&name, "", rtl, wm).unwrap_or_default();
-        let values = physical(&name, value, rtl, wm).unwrap_or_default();
-        for (at, (edge, _)) in names.iter().enumerate() {
-            if !style.contains_key(&pending(edge)) {
-                continue;
-            }
-            match values.get(at) {
-                Some((_, text)) => style.insert(edge.clone(), text.clone()),
-                None => style.remove(edge),
-            };
-        }
-    }
 }
 
 fn is_size_container(style: &Style) -> bool {
@@ -1467,7 +1449,7 @@ fn seed_ancestor_containers(
     root: NodeId,
     styles: &HashMap<NodeId, Arc<Style>>,
     env: &Environment,
-    containers: &mut HashMap<NodeId, ContainerBox>,
+    containers: &mut FxHashMap<NodeId, ContainerBox>,
 ) {
     let mut chain = Vec::new();
     let mut anc = dom.flat_parent(root);

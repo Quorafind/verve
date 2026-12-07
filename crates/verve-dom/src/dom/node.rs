@@ -268,7 +268,7 @@ impl Children {
 ///
 /// Parser-created elements with identical attributes share a single `Arc<ElementData>`; script
 /// mutations clone on write via `Arc::make_mut`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct ElementData {
     /// Every attribute, in the order they were set, each with its text as written (`class` and
     /// `style` too: the classes and the declarations below are what those say).
@@ -278,7 +278,39 @@ pub struct ElementData {
     pub style: Box<[(Arc<str>, Box<str>)]>,
     /// Inline declaration property names marked `!important`.
     pub important: Box<[Arc<str>]>,
+    /// True when `style` / `important` were mutated via CSSOM and the cached `"style"` string in
+    /// `attrs` is stale until serialized lazily on read.
+    pub(crate) style_attr_dirty: bool,
 }
+
+impl PartialEq for ElementData {
+    fn eq(&self, other: &Self) -> bool {
+        if self.classes != other.classes
+            || self.style != other.style
+            || self.important != other.important
+            || self.attrs.len() != other.attrs.len()
+        {
+            return false;
+        }
+        if !self.style_attr_dirty && !other.style_attr_dirty {
+            return self.attrs == other.attrs;
+        }
+        self.attrs
+            .iter()
+            .zip(other.attrs.iter())
+            .all(|((ka, va), (kb, vb))| {
+                if ka != kb {
+                    return false;
+                }
+                if ka.as_ref() == "style" {
+                    return true;
+                }
+                va == vb
+            })
+    }
+}
+
+impl Eq for ElementData {}
 
 impl ElementData {
     #[inline]
@@ -290,6 +322,9 @@ impl ElementData {
     }
 
     pub(crate) fn upsert_attr(&mut self, key: &str, value: &str) {
+        if key == "style" {
+            self.style_attr_dirty = false;
+        }
         if let Some(entry) = self.attrs.iter_mut().find(|(k, _)| k.as_ref() == key) {
             entry.1 = value.into();
             return;
@@ -300,7 +335,23 @@ impl ElementData {
         self.attrs = next.into_boxed_slice();
     }
 
+    /// Ensures a `"style"` slot exists in `attrs` (preserving attribute order) and marks its
+    /// cached text dirty so serialization can be deferred until an attribute read.
+    pub(crate) fn mark_style_attr_dirty(&mut self) {
+        self.style_attr_dirty = true;
+        if self.attrs.iter().any(|(k, _)| k.as_ref() == "style") {
+            return;
+        }
+        let mut next = Vec::with_capacity(self.attrs.len() + 1);
+        next.extend(std::mem::take(&mut self.attrs).into_vec());
+        next.push((intern_attr("style"), Box::<str>::from("")));
+        self.attrs = next.into_boxed_slice();
+    }
+
     pub(crate) fn remove_attr(&mut self, key: &str) {
+        if key == "style" {
+            self.style_attr_dirty = false;
+        }
         if !self.attrs.iter().any(|(k, _)| k.as_ref() == key) {
             return;
         }
@@ -332,34 +383,51 @@ impl ElementData {
             .map(|k| intern_attr(&k))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        self.style_attr_dirty = false;
     }
 
     pub(crate) fn clear_style(&mut self) {
         self.style = Box::new([]);
         self.important = Box::new([]);
+        self.style_attr_dirty = false;
     }
 
     pub(crate) fn remove_style_prop(&mut self, property: &str) {
         let mut style = std::mem::take(&mut self.style).into_vec();
         style.retain(|(k, _)| k.as_ref() != property);
         self.style = style.into_boxed_slice();
-        let mut imp = std::mem::take(&mut self.important).into_vec();
-        imp.retain(|k| k.as_ref() != property);
-        self.important = imp.into_boxed_slice();
+        if self.important.iter().any(|k| k.as_ref() == property) {
+            let mut imp = std::mem::take(&mut self.important).into_vec();
+            imp.retain(|k| k.as_ref() != property);
+            self.important = imp.into_boxed_slice();
+        }
     }
 
     pub(crate) fn set_style_prop(&mut self, property: &str, value: &str, important: bool) {
-        let mut style = std::mem::take(&mut self.style).into_vec();
-        style.retain(|(k, _)| k.as_ref() != property);
-        style.push((intern_attr(property), value.into()));
-        self.style = style.into_boxed_slice();
-
-        let mut imp = std::mem::take(&mut self.important).into_vec();
-        imp.retain(|k| k.as_ref() != property);
-        if important {
-            imp.push(intern_attr(property));
+        if let Some(pos) = self.style.iter().position(|(k, _)| k.as_ref() == property) {
+            let last = self.style.len() - 1;
+            if pos != last {
+                self.style[pos..].rotate_left(1);
+            }
+            self.style[last].1 = value.into();
+        } else {
+            let mut style = Vec::with_capacity(self.style.len() + 1);
+            style.extend(std::mem::take(&mut self.style).into_vec());
+            style.push((intern_attr(property), value.into()));
+            self.style = style.into_boxed_slice();
         }
-        self.important = imp.into_boxed_slice();
+
+        let had_imp = self.important.iter().any(|k| k.as_ref() == property);
+        if important && !had_imp {
+            let mut imp = Vec::with_capacity(self.important.len() + 1);
+            imp.extend(std::mem::take(&mut self.important).into_vec());
+            imp.push(intern_attr(property));
+            self.important = imp.into_boxed_slice();
+        } else if !important && had_imp {
+            let mut imp = std::mem::take(&mut self.important).into_vec();
+            imp.retain(|k| k.as_ref() != property);
+            self.important = imp.into_boxed_slice();
+        }
     }
 }
 
@@ -499,6 +567,11 @@ impl Node {
     #[inline]
     pub fn style(&self) -> &[(Arc<str>, Box<str>)] {
         self.element.as_deref().map_or(&[], |e| &e.style)
+    }
+
+    #[inline]
+    pub(crate) fn style_attr_dirty(&self) -> bool {
+        self.element.as_deref().is_some_and(|e| e.style_attr_dirty)
     }
 
     #[inline]

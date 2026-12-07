@@ -1,16 +1,17 @@
 //! Declaration application for the cascade: logical-to-physical mapping, `font` shorthand
 //! deferral, `all` reset shorthand, and `revert` / `revert-layer` history rollback.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::cascade::{Precedence, Rank};
 use super::layer::{History, Place};
 use super::logical::{LOGICAL, WritingMode, is_pair, maybe_logical, physical};
 use super::sheet::Declaration;
-use super::shorthand::{expansion, longhands, note_var};
+use super::shorthand::{expansion, longhands, note_var, pending};
 use super::style::Style;
 use super::values::{
-    CssKeyword, FONT_LONGHANDS, css_keyword, font_longhands, is_inherited, set_declared,
+    CssKeyword, FONT_LONGHANDS, MAX_VARIABLE_BYTES, css_keyword, font_longhands, is_inherited,
+    resolve_custom_into, set_declared, substitute,
 };
 
 /// Whether a declaration's value is the keyword `revert` or `revert-layer`.
@@ -58,14 +59,20 @@ impl<'a> Font<'a> {
 /// so that `revert` and `revert-layer` can roll it back.
 pub(super) fn apply<'a>(
     style: &mut Style,
-    matched: Vec<(Rank, &'a Declaration)>,
+    matched: &[(Rank, &'a Declaration)],
     inherited: &Style,
     revert: bool,
     hidden: bool,
 ) -> Font<'a> {
     let mut font = Font::default();
+    let last_revert_idx = if revert {
+        matched.iter().rposition(|(_, d)| says_revert(d))
+    } else {
+        None
+    };
+    let track_revert = last_revert_idx.is_some();
     let mut history = History::default();
-    if revert && hidden {
+    if track_revert && hidden {
         history.record("display", (Precedence::UserAgent, 0), Some("none"));
     }
     // Logical properties are swapped for the physical ones the element's own `direction` and
@@ -73,11 +80,12 @@ pub(super) fn apply<'a>(
     let logical_axes = matched
         .iter()
         .any(|(_, d)| maybe_logical(&d.name))
-        .then(|| (is_rtl(style, &matched), writing_mode_of(style, &matched)));
+        .then(|| (is_rtl(style, matched), writing_mode_of(style, matched)));
     // `direction: revert` is what the user agent's sheet said (`dir=rtl` is one of its rules),
     // and the inherited direction when it said nothing.
     let mut ua_direction: Option<&str> = None;
-    for (rank, declaration) in matched {
+    for (idx, &(rank, declaration)) in matched.iter().enumerate() {
+        let active_revert = last_revert_idx.is_some_and(|last| idx <= last);
         font.note(&declaration.name, &declaration.value);
         let mut text = declaration.value.as_str();
         if declaration.name == "direction" {
@@ -91,7 +99,15 @@ pub(super) fn apply<'a>(
         match mapped {
             Some(declared) => {
                 for (name, value) in &declared {
-                    apply_one(style, &mut history, rank, name, value, inherited, revert);
+                    apply_one(
+                        style,
+                        &mut history,
+                        rank,
+                        name,
+                        value,
+                        inherited,
+                        active_revert,
+                    );
                 }
                 // The two values of `margin-inline: var(--m)` are told apart once `--m` is
                 // known: until then each edge holds the whole text, marked, and the
@@ -110,7 +126,15 @@ pub(super) fn apply<'a>(
             None => {
                 let name = &declaration.name;
                 let value = text;
-                apply_one(style, &mut history, rank, name, value, inherited, revert);
+                apply_one(
+                    style,
+                    &mut history,
+                    rank,
+                    name,
+                    value,
+                    inherited,
+                    active_revert,
+                );
             }
         }
     }
@@ -282,8 +306,8 @@ fn apply_all(
         }
         CssKeyword::Unset => {
             style.retain_plain(|k| keep(k));
-            for (k, v) in inherited.plain() {
-                if !keep(k) && !k.starts_with('\u{0}') && is_inherited(k) {
+            for (k, v) in inherited.inherited_iter() {
+                if !keep(k) && !k.starts_with('\u{0}') {
                     style.insert(k.clone(), v.clone());
                 }
             }
@@ -291,7 +315,7 @@ fn apply_all(
         }
         CssKeyword::Inherit => {
             style.retain_plain(|k| keep(k));
-            for (k, v) in inherited.plain() {
+            for (k, v) in inherited.plain_iter() {
                 if !keep(k) && !k.starts_with('\u{0}') {
                     style.insert(k.clone(), v.clone());
                 }
@@ -299,8 +323,8 @@ fn apply_all(
         }
         CssKeyword::Revert | CssKeyword::RevertLayer => {
             let mut keys: HashSet<String> = style
-                .plain()
-                .keys()
+                .plain_iter()
+                .map(|(k, _)| k)
                 .filter(|k| !keep(k) && !k.starts_with('\u{0}'))
                 .cloned()
                 .collect();
@@ -332,5 +356,157 @@ fn apply_all(
     }
     if let Some(before) = before {
         record_diff(&before, style, history, rank.place());
+    }
+}
+
+/// The custom properties of `style` with a `var()` in them, taken out of it: the ones the node
+/// declares, since what it inherits is resolved already.
+fn take_own_customs(style: &mut Style) -> HashMap<String, String> {
+    let mut names: Vec<String> = style.touched().to_vec();
+    names.sort_unstable();
+    names.dedup();
+    let varied: Vec<String> = names
+        .into_iter()
+        .filter(|name| style.get(name).is_some_and(|value| value.contains("var(")))
+        .collect();
+    varied
+        .into_iter()
+        .filter_map(|name| style.remove(&name).map(|value| (name, value)))
+        .collect()
+}
+
+/// Whether `property`, once a `var()` in it is read, may be several words of a shorthand's,
+/// which can be told apart only then.
+fn is_reopened_shorthand(property: &str) -> bool {
+    matches!(
+        property,
+        "transition"
+            | "animation"
+            | "background"
+            | "mask"
+            | "list-style"
+            | "margin"
+            | "padding"
+            | "inset"
+            | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-width"
+            | "border-style"
+            | "border-color"
+            | "border-radius"
+            | "outline"
+            | "grid-template"
+    )
+}
+
+/// `var()` resolved against what `style` holds, custom properties included; a value that
+/// cannot be falls back to what it inherits, if it is inherited.
+pub(super) fn resolve_variables(style: &mut Style, inherited: &Style) {
+    // What a node inherits is resolved already (no `var()` left in a custom property): a custom
+    // property is substituted on the node that declares it, and its children take that value.
+    // So only the custom properties with a `var()` in them are the node's own to work out, among
+    // themselves (a cycle makes them invalid) and against the rest, which are as they are. The
+    // other properties then read `style` itself.
+    let own = take_own_customs(style);
+    if !own.is_empty() {
+        resolve_custom_into(&own, style);
+    }
+    // Only the node's own custom properties can be too long to be substituted: they are dropped,
+    // as they are when resolved.
+    let too_long = style.touched().iter().filter(|name| {
+        style
+            .get(name)
+            .is_some_and(|value| value.len() > MAX_VARIABLE_BYTES)
+    });
+    let mut resolutions: Vec<(String, Option<String>, bool)> =
+        too_long.map(|name| (name.clone(), None, false)).collect();
+    if style.shares_inherited_with(inherited) {
+        resolutions.extend(
+            style
+                .own()
+                .iter()
+                .filter(|(_, value)| value.contains("var("))
+                .map(|(key, value)| (key.clone(), substitute(value, &*style, 0), true)),
+        );
+    } else {
+        resolutions.extend(
+            style
+                .plain_iter()
+                .filter(|(_, value)| value.contains("var("))
+                .map(|(key, value)| (key.clone(), substitute(value, &*style, 0), true)),
+        );
+    }
+    let mut reopen = Vec::new();
+    for (key, resolved, varied) in resolutions {
+        match resolved {
+            Some(value) => {
+                // What a `var()` stood for may be several words of a shorthand's, which can be
+                // told apart only now.
+                if varied && is_reopened_shorthand(&key) {
+                    reopen.push((key.clone(), value.clone()));
+                }
+                style.insert(key, value);
+            }
+            None => {
+                style.remove(&key);
+                if !key.starts_with("--")
+                    && is_inherited(&key)
+                    && let Some(value) = inherited.get(&key)
+                {
+                    style.insert(key, value.clone());
+                }
+            }
+        }
+    }
+    for (key, value) in reopen {
+        if let Some(expand) = expansion(&key) {
+            // Only the longhands nothing declared after the shorthand take what it comes to.
+            let mut opened = Style::new();
+            expand(&mut opened, &key, &value);
+            for (longhand, text) in opened {
+                // A longhand is the shorthand's to set when it marked it last.
+                let marked = style
+                    .get(&pending(&longhand))
+                    .is_some_and(|owner| owner.is_empty() || *owner == key);
+                if longhand == key || marked {
+                    style.insert(longhand, text);
+                }
+            }
+        }
+    }
+    map_waiting_logical(style);
+    style.retain_own(|k| !k.starts_with('\u{0}'));
+}
+
+/// The logical shorthands with a `var()` in them, mapped now that the `var()` is read: their two
+/// values, or none (invalid at computed-value time, so what they set is unset).
+fn map_waiting_logical(style: &mut Style) {
+    let waiting: Vec<(String, String)> = style
+        .own()
+        .iter()
+        .filter(|(key, _)| key.starts_with(LOGICAL))
+        .map(|(key, text)| (key[LOGICAL.len()..].to_owned(), text.clone()))
+        .collect();
+    for (name, text) in waiting {
+        let mut chars = text.chars();
+        let rtl = chars.next() == Some('1');
+        let wm = chars
+            .next()
+            .map_or(WritingMode::HorizontalTb, WritingMode::from_code);
+        let value = chars.as_str();
+        let names = physical(&name, "", rtl, wm).unwrap_or_default();
+        let values = physical(&name, value, rtl, wm).unwrap_or_default();
+        for (at, (edge, _)) in names.iter().enumerate() {
+            if !style.contains_key(&pending(edge)) {
+                continue;
+            }
+            match values.get(at) {
+                Some((_, text)) => style.insert(edge.clone(), text.clone()),
+                None => style.remove(edge),
+            };
+        }
     }
 }
