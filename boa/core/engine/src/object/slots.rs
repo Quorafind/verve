@@ -230,6 +230,23 @@ impl SlotArray {
         }
     }
 
+    /// Overwrites an already-in-use non-RC slot `idx` with a non-RC, non-GC primitive [`RawValue`]
+    /// (e.g. `RegExp.lastIndex` `Int32`), skipping `TracedValue` drop and write barriers.
+    #[inline]
+    pub(crate) fn set_raw_primitive_in_place(self, idx: u32, raw: RawValue) {
+        debug_assert!(!raw.is_gc_cell());
+        // SAFETY: `self.0` is a live `SlotArrayCell`; caller verified old slot is non-RC and `idx < used`.
+        #[allow(clippy::cast_ptr_alignment)]
+        unsafe {
+            let base = self
+                .0
+                .as_ptr()
+                .add(SLOT_ARRAY_DATA_OFFSET)
+                .cast::<RawValue>();
+            base.add(idx as usize).write(raw);
+        }
+    }
+
     /// Grows `old` to at least `min_cap` (`4 -> 8 -> 16 -> 2x`), preserving live entries across GC.
     #[must_use]
     pub(crate) fn grow_in(old: Self, min_cap: u32, heap: &mut Heap) -> Self {

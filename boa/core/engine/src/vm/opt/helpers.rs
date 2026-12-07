@@ -7,11 +7,13 @@ use std::ptr::{self, NonNull};
 
 use boa_heap::{CellPtr, RawValue, ValueTag, align_up};
 use boa_jit_abi::{
-    Bump, CELL_ALIGN, HOLE_BITS, JitContext, NULL_BITS, ObjectFlags, STRING_CELL_DATA_OFFSET,
-    UNDEFINED_BITS,
+    Bump, CELL_ALIGN, HOLE_BITS, JitContext, NULL_BITS, OTHER_TAG, ObjectFlags,
+    STRING_CELL_DATA_OFFSET, UNDEFINED_BITS,
 };
 use boa_string::{JsStr, JsStrVariant, JsString, StaticJsStrings};
 
+use crate::builtins::iterable::{Stepper, entry_destructuring_is_unobservable};
+use crate::builtins::map::map_iterator::{MapIterator, RawMapStep};
 use crate::builtins::map::ordered_map::OrderedMap;
 use crate::builtins::number::format_i32_bytes;
 use crate::builtins::set::ordered_set::OrderedSet;
@@ -19,8 +21,9 @@ use crate::builtins::{Array, RegExp};
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
 use crate::object::cell::{
-    alloc_map_cell_in, alloc_native_cell_in, cell_downcast_mut, cell_downcast_ref, cell_is_array,
-    cell_map_delete_raw, cell_map_get_raw, cell_map_has_raw, cell_map_set_raw, cell_set_inobject,
+    alloc_map_cell_in, alloc_native_cell_in, cell_downcast_ref, cell_is_array, cell_map_delete_raw,
+    cell_map_get_raw, cell_map_has_raw, cell_map_set_raw, cell_set_add_raw, cell_set_delete_raw,
+    cell_set_inobject,
 };
 use crate::object::internal_methods::ORDINARY_INTERNAL_METHODS;
 use crate::object::protectors::ProtectorKind;
@@ -1688,14 +1691,13 @@ pub(super) extern "C" fn rt_t2_set_add(jcx: *mut JitContext, set_bits: u64, val_
             "method `Set.prototype.add` called on incompatible receiver",
         );
     };
-    let Some(mut set) = cell_downcast_mut::<OrderedSet>(cell) else {
+    let Some(_) = cell_set_add_raw(cell, RawValue::from_bits(val_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Set.prototype.add` called on incompatible receiver",
         );
     };
-    let _ = set.add_raw(RawValue::from_bits(val_bits));
     set_bits
 }
 
@@ -1745,14 +1747,14 @@ pub(super) extern "C" fn rt_t2_set_delete(
             "method `Set.prototype.delete` called on incompatible receiver",
         );
     };
-    let Some(mut set) = cell_downcast_mut::<OrderedSet>(cell) else {
+    let Some(removed) = cell_set_delete_raw(cell, RawValue::from_bits(val_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Set.prototype.delete` called on incompatible receiver",
         );
     };
-    if set.delete_raw(RawValue::from_bits(val_bits)) {
+    if removed {
         RawValue::TRUE.to_bits()
     } else {
         RawValue::FALSE.to_bits()
@@ -1814,17 +1816,177 @@ pub(super) extern "C" fn rt_t2_get_sync_iter(jcx: *mut JitContext, src_bits: u64
     RawValue::from_i32(neg_id).to_bits()
 }
 
+/// `RuntimeFn::IterStep` mode: normal value step.
+pub(super) const ITER_STEP_MODE_NORMAL: i32 = 0;
+/// `RuntimeFn::IterStep` mode: yielded value register is dead (skip allocating match arrays).
+pub(super) const ITER_STEP_MODE_DISCARD: i32 = 1;
+/// `RuntimeFn::IterStep` mode: `for (const [k, v] of expr)` with dead `k`, returning `v`.
+pub(super) const ITER_STEP_MODE_ENTRY_VALUE: i32 = 2;
+/// `RuntimeFn::IterStep` mode: `for (const [k, v] of expr)` with dead `v`, returning `k`.
+pub(super) const ITER_STEP_MODE_ENTRY_KEY: i32 = 3;
+/// Internal sentinel returned by `rt_t2_iter_step` (never escapes to JS) instructing T2 to
+/// deoptimize back to `IteratorNext` without advancing the iterator.
+pub(super) const ITER_STEP_DEOPT_BITS: u64 = OTHER_TAG | 3;
+
+#[inline]
+fn pop_generic_iter_slot(exec: &mut T2ExecCtx, context: &mut crate::Context, slot: usize) {
+    let iters = &mut context.vm.frame_mut().iterators;
+    if slot + 1 == iters.len() {
+        drop(iters.pop());
+    } else if slot < iters.len() {
+        drop(iters.remove(slot));
+    }
+    exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+}
+
 /// Safepoint-protected synchronous `IteratorStep + IteratorValue` for non-array `for-of` loops.
 ///
-/// Uses the zero-result-object `RegExp::try_fast_iterator_step_cell` path for `matchAll` and
-/// falls back to full `IteratorRecord::step` + `value` for any other built-in or user iterator.
-/// Returns `HOLE_BITS` when exhausted (popping the iterator unless code invalidation triggers a
-/// deopt to `IteratorDone`), or the next yielded value otherwise.
-pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u64) -> u64 {
+/// Uses zero-GC fast paths for `MapIterator` raw stepping and dead-value `RegExpStringIterator`
+/// stepping before entering the safepoint/bump-sync wrapper for general iterators.
+/// Returns `HOLE_BITS` when exhausted, `ITER_STEP_DEOPT_BITS` to deopt safely at `IteratorNext`
+/// (entry-mode fallback), or the next yielded raw value otherwise.
+pub(super) extern "C" fn rt_t2_iter_step(
+    jcx: *mut JitContext,
+    neg_slot_bits: u64,
+    mode_bits: u64,
+) -> u64 {
     // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
     // SAFETY: `exec.context` points to the live active `Context`.
     let context = unsafe { &mut *exec.context };
+
+    let slot = RawValue::from_bits(neg_slot_bits)
+        .as_i32()
+        .filter(|&n| n < 0)
+        .and_then(|n| usize::try_from(-i64::from(n) - 1).ok());
+    let Some(slot) = slot else {
+        return HOLE_BITS;
+    };
+    let mode = RawValue::from_bits(mode_bits)
+        .as_i32()
+        .unwrap_or(ITER_STEP_MODE_NORMAL);
+
+    // Zero-GC fast paths (no heap allocation, no JS execution, no safepoint/bump-sync overhead).
+    if let Some((stepper, iter_cell)) = context
+        .vm
+        .frame()
+        .iterators
+        .get(slot)
+        .and_then(|r| r.stepper().map(|s| (s, r.iterator_cell_ptr())))
+    {
+        if mode == ITER_STEP_MODE_ENTRY_VALUE || mode == ITER_STEP_MODE_ENTRY_KEY {
+            if matches!(stepper, Stepper::Map) && entry_destructuring_is_unobservable(context) {
+                match MapIterator::advance_entry_raw_cell(iter_cell) {
+                    RawMapStep::Next(k_raw, Some(v_raw)) => {
+                        if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                            rec_mut.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
+                        }
+                        let out = if mode == ITER_STEP_MODE_ENTRY_KEY {
+                            k_raw
+                        } else {
+                            v_raw
+                        };
+                        let bits = out.to_bits();
+                        if is_external_rc_bits(bits) {
+                            pin_rc_return(exec, context, TracedValue::clone_from_raw(out));
+                        }
+                        return bits;
+                    }
+                    RawMapStep::Done => {
+                        pop_generic_iter_slot(exec, context, slot);
+                        return HOLE_BITS;
+                    }
+                    RawMapStep::Next(_, None) | RawMapStep::NotApplicable => {}
+                }
+            }
+            return ITER_STEP_DEOPT_BITS;
+        }
+
+        if mode == ITER_STEP_MODE_DISCARD {
+            if matches!(stepper, Stepper::RegExpString) {
+                match RegExp::try_fast_iterator_step_discard_cell(iter_cell, context) {
+                    crate::builtins::regexp::FastIterStep::Next(_) => {
+                        if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                            rec_mut.finish_unboxed_raw_step(Some((RawValue::UNDEFINED, None)));
+                        }
+                        return UNDEFINED_BITS;
+                    }
+                    crate::builtins::regexp::FastIterStep::Done => {
+                        pop_generic_iter_slot(exec, context, slot);
+                        return HOLE_BITS;
+                    }
+                    crate::builtins::regexp::FastIterStep::Fallback => {}
+                }
+            } else if matches!(stepper, Stepper::Map) {
+                match MapIterator::advance_raw_cell(iter_cell) {
+                    RawMapStep::Next(first, second) => {
+                        if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                            rec_mut.finish_unboxed_raw_step(Some((first, second)));
+                        }
+                        return UNDEFINED_BITS;
+                    }
+                    RawMapStep::Done => {
+                        pop_generic_iter_slot(exec, context, slot);
+                        return HOLE_BITS;
+                    }
+                    RawMapStep::NotApplicable => {}
+                }
+            }
+        } else if matches!(stepper, Stepper::Map) {
+            match MapIterator::advance_raw_cell(iter_cell) {
+                RawMapStep::Next(val_raw, None) => {
+                    if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                        rec_mut.finish_unboxed_raw_step(Some((val_raw, None)));
+                    }
+                    let bits = val_raw.to_bits();
+                    if is_external_rc_bits(bits) {
+                        pin_rc_return(exec, context, TracedValue::clone_from_raw(val_raw));
+                    }
+                    return bits;
+                }
+                RawMapStep::Done => {
+                    pop_generic_iter_slot(exec, context, slot);
+                    return HOLE_BITS;
+                }
+                RawMapStep::Next(k_raw, Some(v_raw)) => {
+                    // `Map` entry yielded as an Array (`for (const e of m)`): record raw step and
+                    // materialize the 2-element Array below under safepoint protection.
+                    if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                        rec_mut.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
+                    }
+                    let had_bump = exec.bump_start != 0;
+                    let _bump_guard = if had_bump {
+                        sync_jit_bump(exec, &mut context.heap);
+                        Some(T2BumpRefreshGuard::new(exec))
+                    } else {
+                        None
+                    };
+                    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+                        return HOLE_BITS;
+                    };
+                    let _sp_guard = T2SafepointGuard::push(
+                        context,
+                        ActiveT2Safepoint {
+                            opt_cell,
+                            ret_pc: exec.safepoint_ret_pc,
+                            caller_sp: exec.safepoint_caller_sp,
+                            callee_bits: k_raw.to_bits(),
+                            this_bits: v_raw.to_bits(),
+                            args_ptr: ptr::null(),
+                            argc: 0,
+                        },
+                    );
+                    let k = TracedValue::clone_from_raw(k_raw).into_js_value();
+                    let v = TracedValue::clone_from_raw(v_raw).into_js_value();
+                    let arr = Array::create_array_from_list([k, v], context);
+                    return TracedValue::from_js_value(arr.into()).to_bits();
+                }
+                RawMapStep::NotApplicable => {}
+            }
+        }
+    } else if mode == ITER_STEP_MODE_ENTRY_VALUE || mode == ITER_STEP_MODE_ENTRY_KEY {
+        return ITER_STEP_DEOPT_BITS;
+    }
 
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
@@ -1849,13 +2011,6 @@ pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u6
         },
     );
 
-    let slot = RawValue::from_bits(neg_slot_bits)
-        .as_i32()
-        .filter(|&n| n < 0)
-        .and_then(|n| usize::try_from(-i64::from(n) - 1).ok());
-    let Some(slot) = slot else {
-        return HOLE_BITS;
-    };
     let iter_len = context.vm.frame().iterators.len();
     if slot >= iter_len {
         return HOLE_BITS;
@@ -1864,10 +2019,7 @@ pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u6
     // Ultra-fast path: `RegExpStringIterator` (e.g. `str.matchAll(re)`) under intact `RegExpExec`
     // protector — zero `{value, done}` object, zero `JsObject` root wrapper, direct match cell.
     if let Some(rec) = context.vm.frame().iterators.get(slot)
-        && matches!(
-            rec.stepper(),
-            Some(crate::builtins::iterable::Stepper::RegExpString)
-        )
+        && matches!(rec.stepper(), Some(Stepper::RegExpString))
     {
         let iter_cell = rec.iterator_cell_ptr();
         match RegExp::try_fast_iterator_step_cell(iter_cell, context) {
@@ -1880,12 +2032,7 @@ pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u6
                     .map_or(UNDEFINED_BITS, RawValue::to_bits);
             }
             crate::builtins::regexp::FastIterStep::Done => {
-                if slot + 1 == context.vm.frame().iterators.len() {
-                    drop(context.vm.frame_mut().iterators.pop());
-                } else {
-                    drop(context.vm.frame_mut().iterators.remove(slot));
-                }
-                exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+                pop_generic_iter_slot(exec, context, slot);
                 return HOLE_BITS;
             }
             crate::builtins::regexp::FastIterStep::Fallback => {}

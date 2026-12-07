@@ -199,10 +199,11 @@ pub(crate) fn build_mir_from_bytecode_with_self(
 
     let scanned = scan_for_t2(bytes, &code.handlers).ok_or(BuildFailure::Unsupported)?;
     let has_for_of_handlers = !scanned.for_of.loops.is_empty();
-    let live_in = compute_reg_liveness(
+    let live_in = compute_reg_liveness_with_for_of(
         &scanned.decoded,
         &scanned.all_leaders,
         code.register_count as usize,
+        &scanned.for_of,
     );
     let snap = OptSnapshot::capture_with_depth_and_env(
         context,
@@ -345,7 +346,11 @@ pub(super) fn scan_for_t2(
     let for_of = analyze_for_of_handlers(&decoded, handlers)?;
     for spec in &for_of.loops {
         leader_set.insert(spec.loop_pc);
-        leader_set.insert(spec.iter_val_pc);
+        if let Some(entry) = spec.entry {
+            leader_set.insert(entry.after_if_pc);
+        } else {
+            leader_set.insert(spec.iter_val_pc);
+        }
         if (spec.after_exit_pc as usize) < bytes.len() {
             leader_set.insert(spec.after_exit_pc);
         }
@@ -369,8 +374,9 @@ pub(super) fn scan_for_t2(
         for item in &decoded[start..end] {
             if let Some(&loop_id) = for_of.by_loop_pc.get(&item.pc) {
                 let spec = for_of.loops[loop_id];
-                if reachable.insert(spec.iter_val_pc) {
-                    queue.push_back(spec.iter_val_pc);
+                let body_target = spec.entry.map_or(spec.iter_val_pc, |e| e.after_if_pc);
+                if reachable.insert(body_target) {
+                    queue.push_back(body_target);
                 }
                 if (spec.after_exit_pc as usize) < bytes.len()
                     && reachable.insert(spec.after_exit_pc)
@@ -546,6 +552,15 @@ pub(super) fn compute_reg_liveness(
     all_leaders: &[u32],
     reg_count: usize,
 ) -> FxHashMap<u32, u128> {
+    compute_reg_liveness_with_for_of(decoded, all_leaders, reg_count, &ForOfPlan::default())
+}
+
+fn compute_reg_liveness_with_for_of(
+    decoded: &[DecodedInst],
+    all_leaders: &[u32],
+    reg_count: usize,
+    for_of: &ForOfPlan,
+) -> FxHashMap<u32, u128> {
     let slot_count = reg_count + 1;
     let all_live: u128 = if slot_count >= 128 {
         u128::MAX
@@ -558,9 +573,9 @@ pub(super) fn compute_reg_liveness(
         leader_idx.insert(lpc, i);
     }
 
-    // Precompute per-block instruction ranges, (gen, kill) summaries, and successor indices.
+    // Precompute per-block instruction ranges, (gen, kill) summaries, and `(succ, edge_kill)` edges.
     let mut block_ranges = Vec::with_capacity(n_blocks);
-    let mut block_succs: Vec<Vec<usize>> = Vec::with_capacity(n_blocks);
+    let mut block_succs: Vec<Vec<(usize, u128)>> = Vec::with_capacity(n_blocks);
     let mut block_gen = vec![0u128; n_blocks];
     let mut block_kill = vec![0u128; n_blocks];
 
@@ -570,12 +585,35 @@ pub(super) fn compute_reg_liveness(
         let end = next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
         block_ranges.push((start, end));
 
-        let mut succs = Vec::new();
+        let mut succs: Vec<(usize, u128)> = Vec::new();
         let mut use_mask = 0u128;
         let mut kill = 0u128;
         let mut terminated = false;
         let mut truncated = false;
         for item in &decoded[start..end] {
+            if let Some(&loop_id) = for_of.by_loop_pc.get(&item.pc) {
+                let spec = for_of.loops[loop_id];
+                let (body_target, body_edge_kill) = match spec.entry {
+                    Some(e) => (
+                        e.after_if_pc,
+                        reg_bit(e.key_local, reg_count) | reg_bit(e.val_local, reg_count),
+                    ),
+                    None => (spec.iter_val_pc, reg_bit(spec.val_reg, reg_count)),
+                };
+                if let Some(&ti) = leader_idx.get(&body_target) {
+                    succs.push((ti, body_edge_kill));
+                } else {
+                    use_mask |= all_live & !kill;
+                }
+                if let Some(&ei) = leader_idx.get(&spec.after_exit_pc) {
+                    succs.push((ei, 0));
+                } else {
+                    let acc = 1u128 << reg_count;
+                    use_mask |= acc & !kill;
+                }
+                terminated = true;
+                break;
+            }
             if !is_liveness_transparent(&item.instr) {
                 // Cold truncation to `Deopt(Unreached)` conservatively preserves all slots.
                 use_mask |= all_live & !kill;
@@ -588,7 +626,7 @@ pub(super) fn compute_reg_liveness(
             kill |= w;
             if let Some(target) = branch_target(&item.instr) {
                 if let Some(&ti) = leader_idx.get(&target) {
-                    succs.push(ti);
+                    succs.push((ti, 0));
                 } else {
                     use_mask |= all_live & !kill;
                 }
@@ -598,12 +636,17 @@ pub(super) fn compute_reg_liveness(
                 ) && let Some(nl) = next_leader
                     && let Some(&ni) = leader_idx.get(&nl)
                 {
-                    succs.push(ni);
+                    succs.push((ni, 0));
                 }
                 terminated = true;
                 break;
             }
-            if matches!(item.instr, Instruction::Return | Instruction::Throw { .. }) {
+            if matches!(
+                item.instr,
+                Instruction::Return
+                    | Instruction::Throw { .. }
+                    | Instruction::ThrowNewTypeError { .. }
+            ) {
                 terminated = true;
                 break;
             }
@@ -612,7 +655,7 @@ pub(super) fn compute_reg_liveness(
             if let Some(nl) = next_leader
                 && let Some(&ni) = leader_idx.get(&nl)
             {
-                succs.push(ni);
+                succs.push((ni, 0));
             } else {
                 // Implicit function exit reads accumulator.
                 let acc = 1u128 << reg_count;
@@ -630,8 +673,8 @@ pub(super) fn compute_reg_liveness(
         let mut changed = false;
         for bi in (0..n_blocks).rev() {
             let mut out = 0u128;
-            for &si in &block_succs[bi] {
-                out |= block_live_in[si];
+            for &(si, edge_kill) in &block_succs[bi] {
+                out |= block_live_in[si] & !edge_kill;
             }
             let new_in = block_gen[bi] | (out & !block_kill[bi]);
             if new_in != block_live_in[bi] || out != block_live_out[bi] {
@@ -650,7 +693,14 @@ pub(super) fn compute_reg_liveness(
         let (start, end) = block_ranges[bi];
         let mut eff_end = end;
         let mut live = block_live_out[bi];
+        let mut for_of_done_pc = None;
         for (offset, item) in decoded[start..end].iter().enumerate() {
+            if let Some(&loop_id) = for_of.by_loop_pc.get(&item.pc) {
+                let spec = for_of.loops[loop_id];
+                for_of_done_pc = Some(spec.done_pc);
+                eff_end = start + offset + 1;
+                break;
+            }
             if !is_liveness_transparent(&item.instr) {
                 live_in.insert(item.pc, all_live);
                 live = all_live;
@@ -658,11 +708,19 @@ pub(super) fn compute_reg_liveness(
                 break;
             }
             if branch_target(&item.instr).is_some()
-                || matches!(item.instr, Instruction::Return | Instruction::Throw { .. })
+                || matches!(
+                    item.instr,
+                    Instruction::Return
+                        | Instruction::Throw { .. }
+                        | Instruction::ThrowNewTypeError { .. }
+                )
             {
                 eff_end = start + offset + 1;
                 break;
             }
+        }
+        if let Some(dpc) = for_of_done_pc {
+            live_in.insert(dpc, live);
         }
         for item in decoded[start..eff_end].iter().rev() {
             let (r, w) = instr_reg_rw(&item.instr, reg_count, all_live);
@@ -1017,6 +1075,8 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::PopIntoRegister { dst }
         | Instruction::IteratorDone { dst }
         | Instruction::IteratorValue { dst } => (0, rb(dst)),
+        Instruction::IteratorEntry { key, value, fast } => (0, rb(key) | rb(value) | rb(fast)),
+        Instruction::IteratorReturn { value, called } => (0, rb(value) | rb(called)),
         Instruction::PushValueToArray { value, array } => (rb(value) | rb(array), 0),
         Instruction::SetAccumulator { src } => (rb(src), acc),
         Instruction::SetRegisterFromAccumulator { dst } => (acc, rb(dst)),
@@ -1030,7 +1090,8 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::Jump { .. }
         | Instruction::JumpLoop { .. }
         | Instruction::IteratorNext
-        | Instruction::DefVar { .. } => (0, 0),
+        | Instruction::DefVar { .. }
+        | Instruction::ThrowNewTypeError { .. } => (0, 0),
         Instruction::CheckReturn | Instruction::Return => (acc, 0),
         Instruction::GetPropertyByName { dst, value, .. }
         | Instruction::GetLengthProperty { dst, value, .. } => (rb(value), rb(dst)),
@@ -1134,6 +1195,13 @@ const fn is_liveness_transparent(instr: &Instruction) -> bool {
                 | Instruction::PutLexicalValue { .. }
                 | Instruction::DefVar { .. }
                 | Instruction::Throw { .. }
+                | Instruction::ThrowNewTypeError { .. }
+                | Instruction::GetIterator { .. }
+                | Instruction::IteratorNext
+                | Instruction::IteratorDone { .. }
+                | Instruction::IteratorValue { .. }
+                | Instruction::IteratorEntry { .. }
+                | Instruction::IteratorReturn { .. }
         )
 }
 

@@ -7,7 +7,9 @@ use core::cell::Cell;
 use core::ptr;
 
 use boa_heap::{Bump, CellPtr, RawValue};
-use boa_jit_abi::{JitContext, MAX_T2_SELF_RECURSION, RuntimeFn, Status, feedback_flags};
+use boa_jit_abi::{
+    HOLE_BITS, JitContext, MAX_T2_SELF_RECURSION, RuntimeFn, Status, feedback_flags,
+};
 
 use crate::Context;
 use crate::object::JsObject;
@@ -26,9 +28,14 @@ use super::runtime::{
 };
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX};
 
+/// Register-passed C ABI entry for pure read-only leaf T2 callbacks (`HOLE_BITS` on deopt).
+pub(crate) type T2FastRegFn = unsafe extern "C" fn(*mut JitContext, u64, u64, u64) -> u64;
+
 #[derive(Clone, Copy)]
 struct DirectTarget {
     entry_ptr: *const u8,
+    fast_reg_entry: usize,
+    fast_reg_uses_env: bool,
     const_pool_ptr: usize,
     inv_ptr: usize,
     env_bits: u64,
@@ -41,6 +48,8 @@ struct DirectTarget {
 
 struct OptMeta {
     entry_ptr: *const u8,
+    fast_reg_entry: usize,
+    fast_reg_uses_env: bool,
     const_pool_ptr: usize,
     inv_ptr: usize,
     max_args: usize,
@@ -94,6 +103,9 @@ pub(crate) struct DirectT2Callback {
 /// Automatically commits any consumed TLAB bump range back to `Heap` on [`Drop`].
 pub(crate) struct DirectT2Batch {
     entry_ptr: *const u8,
+    fast_reg_entry: usize,
+    fast_reg_uses_env: bool,
+    env_bits: u64,
     exec_ctx: T2ExecCtx,
     args_buf: [u64; ARGS_BUF_LEN],
     is_alloc_string: bool,
@@ -134,8 +146,35 @@ impl DirectT2Batch {
         // SAFETY: `tlab_deopt_ptr` points into `DirectT2Callback::direct_deopt_flag`.
         unsafe { (*self.tlab_deopt_ptr).get() != 0 }
     }
+    /// Returns raw `(fn_ptr, jcx_ptr, env_bits)` for zero-branch register-passed 2-arg calls
+    /// (e.g. `Array.prototype.sort` inner loops) when the callback has a compiled `fast_reg` entry.
+    #[inline]
+    #[must_use]
+    pub(crate) fn fast_reg_2_parts(&mut self) -> Option<(T2FastRegFn, *mut JitContext, u64)> {
+        if self.fast_reg_entry == 0 {
+            return None;
+        }
+        // SAFETY: `fast_reg_entry` is a verified 16-byte-aligned `T2FastRegFn` entry inside `OptCode`.
+        let func: T2FastRegFn = unsafe { core::mem::transmute(self.fast_reg_entry) };
+        Some((func, &raw mut self.exec_ctx.jcx, self.env_bits))
+    }
+
     #[inline]
     pub(crate) fn call_2(&mut self, a: RawValue, b: RawValue) -> Option<RawValue> {
+        if self.fast_reg_entry != 0 {
+            // SAFETY: `fast_reg_entry` is a pure read-only `T2FastRegFn` entry; unused 3rd arg
+            // is `env_bits` (which is `UNDEFINED_BITS` when `!fast_reg_uses_env`).
+            let bits = unsafe {
+                let func: T2FastRegFn = core::mem::transmute(self.fast_reg_entry);
+                func(
+                    &raw mut self.exec_ctx.jcx,
+                    a.to_bits(),
+                    b.to_bits(),
+                    self.env_bits,
+                )
+            };
+            return (bits != HOLE_BITS).then(|| RawValue::from_bits(bits));
+        }
         self.args_buf[0] = a.to_bits();
         self.args_buf[1] = b.to_bits();
         self.invoke()
@@ -143,6 +182,19 @@ impl DirectT2Batch {
 
     #[inline]
     pub(crate) fn call_3(&mut self, a: RawValue, b: RawValue, c: RawValue) -> Option<RawValue> {
+        if self.fast_reg_entry != 0 {
+            let third = if self.fast_reg_uses_env {
+                self.env_bits
+            } else {
+                c.to_bits()
+            };
+            // SAFETY: `fast_reg_entry` is a pure read-only `T2FastRegFn` entry.
+            let bits = unsafe {
+                let func: T2FastRegFn = core::mem::transmute(self.fast_reg_entry);
+                func(&raw mut self.exec_ctx.jcx, a.to_bits(), b.to_bits(), third)
+            };
+            return (bits != HOLE_BITS).then(|| RawValue::from_bits(bits));
+        }
         self.args_buf[0] = a.to_bits();
         self.args_buf[1] = b.to_bits();
         self.args_buf[2] = c.to_bits();
@@ -157,6 +209,20 @@ impl DirectT2Batch {
         c: RawValue,
         d: RawValue,
     ) -> Option<RawValue> {
+        if self.fast_reg_entry != 0 {
+            let third = if self.fast_reg_uses_env {
+                self.env_bits
+            } else {
+                c.to_bits()
+            };
+            // SAFETY: `fast_reg_entry` was verified not to read `Param(3)` (and not `Param(2)`
+            // when `fast_reg_uses_env` is set).
+            let bits = unsafe {
+                let func: T2FastRegFn = core::mem::transmute(self.fast_reg_entry);
+                func(&raw mut self.exec_ctx.jcx, a.to_bits(), b.to_bits(), third)
+            };
+            return (bits != HOLE_BITS).then(|| RawValue::from_bits(bits));
+        }
         self.args_buf[0] = a.to_bits();
         self.args_buf[1] = b.to_bits();
         self.args_buf[2] = c.to_bits();
@@ -312,6 +378,9 @@ impl DirectT2Callback {
         };
         Some(DirectT2Batch {
             entry_ptr: target.entry_ptr,
+            fast_reg_entry: target.fast_reg_entry,
+            fast_reg_uses_env: target.fast_reg_uses_env,
+            env_bits: target.env_bits,
             exec_ctx,
             args_buf,
             is_alloc_string: target.is_alloc_string,
@@ -421,6 +490,8 @@ impl DirectT2Callback {
 
         let target = DirectTarget {
             entry_ptr: meta.entry_ptr,
+            fast_reg_entry: meta.fast_reg_entry,
+            fast_reg_uses_env: meta.fast_reg_uses_env,
             const_pool_ptr: meta.const_pool_ptr,
             inv_ptr: meta.inv_ptr,
             env_bits,
@@ -451,6 +522,8 @@ fn load_pure_opt_meta(opt_cell: CellPtr, context: &Context) -> Option<OptMeta> {
         }
         Some(OptMeta {
             entry_ptr: opt.entry_ptr(),
+            fast_reg_entry: if pure_ro { opt.fast_reg_entry } else { 0 },
+            fast_reg_uses_env: opt.fast_reg_uses_env,
             const_pool_ptr: opt.const_pool_ptr(),
             inv_ptr: opt.invalidated_ptr(),
             max_args: opt.max_arg_count as usize,

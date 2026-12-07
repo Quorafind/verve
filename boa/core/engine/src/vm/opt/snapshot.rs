@@ -468,11 +468,20 @@ fn snapshot_bindings(
                 } else {
                     None
                 };
-                if let Some(decl) = target_decl
+                let allow_stack_const = depth > 0
+                    || code.sfi.get().is_none_or(|sfi| {
+                        crate::vm::sfi::SharedFunctionInfo::from_cell(sfi).deopt_count() == 0
+                    });
+                // Only pin `expected_ctx` for captured objects (e.g. module-IIFE helper functions
+                // or classes enabling static inlining) and drop pinning after any deopt. Scalar
+                // captures (`Int32`/`Float64`/etc.) are cheaper and factory-closure-safe via a
+                // single `[env + slot]` load (`StackDeclarative`).
+                if allow_stack_const
+                    && let Some(decl) = target_decl
                     && !decl.poisoned()
                     && let Some(func_env) = decl.kind().as_function()
                     && let Some((raw, validity)) = func_env.const_slot_snapshot(slot_idx)
-                    && let Some(val) = global_const_val_from_raw(raw)
+                    && let Some(val @ GlobalConstVal::Object(_)) = global_const_val_from_raw(raw)
                 {
                     return BindingMeta::StackConst {
                         env_idx,

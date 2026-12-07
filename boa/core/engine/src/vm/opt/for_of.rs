@@ -21,12 +21,31 @@ use crate::vm::code_block::Handler;
 use crate::vm::opcode::{Instruction, RegisterOperand};
 
 use super::graph::{BuildFailure, DecodedInst, GraphCtx};
+use super::helpers::{
+    ITER_STEP_DEOPT_BITS, ITER_STEP_MODE_DISCARD, ITER_STEP_MODE_ENTRY_KEY,
+    ITER_STEP_MODE_ENTRY_VALUE, ITER_STEP_MODE_NORMAL,
+};
 use super::snapshot::u32_off;
 
 /// Maximum number of verified `for-of` loops per T2-compiled function (bounds hidden state slots).
 const MAX_FOR_OF_LOOPS: usize = 4;
 
-/// Verified bytecode layout of a single synchronous `for (const x of expr)` loop.
+/// Verified `[key, value]` entry-destructuring metadata emitted by
+/// `ByteCompiler::compile_entry_binding` for `for (const [k, v] of expr)` loops.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ForOfEntrySpec {
+    /// Start PC of the cold fallback destructuring branch (`JumpIfFalse` target).
+    pub(super) slow_pc: u32,
+    /// First PC of the user loop body after the `if (fast) { ... } else { ... }` join.
+    pub(super) after_if_pc: u32,
+    /// Local binding register receiving `key` in the fast branch.
+    pub(super) key_local: RegisterOperand,
+    /// Local binding register receiving `value` in the fast branch.
+    pub(super) val_local: RegisterOperand,
+}
+
+/// Verified bytecode layout of a single synchronous `for (const x of expr)` or
+/// `for (const [k, v] of expr)` loop.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ForOfLoopSpec {
     /// Zero-based index into `ForOfPlan::loops` (ascending by `get_iter_pc`).
@@ -35,10 +54,14 @@ pub(super) struct ForOfLoopSpec {
     pub(super) loop_pc: u32,
     /// PC of `Instruction::IteratorDone` (immediately after `IteratorNext`).
     pub(super) done_pc: u32,
-    /// PC of `Instruction::IteratorValue { dst }` (first block inside the loop body).
+    /// PC of `Instruction::IteratorValue` or `Instruction::IteratorEntry`.
     pub(super) iter_val_pc: u32,
-    /// Target register written by `IteratorValue`.
+    /// First PC of the user loop body (`iter_val_pc`'s `next_pc`, or `entry.after_if_pc`).
+    pub(super) body_start_pc: u32,
+    /// Target register written by `IteratorValue` (or `entry.val_local`).
     pub(super) val_reg: RegisterOperand,
+    /// Optional `[k, v]` entry-binding spec when header uses `Instruction::IteratorEntry`.
+    pub(super) entry: Option<ForOfEntrySpec>,
     /// PC of the cold exception-close `catch` block (`h1.end`).
     pub(super) catch_pc: u32,
     /// PC of `Instruction::JumpLoop { address: loop_pc }`.
@@ -134,19 +157,26 @@ pub(super) fn analyze_for_of_handlers(
     if handlers.is_empty() {
         return Some(ForOfPlan::default());
     }
-    if handlers.len() > MAX_FOR_OF_LOOPS * 2 || !handlers.len().is_multiple_of(2) {
+    if handlers.len() > MAX_FOR_OF_LOOPS * 6 {
         return None;
     }
 
     let pc_to_idx: FxHashMap<u32, usize> =
         decoded.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();
     let mut claimed = vec![false; handlers.len()];
+    let mut skip_ranges: Vec<(u32, u32)> = Vec::new();
     let mut plan = ForOfPlan::default();
 
     for (i, item) in decoded.iter().enumerate() {
         let Instruction::GetIterator { .. } = item.instr else {
             continue;
         };
+        if skip_ranges
+            .iter()
+            .any(|&(s, e)| item.pc >= s && item.pc < e)
+        {
+            continue;
+        }
         if plan.loops.len() >= MAX_FOR_OF_LOOPS {
             return None;
         }
@@ -167,21 +197,82 @@ pub(super) fn analyze_for_of_handlers(
         if usize::from(jt_val) != usize::from(done_reg) {
             return None;
         }
-        let Instruction::IteratorValue { dst: val_reg } = header[3].instr else {
-            return None;
-        };
         let loop_pc = header[0].pc;
         let done_pc = header[1].pc;
         let iter_val_pc = header[3].pc;
-        let body_start_pc = header[3].next_pc;
+        let handler_start_pc = header[3].next_pc;
         let exit_pc = u32::from(exit_addr);
 
-        // Claim outer body handler `h1`: starts immediately after `IteratorValue`.
+        let (val_reg, body_start_pc, entry) = match header[3].instr {
+            Instruction::IteratorValue { dst } => (dst, handler_start_pc, None),
+            Instruction::IteratorEntry { key, value, fast } => {
+                let fast_slice = decoded.get(i + 5..i + 9)?;
+                let Instruction::JumpIfFalse {
+                    address: slow_addr,
+                    value: entry_fast,
+                } = fast_slice[0].instr
+                else {
+                    return None;
+                };
+                if usize::from(entry_fast) != usize::from(fast) {
+                    return None;
+                }
+                let Instruction::Move {
+                    dst: key_local,
+                    src: key_src,
+                } = fast_slice[1].instr
+                else {
+                    return None;
+                };
+                let Instruction::Move {
+                    dst: val_local,
+                    src: val_src,
+                } = fast_slice[2].instr
+                else {
+                    return None;
+                };
+                let Instruction::Jump {
+                    address: after_if_addr,
+                } = fast_slice[3].instr
+                else {
+                    return None;
+                };
+                if usize::from(key_src) != usize::from(key)
+                    || usize::from(val_src) != usize::from(value)
+                    || usize::from(key_local) == usize::from(val_local)
+                {
+                    return None;
+                }
+                let slow_pc = u32::from(slow_addr);
+                let after_if_pc = u32::from(after_if_addr);
+                if slow_pc != fast_slice[3].next_pc || after_if_pc <= slow_pc {
+                    return None;
+                }
+                (
+                    val_local,
+                    after_if_pc,
+                    Some(ForOfEntrySpec {
+                        slow_pc,
+                        after_if_pc,
+                        key_local,
+                        val_local,
+                    }),
+                )
+            }
+            _ => return None,
+        };
+
+        // Claim outer body handler `h1`: starts immediately after `IteratorValue`/`IteratorEntry`.
         let h1_idx = handlers.iter().enumerate().position(|(hi, h)| {
-            !claimed[hi] && u32::from(h.start) == body_start_pc && u32::from(h.end) > body_start_pc
+            !claimed[hi]
+                && u32::from(h.start) == handler_start_pc
+                && u32::from(h.end) > handler_start_pc
         })?;
         let h1 = handlers[h1_idx];
         let catch_pc = u32::from(h1.end);
+        if body_start_pc >= catch_pc {
+            return None;
+        }
         let catch_idx = *pc_to_idx.get(&catch_pc)?;
         if catch_idx == 0 {
             return None;
@@ -244,6 +335,17 @@ pub(super) fn analyze_for_of_handlers(
 
         claimed[h1_idx] = true;
         claimed[h2_idx] = true;
+        if let Some(es) = entry {
+            for (hi, h) in handlers.iter().enumerate() {
+                if !claimed[hi]
+                    && u32::from(h.start) >= es.slow_pc
+                    && u32::from(h.end) <= es.after_if_pc
+                {
+                    claimed[hi] = true;
+                }
+            }
+            skip_ranges.push((es.slow_pc, es.after_if_pc));
+        }
         let id = plan.loops.len();
         plan.by_get_iter.insert(item.pc, id);
         plan.by_loop_pc.insert(loop_pc, id);
@@ -253,7 +355,9 @@ pub(super) fn analyze_for_of_handlers(
             loop_pc,
             done_pc,
             iter_val_pc,
+            body_start_pc,
             val_reg,
+            entry,
             catch_pc,
             continue_pc,
             after_exit_pc,
@@ -265,11 +369,13 @@ pub(super) fn analyze_for_of_handlers(
     }
 
     // Verify no unmanaged `IteratorReturn` appears inside any loop body outside claimed blocks.
-    let mut managed_close_ranges: Vec<(u32, u32)> = Vec::with_capacity(plan.loops.len() * 2);
+    let mut managed_close_ranges: Vec<(u32, u32)> =
+        Vec::with_capacity(plan.loops.len() * 2 + skip_ranges.len());
     for spec in &plan.loops {
         managed_close_ranges.push((spec.catch_pc, spec.continue_pc));
         managed_close_ranges.push((spec.continue_pc, spec.after_exit_pc));
     }
+    managed_close_ranges.extend(skip_ranges);
     for item in decoded {
         if matches!(item.instr, Instruction::IteratorReturn { .. })
             && !managed_close_ranges
@@ -317,7 +423,7 @@ impl GraphCtx {
         self.state[arr_slot] = saved_arr;
         self.state[idx_slot] = saved_idx;
 
-        if self.snap.array_shapes.is_empty() {
+        if spec.entry.is_some() || self.snap.array_shapes.is_empty() {
             self.is_pure_read_only = false;
             let neg_idx = self.b.emit_val(
                 Op::CallRuntime(RuntimeFn::GetSyncIter, vec![src_val]),
@@ -407,6 +513,11 @@ impl GraphCtx {
         let idx_slot = arr_slot + 1;
         let arr = self.state[arr_slot];
         let idx_tagged = self.state[idx_slot];
+
+        if let Some(entry) = spec.entry {
+            return self.emit_for_of_entry_step(spec, entry, fs, done_fs, arr_slot, idx_slot);
+        }
+
         let body_bb = *self
             .pc_to_block
             .get(&spec.iter_val_pc)
@@ -506,8 +617,21 @@ impl GraphCtx {
         // Mode 2: generic synchronous iterator step (`RegExpStringIterator`, Map/Set, custom).
         self.b.switch_to_block(gen_bb);
         self.is_pure_read_only = false;
+        let live_at_body = self
+            .live_in
+            .get(&spec.body_start_pc)
+            .copied()
+            .unwrap_or(u128::MAX);
+        let val_idx = usize::from(spec.val_reg);
+        let val_dead = val_idx < 128 && ((live_at_body >> val_idx) & 1) == 0;
+        let step_mode = if val_dead {
+            ITER_STEP_MODE_DISCARD
+        } else {
+            ITER_STEP_MODE_NORMAL
+        };
+        let mode_val = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_i32(step_mode)));
         let gen_val = self.b.emit_val(
-            Op::CallRuntime(RuntimeFn::IterStep, vec![idx_tagged]),
+            Op::CallRuntime(RuntimeFn::IterStep, vec![idx_tagged, mode_val]),
             Some(done_fs),
         );
         let hole = self.c_val(ConstVal::Hole);
@@ -527,6 +651,113 @@ impl GraphCtx {
         self.b.terminate(Terminator::Jump {
             target: body_bb,
             args: gen_body_state,
+        });
+        Ok(true)
+    }
+
+    fn emit_for_of_entry_step(
+        &mut self,
+        spec: ForOfLoopSpec,
+        entry: ForOfEntrySpec,
+        fs: boa_mir::FsId,
+        done_fs: boa_mir::FsId,
+        arr_slot: usize,
+        idx_slot: usize,
+    ) -> Result<bool, BuildFailure> {
+        let live_at_body = self
+            .live_in
+            .get(&entry.after_if_pc)
+            .copied()
+            .unwrap_or(u128::MAX);
+        let k_idx = usize::from(entry.key_local);
+        let v_idx = usize::from(entry.val_local);
+        let key_live = k_idx >= 128 || ((live_at_body >> k_idx) & 1) != 0;
+        let val_live = v_idx >= 128 || ((live_at_body >> v_idx) & 1) != 0;
+        if key_live && val_live {
+            return Err(BuildFailure::Unsupported);
+        }
+        let (step_mode, target_idx, dead_idx) = if key_live {
+            (ITER_STEP_MODE_ENTRY_KEY, k_idx, v_idx)
+        } else {
+            (ITER_STEP_MODE_ENTRY_VALUE, v_idx, k_idx)
+        };
+        let body_bb = *self
+            .pc_to_block
+            .get(&entry.after_if_pc)
+            .ok_or(BuildFailure::Unsupported)?;
+        let idx_tagged = self.state[idx_slot];
+
+        self.is_pure_read_only = false;
+        self.b.emit_void(
+            Op::GuardProtector(ProtectorId::new(ProtectorKind::ArrayIterator as u16)),
+            Some(fs),
+        );
+        let mode_val = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_i32(step_mode)));
+        let gen_val = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::IterStep, vec![idx_tagged, mode_val]),
+            Some(done_fs),
+        );
+        let deopt_sentinel = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_bits(
+            ITER_STEP_DEOPT_BITS,
+        )));
+        let need_deopt = self
+            .b
+            .emit_val(Op::CmpTaggedIdentity(gen_val, deopt_sentinel), None);
+        let (deopt_bb, check_done_bb, done_bb, body_jump_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.terminate(Terminator::Branch {
+            cond: need_deopt,
+            then_target: deopt_bb,
+            then_args: Vec::new(),
+            else_target: check_done_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(deopt_bb);
+        self.b.terminate(Terminator::Deopt {
+            fs,
+            reason: DeoptReason::GuardFail,
+        });
+
+        self.b.switch_to_block(check_done_bb);
+        let hole = self.c_val(ConstVal::Hole);
+        let is_done = self.b.emit_val(Op::CmpTaggedIdentity(gen_val, hole), None);
+        self.b.terminate(Terminator::Branch {
+            cond: is_done,
+            then_target: done_bb,
+            then_args: Vec::new(),
+            else_target: body_jump_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(done_bb);
+        let mut exit_state = self.state.clone();
+        let undef = self.c_val(ConstVal::Undefined);
+        exit_state[arr_slot] = undef;
+        exit_state[idx_slot] = undef;
+        if let Some(&after_bb) = self.pc_to_block.get(&spec.after_exit_pc) {
+            self.b.terminate(Terminator::Jump {
+                target: after_bb,
+                args: exit_state,
+            });
+        } else {
+            let saved = core::mem::replace(&mut self.state, exit_state);
+            self.terminate_return();
+            self.state = saved;
+        }
+
+        self.b.switch_to_block(body_jump_bb);
+        let mut body_state = self.state.clone();
+        let undef_dead = self.c_val(ConstVal::Undefined);
+        body_state[target_idx] = gen_val;
+        body_state[dead_idx] = undef_dead;
+        self.b.terminate(Terminator::Jump {
+            target: body_bb,
+            args: body_state,
         });
         Ok(true)
     }

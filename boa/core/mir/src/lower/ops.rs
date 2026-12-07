@@ -14,7 +14,7 @@ use crate::ir::{
     BitOp, ConstVal, DeoptReason, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op, TypeSet,
 };
 
-use super::{LowerError, Lowerer, ValRes, jcx_offset};
+use super::{EntryMode, LowerError, Lowerer, ValRes, jcx_offset};
 
 /// Byte offset of `ArrayObject::length` (`u32`) after the 4-word `ObjectHeader`.
 const ARRAY_LENGTH_OFFSET: i32 = 32;
@@ -54,7 +54,20 @@ impl Lowerer<'_, '_> {
         let fs = inst.fs;
         let out = match &inst.op {
             Op::Const(c) => Some(self.lower_const(*c)?),
-            Op::Param(i) => Some(self.load_t(I64, self.args_ptr, i32::from(*i) * 8)),
+            Op::Param(i) => Some(match self.mode {
+                EntryMode::Standard => self.load_t(I64, self.args_ptr, i32::from(*i) * 8),
+                EntryMode::FastReg {
+                    uses_env,
+                    reg_params,
+                    ..
+                } => match *i {
+                    0 => reg_params[0],
+                    1 => reg_params[1],
+                    2 if !uses_env => reg_params[2],
+                    14 if uses_env => reg_params[2],
+                    _ => return Err(LowerError::UnsupportedOp("FastReg Param out of range")),
+                },
+            }),
             Op::LoadFrameReg(r) => Some(self.load_t(I64, self.args_ptr, i32::from(r.raw()) * 8)),
             Op::GuardShape(o, s) => self.lower_guard_shape(*o, *s, req_fs(fs)?)?,
             Op::TestShape(o, s) => Some(self.lower_test_shape(*o, *s)?),

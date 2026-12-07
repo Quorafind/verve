@@ -192,6 +192,31 @@ impl IteratorNext {
             .last()
             .and_then(|record| Some((record.stepper()?, record.iterator_cell_ptr())))
         {
+            if matches!(stepper, crate::builtins::iterable::Stepper::Map) {
+                match crate::builtins::map::map_iterator::MapIterator::advance_raw_cell(iter_cell) {
+                    crate::builtins::map::map_iterator::RawMapStep::Next(first, second) => {
+                        let record = context
+                            .vm
+                            .frame_mut()
+                            .iterators
+                            .last_mut()
+                            .expect("iterator on the call frame must exist");
+                        record.finish_unboxed_raw_step(Some((first, second)));
+                        return Ok(());
+                    }
+                    crate::builtins::map::map_iterator::RawMapStep::Done => {
+                        let record = context
+                            .vm
+                            .frame_mut()
+                            .iterators
+                            .last_mut()
+                            .expect("iterator on the call frame must exist");
+                        record.finish_unboxed_raw_step(None);
+                        return Ok(());
+                    }
+                    crate::builtins::map::map_iterator::RawMapStep::NotApplicable => {}
+                }
+            }
             if matches!(stepper, crate::builtins::iterable::Stepper::RegExpString) {
                 match crate::builtins::RegExp::try_fast_iterator_step_cell(iter_cell, context) {
                     crate::builtins::regexp::FastIterStep::Next(cell) => {
@@ -410,6 +435,27 @@ impl IteratorEntry {
         (key, value, fast): (RegisterOperand, RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        let raw_entry = context
+            .vm
+            .frame()
+            .iterators
+            .last()
+            .and_then(StoredIteratorRecord::unboxed_raw_entry);
+        if let Some((k_raw, v_raw)) = raw_entry
+            && entry_destructuring_is_unobservable(context)
+        {
+            context
+                .vm
+                .set_register_raw(key.into(), crate::heap::TracedValue::clone_from_raw(k_raw));
+            context.vm.set_register_raw(
+                value.into(),
+                crate::heap::TracedValue::clone_from_raw(v_raw),
+            );
+            context
+                .vm
+                .set_register_raw(fast.into(), crate::heap::TracedValue::from_bool(true));
+            return Ok(());
+        }
         let step = context
             .vm
             .frame()

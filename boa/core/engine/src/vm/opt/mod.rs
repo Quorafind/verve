@@ -698,6 +698,10 @@ fn lower_mir_to_opt_code(
     let invalidated = Box::new(Cell::new(0u8));
     let source_info = Box::new(cb.source_info.clone());
     let entry_ptr = region.as_ptr() as usize;
+    let (fast_reg_entry, fast_reg_uses_env) = match output.fast_reg_offset {
+        Some((off, uses_env)) => (entry_ptr + off as usize, uses_env),
+        None => (0, false),
+    };
     let const_pool_ptr = if const_pool.is_empty() {
         0
     } else {
@@ -761,6 +765,8 @@ fn lower_mir_to_opt_code(
             invalidated,
             source_info,
             stress_hits: Cell::new(0),
+            fast_reg_entry,
+            fast_reg_uses_env,
             dependencies: output.compiled.dependencies.into_boxed_slice(),
         },
         const_cells,
