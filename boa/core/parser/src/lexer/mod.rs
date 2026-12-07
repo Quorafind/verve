@@ -41,7 +41,7 @@ use self::{
     string::StringLiteral,
     template::TemplateLiteral,
 };
-use crate::source::{ReadChar, UTF8Input};
+use crate::source::{ReadChar, UTF8SliceInput};
 use boa_ast::{PositionGroup, Punctuator};
 use boa_interner::Interner;
 
@@ -192,12 +192,23 @@ impl<R> Lexer<R> {
             return Ok(());
         }
 
+        self.cursor.skip_ascii_whitespace();
+        if let Some(rest) = self.cursor.peek_ascii_slice() {
+            match rest.first() {
+                None => return Ok(()),
+                Some(&b) if b < 128 && b != b'-' => return Ok(()),
+                Some(_) => {}
+            }
+        }
+
         while self.cursor.peek_char()?.is_some_and(is_whitespace) {
             let _next = self.cursor.next_char();
         }
 
         // -->
-        if self.cursor.peek_n(3)?[..3] == [Some(0x2D), Some(0x2D), Some(0x3E)] {
+        if self.cursor.peek_char()? == Some(0x2D)
+            && self.cursor.peek_n(3)?[..3] == [Some(0x2D), Some(0x2D), Some(0x3E)]
+        {
             let _next = self.cursor.next_char();
             let _next = self.cursor.next_char();
             let _next = self.cursor.next_char();
@@ -219,6 +230,10 @@ impl<R> Lexer<R> {
     where
         R: ReadChar,
     {
+        if self.get_goal() != InputElement::HashbangOrRegExp {
+            self.cursor.skip_ascii_whitespace();
+        }
+
         let mut start = self.cursor.pos_group();
         let Some(mut next_ch) = self.cursor.next_char()? else {
             return Ok(None);
@@ -237,6 +252,7 @@ impl<R> Lexer<R> {
         // Ignore whitespace
         if is_whitespace(next_ch) {
             loop {
+                self.cursor.skip_ascii_whitespace();
                 start = self.cursor.pos_group();
                 let Some(next) = self.cursor.next_char()? else {
                     return Ok(None);
@@ -319,6 +335,7 @@ impl<R> Lexer<R> {
                 #[cfg(feature = "annex-b")]
                 // <!--
                 '<' if !self.module()
+                    && self.cursor.peek_char()? == Some(0x21)
                     && self.cursor.peek_n(3)?[..3] == [Some(0x21), Some(0x2D), Some(0x2D)] =>
                 {
                     let _next = self.cursor.next_char();
@@ -331,15 +348,18 @@ impl<R> Lexer<R> {
                 '=' | '*' | '+' | '-' | '%' | '|' | '&' | '^' | '<' | '>' | '!' | '~' | '?' => {
                     Operator::new(next_ch as u8).lex(&mut self.cursor, start, interner)
                 }
+                'a'..='z' | 'A'..='Z' | '_' | '$' => {
+                    Identifier::new(c).lex(&mut self.cursor, start, interner)
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                '0'..='9' => {
+                    NumberLiteral::new(next_ch as u8).lex(&mut self.cursor, start, interner)
+                }
                 '\\' if self.cursor.peek_char()? == Some(0x0075 /* u */) => {
                     Identifier::new(c).lex(&mut self.cursor, start, interner)
                 }
                 _ if Identifier::is_identifier_start(c as u32) => {
                     Identifier::new(c).lex(&mut self.cursor, start, interner)
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                _ if c.is_ascii_digit() => {
-                    NumberLiteral::new(next_ch as u8).lex(&mut self.cursor, start, interner)
                 }
                 _ => {
                     let details = format!("unexpected '{c}'");
@@ -394,14 +414,25 @@ impl<R> Lexer<R> {
         TemplateLiteral.lex(&mut self.cursor, start, interner)
     }
 
-    pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
+    #[inline]
+    pub(super) fn utf8_source(&self) -> Option<&str>
+    where
+        R: ReadChar,
+    {
+        self.cursor.utf8_source()
+    }
+
+    pub(super) fn take_source(&mut self) -> boa_ast::SourceText
+    where
+        R: ReadChar,
+    {
         self.cursor.take_source()
     }
 }
 
-impl<'a> From<&'a [u8]> for Lexer<UTF8Input<&'a [u8]>> {
+impl<'a> From<&'a [u8]> for Lexer<UTF8SliceInput<'a>> {
     fn from(input: &'a [u8]) -> Self {
-        Self::new(UTF8Input::new(input))
+        Self::new(UTF8SliceInput::new(input))
     }
 }
 

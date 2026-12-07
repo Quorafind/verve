@@ -152,7 +152,7 @@ impl Script {
         }
         let scope = context.realm().scope().clone();
         let before = scope.num_bindings();
-        let parsed = parser.parse_script_with_source(&scope, context.interner_mut());
+        let parsed = parser.parse_script_with_lazy_source(&scope, context.interner_mut());
         let global_lexicals = before..scope.num_bindings();
         scope.withdraw_bindings(global_lexicals.clone());
         let (mut code, source) = parsed?;
@@ -160,7 +160,10 @@ impl Script {
             context.optimize_statement_list(code.statements_mut());
         }
 
-        let source_text = SourceText::new(source);
+        let source_text = match source {
+            Some(source) => SourceText::new(source),
+            None => SourceText::from_utf8(parser.utf8_source().unwrap_or("")),
+        };
 
         let script = Self {
             inner: RootedBox::new_in(
