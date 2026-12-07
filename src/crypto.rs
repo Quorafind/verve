@@ -59,21 +59,18 @@ fn fill_random(
     let object = target.as_object().ok_or_else(|| {
         type_error("The \"buf\" argument must be an ArrayBuffer or ArrayBufferView")
     })?;
-    let (buffer, start, length) = if let Ok(buffer) =
-        boa_engine::object::builtins::JsArrayBuffer::from_object(object.clone())
-    {
-        let length = buffer.data().map_or(0, |d| d.len());
-        (JsValue::from(object.clone()), 0, length)
-    } else {
-        let buffer = object.get(js_string!("buffer"), context)?;
-        let start = object
-            .get(js_string!("byteOffset"), context)?
-            .to_number(context)? as usize;
-        let length = object
-            .get(js_string!("byteLength"), context)?
-            .to_number(context)? as usize;
-        (buffer, start, length)
-    };
+    if crate::encoding::with_bytes_mut_of(target, offset, size, context, |slice| {
+        let _ = getrandom::fill(slice);
+    })? {
+        return Ok(());
+    }
+    let buffer = object.get(js_string!("buffer"), context)?;
+    let start = object
+        .get(js_string!("byteOffset"), context)?
+        .to_number(context)? as usize;
+    let length = object
+        .get(js_string!("byteLength"), context)?
+        .to_number(context)? as usize;
     let from = offset.unwrap_or(0).min(length);
     let count = size.unwrap_or(length - from).min(length - from);
     let view = context
