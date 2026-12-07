@@ -132,10 +132,11 @@ impl T1Trampoline {
         #[cfg(not(windows))]
         {
             // SysV args: RDI = entry_fn, RSI = resume_ptr, RDX = rctx, RCX = js_fp.
+            // Save `RCX` (`js_fp`) into `R13` before overwriting `RCX` with `resume_ptr`.
             asm.mov_rr(Gpr::R10, Gpr::Rdi); // entry_fn
+            asm.mov_rr(Gpr::R13, Gpr::Rcx); // JS_FP = js_fp
             asm.mov_rr(Gpr::Rcx, Gpr::Rsi); // resume_ptr -> RCX convention for T1 function
             asm.mov_rr(Gpr::R12, Gpr::Rdx); // JCX = rctx
-            asm.mov_rr(Gpr::R13, Gpr::Rcx); // JS_FP = js_fp
         }
 
         // Load R14 (FB) = [R12 + RCTX_FB_PTR_OFFSET].
