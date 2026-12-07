@@ -79,8 +79,24 @@ impl BoxNode {
     }
 
     #[inline]
+    pub(crate) fn set_parent(&mut self, parent: Option<usize>) {
+        self.parent_raw = pack_index(parent);
+    }
+
+    #[inline]
     pub(crate) fn flat_parent(&self) -> Option<usize> {
         unpack_index(self.flat_parent_raw)
+    }
+
+    #[inline]
+    pub(crate) fn set_flat_parent(&mut self, parent: Option<usize>) {
+        self.flat_parent_raw = pack_index(parent);
+    }
+
+    #[inline]
+    pub(crate) fn set_children_range(&mut self, start: u32, len: u32) {
+        self.children_start = start;
+        self.children_len = len;
     }
 
     #[inline]
@@ -181,6 +197,11 @@ impl BoxTree {
         self.by_node.get(&node).map(|&idx| idx as usize)
     }
 
+    /// Replaces the flat child index pool after an incremental subtree splice.
+    pub(crate) fn replace_child_pool(&mut self, pool: Vec<u32>) {
+        self.child_pool = pool;
+    }
+
     /// Monotonically records any layout features introduced by updating box `index` in place.
     pub(crate) fn record_node_features(&mut self, index: usize) {
         let style = self.style_of(index).cloned();
@@ -230,7 +251,12 @@ impl TreeFeatures {
         self.0 |= flag;
     }
 
-    fn record_box(&mut self, node: &BoxNode, style: Option<&taffy::Style>) {
+    #[inline]
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub(crate) fn record_box(&mut self, node: &BoxNode, style: Option<&taffy::Style>) {
         let props = &node.props;
         if props.subgrid != [false; 2] {
             self.insert(Self::SUBGRID);
@@ -368,7 +394,7 @@ pub(crate) struct Builder<'a> {
     pub containers: Vec<(usize, bool, bool)>,
     cell: Option<Cell>,
     /// Table cell / caption grid placements installed onto `LayoutTree` nodes during `finish`.
-    cell_placements: Vec<(usize, CellPlacement)>,
+    pub(crate) cell_placements: Vec<(usize, CellPlacement)>,
     pub unsupported: u32,
     pub measurer: Arc<dyn TextMeasurer>,
     pub fonts: &'a FontRegistry,
@@ -439,6 +465,33 @@ impl<'a> Builder<'a> {
             markers: Vec::new(),
             quote_depth: 0,
         }
+    }
+
+    /// A builder seeded with a single container stub at index `0` for rebuilding that
+    /// container's descendants in isolation (see `subtree.rs`).
+    pub(crate) fn for_subtree(
+        snapshot: &'a Snapshot,
+        measurer: &Arc<dyn TextMeasurer>,
+        fonts: &'a FontRegistry,
+        cache: &'a mut LayoutCache,
+        container_node: NodeId,
+        container_props: Rc<BoxProps>,
+    ) -> Self {
+        let positioned = container_props.position.is_positioned();
+        let contains_fixed = container_props.contains_fixed;
+        let mut builder = Self::scratch(snapshot, measurer, fonts, cache);
+        builder.boxes.push(BoxNode::new(
+            container_node,
+            container_props,
+            None,
+            None,
+            [false; 2],
+            false,
+            None,
+        ));
+        builder.box_children.push(Vec::new());
+        builder.containers.push((0, positioned, contains_fixed));
+        builder
     }
 
     /// Reads `BoxProps` for `node` using `self.cache` when the node's props depend purely on its

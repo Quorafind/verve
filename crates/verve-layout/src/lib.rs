@@ -44,6 +44,7 @@ mod replaced;
 mod shadow;
 mod shaping;
 mod smooth;
+mod subtree;
 mod svg;
 pub mod trace;
 mod transform;
