@@ -825,3 +825,13 @@ fn blocking_head_stylesheet_holds_fouc_and_applies_link_and_font_styles() {
     assert_eq!(styles, "rgb(0, 0, 0)|none|rgb(175, 175, 175)|10px");
     stop.store(true, Ordering::Relaxed);
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn sandbox_runtime_clamps_per_tab_jit_budgets() {
+    let mut runtime = build_sandbox_runtime();
+    let opts = runtime.jit_options_mut();
+    assert!(opts.max_live_code_bytes <= TAB_JIT_MAX_LIVE_BYTES);
+    assert!(opts.max_total_code_bytes <= TAB_JIT_MAX_TOTAL_BYTES);
+    assert!(opts.max_compiled_functions <= TAB_JIT_MAX_COMPILED_FUNCS);
+}

@@ -1,0 +1,188 @@
+name: Verve Browser release
+
+# Builds the standalone `verve-browser` multi-tab web browser (zero Electron dependencies) with
+# JIT v2 across six platforms, runs offline headless smoke verification (`--version`,
+# `verve://start`, `data:` page, and `--jitless`), packs platform archives + `SHASUMS256.txt`,
+# and creates a Draft GitHub Release when triggered by a `browser-v*` tag push.
+
+on:
+  push:
+    tags:
+      - "browser-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Browser release version without leading 'browser-v' (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: Resolve release metadata
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      is_tag: ${{ steps.resolve.outputs.is_tag }}
+    steps:
+      - name: Validate and resolve version
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            version="${REF_NAME#browser-v}"
+            is_tag="true"
+          else
+            version="${INPUT_VERSION#browser-v}"
+            version="${version#v}"
+            is_tag="false"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::version must be valid SemVer (e.g. 0.1.0), got '$version'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=browser-v${version}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$is_tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: win32, arch: x64, runner: windows-latest, target: x86_64-pc-windows-msvc, exe: verve-browser.exe, ext: zip, smoke: true }
+          - { platform: win32, arch: arm64, runner: windows-latest, target: aarch64-pc-windows-msvc, exe: verve-browser.exe, ext: zip, smoke: false }
+          - { platform: darwin, arch: arm64, runner: macos-14, target: aarch64-apple-darwin, exe: verve-browser, ext: tar.gz, smoke: true }
+          - { platform: darwin, arch: x64, runner: macos-14, target: x86_64-apple-darwin, exe: verve-browser, ext: tar.gz, smoke: true }
+          - { platform: linux, arch: x64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, exe: verve-browser, ext: tar.gz, smoke: true }
+          - { platform: linux, arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, exe: verve-browser, ext: tar.gz, smoke: true }
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      ARCHIVE: verve-browser-v${{ needs.meta.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+        with:
+          targets: ${{ matrix.target }}
+      - name: Linux system libraries
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config
+      - name: Install Rosetta (macOS x64 on arm64 runner)
+        if: matrix.platform == 'darwin' && matrix.arch == 'x64'
+        run: /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
+      - name: Build verve-browser (with JIT)
+        shell: bash
+        run: cargo build --locked --release -p verve-browser --bin verve-browser --features jit --target ${{ matrix.target }}
+      - name: Sign ad hoc with allow-jit (macOS)
+        if: matrix.platform == 'darwin'
+        run: |
+          codesign --force --options runtime --entitlements ci/macos/allow-jit.entitlements --sign - "target/${{ matrix.target }}/release/verve-browser"
+          codesign --verify --strict --verbose=2 "target/${{ matrix.target }}/release/verve-browser"
+      - name: Report binary size
+        shell: bash
+        run: |
+          size=$(wc -c < "target/${{ matrix.target }}/release/${{ matrix.exe }}")
+          echo "verve-browser (${{ matrix.platform }}-${{ matrix.arch }}): $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Offline headless smoke verification
+        if: matrix.smoke
+        shell: bash
+        run: |
+          exe="target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          "$exe" --version
+          "$exe" --check verve://start --timeout 15
+          "$exe" --check "data:text/html,<title>ok</title><h1>hello</h1>" --timeout 15
+          "$exe" --jitless --check verve://start --timeout 15
+      - name: Stage archive files
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "stage/${{ matrix.exe }}"
+          cp LICENSE-MIT LICENSE-APACHE README.md README.zh-CN.md stage/
+      - name: Pack tar.gz (unix)
+        if: matrix.platform != 'win32'
+        run: tar -czf "$ARCHIVE" -C stage .
+      - name: Pack zip (windows)
+        if: matrix.platform == 'win32'
+        shell: pwsh
+        run: Compress-Archive -Path stage/* -DestinationPath "$env:ARCHIVE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  package:
+    name: Build checksums
+    needs: [meta, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: browser-*
+          path: assets
+          merge-multiple: true
+      - name: Generate SHASUMS256.txt
+        run: |
+          cd assets
+          sha256sum --binary verve-browser-v* > SHASUMS256.txt
+          cat SHASUMS256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-release-assets
+          path: |
+            assets/verve-browser-v*
+            assets/SHASUMS256.txt
+
+  draft-release:
+    name: Create Draft GitHub Release
+    needs: [meta, package]
+    if: needs.meta.outputs.is_tag == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: browser-release-assets
+          path: release-assets
+      - name: Create or update Draft Release
+        run: |
+          notes=$(cat <<EOF
+          ## Verve Browser v${VERSION}
+
+          Standalone pure-Rust multi-tab web browser built directly on \`verve\` (JIT v2), \`verve-dom\`, \`verve-layout\`, \`verve-page\`, \`verve-gpu\` (WebGL 1/2 & WebGPU), and GPUI — zero Chromium, zero Electron dependencies.
+
+          ### Highlights
+          - Zero-trust per-tab isolate sandbox (zero Node globals, zero filesystem access, clamped per-tab JIT memory budgets, \`--jitless\` switch)
+          - Multi-tab browsing with background tab throttling, hibernation/discard, system proxy detection, HTML5 media/MSE, WebGL 1/2 & WebGPU
+          - Full WHATWG Fetch/CORS/Cookies, XMLHttpRequest, XML documents, Workers, Global \`Origin\`, and standard Web Messaging (\`MessagePort\` transfer & cross-frame/Worker \`BroadcastChannel\`)
+          - Built-in headless verification and software screenshot mode (\`verve-browser --check <url> --screenshot out.png\`)
+
+          ### Included Assets
+          - Six-platform \`verve-browser\` archives (\`verve-browser-v${VERSION}-<platform>-<arch>.zip|.tar.gz\`)
+          - \`SHASUMS256.txt\`
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber release-assets/*
+          else
+            gh release create "$TAG" --draft --title "Verve Browser v${VERSION}" --notes "$notes" release-assets/*
+          fi
