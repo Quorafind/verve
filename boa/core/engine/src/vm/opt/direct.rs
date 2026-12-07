@@ -159,6 +159,24 @@ impl DirectT2Batch {
         Some((func, &raw mut self.exec_ctx.jcx, self.env_bits))
     }
 
+    /// Returns raw `(fn_ptr, jcx_ptr, env_bits, uses_env)` for hoisted `map`/`filter`/`reduce`
+    /// inner loops using the register-passed pure read-only `fast_reg` entry.
+    #[inline]
+    #[must_use]
+    pub(crate) fn fast_reg_3_parts(&mut self) -> Option<(T2FastRegFn, *mut JitContext, u64, bool)> {
+        if self.fast_reg_entry == 0 {
+            return None;
+        }
+        // SAFETY: `fast_reg_entry` is a verified 16-byte-aligned `T2FastRegFn` entry inside `OptCode`.
+        let func: T2FastRegFn = unsafe { core::mem::transmute(self.fast_reg_entry) };
+        Some((
+            func,
+            &raw mut self.exec_ctx.jcx,
+            self.env_bits,
+            self.fast_reg_uses_env,
+        ))
+    }
+
     #[inline]
     pub(crate) fn call_2(&mut self, a: RawValue, b: RawValue) -> Option<RawValue> {
         if self.fast_reg_entry != 0 {

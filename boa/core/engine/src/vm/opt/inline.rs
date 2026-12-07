@@ -1761,10 +1761,11 @@ impl GraphCtx {
     /// helpers (`<= MAX_LOOP_CALLEE_IN_LARGE_CALLER`).
     #[inline]
     const fn skip_loop_callee(&self, has_loop: bool, multi_loop: bool, bc_len: usize) -> bool {
-        (multi_loop && !self.caller_has_loop)
+        (has_loop && !self.caller_has_loop)
+            || multi_loop
             || (has_loop
                 && bc_len > MAX_LOOP_CALLEE_IN_LARGE_CALLER
-                && (!self.caller_has_loop || self.outer_bytecode_len > LARGE_CALLER_BYTECODE_LEN))
+                && self.outer_bytecode_len > LARGE_CALLER_BYTECODE_LEN)
     }
 
     /// Attempts to inline a monomorphic JS call directly into the current MIR CFG with exact

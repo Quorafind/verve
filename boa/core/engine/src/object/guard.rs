@@ -949,7 +949,22 @@ impl PropertiesViewMut<'_> {
         let new_elems = match existing {
             Some(elems) if elems.capacity() >= min_cap => elems.clone_in(heap),
             Some(elems) => Elements::grow_in(elems, min_cap, heap),
-            None => Elements::alloc_in(next_elements_capacity(0, min_cap), heap),
+            None => {
+                // When first materializing backing storage for a sized `new Array(N)` at index 0,
+                // allocate `N` slots upfront (up to 1M) to avoid ~18 doubling reallocations.
+                const MAX_PRESIZE_ARRAY_LEN: u32 = 1_048_576;
+                let target_cap = if min_cap == 1 && cell_is_array(obj_ptr) {
+                    let arr_len = cell_array_length(obj_ptr);
+                    if arr_len > 1 && arr_len <= MAX_PRESIZE_ARRAY_LEN {
+                        arr_len
+                    } else {
+                        next_elements_capacity(0, min_cap)
+                    }
+                } else {
+                    next_elements_capacity(0, min_cap)
+                };
+                Elements::alloc_in(target_cap, heap)
+            }
         };
         self.cell.refresh(&obj_root);
         let live_obj = obj_root.cell_ptr();

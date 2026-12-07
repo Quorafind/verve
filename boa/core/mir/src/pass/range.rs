@@ -7,7 +7,7 @@
 
 use crate::index::{BlockId, ValueId};
 use crate::ir::{
-    BitOp, ConstVal, Def, Func, IntCmp, IntrinsicOp, OnOverflow, Op, Repr, Terminator,
+    BitOp, ConstVal, Def, FloatCmp, Func, IntCmp, IntrinsicOp, OnOverflow, Op, Repr, Terminator,
     TypedArrayKind,
 };
 use crate::pass::PassStats;
@@ -103,6 +103,67 @@ impl IntRange {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct FloatRange {
+    /// Inclusive lower bound whenever the `Float64` value is non-NaN.
+    min: f64,
+    /// Inclusive upper bound whenever the `Float64` value is non-NaN.
+    max: f64,
+    /// `true` when `NaN` has been ruled out along the dominating path.
+    not_nan: bool,
+}
+impl FloatRange {
+    const TOP: Self = Self {
+        min: f64::NEG_INFINITY,
+        max: f64::INFINITY,
+        not_nan: false,
+    };
+    const fn new(min: f64, max: f64, not_nan: bool) -> Self {
+        Self { min, max, not_nan }
+    }
+    fn const_val(v: f64) -> Self {
+        if v.is_nan() {
+            Self::TOP
+        } else {
+            Self::new(v, v, true)
+        }
+    }
+    fn join(self, other: Self) -> Self {
+        Self::new(
+            self.min.min(other.min),
+            self.max.max(other.max),
+            self.not_nan && other.not_nan,
+        )
+    }
+    fn intersect_non_nan_bounds(self, lo: f64, hi: f64, mark_not_nan: bool) -> Self {
+        let min = self.min.max(lo);
+        let max = self.max.min(hi);
+        let not_nan = self.not_nan || mark_not_nan;
+        if min <= max {
+            Self::new(min, max, not_nan)
+        } else {
+            Self::new(self.min, self.max, not_nan)
+        }
+    }
+    fn trunc_to_int_range(self) -> IntRange {
+        if self.not_nan
+            && self.min.is_finite()
+            && self.max.is_finite()
+            && self.min >= f64::from(i32::MIN)
+            && self.max <= f64::from(i32::MAX)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let lo = self.min.trunc() as i64;
+            #[allow(clippy::cast_possible_truncation)]
+            let hi = self.max.trunc() as i64;
+            if lo <= hi {
+                return IntRange::new(lo, hi);
+            }
+        }
+        IntRange::FULL_I32
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rel {
     Lt(ValueId, ValueId),
@@ -120,8 +181,11 @@ struct RangeAnalyzer {
     in_edges: Vec<Vec<(BlockId, Vec<ValueId>)>>,
     ranges: Vec<IntRange>,
     range_log: Vec<(ValueId, IntRange)>,
+    float_ranges: Vec<FloatRange>,
+    float_log: Vec<(ValueId, FloatRange)>,
     rels: Vec<Rel>,
     edge_ranges: Vec<Vec<(BlockId, Vec<IntRange>)>>,
+    edge_float_ranges: Vec<Vec<(BlockId, Vec<FloatRange>)>>,
     stats: PassStats,
 }
 
@@ -135,26 +199,26 @@ pub fn range_analysis(func: &mut Func) -> PassStats {
     while let Some(event) = stack.pop() {
         match event {
             DfsEvent::Enter(bid) => {
-                marks.push((a.range_log.len(), a.rels.len()));
+                marks.push((a.range_log.len(), a.float_log.len(), a.rels.len()));
                 a.init_block_params(func, bid);
                 a.apply_branch_narrowing(func, bid);
                 a.process_block(func, bid);
-                func.blocks[bid].term.visit_edges(|dst, args| {
-                    if !args.is_empty() {
-                        let vals = args.iter().map(|&v| a.get(v)).collect();
-                        a.edge_ranges[dst.index()].push((bid, vals));
-                    }
-                });
+                a.record_outgoing_edges(func, bid);
                 stack.push(DfsEvent::Leave);
                 for &child in a.children[bid.index()].iter().rev() {
                     stack.push(DfsEvent::Enter(child));
                 }
             }
             DfsEvent::Leave => {
-                if let Some((rm, rel_m)) = marks.pop() {
+                if let Some((rm, fm, rel_m)) = marks.pop() {
                     while a.range_log.len() > rm {
                         if let Some((v, old)) = a.range_log.pop() {
                             a.ranges[v.index()] = old;
+                        }
+                    }
+                    while a.float_log.len() > fm {
+                        if let Some((v, old)) = a.float_log.pop() {
+                            a.float_ranges[v.index()] = old;
                         }
                     }
                     a.rels.truncate(rel_m);
@@ -194,9 +258,97 @@ impl RangeAnalyzer {
             in_edges,
             ranges: vec![IntRange::FULL_I32; func.values.len()],
             range_log: Vec::new(),
+            float_ranges: vec![FloatRange::TOP; func.values.len()],
+            float_log: Vec::new(),
             rels: Vec::new(),
             edge_ranges: vec![Vec::new(); n],
+            edge_float_ranges: vec![Vec::new(); n],
             stats: PassStats::default(),
+        }
+    }
+    fn record_outgoing_edges(&mut self, func: &Func, bid: BlockId) {
+        if let Terminator::Branch {
+            cond,
+            then_target,
+            ref then_args,
+            else_target,
+            ref else_args,
+        } = func.blocks[bid].term
+            && let Def::Inst(cid) = func.values[cond].def
+            && let Op::CmpF64(cmp, a, b) = func.insts[cid].op
+        {
+            for (dst, args, is_then) in [
+                (then_target, then_args, true),
+                (else_target, else_args, false),
+            ] {
+                if !args.is_empty() {
+                    let vals = args.iter().map(|&v| self.get(v)).collect();
+                    self.edge_ranges[dst.index()].push((bid, vals));
+                    let fvals = args
+                        .iter()
+                        .map(|&v| self.narrowed_edge_f64(v, cmp, a, b, is_then))
+                        .collect();
+                    self.edge_float_ranges[dst.index()].push((bid, fvals));
+                }
+            }
+            return;
+        }
+        func.blocks[bid].term.visit_edges(|dst, args| {
+            if !args.is_empty() {
+                let vals = args.iter().map(|&v| self.get(v)).collect();
+                self.edge_ranges[dst.index()].push((bid, vals));
+                let fvals = args.iter().map(|&v| self.get_f64(v)).collect();
+                self.edge_float_ranges[dst.index()].push((bid, fvals));
+            }
+        });
+    }
+    fn narrowed_edge_f64(
+        &self,
+        v: ValueId,
+        cmp: FloatCmp,
+        a: ValueId,
+        b: ValueId,
+        is_then: bool,
+    ) -> FloatRange {
+        let cur = self.get_f64(v);
+        if v != a && v != b {
+            return cur;
+        }
+        let (fa, fb) = (self.get_f64(a), self.get_f64(b));
+        if is_then {
+            match cmp {
+                FloatCmp::Lt | FloatCmp::Le if v == a => {
+                    fa.intersect_non_nan_bounds(f64::NEG_INFINITY, fb.max, true)
+                }
+                FloatCmp::Lt | FloatCmp::Le => {
+                    fb.intersect_non_nan_bounds(fa.min, f64::INFINITY, true)
+                }
+                FloatCmp::Gt | FloatCmp::Ge if v == a => {
+                    fa.intersect_non_nan_bounds(fb.min, f64::INFINITY, true)
+                }
+                FloatCmp::Gt | FloatCmp::Ge => {
+                    fb.intersect_non_nan_bounds(f64::NEG_INFINITY, fa.max, true)
+                }
+                FloatCmp::Eq if v == a => fa.intersect_non_nan_bounds(fb.min, fb.max, true),
+                FloatCmp::Eq => fb.intersect_non_nan_bounds(fa.min, fa.max, true),
+                FloatCmp::Ne => cur,
+            }
+        } else {
+            match cmp {
+                FloatCmp::Lt | FloatCmp::Le if v == a && fb.not_nan => {
+                    fa.intersect_non_nan_bounds(fb.min, f64::INFINITY, false)
+                }
+                FloatCmp::Lt | FloatCmp::Le if v == b && fa.not_nan => {
+                    fb.intersect_non_nan_bounds(f64::NEG_INFINITY, fa.max, false)
+                }
+                FloatCmp::Gt | FloatCmp::Ge if v == a && fb.not_nan => {
+                    fa.intersect_non_nan_bounds(f64::NEG_INFINITY, fb.max, false)
+                }
+                FloatCmp::Gt | FloatCmp::Ge if v == b && fa.not_nan => {
+                    fb.intersect_non_nan_bounds(fa.min, f64::INFINITY, false)
+                }
+                _ => cur,
+            }
         }
     }
     fn get(&self, v: ValueId) -> IntRange {
@@ -207,6 +359,16 @@ impl RangeAnalyzer {
         if old != next {
             self.range_log.push((v, old));
             self.ranges[v.index()] = next;
+        }
+    }
+    fn get_f64(&self, v: ValueId) -> FloatRange {
+        self.float_ranges[v.index()]
+    }
+    fn set_f64(&mut self, v: ValueId, next: FloatRange) {
+        let old = self.float_ranges[v.index()];
+        if old != next {
+            self.float_log.push((v, old));
+            self.float_ranges[v.index()] = next;
         }
     }
     fn narrow(&mut self, v: ValueId, bound: IntRange) {
@@ -224,12 +386,26 @@ impl RangeAnalyzer {
         self.get(val)
     }
     fn init_block_params(&mut self, func: &Func, bid: BlockId) {
-        let edges = &self.in_edges[bid.index()];
-        if func.blocks[bid].params.is_empty() || edges.is_empty() {
+        let edge_count = self.in_edges[bid.index()].len();
+        if func.blocks[bid].params.is_empty() || edge_count == 0 {
             return;
         }
-        let has_back = edges.iter().any(|(src, _)| self.dom.dominates(bid, *src));
+        let has_back = self.in_edges[bid.index()]
+            .iter()
+            .any(|(src, _)| self.dom.dominates(bid, *src));
         for (idx, &param) in func.blocks[bid].params.iter().enumerate() {
+            if func.values[param].repr == Repr::Float64 {
+                if !has_back
+                    && self.edge_float_ranges[bid.index()].len() == edge_count
+                    && let Some(joined) = self.edge_float_ranges[bid.index()]
+                        .iter()
+                        .filter_map(|(_, vals)| vals.get(idx).copied())
+                        .reduce(FloatRange::join)
+                {
+                    self.set_f64(param, joined);
+                }
+                continue;
+            }
             if func.values[param].repr != Repr::Int32 {
                 continue;
             }
@@ -432,10 +608,81 @@ impl RangeAnalyzer {
     }
     fn apply_branch_narrowing(&mut self, func: &Func, bid: BlockId) {
         let edges = &self.in_edges[bid.index()];
-        if edges.len() == 1
-            && let Some((eff, a, b)) = edge_cmp(func, &self.dom, edges[0].0, bid, false)
-        {
-            self.narrow_from_cmp(eff, a, b);
+        if edges.len() == 1 {
+            if let Some((eff, a, b)) = edge_cmp(func, &self.dom, edges[0].0, bid, false) {
+                self.narrow_from_cmp(eff, a, b);
+            } else if let Some((cmp, a, b, is_then)) = edge_cmp_f64(func, edges[0].0, bid) {
+                self.narrow_from_cmp_f64(func, cmp, a, b, is_then);
+            }
+        }
+    }
+    fn narrow_from_cmp_f64(
+        &mut self,
+        func: &Func,
+        cmp: FloatCmp,
+        a: ValueId,
+        b: ValueId,
+        is_then: bool,
+    ) {
+        let (fa, fb) = (self.get_f64(a), self.get_f64(b));
+        if is_then {
+            match cmp {
+                FloatCmp::Lt | FloatCmp::Le => {
+                    self.set_f64(
+                        a,
+                        fa.intersect_non_nan_bounds(f64::NEG_INFINITY, fb.max, true),
+                    );
+                    self.set_f64(b, fb.intersect_non_nan_bounds(fa.min, f64::INFINITY, true));
+                    if fb.max.is_finite()
+                        && fb.max >= 0.0
+                        && let Def::Inst(aid) = func.values[a].def
+                        && let Op::Intrinsic(IntrinsicOp::MathAbsF64(inner)) = func.insts[aid].op
+                    {
+                        let fi = self.get_f64(inner);
+                        self.set_f64(inner, fi.intersect_non_nan_bounds(-fb.max, fb.max, true));
+                    }
+                }
+                FloatCmp::Gt | FloatCmp::Ge => {
+                    self.set_f64(
+                        b,
+                        fb.intersect_non_nan_bounds(f64::NEG_INFINITY, fa.max, true),
+                    );
+                    self.set_f64(a, fa.intersect_non_nan_bounds(fb.min, f64::INFINITY, true));
+                }
+                FloatCmp::Eq => {
+                    self.set_f64(a, fa.intersect_non_nan_bounds(fb.min, fb.max, true));
+                    self.set_f64(b, fb.intersect_non_nan_bounds(fa.min, fa.max, true));
+                }
+                FloatCmp::Ne => {}
+            }
+        } else {
+            // In the `else` branch of an ordered float comparison, if the opposite operand is
+            // known non-NaN, any non-NaN value of this operand satisfies the inverted inequality.
+            match cmp {
+                FloatCmp::Lt | FloatCmp::Le => {
+                    if fb.not_nan {
+                        self.set_f64(a, fa.intersect_non_nan_bounds(fb.min, f64::INFINITY, false));
+                    }
+                    if fa.not_nan {
+                        self.set_f64(
+                            b,
+                            fb.intersect_non_nan_bounds(f64::NEG_INFINITY, fa.max, false),
+                        );
+                    }
+                }
+                FloatCmp::Gt | FloatCmp::Ge => {
+                    if fb.not_nan {
+                        self.set_f64(
+                            a,
+                            fa.intersect_non_nan_bounds(f64::NEG_INFINITY, fb.max, false),
+                        );
+                    }
+                    if fa.not_nan {
+                        self.set_f64(b, fb.intersect_non_nan_bounds(fa.min, f64::INFINITY, false));
+                    }
+                }
+                FloatCmp::Eq | FloatCmp::Ne => {}
+            }
         }
     }
     fn narrow_order(&mut self, a: ValueId, b: ValueId, strict: bool, non_neg: bool) {
@@ -509,14 +756,65 @@ impl RangeAnalyzer {
                 func.insts[iid].fs = None;
                 self.stats.simplified += 1;
             }
-            if let Some(v) = func.insts[iid].result
-                && func.values[v].repr == Repr::Int32
-            {
-                self.set(v, range);
+            if let Some(v) = func.insts[iid].result {
+                match func.values[v].repr {
+                    Repr::Int32 => self.set(v, range),
+                    Repr::Float64 => self.set_f64(v, self.eval_f64(&func.insts[iid].op)),
+                    _ => {}
+                }
             }
             kept.push(iid);
         }
         func.blocks[bid].insts = kept;
+    }
+    fn eval_f64(&self, op: &Op) -> FloatRange {
+        match *op {
+            Op::Const(ConstVal::Float64(bits)) => FloatRange::const_val(f64::from_bits(bits)),
+            Op::Int32ToFloat64(x) => {
+                let r = self.get(x);
+                if r.is_empty() {
+                    FloatRange::TOP
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    FloatRange::new(r.min as f64, r.max as f64, true)
+                }
+            }
+            Op::AddF64(a, b) => {
+                let (fa, fb) = (self.get_f64(a), self.get_f64(b));
+                if fa.not_nan
+                    && fb.not_nan
+                    && fa.min.is_finite()
+                    && fa.max.is_finite()
+                    && fb.min.is_finite()
+                    && fb.max.is_finite()
+                {
+                    let lo = (fa.min + fb.min).next_down();
+                    let hi = (fa.max + fb.max).next_up();
+                    if lo.is_finite() && hi.is_finite() {
+                        return FloatRange::new(lo, hi, true);
+                    }
+                }
+                FloatRange::TOP
+            }
+            Op::SubF64(a, b) => {
+                let (fa, fb) = (self.get_f64(a), self.get_f64(b));
+                if fa.not_nan
+                    && fb.not_nan
+                    && fa.min.is_finite()
+                    && fa.max.is_finite()
+                    && fb.min.is_finite()
+                    && fb.max.is_finite()
+                {
+                    let lo = (fa.min - fb.max).next_down();
+                    let hi = (fa.max - fb.min).next_up();
+                    if lo.is_finite() && hi.is_finite() {
+                        return FloatRange::new(lo, hi, true);
+                    }
+                }
+                FloatRange::TOP
+            }
+            _ => FloatRange::TOP,
+        }
     }
     fn eval_i32(&self, op: &Op) -> (Option<Op>, IntRange) {
         let done = |exact: IntRange, ovf: OnOverflow, wrapped: Op| {
@@ -558,6 +856,9 @@ impl RangeAnalyzer {
         {
             return (None, IntRange::NON_NEG_I32);
         }
+        if let Op::TruncateToInt32(f) = *op {
+            return (None, self.get_f64(f).trunc_to_int_range());
+        }
         if let Op::BitOpI32(bo, a, b) = *op {
             return (None, eval_bit_range(bo, self.get(a), self.get(b)));
         }
@@ -576,6 +877,32 @@ impl RangeAnalyzer {
         }
         (None, IntRange::FULL_I32)
     }
+}
+
+fn edge_cmp_f64(
+    func: &Func,
+    pred: BlockId,
+    target: BlockId,
+) -> Option<(FloatCmp, ValueId, ValueId, bool)> {
+    if let Terminator::Branch {
+        cond,
+        then_target,
+        else_target,
+        ..
+    } = func.blocks[pred].term
+        && then_target != else_target
+        && let Def::Inst(cid) = func.values[cond].def
+        && let Op::CmpF64(cmp, a, b) = func.insts[cid].op
+    {
+        return if then_target == target {
+            Some((cmp, a, b, true))
+        } else if else_target == target {
+            Some((cmp, a, b, false))
+        } else {
+            None
+        };
+    }
+    None
 }
 
 fn edge_cmp(
