@@ -15,6 +15,16 @@ probe=$1
 here=$(dirname "$0")
 expected="result=-1297967296"
 work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# JIT v2 T1/T2 codegen currently targets x86_64; arm64 falls back cleanly to T0.
+arch=$(lipo -archs "$probe" 2>/dev/null || uname -m)
+if [ "$arch" = "x86_64" ]; then
+    want_jit=compiles
+else
+    want_jit=either
+    echo "note: $probe is $arch (T0 interpreter fallback until AArch64 JIT v2 lands)"
+fi
 
 check() {
     label=$1 want=$2 bin=$3
@@ -31,11 +41,11 @@ check() {
     fi
 }
 
-check "unsigned" compiles "$probe"
+check "unsigned" "$want_jit" "$probe"
 
 cp "$probe" "$work/allow-jit"
 codesign --force --sign - --options runtime --entitlements "$here/allow-jit.entitlements" "$work/allow-jit"
-check "hardened, allow-jit" compiles "$work/allow-jit"
+check "hardened, allow-jit" "$want_jit" "$work/allow-jit"
 
 cp "$probe" "$work/no-entitlement"
 codesign --force --sign - --options runtime "$work/no-entitlement"

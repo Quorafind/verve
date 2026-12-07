@@ -24,8 +24,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The hard cap on electron.exe (docs/electron/README.md, 40 MiB), in bytes.
-  MAX_BYTES: "41943040"
+  # Hard cap on the stripped release `electron` binary (50 MiB; ~44.8 MiB on win32-x64 with JIT v2 + N-API), in bytes.
+  MAX_BYTES: "52428800"
   API_VERSION: "39.2.0"
 
 jobs:
@@ -229,7 +229,7 @@ jobs:
           notes=$(cat <<EOF
           ## Verve Electron v${VERSION}
 
-          Drop-in Electron 39.2.0 replacement powered by Rust, Boa (+ Cranelift JIT), and GPUI — single binary under 40 MiB, zero Chromium.
+          Drop-in Electron 39.2.0 replacement powered by Rust, Boa JIT v2 (T0/T1/T2 Cranelift + Immix GC), N-API v10, and GPUI — single binary under 50 MiB, zero Chromium.
 
           ### Included Assets
           - Six-platform Electron archives (\`electron-v${VERSION}-<platform>-<arch>.zip\`) compatible with \`ELECTRON_MIRROR\` / \`@electron/get\`

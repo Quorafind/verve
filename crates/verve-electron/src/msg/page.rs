@@ -38,6 +38,9 @@ pub enum ToRenderer {
         code: String,
         user_gesture: bool,
         world: i32,
+        /// The page's number of the frame to run it in ([`verve_dom::FrameEvent`]); `None` for
+        /// the main frame.
+        frame: Option<u32>,
     },
     SetZoomFactor(f64),
     /// `webContents.postMessage`: a message with the ports the page is given, as `MessagePort`s.
@@ -363,6 +366,8 @@ pub enum PageEvent {
     ZoomChanged {
         zoom_in: bool,
     },
+    /// What happened to one of the page's frames other than its main frame: `webFrameMain`.
+    Frame(verve_dom::FrameEvent),
 }
 
 /// Electron's `render-process-gone` reasons.

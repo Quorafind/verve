@@ -233,10 +233,10 @@ fn a_computed_color_is_rgb_unless_it_keeps_its_space() {
             style(&mut page, "target", "outline-color"),
             "rgb(102, 51, 153)"
         );
-        // A color of the newer spaces keeps the text it was written with.
+        // A color of the newer spaces keeps its space, its lightness a number.
         assert_eq!(
             style(&mut page, "target", "background-color"),
-            "oklch(63.7% 0.237 25.331)"
+            "oklch(0.637 0.237 25.331)"
         );
         assert_eq!(
             style(&mut page, "target", "caret-color"),
@@ -263,7 +263,7 @@ fn a_variable_holding_a_color_reads_as_one() {
         assert_eq!(style(&mut page, "target", "color"), "rgb(0, 128, 0)");
         assert_eq!(
             style(&mut page, "target", "background-color"),
-            "oklch(63.7% 0.237 25.331)"
+            "oklch(0.637 0.237 25.331)"
         );
         // The custom property itself keeps what it was given, as a browser's does.
         assert_eq!(
@@ -450,8 +450,12 @@ fn the_drawer_resolves_a_length_against_its_basis() {
     assert_eq!(calc("2em").unwrap().px, 32.);
     assert_eq!(calc("calc(1rem + 2px)").unwrap().px, 18.);
     assert_eq!(calc("50%").unwrap().percent, 50.);
-    // A container unit is the layout's to know; so is what is not a length.
-    assert_eq!(calc("10cqw"), None);
+    // Without an enclosing size container, container units fall back to the small viewport size.
+    assert_eq!(calc("10cqw").unwrap().px, 80.);
+    assert_eq!(calc("10cqh").unwrap().px, 60.);
+    assert_eq!(calc("10cqmin").unwrap().px, 60.);
+    assert_eq!(calc("10cqmax").unwrap().px, 80.);
+    assert_eq!(calc("10bogus"), None);
     assert_eq!(calc("auto"), None);
 }
 

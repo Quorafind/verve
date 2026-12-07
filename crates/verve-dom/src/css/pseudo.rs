@@ -223,14 +223,25 @@ pub(super) fn marker_pieces(style: &Style) -> Vec<Piece> {
         }
         // A numbering the engine does not know counts in decimal, as Chromium's fallback does
         // (`counter_text` falls back the same way).
-        other => vec![
-            Piece::Counter {
-                name: "list-item".to_owned(),
-                separator: None,
-                style: other.to_owned(),
-            },
-            Piece::Text(". ".to_owned()),
-        ],
+        other => {
+            let suffix = match other {
+                "cjk-decimal"
+                | "simp-chinese-informal"
+                | "simp-chinese-formal"
+                | "trad-chinese-informal"
+                | "trad-chinese-formal"
+                | "cjk-ideographic" => "、",
+                _ => ". ",
+            };
+            vec![
+                Piece::Counter {
+                    name: "list-item".to_owned(),
+                    separator: None,
+                    style: other.to_owned(),
+                },
+                Piece::Text(suffix.to_owned()),
+            ]
+        }
     }
 }
 

@@ -13,10 +13,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::measure::{FontKey, FontMetrics, PlacedGlyph, ShapedRun, TextMeasurer};
+use crate::measure::{FaceDescriptors, FontKey, FontMetrics, FontRequest, ShapedRun, TextMeasurer};
 
 /// What the cache weighs at most, in bytes (as [`weight`] counts them).
-const BUDGET: usize = 8 << 20;
+const BUDGET: usize = 2 << 20;
 
 /// What is left of the budget when a sweep has been made: a sweep takes the oldest runs out until
 /// the cache is this full, so that the next one is some way off.
@@ -37,9 +37,9 @@ struct Cache {
     clock: u64,
 }
 
-/// The weight of a run of `text` with `glyphs`: what it takes in memory, near enough.
-fn weight(text: &str, glyphs: usize) -> usize {
-    text.len() + glyphs * std::mem::size_of::<PlacedGlyph>() + 160
+/// The weight of a run of `text` with `glyph_bytes`: what it takes in memory, near enough.
+fn weight(text: &str, glyph_bytes: usize) -> usize {
+    text.len() + glyph_bytes + 160
 }
 
 impl Cache {
@@ -93,6 +93,14 @@ impl CachedMeasurer {
         (cache.runs.values().map(HashMap::len).sum(), cache.weight)
     }
 
+    /// Drops every cached shaped run (e.g. when a background tab hibernates).
+    pub(crate) fn clear(&self) {
+        let mut cache = self.lock();
+        cache.runs.clear();
+        cache.runs.shrink_to_fit();
+        cache.weight = 0;
+    }
+
     /// How many runs were shaped and how many were found since the last call.
     pub(crate) fn take_counts(&self) -> (usize, usize) {
         (
@@ -107,8 +115,8 @@ impl CachedMeasurer {
 }
 
 impl TextMeasurer for CachedMeasurer {
-    fn resolve(&self, families: &[String], weight: f32, italic: bool) -> FontKey {
-        self.inner.resolve(families, weight, italic)
+    fn resolve(&self, families: &[String], request: FontRequest) -> FontKey {
+        self.inner.resolve(families, request)
     }
 
     fn metrics(&self, font: FontKey, size: f32) -> FontMetrics {
@@ -135,7 +143,7 @@ impl TextMeasurer for CachedMeasurer {
         let run = self.inner.shape(text, font, size);
         self.shaped.fetch_add(1, Ordering::Relaxed);
         let mut cache = self.lock();
-        let cost = weight(text, run.glyphs.len());
+        let cost = weight(text, run.glyphs.byte_size());
         let used = cache.clock;
         let replaced = cache.runs.entry(at).or_default().insert(
             text.into(),
@@ -155,8 +163,8 @@ impl TextMeasurer for CachedMeasurer {
         run
     }
 
-    fn add_face(&self, family: &str, weight: f32, italic: bool, bytes: Arc<[u8]>) -> bool {
-        let added = self.inner.add_face(family, weight, italic, bytes);
+    fn add_face(&self, family: &str, face: &FaceDescriptors, bytes: Arc<[u8]>) -> bool {
+        let added = self.inner.add_face(family, face, bytes);
         if added {
             // A face may take over a name that runs were shaped in another font for.
             *self.lock() = Cache::default();
@@ -185,7 +193,7 @@ mod tests {
     #[test]
     fn a_run_asked_for_again_is_the_one_shaped_before() {
         let measurer = cached();
-        let font = measurer.resolve(&[], 400., false);
+        let font = measurer.resolve(&[], FontRequest::default());
         let first = measurer.shape("hello", font, 14.);
         let again = measurer.shape("hello", font, 14.);
         assert!(Arc::ptr_eq(&first, &again));
@@ -193,7 +201,7 @@ mod tests {
         // Another size or another font is another run.
         let other = measurer.shape("hello", font, 15.);
         assert!(!Arc::ptr_eq(&first, &other));
-        let bold = measurer.resolve(&[], 700., false);
+        let bold = measurer.resolve(&[], FontRequest::weight(700.));
         measurer.shape("hello", bold, 14.);
         assert_eq!(measurer.take_counts(), (2, 0));
     }
@@ -201,7 +209,7 @@ mod tests {
     #[test]
     fn what_is_least_recently_used_goes_first_when_the_cache_is_full() {
         let measurer = cached();
-        let font = measurer.resolve(&[], 400., false);
+        let font = measurer.resolve(&[], FontRequest::default());
         let text = "x".repeat(4000);
         // Runs of 4000 characters weigh about 100 KB each here: far more than a budget's worth.
         let first = measurer.shape(&format!("a{text}"), font, 14.);

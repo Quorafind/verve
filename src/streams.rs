@@ -305,8 +305,7 @@ pub(crate) fn web_class(
 ) -> JsResult<(JsObject, JsObject)> {
     let constructor = crate::native::constructor(context, name, length, construct);
     let prototype = object(context);
-    crate::native::methods(context, &prototype, methods)?;
-    crate::native::accessors(context, &prototype, accessors)?;
+    crate::native::interface_members(context, &prototype, methods, accessors)?;
     hidden(
         &prototype,
         js_string!("constructor"),
@@ -843,6 +842,13 @@ pub(crate) fn is_locked(stream: &JsObject) -> bool {
 /// Whether the stream has been read from or cancelled.
 pub(crate) fn is_disturbed(stream: &JsObject) -> bool {
     with_readable(stream, |r| r.disturbed)
+}
+
+/// If `stream` is in the errored state, returns its stored error value.
+pub(crate) fn errored_reason(stream: &JsObject) -> Option<JsValue> {
+    with_readable(stream, |r| {
+        (r.phase == Phase::Errored).then(|| r.error.to_js_value())
+    })
 }
 
 fn construct_readable(
@@ -1716,7 +1722,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     }
     let next = get(&iterator, "next", context)?;
     let state = (HeapVal::from(iterator), HeapVal::from(next), is_async);
-    let source = object(context);
+    let source = JsObject::with_null_proto_in(context.heap_mut());
     let pull = native(
         context,
         "pull",
@@ -1799,7 +1805,7 @@ fn readable_from(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     );
     source.set(js_string!("pull"), pull, false, context)?;
     source.set(js_string!("cancel"), cancel, false, context)?;
-    let strategy = object(context);
+    let strategy = JsObject::with_null_proto_in(context.heap_mut());
     strategy.set(js_string!("highWaterMark"), 0, false, context)?;
     Ok(new_readable(context, &source.into(), &strategy.into())?.into())
 }
@@ -1822,12 +1828,24 @@ struct Tee {
     reasons: Vec<HeapVal>,
     #[boa_heap(ignore)]
     bytes: bool,
+    #[boa_heap(ignore)]
+    clone_for_branch2: bool,
     cancel_promise: HeapObj,
     cancel_resolvers: Option<HeapResolvers>,
 }
 
 /// Splits `stream` into two that each see every chunk.
 pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObject, JsObject)> {
+    tee_with_clone(context, stream, false)
+}
+
+/// Like [`tee`], cloning each chunk with `structuredClone` for the second branch when
+/// `clone_for_branch2` is true (as Fetch's `Request`/`Response` `clone()` requires).
+pub(crate) fn tee_with_clone(
+    context: &mut Context,
+    stream: &JsObject,
+    clone_for_branch2: bool,
+) -> JsResult<(JsObject, JsObject)> {
     let reader = acquire_reader(context, stream, false)?;
     let (cancel_promise, cancel_resolvers) = pending_heap(context);
     let bytes = with_readable(stream, |r| r.bytes);
@@ -1840,6 +1858,7 @@ pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObjec
         cancelled: [false, false],
         reasons: vec![HeapVal::undefined(), HeapVal::undefined()],
         bytes,
+        clone_for_branch2,
         cancel_promise: HeapObj::from(cancel_promise),
         cancel_resolvers: Some(cancel_resolvers),
     };
@@ -1847,7 +1866,7 @@ pub(crate) fn tee(context: &mut Context, stream: &JsObject) -> JsResult<(JsObjec
     let tee_slot = HeapObj::from(tee.clone());
     let mut branches = Vec::new();
     for which in 0..2usize {
-        let source = object(context);
+        let source = JsObject::with_null_proto_in(context.heap_mut());
         let pull = native(context, "pull", 1, tee_slot.clone(), |_, _, tee, cx| {
             tee_pull(cx, &tee.to_js_object())?;
             settled(Ok(JsValue::undefined()), cx)
@@ -1917,10 +1936,16 @@ fn tee_pull(context: &mut Context, tee: &JsObject) -> JsResult<()> {
         HeapObj::from(tee.clone()),
         |tee, result, cx| {
             let tee = &tee.to_js_object();
-            let (branches, cancelled, bytes) = {
+            let (branches, cancelled, bytes, clone_for_branch2, stream) = {
                 let t = tee.downcast_ref::<Tee>().expect("a tee");
                 let bs: Vec<_> = t.branches.iter().map(HeapObj::to_js_object).collect();
-                (bs, t.cancelled, t.bytes)
+                (
+                    bs,
+                    t.cancelled,
+                    t.bytes,
+                    t.clone_for_branch2,
+                    t.stream.to_js_object(),
+                )
             };
             if get(&result, "done", cx)?.to_boolean() {
                 tee.downcast_mut::<Tee>().expect("a tee").reading = false;
@@ -1941,12 +1966,35 @@ fn tee_pull(context: &mut Context, tee: &JsObject) -> JsResult<()> {
             }
             let chunk = get(&result, "value", cx)?;
             tee.downcast_mut::<Tee>().expect("a tee").read_again = false;
+            let mut chunk2 = chunk.clone();
+            if !cancelled[1] && clone_for_branch2 {
+                match crate::clone::Cloned::from_value(&chunk, cx).and_then(|c| c.to_value(cx)) {
+                    Ok(cloned) => chunk2 = cloned,
+                    Err(error) => {
+                        let reason = error_value(error, cx);
+                        for branch in &branches {
+                            readable_error(cx, branch, reason.clone());
+                        }
+                        let _ = cancel_stream(cx, &stream, reason);
+                        let resolvers = tee
+                            .downcast_mut::<Tee>()
+                            .and_then(|mut t| t.cancel_resolvers.take());
+                        if let Some(resolvers) = resolvers {
+                            let _ = resolvers.resolve(JsValue::undefined(), cx);
+                        }
+                        tee.downcast_mut::<Tee>().expect("a tee").reading = false;
+                        return Ok(JsValue::undefined());
+                    }
+                }
+            }
             for (at, branch) in branches.iter().enumerate() {
                 if cancelled[at] || !can_close_or_enqueue(branch) {
                     continue;
                 }
                 // A byte stream's second branch gets its own copy, as the standard has it.
-                let chunk = if bytes && at == 1 {
+                let chunk = if at == 1 && clone_for_branch2 {
+                    chunk2.clone()
+                } else if bytes && at == 1 {
                     let data = crate::encoding::bytes_of(&chunk, cx)?.unwrap_or_default();
                     u8array(data, cx)?
                 } else {
@@ -3238,7 +3286,7 @@ fn make_transform(
     let stream = JsObject::from_proto_and_data_in(Some(proto), data, context.heap_mut());
     let stream_slot = HeapObj::from(stream.clone());
     let (start_promise, start_resolvers) = pending(context);
-    let sink = object(context);
+    let sink = JsObject::with_null_proto_in(context.heap_mut());
     let starting = native(
         context,
         "start",
@@ -3267,7 +3315,7 @@ fn make_transform(
         |_, args, s, cx| sink_abort(cx, &s.to_js_object(), arg(args, 0)),
     );
     sink.set(js_string!("abort"), abort, false, context)?;
-    let source = object(context);
+    let source = JsObject::with_null_proto_in(context.heap_mut());
     source.set(js_string!("start"), starting, false, context)?;
     let pull = native(context, "pull", 0, stream_slot.clone(), |_, _, s, cx| {
         set_backpressure(cx, &s.to_js_object(), false);
@@ -3285,7 +3333,7 @@ fn make_transform(
     source.set(js_string!("cancel"), cancel, false, context)?;
     let writable = new_writable(context, &sink.into(), writable_strategy)?;
     let readable_strategy = if readable_strategy.is_undefined() {
-        let strategy = object(context);
+        let strategy = JsObject::with_null_proto_in(context.heap_mut());
         strategy.set(js_string!("highWaterMark"), 0, false, context)?;
         strategy.into()
     } else {
@@ -3683,22 +3731,11 @@ pub(crate) fn native_transform<T: Trace + Clone + 'static>(
 
 // ─── TextEncoderStream and TextDecoderStream ────────────────────────────────────────────────
 
-/// A text stream's carry-over between chunks: a high surrogate waiting for its pair, or the
-/// bytes of a character split across chunks.
+/// A `TextEncoderStream`'s carry-over between chunks: a high surrogate waiting for its pair.
 #[derive(Trace, JsData, Default)]
 struct TextCarry {
     #[boa_heap(ignore)]
     high_surrogate: Option<u16>,
-    #[boa_heap(ignore)]
-    pending: Vec<u8>,
-    #[boa_heap(ignore)]
-    bom_seen: bool,
-    #[boa_heap(ignore)]
-    encoding: String,
-    #[boa_heap(ignore)]
-    fatal: bool,
-    #[boa_heap(ignore)]
-    ignore_bom: bool,
 }
 
 fn construct_text_encoder_stream(
@@ -3761,145 +3798,32 @@ fn construct_text_encoder_stream(
     .into())
 }
 
-/// The encoding a `TextDecoder` label names, as `TextDecoder` reads them.
-fn decoder_encoding(label: &str) -> Option<&'static str> {
-    match label.trim().to_ascii_lowercase().as_str() {
-        "utf-8" | "utf8" | "unicode-1-1-utf-8" => Some("utf-8"),
-        "utf-16le" | "utf-16" => Some("utf-16le"),
-        "latin1" | "iso-8859-1" | "windows-1252" | "ascii" | "us-ascii" => Some("windows-1252"),
-        _ => None,
-    }
-}
-
-/// Decodes what is pending in `carry` — all of it when `last` — leaving a character split
-/// across chunks for the next one.
-fn decode_carry(carry: &mut TextCarry, last: bool) -> Result<String, &'static str> {
-    let mut out = String::new();
-    match carry.encoding.as_str() {
-        "utf-16le" => {
-            if !carry.bom_seen && !carry.ignore_bom {
-                if carry.pending.len() < 2 && !last {
-                    return Ok(out);
-                }
-                if carry.pending.starts_with(&[0xff, 0xfe]) {
-                    carry.pending.drain(..2);
-                }
-            }
-            carry.bom_seen = true;
-            let whole = carry.pending.len() / 2 * 2;
-            let mut units: Vec<u16> = carry.pending[..whole]
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect();
-            let mut keep: Vec<u8> = carry.pending[whole..].to_vec();
-            if !last && units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
-                let high = units.pop().expect("a unit");
-                let mut held = high.to_le_bytes().to_vec();
-                held.extend(keep);
-                keep = held;
-            }
-            for c in char::decode_utf16(units) {
-                match c {
-                    Ok(c) => out.push(c),
-                    Err(_) if carry.fatal => return Err("The data is not valid utf-16le"),
-                    Err(_) => out.push('\u{FFFD}'),
-                }
-            }
-            if last && !keep.is_empty() {
-                if carry.fatal {
-                    return Err("The data ends in the middle of a character");
-                }
-                out.push('\u{FFFD}');
-                keep.clear();
-            }
-            carry.pending = keep;
-        }
-        "windows-1252" => {
-            out.extend(carry.pending.drain(..).map(char::from));
-        }
-        _ => {
-            if !carry.bom_seen && !carry.ignore_bom {
-                if carry.pending.len() < 3
-                    && [0xef, 0xbb, 0xbf].starts_with(&carry.pending)
-                    && !last
-                {
-                    return Ok(out);
-                }
-                if carry.pending.starts_with(&[0xef, 0xbb, 0xbf]) {
-                    carry.pending.drain(..3);
-                }
-            }
-            carry.bom_seen = true;
-            let mut at = 0;
-            loop {
-                match std::str::from_utf8(&carry.pending[at..]) {
-                    Ok(text) => {
-                        out.push_str(text);
-                        at = carry.pending.len();
-                        break;
-                    }
-                    Err(error) => {
-                        let valid = error.valid_up_to();
-                        out.push_str(
-                            std::str::from_utf8(&carry.pending[at..at + valid])
-                                .expect("valid utf-8"),
-                        );
-                        at += valid;
-                        match error.error_len() {
-                            Some(bad) => {
-                                if carry.fatal {
-                                    return Err("The data is not valid utf-8");
-                                }
-                                out.push('\u{FFFD}');
-                                at += bad;
-                            }
-                            None if last => {
-                                if carry.fatal {
-                                    return Err("The data ends in the middle of a character");
-                                }
-                                out.push('\u{FFFD}');
-                                at = carry.pending.len();
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-            carry.pending.drain(..at);
-        }
-    }
-    Ok(out)
-}
-
 fn construct_text_decoder_stream(
     this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let fallback = classes(context)?.text_decoder_proto.to_js_object();
-    let _ = prototype_for(this, "TextDecoderStream", fallback.clone(), context)?;
-    let label = match arg(args, 0) {
-        l if l.is_undefined() => "utf-8".to_owned(),
-        l => text_of(&l, context)?,
-    };
-    let encoding = decoder_encoding(&label).ok_or_else(|| {
-        crate::native::range_error(format!(
-            "TextDecoderStream: the encoding '{label}' is not supported"
-        ))
-    })?;
-    let options = arg(args, 1);
-    let fatal = get(&options, "fatal", context)?.to_boolean();
-    let ignore_bom = get(&options, "ignoreBOM", context)?.to_boolean();
-    let data = TextCarry {
-        encoding: encoding.to_owned(),
-        fatal,
-        ignore_bom,
-        high_surrogate: None,
-        pending: Vec::new(),
-        bom_seen: false,
-    };
-    let carry = JsObject::from_proto_and_data_in(None, data, context.heap_mut());
+    if this.is_undefined() {
+        return Err(type_error(
+            "Class constructor TextDecoderStream cannot be invoked without 'new'",
+        ));
+    }
+    let decoding =
+        crate::encoding::decoding_from("TextDecoderStream", &arg(args, 0), &arg(args, 1), context)?;
+    let (encoding, fatal, ignore_bom) = (decoding.name(), decoding.fatal(), decoding.ignore_bom());
+    let carry = JsObject::from_proto_and_data_in(
+        None,
+        crate::encoding::DecoderState(std::cell::RefCell::new(decoding)),
+        context.heap_mut(),
+    );
+    fn decode(carry: &HeapObj, bytes: &[u8], stream: bool) -> JsResult<String> {
+        let state = carry
+            .downcast_ref::<crate::encoding::DecoderState>()
+            .expect("a decoder");
+        let text = state.0.borrow_mut().decode(bytes, stream);
+        text.map_err(|()| type_error("TextDecoderStream: The encoded data was not valid."))
+    }
     let transform = native_transform(
         context,
         HeapObj::from(carry),
@@ -3907,20 +3831,14 @@ fn construct_text_decoder_stream(
             let bytes = crate::encoding::bytes_of(&chunk, cx)?.ok_or_else(|| {
                 type_error("TextDecoderStream: a chunk must be an ArrayBuffer or a view of one")
             })?;
-            let text = {
-                let mut c = carry.downcast_mut::<TextCarry>().expect("a carry");
-                c.pending.extend(bytes);
-                decode_carry(&mut c, false)
-            };
-            let text = text.map_err(type_error)?;
+            let text = decode(carry, &bytes, true)?;
             if !text.is_empty() {
                 transform_enqueue(cx, controller, js_text(&text))?;
             }
             Ok(())
         },
         |carry, controller, cx| {
-            let mut c = carry.downcast_mut::<TextCarry>().expect("a carry");
-            let text = decode_carry(&mut c, true).map_err(type_error)?;
+            let text = decode(carry, &[], false)?;
             if !text.is_empty() {
                 transform_enqueue(cx, controller, js_text(&text))?;
             }
@@ -3928,7 +3846,7 @@ fn construct_text_decoder_stream(
         },
     )?;
     let extra = object(context);
-    extra.set(js_string!("encoding"), js_text(encoding), false, context)?;
+    extra.set(js_string!("encoding"), js_text(&encoding), false, context)?;
     extra.set(js_string!("fatal"), fatal, false, context)?;
     extra.set(js_string!("ignoreBOM"), ignore_bom, false, context)?;
     Ok(pair_instance(

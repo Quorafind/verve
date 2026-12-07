@@ -545,6 +545,17 @@ impl Context {
         &self.vm.frame().realm
     }
 
+    /// The realm of the code that called the native function now running: another realm's when
+    /// a script of one calls a function another made (a frame's window calling its parent's
+    /// `postMessage`), else [`Context::realm`].
+    #[must_use]
+    pub fn caller_realm(&self) -> &Realm {
+        self.vm
+            .caller_realm
+            .as_ref()
+            .unwrap_or_else(|| self.realm())
+    }
+
     /// Set the value of trace on the context
     #[cfg(feature = "trace")]
     #[inline]
@@ -708,7 +719,23 @@ impl Context {
 
     /// Create a new Realm with the default global bindings.
     pub fn create_realm(&mut self) -> JsResult<Realm> {
-        let realm = Realm::create_in(self.host_hooks.as_ref(), &self.root_shape, &mut self.heap)?;
+        self.create_realm_with_this(None)
+    }
+
+    /// Creates a new [`Realm`], as [`Context::create_realm`] does, whose global `this` (top-level
+    /// `this`, `globalThis`, a sloppy function's `this`) is `global_this` when it is given: a
+    /// host's `WindowProxy` for its frame's realm. The global object stays the realm's own.
+    ///
+    /// # Errors
+    ///
+    /// What setting up the realm's global bindings threw.
+    pub fn create_realm_with_this(&mut self, global_this: Option<JsObject>) -> JsResult<Realm> {
+        let realm = Realm::create_with_this_in(
+            self.host_hooks.as_ref(),
+            &self.root_shape,
+            global_this,
+            &mut self.heap,
+        )?;
 
         let old_realm = self.enter_realm(realm);
 

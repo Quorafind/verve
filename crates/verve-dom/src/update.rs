@@ -107,6 +107,7 @@ impl Document {
             styles: view.computed.clone(),
             revision: state.layout_key().0,
             viewport: state.layout_key().1,
+            device_pixel_ratio: state.env.device_pixel_ratio,
             url: state.url.to_string(),
             scroll_offsets: state.scroll_offsets.clone(),
             media: state.media.snapshot(),
@@ -115,6 +116,7 @@ impl Document {
             image_sources: state.images.sources(),
             base_url: state.base_url().to_string(),
             pseudo: view.computed.pseudo().clone(),
+            scroll_animations: Arc::new(state.animations.scroll_animations()),
         }))
     }
 }

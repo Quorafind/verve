@@ -978,11 +978,10 @@ fn file_button(page: &Page, id: &str) -> Option<f32> {
     let node = page.node_of(id);
     let (list, _) = page.app.shell.display_list(window)?;
     list.items.iter().find_map(|item| match item {
-        verve_layout::PaintItem::Control {
-            node: n,
-            kind: verve_layout::ControlKind::File { button, .. },
-            ..
-        } if *n == node => Some(*button),
+        verve_layout::PaintItem::Control(ctrl) if ctrl.node == node => match ctrl.kind {
+            verve_layout::ControlKind::File { button, .. } => Some(button),
+            _ => None,
+        },
         _ => None,
     })
 }
@@ -1025,11 +1024,10 @@ fn an_authors_padding_adds_to_the_file_inputs_own_size() {
     let node = page.node_of("fp");
     let (list, _) = page.app.shell.display_list(window).expect("a list");
     let inset = list.items.iter().find_map(|item| match item {
-        verve_layout::PaintItem::Control {
-            node: n,
-            kind: verve_layout::ControlKind::File { inset, .. },
-            ..
-        } if *n == node => Some(*inset),
+        verve_layout::PaintItem::Control(ctrl) if ctrl.node == node => match ctrl.kind {
+            verve_layout::ControlKind::File { inset, .. } => Some(inset),
+            _ => None,
+        },
         _ => None,
     });
     assert_eq!(inset, Some([5.; 4]));
@@ -1381,9 +1379,7 @@ fn a_list_boxs_shade_is_laid_out_from_its_content_box_inside_its_scroll_frame() 
     let node = page.node_of("lp");
     let (list, _) = page.app.shell.display_list(window).expect("a list");
     let bounds = list.items.iter().find_map(|item| match item {
-        verve_layout::PaintItem::Control {
-            node: n, bounds, ..
-        } if *n == node => Some(*bounds),
+        verve_layout::PaintItem::Control(ctrl) if ctrl.node == node => Some(ctrl.bounds),
         _ => None,
     });
     let bounds = bounds.expect("the list box has an item");

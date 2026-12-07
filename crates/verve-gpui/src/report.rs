@@ -189,6 +189,47 @@ impl Reporter {
     }
 }
 
+/// The way a key takes to the page: a page whose `webContents` listens to `before-input-event`
+/// has the key sent to the main process first, which asks the listeners and passes the key on;
+/// any other page gets it at once.
+pub(crate) struct KeyRoute {
+    hub: Arc<Hub>,
+    contents: ContentsId,
+    /// The number of the job the last key became: `0` for a key the main process was asked about.
+    jobs: Rc<Cell<u64>>,
+}
+
+impl KeyRoute {
+    pub fn new(hub: Arc<Hub>, contents: ContentsId) -> Self {
+        Self {
+            hub,
+            contents,
+            jobs: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// Where the job number of what is sent is left.
+    pub fn jobs(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.jobs)
+    }
+
+    /// Sends a key where it goes.
+    pub fn send(&self, down: bool, key: verve_dom::Key) {
+        let contents = self.contents;
+        if self.hub.intercepts_keys(contents) {
+            self.jobs.set(0);
+            self.hub.from_shell(FromShell::KeyForContents {
+                contents,
+                down,
+                key,
+            });
+        } else {
+            let job = self.hub.input(contents, ToRendererInput::Key { down, key });
+            self.jobs.set(job);
+        }
+    }
+}
+
 /// What the page under a window is told of a change.
 fn inputs(old: &Observed, new: &Observed) -> Vec<ToRendererInput> {
     let mut inputs = Vec::new();

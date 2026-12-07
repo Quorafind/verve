@@ -60,6 +60,8 @@ pub enum BoxQuery {
     BoundingRect(NodeId),
     Fragments(NodeId),
     ScrollExtent(NodeId),
+    /// The content box (the border box less borders and padding), answered as a `Rect`.
+    Content(NodeId),
 }
 
 /// Answer to a [`BoxQuery`].
@@ -297,6 +299,18 @@ impl Document {
     /// caret a script could have read is dropped, as [`Document::set_layout`] does.
     pub fn invalidate_layout(&self) {
         let mut state = self.state.borrow_mut();
+        state.rects_stale = true;
+        state.editing.caret = None;
+    }
+
+    /// The provider let its layout go (a background page releasing memory): every read of
+    /// geometry, `offset*` and `client*` included, and [`Document::ensure_layout`] ask it to lay
+    /// the document out afresh, though the document did not change. Unlike
+    /// [`Document::invalidate_layout`], which leaves what a scroll does not move answered as it
+    /// was laid out.
+    pub fn forget_layout(&self) {
+        let mut state = self.state.borrow_mut();
+        state.laid = None;
         state.rects_stale = true;
         state.editing.caret = None;
     }

@@ -303,3 +303,148 @@ fn remove_attribute_node_refuses_an_attr_of_an_attribute_that_was_removed_and_se
         assert_eq!(out, "1|NotFoundError|3|2");
     });
 }
+
+#[test]
+fn element_attributes_is_a_live_same_object_named_node_map() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        let out = page.eval(
+            r#"
+            const el = document.createElement('div');
+            el.setAttribute('a', '1');
+            el.setAttribute('b', '2');
+            el.setAttribute('c', '3');
+            const attrs = el.attributes;
+            const sameRef = attrs === el.attributes;
+            let removed = 0;
+            while (attrs.length > 0) {
+              el.removeAttributeNode(attrs[0]);
+              removed++;
+            }
+            const custom = document.createAttribute('data-k');
+            custom.value = 'v';
+            el.setAttributeNode(custom);
+            const afterSet = attrs.length + ':' + attrs['data-k'].value;
+            el.removeAttributeNode(custom);
+            [sameRef, removed, attrs.length, afterSet, el.hasAttributes()].join('|')
+            "#,
+        );
+        assert_eq!(out, "true|3|0|1:v|false");
+    });
+}
+
+#[test]
+fn interface_constants_are_on_the_interface_and_its_prototype() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        assert_eq!(
+            page.eval(
+                r#"
+                const range = document.createRange();
+                [Range.START_TO_START, Range.END_TO_START, range.START_TO_END, CSSRule.MEDIA_RULE,
+                 KeyboardEvent.DOM_KEY_LOCATION_NUMPAD, HTMLMediaElement.HAVE_ENOUGH_DATA,
+                 document.createElement('video').NETWORK_EMPTY,
+                 Object.getOwnPropertyDescriptor(Range, 'END_TO_END').writable].join()
+            "#
+            ),
+            "0,3,1,4,3,4,0,false"
+        );
+    });
+}
+
+#[test]
+fn node_iterators_move_only_on_what_they_accept_and_with_removals() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            document.body.innerHTML = '<div id=r><p id=a>x</p><p id=b>y</p><p id=c>z</p></div>';
+            globalThis.r = document.getElementById('r');
+            "#,
+        );
+        let cases = [
+            // An iterator is a NodeIterator, its attributes read-only.
+            (
+                "(() => { const it = document.createNodeIterator(r); it.root = null; \
+                  return String(it) + ' ' + (it.root === r) + ' ' + it.whatToShow + ' ' + it.filter; })()",
+                "[object NodeIterator] true 4294967295 null",
+            ),
+            // Nothing accepted: nextNode() answers null and the iterator stays where it was.
+            (
+                "(() => { const it = document.createNodeIterator(r, 0); \
+                  return [it.nextNode(), it.referenceNode === r, it.pointerBeforeReferenceNode].join(' '); })()",
+                " true true",
+            ),
+            (
+                "(() => { const it = document.createNodeIterator(r, NodeFilter.SHOW_ELEMENT); \
+                  const ids = []; let n; while ((n = it.nextNode())) ids.push(n.id); \
+                  ids.push(it.previousNode().id, it.pointerBeforeReferenceNode); return ids.join(' '); })()",
+                "r a b c c true",
+            ),
+            // Removing the reference node moves the iterator: to the node after it when the
+            // pointer is before it, else to the node before it.
+            (
+                "(() => { const it = document.createNodeIterator(r, NodeFilter.SHOW_ELEMENT); \
+                  it.nextNode(); it.nextNode(); it.previousNode(); document.getElementById('a').remove(); \
+                  const before = it.referenceNode.id + ' ' + it.pointerBeforeReferenceNode; \
+                  it.nextNode(); document.getElementById('b').remove(); \
+                  return before + ' ' + it.referenceNode.id + ' ' + it.pointerBeforeReferenceNode; })()",
+                "b true r false",
+            ),
+            // Walking from inside the filter is refused.
+            (
+                "(() => { const it = document.createNodeIterator(r, NodeFilter.SHOW_ALL, \
+                  () => { it.nextNode(); return 1; }); \
+                  try { it.nextNode(); return 'no error'; } catch (e) { return e.name; } })()",
+                "InvalidStateError",
+            ),
+        ];
+        for (script, expected) in cases {
+            assert_eq!(page.eval(script), expected, "{script}");
+        }
+    });
+}
+
+#[test]
+fn tree_walkers_look_into_what_they_skip_and_not_into_what_they_reject() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            document.body.innerHTML =
+                '<div id=r><section id=s><p id=a>x</p></section><aside id=z><p id=b>y</p></aside><p id=c>z</p></div>';
+            globalThis.r = document.getElementById('r');
+            globalThis.walker = (filter) =>
+                document.createTreeWalker(r, NodeFilter.SHOW_ELEMENT, (n) => filter[n.id] || 1);
+            "#,
+        );
+        let cases = [
+            (
+                "String(document.createTreeWalker(r))",
+                "[object TreeWalker]",
+            ),
+            // A skipped <section> is looked into; a rejected <aside> is not.
+            (
+                "(() => { const w = walker({ s: 3, z: 2 }); const ids = []; let n; \
+                  while ((n = w.nextNode())) ids.push(n.id); return ids.join(' '); })()",
+                "a c",
+            ),
+            (
+                "(() => { const w = walker({ s: 3 }); return w.firstChild().id + ' ' + w.nextSibling().id; })()",
+                "a z",
+            ),
+            (
+                "(() => { const w = walker({ z: 2 }); w.currentNode = document.getElementById('c'); \
+                  return w.previousNode().id + ' ' + w.previousNode().id + ' ' + w.parentNode().id; })()",
+                "a s r",
+            ),
+            (
+                "(() => { const w = walker({}); try { w.currentNode = null; } catch (e) { return e.name; } })()",
+                "TypeError",
+            ),
+        ];
+        for (script, expected) in cases {
+            assert_eq!(page.eval(script), expected, "{script}");
+        }
+    });
+}

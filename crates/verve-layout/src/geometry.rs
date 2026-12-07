@@ -38,7 +38,7 @@ impl Geometry<'_> {
     /// one.
     pub(crate) fn client(&self, node: NodeId) -> Option<Rect> {
         let tree = self.tree;
-        let Some(&index) = tree.by_node.get(&node) else {
+        let Some(index) = tree.box_of(node) else {
             let span = self
                 .display_is_table_part(node)
                 .then(|| self.cells(node))
@@ -60,7 +60,7 @@ impl Geometry<'_> {
     /// An element's place for `offset*`; `None` for one with no box and nothing on a line (it
     /// reads 0 and has no parent).
     pub(crate) fn offset(&self, node: NodeId) -> Option<OffsetBox> {
-        if let Some(&index) = self.tree.by_node.get(&node) {
+        if let Some(index) = self.tree.box_of(node) {
             return Some(self.of_box(index));
         }
         let (rect, contained) = match self
@@ -115,8 +115,8 @@ impl Geometry<'_> {
         let dom = &self.snapshot.dom;
         let mut at = Some(node);
         while let Some(found) = at {
-            if let Some(index) = self.tree.by_node.get(&found) {
-                return Some(*index);
+            if let Some(index) = self.tree.box_of(found) {
+                return Some(index);
             }
             at = dom.flat_parent(found);
         }
@@ -137,8 +137,8 @@ impl Geometry<'_> {
         let mut take = |rect: Rect| all = Some(all.map_or(rect, |all| all.union(&rect)));
         let mut pending = dom.flat_children(node);
         while let Some(below) = pending.pop() {
-            match self.tree.by_node.get(&below) {
-                Some(&index) => take(self.border_box(index)),
+            match self.tree.box_of(below) {
+                Some(index) => take(self.border_box(index)),
                 None => pending.extend(dom.flat_children(below)),
             }
             self.lines()
@@ -156,8 +156,8 @@ impl Geometry<'_> {
         let mut all: Option<Rect> = None;
         let mut pending = dom.flat_children(node);
         while let Some(child) = pending.pop() {
-            match self.tree.by_node.get(&child) {
-                Some(&index) => {
+            match self.tree.box_of(child) {
+                Some(index) => {
                     let rect = self.border_box(index);
                     all = Some(all.map_or(rect, |all| all.union(&rect)));
                 }
@@ -196,11 +196,11 @@ impl Geometry<'_> {
         let pushed = self.sticky[index];
         let rect = Rect::new(at[0] + pushed[0], at[1] + pushed[1], width, height);
         let parent = if node.props.position == Position::Fixed {
-            self.fixed_parent(node.node, node.parent)
+            self.fixed_parent(node.node, node.parent())
         } else {
             self.parent_of(node.node)
         };
-        let contained = node.parent.is_some();
+        let contained = node.parent().is_some();
         self.relative(parent, rect, contained)
     }
 
@@ -211,7 +211,7 @@ impl Geometry<'_> {
     fn relative(&self, parent: Option<NodeId>, rect: Rect, contained: bool) -> OffsetBox {
         let tree = self.tree;
         let origin = |index: usize| self.laid.origin[index];
-        let base = match parent.and_then(|parent| Some((parent, *tree.by_node.get(&parent)?))) {
+        let base = match parent.and_then(|parent| Some((parent, tree.box_of(parent)?))) {
             Some((parent, index)) if parent == self.snapshot.dom.body => {
                 let positioned = tree.boxes[index].props.position.is_positioned();
                 match tree.html.filter(|_| contained && !positioned) {
@@ -257,18 +257,18 @@ impl Geometry<'_> {
     /// element is not in or under is passed over.
     fn climb(&self, node: NodeId, from: Option<NodeId>) -> Option<NodeId> {
         let dom = &self.snapshot.dom;
-        let is_static = self.tree.by_node.get(&node).map_or_else(
+        let is_static = self.tree.box_of(node).map_or_else(
             || {
                 self.snapshot
                     .style(node, "position")
                     .is_none_or(|position| position == "static")
             },
-            |index| self.tree.boxes[*index].props.position == Position::Static,
+            |index| self.tree.boxes[index].props.position == Position::Static,
         );
         let mut at = from;
         while let Some(ancestor) = at {
-            if let Some(index) = self.tree.by_node.get(&ancestor) {
-                let props = &self.tree.boxes[*index].props;
+            if let Some(index) = self.tree.box_of(ancestor) {
+                let props = &self.tree.boxes[index].props;
                 let tag = dom.get(ancestor).and_then(|found| found.tag());
                 let cell = is_static && matches!(tag, Some("td" | "th" | "table"));
                 let makes_one = ancestor == dom.body

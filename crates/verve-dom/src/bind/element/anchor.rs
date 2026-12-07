@@ -3,7 +3,6 @@
 use boa_engine::{Context, JsResult, JsValue};
 use verve::native::{arg_text, js_text};
 
-use super::Reflect;
 use crate::bind::node::{read_dom, with_dom};
 use crate::bind::{Accessor, Method, node_of};
 use crate::state::shared;
@@ -13,7 +12,10 @@ use crate::state::shared;
 fn anchor_url(this: &JsValue, context: &Context) -> Option<url::Url> {
     let id = node_of(this).ok()?;
     let href = read_dom(context, |dom| dom.get_attr(id, "href"))?;
-    shared(context).borrow().base_url().join(href.trim()).ok()
+    shared(context)
+        .borrow()
+        .parse_url_for(id, href.trim_ascii())
+        .ok()
 }
 
 /// Changes one part of the anchor's URL, as setting `a.pathname` does.
@@ -146,13 +148,3 @@ pub(super) const ANCHOR_METHODS: &[Method] = &[("toString", 0, |this, _, cx| {
             .unwrap_or_default(),
     ))
 })];
-
-pub(super) const ANCHOR_REFLECTED: &[(&str, &str, Reflect)] = &[
-    ("target", "target", Reflect::Text),
-    ("rel", "rel", Reflect::Text),
-    ("download", "download", Reflect::Text),
-    ("hreflang", "hreflang", Reflect::Text),
-    ("type", "type", Reflect::Text),
-    ("referrerPolicy", "referrerpolicy", Reflect::Text),
-    ("ping", "ping", Reflect::Text),
-];

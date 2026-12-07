@@ -147,7 +147,7 @@ impl Document {
                     .borrow()
                     .dom
                     .get(focus)
-                    .is_some_and(|n| n.draft.is_some());
+                    .is_some_and(|n| n.draft().is_some());
                 if field {
                     bind::node::with_dom(runtime.context(), |dom| {
                         bind::element::ensure_draft(dom, focus)
@@ -201,6 +201,7 @@ impl Document {
             state.set_active(None);
         }
         self.range_changed(runtime);
+        let pending_media_button = self.view.borrow_mut().drag.media_button.take();
         let pressed = self.view.borrow_mut().pressed.take();
         // The click goes to what both the press and the release were in.
         let clicked = match pressed {
@@ -230,6 +231,9 @@ impl Document {
                             true
                         },
                     );
+                    if allowed && let Some(btn) = pending_media_button {
+                        self.media_clicked(runtime, clicked, btn, pointer);
+                    }
                     if pointer.count == 2 {
                         self.fire(runtime, clicked, "MouseEvent", "dblclick", &init);
                     }

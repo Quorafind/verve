@@ -94,13 +94,25 @@ impl Realm {
         root_shape: &RootShape,
         heap: &mut boa_heap::Heap,
     ) -> JsResult<Self> {
+        Self::create_with_this_in(hooks, root_shape, None, heap)
+    }
+
+    /// Create a new [`Realm`] in `heap` whose global `this` is `global_this` when it is given,
+    /// rather than what the hooks make: a host's `WindowProxy` for a frame's realm, made before
+    /// the realm.
+    pub(crate) fn create_with_this_in(
+        hooks: &dyn HostHooks,
+        root_shape: &RootShape,
+        global_this: Option<JsObject>,
+        heap: &mut boa_heap::Heap,
+    ) -> JsResult<Self> {
         let intrinsics = Intrinsics::uninit(root_shape, heap).ok_or_else(|| {
             JsNativeError::typ().with_message("failed to create the realm intrinsics")
         })?;
 
         let global_object = hooks.create_global_object_in(&intrinsics, heap);
-        let global_this = hooks
-            .create_global_this_in(&intrinsics, heap)
+        let global_this = global_this
+            .or_else(|| hooks.create_global_this_in(&intrinsics, heap))
             .unwrap_or_else(|| global_object.clone());
         let environment = HeapBox::new_in(DeclarativeEnvironment::global(), heap);
         let scope = Scope::new_global();

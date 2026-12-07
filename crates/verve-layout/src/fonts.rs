@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 
+use crate::measure::{FaceDescriptors, FontRequest, Slant};
+
 /// The operating system the family names are those of.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Platform {
@@ -32,25 +34,18 @@ impl Platform {
 /// The faces a page registered, by family name.
 #[derive(Clone, Debug, Default)]
 pub struct FontRegistry {
-    families: HashMap<String, Vec<Face>>,
+    families: HashMap<String, Vec<FaceDescriptors>>,
     generation: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Face {
-    weight: f32,
-    italic: bool,
 }
 
 impl FontRegistry {
     /// Notes a face. Answers whether it is new: a face registered twice changes nothing.
-    pub fn register(&mut self, family: &str, weight: f32, italic: bool) -> bool {
+    pub fn register(&mut self, family: &str, face: &FaceDescriptors) -> bool {
         let faces = self.families.entry(key(family)).or_default();
-        let face = Face { weight, italic };
-        if faces.contains(&face) {
+        if faces.contains(face) {
             return false;
         }
-        faces.push(face);
+        faces.push(face.clone());
         self.generation += 1;
         true
     }
@@ -64,46 +59,133 @@ impl FontRegistry {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+}
 
-    /// The weight and slant of the registered face of `family` that best fits a request, by
-    /// CSS's font matching: a slant that matches, then the weight in CSS Fonts 4 §5.2's order.
-    /// Below 400 the lighter faces come first, nearest first, then the heavier; above 500 the
-    /// heavier, then the lighter; from 400 to 500 the faces up to 500 that are not lighter than
-    /// the request, then the lighter ones, then those above 500. `None` when the family has no face.
-    pub fn best(&self, family: &str, weight: f32, italic: bool) -> Option<(f32, bool)> {
-        let faces = self.families.get(&key(family))?;
-        faces
+/// The faces of one family that CSS's font matching (CSS Fonts 4 §5.2) takes for `request`, by
+/// their place in `faces`, the last declared first.
+///
+/// The width narrows the faces first, then the slant, then the weight, each to the faces nearest
+/// the request in the order the standard tries them (see [`stretch_rank`], [`slant_rank`] and
+/// [`weight_rank`]); a value inside a face's range is as near as can be. What is left after all
+/// three is one face, or one made of several that differ in the characters they draw
+/// (`unicode-range`): for a character the last declared that has it is tried first. Empty only
+/// when `faces` is.
+pub fn matching(faces: &[&FaceDescriptors], request: &FontRequest) -> Vec<usize> {
+    let mut left: Vec<usize> = (0..faces.len()).collect();
+    let mut narrow = |rank: &dyn Fn(&FaceDescriptors) -> Rank| {
+        let best = left
             .iter()
-            .min_by(|a, b| rank(a, weight, italic).total_cmp(&rank(b, weight, italic)))
-            .map(|face| (face.weight, face.italic))
+            .map(|&at| rank(faces[at]))
+            .min_by(Rank::cmp_by_value);
+        if let Some(best) = best {
+            left.retain(|&at| rank(faces[at]) == best);
+        }
+    };
+    narrow(&|face| stretch_rank(face.stretch, request.stretch));
+    narrow(&|face| slant_rank(face.slant, request.slant));
+    narrow(&|face| weight_rank(face.weight, request.weight));
+    left.reverse();
+    left
+}
+
+/// How far a face is from a request in one respect: the group of the standard's order it falls
+/// in, then the distance within the group. Smaller is nearer; `(0, 0)` is inside the range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rank(u8, f32);
+
+impl Rank {
+    const INSIDE: Self = Self(0, 0.);
+
+    fn cmp_by_value(a: &Self, b: &Self) -> std::cmp::Ordering {
+        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
     }
 }
 
-/// How far a face is from a request: any slant mismatch outweighs every weight difference, and
-/// the weights come in the order CSS tries them (see [`FontRegistry::best`]).
-fn rank(face: &Face, weight: f32, italic: bool) -> f32 {
-    let slant = if face.italic == italic { 0. } else { 10_000. };
-    let at = face.weight;
-    let order = if weight < 400. {
-        if at <= weight {
-            weight - at
-        } else {
-            1_000. + at - weight
-        }
-    } else if weight > 500. {
-        if at >= weight {
-            at - weight
-        } else {
-            1_000. + weight - at
-        }
-    } else if at >= weight && at <= 500. {
-        at - weight
-    } else if at < weight {
-        1_000. + weight - at
+/// The value of `range` nearest `want`: `want` itself when it is inside.
+fn nearest(range: [f32; 2], want: f32) -> f32 {
+    if want < range[0] {
+        range[0]
+    } else if want > range[1] {
+        range[1]
     } else {
-        2_000. + at - 500.
-    };
-    slant + order
+        want
+    }
+}
+
+/// A width: up to 100% the narrower faces come first, nearest first, then the wider; above it,
+/// the wider first.
+fn stretch_rank(range: [f32; 2], want: f32) -> Rank {
+    let near = nearest(range, want);
+    let narrower = near < want;
+    match (near == want, want <= 100., narrower) {
+        (true, ..) => Rank::INSIDE,
+        (_, true, true) | (_, false, false) => Rank(1, (want - near).abs()),
+        _ => Rank(2, (want - near).abs()),
+    }
+}
+
+/// A weight: below 400 the lighter faces come first, nearest first, then the heavier; above 500
+/// the heavier, then the lighter; from 400 to 500 the faces up to 500 that are not lighter than
+/// the request, then the lighter ones, then those above 500.
+fn weight_rank(range: [f32; 2], want: f32) -> Rank {
+    let near = nearest(range, want);
+    let distance = (want - near).abs();
+    if near == want {
+        Rank::INSIDE
+    } else if want < 400. {
+        Rank(if near < want { 1 } else { 2 }, distance)
+    } else if want > 500. {
+        Rank(if near > want { 1 } else { 2 }, distance)
+    } else if near > want && near <= 500. {
+        Rank(1, distance)
+    } else if near < want {
+        Rank(2, distance)
+    } else {
+        Rank(3, distance)
+    }
+}
+
+/// A slant. Upright text takes upright faces, then oblique ones from the least slanted, then
+/// italic ones, then those slanted backwards. Italic text takes italic faces, then oblique ones,
+/// then upright ones. Oblique text at 11 degrees or more takes the faces at its angle or steeper,
+/// then the less slanted, then italic ones, then upright ones; below 11 degrees the less slanted
+/// come first. A backwards angle is the same, mirrored.
+fn slant_rank(face: Slant, want: Slant) -> Rank {
+    match want {
+        Slant::Normal => match face {
+            Slant::Normal => Rank::INSIDE,
+            Slant::Oblique(low, high) if high >= 0. => Rank(1, low.max(0.)),
+            Slant::Italic => Rank(2, 0.),
+            Slant::Oblique(_, high) => Rank(3, -high),
+        },
+        Slant::Italic => match face {
+            Slant::Italic => Rank::INSIDE,
+            Slant::Oblique(low, high) if high >= 0. => {
+                Rank(1, (14. - nearest([low, high], 14.)).abs())
+            }
+            Slant::Normal => Rank(2, 0.),
+            Slant::Oblique(_, high) => Rank(3, -high),
+        },
+        Slant::Oblique(angle, _) => {
+            // A backwards request is a forwards one with every face mirrored.
+            let (angle, face) = match face {
+                Slant::Oblique(low, high) if angle < 0. => (-angle, Slant::Oblique(-high, -low)),
+                other => (angle.abs(), other),
+            };
+            match face {
+                Slant::Oblique(low, high) if (low..=high).contains(&angle) => Rank::INSIDE,
+                Slant::Oblique(low, high) if high >= 0. => {
+                    let steeper = low > angle;
+                    let first = if angle >= 11. { steeper } else { !steeper };
+                    let distance = if steeper { low - angle } else { angle - high };
+                    Rank(if first { 1 } else { 2 }, distance)
+                }
+                Slant::Italic => Rank(3, 0.),
+                Slant::Normal => Rank(4, 0.),
+                Slant::Oblique(_, high) => Rank(5, -high),
+            }
+        }
+    }
 }
 
 fn key(family: &str) -> String {
@@ -358,39 +440,135 @@ mod tests {
     #[test]
     fn a_registered_face_wins_over_a_generic_of_the_same_name() {
         let mut registry = FontRegistry::default();
-        assert!(registry.register("Serif", 400., false));
-        assert!(!registry.register("serif", 400., false));
+        let face = FaceDescriptors::default();
+        assert!(registry.register("Serif", &face));
+        assert!(!registry.register("serif", &face));
         assert_eq!(registry.generation(), 1);
         let list = stack(Platform::Windows, &families("serif"), None, &registry);
         assert_eq!(list[0], "serif");
         assert!(registry.contains("SERIF"));
     }
 
+    fn face(weight: [f32; 2], slant: Slant, stretch: [f32; 2]) -> FaceDescriptors {
+        FaceDescriptors {
+            weight,
+            slant,
+            stretch,
+            unicode_range: Vec::new(),
+        }
+    }
+
+    fn request(weight: f32, slant: Slant, stretch: f32) -> FontRequest {
+        FontRequest {
+            weight,
+            slant,
+            stretch,
+        }
+    }
+
+    /// The faces `matching` takes, as their places in `faces`.
+    fn matched(faces: &[FaceDescriptors], want: FontRequest) -> Vec<usize> {
+        matching(&faces.iter().collect::<Vec<_>>(), &want)
+    }
+
     #[test]
-    fn the_best_registered_face_matches_slant_then_weight() {
-        let mut registry = FontRegistry::default();
-        registry.register("Brand", 400., false);
-        registry.register("Brand", 700., false);
-        registry.register("Brand", 400., true);
-        assert_eq!(registry.best("brand", 700., false), Some((700., false)));
-        assert_eq!(registry.best("brand", 600., false), Some((700., false)));
-        assert_eq!(registry.best("brand", 300., false), Some((400., false)));
-        assert_eq!(registry.best("brand", 700., true), Some((400., true)));
-        assert_eq!(registry.best("other", 400., false), None);
+    fn the_slant_is_matched_before_the_weight() {
+        let n = Slant::Normal;
+        let faces = [
+            face([400.; 2], n, [100.; 2]),
+            face([700.; 2], n, [100.; 2]),
+            face([400.; 2], Slant::Italic, [100.; 2]),
+        ];
+        assert_eq!(matched(&faces, request(700., n, 100.)), [1]);
+        assert_eq!(matched(&faces, request(600., n, 100.)), [1]);
+        assert_eq!(matched(&faces, request(300., n, 100.)), [0]);
+        assert_eq!(matched(&faces, request(700., Slant::Italic, 100.)), [2]);
+        assert!(matched(&[], request(400., n, 100.)).is_empty());
     }
 
     #[test]
     fn a_weight_from_400_to_500_tries_heavier_faces_up_to_500_first() {
-        let mut registry = FontRegistry::default();
-        registry.register("Brand", 300., false);
-        registry.register("Brand", 500., false);
-        registry.register("Brand", 700., false);
-        assert_eq!(registry.best("brand", 400., false), Some((500., false)));
-        assert_eq!(registry.best("brand", 450., false), Some((500., false)));
-        assert_eq!(registry.best("brand", 500., false), Some((500., false)));
-        let mut sparse = FontRegistry::default();
-        sparse.register("Brand", 300., false);
-        sparse.register("Brand", 700., false);
-        assert_eq!(sparse.best("brand", 400., false), Some((300., false)));
+        let n = Slant::Normal;
+        let at = |weight: f32| face([weight; 2], n, [100.; 2]);
+        let faces = [at(300.), at(500.), at(700.)];
+        assert_eq!(matched(&faces, request(400., n, 100.)), [1]);
+        assert_eq!(matched(&faces, request(450., n, 100.)), [1]);
+        assert_eq!(matched(&faces, request(500., n, 100.)), [1]);
+        let sparse = [at(300.), at(700.)];
+        assert_eq!(matched(&sparse, request(400., n, 100.)), [0]);
+        // A weight inside a face's range is that face's.
+        let ranged = [
+            face([310., 400.], n, [100.; 2]),
+            face([300., 400.], n, [100.; 2]),
+        ];
+        assert_eq!(matched(&ranged, request(250., n, 100.)), [1]);
+    }
+
+    #[test]
+    fn the_width_is_matched_first_narrower_first_up_to_normal() {
+        let n = Slant::Normal;
+        let faces = [
+            face([700.; 2], n, [100.; 2]),
+            face([400.; 2], n, [125.; 2]),
+            face([400.; 2], n, [75.; 2]),
+        ];
+        assert_eq!(matched(&faces, request(400., n, 125.)), [1], "expanded");
+        assert_eq!(
+            matched(&faces, request(400., n, 100.)),
+            [0],
+            "the width before the weight"
+        );
+        assert_eq!(
+            matched(&faces, request(400., n, 90.)),
+            [2],
+            "narrower first"
+        );
+        assert_eq!(matched(&faces, request(400., n, 110.)), [1], "wider first");
+        let ranged = [
+            face([400.; 2], n, [120., 130.]),
+            face([400.; 2], n, [121., 130.]),
+        ];
+        assert_eq!(matched(&ranged, request(400., n, 115.)), [0]);
+    }
+
+    #[test]
+    fn an_oblique_angle_takes_the_steeper_faces_first() {
+        let oblique = |low, high| face([400.; 2], Slant::Oblique(low, high), [100.; 2]);
+        let faces = [oblique(30., 40.), oblique(31., 40.)];
+        assert_eq!(
+            matched(&faces, request(400., Slant::Oblique(25., 25.), 100.)),
+            [0]
+        );
+        let mixed = [
+            face([400.; 2], Slant::Normal, [100.; 2]),
+            face([400.; 2], Slant::Italic, [100.; 2]),
+            oblique(5., 5.),
+        ];
+        assert_eq!(
+            matched(&mixed, request(400., Slant::Oblique(20., 20.), 100.)),
+            [2]
+        );
+        assert_eq!(matched(&mixed, request(400., Slant::Italic, 100.)), [1]);
+        assert_eq!(
+            matched(&mixed[..2], request(400., Slant::Oblique(20., 20.), 100.)),
+            [1]
+        );
+        assert_eq!(
+            matched(&mixed[..2], request(400., Slant::Oblique(-20., -20.), 100.)),
+            [1]
+        );
+        assert_eq!(matched(&mixed, request(400., Slant::Normal, 100.)), [0]);
+    }
+
+    #[test]
+    fn faces_that_differ_only_in_their_characters_are_one_last_declared_first() {
+        let n = Slant::Normal;
+        let mut latin = face([400.; 2], n, [100.; 2]);
+        latin.unicode_range = vec![0..=0x7F];
+        let mut greek = latin.clone();
+        greek.unicode_range = vec![0x370..=0x3FF];
+        let bold = face([700.; 2], n, [100.; 2]);
+        let faces = [latin, bold, greek];
+        assert_eq!(matched(&faces, request(400., n, 100.)), [2, 0]);
     }
 }

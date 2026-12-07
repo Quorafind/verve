@@ -30,27 +30,80 @@ struct Prepared {
     defer: bool,
 }
 
-/// The kind of script `type` names, `None` for those that are data blocks (and classic
-/// `nomodule` ones, since modules are supported).
+/// The kind of script `type` (or the old `language`) names, as HTML's "prepare the script
+/// element" reads them; `None` for those that are data blocks, and for classic `nomodule` ones,
+/// since modules are supported.
 fn kind_of(state: &State, node: NodeId) -> Option<Kind> {
-    let kind = state.dom.get_attr(node, "type").unwrap_or_default();
     let classic = state.dom.get_attr(node, "nomodule").is_none();
-    match kind.trim().to_ascii_lowercase().as_str() {
-        ""
-        | "text/javascript"
-        | "application/javascript"
-        | "text/ecmascript"
-        | "application/ecmascript"
-        | "application/x-javascript"
-        | "text/x-javascript"
-        | "text/jscript"
-        | "text/livescript"
-        | "text/x-ecmascript" => classic.then_some(Kind::Classic),
-        "module" => Some(Kind::Module),
-        "importmap" => Some(Kind::ImportMap),
-        _ => None,
+    let kind = script_type(
+        state.dom.get_attr(node, "type").as_deref(),
+        state.dom.get_attr(node, "language").as_deref(),
+    );
+    if JAVASCRIPT_TYPES
+        .iter()
+        .any(|known| kind.eq_ignore_ascii_case(known))
+    {
+        let for_onload = for_window_onload(
+            state.dom.get_attr(node, "for").as_deref(),
+            state.dom.get_attr(node, "event").as_deref(),
+        );
+        return (classic && for_onload).then_some(Kind::Classic);
+    }
+    if kind.eq_ignore_ascii_case("module") {
+        Some(Kind::Module)
+    } else if kind.eq_ignore_ascii_case("importmap") {
+        Some(Kind::ImportMap)
+    } else {
+        None
     }
 }
+
+/// Whether a classic script's old `for` and `event` let it run: only one for the window's load,
+/// when it has both.
+fn for_window_onload(target: Option<&str>, event: Option<&str>) -> bool {
+    let (Some(target), Some(event)) = (target, event) else {
+        return true;
+    };
+    let trim = |text: &str| {
+        text.trim_matches(['\t', '\n', '\x0c', '\r', ' '])
+            .to_owned()
+    };
+    let event = trim(event);
+    trim(target).eq_ignore_ascii_case("window")
+        && (event.eq_ignore_ascii_case("onload") || event.eq_ignore_ascii_case("onload()"))
+}
+
+/// The type a script's `type` and `language` give it: JavaScript when both say nothing, `type`
+/// without the ASCII white space around it, or else `text/` and the language.
+fn script_type(kind: Option<&str>, language: Option<&str>) -> String {
+    match (kind, language) {
+        (Some(""), _) | (None, Some("") | None) => "text/javascript".to_owned(),
+        (Some(kind), _) => kind
+            .trim_matches(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' '))
+            .to_owned(),
+        (None, Some(language)) => format!("text/{language}"),
+    }
+}
+
+/// The JavaScript MIME types, which a classic script's type must be, whole, in any case.
+const JAVASCRIPT_TYPES: &[&str] = &[
+    "application/ecmascript",
+    "application/javascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "text/javascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+];
 
 fn read(state: &State, node: NodeId) -> Option<Prepared> {
     let kind = kind_of(state, node)?;
@@ -60,7 +113,7 @@ fn read(state: &State, node: NodeId) -> Option<Prepared> {
         .filter(|s| !s.trim().is_empty());
     let resolved = src
         .as_ref()
-        .and_then(|s| state.base_url().join(s.trim()).ok());
+        .and_then(|s| state.parse_url_for(node, s.trim_ascii()).ok());
     let has = |name: &str| state.dom.get_attr(node, name).is_some();
     Some(Prepared {
         kind,
@@ -72,12 +125,32 @@ fn read(state: &State, node: NodeId) -> Option<Prepared> {
     })
 }
 
-/// A `<script>` the parser has just completed.
+/// A `<script>` the parser has just completed. One with nothing to run (no `src`, no text) or
+/// of no script type is not started after all, as HTML's "prepare the script element" returns
+/// before it marks it: text or a type given later make it run.
 pub(super) fn parsed(doc: &Document, runtime: &mut verve::Runtime, node: NodeId) {
-    let prepared = read(&doc.state.borrow(), node);
+    let (prepared, main) = {
+        let mut state = doc.state.borrow_mut();
+        // Those of a sandboxed frame stay as they are: started, never run.
+        if !state.runs_scripts(node) {
+            return;
+        }
+        let prepared = read(&state, node);
+        let empty = state.dom.get_attr(node, "src").is_none()
+            && prepared.as_ref().is_none_or(|p| p.text.is_empty());
+        if prepared.is_none() || empty {
+            state.dom.unmark_started(node);
+        }
+        let main = state.dom.node_document(node) == state.dom.document;
+        (prepared.filter(|_| !empty), main)
+    };
     let Some(prepared) = prepared else { return };
     if prepared.kind == Kind::ImportMap {
-        return import_map(doc, runtime, &prepared.text);
+        // A frame's import map would be its realm's own: frames keep none yet.
+        if main {
+            import_map(doc, runtime, &prepared.text);
+        }
+        return;
     }
     schedule(runtime.context(), node, prepared, true);
     // HTML's "clean up after running script": the microtasks of a script the parser ran are done
@@ -90,6 +163,8 @@ pub(super) fn parsed(doc: &Document, runtime: &mut verve::Runtime, node: NodeId)
 struct Found {
     scripts: Vec<NodeId>,
     links: Vec<NodeId>,
+    /// `<style>`s that joined, or whose text changed: each has a new sheet.
+    styles: Vec<NodeId>,
     images: Vec<NodeId>,
 }
 
@@ -116,16 +191,44 @@ fn outermost(state: &State, roots: &[NodeId]) -> Vec<NodeId> {
 
 fn collect(state: &State, roots: &[NodeId]) -> Found {
     let mut found = Found::default();
+    // What joins a script that has not started is its text changing: it is prepared again.
+    for root in roots {
+        if let Some(parent) = state.dom.parent(*root)
+            && state.dom.get(parent).and_then(|n| n.tag()) == Some("script")
+            && !state.dom.is_started(parent)
+            && state.dom.is_connected(parent)
+            && state.runs_scripts(parent)
+            && !state.dom.in_template(parent)
+            && !found.scripts.contains(&parent)
+        {
+            found.scripts.push(parent);
+        }
+        if let Some(parent) = state.dom.parent(*root)
+            && state.dom.get(parent).and_then(|n| n.tag()) == Some("style")
+            && state.dom.is_connected(parent)
+            && !found.styles.contains(&parent)
+        {
+            found.styles.push(parent);
+        }
+    }
     let nodes = outermost(state, roots)
         .into_iter()
         .flat_map(|root| state.dom.shadow_including_tree(root))
         .filter(|id| !state.dom.in_template(*id));
     for id in nodes {
         match state.dom.get(id).and_then(|n| n.tag()) {
-            Some("script") if !state.dom.is_started(id) && state.dom.is_connected(id) => {
+            // Those of a document no window shows, or of a sandboxed frame, do not run.
+            Some("script")
+                if !state.dom.is_started(id)
+                    && state.dom.is_connected(id)
+                    && state.runs_scripts(id) =>
+            {
                 found.scripts.push(id)
             }
             Some("link") if state.dom.is_connected(id) => found.links.push(id),
+            Some("style") if state.dom.is_connected(id) && !found.styles.contains(&id) => {
+                found.styles.push(id)
+            }
             // An image in the page is asked for as it joins it.
             Some("img") => found.images.push(id),
             _ => {}
@@ -155,6 +258,9 @@ pub(crate) fn connected(context: &mut Context, roots: &[NodeId]) {
     }
     for node in found.links {
         super::sheets::discover(context, node);
+    }
+    for node in found.styles {
+        super::sheets::style_updated(context, node);
     }
 }
 
@@ -195,13 +301,13 @@ fn schedule(context: &mut Context, node: NodeId, prepared: Prepared, parser: boo
         }
         if !module && !parser {
             // A script put in the page runs as it is put in.
-            let name = shared(context).borrow().url.to_string();
+            let name = inline_name(context, node);
             let keep = kept(false, &prepared.text);
             return run_classic(context, node, &prepared.text, &name, false, keep);
         }
-        if !module && parser && shared(context).borrow().load.blocking_sheets == 0 {
+        if !module && parser && sheets_waited_for(context, node) == 0 {
             // The parser runs an inline script where it stands.
-            let name = shared(context).borrow().url.to_string();
+            let name = inline_name(context, node);
             let keep = kept(false, &prepared.text);
             return run_classic(context, node, &prepared.text, &name, true, keep);
         }
@@ -237,7 +343,29 @@ fn schedule(context: &mut Context, node: NodeId, prepared: Prepared, parser: boo
         Status::Fetching,
     );
     if !module {
-        net::start(context, url, Destination::Script, Wait::Script(node));
+        // With `crossorigin`, a script of another origin runs only as the server allows.
+        let attribute = shared(context).borrow().dom.get_attr(node, "crossorigin");
+        let cors = super::CorsMode::of_attribute(attribute.as_deref());
+        let to = (url, Destination::Script);
+        net::start_as(
+            context,
+            to,
+            Vec::new(),
+            (cors, Some(node)),
+            Wait::Script(node),
+        );
+    }
+}
+
+/// The sheets still coming that a script of `node`'s document waits for: the window's
+/// document's; a frame's scripts wait for none.
+fn sheets_waited_for(context: &Context, node: NodeId) -> usize {
+    let state = shared(context);
+    let state = state.borrow();
+    if state.dom.node_document(node) == state.dom.document {
+        state.load.blocking_sheets
+    } else {
+        0
     }
 }
 
@@ -250,14 +378,19 @@ fn push(
     text: String,
     status: Status,
 ) {
-    shared(context).borrow_mut().load.scripts.push(Script {
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    let home = state.dom.node_document(node);
+    state.load.scripts.push(Script {
         node,
+        home,
         flow,
         module,
         url,
         text,
         status,
     });
+    drop(state);
     if module {
         modules::begin(context, node);
     }
@@ -266,12 +399,17 @@ fn push(
 /// A classic script's source has come, or has not.
 pub(super) fn fetched(doc: &Document, node: NodeId, result: LoadResult) {
     let mut state = doc.state.borrow_mut();
+    // Without a byte order mark or a `charset` in its type, the script is in the encoding its
+    // element's `charset` names, or else its document's.
+    let fallback = (state.dom.get_attr(node, "charset"))
+        .and_then(|label| crate::charset::labelled(&label))
+        .unwrap_or_else(|| state.dom.encoding_of(node));
     let Some(script) = state.load.scripts.iter_mut().find(|s| s.node == node) else {
         return;
     };
     match result.body {
         Ok(bytes) if result.status < 400 => {
-            script.text = net::decoded_text(&bytes);
+            script.text = crate::charset::read_script(&bytes, result.mime.as_deref(), fallback);
             script.status = Status::Ready;
         }
         _ => script.status = Status::Failed,
@@ -285,14 +423,19 @@ pub(super) fn execute(doc: &Document, runtime: &mut verve::Runtime, script: Scri
         return fire_on(context, script.node, "error");
     }
     if script.module {
+        // A script of a document no window shows any more (its frame went) does not run.
+        let home = crate::bind::node::read_dom(context, |dom| dom.node_document(script.node));
+        let Ok(Some(world)) = crate::bind::frames::world_for(context, home) else {
+            return;
+        };
         let apart = std::mem::replace(&mut doc.state.borrow_mut().load.apart, true);
-        modules::run(doc, runtime, &script);
+        modules::run(doc, runtime, &script, world);
         doc.state.borrow_mut().load.apart = apart;
     } else {
         let name = script
             .url
             .as_ref()
-            .map_or_else(|| doc.state.borrow().url.to_string(), |url| url.to_string());
+            .map_or_else(|| inline_name(context, script.node), |url| url.to_string());
         let parser = script.flow == Flow::Blocking;
         let apart = std::mem::replace(&mut shared(context).borrow_mut().load.apart, !parser);
         let keep = kept(script.url.is_some(), &script.text);
@@ -318,9 +461,21 @@ fn kept(external: bool, text: &str) -> bool {
     external || text.len() >= INLINE_KEPT
 }
 
-/// Runs `source` as a classic script of `node`, which `document.currentScript` is meanwhile.
-/// A script the parser stopped at (`parser`) is where `document.write` goes in meanwhile, and
-/// so is any script it runs in turn.
+/// The name an inline script's errors give: its document's address.
+fn inline_name(context: &Context, node: NodeId) -> String {
+    let state = shared(context);
+    let state = state.borrow();
+    state
+        .document_url(state.dom.node_document(node))
+        .to_string()
+}
+
+/// Runs `source` as a classic script of `node`, which `document.currentScript` is meanwhile, in
+/// the world of the window of its document, whoever put it there: a preload that inserts one
+/// does not run it in its own world, with its own `process` and its imports; a script of a
+/// document no window shows any more (its frame went) does not run. A script the parser stopped
+/// at (`parser`) is where `document.write` goes in meanwhile, and so is any script it runs in
+/// turn.
 fn run_classic(
     context: &mut Context,
     node: NodeId,
@@ -329,22 +484,33 @@ fn run_classic(
     parser: bool,
     keep: bool,
 ) {
+    let home = crate::bind::node::read_dom(context, |dom| dom.node_document(node));
+    let Ok(Some(world)) = crate::bind::frames::world_for(context, home) else {
+        return;
+    };
     let (before, writing, point) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
+        let state = &mut *state;
+        let main = state.dom.document;
         let load = &mut state.load;
         let before = load.current_script.replace(node);
-        let writing = load.writing;
-        load.writing |= parser;
-        let point = match load.parser.as_mut() {
-            Some(reader) if parser => Some(reader.enter_script()),
-            _ => None,
+        // The parser of the script's own document, the window's or a frame's.
+        let (writing, point) = match load.reading(home, main) {
+            Some((reader, writing)) => {
+                let was = *writing;
+                *writing |= parser;
+                let point = match reader.as_mut() {
+                    Some(reader) if parser => Some(reader.enter_script()),
+                    _ => None,
+                };
+                (Some(was), point)
+            }
+            None => (None, None),
         };
         (before, writing, point)
     };
-    // The document's scripts are the main world's, whoever put them there: a preload that
-    // inserts one does not run it in its own world, with its own `process` and its imports.
-    let result = verve::in_world(context, verve::MAIN_WORLD, |context| {
+    let result = verve::in_world(context, world, |context| {
         // `Context::eval`, in two steps to time them. The code cache, if the runtime has one,
         // reads the compiled script back (`verve::classic_script`); its key has the global scope
         // of the realm the script compiles in, which here is the main world's.
@@ -362,20 +528,43 @@ fn run_classic(
     {
         let state = shared(context);
         let mut state = state.borrow_mut();
+        let state = &mut *state;
+        let main = state.dom.document;
         state.load.current_script = before;
-        state.load.writing = writing;
-        if let (Some(point), Some(reader)) = (point, state.load.parser.as_mut()) {
-            reader.leave_script(point);
+        if let Some((reader, now)) = state.load.reading(home, main) {
+            if let Some(writing) = writing {
+                *now = writing;
+            }
+            if let (Some(point), Some(reader)) = (point, reader.as_mut()) {
+                reader.leave_script(point);
+            }
         }
     }
     if let Err(error) = result {
-        uncaught(context, &error, name);
+        // Heard by the script's own window.
+        verve::in_world(context, world, |context| uncaught(context, &error, name));
     }
 }
 
 /// A script threw: `window` hears an `error` event, and unless a listener took it, the console
 /// does.
 pub(super) fn uncaught(context: &mut Context, error: &JsError, file: &str) {
+    let taken = verve::reporting(context, |context| tell_window(context, error, file));
+    if taken != Some(true) {
+        verve::report_to_console(context, error);
+    }
+}
+
+/// The runtime's [`verve::ErrorReporter`]: an error nobody caught, which a listener, a timer or
+/// a callback threw, is reported to the window as a script's is. Answers whether a listener took
+/// it.
+pub(crate) fn report_to_window(context: &mut Context, error: &JsError) -> bool {
+    tell_window(context, error, "")
+}
+
+/// Fires `error` at the window for `error`, thrown in `file`; answers whether a listener
+/// canceled it.
+fn tell_window(context: &mut Context, error: &JsError, file: &str) -> bool {
     let message = format!("Uncaught {}", verve::describe(context, error));
     let value = error.clone().into_opaque(context).unwrap_or_default();
     let window: JsValue = context.global_object().into();
@@ -385,10 +574,7 @@ pub(super) fn uncaught(context: &mut Context, error: &JsError, file: &str) {
         ("error", value),
     ];
     let outcome = events::fire(context, &window, "ErrorEvent", "error", &init);
-    let allowed = heard(context, outcome);
-    if allowed {
-        verve::report(context, error);
-    }
+    !heard(context, outcome)
 }
 
 fn import_map(doc: &Document, runtime: &mut verve::Runtime, text: &str) {
@@ -494,23 +680,32 @@ fn async_set(
 /// What `document.write` makes of `markup`. While a parser-inserted script runs, it is read at
 /// the insertion point, and the scripts in it run before the call returns. From a script that
 /// does not hold the parser (`async`, `defer`, a module) it is ignored, as Chromium ignores it,
-/// and so it is from a timer while the page is read. Answers whether the page was being read.
-pub(crate) fn write(context: &mut Context, markup: &str) -> bool {
+/// and so it is from a timer while the page is read. So it is for a frame's document, which its
+/// own parser reads. Answers whether `doc` was being read.
+pub(crate) fn write(context: &mut Context, doc: NodeId, markup: &str) -> bool {
     let state = shared(context);
     let writing = {
         let mut state = state.borrow_mut();
+        let state = &mut *state;
         let apart = state.load.apart;
-        if !state.load.active || (state.load.parser.is_none() && !apart) {
+        let main = state.dom.document;
+        if !state.load.active {
             return false;
         }
-        let writing = state.load.writing && !apart;
-        if let (true, Some(parser)) = (writing, state.load.parser.as_mut()) {
+        let Some((parser, writing)) = state.load.reading(doc, main) else {
+            return false;
+        };
+        if parser.is_none() && !apart {
+            return false;
+        }
+        let writing = *writing && !apart;
+        if let (true, Some(parser)) = (writing, parser.as_mut()) {
             parser.insert(markup);
         }
         writing
     };
     if writing {
-        write_now(context);
+        write_now(context, doc);
     } else {
         let message = "Failed to execute 'write' on 'Document': It isn't possible to write into a document from an asynchronously-loaded external script unless it is explicitly opened.";
         verve::console_line(context, verve::Level::Warn, message.to_owned());
@@ -518,26 +713,70 @@ pub(crate) fn write(context: &mut Context, markup: &str) -> bool {
     true
 }
 
-/// Reads what was written, up to a script that has to be waited for.
-fn write_now(context: &mut Context) {
+/// Reads what was written to `doc`, up to a script that has to be waited for.
+fn write_now(context: &mut Context, doc: NodeId) {
     loop {
-        let waits = {
+        let parser = {
             let state = shared(context);
-            let state = state.borrow();
-            state.load.scripts.iter().any(|s| s.flow == Flow::Blocking)
+            let mut state = state.borrow_mut();
+            let state = &mut *state;
+            let main = state.dom.document;
+            let waits =
+                (state.load.scripts.iter()).any(|s| s.flow == Flow::Blocking && s.home == doc);
+            match state.load.reading(doc, main) {
+                Some((parser, _)) if !waits => parser.take(),
+                _ => None,
+            }
         };
-        if waits {
-            return;
-        }
-        let Some(mut parser) = shared(context).borrow_mut().load.parser.take() else {
+        let Some(mut parser) = parser else {
             return;
         };
         let step = with_dom(context, |dom| parser.step_inserted(dom));
-        shared(context).borrow_mut().load.parser = Some(parser);
+        {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            let state = &mut *state;
+            let main = state.dom.document;
+            if let Some((reader, _)) = state.load.reading(doc, main) {
+                *reader = Some(parser);
+            }
+        }
         let Step::Script(node) = step else { return };
         let prepared = read(&shared(context).borrow(), node);
         if let Some(prepared) = prepared.filter(|p| p.kind != Kind::ImportMap) {
             schedule(context, node, prepared, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runs(kind: Option<&str>, language: Option<&str>) -> bool {
+        let kind = script_type(kind, language);
+        JAVASCRIPT_TYPES
+            .iter()
+            .any(|known| kind.eq_ignore_ascii_case(known))
+    }
+
+    #[test]
+    fn a_script_runs_when_its_type_is_javascript_whole() {
+        assert!(runs(None, None));
+        assert!(runs(Some(""), Some("vbscript")));
+        assert!(runs(None, Some("")));
+        assert!(runs(Some("\tAPPLICATION/X-JavaScript\n"), None));
+        assert!(runs(None, Some("JavaScript1.5")));
+        assert!(!runs(Some(" "), None));
+        assert!(!runs(Some("text/javascript1.6"), None));
+        assert!(!runs(Some("text/javascript\0"), None));
+        assert!(!runs(Some("text/javascript; charset=utf-8"), None));
+        assert!(!runs(Some("javascript"), None));
+        assert!(!runs(None, Some(" javascript")));
+        assert!(!runs(Some("\u{a0}text/javascript"), None));
+        assert!(for_window_onload(None, Some("onclick")));
+        assert!(for_window_onload(Some(" WINDOW "), Some("onload()")));
+        assert!(!for_window_onload(Some("w\u{130}ndow"), Some("onload")));
+        assert!(!for_window_onload(Some("window"), Some("onclick")));
     }
 }

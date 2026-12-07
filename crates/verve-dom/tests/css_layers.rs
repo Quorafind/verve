@@ -21,12 +21,12 @@ fn tailwind_utilities_override_base_and_components() {
         assert_eq!(style(&mut page, "title", "font-size"), "14px");
         assert_eq!(
             style(&mut page, "title", "color"),
-            "oklch(63.7% 0.237 25.331)"
+            "oklch(0.637 0.237 25.331)"
         );
         // `utilities` is after `components`: both say what the box's colour is, the utility wins.
         assert_eq!(
             style(&mut page, "box", "color"),
-            "oklch(63.7% 0.237 25.331)"
+            "oklch(0.637 0.237 25.331)"
         );
         assert_eq!(page.console(), "");
     });

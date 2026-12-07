@@ -63,9 +63,10 @@ pub fn arg(args: &[JsValue], at: usize) -> JsValue {
 }
 
 /// `value` converted to a string as JavaScript's `String(value)` does, which may run its
-/// `toString` and so may throw.
+/// `toString` and so may throw. A lone surrogate, which Rust's text cannot hold, becomes
+/// U+FFFD, as Node's bindings and a browser's `USVString` have it.
 pub fn text_of(value: &JsValue, context: &mut Context) -> JsResult<String> {
-    Ok(value.to_string(context)?.to_std_string_escaped())
+    Ok(value.to_string(context)?.to_std_string_lossy())
 }
 
 /// The argument at `at` converted to a string as `String(value)` does: [`text_of`] of [`arg`].
@@ -271,6 +272,41 @@ pub fn methods(
     for (name, length, f) in list {
         let method = function(context, name, *length, *f);
         hidden(target, JsString::from(*name), method, context)?;
+    }
+    Ok(())
+}
+
+/// A WebIDL interface's operations and attributes on its prototype: enumerable, writable and
+/// configurable operations, enumerable and configurable accessors, as WebIDL defines them
+/// (and Node's web classes have them), where [`methods`] and [`accessors`] list nothing.
+pub fn interface_members(
+    context: &mut Context,
+    target: &JsObject,
+    operations: &[(&str, usize, NativeFunctionPointer)],
+    attributes: &[(&str, NativeFunctionPointer, Option<NativeFunctionPointer>)],
+) -> JsResult<()> {
+    for (name, length, f) in operations {
+        let method = function(context, name, *length, *f);
+        target.define_property_or_throw(
+            JsString::from(*name),
+            PropertyDescriptor::builder()
+                .value(method)
+                .writable(true)
+                .enumerable(true)
+                .configurable(true),
+            context,
+        )?;
+    }
+    for (name, get, set) in attributes {
+        let getter = function(context, &format!("get {name}"), 0, *get);
+        let mut descriptor = PropertyDescriptor::builder()
+            .get(getter)
+            .enumerable(true)
+            .configurable(true);
+        if let Some(set) = set {
+            descriptor = descriptor.set(function(context, &format!("set {name}"), 1, *set));
+        }
+        target.define_property_or_throw(JsString::from(*name), descriptor, context)?;
     }
     Ok(())
 }

@@ -1,6 +1,31 @@
 # Changelog
 
-All notable changes to **Verve** (`verve` CLI and Verve `electron` runtime) are documented in this file.
+All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `verve-browser`) are documented in this file.
+
+---
+
+## [v0.2.0 / electron v39.2.0-verve.2 / browser v0.1.0] — 2026-12-07
+
+Major engine, web-standards, and multi-product release introducing **JIT v2**, **Node-API (N-API v10)**, and the inaugural **Verve Browser** release.
+
+### Core Engine — JIT v2 & Immix GC (`verve`, `electron`, `verve-browser`)
+- **3-tier execution pipeline**: T0 bytecode interpreter + `boa_masm` T1 single-pass template baseline JIT + `boa_mir` / Cranelift T2 SSA optimizing compiler with CacheIR inline caches, OSR, speculative inlining, scalar replacement of aggregates (SRA), and lazy deoptimization (`x86_64` native codegen; automatic T0 interpreter fallback on `aarch64` and non-executable hosts).
+- **Self-built moving generational GC (`boa_heap`)**: Immix block allocator with TLAB fast allocation, nursery `StringCell` / owned ropes, immortal `PermSpace` string literals, and `boa_regex` R2 JIT with SWAR prefilters.
+- **Performance & correctness**: All 14/14 P60 JS throughput benchmarks now run within **0.3×–2.5× of Node.js v22 (V8)** (5/14 beating V8 outright), and all 5 Classic benchmarks within **2.4×–6.7× of V8**, with **0 differences / 0 panics** across 47,536 official `test262` (`language` + `built-ins`) differential tests (`t0` vs `t2-eager`).
+
+### `verve-browser` v0.1.0 — Inaugural Release
+- **Standalone multi-tab pure-Rust web browser** built directly on `verve` (with JIT v2 enabled and clamped per-tab executable memory budgets), `verve-dom`, `verve-layout`, `verve-page`, `verve-webview`, `verve-gpu`, and GPUI — zero Chromium, zero Electron dependencies.
+- **Zero-trust tab sandboxing**: Per-tab isolate threads with zero Node globals, zero filesystem access, clamped per-tab JIT limits (16 MiB live / 64 MiB total / 4,000 functions), `--jitless` switch, background tab throttling, hibernation, and tab discard.
+- **Modern web capabilities**: Cross-platform `wgpu`-backed **WebGL 1/2 & WebGPU** (`<canvas>` / `OffscreenCanvas`), HTML5 `<video>`/`<audio>` + **MSE (fMP4 + Windows Media Foundation)** with built-in controls, system proxy detection, and headless verification/screenshot CLI (`verve-browser --check <url> [--screenshot out.png]`).
+
+### Web Standards, DOM & Networking (`verve`, `verve-dom`, `verve-electron`, `verve-browser`)
+- **Multi-frame & cross-origin security**: Per-frame realms and `WindowProxy` origin guards, `X-Frame-Options` / CSP `frame-ancestors`, same-origin policy, CORS preflight & caching, credentials-aware cookies, and `webFrameMain` frame enumeration in Electron.
+- **Fetch, XHR, XML & Workers**: Spec-compliant `XMLHttpRequest` (sync/async, `responseXML`), XML document parsing/serialization, `FormData` HTML serialization, `FileReader`, Worker `importScripts`/`XMLHttpRequest`, Fetch security hardening, Headers WebIDL, and `AbortSignal` following.
+- **Global `Origin` & Web Messaging**: WHATWG `Origin` API, `<iframe sandbox>` `DOMTokenList`, `SVGAElement` origin/href, Blob creator-origin inheritance, spec-compliant trusted `MessageEvent`, strict `[Symbol.iterator]` transfer validation, atomic `MessagePort` structured-clone transfer with unified FIFO queue, and shared `BroadcastHub` routing `BroadcastChannel` across same-origin iframes and Workers.
+
+### `verve` CLI v0.2.0 & `electron` v39.2.0-verve.2
+- **Node-API (N-API v10) native addons**: Support for loading `.node` native addons via `require()` and `process.dlopen()` (`--allow-addons`), with host symbol export across Windows, Linux, and macOS.
+- **Six-platform release automation**: Added `browser-release.yml` alongside `verve-release.yml` and `electron-release.yml`.
 
 ---
 

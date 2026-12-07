@@ -168,8 +168,14 @@ pub(super) fn strip_comments(text: &str) -> String {
 pub(super) fn matching_brace(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0;
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (offset, c) in text[open..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match (quote, c) {
+            (_, '\\') => escaped = true,
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(c),

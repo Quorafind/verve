@@ -114,7 +114,11 @@ fn check(page: &mut Page, what: &str) {
                         "{}#{}.{}",
                         node.tag().unwrap_or("#text"),
                         node.attr("id").unwrap_or(""),
-                        node.classes.join(".")
+                        node.classes()
+                            .iter()
+                            .map(AsRef::as_ref)
+                            .collect::<Vec<&str>>()
+                            .join(".")
                     )
                 },
             )

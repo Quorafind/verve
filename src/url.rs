@@ -97,6 +97,13 @@ fn with_url<R>(this: &JsValue, f: impl FnOnce(&url::Url) -> R) -> JsResult<R> {
     Ok(f(&data.url.borrow()))
 }
 
+/// The underlying parsed URL of a `URL` instance, or `None` for any other value.
+pub(crate) fn url_of(value: &JsValue) -> Option<url::Url> {
+    let object = value.as_object()?;
+    let data = object.downcast_ref::<UrlData>()?;
+    Some(data.url.borrow().clone())
+}
+
 /// Changes the URL, and — when its query may have changed — the pairs of its `searchParams`.
 fn change_url(this: &JsValue, f: impl FnOnce(&mut url::Url)) -> JsResult<()> {
     let object = this.as_object().ok_or_else(|| type_error("not a URL"))?;
@@ -305,32 +312,89 @@ const URL_STATICS: &[(&str, usize, NativeFunctionPointer)] = &[
         };
         Ok(parse(&input, base.as_deref()).is_ok().into())
     }),
-    // A Blob's URL: a name for it, which nothing here fetches.
-    // A blob's address: what it stands for is kept, for a worker made from it.
+    // A Blob's URL: `blob:<origin>/<uuid>` per WHATWG File API, falling back to `null` when
+    // there is no document origin (Node/Worker without a tuple origin).
     ("createObjectURL", 1, |_, args, cx| {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let url = format!("blob:app://su/{n:016x}");
+        let creator_origin = crate::origin::current_origin(cx);
+        let origin = creator_origin
+            .as_ref()
+            .map(crate::origin::OriginValue::serialize)
+            .unwrap_or_else(|| blob_origin(cx));
+        let stored_origin = creator_origin.or(Some(crate::origin::OriginValue::Opaque(0)));
+        let id = blob_uuid();
+        let url = format!("blob:{origin}/{id}");
         let blob = arg(args, 0);
         let bytes = match blob.as_object() {
             Some(b) => crate::encoding::bytes_of(&b.get(js_string!("__bytes"), cx)?, cx)?,
             None => None,
         };
         if let Some(bytes) = bytes {
-            crate::shared(cx)
+            let kind = match blob.as_object() {
+                Some(b) => crate::print(&b.get(js_string!("type"), cx)?),
+                None => String::new(),
+            };
+            let shared = crate::shared(cx);
+            shared
                 .blobs
-                .borrow_mut()
-                .insert(url.clone(), bytes);
+                .borrow()
+                .insert(url.clone(), bytes, kind, stored_origin);
         }
         Ok(js_text(&url))
     }),
     ("revokeObjectURL", 1, |_, args, cx| {
         let url = arg_text(args, 0, cx)?;
-        crate::shared(cx).blobs.borrow_mut().remove(&url);
+        crate::shared(cx).blobs.borrow().remove(&url);
         Ok(JsValue::undefined())
     }),
 ];
+
+fn blob_origin(cx: &mut Context) -> String {
+    let global = cx.global_object();
+    let Ok(location) = global.get(js_string!("location"), cx) else {
+        return "null".to_owned();
+    };
+    let Some(obj) = location.as_object() else {
+        return "null".to_owned();
+    };
+    let Ok(origin) = obj.get(js_string!("origin"), cx) else {
+        return "null".to_owned();
+    };
+    let Some(text) = origin.as_string() else {
+        return "null".to_owned();
+    };
+    let value = text.to_std_string_escaped();
+    if value.is_empty() || value == "null" {
+        "null".to_owned()
+    } else {
+        value
+    }
+}
+
+fn blob_uuid() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
 
 // ─── URLSearchParams ────────────────────────────────────────────────────────────────────────
 

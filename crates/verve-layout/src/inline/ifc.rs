@@ -2,32 +2,51 @@
 //! measure function taffy asks it for.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use taffy::{AvailableSpace, Size};
 use verve_dom::NodeId;
 
 use super::InlineLayout;
-use super::chunks::{self, Chunk};
-use super::space::{CharMap, Processed};
+use super::chunks::{self, ChunkPool};
+use super::space::Processed;
 use super::style::{Edges, SpanPaint, TextPaint, TextStyle};
 use crate::marker::Bullet;
 use crate::measure::{PlacedGlyph, ShapedRun, TextMeasurer};
 use crate::value::Dim;
 
-/// One thing in the content, in document order.
-#[derive(Clone, Debug)]
+/// One thing in the content, in document order (8 bytes).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Item {
-    Text(TextItem),
+    /// Index into [`Ifc::texts`].
+    Text(u32),
     /// The start of the inline element with this index in [`Ifc::spans`].
-    Open(usize),
-    Close(usize),
+    Open(u32),
+    Close(u32),
     /// The atomic inline with this index in [`Ifc::atoms`].
-    Atomic(usize),
+    Atomic(u32),
     /// A forced line break: `<br>`, or a newline where white space is kept.
     Break,
     /// `<wbr>`: a line may break here.
     WordBreak,
+}
+
+/// Cold per-[`TextItem`] data, allocated only when a text item is a list bullet, has non-zero
+/// `letter-spacing` / `word-spacing`, or has reordered (e.g. RTL) glyphs.
+#[derive(Clone, Debug)]
+pub(crate) struct TextItemExtras {
+    /// The bullet of an `inside` list marker, which is no glyphs: the painter draws it.
+    pub bullet: Option<Bullet>,
+    /// The indices of `run.glyphs`, ordered by the byte they start, when the run does not have
+    /// them in that order already.
+    pub order: Box<[u32]>,
+    /// Precomputed `(processed_byte, x)` for each character boundary plus the end; populated only
+    /// when spacing is non-zero or `order` is non-empty.
+    pub custom_x: Box<[(u32, f32)]>,
+    /// What letter and word spacing added before each boundary (aligned with `custom_x`); empty
+    /// when there is no letter or word spacing.
+    pub shifts: Box<[f32]>,
 }
 
 /// Text of one element, processed and shaped.
@@ -35,83 +54,306 @@ pub(crate) enum Item {
 pub(crate) struct TextItem {
     /// The text node; for generated text, the element it belongs to.
     pub node: NodeId,
-    pub generated: bool,
-    /// The text is the bullet of an `inside` list marker, which is no glyphs: the painter draws it.
-    pub bullet: Option<Bullet>,
     /// The innermost inline element the text is in.
-    pub span: Option<usize>,
+    pub span: Option<u32>,
     pub style: Arc<TextStyle>,
     pub paint: Arc<TextPaint>,
     pub processed: Processed,
-    /// The characters of the processed text.
-    pub chars: Vec<char>,
     /// The shaped text, as the measurer made it: positions without letter and word spacing.
     pub run: Arc<ShapedRun>,
-    /// The x of every character boundary, spacing added: one more than there are characters.
-    pub stops: Vec<f32>,
-    /// What the spacing added before each boundary, so a glyph's position follows its character.
-    pub shifts: Vec<f32>,
     /// Where the text ends in the text node: the byte after the last character's, which is a
     /// preserved newline's when one follows, and the end of the node's text otherwise.
     pub source_len: u32,
-    /// The indices of `run.glyphs`, ordered by the byte they start, so the glyphs of a range of
-    /// characters are found by search.
-    pub order: Vec<u32>,
+    pub generated: bool,
+    /// True when `processed.text` is ASCII, no spacing/reordering applies, and glyph `i` has
+    /// `byte == i` for every byte — enabling O(1) caret lookup directly in `run.glyphs`.
+    pub ascii_direct: bool,
+    /// Cold metadata (`bullet`, `order`, `custom_x`, `shifts`); `None` for ordinary text.
+    pub extra: Option<Box<TextItemExtras>>,
 }
 
 impl TextItem {
-    /// The width of characters `a..b`.
+    /// Constructs a [`TextItem`], allocating cold extras only when spacing, glyph reordering, or a
+    /// list bullet is present.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        node: NodeId,
+        generated: bool,
+        bullet: Option<Bullet>,
+        span: Option<u32>,
+        style: Arc<TextStyle>,
+        paint: Arc<TextPaint>,
+        processed: Processed,
+        run: Arc<ShapedRun>,
+        source_len: u32,
+    ) -> Self {
+        let order = glyph_order(&run);
+        let has_spacing = style.letter_spacing != 0. || style.word_spacing != 0.;
+        let (custom_x, shifts) = if has_spacing || !order.is_empty() {
+            stops_of(
+                &run,
+                &processed.text,
+                style.letter_spacing,
+                style.word_spacing,
+            )
+        } else {
+            (Box::default(), Box::default())
+        };
+        let ascii_direct = custom_x.is_empty()
+            && processed.text.is_ascii()
+            && run.glyphs.len() == processed.text.len()
+            && (0..run.glyphs.len()).all(|i| run.glyphs.byte_at(i) as usize == i);
+        let extra = (bullet.is_some() || !order.is_empty() || !custom_x.is_empty()).then(|| {
+            Box::new(TextItemExtras {
+                bullet,
+                order,
+                custom_x,
+                shifts,
+            })
+        });
+        Self {
+            node,
+            span,
+            style,
+            paint,
+            processed,
+            run,
+            source_len,
+            generated,
+            ascii_direct,
+            extra,
+        }
+    }
+
+    pub(crate) fn bullet(&self) -> Option<Bullet> {
+        self.extra.as_deref().and_then(|e| e.bullet)
+    }
+
+    pub(crate) fn has_shifts(&self) -> bool {
+        self.extra.as_deref().is_some_and(|e| !e.shifts.is_empty())
+    }
+
+    pub(crate) fn has_order(&self) -> bool {
+        self.extra.as_deref().is_some_and(|e| !e.order.is_empty())
+    }
+
+    /// The x of the character boundary at processed UTF-8 byte `byte` (including `text.len()`).
+    pub(crate) fn x_at_byte(&self, byte: usize) -> f32 {
+        if self.ascii_direct {
+            let glyphs = &self.run.glyphs;
+            return if byte < glyphs.len() {
+                glyphs.x_at(byte)
+            } else {
+                self.run.width
+            };
+        }
+        if let Some(extra) = self.extra.as_deref()
+            && !extra.custom_x.is_empty()
+        {
+            let b = byte as u32;
+            let idx = extra.custom_x.partition_point(|&(p, _)| p < b);
+            return extra
+                .custom_x
+                .get(idx)
+                .or_else(|| extra.custom_x.last())
+                .map_or(self.run.width, |&(_, x)| x);
+        }
+        x_at_ordered_glyphs(&self.processed.text, &self.run, byte)
+    }
+
+    /// The width of processed UTF-8 bytes `a..b`.
     pub(crate) fn width(&self, a: usize, b: usize) -> f32 {
-        self.stops[b] - self.stops[a]
+        self.x_at_byte(b) - self.x_at_byte(a)
     }
 
-    /// The byte of the text node that character `at` stands for; one past the last character is
-    /// the end of the node's text.
-    pub(crate) fn source(&self, at: usize) -> u32 {
-        self.processed
-            .map
-            .get(at)
-            .map_or(self.source_len, |entry| entry.source)
+    /// Character starting at processed UTF-8 byte `byte`.
+    pub(crate) fn ch_at(&self, byte: usize) -> char {
+        self.processed.text[byte..].chars().next().unwrap_or(' ')
     }
 
-    /// The glyphs of characters `a..b`, in the order the run has them.
-    pub(crate) fn glyphs_of(&self, a: usize, b: usize) -> impl Iterator<Item = &PlacedGlyph> {
-        let low = self.processed.map[a].byte;
-        let high = self
-            .processed
-            .map
-            .get(b)
-            .map_or(u32::MAX, |entry| entry.byte);
+    /// Next UTF-8 character boundary after `byte`.
+    pub(crate) fn next_char(&self, byte: usize) -> usize {
+        byte + self.processed.text[byte..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8)
+    }
+
+    /// Previous UTF-8 character boundary before `byte`.
+    pub(crate) fn prev_char(&self, byte: usize) -> usize {
+        self.processed.text[..byte]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+
+    /// What letter and word spacing moved the character boundary at or before processed byte `byte`.
+    pub(crate) fn shift_at_byte(&self, byte: u32) -> f32 {
+        let Some(extra) = self.extra.as_deref() else {
+            return 0.;
+        };
+        if extra.shifts.is_empty() {
+            return 0.;
+        }
+        let idx = extra
+            .custom_x
+            .partition_point(|&(p, _)| p <= byte)
+            .saturating_sub(1);
+        extra.shifts.get(idx).copied().unwrap_or(0.)
+    }
+
+    /// The byte of the text node that processed UTF-8 byte `byte` stands for; `text.len()` maps
+    /// to `source_len`.
+    pub(crate) fn source(&self, byte: usize) -> u32 {
+        if byte >= self.processed.text.len() {
+            self.source_len
+        } else {
+            self.processed.map.source_of(byte as u32)
+        }
+    }
+
+    /// The processed byte bounds `(low, high)` for slicing glyphs in `a..b`.
+    fn glyph_byte_bounds(&self, a: usize, b: usize) -> (u32, u32) {
+        let low = a as u32;
+        let high = if b >= self.processed.text.len() {
+            u32::MAX
+        } else {
+            b as u32
+        };
+        (low, high)
+    }
+
+    /// Where the glyphs of processed bytes `a..b` are in the run, when the run has its glyphs in
+    /// the order of their bytes (`order` is empty): all of them, one after the other.
+    pub(crate) fn glyph_range(&self, a: usize, b: usize) -> Option<Range<usize>> {
+        if self.has_order() {
+            return None;
+        }
+        let (low, high) = self.glyph_byte_bounds(a, b);
         let glyphs = &self.run.glyphs;
-        let from = self
-            .order
-            .partition_point(|i| glyphs[*i as usize].byte < low);
-        let to = self
-            .order
-            .partition_point(|i| glyphs[*i as usize].byte < high);
-        let mut picked: Vec<u32> = self.order[from..to].to_vec();
-        picked.sort_unstable();
-        picked.into_iter().map(move |i| &glyphs[i as usize])
+        let from = glyphs.partition_point_byte(low);
+        let to = glyphs.partition_point_byte(high);
+        Some(from..to)
     }
 
-    /// The index of the character the glyph for processed byte `byte` starts.
-    pub(crate) fn char_of(&self, byte: u32) -> usize {
-        self.processed
-            .map
-            .partition_point(|entry: &CharMap| entry.byte <= byte)
-            .saturating_sub(1)
+    /// The glyphs of processed bytes `a..b`, in the order the run has them.
+    pub(crate) fn glyphs_of(&self, a: usize, b: usize) -> Vec<PlacedGlyph> {
+        let glyphs = &self.run.glyphs;
+        if let Some(range) = self.glyph_range(a, b) {
+            return range
+                .map(|i| glyphs.get(i).expect("range in bounds"))
+                .collect();
+        }
+        let order = self
+            .extra
+            .as_deref()
+            .map_or(&[][..], |extra| &extra.order[..]);
+        let (low, high) = self.glyph_byte_bounds(a, b);
+        let from = order.partition_point(|i| glyphs.byte_at(*i as usize) < low);
+        let to = order.partition_point(|i| glyphs.byte_at(*i as usize) < high);
+        let mut picked: Vec<u32> = order[from..to].to_vec();
+        picked.sort_unstable();
+        picked
+            .into_iter()
+            .map(|i| glyphs.get(i as usize).expect("index in bounds"))
+            .collect()
     }
 }
 
-/// An inline element: what its boxes on a line need.
+/// Aligns a byte index downward to a valid UTF-8 character boundary inside `text`.
+fn floor_char_boundary(text: &str, byte: usize) -> usize {
+    let mut at = byte.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// On-demand caret x at processed UTF-8 byte `byte` for byte-ordered glyphs with zero spacing,
+/// matching `stops_of` + `fill_gaps` exactly (including ligatures and multi-glyph clusters).
+fn x_at_ordered_glyphs(text: &str, run: &ShapedRun, byte: usize) -> f32 {
+    if byte >= text.len() {
+        return run.width;
+    }
+    let glyphs = &run.glyphs;
+    let idx = glyphs.partition_point_byte(byte as u32);
+    if idx < glyphs.len() && glyphs.byte_at(idx) as usize == byte {
+        return glyphs.x_at(idx);
+    }
+    if byte == 0 {
+        return 0.;
+    }
+    let (prev_byte, prev_x) = if idx > 0 {
+        let raw = glyphs.byte_at(idx - 1);
+        let first = glyphs.partition_point_byte(raw);
+        (floor_char_boundary(text, raw as usize), glyphs.x_at(first))
+    } else {
+        (0, 0.)
+    };
+    let (next_byte, next_x) = if idx < glyphs.len() {
+        (
+            floor_char_boundary(text, glyphs.byte_at(idx) as usize),
+            glyphs.x_at(idx),
+        )
+    } else {
+        (text.len(), run.width)
+    };
+    if next_byte <= prev_byte {
+        return prev_x;
+    }
+    let span = text[prev_byte..next_byte].chars().count() as f32;
+    let step = text[prev_byte..byte].chars().count() as f32;
+    prev_x + (next_x - prev_x) * step / span
+}
+
+/// An inline element: what its boxes on a line need (40 bytes).
 #[derive(Clone, Debug)]
 pub(crate) struct Span {
     pub node: NodeId,
-    pub parent: Option<usize>,
+    pub parent: Option<u32>,
     pub style: Arc<TextStyle>,
-    pub edges: Edges,
+    /// Non-zero margins, borders, or paddings; `None` when all edges are zero.
+    pub edges: Option<Box<Edges>>,
     /// Its background and border, if it has any.
     pub paint: Option<Arc<SpanPaint>>,
+}
+
+impl Span {
+    /// Clears one side's margin, border and padding (0 top, 1 right, 2 bottom, 3 left).
+    pub(crate) fn cut_edge(&mut self, side: usize) {
+        if let Some(edges) = self.edges.as_deref_mut() {
+            edges.cut(side);
+            if edges.is_zero() {
+                self.edges = None;
+            }
+        }
+    }
+
+    /// Total margin + border + padding width on one side (`side`: 1 right, 3 left).
+    pub(crate) fn side_width(&self, side: usize, width: f32) -> f32 {
+        let Some(e) = self.edges.as_deref() else {
+            return 0.;
+        };
+        e.margin[side].resolve(width) + e.border[side] + e.padding[side].resolve(width)
+    }
+
+    /// Margin width on one side (`side`: 1 right, 3 left).
+    pub(crate) fn margin_at(&self, side: usize, basis: f32) -> f32 {
+        self.edges
+            .as_deref()
+            .map_or(0., |e| e.margin[side].resolve(basis))
+    }
+
+    /// Top and bottom `(padding_top + border_top, padding_bottom + border_bottom)`.
+    pub(crate) fn vertical_insets(&self, basis: f32) -> (f32, f32) {
+        let Some(e) = self.edges.as_deref() else {
+            return (0., 0.);
+        };
+        (
+            e.padding[0].resolve(basis) + e.border[0],
+            e.padding[2].resolve(basis) + e.border[2],
+        )
+    }
 }
 
 /// An atomic inline: a box taffy lays out, which a line holds as one unbreakable thing.
@@ -132,6 +374,8 @@ pub(crate) struct Atom {
     pub min_width: f32,
     /// The width of the block's content it was sized for.
     pub avail: Option<f32>,
+    /// The definite content height of the block it was sized for, if known.
+    pub avail_h: Option<f32>,
 }
 
 impl Atom {
@@ -160,11 +404,27 @@ impl Atom {
     }
 }
 
+/// How a leaf holding inline content resolves a definite available width from taffy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RoomFit {
+    /// Width is fixed by the box or its containing-block chain: take `room` and wrap at `room`.
+    Fill,
+    /// In-flow block inside a shrink-to-fit ancestor: report fit-content width while probing, and
+    /// wrap height at `room` (the resolved width passed during final layout).
+    ShrinkWidthWrapRoom,
+    /// Shrink-to-fit leaf itself (float, out-of-flow, atomic inline, non-stretched flex item):
+    /// both width and height come from its fit-content width.
+    ShrinkBoth,
+}
+
 /// An inline formatting context.
 pub(crate) struct Ifc {
     pub node: NodeId,
+    /// Index of the box in `BoxTree::boxes` that owns this formatting context.
+    pub(crate) box_index: usize,
     pub root: Arc<TextStyle>,
     pub items: Vec<Item>,
+    pub texts: Vec<TextItem>,
     pub spans: Vec<Span>,
     pub atoms: Vec<Atom>,
     /// The block clips its overflow, so `text-overflow` and `-webkit-line-clamp` apply.
@@ -172,10 +432,16 @@ pub(crate) struct Ifc {
     /// The block is `display: -webkit-box`.
     pub webkit_box: bool,
     pub measurer: Arc<dyn TextMeasurer>,
-    pub(super) chunks: Vec<Chunk>,
+    /// Flattened line-breaking chunks, built on demand and dropped after layout settles.
+    chunks: Option<ChunkPool>,
     /// The content size of a form control, which it measures as whatever its text is.
     pub(crate) intrinsic: [Option<f32>; 2],
-    laid: HashMap<u32, Arc<InlineLayout>>,
+    /// The width and height of the lines at each content width measured, by the width's bits.
+    /// Taffy asks for many widths while it sizes columns and tracks, and wants only the size.
+    sizes: HashMap<u32, [f32; 2]>,
+    /// The lines last laid out in full, with their glyphs, and the bits of the width they were
+    /// laid out at: the block's own, which the box tree keeps.
+    laid: Option<(u32, Arc<InlineLayout>)>,
     min: Option<f32>,
     max: Option<f32>,
 }
@@ -185,6 +451,7 @@ pub(crate) struct Parts {
     pub node: NodeId,
     pub root: Arc<TextStyle>,
     pub items: Vec<Item>,
+    pub texts: Vec<TextItem>,
     pub spans: Vec<Span>,
     pub atoms: Vec<Atom>,
     pub clips: bool,
@@ -193,22 +460,50 @@ pub(crate) struct Parts {
 
 impl Ifc {
     pub(crate) fn new(measurer: Arc<dyn TextMeasurer>, parts: Parts) -> Self {
-        let chunks = chunks::build(&parts.items, &parts.spans, &parts.root);
         Self {
             node: parts.node,
+            box_index: 0,
             root: parts.root,
             items: parts.items,
+            texts: parts.texts,
             spans: parts.spans,
             atoms: parts.atoms,
             clips: parts.clips,
             webkit_box: parts.webkit_box,
             measurer,
-            chunks,
+            chunks: None,
             intrinsic: [None; 2],
-            laid: HashMap::new(),
+            sizes: HashMap::new(),
+            laid: None,
             min: None,
             max: None,
         }
+    }
+
+    /// Builds [`Self::chunks`] on demand if it has not been built yet or was dropped after layout.
+    fn ensure_chunks(&mut self) {
+        if self.chunks.is_none() {
+            self.chunks = Some(chunks::build(
+                &self.items,
+                &self.texts,
+                &self.spans,
+                &self.root,
+            ));
+        }
+    }
+
+    /// Returns the built [`ChunkPool`]. Callers must ensure [`Self::ensure_chunks`] was invoked.
+    pub(super) fn chunks(&self) -> &ChunkPool {
+        self.chunks
+            .as_ref()
+            .expect("ensure_chunks called before reading chunks")
+    }
+
+    /// Releases transient line-breaking chunks and probe-width cache once layout has settled.
+    /// If the IFC is later re-measured or re-laid out, chunks are rebuilt on demand.
+    pub(crate) fn compact_after_layout(&mut self) {
+        self.chunks = None;
+        self.sizes = HashMap::new();
     }
 
     /// Where the baseline of a control with no text is: its text's, were it centred in the
@@ -223,15 +518,38 @@ impl Ifc {
     /// The lines at a content width of `width`; `f32::INFINITY` lays out without wrapping.
     pub(crate) fn layout(&mut self, width: f32) -> Arc<InlineLayout> {
         let key = width.to_bits();
-        if let Some(found) = self.laid.get(&key) {
+        if let Some((at, found)) = &self.laid
+            && *at == key
+        {
             return found.clone();
         }
-        let made = Arc::new(super::lines::build(self, width));
-        if self.laid.len() > 16 {
-            self.laid.clear();
-        }
-        self.laid.insert(key, made.clone());
+        self.ensure_chunks();
+        let made = Arc::new(super::lines::build(self, width, true));
+        self.note_size(key, &made);
+        self.laid = Some((key, made.clone()));
         made
+    }
+
+    /// How wide and high the lines are at a content width of `width`. Only the lines laid out
+    /// last keep their glyphs: on a long page the ones of every width a table tried took
+    /// several times what the page shows.
+    fn size(&mut self, width: f32) -> [f32; 2] {
+        let key = width.to_bits();
+        if let Some(found) = self.sizes.get(&key) {
+            return *found;
+        }
+        self.ensure_chunks();
+        let made = super::lines::build(self, width, false);
+        self.note_size(key, &made)
+    }
+
+    fn note_size(&mut self, key: u32, made: &InlineLayout) -> [f32; 2] {
+        if self.sizes.len() >= 64 {
+            self.sizes.clear();
+        }
+        let size = [made.width, made.height];
+        self.sizes.insert(key, size);
+        size
     }
 
     /// The width of the longest line when nothing wraps but forced breaks.
@@ -239,7 +557,7 @@ impl Ifc {
         if let Some(width) = self.max {
             return width;
         }
-        let width = self.layout(f32::INFINITY).width;
+        let width = self.size(f32::INFINITY)[0];
         self.max = Some(width);
         width
     }
@@ -249,6 +567,7 @@ impl Ifc {
         if let Some(width) = self.min {
             return width;
         }
+        self.ensure_chunks();
         let width = super::lines::min_content(self);
         self.min = Some(width);
         width
@@ -266,68 +585,88 @@ impl Ifc {
         if same {
             return false;
         }
-        self.laid.clear();
+        self.sizes.clear();
+        self.laid = None;
         self.min = None;
         self.max = None;
         true
     }
 
     /// The content size taffy asks for: a width it knows, or the content's own, and the height
-    /// that width makes. `fills_room` says the box will be as wide as the room it is offered.
+    /// that width makes. `fit` tells whether a definite room is the box's fixed width or only an
+    /// upper bound for shrink-to-fit sizing.
     pub(crate) fn measure(
         &mut self,
         known: Size<Option<f32>>,
         available: Size<AvailableSpace>,
-        fills_room: bool,
+        fit: RoomFit,
     ) -> Size<f32> {
-        let width = known
-            .width
-            .or(self.intrinsic[0])
-            .unwrap_or_else(|| match available.width {
-                AvailableSpace::MinContent => self.min_content(),
-                AvailableSpace::MaxContent => self.max_content(),
+        let (width, layout_width) = match known.width.or(self.intrinsic[0]) {
+            Some(width) => (width, width),
+            None => match available.width {
+                AvailableSpace::MinContent => {
+                    let width = self.min_content();
+                    (width, width)
+                }
+                AvailableSpace::MaxContent => {
+                    let width = self.max_content();
+                    (width, width)
+                }
                 // A box that fills the room takes all of it, even when a word is wider (it breaks
                 // there with `overflow-wrap`); one that shrinks to fit never gets narrower than
                 // its longest unbreakable run.
-                AvailableSpace::Definite(room) if fills_room => room,
-                AvailableSpace::Definite(room) => {
-                    self.max_content().min(room).max(self.min_content())
-                }
-            });
+                AvailableSpace::Definite(room) => match fit {
+                    RoomFit::Fill => (room, room),
+                    RoomFit::ShrinkWidthWrapRoom => {
+                        let width = self.max_content().min(room).max(self.min_content());
+                        (width, room)
+                    }
+                    RoomFit::ShrinkBoth => {
+                        let width = self.max_content().min(room).max(self.min_content());
+                        (width, width)
+                    }
+                },
+            },
+        };
         let height = known.height.or(self.intrinsic[1]).unwrap_or_else(|| {
             // A line box wider than the room is still laid out as wide as it is: only an
             // unbounded width makes the lines not wrap.
-            self.layout(width).height
+            self.size(layout_width)[1]
         });
         Size { width, height }
     }
 }
 
-/// The indices of a run's glyphs ordered by the byte they start.
-pub(crate) fn glyph_order(run: &ShapedRun) -> Vec<u32> {
-    let mut order: Vec<u32> = (0..run.glyphs.len() as u32).collect();
-    if !run.glyphs.windows(2).all(|w| w[0].byte <= w[1].byte) {
-        order.sort_by_key(|i| run.glyphs[*i as usize].byte);
+/// The indices of a run's glyphs ordered by the byte they start; empty when the run has them in
+/// that order (as it does for text that is not right to left or reordered).
+pub(crate) fn glyph_order(run: &ShapedRun) -> Box<[u32]> {
+    if run.glyphs.is_byte_ordered() {
+        return Box::default();
     }
-    order
+    let mut order: Vec<u32> = (0..run.glyphs.len() as u32).collect();
+    order.sort_by_key(|i| run.glyphs.byte_at(*i as usize));
+    order.into_boxed_slice()
 }
 
-/// The x of every character boundary of `run`'s text, and how far letter and word spacing moved
-/// each one. A glyph is for the character its byte starts; the boundaries inside a ligature are
-/// spread evenly over it.
+/// Precomputed `(processed_byte, x)` caret positions and per-boundary spacing shifts.
+pub(crate) type StopTable = (Box<[(u32, f32)]>, Box<[f32]>);
+
+/// The `(processed_byte, x)` of every character boundary of `run`'s text, and how far letter and
+/// word spacing moved each one. A glyph is for the character its byte starts; the boundaries
+/// inside a ligature are spread evenly over it.
 pub(crate) fn stops_of(
     run: &ShapedRun,
-    processed: &Processed,
-    chars: &[char],
+    text: &str,
     letter_spacing: f32,
     word_spacing: f32,
-) -> (Vec<f32>, Vec<f32>) {
-    let count = chars.len();
+) -> StopTable {
+    let mut boundaries: Vec<u32> = text.char_indices().map(|(b, _)| b as u32).collect();
+    let count = boundaries.len();
+    boundaries.push(text.len() as u32);
     let mut raw: Vec<Option<f32>> = vec![None; count + 1];
     for glyph in run.glyphs.iter() {
-        let at = processed
-            .map
-            .partition_point(|entry| entry.byte <= glyph.byte)
+        let at = boundaries[..count]
+            .partition_point(|&byte| byte <= glyph.byte)
             .saturating_sub(1);
         if raw[at].is_none() {
             raw[at] = Some(glyph.x);
@@ -336,19 +675,33 @@ pub(crate) fn stops_of(
     raw[0].get_or_insert(0.);
     raw[count] = Some(run.width);
     let mut stops = fill_gaps(&raw);
-    let mut shifts = vec![0.; count + 1];
+    if letter_spacing == 0. && word_spacing == 0. {
+        let pairs = boundaries
+            .into_iter()
+            .zip(stops)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        return (pairs, Box::default());
+    }
+    let mut shifts = Vec::with_capacity(count + 1);
     let mut pushed = 0.;
-    for at in 0..=count {
-        shifts[at] = pushed;
-        stops[at] += pushed;
-        if let Some(ch) = chars.get(at) {
+    let mut chars = text.chars();
+    for stop in &mut stops {
+        shifts.push(pushed);
+        *stop += pushed;
+        if let Some(ch) = chars.next() {
             pushed += letter_spacing;
             if matches!(ch, ' ' | '\u{A0}') {
                 pushed += word_spacing;
             }
         }
     }
-    (stops, shifts)
+    let pairs = boundaries
+        .into_iter()
+        .zip(stops)
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    (pairs, shifts.into_boxed_slice())
 }
 
 /// The stops that are known, with the ones between them (inside a cluster) spread evenly.
@@ -374,49 +727,91 @@ mod tests {
     use super::*;
     use crate::measure::{FontKey, HeadlessMeasurer};
 
-    fn processed(text: &str) -> Processed {
-        Processed {
-            text: text.to_owned(),
-            map: text
-                .char_indices()
-                .map(|(byte, _)| CharMap {
-                    byte: byte as u32,
-                    source: byte as u32,
-                })
-                .collect(),
-        }
-    }
-
     #[test]
     fn stops_follow_the_glyphs_and_add_spacing() {
         let text = "ab c";
-        let chars: Vec<char> = text.chars().collect();
         let run = HeadlessMeasurer.shape(text, FontKey(0), 10.);
-        let (stops, shifts) = stops_of(&run, &processed(text), &chars, 1., 2.);
+        let (stops, shifts) = stops_of(&run, text, 1., 2.);
+        let xs: Vec<f32> = stops.iter().map(|&(_, x)| x).collect();
         // Half an em is 5; letter spacing 1 after each character, 2 more after the space.
-        assert_eq!(stops, vec![0., 6., 12., 20., 26.]);
-        assert_eq!(shifts, vec![0., 1., 2., 5., 6.]);
+        assert_eq!(xs, vec![0., 6., 12., 20., 26.]);
+        assert_eq!(&*shifts, &[0., 1., 2., 5., 6.]);
     }
 
     #[test]
     fn the_stops_inside_a_cluster_are_spread_evenly() {
         // One glyph for three characters, 30 wide.
         let text = "abc";
-        let chars: Vec<char> = text.chars().collect();
         let run = ShapedRun {
             font: FontKey(0),
             size: 10.,
-            glyphs: vec![crate::measure::PlacedGlyph {
+            glyphs: crate::measure::GlyphBuf::from_placed(&[crate::measure::PlacedGlyph {
                 id: 1,
                 x: 0.,
                 byte: 0,
                 is_emoji: false,
                 font: FontKey(0),
-            }]
-            .into(),
+            }]),
             width: 30.,
         };
-        let (stops, _) = stops_of(&run, &processed(text), &chars, 0., 0.);
-        assert_eq!(stops, vec![0., 10., 20., 30.]);
+        let (stops, shifts) = stops_of(&run, text, 0., 0.);
+        assert!(shifts.is_empty());
+        let xs: Vec<f32> = stops.iter().map(|&(_, x)| x).collect();
+        assert_eq!(xs, vec![0., 10., 20., 30.]);
+        // On-demand ordered-glyph caret interpolation matches `stops_of` identically.
+        let on_demand: Vec<f32> = (0..=3)
+            .map(|b| x_at_ordered_glyphs(text, &run, b))
+            .collect();
+        assert_eq!(on_demand, xs);
+    }
+
+    #[test]
+    fn on_demand_caret_handles_multi_glyph_cluster_and_utf8() {
+        // First char '中' (bytes 0..3) has two glyphs at byte 0; second char '文' (bytes 3..6)
+        // has no glyph; third char 'a' (byte 6) has a glyph at x=20.
+        let text = "中文a";
+        let run = ShapedRun {
+            font: FontKey(0),
+            size: 10.,
+            glyphs: crate::measure::GlyphBuf::from_placed(&[
+                PlacedGlyph {
+                    id: 1,
+                    x: 0.,
+                    byte: 0,
+                    is_emoji: false,
+                    font: FontKey(0),
+                },
+                PlacedGlyph {
+                    id: 2,
+                    x: 4.,
+                    byte: 0,
+                    is_emoji: false,
+                    font: FontKey(0),
+                },
+                PlacedGlyph {
+                    id: 3,
+                    x: 20.,
+                    byte: 6,
+                    is_emoji: false,
+                    font: FontKey(0),
+                },
+            ]),
+            width: 25.,
+        };
+        let (stops, _) = stops_of(&run, text, 0., 0.);
+        let expected: Vec<f32> = stops.iter().map(|&(_, x)| x).collect();
+        let got: Vec<f32> = [0, 3, 6, 7]
+            .into_iter()
+            .map(|b| x_at_ordered_glyphs(text, &run, b))
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(got, vec![0., 10., 20., 25.]);
+    }
+
+    #[test]
+    fn ifc_core_types_stay_compact() {
+        assert!(std::mem::size_of::<Item>() <= 8);
+        assert!(std::mem::size_of::<super::chunks::Piece>() <= 16);
+        assert!(std::mem::size_of::<Span>() <= 40);
     }
 }

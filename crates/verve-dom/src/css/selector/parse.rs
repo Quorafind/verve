@@ -1,0 +1,680 @@
+//! Selectors read from their text: a recursive-descent reader of selector lists, complex
+//! and compound selectors, attribute selectors and pseudo-classes.
+
+use super::{
+    AttrOp, AttrSelector, Combinator, Compound, Pseudo, Selector, SelectorError, SelectorList,
+};
+use crate::css::pseudo::PseudoElement;
+use crate::css::scope::Reach;
+
+/// `:nth-child(an+b)` and its kin, without an `of` list.
+fn structural(a: i32, b: i32, last: bool, of_type: bool) -> Pseudo {
+    Pseudo::Nth {
+        a,
+        b,
+        last,
+        of_type,
+        of: None,
+    }
+}
+
+/// `:only-child` (or, with `of_type`, `:only-of-type`): the first and the last.
+fn only(of_type: bool) -> Pseudo {
+    Pseudo::Is(SelectorList(vec![Selector {
+        parts: vec![(
+            Compound {
+                pseudo: vec![
+                    structural(0, 1, false, of_type),
+                    structural(0, 1, true, of_type),
+                ],
+                ..Compound::default()
+            },
+            Combinator::None,
+        )],
+        relative: None,
+    }]))
+}
+
+/// A recursive-descent reader of selectors, character by character.
+pub(in crate::css) struct Parser<'a> {
+    chars: Vec<char>,
+    pub(in crate::css) at: usize,
+    text: &'a str,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    pub(super) fn new(text: &'a str) -> Self {
+        Self {
+            chars: text.chars().collect(),
+            at: 0,
+            text,
+            depth: 0,
+        }
+    }
+
+    pub(in crate::css) fn error(&self) -> SelectorError {
+        SelectorError(format!("'{}' is not a valid selector", self.text))
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.at >= self.chars.len()
+    }
+
+    pub(in crate::css) fn peek(&self) -> Option<char> {
+        self.chars.get(self.at).copied()
+    }
+
+    fn peek_at(&self, ahead: usize) -> Option<char> {
+        self.chars.get(self.at + ahead).copied()
+    }
+
+    pub(in crate::css) fn skip_space(&mut self) -> bool {
+        let start = self.at;
+        loop {
+            while self.peek().is_some_and(char::is_whitespace) {
+                self.at += 1;
+            }
+            // Comments count as space.
+            if self.peek() != Some('/') || self.peek_at(1) != Some('*') {
+                break;
+            }
+            self.at += 2;
+            while !self.done() && (self.peek() != Some('*') || self.peek_at(1) != Some('/')) {
+                self.at += 1;
+            }
+            self.at = (self.at + 2).min(self.chars.len());
+        }
+        self.at > start
+    }
+
+    pub(in crate::css) fn list(&mut self, relative: bool) -> Result<SelectorList, SelectorError> {
+        if self.depth >= 64 {
+            return Err(self.error());
+        }
+        self.depth += 1;
+        let mut out = Vec::new();
+        loop {
+            self.skip_space();
+            out.push(self.complex(relative)?);
+            self.skip_space();
+            if self.peek() == Some(',') {
+                self.at += 1;
+                continue;
+            }
+            break;
+        }
+        self.depth -= 1;
+        Ok(SelectorList(out))
+    }
+
+    /// Forgiving selector list for `:is()` / `:where()` (Selectors Level 4 §5.2): invalid
+    /// individual complex selectors are dropped instead of invalidating the whole list.
+    fn forgiving_list(&mut self) -> Result<SelectorList, SelectorError> {
+        if self.depth >= 64 {
+            return Err(self.error());
+        }
+        let mut pieces = Vec::new();
+        let mut current = String::new();
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut quote: Option<char> = None;
+        while let Some(c) = self.peek() {
+            if let Some(q) = quote {
+                current.push(c);
+                self.at += 1;
+                if c == '\\' {
+                    if let Some(escaped) = self.peek() {
+                        current.push(escaped);
+                        self.at += 1;
+                    }
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if c == '/' && self.peek_at(1) == Some('*') {
+                self.skip_space();
+                current.push(' ');
+                continue;
+            }
+            if c == ')' && paren == 0 && bracket == 0 {
+                break;
+            }
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '\\' => {
+                    current.push(c);
+                    self.at += 1;
+                    if let Some(escaped) = self.peek() {
+                        current.push(escaped);
+                        self.at += 1;
+                    }
+                    continue;
+                }
+                '(' => paren += 1,
+                ')' => paren = paren.saturating_sub(1),
+                '[' => bracket += 1,
+                ']' => bracket = bracket.saturating_sub(1),
+                ',' if paren == 0 && bracket == 0 => {
+                    pieces.push(std::mem::take(&mut current));
+                    self.at += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            current.push(c);
+            self.at += 1;
+        }
+        pieces.push(current);
+
+        let mut out = Vec::new();
+        for piece in pieces {
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut sub = Parser::new(trimmed);
+            sub.depth = self.depth + 1;
+            if let Ok(sel) = sub.complex(false) {
+                sub.skip_space();
+                if sub.done() {
+                    out.push(sel);
+                }
+            }
+        }
+        Ok(SelectorList(out))
+    }
+
+    fn combinator(&mut self) -> Option<Combinator> {
+        match self.peek() {
+            Some('>') => {
+                self.at += 1;
+                Some(Combinator::Child)
+            }
+            Some('+') => {
+                self.at += 1;
+                Some(Combinator::Next)
+            }
+            Some('~') if self.peek_at(1) != Some('=') => {
+                self.at += 1;
+                Some(Combinator::Subsequent)
+            }
+            _ => None,
+        }
+    }
+
+    pub(in crate::css) fn complex(&mut self, relative: bool) -> Result<Selector, SelectorError> {
+        let mut left_to_right: Vec<(Compound, Combinator)> = Vec::new();
+        let mut leading = None;
+        if relative {
+            self.skip_space();
+            leading = self.combinator();
+        }
+        let mut pending = Combinator::None;
+        loop {
+            self.skip_space();
+            let compound = self.compound()?;
+            left_to_right.push((compound, pending));
+            let spaced = self.skip_space();
+            match self.peek() {
+                None | Some(',') | Some(')') => break,
+                _ => {}
+            }
+            pending = match self.combinator() {
+                Some(c) => c,
+                None if spaced => Combinator::Descendant,
+                None => return Err(self.error()),
+            };
+        }
+        // A pseudo-element ends a selector: `p::before span` is no selector.
+        if left_to_right[..left_to_right.len() - 1]
+            .iter()
+            .any(|(compound, _)| compound.element.is_some() || compound.foreign)
+        {
+            return Err(self.error());
+        }
+        // Right to left: each part carries how the part to its left is reached from it.
+        let len = left_to_right.len();
+        let parts = (0..len)
+            .map(|k| {
+                let (compound, _) = &left_to_right[len - 1 - k];
+                let hop = if k + 1 < len {
+                    left_to_right[len - 1 - k].1
+                } else {
+                    Combinator::None
+                };
+                (compound.clone(), hop)
+            })
+            .collect();
+        Ok(Selector {
+            parts,
+            relative: leading.or(relative.then_some(Combinator::Descendant)),
+        })
+    }
+
+    /// The pseudo-element of CSS 2 that follows a single colon — `:before`, `:after`,
+    /// `:first-line`, `:first-letter` — and is read as the two-colon one.
+    fn legacy_pseudo_element(&mut self) -> Option<PseudoElement> {
+        let start = self.at;
+        let name = self.ident()?.to_ascii_lowercase();
+        let part = match name.as_str() {
+            "before" | "after" | "first-line" | "first-letter" => PseudoElement::from_name(&name),
+            _ => None,
+        };
+        if part.is_none() {
+            self.at = start;
+        }
+        part
+    }
+
+    /// Whether what is left of the text starts with `prefix`.
+    fn rest_starts(&self, prefix: &str) -> bool {
+        prefix
+            .chars()
+            .enumerate()
+            .all(|(k, c)| self.chars.get(self.at + k) == Some(&c))
+    }
+
+    pub(in crate::css) fn ident(&mut self) -> Option<String> {
+        let mut out = String::new();
+        // A leading `-` (or `--`) is part of an identifier.
+        while let Some(c) = self.peek() {
+            if c == '\\' {
+                self.at += 1;
+                out.extend(self.escaped());
+            } else if c.is_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() {
+                out.push(c);
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// What follows a backslash in an identifier, the `\` read already: up to six hex digits (and
+    /// the space after them) make a code point, anything else stands for itself.
+    fn escaped(&mut self) -> Option<char> {
+        let mut hex = String::new();
+        while hex.len() < 6 && self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+            hex.push(self.peek().expect("peeked"));
+            self.at += 1;
+        }
+        if hex.is_empty() {
+            let c = self.peek()?;
+            self.at += 1;
+            return Some(c);
+        }
+        if self.peek().is_some_and(char::is_whitespace) {
+            self.at += 1;
+        }
+        Some(
+            u32::from_str_radix(&hex, 16)
+                .ok()
+                .and_then(char::from_u32)
+                .unwrap_or('\u{fffd}'),
+        )
+    }
+
+    fn string_or_ident(&mut self) -> Result<String, SelectorError> {
+        match self.peek() {
+            Some(q @ ('"' | '\'')) => {
+                self.at += 1;
+                let mut out = String::new();
+                while let Some(c) = self.peek() {
+                    self.at += 1;
+                    if c == q {
+                        return Ok(out);
+                    }
+                    if c == '\\' {
+                        if let Some(next) = self.peek() {
+                            out.push(next);
+                            self.at += 1;
+                        }
+                        continue;
+                    }
+                    out.push(c);
+                }
+                Err(self.error())
+            }
+            _ => self.ident().ok_or_else(|| self.error()),
+        }
+    }
+
+    fn compound(&mut self) -> Result<Compound, SelectorError> {
+        let mut out = Compound::default();
+        let start = self.at;
+        if self.peek() == Some('*') {
+            self.at += 1;
+            if self.peek() == Some('|') {
+                self.at += 1;
+                if self.peek() == Some('*') {
+                    self.at += 1;
+                } else {
+                    out.tag = Some(
+                        self.ident()
+                            .ok_or_else(|| self.error())?
+                            .to_ascii_lowercase(),
+                    );
+                }
+            }
+        } else if self
+            .peek()
+            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '\\' || !c.is_ascii())
+        {
+            out.tag = Some(
+                self.ident()
+                    .ok_or_else(|| self.error())?
+                    .to_ascii_lowercase(),
+            );
+        }
+        loop {
+            // Nothing but pseudo-classes may follow a pseudo-element: `p::before.foo` and
+            // `p::before::after` are no selectors.
+            let ended = out.element.is_some() || out.foreign;
+            if ended && (matches!(self.peek(), Some('#' | '.' | '[')) || self.rest_starts("::")) {
+                return Err(self.error());
+            }
+            match self.peek() {
+                Some('#') => {
+                    self.at += 1;
+                    out.id = Some(self.ident().ok_or_else(|| self.error())?);
+                }
+                Some('.') => {
+                    self.at += 1;
+                    out.classes.push(self.ident().ok_or_else(|| self.error())?);
+                }
+                Some('[') => {
+                    self.at += 1;
+                    out.attrs.push(self.attribute()?);
+                }
+                Some(':') => {
+                    self.at += 1;
+                    if self.peek() == Some(':') {
+                        self.at += 1;
+                        self.pseudo_element(&mut out)?;
+                    } else if let Some(part) = self.legacy_pseudo_element() {
+                        out.element = Some(part);
+                    } else {
+                        let pseudo = self.pseudo()?;
+                        out.pseudo.push(pseudo);
+                    }
+                }
+                _ => break,
+            }
+        }
+        if self.at == start {
+            return Err(self.error());
+        }
+        out.reach = Reach::of(&out.pseudo);
+        Ok(out)
+    }
+
+    fn attribute(&mut self) -> Result<AttrSelector, SelectorError> {
+        self.skip_space();
+        let mut name = self.ident().ok_or_else(|| self.error())?;
+        // `[ns|attr]`: the namespace is not kept.
+        if self.peek() == Some('|') && self.peek_at(1) != Some('=') {
+            self.at += 1;
+            name = self.ident().ok_or_else(|| self.error())?;
+        }
+        self.skip_space();
+        let op = match (self.peek(), self.peek_at(1)) {
+            (Some(']'), _) => {
+                self.at += 1;
+                return Ok(AttrSelector {
+                    name: name.to_ascii_lowercase(),
+                    test: None,
+                });
+            }
+            (Some('='), _) => {
+                self.at += 1;
+                AttrOp::Equals
+            }
+            (Some(c), Some('=')) => {
+                self.at += 2;
+                match c {
+                    '~' => AttrOp::Includes,
+                    '|' => AttrOp::DashMatch,
+                    '^' => AttrOp::Prefix,
+                    '$' => AttrOp::Suffix,
+                    '*' => AttrOp::Substring,
+                    _ => return Err(self.error()),
+                }
+            }
+            _ => return Err(self.error()),
+        };
+        self.skip_space();
+        let value = self.string_or_ident()?;
+        self.skip_space();
+        let mut insensitive = false;
+        if matches!(self.peek(), Some('i' | 'I' | 's' | 'S')) {
+            insensitive = matches!(self.peek(), Some('i' | 'I'));
+            self.at += 1;
+            self.skip_space();
+        }
+        if self.peek() != Some(']') {
+            return Err(self.error());
+        }
+        self.at += 1;
+        Ok(AttrSelector {
+            name: name.to_ascii_lowercase(),
+            test: Some((op, value, insensitive)),
+        })
+    }
+
+    pub(in crate::css) fn skip_arguments(&mut self) -> Result<(), SelectorError> {
+        let mut depth = 0;
+        while let Some(c) = self.peek() {
+            self.at += 1;
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(self.error())
+    }
+
+    pub(in crate::css) fn close(&mut self) -> Result<(), SelectorError> {
+        self.skip_space();
+        if self.peek() != Some(')') {
+            return Err(self.error());
+        }
+        self.at += 1;
+        Ok(())
+    }
+
+    fn pseudo(&mut self) -> Result<Pseudo, SelectorError> {
+        let name = self
+            .ident()
+            .ok_or_else(|| self.error())?
+            .to_ascii_lowercase();
+        if self.peek() == Some('(') {
+            self.at += 1;
+            self.skip_space();
+            return self.functional_pseudo(&name);
+        }
+        self.plain_pseudo(&name)
+    }
+
+    /// A pseudo-class with arguments, after its `(`: `:not(…)`, `:nth-child(2n+1)`, `:lang(en)`.
+    fn functional_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
+        let pseudo = match name {
+            "not" => Pseudo::Not(self.list(false)?),
+            "is" | "matches" | "-webkit-any" | "any" => Pseudo::Is(self.forgiving_list()?),
+            "where" => Pseudo::Where(self.forgiving_list()?),
+            "has" => {
+                let list = self.list(true)?;
+                if list.says(&|p| matches!(p, Pseudo::Has(_))) {
+                    return Err(self.error());
+                }
+                Pseudo::Has(list)
+            }
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                self.nth_pseudo(name)?
+            }
+            "lang" => Pseudo::Lang(self.string_or_ident()?),
+            "dir" => Pseudo::Dir(
+                self.ident()
+                    .ok_or_else(|| self.error())?
+                    .to_ascii_lowercase(),
+            ),
+            "host" | "host-context" => self.host_pseudo(name)?,
+            "heading" => Pseudo::Heading(self.integers()?),
+            "state" => {
+                self.at -= 1;
+                self.skip_arguments()?;
+                return Ok(Pseudo::Never);
+            }
+            _ => return Err(self.error()),
+        };
+        self.close()?;
+        Ok(pseudo)
+    }
+
+    /// One or more integers between commas: `:heading(1, 2)`'s argument, after the `(`.
+    fn integers(&mut self) -> Result<Vec<i32>, SelectorError> {
+        let mut out = Vec::new();
+        loop {
+            self.skip_space();
+            let start = self.at;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.at += 1;
+            }
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.at += 1;
+            }
+            let text: String = self.chars[start..self.at].iter().collect();
+            out.push(text.parse().map_err(|_| self.error())?);
+            self.skip_space();
+            if self.peek() != Some(',') {
+                return Ok(out);
+            }
+            self.at += 1;
+        }
+    }
+
+    /// `:nth-child(an+b of S)` and its kin, after the `(`.
+    fn nth_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
+        let (a, b) = self.an_plus_b()?;
+        self.skip_space();
+        let of = if !name.ends_with("of-type") && self.peek().is_some_and(|c| c == 'o' || c == 'O')
+        {
+            let word = self.ident().ok_or_else(|| self.error())?;
+            if !word.eq_ignore_ascii_case("of") {
+                return Err(self.error());
+            }
+            Some(self.list(false)?)
+        } else {
+            None
+        };
+        Ok(Pseudo::Nth {
+            a,
+            b,
+            last: name.contains("last"),
+            of_type: name.ends_with("of-type"),
+            of,
+        })
+    }
+
+    /// A pseudo-class with no arguments.
+    fn plain_pseudo(&mut self, name: &str) -> Result<Pseudo, SelectorError> {
+        Ok(match name {
+            "hover" => Pseudo::Hover,
+            "active" => Pseudo::Active,
+            "focus" => Pseudo::Focus,
+            "focus-visible" => Pseudo::FocusVisible,
+            "focus-within" => Pseudo::FocusWithin,
+            "checked" => Pseudo::Checked,
+            "disabled" => Pseudo::Disabled,
+            "enabled" => Pseudo::Enabled,
+            "required" => Pseudo::Required,
+            "optional" => Pseudo::Optional,
+            "read-only" => Pseudo::ReadOnly,
+            "read-write" => Pseudo::ReadWrite,
+            "placeholder-shown" => Pseudo::PlaceholderShown,
+            "empty" => Pseudo::Empty,
+            "root" => Pseudo::Root,
+            "host" => Pseudo::Host(None),
+            "scope" => Pseudo::Scope,
+            "target" => Pseudo::Target,
+            "modal" => Pseudo::Modal,
+            "link" | "any-link" => Pseudo::Link,
+            "defined" => Pseudo::Defined,
+            "heading" => Pseudo::Heading(Vec::new()),
+            "first-child" => structural(0, 1, false, false),
+            "last-child" => structural(0, 1, true, false),
+            "first-of-type" => structural(0, 1, false, true),
+            "last-of-type" => structural(0, 1, true, true),
+            "only-child" => only(false),
+            "only-of-type" => only(true),
+            "visited" | "target-within" | "fullscreen" | "popover-open" | "autofill"
+            | "-webkit-autofill" | "playing" | "paused" | "picture-in-picture" | "local-link" => {
+                Pseudo::Never
+            }
+            "indeterminate" => Pseudo::Indeterminate,
+            "open" => Pseudo::Open,
+            "invalid" | "user-invalid" => Pseudo::Invalid,
+            "valid" | "user-valid" => Pseudo::Valid,
+            "in-range" => Pseudo::InRange,
+            "out-of-range" => Pseudo::OutOfRange,
+            "default" => Pseudo::Default,
+            other
+                if other.starts_with("-webkit-")
+                    || other.starts_with("-moz-")
+                    || other.starts_with("-ms-") =>
+            {
+                Pseudo::Never
+            }
+            _ => return Err(self.error()),
+        })
+    }
+
+    /// `2n+1`, `odd`, `-n + 3`, `5`.
+    fn an_plus_b(&mut self) -> Result<(i32, i32), SelectorError> {
+        let mut text = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphanumeric() || c == '+' || c == '-' || c.is_whitespace() {
+                // `of` begins the selector list.
+                if (c == 'o' || c == 'O') && !text.trim().is_empty() {
+                    break;
+                }
+                text.push(c);
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        // Give back the space before `of`.
+        let text: String = text.split_whitespace().collect();
+        let text = text.to_ascii_lowercase();
+        match text.as_str() {
+            "odd" => return Ok((2, 1)),
+            "even" => return Ok((2, 0)),
+            _ => {}
+        }
+        let parse = |t: &str| -> Option<i32> {
+            match t {
+                "" | "+" => Some(1),
+                "-" => Some(-1),
+                t => t.parse().ok(),
+            }
+        };
+        let parsed = match text.split_once('n') {
+            Some((a, b)) => parse(a).zip(if b.is_empty() {
+                Some(0)
+            } else {
+                b.parse::<i32>().ok()
+            }),
+            None => text.parse::<i32>().ok().map(|b| (0, b)),
+        };
+        parsed.ok_or_else(|| self.error())
+    }
+}

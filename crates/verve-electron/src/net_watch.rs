@@ -147,7 +147,8 @@ impl Watch {
         cross_site(&self.page.borrow(), url)
     }
 
-    /// The request is about to be sent: its cookies are attached, and the listeners of
+    /// The request is about to be sent: its cookies are attached, if its credentials mode and
+    /// the same-origin policy include them (`head.credentials`), and the listeners of
     /// `onBeforeRequest` and `onBeforeSendHeaders` may cancel it, send it elsewhere or change
     /// its headers.
     pub(crate) fn before_send(
@@ -161,6 +162,7 @@ impl Watch {
             return decide.decide(Decision::Continue(head));
         };
         if let Some(jar) = &self.jar
+            && head.credentials
             && !head.headers.iter().any(|(name, _)| name == "cookie")
         {
             let access = Access {
@@ -284,11 +286,15 @@ impl Watch {
             .ask(WebRequestStage::HeadersReceived, details, then, context);
     }
 
-    /// Stores the `Set-Cookie` lines of `response`, when the request uses the session's cookies.
+    /// Stores the `Set-Cookie` lines of `response`, when the request uses the session's cookies
+    /// and includes credentials.
     fn keep_cookies(&self, request: &RequestHead, response: &ResponseHead, context: &mut Context) {
         let (Some(jar), Some(url)) = (&self.jar, Self::url(request)) else {
             return;
         };
+        if !request.credentials {
+            return;
+        }
         let lines = response
             .headers
             .iter()

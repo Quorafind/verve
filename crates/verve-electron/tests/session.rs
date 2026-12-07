@@ -510,6 +510,61 @@ fn a_listener_changes_the_headers_the_server_gets_and_the_ones_the_page_reads() 
 }
 
 #[test]
+fn a_synchronous_xhr_waits_for_the_listeners_of_the_main_process() {
+    // The page's thread waits in `send()`; the listeners' answers reach it there.
+    let (port, seen) = server();
+    let base = format!("http://127.0.0.1:{port}");
+    let setup = "const wr = session.defaultSession.webRequest;
+        wr.onBeforeSendHeaders((d, cb) => cb({ requestHeaders: Object.assign({}, d.requestHeaders, { 'X-Added': 'sync' }) }));
+        wr.onHeadersReceived((d, cb) => setTimeout(() => cb({ responseHeaders: Object.assign({}, d.responseHeaders, { 'x-changed': ['2'] }) }), 50));
+        wr.onBeforeRequest({ urls: ['*://*/blocked*'] }, (d, cb) => cb({ cancel: true }));";
+    let app = page_app(setup, &base);
+    done(&app);
+    let contents = contents_of(&app);
+    let page = app.run_page(
+        contents,
+        "const get = (path) => {
+           const q = new XMLHttpRequest(); q.open('GET', path, false);
+           try { q.send(); return q.status + ' ' + q.getResponseHeader('x-changed'); }
+           catch (e) { return e.name; }
+         };
+         return [get('/api'), get('/blocked2')];",
+        TIMEOUT,
+    );
+    assert_eq!(page["value"], json!(["200 2", "NetworkError"]));
+    assert_eq!(headers_of(&seen, "/api")["x-added"], "sync");
+}
+
+#[test]
+fn an_allow_origin_a_listener_adds_lets_the_page_read_another_origin() {
+    // Electron 39.8.10 (E:/verve-test/probe-cors4b): the CORS check reads the headers as the
+    // listener left them, so an app may open a server to its pages; without them, the page
+    // of another origin is refused.
+    let (port, _) = server();
+    let base = format!("http://127.0.0.1:{port}");
+    let setup = "session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb(d.url.endsWith('/opened')
+        ? { responseHeaders: Object.assign({}, d.responseHeaders,
+            { 'Access-Control-Allow-Origin': ['*'], 'Access-Control-Expose-Headers': ['x-resp'] }) }
+        : {}));";
+    let app = page_app(setup, &base);
+    done(&app);
+    let contents = contents_of(&app);
+    let page = app.run_page(
+        contents,
+        &format!(
+            "const read = (path) => fetch('http://localhost:{port}' + path)
+               .then((r) => [r.type, r.status, r.headers.get('x-resp')].join(' '), (e) => String(e));
+             return [await read('/opened'), await read('/closed')];"
+        ),
+        TIMEOUT,
+    );
+    assert_eq!(
+        page["value"],
+        json!(["cors 200 y", "TypeError: Failed to fetch"])
+    );
+}
+
+#[test]
 fn what_a_listener_is_told_has_the_fields_electron_gives_in_its_order() {
     let (port, _) = server();
     let base = format!("http://127.0.0.1:{port}");
@@ -716,13 +771,15 @@ fn a_proxy_the_test_started_sees_the_requests_of_the_page_and_of_the_main_proces
     let contents = contents_of(&app);
     // The proxy's own address is reached by the page's load of `/page`: the loopback is direct.
     assert_eq!(paths(&direct), ["/page"]);
+    // The page may not read another origin that sends no CORS headers: `no-cors` still sends.
     let page = app.run_page(
         contents,
-        "const a = await fetch('http://proxied.test/from-page'); const b = await fetch('/direct');
-         return [a.status, b.status];",
+        "const a = await fetch('http://proxied.test/from-page', { mode: 'no-cors' });
+         const b = await fetch('/direct');
+         return [a.type, b.status];",
         TIMEOUT,
     );
-    assert_eq!(page["value"], json!([200, 200]));
+    assert_eq!(page["value"], json!(["opaque", 200]));
     app.eval_main("net.fetch('http://proxied.test/from-main').then((r) => r.text()).then((t) => { globalThis.main_body = t; }); 1");
     assert!(app.run_until(
         |app| app.eval_main("typeof main_body") == r#""string""#,

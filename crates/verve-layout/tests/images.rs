@@ -95,7 +95,8 @@ fn picture_fill(page: &Laid, id: &str) -> Fill {
     page.items_of(id)
         .into_iter()
         .find_map(|item| match item {
-            PaintItem::Box { background, .. } => background
+            PaintItem::Box(b) => b
+                .background
                 .into_iter()
                 .find(|fill| matches!(fill, Fill::Picture { .. })),
             _ => None,
@@ -458,5 +459,291 @@ fn a_drawing_with_only_a_viewbox_is_as_big_as_fits_the_area() {
             unreachable!()
         };
         assert_eq!(rounded(tile)[2..], [40, 40]);
+    });
+}
+
+#[test]
+fn video_and_audio_fallback_children_are_not_laid_out_or_painted() {
+    on_page(|| {
+        let page = page(
+            r#"<video id="v" width="120" height="80">Your browser does not support video</video><audio id="a" controls>Your browser does not support audio</audio><video style="display:inline">Inline fallback</video>"#,
+        );
+        let list = page.list();
+        let has_text = list
+            .items
+            .iter()
+            .any(|item| matches!(item, PaintItem::Glyphs { .. }));
+        assert!(
+            !has_text,
+            "fallback text inside <video>/<audio> must not be painted"
+        );
+        assert_eq!(page.rect("v")[2], 120.);
+        assert_eq!(page.rect("v")[3], 80.);
+    });
+}
+
+#[test]
+fn video_emits_paint_item_video_and_time_updates_keep_display_list_revision() {
+    on_page(|| {
+        let mut page = page(&format!(
+            r#"<video id="v" poster="{P40X20}" src="https://media.test/clip.mp4" width="160" height="90"></video>"#
+        ));
+        let node = page.node("v");
+        let cmds = page.document.take_media_commands();
+        let generation = cmds[0].generation;
+        // Before FrameReady, <video> falls back to its poster PaintItem::Image.
+        assert!(
+            page.items_of("v")
+                .iter()
+                .any(|item| matches!(item, PaintItem::Image { .. }))
+        );
+        page.document
+            .media_update(
+                &mut page.runtime,
+                node,
+                generation,
+                verve_dom::MediaUpdate::Metadata {
+                    duration: 10.,
+                    width: 320,
+                    height: 180,
+                    seekable: true,
+                },
+            )
+            .expect("metadata");
+        page.document
+            .media_update(
+                &mut page.runtime,
+                node,
+                generation,
+                verve_dom::MediaUpdate::FrameReady,
+            )
+            .expect("frame ready");
+        let u1 = page.document.update();
+        page.engine.update(&u1.snapshot, &u1.changes);
+        let list1 = page.engine.display_list();
+        assert!(
+            list1
+                .items
+                .iter()
+                .any(|item| matches!(item, PaintItem::Video { node: n, .. } if *n == node)),
+            "ready video must emit PaintItem::Video"
+        );
+        // Playback time progression must NOT bump DisplayList::revision.
+        page.document
+            .media_update(
+                &mut page.runtime,
+                node,
+                generation,
+                verve_dom::MediaUpdate::Time { current_time: 1.5 },
+            )
+            .expect("time update");
+        let u2 = page.document.update();
+        page.engine.update(&u2.snapshot, &u2.changes);
+        let list2 = page.engine.display_list();
+        assert_eq!(list2.revision, list1.revision);
+    });
+}
+
+#[test]
+fn controls_time_updates_repaint_the_bar_without_a_layout() {
+    on_page(|| {
+        let mut page = page(&format!(
+            r#"<p>before</p><video id="v" controls poster="{P40X20}" src="https://media.test/clip.mp4" width="160" height="90"></video><p>after</p>"#
+        ));
+        let node = page.node("v");
+        let cmds = page.document.take_media_commands();
+        let generation = cmds[0].generation;
+        for update in [
+            verve_dom::MediaUpdate::Metadata {
+                duration: 10.,
+                width: 320,
+                height: 180,
+                seekable: true,
+            },
+            verve_dom::MediaUpdate::FrameReady,
+        ] {
+            page.document
+                .media_update(&mut page.runtime, node, generation, update)
+                .expect("media update");
+        }
+        let u1 = page.document.update();
+        page.engine.update(&u1.snapshot, &u1.changes);
+        let list1 = page.engine.display_list();
+
+        // Playback moves the bar's progress: the bar is painted again, nothing is laid out.
+        page.document
+            .media_update(
+                &mut page.runtime,
+                node,
+                generation,
+                verve_dom::MediaUpdate::Time { current_time: 5. },
+            )
+            .expect("time update");
+        let u2 = page.document.update();
+        let stats = page.engine.update_with_stats(&u2.snapshot, &u2.changes);
+        assert!(!stats.full, "a controls bar update is no full layout");
+        assert_eq!(stats.relayout_nodes, 0, "and lays nothing out");
+        let list2 = page.engine.display_list();
+        assert_ne!(list2.revision, list1.revision, "the bar is painted again");
+        let shown_time = list2.items.iter().find_map(|item| match item {
+            PaintItem::Control(ctrl) if ctrl.node == node => match ctrl.kind {
+                verve_layout::ControlKind::MediaBar(bar) => Some(bar.current_time),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(shown_time, Some(5.), "the bar shows the new time");
+    });
+}
+
+#[test]
+fn audio_controls_defaults_to_300x54_and_emits_media_bar_control() {
+    on_page(|| {
+        let page = page(
+            r#"<audio id="a" controls></audio><video id="v" controls width="240" height="120"></video>"#,
+        );
+        assert_eq!(page.rect("a")[2..], [300., 54.]);
+        let list = page.list();
+        let audio_node = page.node("a");
+        let video_node = page.node("v");
+        let has_audio_bar = list.items.iter().any(|item| {
+            matches!(
+                item,
+                PaintItem::Control(ctrl)
+                    if ctrl.node == audio_node
+                        && matches!(ctrl.kind, verve_layout::ControlKind::MediaBar(bar) if !bar.is_video)
+            )
+        });
+        let has_video_bar = list.items.iter().any(|item| {
+            matches!(
+                item,
+                PaintItem::Control(ctrl)
+                    if ctrl.node == video_node
+                        && matches!(ctrl.kind, verve_layout::ControlKind::MediaBar(bar) if bar.is_video)
+            )
+        });
+        assert!(has_audio_bar, "<audio controls> should emit MediaBar");
+        assert!(has_video_bar, "<video controls> should emit MediaBar");
+    });
+}
+
+#[test]
+fn inline_svg_fills_definite_container_and_respects_viewbox_ratio() {
+    on_page(|| {
+        let page = page(
+            r#"
+            <a id="btn" style="display:inline-block;width:40px;height:40px;padding:8px;box-sizing:border-box">
+                <svg id="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg>
+            </a>
+            <div style="width:200px"><svg id="resp" viewBox="0 0 100 50"></svg></div>
+            <svg id="one_w" viewBox="0 0 48 24" style="width:40px"></svg>
+            <svg id="one_h" viewBox="0 0 48 24" style="height:20px"></svg>
+            <div style="width:100px;height:60px"><svg id="pct" width="50%" height="100%" viewBox="0 0 24 24"></svg></div>
+            "#,
+        );
+        assert_eq!(page.rect("icon")[2..], [24., 24.]);
+        assert_eq!(page.rect("resp")[2..], [200., 100.]);
+        assert_eq!(page.rect("one_w")[2..], [40., 20.]);
+        assert_eq!(page.rect("one_h")[2..], [40., 20.]);
+        assert_eq!(page.rect("pct")[2..], [50., 60.]);
+    });
+}
+
+#[test]
+fn audio_ignores_html_dimension_attrs_and_media_bar_shows_requested_state() {
+    on_page(|| {
+        let mut page = page(
+            r#"
+            <audio id="a1" controls width="500" height="200"></audio>
+            <audio id="a2" controls style="width:400px;height:80px"></audio>
+            <video id="v" controls width="240" height="120" src="clip.mp4"></video>
+            "#,
+        );
+        assert_eq!(page.rect("a1")[2..], [300., 54.]);
+        assert_eq!(page.rect("a2")[2..], [400., 80.]);
+
+        let cmds = page.document.take_media_commands();
+        let load = cmds.into_iter().next().expect("video load");
+        page.document
+            .media_update(
+                &mut page.runtime,
+                load.node,
+                load.generation,
+                verve_dom::MediaUpdate::Metadata {
+                    duration: 10.,
+                    width: 240,
+                    height: 120,
+                    seekable: true,
+                },
+            )
+            .expect("metadata");
+        page.document
+            .media_update(
+                &mut page.runtime,
+                load.node,
+                load.generation,
+                verve_dom::MediaUpdate::FrameReady,
+            )
+            .expect("frame ready");
+        // 发起静音播放与 seek，但故意不回执 Playing/Seeked，验证控制条展示的是请求态。
+        page.runtime
+            .eval(
+                "const v = document.getElementById('v'); v.muted = true; v.play(); v.currentTime = 3;",
+            )
+            .expect("request play and seek");
+        page.runtime.run_microtasks();
+        let update = page.document.update();
+        page.engine.update(&update.snapshot, &update.changes);
+        let bar = page
+            .engine
+            .display_list()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                PaintItem::Control(ctrl) if ctrl.node == load.node => match ctrl.kind {
+                    verve_layout::ControlKind::MediaBar(bar) => Some(bar),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("video media bar");
+        assert!(!bar.paused, "bar should reflect pending play request");
+        assert!(
+            (bar.current_time - 3.).abs() < 1e-6,
+            "bar should reflect pending seek"
+        );
+    });
+}
+
+#[test]
+fn replaced_elements_and_controls_with_display_inline_keep_their_box() {
+    on_page(|| {
+        let page = page(&format!(
+            r#"<p>a <img id="img" style="display:inline" width="30" height="20" src="{P40X20}"> b <video id="video" style="display:inline" width="40" height="20">fallback</video> c <canvas id="canvas" style="display:inline" width="50" height="20"></canvas> d <input id="input" style="display:inline;width:60px"> e <svg id="svg" style="display:inline" width="70" height="20"></svg> f</p>"#
+        ));
+        let line = page.rect("img");
+        for (id, width) in [
+            ("img", 30.),
+            ("video", 40.),
+            ("canvas", 50.),
+            ("input", 60.),
+            ("svg", 70.),
+        ] {
+            let rect = page.rect(id);
+            assert!(
+                rect[2] >= width && rect[3] > 0.,
+                "{id} with display:inline is an atomic inline of its own size: {rect:?}"
+            );
+            // Inline, in the text's line: not a block of its own.
+            assert!(
+                rect[1] < line[1] + line[3] && line[1] < rect[1] + rect[3],
+                "{id} is on the line the image is on: {rect:?} vs {line:?}"
+            );
+        }
+        let has_fallback_text = page
+            .items_of("video")
+            .iter()
+            .any(|item| matches!(item, PaintItem::Glyphs { .. }));
+        assert!(!has_fallback_text, "a video's fallback is not painted");
     });
 }

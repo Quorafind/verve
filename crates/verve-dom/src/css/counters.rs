@@ -300,9 +300,68 @@ fn counter_text(value: i32, style: &str) -> String {
         "upper-roman" => roman(value),
         // The sign counts toward the two digits (Electron 39.8.10: `-1`, `00`, `01`, and `-12`).
         "decimal-leading-zero" => format!("{value:02}"),
+        "cjk-decimal" => cjk_decimal(value),
+        "simp-chinese-informal" | "cjk-ideographic" => cjk_informal(value, false),
+        "trad-chinese-informal" => cjk_informal(value, true),
         "none" => String::new(),
         _ => value.to_string(),
     }
+}
+
+fn cjk_decimal(value: i32) -> String {
+    const DIGITS: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    if value < 0 {
+        return format!("-{}", cjk_decimal(-value));
+    }
+    value
+        .to_string()
+        .bytes()
+        .map(|b| DIGITS[(b - b'0') as usize])
+        .collect()
+}
+
+fn cjk_informal(value: i32, trad: bool) -> String {
+    const DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    const UNITS: [char; 4] = ['\0', '十', '百', '千'];
+    if value < 0 {
+        let neg = if trad { '負' } else { '负' };
+        return format!("{neg}{}", cjk_informal(-value, trad));
+    }
+    if value == 0 {
+        return "零".to_owned();
+    }
+    if value > 9999 {
+        return cjk_decimal(value);
+    }
+    let mut out = String::new();
+    let mut n = value;
+    let mut parts = [0usize; 4];
+    for slot in &mut parts {
+        *slot = (n % 10) as usize;
+        n /= 10;
+    }
+    let mut need_zero = false;
+    for pos in (0..4).rev() {
+        let d = parts[pos];
+        if d == 0 {
+            if !out.is_empty() {
+                need_zero = true;
+            }
+            continue;
+        }
+        if need_zero {
+            out.push('零');
+            need_zero = false;
+        }
+        // In informal Chinese, 10..19 omits leading '一' before '十' (`十`, `十一`..`十九`).
+        if !(pos == 1 && d == 1 && out.is_empty()) {
+            out.push(DIGITS[d]);
+        }
+        if pos > 0 {
+            out.push(UNITS[pos]);
+        }
+    }
+    out
 }
 
 /// The twenty-six letters from `first`.

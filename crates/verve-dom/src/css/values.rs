@@ -333,8 +333,8 @@ fn takes_lengths(name: &str) -> bool {
         || (name.starts_with("border-") && (name.ends_with("-width") || name.ends_with("-radius")))
 }
 
-#[derive(Clone, Copy)]
-enum CssKeyword {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CssKeyword {
     Inherit,
     Initial,
     Unset,
@@ -342,7 +342,7 @@ enum CssKeyword {
     RevertLayer,
 }
 
-fn css_keyword(value: &str) -> Option<CssKeyword> {
+pub(super) fn css_keyword(value: &str) -> Option<CssKeyword> {
     let trimmed = value.trim();
     if trimmed.len() < 5 || trimmed.len() > 12 {
         return None;
@@ -368,7 +368,10 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
     // `-webkit-mask-*` names the same properties as `mask-*` (Chromium shares their computed values).
     let key = key
         .strip_prefix("-webkit-")
-        .filter(|rest| rest.starts_with("mask"))
+        .filter(|rest| {
+            rest.starts_with("mask")
+                || matches!(*rest, "background-clip" | "backdrop-filter" | "clip-path")
+        })
         .unwrap_or(key);
     // A longhand declared after a shorthand with a `var()` in it is not for that shorthand to
     // set again when the `var()` is read.
@@ -392,7 +395,11 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
                 };
             }
             CssKeyword::Initial | CssKeyword::Revert | CssKeyword::RevertLayer => {
-                style.remove(key);
+                if key == "display" {
+                    style.insert("display".to_owned(), "inline".to_owned());
+                } else {
+                    style.remove(key);
+                }
             }
             CssKeyword::Unset => {
                 if is_inherited(key) {
@@ -400,6 +407,8 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
                         Some(parent) => style.insert(key.to_owned(), parent.clone()),
                         None => style.remove(key),
                     };
+                } else if key == "display" {
+                    style.insert("display".to_owned(), "inline".to_owned());
                 } else {
                     style.remove(key);
                 }
@@ -408,7 +417,20 @@ pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited:
         return;
     }
     match expansion(key) {
-        Some(expand) => expand(style, key, value),
+        Some(expand) => {
+            expand(style, key, value);
+            // The longhands it marked are its own to set once the `var()` is read: a shorthand
+            // declared before it that marked them too (`border` before `border-left`) is not.
+            if value.contains("var(") {
+                for longhand in super::shorthand::longhands(key) {
+                    if let Some(owner) = style.get_mut(&pending(&longhand))
+                        && owner.is_empty()
+                    {
+                        key.clone_into(owner);
+                    }
+                }
+            }
+        }
         None => {
             if key.starts_with("animation")
                 || key.starts_with("transition")
@@ -715,7 +737,7 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "transform" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter"
         | "box-shadow" | "text-shadow" | "max-width" | "max-height" | "border-style"
         | "max-inline-size" | "max-block-size" => "none",
-        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => "0px",
+        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => "auto",
         _ if property.starts_with("border-") && property.ends_with("-style") => "none",
         _ if property.starts_with("border-") && property.ends_with("-radius") => "0px",
         "margin-top"
@@ -792,10 +814,12 @@ pub const USER_AGENT_SHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, blockquote, section, article,
 aside, header, footer, nav, main, form, fieldset, figure, figcaption, address, details, summary,
 hr, legend, menu, dir, dialog, search, hgroup, center, optgroup { display: block }
-head, script, style, template, title, meta, link, base, noscript, datalist, param, area { display: none }
+head, script, style, template, title, meta, link, base, noscript, datalist, param, area, rp { display: none }
 [hidden] { display: none }
+dialog:not([open]) { display: none }
+dialog:modal { position: fixed; inset: 0; margin: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }
 li { display: list-item }
-table { display: table; border-collapse: separate; border-spacing: 2px }
+table { display: table; border-collapse: separate; border-spacing: 2px; text-align: initial }
 caption { display: table-caption; text-align: center }
 thead { display: table-header-group }
 tbody { display: table-row-group }
@@ -843,7 +867,7 @@ a:any-link { color: #0000ee; text-decoration: underline; cursor: pointer }
 mark { background-color: yellow; color: black }
 hr { border: 1px inset; margin-block: 0.5em }
 button { cursor: default }
-center { text-align: center }
+center { text-align: -webkit-center }
 input[type=hidden] { display: none }
 input, select, textarea, button { font-size: 13.3333px; font-family: Arial; font-weight: 400; font-style: normal; line-height: normal; color: #000; letter-spacing: normal; word-spacing: normal; text-align: start; text-indent: 0; text-transform: none; margin: 0 }
 input { padding: 1px 2px; border: 2px inset #767676; background-color: #fff; white-space: pre }
@@ -856,7 +880,8 @@ input[type=range] { margin: 2px; padding: 0; border: 0 none; background-color: t
 input[type=color] { box-sizing: border-box; padding: 1px 2px; border: 1px solid #767676; background-color: #f0f0f0 }
 input[type=date], input[type=time], input[type=datetime-local] { font-family: monospace; padding: 0 0 0 1px }
 input[type=file] { padding: 0; border: 0 none; background-color: transparent }
-input[type=button], input[type=submit], input[type=reset], button { box-sizing: border-box; padding: 1px 6px; border: 2px outset #767676; background-color: #f0f0f0; text-align: center; white-space: pre }
+input[type=button], input[type=submit], input[type=reset] { white-space: pre }
+input[type=button], input[type=submit], input[type=reset], button { box-sizing: border-box; padding: 1px 6px; border: 2px outset #767676; background-color: #f0f0f0; text-align: center }
 textarea { padding: 2px; border: 1px solid #767676; background-color: #fff; font-family: monospace; overflow: auto }
 textarea[wrap=off i] { white-space: pre }
 select { box-sizing: border-box; padding: 0; border: 1px solid #767676; background-color: #fff; white-space: pre }

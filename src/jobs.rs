@@ -1,7 +1,7 @@
 //! Microtask, `process.nextTick`, and `FinalizationRegistry` job scheduling for a Verve realm,
 //! plus `util.getCallSites()` helper.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -21,9 +21,48 @@ pub(crate) struct Microtasks {
     queue: RefCell<VecDeque<PromiseJob>>,
     generic: RefCell<VecDeque<GenericJob>>,
     asynchronous: RefCell<VecDeque<NativeAsyncJob>>,
+    /// How many nested beats ([`crate::Focus`]) are under way: their turns end without the
+    /// checkpoint's own steps (unhandled rejections, kept objects, finalization), which wait for
+    /// the realm's next ordinary turn.
+    focused: Cell<u32>,
+}
+
+/// The jobs a nested beat set aside ([`Microtasks::set_aside`]).
+pub(crate) struct Aside {
+    next_ticks: VecDeque<PromiseJob>,
+    queue: VecDeque<PromiseJob>,
+    generic: VecDeque<GenericJob>,
+    asynchronous: VecDeque<NativeAsyncJob>,
+}
+
+/// Puts `before` in front of what `queue` holds.
+fn put_in_front<T>(queue: &RefCell<VecDeque<T>>, mut before: VecDeque<T>) {
+    let mut queue = queue.borrow_mut();
+    before.append(&mut queue);
+    *queue = before;
 }
 
 impl Microtasks {
+    /// Takes every job queued so far away, for a nested beat that runs only the jobs it makes.
+    pub(crate) fn set_aside(&self) -> Aside {
+        self.focused.set(self.focused.get() + 1);
+        Aside {
+            next_ticks: std::mem::take(&mut self.next_ticks.borrow_mut()),
+            queue: std::mem::take(&mut self.queue.borrow_mut()),
+            generic: std::mem::take(&mut self.generic.borrow_mut()),
+            asynchronous: std::mem::take(&mut self.asynchronous.borrow_mut()),
+        }
+    }
+
+    /// Puts what [`Microtasks::set_aside`] took back, ahead of what the nested beat left.
+    pub(crate) fn put_back(&self, aside: Aside) {
+        self.focused.set(self.focused.get().saturating_sub(1));
+        put_in_front(&self.next_ticks, aside.next_ticks);
+        put_in_front(&self.queue, aside.queue);
+        put_in_front(&self.generic, aside.generic);
+        put_in_front(&self.asynchronous, aside.asynchronous);
+    }
+
     /// Queues a `process.nextTick` callback carrying the active `AsyncLocalStorage` snapshot.
     pub(crate) fn push_next_tick(&self, job: PromiseJob, context: &Context) {
         self.next_ticks
@@ -101,6 +140,9 @@ impl JobExecutor for Microtasks {
                     }
                 }
                 continue;
+            }
+            if self.focused.get() > 0 {
+                return Ok(());
             }
             // The turn's microtasks are done: what it left rejected and unhandled
             // is told now, and a listener's own microtasks run before the turn ends.

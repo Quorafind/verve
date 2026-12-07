@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::canvas;
-use crate::css::{Computed, PseudoBox, PseudoElement, Style};
+use crate::css::{Computed, PseudoBox, PseudoElement, ScrollAnimSpec, Style};
 use crate::dom::{Dom, NodeId};
 use crate::media::MediaState;
 
@@ -21,6 +21,7 @@ pub struct SnapshotData {
     /// Moves whenever anything here may have changed.
     pub revision: u64,
     pub viewport: (f32, f32),
+    pub device_pixel_ratio: f32,
     pub url: String,
     pub scroll_offsets: std::collections::HashMap<NodeId, [f32; 2]>,
     /// 活跃媒体代的元数据；移除、空源和回收的节点不在这里，不保存像素。
@@ -37,6 +38,8 @@ pub struct SnapshotData {
     /// that are no boxes of their own: `::placeholder`, `::selection`, a scrollbar's thumb.
     /// They are not in the DOM, as in a browser.
     pub pseudo: Arc<HashMap<(NodeId, PseudoElement), PseudoBox>>,
+    /// Active scroll-driven CSS animations (`animation-timeline: scroll(...)`).
+    pub scroll_animations: Arc<Vec<ScrollAnimSpec>>,
 }
 
 impl std::ops::Deref for Snapshot {
@@ -48,6 +51,31 @@ impl std::ops::Deref for Snapshot {
 }
 
 impl Snapshot {
+    /// Returns a cloned snapshot with `overrides` merged into its computed styles.
+    pub fn with_style_overrides(&self, overrides: &HashMap<NodeId, Style>) -> Self {
+        if overrides.is_empty() {
+            return self.clone();
+        }
+        let mut styles = self.styles.clone();
+        styles.apply_overrides(overrides);
+        Snapshot(Arc::new(SnapshotData {
+            dom: self.dom.clone(),
+            styles,
+            revision: self.revision,
+            viewport: self.viewport,
+            device_pixel_ratio: self.device_pixel_ratio,
+            url: self.url.clone(),
+            scroll_offsets: self.scroll_offsets.clone(),
+            media: self.media.clone(),
+            canvases: self.canvases.clone(),
+            images: self.images.clone(),
+            image_sources: self.image_sources.clone(),
+            base_url: self.base_url.clone(),
+            pseudo: self.pseudo.clone(),
+            scroll_animations: self.scroll_animations.clone(),
+        }))
+    }
+
     /// A node's computed value of `property`.
     pub fn style(&self, node: NodeId, property: &str) -> Option<&str> {
         self.node_style(node)
@@ -75,7 +103,7 @@ impl Snapshot {
     /// it is made for: what style is inherited from.
     pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
         match self.dom.get(id) {
-            Some(found) => found.parent,
+            Some(found) => found.parent(),
             None => self.pseudo_source(id).map(|(source, _)| source),
         }
     }

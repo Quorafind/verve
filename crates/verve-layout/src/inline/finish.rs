@@ -14,8 +14,8 @@ use super::lines::{Acc, Placed, item_text, piece_width, trims};
 use super::space::WhiteSpace;
 use super::style::TextAlign;
 use super::vertical::{self, Solved};
-use super::{Fragment, InlineLayout, LineBox, SpanBox, Stop, TextFragment};
-use crate::measure::{PlacedGlyph, ShapedRun};
+use super::{Fragment, FragmentExtras, InlineLayout, LineBox, SpanBox, Stop, TextFragment};
+use crate::measure::{Glyphs, PlacedGlyph, ShapedRun};
 
 const EPSILON: f32 = 0.01;
 
@@ -39,8 +39,9 @@ struct Align {
     gap: Gap,
 }
 
-/// The lines of an inline formatting context, laid out.
-pub(super) fn all(ifc: &Ifc, mut lines: Vec<Acc>, width: f32) -> InlineLayout {
+/// The lines of an inline formatting context, laid out. Without `geometry` the lines have their
+/// boxes and baselines but no fragments or span boxes: enough to tell how big they are.
+pub(super) fn all(ifc: &Ifc, mut lines: Vec<Acc>, width: f32, geometry: bool) -> InlineLayout {
     let clamped = clamp(ifc, &mut lines);
     let count = lines.len();
     let mut out: Vec<LineBox> = Vec::with_capacity(count);
@@ -49,7 +50,7 @@ pub(super) fn all(ifc: &Ifc, mut lines: Vec<Acc>, width: f32) -> InlineLayout {
     for (at, acc) in lines.into_iter().enumerate() {
         let last = at + 1 == count;
         let ellipsis = clamped && last;
-        let (line, end) = one(ifc, acc, width, y, (last, ellipsis));
+        let (line, end) = one(ifc, acc, width, y, (last, ellipsis), geometry);
         y += line.rect.height;
         reach = reach.max(end);
         out.push(line);
@@ -59,7 +60,7 @@ pub(super) fn all(ifc: &Ifc, mut lines: Vec<Acc>, width: f32) -> InlineLayout {
         first_baseline: out.first().map_or(0., |line| line.baseline),
         last_baseline: out.last().map_or(0., |line| line.baseline),
         width: reach,
-        lines: out,
+        lines: out.into_boxed_slice(),
     }
 }
 
@@ -82,6 +83,7 @@ fn one(
     width: f32,
     y: f32,
     (last, clamped): (bool, bool),
+    geometry: bool,
 ) -> (LineBox, f32) {
     let start = start_of(ifc, &acc, width);
     trim(ifc, &mut acc, start, width);
@@ -103,14 +105,28 @@ fn one(
         baseline: y + solved.baseline,
     };
     let line_width = if width.is_finite() { width } else { end };
-    let mut line = LineBox {
+    let (fragments, spans) = if geometry {
+        let mut fragments = Vec::new();
+        let mut spans = Vec::new();
+        place.fragments(
+            &acc,
+            &widths,
+            &align,
+            &solved,
+            y + solved.baseline,
+            &mut fragments,
+        );
+        place.spans(&acc, &widths, &solved, end, &mut spans);
+        (fragments.into_boxed_slice(), spans.into_boxed_slice())
+    } else {
+        (Box::default(), Box::default())
+    };
+    let line = LineBox {
         rect: Rect::new(0., y, line_width, solved.height),
         baseline: y + solved.baseline,
-        fragments: Vec::new(),
-        spans: Vec::new(),
+        fragments,
+        spans,
     };
-    place.fragments(&acc, &widths, &align, &solved, &mut line);
-    place.spans(&acc, &widths, &solved, end, &mut line);
     (line, end)
 }
 
@@ -140,21 +156,31 @@ fn trim(ifc: &Ifc, acc: &mut Acc, start: f32, width: f32) {
                 if !trims(mode) || (mode == WhiteSpace::PreWrap && forced && !overflow) {
                     break;
                 }
-                let mut kept = b;
-                while kept > a && text.chars[kept - 1] == ' ' {
+                let (a_usize, b_usize) = (a as usize, b as usize);
+                let bytes = text.processed.text.as_bytes();
+                let mut kept = b_usize;
+                while kept > a_usize && bytes[kept - 1] == b' ' {
                     kept -= 1;
                 }
-                if mode == WhiteSpace::PreWrap && kept < b {
+                if mode == WhiteSpace::PreWrap && kept < b_usize {
                     hung.push(Placed {
-                        piece: Piece::Text { item, a: kept, b },
+                        piece: Piece::Text {
+                            item,
+                            a: kept as u32,
+                            b,
+                        },
                         x: 0.,
-                        width: text.width(kept, b),
+                        width: text.width(kept, b_usize),
                         span: placed.span,
                     });
                 }
-                placed.piece = Piece::Text { item, a, b: kept };
-                placed.width = text.width(a, kept);
-                if kept > a || kept == b {
+                placed.piece = Piece::Text {
+                    item,
+                    a,
+                    b: kept as u32,
+                };
+                placed.width = text.width(a_usize, kept);
+                if kept > a_usize || kept == b_usize {
                     break;
                 }
             }
@@ -201,15 +227,25 @@ fn ellipsize(ifc: &Ifc, acc: &mut Acc, limit: f32, start: f32, force: bool) {
         if let Piece::Text { item, a, b } = placed.piece
             && let Some(text) = item_text(ifc, item)
         {
-            let mut cut = a;
-            while cut < b && x + text.width(a, cut + 1) <= target + EPSILON {
-                cut += 1;
+            let (a_usize, b_usize) = (a as usize, b as usize);
+            let mut cut = a_usize;
+            for (rel, ch) in text.processed.text[a_usize..b_usize].char_indices() {
+                let next = a_usize + rel + ch.len_utf8();
+                if x + text.width(a_usize, next) <= target + EPSILON {
+                    cut = next;
+                } else {
+                    break;
+                }
             }
-            if cut > a {
-                x += text.width(a, cut);
+            if cut > a_usize {
+                x += text.width(a_usize, cut);
                 kept.push(Placed {
-                    piece: Piece::Text { item, a, b: cut },
-                    width: text.width(a, cut),
+                    piece: Piece::Text {
+                        item,
+                        a,
+                        b: cut as u32,
+                    },
+                    width: text.width(a_usize, cut),
                     ..placed
                 });
             }
@@ -260,12 +296,25 @@ fn align_of(ifc: &Ifc, acc: &Acc, width: f32, last: bool) -> Align {
     }
 }
 
-/// Whether the gap after character `at` of `text[..end]` is one text-align: justify stretches.
-fn is_gap(gap: Gap, text: &TextItem, at: usize, end: usize) -> bool {
+/// Counts the gaps inside `slice` that `text-align: justify` stretches.
+fn count_text_gaps(gap: Gap, slice: &str) -> usize {
     match gap {
-        Gap::None => false,
-        Gap::Space => matches!(text.chars[at], ' ' | '\u{A0}'),
-        Gap::Cjk => at + 1 < end && is_cjk(text.chars[at]) && is_cjk(text.chars[at + 1]),
+        Gap::None => 0,
+        Gap::Space => slice
+            .chars()
+            .filter(|&ch| matches!(ch, ' ' | '\u{A0}'))
+            .count(),
+        Gap::Cjk => {
+            let mut count = 0;
+            let mut prev: Option<char> = None;
+            for ch in slice.chars() {
+                if prev.is_some_and(is_cjk) && is_cjk(ch) {
+                    count += 1;
+                }
+                prev = Some(ch);
+            }
+            count
+        }
     }
 }
 
@@ -276,7 +325,10 @@ fn count_gaps(ifc: &Ifc, placed: &[Placed]) -> (Gap, usize) {
             .filter_map(|placed| match placed.piece {
                 Piece::Text { item, a, b } => {
                     let text = item_text(ifc, item)?;
-                    Some((a..b).filter(|at| is_gap(gap, text, *at, b)).count())
+                    Some(count_text_gaps(
+                        gap,
+                        &text.processed.text[a as usize..b as usize],
+                    ))
                 }
                 _ => None,
             })
@@ -288,15 +340,21 @@ fn count_gaps(ifc: &Ifc, placed: &[Placed]) -> (Gap, usize) {
     (Gap::None, 0)
 }
 
-/// How many gaps there are before each character of `a..b`, and after the last.
-fn gap_prefix(gap: Gap, text: &TextItem, a: usize, b: usize) -> Vec<u32> {
-    let mut prefix = Vec::with_capacity(b - a + 1);
-    let mut seen = 0;
-    for at in a..b {
-        prefix.push(seen);
-        seen += u32::from(is_gap(gap, text, at, b));
+/// Returns `(processed_byte, gaps_before)` for each character boundary in `slice` plus the end.
+fn gap_prefix_bytes(gap: Gap, slice: &str, base_byte: usize) -> Vec<(u32, u32)> {
+    let mut prefix = Vec::with_capacity(slice.len() + 1);
+    let mut seen = 0u32;
+    let mut iter = slice.char_indices().peekable();
+    while let Some((rel, ch)) = iter.next() {
+        prefix.push(((base_byte + rel) as u32, seen));
+        let is_gap = match gap {
+            Gap::None => false,
+            Gap::Space => matches!(ch, ' ' | '\u{A0}'),
+            Gap::Cjk => is_cjk(ch) && iter.peek().is_some_and(|&(_, next)| is_cjk(next)),
+        };
+        seen += u32::from(is_gap);
     }
-    prefix.push(seen);
+    prefix.push(((base_byte + slice.len()) as u32, seen));
     prefix
 }
 
@@ -307,11 +365,19 @@ fn widths_of(ifc: &Ifc, placed: &[Placed], align: &Align, width: f32) -> Vec<(f3
         .iter()
         .map(|placed| {
             let natural = piece_width(ifc, &placed.piece, width);
-            let grown = match placed.piece {
-                Piece::Text { item, a, b } => item_text(ifc, item).map_or(0., |text| {
-                    align.extra * *gap_prefix(align.gap, text, a, b).last().unwrap_or(&0) as f32
-                }),
-                _ => 0.,
+            let grown = if align.extra == 0. {
+                0.
+            } else {
+                match placed.piece {
+                    Piece::Text { item, a, b } => item_text(ifc, item).map_or(0., |text| {
+                        align.extra
+                            * count_text_gaps(
+                                align.gap,
+                                &text.processed.text[a as usize..b as usize],
+                            ) as f32
+                    }),
+                    _ => 0.,
+                }
             };
             let at = x;
             x += natural + grown;
@@ -345,7 +411,8 @@ impl Geometry<'_> {
         places: &[(f32, f32)],
         align: &Align,
         solved: &Solved,
-        line: &mut LineBox,
+        line_baseline: f32,
+        out: &mut Vec<Fragment>,
     ) {
         let ifc = self.ifc;
         let last = acc.placed.len().saturating_sub(1);
@@ -362,22 +429,22 @@ impl Geometry<'_> {
                     };
                     let baseline = self.baseline + solved.of_span(text.span);
                     let at = self.left(*x, *w);
-                    line.fragments.push(Fragment::Text(text_fragment(
+                    out.push(Fragment::Text(text_fragment(
                         text,
-                        a..b,
+                        a as usize..b as usize,
                         align,
                         at,
                         baseline,
                     )));
                 }
                 Piece::Atomic(slot) => {
-                    let atom = &ifc.atoms[slot];
+                    let atom = &ifc.atoms[slot as usize];
                     let basis = super::lines::basis(self.width);
                     let left = atom.margin[3].resolve(basis);
                     let top = atom.baseline_from_top(basis);
                     let above =
                         self.baseline + solved.atoms.get(&slot).copied().unwrap_or(0.) - top;
-                    line.fragments.push(Fragment::Atomic {
+                    out.push(Fragment::Atomic {
                         node: atom.node,
                         rect: Rect::new(
                             self.left(*x, *w) + left,
@@ -390,15 +457,17 @@ impl Geometry<'_> {
                 _ => {}
             }
         }
-        self.hung(acc, places, solved, line);
+        self.hung(acc, places, solved, out);
+        if let Some((x, run)) = &acc.trailing_hyphen {
+            out.push(Fragment::Text(self.ellipsis(*x, run, line_baseline)));
+        }
         if let Some((x, run)) = &acc.ellipsis {
-            line.fragments
-                .push(Fragment::Text(self.ellipsis(*x, run, line.baseline)));
+            out.push(Fragment::Text(self.ellipsis(*x, run, line_baseline)));
         }
     }
 
     /// The spaces that hang past the end of the line, after the text.
-    fn hung(&self, acc: &Acc, places: &[(f32, f32)], solved: &Solved, line: &mut LineBox) {
+    fn hung(&self, acc: &Acc, places: &[(f32, f32)], solved: &Solved, out: &mut Vec<Fragment>) {
         let none = Align {
             offset: 0.,
             extra: 0.,
@@ -418,9 +487,9 @@ impl Geometry<'_> {
             };
             let baseline = self.baseline + solved.of_span(text.span);
             let left = self.left(at, hung.width);
-            line.fragments.push(Fragment::Text(text_fragment(
+            out.push(Fragment::Text(text_fragment(
                 text,
-                a..b,
+                a as usize..b as usize,
                 &none,
                 left,
                 baseline,
@@ -431,24 +500,36 @@ impl Geometry<'_> {
 
     fn ellipsis(&self, x: f32, run: &Arc<ShapedRun>, baseline: f32) -> TextFragment {
         let root = &self.ifc.root;
+        let extra = run.glyphs.is_empty().then(|| {
+            Box::new(FragmentExtras {
+                bullet: None,
+                byte_map: None,
+                stops: Some(
+                    vec![
+                        Stop { byte: 0, x: 0. },
+                        Stop {
+                            byte: 0,
+                            x: run.width,
+                        },
+                    ]
+                    .into_boxed_slice(),
+                ),
+            })
+        });
         TextFragment {
             node: self.ifc.node,
             range: 0..0,
-            run: run.clone(),
+            font: run.font,
+            size: run.size,
+            glyphs: Arc::clone(&run.glyphs).into(),
             x: self.left(x, run.width),
             width: run.width,
             baseline,
-            paint: Arc::new(root.paint(&[])),
-            stops: vec![
-                Stop { byte: 0, x: 0. },
-                Stop {
-                    byte: 0,
-                    x: run.width,
-                },
-            ],
+            paint: Arc::clone(&root.default_paint),
             generated: true,
             select_none: true,
-            bullet: None,
+            is_marker: true,
+            extra,
         }
     }
 
@@ -459,9 +540,9 @@ impl Geometry<'_> {
         places: &[(f32, f32)],
         solved: &Solved,
         end: f32,
-        line: &mut LineBox,
+        out: &mut Vec<SpanBox>,
     ) {
-        let mut extents: HashMap<usize, (f32, f32, bool, bool)> = HashMap::new();
+        let mut extents: HashMap<u32, (f32, f32, bool, bool)> = HashMap::new();
         for span in &acc.carried {
             extents.insert(*span, (0., end, false, false));
         }
@@ -469,11 +550,11 @@ impl Geometry<'_> {
         for (placed, (x, w)) in acc.placed.iter().zip(places) {
             match placed.piece {
                 Piece::Open(span) => {
-                    let margin = self.ifc.spans[span].edges.margin[3].resolve(basis);
+                    let margin = self.ifc.spans[span as usize].margin_at(3, basis);
                     extents.insert(span, (x + margin, end, true, false));
                 }
                 Piece::Close(span) => {
-                    let margin = self.ifc.spans[span].edges.margin[1].resolve(basis);
+                    let margin = self.ifc.spans[span as usize].margin_at(1, basis);
                     if let Some(entry) = extents.get_mut(&span) {
                         entry.1 = x + w - margin;
                         entry.3 = true;
@@ -482,32 +563,31 @@ impl Geometry<'_> {
                 _ => {}
             }
         }
-        let mut spans: Vec<usize> = solved.spans.keys().copied().collect();
+        let mut spans: Vec<u32> = solved.spans.keys().copied().collect();
         spans.sort_unstable();
         for span in spans {
             let Some((x0, x1, starts, ends)) = extents.get(&span).copied() else {
                 continue;
             };
             let rect = self.span_rect(span, (x0, x1), solved);
-            line.spans.push(SpanBox {
-                node: self.ifc.spans[span].node,
+            out.push(SpanBox {
+                node: self.ifc.spans[span as usize].node,
                 rect,
                 starts,
                 ends,
-                paint: self.ifc.spans[span].paint.clone(),
+                paint: self.ifc.spans[span as usize].paint.clone(),
             });
         }
     }
 
-    fn span_rect(&self, span: usize, (x0, x1): (f32, f32), solved: &Solved) -> Rect {
-        let info = &self.ifc.spans[span];
+    fn span_rect(&self, span: u32, (x0, x1): (f32, f32), solved: &Solved) -> Rect {
+        let info = &self.ifc.spans[span as usize];
         let basis = super::lines::basis(self.width);
         let metrics = &info.style.metrics;
-        let [top, _, bottom, _] = info.edges.padding.map(|len| len.resolve(basis));
-        let [border_top, _, border_bottom, _] = info.edges.border;
+        let (inset_top, inset_bottom) = info.vertical_insets(basis);
         let base = self.baseline + solved.of_span(Some(span));
-        let y0 = base - metrics.ascent - top - border_top;
-        let y1 = base + metrics.descent + bottom + border_bottom;
+        let y0 = base - metrics.ascent - inset_top;
+        let y1 = base + metrics.descent + inset_bottom;
         let left = self.left(x0, x1 - x0);
         Rect::new(left, y0, x1 - x0, y1 - y0)
     }
@@ -515,7 +595,7 @@ impl Geometry<'_> {
 
 /// Where the hanging spaces of a line end in the text item of its last piece when they follow it
 /// directly: they are then part of that piece's fragment.
-fn joined_hang(acc: &Acc) -> Option<usize> {
+fn joined_hang(acc: &Acc) -> Option<u32> {
     let (Some(last), Some(hung)) = (acc.placed.last(), acc.hung.first()) else {
         return None;
     };
@@ -532,8 +612,55 @@ fn joined_hang(acc: &Acc) -> Option<usize> {
     }
 }
 
-/// The fragment for characters `range` of a text item: its glyphs and caret positions from the
-/// fragment's own left edge.
+/// Returns true when every character in `slice` has at least one matching glyph at its exact
+/// relative byte offset and `glyphs` is ordered by relative byte with no extra out-of-boundary
+/// entries. Under this condition `TextFragment::stops` can be derived on demand from `glyphs`.
+fn every_char_has_glyph(slice: &str, glyphs: &Glyphs) -> bool {
+    let mut gi = 0;
+    let len = glyphs.len();
+    for (rel, _) in slice.char_indices() {
+        let target = rel as u32;
+        if gi >= len || glyphs.byte_at(gi) != target {
+            return false;
+        }
+        gi += 1;
+        while gi < len && glyphs.byte_at(gi) == target {
+            gi += 1;
+        }
+    }
+    gi == len
+}
+
+/// Builds explicit caret stops for fragments whose stops cannot be derived directly from `glyphs`
+/// (justified lines, ligatures, reordered glyphs, or zero-glyph characters).
+fn fallback_stops(
+    text: &TextItem,
+    a: usize,
+    b: usize,
+    base: f32,
+    width: f32,
+    extra: f32,
+    prefix: Option<&[(u32, u32)]>,
+) -> Box<[Stop]> {
+    let slice = &text.processed.text[a..b];
+    let mut stops = Vec::with_capacity(slice.len() + 1);
+    for (idx, (rel, _)) in slice.char_indices().enumerate() {
+        let byte = a + rel;
+        let grown = prefix.map_or(0., |p| extra * p[idx].1 as f32);
+        stops.push(Stop {
+            byte: text.source(byte),
+            x: text.x_at_byte(byte) - base + grown,
+        });
+    }
+    stops.push(Stop {
+        byte: text.source(b),
+        x: width,
+    });
+    stops.into_boxed_slice()
+}
+
+/// The fragment for processed UTF-8 bytes `range` of a text item: its glyphs and caret positions
+/// from the fragment's own left edge.
 fn text_fragment(
     text: &TextItem,
     range: Range<usize>,
@@ -542,48 +669,74 @@ fn text_fragment(
     baseline: f32,
 ) -> TextFragment {
     let (a, b) = (range.start, range.end);
-    let prefix = gap_prefix(align.gap, text, a, b);
-    let base = text.stops[a];
-    let first_byte = text.processed.map[a].byte;
-    let grown = |at: usize| align.extra * prefix[at - a] as f32;
-    let glyphs: Vec<PlacedGlyph> = text
-        .glyphs_of(a, b)
-        .map(|glyph| {
-            let at = text.char_of(glyph.byte);
-            PlacedGlyph {
-                x: glyph.x + text.shifts[at] - base + grown(at),
-                byte: glyph.byte - first_byte,
-                ..*glyph
-            }
+    let slice = &text.processed.text[a..b];
+    let base = text.x_at_byte(a);
+    let first_byte = a as u32;
+    let justify = align.extra != 0.;
+    let prefix = justify.then(|| gap_prefix_bytes(align.gap, slice, a));
+    let total_gaps = prefix
+        .as_deref()
+        .and_then(|p| p.last())
+        .map_or(0, |&(_, g)| g);
+    // Text without spacing or justification is placed as it was shaped: the fragment reads its
+    // part of the run's glyphs, moved to its own left edge.
+    let shared = (!text.has_shifts() && !justify)
+        .then(|| text.glyph_range(a, b))
+        .flatten();
+    let glyphs = match shared {
+        Some(range) => Glyphs::part(&text.run.glyphs, range, -base, first_byte),
+        None => text
+            .glyphs_of(a, b)
+            .into_iter()
+            .map(|glyph| {
+                let grown = prefix.as_deref().map_or(0., |p| {
+                    let idx = p.partition_point(|&(byte, _)| byte <= glyph.byte);
+                    align.extra * p[idx.saturating_sub(1)].1 as f32
+                });
+                PlacedGlyph {
+                    x: glyph.x + text.shift_at_byte(glyph.byte) - base + grown,
+                    byte: glyph.byte - first_byte,
+                    ..glyph
+                }
+            })
+            .collect(),
+    };
+    let width = text.width(a, b) + align.extra * total_gaps as f32;
+    let bullet = text.bullet();
+    let is_marker =
+        bullet.is_some() || (text.generated && text.source_len == 0 && text.run.glyphs.is_empty());
+    let can_derive_stops = !justify
+        && !text.has_order()
+        && ((text.ascii_direct && !text.has_shifts()) || every_char_has_glyph(slice, &glyphs));
+    let stops = (!can_derive_stops)
+        .then(|| fallback_stops(text, a, b, base, width, align.extra, prefix.as_deref()));
+    let byte_map = can_derive_stops
+        .then(|| text.processed.map.slice_runs(a as u32, b as u32))
+        .flatten();
+    let extra = (bullet.is_some() || byte_map.is_some() || stops.is_some()).then(|| {
+        Box::new(FragmentExtras {
+            bullet,
+            byte_map,
+            stops,
         })
-        .collect();
-    let width = text.width(a, b) + align.extra * prefix[b - a] as f32;
-    let stops = (a..=b)
-        .map(|at| Stop {
-            byte: text.source(at),
-            x: text.stops[at] - base + grown(at),
-        })
-        .collect();
+    });
     TextFragment {
         node: text.node,
-        range: if text.generated {
+        range: if is_marker {
             0..0
         } else {
-            text.source(a) as usize..text.source(b) as usize
+            text.source(a)..text.source(b)
         },
-        run: Arc::new(ShapedRun {
-            font: text.run.font,
-            size: text.run.size,
-            glyphs: glyphs.into(),
-            width,
-        }),
+        font: text.run.font,
+        size: text.run.size,
+        glyphs,
         x,
         width,
         baseline,
         paint: text.paint.clone(),
-        stops,
         generated: text.generated,
         select_none: text.style.select_none,
-        bullet: text.bullet,
+        is_marker,
+        extra,
     }
 }

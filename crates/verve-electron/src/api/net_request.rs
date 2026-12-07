@@ -537,6 +537,7 @@ fn start(context: &mut Context, this: &JsValue) -> JsResult<()> {
     )?;
     with_req(this, context, |req| req.controller = Some(controller))?;
     let how = InternalFetch {
+        client: None,
         net: Some(Rc::new(MainNet::for_request(context, session, flags)) as Rc<dyn BrowserNet>),
         resource_type: ResourceType::Other,
         initiator: None,

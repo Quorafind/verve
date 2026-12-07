@@ -1,6 +1,6 @@
 # Verve
 
-**A lightweight Rust JavaScript/TypeScript runtime — both a standalone Node.js alternative (`verve`) and a single-binary, zero-Chromium Electron 39 replacement (`electron`).**
+**A lightweight Rust JavaScript/TypeScript runtime — delivering a standalone Node.js alternative (`verve`), a single-binary zero-Chromium Electron 39 replacement (`electron`), and a standalone multi-tab web browser (`verve-browser`).**
 
 [中文文档](README.zh-CN.md) · [CLI Guide](docs/verve-cli.md) · [Showcase & Self-Test Packs](examples/showcase/README.md) · [Documentation Index](docs/README.md) · [Changelog](CHANGELOG.md)
 
@@ -15,19 +15,19 @@
 
 Traditional JavaScript desktop and server stacks pull in hundreds of megabytes of C++ runtime and Chromium. Verve rebuilds the stack in **Rust** (zero Chromium, zero V8/libuv/OpenSSL/Skia C++, zero JS polyfills — only OS window/GPU FFI and `ring`'s audited crypto primitives underneath):
 
-- **Zero JS polyfills**: Every Node.js module, Web API, DOM node, CSS cascade rule, layout box, and Electron API is implemented natively in Rust on top of a customized [Boa](https://github.com/boa-dev/boa) JS engine with a **Cranelift JIT** and persistent bytecode code cache.
+- **Zero JS polyfills**: Every Node.js module, Web API, DOM node, CSS cascade rule, layout box, and Electron API is implemented natively in Rust on top of a heavily customized [Boa](https://github.com/boa-dev/boa) fork featuring **JIT v2** (T0 interpreter + `boa_masm` T1 template JIT + `boa_mir`/Cranelift T2 SSA optimizing compiler), an Immix generational moving GC (`boa_heap`), and a persistent bytecode code cache.
 - **Zero Chromium**: Desktop apps render via `verve-dom` (DOM + CSS cascade) → `verve-layout` (Taffy + inline/CJK text shaping on the renderer thread) → [GPUI](https://www.gpui.rs/) GPU-accelerated painting.
 - **Single-process, multi-threaded isolates**: Electron's main process and each renderer run in isolated Rust threads (`verve::isolate`) with independent heaps, structured-clone IPC, and crash isolation — cutting memory and IPC overhead dramatically.
 
 ---
 
-## Two Products, One Codebase
+## Three Products, One Codebase
 
 ### 1. `verve` — Lightweight Node.js & TypeScript Runtime
 
-A single-binary Rust runtime (**27.3 MiB** Windows x64 stripped with JIT, ~30 ms cold start vs ~67 ms on Node.js) built for running modern JS/TS scripts, services, and tools safely:
+A single-binary Rust runtime (~30 ms cold start vs ~67 ms on Node.js) built for running modern JS/TS scripts, services, and tools safely:
 
-- **Native Node 22 + Web APIs**: CommonJS & ESM interop (`exports`/`imports`, `require(esm)`), `fs`, `path`, `os`, `crypto` (hashes, HMAC, PBKDF2/HKDF/scrypt, AES, RSA, ECDSA/ECDH P-256/P-384, Ed25519, X25519), `zlib` (gzip/deflate/brotli), `stream`, `buffer`, `http`/`https`, `tls` (rustls), `net`, `dgram`, `dns`, `child_process`, `worker_threads`, `vm`, `util`, `assert`, `async_hooks`, `readline`, plus `fetch`, `WebSocket`, Web Streams, WebCrypto, `URL`/`URLPattern`, `Blob`/`File`, `Intl`, `WebAssembly` (wasmi), and `indexedDB`.
+- **Native Node 22 + Web APIs**: CommonJS & ESM interop (`exports`/`imports`, `require(esm)`), Node-API (N-API v10) `.node` native addons, `fs`, `path`, `os`, `crypto` (hashes, HMAC, PBKDF2/HKDF/scrypt, AES, RSA, ECDSA/ECDH P-256/P-384, Ed25519, X25519), `zlib` (gzip/deflate/brotli), `stream`, `buffer`, `http`/`https`, `tls` (rustls), `net`, `dgram`, `dns`, `child_process`, `worker_threads`, `vm`, `util`, `assert`, `async_hooks`, `readline`, plus `fetch`, `WebSocket`, Web Streams, WebCrypto, `URL`/`URLPattern`, `Origin`, `MessageChannel`/`BroadcastChannel`, `Blob`/`File`, `Intl`, `WebAssembly` (wasmi), and `indexedDB`.
 - **Zero-config TypeScript**: Run `.ts`, `.mts`, and `.cts` directly (in-place type stripping via `oxc` with automatic transform fallback for `enum` / parameter properties).
 - **Built-in package installer (`verve install`)**: Install `package.json` dependencies into `node_modules` with `package-lock.json` v3 support and SHA-512 integrity checks — **without Node or npm**, never executing untrusted lifecycle scripts.
 - **Zero-trust permission sandbox**: Permissions are enforced by default (`ERR_ACCESS_DENIED`), accepting both Deno flags (`--allow-read`, `--allow-write`, `--allow-net`, `--allow-run`, `-A`) and Node flags (`--permission`, `--allow-fs-read`, `--allow-fs-write`).
@@ -35,7 +35,11 @@ A single-binary Rust runtime (**27.3 MiB** Windows x64 stripped with JIT, ~30 ms
 
 ### 2. `electron` (`@verve/electron`) — Drop-in Electron 39 Replacement
 
-A single **~38 MiB** executable (including Cranelift JIT) implementing Electron 39.2.0's APIs (`app`, `BrowserWindow`, `webContents`, `ipcMain`/`ipcRenderer`, `contextBridge`, `preload`, `protocol`, `session`, `net`, `dialog`, `Menu`, `Tray`, `clipboard`, `shell`, `screen`, `nativeTheme`, `nativeImage`, `safeStorage`, `globalShortcut`, `Notification`, `utilityProcess`, Electron fuses, and `.asar` integrity validation).
+A single lightweight executable (including JIT v2 and N-API v10) implementing Electron 39.2.0's APIs (`app`, `BrowserWindow`, `webContents`, `webFrameMain`, `ipcMain`/`ipcRenderer`, `contextBridge`, `preload`, `protocol`, `session`, `net`, `dialog`, `Menu`, `Tray`, `clipboard`, `shell`, `screen`, `nativeTheme`, `nativeImage`, `safeStorage`, `globalShortcut`, `Notification`, `utilityProcess`, Electron fuses, and `.asar` integrity validation).
+
+### 3. `verve-browser` — Standalone Multi-Tab Web Browser
+
+A zero-Electron, zero-Chromium multi-tab web browser built directly on `verve` (JIT v2 with clamped per-tab code budgets & `--jitless`), `verve-dom`, `verve-layout`, `verve-page`, `verve-webview`, `verve-gpu` (WebGL 1/2 & WebGPU), and GPUI — featuring per-tab zero-trust sandboxing, HTML5 media/MSE, background tab hibernation/discard, and headless `--check` / `--screenshot` verification.
 
 ---
 
@@ -64,7 +68,7 @@ Measured on Windows 10 x64 (Ryzen 9 7950X, Rust 1.95, stripped release build wit
 | CJK + Emoji + SVG + Async I/O stress (`cjk-js-stress.asar`) | **378 ms** | 542 ms | **−30.3%** |
 | 2,000-row large DOM (`list2000.asar`) | **502 ms** | 558 ms | **−10.0%** |
 
-> **Honest note on JS throughput**: Verve's engine is Boa + a baseline Cranelift JIT, not V8. While P60–P84 eliminated super-linear bottlenecks and dramatically accelerated strings, regex, maps, typed arrays, and calls, pure CPU-bound JS microbenchmarks are still slower than V8. Verve shines where **small distribution size, low memory, fast cold start, native Rust APIs, and sandboxing** matter most.
+> **JS throughput (JIT v2 O19)**: With JIT v2's 3-tier pipeline (`T0` + `T1` + `T2` Cranelift SSA optimizer + Immix generational GC), all 14/14 P60 throughput benchmarks run within **0.3×–2.5× of Node.js v22 (V8)** (with 5/14 beating V8 outright), and all 5 Classic benchmarks within **2.4×–6.7× of V8**, with **0 differences** across 47,536 official `test262` differential tests (`docs/electron/perf-js.md`). Native JIT v2 codegen currently targets `x86_64` and falls back cleanly to the T0 interpreter on `aarch64`.
 
 ---
 
@@ -142,7 +146,6 @@ verve = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
 [patch.crates-io]
 boa_ast = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
 boa_engine = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
-boa_gc = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
 boa_interner = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
 boa_macros = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
 boa_parser = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
@@ -156,25 +159,34 @@ boa_string = { git = "https://github.com/Quorafind/verve.git", branch = "main" }
 Requires **Rust 1.95** (and on Linux, GPUI system packages: `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config`):
 
 ```sh
-# Build the standalone Node.js/TypeScript CLI (with Cranelift JIT)
+# Build the standalone Node.js/TypeScript CLI (with JIT v2)
 cargo build --locked --release --bin verve --features jit
 
-# Build the drop-in Electron 39 binary (with Cranelift JIT)
+# Build the drop-in Electron 39 binary (with JIT v2)
 cargo build --locked --release -p verve-gpui --bin electron --features jit
+
+# Build the standalone multi-tab web browser (with JIT v2)
+cargo build --locked --release -p verve-browser --bin verve-browser --features jit
 
 # Run tests
 cargo test --locked
 cargo test --locked -p verve-electron
+cargo test --locked -p verve-browser
 ```
 
 ### Repository Structure
 
 ```text
 src/                       Verve core runtime & `verve` CLI (Node 22 + Web APIs, oxc TS, npm installer)
-boa/                       Patched Boa 0.22.0 subtree (JIT, regex cache, lazy GC, module hooks; see boa/SU.md)
+boa/                       Hard-forked Boa 0.22.0 workspace (JIT v2 T0/T1/T2, boa_heap Immix GC, boa_regex R2 JIT)
 crates/
-  verve-dom/               Headless DOM, CSS cascade, Canvas 2D (tiny-skia)
+  verve-dom/               Headless DOM, CSS cascade, Canvas 2D (tiny-skia), optional WebGL/WebGPU
+  verve-gpu/               Cross-platform wgpu-backed WebGPU & WebGL 1/2 engine
   verve-layout/            Block/Flex/Grid/Float layout (taffy), inline & CJK shaping, DisplayList
+  verve-page/              Shared Electron-free page engine glue (layout bridge, images, HTML5 media/MSE)
+  verve-webview/           Embeddable GPUI webview component
+  verve-browser/           Standalone multi-tab sandboxed web browser (`verve-browser`, `verve-wpt`)
+  verve-napi/              Node-API (N-API v10) native `.node` addon host
   verve-asar/              .asar archive reader, integrity validator & VFS overlay
   verve-electron/          Electron 39 API, Hub, main/renderer isolates & headless test shell
   verve-gpui/              GPUI window shell, display list painter, native menu/tray & `electron` binary
@@ -185,10 +197,10 @@ docs/                      User guides, compatibility matrix, JIT & architecture
 
 ---
 
-## Known Limitations (v0.1.0 / v39.2.0-verve.1)
+## Known Limitations (v0.2.0 / v39.2.0-verve.2 / browser v0.1.0)
 
-- **Native addons (`.node` / N-API)** are not supported yet (planned for v2).
-- **Chromium-only features** are intentionally excluded: WebGL/WebGPU, WebRTC, `printToPDF`, `desktopCapturer`, Chrome extensions, `<webview>`, Widevine/DRM, and Chrome DevTools Protocol (use `VERVE_TRACE_STARTUP` and `VERVE_JS_PROFILE` for profiling; see [docs/electron/perf.md](docs/electron/perf.md)).
+- **JIT v2 AArch64 codegen**: T1/T2 native code generation currently targets `x86_64`; `aarch64` builds run safely on the T0 interpreter until AArch64 codegen lands.
+- **Chromium-only features**: WebRTC, `printToPDF`, `desktopCapturer`, Chrome extensions, `<webview>`, Widevine/DRM, and Chrome DevTools Protocol remain out of scope (`WebGL 1/2` and `WebGPU` are enabled in `verve-browser` and opt-in via `verve-dom`'s `gpu` feature; use `VERVE_TRACE_STARTUP` and `VERVE_JS_PROFILE` for profiling, see [docs/electron/perf.md](docs/electron/perf.md)).
 - **Encrypted private-key PEMs / PKCS#12 (`.pfx`)**: `node:crypto` & WebCrypto cover symmetric (AES/HMAC/PBKDF2/HKDF/scrypt) and asymmetric (RSA, ECDSA/ECDH P-256/P-384, Ed25519, X25519, X.509 public-key extraction) algorithms on unencrypted PEM/DER/JWK keys; passphrase-encrypted PEMs and `.pfx` containers are not yet supported.
 
 For the full real-app gap list and compatibility tracking, see [docs/electron/compat.md](docs/electron/compat.md).

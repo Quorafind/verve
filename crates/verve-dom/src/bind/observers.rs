@@ -141,7 +141,9 @@ fn release_target(context: &Context, node: NodeId, observer: &JsValue) {
         super::node::existing_wrapper(context, node),
         observer.as_object(),
     ) {
-        verve::dom_events::hold(&target, |held| held.retain(|object| object != &observer));
+        verve::dom_events::hold(&target, |held| {
+            held.retain(|object| !object.equals_js_object(&observer));
+        });
     }
 }
 
@@ -207,8 +209,8 @@ const OBSERVER_METHODS: &[Method] = &[
         });
         if let (Some(target), Some(observer)) = (wrap(cx, node).as_object(), this.as_object()) {
             verve::dom_events::hold(&target, |held| {
-                if !held.contains(&observer) {
-                    held.push(observer);
+                if !held.iter().any(|held| held.equals_js_object(&observer)) {
+                    held.push(observer.into());
                 }
             });
         }

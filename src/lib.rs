@@ -73,6 +73,7 @@ mod node;
 mod node_url;
 #[cfg(feature = "npm")]
 pub mod npm;
+pub mod origin;
 mod os;
 mod package_json;
 mod path;
@@ -87,12 +88,14 @@ mod stream;
 mod streams;
 mod string_decoder;
 mod timers;
+pub use fetch::{forbidden_request_header, xhr_body};
 pub(crate) use timers::{has_ref_timers, ref_timer, set_timer};
 pub use timers::{set_timeout, set_timeout_as};
 pub mod timing;
 #[cfg(feature = "typescript")]
 mod typescript;
 mod uncaught;
+pub use uncaught::{ErrorReporter, report, report_to_console, reporting};
 mod url;
 mod url_pattern;
 mod util;
@@ -123,12 +126,14 @@ pub fn code_cache_user_secret() -> std::io::Result<[u8; 32]> {
     code_cache::user_secret().map(|(secret, _)| secret)
 }
 pub use embed::{
-    ConsoleSink, ModuleSource, NODE_GLOBALS, SourcePos, WorkerHost, WorkerScript, WorkerSource,
-    inspect_value, set_world_modules,
+    ConsoleSink, FetchedWorkerScript, ModuleSource, NODE_GLOBALS, SourcePos, WorkerHost,
+    WorkerScript, WorkerScriptKind, WorkerSetup, WorkerSource, inspect_value, set_world_modules,
 };
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
 pub use navigator::electron_user_agent;
+pub use network::dns::map_host;
+pub use network::focus::Focus;
 pub use network::{ListenPermission, NetworkDiagnostics, NetworkRule, ProxyEnv};
 pub use permission::{FsAccess, Permissions};
 pub use process::{
@@ -137,8 +142,9 @@ pub use process::{
 };
 pub use sockets::status_text;
 pub use world::{
-    MAIN_WORLD, WorldId, current_world, in_realm, in_world, make_world, world_global,
-    world_of_global, world_realm,
+    MAIN_WORLD, WorldId, caller_world, current_world, discard_world, in_realm, in_world,
+    is_frame_world, live_worlds, make_frame_world, make_world, object_world, window_proxy_of,
+    world_global, world_of_global, world_realm,
 };
 
 use std::cell::{Cell, RefCell};
@@ -190,20 +196,6 @@ pub enum Level {
     Debug,
 }
 
-/// A timer `setTimeout` or `setInterval` started.
-struct Timer {
-    due: Millis,
-    repeat: Option<Millis>,
-    callback: JsValue,
-    args: Vec<JsValue>,
-    /// Whether it keeps a process waiting for it: Node's `ref()` and `unref()`.
-    refed: bool,
-    /// Whether a host that holds timers back (a page out of sight) holds this one: the page's own
-    /// `setTimeout` and `setInterval`, which is all a browser's background throttling holds. The
-    /// ones the runtime sets for its messages, events and loads are not.
-    throttle: bool,
-}
-
 /// What a host is told with when work arrives for its realm from another thread — I/O the
 /// network finished, a message a worker sent — so it can sleep until then instead of looking
 /// every millisecond. See [`Runtime::set_waker`].
@@ -223,8 +215,14 @@ impl WakeSlot {
     }
 
     fn set(&self, waker: Option<Waker>) {
-        if let Ok(mut slot) = self.0.write() {
-            *slot = waker;
+        self.replace(waker);
+    }
+
+    /// Puts `waker` in the slot, and answers the one it had.
+    pub(crate) fn replace(&self, waker: Option<Waker>) -> Option<Waker> {
+        match self.0.write() {
+            Ok(mut slot) => std::mem::replace(&mut *slot, waker),
+            Err(_) => None,
         }
     }
 
@@ -237,7 +235,7 @@ impl WakeSlot {
 struct Shared {
     clock: Box<dyn Fn() -> Millis>,
     next_timer: Cell<u32>,
-    timers: RefCell<BTreeMap<u32, Timer>>,
+    timers: RefCell<BTreeMap<u32, timers::Timer>>,
     builtins: RefCell<HashMap<String, JsValue>>,
     /// Families of built-in modules: every name starting with the prefix is made by the
     /// function, once, and kept with the rest.
@@ -271,8 +269,12 @@ struct Shared {
     /// How deep in `console.group` the next line is written.
     console_depth: std::cell::Cell<usize>,
     echo: bool,
-    /// What each `URL.createObjectURL` address stands for: the blob's bytes.
-    blobs: RefCell<HashMap<String, Vec<u8>>>,
+    /// Process-unique identifier of this runtime isolate (for same- vs cross-isolate broadcast).
+    isolate_id: u64,
+    /// What each `URL.createObjectURL` address stands for: shared with this realm's workers.
+    blobs: RefCell<blob::BlobStore>,
+    /// Shared `BroadcastChannel` hub for this isolate, its frames, and the workers it spawns.
+    broadcast: RefCell<messaging::BroadcastHub>,
     /// The workers this realm started.
     network: RefCell<network::State>,
     /// The host's say over `fetch`: see [`browser_net`].
@@ -287,8 +289,15 @@ struct Shared {
     jobs: Rc<jobs::Microtasks>,
     /// What the host says of the document and its origin, and how it fetches a worker's script.
     worker_host: RefCell<Option<WorkerHost>>,
+    /// What hears an uncaught error before the console: see [`Runtime::set_error_reporter`].
+    error_reporter: Cell<Option<ErrorReporter>>,
+    /// HTML's "in error reporting mode": an error the reporter's own listeners throw goes to the
+    /// console only.
+    reporting: Cell<bool>,
     /// Whether the workers this realm starts have Node: see [`Runtime::set_workers_node`].
     workers_node: std::cell::Cell<bool>,
+    /// What the workers this realm starts are set up with: see [`Runtime::set_worker_setup`].
+    worker_setup: Cell<Option<WorkerSetup>>,
     /// In a worker's own realm: its messages, coming and going.
     port: RefCell<Option<worker::Port>>,
     /// IndexedDB's databases, transactions and cursors.
@@ -510,7 +519,9 @@ impl Runtime {
             console_counts: RefCell::new(HashMap::new()),
             console_depth: std::cell::Cell::new(0),
             echo: std::env::var_os("VERVE_ECHO").is_some(),
-            blobs: RefCell::new(HashMap::new()),
+            isolate_id: messaging::next_isolate_id(),
+            blobs: RefCell::new(blob::BlobStore::default()),
+            broadcast: RefCell::new(messaging::BroadcastHub::default()),
             network: RefCell::new(network::State::default()),
             browser: RefCell::default(),
             fs_io: RefCell::default(),
@@ -520,7 +531,10 @@ impl Runtime {
             expose_gc: Cell::new(false),
             jobs: microtasks,
             worker_host: RefCell::new(None),
+            error_reporter: Cell::new(None),
+            reporting: Cell::new(false),
             workers_node: std::cell::Cell::new(true),
+            worker_setup: Cell::new(None),
             port: RefCell::new(None),
             idb: RefCell::new(indexeddb::IdbState::default()),
             #[cfg(feature = "wasm")]
@@ -682,7 +696,7 @@ impl Runtime {
     /// 撤销后不再提供新副本；已交给解码器的副本由宿主管理。本接口不获取远程地址，
     /// 也不授予网络权限，非 blob URL 或不存在的 URL 返回 `None`。
     pub fn object_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
-        shared(&self.context).blobs.borrow().get(url).cloned()
+        shared(&self.context).blobs.borrow().bytes(url)
     }
 
     /// The realm itself, for a host defining natives of its own in it.
@@ -902,6 +916,12 @@ impl Runtime {
         shared(&self.context).wake.set(waker);
     }
 
+    /// A waker for another thread that wakes this realm by whatever waker it has at the time:
+    /// the host's, or a [`Focus`]'s while one waits.
+    pub fn realm_waker(&self) -> Waker {
+        realm_waker(&self.context)
+    }
+
     /// When the earliest timer is due, on the host's clock; `None` when there are none.
     pub fn next_due(&self) -> Option<Millis> {
         self.next_due_held(None)
@@ -924,7 +944,9 @@ impl Runtime {
         let woken = state.wake.is_set();
         // A worker's, on this realm's clock.
         let worker = worker::next_due(&self.context, woken).map(|wait| self.now() + wait);
-        let worker = if worker_threads::has_pending(&self.context) {
+        let worker = if worker_threads::has_pending(&self.context)
+            || messaging::has_pending(&self.context)
+        {
             Some(self.now())
         } else {
             worker
@@ -1076,6 +1098,12 @@ impl Runtime {
 }
 
 /// The runtime's shared state, from inside a native function.
+/// [`Runtime::realm_waker`], from a native function of the realm.
+pub fn realm_waker(context: &Context) -> Waker {
+    let slot = std::sync::Arc::clone(&shared(context).wake);
+    std::sync::Arc::new(move || slot.wake())
+}
+
 pub(crate) fn shared(context: &Context) -> Rc<Shared> {
     context
         .get_data::<Rc<Shared>>()
@@ -1132,25 +1160,6 @@ pub(crate) fn console_line_at(
         eprintln!("[verve {level:?}] {text}");
     }
     state.console.borrow_mut().push(ConsoleLine { level, text });
-}
-
-/// An error nobody caught, written where an uncaught error goes: the console.
-pub fn report(context: &mut Context, error: &JsError) {
-    if vm::interrupted(error) {
-        return;
-    }
-    if domain::handle_error(context, error) {
-        return;
-    }
-    if shared(context).profile.borrow().is_some() {
-        process::uncaught(context, error);
-        return;
-    }
-    if process::heard_by_listeners(context, error) || process::report_to_host(context, error) {
-        return;
-    }
-    let line = uncaught::console_uncaught(context, "Uncaught", error);
-    process::after_uncaught(context, |_| line);
 }
 
 /// Where an error was thrown: the first few frames of its stack, enough to find the line.

@@ -11,13 +11,14 @@
 //! everything connected lives as long as the page.
 
 use boa_engine::{Context, JsObject, JsResult, JsValue};
-use verve::native::{
-    self, arg, arg_text, get, illegal_constructor, js_text, list_of, text_of, type_error,
-};
+use verve::native::{arg, get, illegal_constructor, js_text, text_of};
 
+pub use super::node_subtypes::{
+    CHILD_NODE_ACCESSORS, CHILD_NODE_METHODS, PARENT_NODE_ACCESSORS, PARENT_NODE_METHODS,
+};
+use super::node_subtypes::{install_character_data, install_doctype_and_lists, install_fragment};
 use super::{
-    Accessor, Method, WebIdlClass, dom_error, node_arg, node_id, node_of, opt_string,
-    prototype_of_target, webidl_class,
+    Accessor, Method, WebIdlClass, dom_error, node_arg, node_id, node_of, opt_string, webidl_class,
 };
 use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
 use crate::state::shared;
@@ -80,6 +81,11 @@ fn settle(context: &mut Context) {
     if !connected_roots.is_empty() {
         super::iframe::on_connected(context, &connected_roots);
     }
+    let navigated = state.borrow_mut().dom.take_iframe_navigations();
+    if !navigated.is_empty() {
+        super::iframe::navigate(context, &navigated);
+    }
+    super::frames::retire(context);
     if let Err(error) = crate::media::sync(context) {
         verve::report(context, &error);
     }
@@ -136,9 +142,14 @@ pub fn read_dom<R>(context: &Context, f: impl FnOnce(&Dom) -> R) -> R {
     f(&state.dom)
 }
 
+/// The world a node's object is kept under for the code running: the page's realms share one.
+fn kept_under(context: &Context) -> verve::WorldId {
+    verve::object_world(context, verve::current_world(context))
+}
+
 /// The node's object, if it still has one.
 pub fn existing_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
     shared(context)
         .borrow()
         .wrappers
@@ -149,7 +160,7 @@ pub fn existing_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
 /// The node's object in any other world, if one is alive: the one whose listeners the node's
 /// object here shares.
 fn sibling_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
     let state = shared(context);
     let state = state.borrow();
     (0..state.worlds)
@@ -161,17 +172,10 @@ fn sibling_wrapper(context: &Context, id: NodeId) -> Option<JsObject> {
 fn class_name(dom: &Dom, id: NodeId) -> Option<&'static str> {
     let node = dom.get(id)?;
     Some(match &node.kind {
-        NodeKind::Document
-            if dom
-                .children(id)
-                .iter()
-                .any(|c| dom.get(*c).and_then(|n| n.tag()) == Some("html")) =>
-        {
-            "HTMLDocument"
-        }
-        NodeKind::Document => "Document",
+        NodeKind::Document => dom.document_class(id),
         NodeKind::Text(_) => "Text",
         NodeKind::Comment(_) => "Comment",
+        NodeKind::ProcessingInstruction { .. } => "ProcessingInstruction",
         NodeKind::Fragment => "DocumentFragment",
         NodeKind::Doctype(_) => "DocumentType",
         NodeKind::Element(tag) => match node.namespace {
@@ -197,25 +201,25 @@ pub fn wrap(context: &mut Context, id: NodeId) -> JsValue {
 }
 
 fn make_wrapper(context: &mut Context, id: NodeId) -> Option<JsObject> {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
+    // Made of the classes of the realm of its document's window, as a browser makes it.
+    let home = super::frames::class_world(context, id);
+    // Making the world of the node's window may have made the node's object (its `document`).
+    if let Some(made) = existing_wrapper(context, id) {
+        return Some(made);
+    }
     let prototype = {
         let state = shared(context);
         let state = state.borrow();
         if state.dom.is_shadow_root(id) {
-            state.prototype(world, "ShadowRoot")
+            state.prototype(home, "ShadowRoot")
         } else {
-            state.prototype(world, class_name(&state.dom, id)?)
+            state.prototype(home, class_name(&state.dom, id)?)
         }
     };
-    let object = match sibling_wrapper(context, id) {
-        Some(sibling) => verve::dom_events::host_target_beside_in(
-            prototype,
-            host_id_of(id),
-            &sibling,
-            context.heap_mut(),
-        ),
-        None => verve::dom_events::host_target_in(prototype, host_id_of(id), context.heap_mut()),
-    };
+    let sibling = sibling_wrapper(context, id);
+    let object =
+        super::legacy::node_object(context, id, prototype, host_id_of(id), sibling.as_ref());
     shared(context)
         .borrow_mut()
         .wrappers
@@ -230,24 +234,14 @@ pub fn wrap_opt(context: &mut Context, id: Option<NodeId>) -> JsValue {
     }
 }
 
-/// The objects of `ids`, as a `NodeList`: an array, with `item`.
+/// The objects of `ids` as they are now, as a static `NodeList`.
 pub fn node_list(ids: Vec<NodeId>, context: &mut Context) -> JsValue {
-    list_object(ids, "NodeList", context)
-}
-
-fn list_object(ids: Vec<NodeId>, class: &str, context: &mut Context) -> JsValue {
-    let values = ids.into_iter().map(|id| wrap(context, id)).collect();
-    let list = native::array(context, values);
-    if let Some(object) = list.as_object() {
-        let prototype = crate::state::class_prototype(context, class);
-        object.set_prototype_in(Some(prototype), context.heap_mut());
-    }
-    list
+    super::live::static_node_list(context, ids)
 }
 
 /// Remembers `object` as the node's object, linked to its parent's.
 pub fn adopt(context: &mut Context, id: NodeId, object: &JsObject) {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
     shared(context)
         .borrow_mut()
         .wrappers
@@ -256,7 +250,7 @@ pub fn adopt(context: &mut Context, id: NodeId, object: &JsObject) {
 }
 
 fn link(context: &mut Context, mut id: NodeId, object: &JsObject) {
-    let world = verve::current_world(context);
+    let world = kept_under(context);
     let mut object = object.clone();
     loop {
         let Some(parent) = read_dom(context, |dom| dom.parent(id)) else {
@@ -268,8 +262,8 @@ fn link(context: &mut Context, mut id: NodeId, object: &JsObject) {
         let Some(parent_object) = existing.or_else(|| make_wrapper(context, parent)) else {
             break;
         };
-        verve::dom_events::hold(&object, |held| held.push(parent_object.clone()));
-        verve::dom_events::hold(&parent_object, |held| held.push(object.clone()));
+        verve::dom_events::hold(&object, |held| held.push(parent_object.clone().into()));
+        verve::dom_events::hold(&parent_object, |held| held.push(object.clone().into()));
         shared(context)
             .borrow_mut()
             .links
@@ -289,9 +283,14 @@ pub fn relink(context: &mut Context) {
     if moved.is_empty() {
         return;
     }
+    // Once for each world's objects: the page's realms share theirs, and a world discarded has
+    // none.
     let worlds = shared(context).borrow().worlds;
     for world in 0..worlds {
-        verve::in_world(context, world, |cx| relink_world(cx, moved.clone()));
+        let own = verve::object_world(context, world) == world;
+        if own && verve::world_realm(context, world).is_some() {
+            verve::in_world(context, world, |cx| relink_world(cx, moved.clone()));
+        }
     }
 }
 
@@ -320,7 +319,9 @@ fn relink_world(context: &mut Context, moved: Vec<NodeId>) {
         if let Some(old) = old {
             removed.entry(old).or_default().insert(object.clone());
             if let Some(old_object) = existing_wrapper(context, old) {
-                verve::dom_events::hold(&object, |held| held.retain(|o| o != &old_object));
+                verve::dom_events::hold(&object, |held| {
+                    held.retain(|o| !o.equals_js_object(&old_object));
+                });
             }
         }
         due.push((id, object));
@@ -328,7 +329,9 @@ fn relink_world(context: &mut Context, moved: Vec<NodeId>) {
     // 同一父节点的 JS 保活边也一次删除，否则批量 DOM 搬移仍会退化成平方级。
     for (parent, removed) in removed {
         if let Some(object) = existing_wrapper(context, parent) {
-            verve::dom_events::hold(&object, |held| held.retain(|o| !removed.contains(o)));
+            verve::dom_events::hold(&object, |held| {
+                held.retain(|o| !removed.contains(&o.to_js_object()));
+            });
         }
     }
     for (id, object) in due {
@@ -346,7 +349,7 @@ pub fn node_or_text(value: &JsValue, context: &mut Context) -> JsResult<NodeId> 
 }
 
 /// `nodes` — nodes or strings — as one node: the node itself, or a fragment of them.
-fn convert_nodes(
+pub(super) fn convert_nodes(
     args: &[JsValue],
     parent: NodeId,
     removing: &[NodeId],
@@ -437,7 +440,12 @@ fn can_hold(
                 !dom.contains(*id, parent)
                     && matches!(
                         dom.get(*id).map(|n| &n.kind),
-                        Some(NodeKind::Element(_) | NodeKind::Doctype(_) | NodeKind::Comment(_))
+                        Some(
+                            NodeKind::Element(_)
+                                | NodeKind::Doctype(_)
+                                | NodeKind::Comment(_)
+                                | NodeKind::ProcessingInstruction { .. }
+                        )
                     )
             })
     } else {
@@ -445,7 +453,12 @@ fn can_hold(
     }
 }
 
-fn viable_sibling(context: &Context, id: NodeId, args: &[JsValue], step: isize) -> Option<NodeId> {
+pub(super) fn viable_sibling(
+    context: &Context,
+    id: NodeId,
+    args: &[JsValue],
+    step: isize,
+) -> Option<NodeId> {
     let nodes: std::collections::HashSet<NodeId> = args.iter().filter_map(node_id).collect();
     read_dom(context, |dom| {
         let mut next = dom.sibling(id, step, false);
@@ -501,6 +514,7 @@ const NODE_ACCESSORS: &[Accessor] = &[
             Ok(read_dom(cx, |dom| match dom.get(id).map(|n| &n.kind) {
                 Some(NodeKind::Element(_)) => 1,
                 Some(NodeKind::Text(_)) => 3,
+                Some(NodeKind::ProcessingInstruction { .. }) => 7,
                 Some(NodeKind::Comment(_)) => 8,
                 Some(NodeKind::Document) => 9,
                 Some(NodeKind::Doctype(_)) => 10,
@@ -519,8 +533,9 @@ const NODE_ACCESSORS: &[Accessor] = &[
                     Some(NodeKind::Element(_)) => crate::html::qualified_name(dom, id, true),
                     Some(NodeKind::Text(_)) => "#text".into(),
                     Some(NodeKind::Comment(_)) => "#comment".into(),
+                    Some(NodeKind::ProcessingInstruction(pi)) => pi.target.to_string(),
                     Some(NodeKind::Document) => "#document".into(),
-                    Some(NodeKind::Doctype(name)) => name.clone(),
+                    Some(NodeKind::Doctype(name)) => name.to_string(),
                     _ => "#document-fragment".into(),
                 }
             })))
@@ -618,9 +633,9 @@ const NODE_ACCESSORS: &[Accessor] = &[
         "nodeValue",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| match dom.get(id).map(|n| &n.kind) {
-                Some(NodeKind::Text(t) | NodeKind::Comment(t)) => js_text(t),
-                _ => JsValue::null(),
+            Ok(read_dom(cx, |dom| match dom.get(id).and_then(Node::data) {
+                Some(t) => js_text(t),
+                None => JsValue::null(),
             }))
         }),
         // A text's or a comment's own; on anything else, nothing.
@@ -643,7 +658,7 @@ const NODE_ACCESSORS: &[Accessor] = &[
                 if matches!(dom.get(id).map(|n| &n.kind), Some(NodeKind::Document)) {
                     return None;
                 }
-                Some(dom.document_of(id).unwrap_or(dom.document))
+                Some(dom.node_document(id))
             });
             Ok(wrap_opt(cx, doc))
         }),
@@ -659,7 +674,13 @@ const NODE_ACCESSORS: &[Accessor] = &[
     ),
     (
         "baseURI",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().base_url().as_str()))),
+        Some(|this, _, cx| {
+            let id = node_of(this)?;
+            let state = shared(cx);
+            let state = state.borrow();
+            let base = state.document_base(state.dom.node_document(id));
+            Ok(js_text(base.as_str()))
+        }),
         None,
     ),
 ];
@@ -844,420 +865,12 @@ fn equal_nodes(dom: &Dom, a: NodeId, b: NodeId) -> bool {
     ax.sort();
     ay.sort();
     ax == ay
-        && x.children.len() == y.children.len()
-        && x.children
+        && x.children().len() == y.children().len()
+        && x.children()
             .iter()
-            .zip(&y.children)
+            .zip(y.children())
             .all(|(c, d)| equal_nodes(dom, *c, *d))
 }
-
-// ─── ParentNode and ChildNode ───────────────────────────────────────────────────────────────
-
-pub const PARENT_NODE_METHODS: &[Method] = &[
-    ("append", 0, |this, args, cx| {
-        let parent = node_of(this)?;
-        let node = convert_nodes(args, parent, &[], cx)?;
-        insert(cx, parent, node, None, "append")?;
-        Ok(JsValue::undefined())
-    }),
-    ("prepend", 0, |this, args, cx| {
-        let parent = node_of(this)?;
-        let node = convert_nodes(args, parent, &[], cx)?;
-        let first = read_dom(cx, |dom| dom.children(parent).first().copied());
-        insert(cx, parent, node, first, "prepend")?;
-        Ok(JsValue::undefined())
-    }),
-    ("replaceChildren", 0, |this, args, cx| {
-        let parent = node_of(this)?;
-        let removing = read_dom(cx, |dom| dom.children(parent).to_vec());
-        let node = convert_nodes(args, parent, &removing, cx)?;
-        with_dom(cx, |dom| dom.empty(parent));
-        insert(cx, parent, node, None, "replaceChildren")?;
-        Ok(JsValue::undefined())
-    }),
-    ("querySelector", 1, |this, args, cx| {
-        let id = node_of(this)?;
-        let selector = query_selector(args, cx)?;
-        let found = read_dom(cx, |dom| {
-            let scope = dom.scope_of(id);
-            selector
-                .select(dom, dom.descendants(id), Some(scope), true)
-                .into_iter()
-                .next()
-        });
-        Ok(wrap_opt(cx, found))
-    }),
-    ("querySelectorAll", 1, |this, args, cx| {
-        let id = node_of(this)?;
-        let selector = query_selector(args, cx)?;
-        let found = read_dom(cx, |dom| {
-            let scope = dom.scope_of(id);
-            selector.select(dom, dom.descendants(id), Some(scope), false)
-        });
-        Ok(node_list(found, cx))
-    }),
-    ("getElementsByClassName", 1, |this, args, cx| {
-        let id = node_of(this)?;
-        let classes = arg_text(args, 0, cx)?;
-        let wanted: Vec<String> = classes.split_whitespace().map(str::to_owned).collect();
-        super::live::collection(cx, move |dom| {
-            if wanted.is_empty() {
-                return Vec::new();
-            }
-            dom.descendants(id)
-                .into_iter()
-                .filter(|n| {
-                    dom.get(*n)
-                        .is_some_and(|n| wanted.iter().all(|c| n.has_class(c)))
-                })
-                .collect()
-        })
-    }),
-    ("getElementsByTagName", 1, |this, args, cx| {
-        let id = node_of(this)?;
-        let tag = arg_text(args, 0, cx)?.to_ascii_lowercase();
-        super::live::collection(cx, move |dom| {
-            dom.descendants(id)
-                .into_iter()
-                .filter(|n| tag == "*" || dom.get(*n).and_then(|n| n.tag()) == Some(tag.as_str()))
-                .collect()
-        })
-    }),
-    ("getElementsByTagNameNS", 2, |this, args, cx| {
-        let id = node_of(this)?;
-        let namespace = opt_string(args, 0, cx)?;
-        let tag = arg_text(args, 1, cx)?;
-        super::live::collection(cx, move |dom| {
-            let in_namespace = |n: &Node| {
-                namespace.as_deref() == Some("*") || n.namespace.uri() == namespace.as_deref()
-            };
-            // HTML tags are kept lower case; the others as they were written.
-            let named = |n: &Node| {
-                tag == "*"
-                    || n.tag() == Some(tag.as_str())
-                    || (n.namespace == Namespace::Html
-                        && n.tag() == Some(&tag.to_ascii_lowercase()))
-            };
-            let wanted = |id: &NodeId| dom.get(*id).is_some_and(|n| in_namespace(n) && named(n));
-            dom.descendants(id).into_iter().filter(wanted).collect()
-        })
-    }),
-];
-
-/// `querySelector`'s selector, or its `SyntaxError`.
-pub fn query_selector(
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<crate::css::SelectorList> {
-    let selector = arg_text(args, 0, context)?;
-    crate::css::SelectorList::parse(&selector).map_err(|error| {
-        dom_error(
-            context,
-            &format!(
-                "Failed to execute 'querySelector' on 'Document': {}",
-                error.0
-            ),
-            "SyntaxError",
-        )
-    })
-}
-
-fn element_children(dom: &Dom, id: NodeId) -> Vec<NodeId> {
-    dom.children(id)
-        .iter()
-        .copied()
-        .filter(|c| dom.get(*c).is_some_and(|n| n.is_element()))
-        .collect()
-}
-
-pub const PARENT_NODE_ACCESSORS: &[Accessor] = &[
-    (
-        "children",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            super::live::same_collection(this, "children", cx, move |dom| element_children(dom, id))
-        }),
-        None,
-    ),
-    (
-        "childElementCount",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            Ok(read_dom(cx, |dom| element_children(dom, id).len()).into())
-        }),
-        None,
-    ),
-    (
-        "firstElementChild",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            let child = read_dom(cx, |dom| element_children(dom, id).first().copied());
-            Ok(wrap_opt(cx, child))
-        }),
-        None,
-    ),
-    (
-        "lastElementChild",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            let child = read_dom(cx, |dom| element_children(dom, id).last().copied());
-            Ok(wrap_opt(cx, child))
-        }),
-        None,
-    ),
-];
-
-pub const CHILD_NODE_METHODS: &[Method] = &[
-    ("remove", 0, |this, _, cx| {
-        let id = node_of(this)?;
-        with_dom(cx, |dom| dom.detach(id));
-        Ok(JsValue::undefined())
-    }),
-    ("before", 0, |this, args, cx| {
-        let id = node_of(this)?;
-        let Some(parent) = read_dom(cx, |dom| dom.parent(id)) else {
-            return Ok(JsValue::undefined());
-        };
-        let previous = viable_sibling(cx, id, args, -1);
-        let node = convert_nodes(args, parent, &[], cx)?;
-        let next = read_dom(cx, |dom| {
-            previous.map_or_else(
-                || dom.children(parent).first().copied(),
-                |p| dom.sibling(p, 1, false),
-            )
-        });
-        insert(cx, parent, node, next, "before")?;
-        Ok(JsValue::undefined())
-    }),
-    ("after", 0, |this, args, cx| {
-        let id = node_of(this)?;
-        let Some(parent) = read_dom(cx, |dom| dom.parent(id)) else {
-            return Ok(JsValue::undefined());
-        };
-        let next = viable_sibling(cx, id, args, 1);
-        let node = convert_nodes(args, parent, &[], cx)?;
-        insert(cx, parent, node, next, "after")?;
-        Ok(JsValue::undefined())
-    }),
-    ("replaceWith", 0, |this, args, cx| {
-        let id = node_of(this)?;
-        let Some(parent) = read_dom(cx, |dom| dom.parent(id)) else {
-            return Ok(JsValue::undefined());
-        };
-        let next = viable_sibling(cx, id, args, 1);
-        let node = convert_nodes(args, parent, &[id], cx)?;
-        if node != id {
-            if read_dom(cx, |dom| dom.parent(id)) == Some(parent) {
-                with_dom(cx, |dom| dom.detach(id));
-            }
-            insert(cx, parent, node, next, "replaceWith")?;
-        }
-        Ok(JsValue::undefined())
-    }),
-];
-
-pub const CHILD_NODE_ACCESSORS: &[Accessor] = &[
-    (
-        "nextElementSibling",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            let next = read_dom(cx, |dom| dom.sibling(id, 1, true));
-            Ok(wrap_opt(cx, next))
-        }),
-        None,
-    ),
-    (
-        "previousElementSibling",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            let previous = read_dom(cx, |dom| dom.sibling(id, -1, true));
-            Ok(wrap_opt(cx, previous))
-        }),
-        None,
-    ),
-];
-
-// ─── CharacterData, Text, Comment ───────────────────────────────────────────────────────────
-
-fn data_of(this: &JsValue, context: &Context) -> JsResult<(NodeId, String)> {
-    let id = node_of(this)?;
-    let data = read_dom(context, |dom| {
-        dom.get(id).and_then(|n| n.data()).map(str::to_owned)
-    });
-    data.map(|d| (id, d))
-        .ok_or_else(|| type_error("Illegal invocation: not CharacterData"))
-}
-
-fn utf16(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
-}
-
-/// `offset` and `count` in UTF-16 units over `units`, clamped as the DOM clamps them.
-fn span(units: &[u16], offset: f64, count: f64) -> (usize, usize) {
-    let start = (offset.max(0.) as usize).min(units.len());
-    let end = (start + count.max(0.) as usize).min(units.len());
-    (start, end)
-}
-
-const CHARACTER_DATA_ACCESSORS: &[Accessor] = &[
-    (
-        "data",
-        Some(|this, _, cx| Ok(js_text(&data_of(this, cx)?.1))),
-        Some(|this, args, cx| {
-            let id = node_of(this)?;
-            let value = opt_string(args, 0, cx)?.unwrap_or_default();
-            // Setting the same data still replaces it, so boundaries in it go to 0.
-            let total = utf16(&data_of(this, cx)?.1).len();
-            with_dom(cx, |dom| dom.replace_data(id, 0, total, &value));
-            Ok(JsValue::undefined())
-        }),
-    ),
-    (
-        "length",
-        Some(|this, _, cx| Ok(utf16(&data_of(this, cx)?.1).len().into())),
-        None,
-    ),
-];
-
-/// The `IndexSizeError` of a character offset past the end of the data.
-fn check_offset(cx: &mut Context, units: &[u16], offset: f64) -> JsResult<()> {
-    if offset > units.len() as f64 {
-        return Err(dom_error(cx, "字符偏移超出数据长度", "IndexSizeError"));
-    }
-    Ok(())
-}
-
-const CHARACTER_DATA_METHODS: &[Method] = &[
-    ("appendData", 1, |this, args, cx| {
-        let (id, data) = data_of(this, cx)?;
-        let more = arg_text(args, 0, cx)?;
-        let end = utf16(&data).len();
-        with_dom(cx, |dom| dom.replace_data(id, end, 0, &more));
-        Ok(JsValue::undefined())
-    }),
-    ("insertData", 2, |this, args, cx| {
-        let (id, data) = data_of(this, cx)?;
-        let offset = f64::from(arg(args, 0).to_u32(cx)?);
-        let more = arg_text(args, 1, cx)?;
-        let units = utf16(&data);
-        check_offset(cx, &units, offset)?;
-        let (at, _) = span(&units, offset, 0.);
-        with_dom(cx, |dom| dom.replace_data(id, at, 0, &more));
-        Ok(JsValue::undefined())
-    }),
-    ("deleteData", 2, |this, args, cx| {
-        let (id, data) = data_of(this, cx)?;
-        let (offset, count) = (
-            f64::from(arg(args, 0).to_u32(cx)?),
-            f64::from(arg(args, 1).to_u32(cx)?),
-        );
-        let units = utf16(&data);
-        check_offset(cx, &units, offset)?;
-        let (start, end) = span(&units, offset, count);
-        with_dom(cx, |dom| dom.replace_data(id, start, end - start, ""));
-        Ok(JsValue::undefined())
-    }),
-    ("replaceData", 3, |this, args, cx| {
-        let (id, data) = data_of(this, cx)?;
-        let (offset, count) = (
-            f64::from(arg(args, 0).to_u32(cx)?),
-            f64::from(arg(args, 1).to_u32(cx)?),
-        );
-        let more = arg_text(args, 2, cx)?;
-        let units = utf16(&data);
-        check_offset(cx, &units, offset)?;
-        let (start, end) = span(&units, offset, count);
-        with_dom(cx, |dom| dom.replace_data(id, start, end - start, &more));
-        Ok(JsValue::undefined())
-    }),
-    ("substringData", 2, |this, args, cx| {
-        let (_, data) = data_of(this, cx)?;
-        let (offset, count) = (
-            f64::from(arg(args, 0).to_u32(cx)?),
-            f64::from(arg(args, 1).to_u32(cx)?),
-        );
-        let units = utf16(&data);
-        let (start, end) = span(&units, offset, count);
-        Ok(js_text(&String::from_utf16_lossy(&units[start..end])))
-    }),
-];
-
-const TEXT_METHODS: &[Method] = &[("splitText", 1, |this, args, cx| {
-    let (id, data) = data_of(this, cx)?;
-    let offset = f64::from(arg(args, 0).to_u32(cx)?);
-    let units = utf16(&data);
-    if offset as usize > units.len() {
-        return Err(dom_error(
-            cx,
-            "Failed to execute 'splitText' on 'Text': The offset is larger than the Text node's length.",
-            "IndexSizeError",
-        ));
-    }
-    let (at, _) = span(&units, offset, 0.);
-    let Some(rest) = with_dom(cx, |dom| dom.split_text(id, at)) else {
-        return Err(type_error("Illegal invocation: not a Text node"));
-    };
-    Ok(wrap(cx, rest))
-})];
-
-const TEXT_ACCESSORS: &[Accessor] = &[
-    (
-        "wholeText",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            Ok(js_text(&read_dom(cx, |dom| {
-                let mut start = id;
-                while let Some(previous) = dom
-                    .sibling(start, -1, false)
-                    .filter(|p| dom.get(*p).is_some_and(|n| n.is_text()))
-                {
-                    start = previous;
-                }
-                let mut out = String::new();
-                let mut at = Some(start);
-                while let Some(node) = at.filter(|n| dom.get(*n).is_some_and(|n| n.is_text())) {
-                    out.push_str(dom.get(node).and_then(|n| n.data()).unwrap_or(""));
-                    at = dom.sibling(node, 1, false);
-                }
-                out
-            })))
-        }),
-        None,
-    ),
-    ("assignedSlot", Some(|_, _, _| Ok(JsValue::null())), None),
-];
-
-/// `new Text(data)`, `new Comment(data)`, `new DocumentFragment()`: the node made, its object
-/// on the prototype of the class `new` named.
-fn construct_node(
-    new_target: &JsValue,
-    context: &mut Context,
-    make: impl FnOnce(&mut Dom) -> NodeId,
-) -> JsResult<JsValue> {
-    let prototype = prototype_of_target(new_target, context)?;
-    let id = with_dom(context, make);
-    let object = verve::dom_events::host_target_in(prototype, host_id_of(id), context.heap_mut());
-    adopt(context, id, &object);
-    Ok(object.into())
-}
-
-const DOCTYPE_ACCESSORS: &[Accessor] = &[
-    (
-        "name",
-        Some(|this, _, cx| {
-            let id = node_of(this)?;
-            Ok(js_text(&read_dom(cx, |dom| {
-                match dom.get(id).map(|n| &n.kind) {
-                    Some(NodeKind::Doctype(name)) => name.clone(),
-                    _ => String::new(),
-                }
-            })))
-        }),
-        None,
-    ),
-    ("publicId", Some(|_, _, _| Ok(js_text(""))), None),
-    ("systemId", Some(|_, _, _| Ok(js_text(""))), None),
-];
 
 pub fn install(context: &mut Context) -> JsResult<()> {
     install_node_class(context)?;
@@ -1316,177 +929,3 @@ fn install_node_class(context: &mut Context) -> JsResult<()> {
     }
     Ok(())
 }
-
-fn install_character_data(context: &mut Context) -> JsResult<()> {
-    webidl_class(
-        context,
-        WebIdlClass {
-            name: "CharacterData",
-            length: 0,
-            construct: illegal_constructor,
-            parent: Some("Node"),
-            methods: CHARACTER_DATA_METHODS,
-            accessors: CHARACTER_DATA_ACCESSORS,
-            statics: &[],
-            global: true,
-        },
-    )?;
-    let (_, character_data) = crate::state::class_of(context, "CharacterData").expect("made");
-    super::extend_prototype(
-        context,
-        &character_data,
-        CHILD_NODE_METHODS,
-        CHILD_NODE_ACCESSORS,
-    )?;
-    webidl_class(
-        context,
-        WebIdlClass {
-            name: "Text",
-            length: 1,
-            construct: |new_target, args, cx| {
-                let content = opt_string(args, 0, cx)?.unwrap_or_default();
-                construct_node(new_target, cx, |dom| dom.create_text(&content))
-            },
-            parent: Some("CharacterData"),
-            methods: TEXT_METHODS,
-            accessors: TEXT_ACCESSORS,
-            statics: &[],
-            global: true,
-        },
-    )?;
-    webidl_class(
-        context,
-        WebIdlClass {
-            name: "CDATASection",
-            length: 0,
-            construct: illegal_constructor,
-            parent: Some("Text"),
-            methods: &[],
-            accessors: &[],
-            statics: &[],
-            global: true,
-        },
-    )?;
-    webidl_class(
-        context,
-        WebIdlClass {
-            name: "Comment",
-            length: 1,
-            construct: |new_target, args, cx| {
-                let data = opt_string(args, 0, cx)?.unwrap_or_default();
-                construct_node(new_target, cx, |dom| dom.create_comment(&data))
-            },
-            parent: Some("CharacterData"),
-            methods: &[],
-            accessors: &[],
-            statics: &[],
-            global: true,
-        },
-    )?;
-    Ok(())
-}
-
-fn install_fragment(context: &mut Context) -> JsResult<()> {
-    webidl_class(
-        context,
-        WebIdlClass {
-            name: "DocumentFragment",
-            length: 0,
-            construct: |new_target, _, cx| construct_node(new_target, cx, Dom::create_fragment),
-            parent: Some("Node"),
-            methods: PARENT_NODE_METHODS,
-            accessors: PARENT_NODE_ACCESSORS,
-            statics: &[],
-            global: true,
-        },
-    )?;
-    let (_, fragment) = crate::state::class_of(context, "DocumentFragment").expect("made");
-    super::extend_prototype(
-        context,
-        &fragment,
-        &[("getElementById", 1, |this, args, cx| {
-            let root = node_of(this)?;
-            let wanted = arg_text(args, 0, cx)?;
-            let found = read_dom(cx, |dom| {
-                dom.descendants(root)
-                    .into_iter()
-                    .find(|n| dom.get(*n).and_then(|n| n.attr("id")) == Some(wanted.as_str()))
-            });
-            Ok(wrap_opt(cx, found))
-        })],
-        &[],
-    )?;
-    Ok(())
-}
-
-fn install_doctype_and_lists(context: &mut Context) -> JsResult<()> {
-    webidl_class(
-        context,
-        WebIdlClass {
-            name: "DocumentType",
-            length: 0,
-            construct: illegal_constructor,
-            parent: Some("Node"),
-            methods: CHILD_NODE_METHODS,
-            accessors: DOCTYPE_ACCESSORS,
-            statics: &[],
-            global: true,
-        },
-    )?;
-    // Lists of nodes are arrays here, with the list's own methods on top.
-    let array_prototype = context.intrinsics().constructors().array().prototype();
-    for (name, methods) in [
-        ("NodeList", LIST_METHODS),
-        ("FileList", LIST_METHODS),
-        ("HTMLCollection", COLLECTION_METHODS),
-    ] {
-        let (_, prototype) = webidl_class(
-            context,
-            WebIdlClass {
-                name,
-                length: 0,
-                construct: illegal_constructor,
-                parent: None,
-                methods,
-                accessors: &[],
-                statics: &[],
-                global: true,
-            },
-        )?;
-        prototype.set_prototype_in(Some(array_prototype.clone()), context.heap_mut());
-    }
-    Ok(())
-}
-
-const LIST_METHODS: &[Method] = &[("item", 1, |this, args, cx| {
-    let at = arg(args, 0).to_number(cx)?;
-    let found = match this.as_object() {
-        Some(list) if at >= 0. => list.get(at as u32, cx)?,
-        _ => JsValue::undefined(),
-    };
-    Ok(if found.is_undefined() {
-        JsValue::null()
-    } else {
-        found
-    })
-})];
-
-const COLLECTION_METHODS: &[Method] = &[
-    ("item", 1, |this, args, cx| {
-        let at = arg(args, 0).to_number(cx)?;
-        let found = match this.as_object() {
-            Some(list) if at >= 0. => list.get(at as u32, cx)?,
-            _ => JsValue::undefined(),
-        };
-        Ok(if found.is_undefined() {
-            JsValue::null()
-        } else {
-            found
-        })
-    }),
-    ("namedItem", 1, |this, args, cx| {
-        let name = arg_text(args, 0, cx)?;
-        let nodes: Vec<NodeId> = list_of(this, cx)?.iter().filter_map(node_id).collect();
-        Ok(wrap_opt(cx, super::live::named_item(cx, &nodes, &name)))
-    }),
-];

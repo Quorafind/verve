@@ -114,6 +114,10 @@ pub(crate) struct DragState {
     pub(crate) words: Option<std::ops::Range<usize>>,
     /// The range input whose thumb is held, and its value at the press.
     pub(crate) range: Option<(NodeId, String)>,
+    /// The media element whose built-in seek or volume track is being dragged.
+    pub(crate) media: Option<(NodeId, crate::controls::media_controls::MediaDragKind)>,
+    /// The media built-in button pressed on `mousedown`, awaiting an uncancelled `click`.
+    pub(crate) media_button: Option<(NodeId, crate::controls::media_controls::MediaButtonKind)>,
     /// A range input let go with a value that is not the one it was pressed at: its `change` is
     /// owed after the `mouseup`.
     pub(crate) changed: Option<NodeId>,
@@ -251,9 +255,12 @@ impl Document {
         self.view.borrow_mut().drag.field = None;
         self.view.borrow_mut().drag.words = None;
         self.view.borrow_mut().drag.range = None;
+        self.view.borrow_mut().drag.media = None;
+        self.view.borrow_mut().drag.media_button = None;
         let pressed = pointer.button == 0 && placed && !armed;
         if pressed
             && (self.range_pressed(runtime, target, pointer)
+                || self.media_pressed(runtime, target, pointer)
                 || self.list_pressed(runtime, target, pointer))
         {
             return;
@@ -285,7 +292,7 @@ impl Document {
             while let Some(node) = at {
                 if matches!(
                     state.dom.get(node).and_then(|n| n.tag()),
-                    Some("input" | "textarea" | "select" | "button" | "option")
+                    Some("input" | "textarea" | "select" | "button" | "option" | "video" | "audio")
                 ) {
                     found = true;
                     break;
@@ -350,6 +357,7 @@ impl Document {
     /// The pointer moved with a selecting press down: the selection reaches to it.
     fn extend_selecting(&self, runtime: &mut verve::Runtime, pointer: &Pointer) {
         if self.range_moved(runtime, pointer)
+            || self.media_moved(runtime, pointer)
             || self.list_moved(runtime, pointer)
             || self.drag_in_field(runtime, pointer)
         {
@@ -508,6 +516,7 @@ impl Document {
             self.view.borrow_mut().drag.anchor = None;
             self.view.borrow_mut().drag.field = None;
             self.range_released();
+            self.media_released();
             self.list_released();
             let mut phase = self.phase();
             if matches!(*phase, Phase::Pressed(_)) {
@@ -515,6 +524,7 @@ impl Document {
             }
             return None;
         };
+        self.view.borrow_mut().drag.media_button = None;
         if active.over != Some(target) {
             self.aim(runtime, &mut active, target, pointer, true);
         }

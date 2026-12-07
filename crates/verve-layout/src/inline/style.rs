@@ -11,12 +11,12 @@ use std::sync::Arc;
 use verve_dom::css::{Style, color_with};
 use verve_dom::{NodeId, Snapshot};
 
-use super::breaks::{OverflowWrap, WordBreak};
+use super::breaks::{Hyphens, OverflowWrap, WordBreak};
 use super::space::{Transform, WhiteSpace};
 use crate::cache::{LayoutCache, is_cacheable_text};
 use crate::display_list::{Border, DecorationKind, Rgba};
 use crate::fonts::{self, FontRegistry, Platform};
-use crate::measure::{FontKey, FontMetrics, TextMeasurer};
+use crate::measure::{FontKey, FontMetrics, FontRequest, Slant, TextMeasurer};
 use crate::paint_style::{Paint, border_side_width};
 use crate::shadow;
 use crate::value::{Dim, Units, length_percent, number, pixels, words};
@@ -104,7 +104,7 @@ pub struct TextShadow {
 pub struct TextPaint {
     pub color: Rgba,
     pub decorations: Vec<TextDecoration>,
-    pub shadow: Option<TextShadow>,
+    pub shadows: Vec<TextShadow>,
 }
 
 /// Everything layout reads of an element to lay its text out.
@@ -118,6 +118,7 @@ pub(crate) struct TextStyle {
     pub white_space: WhiteSpace,
     pub word_break: WordBreak,
     pub overflow_wrap: OverflowWrap,
+    pub hyphens: Hyphens,
     pub align: TextAlign,
     /// `text-indent`: pixels or a share of the containing block.
     pub indent: Dim,
@@ -135,7 +136,10 @@ pub(crate) struct TextStyle {
     /// What the element's own `text-decoration` adds; the ancestors' are added when its text is
     /// collected.
     pub decorations: Vec<TextDecoration>,
-    pub shadow: Option<TextShadow>,
+    pub shadows: Vec<TextShadow>,
+    /// Shared default paint (`color` + own `decorations` + own `shadows`), reused directly by text
+    /// items that have no decorations inherited from ancestor inline/block elements.
+    pub default_paint: Arc<TextPaint>,
     /// `user-select: none`: the text takes no part in hit testing for selections.
     pub select_none: bool,
 }
@@ -148,7 +152,17 @@ impl TextStyle {
         TextPaint {
             color: self.color,
             decorations,
-            shadow: self.shadow,
+            shadows: self.shadows.clone(),
+        }
+    }
+
+    /// Returns a shared [`TextPaint`], cloning [`Self::default_paint`] without heap allocation when
+    /// no ancestor decorations apply.
+    pub(crate) fn paint_arc(&self, inherited: &[TextDecoration]) -> Arc<TextPaint> {
+        if inherited.is_empty() {
+            Arc::clone(&self.default_paint)
+        } else {
+            Arc::new(self.paint(inherited))
         }
     }
 }
@@ -356,13 +370,15 @@ fn from_reader(
         .unwrap_or([0., 0., 0., 1.]);
     let declared = fonts::split_families(reader.text_or("font-family", ""));
     let families = fonts::stack(reader.env.platform, &declared, lang, reader.env.registry);
-    let italic = matches!(
-        reader
-            .text_or("font-style", "normal")
-            .split_whitespace()
-            .next(),
-        Some("italic" | "oblique")
-    );
+    let request = FontRequest {
+        weight,
+        slant: Slant::parse(reader.text_or("font-style", "normal")),
+        stretch: reader
+            .text("font-stretch")
+            .or_else(|| reader.text("font-width"))
+            .and_then(verve_dom::stretch_percent)
+            .unwrap_or(100.),
+    };
     let wrap = reader
         .text("overflow-wrap")
         .filter(|text| *text != "normal")
@@ -375,7 +391,14 @@ fn from_reader(
         overflow_wrap = OverflowWrap::Anywhere;
         word_break = "normal";
     }
-    let font = reader.env.measurer.resolve(&families, weight, italic);
+    let font = reader.env.measurer.resolve(&families, request);
+    let own_decorations = decorations(reader, color);
+    let own_shadows = text_shadows(reader, color);
+    let default_paint = Arc::new(TextPaint {
+        color,
+        decorations: own_decorations.clone(),
+        shadows: own_shadows.clone(),
+    });
     TextStyle {
         size,
         font,
@@ -384,6 +407,12 @@ fn from_reader(
         white_space: WhiteSpace::parse(reader.text_or("white-space", "normal")),
         word_break: WordBreak::parse(word_break),
         overflow_wrap,
+        hyphens: Hyphens::parse(
+            reader
+                .text("hyphens")
+                .or_else(|| reader.text("-webkit-hyphens"))
+                .unwrap_or("manual"),
+        ),
         align: text_align(reader.text_or("text-align", "start")),
         indent: reader
             .inherited_length("text-indent")
@@ -400,15 +429,9 @@ fn from_reader(
             .text("-webkit-line-clamp")
             .and_then(|text| text.trim().parse::<u32>().ok())
             .filter(|lines| *lines > 0),
-        decorations: decorations(reader, color),
-        shadow: reader
-            .text("text-shadow")
-            .and_then(|text| shadow::parse(text, color, &reader.units).into_iter().next())
-            .map(|shadow| TextShadow {
-                offset: shadow.offset,
-                blur: shadow.blur,
-                color: shadow.color,
-            }),
+        decorations: own_decorations,
+        shadows: own_shadows,
+        default_paint,
         select_none: matches!(
             reader
                 .text("user-select")
@@ -416,6 +439,23 @@ fn from_reader(
             Some("none")
         ),
     }
+}
+
+fn text_shadows(reader: &Reader, color: Rgba) -> Vec<TextShadow> {
+    reader
+        .text("text-shadow")
+        .map(|text| {
+            shadow::parse(text, color, &reader.units)
+                .into_iter()
+                .filter(|shadow| !shadow.inset)
+                .map(|shadow| TextShadow {
+                    offset: shadow.offset,
+                    blur: shadow.blur,
+                    color: shadow.color,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn line_height(reader: &Reader) -> LineHeight {
@@ -640,6 +680,14 @@ pub(crate) struct Edges {
 }
 
 impl Edges {
+    /// Whether all margins, paddings, and border widths are zero.
+    pub(crate) fn is_zero(&self) -> bool {
+        let zero_dim = |d: Dim| matches!(d, Dim::Px(v) | Dim::Percent(v) if v == 0.);
+        self.border == [0.; 4]
+            && self.margin.into_iter().all(zero_dim)
+            && self.padding.into_iter().all(zero_dim)
+    }
+
     /// Takes away the margin, border and padding of one side (0 top, 1 right, 2 bottom, 3 left).
     pub(crate) fn cut(&mut self, side: usize) {
         self.margin[side] = Dim::Px(0.);
@@ -659,8 +707,8 @@ pub(crate) fn margins_of(env: &Env, node: NodeId) -> [Dim; 4] {
     })
 }
 
-/// The margins, paddings and border widths of an inline element.
-pub(crate) fn edges_of(env: &Env, node: NodeId) -> Edges {
+/// The margins, paddings and border widths of an inline element; `None` when all sides are zero.
+pub(crate) fn edges_of(env: &Env, node: NodeId) -> Option<Box<Edges>> {
     let reader = unit_reader(env, node);
     let margin = std::array::from_fn(|side| {
         reader
@@ -681,11 +729,12 @@ pub(crate) fn edges_of(env: &Env, node: NodeId) -> Edges {
             &reader.units,
         )
     });
-    Edges {
+    let edges = Edges {
         margin,
         padding,
         border,
-    }
+    };
+    (!edges.is_zero()).then(|| Box::new(edges))
 }
 
 /// What an inline element paints of its own box: a plain background colour, a border and rounded

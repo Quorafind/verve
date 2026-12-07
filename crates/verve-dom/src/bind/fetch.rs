@@ -1,9 +1,12 @@
 //! DOM 地址解析与传输分离；真正的请求仍经过安装前的 Verve fetch 和权限链。
 
 use boa_engine::heap::{HeapObj, HeapVal};
-use boa_engine::{Context, JsResult, JsValue, js_string};
+use boa_engine::{
+    Context, JsObject, JsResult, JsValue, js_string, object::builtins::JsProxyBuilder,
+    property::Attribute,
+};
 use boa_heap::Trace;
-use verve::native::{self, arg, closure, get, js_text, text_of, type_error};
+use verve::native::{self, arg, closure, get, js_text, list_of, text_of, type_error};
 
 use crate::state::shared;
 
@@ -26,35 +29,121 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     let original = original
         .as_callable()
         .ok_or_else(|| type_error("DOM requires the runtime's fetch"))?;
-    let request = global.get(js_string!("Request"), context)?;
+    let request = install_request_proxy(context)?;
     // The page loads its own subresources through this one, whatever it makes of `window.fetch`.
-    shared(context).borrow_mut().load.original_fetch = Some(original.clone().into());
-    shared(context).borrow_mut().load.original_response_url = response_url_getter(context);
+    // The page loads its subresources through the window's world's, not a frame's, which goes.
+    let first = shared(context).borrow().load.original_fetch.is_none();
+    if first {
+        shared(context).borrow_mut().load.original_fetch = Some(original.clone().into());
+        shared(context).borrow_mut().load.original_response_url = response_url_getter(context);
+    }
     let captures = Captures {
         original: HeapObj::from_js_object(original),
         request: HeapVal::from_js_value(request),
-        xhr: false,
     };
-    let fetch = closure(context, "fetch", 0, page_fetch, captures.clone());
-    shared(context).borrow_mut().load.dom_fetch = Some(fetch.clone().into());
+    let fetch = closure(context, "fetch", 0, page_fetch, captures);
+    if first {
+        shared(context).borrow_mut().load.dom_fetch = Some(fetch.clone().into());
+    }
     global.set(js_string!("fetch"), fetch, true, context)?;
-    let xhr = Captures {
-        original: captures.original.clone(),
-        request: captures.request.clone(),
-        xhr: true,
-    };
-    let xhr = closure(context, "fetch", 0, page_fetch, xhr);
-    shared(context).borrow_mut().load.dom_xhr_fetch = Some(xhr.into());
     Ok(())
 }
 
-/// What the page's `fetch` (and the `XMLHttpRequest` that asks through its twin) keeps.
+/// What an `XMLHttpRequest` asks for: `init` of `url` through the runtime's `fetch` as the page
+/// asks, whatever the page did to `window.fetch`. The loader answers what it claims; every
+/// scheme the loader forwards may be asked, which `supportFetchAPI` does not limit. A
+/// cross-origin request is preflighted even when simple when `preflight` (its `upload` has a
+/// listener). A `synchronous` request asks the loader for an answer at once. Answers the promise
+/// of the response.
+pub(crate) fn xhr_fetch(
+    context: &mut Context,
+    url: &url::Url,
+    init: JsValue,
+    (preflight, synchronous): (bool, bool),
+) -> JsResult<JsValue> {
+    let original = shared(context)
+        .borrow()
+        .load
+        .original_fetch
+        .clone()
+        .ok_or_else(|| type_error("Failed to fetch"))?;
+    if crate::load::claims(context, url) {
+        let method = text_of(&get(&init, "method", context)?, context)?;
+        if synchronous {
+            return crate::load::fetch_now(context, url.clone(), &method);
+        }
+        return crate::load::fetch_response(context, url.clone(), &method);
+    }
+    let forwarded = crate::load::forwards(context, url);
+    // A page of a scheme with no origin is cross-origin to everything, itself included: its
+    // `XMLHttpRequest` to a custom scheme fails (Electron 39.8.10, probe3 `bare`), where a
+    // standard scheme's page reads its own.
+    if forwarded && opaque_page_asks_custom(context, url) {
+        return Err(type_error("Failed to fetch"));
+    }
+    if !forwarded && !crate::load::is_network(url.scheme()) {
+        return Err(type_error("fetch does not support this URL scheme"));
+    }
+    let args = [js_text(url.as_str()), init];
+    let call = |cx: &mut Context| verve::call(cx, &original, &JsValue::undefined(), &args);
+    // The page's own request: the same-origin policy holds for it (`docs/cors.md`).
+    match page_client(context, "XMLHttpRequest") {
+        Some(client) => {
+            let client = verve::browser_net::PageClient {
+                preflight,
+                ..client
+            };
+            verve::browser_net::as_page_with(context, client, call)
+        }
+        None => call(context),
+    }
+}
+
+/// Wraps `globalThis.Request` so relative URLs (e.g. `new Request('/models/foo.glb')`) resolve
+/// against the document's `base_url` before constructing Verve's native `Request`.
+fn install_request_proxy(context: &mut Context) -> JsResult<JsValue> {
+    let original = context
+        .global_object()
+        .get(js_string!("Request"), context)?;
+    let Some(original_obj) = original.as_object() else {
+        return Ok(original);
+    };
+    let proxy = JsProxyBuilder::new(original_obj)
+        .construct(|_, args, cx| {
+            let target_val = arg(args, 0);
+            let target = target_val
+                .as_object()
+                .ok_or_else(|| type_error("no Request"))?;
+            let mut given = list_of(&arg(args, 1), cx)?;
+            let new_target = arg(args, 2);
+            if let Some(first) = given.first() {
+                let is_request = first.is_object() && first.instance_of(&target_val, cx)?;
+                if !is_request {
+                    let address = text_of(first, cx)?;
+                    let resolved = super::frames::window_base(cx)
+                        .join(&address)
+                        .map_err(|_| type_error(format!("Failed to parse URL from {address}")))?;
+                    given[0] = js_text(resolved.as_str());
+                }
+            }
+            let made = target.construct(&given, new_target.as_object().as_ref(), cx)?;
+            Ok(made.into())
+        })
+        .build(context)?;
+    let value: JsValue = JsObject::from(proxy).into();
+    context.register_global_property(
+        js_string!("Request"),
+        value.clone(),
+        Attribute::WRITABLE | Attribute::CONFIGURABLE,
+    )?;
+    Ok(value)
+}
+
+/// What the page's `fetch` keeps.
 #[derive(Clone, Trace)]
 struct Captures {
     original: HeapObj,
     request: HeapVal,
-    /// Asked by `XMLHttpRequest`, which `supportFetchAPI` does not limit.
-    xhr: bool,
 }
 
 fn page_fetch(
@@ -83,9 +172,7 @@ fn fetch_of(
     } else {
         text_of(&input, context)?
     };
-    let url = shared(context)
-        .borrow()
-        .base_url()
+    let url = super::frames::window_base(context)
         .join(&address)
         .map_err(|_| type_error(format!("Failed to parse URL from {address}")))?;
     if crate::load::claims(context, &url) {
@@ -93,13 +180,7 @@ fn fetch_of(
         return crate::load::fetch_response(context, url, &method);
     }
     let forwarded = crate::load::forwards(context, &url);
-    if forwarded && !captures.xhr && !crate::load::allows_fetch(context, &url) {
-        return Err(type_error("Failed to fetch"));
-    }
-    // A page of a scheme with no origin is cross-origin to everything, itself included: its
-    // `XMLHttpRequest` to a custom scheme fails (Electron 39.8.10, probe3 `bare`), where a
-    // standard scheme's page reads its own.
-    if forwarded && captures.xhr && opaque_page_asks_custom(context, &url) {
+    if forwarded && !crate::load::allows_fetch(context, &url) {
         return Err(type_error("Failed to fetch"));
     }
     if !forwarded && !crate::load::is_network(url.scheme()) {
@@ -114,15 +195,37 @@ fn fetch_of(
             sent[0] = js_text(url.as_str());
         }
     }
-    captures.original.to_js_object().call(this, &sent, context)
+    let original = captures.original.to_js_object();
+    // The page's own request: the same-origin policy holds for it (`docs/cors.md`).
+    match page_client(context, "fetch") {
+        Some(client) => {
+            verve::browser_net::as_page_with(context, client, |cx| original.call(this, &sent, cx))
+        }
+        None => original.call(this, &sent, context),
+    }
+}
+
+/// The page a request goes from: the running window's document, its origin as the origin
+/// header writes it and its address as `Referer` does (an `about:blank` frame's is its
+/// creator's). `None` without web security, where every request goes as it is.
+fn page_client(context: &Context, what: &'static str) -> Option<verve::browser_net::PageClient> {
+    let doc = super::frames::window_document(context);
+    let state = shared(context);
+    let state = state.borrow();
+    (!state.universal_access).then(|| verve::browser_net::PageClient {
+        origin: state.document_origin(doc),
+        what,
+        preflight: false,
+        referrer: state.document_url(state.origin_document(doc)).to_string(),
+    })
 }
 
 /// Whether a page with no origin (a document of a non-standard custom scheme) asks `url`, a
 /// custom scheme's address.
 fn opaque_page_asks_custom(context: &Context, url: &url::Url) -> bool {
+    let page = super::frames::window_base(context);
     let state = shared(context);
     let state = state.borrow();
-    let page = state.base_url();
     !matches!(url.scheme(), "http" | "https" | "file" | "data" | "blob")
         && state.schemes.origin_of(&page) == "null"
 }

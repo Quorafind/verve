@@ -881,8 +881,13 @@ fn fire(target: &JsObject, kind: &str, extra: &[(&str, JsValue)], context: &mut 
         object(context)
     };
     let _ = event.set(js_string!("type"), js_text(kind), false, context);
-    let _ = event.set(js_string!("target"), target.clone(), false, context);
-    let _ = event.set(js_string!("currentTarget"), target.clone(), false, context);
+    if crate::dom_events::is_event(&event) {
+        // A real `IDBVersionChangeEvent`: its targets are accessors, which writes do not reach.
+        let _ = crate::dom_events::set_targets(&event.clone().into(), &target.clone().into());
+    } else {
+        let _ = event.set(js_string!("target"), target.clone(), false, context);
+        let _ = event.set(js_string!("currentTarget"), target.clone(), false, context);
+    }
     for (key, value) in extra {
         let _ = event.set(JsString::from(*key), value.clone(), false, context);
     }

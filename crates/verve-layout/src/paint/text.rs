@@ -5,15 +5,14 @@
 //! content is in (which, for a block that scrolls, includes its own frame).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use verve_dom::{NodeId, Rect};
 
 use super::{Effect, Painter};
 use crate::controls::{self, ControlKind, ControlLook, shifted};
-use crate::display_list::{Border, DecorationKind, Fill, PaintItem, Rgba};
-use crate::inline::{DecorationStyle, Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
-use crate::measure::TextMeasurer;
+use crate::display_list::{Border, BoxItem, ControlItem, DecorationKind, Fill, PaintItem, Rgba};
+use crate::inline::{Fragment, LineBox, SpanBox, SpanPaint, TextFragment};
+use crate::measure::{Glyphs, TextMeasurer};
 use crate::place::{Around, clips_in_frame, padding_box};
 
 /// A collapsed caret painted inside a focused `contenteditable` editing host.
@@ -53,7 +52,7 @@ impl Painter<'_> {
         };
         let node = &tree.boxes[index];
         let owner = if node.anonymous {
-            node.parent.unwrap_or(index)
+            node.parent().unwrap_or(index)
         } else {
             index
         };
@@ -70,7 +69,21 @@ impl Painter<'_> {
             controls::field_selection(self.text.snapshot, tree.boxes[owner].node, &layout)
         });
         let selected = own.as_ref().or_else(|| self.text.selection.get(&index));
+        let owner_paint = &tree.boxes[owner].props.paint;
+        let text_clip_fills = if owner_paint.clip_text {
+            let owner_rect = self.placed.paint_rect[owner];
+            let fills = owner_paint.fills(
+                [owner_rect.width, owner_rect.height],
+                self.laid.padding[owner],
+                self.tree.viewport,
+                &mut self.rasters,
+            );
+            (!fills.is_empty()).then_some((owner_rect, fills))
+        } else {
+            None
+        };
         let mut opened = false;
+        let mut pushed_text_clip = false;
         let clipped = clips_in_frame(&around).next().is_some();
         for line in &layout.lines {
             if clipped && !reaches(line, origin, &around) {
@@ -79,6 +92,13 @@ impl Painter<'_> {
             if !opened {
                 self.enter(&wanted);
                 opened = true;
+                if let Some((bounds, fills)) = &text_clip_fills {
+                    self.items.push(PaintItem::PushTextClip {
+                        bounds: *bounds,
+                        fills: fills.clone(),
+                    });
+                    pushed_text_clip = true;
+                }
             }
             for span in &line.spans {
                 if let Some(paint) = &span.paint {
@@ -97,6 +117,9 @@ impl Painter<'_> {
                 }
             }
         }
+        if pushed_text_clip {
+            self.items.push(PaintItem::PopTextClip);
+        }
         self.text_field(index, &wanted);
         self.editable_caret(index, Some(&wanted));
     }
@@ -113,7 +136,7 @@ impl Painter<'_> {
         let tree = self.tree;
         let node = &tree.boxes[index];
         let owner = if node.anonymous {
-            node.parent.unwrap_or(index)
+            node.parent().unwrap_or(index)
         } else {
             index
         };
@@ -132,7 +155,7 @@ impl Painter<'_> {
             let owned = self.wanted(&around);
             self.enter(&owned);
         }
-        self.items.push(PaintItem::Control {
+        self.items.push(PaintItem::Control(Box::new(ControlItem {
             node: caret.node,
             bounds: rect,
             kind: ControlKind::TextField {
@@ -147,7 +170,7 @@ impl Painter<'_> {
                 caret: caret.color,
                 disabled: false,
             },
-        });
+        })));
     }
 
     /// What the content of box `index` is painted inside: what the box itself is, and its own
@@ -187,19 +210,21 @@ impl Painter<'_> {
         if bounds.width <= 0. || bounds.height <= 0. {
             return;
         }
-        self.items.push(PaintItem::Box {
+        self.items.push(PaintItem::Box(Box::new(BoxItem {
             node: 0,
             bounds,
             radii: [0.; 4],
+            radii_y: None,
             background: vec![Fill::Color(SELECTION)],
+            background_blend: Vec::new(),
             border: Border::NONE,
             shadows: Vec::new(),
-        });
+        })));
     }
 
     /// One piece of text: its shadow, its glyphs, then the lines drawn through it.
     fn glyphs(&mut self, text: &TextFragment, origin: [f32; 2]) {
-        if let Some(bullet) = text.bullet {
+        if let Some(bullet) = text.bullet() {
             // The bullet of an `inside` list marker is a dot, not glyphs.
             let x = bullet.inside_at(origin[0] + text.x, text.width);
             self.items.extend(bullet.items(
@@ -210,30 +235,29 @@ impl Painter<'_> {
             ));
             return;
         }
-        if text.run.glyphs.is_empty() {
+        if text.glyphs.is_empty() {
             return;
         }
         let at = [origin[0] + text.x, origin[1] + text.baseline];
-        let glyphs = &text.run.glyphs;
-        if let Some(shadow) = text.paint.shadow {
+        let glyphs = &text.glyphs;
+        if !text.paint.shadows.is_empty() {
             // A shadow is the text's shape in one colour: an emoji has none of its own.
-            let shaped = if glyphs.iter().any(|glyph| glyph.is_emoji) {
-                glyphs
-                    .iter()
-                    .filter(|glyph| !glyph.is_emoji)
-                    .copied()
-                    .collect()
+            let shaped: Glyphs = if glyphs.has_emoji() {
+                glyphs.iter().filter(|glyph| !glyph.is_emoji).collect()
             } else {
-                Arc::clone(glyphs)
+                glyphs.clone()
             };
-            self.items.push(PaintItem::Glyphs {
-                node: text.node,
-                origin: [at[0] + shadow.offset[0], at[1] + shadow.offset[1]],
-                font: text.run.font,
-                size: text.run.size,
-                color: shadow.color,
-                glyphs: shaped,
-            });
+            // CSS Text Decoration 3: first shadow in the list paints on top, so emit in reverse.
+            for shadow in text.paint.shadows.iter().rev() {
+                self.items.push(PaintItem::Glyphs {
+                    node: text.node,
+                    origin: [at[0] + shadow.offset[0], at[1] + shadow.offset[1]],
+                    font: text.font,
+                    size: text.size,
+                    color: shadow.color,
+                    glyphs: shaped.clone(),
+                });
+            }
         }
         // Underlines and overlines go under the glyphs, a line through them over (CSS 2.1
         // Appendix E, 7.2.1.4.1).
@@ -241,18 +265,18 @@ impl Painter<'_> {
         self.items.push(PaintItem::Glyphs {
             node: text.node,
             origin: at,
-            font: text.run.font,
-            size: text.run.size,
+            font: text.font,
+            size: text.size,
             color: text.paint.color,
-            glyphs: Arc::clone(glyphs),
+            glyphs: glyphs.clone(),
         });
         self.decorations(text, at, false);
     }
 
     /// The decorations of `text` that go under its glyphs (`under`) or over them.
     fn decorations(&mut self, text: &TextFragment, at: [f32; 2], under: bool) {
-        let size = text.run.size;
-        let metrics = self.text.measurer.metrics(text.run.font, size);
+        let size = text.size;
+        let metrics = self.text.measurer.metrics(text.font, size);
         for decoration in &text.paint.decorations {
             let below = decoration.kind != DecorationKind::LineThrough;
             if decoration.color[3] <= 0. || below != under {
@@ -271,7 +295,7 @@ impl Painter<'_> {
                 kind: decoration.kind,
                 bounds: Rect::new(at[0], top, text.width, thickness),
                 color: decoration.color,
-                wavy: decoration.style == DecorationStyle::Wavy,
+                style: decoration.style,
             });
         }
     }
@@ -297,14 +321,20 @@ fn reaches(line: &LineBox, origin: [f32; 2], around: &[Around]) -> bool {
 /// Where the glyphs and decorations of `text` can reach: from about 1.2 em above the baseline to
 /// 0.6 em below it, and the shadow's offset on top of that.
 fn ink(text: &TextFragment, origin: [f32; 2]) -> Rect {
-    let size = text.run.size;
-    let [dx, dy] = text.paint.shadow.map_or([0.; 2], |shadow| shadow.offset);
+    let size = text.size;
+    let (mut min_dx, mut max_dx, mut min_dy, mut max_dy) = (0_f32, 0_f32, 0_f32, 0_f32);
+    for shadow in &text.paint.shadows {
+        min_dx = min_dx.min(shadow.offset[0] - shadow.blur);
+        max_dx = max_dx.max(shadow.offset[0] + shadow.blur);
+        min_dy = min_dy.min(shadow.offset[1] - shadow.blur);
+        max_dy = max_dy.max(shadow.offset[1] + shadow.blur);
+    }
     let baseline = origin[1] + text.baseline;
     Rect::new(
-        origin[0] + text.x + dx.min(0.),
-        baseline - 1.2 * size + dy.min(0.),
-        text.width + dx.abs(),
-        1.8 * size + dy.abs(),
+        origin[0] + text.x + min_dx,
+        baseline - 1.2 * size + min_dy,
+        text.width + (max_dx - min_dx),
+        1.8 * size + (max_dy - min_dy),
     )
 }
 
@@ -328,12 +358,14 @@ fn span_box(span: &SpanBox, paint: &SpanPaint, origin: [f32; 2]) -> PaintItem {
     } else {
         Vec::new()
     };
-    PaintItem::Box {
+    PaintItem::Box(Box::new(BoxItem {
         node: span.node,
         bounds: shifted(span.rect, origin),
         radii,
+        radii_y: None,
         background,
+        background_blend: Vec::new(),
         border,
         shadows: Vec::new(),
-    }
+    }))
 }

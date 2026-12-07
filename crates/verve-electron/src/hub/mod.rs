@@ -26,6 +26,7 @@ mod code_cache;
 pub mod cookies;
 mod diagnostics;
 mod inspector;
+pub(crate) mod lane;
 mod proxy;
 mod records;
 mod renderers;

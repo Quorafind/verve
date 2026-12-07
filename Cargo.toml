@@ -1,6 +1,6 @@
 [package]
 name = "verve"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Verve: a lightweight Rust JavaScript/TypeScript runtime (Node.js-compatible CLI, embeddable isolate runtime, and the core of Verve's single-binary Electron replacement)."
@@ -20,9 +20,12 @@ path = "src/bin/verve.rs"
 # `verve-electron`: Electron on Verve, the app's processes and the messages between them.
 # `verve-gpui`: the shell those processes' windows are drawn by, and the `electron` binary.
 # `verve-layout`: the boxes of a page, laid out on its own thread, and the display list that draws them.
-members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
+# `verve-page`: shared page engine glue (layout/DOM bridge, async image decode, input protocol), with zero GPUI/Electron deps.
+# `verve-webview`: embeddable GPUI webview component (`DomView`, `DomElement`, `GpuiMeasurer`, `screenshot`), zero Electron deps.
+# `verve-browser`: standalone multi-tab sandboxed web browser, zero Electron deps.
+members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
 # Boa keeps its own workspace, as upstream has it, so `git subtree pull` stays a plain merge.
-exclude = ["boa"]
+exclude = ["boa", "patches/taffy"]
 
 [workspace.dependencies]
 # GPUI is Rebon's fork of Zed's, at the revision Rebon itself locks (rebon/app/Cargo.toml,
@@ -110,6 +113,12 @@ hickory-resolver = { version = "0.24", features = ["system-config"], optional = 
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 # Native trust anchors; loaded off the JavaScript thread.
 rustls-native-certs = "0.8"
+# Bundled Mozilla root certificates so Windows lazy-downloaded roots (e.g. Certainly, new ISRG/GTS)
+# verify reliably on first visit alongside system/enterprise trust anchors.
+webpki-roots = "1.0"
+# Every encoding of the WHATWG Encoding Standard, for `TextDecoder` and `TextDecoderStream`
+# (and the documents and forms of `verve-dom`).
+encoding_rs = "0.8"
 # Node's PEM ca/cert/key options, parsed without OpenSSL.
 rustls-pemfile = "2.2"
 # Decode getPeerCertificate metadata; TLS verification itself remains rustls/webpki. Only with
@@ -212,6 +221,9 @@ boa_interner = { path = "boa/core/interner" }
 boa_macros = { path = "boa/core/macros" }
 boa_parser = { path = "boa/core/parser" }
 boa_string = { path = "boa/core/string" }
+# Local patch for `taffy = 0.13.0` fixing the IEEE-754 `f32` ULP infinite loop in CSS Grid
+# `distribute_space_up_to_limits` (e.g. `47.76185 + (218.84532 - 47.76185) < 218.84532`).
+taffy = { path = "patches/taffy" }
 
 # The interpreter unoptimised is several times slower, in tests as anywhere.
 [profile.dev.package.boa_engine]

@@ -31,12 +31,15 @@ impl Dom {
                 continue;
             }
             if let Some(node) = slot.node.take() {
+                self.named_values.remove_node(&node);
+                self.encodings.forget(at);
                 match Arc::try_unwrap(node) {
-                    Ok(node) => stack.extend(node.children),
-                    Err(shared) => stack.extend(shared.children.iter().copied()),
+                    Ok(mut node) => stack.extend(node.children_mut().take_vec()),
+                    Err(shared) => stack.extend(shared.children().iter().copied()),
                 }
                 stack.extend(self.shadows.forget(at));
                 stack.extend(self.iframes.forget(at));
+                self.owners.remove(&at);
                 slot.connected = false;
                 // A place whose generations ran out is retired: no id is ever given twice.
                 if slot.generation < MAX_GENERATION {
@@ -50,6 +53,10 @@ impl Dom {
                 self.pinned.remove(&at);
                 self.started.remove(&at);
                 self.parser_made.remove(&at);
+                self.nonces.remove(&at);
+                self.doctype_ids.remove(&at);
+                self.forget_xml(at);
+                self.form_links.remove(&at);
                 self.note_slot_input(None);
                 freed.push(at);
             }

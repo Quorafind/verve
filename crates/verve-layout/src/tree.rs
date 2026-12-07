@@ -14,10 +14,11 @@
 //! stood, for the insets the style leaves `auto` on both sides.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use taffy::style_helpers::{auto, length};
-use taffy::{LengthPercentage, Size, TaffyTree};
+use taffy::{LengthPercentage, Size};
 use verve_dom::css::initial_value;
 use verve_dom::{NodeId, Snapshot};
 
@@ -25,24 +26,43 @@ use crate::cache::{LayoutCache, is_cacheable_box};
 use crate::fonts::FontRegistry;
 use crate::grid::Areas;
 use crate::inline::{Ifc, InlineLayout, Parts};
+use crate::layout_tree::{CellPlacement, LayoutTree, StylePool};
 use crate::marker::Marker;
 use crate::measure::TextMeasurer;
 use crate::props::{BoxProps, Display, Follow, Position, ReadContext, effective_display, read};
 use crate::value::{Units, pixels, words};
 
-/// One box of the page.
+/// Sentinel for an absent box/taffy/DOM index in compact `u32` fields on [`BoxNode`].
+const NO_INDEX: u32 = u32::MAX;
+
+#[inline]
+fn pack_index(index: Option<usize>) -> u32 {
+    index.map_or(NO_INDEX, |i| i as u32)
+}
+
+#[inline]
+fn unpack_index(raw: u32) -> Option<usize> {
+    (raw != NO_INDEX).then_some(raw as usize)
+}
+
+/// One box of the page (48 bytes).
 pub(crate) struct BoxNode {
     pub node: NodeId,
-    pub props: BoxProps,
+    pub props: Rc<BoxProps>,
     pub taffy: taffy::NodeId,
-    /// The box taffy lays this one out in; `None` is the initial containing block.
-    pub parent: Option<usize>,
+    /// The box taffy lays this one out in; `NO_INDEX` is the initial containing block.
+    parent_raw: u32,
     /// The box this one is painted inside, in the flat tree.
-    pub flat_parent: Option<usize>,
-    /// The boxes painted inside this one, in tree order (`order` applied for flex and grid).
-    pub children: Vec<usize>,
+    flat_parent_raw: u32,
     /// Where the box would be without its insets, for an absolute box laid out elsewhere.
-    pub ghost: Option<taffy::NodeId>,
+    ghost_raw: u32,
+    /// The element a generated box (`::before`, `::after`) is made for: `node` is the id of the
+    /// box (see `verve_dom::dom::pseudo_node`), and what the pointer hits there is this element.
+    pseudo_of_raw: u32,
+    /// Range in [`BoxTree::child_pool`] of the boxes painted inside this one, in tree order
+    /// (`order` applied for flex and grid).
+    children_start: u32,
+    children_len: u32,
     /// Which axes (x, y) take their position from the ghost.
     pub follows_ghost: [bool; 2],
     /// A box that holds a run of inline content beside block boxes: it stands for no element
@@ -50,12 +70,65 @@ pub(crate) struct BoxNode {
     pub anonymous: bool,
     /// An atomic inline: a box in a line, laid out on its own and placed by the line.
     pub atomic: bool,
-    /// The element a generated box (`::before`, `::after`) is made for: `node` is the id of the
-    /// box (see `verve_dom::dom::pseudo_node`), and what the pointer hits there is this element.
-    pub pseudo_of: Option<NodeId>,
 }
 
 impl BoxNode {
+    #[inline]
+    pub(crate) fn parent(&self) -> Option<usize> {
+        unpack_index(self.parent_raw)
+    }
+
+    #[inline]
+    pub(crate) fn flat_parent(&self) -> Option<usize> {
+        unpack_index(self.flat_parent_raw)
+    }
+
+    #[inline]
+    pub(crate) fn ghost(&self) -> Option<taffy::NodeId> {
+        unpack_index(self.ghost_raw).map(taffy::NodeId::from)
+    }
+
+    #[inline]
+    pub(crate) fn set_ghost(&mut self, ghost: Option<taffy::NodeId>) {
+        self.ghost_raw = ghost.map_or(NO_INDEX, |id| usize::from(id) as u32);
+    }
+
+    #[inline]
+    pub(crate) fn pseudo_of(&self) -> Option<NodeId> {
+        (self.pseudo_of_raw != NO_INDEX).then_some(self.pseudo_of_raw)
+    }
+
+    #[inline]
+    pub(crate) fn has_children(&self) -> bool {
+        self.children_len != 0
+    }
+
+    #[inline]
+    pub(crate) fn new(
+        node: NodeId,
+        props: Rc<BoxProps>,
+        parent: Option<usize>,
+        flat_parent: Option<usize>,
+        follows_ghost: [bool; 2],
+        anonymous: bool,
+        pseudo_of: Option<NodeId>,
+    ) -> Self {
+        Self {
+            node,
+            props,
+            taffy: taffy::NodeId::new(0),
+            parent_raw: pack_index(parent),
+            flat_parent_raw: pack_index(flat_parent),
+            ghost_raw: NO_INDEX,
+            pseudo_of_raw: pseudo_of.unwrap_or(NO_INDEX),
+            children_start: 0,
+            children_len: 0,
+            follows_ghost,
+            anonymous,
+            atomic: false,
+        }
+    }
+
     /// Whether layout changes this box's taffy style from the one its props say (a percentage
     /// padding or a size that follows what it holds, or a position that follows its ghost):
     /// such a box keeps its own copy of the style, to put back. Every other box's taffy style is
@@ -65,12 +138,19 @@ impl BoxNode {
             || self.props.follow != Follow::Nothing
             || self.follows_ghost != [false; 2]
             || self.props.position.is_out_of_flow()
+            || self.props.intrinsic_width.is_some()
+            || self.props.has_calcs()
+            || self.props.anchor().is_some()
+            || self.props.subgrid != [false; 2]
+            || self.props.multicol().is_some()
     }
 
-    /// Lets go of the box's copy of its style when taffy's is the same.
+    /// Lets go of the box's own style copy when unshared and taffy's is the same.
     pub(crate) fn shed_style(&mut self) {
-        if !self.settled() {
-            self.props.style = None;
+        if !self.settled()
+            && let Some(props) = Rc::get_mut(&mut self.props)
+        {
+            props.style = None;
         }
     }
 }
@@ -84,6 +164,21 @@ impl BoxTree {
             .style
             .as_deref()
             .or_else(|| self.taffy.style(node.taffy).ok())
+    }
+
+    /// The box indices painted inside box `index`, in tree order (`order` applied for flex/grid).
+    #[inline]
+    pub(crate) fn children(&self, index: usize) -> &[u32] {
+        let node = &self.boxes[index];
+        let start = node.children_start as usize;
+        let len = node.children_len as usize;
+        &self.child_pool[start..start + len]
+    }
+
+    /// Looks up the non-anonymous box index for `node`.
+    #[inline]
+    pub(crate) fn box_of(&self, node: NodeId) -> Option<usize> {
+        self.by_node.get(&node).map(|&idx| idx as usize)
     }
 }
 
@@ -101,8 +196,10 @@ pub(crate) struct AtomRef {
 /// The boxes of a page, in an order where a parent always comes before its children.
 pub(crate) struct BoxTree {
     pub boxes: Vec<BoxNode>,
+    /// Flat child index pool indexed by [`BoxNode::children_start`] and [`BoxNode::children_len`].
+    child_pool: Vec<u32>,
     /// The tree taffy lays out; a block of inline content is a leaf holding its [`Ifc`].
-    pub taffy: TaffyTree<Ifc>,
+    pub taffy: LayoutTree<Ifc>,
     /// The initial containing block: the viewport at the origin.
     pub root: taffy::NodeId,
     pub viewport: (f32, f32),
@@ -110,7 +207,7 @@ pub(crate) struct BoxTree {
     pub html: Option<usize>,
     /// The box of `<body>`, whose background the page may take over.
     pub body: Option<usize>,
-    pub by_node: HashMap<NodeId, usize>,
+    pub by_node: HashMap<NodeId, u32>,
     /// How many style values fell back to their initial value.
     pub unsupported: u32,
     /// Every atomic inline.
@@ -134,9 +231,11 @@ pub(crate) struct BoxTree {
     pub laid_once: bool,
     /// For each atomic inline, the room (`avail`) it was last sized for, once it was: an atom
     /// whose taffy root has not been made dirty since, offered the same room, is as it was.
-    pub atom_sized: Vec<Option<Option<f32>>>,
+    pub atom_sized: Vec<Option<(Option<f32>, Option<f32>)>>,
     /// The `outside` list markers, by the box of their item: painted by it, in no line.
     pub markers: HashMap<usize, Marker>,
+    /// Box indices of elements currently in the HTML Top Layer, bottom to top.
+    pub top_layer: Vec<usize>,
 }
 
 /// Where a table cell goes in the grid a table becomes.
@@ -150,14 +249,46 @@ struct Cell {
     fill_width: bool,
 }
 
+#[derive(Clone, Copy)]
+enum TableSection {
+    Header,
+    Body,
+    Footer,
+}
+
+type TableRowEntry = (Option<NodeId>, Vec<NodeId>);
+
+#[derive(Default)]
+struct TableParts {
+    header_rows: Vec<TableRowEntry>,
+    body_rows: Vec<TableRowEntry>,
+    footer_rows: Vec<TableRowEntry>,
+    top_captions: Vec<NodeId>,
+    bottom_captions: Vec<NodeId>,
+}
+
+impl TableParts {
+    fn bucket(&mut self, section: TableSection) -> &mut Vec<TableRowEntry> {
+        match section {
+            TableSection::Header => &mut self.header_rows,
+            TableSection::Body => &mut self.body_rows,
+            TableSection::Footer => &mut self.footer_rows,
+        }
+    }
+}
+
 pub(crate) struct Builder<'a> {
     pub snapshot: &'a Snapshot,
     pub root_font_size: f32,
     pub boxes: Vec<BoxNode>,
+    /// Per-box children collected during tree construction and flattened into `BoxTree::child_pool`.
+    pub box_children: Vec<Vec<usize>>,
     /// The ancestors that can contain absolute boxes, innermost last: a box, whether it is
     /// positioned and whether it has a transform.
     pub containers: Vec<(usize, bool, bool)>,
     cell: Option<Cell>,
+    /// Table cell / caption grid placements installed onto `LayoutTree` nodes during `finish`.
+    cell_placements: Vec<(usize, CellPlacement)>,
     pub unsupported: u32,
     pub measurer: Arc<dyn TextMeasurer>,
     pub fonts: &'a FontRegistry,
@@ -166,6 +297,8 @@ pub(crate) struct Builder<'a> {
     pub ifcs: Vec<(usize, Parts)>,
     /// The `outside` list markers, by box.
     pub markers: Vec<(usize, Marker)>,
+    /// Current CSS `open-quote` / `close-quote` nesting depth.
+    pub quote_depth: usize,
 }
 
 /// The boxes of the document and a taffy tree holding their styles, ready to be laid out. Text is
@@ -182,14 +315,17 @@ pub(crate) fn build(
         snapshot,
         root_font_size,
         boxes: Vec::new(),
+        box_children: Vec::new(),
         containers: Vec::new(),
         cell: None,
+        cell_placements: Vec::new(),
         unsupported: 0,
         measurer: measurer.clone(),
         fonts,
         cache,
         ifcs: Vec::new(),
         markers: Vec::new(),
+        quote_depth: 0,
     };
     let mut top = Vec::new();
     builder.visit(snapshot.dom.html, None, None, &mut top);
@@ -211,14 +347,17 @@ impl<'a> Builder<'a> {
             snapshot,
             root_font_size,
             boxes: Vec::new(),
+            box_children: Vec::new(),
             containers: Vec::new(),
             cell: None,
+            cell_placements: Vec::new(),
             unsupported: 0,
             measurer: measurer.clone(),
             fonts,
             cache,
             ifcs: Vec::new(),
             markers: Vec::new(),
+            quote_depth: 0,
         }
     }
 
@@ -230,33 +369,34 @@ impl<'a> Builder<'a> {
         areas: Option<&Areas>,
         blockify: bool,
         in_grid: bool,
-    ) -> BoxProps {
+    ) -> Rc<BoxProps> {
         let tag = self.snapshot.dom.get(node).and_then(|n| n.tag());
         if let Some(arc) = self.snapshot.node_style_arc(node)
+            && !self.snapshot.dom.is_in_top_layer(node)
             && is_cacheable_box(tag, arc, areas)
         {
             let initial = Display::parse(initial_value("display", tag).unwrap_or("inline"));
             if let Some(cached) = self.cache.get_props(arc, initial, blockify, in_grid) {
                 return cached;
             }
-            let props = read_props(
+            let props = Rc::new(read_props(
                 self.snapshot,
                 &*self.measurer,
                 self.root_font_size,
                 node,
                 (areas, blockify, in_grid),
-            );
+            ));
             self.cache
                 .insert_props(arc, initial, blockify, in_grid, &props);
             return props;
         }
-        read_props(
+        Rc::new(read_props(
             self.snapshot,
             &*self.measurer,
             self.root_font_size,
             node,
             (areas, blockify, in_grid),
-        )
+        ))
     }
 }
 
@@ -343,47 +483,53 @@ impl Builder<'_> {
     pub(crate) fn make_box(
         &mut self,
         node: NodeId,
-        mut props: BoxProps,
+        mut props: Rc<BoxProps>,
         parent: Option<usize>,
         out: &mut Vec<usize>,
     ) {
-        if let Some(cell) = self.cell.take() {
+        let placement = self.cell.take().map(|cell| {
             place_cell(&mut props, cell);
-        }
+            CellPlacement {
+                row: cell.row,
+                column: cell.column,
+                row_span: cell.row_span,
+                column_span: cell.column_span,
+            }
+        });
         let index = self.boxes.len();
+        if let Some(placement) = placement {
+            self.cell_placements.push((index, placement));
+        }
         let layout_parent = self.layout_parent(&props, parent);
         let ghost_axes = ghost_axes(&props, parent != layout_parent);
-        self.boxes.push(BoxNode {
+        let pseudo_of = self.snapshot.pseudo_source(node).map(|(source, _)| source);
+        self.boxes.push(BoxNode::new(
             node,
-            taffy: taffy::NodeId::new(0),
-            parent: layout_parent,
-            flat_parent: parent,
-            children: Vec::new(),
-            ghost: None,
-            follows_ghost: ghost_axes,
-            anonymous: false,
-            atomic: false,
-            pseudo_of: self.snapshot.pseudo_source(node).map(|(source, _)| source),
             props,
-        });
+            layout_parent,
+            parent,
+            ghost_axes,
+            false,
+            pseudo_of,
+        ));
+        self.box_children.push(Vec::new());
         let props = &self.boxes[index].props;
         let display = props.display;
-        let areas = props.grid_areas.clone();
+        let areas = props.grid_areas().cloned();
         let container = (index, props.position.is_positioned(), props.contains_fixed);
         self.containers.push(container);
         let mut children = Vec::new();
         if display == Display::Table {
             self.visit_table(node, index, &mut children);
         } else {
-            let areas = (!areas.is_empty()).then_some(&areas);
-            self.build_content(node, index, areas, &mut children);
+            self.build_content(node, index, areas.as_ref(), &mut children);
         }
         self.containers.pop();
         if self.boxes[index].props.display.is_flex_or_grid() {
             let boxes = &self.boxes;
             children.sort_by_key(|child| boxes[*child].props.order);
         }
-        self.boxes[index].children = children;
+        self.box_children[index] = children;
         if display == Display::ListItem
             && let Some(marker) = self.outside_marker(node)
         {
@@ -396,6 +542,9 @@ impl Builder<'_> {
     /// containing block: the nearest positioned or transformed ancestor) and a fixed box (the
     /// nearest transformed one, else the viewport).
     fn layout_parent(&self, props: &BoxProps, flat_parent: Option<usize>) -> Option<usize> {
+        if props.top_layer {
+            return None;
+        }
         let nearest = |wants: fn(&(usize, bool, bool)) -> bool| {
             self.containers
                 .iter()
@@ -415,46 +564,136 @@ impl Builder<'_> {
     /// A table becomes a grid: a column per cell of the widest row, each cell in the row and
     /// column its place in the table says, `colspan` and `rowspan` as spans.
     fn visit_table(&mut self, table: NodeId, index: usize, out: &mut Vec<usize>) {
-        let mut rows: Vec<Vec<NodeId>> = Vec::new();
-        let mut captions: Vec<NodeId> = Vec::new();
-        self.collect_rows(table, &mut rows, &mut captions);
-        let (placed, columns) = self.place_cells(&rows, u16::from(!captions.is_empty()));
-        self.style_table(index, columns);
-        for caption in captions {
-            self.cell = Some(Cell {
-                row: 1,
-                column: 1,
-                row_span: 1,
-                column_span: columns.max(1),
-                fill_width: false,
-            });
-            self.visit(caption, Some(index), None, out);
-            self.cell = None;
+        let mut parts = TableParts::default();
+        let children = self.snapshot.dom.flat_children(table);
+        self.collect_table_nodes(&children, TableSection::Body, &mut parts);
+        self.populate_table(Some(table), index, parts, out);
+    }
+
+    /// Populates an anonymous `display: table` grid box from orphan table-internal DOM nodes.
+    pub(crate) fn populate_anonymous_table(
+        &mut self,
+        nodes: &[NodeId],
+        index: usize,
+        out: &mut Vec<usize>,
+    ) {
+        let mut parts = TableParts::default();
+        self.collect_table_nodes(nodes, TableSection::Body, &mut parts);
+        self.populate_table(None, index, parts, out);
+    }
+
+    fn populate_table(
+        &mut self,
+        table: Option<NodeId>,
+        index: usize,
+        mut parts: TableParts,
+        out: &mut Vec<usize>,
+    ) {
+        let mut rows = parts.header_rows;
+        rows.append(&mut parts.body_rows);
+        rows.append(&mut parts.footer_rows);
+
+        let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
+        let kept: Vec<(Vec<NodeId>, Option<f32>)> = rows
+            .into_iter()
+            .map(|(tr, cells)| {
+                let height = tr.and_then(|tr| {
+                    self.snapshot
+                        .style(tr, "height")
+                        .and_then(|value| pixels(value, &units))
+                        .filter(|h| *h > 0.)
+                });
+                (cells, height)
+            })
+            .filter(|(cells, height)| !cells.is_empty() || height.is_some())
+            .collect();
+
+        let top_n = u16::try_from(parts.top_captions.len()).unwrap_or(0);
+        let bottom_n = u16::try_from(parts.bottom_captions.len()).unwrap_or(0);
+        let (placed, columns) = self.place_cells(&kept, top_n);
+        let sized_cols = self.sized_table_columns(&placed, columns);
+        let row_mins: Vec<Option<f32>> = kept.iter().map(|(_, h)| *h).collect();
+        self.style_table(
+            table,
+            index,
+            columns,
+            &sized_cols,
+            (top_n, bottom_n),
+            &row_mins,
+        );
+
+        for (i, caption) in parts.top_captions.into_iter().enumerate() {
+            self.visit_caption(caption, index, i as u16 + 1, columns, out);
         }
-        // The widths of the columns can be trusted where the table's own width is given, or the
-        // layout is fixed; an auto-width table is as wide as its room here (Chromium shrinks it
-        // to its content), so a cell keeps its own width there until that lands (P30/P33).
-        let given = |property: &str, none: &str| {
-            let table = self.boxes[index].node;
+        let fill_width = table.is_some_and(|node| {
             self.snapshot
-                .style(table, property)
-                .is_some_and(|value| value != none)
-        };
-        let fill_width = given("width", "auto")
-            || self.snapshot.style(self.boxes[index].node, "table-layout") == Some("fixed");
+                .style(node, "width")
+                .is_some_and(|value| value != "auto")
+                || self.snapshot.style(node, "table-layout") == Some("fixed")
+        });
         for (cell, slot) in placed {
             self.cell = Some(Cell { fill_width, ..slot });
             self.visit(cell, Some(index), None, out);
             self.cell = None;
         }
+        let body_rows = u16::try_from(kept.len()).unwrap_or(0);
+        for (i, caption) in parts.bottom_captions.into_iter().enumerate() {
+            self.visit_caption(
+                caption,
+                index,
+                top_n + body_rows + i as u16 + 1,
+                columns,
+                out,
+            );
+        }
+    }
+
+    fn visit_caption(
+        &mut self,
+        caption: NodeId,
+        table_index: usize,
+        row: u16,
+        columns: u16,
+        out: &mut Vec<usize>,
+    ) {
+        self.cell = Some(Cell {
+            row,
+            column: 1,
+            row_span: 1,
+            column_span: columns.max(1),
+            fill_width: false,
+        });
+        self.visit(caption, Some(table_index), None, out);
+        self.cell = None;
+    }
+
+    /// Which 1-based table columns have at least one single-column cell with an explicit width.
+    fn sized_table_columns(&self, placed: &[(NodeId, Cell)], columns: u16) -> Vec<bool> {
+        let mut sized = vec![false; usize::from(columns.max(1))];
+        for (cell, slot) in placed {
+            if slot.column_span == 1
+                && let Some(entry) = sized.get_mut(usize::from(slot.column.saturating_sub(1)))
+                && self
+                    .snapshot
+                    .style(*cell, "width")
+                    .is_some_and(|v| !v.trim().eq_ignore_ascii_case("auto"))
+            {
+                *entry = true;
+            }
+        }
+        sized
     }
 
     /// Where each cell of `rows` goes, `offset` rows down, and how many columns the table has.
-    fn place_cells(&self, rows: &[Vec<NodeId>], offset: u16) -> (Vec<(NodeId, Cell)>, u16) {
+    fn place_cells(
+        &self,
+        rows: &[(Vec<NodeId>, Option<f32>)],
+        offset: u16,
+    ) -> (Vec<(NodeId, Cell)>, u16) {
         let mut occupied: HashSet<(u16, u16)> = HashSet::new();
         let mut columns = 0_u16;
         let mut placed = Vec::new();
-        for (row, cells) in (0_u16..).zip(rows) {
+        for (row, (cells, _)) in (0_u16..).zip(rows) {
             let mut column = 1_u16;
             for cell in cells {
                 while occupied.contains(&(row, column)) {
@@ -487,28 +726,60 @@ impl Builder<'_> {
             .map_or(1, |span| span.clamp(1, 1000))
     }
 
-    /// The rows of a table in order, row groups opened, and its captions.
-    fn collect_rows(
-        &self,
-        parent: NodeId,
-        rows: &mut Vec<Vec<NodeId>>,
-        captions: &mut Vec<NodeId>,
-    ) {
-        for child in self.snapshot.dom.flat_children(parent) {
+    /// Collects rows into visual header/body/footer buckets, wraps bare cells into anonymous rows,
+    /// and classifies captions into top/bottom by `caption-side`.
+    fn collect_table_nodes(&self, nodes: &[NodeId], section: TableSection, parts: &mut TableParts) {
+        let mut orphan_cells: Vec<NodeId> = Vec::new();
+        let flush_orphans = |cells: &mut Vec<NodeId>, parts: &mut TableParts| {
+            if !cells.is_empty() {
+                parts.bucket(section).push((None, std::mem::take(cells)));
+            }
+        };
+        for &child in nodes {
             match self.display_of(child) {
-                Display::TableRowGroup => self.collect_rows(child, rows, captions),
-                Display::TableRow => rows.push(
-                    self.snapshot
+                Display::TableHeaderGroup => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let kids = self.snapshot.dom.flat_children(child);
+                    self.collect_table_nodes(&kids, TableSection::Header, parts);
+                }
+                Display::TableRowGroup => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let kids = self.snapshot.dom.flat_children(child);
+                    self.collect_table_nodes(&kids, TableSection::Body, parts);
+                }
+                Display::TableFooterGroup => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let kids = self.snapshot.dom.flat_children(child);
+                    self.collect_table_nodes(&kids, TableSection::Footer, parts);
+                }
+                Display::TableRow => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let cells = self
+                        .snapshot
                         .dom
                         .flat_children(child)
                         .into_iter()
                         .filter(|cell| self.display_of(*cell) == Display::TableCell)
-                        .collect(),
-                ),
-                Display::TableCaption => captions.push(child),
+                        .collect();
+                    parts.bucket(section).push((Some(child), cells));
+                }
+                Display::TableCell => orphan_cells.push(child),
+                Display::TableCaption => {
+                    flush_orphans(&mut orphan_cells, parts);
+                    let bottom = self
+                        .snapshot
+                        .style(child, "caption-side")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bottom"));
+                    if bottom {
+                        parts.bottom_captions.push(child);
+                    } else {
+                        parts.top_captions.push(child);
+                    }
+                }
                 _ => {}
             }
         }
+        flush_orphans(&mut orphan_cells, parts);
     }
 
     fn display_of(&self, node: NodeId) -> Display {
@@ -521,10 +792,80 @@ impl Builder<'_> {
         )
     }
 
-    /// Gives a table its columns and the gap between its cells (`border-spacing`, none when the
-    /// borders collapse).
-    fn style_table(&mut self, index: usize, columns: u16) {
-        let node = self.boxes[index].node;
+    /// Gives a table its columns, rows, and the gap between its cells (`border-spacing`, none
+    /// when the borders collapse or for anonymous tables).
+    fn style_table(
+        &mut self,
+        table: Option<NodeId>,
+        index: usize,
+        columns: u16,
+        sized_cols: &[bool],
+        (top_captions, bottom_captions): (u16, u16),
+        row_mins: &[Option<f32>],
+    ) {
+        let (column_gap, row_gap, padding) = self.table_spacing_and_padding(table);
+        let style = Rc::make_mut(&mut self.boxes[index].props).style_mut();
+        style.box_sizing = taffy::BoxSizing::BorderBox;
+        if let Some([top, right, bottom, left]) = padding {
+            style.padding = taffy::Rect {
+                top: LengthPercentage::length(top + row_gap),
+                right: LengthPercentage::length(right + column_gap),
+                bottom: LengthPercentage::length(bottom + row_gap),
+                left: LengthPercentage::length(left + column_gap),
+            };
+        }
+        let col_count = usize::from(columns.max(1));
+        let any_sized = sized_cols.iter().take(col_count).any(|&s| s);
+        let any_unsized = sized_cols.iter().take(col_count).any(|&s| !s);
+        style.grid_template_columns = (0..col_count)
+            .map(|col| {
+                let track =
+                    if any_sized && any_unsized && sized_cols.get(col).copied().unwrap_or(false) {
+                        taffy::style_helpers::minmax(
+                            taffy::style_helpers::min_content(),
+                            taffy::style_helpers::max_content(),
+                        )
+                    } else {
+                        taffy::style_helpers::auto()
+                    };
+                taffy::GridTemplateComponent::Single(track)
+            })
+            .collect();
+        if row_mins.iter().any(Option::is_some) {
+            let cap_total = usize::from(top_captions) + usize::from(bottom_captions);
+            let mut rows = Vec::with_capacity(row_mins.len() + cap_total);
+            for _ in 0..top_captions {
+                rows.push(taffy::GridTemplateComponent::Single(
+                    taffy::style_helpers::auto(),
+                ));
+            }
+            for min_h in row_mins {
+                let track = match min_h {
+                    Some(h) => taffy::style_helpers::minmax(
+                        taffy::style_helpers::length(*h),
+                        taffy::style_helpers::auto(),
+                    ),
+                    None => taffy::style_helpers::auto(),
+                };
+                rows.push(taffy::GridTemplateComponent::Single(track));
+            }
+            for _ in 0..bottom_captions {
+                rows.push(taffy::GridTemplateComponent::Single(
+                    taffy::style_helpers::auto(),
+                ));
+            }
+            style.grid_template_rows = rows;
+        }
+        style.gap = Size {
+            width: LengthPercentage::length(column_gap),
+            height: LengthPercentage::length(row_gap),
+        };
+    }
+
+    fn table_spacing_and_padding(&self, table: Option<NodeId>) -> (f32, f32, Option<[f32; 4]>) {
+        let Some(node) = table else {
+            return (0., 0., Some([0.; 4]));
+        };
         let units = Units::new(16., self.root_font_size, self.snapshot.viewport);
         let spacing = if self.snapshot.style(node, "border-collapse") == Some("collapse") {
             Vec::new()
@@ -539,34 +880,20 @@ impl Builder<'_> {
             None => Some(0.),
             Some(text) => pixels(text, &units),
         };
-        let [top, right, bottom, left] = [
+        let sides = [
             "padding-top",
             "padding-right",
             "padding-bottom",
             "padding-left",
         ]
         .map(node_padding);
+        let padding = match sides {
+            [Some(t), Some(r), Some(b), Some(l)] => Some([t, r, b, l]),
+            _ => None,
+        };
         let column_gap = spacing.first().copied().unwrap_or(0.);
         let row_gap = spacing.get(1).copied().unwrap_or(column_gap);
-        let style = self.boxes[index].props.style_mut();
-        // A table's `width` counts its border and the spacing round the cells, as border-box does.
-        style.box_sizing = taffy::BoxSizing::BorderBox;
-        // The spacing runs round the outside of the cells too, which a grid has as padding.
-        if let (Some(top), Some(right), Some(bottom), Some(left)) = (top, right, bottom, left) {
-            style.padding = taffy::Rect {
-                top: LengthPercentage::length(top + row_gap),
-                right: LengthPercentage::length(right + column_gap),
-                bottom: LengthPercentage::length(bottom + row_gap),
-                left: LengthPercentage::length(left + column_gap),
-            };
-        }
-        style.grid_template_columns = (0..columns.max(1))
-            .map(|_| taffy::GridTemplateComponent::Single(taffy::style_helpers::auto()))
-            .collect();
-        style.gap = Size {
-            width: LengthPercentage::length(column_gap),
-            height: LengthPercentage::length(row_gap),
-        };
+        (column_gap, row_gap, padding)
     }
 
     /// Creates the taffy nodes and joins them as the boxes are joined.
@@ -579,63 +906,64 @@ impl Builder<'_> {
             .iter()
             .filter(|node| node.follows_ghost != [false; 2])
             .count();
-        let mut taffy: TaffyTree<Ifc> = TaffyTree::with_capacity(self.boxes.len() + ghosts + 1);
-        taffy.disable_rounding();
+        let mut taffy: LayoutTree<Ifc> = {
+            let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
+            LayoutTree::with_capacity(self.boxes.len() + ghosts + 1)
+        };
         let html_node = self.snapshot.dom.html;
         let html = self.boxes.iter().position(|b| b.node == html_node);
         // The root element starts a block formatting context: nothing collapses through it.
         if let Some(root) = html.map(|i| &mut self.boxes[i])
             && root.props.style().display == taffy::Display::Block
         {
-            root.props.style_mut().display = taffy::Display::FlowRoot;
+            Rc::make_mut(&mut root.props).style_mut().display = taffy::Display::FlowRoot;
         }
-        let (atoms, holders) = self.make_nodes(&mut taffy);
-        join_children(&mut self.boxes, &mut taffy);
-        // Taffy has the styles now; a box that layout does not change keeps no second copy.
+        let mut style_pool = StylePool::default();
+        let (atoms, holders) = self.make_nodes(&mut taffy, &mut style_pool);
+        join_children(
+            &mut self.boxes,
+            &self.box_children,
+            &mut taffy,
+            &mut style_pool,
+        );
+        drop(style_pool);
         for node in &mut self.boxes {
             node.shed_style();
         }
-        let (width, height) = viewport;
-        let root_style = taffy::Style {
-            display: taffy::Display::Block,
-            size: Size {
-                width: length(width),
-                height: length(height),
-            },
-            ..taffy::Style::default()
-        };
-        let top: Vec<taffy::NodeId> = self
-            .boxes
-            .iter()
-            .filter(|node| node.parent.is_none())
-            .map(|node| node.taffy)
-            .collect();
-        let root = taffy
-            .new_with_children(root_style, &top)
-            .expect("the root holds nodes of this tree");
-        let by_node = self
+        let root = Self::create_taffy_root(&mut taffy, &self.boxes, viewport);
+        taffy.shrink_to_fit();
+        let by_node: HashMap<NodeId, u32> = self
             .boxes
             .iter()
             .enumerate()
             .filter(|(_, b)| !b.anonymous)
-            .map(|(i, b)| (b.node, i))
+            .map(|(i, b)| (b.node, i as u32))
             .collect();
         let body = self
             .boxes
             .iter()
             .position(|b| b.node == self.snapshot.dom.body && !b.anonymous);
-        // The boxes were pushed one at a time: what the vector's growth left over is let go.
+        let child_pool = flatten_children(&mut self.boxes, &self.box_children);
         self.boxes.shrink_to_fit();
         let count = self.boxes.len();
         let floats = self.boxes.iter().any(|node| node.props.float);
         let float_bfc_nodes = if floats {
-            collect_float_bfc_nodes(&self.boxes, html)
+            collect_float_bfc_nodes(&self.boxes, &self.box_children, html)
         } else {
             Vec::new()
         };
+        let top_layer: Vec<usize> = self
+            .snapshot
+            .dom
+            .top_layer()
+            .iter()
+            .filter_map(|node| by_node.get(node).map(|&i| i as usize))
+            .filter(|&idx| self.boxes[idx].props.top_layer)
+            .collect();
         let atoms_count = atoms.len();
         BoxTree {
             boxes: self.boxes,
+            child_pool,
             taffy,
             root,
             viewport,
@@ -653,12 +981,42 @@ impl Builder<'_> {
             laid_once: false,
             atom_sized: vec![None; atoms_count],
             markers: self.markers.into_iter().collect(),
+            top_layer,
         }
+    }
+
+    fn create_taffy_root(
+        taffy: &mut LayoutTree<Ifc>,
+        boxes: &[BoxNode],
+        viewport: (f32, f32),
+    ) -> taffy::NodeId {
+        let (width, height) = viewport;
+        let root_style = taffy::Style {
+            display: taffy::Display::Block,
+            size: Size {
+                width: length(width),
+                height: length(height),
+            },
+            ..taffy::Style::default()
+        };
+        let top: Vec<taffy::NodeId> = boxes
+            .iter()
+            .filter(|node| node.parent().is_none())
+            .map(|node| node.taffy)
+            .collect();
+        let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
+        taffy
+            .new_with_children(Rc::new(root_style), &top)
+            .expect("the root holds nodes of this tree")
     }
 
     /// Creates the taffy node of every box: a leaf from its style, holding the inline content if
     /// the box has any. Answers the atomic inlines and the boxes that hold content.
-    fn make_nodes(&mut self, taffy: &mut TaffyTree<Ifc>) -> (Vec<AtomRef>, Vec<usize>) {
+    fn make_nodes(
+        &mut self,
+        taffy: &mut LayoutTree<Ifc>,
+        style_pool: &mut StylePool,
+    ) -> (Vec<AtomRef>, Vec<usize>) {
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
         let mut contents: HashMap<usize, Parts> =
             std::mem::take(&mut self.ifcs).into_iter().collect();
@@ -666,7 +1024,11 @@ impl Builder<'_> {
         let mut holders = Vec::new();
         for index in 0..self.boxes.len() {
             // A taffy node is made from the style and holds no copy the boxes could drift from.
-            let style = self.boxes[index].props.style().clone();
+            let style = taffy.materialize_style_rc_pooled(
+                self.boxes[index].props.style_rc(),
+                self.boxes[index].props.calcs(),
+                style_pool,
+            );
             let node = match contents.remove(&index) {
                 Some(parts) => {
                     for (slot, atom) in parts.atoms.iter().enumerate() {
@@ -682,6 +1044,7 @@ impl Builder<'_> {
                         let _tag = verve::alloc_tag::scope(verve::alloc_tag::IFC);
                         Ifc::new(self.measurer.clone(), parts)
                     };
+                    ifc.box_index = index;
                     ifc.intrinsic = self.boxes[index].props.intrinsic;
                     taffy.new_leaf_with_context(style, ifc)
                 }
@@ -689,15 +1052,18 @@ impl Builder<'_> {
             };
             self.boxes[index].taffy = node.expect("a taffy leaf is made from a style alone");
         }
+        for (index, placement) in std::mem::take(&mut self.cell_placements) {
+            taffy.set_cell(self.boxes[index].taffy, placement);
+        }
         (atoms, holders)
     }
 
     fn depth_of(&self, index: usize) -> usize {
         let mut depth = 0;
-        let mut at = self.boxes[index].parent;
+        let mut at = self.boxes[index].parent();
         while let Some(parent) = at {
             depth += 1;
-            at = self.boxes[parent].parent;
+            at = self.boxes[parent].parent();
         }
         depth
     }
@@ -705,28 +1071,39 @@ impl Builder<'_> {
 
 /// Sets each taffy node's children: its flat children that it lays out, in paint order, and then
 /// the absolute boxes hung under it from elsewhere. A hung box's ghost stays in its flat parent.
-fn join_children(boxes: &mut [BoxNode], taffy: &mut TaffyTree<Ifc>) {
+fn join_children(
+    boxes: &mut [BoxNode],
+    box_children: &[Vec<usize>],
+    taffy: &mut LayoutTree<Ifc>,
+    style_pool: &mut StylePool,
+) {
+    let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
     for node in boxes.iter_mut() {
         if node.follows_ghost != [false; 2] {
-            node.ghost = taffy.new_leaf(node.props.style().clone()).ok();
+            let style = taffy.materialize_style_rc_pooled(
+                node.props.style_rc(),
+                node.props.calcs(),
+                style_pool,
+            );
+            node.set_ghost(taffy.new_leaf(style).ok());
         }
     }
     let mut lists: Vec<Vec<taffy::NodeId>> = vec![Vec::new(); boxes.len()];
-    for (index, node) in boxes.iter().enumerate() {
-        for &child in &node.children {
+    for (index, children) in box_children.iter().enumerate() {
+        for &child in children {
             let child = &boxes[child];
             // An atomic inline is placed by its line, not by taffy: it is no child of the leaf.
-            if child.parent == Some(index) && !child.atomic {
+            if child.parent() == Some(index) && !child.atomic {
                 lists[index].push(child.taffy);
             }
-            if let Some(ghost) = child.ghost {
+            if let Some(ghost) = child.ghost() {
                 lists[index].push(ghost);
             }
         }
     }
     for node in boxes.iter() {
-        if let Some(parent) = node.parent
-            && node.flat_parent != Some(parent)
+        if let Some(parent) = node.parent()
+            && node.flat_parent() != Some(parent)
         {
             lists[parent].push(node.taffy);
         }
@@ -761,24 +1138,28 @@ fn establishes_bfc(boxes: &[BoxNode], html: Option<usize>, index: usize) -> bool
         || node.props.clips()
         || !matches!(node.props.display, Display::Block | Display::ListItem)
         || node
-            .parent
+            .parent()
             .is_some_and(|p| boxes[p].props.display.is_flex_or_grid())
 }
 
 /// Collects every box index participating in any BFC that contains a float (including direct
 /// child-BFC boundaries that must avoid sibling floats, without descending inside unrelated BFCs).
-fn collect_float_bfc_nodes(boxes: &[BoxNode], html: Option<usize>) -> Vec<usize> {
+fn collect_float_bfc_nodes(
+    boxes: &[BoxNode],
+    box_children: &[Vec<usize>],
+    html: Option<usize>,
+) -> Vec<usize> {
     let mut bfc_roots: Vec<Option<usize>> = Vec::new();
     for node in boxes {
         if !node.props.float || node.props.position.is_out_of_flow() {
             continue;
         }
-        let mut at = node.parent;
+        let mut at = node.parent();
         while let Some(cur) = at {
             if establishes_bfc(boxes, html, cur) {
                 break;
             }
-            at = boxes[cur].parent;
+            at = boxes[cur].parent();
         }
         if !bfc_roots.contains(&at) {
             bfc_roots.push(at);
@@ -798,7 +1179,7 @@ fn collect_float_bfc_nodes(boxes: &[BoxNode], html: Option<usize>) -> Vec<usize>
             }
             None => {
                 for (i, node) in boxes.iter().enumerate() {
-                    if node.parent.is_none() && !visited[i] {
+                    if node.parent().is_none() && !visited[i] {
                         visited[i] = true;
                         out.push(i);
                         if !establishes_bfc(boxes, html, i) {
@@ -809,9 +1190,9 @@ fn collect_float_bfc_nodes(boxes: &[BoxNode], html: Option<usize>) -> Vec<usize>
             }
         }
         while let Some(cur) = stack.pop() {
-            for &child in &boxes[cur].children {
+            for &child in &box_children[cur] {
                 let c = &boxes[child];
-                if c.parent != Some(cur) || c.atomic || c.props.position.is_out_of_flow() {
+                if c.parent() != Some(cur) || c.atomic || c.props.position.is_out_of_flow() {
                     continue;
                 }
                 if !visited[child] {
@@ -836,23 +1217,56 @@ fn occupy(taken: &mut HashSet<(u16, u16)>, from: (u16, u16), spans: (u16, u16)) 
     }
 }
 
-fn place_cell(props: &mut BoxProps, cell: Cell) {
+fn flatten_children(boxes: &mut [BoxNode], box_children: &[Vec<usize>]) -> Vec<u32> {
+    let total: usize = box_children.iter().map(Vec::len).sum();
+    let mut pool = Vec::with_capacity(total);
+    for (node, list) in boxes.iter_mut().zip(box_children) {
+        node.children_start = pool.len() as u32;
+        node.children_len = list.len() as u32;
+        pool.extend(list.iter().map(|&c| c as u32));
+    }
+    pool
+}
+
+fn place_cell(props: &mut Rc<BoxProps>, cell: Cell) {
     // A cell's `width` and `height` are the least it takes: it grows to its column and its row
     // (Electron 39.8.10: a 50px cell under a 56px one is 56 wide).
-    let style = props.style_mut();
     let auto = taffy::Dimension::auto();
-    if cell.fill_width && style.size.width != auto {
-        style.min_size.width = std::mem::replace(&mut style.size.width, auto);
+    let cur = props.style();
+    let move_w = cell.fill_width && cur.size.width != auto;
+    let move_h = cur.size.height != auto;
+    if move_w || move_h {
+        let style = Rc::make_mut(props).style_mut();
+        if move_w {
+            style.min_size.width = std::mem::replace(&mut style.size.width, auto);
+        }
+        if move_h {
+            style.min_size.height = std::mem::replace(&mut style.size.height, auto);
+        }
     }
-    if style.size.height != auto {
-        style.min_size.height = std::mem::replace(&mut style.size.height, auto);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paint_style::Paint;
+
+    #[test]
+    fn box_node_and_props_stay_compact() {
+        assert!(
+            std::mem::size_of::<BoxNode>() <= 56,
+            "BoxNode grew to {} bytes",
+            std::mem::size_of::<BoxNode>()
+        );
+        assert!(
+            std::mem::size_of::<Paint>() <= 128,
+            "Paint grew to {} bytes",
+            std::mem::size_of::<Paint>()
+        );
+        assert!(
+            std::mem::size_of::<BoxProps>() <= 256,
+            "BoxProps grew to {} bytes",
+            std::mem::size_of::<BoxProps>()
+        );
     }
-    props.style_mut().grid_row = taffy::Line {
-        start: taffy::style_helpers::line(i16::try_from(cell.row).unwrap_or(1)),
-        end: taffy::style_helpers::span(cell.row_span),
-    };
-    props.style_mut().grid_column = taffy::Line {
-        start: taffy::style_helpers::line(i16::try_from(cell.column).unwrap_or(1)),
-        end: taffy::style_helpers::span(cell.column_span),
-    };
 }

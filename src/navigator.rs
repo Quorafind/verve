@@ -44,7 +44,7 @@ fn app_version(agent: &str) -> &str {
 }
 
 /// The user agent `navigator` answers: the embedder's when it set one, else Electron's.
-fn agent_of(context: &Context) -> String {
+pub(crate) fn agent_of(context: &Context) -> String {
     let set = crate::shared(context).user_agent.borrow().clone();
     set.unwrap_or_else(user_agent)
 }

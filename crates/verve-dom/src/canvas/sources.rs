@@ -194,44 +194,157 @@ pub(crate) fn current(state: &State, node: NodeId) -> Option<(String, f32)> {
     choose(src.as_deref(), &srcset, &sizes, env)
 }
 
-/// The raw address in one layer of a CSS image list: `url("a.png")` gives `a.png`; a gradient,
-/// `none` and the like give `None`.
+/// The raw address in one layer of a CSS image list: `url("a.png")` or `image-set(...)` gives
+/// the chosen URL for 1x density; a gradient, `none` and the like give `None`.
 pub fn url_of_layer(layer: &str) -> Option<std::borrow::Cow<'_, str>> {
+    url_of_layer_for(layer, 1.)
+}
+
+/// The raw address in one layer of a CSS image list resolved for device pixel ratio `dpr`:
+/// handles `url(...)`, `image-set(...)`, and `-webkit-image-set(...)`.
+pub fn url_of_layer_for(layer: &str, dpr: f32) -> Option<std::borrow::Cow<'_, str>> {
     let layer = layer.trim();
-    let head = layer.get(..4)?;
-    if !head.eq_ignore_ascii_case("url(") || !layer.ends_with(')') {
-        return None;
+    if let Some(url) = parse_url_call(layer) {
+        return Some(url);
     }
-    let inner = layer[4..layer.len() - 1].trim();
-    let unquoted = inner
+    parse_image_set(layer, dpr)
+}
+
+fn unquote_css_string(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let inner = raw
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
         .or_else(|| {
-            inner
-                .strip_prefix('\'')
+            raw.strip_prefix('\'')
                 .and_then(|rest| rest.strip_suffix('\''))
-        })
-        .unwrap_or(inner);
-    if unquoted.is_empty() {
+        })?;
+    if inner.is_empty() {
         return None;
     }
-    // A CSS string's escapes: `\"` in `url("data:image/svg+xml,<svg width=\"12\">")` is a quote.
-    Some(if unquoted.contains('\\') {
-        std::borrow::Cow::Owned(unquoted.replace("\\\"", "\"").replace("\\'", "'"))
+    Some(if inner.contains('\\') {
+        std::borrow::Cow::Owned(inner.replace("\\\"", "\"").replace("\\'", "'"))
     } else {
-        std::borrow::Cow::Borrowed(unquoted)
+        std::borrow::Cow::Borrowed(inner)
     })
 }
 
+fn parse_url_call(token: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let head = token.get(..4)?;
+    if !head.eq_ignore_ascii_case("url(") || !token.ends_with(')') {
+        return None;
+    }
+    let inner = token[4..token.len() - 1].trim();
+    if let Some(quoted) = unquote_css_string(inner) {
+        return Some(quoted);
+    }
+    if inner.is_empty() {
+        return None;
+    }
+    // A CSS string's escapes: `\"` in `url("data:image/svg+xml,<svg width=\"12\">")` is a quote.
+    Some(if inner.contains('\\') {
+        std::borrow::Cow::Owned(inner.replace("\\\"", "\"").replace("\\'", "'"))
+    } else {
+        std::borrow::Cow::Borrowed(inner)
+    })
+}
+
+fn parse_resolution(token: &str) -> Option<f32> {
+    let lower = token.trim().to_ascii_lowercase();
+    let (num, factor) = if let Some(n) = lower.strip_suffix("dppx") {
+        (n, 1.)
+    } else if let Some(n) = lower.strip_suffix("dpi") {
+        (n, 1. / 96.)
+    } else if let Some(n) = lower.strip_suffix("dpcm") {
+        (n, 2.54 / 96.)
+    } else if let Some(n) = lower.strip_suffix('x') {
+        (n, 1.)
+    } else {
+        return None;
+    };
+    num.parse::<f32>()
+        .ok()
+        .map(|v| v * factor)
+        .filter(|v| *v > 0. && v.is_finite())
+}
+
+fn parse_image_set(layer: &str, dpr: f32) -> Option<std::borrow::Cow<'_, str>> {
+    let inner = strip_prefix_ci(layer, "image-set(")
+        .or_else(|| strip_prefix_ci(layer, "-webkit-image-set("))
+        .and_then(|rest| rest.strip_suffix(')'))?;
+    let mut candidates: Vec<(std::borrow::Cow<'_, str>, f32)> = Vec::new();
+    for entry in split_slices(inner, |c| c == ',') {
+        let tokens: Vec<&str> = split_slices(entry.trim(), char::is_whitespace)
+            .into_iter()
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        let Some(&first) = tokens.first() else {
+            continue;
+        };
+        let Some(url) = parse_url_call(first).or_else(|| unquote_css_string(first)) else {
+            continue;
+        };
+        let mut density = 1_f32;
+        let mut supported = true;
+        for &opt in &tokens[1..] {
+            if let Some(mime_raw) = strip_prefix_ci(opt, "type(").and_then(|s| s.strip_suffix(')'))
+            {
+                let mime = unquote_css_string(mime_raw.trim())
+                    .unwrap_or(std::borrow::Cow::Borrowed(mime_raw.trim()));
+                if !supported_type(&mime) {
+                    supported = false;
+                    break;
+                }
+            } else if let Some(res) = parse_resolution(opt) {
+                density = res;
+            } else {
+                supported = false;
+                break;
+            }
+        }
+        if supported {
+            candidates.push((url, density));
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let wanted = if dpr.is_finite() && dpr > 0. { dpr } else { 1. };
+    let at = candidates
+        .iter()
+        .position(|(_, density)| *density >= wanted)
+        .unwrap_or(candidates.len() - 1);
+    Some(candidates.swap_remove(at).0)
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then_some(&text[prefix.len()..])
+}
+
+fn has_css_image_url(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"url("))
+        || bytes
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"image-set("))
+}
+
 /// Every address `value` (a `background-image` or `list-style-image`) names, resolved against
-/// `base`.
+/// `base` at 1x density.
 pub fn css_urls(base: &str, value: &str) -> Vec<String> {
-    if !value.contains("url(") {
+    css_urls_for(base, value, 1.)
+}
+
+/// Every address `value` names for device pixel ratio `dpr`, resolved against `base`.
+pub fn css_urls_for(base: &str, value: &str, dpr: f32) -> Vec<String> {
+    if !has_css_image_url(value) {
         return Vec::new();
     }
     split_slices(value, |c| c == ',')
         .into_iter()
-        .filter_map(url_of_layer)
+        .filter_map(|layer| url_of_layer_for(layer, dpr))
         .filter_map(|raw| resolve_against(base, &raw))
         .collect()
 }
@@ -309,5 +422,20 @@ mod tests {
             ["http://h/p/a.png", "http://h/p/b.png"]
         );
         assert!(css_urls("http://h/", "none").is_empty());
+    }
+
+    #[test]
+    fn image_set_picks_candidate_by_dpr_units_and_mime_type() {
+        let value = r#"image-set("lo.png" 1x, url("hi.png") 2x, url("ultra.png") 288dpi)"#;
+        assert_eq!(url_of_layer_for(value, 1.).as_deref(), Some("lo.png"));
+        assert_eq!(url_of_layer_for(value, 2.).as_deref(), Some("hi.png"));
+        assert_eq!(url_of_layer_for(value, 3.).as_deref(), Some("ultra.png"));
+
+        let prefixed = r#"-webkit-image-set(url(a.avif) type("image/avif") 1x, url(b.webp) type("image/webp") 1x, url(c.png) 2dppx)"#;
+        assert_eq!(url_of_layer_for(prefixed, 1.).as_deref(), Some("b.webp"));
+        assert_eq!(
+            css_urls_for("http://h/img/", prefixed, 2.),
+            ["http://h/img/c.png"]
+        );
     }
 }

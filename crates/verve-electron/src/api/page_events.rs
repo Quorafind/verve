@@ -70,6 +70,7 @@ pub(crate) fn page_event(context: &mut Context, contents: ContentsId, event: Pag
         PageEvent::FirstPaintable => {
             window_events::update_ready(&record, |ready| ready.paintable = true)
         }
+        PageEvent::Frame(event) => super::sub_frames::frame_event(context, contents, event),
     }
     window_events::ready_to_show_if_due(context, &record);
 }
@@ -123,6 +124,8 @@ impl Page<'_> {
     }
 
     fn committed(&self, context: &mut Context, url: &str) {
+        // The frames of the document it showed went with it.
+        super::sub_frames::forget_page(context, self.contents);
         let page = &self.record.page_state;
         page.url.replace(url.to_owned());
         page.title.take();

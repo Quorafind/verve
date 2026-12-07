@@ -36,6 +36,8 @@ pub struct ElectronLoader {
     /// The numbers of the asks, shared by every document of the app: an answer that comes
     /// late, for a document that is gone, finds no ask in the document that replaced it.
     next: Arc<AtomicU64>,
+    /// The page's `webSecurity`: off, any page may read a file on this machine.
+    web_security: bool,
 }
 
 impl ElectronLoader {
@@ -54,7 +56,15 @@ impl ElectronLoader {
             outbox: Rc::default(),
             calls: Rc::default(),
             next: calls,
+            web_security: true,
         }
+    }
+
+    /// This loader with the page's `webSecurity`.
+    #[must_use]
+    pub fn with_web_security(mut self, on: bool) -> Self {
+        self.web_security = on;
+        self
     }
 
     /// How many asks the main process has not answered yet.
@@ -98,13 +108,15 @@ impl ElectronLoader {
     /// (no initiator) may read any. The rule holds whether the file is read here or a `file`
     /// handler answers for it (Electron 39.8.10, probe5: with such a handler an `app://` page
     /// still fails to `fetch`, `XMLHttpRequest`, `<img>` and `<script>` a `file:` address, and
-    /// a `loadFile` page still reads it).
-    fn file_allowed(request: &LoadRequest) -> bool {
+    /// a `loadFile` page still reads it). With `webSecurity: false` any page may (Electron
+    /// 39.8.10, frames-probe: an `http:` page's `<img>` shows a `file:` picture).
+    fn file_allowed(&self, request: &LoadRequest) -> bool {
         let local = matches!(request.url.host_str(), None | Some("" | "localhost"));
-        let allowed = request
-            .initiator
-            .as_ref()
-            .is_none_or(|from| from.scheme() == "file");
+        let allowed = !self.web_security
+            || request
+                .initiator
+                .as_ref()
+                .is_none_or(|from| from.scheme() == "file");
         local && allowed
     }
 
@@ -165,10 +177,12 @@ impl ElectronLoader {
 fn destination_name(destination: Destination) -> &'static str {
     match destination {
         Destination::Document => "document",
+        Destination::Frame => "iframe",
         Destination::Script | Destination::Module => "script",
         Destination::Style => "style",
         Destination::Image | Destination::Icon => "image",
         Destination::Font => "font",
+        Destination::Media => "media",
         Destination::Fetch => "",
     }
 }
@@ -176,7 +190,7 @@ fn destination_name(destination: Destination) -> &'static str {
 impl Loader for ElectronLoader {
     fn fetch(&self, request: LoadRequest, done: Box<dyn FnOnce(LoadResult)>) {
         match request.url.scheme() {
-            "file" if !Self::file_allowed(&request) => {
+            "file" if !self.file_allowed(&request) => {
                 done(LoadResult::failed(request.url, -10, "ERR_ACCESS_DENIED"))
             }
             scheme if self.session.handles(scheme) => self.ask(request, done),
@@ -197,6 +211,10 @@ impl Loader for ElectronLoader {
     fn forwards(&self, scheme: &str) -> bool {
         // A page's `file:` request is checked by `fetch` like a load's, whoever answers it.
         !matches!(scheme, "data" | "file") && self.session.handles(scheme)
+    }
+
+    fn cors_schemes(&self) -> Vec<String> {
+        crate::hub::scheme_names(&self.privileged, |p| p.cors_enabled)
     }
 
     fn allows_fetch(&self, scheme: &str) -> bool {
@@ -228,6 +246,7 @@ mod tests {
             url: Url::parse(url).unwrap(),
             initiator: None,
             destination: verve_dom::Destination::Script,
+            cors: verve_dom::CorsMode::NoCors,
             method: "GET".into(),
             headers: Vec::new(),
             body: None,
@@ -274,6 +293,7 @@ mod tests {
                 url: Url::parse("file:///data/x.txt").unwrap(),
                 initiator: initiator.map(|from| Url::parse(from).unwrap()),
                 destination: verve_dom::Destination::Script,
+                cors: verve_dom::CorsMode::NoCors,
                 method: "GET".into(),
                 headers: Vec::new(),
                 body: None,
@@ -307,6 +327,7 @@ mod tests {
             url: Url::parse("app://host/index.html").unwrap(),
             initiator: None,
             destination: verve_dom::Destination::Document,
+            cors: verve_dom::CorsMode::NoCors,
             method: "GET".into(),
             headers: Vec::new(),
             body: None,
@@ -342,6 +363,7 @@ mod tests {
                 url: url.clone(),
                 initiator: initiator.map(|i| Url::parse(i).unwrap()),
                 destination: verve_dom::Destination::Fetch,
+                cors: verve_dom::CorsMode::NoCors,
                 method: "GET".into(),
                 headers: Vec::new(),
                 body: None,
@@ -376,6 +398,7 @@ mod tests {
                 url: Url::parse("app://host/x").unwrap(),
                 initiator: None,
                 destination: verve_dom::Destination::Fetch,
+                cors: verve_dom::CorsMode::NoCors,
                 method: "GET".into(),
                 headers: Vec::new(),
                 body: None,

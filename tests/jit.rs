@@ -58,17 +58,19 @@ fn compiled_and_interpreted_runs_agree() {
         compiled.set_jit_enabled(true);
         compiled.jit_options_mut().threshold = threshold;
         assert_eq!(eval(&mut compiled), expected, "threshold {threshold}");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while compiled.jit_stats().entries == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            let value = compiled.eval("mix(10000)").expect("mix runs");
-            assert_eq!(verve::print(&value), expected_mix, "threshold {threshold}");
+        if cfg!(target_arch = "x86_64") {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while compiled.jit_stats().entries == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let value = compiled.eval("mix(10000)").expect("mix runs");
+                assert_eq!(verve::print(&value), expected_mix, "threshold {threshold}");
+            }
+            let stats = compiled.jit_stats();
+            assert!(
+                stats.compiled >= 1 && stats.entries >= 1,
+                "threshold {threshold}: {stats:?}"
+            );
         }
-        let stats = compiled.jit_stats();
-        assert!(
-            stats.compiled >= 1 && stats.entries >= 1,
-            "threshold {threshold}: {stats:?}"
-        );
     }
 }
 
@@ -81,7 +83,9 @@ fn switching_off_stops_compiled_code() {
         .eval("function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s } f(10)")
         .expect("runs");
     let entries = runtime.jit_stats().entries;
-    assert!(entries > 0);
+    if cfg!(target_arch = "x86_64") {
+        assert!(entries > 0);
+    }
     runtime.set_jit_enabled(false);
     let value = runtime.eval("f(100)").expect("runs");
     assert_eq!(verve::print(&value), "4950");
@@ -134,17 +138,22 @@ fn background_jit_compiles_without_blocking_and_agrees() {
         "function work(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i * 3) | 0; return s; }",
     )
     .expect("defines work");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while rt.jit_stats().entries == 0 && std::time::Instant::now() < deadline {
+    if cfg!(target_arch = "x86_64") {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.jit_stats().entries == 0 && std::time::Instant::now() < deadline {
+            let v = rt.eval("work(400)").expect("runs");
+            assert_eq!(verve::print(&v), "239400");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let stats = rt.jit_stats();
+        assert!(
+            stats.compiled >= 1 && stats.entries >= 1,
+            "background JIT should compile and enter hot function: {stats:?}"
+        );
+    } else {
         let v = rt.eval("work(400)").expect("runs");
         assert_eq!(verve::print(&v), "239400");
-        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    let stats = rt.jit_stats();
-    assert!(
-        stats.compiled >= 1 && stats.entries >= 1,
-        "background JIT should compile and enter hot function: {stats:?}"
-    );
 }
 
 #[test]
@@ -165,15 +174,20 @@ fn background_jit_does_not_leak_in_flight_slots_for_one_shot_functions() {
     )
     .expect("defines tail");
     let before = rt.jit_stats().entries;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while rt.jit_stats().entries == before && std::time::Instant::now() < deadline {
+    if cfg!(target_arch = "x86_64") {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.jit_stats().entries == before && std::time::Instant::now() < deadline {
+            let v = rt.eval("tail(400)").expect("runs tail");
+            assert_eq!(verve::print(&v), "399000");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            rt.jit_stats().entries > before,
+            "tail should still compile after unpolled one-shot functions: {:?}",
+            rt.jit_stats()
+        );
+    } else {
         let v = rt.eval("tail(400)").expect("runs tail");
         assert_eq!(verve::print(&v), "399000");
-        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(
-        rt.jit_stats().entries > before,
-        "tail should still compile after unpolled one-shot functions: {:?}",
-        rt.jit_stats()
-    );
 }

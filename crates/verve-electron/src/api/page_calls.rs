@@ -47,6 +47,36 @@ impl Calls {
                 code,
                 user_gesture,
                 world,
+                frame: None,
+            },
+        );
+        Ok(promise.into())
+    }
+
+    /// Asks page `contents` to run `code` in its frame numbered `frame` (one other than its main
+    /// frame), answering the promise of its result.
+    pub(crate) fn execute_in_frame(
+        &self,
+        context: &mut Context,
+        (contents, frame): (ContentsId, u32),
+        (code, user_gesture): (String, bool),
+    ) -> JsResult<JsValue> {
+        let state = super::shared(context);
+        if !state.hub.has_renderer(contents) {
+            let error = ipc::error_value(SCRIPT_FAILED, context)?;
+            return verve::native::settled(Err(boa_engine::JsError::from_opaque(error)), context);
+        }
+        let call = state.windows.next_call();
+        let (promise, settle) = JsPromise::new_pending(context);
+        self.waiting.borrow_mut().insert(call, (contents, settle));
+        state.hub.to_renderer(
+            contents,
+            ToRenderer::ExecuteJavaScript {
+                call,
+                code,
+                user_gesture,
+                world: 0,
+                frame: Some(frame),
             },
         );
         Ok(promise.into())

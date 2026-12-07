@@ -629,3 +629,280 @@ fn a_key_taken_by_an_input_method_is_handled() {
         );
     });
 }
+
+#[test]
+fn a_field_keeps_its_value_and_selection_as_its_type_says() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            globalThis.log = [];
+            document.body.innerHTML = '<input id=t value=foobar>';
+            globalThis.t = document.getElementById('t');
+            t.addEventListener('select', (e) => log.push(`select ${e.isTrusted} ${e.bubbles}`));
+            "#,
+        );
+        // A new field's caret is at the start; a selection set the same twice changes once,
+        // and its event comes in a task of its own.
+        assert_eq!(
+            page.eval("[t.selectionStart, t.selectionEnd].join()"),
+            "0,0"
+        );
+        page.eval("t.setSelectionRange(1, 3, 'backward'); t.setSelectionRange(1, 3, 'backward');");
+        assert_eq!(page.eval("log.length"), "0");
+        page.settle();
+        assert_eq!(page.eval("log.join()"), "select true true");
+        assert_eq!(
+            page.eval("[t.selectionStart, t.selectionEnd, t.selectionDirection].join()"),
+            "1,3,backward"
+        );
+        // An end before the start puts both at the end; -1 is the largest offset there is.
+        page.eval("t.setSelectionRange(4, 2); globalThis.a = [t.selectionStart, t.selectionEnd]; t.setSelectionRange(1, -1);");
+        assert_eq!(
+            page.eval("a.join() + ' ' + [t.selectionStart, t.selectionEnd]"),
+            "2,2 1,6"
+        );
+        // setRangeText keeps the selection around what it replaced unless told otherwise.
+        page.eval("t.value = 'foobar'; t.setSelectionRange(0, 3); t.setRangeText('foobar2');");
+        assert_eq!(
+            page.eval("[t.value, t.selectionStart, t.selectionEnd].join()"),
+            "foobar2bar,0,7"
+        );
+        assert_eq!(
+            page.eval("try { t.setRangeText('x', 2, 1); 'no' } catch (e) { e.name }"),
+            "IndexSizeError"
+        );
+        // Each type has its value: an email's has no white space around it, a number's is a
+        // number or nothing, a checkbox's is its attribute or `on`, and a type with nothing to select
+        // has no selection.
+        page.eval("t.value = '  a@b  '; t.type = 'email';");
+        assert_eq!(page.eval("t.value + '|' + t.selectionStart"), "a@b|null");
+        page.eval("t.type = 'number'");
+        assert_eq!(page.eval("JSON.stringify(t.value)"), "\"\"");
+        page.eval("t.type = 'checkbox'");
+        assert_eq!(page.eval("t.value"), "foobar");
+        page.eval("t.removeAttribute('value')");
+        assert_eq!(page.eval("t.value"), "on");
+        page.eval("t.value = 'yes'");
+        assert_eq!(page.eval("t.getAttribute('value')"), "yes");
+        page.eval("t.type = 'text'");
+        assert_eq!(page.eval("[t.value, t.selectionStart].join()"), "yes,0");
+        assert_eq!(
+            page.eval("const n = document.createElement('input'); n.type = 'number'; try { n.selectionStart = 0; 'no' } catch (e) { e.name }"),
+            "InvalidStateError"
+        );
+    });
+}
+
+#[test]
+fn controls_are_checked_against_their_constraints() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            globalThis.log = [];
+            document.body.innerHTML = `<form id=f>
+                <input id=name required>
+                <input id=mail type=email value=nobody>
+                <input id=code pattern="[a-z]+" value=abc1>
+                <input id=odd pattern="a)(b" value=ab>
+                <input id=age type=number min=18 step=2 value=19>
+                <input id=off required disabled>
+                <select id=pick required><option value="">Choose</option><option>a</option></select>
+                <input type=radio name=r required><input type=radio name=r id=r2>
+            </form>`;
+            document.addEventListener('invalid', (e) => log.push(e.target.id || e.target.type), true);
+            globalThis.states = (id) => {
+                const v = document.getElementById(id).validity;
+                return ['valueMissing', 'typeMismatch', 'patternMismatch', 'rangeUnderflow',
+                        'stepMismatch'].filter((k) => v[k]).join('+') || 'valid';
+            };
+            "#,
+        );
+        assert_eq!(
+            page.eval(
+                "['name', 'mail', 'code', 'odd', 'age', 'off', 'pick', 'r2'].map(states).join()"
+            ),
+            "valueMissing,typeMismatch,patternMismatch,valid,stepMismatch,valid,valueMissing,valueMissing"
+        );
+        assert_eq!(
+            page.eval("Object.prototype.toString.call(document.getElementById('name').validity)"),
+            "[object ValidityState]"
+        );
+        // A disabled control is no candidate; the form's check sends each failing control its
+        // event, in tree order.
+        assert_eq!(
+            page.eval("document.getElementById('off').willValidate"),
+            "false"
+        );
+        assert_eq!(
+            page.eval("document.getElementById('f').checkValidity()"),
+            "false"
+        );
+        assert_eq!(page.eval("log.join()"), "name,mail,code,age,pick,radio,r2");
+        page.eval(
+            "log.length = 0; const name = document.getElementById('name'); name.value = 'x'; \
+             name.setCustomValidity('taken');",
+        );
+        assert_eq!(
+            page.eval("[name.checkValidity(), name.validity.customError, name.validationMessage, log].join()"),
+            "false,true,taken,name"
+        );
+    });
+}
+
+#[test]
+fn a_select_lists_and_picks_its_options_as_html_has_it() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            document.body.innerHTML = `
+                <select id=a><option disabled>x</option><option>y</option><hr></select>
+                <select id=b><div><optgroup><div><option>in</option></div></optgroup></div></select>`;
+            const hr = document.querySelector('#a hr');
+            hr.appendChild(document.createElement('option')).textContent = 'no';
+            const group = document.querySelector('#b optgroup');
+            const inner = group.appendChild(document.createElement('optgroup'));
+            inner.appendChild(document.createElement('option')).textContent = 'nested';
+            "#,
+        );
+        assert_eq!(
+            page.eval(
+                "const a = document.getElementById('a'), b = document.getElementById('b'); \
+                 [a.options.length, a.selectedIndex, a.options.selectedIndex, a.value, \
+                  b.options.length, b.value, a.options instanceof HTMLOptionsCollection, \
+                  a.options === a.options].join()"
+            ),
+            "2,1,1,y,1,in,true,true"
+        );
+        // A selected option in a wrapper becomes the choice when the wrapper goes in.
+        assert_eq!(
+            page.eval(
+                "const w = document.createElement('div'); \
+                 w.innerHTML = '<span><option selected>w</option></span>'; \
+                 b.appendChild(w); [b.options.length, b.value, b.selectedIndex].join()"
+            ),
+            "2,w,1"
+        );
+        assert_eq!(
+            page.eval(
+                "a.options.selectedIndex = 0; \
+                 a.options.add(new Option('z')); \
+                 [a.selectedIndex, a.options.length, a.options[2].text].join()"
+            ),
+            "0,3,z"
+        );
+        assert_eq!(
+            page.eval(
+                "const t = document.createElement('textarea'); \
+                 t.setAttribute('autocomplete', ' Section-A  SHIPPING email'); \
+                 const h = document.createElement('input'); h.type = 'hidden'; \
+                 h.setAttribute('autocomplete', 'on'); \
+                 [t.autocomplete, h.autocomplete, document.createElement('form').autocomplete].join('|')"
+            ),
+            "section-a shipping email||on"
+        );
+    });
+}
+
+#[test]
+fn numbers_dates_and_steps_are_read_and_set_as_each_type_has_them() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            globalThis.make = (type, value, attrs = {}) => {
+                const input = document.createElement('input');
+                input.type = type;
+                for (const [k, v] of Object.entries(attrs)) input.setAttribute(k, v);
+                if (value !== undefined) input.value = value;
+                return input;
+            };
+            "#,
+        );
+        assert_eq!(
+            page.eval(
+                "[make('date', '2019-12-10').valueAsNumber, make('month', '2019-12').valueAsNumber, \
+                  make('time', '12:00').valueAsNumber, make('text', '5').valueAsNumber].join()"
+            ),
+            "1575936000000,599,43200000,NaN"
+        );
+        assert_eq!(
+            page.eval(
+                "const w = make('week'); w.valueAsNumber = 0; \
+                 const m = make('month'); m.valueAsDate = new Date('2019-12-10T00:00:00Z'); \
+                 const t = make('time', '23:59'); t.valueAsDate = null; \
+                 [w.value, m.value, m.valueAsDate.toISOString(), JSON.stringify(t.value), \
+                  make('datetime-local').valueAsDate].join()"
+            ),
+            "1970-W01,2019-12,2019-12-01T00:00:00.000Z,\"\","
+        );
+        assert_eq!(
+            page.eval(
+                "let errors = []; \
+                 try { make('text').stepUp(); } catch (e) { errors.push(e.name); } \
+                 try { make('number', '1', {step: 'any'}).stepUp(); } catch (e) { errors.push(e.name); } \
+                 try { make('number').valueAsNumber = Infinity; } catch (e) { errors.push(e.name); } \
+                 try { make('date').valueAsDate = {}; } catch (e) { errors.push(e.name); } \
+                 const r = make('range'); r.stepUp(); \
+                 const n = make('number', '', {min: '7', max: '10'}); n.stepDown(); \
+                 const c = make('number', undefined, {max: '7', step: '3'}); c.valueAsNumber = 0; c.stepUp(3); \
+                 const f = make('number', '0.1', {step: '0.1'}); f.stepUp(2); \
+                 [errors.join('+'), r.value, n.value, c.value, f.value].join()"
+            ),
+            "InvalidStateError+InvalidStateError+TypeError+TypeError,51,7,6,0.3"
+        );
+        assert_eq!(
+            page.eval(
+                "const g = make('range', undefined, {value: '  foobar  '}); g.type = 'text'; g.value"
+            ),
+            "50"
+        );
+    });
+}
+
+#[test]
+fn meters_owners_and_directions_read_as_html_has_them() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            document.body.innerHTML = `
+                <meter id=m min=10 max=5 value=30 low=1 high=40 optimum=-3></meter>
+                <form id=f><input id=empty form=""><fieldset id=fs></fieldset></form>
+                <span id=s></span><input id=named form=s>
+                <div id=auto dir=auto><bdi>\u{5D0}</bdi>abc</div>
+                <div dir=auto><b>\u{5D0}</b> abc<p id=inner></p></div>
+                <input id=field dir=auto value="\u{5D0}">`;
+            "#,
+        );
+        assert_eq!(
+            page.eval(
+                "const m = document.getElementById('m'); \
+                 [m.value, m.min, m.max, m.low, m.high, m.optimum].join()"
+            ),
+            "10,10,10,10,10,10"
+        );
+        assert_eq!(
+            page.eval(
+                "const $ = (id) => document.getElementById(id); \
+                 const loose = document.createElement('form'); \
+                 const inside = loose.appendChild(document.createElement('input')); \
+                 inside.setAttribute('form', 'nowhere'); \
+                 [$('empty').form, $('fs').form && $('fs').form.id, $('named').form, \
+                  inside.form === loose].join()"
+            ),
+            ",f,,true"
+        );
+        assert_eq!(
+            page.eval(
+                "const d = (id) => document.getElementById(id).matches(':dir(rtl)') ? 'rtl' : 'ltr'; \
+                 const field = document.getElementById('field'); \
+                 const before = d('field'); field.value = 'abc'; \
+                 [d('auto'), d('inner'), before, d('field')].join()"
+            ),
+            "ltr,rtl,rtl,ltr"
+        );
+    });
+}

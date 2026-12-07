@@ -7,9 +7,9 @@
 
 use super::InlineLayout;
 use super::breaks::{OverflowWrap, is_combining};
-use super::chunks::{Chunk, Piece};
+use super::chunks::{Chunk, ChunkRef, Piece};
 use super::finish;
-use super::ifc::{Ifc, Item, TextItem};
+use super::ifc::{Ifc, TextItem};
 use super::space::WhiteSpace;
 use crate::measure::ShapedRun;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ pub(super) struct Placed {
     pub x: f32,
     pub width: f32,
     /// The innermost inline element the piece is in.
-    pub span: Option<usize>,
+    pub span: Option<u32>,
 }
 
 /// A line being filled.
@@ -40,13 +40,17 @@ pub(super) struct Acc {
     /// A piece that takes room (text or an atomic inline) has been put.
     pub content: bool,
     /// The inline elements that were open when the line began.
-    pub carried: Vec<usize>,
+    pub carried: Vec<u32>,
     /// A forced break ends the line.
     pub forced: bool,
     /// The first line of the block: it takes the indent.
     pub first: bool,
     /// The ellipsis that ends the line, and where it goes.
     pub ellipsis: Option<(f32, Arc<ShapedRun>)>,
+    /// Whether the most recently placed chunk on this line ended at a soft-hyphen opportunity.
+    pub soft_hyphen: bool,
+    /// Visible `'-'` appended when this line broke at a soft-hyphen opportunity.
+    pub trailing_hyphen: Option<(f32, Arc<ShapedRun>)>,
 }
 
 /// The lines so far.
@@ -56,11 +60,12 @@ struct Filler<'a> {
     lines: Vec<Acc>,
     current: Acc,
     /// The inline elements open now, outermost first.
-    stack: Vec<usize>,
+    stack: Vec<u32>,
 }
 
-/// The lines of `ifc` at a content width of `width`.
-pub(super) fn build(ifc: &Ifc, width: f32) -> InlineLayout {
+/// The lines of `ifc` at a content width of `width`; without `geometry`, only their boxes (see
+/// [`finish::all`]).
+pub(super) fn build(ifc: &Ifc, width: f32, geometry: bool) -> InlineLayout {
     let indent = ifc.root.indent.resolve(width);
     let mut filler = Filler {
         ifc,
@@ -73,36 +78,53 @@ pub(super) fn build(ifc: &Ifc, width: f32) -> InlineLayout {
         },
         stack: Vec::new(),
     };
-    for chunk in &ifc.chunks {
-        filler.place(chunk.clone());
+    let chunks = ifc.chunks();
+    for idx in 0..chunks.len() {
+        let Some(chunk) = chunks.get(idx) else {
+            continue;
+        };
+        let next_fit = chunks.get(idx + 1).map(|next| {
+            let (full, trailing) = widths(ifc, next, width);
+            full - trailing
+        });
+        filler.place(chunk, next_fit);
     }
     let lines = filler.close();
-    finish::all(ifc, lines, width)
+    finish::all(ifc, lines, width, geometry)
 }
 
 impl Filler<'_> {
     /// Puts a chunk on the current line, or on the lines after it.
-    fn place(&mut self, mut chunk: Chunk) {
+    fn place(&mut self, initial: ChunkRef<'_>, next_fit: Option<f32>) {
+        let mut owned: Option<Chunk> = None;
         loop {
-            let (full, trailing) = widths(self.ifc, &chunk, self.width);
+            let chunk = owned.as_ref().map_or(initial, Chunk::as_ref);
+            let (full, trailing) = widths(self.ifc, chunk, self.width);
             let fit = full - trailing;
             let room = self.width - self.current.x;
-            if fit <= room + EPSILON {
-                self.put(&chunk);
+            let hyphen_reserve =
+                if chunk.soft_hyphen && next_fit.is_some_and(|nf| fit + nf > room + EPSILON) {
+                    let root = &self.ifc.root;
+                    self.ifc.measurer.shape("-", root.font, root.size).width
+                } else {
+                    0.
+                };
+            if fit + hyphen_reserve <= room + EPSILON {
+                self.put(chunk);
                 return;
             }
             if self.current.content {
                 self.break_line(false);
                 continue;
             }
-            match split(self.ifc, &chunk, room.max(0.), self.width) {
+            match split(self.ifc, chunk, room.max(0.), self.width) {
                 Some((head, tail)) => {
-                    self.put(&head);
+                    self.put(head.as_ref());
                     self.break_line(false);
-                    chunk = tail;
+                    owned = Some(tail);
                 }
                 None => {
-                    self.put(&chunk);
+                    self.put(chunk);
                     return;
                 }
             }
@@ -110,8 +132,8 @@ impl Filler<'_> {
     }
 
     /// Adds the pieces of a chunk to the current line, and ends the line if the chunk forces it.
-    fn put(&mut self, chunk: &Chunk) {
-        for piece in &chunk.pieces {
+    fn put(&mut self, chunk: ChunkRef<'_>) {
+        for piece in chunk.pieces {
             let width = piece_width(self.ifc, piece, self.width);
             if !self.join(piece, width) {
                 self.current.placed.push(Placed {
@@ -124,6 +146,7 @@ impl Filler<'_> {
             self.current.x += width;
             self.track(piece);
         }
+        self.current.soft_hyphen = chunk.soft_hyphen;
         if chunk.forced {
             self.break_line(true);
         }
@@ -173,6 +196,12 @@ impl Filler<'_> {
             ..Acc::default()
         };
         let mut done = std::mem::replace(&mut self.current, next);
+        if !forced && done.soft_hyphen {
+            let root = &self.ifc.root;
+            let run = self.ifc.measurer.shape("-", root.font, root.size);
+            done.trailing_hyphen = Some((done.x, run.clone()));
+            done.x += run.width;
+        }
         done.forced = forced;
         self.lines.push(done);
     }
@@ -195,17 +224,13 @@ pub(super) fn basis(width: f32) -> f32 {
 /// element are its margins, borders and paddings; an atomic inline is its margin box.
 pub(super) fn piece_width(ifc: &Ifc, piece: &Piece, width: f32) -> f32 {
     match piece {
-        Piece::Text { item, a, b } => item_text(ifc, *item).map_or(0., |text| text.width(*a, *b)),
-        Piece::Open(span) => {
-            let e = &ifc.spans[*span].edges;
-            e.margin[3].resolve(width) + e.border[3] + e.padding[3].resolve(width)
+        Piece::Text { item, a, b } => {
+            item_text(ifc, *item).map_or(0., |text| text.width(*a as usize, *b as usize))
         }
-        Piece::Close(span) => {
-            let e = &ifc.spans[*span].edges;
-            e.margin[1].resolve(width) + e.border[1] + e.padding[1].resolve(width)
-        }
+        Piece::Open(span) => ifc.spans[*span as usize].side_width(3, width),
+        Piece::Close(span) => ifc.spans[*span as usize].side_width(1, width),
         Piece::Atomic(slot) => {
-            let atom = &ifc.atoms[*slot];
+            let atom = &ifc.atoms[*slot as usize];
             let own = if width.is_finite() {
                 atom.size[0]
             } else {
@@ -217,15 +242,12 @@ pub(super) fn piece_width(ifc: &Ifc, piece: &Piece, width: f32) -> f32 {
     }
 }
 
-pub(super) fn item_text(ifc: &Ifc, item: usize) -> Option<&TextItem> {
-    match ifc.items.get(item) {
-        Some(Item::Text(text)) => Some(text),
-        _ => None,
-    }
+pub(super) fn item_text(ifc: &Ifc, item: u32) -> Option<&TextItem> {
+    ifc.texts.get(item as usize)
 }
 
 /// The width of a chunk, and of the space at its end that does not count when it ends a line.
-fn widths(ifc: &Ifc, chunk: &Chunk, width: f32) -> (f32, f32) {
+fn widths(ifc: &Ifc, chunk: ChunkRef<'_>, width: f32) -> (f32, f32) {
     let full: f32 = chunk
         .pieces
         .iter()
@@ -240,7 +262,7 @@ pub(super) fn trims(white_space: WhiteSpace) -> bool {
 }
 
 /// The width of the spaces at the end of the chunk, skipping what takes no room.
-fn trailing_space(ifc: &Ifc, chunk: &Chunk, width: f32) -> f32 {
+fn trailing_space(ifc: &Ifc, chunk: ChunkRef<'_>, width: f32) -> f32 {
     let mut total = 0.;
     for piece in chunk.pieces.iter().rev() {
         match piece {
@@ -251,12 +273,14 @@ fn trailing_space(ifc: &Ifc, chunk: &Chunk, width: f32) -> f32 {
                 if !trims(text.style.white_space) {
                     return total;
                 }
-                let mut start = *b;
-                while start > *a && text.chars[start - 1] == ' ' {
+                let (a, b) = (*a as usize, *b as usize);
+                let bytes = text.processed.text.as_bytes();
+                let mut start = b;
+                while start > a && bytes[start - 1] == b' ' {
                     start -= 1;
                 }
-                total += text.width(start, *b);
-                if start > *a {
+                total += text.width(start, b);
+                if start > a {
                     return total;
                 }
             }
@@ -270,13 +294,14 @@ fn trailing_space(ifc: &Ifc, chunk: &Chunk, width: f32) -> f32 {
 
 /// Breaks a chunk too wide for a line of its own at a character, if the text allows it: the part
 /// that fits in `room` (never less than one character) and the rest.
-fn split(ifc: &Ifc, chunk: &Chunk, room: f32, width: f32) -> Option<(Chunk, Chunk)> {
+fn split(ifc: &Ifc, chunk: ChunkRef<'_>, room: f32, width: f32) -> Option<(Chunk, Chunk)> {
     let mut used = 0.;
     for (at, piece) in chunk.pieces.iter().enumerate() {
         let Piece::Text { item, a, b } = *piece else {
             used += piece_width(ifc, piece, width);
             continue;
         };
+        let (a, b) = (a as usize, b as usize);
         let text = item_text(ifc, item)?;
         let whole = text.width(a, b);
         if !text.style.overflow_wrap.breaks_words() || used + whole <= room + EPSILON {
@@ -287,31 +312,32 @@ fn split(ifc: &Ifc, chunk: &Chunk, room: f32, width: f32) -> Option<(Chunk, Chun
             .iter()
             .any(|piece| matches!(piece, Piece::Text { .. } | Piece::Atomic(_)));
         if let Some(cut) = cut_point(text, (a, b), room - used, before) {
-            return Some(cut_at(chunk, at, cut));
+            return Some(cut_at(chunk, at, cut as u32));
         }
         used += whole;
     }
     None
 }
 
-/// The character of `text[a..b]` to cut before: the last one whose start is within `room`, but
-/// at least the second one when nothing is on the line yet, and never in front of a combining
-/// mark. `None` when there is no place inside the piece.
+/// The UTF-8 byte boundary of `text[a..b]` to cut before: the last one whose start is within
+/// `room`, but at least after the first character when nothing is on the line yet, and never in
+/// front of a combining mark. `None` when there is no place inside the piece.
 fn cut_point(text: &TextItem, (a, b): (usize, usize), room: f32, before: bool) -> Option<usize> {
-    let mut cut = (a..b)
+    let mut cut = text.processed.text[a..b]
+        .char_indices()
         .rev()
-        .find(|cut| text.width(a, *cut) <= room + EPSILON)
-        .unwrap_or(a);
+        .find(|&(rel, _)| text.width(a, a + rel) <= room + EPSILON)
+        .map_or(a, |(rel, _)| a + rel);
     if cut == a && !before {
-        cut = a + 1;
+        cut = text.next_char(a);
     }
-    while cut < b && cut > a && is_combining(text.chars[cut]) {
-        cut -= 1;
+    while cut < b && cut > a && is_combining(text.ch_at(cut)) {
+        cut = text.prev_char(cut);
     }
     if cut == a && !before {
-        cut = a + 1;
-        while cut < b && is_combining(text.chars[cut]) {
-            cut += 1;
+        cut = text.next_char(a);
+        while cut < b && is_combining(text.ch_at(cut)) {
+            cut = text.next_char(cut);
         }
     }
     (cut < b).then_some(cut)
@@ -319,7 +345,7 @@ fn cut_point(text: &TextItem, (a, b): (usize, usize), room: f32, before: bool) -
 
 /// The chunk cut inside its text piece `at`, so that the first part holds characters up to
 /// `cut`.
-fn cut_at(chunk: &Chunk, at: usize, cut: usize) -> (Chunk, Chunk) {
+fn cut_at(chunk: ChunkRef<'_>, at: usize, cut: u32) -> (Chunk, Chunk) {
     let mut head = Chunk::default();
     let mut tail = Chunk {
         forced: chunk.forced,
@@ -343,25 +369,29 @@ fn cut_at(chunk: &Chunk, at: usize, cut: usize) -> (Chunk, Chunk) {
 /// The width of the longest thing in the content that a line cannot break: the largest chunk,
 /// without the space at its end.
 pub(super) fn min_content(ifc: &Ifc) -> f32 {
-    ifc.chunks
+    ifc.chunks()
         .iter()
         .map(|chunk| min_of_chunk(ifc, chunk))
         .fold(0., f32::max)
 }
 
-fn min_of_chunk(ifc: &Ifc, chunk: &Chunk) -> f32 {
+fn min_of_chunk(ifc: &Ifc, chunk: ChunkRef<'_>) -> f32 {
     let mut total = 0.;
-    for piece in &chunk.pieces {
+    for piece in chunk.pieces {
         total += match piece {
             Piece::Atomic(slot) => {
-                let atom = &ifc.atoms[*slot];
+                let atom = &ifc.atoms[*slot as usize];
                 atom.outer_width(atom.min_width, 0.)
             }
             Piece::Text { item, a, b } => item_text(ifc, *item).map_or(0., |text| {
+                let (a, b) = (*a as usize, *b as usize);
                 if text.style.overflow_wrap == OverflowWrap::Anywhere {
-                    (*a..*b).map(|at| text.width(at, at + 1)).fold(0., f32::max)
+                    text.processed.text[a..b]
+                        .char_indices()
+                        .map(|(rel, ch)| text.width(a + rel, a + rel + ch.len_utf8()))
+                        .fold(0., f32::max)
                 } else {
-                    text.width(*a, *b)
+                    text.width(a, b)
                 }
             }),
             other => piece_width(ifc, other, 0.),

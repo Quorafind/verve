@@ -20,10 +20,12 @@ pub(crate) enum Tree {
     ArrayBuffer(Vec<u8>),
     /// A `SharedArrayBuffer` shared across threads in the same process.
     SharedArrayBuffer(boa_engine::builtins::array_buffer::SharedArrayBuffer),
-    /// A typed array or a `DataView`: what it showed, and the kind it was.
+    /// A typed array or a `DataView`: its backing buffer bytes, offset, length, and view kind.
     View {
         kind: ViewKind,
         bytes: Vec<u8>,
+        byte_offset: usize,
+        byte_length: usize,
     },
     /// A typed array or `DataView` backed by a `SharedArrayBuffer`.
     SharedView {

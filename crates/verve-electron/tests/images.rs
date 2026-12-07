@@ -150,15 +150,15 @@ fn a_background_image_is_a_tiled_picture_layer() {
     let (list, _) = list_with(&app, |list, table| {
         table.get(key).is_some()
             && list.items.iter().any(|item| {
-                matches!(item, PaintItem::Box { background, .. }
-                    if background.iter().any(|fill| matches!(fill, Fill::Picture { .. })))
+                matches!(item, PaintItem::Box(b)
+                    if b.background.iter().any(|fill| matches!(fill, Fill::Picture { .. })))
             })
     });
     let fills: Vec<&Fill> = list
         .items
         .iter()
         .filter_map(|item| match item {
-            PaintItem::Box { background, .. } => Some(background),
+            PaintItem::Box(b) => Some(&b.background),
             _ => None,
         })
         .flatten()

@@ -201,3 +201,23 @@ fn an_interface_prototype_names_its_constructor() {
         "0,true"
     );
 }
+
+/// `upgradeneeded` is an `IDBVersionChangeEvent`, whose `target` is an accessor: the request is
+/// its target all the same, as libraries read `e.target.result` there.
+#[test]
+fn an_upgrade_event_targets_its_request() {
+    let mut rt = Runtime::with_clock(|| 0.);
+    js(&mut rt, PRELUDE);
+    js(
+        &mut rt,
+        r#"
+        const r = indexedDB.open('targets', 1);
+        r.onupgradeneeded = (e) => {
+            out.push(e instanceof IDBVersionChangeEvent, e.target === r, e.currentTarget === r);
+            e.target.result.createObjectStore('s');
+        };
+        r.onsuccess = (e) => out.push(e.target === r, [...e.target.result.objectStoreNames].join());
+        "#,
+    );
+    assert_eq!(outcome(&mut rt), r#"[true,true,true,true,"s"]"#);
+}

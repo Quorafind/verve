@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Page, on_page};
-use verve_dom::{FontOutcome, Options, Request};
+use verve_dom::{FontOutcome, Options, Request, Slant};
 
 #[test]
 fn faces_given_bytes_are_loaded_and_the_set_answers_for_them() {
@@ -77,8 +77,9 @@ fn the_host_takes_the_bytes_of_a_face_and_says_whether_it_loaded() {
         page.document.set_font_provider(Some(Box::new(move |font| {
             record.borrow_mut().push((
                 font.family.clone(),
-                font.weight,
-                font.italic,
+                font.face.weight,
+                font.face.slant,
+                font.face.stretch,
                 font.bytes.len(),
             ));
             font.family != "Broken"
@@ -87,7 +88,8 @@ fn the_host_takes_the_bytes_of_a_face_and_says_whether_it_loaded() {
             r#"window.good = new FontFace('"Brand"', new ArrayBuffer(8),
                    { weight: 'bold', style: 'italic' });
                window.bad = new FontFace('Broken', new ArrayBuffer(4));
-               window.remote = new FontFace('Remote', 'url(remote.ttf)', { weight: '300 500' });
+               window.remote = new FontFace('Remote', 'url(remote.ttf)',
+                   { weight: '500 300', style: 'oblique 30deg 20deg', stretch: 'condensed 125%' });
                window.states = [];
                bad.loaded.catch(() => states.push('bad failed'));
                remote.load().then(() => states.push('remote loaded'));"#,
@@ -107,9 +109,16 @@ fn the_host_takes_the_bytes_of_a_face_and_says_whether_it_loaded() {
         assert_eq!(
             *taken.borrow(),
             [
-                ("Brand".to_owned(), 700., true, 8),
-                ("Broken".to_owned(), 400., false, 4),
-                ("Remote".to_owned(), 300., false, 12),
+                ("Brand".to_owned(), [700.; 2], Slant::Italic, [100.; 2], 8),
+                ("Broken".to_owned(), [400.; 2], Slant::Normal, [100.; 2], 4),
+                // A range written backwards is the same range.
+                (
+                    "Remote".to_owned(),
+                    [300., 500.],
+                    Slant::Oblique(20., 30.),
+                    [75., 125.],
+                    12
+                ),
             ]
         );
     });
@@ -135,6 +144,132 @@ fn a_family_with_a_comma_or_an_escape_is_named_by_its_quotes() {
                 "#
             ),
             "false,false,true,true,false"
+        );
+    });
+}
+
+#[test]
+fn a_font_face_rule_puts_a_face_in_the_set_that_loads_for_the_text_it_covers() {
+    on_page(|| {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut page = Page::new(Options::default());
+        let taken = Rc::new(RefCell::new(Vec::new()));
+        let record = Rc::clone(&taken);
+        page.document.set_font_provider(Some(Box::new(move |font| {
+            record
+                .borrow_mut()
+                .push((font.family.clone(), font.face.weight[0]));
+            true
+        })));
+        page.eval(
+            r#"const base = document.createElement('base');
+               base.href = 'https://site.example/css/';
+               document.head.append(base);
+               window.style = document.createElement('style');
+               style.textContent = `
+                   @font-face { font-family: "Brand"; font-weight: 700;
+                       src: local(Brand), url(brand.eot) format("embedded-opentype"),
+                           url(brand.woff2) format("woff2"), url(brand.ttf) format("truetype"); }
+                   @font-face { font-family: Brand; src: url(greek.ttf); unicode-range: U+370-3FF; }
+                   @font-face { font-family: Nameless; }`;
+               document.head.append(style);
+               document.body.textContent = 'plain text';"#,
+        );
+        assert_eq!(
+            page.eval(
+                "[...document.fonts].map(f => [f.family, f.weight, f.unicodeRange, f.status]).join(' ')"
+            ),
+            "\"Brand\",700,U+0-10FFFF,loading Brand,normal,U+370-3FF,unloaded"
+        );
+        let asked = page.document.take_requests();
+        let [Request::LoadFont { face, url }] = &asked[..] else {
+            panic!("only the face the text uses is fetched, from a source it can read: {asked:?}");
+        };
+        assert_eq!(url, "https://site.example/css/brand.woff2");
+        page.document
+            .settle_font_bytes(&mut page.runtime, *face, vec![0; 12]);
+        assert_eq!(*taken.borrow(), [("Brand".to_owned(), 700.)]);
+        // Greek text reaches the face for its range.
+        page.eval("document.body.textContent = 'αβγ'");
+        assert_eq!(
+            page.eval("[...document.fonts].map(f => f.status).join()"),
+            "loaded,loading"
+        );
+        let asked = page.document.take_requests();
+        assert!(
+            matches!(&asked[..], [Request::LoadFont { url, .. }] if url.ends_with("/greek.ttf")),
+            "{asked:?}"
+        );
+        // A rule's face stays while its rule does: a script neither deletes nor clears it.
+        assert_eq!(
+            page.eval(
+                r#"const first = [...document.fonts][0];
+                   document.fonts.clear();
+                   const kept = [document.fonts.delete(first), document.fonts.size];
+                   style.remove();
+                   [...kept, document.fonts.size, document.fonts.has(first)].join()"#
+            ),
+            "false,2,0,false"
+        );
+    });
+}
+
+#[test]
+fn a_page_that_shows_no_fonts_of_its_own_fetches_none() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"const style = document.createElement('style');
+               style.textContent = '@font-face { font-family: Brand; src: url(https://site.example/a.ttf); }';
+               document.head.append(style);
+               document.body.textContent = 'text';"#,
+        );
+        assert_eq!(
+            page.eval(
+                "[document.fonts.size, [...document.fonts][0].status, document.fonts.status].join()"
+            ),
+            "1,unloaded,loaded"
+        );
+        assert!(page.document.take_requests().is_empty());
+    });
+}
+
+#[test]
+fn ready_waits_for_the_faces_a_sheet_started_before_any_script_asked() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.document.set_font_provider(Some(Box::new(|_| true)));
+        page.eval(
+            r#"const style = document.createElement('style');
+               style.textContent = '@font-face { font-family: Brand; src: url(https://site.example/a.woff2); }';
+               document.head.append(style);
+               document.body.textContent = 'text';
+               getComputedStyle(document.body).color;"#,
+        );
+        // The page's beat starts the face loading; no script has asked for the set yet.
+        page.document.pump_loads(&mut page.runtime);
+        let asked = page.document.take_requests();
+        let [Request::LoadFont { face, .. }] = &asked[..] else {
+            panic!("the face the text uses is fetched: {asked:?}");
+        };
+        assert_eq!(
+            page.eval(
+                r#"window.ready = document.fonts.ready;
+                   window.done = false;
+                   ready.then(set => { window.done = set === document.fonts; });
+                   [document.fonts.status, [...document.fonts][0].status].join()"#
+            ),
+            "loading,loading"
+        );
+        page.settle();
+        assert_eq!(page.eval("done"), "false", "ready waits for the face");
+        page.document
+            .settle_font_bytes(&mut page.runtime, *face, vec![0; 12]);
+        page.settle();
+        assert_eq!(
+            page.eval("[done, document.fonts.ready === ready, document.fonts.status].join()"),
+            "true,true,loaded"
         );
     });
 }

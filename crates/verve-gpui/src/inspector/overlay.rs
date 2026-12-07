@@ -2,7 +2,6 @@
 //! colours, and the layer that turns the pointer into a pick. Both are elements of their own
 //! above the page's, drawn from the shell's own display list, never from the renderer.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
@@ -11,10 +10,10 @@ use gpui::{
     size,
 };
 use verve_dom::{NodeId, Rect};
+use verve_webview::{DomReadHandle, OverlayFn};
 
 use super::boxmodel::{self, BoxModel, Edges};
 use super::model::Highlight;
-use crate::dom_view::DomState;
 
 /// What the pointer did over a page window that is being picked from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,33 +107,27 @@ fn bounds_in(origin: gpui::Point<Pixels>, rect: Rect) -> Bounds<Pixels> {
     )
 }
 
-/// The node under `(x, y)` of the page, as the window has it laid out and scrolled.
-fn node_under(state: &Rc<RefCell<DomState>>, x: f32, y: f32) -> Option<NodeId> {
-    let state = state.borrow();
-    let predicted = &state.predicted;
-    state
-        .list
-        .as_ref()?
-        .hit_test(x, y, &|node| predicted.get(&node).copied())
+/// Wraps [`highlight_layer`] as a host overlay for [`verve_webview::DomView`].
+pub(crate) fn highlight_overlay(highlight: Highlight) -> OverlayFn {
+    Rc::new(move |handle| highlight_layer(handle.clone(), highlight).into_any_element())
+}
+
+/// Wraps [`pick_layer`] as a host overlay for [`verve_webview::DomView`].
+pub(crate) fn pick_overlay(picker: Picker) -> OverlayFn {
+    Rc::new(move |handle| pick_layer(handle.clone(), Rc::clone(&picker)).into_any_element())
 }
 
 /// The layer that draws `highlight` over the page: the margin, border, padding and content of its
 /// node, where the window's own list has them now.
-pub(crate) fn highlight_layer(
-    state: Rc<RefCell<DomState>>,
-    highlight: Highlight,
-) -> impl IntoElement {
+pub(crate) fn highlight_layer(state: DomReadHandle, highlight: Highlight) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window: &mut Window, _: &mut App| {
-            let found = {
-                let state = state.borrow();
-                let Some(list) = state.list.as_ref() else {
-                    return;
-                };
-                let predicted = &state.predicted;
-                boxmodel::border_box(list, highlight.node, &|node| predicted.get(&node).copied())
-            };
+            let found = state
+                .with_predicted(|list, predicted| {
+                    boxmodel::border_box(list, highlight.node, predicted)
+                })
+                .flatten();
             let Some(border_box) = found else {
                 return;
             };
@@ -159,7 +152,7 @@ pub(crate) fn highlight_layer(
 
 /// The layer that takes the pointer while a person picks a node: it covers the page, shows a
 /// crosshair, and tells `picker` the node under the pointer and the click.
-pub(crate) fn pick_layer(state: Rc<RefCell<DomState>>, picker: Picker) -> impl IntoElement {
+pub(crate) fn pick_layer(state: DomReadHandle, picker: Picker) -> impl IntoElement {
     canvas(
         |bounds, window: &mut Window, _| window.insert_hitbox(bounds, HitboxBehavior::BlockMouse),
         move |bounds, hitbox, window: &mut Window, _: &mut App| {
@@ -169,18 +162,18 @@ pub(crate) fn pick_layer(state: Rc<RefCell<DomState>>, picker: Picker) -> impl I
                 let y = f32::from(position.y - bounds.origin.y);
                 (x, y)
             };
-            let (moving, over) = (Rc::clone(&state), Rc::clone(&picker));
+            let (moving, over) = (state.clone(), Rc::clone(&picker));
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, _| {
                 if phase == DispatchPhase::Bubble {
                     let (x, y) = at(event.position);
-                    over(PickEvent::Hover(node_under(&moving, x, y)));
+                    over(PickEvent::Hover(moving.hit_test(x, y)));
                 }
             });
             let (clicked, state) = (picker, state.clone());
             window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx: &mut App| {
                 if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
                     let (x, y) = at(event.position);
-                    clicked(PickEvent::Click(node_under(&state, x, y)));
+                    clicked(PickEvent::Click(state.hit_test(x, y)));
                     cx.stop_propagation();
                 }
             });

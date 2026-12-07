@@ -557,7 +557,7 @@ fn readable_state(options: &JsValue, is_duplex: bool, context: &mut Context) -> 
         context,
     )?;
     put(&state, "objectMode", object_mode, context)?;
-    put(&state, "highWaterMark", hwm, context)?;
+    state.create_data_property_or_throw(js_string!("highWaterMark"), hwm, context)?;
     let buffer = JsArray::new(context)?;
     put(&state, "buffer", buffer, context)?;
     put(&state, "length", 0, context)?;
@@ -2157,7 +2157,7 @@ fn writable_state(
         context,
     )?;
     put(&state, "objectMode", object_mode, context)?;
-    put(&state, "highWaterMark", hwm, context)?;
+    state.create_data_property_or_throw(js_string!("highWaterMark"), hwm, context)?;
     for key in [
         "finalCalled",
         "needDrain",
@@ -2648,10 +2648,12 @@ fn clear_buffer(stream: &JsValue, state: &JsObject, context: &mut Context) -> Js
         let pending = num(state, "pendingcb", context)? - (count as f64 - 1.);
         put(state, "pendingcb", pending, context)?;
         let chunks: Vec<JsValue> = entries[index..].to_vec();
-        let callbacks: Vec<HeapVal> = chunks
+        // Rooted while `get` can run script; heap references only once nothing runs.
+        let callbacks: Vec<JsValue> = chunks
             .iter()
-            .map(|entry| Ok(HeapVal::from(get(entry, "callback", context)?)))
+            .map(|entry| get(entry, "callback", context))
             .collect::<JsResult<_>>()?;
+        let callbacks: Vec<HeapVal> = callbacks.into_iter().map(HeapVal::from).collect();
         let all = closure(
             context,
             "callback",

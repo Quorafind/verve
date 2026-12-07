@@ -10,16 +10,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::calc::milliseconds;
-use super::cascade::{Computed, Style};
+mod declared;
+mod scroll;
+
+use declared::{CssAnimation, animations, discrete_transition_value, transitions};
+pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
+
+use super::cascade::{Computed, Style, starting_style_of};
 use super::easing::Easing;
-use super::interpolate::{can_interpolate, interpolate};
+use super::interpolate::{can_interpolate, interpolate_property};
 use super::sheet::{Declaration, declarations};
-use super::shorthand::{expansion, longhands};
+use super::shorthand::expansion;
 use super::styler::Styler;
 use super::syntax::{matching_brace, split_outside};
-use super::values::{initial_value, substitute};
-use crate::dom::NodeId;
+use super::values::{initial_value, is_inherited, substitute};
+use crate::dom::{Dom, NodeId};
 
 /// Which way the iterations of an animation run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,9 +238,15 @@ impl Keyframes {
 
     /// The same keyframes with every `var()` in them read in the style of the element they run
     /// on; a value that cannot be is left out, as an invalid declaration is.
-    pub(crate) fn in_context(self: &Arc<Self>, base: &Style) -> Arc<Self> {
+    pub(crate) fn in_context(self: &Arc<Self>, base: &Style, parent: Option<&Style>) -> Arc<Self> {
         let varied = |d: &Declaration| d.value.contains("var(");
-        if !self.frames.iter().flat_map(|f| &f.declarations).any(varied) {
+        let keyword = |d: &Declaration| css_wide(&d.value).is_some();
+        if !self
+            .frames
+            .iter()
+            .flat_map(|f| &f.declarations)
+            .any(|d| varied(d) || keyword(d))
+        {
             return self.clone();
         }
         let custom: HashMap<String, String> = base
@@ -249,6 +260,20 @@ impl Keyframes {
                 if varied(declaration) {
                     declaration.value =
                         substitute(&declaration.value, &custom, 0).unwrap_or_default();
+                }
+                // `initial`, `inherit` and `unset` are the values they stand for on this
+                // element: the initial value, or the parent's.
+                if let Some(word) = css_wide(&declaration.value) {
+                    let name = declaration.name.as_str();
+                    let inherit = word == "inherit" || (word == "unset" && is_inherited(name));
+                    let from_parent = parent.filter(|_| inherit).and_then(|p| p.get(name));
+                    let resolved = from_parent
+                        .map(String::as_str)
+                        .or_else(|| initial_value(name, None));
+                    // A keyword no value stands for here is kept, and moves as a word does.
+                    if let Some(resolved) = resolved {
+                        declaration.value = resolved.to_owned();
+                    }
                 }
             }
             frame.declarations.retain(|d| !d.value.is_empty());
@@ -286,10 +311,18 @@ impl Keyframes {
                     stops.push((1., under, interval));
                 }
             }
-            out.insert(property.to_owned(), sample(&stops, t));
+            out.insert(property.to_owned(), sample(property, &stops, t));
         }
         out
     }
+}
+
+/// The CSS-wide keyword `value` is, in lower case: `initial`, `inherit` or `unset`.
+fn css_wide(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    ["initial", "inherit", "unset"]
+        .into_iter()
+        .find(|word| value.eq_ignore_ascii_case(word))
 }
 
 /// `property` of `style`, or its initial value when the style says nothing of it: a style holds
@@ -341,7 +374,7 @@ fn offset(text: &str) -> Option<f32> {
     }
 }
 
-fn sample(stops: &[(f32, &str, &Easing)], t: f32) -> String {
+fn sample(property: &str, stops: &[(f32, &str, &Easing)], t: f32) -> String {
     if t <= 0. {
         return stops[0].1.to_owned();
     }
@@ -354,7 +387,11 @@ fn sample(stops: &[(f32, &str, &Easing)], t: f32) -> String {
             } else {
                 easing.at((t - from_offset) / span)
             };
-            return interpolate(from, to, along);
+            // A custom property is a stream of tokens, which switches at the half.
+            if property.starts_with("--") {
+                return if along < 0.5 { from } else { to }.to_owned();
+            }
+            return interpolate_property(property, from, to, along);
         }
     }
     stops.last().map_or_else(String::new, |s| s.1.to_owned())
@@ -366,12 +403,15 @@ enum Drives {
         property: String,
         from: String,
         to: String,
+        allow_discrete: bool,
     },
     Animation {
         name: String,
         keyframes: Arc<Keyframes>,
         /// How it moves from one keyframe to the next, when the keyframe says nothing.
         interval: Easing,
+        /// Optional scroll-driven timeline (`animation-timeline: scroll(...)`).
+        timeline: Option<ScrollTimeline>,
     },
     Script {
         keyframes: Arc<Keyframes>,
@@ -386,11 +426,11 @@ pub(crate) struct Running {
     pub(crate) timing: Timing,
     /// The time on the timeline `offset` was the animation's own; `None` while it waits for the
     /// next frame to say, or while it is held.
-    start: Option<f64>,
+    pub(crate) start: Option<f64>,
     /// How far into its effect it was at `start`, or where it waits to begin.
-    offset: f64,
+    pub(crate) offset: f64,
     /// Where a paused or finished animation stands.
-    hold: Option<f64>,
+    pub(crate) hold: Option<f64>,
     /// How fast it goes: `-1` for one played in reverse.
     pub(crate) rate: f64,
     pub(crate) state: PlayState,
@@ -422,6 +462,17 @@ impl Running {
     /// Whether it is a CSS transition.
     pub(crate) fn is_transition(&self) -> bool {
         matches!(self.drives, Drives::Transition { .. })
+    }
+
+    /// Whether this animation is driven by a scroll timeline instead of wall-clock time.
+    pub(crate) fn is_scroll_driven(&self) -> bool {
+        matches!(
+            self.drives,
+            Drives::Animation {
+                timeline: Some(_),
+                ..
+            }
+        )
     }
 
     /// Milliseconds into its effect at `now`: where it stands, a held one where it is held.
@@ -471,9 +522,21 @@ impl Running {
         }
         let progress = self.timing.progress(self.time(now))?;
         match &self.drives {
-            Drives::Transition { property, from, to } => {
+            Drives::Transition {
+                property,
+                from,
+                to,
+                allow_discrete,
+            } => {
                 let mut style = Style::new();
-                style.insert(property.clone(), interpolate(from, to, progress));
+                let value = if *allow_discrete && !can_interpolate(from, to) {
+                    discrete_transition_value(property, from, to, progress)
+                } else if property.starts_with("--") {
+                    if progress < 0.5 { from } else { to }.clone()
+                } else {
+                    interpolate_property(property, from, to, progress)
+                };
+                style.insert(property.clone(), value);
                 Some(style)
             }
             Drives::Animation {
@@ -663,7 +726,7 @@ impl AnimationStore {
         self.running.iter().find(|r| r.id == id)
     }
 
-    fn find_mut(&mut self, id: u32) -> Option<&mut Running> {
+    pub(crate) fn find_mut(&mut self, id: u32) -> Option<&mut Running> {
         self.running.iter_mut().find(|r| r.id == id)
     }
 
@@ -687,6 +750,7 @@ impl AnimationStore {
         self.running.iter().any(|r| {
             r.state == PlayState::Running
                 && r.rate != 0.
+                && !r.is_scroll_driven()
                 && (visible(r.node) || (r.is_script() && r.timing.iterations.is_finite()))
         })
     }
@@ -719,7 +783,7 @@ impl AnimationStore {
         base: Arc<Style>,
         timing: Timing,
     ) -> u32 {
-        let keyframes = keyframes.in_context(&base);
+        let keyframes = keyframes.in_context(&base, None);
         self.push(node, Drives::Script { keyframes }, timing, base)
     }
 
@@ -729,11 +793,13 @@ impl AnimationStore {
         property: &str,
         ends: (&str, &str),
         timing: Timing,
+        allow_discrete: bool,
     ) {
         let drives = Drives::Transition {
             property: property.to_owned(),
             from: ends.0.to_owned(),
             to: ends.1.to_owned(),
+            allow_discrete,
         };
         self.push(node, drives, timing, Arc::default());
     }
@@ -888,7 +954,7 @@ impl AnimationStore {
         }));
         let mut ended = Vec::new();
         for r in &mut self.running {
-            if r.state != PlayState::Running {
+            if r.state != PlayState::Running || r.is_scroll_driven() {
                 continue;
             }
             if r.start.is_none() {
@@ -987,21 +1053,36 @@ impl AnimationStore {
     /// begins; one that is gone, or a node that no longer asks, cancels.
     pub(crate) fn restart(
         &mut self,
+        dom: &Dom,
         styler: &Styler,
         (before, after): (&HashMap<NodeId, Option<Arc<Style>>>, &Computed),
         nodes: &[NodeId],
+        parent: &dyn Fn(NodeId) -> Option<Arc<Style>>,
     ) {
         for node in nodes {
             self.examined += 1;
             let Some(base) = after.cascaded(*node) else {
                 continue;
             };
-            self.restart_transitions(*node, &base, before.get(node).and_then(Option::as_deref));
-            self.restart_animations(styler, *node, &base);
+            self.restart_transitions(
+                dom,
+                styler,
+                *node,
+                &base,
+                before.get(node).and_then(Option::as_deref),
+            );
+            self.restart_animations(styler, *node, &base, parent(*node).as_deref());
         }
     }
 
-    fn restart_transitions(&mut self, node: NodeId, base: &Style, previous: Option<&Style>) {
+    fn restart_transitions(
+        &mut self,
+        dom: &Dom,
+        styler: &Styler,
+        node: NodeId,
+        base: &Style,
+        previous: Option<&Style>,
+    ) {
         let has_running = self
             .running
             .iter()
@@ -1011,7 +1092,8 @@ impl AnimationStore {
         }
         let wanted = transitions(base);
         if has_running {
-            let covered = |property: &str| wanted.iter().any(|(p, _)| p == property || p == "all");
+            let covered =
+                |property: &str| wanted.iter().any(|(p, _, _)| p == property || p == "all");
             let stale: Vec<u32> = self
                 .running
                 .iter()
@@ -1021,18 +1103,27 @@ impl AnimationStore {
             for id in stale {
                 self.cancel(id);
             }
-        } else if !wanted.iter().any(|(_, timing)| timing.duration > 0.) {
+        } else if !wanted.iter().any(|(_, timing, _)| timing.duration > 0.) {
             return;
         }
-        // A node new to the document does not transition into it.
+        // A newly appearing element (first style or `display: none` -> visible) uses
+        // `@starting-style` as its before-change style when any `@starting-style` rules exist.
+        let starting_prev;
+        let previous = if styler.has_starting_style && needs_starting_style(previous, base) {
+            starting_prev = Some(starting_style_of(dom, styler, node));
+            starting_prev.as_ref()
+        } else {
+            previous
+        };
+        // A node new to the document does not transition into it without `@starting-style`.
         let Some(previous) = previous else { return };
         // `all` moves whatever changed; a list moves the properties it names.
         let mut properties: Vec<&str> = wanted
             .iter()
-            .map(|(p, _)| p.as_str())
+            .map(|(p, _, _)| p.as_str())
             .filter(|p| *p != "all")
             .collect();
-        if wanted.iter().any(|(p, _)| p == "all") {
+        if wanted.iter().any(|(p, _, _)| p == "all") {
             let prev_plain = previous.plain();
             let base_plain = base.plain();
             let changed = |p: &&String| prev_plain.get(*p) != base_plain.get(*p);
@@ -1048,13 +1139,14 @@ impl AnimationStore {
         properties.dedup();
         for property in properties {
             // The last entry that names it (or `all`) is the one that applies.
-            let Some((_, timing)) = wanted.iter().rfind(|(p, _)| p == property || p == "all")
+            let Some((_, timing, allow_discrete)) =
+                wanted.iter().rfind(|(p, _, _)| p == property || p == "all")
             else {
                 continue;
             };
             let ends = (value_of(previous, property), value_of(base, property));
             if let (Some(from), Some(to)) = ends {
-                self.restart_transition(node, property, (from, to), timing);
+                self.restart_transition(node, property, (from, to), timing, *allow_discrete);
             }
         }
     }
@@ -1080,6 +1172,7 @@ impl AnimationStore {
         property: &str,
         (from, to): (&str, &str),
         timing: &Timing,
+        allow_discrete: bool,
     ) {
         let going = self.transition_of(node, property);
         // A duration of nothing is no transition, and ends the one that was under way.
@@ -1098,12 +1191,18 @@ impl AnimationStore {
             }
             None => from.to_owned(),
         };
-        if can_interpolate(&from, to) {
-            self.start_transition(node, property, (&from, to), timing.clone());
+        if can_interpolate(&from, to) || (allow_discrete && from.trim() != to.trim()) {
+            self.start_transition(node, property, (&from, to), timing.clone(), allow_discrete);
         }
     }
 
-    fn restart_animations(&mut self, styler: &Styler, node: NodeId, base: &Arc<Style>) {
+    fn restart_animations(
+        &mut self,
+        styler: &Styler,
+        node: NodeId,
+        base: &Arc<Style>,
+        parent: Option<&Style>,
+    ) {
         let has_running = self
             .running
             .iter()
@@ -1132,9 +1231,10 @@ impl AnimationStore {
         }
         for CssAnimation {
             name,
-            timing,
+            mut timing,
             interval,
             paused,
+            timeline,
         } in wanted
         {
             let running = self.running.iter().find(|r| {
@@ -1149,19 +1249,55 @@ impl AnimationStore {
                     let Some(keyframes) = styler.keyframes(&name) else {
                         continue;
                     };
-                    let keyframes = keyframes.in_context(base);
+                    let keyframes = keyframes.in_context(base, parent);
+                    if timeline.is_some() {
+                        if timing.duration <= 0. {
+                            timing.duration = 1000.;
+                        }
+                        timing.fill = Fill::Both;
+                    }
                     let drives = Drives::Animation {
                         name,
                         keyframes,
                         interval,
+                        timeline,
                     };
                     let id = self.push(node, drives, timing, base.clone());
+                    if timeline.is_some()
+                        && let Some(r) = self.find_mut(id)
+                    {
+                        r.hold = Some(0.);
+                    }
                     if paused {
                         self.pause(id);
                     }
                 }
             }
         }
+    }
+
+    /// Active scroll-driven animations for layout-side evaluation against scroll container extents.
+    pub(crate) fn scroll_animations(&self) -> Vec<ScrollAnimSpec> {
+        self.running
+            .iter()
+            .filter(|r| r.state != PlayState::Idle)
+            .filter_map(|r| match &r.drives {
+                Drives::Animation {
+                    keyframes,
+                    interval,
+                    timeline: Some(timeline),
+                    ..
+                } => Some(ScrollAnimSpec {
+                    node: r.node,
+                    timeline: *timeline,
+                    keyframes: keyframes.clone(),
+                    interval: interval.clone(),
+                    direction: r.timing.direction,
+                    base: r.base.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Writes what `id` shows now into the style of its element: `commitStyles()`.
@@ -1171,170 +1307,21 @@ impl AnimationStore {
     }
 }
 
-/// The items of a comma-separated list a property holds.
-fn listed(style: &Style, property: &str) -> Vec<String> {
-    style.get(property).map_or_else(Vec::new, |value| {
-        split_outside(value, ',')
-            .into_iter()
-            .map(|part| part.trim().to_owned())
-            .collect()
-    })
-}
-
-/// The item of a list at `index`, the list repeating to fill a longer one as CSS says.
-fn at(list: &[String], index: usize) -> Option<&str> {
-    (!list.is_empty()).then(|| list[index % list.len()].as_str())
-}
-
-/// The timing the `index`th entry of the lists `durations`, `delays` and `functions` give; a
-/// timing function nothing says is `ease`.
-fn timing_from(
-    durations: &[String],
-    delays: &[String],
-    functions: &[String],
-    index: usize,
-) -> Timing {
-    Timing {
-        duration: at(durations, index).and_then(milliseconds).unwrap_or(0.),
-        delay: at(delays, index).and_then(milliseconds).unwrap_or(0.),
-        easing: Easing::parse(at(functions, index).unwrap_or("ease")),
-        ..Timing::default()
+fn needs_starting_style(previous: Option<&Style>, base: &Style) -> bool {
+    let now_visible = base
+        .get("display")
+        .is_none_or(|d| !d.trim().eq_ignore_ascii_case("none"));
+    if !now_visible {
+        return false;
     }
-}
-
-/// The transitions a node's style asks for: each property (a shorthand opened into its
-/// longhands, or `all`, which is what a style that names none means) and when it runs. A
-/// transition shows its starting value through its delay.
-pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing)> {
-    let mut properties = listed(style, "transition-property");
-    if properties.is_empty() {
-        properties.push("all".to_owned());
+    match previous {
+        None => true,
+        Some(prev) => prev
+            .get("display")
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("none")),
     }
-    let (durations, delays, functions) = (
-        listed(style, "transition-duration"),
-        listed(style, "transition-delay"),
-        listed(style, "transition-timing-function"),
-    );
-    let mut out = Vec::new();
-    for (index, property) in properties.iter().enumerate() {
-        if property == "none" {
-            continue;
-        }
-        let timing = Timing {
-            fill: Fill::Backwards,
-            ..timing_from(&durations, &delays, &functions, index)
-        };
-        out.extend(
-            longhands(property)
-                .into_iter()
-                .map(|name| (name, timing.clone())),
-        );
-    }
-    out
-}
-
-/// One animation a node's style asks for.
-pub(crate) struct CssAnimation {
-    /// The `@keyframes` it runs.
-    pub(crate) name: String,
-    pub(crate) timing: Timing,
-    /// How it moves from one keyframe to the next: `animation-timing-function`, which is not
-    /// how the whole iteration moves.
-    pub(crate) interval: Easing,
-    pub(crate) paused: bool,
-}
-
-/// The animations a node's style asks for.
-pub(crate) fn animations(style: &Style) -> Vec<CssAnimation> {
-    let names = listed(style, "animation-name");
-    if names.is_empty() || names.iter().all(|name| name == "none") {
-        return Vec::new();
-    }
-    let (durations, delays, functions, counts, directions, fills, states) = (
-        listed(style, "animation-duration"),
-        listed(style, "animation-delay"),
-        listed(style, "animation-timing-function"),
-        listed(style, "animation-iteration-count"),
-        listed(style, "animation-direction"),
-        listed(style, "animation-fill-mode"),
-        listed(style, "animation-play-state"),
-    );
-    names
-        .into_iter()
-        .enumerate()
-        .filter(|(_, name)| name != "none")
-        .map(|(index, name)| {
-            let iterations = at(&counts, index).map_or(1., |count| match count {
-                "infinite" => f64::INFINITY,
-                count => count.parse().unwrap_or(1.),
-            });
-            let mut timing = Timing {
-                iterations,
-                direction: at(&directions, index).map_or(Direction::Normal, Direction::from_name),
-                fill: at(&fills, index).map_or(Fill::None, Fill::from_name),
-                ..timing_from(&durations, &delays, &functions, index)
-            };
-            let interval = std::mem::replace(&mut timing.easing, Easing::Linear);
-            CssAnimation {
-                name,
-                timing,
-                interval,
-                paused: at(&states, index) == Some("paused"),
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keyframes_take_the_base_value_at_both_ends() {
-        let keyframes = Keyframes::parse("50% { opacity: 0.5 }");
-        let mut base = Style::new();
-        base.insert("opacity".into(), "1".into());
-        let linear = Easing::Linear;
-        assert_eq!(keyframes.style_at(&base, 0., &linear)["opacity"], "1");
-        assert_eq!(keyframes.style_at(&base, 0.5, &linear)["opacity"], "0.5");
-        assert_eq!(keyframes.style_at(&base, 1., &linear)["opacity"], "1");
-        // A property the element has no value for starts from its initial one.
-        let keyframes = Keyframes::parse("to { transform: rotate(360deg) }");
-        let half = keyframes.style_at(&Style::new(), 0.5, &linear);
-        assert_eq!(half["transform"], "rotate(180deg)");
-    }
-
-    #[test]
-    fn keyframes_open_shorthands_and_move_on_by_their_own_easing() {
-        let keyframes = Keyframes::parse(
-            "from { background: red; animation-timing-function: steps(2, end) } to { background: blue }",
-        );
-        let mut base = Style::new();
-        base.insert("background-color".into(), "red".into());
-        let style = keyframes.style_at(&base, 0.4, &Easing::Linear);
-        // The first frame's `steps(2)` holds red until the half, and the shorthand is gone.
-        assert_eq!(style["background-color"], "red");
-        assert!(
-            !style.contains_key("animation-timing-function") && !style.contains_key("background")
-        );
-    }
-
-    #[test]
-    fn fractional_iterations_end_part_way_and_a_delay_obeys_the_direction() {
-        let timing = Timing {
-            duration: 100.,
-            iterations: 2.5,
-            fill: Fill::Forwards,
-            ..Timing::default()
-        };
-        assert_eq!(timing.progress(250.), Some(0.5));
-        let backwards = Timing {
-            duration: 100.,
-            delay: 50.,
-            direction: Direction::Reverse,
-            fill: Fill::Backwards,
-            ..Timing::default()
-        };
-        assert_eq!(backwards.progress(10.), Some(1.));
-    }
-}
+#[path = "animate_tests.rs"]
+mod tests;

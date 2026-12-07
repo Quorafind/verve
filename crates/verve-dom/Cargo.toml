@@ -16,6 +16,9 @@ boa_engine = { version = "=0.22.0", default-features = false, features = ["annex
 boa_heap = { workspace = true }
 # An `<a>`'s and `location`'s parts, read as a browser reads them.
 url = "2.5"
+# The encodings of documents, scripts and style sheets, and of the URL queries a document makes.
+encoding_rs = "0.8"
+roxmltree = "0.21"
 # A field's caret moves by grapheme, as a browser's does.
 unicode-segmentation = "1.12"
 # `localStorage`, kept on disk when the embedder says where.
@@ -31,12 +34,21 @@ image = { workspace = true }
 fontdb = { optional = true, version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
 rustybuzz = { optional = true, version = "0.20", default-features = false, features = ["std"] }
 skrifa = { optional = true, version = "0.36", default-features = false, features = ["std"] }
+# WebGPU and WebGL 1/2: cross-platform wgpu backend, opt-in so embedders like Electron keep their
+# binary size budget unless enabled.
+verve-gpu = { optional = true, path = "../verve-gpu" }
+# Web fonts served as WOFF (zlib per table) and WOFF2 (one Brotli stream) are unpacked into the
+# OpenType file the text system reads (`woff.rs`).
+flate2 = "1"
+brotli-decompressor = "5"
 
 [features]
 default = ["canvas"]
 # Canvas 2D: the CPU rasteriser and the font stack. Without it `getContext('2d')` answers
 # `null` and `<img>` still reads its size from the header.
 canvas = ["dep:tiny-skia", "dep:fontdb", "dep:rustybuzz", "dep:skrifa"]
+# GPU-accelerated `<canvas>` contexts (`webgpu`, `webgl`, `webgl2`) and `navigator.gpu`.
+gpu = ["canvas", "dep:verve-gpu"]
 
 # `verve-dom run`: `verve run`, with a document in the realm.
 [[bin]]
@@ -45,6 +57,8 @@ path = "src/bin/verve-dom.rs"
 
 [dev-dependencies]
 verve = { path = "../..", default-features = false, features = ["npm"] }
+# The WOFF2 tests pack their fonts with brotli's encoder.
+brotli = "8"
 
 [lints]
 workspace = true

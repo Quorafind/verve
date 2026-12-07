@@ -94,14 +94,14 @@ impl FieldHistory {
 impl Document {
     /// A copy of the field's draft, to give to [`Document::edited`] with the edit done.
     pub(crate) fn draft_before(&self, field: NodeId) -> Option<Draft> {
-        self.state.borrow().dom.get(field)?.draft.clone()
+        self.state.borrow().dom.get(field)?.draft().cloned()
     }
 
     /// The field was edited from `before`: remembers it for Ctrl+Z.
     pub(crate) fn edited(&self, field: NodeId, before: Option<Draft>, kind: Edit) {
         let Some(before) = before else { return };
         let mut state = self.state.borrow_mut();
-        let Some(after) = state.dom.get(field).and_then(|n| n.draft.clone()) else {
+        let Some(after) = state.dom.get(field).and_then(|n| n.draft().cloned()) else {
             return;
         };
         state
@@ -127,7 +127,7 @@ pub(crate) fn focused_field(dom: &crate::Dom) -> Option<NodeId> {
     let id = dom.focused?;
     let node = dom.get(id)?;
     let field = matches!(node.tag(), Some("input" | "textarea"))
-        && node.draft.is_some()
+        && node.draft().is_some()
         && node.attr("readonly").is_none()
         && !dom.is_disabled(id);
     field.then_some(id)
@@ -139,7 +139,7 @@ pub(crate) fn undo_in(cx: &mut boa_engine::Context, field: NodeId, redo: bool) -
     let state = crate::state::shared(cx);
     // A script that has set the value since the last edit took the history's text away.
     let now = (state.borrow().dom.get(field))
-        .and_then(|node| node.draft.as_ref())
+        .and_then(|node| node.draft())
         .map(|draft| draft.text().to_owned());
     let available = {
         let mut state = state.borrow_mut();
@@ -169,7 +169,7 @@ pub(crate) fn undo_in(cx: &mut boa_engine::Context, field: NodeId, redo: bool) -
     }
     let now = bind::node::with_dom(cx, |dom| {
         bind::element::ensure_draft(dom, field);
-        dom.get(field).and_then(|n| n.draft.clone())
+        dom.get(field).and_then(|n| n.draft().cloned())
     });
     let step = now.and_then(|now| {
         let mut state = state.borrow_mut();
@@ -178,8 +178,8 @@ pub(crate) fn undo_in(cx: &mut boa_engine::Context, field: NodeId, redo: bool) -
     let Some(step) = step else { return false };
     bind::node::with_dom(cx, |dom| {
         if let Some(node) = dom.get_mut(field) {
-            node.draft = Some(step);
-            node.dirty_value = true;
+            node.set_draft(Some(step));
+            node.set_dirty_value(true);
         }
         dom.mark(field);
     });

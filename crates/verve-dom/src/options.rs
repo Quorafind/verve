@@ -1,6 +1,9 @@
 //! What a window is made with: the address, the viewport, who loads its resources.
 
-use crate::{CookieBackend, FrameClock, Loader, PermissionBackend, StorageBackend};
+use crate::{
+    AutoplayPolicy, CookieBackend, FrameClock, Loader, MediaTypeCheck, PermissionBackend,
+    StorageBackend,
+};
 
 /// What the window is.
 pub struct Options {
@@ -45,6 +48,19 @@ pub struct Options {
     /// what is not stated is not granted: the default is `false`, and only a host that gives its
     /// page Node says otherwise. See `verve::Runtime::set_workers_node`.
     pub workers_node: bool,
+    /// 自动播放策略：浏览器端默认允许静音自动播放，Electron 端可配置为 `AllowAll`。
+    pub autoplay_policy: AutoplayPolicy,
+    /// 同步媒体格式能力查询回调（供 `HTMLMediaElement.canPlayType()` 与 `<source>` 选源使用）。
+    pub media_can_play: Option<MediaTypeCheck>,
+    /// The origins (`https://example.com`) whose documents a frame shows whatever their
+    /// `X-Frame-Options` and `frame-ancestors` say: an app that owns both sides lets its own site
+    /// be framed without turning anything else off. Empty in a browser.
+    pub framing_allowed: Vec<String>,
+    /// Whether the same-origin policy holds between the page's documents. Off (Electron's
+    /// `webSecurity: false`), every document of the page reaches into every other, frames of
+    /// another origin and opaque ones too, as Blink's universal access lets it;
+    /// `X-Frame-Options` and `frame-ancestors` still hold.
+    pub web_security: bool,
 }
 
 impl Default for Options {
@@ -67,6 +83,10 @@ impl Default for Options {
             cookies: None,
             permissions: None,
             workers_node: false,
+            autoplay_policy: AutoplayPolicy::default(),
+            media_can_play: None,
+            framing_allowed: Vec::new(),
+            web_security: true,
         }
     }
 }

@@ -347,6 +347,27 @@ fn a_pending_decode_resolves_when_the_loader_delivers_the_image() {
 }
 
 #[test]
+fn an_image_nobody_holds_hears_its_load_after_a_collection() {
+    on_page(|| {
+        let mut p = page();
+        p.eval(
+            "globalThis.out = 'pending';
+             (() => { const img = new Image(); img.src = 'https://cdn.test/a.png'; img.onload = () => out = 'load'; })();",
+        );
+        let url = p.image_requests().remove(0);
+        p.runtime.context().collect_gc();
+        p.document.set_image_bytes(
+            &mut p.runtime,
+            &url,
+            Some("image/png"),
+            payload(PNG_1X1).into(),
+        );
+        p.settle();
+        assert_eq!(p.eval("out"), "load");
+    });
+}
+
+#[test]
 fn a_pending_decode_rejects_when_the_loader_fails() {
     on_page(|| {
         let mut p = page();
@@ -358,6 +379,32 @@ fn a_pending_decode_rejects_when_the_loader_fails() {
         p.document.fail_image(&mut p.runtime, &url);
         p.settle();
         assert_eq!(p.eval("out"), "EncodingError");
+    });
+}
+
+#[test]
+fn images_naming_one_address_ask_for_it_once_and_each_hear_load_once() {
+    on_page(|| {
+        let mut p = page();
+        p.eval(
+            "globalThis.loads = 0;
+             for (let n = 0; n < 3; n++) {
+               const img = new Image(); img.onload = () => loads++;
+               img.src = 'https://cdn.test/spacer.png'; document.body.append(img);
+             }",
+        );
+        let asked = p.image_requests();
+        assert_eq!(asked, ["https://cdn.test/spacer.png"]);
+        let bytes: Arc<[u8]> = payload(PNG_1X1).into();
+        p.document
+            .set_image_bytes(&mut p.runtime, &asked[0], Some("image/png"), bytes.clone());
+        p.settle();
+        assert_eq!(p.eval("loads"), "3");
+        // A second answer for the address owes the elements nothing.
+        p.document
+            .set_image_bytes(&mut p.runtime, &asked[0], Some("image/png"), bytes);
+        p.settle();
+        assert_eq!(p.eval("loads"), "3");
     });
 }
 

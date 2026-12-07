@@ -120,6 +120,9 @@ fn object_of(context: &mut Context, id: u32) -> JsObject {
             finished: Some(finished),
             outcome: None,
             ended_at: 0.,
+            id_name: String::new(),
+            effect: None,
+            timeline: None,
         },
     );
     object
@@ -291,8 +294,15 @@ const ACCESSORS: &[Accessor] = &[
         }),
         Some(|this, args, cx| {
             let id = id_of(this)?;
-            let time = arg(args, 0).to_number(cx)?;
-            shared(cx).borrow_mut().animations.seek(id, time);
+            let val = arg(args, 0);
+            if val.is_null() || val.is_undefined() {
+                shared(cx).borrow_mut().animations.cancel(id);
+                return Ok(JsValue::undefined());
+            }
+            let time = val.to_number(cx)?;
+            if time.is_finite() {
+                shared(cx).borrow_mut().animations.seek(id, time);
+            }
             Ok(JsValue::undefined())
         }),
     ),
@@ -306,11 +316,81 @@ const ACCESSORS: &[Accessor] = &[
             Ok(JsValue::undefined())
         }),
     ),
-    ("startTime", Some(|_, _, _| Ok(JsValue::null())), None),
+    (
+        "startTime",
+        Some(|this, _, cx| {
+            let id = id_of(this)?;
+            Ok(get_start_time(cx, id).map_or_else(JsValue::null, JsValue::from))
+        }),
+        Some(set_start_time),
+    ),
     ("pending", Some(|_, _, _| Ok(false.into())), None),
-    ("effect", Some(|_, _, _| Ok(JsValue::null())), None),
-    ("timeline", Some(|_, _, _| Ok(JsValue::null())), None),
-    ("id", Some(|_, _, _| Ok(js_text(""))), None),
+    (
+        "effect",
+        Some(|this, _, cx| {
+            let id = id_of(this)?;
+            Ok(shared(cx)
+                .borrow()
+                .animation_records
+                .get(&id)
+                .and_then(|r| r.effect.clone())
+                .unwrap_or_else(JsValue::null))
+        }),
+        Some(|this, args, cx| {
+            let id = id_of(this)?;
+            let val = arg(args, 0);
+            if let Some(record) = shared(cx).borrow_mut().animation_records.get_mut(&id) {
+                record.effect = (!val.is_null() && !val.is_undefined()).then_some(val);
+            }
+            Ok(JsValue::undefined())
+        }),
+    ),
+    (
+        "timeline",
+        Some(|this, _, cx| {
+            let id = id_of(this)?;
+            let custom = shared(cx)
+                .borrow()
+                .animation_records
+                .get(&id)
+                .and_then(|r| r.timeline.clone());
+            if let Some(val) = custom {
+                return Ok(val);
+            }
+            let timeline = native::object(cx);
+            super::set(&timeline, "currentTime", verve::now(cx), cx)?;
+            Ok(timeline.into())
+        }),
+        Some(|this, args, cx| {
+            let id = id_of(this)?;
+            let val = arg(args, 0);
+            if let Some(record) = shared(cx).borrow_mut().animation_records.get_mut(&id) {
+                record.timeline = Some(val);
+            }
+            Ok(JsValue::undefined())
+        }),
+    ),
+    (
+        "id",
+        Some(|this, _, cx| {
+            let id = id_of(this)?;
+            let name = shared(cx)
+                .borrow()
+                .animation_records
+                .get(&id)
+                .map(|r| r.id_name.clone())
+                .unwrap_or_default();
+            Ok(js_text(&name))
+        }),
+        Some(|this, args, cx| {
+            let id = id_of(this)?;
+            let name = text_of(&arg(args, 0), cx)?;
+            if let Some(record) = shared(cx).borrow_mut().animation_records.get_mut(&id) {
+                record.id_name = name;
+            }
+            Ok(JsValue::undefined())
+        }),
+    ),
     ("replaceState", Some(|_, _, _| Ok(js_text("active"))), None),
     ("finished", Some(|this, _, cx| finished(this, cx)), None),
     (
@@ -328,6 +408,64 @@ const NAME_OF_TRANSITION: &[Accessor] = &[(
     Some(|this, _, cx| named(this, cx)),
     None,
 )];
+
+/// Returns the resolved `startTime` on the document timeline, or `None` when held/idle.
+fn get_start_time(context: &Context, id: u32) -> Option<f64> {
+    let state = shared(context);
+    let state = state.borrow();
+    let r = state.animations.find(id)?;
+    if r.state == PlayState::Idle || r.hold.is_some() {
+        return None;
+    }
+    let anchor = r.start?;
+    if r.rate != 0. {
+        Some(anchor - r.offset / r.rate)
+    } else {
+        Some(anchor)
+    }
+}
+
+/// Implements the `Animation.prototype.startTime` setter per Web Animations Level 1.
+fn set_start_time(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let id = id_of(this)?;
+    let val = arg(args, 0);
+    if val.is_null() || val.is_undefined() {
+        let state = shared(cx);
+        let mut state = state.borrow_mut();
+        let now = state.now;
+        if let Some(r) = state.animations.find_mut(id)
+            && r.state == PlayState::Running
+        {
+            (r.hold, r.start, r.state) = (Some(r.time(now)), None, PlayState::Paused);
+        }
+        return Ok(JsValue::undefined());
+    }
+    let start = val.to_number(cx)?;
+    if !start.is_finite() {
+        return Ok(JsValue::undefined());
+    }
+    let resumed = {
+        let state = shared(cx);
+        let mut state = state.borrow_mut();
+        if let Some(r) = state.animations.find_mut(id) {
+            let was_running = r.state == PlayState::Running;
+            r.start = Some(start);
+            r.offset = 0.;
+            r.hold = None;
+            if r.state != PlayState::Running {
+                r.state = PlayState::Running;
+            }
+            !was_running
+        } else {
+            false
+        }
+    };
+    if resumed {
+        renew_finished(cx, id);
+        super::window::schedule_frame(cx);
+    }
+    Ok(JsValue::undefined())
+}
 
 /// The name a CSS animation or transition goes by, while the store still holds it.
 fn named(this: &JsValue, context: &mut Context) -> JsResult<JsValue> {
@@ -380,7 +518,16 @@ pub fn animate_element(
 ) -> JsResult<JsValue> {
     let node = node_of(this)?;
     let keyframes = keyframes_from(&arg(args, 0), context)?;
-    let timing = timing_from(&arg(args, 1), context)?;
+    let options = arg(args, 1);
+    let timing = timing_from(&options, context)?;
+    let id_name = if options.is_object() {
+        match get(&options, "id", context)? {
+            v if !v.is_undefined() && !v.is_null() => Some(text_of(&v, context)?),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let base = crate::animation::cascaded(context, node);
     let id = shared(context).borrow_mut().animations.start_script(
         node,
@@ -389,6 +536,11 @@ pub fn animate_element(
         timing,
     );
     let object = object_of(context, id);
+    if let Some(name) = id_name
+        && let Some(rec) = shared(context).borrow_mut().animation_records.get_mut(&id)
+    {
+        rec.id_name = name;
+    }
     super::window::schedule_frame(context);
     Ok(object.into())
 }

@@ -17,8 +17,7 @@ use crate::api::define;
 use crate::api::ipc_renderer::outbox;
 use crate::api::web_frame::{SCRIPT_FAILED, evaluate};
 use crate::ipc;
-use crate::msg::CompositionEvent;
-use crate::msg::{ContextMenuParams, EditCommand, FromRenderer, PointerKind, ToRendererInput};
+use crate::msg::{ContextMenuParams, EditCommand, FromRenderer, ToRendererInput};
 use crate::preload::world_numbered;
 
 const NOT_CLONED: &str = "An object could not be cloned.";
@@ -30,6 +29,16 @@ pub(crate) fn run(runtime: &mut Runtime, code: &str, world: i32) -> Result<JsVal
     let context = runtime.context();
     let world = world_numbered(i64::from(world), context)?;
     evaluate(code, world, context)
+}
+
+/// Runs `code` in `world`, the realm of one of the page's frames, as [`run`] runs it in the
+/// page's.
+pub(crate) fn run_in(
+    runtime: &mut Runtime,
+    code: &str,
+    world: verve::WorldId,
+) -> Result<JsValue, JsError> {
+    evaluate(code, world, runtime.context())
 }
 
 /// Tells the main process, as `call`, how the script went: what it gave once a promise it gave is
@@ -156,81 +165,13 @@ pub(crate) fn person(
     document: &Document,
     input: ToRendererInput,
 ) -> Option<FromRenderer> {
-    match input {
-        ToRendererInput::Pointer {
-            kind,
-            pointer,
-            target,
-        } => return pointer_input(runtime, document, kind, &pointer, target),
-        ToRendererInput::Key { down: true, key } => {
-            // The keydown is delivered here, once; the answer says whether the menu may have it.
-            let unhandled = document.key_down_unhandled(runtime, &key);
-            return unhandled.then_some(FromRenderer::KeyUnhandled(key));
+    match verve_page::dispatch_person_input(runtime, document, input)? {
+        verve_page::PersonOutcome::KeyUnhandled(key) => Some(FromRenderer::KeyUnhandled(key)),
+        verve_page::PersonOutcome::ContextMenu { pointer, target } => {
+            let params = menu_params(runtime, document, &pointer, target);
+            Some(FromRenderer::ContextMenu(params))
         }
-        ToRendererInput::Key { down: false, key } => {
-            document.key_up(runtime, &key);
-        }
-        ToRendererInput::Text(text) => document.type_text(runtime, &text),
-        ToRendererInput::Composition(event) => match event {
-            CompositionEvent::Update { text, selection } => {
-                document.compose(runtime, &text, selection)
-            }
-            CompositionEvent::Commit(text) => document.commit_composition(runtime, &text),
-            CompositionEvent::Cancel => document.cancel_composition(runtime),
-        },
-        ToRendererInput::Choose { select, index } => {
-            if let Some(select) = live(document, Some(select)) {
-                document.choose_option(runtime, select, index);
-            }
-        }
-        ToRendererInput::Files { node, paths } => {
-            if let Some(node) = live(document, Some(node)) {
-                document.choose_files(runtime, node, paths);
-            }
-        }
-        ToRendererInput::Pick { node, value } => {
-            if let Some(node) = live(document, Some(node)) {
-                document.pick_value(runtime, node, &value);
-            }
-        }
-        _ => {}
     }
-    None
-}
-
-/// A person's pointer: down, up, move or leave, over `target` if the shell named one. A secondary
-/// button let go where the page did not prevent `contextmenu` asks for a context menu.
-fn pointer_input(
-    runtime: &mut Runtime,
-    document: &Document,
-    kind: PointerKind,
-    pointer: &Pointer,
-    target: Option<NodeId>,
-) -> Option<FromRenderer> {
-    match kind {
-        PointerKind::Down => {
-            match live(document, target) {
-                Some(node) => document.pointer_down_on(runtime, node, pointer),
-                None => document.pointer_down(runtime, pointer),
-            };
-        }
-        PointerKind::Up => {
-            let allowed = match live(document, target) {
-                Some(node) => document.pointer_up_on(runtime, node, pointer),
-                None => document.pointer_up(runtime, pointer),
-            };
-            if pointer.button == 2 && allowed {
-                let params = menu_params(runtime, document, pointer, target);
-                return Some(FromRenderer::ContextMenu(params));
-            }
-        }
-        PointerKind::Move => match live(document, target) {
-            Some(node) => document.pointer_move_on(runtime, node, pointer),
-            None => document.pointer_move(runtime, pointer),
-        },
-        PointerKind::Leave => document.pointer_leave(runtime),
-    }
-    None
 }
 
 /// Where a context menu was asked for, as the page knows it.
@@ -316,6 +257,5 @@ fn is_editable_field(node: &verve_dom::Node) -> bool {
 /// The node the shell found under the pointer, if it is still in the document: a node a
 /// re-render just took out must not take a click, so the page's own hit test answers instead.
 pub(crate) fn live(document: &Document, target: Option<NodeId>) -> Option<NodeId> {
-    let dom = document.dom();
-    target.filter(|node| dom.is_connected(*node))
+    verve_page::live_node(document, target)
 }

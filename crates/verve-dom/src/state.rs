@@ -124,6 +124,12 @@ pub struct AnimationRecord {
     pub outcome: Option<crate::css::AnimationOutcome>,
     /// Milliseconds into its effect where it last ended or was cancelled.
     pub ended_at: f64,
+    /// Script-assigned `animation.id` string.
+    pub id_name: String,
+    /// Script-assigned `animation.effect` value, if any.
+    pub effect: Option<JsValue>,
+    /// Script-assigned `animation.timeline` value, if overridden.
+    pub timeline: Option<JsValue>,
 }
 
 pub struct State {
@@ -132,6 +138,14 @@ pub struct State {
     pub title_fallback: String,
     /// The embedder's custom schemes: which have an origin and which are secure.
     pub schemes: crate::schemes::Schemes,
+    /// The origins whose documents a frame shows whatever their framing headers say
+    /// (`Options::framing_allowed`).
+    pub(crate) framing_allowed: Vec<String>,
+    /// Whether every document of the page reaches into every other (`Options::web_security`
+    /// off).
+    pub(crate) universal_access: bool,
+    /// Whether the realm is a worker's (`crate::worker`), with no document to show.
+    pub(crate) worker: bool,
     /// What the window's `navigator` was given (user agent, language), for a world made later.
     pub navigator: (Option<String>, Option<String>),
     /// Each node's object in each world, held without keeping it alive.
@@ -150,8 +164,17 @@ pub struct State {
     pub style_revision: Option<u64>,
     pub styler: Option<(u64, Rc<Styler>)>,
     pub env: Environment,
-    /// Each `new CSSStyleSheet()`'s rules, by its number; and which the document adopted.
-    pub constructed_sheets: HashMap<u32, Vec<String>>,
+    /// The sheets scripts asked for, read into CSSOM rules; a changed one is what the cascade
+    /// reads in place of its element's text.
+    pub cssom: crate::cssom::Cssom,
+    /// The script object of each CSSOM sheet, rule, rule list, declaration block and media
+    /// list, by what it is of that number and the number.
+    pub cssom_objects: HashMap<(u8, u32), JsObject>,
+    /// The CSSOM's revision when the sheets were last read.
+    pub cssom_seen: u64,
+    /// Each `<link>`'s fetched sheet text and where it came from: what its CSSOM sheet is read
+    /// from, and what the cascade reads again when a script's change is undone.
+    pub link_sources: HashMap<NodeId, (String, url::Url)>,
     /// What each tree (a document, or a shadow root) adopted, by the tree's root.
     pub adopted: BTreeMap<NodeId, Vec<(u32, JsObject)>>,
     /// Where the drawer last painted each node it measured.
@@ -205,6 +228,7 @@ pub struct State {
     pub selection_seen: u64,
     pub selection_queued: bool,
     pub media: crate::media::MediaStore,
+    pub mse: crate::mse::MseStore,
     /// The pixels and objects of the page's canvases.
     #[cfg(feature = "canvas")]
     pub canvas: crate::canvas::CanvasStore,
@@ -226,6 +250,11 @@ pub struct State {
     pub mutation_queued: bool,
     pub frame_clock: FrameClock,
     pub frames: Vec<(u32, JsValue)>,
+    /// The `XMLHttpRequest`s whose asynchronous fetch is under way, with their documents:
+    /// `window.stop()` aborts a document's. Those done since are let go at the next `send()`.
+    pub xhrs: Vec<(crate::NodeId, JsValue)>,
+    /// The forms constructing their entry list (in their `formdata` event).
+    pub forms_constructing: Vec<crate::NodeId>,
     /// The timer that runs the next frame, on [`FrameClock::Timer`].
     pub frame_timer: Option<u32>,
     /// Every transition and animation the document runs.
@@ -243,11 +272,24 @@ pub struct State {
     pub slots: Slots,
     pub custom: Registry,
     pub template_contents: HashMap<NodeId, NodeId>,
-    /// Cached same-origin `contentWindow` objects for hosted `about:blank` iframe subdocuments.
-    pub iframe_windows: HashMap<NodeId, JsObject>,
+    /// The `WindowProxy` of each browsing context code was handed (`bind::window_proxy`).
+    pub(crate) window_proxies: HashMap<crate::bind::window_proxy::Browsing, JsObject>,
+    /// The `Location` of each browsing context, as code of another origin holds it.
+    pub(crate) location_proxies: HashMap<crate::bind::window_proxy::Browsing, JsObject>,
+    /// The functions made for the properties of a window of another origin, so that code of an
+    /// origin is handed the same one each time.
+    pub(crate) cross_origin_functions: HashMap<crate::bind::window_proxy::CrossKey, JsObject>,
     /// Blank `<iframe>` elements awaiting their initial `about:blank` `load` event.
     pub pending_iframe_loads: Vec<NodeId>,
     pub iframe_load_queued: bool,
+    /// The documents other than the window's a script has opened (`document.open()`) and not
+    /// closed, each with the parser that reads what is written to it.
+    pub open_documents: HashMap<NodeId, crate::html::StreamParser>,
+    /// Each document's HTTP `Last-Modified` timestamp in milliseconds since the Unix epoch.
+    pub last_modified: HashMap<NodeId, f64>,
+    /// Persistent opaque origin identity per document (`data:`, `about:blank`, sandboxed frames),
+    /// kept stable for the lifetime of the document and distinct after navigation/reload.
+    pub opaque_origins: HashMap<NodeId, u64>,
     pub fullscreen: Option<NodeId>,
     pub fonts: Fonts,
     /// Whether the window is out of sight (minimized, hidden): `document.hidden`.
@@ -299,18 +341,29 @@ impl State {
         if !self.addresses.contains(&address) {
             self.addresses.push(address);
         }
+        self.set_url(url);
+    }
+
+    /// Sets the document's address and syncs the DOM's `:target` fragment.
+    pub fn set_url(&mut self, url: url::Url) {
+        self.dom.set_target_fragment(url.fragment());
         self.url = url;
     }
 
     #[allow(clippy::too_many_lines)]
     pub fn new(url: url::Url) -> Self {
+        let mut dom = Dom::new();
+        dom.set_target_fragment(url.fragment());
         Self {
-            dom: Dom::new(),
+            dom,
             history: vec![(JsValue::null(), url.to_string())],
             addresses: vec![url.to_string()],
             url,
             title_fallback: String::new(),
             schemes: crate::schemes::Schemes::default(),
+            framing_allowed: Vec::new(),
+            universal_access: false,
+            worker: false,
             navigator: (None, None),
             wrappers: HashMap::new(),
             links: HashMap::new(),
@@ -322,7 +375,10 @@ impl State {
             style_revision: None,
             styler: None,
             env: Environment::default(),
-            constructed_sheets: HashMap::new(),
+            cssom: crate::cssom::Cssom::default(),
+            cssom_objects: HashMap::new(),
+            cssom_seen: 0,
+            link_sources: HashMap::new(),
             adopted: BTreeMap::new(),
             rects: HashMap::new(),
             layout_hook: None,
@@ -346,6 +402,7 @@ impl State {
             selection_seen: 0,
             selection_queued: false,
             media: crate::media::MediaStore::default(),
+            mse: crate::mse::MseStore::default(),
             #[cfg(feature = "canvas")]
             canvas: crate::canvas::CanvasStore::default(),
             images: crate::canvas::ImageStore::default(),
@@ -360,6 +417,8 @@ impl State {
             mutation_queued: false,
             frame_clock: FrameClock::Timer,
             frames: Vec::new(),
+            xhrs: Vec::new(),
+            forms_constructing: Vec::new(),
             frame_timer: None,
             animations: AnimationStore::default(),
             animation_records: HashMap::new(),
@@ -370,9 +429,14 @@ impl State {
             slots: Default::default(),
             custom: Default::default(),
             template_contents: HashMap::new(),
-            iframe_windows: HashMap::new(),
+            window_proxies: HashMap::new(),
+            location_proxies: HashMap::new(),
+            cross_origin_functions: HashMap::new(),
             pending_iframe_loads: Vec::new(),
             iframe_load_queued: false,
+            open_documents: HashMap::new(),
+            last_modified: HashMap::new(),
+            opaque_origins: HashMap::new(),
             fullscreen: None,
             fonts: Default::default(),
             hidden: false,
@@ -391,6 +455,14 @@ impl State {
         }
     }
 
+    /// `input` parsed as the document parses a URL that its markup or a script gives it (HTML's
+    /// "encoding-parsing a URL"): against [`State::base_url`], its query in the document's
+    /// encoding.
+    pub(crate) fn parse_url(&self, input: &str) -> Result<url::Url, url::ParseError> {
+        let encoding = self.dom.document_encoding(self.dom.document);
+        crate::charset::parse_url(&self.base_url(), input, encoding)
+    }
+
     /// What relative addresses resolve against: the first `<base href>`, else the document's own.
     pub fn base_url(&self) -> url::Url {
         if let Some((revision, url, base)) = &*self.base_cache.borrow()
@@ -402,7 +474,7 @@ impl State {
         let base = self.dom.query(self.dom.document, "base[href]");
         let href = base.and_then(|node| self.dom.get_attr(node, "href"));
         let base = href
-            .and_then(|href| self.url.join(href.trim()).ok())
+            .and_then(|href| self.url.join(href.trim_ascii()).ok())
             .unwrap_or_else(|| self.url.clone());
         *self.base_cache.borrow_mut() = Some((self.dom.revision, self.url.clone(), base.clone()));
         base
@@ -445,14 +517,24 @@ impl State {
     /// Reads the `<style>` elements and the adopted sheets again, when what they hold changed:
     /// answers whether the cascade's effective sheets changed.
     pub fn read_style_elements(&mut self) -> bool {
-        let pruned_effective = self.prune_links();
         let revision = self.dom.styles_revision();
-        let found = if self.style_revision == Some(revision) {
+        let cssom = self.cssom.revision();
+        let relinked = self.cssom_seen != cssom && self.read_changed_links();
+        let pruned_effective = self.prune_links() | relinked;
+        let found = if self.style_revision == Some(revision) && self.cssom_seen == cssom {
             None
         } else {
-            Some(self.dom.style_sheets())
+            // A sheet a script changed counts as its rules, not its element's text.
+            let mut found = self.dom.style_sheets();
+            for (id, text) in &mut found {
+                if let Some(changed) = self.cssom.effective_text(*id, text) {
+                    *text = changed;
+                }
+            }
+            Some(found)
         };
         self.style_revision = Some(revision);
+        self.cssom_seen = cssom;
         // A `<style>` in a document a script made (`DOMParser`) is no sheet of the window's.
         let adopted = self.adopted_texts();
         let adopted_same = self.adopted_matches(&adopted);
@@ -478,17 +560,18 @@ impl State {
         effective_changed
     }
 
-    fn adopted_texts(&self) -> Vec<(u32, String, NodeId)> {
+    fn adopted_texts(&mut self) -> Vec<(u32, String, NodeId)> {
         if self.adopted.is_empty() {
             return Vec::new();
         }
-        self.adopted
+        let adopted: Vec<(u32, NodeId)> = self
+            .adopted
             .iter()
             .flat_map(|(tree, sheets)| sheets.iter().map(move |(id, _)| (*id, *tree)))
-            .filter_map(|(id, tree)| {
-                let rules = self.constructed_sheets.get(&id)?;
-                Some((id, rules.join("\n"), tree))
-            })
+            .collect();
+        adopted
+            .into_iter()
+            .map(|(id, tree)| (id, self.cssom.sheet_text(id), tree))
             .collect()
     }
 
@@ -571,9 +654,31 @@ impl State {
 
     /// Forgets the sheets of `<link>`s that left the document. Answers whether any removed sheet
     /// had an effect on the cascade.
+    /// Puts in the cascade the rules of each `<link>` sheet a script changed, or its fetched
+    /// text again once the change is gone. Whether any changed.
+    fn read_changed_links(&mut self) -> bool {
+        let mut any = false;
+        for record in &mut self.sheets {
+            let SheetOwner::Link(node) = record.owner else {
+                continue;
+            };
+            let Some((source, url)) = self.link_sources.get(&node) else {
+                continue;
+            };
+            let wanted = self.cssom.changed_text(node);
+            let wanted = wanted.as_deref().unwrap_or(source);
+            if record.sheet.source() != wanted {
+                record.sheet = crate::css::Sheet::parse(wanted).with_base(url.clone());
+                any = true;
+            }
+        }
+        any
+    }
+
     fn prune_links(&mut self) -> bool {
         let mut removed_effective = false;
         let dom = &self.dom;
+        self.link_sources.retain(|node, _| dom.is_connected(*node));
         self.sheets.retain(|r| {
             let keep = match r.owner {
                 SheetOwner::Link(node) | SheetOwner::Import(node, _) => dom.is_connected(node),
@@ -816,14 +921,25 @@ impl State {
             self.custom.forget(*id);
             self.field_history.remove(id);
             self.file_lists.remove(id);
+            self.last_modified.remove(id);
             self.dom.files.remove(id);
+            self.dom.custom_validity.remove(id);
         }
         crate::canvas::forget(self, gone);
         self.load.forget(gone);
         self.template_contents
             .retain(|t, f| !gone.contains(t) && !gone.contains(f));
-        self.iframe_windows.retain(|doc, _| !gone.contains(doc));
+        let kept = |browsing: &crate::bind::window_proxy::Browsing| {
+            !browsing
+                .iframe()
+                .is_some_and(|iframe| gone.contains(&iframe))
+        };
+        self.window_proxies.retain(|browsing, _| kept(browsing));
+        self.location_proxies.retain(|browsing, _| kept(browsing));
+        self.cross_origin_functions
+            .retain(|(_, browsing, doc, _, _), _| kept(browsing) && !gone.contains(doc));
         self.pending_iframe_loads.retain(|id| !gone.contains(id));
+        self.open_documents.retain(|doc, _| !gone.contains(doc));
         if self.fullscreen.is_some_and(|id| gone.contains(&id)) {
             self.fullscreen = None;
         }

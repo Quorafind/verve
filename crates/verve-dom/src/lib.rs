@@ -28,10 +28,12 @@ mod absorb;
 mod animation;
 mod bind;
 pub mod canvas;
+mod charset;
 mod clipboard;
 mod controls;
 mod cookies;
 pub mod css;
+mod cssom;
 mod disabled;
 pub mod dom;
 mod drag;
@@ -47,6 +49,9 @@ pub mod keys;
 mod layout_provider;
 mod load;
 mod media;
+mod media_protocol;
+mod media_select;
+mod mse;
 mod options;
 mod permissions;
 mod person;
@@ -60,7 +65,10 @@ mod state;
 mod storage;
 mod update;
 mod window_state;
+pub mod woff;
+mod worker;
 mod world;
+mod xml;
 
 pub use layout_provider::{
     Boundary, BoxAnswer, BoxQuery, BoxQueryProvider, FieldPositionProvider, Geometry,
@@ -68,7 +76,10 @@ pub use layout_provider::{
     PositionProvider, RangeProvider, SvgBox, SvgProvider,
 };
 pub use update::{Changes, Update};
-pub use window_state::{Align, FontData, FontFaceId, FontOutcome, FontProvider, ScrollRequest};
+pub use window_state::{
+    Align, FaceDescriptors, FontData, FontFaceId, FontOutcome, FontProvider, ScrollRequest, Slant,
+    stretch_percent,
+};
 
 use std::cell::{Ref, RefCell};
 use std::collections::HashSet;
@@ -78,8 +89,11 @@ use boa_engine::{Context, JsValue};
 
 pub use clipboard::ClipboardData;
 pub use controls::file_input::FileRequest;
+pub use controls::media_controls::{
+    MEDIA_THUMB_RADIUS, MediaBarHit, MediaBarLayout, VIDEO_BAR_HEIGHT,
+};
 pub use controls::select_keys::TypeAhead;
-pub use cookies::CookieBackend;
+pub use cookies::{CookieBackend, cookie_expires};
 pub use css::{Computed, Environment, Style};
 pub use dom::{Direction, RangeData, RangeError};
 pub use dom::{Dom, Namespace, Node, NodeId, NodeKind};
@@ -88,10 +102,15 @@ pub use field::{Draft, utf8_offset_to_utf16, utf16_offset_to_utf8};
 pub use input::{Key, Modifiers, Pointer};
 pub use install::install;
 pub(crate) use install::install_classes;
-pub use load::{Destination, LoadError, LoadEvent, LoadRequest, LoadResult, Loader, Ready};
-pub use media::{
-    MediaCommand, MediaCommandKind, MediaError, MediaSettings, MediaState, MediaUpdate,
+pub use load::{
+    CorsMode, Destination, FrameEvent, LoadError, LoadEvent, LoadRequest, LoadResult, Loader, Ready,
 };
+pub use media::{
+    AppendMode, EndOfStreamError, MediaCommand, MediaCommandKind, MediaError, MediaSettings,
+    MediaSourceReadyState, MediaState, MediaUpdate, MseErrorKind,
+};
+pub use media_select::{AutoplayPolicy, CanPlay, MediaTypeCheck};
+pub use mse::{can_parse_mse_mime, intersect_mse_buffered};
 pub use options::Options;
 pub use permissions::PermissionBackend;
 pub(crate) use pointer_input::hit_test;
@@ -278,6 +297,7 @@ impl Document {
 
     /// The colour scheme the window prefers: `prefers-color-scheme`.
     pub fn set_color_scheme(&self, runtime: &mut verve::Runtime, dark: bool) {
+        let uses_color_scheme = self.view.borrow().computed.uses_color_scheme();
         {
             let mut state = self.state.borrow_mut();
             if state.env.dark == dark {
@@ -285,7 +305,7 @@ impl Document {
             }
             let mut next = state.env.clone();
             next.dark = dark;
-            state.sync_environment(next, false);
+            state.sync_environment(next, uses_color_scheme);
         }
         let context = runtime.context();
         if let Err(error) = bind::window::media_changed(context) {
@@ -456,6 +476,18 @@ impl Document {
         }
         view.removed.extend(freed_all.iter().copied());
         freed_all.len()
+    }
+
+    /// Releases transient caches held by a hibernated background document (decoded canvas pixmaps,
+    /// completed ES module source buffers, and unreachable JS/DOM garbage) without losing DOM or
+    /// live script state.
+    pub fn release_transient_caches(&self, runtime: &mut verve::Runtime) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.images.clear_decoded();
+            state.load.clear_idle_module_sources();
+        }
+        let _ = self.sweep(runtime);
     }
 }
 

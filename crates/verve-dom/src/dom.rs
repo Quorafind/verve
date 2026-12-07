@@ -14,132 +14,45 @@ use std::sync::Arc;
 
 use crate::input::LastInput;
 
+pub(crate) mod atoms;
 mod attr_ids;
 mod attrs;
+mod copies;
+mod direction;
 mod edit;
 mod fields;
+mod ids;
 mod iframe;
+mod iterators;
 pub(crate) mod marks;
+mod mutation;
+mod named_values;
 mod names;
 mod node;
 mod ranges;
 mod reclaim;
 mod shadow;
+mod text;
+mod xml;
 
+pub(crate) use attrs::class_words;
+pub use direction::TextDirection;
 pub(crate) use edit::Edit;
+pub(crate) use ids::pseudo_place;
+pub use ids::{DEFAULT_MAX_NODES, is_pseudo_node, pseudo_node};
+use ids::{INDEX_MASK, MAX_GENERATION, Slot, join, split};
 use iframe::Iframes;
+pub use iterators::IteratorPoint;
+use iterators::Iterators;
+pub(crate) use mutation::AttrChange;
+pub use mutation::Mutation;
 pub use names::{camel_name, css_name, parse_style};
-pub use node::{Namespace, Node, NodeId, NodeKind};
+pub use node::{ControlState, ElementData, Instruction, Namespace, Node, NodeId, NodeKind};
 pub(crate) use ranges::{Contents, Ranges, utf16_len};
 pub use ranges::{Direction, RangeData, RangeError};
 use shadow::Shadows;
 pub(crate) use shadow::is_custom_element_name;
 pub use shadow::{Shadow, ShadowMode, SlotAssignment};
-
-/// One place in the arena: the node living there, and how many nodes have lived there before
-/// it — so an id kept past its node's life names nothing rather than its successor.
-///
-/// The node is held by an `Arc`: a copy of the arena — the snapshot a drawer reads, on another
-/// thread — shares every node with it, and a node changed afterwards is copied then.
-///
-/// A place whose generation has run out is retired, never reused: no id is ever given twice.
-#[derive(Clone, Debug, Default)]
-struct Slot {
-    generation: u32,
-    /// The node is in the window's document — kept here so asking is not a walk to the root.
-    connected: bool,
-    node: Option<Arc<Node>>,
-}
-
-const INDEX_BITS: u32 = 24;
-const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
-/// A slot retires when its generation runs out, so that an old handle never names a node made
-/// later. The last two generations (254, 255) go to no node: they are the ids of generated boxes
-/// (see [`pseudo_node`]).
-const MAX_GENERATION: u32 = u8::MAX as u32 - 2;
-/// The generations the ids of generated boxes carry: no arena node ever has one.
-const GENERATION_BEFORE: u32 = u8::MAX as u32;
-const GENERATION_AFTER: u32 = u8::MAX as u32 - 1;
-
-fn split(id: NodeId) -> (usize, u32) {
-    ((id & INDEX_MASK) as usize, id >> INDEX_BITS)
-}
-
-fn join(index: usize, generation: u32) -> NodeId {
-    (generation << INDEX_BITS) | index as u32
-}
-
-/// The id a layout gives the box `::before` or `::after` of the element `source` makes, so that
-/// the box can be read like an element's: it carries the arena place of `source` and a generation
-/// no node has. `None` for any other part.
-pub fn pseudo_node(source: NodeId, part: crate::css::PseudoElement) -> Option<NodeId> {
-    use crate::css::PseudoElement;
-    let generation = match part {
-        PseudoElement::Before => GENERATION_BEFORE,
-        PseudoElement::After => GENERATION_AFTER,
-        _ => return None,
-    };
-    Some(join((source & INDEX_MASK) as usize, generation))
-}
-
-/// The arena place and the part a generated box's id (see [`pseudo_node`]) stands for.
-pub(crate) fn pseudo_place(id: NodeId) -> Option<(usize, crate::css::PseudoElement)> {
-    use crate::css::PseudoElement;
-    let part = match id >> INDEX_BITS {
-        GENERATION_BEFORE => PseudoElement::Before,
-        GENERATION_AFTER => PseudoElement::After,
-        _ => return None,
-    };
-    Some(((id & INDEX_MASK) as usize, part))
-}
-
-/// Whether `id` is the id of a generated box and no node's.
-pub fn is_pseudo_node(id: NodeId) -> bool {
-    pseudo_place(id).is_some()
-}
-
-/// How many nodes an arena holds at most, unless told otherwise ([`Dom::max_nodes`]).
-pub const DEFAULT_MAX_NODES: usize = 1 << 24;
-
-/// An attribute that changed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AttrChange {
-    pub node: NodeId,
-    pub name: String,
-    pub old: Option<String>,
-    pub new: Option<String>,
-}
-
-/// What a script's change was, as a `MutationObserver` hears it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Mutation {
-    ChildList {
-        target: NodeId,
-        added: Vec<NodeId>,
-        removed: Vec<NodeId>,
-        previous: Option<NodeId>,
-        next: Option<NodeId>,
-    },
-    Attributes {
-        target: NodeId,
-        name: String,
-        old: Option<String>,
-    },
-    CharacterData {
-        target: NodeId,
-        old: String,
-    },
-}
-
-impl Mutation {
-    pub fn target(&self) -> NodeId {
-        match self {
-            Self::ChildList { target, .. }
-            | Self::Attributes { target, .. }
-            | Self::CharacterData { target, .. } => *target,
-        }
-    }
-}
 
 /// The document: one tree under `<html>`, every node made but not (yet) put in it, and the
 /// documents `DOMParser` makes, kept in one arena for the life of the realm.
@@ -161,6 +74,20 @@ pub struct Dom {
     started: HashSet<NodeId>,
     /// The `<link>`s the page's own parser made.
     parser_made: HashSet<NodeId>,
+    /// Each element's cryptographic nonce, HTML's `[[CryptographicNonce]]`, for those whose
+    /// `nonce` was ever set: what `nonce` reads, which setting it changes without the attribute.
+    nonces: HashMap<NodeId, String>,
+    /// Each doctype's public and system identifiers, for those that have any.
+    doctype_ids: HashMap<NodeId, (String, String)>,
+    /// The documents that are no HTML documents, and what each is: see `xml.rs`.
+    xml_documents: HashMap<NodeId, xml::XmlDocument>,
+    /// The elements with a prefix, or a namespace beyond the four the DOM knows.
+    xml_names: HashMap<NodeId, xml::XmlName>,
+    /// The form the parser gave each control it made while a form was open, by the control:
+    /// HTML's "parser inserted flag", which keeps a control in `<table><form><tr><td><input>`
+    /// the form's though the form is not around it. It lasts until the two are no longer in
+    /// one tree, or the control's `form` attribute changes.
+    form_links: HashMap<NodeId, NodeId>,
     pub html: NodeId,
     pub head: NodeId,
     pub body: NodeId,
@@ -201,6 +128,10 @@ pub struct Dom {
     pub(crate) watch_attrs: bool,
     /// The numbers of the attributes an `Attr` was taken of.
     attr_ids: attr_ids::AttrIds,
+    /// The encodings the documents were read in: see [`Dom::document_encoding`].
+    pub(crate) encodings: crate::charset::DocumentEncodings,
+    /// How many elements have each `id` and `name`: see [`Dom::may_be_named`].
+    named_values: named_values::NamedValues,
     /// Trees in no tree: candidates for reclaiming.
     roots: HashSet<NodeId>,
     /// Nodes the host itself holds — the document, the places it puts things — never reclaimed.
@@ -209,6 +140,8 @@ pub struct Dom {
     partitions: HashSet<NodeId>,
     /// The live ranges and the selection: see `ranges.rs`.
     pub(crate) ranges: Ranges,
+    /// The live `NodeIterator`s: see `iterators.rs`.
+    iterators: Iterators,
     /// `document.designMode = "on"`: the whole document is editable.
     pub design_mode: bool,
     /// Every `<style>` element made: the ones in the document are stylesheets.
@@ -217,6 +150,9 @@ pub struct Dom {
     shadows: Shadows,
     /// Hosted `about:blank` subdocuments of connected `<iframe>` elements.
     iframes: Iframes,
+    /// The node document of each root of a tree that is no document's, when it is not the
+    /// window's: the document that made it, or the one whose tree it was taken out of.
+    owners: HashMap<NodeId, NodeId>,
     /// Whether something that decides a slot's assignment changed since it was last asked.
     slot_dirty: bool,
     /// Moves when what a `<style>` holds, or which are in the document, may have changed.
@@ -224,12 +160,20 @@ pub struct Dom {
     /// Where the last child looked up was among its parent's children: walking siblings one
     /// by one finds each next to the last, not by a search. Only a hint, always checked.
     sibling_hint: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The option a `<select>` was last found to have chosen, for as long as nothing changes.
+    pub(crate) chosen_hint: crate::controls::list_box::ChosenHint,
     /// 宿主建议的节点上限；创建前可通过 [`Dom::is_full`] 检查。
     pub max_nodes: usize,
     /// The files each `type=file` input holds (P32).
     pub(crate) files: HashMap<NodeId, Vec<std::path::PathBuf>>,
+    /// The message `setCustomValidity()` gave each control that has one.
+    pub(crate) custom_validity: HashMap<NodeId, String>,
     /// Whether any node has ever had an inline style declaration using the `inherit` keyword.
     inline_inherit: bool,
+    /// Decoded URL fragment (`#id`) used to evaluate `:target`.
+    target_fragment: Option<String>,
+    /// Elements currently in the HTML Top Layer (e.g. `<dialog>` opened via `showModal()`).
+    top_layer: Vec<NodeId>,
 }
 
 /// What changed since the arena was last asked.
@@ -258,6 +202,11 @@ impl Dom {
             document: 0,
             started: HashSet::new(),
             parser_made: HashSet::new(),
+            nonces: HashMap::new(),
+            doctype_ids: HashMap::new(),
+            xml_documents: HashMap::new(),
+            xml_names: HashMap::new(),
+            form_links: HashMap::new(),
             html: 0,
             head: 0,
             body: 0,
@@ -276,6 +225,8 @@ impl Dom {
             attr_log: Vec::new(),
             watch_attrs: false,
             attr_ids: attr_ids::AttrIds::default(),
+            encodings: Default::default(),
+            named_values: named_values::NamedValues::default(),
             relinked: Vec::new(),
             mutations: Vec::new(),
             record_mutations: false,
@@ -283,16 +234,22 @@ impl Dom {
             pinned: HashSet::new(),
             partitions: HashSet::new(),
             ranges: Ranges::default(),
+            iterators: Iterators::default(),
             design_mode: false,
             styles: HashSet::new(),
             shadows: Shadows::default(),
             iframes: Iframes::default(),
+            owners: HashMap::new(),
             slot_dirty: false,
             styles_revision: 0,
             sibling_hint: Default::default(),
+            chosen_hint: Default::default(),
             max_nodes: DEFAULT_MAX_NODES,
             files: HashMap::new(),
+            custom_validity: HashMap::new(),
             inline_inherit: false,
+            target_fragment: None,
+            top_layer: Vec::new(),
         };
         let document = dom.create_document();
         dom.slots[split(document).0].connected = true;
@@ -317,7 +274,7 @@ impl Dom {
         (document, html, head, body)
     }
 
-    fn fill_html_document(&mut self, document: NodeId) -> (NodeId, NodeId, NodeId) {
+    pub(crate) fn fill_html_document(&mut self, document: NodeId) -> (NodeId, NodeId, NodeId) {
         let html = self.create_element("html");
         let head = self.create_element("head");
         let body = self.create_element("body");
@@ -329,6 +286,7 @@ impl Dom {
 
     fn insert(&mut self, node: Node) -> NodeId {
         self.live += 1;
+        self.named_values.add_node(&node);
         self.revision = self.revision.wrapping_add(1);
         let id = match self.free.pop() {
             Some(index) => {
@@ -366,6 +324,73 @@ impl Dom {
         self.styles_revision
     }
 
+    /// Updates the document's active URL fragment (`:target`), marking affected elements.
+    pub fn set_target_fragment(&mut self, fragment: Option<&str>) {
+        let next = fragment
+            .filter(|f| !f.is_empty())
+            .map(percent_decode_fragment);
+        if self.target_fragment == next {
+            return;
+        }
+        let old_target = self.target_element();
+        self.target_fragment = next;
+        let new_target = self.target_element();
+        if let Some(id) = old_target {
+            self.mark(id);
+        }
+        if let Some(id) = new_target
+            && Some(id) != old_target
+        {
+            self.mark(id);
+        }
+    }
+
+    /// First element in the main document matching the current URL fragment, if any.
+    pub fn target_element(&self) -> Option<NodeId> {
+        let frag = self.target_fragment.as_deref()?;
+        self.descendants(self.document).into_iter().find(|&id| {
+            self.get(id)
+                .is_some_and(|n| n.is_element() && n.attr("id") == Some(frag))
+        })
+    }
+
+    /// Whether `id` is the document's `:target` element.
+    pub fn is_target(&self, id: NodeId) -> bool {
+        let Some(frag) = self.target_fragment.as_deref() else {
+            return false;
+        };
+        if self.get(id).and_then(|n| n.attr("id")) != Some(frag) {
+            return false;
+        }
+        self.target_element() == Some(id)
+    }
+
+    /// Adds `id` to the document's Top Layer stack (e.g. `<dialog>.showModal()`).
+    pub fn push_top_layer(&mut self, id: NodeId) {
+        if !self.top_layer.contains(&id) {
+            self.top_layer.push(id);
+            self.mark(id);
+        }
+    }
+
+    /// Removes `id` from the document's Top Layer stack (e.g. `<dialog>.close()`).
+    pub fn remove_top_layer(&mut self, id: NodeId) {
+        if let Some(pos) = self.top_layer.iter().position(|&n| n == id) {
+            self.top_layer.remove(pos);
+            self.mark(id);
+        }
+    }
+
+    /// Whether `id` is currently connected and in the document's Top Layer (`:modal`).
+    pub fn is_in_top_layer(&self, id: NodeId) -> bool {
+        self.is_connected(id) && self.top_layer.contains(&id)
+    }
+
+    /// Elements currently in the Top Layer, bottom to top.
+    pub fn top_layer(&self) -> &[NodeId] {
+        &self.top_layer
+    }
+
     /// Marks `id` changed.
     pub fn mark(&mut self, id: NodeId) {
         self.mark_media(id);
@@ -383,10 +408,26 @@ impl Dom {
     }
 
     fn mark_media(&mut self, id: NodeId) {
-        if self.get(id).is_some_and(|n| {
-            n.namespace == Namespace::Html && matches!(n.tag(), Some("video" | "audio"))
-        }) {
-            self.media_changed.insert(id);
+        let Some(node) = self.get(id) else {
+            return;
+        };
+        if node.namespace != Namespace::Html {
+            return;
+        }
+        match node.tag() {
+            Some("video" | "audio") => {
+                self.media_changed.insert(id);
+            }
+            Some("source") => {
+                if let Some(parent) = self.parent(id)
+                    && self.get(parent).is_some_and(|p| {
+                        p.namespace == Namespace::Html && matches!(p.tag(), Some("video" | "audio"))
+                    })
+                {
+                    self.media_changed.insert(parent);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -398,7 +439,11 @@ impl Dom {
 
     /// What changed since the last time this was asked, and forgets it.
     pub fn take_changes(&mut self) -> Changes {
-        self.changed_set.clear();
+        if self.changed_set.capacity() > 256 {
+            self.changed_set = HashSet::new();
+        } else {
+            self.changed_set.clear();
+        }
         Changes {
             nodes: std::mem::take(&mut self.changed),
             touched: std::mem::take(&mut self.touched),
@@ -478,18 +523,48 @@ impl Dom {
     }
 
     pub fn create_element_ns(&mut self, tag: &str, namespace: Namespace) -> NodeId {
-        let tag = tag.to_ascii_lowercase();
+        self.create_element_exact(&tag.to_ascii_lowercase(), namespace)
+    }
+
+    /// Fast parser constructor installing a shared `ElementData` and optional initial
+    /// `ControlState` directly, bypassing per-attribute COW and mutation bookkeeping.
+    pub(crate) fn create_element_parsed(
+        &mut self,
+        tag: &str,
+        namespace: Namespace,
+        element: Option<Arc<ElementData>>,
+        control: Option<Box<ControlState>>,
+        has_inline_inherit: bool,
+        slot_attr: bool,
+    ) -> NodeId {
         let style = tag == "style";
-        let mut node = Node::new(NodeKind::Element(tag));
-        node.namespace = namespace;
-        if namespace != Namespace::Html {
-            node.draft = None;
-        }
+        let interned = atoms::intern_tag(tag);
+        let node = Node::with_parts(NodeKind::Element(interned), namespace, element, control);
         let id = self.insert(node);
         if style {
             self.styles.insert(id);
         }
+        if has_inline_inherit {
+            self.inline_inherit = true;
+        }
+        if slot_attr {
+            self.note_slot_input(Some("slot"));
+        }
         id
+    }
+
+    pub(crate) fn create_text_arc(&mut self, text: Arc<str>) -> NodeId {
+        self.insert(Node::new(NodeKind::Text(text)))
+    }
+
+    pub(crate) fn shrink_children(&mut self, id: NodeId) {
+        if let Some(node) = self.node_mut(id) {
+            node.children_mut().shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn shrink_after_parse(&mut self) {
+        self.slots.shrink_to_fit();
     }
 
     /// The `<style>` elements in the document `root` is, with the stylesheet each holds, in
@@ -500,7 +575,7 @@ impl Dom {
             .iter()
             .copied()
             .filter(|id| self.exists(*id) && self.is_connected(*id))
-            .map(|id| (id, self.text_content(id)))
+            .map(|id| (id, self.child_text(id)))
             .collect();
         let order: std::collections::HashMap<NodeId, usize> = self
             .subtree(self.document)
@@ -550,11 +625,11 @@ impl Dom {
     }
 
     pub fn create_comment(&mut self, data: &str) -> NodeId {
-        self.insert(Node::new(NodeKind::Comment(data.to_owned())))
+        self.insert(Node::new(NodeKind::Comment(Arc::from(data))))
     }
 
     pub fn create_text(&mut self, text: &str) -> NodeId {
-        self.insert(Node::new(NodeKind::Text(text.to_owned())))
+        self.insert(Node::new(NodeKind::Text(Arc::from(text))))
     }
 
     pub fn create_fragment(&mut self) -> NodeId {
@@ -562,7 +637,54 @@ impl Dom {
     }
 
     pub fn create_doctype(&mut self, name: &str) -> NodeId {
-        self.insert(Node::new(NodeKind::Doctype(name.to_owned())))
+        self.insert(Node::new(NodeKind::Doctype(name.into())))
+    }
+
+    /// Gives the doctype its public and system identifiers.
+    pub fn set_doctype_ids(&mut self, id: NodeId, public: &str, system: &str) {
+        if public.is_empty() && system.is_empty() {
+            self.doctype_ids.remove(&id);
+        } else {
+            self.doctype_ids
+                .insert(id, (public.to_owned(), system.to_owned()));
+        }
+    }
+
+    /// Makes `form` the form owner of `control`, which the parser just made while `form` was its
+    /// form element pointer.
+    pub(crate) fn link_form(&mut self, control: NodeId, form: NodeId) {
+        self.form_links.insert(control, form);
+    }
+
+    /// The form the parser gave `control`, while that still holds.
+    pub(crate) fn linked_form(&self, control: NodeId) -> Option<NodeId> {
+        self.form_links
+            .get(&control)
+            .copied()
+            .filter(|form| self.exists(*form))
+    }
+
+    /// Forgets the parser's form for `control`: its `form` attribute changed.
+    pub(crate) fn unlink_form(&mut self, control: NodeId) {
+        self.form_links.remove(&control);
+    }
+
+    /// The doctype's public and system identifiers, `""` for those it has not.
+    pub fn doctype_ids(&self, id: NodeId) -> (&str, &str) {
+        self.doctype_ids
+            .get(&id)
+            .map_or(("", ""), |(public, system)| {
+                (public.as_str(), system.as_str())
+            })
+    }
+
+    pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> NodeId {
+        self.insert(Node::new(NodeKind::ProcessingInstruction(Box::new(
+            node::Instruction {
+                target: target.into(),
+                data: Arc::from(data),
+            },
+        ))))
     }
 
     /// A document of its own, outside the window's: what `DOMParser` makes.
@@ -614,11 +736,11 @@ impl Dom {
     }
 
     pub fn children(&self, id: NodeId) -> &[NodeId] {
-        self.get(id).map_or(&[], |node| &node.children)
+        self.get(id).map_or(&[], Node::children)
     }
 
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.get(id).and_then(|node| node.parent)
+        self.get(id).and_then(Node::parent)
     }
 
     /// The element `id` is in, if what it is in is an element.
@@ -741,11 +863,12 @@ impl Dom {
             slot.connected = connected;
             if let Some(node) = &slot.node {
                 style |= node.tag() == Some("style");
-                stack.extend(node.children.iter().copied());
+                stack.extend(node.children().iter().copied());
                 stack.extend(self.shadows.root_of_host(at));
                 if connected {
                     stack.extend(self.iframes.doc_of_host(at));
                 } else if let Some(doc) = self.iframes.forget(at) {
+                    self.iframes.discarded.push((at, doc));
                     detached_docs.push(doc);
                     stack.push(doc);
                 }
@@ -803,8 +926,9 @@ impl Dom {
             (None, None)
         };
         self.ranges_removing(id, parent, at);
+        self.iterators_removing(id);
         if let Some(node) = self.node_mut(parent) {
-            node.children.remove(at);
+            node.children_mut().remove(at);
         }
         self.note_slot_input(None);
         self.unlink(id);
@@ -822,7 +946,7 @@ impl Dom {
     pub(crate) fn detach_many(&mut self, ids: &[NodeId]) {
         let selected: HashSet<NodeId> = ids.iter().copied().collect();
         let parents: HashSet<NodeId> = ids.iter().filter_map(|id| self.parent(*id)).collect();
-        if !self.ranges_unaffected(&selected, &parents) {
+        if !self.ranges_unaffected(&selected, &parents) || self.iterators_live() {
             ids.iter().for_each(|id| self.detach(*id));
             return;
         }
@@ -842,7 +966,7 @@ impl Dom {
         }
         for parent in parents {
             if let Some(node) = self.node_mut(parent) {
-                node.children.retain(|id| !selected.contains(id));
+                node.children_mut().retain(|id| !selected.contains(&id));
             }
         }
         for id in ids {
@@ -870,8 +994,23 @@ impl Dom {
     /// What taking `id` out of its parent does to `id`, once its parent no longer lists it.
     fn unlink(&mut self, id: NodeId) {
         let was_connected = self.is_connected(id);
+        // Taken out, it keeps the document it was in.
+        let owner = self.node_document(id);
         if let Some(node) = self.node_mut(id) {
-            node.parent = None;
+            node.set_parent(None);
+        }
+        self.set_owner(id, owner);
+        // A control the parser gave a form loses it once the two are in different trees.
+        if !self.form_links.is_empty() {
+            let apart: Vec<NodeId> = self
+                .form_links
+                .iter()
+                .filter(|(control, form)| self.root_of(**control) != self.root_of(**form))
+                .map(|(control, _)| *control)
+                .collect();
+            for control in apart {
+                self.form_links.remove(&control);
+            }
         }
         if self
             .focused
@@ -910,7 +1049,10 @@ impl Dom {
         let child_kind = &self.get(child).expect("checked").kind;
         if matches!(
             parent_kind,
-            NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::Doctype(_)
+            NodeKind::Text(_)
+                | NodeKind::Comment(_)
+                | NodeKind::ProcessingInstruction(_)
+                | NodeKind::Doctype(_)
         ) || matches!(child_kind, NodeKind::Document)
         {
             return false;
@@ -961,8 +1103,11 @@ impl Dom {
         let nodes = if matches!(self.get(child).map(|n| &n.kind), Some(NodeKind::Fragment)) {
             // A fragment gives up all its children at once, heard as one change of each list.
             self.ranges_emptying(child);
+            for node in self.children(child).to_vec() {
+                self.iterators_removing(node);
+            }
             let moved = match self.node_mut(child) {
-                Some(fragment) => std::mem::take(&mut fragment.children),
+                Some(fragment) => fragment.children_mut().take_vec(),
                 None => Vec::new(),
             };
             if moved.is_empty() {
@@ -970,7 +1115,7 @@ impl Dom {
             }
             for node in &moved {
                 if let Some(node) = self.node_mut(*node) {
-                    node.parent = None;
+                    node.set_parent(None);
                 }
             }
             self.mark(child);
@@ -1006,7 +1151,7 @@ impl Dom {
         let Some(node) = self.node_mut(parent) else {
             return false;
         };
-        node.children.splice(at..at, nodes.iter().copied());
+        node.children_mut().insert_slice(at, &nodes);
         self.ranges_inserted(parent, at, nodes.len());
         let (previous, next) = if self.record_mutations {
             let children = self.children(parent);
@@ -1020,7 +1165,7 @@ impl Dom {
         for child in &nodes {
             let child = *child;
             if let Some(node) = self.node_mut(child) {
-                node.parent = Some(parent);
+                node.set_parent(Some(parent));
             }
             self.roots.remove(&child);
             self.relinked.push(child);
@@ -1031,6 +1176,7 @@ impl Dom {
             }
         }
         self.mark_children_from(parent, at);
+        self.options_inserted(&nodes);
         self.record(Mutation::ChildList {
             target: parent,
             added: nodes,
@@ -1043,8 +1189,15 @@ impl Dom {
 
     /// Takes every child out of `id`, recording each removal in document order.
     pub fn empty(&mut self, id: NodeId) {
+        if self.iterators_live() {
+            // Each child leaves in turn, so each iterator moves as it would for one at a time.
+            while let Some(&first) = self.children(id).first() {
+                self.detach(first);
+            }
+            return;
+        }
         let children = match self.node_mut(id) {
-            Some(node) if !node.children.is_empty() => std::mem::take(&mut node.children),
+            Some(node) if !node.children().is_empty() => node.children_mut().take_vec(),
             _ => return,
         };
         self.note_slot_input(None);
@@ -1063,79 +1216,6 @@ impl Dom {
             }
         }
         self.mark(id);
-    }
-
-    /// The text of the node and everything in it, as `textContent` reads it.
-    pub fn text_content(&self, id: NodeId) -> String {
-        // A comment's is its own data; inside anything else, comments are no text.
-        if let Some(NodeKind::Comment(data)) = self.get(id).map(|n| &n.kind) {
-            return data.clone();
-        }
-        let mut out = String::new();
-        self.collect_text(id, &mut out);
-        out
-    }
-
-    fn collect_text(&self, id: NodeId, out: &mut String) {
-        let mut stack = vec![id];
-        while let Some(at) = stack.pop() {
-            let Some(node) = self.get(at) else { continue };
-            match &node.kind {
-                NodeKind::Text(text) => out.push_str(text),
-                NodeKind::Comment(_) | NodeKind::Doctype(_) => {}
-                _ => stack.extend(node.children.iter().rev()),
-            }
-        }
-    }
-
-    /// Replaces everything in the node with one run of text, as setting `textContent` does; a
-    /// text node's or a comment's own data, for those.
-    pub fn set_text(&mut self, id: NodeId, text: &str) {
-        let old = match self.get(id).map(|n| &n.kind) {
-            Some(NodeKind::Text(own) | NodeKind::Comment(own)) => Some(own.clone()),
-            _ => None,
-        };
-        if let Some(old) = old {
-            if old == text {
-                return;
-            }
-            if !self.ranges.quiet && !self.ranges.is_empty() {
-                self.ranges_data_replaced(id, 0, utf16_len(&old), utf16_len(text));
-            }
-            if let Some(Node {
-                kind: NodeKind::Text(own) | NodeKind::Comment(own),
-                ..
-            }) = self.node_mut(id)
-            {
-                *own = text.to_owned();
-            }
-            self.mark(id);
-            self.record(Mutation::CharacterData { target: id, old });
-            return;
-        }
-        self.empty(id);
-        if !text.is_empty() {
-            let run = self.create_text(text);
-            self.append(id, run);
-        }
-    }
-
-    /// 解析器追加相邻文本时只扩展尾部，不反复复制已有内容。
-    pub(crate) fn append_text(&mut self, id: NodeId, text: &str) {
-        let old = self
-            .record_mutations
-            .then(|| self.get(id).and_then(Node::data).unwrap_or("").to_owned());
-        if let Some(Node {
-            kind: NodeKind::Text(own),
-            ..
-        }) = self.node_mut(id)
-        {
-            own.push_str(text);
-            self.mark(id);
-            if let Some(old) = old {
-                self.record(Mutation::CharacterData { target: id, old });
-            }
-        }
     }
 
     /// Every element under `root`, in document order, `root` itself left out.
@@ -1198,68 +1278,6 @@ impl Dom {
         selector.select(self, self.descendants(root), Some(scope), false)
     }
 
-    /// A copy of the node — and of everything in it, when `deep`. The copy is in no tree.
-    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Option<NodeId> {
-        let copy = self.clone_one(id)?;
-        if deep {
-            self.clone_descendants(id, copy);
-        }
-        Some(copy)
-    }
-
-    /// Copies what is under `from` to under `to`. A loop, not a recursion: a tree of any depth is
-    /// copied.
-    fn clone_descendants(&mut self, from: NodeId, to: NodeId) {
-        let mut stack = vec![(from, to)];
-        while let Some((from, to)) = stack.pop() {
-            let copies = self.clone_children(from, to, &mut stack);
-            if let Some(node) = self.node_mut(to) {
-                node.children = copies;
-            }
-        }
-    }
-
-    /// Copies the children of `from` as the children of `to` (the copies get `to` as their
-    /// parent), and queues each pair of original and copy on `stack` to be copied in turn.
-    fn clone_children(
-        &mut self,
-        from: NodeId,
-        to: NodeId,
-        stack: &mut Vec<(NodeId, NodeId)>,
-    ) -> Vec<NodeId> {
-        let children = self.children(from).to_vec();
-        let mut copies = Vec::with_capacity(children.len());
-        for child in children {
-            let Some(made) = self.clone_one(child) else {
-                continue;
-            };
-            if let Some(node) = self.node_mut(made) {
-                node.parent = Some(to);
-            }
-            self.roots.remove(&made);
-            copies.push(made);
-            stack.push((child, made));
-        }
-        copies
-    }
-
-    /// A copy of the node alone, in no tree.
-    fn clone_one(&mut self, id: NodeId) -> Option<NodeId> {
-        let mut node = self.get(id)?.clone();
-        node.children = Vec::new();
-        node.parent = None;
-        let style = node.tag() == Some("style");
-        let copy = self.insert(node);
-        if style {
-            self.styles.insert(copy);
-        }
-        // A script that has run has run: so does its copy (HTML's "already started").
-        if self.started.contains(&id) {
-            self.started.insert(copy);
-        }
-        Some(copy)
-    }
-
     /// Whether the node is drawn: in the document, and neither it nor anything it is in hidden
     /// by its own inline style or the `hidden` attribute. Taken along the flat tree, so a
     /// slotted node is hidden when what it is slotted into is.
@@ -1288,6 +1306,28 @@ impl Dom {
     pub fn is_empty(&self) -> bool {
         self.live == 0
     }
+}
+
+pub(crate) fn percent_decode_fragment(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 #[cfg(test)]
@@ -1332,7 +1372,11 @@ mod tests {
         assert_eq!(dom.get(input).unwrap().style_value("color"), Some("red"));
         assert_eq!(
             dom.get_attr(input, "style").as_deref(),
-            Some("display: none; color: red !important;")
+            Some("display: none; color: red !important")
+        );
+        assert_eq!(
+            dom.style_text(input),
+            "display: none; color: red !important;"
         );
         assert_eq!(css_name("backgroundColor"), "background-color");
         assert_eq!(css_name("webkitTransform"), "-webkit-transform");

@@ -28,11 +28,135 @@ fn document_of(this: &JsValue, context: &Context) -> NodeId {
     })
 }
 
+/// Formats a `Document.prototype.lastModified` string (`MM/DD/YYYY hh:mm:ss` in local time),
+/// using `ms` when the document has an HTTP `Last-Modified` header or current time otherwise.
+fn format_last_modified(ms: Option<f64>, cx: &mut Context) -> JsResult<JsValue> {
+    let date = boa_engine::object::builtins::JsDate::new(cx);
+    if let Some(ms) = ms {
+        date.set_time(ms, cx)?;
+    }
+    let month = date.get_month(cx)?.to_i32(cx)? + 1;
+    let day = date.get_date(cx)?.to_i32(cx)?;
+    let year = date.get_full_year(cx)?.to_i32(cx)?;
+    let hours = date.get_hours(cx)?.to_i32(cx)?;
+    let minutes = date.get_minutes(cx)?.to_i32(cx)?;
+    let seconds = date.get_seconds(cx)?.to_i32(cx)?;
+    Ok(js_text(&format!(
+        "{month:02}/{day:02}/{year:04} {hours:02}:{minutes:02}:{seconds:02}"
+    )))
+}
+
+/// `Document.prototype.URL` and `documentURI`: the address of the document, a frame's its own.
+fn document_url(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let doc = node_of(this)?;
+    Ok(js_text(shared(context).borrow().document_url(doc).as_str()))
+}
+
+/// `characterSet`, `charset` and `inputEncoding`: the encoding the document was read in.
+fn character_set(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let doc = document_of(this, context);
+    Ok(js_text(read_dom(context, |dom| {
+        dom.document_encoding(doc).name()
+    })))
+}
+
+/// `document.open()` of a document that is not the window's: what it held is taken out, and
+/// a parser of its own reads what is written to it from now on.
+fn open_document(context: &mut Context, doc: NodeId) {
+    with_dom(context, |dom| {
+        dom.empty(doc);
+        dom.fill_html_document(doc);
+    });
+    let parser = read_dom(context, |dom| crate::html::StreamParser::new(dom, doc));
+    shared(context)
+        .borrow_mut()
+        .open_documents
+        .insert(doc, parser);
+}
+
+/// `markup` written to `doc`, when it is open: read as far as it goes. Answers whether it was.
+fn write_open(context: &mut Context, doc: NodeId, markup: &str) -> bool {
+    let parser = shared(context).borrow_mut().open_documents.remove(&doc);
+    let Some(mut parser) = parser else {
+        return false;
+    };
+    parser.feed(markup);
+    with_dom(context, |dom| read_written(&mut parser, dom));
+    shared(context)
+        .borrow_mut()
+        .open_documents
+        .insert(doc, parser);
+    true
+}
+
+/// Reads on as far as what was written goes. The scripts in it do not run: the document has
+/// no window of its own to run them in.
+fn read_written(parser: &mut crate::html::StreamParser, dom: &mut Dom) {
+    while let crate::html::Step::Script(_) = parser.step(dom) {}
+}
+
 fn root_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {
     dom.children(doc)
         .iter()
         .copied()
         .find(|c| dom.get(*c).is_some_and(|n| n.is_element()))
+}
+
+/// The document's `html` element: its document element, when that is an HTML `<html>`.
+fn html_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {
+    root_element(dom, doc).filter(|html| {
+        dom.get(*html)
+            .is_some_and(|n| n.namespace == Namespace::Html && n.tag() == Some("html"))
+    })
+}
+
+/// Whether `id` is an HTML `<body>` or `<frameset>`.
+fn is_body_or_frameset(dom: &Dom, id: NodeId) -> bool {
+    dom.get(id).is_some_and(|n| {
+        n.namespace == Namespace::Html && matches!(n.tag(), Some("body" | "frameset"))
+    })
+}
+
+/// The document's body element: the first `<body>` or `<frameset>` child of its `html` element.
+fn body_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {
+    let html = html_element(dom, doc)?;
+    (dom.children(html).iter().copied()).find(|c| is_body_or_frameset(dom, *c))
+}
+
+/// The document's body element when it is a `<body>` (not a `<frameset>`): what the obsolete
+/// colour attributes of the document read and write.
+fn body_for_colors(dom: &Dom, doc: NodeId) -> Option<NodeId> {
+    body_element(dom, doc).filter(|body| dom.get(*body).and_then(|n| n.tag()) == Some("body"))
+}
+
+/// `document.fgColor` and its kin: the body's `name` attribute, `""` without one.
+fn body_color(this: &JsValue, cx: &mut Context, name: &str) -> JsResult<JsValue> {
+    let doc = document_of(this, cx);
+    let value = read_dom(cx, |dom| {
+        body_for_colors(dom, doc).and_then(|body| dom.get_attr(body, name))
+    });
+    Ok(js_text(value.as_deref().unwrap_or("")))
+}
+
+/// Sets the body's `name` attribute (`null` as `""`); nothing without a `<body>`.
+fn set_body_color(
+    this: &JsValue,
+    args: &[JsValue],
+    cx: &mut Context,
+    name: &str,
+) -> JsResult<JsValue> {
+    let doc = document_of(this, cx);
+    let value = if args.first().is_some_and(JsValue::is_null) {
+        String::new()
+    } else {
+        arg_text(args, 0, cx)?
+    };
+    with_dom(cx, |dom| {
+        if let Some(body) = body_for_colors(dom, doc) {
+            dom.set_attr(body, name, &value);
+        }
+    });
+    Ok(JsValue::undefined())
 }
 
 fn child_tagged(dom: &Dom, doc: NodeId, tag: &str) -> Option<NodeId> {
@@ -43,9 +167,29 @@ fn child_tagged(dom: &Dom, doc: NodeId, tag: &str) -> Option<NodeId> {
         .find(|c| dom.get(*c).and_then(|n| n.tag()) == Some(tag))
 }
 
-/// The element `createElement` makes: one of a custom element's class when its tag was
-/// defined.
-pub fn create_element(context: &mut Context, tag: &str, namespace: Namespace) -> JsResult<JsValue> {
+/// Makes a node with `make` for the document `this`: that document is its node document.
+fn create_in(
+    this: &JsValue,
+    context: &mut Context,
+    make: impl FnOnce(&mut Dom) -> NodeId,
+) -> JsValue {
+    let doc = document_of(this, context);
+    let id = with_dom(context, |dom| {
+        let id = make(dom);
+        dom.set_owner(id, doc);
+        id
+    });
+    wrap(context, id)
+}
+
+/// The element `createElement` makes for the document `this`: one of a custom element's class
+/// when its tag was defined.
+pub fn create_element(
+    this: &JsValue,
+    context: &mut Context,
+    tag: &str,
+    namespace: Namespace,
+) -> JsResult<JsValue> {
     if tag.is_empty()
         || !tag
             .chars()
@@ -66,45 +210,167 @@ pub fn create_element(context: &mut Context, tag: &str, namespace: Namespace) ->
     {
         return super::custom::create(context, &class);
     }
-    let id = with_dom(context, |dom| dom.create_element_ns(tag, namespace));
-    Ok(wrap(context, id))
+    Ok(create_in(this, context, |dom| {
+        dom.create_element_ns(tag, namespace)
+    }))
+}
+
+/// A qualified name's prefix, if it has one, and its local name.
+fn split_name(name: &str) -> (Option<&str>, &str) {
+    match name.split_once(':') {
+        Some((prefix, local)) => (Some(prefix), local),
+        None => (None, name),
+    }
+}
+
+/// The DOM's "valid namespace prefix": not empty, with no ASCII whitespace, NUL, `/` or `>`.
+fn valid_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && !prefix.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '\0' | '/' | '>'))
+}
+
+/// The DOM's "valid element local name": one that starts with an ASCII letter has no ASCII
+/// whitespace, NUL, `/` or `>`; any other starts with `:`, `_` or a code point past ASCII, and
+/// goes on with ASCII letters and digits, `-`, `.`, `:`, `_` and code points past ASCII.
+fn valid_local(local: &str) -> bool {
+    let mut chars = local.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_alphabetic() {
+        return !local.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '\0' | '/' | '>'));
+    }
+    (matches!(first, ':' | '_') || !first.is_ascii())
+        && chars.all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_') || !c.is_ascii()
+        })
+}
+
+/// The DOM's "validate and extract" for `method`: the prefix and local name of `name`, an
+/// element's qualified name in the namespace `uri`; or the `InvalidCharacterError` of a name
+/// that is none, the `NamespaceError` of a prefix the namespace does not allow.
+fn validate_and_extract<'a>(
+    context: &mut Context,
+    method: &str,
+    uri: Option<&str>,
+    name: &'a str,
+) -> JsResult<(Option<&'a str>, &'a str)> {
+    const XML: &str = "http://www.w3.org/XML/1998/namespace";
+    const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+    let uri = uri.filter(|uri| !uri.is_empty());
+    let (prefix, local) = split_name(name);
+    if prefix.is_some_and(|p| !valid_prefix(p)) || !valid_local(local) {
+        return Err(dom_error(
+            context,
+            &format!(
+                "Failed to execute '{method}' on 'Document': The qualified name provided ('{name}') contains an invalid character."
+            ),
+            "InvalidCharacterError",
+        ));
+    }
+    let xmlns = name == "xmlns" || prefix == Some("xmlns");
+    if (prefix.is_some() && uri.is_none())
+        || (prefix == Some("xml") && uri != Some(XML))
+        || (xmlns && uri != Some(XMLNS))
+        || (uri == Some(XMLNS) && !xmlns)
+    {
+        return Err(dom_error(
+            context,
+            &format!(
+                "Failed to execute '{method}' on 'Document': The namespace and the qualified name provided ('{name}') do not go together."
+            ),
+            "NamespaceError",
+        ));
+    }
+    Ok((prefix, local))
+}
+
+/// The element `local`, with `prefix`, in the namespace `uri`, for the document `this`: what
+/// `createElementNS` makes, and `createElement` in an XML document. An HTML one is of a custom
+/// element's class when that name was defined.
+fn create_named(
+    this: &JsValue,
+    context: &mut Context,
+    local: &str,
+    uri: Option<&str>,
+    prefix: Option<&str>,
+) -> JsResult<JsValue> {
+    if uri == Some(Namespace::HTML)
+        && prefix.is_none()
+        && let Some(class) = super::custom::class_of(context, local)
+    {
+        return super::custom::create(context, &class);
+    }
+    Ok(create_in(this, context, |dom| {
+        dom.create_element_named(local, uri, prefix)
+    }))
 }
 
 const DOCUMENT_METHODS: &[Method] = &[
     ("getAnimations", 0, super::animation::document_animations),
-    ("createElement", 2, |_, args, cx| {
+    ("createElement", 2, |this, args, cx| {
         let tag = arg_text(args, 0, cx)?;
-        create_element(cx, &tag, Namespace::Html)
+        let doc = document_of(this, cx);
+        let (html, xhtml) = read_dom(cx, |dom| {
+            let xhtml = dom.content_type(doc) == "application/xhtml+xml";
+            (dom.is_html_document(doc), xhtml)
+        });
+        if html {
+            return create_element(this, cx, &tag, Namespace::Html);
+        }
+        // An XML document's keeps its name as it is, in no namespace but an XHTML one's.
+        if !valid_local(&tag) {
+            return Err(dom_error(
+                cx,
+                &format!(
+                    "Failed to execute 'createElement' on 'Document': The tag name provided ('{tag}') is not a valid name."
+                ),
+                "InvalidCharacterError",
+            ));
+        }
+        create_named(this, cx, &tag, xhtml.then_some(Namespace::HTML), None)
     }),
-    ("createElementNS", 3, |_, args, cx| {
+    ("createElementNS", 3, |this, args, cx| {
         let namespace = opt_string(args, 0, cx)?;
         let name = arg_text(args, 1, cx)?;
-        let local = name.rsplit(':').next().unwrap_or(&name).to_owned();
-        create_element(cx, &local, Namespace::from_uri(namespace.as_deref()))
+        let (prefix, local) =
+            validate_and_extract(cx, "createElementNS", namespace.as_deref(), &name)?;
+        create_named(this, cx, local, namespace.as_deref(), prefix)
     }),
-    ("createTextNode", 1, |_, args, cx| {
+    ("createTextNode", 1, |this, args, cx| {
         let content = arg_text(args, 0, cx)?;
-        let id = with_dom(cx, |dom| dom.create_text(&content));
-        Ok(wrap(cx, id))
+        Ok(create_in(this, cx, |dom| dom.create_text(&content)))
     }),
-    ("createCDATASection", 1, |_, args, cx| {
+    ("createCDATASection", 1, |this, args, cx| {
         let content = arg_text(args, 0, cx)?;
-        let id = with_dom(cx, |dom| dom.create_text(&content));
-        Ok(wrap(cx, id))
+        Ok(create_in(this, cx, |dom| dom.create_text(&content)))
     }),
-    ("createDocumentFragment", 0, |_, _, cx| {
-        let id = with_dom(cx, Dom::create_fragment);
-        Ok(wrap(cx, id))
+    ("createDocumentFragment", 0, |this, _, cx| {
+        Ok(create_in(this, cx, Dom::create_fragment))
     }),
-    ("createComment", 1, |_, args, cx| {
+    ("createComment", 1, |this, args, cx| {
         let data = opt_string(args, 0, cx)?.unwrap_or_default();
-        let id = with_dom(cx, |dom| dom.create_comment(&data));
-        Ok(wrap(cx, id))
+        Ok(create_in(this, cx, |dom| dom.create_comment(&data)))
     }),
-    ("createProcessingInstruction", 2, |_, args, cx| {
-        let data = opt_string(args, 1, cx)?.unwrap_or_default();
-        let id = with_dom(cx, |dom| dom.create_comment(&data));
-        Ok(wrap(cx, id))
+    // A target that is no XML name, or data that would end the instruction early, is refused.
+    ("createProcessingInstruction", 2, |this, args, cx| {
+        let target = arg_text(args, 0, cx)?;
+        let data = arg_text(args, 1, cx)?;
+        let name_start = |c: char| c.is_alphabetic() || c == '_' || c == ':';
+        let valid = target.chars().next().is_some_and(name_start)
+            && target
+                .chars()
+                .all(|c| name_start(c) || c.is_alphanumeric() || matches!(c, '-' | '.' | '\u{b7}'));
+        if !valid || data.contains("?>") {
+            return Err(dom_error(
+                cx,
+                "Failed to execute 'createProcessingInstruction' on 'Document': The target or data is not valid.",
+                "InvalidCharacterError",
+            ));
+        }
+        Ok(create_in(this, cx, |dom| {
+            dom.create_processing_instruction(&target, &data)
+        }))
     }),
     ("createAttribute", 1, |this, args, cx| {
         let name = arg_text(args, 0, cx)?;
@@ -175,7 +441,7 @@ const DOCUMENT_METHODS: &[Method] = &[
     ("hasFocus", 0, |_, _, cx| {
         Ok(shared(cx).borrow().window_focused.into())
     }),
-    ("importNode", 2, |_, args, cx| {
+    ("importNode", 2, |this, args, cx| {
         let id = super::node_arg(args, 0, "importNode", "Document")?;
         if read_dom(cx, |dom| {
             matches!(dom.get(id).map(|n| &n.kind), Some(NodeKind::Document))
@@ -187,10 +453,15 @@ const DOCUMENT_METHODS: &[Method] = &[
             ));
         }
         let deep = arg(args, 1).to_boolean();
-        let copy = with_dom(cx, |dom| dom.clone_node(id, deep));
+        let doc = document_of(this, cx);
+        let copy = with_dom(cx, |dom| {
+            let copy = dom.clone_node(id, deep)?;
+            dom.set_owner(copy, doc);
+            Some(copy)
+        });
         Ok(wrap_opt(cx, copy))
     }),
-    ("adoptNode", 1, |_, args, cx| {
+    ("adoptNode", 1, |this, args, cx| {
         let node = arg(args, 0);
         let id = super::node_arg(args, 0, "adoptNode", "Document")?;
         if read_dom(cx, |dom| {
@@ -202,7 +473,11 @@ const DOCUMENT_METHODS: &[Method] = &[
                 "NotSupportedError",
             ));
         }
-        with_dom(cx, |dom| dom.detach(id));
+        let doc = document_of(this, cx);
+        with_dom(cx, |dom| {
+            dom.detach(id);
+            dom.set_owner(id, doc);
+        });
         Ok(node)
     }),
     ("elementFromPoint", 2, |_, args, cx| {
@@ -253,7 +528,9 @@ const DOCUMENT_METHODS: &[Method] = &[
         if let Some(root) = root.filter(|root| !found.is_empty() && found.last() != Some(root)) {
             found.push(root);
         }
-        Ok(super::node::node_list(found, cx))
+        // A `sequence<Element>`: an array, not a `NodeList`.
+        let found = found.into_iter().map(|id| wrap(cx, id)).collect();
+        Ok(native::array(cx, found))
     }),
     ("caretRangeFromPoint", 2, |_, args, cx| {
         super::caret::range_from_point(cx, args)
@@ -291,10 +568,18 @@ const DOCUMENT_METHODS: &[Method] = &[
         for value in args {
             markup.push_str(&text_of(value, cx)?);
         }
-        // While the page is read, what a script writes to the page goes in where the parser is;
-        // a document of the script's own making is not the parser's.
-        let windows = read_dom(cx, |dom| dom.document) == doc;
-        if windows && crate::load::write(cx, &markup) {
+        // While the page is read, what a script writes to the page goes in where the parser is,
+        // and so it does to a frame's document its own parser reads; a document of the script's
+        // own making is no parser's.
+        if crate::load::write(cx, doc, &markup) {
+            return Ok(JsValue::undefined());
+        }
+        // A frame's document that is not open is opened by the write, as HTML says.
+        let open = shared(cx).borrow().open_documents.contains_key(&doc);
+        if !open && read_dom(cx, |dom| dom.iframe_host(doc).is_some()) {
+            open_document(cx, doc);
+        }
+        if write_open(cx, doc, &markup) {
             return Ok(JsValue::undefined());
         }
         with_dom(cx, |dom| {
@@ -310,6 +595,10 @@ const DOCUMENT_METHODS: &[Method] = &[
     }),
     ("open", 0, |this, _, cx| {
         let doc = document_of(this, cx);
+        if read_dom(cx, |dom| dom.document) != doc {
+            open_document(cx, doc);
+            return Ok(this.clone());
+        }
         with_dom(cx, |dom| {
             if let Some(body) = child_tagged(dom, doc, "body") {
                 dom.empty(body);
@@ -317,7 +606,18 @@ const DOCUMENT_METHODS: &[Method] = &[
         });
         Ok(this.clone())
     }),
-    ("close", 0, |_, _, _| Ok(JsValue::undefined())),
+    // The end of what is written to an open document: the parser reads it to the end, and the
+    // frame holding it hears `load`.
+    ("close", 0, |this, _, cx| {
+        let doc = document_of(this, cx);
+        let parser = shared(cx).borrow_mut().open_documents.remove(&doc);
+        if let Some(mut parser) = parser {
+            parser.finish();
+            with_dom(cx, |dom| read_written(&mut parser, dom));
+            super::iframe::document_closed(cx, doc);
+        }
+        Ok(JsValue::undefined())
+    }),
     // The old editing commands: see `editing.rs`.
     ("execCommand", 3, |_, args, cx| {
         let command = arg_text(args, 0, cx)?;
@@ -369,22 +669,56 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         "body",
         Some(|this, _, cx| {
             let doc = document_of(this, cx);
-            let id = read_dom(cx, |dom| child_tagged(dom, doc, "body"));
+            let id = read_dom(cx, |dom| body_element(dom, doc));
             Ok(wrap_opt(cx, id))
         }),
         Some(|this, args, cx| {
             let doc = document_of(this, cx);
-            let body = super::node_arg(args, 0, "body", "Document")?;
-            with_dom(cx, |dom| {
-                if let Some(html) = root_element(dom, doc) {
-                    if let Some(old) = child_tagged(dom, doc, "body") {
-                        dom.insert_before(html, body, Some(old));
-                        dom.detach(old);
-                    } else {
-                        dom.append(html, body);
-                    }
-                }
+            // An `HTMLElement?`: anything else is a type error, a wrong element a hierarchy one.
+            let value = arg(args, 0);
+            let element = super::node_id(&value).filter(|id| {
+                read_dom(cx, |dom| {
+                    dom.get(*id)
+                        .is_some_and(|n| n.namespace == Namespace::Html && n.is_element())
+                })
             });
+            if element.is_none() && !value.is_null() {
+                return Err(verve::native::type_error(
+                    "Failed to set the 'body' property on 'Document': The provided value is not of type 'HTMLElement'.",
+                ));
+            }
+            let body = element.filter(|id| read_dom(cx, |dom| is_body_or_frameset(dom, *id)));
+            let Some(body) = body else {
+                return Err(dom_error(
+                    cx,
+                    "Failed to set the 'body' property on 'Document': The new body element is not a <body> or <frameset>.",
+                    "HierarchyRequestError",
+                ));
+            };
+            // In place of the body element there is, or else last in the document element.
+            let (old, root) = read_dom(cx, |dom| (body_element(dom, doc), root_element(dom, doc)));
+            if old == Some(body) {
+                return Ok(JsValue::undefined());
+            }
+            match (old, root) {
+                (Some(old), _) => {
+                    let parent = read_dom(cx, |dom| dom.parent(old)).unwrap_or(doc);
+                    with_dom(cx, |dom| {
+                        dom.insert_before(parent, body, Some(old));
+                        dom.detach(old);
+                    });
+                }
+                (None, Some(root)) => with_dom(cx, |dom| {
+                    dom.append(root, body);
+                }),
+                (None, None) => {
+                    return Err(dom_error(
+                        cx,
+                        "Failed to set the 'body' property on 'Document': There is no document element.",
+                        "HierarchyRequestError",
+                    ));
+                }
+            }
             Ok(JsValue::undefined())
         }),
     ),
@@ -419,11 +753,12 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         Some(|this, _, cx| {
             let doc = document_of(this, cx);
             let window = read_dom(cx, |dom| doc == dom.document);
-            if window {
-                Ok(cx.global_object().into())
-            } else {
-                super::iframe::window_for_iframe_doc(doc, cx)
+            // The window's own code (an isolated world's too) is handed its own global.
+            if window && !super::frames::in_frame(cx) {
+                return Ok(cx.global_object().into());
             }
+            let viewer = super::frames::window_document(cx);
+            Ok(super::window_proxy::seen_by(cx, viewer, doc))
         }),
         None,
     ),
@@ -439,15 +774,29 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
                             x.tag() == Some("title") && x.namespace == Namespace::Html
                         })
                     })
+                    // Its child text, with ASCII whitespace stripped and collapsed (only
+                    // ASCII: a vertical tab or a no-break space stays).
                     .map(|t| {
-                        dom.text_content(t)
-                            .split_whitespace()
+                        let text: String = (dom.children(t).iter())
+                            .filter_map(|c| match dom.get(*c).map(|n| &n.kind) {
+                                Some(crate::dom::NodeKind::Text(text)) => Some(text.as_ref()),
+                                _ => None,
+                            })
+                            .collect();
+                        text.split(|c: char| c.is_ascii_whitespace())
+                            .filter(|word| !word.is_empty())
                             .collect::<Vec<_>>()
                             .join(" ")
                     })
             });
             Ok(js_text(&title.unwrap_or_else(|| {
-                shared(cx).borrow().title_fallback.clone()
+                let state = shared(cx);
+                let state = state.borrow();
+                if doc == state.dom.document {
+                    state.title_fallback.clone()
+                } else {
+                    String::new()
+                }
             })))
         }),
         Some(|this, args, cx| {
@@ -477,52 +826,52 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
             Ok(JsValue::undefined())
         }),
     ),
-    (
-        "location",
-        Some(|this, _, cx| {
-            let doc = document_of(this, cx);
-            if read_dom(cx, |dom| doc != dom.document) {
-                return Ok(JsValue::null());
-            }
-            cx.global_object().get(js_string!("location"), cx)
-        }),
-        Some(|_, args, cx| {
-            let href = arg_text(args, 0, cx)?;
-            super::window::navigate(cx, &href, false)?;
-            Ok(JsValue::undefined())
-        }),
-    ),
-    (
-        "URL",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.as_str()))),
-        None,
-    ),
-    (
-        "documentURI",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.as_str()))),
-        None,
-    ),
+    ("URL", Some(document_url), None),
+    ("documentURI", Some(document_url), None),
     (
         "domain",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().url.host_str().unwrap_or("")))),
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            let state = shared(cx);
+            let state = state.borrow();
+            let url = state.document_url(state.origin_document(doc));
+            Ok(js_text(url.host_str().unwrap_or("")))
+        }),
         Some(|_, _, _| Ok(JsValue::undefined())),
     ),
     ("referrer", Some(|_, _, _| Ok(js_text(""))), None),
     (
+        "lastModified",
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            let ms = shared(cx).borrow().last_modified.get(&doc).copied();
+            format_last_modified(ms, cx)
+        }),
+        None,
+    ),
+    (
         "cookie",
-        Some(|_, _, cx| {
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            if !read_dom(cx, |dom| dom.has_window(doc)) {
+                return Ok(js_text(""));
+            }
             if let Some(jar) = jar_of(cx) {
-                let url = shared(cx).borrow().url.to_string();
+                let url = shared(cx).borrow().document_url(doc).to_string();
                 return Ok(js_text(&jar.get(&url)));
             }
             let global = cx.global_object();
             let jar = global.get(js_string!("__cookies"), cx)?;
             Ok(if jar.is_undefined() { js_text("") } else { jar })
         }),
-        Some(|_, args, cx| {
+        Some(|this, args, cx| {
+            let doc = document_of(this, cx);
             let given = arg_text(args, 0, cx)?;
+            if !read_dom(cx, |dom| dom.has_window(doc)) {
+                return Ok(JsValue::undefined());
+            }
             if let Some(jar) = jar_of(cx) {
-                let url = shared(cx).borrow().url.to_string();
+                let url = shared(cx).borrow().document_url(doc).to_string();
                 jar.set(&url, &given);
                 return Ok(JsValue::undefined());
             }
@@ -560,7 +909,12 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "readyState",
-        Some(|_, _, cx| Ok(js_text(shared(cx).borrow().load.ready.name()))),
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            Ok(js_text(
+                crate::load::ready_of(&shared(cx).borrow(), doc).name(),
+            ))
+        }),
         None,
     ),
     (
@@ -581,12 +935,32 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         Some(|_, _, _| Ok(js_text("CSS1Compat"))),
         None,
     ),
-    ("characterSet", Some(|_, _, _| Ok(js_text("UTF-8"))), None),
-    ("charset", Some(|_, _, _| Ok(js_text("UTF-8"))), None),
-    ("inputEncoding", Some(|_, _, _| Ok(js_text("UTF-8"))), None),
+    ("characterSet", Some(character_set), None),
+    ("charset", Some(character_set), None),
+    ("inputEncoding", Some(character_set), None),
     (
         "contentType",
-        Some(|_, _, _| Ok(js_text("text/html"))),
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            Ok(js_text(&read_dom(cx, |dom| {
+                dom.content_type(doc).to_owned()
+            })))
+        }),
+        None,
+    ),
+    // SVG's: the document element, when that is an `<svg>`.
+    (
+        "rootElement",
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            let id = read_dom(cx, |dom| {
+                root_element(dom, doc).filter(|root| {
+                    dom.get(*root)
+                        .is_some_and(|n| n.namespace == Namespace::Svg && n.tag() == Some("svg"))
+                })
+            });
+            Ok(wrap_opt(cx, id))
+        }),
         None,
     ),
     (
@@ -606,13 +980,59 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "dir",
-        Some(|_, _, _| Ok(js_text(""))),
-        Some(|_, _, _| Ok(JsValue::undefined())),
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            let dir = read_dom(cx, |dom| {
+                let html = html_element(dom, doc)?;
+                let dir = dom.get_attr(html, "dir")?.to_ascii_lowercase();
+                matches!(dir.as_str(), "ltr" | "rtl" | "auto").then_some(dir)
+            });
+            Ok(js_text(dir.as_deref().unwrap_or("")))
+        }),
+        Some(|this, args, cx| {
+            let doc = document_of(this, cx);
+            let value = arg_text(args, 0, cx)?;
+            with_dom(cx, |dom| {
+                if let Some(html) = html_element(dom, doc) {
+                    dom.set_attr(html, "dir", &value);
+                }
+            });
+            Ok(JsValue::undefined())
+        }),
+    ),
+    (
+        "fgColor",
+        Some(|this, _, cx| body_color(this, cx, "text")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "text")),
+    ),
+    (
+        "bgColor",
+        Some(|this, _, cx| body_color(this, cx, "bgcolor")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "bgcolor")),
+    ),
+    (
+        "linkColor",
+        Some(|this, _, cx| body_color(this, cx, "link")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "link")),
+    ),
+    (
+        "vlinkColor",
+        Some(|this, _, cx| body_color(this, cx, "vlink")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "vlink")),
+    ),
+    (
+        "alinkColor",
+        Some(|this, _, cx| body_color(this, cx, "alink")),
+        Some(|this, args, cx| set_body_color(this, args, cx, "alink")),
     ),
     (
         "currentScript",
-        Some(|_, _, cx| {
+        // The script running is its own document's current one only.
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
             let current = shared(cx).borrow().load.current_script;
+            let current =
+                current.filter(|node| read_dom(cx, |dom| dom.node_document(*node)) == doc);
             Ok(current.map_or(JsValue::null(), |node| super::node::wrap(cx, node)))
         }),
         None,
@@ -665,6 +1085,19 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
         None,
     ),
     (
+        "all",
+        Some(|this, _, cx| {
+            let doc = document_of(this, cx);
+            super::live::all_collection(this, cx, move |dom| {
+                dom.descendants(doc)
+                    .into_iter()
+                    .filter(|n| dom.get(*n).is_some_and(|x| x.is_element()))
+                    .collect()
+            })
+        }),
+        None,
+    ),
+    (
         "forms",
         Some(|this, _, cx| tagged_collection(this, cx, "forms", &["form"])),
         None,
@@ -695,17 +1128,21 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ),
     (
         "styleSheets",
-        Some(|_, _, cx| super::platform::style_sheets(cx)),
+        Some(|_, _, cx| super::cssom::style_sheets(cx)),
         None,
     ),
     (
         "adoptedStyleSheets",
-        Some(|this, _, cx| super::platform::adopted_sheets(node_of(this)?, cx)),
+        Some(|this, _, cx| super::cssom::adopted_sheets(node_of(this)?, cx)),
         Some(|this, args, cx| {
-            super::platform::set_adopted_sheets(node_of(this)?, "Document", &arg(args, 0), cx)
+            super::cssom::set_adopted_sheets(node_of(this)?, "Document", &arg(args, 0), cx)
         }),
     ),
-    ("fonts", Some(|_, _, cx| super::fonts::font_set(cx)), None),
+    (
+        "fonts",
+        Some(|_, _, cx| super::fonts::document_fonts(cx)),
+        None,
+    ),
     (
         "timeline",
         Some(|_, _, cx| {
@@ -721,7 +1158,7 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
 fn tagged_collection(
     this: &JsValue,
     context: &mut Context,
-    key: &str,
+    key: &'static str,
     tags: &'static [&'static str],
 ) -> JsResult<JsValue> {
     let doc = document_of(this, context);
@@ -740,29 +1177,41 @@ fn tagged_collection(
 // ─── DOMParser ──────────────────────────────────────────────────────────────────────────────
 
 const DOM_PARSER_METHODS: &[Method] = &[
-    // A document of its own, holding what `text` says: an HTML page, or an XML (an SVG's) root.
+    // A document of its own, holding what `text` says: an HTML page read by the HTML parser,
+    // or an XML document by the XML parser — one saying what was wrong when it is not
+    // well-formed.
     ("parseFromString", 2, |_, args, cx| {
         let markup = arg_text(args, 0, cx)?;
-        let kind = arg_text(args, 1, cx).unwrap_or_default();
-        let doc = with_dom(cx, |dom| {
+        let kind = arg_text(args, 1, cx)?;
+        if !matches!(
+            kind.as_str(),
+            "text/html"
+                | "text/xml"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "image/svg+xml"
+        ) {
+            return Err(type_error(format!(
+                "Failed to execute 'parseFromString' on 'DOMParser': The provided value '{kind}' is not a valid enum value of type DOMParserSupportedType."
+            )));
+        }
+        let (doc, templates) = with_dom(cx, |dom| {
             if kind == "text/html" {
                 let (doc, ..) = dom.create_html_document();
                 crate::html::parse_document(dom, doc, &markup);
-                doc
-            } else {
-                let doc = dom.create_document();
-                let stripped = markup.trim_start();
-                let stripped = if stripped.starts_with("<?xml") {
-                    stripped
-                        .find("?>")
-                        .map_or(stripped, |end| &stripped[end + 2..])
-                } else {
-                    stripped
-                };
-                crate::html::parse_into(dom, doc, stripped);
-                doc
+                return (doc, Vec::new());
+            }
+            match crate::xml::read(dom, &markup, &kind) {
+                Ok(read) => (read.doc, read.templates),
+                Err(complaint) => (
+                    crate::xml::error_document(dom, &kind, &complaint),
+                    Vec::new(),
+                ),
             }
         });
+        for template in templates {
+            super::template::template_target(cx, template);
+        }
         Ok(wrap(cx, doc))
     }),
 ];
@@ -802,22 +1251,47 @@ const IMPLEMENTATION_METHODS: &[Method] = &[
         let title = opt_string(args, 0, cx)?;
         Ok(html_document(cx, title.as_deref()))
     }),
+    // An XML document: of XHTML's or SVG's type in their namespace, else `application/xml`;
+    // with the doctype, and then the element, it is given.
     ("createDocument", 3, |_, args, cx| {
         let namespace = opt_string(args, 0, cx)?;
         let name = opt_string(args, 1, cx)?.unwrap_or_default();
-        let doc = with_dom(cx, |dom| {
-            let doc = dom.create_document();
+        let doctype = node_id(&arg(args, 2));
+        if !name.is_empty() {
+            validate_and_extract(cx, "createDocument", namespace.as_deref(), &name)?;
+        }
+        let content_type = match namespace.as_deref() {
+            Some(Namespace::HTML) => "application/xhtml+xml",
+            Some(Namespace::SVG) => "image/svg+xml",
+            _ => "application/xml",
+        };
+        let doc = with_dom(cx, |dom| dom.create_xml_document(content_type, false));
+        // Its object first, of this realm's classes: a doctype that has one links to it when it
+        // is moved in, and a document with no window has no realm of its own to say.
+        let object = wrap(cx, doc);
+        with_dom(cx, |dom| {
+            let doctype = doctype
+                .filter(|d| matches!(dom.get(*d).map(|n| &n.kind), Some(NodeKind::Doctype(_))));
+            if let Some(doctype) = doctype {
+                dom.append(doc, doctype);
+            }
             if !name.is_empty() {
-                let root = dom.create_element_ns(&name, Namespace::from_uri(namespace.as_deref()));
+                let (prefix, local) = split_name(&name);
+                let root = dom.create_element_named(local, namespace.as_deref(), prefix);
                 dom.append(doc, root);
             }
-            doc
         });
-        Ok(wrap(cx, doc))
+        Ok(object)
     }),
     ("createDocumentType", 3, |_, args, cx| {
         let name = arg_text(args, 0, cx)?;
-        let id = with_dom(cx, |dom| dom.create_doctype(&name));
+        let public = arg_text(args, 1, cx)?;
+        let system = arg_text(args, 2, cx)?;
+        let id = with_dom(cx, |dom| {
+            let id = dom.create_doctype(&name);
+            dom.set_doctype_ids(id, &public, &system);
+            id
+        });
         Ok(wrap(cx, id))
     }),
     ("hasFeature", 0, |_, _, _| Ok(true.into())),
@@ -829,21 +1303,46 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
+/// `document.location`'s getter: its window's `location`, for a document a window shows (the
+/// window's, a frame's); `null` for any other. A document's object has it as its own property
+/// (see `legacy`).
+pub(super) fn location_get(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let doc = document_of(this, cx);
+    if read_dom(cx, |dom| doc == dom.document) {
+        let window = verve::world_global(cx, verve::MAIN_WORLD);
+        return match window {
+            Some(window) if super::frames::in_frame(cx) => window.get(js_string!("location"), cx),
+            _ => cx.global_object().get(js_string!("location"), cx),
+        };
+    }
+    if !super::frames::may_reach(cx, doc) {
+        return Ok(JsValue::null());
+    }
+    match super::frames::window_of(cx, doc)? {
+        Some(window) => window.get(js_string!("location"), cx),
+        None => Ok(JsValue::null()),
+    }
+}
+
+/// `document.location`'s setter: navigates, as setting `location.href` does.
+pub(super) fn location_set(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
+    let href = arg_text(args, 0, cx)?;
+    super::window::navigate(cx, &href, false)?;
+    Ok(JsValue::undefined())
+}
+
 fn install_documents(context: &mut Context) -> JsResult<()> {
     let (_, document) = webidl_class(
         context,
         WebIdlClass {
             name: "Document",
             length: 0,
-            // `new Document()`: an empty document of its own.
+            // `new Document()`: an empty XML document of its own.
             construct: |new_target, _, cx| {
                 let prototype = super::prototype_of_target(new_target, cx)?;
-                let id = with_dom(cx, Dom::create_document);
-                let object = verve::dom_events::host_target_in(
-                    prototype,
-                    super::node::host_id_of(id),
-                    cx.heap_mut(),
-                );
+                let id = with_dom(cx, |dom| dom.create_xml_document("application/xml", true));
+                let host = super::node::host_id_of(id);
+                let object = super::legacy::node_object(cx, id, prototype, host, None);
                 super::node::adopt(cx, id, &object);
                 Ok(object.into())
             },

@@ -18,14 +18,32 @@ use verve::ImportMap;
 use crate::html::{Step, StreamParser};
 use crate::{Document, FontFaceId, FontOutcome, Request};
 
+mod frame_parse;
+mod frame_policy;
+mod frame_tree;
+mod frames;
 mod handlers;
 mod modules;
 mod net;
 mod script;
 mod sheets;
 
+pub(crate) use frame_parse::{begin as begin_frame, begin_xml as begin_xml_frame, ready_of};
+pub use frame_tree::FrameEvent;
+pub(crate) use frame_tree::FrameNumbers;
+pub(crate) use frames::go as frame_go;
+pub(crate) use frames::mime_essence;
+pub(crate) use frames::navigate as navigate_frame;
+pub(crate) use frames::shown as frame_shown;
+
+pub(crate) fn is_xml_mime(mime: Option<&str>) -> bool {
+    frames::Kind::of(mime) == frames::Kind::Xml
+}
 pub(crate) use handlers::attribute;
-pub(crate) use net::{allows_fetch, claims, fetch_response, forwards, is_network, navigable};
+pub(crate) use net::{
+    allows_fetch, claims, fetch_now, fetch_response, forwards, is_network, navigable,
+};
+pub(crate) use script::report_to_window;
 pub(crate) use script::{connected, install, write};
 
 /// What a page fetches as it loads: its scripts, sheets, images, fonts, icons — and what its
@@ -49,6 +67,14 @@ pub trait Loader: 'static {
     fn allows_fetch(&self, _scheme: &str) -> bool {
         true
     }
+    /// The schemes [`Loader::forwards`] whose answers a page of another origin may read
+    /// (Electron's `corsEnabled`). A `cors` load (a module script, an element with
+    /// `crossorigin`) of another forwarded scheme of another origin fails before it is asked
+    /// for, as Electron 39.8.10's does; a `cors` load of one of these goes as asked. None by
+    /// default.
+    fn cors_schemes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// What is asked of a [`Loader`].
@@ -62,16 +88,45 @@ pub struct LoadRequest {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// Whether the server's CORS answer must allow it.
+    pub cors: CorsMode,
+}
+
+/// How a load may cross origins: the Fetch standard's request mode for it (`docs/cors.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CorsMode {
+    /// Read whole, whatever its origin: a document, or an element without `crossorigin`.
+    #[default]
+    NoCors,
+    /// Allowed by the server's CORS answer, or failed: a module script, a font, an element with
+    /// `crossorigin`. `credentials` when it says `use-credentials`.
+    Cors { credentials: bool },
+}
+
+impl CorsMode {
+    /// The mode an element's `crossorigin` attribute asks for: none without one, and any value
+    /// but `use-credentials` is `anonymous`.
+    pub fn of_attribute(value: Option<&str>) -> Self {
+        match value {
+            None => Self::NoCors,
+            Some(value) => Self::Cors {
+                credentials: value.eq_ignore_ascii_case("use-credentials"),
+            },
+        }
+    }
 }
 
 /// What a fetched thing is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
     Document,
+    /// A frame's document (Fetch's `iframe`).
+    Frame,
     Script,
     Module,
     Style,
     Image,
+    Media,
     Font,
     Icon,
     Fetch,
@@ -129,6 +184,8 @@ pub enum LoadEvent {
     Icons(Vec<String>),
     /// The parser reached `<body>` with every blocking sheet in: something can be drawn.
     FirstPaintable,
+    /// What happened to one of the page's frames.
+    Frame(FrameEvent),
 }
 
 /// Where the page is in loading: `document.readyState`.
@@ -155,6 +212,8 @@ type Inbox = Rc<RefCell<Vec<(u64, LoadResult)>>>;
 /// What a request in flight is for.
 pub(crate) enum Wait {
     Document,
+    /// The document of an `<iframe>`, on the navigation numbered.
+    Frame(crate::dom::NodeId, u64),
     Script(crate::dom::NodeId),
     Module {
         script: crate::dom::NodeId,
@@ -168,14 +227,28 @@ pub(crate) enum Wait {
     Font(FontFaceId),
     /// A page's own `fetch`, answered by the loader: how to resolve and reject it.
     Fetch(JsFunction, JsFunction),
-    /// A worker's script: the runtime's hook hears the text, or why there is none.
-    Worker(verve::WorkerScript),
+    /// A worker's script: the runtime's hook hears the text (and final URL), or why there is none.
+    Worker(verve::WorkerScriptKind, verve::WorkerScript),
+    /// A host-initiated fetch (such as media byte-range loading) answered through a Rust callback.
+    Callback(Box<dyn FnOnce(LoadResult)>),
 }
 
 impl Wait {
     /// Whether `load` waits for it.
     fn holds_load(&self) -> bool {
-        !matches!(self, Wait::Fetch(..) | Wait::Worker(_))
+        !matches!(self, Wait::Fetch(..) | Wait::Worker(..) | Wait::Callback(_))
+    }
+
+    /// The element it is for, when it is for one.
+    fn node(&self) -> Option<crate::dom::NodeId> {
+        match self {
+            Wait::Frame(node, _)
+            | Wait::Script(node)
+            | Wait::Sheet(node, _)
+            | Wait::Import(node, ..)
+            | Wait::Module { script: node, .. } => Some(*node),
+            _ => None,
+        }
     }
 }
 
@@ -200,30 +273,44 @@ pub(crate) fn install_worker_source(runtime: &mut verve::Runtime, state: &crate:
                 |state| state.borrow().schemes.origin_of(url),
             )
         }),
-        source: Rc::new(move |url, script| {
+        source: Rc::new(move |url, kind, script| {
             if let Some(state) = fetch.upgrade() {
-                state.borrow_mut().load.workers.push((url.clone(), script));
+                state
+                    .borrow_mut()
+                    .load
+                    .workers
+                    .push((url.clone(), kind, script));
             }
         }),
     }));
 }
 
-/// What a worker's script fetch comes to: the text, when the answer is a success (a status of
-/// 200 to 299) and its final address, after any redirect, has the document's origin; else why
-/// not. HTML fetches a worker script in same-origin mode.
-fn worker_script(state: &crate::Shared, result: LoadResult) -> Result<String, String> {
+/// What a worker's script fetch comes to: the text and final URL, when the answer is a success
+/// (a status of 200 to 299) and, for `SameOrigin` fetches, its final address after any redirect
+/// has the document's origin; else why not. `Classic` (`importScripts()`) is fetched `no-cors`
+/// and allows cross-origin addresses and redirects.
+fn worker_script(
+    state: &crate::Shared,
+    kind: verve::WorkerScriptKind,
+    result: LoadResult,
+) -> Result<verve::FetchedWorkerScript, String> {
     let bytes = result.body.map_err(|error| error.description)?;
     if !(200..300).contains(&result.status) {
         return Err(format!("HTTP status {}", result.status));
     }
-    let state = state.borrow();
-    if !state.schemes.same_origin(&result.url, &state.url) {
-        return Err(format!(
-            "the script was redirected to {}, which is of another origin",
-            result.url
-        ));
+    if kind == verve::WorkerScriptKind::SameOrigin {
+        let state = state.borrow();
+        if !state.schemes.same_origin(&result.url, &state.url) {
+            return Err(format!(
+                "the script was redirected to {}, which is of another origin",
+                result.url
+            ));
+        }
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(verve::FetchedWorkerScript {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        url: Some(result.url),
+    })
 }
 
 /// How far the page's markup has gone.
@@ -261,6 +348,9 @@ pub(crate) enum Status {
 /// A `<script>` the page has to run.
 pub(crate) struct Script {
     pub node: crate::dom::NodeId,
+    /// The document whose script it is, as it was when it was put on the list: the window's,
+    /// or a frame's, whose parser and phases it is run among.
+    pub home: crate::dom::NodeId,
     pub flow: Flow,
     pub module: bool,
     pub url: Option<Url>,
@@ -281,6 +371,24 @@ impl Load {
         self.link_events.retain(|node, _| !gone.contains(node));
         self.pending.retain(|node, _| !gone.contains(node));
         self.failed_graphs.retain(|node| !gone.contains(node));
+        self.frame_parses.retain(|doc, _| !gone.contains(doc));
+        self.frames.forget(gone);
+        self.numbers.forget(gone);
+    }
+
+    /// The parser reading `doc`, and whether a script it stopped at is running (what is
+    /// written then goes in where it stands): the window's own for its document `main`, a
+    /// frame's for a frame's document being read; `None` for any other document.
+    pub(crate) fn reading(
+        &mut self,
+        doc: crate::dom::NodeId,
+        main: crate::dom::NodeId,
+    ) -> Option<(&mut Option<StreamParser>, &mut bool)> {
+        if doc == main {
+            return Some((&mut self.parser, &mut self.writing));
+        }
+        let parse = self.frame_parses.get_mut(&doc)?;
+        Some((&mut parse.parser, &mut parse.writing))
     }
 }
 
@@ -330,8 +438,8 @@ pub(crate) struct Load {
     requested: HashSet<String>,
     /// Sheets to ask for once the state is free of the borrow that found them.
     wanted: Vec<(Url, Wait)>,
-    /// Worker scripts the runtime asked for (`new Worker(url)`), and who hears the answer.
-    pub(crate) workers: Vec<(Url, verve::WorkerScript)>,
+    /// Worker scripts the runtime asked for (`new Worker(url)`, `importScripts`), and who hears.
+    pub(crate) workers: Vec<(Url, verve::WorkerScriptKind, verve::WorkerScript)>,
     /// The modules asked for, so one that several graphs import is fetched once.
     mods: HashMap<String, modules::Mod>,
     /// The module scripts waiting for each module still coming.
@@ -341,6 +449,12 @@ pub(crate) struct Load {
     /// The modules each module script's graph still waits for.
     pending: HashMap<crate::dom::NodeId, HashSet<String>>,
     failed_graphs: HashSet<crate::dom::NodeId>,
+    pub(crate) frames: frames::Frames,
+    /// The number of each frame, as [`LoadEvent::Frame`] says them.
+    pub(crate) numbers: FrameNumbers,
+    /// The frames' documents being read by parsers of their own, and how far each one's load
+    /// has gone.
+    pub(crate) frame_parses: HashMap<crate::dom::NodeId, frame_parse::FrameParse>,
     pub import_map: Option<ImportMap>,
     /// Where each module that was redirected ended up, by the address it was asked for at.
     pub redirects: HashMap<String, Url>,
@@ -352,12 +466,20 @@ pub(crate) struct Load {
     /// The document's own `fetch` (which asks the loader for the addresses it answers), as it was
     /// installed: what `XMLHttpRequest` asks through, whatever the page does to `window.fetch`.
     pub dom_fetch: Option<boa_engine::JsValue>,
-    /// [`Load::dom_fetch`] for `XMLHttpRequest`, which unlike `fetch()` may use every scheme the
-    /// loader forwards.
-    pub dom_xhr_fetch: Option<boa_engine::JsValue>,
     pub module_scripts_started: usize,
     pub phase: Phase,
     painted: bool,
+}
+
+impl Load {
+    /// Drops cached ES module source strings once no module graph is still loading.
+    pub(crate) fn clear_idle_module_sources(&self) {
+        if !self.active && self.pending.is_empty() && self.waiters.is_empty() {
+            let mut mods = self.modules.borrow_mut();
+            mods.clear();
+            mods.shrink_to_fit();
+        }
+    }
 }
 
 impl Document {
@@ -409,6 +531,20 @@ impl Document {
         std::mem::take(&mut self.state.borrow_mut().load.events)
     }
 
+    /// The world (realm) of the document the frame numbered `frame` ([`FrameEvent`]) shows, made
+    /// if it has none yet: where an embedder runs a script in that frame (Electron's
+    /// `webFrameMain.executeJavaScript`). `None` once the frame is gone.
+    pub fn frame_world(&self, runtime: &mut verve::Runtime, frame: u32) -> Option<verve::WorldId> {
+        let doc = {
+            let state = self.state.borrow();
+            let iframe = state.numbered_frame(frame)?;
+            state.dom.iframe_document(iframe)?
+        };
+        crate::bind::frames::world_for(runtime.context(), doc)
+            .ok()
+            .flatten()
+    }
+
     /// The address of the page: where it was loaded from, after redirects.
     pub fn url(&self) -> String {
         self.state.borrow().url.to_string()
@@ -420,11 +556,17 @@ impl Document {
         state.load.waiting.len() + state.requests.iter().filter(|r| is_load_request(r)).count()
     }
 
+    /// Whether any render-blocking `<link rel="stylesheet">` in `<head>` is still fetching.
+    pub fn has_blocking_sheets(&self) -> bool {
+        self.state.borrow().load.blocking_sheets > 0
+    }
+
     /// Whether the page still has something coming that [`Document::pump_loads`] has to take.
     pub fn is_loading(&self) -> bool {
         let state = self.state.borrow();
         state.load.active
             && (state.load.ready != Ready::Complete
+                || !state.load.frame_parses.is_empty()
                 || !state.load.waiting.is_empty()
                 || !state.load.workers.is_empty()
                 || state.requests.iter().any(is_load_request))
@@ -433,7 +575,7 @@ impl Document {
     fn start_load(&self, runtime: &mut verve::Runtime, url: &Url) {
         {
             let mut state = self.state.borrow_mut();
-            state.url = url.clone();
+            state.set_url(url.clone());
             state.history = vec![(boa_engine::JsValue::null(), url.to_string())];
             state.history_at = 0;
             state.addresses = vec![url.to_string()];
@@ -444,6 +586,8 @@ impl Document {
             state.load.events.push(LoadEvent::Started);
             state.touch();
         }
+        // The page's workers fetch their scripts through its loader from now on.
+        install_worker_source(runtime, &self.state);
         // Electron's rule: only a page that is a local file may read local files.
         runtime.set_local_modules(url.scheme() == "file");
         let cache = Rc::clone(&self.state.borrow().load.modules);
@@ -471,11 +615,51 @@ impl Document {
         state.load.parser = Some(parser);
     }
 
+    /// Fetches media bytes (optionally with an HTTP `Range: bytes=start-end` header) through the
+    /// document's own [`Loader`] or realm `fetch`, respecting sandbox permissions, cookies, and
+    /// custom protocols. `done` is invoked on the document thread during [`Document::pump_loads`].
+    pub fn fetch_media(
+        &self,
+        runtime: &mut verve::Runtime,
+        url: &str,
+        range: Option<(u64, u64)>,
+        done: Box<dyn FnOnce(LoadResult)>,
+    ) {
+        let base = self.state.borrow().base_url();
+        let Ok(parsed) = Url::parse(url).or_else(|_| base.join(url)) else {
+            let fallback = Url::parse("about:blank").expect("valid fallback url");
+            done(LoadResult::failed(fallback, -300, "ERR_INVALID_URL"));
+            return;
+        };
+        let mut headers = Vec::new();
+        if let Some((start, end)) = range {
+            headers.push(("Range".to_owned(), format!("bytes={start}-{end}")));
+            headers.push(("Accept-Encoding".to_owned(), "identity".to_owned()));
+        }
+        net::start_with_headers(
+            runtime.context(),
+            parsed,
+            Destination::Media,
+            headers,
+            Wait::Callback(done),
+        );
+    }
+
     /// Takes what has arrived and moves the page on as far as it can go. Answers whether
     /// anything happened. The embedder calls it on its beat, and while [`Document::is_loading`].
     pub fn pump_loads(&self, runtime: &mut verve::Runtime) -> bool {
+        // The faces of the sheets' `@font-face` rules start loading when text can use them.
+        if let Err(error) = crate::bind::fonts::sync_css_faces(runtime.context()) {
+            verve::report(runtime.context(), &error);
+        }
         if !self.state.borrow().load.active {
-            return false;
+            let has_pending = !self.state.borrow().load.waiting.is_empty()
+                || !self.state.borrow().load.inbox.borrow().is_empty();
+            if !has_pending {
+                return false;
+            }
+            runtime.run_microtasks();
+            return self.deliver(runtime);
         }
         let mut did = false;
         loop {
@@ -495,12 +679,12 @@ impl Document {
         let wanted = std::mem::take(&mut self.state.borrow_mut().load.wanted);
         let scripts = std::mem::take(&mut self.state.borrow_mut().load.workers);
         let mut did = !wanted.is_empty() || !scripts.is_empty();
-        for (url, script) in scripts {
+        for (url, kind, script) in scripts {
             net::start(
                 runtime.context(),
                 url,
                 Destination::Script,
-                Wait::Worker(script),
+                Wait::Worker(kind, script),
             );
         }
         for (url, wait) in wanted {
@@ -519,19 +703,25 @@ impl Document {
             let base = self.state.borrow().base_url();
             match request {
                 Request::Image(url) => match Url::parse(&url) {
-                    Ok(parsed) => net::start(
-                        runtime.context(),
-                        parsed,
-                        Destination::Image,
-                        Wait::Image(url),
-                    ),
+                    Ok(parsed) => {
+                        let (cors, client) = self.image_cors(&url);
+                        net::start_as(
+                            runtime.context(),
+                            (parsed, Destination::Image),
+                            Vec::new(),
+                            (cors, client),
+                            Wait::Image(url),
+                        );
+                    }
                     Err(_) => self.fail_image(runtime, &url),
                 },
+                // A font is always fetched `cors`, as the CSS Fonts standard says.
                 Request::LoadFont { face, url } => match base.join(&url) {
-                    Ok(parsed) => net::start(
+                    Ok(parsed) => net::start_as(
                         runtime.context(),
-                        parsed,
-                        Destination::Font,
+                        (parsed, Destination::Font),
+                        Vec::new(),
+                        (CorsMode::Cors { credentials: false }, None),
                         Wait::Font(face),
                     ),
                     Err(_) => self.settle_font(runtime, face, FontOutcome::Failed),
@@ -540,6 +730,24 @@ impl Document {
             }
         }
         did
+    }
+
+    /// How the image at `url` is fetched: `cors` when an `<img>` naming it has `crossorigin`,
+    /// and then its pixels do not taint a canvas once the server allows it.
+    fn image_cors(&self, url: &str) -> (CorsMode, Option<crate::dom::NodeId>) {
+        let mut state = self.state.borrow_mut();
+        let asking = state.images.nodes.iter().find_map(|(node, img)| {
+            let attribute = state.dom.get_attr(*node, "crossorigin");
+            (img.url.as_deref() == Some(url) && attribute.is_some())
+                .then(|| (*node, CorsMode::of_attribute(attribute.as_deref())))
+        });
+        match asking {
+            Some((node, cors)) => {
+                state.images.cors.insert(url.to_owned());
+                (cors, Some(node))
+            }
+            None => (CorsMode::NoCors, None),
+        }
     }
 
     /// Takes the results that came back.
@@ -562,6 +770,9 @@ impl Document {
     fn arrived(&self, runtime: &mut verve::Runtime, wait: Wait, result: LoadResult) {
         match wait {
             Wait::Document => self.document_arrived(result),
+            Wait::Frame(iframe, navigation) => {
+                frames::fetched(runtime.context(), iframe, navigation, result)
+            }
             Wait::Script(node) => script::fetched(self, node, result),
             Wait::Module { script, url } => modules::fetched(self, runtime, script, &url, result),
             Wait::Sheet(node, blocking) => sheets::fetched(self, node, blocking, result),
@@ -579,7 +790,8 @@ impl Document {
                 _ => self.settle_font(runtime, face, FontOutcome::Failed),
             },
             Wait::Fetch(resolve, reject) => net::answer(runtime, resolve, reject, result),
-            Wait::Worker(script) => script(worker_script(&self.state, result)),
+            Wait::Worker(kind, script) => script(worker_script(&self.state, kind, result)),
+            Wait::Callback(done) => done(result),
         }
     }
 
@@ -601,17 +813,36 @@ impl Document {
             Err(error) => self.fail(result.url.as_str(), error.code, &error.description),
             Ok(bytes) => {
                 let url = result.url;
+                let mime = result.mime.as_deref();
+                // Text and pictures are shown as Chromium shows them; what it would save is read
+                // as markup still.
+                let kind = match frames::Kind::of(mime) {
+                    frames::Kind::Other | frames::Kind::Xml => frames::Kind::Html,
+                    kind => kind,
+                };
+                let (text, encoding) = frames::markup_of(kind, &bytes, mime, &url, None);
+                let last_modified = result
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
+                    .and_then(|(_, value)| crate::cookies::parse_http_date(value))
+                    .map(|secs| secs as f64 * 1000.0);
                 {
                     let mut state = self.state.borrow_mut();
+                    let document = state.dom.document;
+                    state.dom.set_document_encoding(document, encoding);
+                    if let Some(ms) = last_modified {
+                        state.last_modified.insert(document, ms);
+                    }
                     state
                         .load
                         .events
                         .push(LoadEvent::Committed(url.to_string()));
                     // The document is the one at the address it was committed at.
                     state.addresses = vec![url.to_string()];
-                    state.url = url;
+                    state.set_url(url);
                 }
-                self.begin(&net::decoded_text(&bytes));
+                self.begin(&text);
             }
         }
     }
@@ -624,6 +855,7 @@ impl Document {
             did = true;
         }
         did |= self.parse(runtime);
+        did |= frame_parse::advance(self, runtime);
         did |= self.phases(runtime);
         let notices = std::mem::take(&mut self.state.borrow_mut().load.notices);
         for (node, kind) in notices {
@@ -633,23 +865,39 @@ impl Document {
         did
     }
 
-    /// The next script that may run now, taken out of the list.
+    /// The next script that may run now, taken out of the list. Each document's scripts go in
+    /// their own order, after its own parse: the window's, or a frame's (whose scripts do not
+    /// wait for sheets).
     fn next_script(&self) -> Option<Script> {
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let main = state.dom.document;
         let load = &mut state.load;
-        let (parsed, sheets) = (load.phase >= Phase::Read, load.blocking_sheets);
-        let (mut deferred_waits, mut ordered_waits) = (false, false);
+        // The documents with a deferred, and an ordered, script still coming.
+        let (mut deferred_waits, mut ordered_waits) = (Vec::new(), Vec::new());
         let mut found = None;
         for (at, script) in load.scripts.iter().enumerate() {
             let here = script.status != Status::Fetching;
+            let (parsed, sheets) = if script.home == main {
+                (load.phase >= Phase::Read, load.blocking_sheets)
+            } else {
+                let parse = load.frame_parses.get(&script.home);
+                (parse.is_none_or(frame_parse::FrameParse::is_read), 0)
+            };
+            let deferred_wait = deferred_waits.contains(&script.home);
+            let ordered_wait = ordered_waits.contains(&script.home);
             let may = match script.flow {
                 Flow::Async => here,
                 Flow::Blocking => here && sheets == 0,
-                Flow::Defer => parsed && sheets == 0 && here && !deferred_waits,
-                Flow::Ordered => here && !ordered_waits,
+                Flow::Defer => parsed && sheets == 0 && here && !deferred_wait,
+                Flow::Ordered => here && !ordered_wait,
             };
-            deferred_waits |= script.flow == Flow::Defer && !here;
-            ordered_waits |= script.flow == Flow::Ordered && !here;
+            if !here && script.flow == Flow::Defer {
+                deferred_waits.push(script.home);
+            }
+            if !here && script.flow == Flow::Ordered {
+                ordered_waits.push(script.home);
+            }
             if may {
                 found = Some(at);
                 break;
@@ -664,8 +912,10 @@ impl Document {
         loop {
             let ready = {
                 let state = self.state.borrow();
+                let main = state.dom.document;
                 state.load.parser.is_some()
-                    && !state.load.scripts.iter().any(|s| s.flow == Flow::Blocking)
+                    && !(state.load.scripts.iter())
+                        .any(|s| s.flow == Flow::Blocking && s.home == main)
             };
             if !ready {
                 return did;
@@ -700,7 +950,8 @@ impl Document {
         let (parsed, ready, deferred, dcl) = {
             let state = self.state.borrow();
             let load = &state.load;
-            let deferred = load.scripts.iter().any(|s| s.flow == Flow::Defer);
+            let main = state.dom.document;
+            let deferred = (load.scripts.iter()).any(|s| s.flow == Flow::Defer && s.home == main);
             (
                 load.phase >= Phase::Read,
                 load.ready,
@@ -766,6 +1017,7 @@ impl Document {
             load.phase >= Phase::Interactive
                 && load.ready == Ready::Interactive
                 && load.scripts.is_empty()
+                && load.frame_parses.is_empty()
                 && !load.waiting.values().any(Wait::holds_load)
         };
         if !done {

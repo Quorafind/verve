@@ -209,7 +209,7 @@ impl Dom {
                 Some(NodeKind::Text(t)) => {
                     !t.is_empty() && (!t.contains('\n') || !t.trim().is_empty())
                 }
-                Some(NodeKind::Element(tag)) => match tag.as_str() {
+                Some(NodeKind::Element(tag)) => match tag.as_ref() {
                     "br" => self.is_empty_line_break(node, &out, out.len()),
                     "img" | "hr" | "input" | "video" | "canvas" => true,
                     _ => self.children(node).is_empty() && self.is_block(node),
@@ -270,7 +270,7 @@ impl Dom {
     fn stop_boundary(&self, stop: NodeId, offset: usize) -> Boundary {
         match self.get(stop).map(|n| &n.kind) {
             Some(NodeKind::Text(_)) => (stop, offset),
-            Some(NodeKind::Element(tag)) if tag == "br" || tag == "img" || tag == "hr" => {
+            Some(NodeKind::Element(tag)) if matches!(&**tag, "br" | "img" | "hr") => {
                 self.before_node(stop).unwrap_or((stop, 0))
             }
             _ => (stop, 0),
@@ -332,7 +332,7 @@ impl Dom {
     ) -> (usize, usize) {
         let stop = stops[at];
         if let Some(NodeKind::Text(text)) = self.get(stop).map(|n| &n.kind) {
-            let mut draft = Draft::new(text.as_str());
+            let mut draft = Draft::new(text.as_ref());
             draft.place(utf16_offset_to_utf8(text, offset));
             let moved = match (forward, word) {
                 (true, false) => draft.right(),

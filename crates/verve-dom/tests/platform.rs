@@ -126,6 +126,9 @@ fn the_webs_pieces_libraries_test_for_are_there() {
                    s.remove(); return n + ' ' + sel })()",
                 "2 .b",
             ),
+            #[cfg(feature = "gpu")]
+            ("document.createElement('canvas').getContext('webgl') instanceof WebGLRenderingContext", "true"),
+            #[cfg(not(feature = "gpu"))]
             ("document.createElement('canvas').getContext('webgl')", "null"),
             #[cfg(feature = "canvas")]
             ("document.createElement('canvas').getContext('2d').measureText('hello').width > 0", "true"),
@@ -368,6 +371,66 @@ fn detached_blank_iframe_fires_load_when_ancestor_connects() {
         assert_eq!(
             page.eval("[beforeAttach, loads, sawCanvas].join('|')"),
             "true|1|true"
+        );
+    });
+}
+
+#[test]
+fn a_frame_document_written_and_closed_is_parsed_and_loads() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            globalThis.loads = 0;
+            const iframe = document.createElement('iframe');
+            document.body.appendChild(iframe);
+            globalThis.frame = iframe;
+            "#,
+        );
+        page.runtime.run_microtasks();
+        page.eval(
+            r#"
+            frame.onload = () => loads++;
+            const doc = frame.contentDocument;
+            doc.open();
+            for (const ch of '<!DOCTYPE html><title>t</title><p id=a>one<p>two') doc.write(ch);
+            globalThis.midway = doc.getElementById('a') !== null;
+            doc.close();
+            "#,
+        );
+        page.runtime.run_microtasks();
+        assert_eq!(
+            page.eval(
+                "[midway, loads, frame.contentDocument.doctype && frame.contentDocument.doctype.name, \
+                  frame.contentDocument.title, frame.contentDocument.body.innerHTML].join('|')"
+            ),
+            "true|1|html|t|<p id=\"a\">one</p><p>two</p>"
+        );
+    });
+}
+
+#[test]
+fn a_frame_shows_the_blob_its_src_names_and_its_srcdoc() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            globalThis.seen = [];
+            const blob = new Blob(['<p>from a blob'], { type: 'text/html' });
+            const one = document.createElement('iframe');
+            document.body.appendChild(one);
+            one.onload = () => seen.push(one.contentDocument.body.textContent);
+            one.src = URL.createObjectURL(blob);
+            const two = document.createElement('iframe');
+            two.srcdoc = '<b>from srcdoc</b>';
+            two.onload = () => seen.push(two.contentDocument.body.textContent);
+            document.body.appendChild(two);
+            "#,
+        );
+        page.runtime.run_microtasks();
+        assert_eq!(
+            page.eval("seen.sort().join('|')"),
+            "from a blob|from srcdoc"
         );
     });
 }
