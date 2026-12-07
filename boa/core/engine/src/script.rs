@@ -157,7 +157,7 @@ impl Script {
         scope.withdraw_bindings(global_lexicals.clone());
         let (mut code, source) = parsed?;
         if !context.optimizer_options().is_empty() {
-            context.optimize_statement_list(code.statements_mut());
+            crate::optimizer::Optimizer::new_shallow(context).apply(code.statements_mut());
         }
 
         let source_text = match source {

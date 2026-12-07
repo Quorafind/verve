@@ -19,7 +19,7 @@ use crate::{
     },
     source::ReadChar,
 };
-use ast::operations::{bound_names, lexically_declared_names};
+use ast::operations::{bound_names, contains_invalid_object_literal, lexically_declared_names};
 use boa_ast::{
     self as ast, Expression, Punctuator, Span, Spanned, StatementList,
     declaration::Variable,
@@ -197,6 +197,12 @@ where
         } else {
             let expression = ExpressionBody::new(self.allow_in, false).parse(cursor, interner)?;
             let span = expression.span();
+            if contains_invalid_object_literal(&expression) {
+                return Err(Error::lex(LexError::Syntax(
+                    "invalid object literal in arrow function body".into(),
+                    span.start(),
+                )));
+            }
             ast::function::FunctionBody::new(
                 StatementList::new(
                     [ast::Statement::Return(Return::new(expression.into())).into()],

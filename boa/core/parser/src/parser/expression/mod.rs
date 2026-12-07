@@ -35,7 +35,7 @@ use boa_ast::{
         Identifier,
         operator::{
             Binary, BinaryInPrivate,
-            binary::{BinaryOp, LogicalOp},
+            binary::{ArithmeticOp, BinaryOp, BitwiseOp, LogicalOp, RelationalOp},
         },
     },
     function::PrivateName,
@@ -52,60 +52,137 @@ pub(in crate::parser) use {
     },
 };
 
-/// Generates an expression parser for a number of expressions whose production rules are of the following pattern.
+/// Binding power constants for the Pratt binary expression parser.
 ///
-/// ```text
-/// <TargetExpression>[allowed_identifiers]
-///     => <InnerExpression>[?allowed_identifiers]
-///     => <TargetExpression>[?allowed_identifiers] <op1> <InnerExpression>[?allowed_identifiers]
-///     => <TargetExpression>[?allowed_identifiers] <op2> <InnerExpression>[?allowed_identifiers]
-///     ...
-/// ```
-///
-/// This macro has 2 mandatory identifiers:
-///  - The `$name` identifier is the name of the `TargetExpression` struct that the parser will be implemented for.
-///  - The `$lower` identifier is the name of the `InnerExpression` struct according to the pattern above.
-///
-/// A list of punctuators (operands between the `TargetExpression` and `InnerExpression`) are passed as the third parameter.
-///
-/// The fifth parameter is an `Option<InputElement>` which sets the goal symbol to set before parsing (or None to leave it as is).
-macro_rules! expression {
-    ($name:ident, $lower:ident, [$( $op:path ),*], [$( $low_param:ident ),*], $goal:expr ) => {
-        impl<R> TokenParser<R> for $name
-        where
-            R: ReadChar
-        {
-            type Output = FormalParameterListOrExpression;
+/// Matches the ECMAScript operator precedence table from `ShortCircuitExpression` through
+/// `MultiplicativeExpression`, preserving Boa's right-associative `||` AST shape and early errors
+/// for unparenthesized `??` mixed with `||` or `&&`.
+const BP_COALESCE: u8 = 1;
+const BP_BOOL_OR: u8 = 3;
+const BP_BOOL_AND: u8 = 5;
+const BP_BIT_OR: u8 = 7;
+const BP_BIT_XOR: u8 = 9;
+const BP_BIT_AND: u8 = 11;
+const BP_EQUALITY: u8 = 13;
+const BP_RELATIONAL: u8 = 15;
+const BP_SHIFT: u8 = 17;
+const BP_ADDITIVE: u8 = 19;
+const BP_MULTIPLICATIVE: u8 = 21;
 
-            fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner)-> ParseResult<Self::Output> {
-
-                if $goal.is_some() {
-                    cursor.set_goal($goal.unwrap());
-                }
-
-                let lhs = $lower::new($( self.$low_param ),*).parse(cursor, interner)?;
-                let FormalParameterListOrExpression::Expression(mut lhs) = lhs else {
-                    return Ok(lhs);
-                };
-
-                while let Some(tok) = cursor.peek(0, interner)? {
-                    match *tok.kind() {
-                        TokenKind::Punctuator(op) if $( op == $op )||* => {
-                            cursor.advance(interner);
-                            lhs = Binary::new(
-                                op.as_binary_op().expect("Could not get binary operation."),
-                                lhs,
-                                $lower::new($( self.$low_param ),*).parse(cursor, interner)?.try_into_expression()?
-                            ).into();
-                        }
-                        _ => break
-                    }
-                }
-
-                Ok(lhs.into())
+/// Maps an infix operator token to `(lbp, rbp, BinaryOp)`.
+#[inline]
+const fn infix_binding_power(kind: &TokenKind, allow_in: bool) -> Option<(u8, u8, BinaryOp)> {
+    match kind {
+        TokenKind::Punctuator(p) => match *p {
+            Punctuator::Coalesce => Some((
+                BP_COALESCE,
+                BP_BIT_OR,
+                BinaryOp::Logical(LogicalOp::Coalesce),
+            )),
+            // Right-associative `||` matches Boa's existing `ShortCircuitExpression` AST shape.
+            Punctuator::BoolOr => Some((BP_BOOL_OR, BP_BOOL_OR, BinaryOp::Logical(LogicalOp::Or))),
+            Punctuator::BoolAnd => Some((
+                BP_BOOL_AND,
+                BP_BOOL_AND + 1,
+                BinaryOp::Logical(LogicalOp::And),
+            )),
+            Punctuator::Or => Some((BP_BIT_OR, BP_BIT_OR + 1, BinaryOp::Bitwise(BitwiseOp::Or))),
+            Punctuator::Xor => Some((
+                BP_BIT_XOR,
+                BP_BIT_XOR + 1,
+                BinaryOp::Bitwise(BitwiseOp::Xor),
+            )),
+            Punctuator::And => Some((
+                BP_BIT_AND,
+                BP_BIT_AND + 1,
+                BinaryOp::Bitwise(BitwiseOp::And),
+            )),
+            Punctuator::Eq => Some((
+                BP_EQUALITY,
+                BP_EQUALITY + 1,
+                BinaryOp::Relational(RelationalOp::Equal),
+            )),
+            Punctuator::NotEq => Some((
+                BP_EQUALITY,
+                BP_EQUALITY + 1,
+                BinaryOp::Relational(RelationalOp::NotEqual),
+            )),
+            Punctuator::StrictEq => Some((
+                BP_EQUALITY,
+                BP_EQUALITY + 1,
+                BinaryOp::Relational(RelationalOp::StrictEqual),
+            )),
+            Punctuator::StrictNotEq => Some((
+                BP_EQUALITY,
+                BP_EQUALITY + 1,
+                BinaryOp::Relational(RelationalOp::StrictNotEqual),
+            )),
+            Punctuator::LessThan => Some((
+                BP_RELATIONAL,
+                BP_RELATIONAL + 1,
+                BinaryOp::Relational(RelationalOp::LessThan),
+            )),
+            Punctuator::GreaterThan => Some((
+                BP_RELATIONAL,
+                BP_RELATIONAL + 1,
+                BinaryOp::Relational(RelationalOp::GreaterThan),
+            )),
+            Punctuator::LessThanOrEq => Some((
+                BP_RELATIONAL,
+                BP_RELATIONAL + 1,
+                BinaryOp::Relational(RelationalOp::LessThanOrEqual),
+            )),
+            Punctuator::GreaterThanOrEq => Some((
+                BP_RELATIONAL,
+                BP_RELATIONAL + 1,
+                BinaryOp::Relational(RelationalOp::GreaterThanOrEqual),
+            )),
+            Punctuator::LeftSh => Some((BP_SHIFT, BP_SHIFT + 1, BinaryOp::Bitwise(BitwiseOp::Shl))),
+            Punctuator::RightSh => {
+                Some((BP_SHIFT, BP_SHIFT + 1, BinaryOp::Bitwise(BitwiseOp::Shr)))
             }
-        }
-    };
+            Punctuator::URightSh => {
+                Some((BP_SHIFT, BP_SHIFT + 1, BinaryOp::Bitwise(BitwiseOp::UShr)))
+            }
+            Punctuator::Add => Some((
+                BP_ADDITIVE,
+                BP_ADDITIVE + 1,
+                BinaryOp::Arithmetic(ArithmeticOp::Add),
+            )),
+            Punctuator::Sub => Some((
+                BP_ADDITIVE,
+                BP_ADDITIVE + 1,
+                BinaryOp::Arithmetic(ArithmeticOp::Sub),
+            )),
+            Punctuator::Mul => Some((
+                BP_MULTIPLICATIVE,
+                BP_MULTIPLICATIVE + 1,
+                BinaryOp::Arithmetic(ArithmeticOp::Mul),
+            )),
+            Punctuator::Div => Some((
+                BP_MULTIPLICATIVE,
+                BP_MULTIPLICATIVE + 1,
+                BinaryOp::Arithmetic(ArithmeticOp::Div),
+            )),
+            Punctuator::Mod => Some((
+                BP_MULTIPLICATIVE,
+                BP_MULTIPLICATIVE + 1,
+                BinaryOp::Arithmetic(ArithmeticOp::Mod),
+            )),
+            _ => None,
+        },
+        TokenKind::Keyword((Keyword::InstanceOf, false)) => Some((
+            BP_RELATIONAL,
+            BP_RELATIONAL + 1,
+            BinaryOp::Relational(RelationalOp::InstanceOf),
+        )),
+        TokenKind::Keyword((Keyword::In, false)) if allow_in => Some((
+            BP_RELATIONAL,
+            BP_RELATIONAL + 1,
+            BinaryOp::Relational(RelationalOp::In),
+        )),
+        _ => None,
+    }
 }
 
 /// Expression parsing.
@@ -187,7 +264,10 @@ where
     }
 }
 
-/// Parses a logical expression expression.
+/// Parses a logical/binary expression using single-loop Pratt precedence climbing.
+///
+/// Covers `ShortCircuitExpression` down through `MultiplicativeExpression` in a single parser
+/// frame instead of ten recursive-descent levels.
 ///
 /// More information:
 ///  - [MDN documentation][mdn]
@@ -200,10 +280,9 @@ struct ShortCircuitExpression {
     allow_in: AllowIn,
     allow_yield: AllowYield,
     allow_await: AllowAwait,
-    previous: PreviousExpr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviousExpr {
     None,
     Logical,
@@ -222,27 +301,139 @@ impl ShortCircuitExpression {
             allow_in: allow_in.into(),
             allow_yield: allow_yield.into(),
             allow_await: allow_await.into(),
-            previous: PreviousExpr::None,
         }
     }
 
-    fn with_previous<I, Y, A>(
-        allow_in: I,
-        allow_yield: Y,
-        allow_await: A,
-        previous: PreviousExpr,
-    ) -> Self
-    where
-        I: Into<AllowIn>,
-        Y: Into<AllowYield>,
-        A: Into<AllowAwait>,
-    {
-        Self {
-            allow_in: allow_in.into(),
-            allow_yield: allow_yield.into(),
-            allow_await: allow_await.into(),
-            previous,
+    fn parse_binary<R: ReadChar>(
+        self,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+        min_bp: u8,
+        mut previous: PreviousExpr,
+    ) -> ParseResult<FormalParameterListOrExpression> {
+        let mut disallow_relational = false;
+        let mut lhs = if min_bp <= BP_RELATIONAL && self.allow_in.0 {
+            let token = cursor.peek(0, interner).or_abrupt()?;
+            if let TokenKind::PrivateIdentifier(identifier) = *token.kind() {
+                let identifier_span = token.span();
+                let next = cursor.peek(1, interner).or_abrupt()?;
+                match *next.kind() {
+                    TokenKind::Keyword((Keyword::In, true)) => {
+                        return Err(Error::general(
+                            "Keyword must not contain escaped characters",
+                            next.span().start(),
+                        ));
+                    }
+                    TokenKind::Keyword((Keyword::In, false)) => {
+                        cursor.advance(interner);
+                        cursor.advance(interner);
+                        let rhs = self
+                            .parse_binary(cursor, interner, BP_SHIFT, PreviousExpr::None)?
+                            .try_into_expression()?;
+                        disallow_relational = true;
+                        BinaryInPrivate::new(PrivateName::new(identifier, identifier_span), rhs)
+                            .into()
+                    }
+                    _ => {
+                        cursor.set_goal(InputElement::Div);
+                        match ExponentiationExpression::new(self.allow_yield, self.allow_await)
+                            .parse(cursor, interner)?
+                        {
+                            FormalParameterListOrExpression::Expression(expr) => expr,
+                            other => return Ok(other),
+                        }
+                    }
+                }
+            } else {
+                cursor.set_goal(InputElement::Div);
+                match ExponentiationExpression::new(self.allow_yield, self.allow_await)
+                    .parse(cursor, interner)?
+                {
+                    FormalParameterListOrExpression::Expression(expr) => expr,
+                    other => return Ok(other),
+                }
+            }
+        } else {
+            cursor.set_goal(InputElement::Div);
+            match ExponentiationExpression::new(self.allow_yield, self.allow_await)
+                .parse(cursor, interner)?
+            {
+                FormalParameterListOrExpression::Expression(expr) => expr,
+                other => return Ok(other),
+            }
+        };
+
+        while let Some(tok) = cursor.peek(0, interner)? {
+            let kind = tok.kind();
+            let Some((lbp, rbp, op)) = infix_binding_power(kind, self.allow_in.0) else {
+                if min_bp <= BP_RELATIONAL
+                    && !disallow_relational
+                    && matches!(
+                        *kind,
+                        TokenKind::Keyword((Keyword::InstanceOf | Keyword::In, true))
+                    )
+                {
+                    return Err(Error::general(
+                        "Keyword must not contain escaped characters",
+                        tok.span().start(),
+                    ));
+                }
+                break;
+            };
+
+            if lbp < min_bp || (disallow_relational && lbp == BP_RELATIONAL) {
+                break;
+            }
+
+            let next_previous = match op {
+                BinaryOp::Logical(LogicalOp::And) => {
+                    if previous == PreviousExpr::Coalesce {
+                        return Err(Error::expected(
+                            ["??".to_owned()],
+                            tok.to_string(interner),
+                            tok.span(),
+                            "logical expression (cannot use '??' without parentheses within '||' or '&&')",
+                        ));
+                    }
+                    previous = PreviousExpr::Logical;
+                    PreviousExpr::None
+                }
+                BinaryOp::Logical(LogicalOp::Or) => {
+                    if previous == PreviousExpr::Coalesce {
+                        return Err(Error::expected(
+                            ["??".to_owned()],
+                            tok.to_string(interner),
+                            tok.span(),
+                            "logical expression (cannot use '??' without parentheses within '||' or '&&')",
+                        ));
+                    }
+                    previous = PreviousExpr::Logical;
+                    PreviousExpr::Logical
+                }
+                BinaryOp::Logical(LogicalOp::Coalesce) => {
+                    if previous == PreviousExpr::Logical {
+                        return Err(Error::expected(
+                            ["&&".to_owned(), "||".to_owned()],
+                            tok.to_string(interner),
+                            tok.span(),
+                            "cannot use '??' unparenthesized within '||' or '&&'",
+                        ));
+                    }
+                    previous = PreviousExpr::Coalesce;
+                    PreviousExpr::None
+                }
+                _ => PreviousExpr::None,
+            };
+
+            disallow_relational = false;
+            cursor.advance(interner);
+            let rhs = self
+                .parse_binary(cursor, interner, rbp, next_previous)?
+                .try_into_expression()?;
+            lhs = Binary::new(op, lhs, rhs).into();
         }
+
+        Ok(lhs.into())
     }
 }
 
@@ -253,482 +444,9 @@ where
     type Output = FormalParameterListOrExpression;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
-        let current_node =
-            BitwiseORExpression::new(self.allow_in, self.allow_yield, self.allow_await)
-                .parse(cursor, interner)?;
-        let FormalParameterListOrExpression::Expression(mut current_node) = current_node else {
-            return Ok(current_node);
-        };
-
-        let mut previous = self.previous;
-
-        while let Some(tok) = cursor.peek(0, interner)? {
-            match tok.kind() {
-                TokenKind::Punctuator(Punctuator::BoolAnd) => {
-                    if previous == PreviousExpr::Coalesce {
-                        return Err(Error::expected(
-                            ["??".to_owned()],
-                            tok.to_string(interner),
-                            tok.span(),
-                            "logical expression (cannot use '??' without parentheses within '||' or '&&')",
-                        ));
-                    }
-                    cursor.advance(interner);
-                    previous = PreviousExpr::Logical;
-                    let rhs =
-                        BitwiseORExpression::new(self.allow_in, self.allow_yield, self.allow_await)
-                            .parse(cursor, interner)?
-                            .try_into_expression()?;
-
-                    current_node =
-                        Binary::new(BinaryOp::Logical(LogicalOp::And), current_node, rhs).into();
-                }
-                TokenKind::Punctuator(Punctuator::BoolOr) => {
-                    if previous == PreviousExpr::Coalesce {
-                        return Err(Error::expected(
-                            ["??".to_owned()],
-                            tok.to_string(interner),
-                            tok.span(),
-                            "logical expression (cannot use '??' without parentheses within '||' or '&&')",
-                        ));
-                    }
-                    cursor.advance(interner);
-                    previous = PreviousExpr::Logical;
-                    let rhs = Self::with_previous(
-                        self.allow_in,
-                        self.allow_yield,
-                        self.allow_await,
-                        PreviousExpr::Logical,
-                    )
-                    .parse(cursor, interner)?
-                    .try_into_expression()?;
-                    current_node =
-                        Binary::new(BinaryOp::Logical(LogicalOp::Or), current_node, rhs).into();
-                }
-                TokenKind::Punctuator(Punctuator::Coalesce) => {
-                    if previous == PreviousExpr::Logical {
-                        return Err(Error::expected(
-                            ["&&".to_owned(), "||".to_owned()],
-                            tok.to_string(interner),
-                            tok.span(),
-                            "cannot use '??' unparenthesized within '||' or '&&'",
-                        ));
-                    }
-                    cursor.advance(interner);
-                    previous = PreviousExpr::Coalesce;
-                    let rhs =
-                        BitwiseORExpression::new(self.allow_in, self.allow_yield, self.allow_await)
-                            .parse(cursor, interner)?
-                            .try_into_expression()?;
-                    current_node =
-                        Binary::new(BinaryOp::Logical(LogicalOp::Coalesce), current_node, rhs)
-                            .into();
-                }
-                _ => break,
-            }
-        }
-        Ok(current_node.into())
+        self.parse_binary(cursor, interner, BP_COALESCE, PreviousExpr::None)
     }
 }
-
-/// Parses a bitwise `OR` expression.
-///
-/// More information:
-///  - [MDN documentation][mdn]
-///  - [ECMAScript specification][spec]
-///
-/// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Bitwise_Operators#Bitwise_OR
-/// [spec]: https://tc39.es/ecma262/#prod-BitwiseORExpression
-#[derive(Debug, Clone, Copy)]
-struct BitwiseORExpression {
-    allow_in: AllowIn,
-    allow_yield: AllowYield,
-    allow_await: AllowAwait,
-}
-
-impl BitwiseORExpression {
-    /// Creates a new `BitwiseORExpression` parser.
-    pub(super) fn new<I, Y, A>(allow_in: I, allow_yield: Y, allow_await: A) -> Self
-    where
-        I: Into<AllowIn>,
-        Y: Into<AllowYield>,
-        A: Into<AllowAwait>,
-    {
-        Self {
-            allow_in: allow_in.into(),
-            allow_yield: allow_yield.into(),
-            allow_await: allow_await.into(),
-        }
-    }
-}
-
-expression!(
-    BitwiseORExpression,
-    BitwiseXORExpression,
-    [Punctuator::Or],
-    [allow_in, allow_yield, allow_await],
-    None::<InputElement>
-);
-
-/// Parses a bitwise `XOR` expression.
-///
-/// More information:
-///  - [MDN documentation][mdn]
-///  - [ECMAScript specification][spec]
-///
-/// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Bitwise_Operators#Bitwise_XOR
-/// [spec]: https://tc39.es/ecma262/#prod-BitwiseXORExpression
-#[derive(Debug, Clone, Copy)]
-struct BitwiseXORExpression {
-    allow_in: AllowIn,
-    allow_yield: AllowYield,
-    allow_await: AllowAwait,
-}
-
-impl BitwiseXORExpression {
-    /// Creates a new `BitwiseXORExpression` parser.
-    pub(super) fn new<I, Y, A>(allow_in: I, allow_yield: Y, allow_await: A) -> Self
-    where
-        I: Into<AllowIn>,
-        Y: Into<AllowYield>,
-        A: Into<AllowAwait>,
-    {
-        Self {
-            allow_in: allow_in.into(),
-            allow_yield: allow_yield.into(),
-            allow_await: allow_await.into(),
-        }
-    }
-}
-
-expression!(
-    BitwiseXORExpression,
-    BitwiseANDExpression,
-    [Punctuator::Xor],
-    [allow_in, allow_yield, allow_await],
-    None::<InputElement>
-);
-
-/// Parses a bitwise `AND` expression.
-///
-/// More information:
-///  - [MDN documentation][mdn]
-///  - [ECMAScript specification][spec]
-///
-/// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Bitwise_Operators#Bitwise_AND
-/// [spec]: https://tc39.es/ecma262/#prod-BitwiseANDExpression
-#[derive(Debug, Clone, Copy)]
-struct BitwiseANDExpression {
-    allow_in: AllowIn,
-    allow_yield: AllowYield,
-    allow_await: AllowAwait,
-}
-
-impl BitwiseANDExpression {
-    /// Creates a new `BitwiseANDExpression` parser.
-    pub(super) fn new<I, Y, A>(allow_in: I, allow_yield: Y, allow_await: A) -> Self
-    where
-        I: Into<AllowIn>,
-        Y: Into<AllowYield>,
-        A: Into<AllowAwait>,
-    {
-        Self {
-            allow_in: allow_in.into(),
-            allow_yield: allow_yield.into(),
-            allow_await: allow_await.into(),
-        }
-    }
-}
-
-expression!(
-    BitwiseANDExpression,
-    EqualityExpression,
-    [Punctuator::And],
-    [allow_in, allow_yield, allow_await],
-    None::<InputElement>
-);
-
-/// Parses an equality expression.
-///
-/// More information:
-///  - [MDN documentation][mdn]
-///  - [ECMAScript specification][spec]
-///
-/// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Comparison_Operators#Equality_operators
-/// [spec]: https://tc39.es/ecma262/#sec-equality-operators
-#[derive(Debug, Clone, Copy)]
-struct EqualityExpression {
-    allow_in: AllowIn,
-    allow_yield: AllowYield,
-    allow_await: AllowAwait,
-}
-
-impl EqualityExpression {
-    /// Creates a new `EqualityExpression` parser.
-    pub(super) fn new<I, Y, A>(allow_in: I, allow_yield: Y, allow_await: A) -> Self
-    where
-        I: Into<AllowIn>,
-        Y: Into<AllowYield>,
-        A: Into<AllowAwait>,
-    {
-        Self {
-            allow_in: allow_in.into(),
-            allow_yield: allow_yield.into(),
-            allow_await: allow_await.into(),
-        }
-    }
-}
-
-expression!(
-    EqualityExpression,
-    RelationalExpression,
-    [
-        Punctuator::Eq,
-        Punctuator::NotEq,
-        Punctuator::StrictEq,
-        Punctuator::StrictNotEq
-    ],
-    [allow_in, allow_yield, allow_await],
-    None::<InputElement>
-);
-
-/// Parses a relational expression.
-///
-/// More information:
-///  - [MDN documentation][mdn]
-///  - [ECMAScript specification][spec]
-///
-/// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Comparison_Operators#Relational_operators
-/// [spec]: https://tc39.es/ecma262/#sec-relational-operators
-#[derive(Debug, Clone, Copy)]
-struct RelationalExpression {
-    allow_in: AllowIn,
-    allow_yield: AllowYield,
-    allow_await: AllowAwait,
-}
-
-impl RelationalExpression {
-    /// Creates a new `RelationalExpression` parser.
-    pub(super) fn new<I, Y, A>(allow_in: I, allow_yield: Y, allow_await: A) -> Self
-    where
-        I: Into<AllowIn>,
-        Y: Into<AllowYield>,
-        A: Into<AllowAwait>,
-    {
-        Self {
-            allow_in: allow_in.into(),
-            allow_yield: allow_yield.into(),
-            allow_await: allow_await.into(),
-        }
-    }
-}
-
-impl<R> TokenParser<R> for RelationalExpression
-where
-    R: ReadChar,
-{
-    type Output = FormalParameterListOrExpression;
-
-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
-        if self.allow_in.0 {
-            let token = cursor.peek(0, interner).or_abrupt()?;
-            if let TokenKind::PrivateIdentifier(identifier) = token.kind() {
-                let identifier = *identifier;
-                let identifier_span = token.span();
-                let token = cursor.peek(1, interner).or_abrupt()?;
-                match token.kind() {
-                    TokenKind::Keyword((Keyword::In, true)) => {
-                        return Err(Error::general(
-                            "Keyword must not contain escaped characters",
-                            token.span().start(),
-                        ));
-                    }
-                    TokenKind::Keyword((Keyword::In, false)) => {
-                        cursor.advance(interner);
-                        cursor.advance(interner);
-
-                        let rhs = ShiftExpression::new(self.allow_yield, self.allow_await)
-                            .parse(cursor, interner)?
-                            .try_into_expression()?;
-
-                        return Ok(BinaryInPrivate::new(
-                            PrivateName::new(identifier, identifier_span),
-                            rhs,
-                        )
-                        .into());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let lhs =
-            ShiftExpression::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
-        let FormalParameterListOrExpression::Expression(mut lhs) = lhs else {
-            return Ok(lhs);
-        };
-
-        while let Some(tok) = cursor.peek(0, interner)? {
-            match *tok.kind() {
-                TokenKind::Punctuator(op)
-                    if op == Punctuator::LessThan
-                        || op == Punctuator::GreaterThan
-                        || op == Punctuator::LessThanOrEq
-                        || op == Punctuator::GreaterThanOrEq =>
-                {
-                    cursor.advance(interner);
-                    lhs = Binary::new(
-                        op.as_binary_op().expect("Could not get binary operation."),
-                        lhs,
-                        ShiftExpression::new(self.allow_yield, self.allow_await)
-                            .parse(cursor, interner)?
-                            .try_into_expression()?,
-                    )
-                    .into();
-                }
-                TokenKind::Keyword((Keyword::InstanceOf | Keyword::In, true)) => {
-                    return Err(Error::general(
-                        "Keyword must not contain escaped characters",
-                        tok.span().start(),
-                    ));
-                }
-                TokenKind::Keyword((op, false))
-                    if op == Keyword::InstanceOf
-                        || (op == Keyword::In && self.allow_in == AllowIn(true)) =>
-                {
-                    cursor.advance(interner);
-                    lhs = Binary::new(
-                        op.as_binary_op().expect("Could not get binary operation."),
-                        lhs,
-                        ShiftExpression::new(self.allow_yield, self.allow_await)
-                            .parse(cursor, interner)?
-                            .try_into_expression()?,
-                    )
-                    .into();
-                }
-                _ => break,
-            }
-        }
-
-        Ok(lhs.into())
-    }
-}
-
-/// Parses a bitwise shift expression.
-///
-/// More information:
-///  - [MDN documentation][mdn]
-///  - [ECMAScript specification][spec]
-///
-/// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Bitwise_Operators#Bitwise_shift_operators
-/// [spec]: https://tc39.es/ecma262/#sec-bitwise-shift-operators
-#[derive(Debug, Clone, Copy)]
-struct ShiftExpression {
-    allow_yield: AllowYield,
-    allow_await: AllowAwait,
-}
-
-impl ShiftExpression {
-    /// Creates a new `ShiftExpression` parser.
-    pub(super) fn new<Y, A>(allow_yield: Y, allow_await: A) -> Self
-    where
-        Y: Into<AllowYield>,
-        A: Into<AllowAwait>,
-    {
-        Self {
-            allow_yield: allow_yield.into(),
-            allow_await: allow_await.into(),
-        }
-    }
-}
-
-expression!(
-    ShiftExpression,
-    AdditiveExpression,
-    [
-        Punctuator::LeftSh,
-        Punctuator::RightSh,
-        Punctuator::URightSh
-    ],
-    [allow_yield, allow_await],
-    None::<InputElement>
-);
-
-/// Parses an additive expression.
-///
-/// This can be either an addition or a subtraction.
-///
-/// More information:
-///  - [MDN documentation][mdn]
-///  - [ECMAScript specification][spec]
-///
-/// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Arithmetic_Operators
-/// [spec]: https://tc39.es/ecma262/#sec-additive-operators
-#[derive(Debug, Clone, Copy)]
-struct AdditiveExpression {
-    allow_yield: AllowYield,
-    allow_await: AllowAwait,
-}
-
-impl AdditiveExpression {
-    /// Creates a new `AdditiveExpression` parser.
-    pub(super) fn new<Y, A>(allow_yield: Y, allow_await: A) -> Self
-    where
-        Y: Into<AllowYield>,
-        A: Into<AllowAwait>,
-    {
-        Self {
-            allow_yield: allow_yield.into(),
-            allow_await: allow_await.into(),
-        }
-    }
-}
-
-expression!(
-    AdditiveExpression,
-    MultiplicativeExpression,
-    [Punctuator::Add, Punctuator::Sub],
-    [allow_yield, allow_await],
-    None::<InputElement>
-);
-
-/// Parses a multiplicative expression.
-///
-/// This can be either a multiplication, division or a modulo (remainder) expression.
-///
-/// More information:
-///  - [MDN documentation][mdn]
-///  - [ECMAScript specification][spec]
-///
-/// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Arithmetic_Operators#Division
-/// [spec]: https://tc39.es/ecma262/#sec-multiplicative-operators
-#[derive(Debug, Clone, Copy)]
-struct MultiplicativeExpression {
-    allow_yield: AllowYield,
-    allow_await: AllowAwait,
-}
-
-impl MultiplicativeExpression {
-    /// Creates a new `MultiplicativeExpression` parser.
-    pub(super) fn new<Y, A>(allow_yield: Y, allow_await: A) -> Self
-    where
-        Y: Into<AllowYield>,
-        A: Into<AllowAwait>,
-    {
-        Self {
-            allow_yield: allow_yield.into(),
-            allow_await: allow_await.into(),
-        }
-    }
-}
-
-expression!(
-    MultiplicativeExpression,
-    ExponentiationExpression,
-    [Punctuator::Mul, Punctuator::Div, Punctuator::Mod],
-    [allow_yield, allow_await],
-    Some(InputElement::Div)
-);
 
 /// Returns an error if `arguments` or `eval` are used as identifier in strict mode.
 fn check_strict_arguments_or_eval(ident: Identifier, position: Position) -> ParseResult<()> {
