@@ -47,15 +47,12 @@ pub use crate::code_cache_stats::CodeCacheStats;
 use crate::code_cache_sweep;
 use crate::encoding::hex;
 
-/// What an entry's tag covers besides its key: a domain of its own, so one kind of
-/// signed payload is never read as another.
-const TAG_DOMAIN: &[u8] = b"verve code cache entry v1";
 /// How long new entries wait for more to join them before the pack is written.
 const SETTLE: Duration = Duration::from_millis(100);
 
 use crate::code_cache_pack::{
-    Key, Located, MAX_PACK, PackMap, PackWriter, Tag, map_pack, parse_pack, read_entry, read_index,
-    replace_pack,
+    Key, Located, OpenedSnapshot, PackMap, PackWriteJob, Tag, entry_mac, map_pack, read_entry,
+    read_index, run_pack_write,
 };
 
 /// The pack as this run knows it: what it opened, what it read, what it has to write.
@@ -94,6 +91,8 @@ pub(crate) struct CodeCache {
     stats: std::cell::Cell<CodeCacheStats>,
     /// Whether this run has already swept the old packs.
     swept: std::cell::Cell<bool>,
+    /// In-flight background pack write started after loading settled.
+    bg_writer: RefCell<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// 跨 Worker 边界只传递禁止访问的路径，不传递密钥、缓存包句柄或缓存状态。
@@ -166,6 +165,7 @@ impl CodeCache {
             state: RefCell::default(),
             stats: std::cell::Cell::default(),
             swept: std::cell::Cell::default(),
+            bg_writer: RefCell::default(),
         })
     }
 
@@ -194,13 +194,13 @@ impl CodeCache {
     }
 
     fn mac(&self, key: &Key, payload: &[u8]) -> Hmac<Sha256> {
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC takes a key of any size");
-        mac.update(TAG_DOMAIN);
-        mac.update(key);
-        mac.update(&(payload.len() as u64).to_le_bytes());
-        mac.update(payload);
-        mac
+        entry_mac(&self.secret, key, payload)
+    }
+
+    fn join_bg(&self) {
+        if let Some(handle) = self.bg_writer.borrow_mut().take() {
+            let _ = handle.join();
+        }
     }
 
     /// Adds to what the cache has done: what `update` changes in the counts is kept.
@@ -275,6 +275,9 @@ impl CodeCache {
     /// anything to write and `settled` (or it has waited long enough for more to join it).
     /// Failing to is no error: the next run compiles again.
     fn write(&self, settled: bool) {
+        if settled {
+            self.join_bg();
+        }
         let mut state = self.state.borrow_mut();
         let Some(since) = state.pending_since else {
             return;
@@ -282,72 +285,51 @@ impl CodeCache {
         if !settled && since.elapsed() < SETTLE {
             return;
         }
-        // What another process wrote since this one opened the pack is kept too, if it is
-        // authentic: an entry written without the secret goes. What this run read comes from
-        // the pack it opened and checked, not from whatever is on disk now. A file too large to
-        // be a pack is not read.
-        let disk = open_no_follow(&self.pack)
-            .and_then(|mut file| {
-                use std::io::Read as _;
-                let len = file.metadata()?.len();
-                if len > (MAX_PACK + 12) as u64 {
-                    return Ok(Vec::new());
-                }
-                let mut bytes = Vec::with_capacity(len as usize);
-                file.read_to_end(&mut bytes)?;
-                Ok(bytes)
-            })
-            .unwrap_or_default();
-        let on_disk = parse_pack(&disk);
-        let authentic =
-            |key: &Key, payload: &[u8], tag: &Tag| self.mac(key, payload).verify_slice(tag).is_ok();
-        let mut out = PackWriter::default();
-        // Newest first, then what this run read, then the rest as they were.
-        for (key, payload, tag) in state.pending.iter().rev() {
-            out.put(key, payload, tag);
+        if !settled {
+            drop(state);
+            self.join_bg();
+            state = self.state.borrow_mut();
+            if state.pending.is_empty() {
+                return;
+            }
         }
         let used: Vec<Key> = state.used.iter().copied().collect();
-        let pack = &mut *state;
-        for key in &used {
-            let code_start = pack.code_start;
-            let from_opened = pack.index.get(key).copied().and_then(|located| {
-                let payload =
-                    read_entry(pack.mmap.as_ref(), pack.file.as_mut(), code_start, located)?;
-                authentic(key, payload.as_slice(), &located.tag).then_some((payload, located.tag))
-            });
-            if let Some((payload, tag)) = from_opened {
-                out.put(key, payload.as_slice(), &tag);
-            } else if let Some((payload, tag)) = on_disk.entries.get(key)
-                && authentic(key, payload, tag)
-            {
-                out.put(key, payload, tag);
-            }
-        }
-        for key in &on_disk.order {
-            if let Some((payload, tag)) = on_disk.entries.get(key)
-                && !out.has(key)
-                && authentic(key, payload, tag)
-            {
-                out.put(key, payload, tag);
-            }
-        }
-        state.mmap = None;
-        state.file = None;
-        // A write that fails (another process has the pack open, the disk is full, the rename is
-        // refused) is no error: the entries stay in `pending` for the next flush, and this one
-        // neither retries nor bothers the caller.
-        if write_atomically(&self.pack, &out.finish()).is_ok() {
-            // The next load reads the pack just written.
-            *state = Pack {
-                used: state.used.clone(),
-                ..Pack::default()
-            };
-        }
+        let used_located: Vec<(Key, Located)> = used
+            .iter()
+            .filter_map(|key| state.index.get(key).copied().map(|loc| (*key, loc)))
+            .collect();
+        let job = PackWriteJob {
+            pack: self.pack.clone(),
+            secret: self.secret,
+            pending: std::mem::take(&mut state.pending),
+            used,
+            opened: OpenedSnapshot {
+                mmap: state.mmap.take(),
+                file: state.file.take(),
+                code_start: state.code_start,
+                used_located,
+            },
+        };
+        *state = Pack {
+            used: std::mem::take(&mut state.used),
+            ..Pack::default()
+        };
         drop(state);
-        // The script has run: reading the directory and deleting old packs now costs the next
-        // run nothing. Once a run, and `sweep` itself is once a day.
-        if settled && !self.swept.replace(true) {
-            sweep(&self.dir, &self.pack, SystemTime::now());
+
+        if settled {
+            let _ = run_pack_write(job);
+            // The script has run: reading the directory and deleting old packs now costs the next
+            // run nothing. Once a run, and `sweep` itself is once a day.
+            if !self.swept.replace(true) {
+                sweep(&self.dir, &self.pack, SystemTime::now());
+            }
+        } else if let Ok(handle) = std::thread::Builder::new()
+            .name("verve-code-cache".into())
+            .spawn(move || {
+                let _ = run_pack_write(job);
+            })
+        {
+            *self.bg_writer.borrow_mut() = Some(handle);
         }
     }
 }
@@ -403,31 +385,11 @@ fn default_dir_in(
     Some(base.join("code-cache"))
 }
 
-/// Writes `bytes` to a file of its own beside `path`, then renames it to `path`, so a reader
-/// finds the old file or the new one, never part of one.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut nonce = [0u8; 8];
-    let _ = getrandom::fill(&mut nonce);
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(format!(".{}.{}.tmp", std::process::id(), hex(&nonce)));
-    let temp = PathBuf::from(temp);
-    let result = (|| {
-        let mut file = inheriting_file(&temp)?;
-        file.write_all(bytes)?;
-        drop(file);
-        replace_pack(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
 /// A new file beside the pack, whose access the folder it is made in decides: `CodeCache::open` has
 /// made and checked that folder private to the user by then, so the file inherits that and writing
 /// a pack builds no second DACL of its own (`docs/electron/packages/P67-code-cache-default.md`).
 #[cfg(windows)]
-fn inheriting_file(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn inheriting_file(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -435,7 +397,7 @@ fn inheriting_file(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(not(windows))]
-fn inheriting_file(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn inheriting_file(path: &Path) -> io::Result<fs::File> {
     private_file(path)
 }
 
@@ -574,7 +536,7 @@ fn within(path: &Path, root: &Path) -> bool {
 }
 
 /// Opens `path` to read, not following a link at its end.
-fn open_no_follow(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_no_follow(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

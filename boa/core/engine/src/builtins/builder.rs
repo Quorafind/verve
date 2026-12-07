@@ -499,6 +499,7 @@ impl BuiltInCallable<'_, '_> {
                     f: NativeFunction::from_fn_ptr(self.function),
                     name: self.name.clone(),
                     constructor: None,
+                    call_with_this: false,
                     realm: Some(self.realm.clone()),
                 },
                 vec![JsValue::new(self.length), JsValue::new(self.name)],

@@ -11,7 +11,7 @@
 use boa_engine::{
     Context, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
     native_function::NativeFunctionPointer,
-    object::builtins::{JsArrayBuffer, JsUint8Array},
+    object::builtins::{AlignedVec, JsArrayBuffer, JsDataView, JsTypedArray, JsUint8Array},
     property::Attribute,
 };
 
@@ -26,9 +26,21 @@ use self::decoding::{construct_decoder, decoder_methods};
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Writes `bytes` as lowercase hexadecimal ASCII bytes into a freshly allocated buffer.
+pub(crate) fn hex_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX_DIGITS[(byte >> 4) as usize]);
+        out.push(HEX_DIGITS[(byte & 0x0f) as usize]);
+    }
+    out
+}
+
 /// `bytes` as lowercase hexadecimal: the digests and names that are written in hex.
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    String::from_utf8(hex_bytes(bytes)).unwrap_or_default()
 }
 
 /// Base64 as `btoa` and Node write it; `url` for the URL-safe alphabet without padding.
@@ -121,32 +133,114 @@ pub fn forgiving_base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The bytes of an `ArrayBuffer`, a typed array or a `DataView`.
-pub fn bytes_of(value: &JsValue, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
+/// Borrows the backing `ArrayBuffer` slice of an `ArrayBuffer`, typed array or `DataView`
+/// without copying, passing `&[u8]` to `f`. Returns `Ok(None)` if `value` is not a byte view.
+pub(crate) fn with_bytes_of<R>(
+    value: &JsValue,
+    context: &mut Context,
+    f: impl FnOnce(&[u8]) -> R,
+) -> JsResult<Option<R>> {
     let Some(object) = value.as_object() else {
         return Ok(None);
     };
     if let Ok(buffer) = JsArrayBuffer::from_object(object.clone()) {
-        return Ok(Some(buffer.data().map(|d| d.to_vec()).unwrap_or_default()));
+        return Ok(Some(match buffer.data() {
+            Some(d) => f(&d),
+            None => f(&[]),
+        }));
     }
-    let buffer = object.get(js_string!("buffer"), context)?;
-    let Some(buffer) = buffer.as_object() else {
+    let (buffer_val, offset, length) = if let Ok(typed) = JsTypedArray::from_object(object.clone())
+    {
+        (
+            typed.buffer(context)?,
+            typed.byte_offset(context)?,
+            typed.byte_length(context)?,
+        )
+    } else if let Ok(view) = JsDataView::from_object(object.clone()) {
+        (
+            view.buffer(context)?,
+            view.byte_offset(context)? as usize,
+            view.byte_length(context)? as usize,
+        )
+    } else {
+        let buffer = object.get(js_string!("buffer"), context)?;
+        if !buffer.is_object() {
+            return Ok(None);
+        }
+        let offset = object
+            .get(js_string!("byteOffset"), context)?
+            .to_number(context)? as usize;
+        let length = object
+            .get(js_string!("byteLength"), context)?
+            .to_number(context)? as usize;
+        (buffer, offset, length)
+    };
+    let Some(buffer_obj) = buffer_val.as_object() else {
         return Ok(None);
     };
-    let Ok(buffer) = JsArrayBuffer::from_object(buffer.clone()) else {
+    let Ok(buffer) = JsArrayBuffer::from_object(buffer_obj) else {
         return Ok(None);
     };
-    let offset = object
-        .get(js_string!("byteOffset"), context)?
-        .to_number(context)? as usize;
-    let length = object
-        .get(js_string!("byteLength"), context)?
-        .to_number(context)? as usize;
     let Some(all) = buffer.data() else {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(f(&[])));
     };
-    let end = (offset + length).min(all.len());
-    Ok(Some(all[offset.min(end)..end].to_vec()))
+    let end = offset.saturating_add(length).min(all.len());
+    Ok(Some(f(&all[offset.min(end)..end])))
+}
+
+/// The bytes of an `ArrayBuffer`, a typed array or a `DataView`.
+pub fn bytes_of(value: &JsValue, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
+    with_bytes_of(value, context, <[u8]>::to_vec)
+}
+
+/// Borrows a mutable sub-range `[offset..offset+size]` of an `ArrayBuffer`, typed array or
+/// `DataView` directly in place, returning `Ok(true)` if the fast path handled it and `Ok(false)`
+/// if the caller should fall back to generic JS property access (e.g. `SharedArrayBuffer`).
+pub(crate) fn with_bytes_mut_of(
+    value: &JsValue,
+    sub_offset: Option<usize>,
+    sub_size: Option<usize>,
+    context: &mut Context,
+    f: impl FnOnce(&mut [u8]),
+) -> JsResult<bool> {
+    let Some(object) = value.as_object() else {
+        return Ok(false);
+    };
+    let (buffer_val, start, length) = if let Ok(buffer) = JsArrayBuffer::from_object(object.clone())
+    {
+        let length = buffer.data().map_or(0, |d| d.len());
+        (JsValue::from(object), 0, length)
+    } else if let Ok(typed) = JsTypedArray::from_object(object.clone()) {
+        (
+            typed.buffer(context)?,
+            typed.byte_offset(context)?,
+            typed.byte_length(context)?,
+        )
+    } else if let Ok(view) = JsDataView::from_object(object.clone()) {
+        (
+            view.buffer(context)?,
+            view.byte_offset(context)? as usize,
+            view.byte_length(context)? as usize,
+        )
+    } else {
+        return Ok(false);
+    };
+    let Some(buffer_obj) = buffer_val.as_object() else {
+        return Ok(false);
+    };
+    let Ok(ab) = JsArrayBuffer::from_object(buffer_obj) else {
+        return Ok(false);
+    };
+    let from = sub_offset.unwrap_or(0).min(length);
+    let count = sub_size.unwrap_or(length - from).min(length - from);
+    if count > 0
+        && let Some(mut data) = ab.data_mut()
+    {
+        let begin = start.saturating_add(from).min(data.len());
+        let end = begin.saturating_add(count).min(data.len());
+        f(&mut data[begin..end]);
+    }
+    Ok(true)
 }
 
 // ─── data: and percent-encoding ──────────────────────────────────────────────────────────────────────────────────
@@ -279,8 +373,18 @@ fn btoa(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
 
 // ─── TextEncoder and TextDecoder ────────────────────────────────────────────────────────────
 
-fn uint8(context: &mut Context, bytes: Vec<u8>) -> JsResult<JsValue> {
-    Ok(JsUint8Array::from_iter(bytes, context)?.into())
+/// Creates a `Uint8Array` backed by a single `memcpy` into an `AlignedVec` `ArrayBuffer`.
+pub(crate) fn uint8_array_from_slice(
+    context: &mut Context,
+    bytes: &[u8],
+) -> JsResult<JsUint8Array> {
+    let block = AlignedVec::from_slice(0, bytes);
+    let buffer = JsArrayBuffer::from_byte_block(block, context)?;
+    JsUint8Array::from_array_buffer(buffer, context)
+}
+
+fn uint8(context: &mut Context, bytes: &[u8]) -> JsResult<JsValue> {
+    Ok(uint8_array_from_slice(context, bytes)?.into())
 }
 
 /// The object a constructor makes: on `new_target`'s prototype, so `TextDecoder.prototype.decode`
@@ -310,35 +414,71 @@ fn encoder_methods(context: &mut Context, prototype: &JsObject) -> JsResult<()> 
     let encoder = prototype;
     let encode = function(context, "encode", 1, |_, args, cx| {
         let input = arg(args, 0);
-        let text = if input.is_undefined() {
-            String::new()
-        } else {
-            input.to_string(cx)?.to_std_string_lossy()
-        };
-        uint8(cx, text.into_bytes())
+        if input.is_undefined() {
+            return uint8(cx, &[]);
+        }
+        let js_str = input.to_string(cx)?;
+        if let Some(latin1) = js_str.as_str().as_latin1()
+            && latin1.is_ascii()
+        {
+            return uint8(cx, latin1);
+        }
+        let text = js_str.to_std_string_lossy();
+        uint8(cx, text.as_bytes())
     });
     encoder.set(js_string!("encode"), encode, false, context)?;
     let encode_into = function(context, "encodeInto", 2, |_, args, cx| {
-        let text = arg(args, 0).to_string(cx)?.to_std_string_lossy();
+        let js_str = arg(args, 0).to_string(cx)?;
         let target = arg(args, 1);
         let target = target
             .as_object()
             .and_then(|o| JsUint8Array::from_object(o.clone()).ok())
             .ok_or_else(|| type_error("encodeInto: the destination is not a Uint8Array"))?;
-        let room = target.length(cx)?;
+        let offset = target.byte_offset(cx)?;
+        let room = target.byte_length(cx)?;
         let mut written = 0usize;
         let mut read = 0usize;
-        for c in text.chars() {
-            let mut piece = [0u8; 4];
-            let piece = c.encode_utf8(&mut piece).as_bytes();
-            if written + piece.len() > room {
-                break;
+        if let Some(buffer_obj) = target.buffer(cx)?.as_object()
+            && let Ok(buffer) = JsArrayBuffer::from_object(buffer_obj)
+        {
+            if let Some(mut all) = buffer.data_mut() {
+                let end = offset.saturating_add(room).min(all.len());
+                let dst = &mut all[offset.min(end)..end];
+                if let Some(latin1) = js_str.as_str().as_latin1()
+                    && latin1.is_ascii()
+                {
+                    let n = latin1.len().min(dst.len());
+                    dst[..n].copy_from_slice(&latin1[..n]);
+                    read = n;
+                    written = n;
+                } else {
+                    let text = js_str.to_std_string_lossy();
+                    let dst_len = dst.len();
+                    for c in text.chars() {
+                        let need = c.len_utf8();
+                        if written + need > dst_len {
+                            break;
+                        }
+                        c.encode_utf8(&mut dst[written..written + need]);
+                        written += need;
+                        read += c.len_utf16();
+                    }
+                }
             }
-            for byte in piece {
-                target.set(written, *byte, true, cx)?;
-                written += 1;
+        } else {
+            let text = js_str.to_std_string_lossy();
+            for c in text.chars() {
+                let mut piece = [0u8; 4];
+                let piece = c.encode_utf8(&mut piece).as_bytes();
+                if written + piece.len() > room {
+                    break;
+                }
+                for byte in piece {
+                    target.set(written, *byte, true, cx)?;
+                    written += 1;
+                }
+                read += c.len_utf16();
             }
-            read += c.len_utf16();
         }
         let proto = cx.intrinsics().constructors().object().prototype();
         let out = JsObject::with_object_proto_in(proto, cx.heap_mut());
@@ -490,5 +630,14 @@ mod tests {
         assert_eq!(unbase64("-_8").unwrap(), [0xfb, 0xff]);
         assert_eq!(unbase64("aGVs bG8=\n").unwrap(), b"hello");
         assert!(unbase64("not*base64").is_none());
+    }
+
+    #[test]
+    fn hex_formats_all_byte_values() {
+        assert_eq!(hex(&[]), "");
+        assert_eq!(
+            hex(&[0x00, 0x09, 0x0a, 0x7f, 0x80, 0xfe, 0xff]),
+            "00090a7f80feff"
+        );
     }
 }

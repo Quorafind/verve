@@ -115,6 +115,9 @@ pub struct Vm {
     /// see [`Context::caller_realm`](crate::Context::caller_realm).
     pub(crate) caller_realm: Option<Realm>,
 
+    /// Whether the currently executing native function was invoked via `[[Construct]]` (`new`).
+    pub(crate) native_constructing: bool,
+
     /// Number of nested host calls that re-enter the VM via `Context::run()`.
     ///
     /// This is incremented by high-level host entry points such as
@@ -291,6 +294,7 @@ impl Vm {
             sampler: None,
             native_active_function: None,
             caller_realm: None,
+            native_constructing: false,
             host_call_depth: 0,
             construct_prototype_slot: None,
             megamorphic_cache: cache_ir::MegamorphicCache::new(),
