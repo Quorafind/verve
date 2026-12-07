@@ -1,26 +1,25 @@
 //! Post-declaration value normalization for the cascade: reusable color/math parse memos,
 //! `currentcolor` resolution, computed `font-size`, and CSS math folding.
 
-use std::collections::HashMap;
-
 use super::calc::{Metrics, length, length_calc_with_metrics, math_text_with_metrics};
 use super::color::{color_text_with_current, color_text_with_scheme};
 use super::media::Environment;
 use super::style::{CustomsPool, Style};
 use super::values::format_px;
 use super::{ROOT_FONT_SIZE, font_size_px};
+use crate::fxhash::FxHashMap;
 
 const MAX_MEMO_COLORS: usize = 4096;
 const MAX_MEMO_MATH: usize = 4096;
 
 type MathKey = (u32, u32, u32, u32, u32, u32);
-type MathMemo = HashMap<MathKey, HashMap<String, Option<String>>>;
+type MathMemo = FxHashMap<MathKey, FxHashMap<String, Option<String>>>;
 
 /// The computed text of colors and math functions already worked out, reused across refreshes.
 #[derive(Default)]
 pub(super) struct Memo {
-    pub(super) colors_light: HashMap<String, Option<String>>,
-    pub(super) colors_dark: HashMap<String, Option<String>>,
+    pub(super) colors_light: FxHashMap<String, Option<String>>,
+    pub(super) colors_dark: FxHashMap<String, Option<String>>,
     /// By `(font_size, root_font_size, line_height, root_line_height)` bits -> `(value -> computed)`.
     /// Nested maps allow zero-allocation `&str` lookup on cache hit.
     math: MathMemo,
@@ -79,11 +78,14 @@ fn is_dark_scheme(style: &Style, env_dark: bool) -> bool {
 /// those of the newer spaces, which keep the text and the space they were written in.
 pub(super) fn normalize_colors(
     style: &mut Style,
+    inherited: &Style,
     env_dark: bool,
     memo: &mut Memo,
     used_color_scheme: &mut bool,
 ) {
     let dark = is_dark_scheme(style, env_dark);
+    let inherited_shared =
+        style.shares_inherited_with(inherited) && dark == is_dark_scheme(inherited, env_dark);
     let color_memo = if dark {
         &mut memo.colors_dark
     } else {
@@ -92,12 +94,12 @@ pub(super) fn normalize_colors(
     let mut has_plain_currentcolor = false;
     // Colours with `currentcolor` inside them, worked out once the element's colour is.
     let mut with_current: Vec<String> = Vec::new();
-    for (property, value) in style.plain_iter_mut() {
+    let mut normalize_entry = |property: &String, value: &mut String| {
         if super::color_value::is_alpha_property(property) {
             if let Some(text) = super::color_value::alpha_computed(value) {
                 *value = text;
             }
-            continue;
+            return;
         }
         if is_color_property(property) {
             if value.contains('(') && value.to_ascii_lowercase().contains("light-dark(") {
@@ -108,7 +110,7 @@ pub(super) fn normalize_colors(
                 && value.to_ascii_lowercase().contains("currentcolor")
             {
                 with_current.push(property.clone());
-                continue;
+                return;
             }
             if let Some(cached) = color_memo.get(value.as_str()) {
                 if let Some(text) = cached {
@@ -127,20 +129,40 @@ pub(super) fn normalize_colors(
                 has_plain_currentcolor = true;
             }
         }
+    };
+    for (property, value) in style.own_iter_mut() {
+        normalize_entry(property, value);
     }
-    if !with_current.is_empty() {
-        let current = style
-            .get("color")
-            .cloned()
-            .unwrap_or_else(|| "rgb(0, 0, 0)".to_owned());
-        for name in &with_current {
-            if let Some(value) = style.get_mut(name)
-                && let Some(text) = color_text_with_current(value, &current, dark)
-            {
-                *value = text;
-            }
+    if !inherited_shared && style.has_inherited() {
+        for (property, value) in style.inherited_iter_mut() {
+            normalize_entry(property, value);
         }
     }
+    if !with_current.is_empty() {
+        resolve_functional_currentcolor(style, &with_current, dark);
+    }
+    resolve_plain_currentcolor(style, inherited_shared, has_plain_currentcolor);
+}
+
+fn resolve_functional_currentcolor(style: &mut Style, with_current: &[String], dark: bool) {
+    let current = style
+        .get("color")
+        .cloned()
+        .unwrap_or_else(|| "rgb(0, 0, 0)".to_owned());
+    for name in with_current {
+        if let Some(value) = style.get_mut(name)
+            && let Some(text) = color_text_with_current(value, &current, dark)
+        {
+            *value = text;
+        }
+    }
+}
+
+fn resolve_plain_currentcolor(
+    style: &mut Style,
+    inherited_shared: bool,
+    has_plain_currentcolor: bool,
+) {
     let has_custom_currentcolor = !style.touched().is_empty()
         && style.touched().iter().any(|name| {
             name.ends_with("-color")
@@ -158,9 +180,16 @@ pub(super) fn normalize_colors(
         .cloned()
         .unwrap_or_else(|| "rgb(0, 0, 0)".to_owned());
     if has_plain_currentcolor {
-        for (property, value) in style.plain_iter_mut() {
+        for (property, value) in style.own_iter_mut() {
             if property.ends_with("-color") && value.eq_ignore_ascii_case("currentcolor") {
                 value.clone_from(&current);
+            }
+        }
+        if !inherited_shared && style.has_inherited() {
+            for (property, value) in style.inherited_iter_mut() {
+                if property.ends_with("-color") && value.eq_ignore_ascii_case("currentcolor") {
+                    value.clone_from(&current);
+                }
             }
         }
     }
@@ -276,6 +305,9 @@ pub(super) fn compute_font_size(
         .get("font-size")
         .and_then(|v| length(v, ROOT_FONT_SIZE))
         .unwrap_or(ROOT_FONT_SIZE);
+    if style.shares_inherited_with(inherited) {
+        return parent_size;
+    }
     let parent_lh = resolved_line_height(inherited, parent_size);
     let metrics = Metrics {
         font_size: parent_size,
@@ -311,6 +343,9 @@ pub(super) fn compute_line_height(
     env: &Environment,
     used_viewport: &mut bool,
 ) -> f32 {
+    if style.shares_inherited_with(inherited) {
+        return resolved_line_height(inherited, font_size);
+    }
     let Some(raw) = style.get("line-height").cloned() else {
         return font_size * 1.2;
     };
@@ -408,6 +443,7 @@ fn has_foldable_bare_unit(text: &str) -> bool {
 /// here as well.
 pub(super) fn compute_math(
     style: &mut Style,
+    inherited: &Style,
     metrics: Metrics,
     env: &Environment,
     memo: &mut Memo,
@@ -421,7 +457,8 @@ pub(super) fn compute_math(
         metrics.container_width.map_or(u32::MAX, f32::to_bits),
         metrics.container_height.map_or(u32::MAX, f32::to_bits),
     );
-    for (property, value) in style.plain_iter_mut() {
+    let inherited_shared = style.shares_inherited_with(inherited);
+    let mut fold_entry = |property: &String, value: &mut String| {
         if value.contains('(') {
             if has_viewport_unit(value) || has_container_unit(value) {
                 *used_viewport = true;
@@ -464,6 +501,14 @@ pub(super) fn compute_math(
             if changed {
                 *value = words.join(" ");
             }
+        }
+    };
+    for (property, value) in style.own_iter_mut() {
+        fold_entry(property, value);
+    }
+    if !inherited_shared && style.has_inherited() {
+        for (property, value) in style.inherited_iter_mut() {
+            fold_entry(property, value);
         }
     }
 }

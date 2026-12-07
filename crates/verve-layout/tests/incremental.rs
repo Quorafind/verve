@@ -640,7 +640,7 @@ fn a_scroll_shares_the_items_of_the_list_it_comes_from() {
         page.edit("document.getElementById('scroller').scrollTop = 40;");
         let after = page.engine.display_list();
         assert_ne!(before.revision, after.revision);
-        assert!(Arc::ptr_eq(&before.items, &after.items));
+        assert!(before.items.ptr_eq(&after.items));
         assert!(Arc::ptr_eq(&before.chunks, &after.chunks));
         assert!(Arc::ptr_eq(&before.rasters, &after.rasters));
         assert!(Arc::ptr_eq(&before.vectors, &after.vectors));

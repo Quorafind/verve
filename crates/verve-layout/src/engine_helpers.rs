@@ -80,19 +80,17 @@ pub(crate) fn list_for(
 ) -> (DisplayList, usize, usize) {
     let _span = trace::span("layout", "display_list");
     let paint::Painted {
-        mut items,
+        items,
         rasters,
         vectors,
         marks,
     } = paint::build(tree, laid, placed, text, drawings);
-    // The list is kept until the page paints again: what the vector's growth left over goes.
-    items.shrink_to_fit();
     let root = tree
         .html
         .filter(|html| placed.frame[*html])
         .map(|html| tree.boxes[html].node);
     let first = tree.html.map_or(0, |html| tree.boxes[html].node);
-    let (chunks, rebuilt, reused) = chunks::assemble(&items, &marks, first, before);
+    let (items, chunks, rebuilt, reused) = chunks::assemble(items, &marks, first, before);
     let scrolls = scroll_table(
         tree,
         scrollers
@@ -103,7 +101,7 @@ pub(crate) fn list_for(
     let sticky_scrolls = sticky_scrollers(tree, placed);
     let list = DisplayList {
         revision: 0,
-        items: items.into(),
+        items,
         rasters: rasters.into(),
         vectors: vectors.into(),
         root,

@@ -28,6 +28,7 @@ use crate::paint::{self, Text};
 use crate::place::{self, Placed, Scrollers, place};
 use crate::props::Position;
 use crate::shaping::CachedMeasurer;
+use crate::subtree::{PreparedSubtree, find_subtree_root, install_subtree, prepare_subtree};
 use crate::svg::{self, Drawing};
 use crate::trace;
 use crate::tree::{BoxTree, build};
@@ -433,14 +434,16 @@ impl LayoutEngine {
                 Some(self.apply_paint_step(snapshot, key, patches, defer_paint))
             }
             Step::Holders(holders) => {
-                let rereads = reread(
+                let Some(rereads) = reread(
                     snapshot,
                     &state.tree,
                     &self.measurer,
                     &self.fonts,
                     &mut self.cache,
                     &holders,
-                )?;
+                ) else {
+                    return self.try_subtree_fallback(snapshot, changes, key, defer_paint);
+                };
                 let _layout = trace::span("layout", "layout");
                 if !defer_paint
                     && self
@@ -458,20 +461,72 @@ impl LayoutEngine {
                 holders,
                 restyles,
             } => {
-                let patch = prepare_patch(
+                let Some(patch) = prepare_patch(
                     snapshot,
                     &state.tree,
                     &self.measurer,
                     &self.fonts,
                     &mut self.cache,
                     (&looks, &holders, &restyles),
-                )?;
+                ) else {
+                    return self.try_subtree_fallback(snapshot, changes, key, defer_paint);
+                };
                 let _layout = trace::span("layout", "layout");
                 let state = self.state.take().expect("the state was just read");
                 Some(self.apply_patch_step(snapshot, key, state, patch, defer_paint))
             }
+            Step::Subtree(container) => {
+                self.run_subtree_step(snapshot, key, container, defer_paint)
+            }
             Step::Full => None,
         }
+    }
+
+    fn try_subtree_fallback(
+        &mut self,
+        snapshot: &Snapshot,
+        changes: &Changes,
+        key: (u64, [u32; 2], u64),
+        defer_paint: bool,
+    ) -> Option<bool> {
+        let state = self.state.as_ref()?;
+        let container = find_subtree_root((&state.snapshot, snapshot), &state.tree, changes)?;
+        self.run_subtree_step(snapshot, key, container, defer_paint)
+    }
+
+    fn run_subtree_step(
+        &mut self,
+        snapshot: &Snapshot,
+        key: (u64, [u32; 2], u64),
+        container: usize,
+        defer_paint: bool,
+    ) -> Option<bool> {
+        let state = self.state.as_ref()?;
+        let prepared = prepare_subtree(
+            snapshot,
+            &state.tree,
+            &self.measurer,
+            &self.fonts,
+            &mut self.cache,
+            container,
+        )?;
+        let _layout = trace::span("layout", "layout");
+        let state = self.state.take().expect("the state was just read");
+        Some(self.apply_subtree_step(snapshot, key, state, prepared, defer_paint))
+    }
+
+    fn apply_subtree_step(
+        &mut self,
+        snapshot: &Snapshot,
+        key: (u64, [u32; 2], u64),
+        mut state: State,
+        prepared: PreparedSubtree,
+        defer_paint: bool,
+    ) -> bool {
+        self.stats.relayout_nodes = install_subtree(&mut state.tree, &self.measurer, prepared);
+        let laid = settled(&mut state.tree);
+        let before = state.list.or_else(|| self.prior_list.take());
+        self.lay_out(snapshot, key, (state.tree, laid), before, None, defer_paint)
     }
 
     fn apply_paint_step(
@@ -499,6 +554,7 @@ impl LayoutEngine {
         for (index, props) in patches {
             state.tree.boxes[index].props = props;
             state.tree.boxes[index].shed_style();
+            state.tree.record_node_features(index);
         }
         if touched_svg {
             state.drawings = None;
@@ -781,7 +837,7 @@ impl LayoutEngine {
         } else {
             self.adopt(DisplayList {
                 revision: 0,
-                items: items.into(),
+                items,
                 chunks: chunks.into(),
                 ..(**list_ref).clone()
             })
@@ -831,38 +887,14 @@ impl LayoutEngine {
             }
             (None, None, None)
         } else {
-            let selection = match blocks.as_deref() {
-                Some(blocks) => self.selection_boxes(snapshot, blocks, &ranks),
-                None => HashMap::new(),
-            };
-            let caret = editable_caret(snapshot, &*self.measurer, &tree, self.selection);
-            let text = Text {
-                measurer: &*self.measurer,
+            let (drawings, list, caret_box) = self.paint_fresh_list(
                 snapshot,
-                selection: &selection,
-                caret,
-            };
-            let drawings = svg::drawings(
-                snapshot,
-                &tree,
-                &laid,
-                &placed,
-                &mut self.svg_cache,
-                &mut self.svg_drawings,
-            );
-            let (built, rebuilt, reused) = list_for(
-                &tree,
-                &laid,
-                &scrollers,
-                &placed,
-                &text,
-                &drawings,
+                (&tree, &laid, &scrollers, &placed),
+                blocks.as_deref(),
+                &ranks,
                 before.as_deref(),
             );
-            self.stats.rebuilt_chunks = rebuilt;
-            self.stats.reused_chunks = reused;
-            let list = self.adopt(built);
-            (Some(drawings), Some(list), caret.map(|c| c.box_index))
+            (Some(drawings), Some(list), caret_box)
         };
         let (offsets, frames) = (placed.offset.clone(), placed.frame.clone());
         let located = build_located(&tree, &laid, &placed, blocks, drawings.as_ref());
@@ -890,5 +922,40 @@ impl LayoutEngine {
         });
         self.measurer.finish_layout();
         true
+    }
+
+    fn paint_fresh_list(
+        &mut self,
+        snapshot: &Snapshot,
+        (tree, laid, scrollers, placed): (&BoxTree, &Laid, &Scrollers, &Placed),
+        blocks: Option<&[Placement]>,
+        ranks: &OnceLock<HashMap<NodeId, usize>>,
+        before: Option<&DisplayList>,
+    ) -> (HashMap<usize, Drawing>, Arc<DisplayList>, Option<usize>) {
+        let selection = match blocks {
+            Some(blocks) => self.selection_boxes(snapshot, blocks, ranks),
+            None => HashMap::new(),
+        };
+        let caret = editable_caret(snapshot, &*self.measurer, tree, self.selection);
+        let text = Text {
+            measurer: &*self.measurer,
+            snapshot,
+            selection: &selection,
+            caret,
+        };
+        let drawings = svg::drawings(
+            snapshot,
+            tree,
+            laid,
+            placed,
+            &mut self.svg_cache,
+            &mut self.svg_drawings,
+        );
+        let (built, rebuilt, reused) =
+            list_for(tree, laid, scrollers, placed, &text, &drawings, before);
+        self.stats.rebuilt_chunks = rebuilt;
+        self.stats.reused_chunks = reused;
+        let list = self.adopt(built);
+        (drawings, list, caret.map(|c| c.box_index))
     }
 }

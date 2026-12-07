@@ -238,6 +238,7 @@ pub struct NapiEnv {
     pub(crate) external_string_finalizers: RefCell<Vec<ExternalStringFinalizer>>,
     pub(crate) pending_exception: RefCell<Option<JsValue>>,
     pub(crate) last_error: RefCell<napi_extended_error_info>,
+    pub(crate) last_error_dirty: Cell<bool>,
     pub(crate) instance_data: Cell<(*mut c_void, *mut c_void, napi_finalize)>,
     pub(crate) cleanup_hooks: RefCell<Vec<CleanupHook>>,
     pub(crate) async_cleanup_hooks: RefCell<Vec<AsyncCleanupHook>>,
@@ -304,6 +305,7 @@ impl NapiEnv {
                 engine_error_code: 0,
                 error_code: napi_ok,
             }),
+            last_error_dirty: Cell::new(false),
             instance_data: Cell::new((null_mut(), null_mut(), None)),
             cleanup_hooks: RefCell::new(Vec::new()),
             async_cleanup_hooks: RefCell::new(Vec::new()),
@@ -372,7 +374,10 @@ impl NapiEnv {
     }
 
     pub(crate) fn is_owner_thread(&self) -> bool {
-        std::thread::current().id() == self.thread_id
+        thread_local! {
+            static CURRENT_THREAD_ID: ThreadId = std::thread::current().id();
+        }
+        CURRENT_THREAD_ID.with(|&id| id == self.thread_id)
     }
 
     /// Runs `f` with `context` temporarily bound to this env and a fresh handle scope open.
@@ -498,6 +503,7 @@ impl NapiEnv {
     /// Records `code` as the last error, as Node's `napi_set_last_error` does: the message is
     /// looked up from the code only when `napi_get_last_error_info` asks for it.
     pub(crate) fn set_last_error(&self, code: napi_status) -> napi_status {
+        self.last_error_dirty.set(code != napi_ok);
         let mut err = self.last_error.borrow_mut();
         err.error_code = code;
         err.engine_error_code = 0;
@@ -528,6 +534,9 @@ impl NapiEnv {
     }
 
     pub(crate) fn clear_last_error(&self) {
+        if !self.last_error_dirty.replace(false) {
+            return;
+        }
         let mut err = self.last_error.borrow_mut();
         err.error_code = napi_ok;
         err.error_message = null();

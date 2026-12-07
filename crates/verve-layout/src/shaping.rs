@@ -42,28 +42,51 @@ fn weight(text: &str, glyph_bytes: usize) -> usize {
     text.len() + glyph_bytes + 160
 }
 
+/// Finds the smallest timestamp `cutoff` whose entries weigh at least `to_free` using O(K)
+/// order-statistic partitioning without cloning keys.
+fn find_eviction_cutoff(stamps: &mut [(u64, usize)], to_free: usize) -> u64 {
+    let mut lo = 0;
+    let mut hi = stamps.len();
+    let mut freed = 0usize;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo - 1) / 2;
+        stamps[lo..hi].select_nth_unstable_by_key(mid - lo, |&(used, _)| used);
+        let left_weight: usize = stamps[lo..=mid].iter().map(|&(_, w)| w).sum();
+        if freed + left_weight >= to_free {
+            hi = mid + 1;
+        } else {
+            freed += left_weight;
+            lo = mid + 1;
+        }
+    }
+    stamps[lo].0
+}
+
 impl Cache {
     /// Takes out the runs used longest ago until what is left is `AFTER_SWEEP` or less.
     fn sweep(&mut self) {
-        let mut all: Vec<(u64, (FontKey, u32), Box<str>)> = self
+        let to_free = self.weight.saturating_sub(AFTER_SWEEP);
+        if to_free == 0 {
+            return;
+        }
+        let mut stamps: Vec<(u64, usize)> = self
             .runs
-            .iter()
-            .flat_map(|(at, texts)| {
-                texts
-                    .iter()
-                    .map(move |(text, entry)| (entry.used, *at, text.clone()))
-            })
+            .values()
+            .flat_map(|texts| texts.values().map(|entry| (entry.used, entry.weight)))
             .collect();
-        all.sort_unstable_by_key(|(used, ..)| *used);
-        for (_, at, text) in all {
-            if self.weight <= AFTER_SWEEP {
-                break;
-            }
-            if let Some(texts) = self.runs.get_mut(&at)
-                && let Some(gone) = texts.remove(&text)
-            {
-                self.weight -= gone.weight;
-            }
+        if stamps.is_empty() {
+            return;
+        }
+        let cutoff = find_eviction_cutoff(&mut stamps, to_free);
+        for texts in self.runs.values_mut() {
+            texts.retain(|_, entry| {
+                if entry.used <= cutoff {
+                    self.weight = self.weight.saturating_sub(entry.weight);
+                    false
+                } else {
+                    true
+                }
+            });
         }
         self.runs.retain(|_, texts| !texts.is_empty());
     }
@@ -222,5 +245,16 @@ mod tests {
         assert_eq!(measurer.take_counts(), (1, 0));
         let cache = measurer.lock();
         assert!(cache.weight <= BUDGET);
+    }
+
+    #[test]
+    fn eviction_cutoff_handles_small_and_exact_ranges() {
+        assert_eq!(find_eviction_cutoff(&mut [(10, 50)], 20), 10);
+        assert_eq!(find_eviction_cutoff(&mut [(20, 50), (10, 40)], 30), 10);
+        assert_eq!(find_eviction_cutoff(&mut [(20, 50), (10, 40)], 60), 20);
+        assert_eq!(
+            find_eviction_cutoff(&mut [(30, 10), (10, 10), (20, 10)], 20),
+            20
+        );
     }
 }

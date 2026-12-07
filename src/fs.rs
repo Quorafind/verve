@@ -247,12 +247,15 @@ fn encoding_of(options: &JsValue, context: &mut Context) -> JsResult<Option<Stri
 
 /// Bytes as the caller asked for them: a `Buffer`, or text in `encoding`.
 fn bytes_out(bytes: Vec<u8>, encoding: Option<&str>, context: &mut Context) -> JsResult<JsValue> {
-    let buffer = crate::encoding::make_buffer(context, bytes)?;
     match encoding {
         Some(encoding) if encoding != "buffer" => {
+            if let Some(norm) = crate::buffer::encoding_name(encoding) {
+                return Ok(crate::buffer::bytes_string(&bytes, norm).into());
+            }
+            let buffer = crate::encoding::make_buffer(context, bytes)?;
             invoke(&buffer, "toString", &[js_text(encoding)], context)
         }
-        _ => Ok(buffer),
+        _ => crate::encoding::make_buffer(context, bytes),
     }
 }
 

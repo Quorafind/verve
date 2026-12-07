@@ -16,7 +16,7 @@ use verve_dom::Rect;
 use crate::inline::Ifc;
 use crate::layout_tree::LayoutTree;
 use crate::props::{AnchorSide, Follow, IntrinsicSize, Position, VerticalPadding, default_svg_box};
-use crate::tree::BoxTree;
+use crate::tree::{BoxTree, TreeFeatures};
 
 /// Where taffy put each box, by box index.
 pub(crate) struct Laid {
@@ -51,45 +51,62 @@ impl Laid {
 /// Lays the tree out, puts right what taffy gets wrong (a percentage `padding-top`), places the
 /// boxes that follow a ghost where it stood, and reads the result.
 pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
-    let _ = resolve_subgrids(tree);
+    let features = tree.features;
+    if features.has(TreeFeatures::SUBGRID) {
+        let _ = resolve_subgrids(tree);
+    }
     tree.compute();
-    let mut laid = read(tree);
-    if resolve_multicol(tree, &laid) {
+    let count = tree.boxes.len();
+    let mut laid = Laid {
+        origin: Vec::with_capacity(count),
+        size: Vec::with_capacity(count),
+        border: Vec::with_capacity(count),
+        padding: Vec::with_capacity(count),
+        extent: Vec::with_capacity(count),
+    };
+    read_into(tree, &mut laid);
+    if features.has(TreeFeatures::MULTICOL) && resolve_multicol(tree, &laid) {
         tree.compute();
-        laid = read(tree);
+        read_into(tree, &mut laid);
     }
-    if resolve_percent_padding(tree, &laid) {
+    if features.has(TreeFeatures::PERCENT_PADDING) && resolve_percent_padding(tree, &laid) {
         tree.compute();
-        laid = read(tree);
+        read_into(tree, &mut laid);
     }
-    if size_intrinsic_widths(tree, &laid) {
+    if features.has(TreeFeatures::INTRINSIC_WIDTH) && size_intrinsic_widths(tree, &laid) {
         tree.compute();
-        laid = read(tree);
+        read_into(tree, &mut laid);
     }
-    if size_shrink_to_fit_flex(tree, &laid) {
+    if features.has(TreeFeatures::OUT_OF_FLOW)
+        && features.has(TreeFeatures::ROW_FLEX_AUTO_W)
+        && size_shrink_to_fit_flex(tree, &laid)
+    {
         tree.compute();
-        laid = read(tree);
+        read_into(tree, &mut laid);
     }
-    if resolve_anchor_positions(tree, &laid) {
+    if features.has(TreeFeatures::ANCHOR)
+        && features.has(TreeFeatures::OUT_OF_FLOW)
+        && resolve_anchor_positions(tree, &laid)
+    {
         tree.compute();
-        laid = read(tree);
+        read_into(tree, &mut laid);
     }
-    if resolve_abs_vertical_auto_margins(tree, &laid) {
+    if features.has(TreeFeatures::OUT_OF_FLOW) && resolve_abs_vertical_auto_margins(tree, &laid) {
         tree.compute();
-        laid = read(tree);
+        read_into(tree, &mut laid);
     }
-    if scale_ratio_heights(tree, &laid) {
+    if features.has(TreeFeatures::FOLLOW) && scale_ratio_heights(tree, &laid) {
         tree.compute();
-        laid = read(tree);
+        read_into(tree, &mut laid);
     }
-    if follow_ghosts(tree, &laid) {
+    if features.has(TreeFeatures::GHOSTS) && follow_ghosts(tree, &laid) {
         tree.compute();
-        laid = read(tree);
+        read_into(tree, &mut laid);
     }
-    if hoist_floats(tree, &laid) {
+    if tree.floats && hoist_floats(tree, &laid) {
         tree.hoisted = true;
         tree.compute();
-        laid = read(tree);
+        read_into(tree, &mut laid);
     }
     laid
 }
@@ -186,15 +203,12 @@ fn margin_box_width(tree: &BoxTree, laid: &Laid, index: usize) -> f32 {
     laid.size[index][0] + sides
 }
 
-fn read(tree: &BoxTree) -> Laid {
-    let count = tree.boxes.len();
-    let mut laid = Laid {
-        origin: Vec::with_capacity(count),
-        size: Vec::with_capacity(count),
-        border: Vec::with_capacity(count),
-        padding: Vec::with_capacity(count),
-        extent: Vec::with_capacity(count),
-    };
+fn read_into(tree: &BoxTree, laid: &mut Laid) {
+    laid.origin.clear();
+    laid.size.clear();
+    laid.border.clear();
+    laid.padding.clear();
+    laid.extent.clear();
     for (index, node) in tree.boxes.iter().enumerate() {
         let Ok(layout) = tree.taffy.layout(node.taffy) else {
             laid.origin.push([0.; 2]);
@@ -232,7 +246,6 @@ fn read(tree: &BoxTree) -> Laid {
             .push([p.top + lowered, p.right, p.bottom, p.left]);
         laid.extent.push(scroll_extent(tree, index, layout));
     }
-    laid
 }
 
 /// How far down a field that centres its one line (see `centred_line`) puts it: half the room a
@@ -291,6 +304,9 @@ fn shifted_children(
     index: usize,
     layout: &taffy::Layout,
 ) -> Option<([f32; 2], [f32; 2])> {
+    if !tree.features.has(TreeFeatures::RELATIVE) {
+        return None;
+    }
     let children = tree.children(index);
     if !children
         .iter()

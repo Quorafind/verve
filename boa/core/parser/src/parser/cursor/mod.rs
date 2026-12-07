@@ -309,6 +309,11 @@ where
         self.buffered_lexer.linear_pos()
     }
 
+    #[inline]
+    pub(super) fn utf8_source(&self) -> Option<&str> {
+        self.buffered_lexer.utf8_source()
+    }
+
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.buffered_lexer.take_source()
     }
