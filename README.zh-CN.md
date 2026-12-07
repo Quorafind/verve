@@ -1,6 +1,6 @@
 # Verve
 
-**基于纯 Rust 打造的轻量级 JavaScript / TypeScript 运行时 —— 同时提供独立的 Node.js 替代 CLI（`verve`）与单文件、零 Chromium 的 Electron 39 替代运行时（`electron`）。**
+**基于纯 Rust 打造的轻量级 JavaScript / TypeScript 运行时 —— 同时提供独立的 Node.js 替代 CLI（`verve`）、单文件零 Chromium 的 Electron 39 替代运行时（`electron`），以及独立多标签浏览器（`verve-browser`）。**
 
 [English README](README.md) · [CLI 使用指南](docs/verve-cli.md) · [常见场景自测包](examples/showcase/README.zh-CN.md) · [文档总目录](docs/README.md) · [更新日志](CHANGELOG.md)
 
@@ -15,19 +15,19 @@
 
 传统 JavaScript 服务端与桌面端方案动辄引入数百 MB 的 C++ 运行时与整套 Chromium。Verve 用 **Rust** 重构了整条核心技术栈（无 Chromium、无 V8/libuv/OpenSSL/Skia C++、零 JS 垫片，仅底层调用系统窗口/GPU FFI 及 `ring` 密码学原语）：
 
-- **零 JS 垫片**：全部 Node.js 模块、Web API、DOM 节点、CSS 层叠引擎、布局引擎与 Electron API 均为 Rust 原生实现，运行在深度定制的 [Boa](https://github.com/boa-dev/boa) 引擎之上，内置 **Cranelift JIT** 与持久化字节码代码缓存。
+- **零 JS 垫片**：全部 Node.js 模块、Web API、DOM 节点、CSS 层叠引擎、布局引擎与 Electron API 均为 Rust 原生实现，运行在深度重构的 [Boa](https://github.com/boa-dev/boa) 引擎之上，内置三层 **JIT v2**（T0 解释器 + `boa_masm` T1 模板 JIT + `boa_mir`/Cranelift T2 SSA 优化编译器）、自研 Immix 分代移动 GC（`boa_heap`）与持久化字节码代码缓存。
 - **零 Chromium**：桌面端应用由 `verve-dom`（DOM + CSS 层叠）→ `verve-layout`（Taffy + 渲染线程行内/CJK 排版）→ [GPUI](https://www.gpui.rs/) GPU 硬件加速绘制完成。
 - **单进程多线程 Isolate 架构**：Electron 主进程与每个渲染页面各自运行在独立的 Rust 线程（`verve::isolate`）中，拥有独立堆内存、崩溃隔离与结构化克隆线程间 IPC，大幅降低内存占用与通信延迟。
 
 ---
 
-## 双产品线一览
+## 三大产品线一览
 
 ### 1. `verve` —— 轻量级 Node.js / TypeScript 替代运行时
 
-单文件 Rust 可执行程序（Windows x64 含 JIT 仅 **27.3 MiB**，冷启动 ~30 ms vs Node.js ~67 ms），开箱即可安全运行现代 JS / TS 脚本与服务：
+单文件 Rust 可执行程序（冷启动 ~30 ms vs Node.js ~67 ms），开箱即可安全运行现代 JS / TS 脚本与服务：
 
-- **原生 Node 22 + Web API**：支持 CommonJS 与 ESM 双向互操作（`exports`/`imports`、条件导出、`require(esm)`），完整内置 `fs`、`path`、`os`、`crypto`（摘要、HMAC、PBKDF2/HKDF/scrypt、AES、RSA、ECDSA/ECDH P-256/P-384、Ed25519、X25519）、`zlib`（gzip/deflate/brotli）、`stream`、`buffer`、`http`/`https`、`tls`（rustls）、`net`、`dgram`、`dns`、`child_process`、`worker_threads`、`vm`、`util`、`assert`、`async_hooks`、`readline`，以及 `fetch`、`WebSocket`、Web Streams、WebCrypto、`URL`/`URLPattern`、`Blob`/`File`、`Intl`、`WebAssembly`（wasmi）与 `indexedDB`。
+- **原生 Node 22 + Web API**：支持 CommonJS 与 ESM 双向互操作（`exports`/`imports`、条件导出、`require(esm)`）、Node-API（N-API v10）`.node` 原生插件，完整内置 `fs`、`path`、`os`、`crypto`（摘要、HMAC、PBKDF2/HKDF/scrypt、AES、RSA、ECDSA/ECDH P-256/P-384、Ed25519、X25519）、`zlib`（gzip/deflate/brotli）、`stream`、`buffer`、`http`/`https`、`tls`（rustls）、`net`、`dgram`、`dns`、`child_process`、`worker_threads`、`vm`、`util`、`assert`、`async_hooks`、`readline`，以及 `fetch`、`WebSocket`、Web Streams、WebCrypto、`URL`/`URLPattern`、`Origin`、`MessageChannel`/`BroadcastChannel`、`Blob`/`File`、`Intl`、`WebAssembly`（wasmi）与 `indexedDB`。
 - **零配置运行 TypeScript**：直接运行 `.ts`、`.mts`、`.cts`（基于 `oxc` 原地类型擦除，遇到 `enum` / 构造参数属性自动降级转译）。
 - **内置包安装器（`verve install`）**：不依赖 Node 或 npm，直接解析 `package.json` 与 `package-lock.json`（v3）、校验 SHA-512 完整性并安装 `node_modules`，且绝不执行不可信的 `postinstall` 脚本。
 - **默认零信任权限沙盒**：默认拦截未授权的磁盘读写、联网与子进程调用（抛 `ERR_ACCESS_DENIED`），同时兼容 Deno 风格参数（`--allow-read`、`--allow-write`、`--allow-net`、`--allow-run`、`-A`）与 Node 风格参数（`--permission`、`--allow-fs-read`、`--allow-fs-write`）。
@@ -35,7 +35,11 @@
 
 ### 2. `electron`（`@verve/electron`）—— 可直接替换的 Electron 39 运行时
 
-单个 **~38 MiB** 可执行文件（含 Cranelift JIT），对齐 Electron 39.2.0 API（`app`、`BrowserWindow`、`webContents`、`ipcMain`/`ipcRenderer`、`contextBridge`、`preload`、`protocol`、`session`、`net`、`dialog`、`Menu`、`Tray`、`clipboard`、`shell`、`screen`、`nativeTheme`、`nativeImage`、`safeStorage`、`globalShortcut`、`Notification`、`utilityProcess`、Electron Fuses 与 `.asar` 完整性校验）。
+单文件轻量可执行程序（含 JIT v2 与 N-API v10），对齐 Electron 39.2.0 API（`app`、`BrowserWindow`、`webContents`、`webFrameMain`、`ipcMain`/`ipcRenderer`、`contextBridge`、`preload`、`protocol`、`session`、`net`、`dialog`、`Menu`、`Tray`、`clipboard`、`shell`、`screen`、`nativeTheme`、`nativeImage`、`safeStorage`、`globalShortcut`、`Notification`、`utilityProcess`、Electron Fuses 与 `.asar` 完整性校验）。
+
+### 3. `verve-browser` —— 独立纯 Rust 多标签浏览器
+
+零 Electron、零 Chromium 的独立多标签桌面浏览器，直接构建于 `verve`（默认开启 JIT v2 并收紧每标签页代码预算，支持 `--jitless`）、`verve-dom`、`verve-layout`、`verve-page`、`verve-webview`、`verve-gpu`（WebGL 1/2 与 WebGPU）与 GPUI 之上，提供每标签页零信任 Isolate 沙盒、HTML5 媒体/MSE、后台休眠/丢弃与无头 `--check` / `--screenshot` 验证模式。
 
 ---
 
@@ -64,7 +68,7 @@
 | 中日韩/Emoji/SVG/异步 I/O 综合压测 | **378 ms** | 542 ms | **−30.3%** |
 | 2,000 行大 DOM 列表（`list2000.asar`） | **502 ms** | 558 ms | **−10.0%** |
 
-> **关于 JS 吞吐的坦诚说明**：Verve 采用的是 Boa + 基线 Cranelift JIT，而非 V8。尽管已消除全部超线性瓶颈并大幅优化了字符串、正则、集合、类型化数组与函数调用，但在纯 CPU 密集型 JS 微基准上仍慢于 V8。Verve 的核心优势在于**极小分发体积、超低内存占用、更快启动速度、纯 Rust 原生能力与默认安全沙盒**。
+> **JS 吞吐性能（JIT v2 O19 实测）**：依托三层 JIT v2（`T0` + `T1` + `T2` Cranelift SSA 优化器 + Immix 分代移动 GC），P60 全部 14 项吞吐基准已进入 **Node.js v22（V8）的 0.3×–2.5×**（其中 5 项超越 V8），5 项 Classic 基准进入 **V8 的 2.4×–6.7×**，官方 47,536 项 `test262` 差分回归 **0 差异**（详见 [docs/electron/perf-js.md](docs/electron/perf-js.md)）。当前 JIT v2 机器码后端覆盖 `x86_64`，`aarch64` 自动安全回退至 T0 解释器。
 
 ---
 
@@ -136,25 +140,34 @@ node examples/showcase/electron/run-all.mjs target/release/electron dist-showcas
 需要 **Rust 1.95**（Linux 还需安装 GPUI 系统开发库：`libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config`）：
 
 ```sh
-# 构建独立 Node.js / TypeScript CLI（含 Cranelift JIT）
+# 构建独立 Node.js / TypeScript CLI（含 JIT v2）
 cargo build --locked --release --bin verve --features jit
 
-# 构建单文件 Electron 39 替代运行时（含 Cranelift JIT）
+# 构建单文件 Electron 39 替代运行时（含 JIT v2）
 cargo build --locked --release -p verve-gpui --bin electron --features jit
+
+# 构建独立纯 Rust 多标签浏览器（含 JIT v2）
+cargo build --locked --release -p verve-browser --bin verve-browser --features jit
 
 # 运行测试套件
 cargo test --locked
 cargo test --locked -p verve-electron
+cargo test --locked -p verve-browser
 ```
 
 ### 仓库结构
 
 ```text
 src/                       Verve 核心运行时与 `verve` CLI（Node 22 + Web API、oxc TS、npm 安装器）
-boa/                       定制 Boa 0.22.0 子树（Cranelift JIT、正则缓存、延迟 GC 等，见 boa/SU.md）
+boa/                       硬分叉 Boa 0.22.0 工作区（JIT v2 T0/T1/T2、boa_heap Immix GC、boa_regex R2 JIT）
 crates/
-  verve-dom/               无头 DOM、CSS 层叠与 Canvas 2D（tiny-skia）
+  verve-dom/               无头 DOM、CSS 层叠、Canvas 2D（tiny-skia）与可选 WebGL/WebGPU
+  verve-gpu/               基于 wgpu 的跨平台 WebGPU 与 WebGL 1/2 引擎
   verve-layout/            盒模型布局引擎（taffy）、行内/CJK 排版与 DisplayList
+  verve-page/              无 Electron 依赖的公共页面桥接层（布局桥接、图片解码、HTML5 媒体/MSE）
+  verve-webview/           可嵌入的 GPUI WebView 组件
+  verve-browser/           独立多标签沙盒浏览器（`verve-browser`、`verve-wpt`）
+  verve-napi/              Node-API（N-API v10）`.node` 原生插件宿主
   verve-asar/              .asar 归档读取器、完整性校验与 VFS 覆盖层
   verve-electron/          Electron 39 API、Hub、主/渲染器 Isolate 与无头验收壳
   verve-gpui/              GPUI 窗口壳、DisplayList 绘制器、原生菜单/托盘与 `electron` 二进制
@@ -165,10 +178,10 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 
 ---
 
-## 已知限制（v0.1.0 / v39.2.0-verve.1）
+## 已知限制（v0.2.0 / v39.2.0-verve.2 / browser v0.1.0）
 
-- **N-API 原生模块（`.node`）** 暂不支持（规划在后续版本）。
-- **Chromium 专有特性** 明确不包含：WebGL/WebGPU、WebRTC、`printToPDF`、`desktopCapturer`、Chrome 扩展、`<webview>`、Widevine/DRM 以及 Chrome DevTools 协议（内置轻量性能剖析请用 `VERVE_TRACE_STARTUP` 与 `VERVE_JS_PROFILE`，见 [docs/electron/perf.md](docs/electron/perf.md)）。
+- **JIT v2 的 AArch64 后端**：T1/T2 原生代码生成目前覆盖 `x86_64`；`aarch64` 构建会自动安全运行在 T0 解释器模式。
+- **Chromium 专有特性**：WebRTC、`printToPDF`、`desktopCapturer`、Chrome 扩展、`<webview>`、Widevine/DRM 以及 Chrome DevTools 协议不在支持范围内（`WebGL 1/2` 与 `WebGPU` 已在 `verve-browser` 默认启用，亦可通过 `verve-dom` 的 `gpu` feature 按需开启；性能剖析请用 `VERVE_TRACE_STARTUP` 与 `VERVE_JS_PROFILE`，见 [docs/electron/perf.md](docs/electron/perf.md)）。
 - **带密码私钥 PEM / `.pfx` 证书包**：`node:crypto` 与 WebCrypto 已支持对称（AES/HMAC/PBKDF2/HKDF/scrypt）与非对称（RSA、ECDSA/ECDH P-256/P-384、Ed25519、X25519、X.509 证书公钥提取）全套算法；加密私钥口令（passphrase）与 `.pfx` 容器暂未支持。
 
 完整真实应用兼容性记录见 [docs/electron/compat.md](docs/electron/compat.md)。

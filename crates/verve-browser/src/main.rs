@@ -78,13 +78,23 @@ fn init_allocator() {
 fn init_allocator() {}
 
 enum Mode {
-    Gui(Vec<String>),
+    Version,
+    Help,
+    Gui {
+        urls: Vec<String>,
+        jitless: bool,
+    },
     Check {
         url: String,
         screenshot: Option<PathBuf>,
         timeout: Duration,
+        jitless: bool,
     },
 }
+
+const USAGE: &str = "usage: verve-browser [--jitless] [url ...]
+       verve-browser --check <url> [--screenshot <path>] [--timeout <secs>] [--jitless]
+       verve-browser --version";
 
 fn parse_args() -> Mode {
     let mut args = std::env::args().skip(1);
@@ -92,9 +102,13 @@ fn parse_args() -> Mode {
     let mut check_url: Option<String> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut timeout = Duration::from_secs(15);
+    let mut jitless = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--version" | "-V" | "-v" => return Mode::Version,
+            "--help" | "-h" => return Mode::Help,
+            "--jitless" => jitless = true,
             "--check" => {
                 check_url = args.next();
             }
@@ -117,9 +131,17 @@ fn parse_args() -> Mode {
             url: normalize_input(&url),
             screenshot,
             timeout,
+            jitless,
         }
     } else {
-        Mode::Gui(urls)
+        Mode::Gui { urls, jitless }
+    }
+}
+
+fn disable_jit_for_process() {
+    // SAFETY: Called in `main` before any isolate, worker, or GPUI thread is spawned.
+    unsafe {
+        std::env::set_var("VERVE_JIT", "0");
     }
 }
 
@@ -248,12 +270,23 @@ fn run_gui(initial_urls: Vec<String>) -> ExitCode {
 #[cfg(windows)]
 fn attach_parent_console() {
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const FILE_TYPE_UNKNOWN: u32 = 0;
+    const INVALID_HANDLE_VALUE: isize = -1;
     unsafe extern "system" {
         fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetFileType(h_file: isize) -> u32;
     }
-    // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` is a standard Win32 call safe before writing
-    // CLI diagnostics; failure when not launched from a console is harmlessly ignored.
+    // SAFETY: Standard Win32 handle queries; only attach to the parent console when neither stdout
+    // nor stderr is already redirected to a valid pipe/file handle.
     unsafe {
+        let valid =
+            |h: isize| h != 0 && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+        if valid(GetStdHandle(STD_OUTPUT_HANDLE)) || valid(GetStdHandle(STD_ERROR_HANDLE)) {
+            return;
+        }
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
@@ -264,14 +297,33 @@ fn attach_parent_console() {}
 fn main() -> ExitCode {
     init_allocator();
     match parse_args() {
+        Mode::Version => {
+            attach_parent_console();
+            println!("verve-browser {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Mode::Help => {
+            attach_parent_console();
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         Mode::Check {
             url,
             screenshot,
             timeout,
+            jitless,
         } => {
+            if jitless {
+                disable_jit_for_process();
+            }
             attach_parent_console();
             run_headless_check(url, screenshot, timeout)
         }
-        Mode::Gui(urls) => run_gui(urls),
+        Mode::Gui { urls, jitless } => {
+            if jitless {
+                disable_jit_for_process();
+            }
+            run_gui(urls)
+        }
     }
 }

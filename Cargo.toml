@@ -1,6 +1,6 @@
 [package]
 name = "verve"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Verve: a lightweight Rust JavaScript/TypeScript runtime (Node.js-compatible CLI, embeddable isolate runtime, and the core of Verve's single-binary Electron replacement)."

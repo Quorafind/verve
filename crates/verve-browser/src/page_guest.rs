@@ -44,6 +44,18 @@ const BLOCKING_SHEET_TIMEOUT: Duration = Duration::from_secs(5);
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
 const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+/// Maximum live JIT-compiled machine code bytes per browser tab isolate (16 MiB).
+#[cfg(feature = "jit")]
+const TAB_JIT_MAX_LIVE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum cumulative JIT-compiled machine code bytes over a tab's lifetime (64 MiB).
+#[cfg(feature = "jit")]
+const TAB_JIT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum number of JIT-compiled functions over a tab's lifetime.
+#[cfg(feature = "jit")]
+const TAB_JIT_MAX_COMPILED_FUNCS: u64 = 4_000;
+
 /// Configuration passed when spawning a fresh [`WebPageGuest`].
 #[derive(Clone)]
 pub struct PageConfig {
@@ -723,6 +735,14 @@ impl Guest for WebPageGuest {
 /// the global object.
 fn build_sandbox_runtime() -> Runtime {
     let mut runtime = Runtime::new();
+    #[cfg(feature = "jit")]
+    {
+        let opts = runtime.jit_options_mut();
+        // Clamp per-tab executable code budgets so untrusted web pages cannot exhaust JIT memory.
+        opts.max_live_code_bytes = opts.max_live_code_bytes.min(TAB_JIT_MAX_LIVE_BYTES);
+        opts.max_total_code_bytes = opts.max_total_code_bytes.min(TAB_JIT_MAX_TOTAL_BYTES);
+        opts.max_compiled_functions = opts.max_compiled_functions.min(TAB_JIT_MAX_COMPILED_FUNCS);
+    }
     let permissions = Permissions {
         outbound: vec![NetworkRule {
             host: None,

@@ -61,7 +61,7 @@ jobs:
         run: sh ci/macos/jit-probe.sh target/${{ matrix.target }}/release/examples/jit_probe
       - name: Code goes in MAP_JIT pages and runs
         working-directory: boa
-        run: cargo test --release -p boa_engine --features jit --lib vm::jit::memory --target ${{ matrix.target }}
+        run: cargo test --release -p boa_masm --lib exec --target ${{ matrix.target }}
 
   tests:
     name: JIT tests (aarch64)
@@ -75,6 +75,8 @@ jobs:
         run: |
           VERVE_JIT_THRESHOLD=0 cargo test --release --features jit --test jit
           cargo test --release --features jit --test jit
-      - name: Boa's JIT tests (differential and generated programs)
+      - name: Boa's JIT v2 tests (baseline + optimizing compiler)
         working-directory: boa
-        run: cargo test --release -p boa_engine --features jit --lib vm::jit
+        run: |
+          cargo test --release -p boa_engine --features jit --lib tests::j6_baseline
+          cargo test --release -p boa_engine --features jit --lib tests::j7_opt
