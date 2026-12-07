@@ -401,6 +401,10 @@ pub(crate) struct LayoutTree<NodeContext = ()> {
     /// Boxed: most nodes have none, and an inline formatting context is a few hundred bytes.
     contexts: Vec<Option<Box<NodeContext>>>,
     calcs: Vec<CalcExpr>,
+    /// Recycled node indices released by incremental subtree replacements.
+    free_list: Vec<u32>,
+    /// Count of dead entries left in `child_pool` after child-list replacements and node frees.
+    dead_child_slots: usize,
 }
 
 impl<NodeContext> LayoutTree<NodeContext> {
@@ -411,6 +415,8 @@ impl<NodeContext> LayoutTree<NodeContext> {
             parents: Vec::with_capacity(capacity),
             contexts: Vec::with_capacity(capacity),
             calcs: Vec::new(),
+            free_list: Vec::new(),
+            dead_child_slots: 0,
         }
     }
 
@@ -420,6 +426,7 @@ impl<NodeContext> LayoutTree<NodeContext> {
         self.parents.shrink_to_fit();
         self.contexts.shrink_to_fit();
         self.calcs.shrink_to_fit();
+        self.free_list.shrink_to_fit();
     }
 
     pub(crate) fn new_leaf(&mut self, style: Rc<Style>) -> TaffyResult<NodeId> {
@@ -459,11 +466,65 @@ impl<NodeContext> LayoutTree<NodeContext> {
     }
 
     fn push_node(&mut self, style: Rc<Style>, context: Option<NodeContext>) -> NodeId {
+        if let Some(free_idx) = self.free_list.pop() {
+            let idx = free_idx as usize;
+            self.nodes[idx] = NodeData::new(style);
+            self.parents[idx] = NO_NODE;
+            self.contexts[idx] = context.map(Box::new);
+            return NodeId::from(idx);
+        }
         let idx = self.nodes.len();
         self.nodes.push(NodeData::new(style));
         self.parents.push(NO_NODE);
         self.contexts.push(context.map(Box::new));
         NodeId::from(idx)
+    }
+
+    /// Releases a detached node slot back to `free_list` so repeated subtree rebuilds reuse
+    /// storage without growing `nodes` or invalidating sibling `NodeId`s.
+    pub(crate) fn free_node(&mut self, node: NodeId) {
+        let idx = usize::from(node);
+        if idx >= self.nodes.len() {
+            return;
+        }
+        let start = self.nodes[idx].children_start as usize;
+        let len = self.nodes[idx].children_len as usize;
+        for i in start..start + len {
+            let child = self.child_pool[i] as usize;
+            if child < self.parents.len() && self.parents[child] == idx as u32 {
+                self.parents[child] = NO_NODE;
+            }
+        }
+        self.dead_child_slots += len;
+        self.nodes[idx].children_start = 0;
+        self.nodes[idx].children_len = 0;
+        self.nodes[idx].cache.clear();
+        self.nodes[idx].cell = CellPlacement::NONE;
+        self.parents[idx] = NO_NODE;
+        self.contexts[idx] = None;
+        self.free_list.push(idx as u32);
+    }
+
+    /// Compacts `child_pool` when dead child slices exceed half of a sizable pool.
+    pub(crate) fn compact_child_pool_if_needed(&mut self) {
+        if self.child_pool.len() <= 4096 || self.dead_child_slots * 2 <= self.child_pool.len() {
+            return;
+        }
+        let live: usize = self.nodes.iter().map(|n| n.children_len as usize).sum();
+        let mut next = Vec::with_capacity(live);
+        for node in &mut self.nodes {
+            let len = node.children_len as usize;
+            if len == 0 {
+                node.children_start = 0;
+                continue;
+            }
+            let start = node.children_start as usize;
+            let new_start = next.len() as u32;
+            next.extend_from_slice(&self.child_pool[start..start + len]);
+            node.children_start = new_start;
+        }
+        self.child_pool = next;
+        self.dead_child_slots = 0;
     }
 
     #[inline]
@@ -500,8 +561,10 @@ impl<NodeContext> LayoutTree<NodeContext> {
             for (offset, &child) in children.iter().enumerate() {
                 self.child_pool[old_start + offset] = usize::from(child) as u32;
             }
+            self.dead_child_slots += old_len - children.len();
             self.nodes[parent_idx].children_len = children.len() as u32;
         } else {
+            self.dead_child_slots += old_len;
             let new_start = self.child_pool.len() as u32;
             self.child_pool
                 .extend(children.iter().map(|&c| usize::from(c) as u32));
@@ -1206,5 +1269,32 @@ mod tests {
         .expect("grid layout must terminate");
         let layout = tree.layout(grid).expect("grid layout");
         assert!(layout.size.width > 200.0);
+    }
+
+    #[test]
+    fn free_node_reuses_slots_without_growing_table() {
+        let mut tree: LayoutTree<()> = LayoutTree::with_capacity(8);
+        let style = Rc::new(Style::default());
+        let parent = tree.new_leaf(Rc::clone(&style)).expect("parent");
+        let kept = tree.new_leaf(Rc::clone(&style)).expect("kept");
+        let mut batch = Vec::new();
+        for _ in 0..8 {
+            batch.push(tree.new_leaf(Rc::clone(&style)).expect("child"));
+        }
+        tree.set_children(parent, &batch).expect("set initial");
+        let peak_after_first = tree.nodes.len();
+        for _ in 0..50 {
+            tree.set_children(parent, &[]).expect("detach");
+            for id in batch.drain(..) {
+                tree.free_node(id);
+            }
+            for _ in 0..8 {
+                batch.push(tree.new_leaf(Rc::clone(&style)).expect("reused"));
+            }
+            tree.set_children(parent, &batch).expect("reattach");
+            tree.compact_child_pool_if_needed();
+        }
+        assert_eq!(tree.nodes.len(), peak_after_first);
+        assert!(tree.layout(kept).is_ok());
     }
 }

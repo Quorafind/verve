@@ -50,53 +50,121 @@ pub fn with_dom<R>(context: &mut Context, f: impl FnOnce(&mut Dom) -> R) -> R {
     result
 }
 
+const SETTLE_MUTATIONS: u16 = 1 << 0;
+const SETTLE_QUEUE_MUTATION: u16 = 1 << 1;
+const SETTLE_RELINK: u16 = 1 << 2;
+const SETTLE_IFRAME_NAV: u16 = 1 << 3;
+const SETTLE_RETIRE_FRAMES: u16 = 1 << 4;
+const SETTLE_MEDIA: u16 = 1 << 5;
+const SETTLE_SELECTION: u16 = 1 << 6;
+const SETTLE_SLOT: u16 = 1 << 7;
+const SETTLE_WAKE: u16 = 1 << 8;
+
+fn settle_flags(state: &mut crate::state::State) -> u16 {
+    let mut flags = 0;
+    if state.dom.has_mutations() {
+        flags |= SETTLE_MUTATIONS;
+        if !state.mutation_queued {
+            flags |= SETTLE_QUEUE_MUTATION;
+        }
+    }
+    if state.dom.has_relinked() {
+        flags |= SETTLE_RELINK;
+    }
+    if state.dom.has_iframe_navigations() {
+        flags |= SETTLE_IFRAME_NAV;
+    }
+    if state.dom.has_discarded_frames() || state.load.frames.has_worlds() {
+        flags |= SETTLE_RETIRE_FRAMES;
+    }
+    if state.dom.has_media_changes() {
+        flags |= SETTLE_MEDIA;
+    }
+    if !state.selection_queued && state.dom.ranges.revision != state.selection_seen {
+        flags |= SETTLE_SELECTION;
+    }
+    if state.dom.is_slot_dirty() {
+        flags |= SETTLE_SLOT;
+    }
+    if state.dom.revision != state.woken {
+        if state.frame_clock == crate::state::FrameClock::Timer && state.frame_timer.is_none() {
+            flags |= SETTLE_WAKE;
+        } else {
+            state.woken = state.dom.revision;
+        }
+    }
+    flags
+}
+
 /// What a change to the tree sets going: the observers, the layout, the custom elements, the page
 /// loading.
 #[inline(never)]
 fn settle(context: &mut Context) {
     let state = shared(context);
-    let (relink_due, mutated, reactions, joined, connected_roots) = {
+    let (flags, reactions, joined, written, connected_roots) = {
         let mut state = state.borrow_mut();
-        let mutated = state.dom.has_mutations() && !state.mutation_queued;
-        let moved = state.dom.take_moved();
+        let flags = settle_flags(&mut state);
+        let has_moved = state.dom.has_moved();
+        let has_attrs = state.dom.has_attr_changes();
+        if flags == 0 && !has_moved && !has_attrs {
+            return;
+        }
+        let moved = if has_moved {
+            state.dom.take_moved()
+        } else {
+            Vec::new()
+        };
         let connected_roots: Vec<NodeId> =
             moved.iter().filter(|(_, c)| *c).map(|(n, _)| *n).collect();
-        // Only custom elements hear what happens to them.
-        let attrs = state.dom.take_attr_changes();
-        let (joined, written) = if state.load.active {
+        let attrs = if has_attrs {
+            state.dom.take_attr_changes()
+        } else {
+            Vec::new()
+        };
+        let (joined, written) = if state.load.active && (!moved.is_empty() || !attrs.is_empty()) {
             page_changes(&state.dom, &moved, &attrs)
         } else {
             (Vec::new(), Vec::new())
         };
-        let reactions = (!state.custom.is_empty()).then_some((attrs, moved));
-        (
-            state.dom.has_relinked(),
-            mutated,
-            reactions,
-            (joined, written),
-            connected_roots,
-        )
+        let reactions = (!state.custom.is_empty() && (!attrs.is_empty() || !moved.is_empty()))
+            .then_some((attrs, moved));
+        (flags, reactions, joined, written, connected_roots)
     };
-    let (joined, written) = joined;
-    if !connected_roots.is_empty() {
+
+    let had_connected = !connected_roots.is_empty();
+    if had_connected {
         super::iframe::on_connected(context, &connected_roots);
     }
-    let navigated = state.borrow_mut().dom.take_iframe_navigations();
-    if !navigated.is_empty() {
-        super::iframe::navigate(context, &navigated);
+    if (flags & SETTLE_IFRAME_NAV) != 0 || had_connected {
+        let navigated = state.borrow_mut().dom.take_iframe_navigations();
+        if !navigated.is_empty() {
+            super::iframe::navigate(context, &navigated);
+        }
     }
-    super::frames::retire(context);
-    if let Err(error) = crate::media::sync(context) {
+    if (flags & SETTLE_RETIRE_FRAMES) != 0 || had_connected {
+        super::frames::retire(context);
+    }
+    if (flags & SETTLE_MEDIA) != 0
+        && let Err(error) = crate::media::sync(context)
+    {
         verve::report(context, &error);
     }
-    super::observers::distribute(context);
-    super::range::announce(context);
-    if relink_due {
+    if (flags & SETTLE_MUTATIONS) != 0 {
+        super::observers::distribute(context);
+    }
+    if (flags & SETTLE_SELECTION) != 0 {
+        super::range::announce(context);
+    }
+    if (flags & SETTLE_RELINK) != 0 {
         relink(context);
     }
-    super::slot::slots_changed(context);
-    crate::animation::wake(context);
-    if mutated {
+    if (flags & SETTLE_SLOT) != 0 {
+        super::slot::slots_changed(context);
+    }
+    if (flags & SETTLE_WAKE) != 0 {
+        crate::animation::wake(context);
+    }
+    if (flags & SETTLE_QUEUE_MUTATION) != 0 {
         super::observers::queue_delivery(context);
     }
     if let Some((attrs, moved)) = reactions {

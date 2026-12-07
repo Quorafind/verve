@@ -346,9 +346,12 @@ impl Module {
         let mut parser = Parser::new(src);
         parser.set_identifier(context.next_parser_identifier());
         let (module, source) =
-            parser.parse_module_with_source(realm.scope(), context.interner_mut())?;
+            parser.parse_module_with_lazy_source(realm.scope(), context.interner_mut())?;
 
-        let source_text = SourceText::new(source);
+        let source_text = match source {
+            Some(source) => SourceText::new(source),
+            None => SourceText::from_utf8(parser.utf8_source().unwrap_or("")),
+        };
         let src = SourceTextModule::new(module, context.interner(), source_text, path.clone());
 
         let module = Self {

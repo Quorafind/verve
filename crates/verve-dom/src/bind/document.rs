@@ -420,11 +420,7 @@ const DOCUMENT_METHODS: &[Method] = &[
     ("getElementById", 1, |this, args, cx| {
         let wanted = arg_text(args, 0, cx)?;
         let doc = document_of(this, cx);
-        let found = read_dom(cx, |dom| {
-            dom.descendants(doc)
-                .into_iter()
-                .find(|id| dom.get(*id).and_then(|n| n.attr("id")) == Some(wanted.as_str()))
-        });
+        let found = read_dom(cx, |dom| dom.element_by_id(doc, &wanted));
         Ok(wrap_opt(cx, found))
     }),
     ("getElementsByName", 1, |this, args, cx| {

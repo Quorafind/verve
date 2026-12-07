@@ -9,6 +9,7 @@ use super::shorthand::{expansion, pending};
 use super::syntax::{decimal, split_outside};
 
 /// The properties a child takes from its parent unless something says otherwise.
+#[cfg(test)]
 const INHERITED: &[&str] = &[
     "color",
     "font",
@@ -77,9 +78,80 @@ const INHERITED: &[&str] = &[
     "marker-end",
 ];
 
+/// Whether `property` is a non-custom CSS inherited property (O(1) dispatch).
+#[inline]
+pub(crate) fn is_plain_inherited(property: &str) -> bool {
+    matches!(
+        property,
+        "color"
+            | "font"
+            | "font-family"
+            | "font-size"
+            | "font-style"
+            | "font-variant"
+            | "font-weight"
+            | "font-stretch"
+            | "font-feature-settings"
+            | "font-variation-settings"
+            | "line-height"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-align"
+            | "text-indent"
+            | "text-transform"
+            | "text-shadow"
+            | "text-rendering"
+            | "white-space"
+            | "word-break"
+            | "word-wrap"
+            | "overflow-wrap"
+            | "hyphens"
+            | "tab-size"
+            | "direction"
+            | "writing-mode"
+            | "visibility"
+            | "cursor"
+            | "caret-color"
+            | "list-style"
+            | "list-style-type"
+            | "list-style-position"
+            | "list-style-image"
+            | "quotes"
+            | "pointer-events"
+            | "border-collapse"
+            | "border-spacing"
+            | "empty-cells"
+            | "caption-side"
+            | "color-scheme"
+            | "-webkit-font-smoothing"
+            | "-moz-osx-font-smoothing"
+            | "user-select"
+            | "-webkit-user-select"
+            | "fill"
+            | "fill-opacity"
+            | "fill-rule"
+            | "stroke"
+            | "stroke-width"
+            | "stroke-opacity"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "stroke-miterlimit"
+            | "stroke-dasharray"
+            | "stroke-dashoffset"
+            | "clip-rule"
+            | "paint-order"
+            | "shape-rendering"
+            | "text-anchor"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+    )
+}
+
 /// Whether `property` is inherited.
+#[inline]
 pub fn is_inherited(property: &str) -> bool {
-    property.starts_with("--") || INHERITED.contains(&property)
+    property.starts_with("--") || is_plain_inherited(property)
 }
 
 /// What the `font` shorthand sets.
@@ -206,26 +278,36 @@ const INHERITED_LENGTHS: [&str; 4] = [
 /// `line-height` that is a percentage) to pixels, against the element's own font size, so that
 /// what inherits them inherits the pixels. A unitless `line-height` stays a number, which is
 /// inherited as one.
-pub(super) fn absolutize_inherited_lengths(style: &mut Style, font_size: f32, root: f32) {
+pub(super) fn absolutize_inherited_lengths(
+    style: &mut Style,
+    inherited: &Style,
+    font_size: f32,
+    root: f32,
+) {
+    if style.shares_inherited_with(inherited) {
+        return;
+    }
     for property in INHERITED_LENGTHS {
-        let Some(value) = style.get_mut(property) else {
-            continue;
-        };
-        let text = value.trim();
-        if text.contains('(') {
-            continue;
-        }
-        let computed = if is_relative_length(text) {
-            absolute_length(text, font_size, root)
-        } else if property == "line-height" {
-            text.strip_suffix('%')
-                .and_then(|percent| percent.trim().parse::<f32>().ok())
-                .map(|percent| format_px(percent / 100. * font_size))
-        } else {
-            None
+        let computed = {
+            let Some(value) = style.get(property) else {
+                continue;
+            };
+            let text = value.trim();
+            if text.contains('(') {
+                continue;
+            }
+            if is_relative_length(text) {
+                absolute_length(text, font_size, root)
+            } else if property == "line-height" {
+                text.strip_suffix('%')
+                    .and_then(|percent| percent.trim().parse::<f32>().ok())
+                    .map(|percent| format_px(percent / 100. * font_size))
+            } else {
+                None
+            }
         };
         if let Some(computed) = computed {
-            *value = computed;
+            style.insert(property.to_owned(), computed);
         }
     }
 }
@@ -242,9 +324,9 @@ pub(crate) fn computed_lengths(style: &mut Style, root: impl FnOnce() -> f32) {
         .unwrap_or(ROOT_FONT_SIZE);
     let mut root = Some(root);
     let mut root_size = None;
-    for (name, value) in style.plain_iter_mut() {
+    let mut resolve_entry = |name: &str, value: &mut String| {
         if name.starts_with("--") || name == "font-size" || value.contains(['(', '"', '\'']) {
-            continue;
+            return;
         }
         if name == "line-height" {
             if let Ok(number) = value.trim().parse::<f32>() {
@@ -257,7 +339,7 @@ pub(crate) fn computed_lengths(style: &mut Style, root: impl FnOnce() -> f32) {
             if let Some((_, written)) = size {
                 *value = value.replacen(&written, &format_px(font_size), 1);
             }
-            continue;
+            return;
         }
         // A length written as a bare `0` reads as `0px` (`border-top-width: 0`, `margin: 0 1em`);
         // a `0` that is a number (`z-index`, `opacity`, `flex-grow`) stays as it is.
@@ -278,7 +360,7 @@ pub(crate) fn computed_lengths(style: &mut Style, root: impl FnOnce() -> f32) {
         // A word may end in the comma of a list: the unit is what is before it.
         let relative = |word: &str| is_relative_length(word.trim_end_matches(','));
         if !value.split_whitespace().any(relative) {
-            continue;
+            return;
         }
         let words: Vec<String> = value
             .split_whitespace()
@@ -295,6 +377,14 @@ pub(crate) fn computed_lengths(style: &mut Style, root: impl FnOnce() -> f32) {
             })
             .collect();
         *value = words.join(" ");
+    };
+    for (name, value) in style.own_iter_mut() {
+        resolve_entry(name, value);
+    }
+    if style.has_inherited() {
+        for (name, value) in style.inherited_iter_mut() {
+            resolve_entry(name, value);
+        }
     }
 }
 
@@ -892,3 +982,28 @@ input:disabled, textarea:disabled, select:disabled { color: rgb(84, 84, 84); cur
 input:disabled, textarea:disabled { background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3) }
 button:disabled { color: rgba(16, 16, 16, 0.3); cursor: default }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_predicate_matches_table() {
+        for prop in INHERITED {
+            assert!(is_plain_inherited(prop), "missing inherited prop: {prop}");
+            assert!(is_inherited(prop));
+        }
+        assert!(is_inherited("--custom-var"));
+        assert!(!is_plain_inherited("--custom-var"));
+        for prop in [
+            "display",
+            "margin-top",
+            "width",
+            "background-color",
+            "opacity",
+        ] {
+            assert!(!is_plain_inherited(prop));
+            assert!(!is_inherited(prop));
+        }
+    }
+}

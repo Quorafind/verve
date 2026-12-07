@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::{Laid, lay_out, on_page};
 use verve_dom::{Align, Rect, ScrollRequest};
-use verve_layout::{AppRegionKind, BorderLine, Composite, Cursor, Fill, PaintItem};
+use verve_layout::{AppRegionKind, BorderLine, Composite, Cursor, Fill, PaintItem, PaintItems};
 
 const RESET: &str = "<style>html,body{margin:0}</style>";
 
@@ -27,7 +27,7 @@ fn boxes_of(page: &Laid, id: &str) -> Vec<PaintItem> {
         .collect()
 }
 
-fn position_of(items: &[PaintItem], wanted: impl Fn(&PaintItem) -> bool) -> usize {
+fn position_of(items: &PaintItems, wanted: impl Fn(&PaintItem) -> bool) -> usize {
     items
         .iter()
         .position(wanted)
