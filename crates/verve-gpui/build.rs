@@ -8,9 +8,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     export_napi_symbols(&target_os);
-    if target_os != "windows" {
-        return;
+    if target_os == "windows" {
+        embed_windows_resources();
     }
+}
+
+#[cfg(windows)]
+fn embed_windows_resources() {
     let dir = std::path::Path::new("resources/windows");
     for file in ["electron.rc", "electron.ico"] {
         println!("cargo:rerun-if-changed={}", dir.join(file).display());
@@ -23,6 +27,9 @@ fn main() {
     .manifest_required()
     .expect("compiling electron.rc");
 }
+
+#[cfg(not(windows))]
+fn embed_windows_resources() {}
 
 fn export_napi_symbols(target_os: &str) {
     let manifest_dir =
