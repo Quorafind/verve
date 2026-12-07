@@ -13,6 +13,7 @@ use boa_engine::{
     native_function::NativeFunctionPointer,
     object::builtins::{AlignedVec, JsArrayBuffer, JsDataView, JsTypedArray, JsUint8Array},
     property::Attribute,
+    string::JsStrVariant,
 };
 
 use crate::native::{arg, arg_text, constructor, function, type_error};
@@ -103,7 +104,7 @@ pub fn forgiving_base64(text: &str) -> Option<Vec<u8>> {
         .filter(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
         .collect();
     let mut body = text.as_slice();
-    if body.len() % 4 == 0 {
+    if body.len().is_multiple_of(4) {
         body = body
             .strip_suffix(b"==")
             .or_else(|| body.strip_suffix(b"="))
@@ -410,6 +411,200 @@ fn construct_encoder(
     Ok(encoder.into())
 }
 
+/// Private `{ read, written }` template object held per-`Context` so `TextEncoder.encodeInto`
+/// allocates its result directly from a shared `ShapeCell` without running JS `[[Set]]`.
+struct EncodeIntoTemplate(JsObject);
+
+/// Single-pass SWAR UTF-8 encoder for Latin-1 (`0x00..=0xFF`) strings writing directly into `dst`.
+/// Returns `(read_code_units, written_bytes)`.
+#[inline]
+fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
+    let src_len = src.len();
+    let dst_len = dst.len();
+    let mut i = 0usize;
+    let mut w = 0usize;
+    while i < src_len {
+        while i + 8 <= src_len && w + 8 <= dst_len {
+            let chunk = u64::from_ne_bytes([
+                src[i],
+                src[i + 1],
+                src[i + 2],
+                src[i + 3],
+                src[i + 4],
+                src[i + 5],
+                src[i + 6],
+                src[i + 7],
+            ]);
+            if (chunk & 0x8080_8080_8080_8080) == 0 {
+                dst[w..w + 8].copy_from_slice(&src[i..i + 8]);
+                i += 8;
+                w += 8;
+                continue;
+            }
+            break;
+        }
+        if i >= src_len {
+            break;
+        }
+        let b = src[i];
+        if b < 0x80 {
+            if w >= dst_len {
+                break;
+            }
+            dst[w] = b;
+            w += 1;
+            i += 1;
+        } else {
+            if w + 2 > dst_len {
+                break;
+            }
+            dst[w] = 0xC0 | (b >> 6);
+            dst[w + 1] = 0x80 | (b & 0x3F);
+            w += 2;
+            i += 1;
+        }
+    }
+    (i, w)
+}
+
+/// Single-pass SWAR UTF-8 encoder for UTF-16 strings writing directly into `dst` (with WHATWG
+/// lone-surrogate replacement `U+FFFD`). Returns `(read_utf16_units, written_utf8_bytes)`.
+#[inline]
+fn encode_utf16_into(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
+    let src_len = src.len();
+    let dst_len = dst.len();
+    let mut i = 0usize;
+    let mut w = 0usize;
+    while i < src_len {
+        while i + 8 <= src_len && w + 8 <= dst_len {
+            let s = &src[i..i + 8];
+            if (s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7]) < 0x80 {
+                let d = &mut dst[w..w + 8];
+                d[0] = s[0] as u8;
+                d[1] = s[1] as u8;
+                d[2] = s[2] as u8;
+                d[3] = s[3] as u8;
+                d[4] = s[4] as u8;
+                d[5] = s[5] as u8;
+                d[6] = s[6] as u8;
+                d[7] = s[7] as u8;
+                i += 8;
+                w += 8;
+                continue;
+            }
+            break;
+        }
+        if i + 4 <= src_len && w + 4 <= dst_len {
+            let s = &src[i..i + 4];
+            if (s[0] | s[1] | s[2] | s[3]) < 0x80 {
+                let d = &mut dst[w..w + 4];
+                d[0] = s[0] as u8;
+                d[1] = s[1] as u8;
+                d[2] = s[2] as u8;
+                d[3] = s[3] as u8;
+                i += 4;
+                w += 4;
+                continue;
+            }
+        }
+        // Drain remaining leading ASCII units before hitting the non-ASCII unit.
+        while i < src_len && w < dst_len {
+            let u = src[i];
+            if u < 0x80 {
+                dst[w] = u as u8;
+                w += 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= src_len {
+            break;
+        }
+        let u = src[i];
+        if u < 0x80 {
+            // Destination is full (`w == dst_len`).
+            break;
+        }
+        if u < 0x800 {
+            if w + 2 > dst_len {
+                break;
+            }
+            dst[w] = (0xC0 | (u >> 6)) as u8;
+            dst[w + 1] = (0x80 | (u & 0x3F)) as u8;
+            w += 2;
+            i += 1;
+        } else if !(0xD800..=0xDFFF).contains(&u) {
+            if w + 3 > dst_len {
+                break;
+            }
+            dst[w] = (0xE0 | (u >> 12)) as u8;
+            dst[w + 1] = (0x80 | ((u >> 6) & 0x3F)) as u8;
+            dst[w + 2] = (0x80 | (u & 0x3F)) as u8;
+            w += 3;
+            i += 1;
+        } else if u <= 0xDBFF && i + 1 < src_len && (0xDC00..=0xDFFF).contains(&src[i + 1]) {
+            if w + 4 > dst_len {
+                break;
+            }
+            let cp = 0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(src[i + 1] - 0xDC00));
+            dst[w] = (0xF0 | (cp >> 18)) as u8;
+            dst[w + 1] = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+            dst[w + 2] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+            dst[w + 3] = (0x80 | (cp & 0x3F)) as u8;
+            w += 4;
+            i += 2;
+        } else {
+            if w + 3 > dst_len {
+                break;
+            }
+            dst[w] = 0xEF;
+            dst[w + 1] = 0xBF;
+            dst[w + 2] = 0xBD;
+            w += 3;
+            i += 1;
+        }
+    }
+    (i, w)
+}
+
+#[inline]
+fn encode_js_str_into(js_str: &JsString, dst: &mut [u8]) -> (usize, usize) {
+    match js_str.as_str().variant() {
+        JsStrVariant::Latin1(latin1) => {
+            if latin1.is_ascii() {
+                let n = latin1.len().min(dst.len());
+                dst[..n].copy_from_slice(&latin1[..n]);
+                (n, n)
+            } else {
+                encode_latin1_into(latin1, dst)
+            }
+        }
+        JsStrVariant::Utf16(u16s) => encode_utf16_into(u16s, dst),
+    }
+}
+
+#[inline]
+fn alloc_encode_into_result(read: usize, written: usize, cx: &mut Context) -> JsResult<JsValue> {
+    let proto = cx.intrinsics().constructors().object().prototype();
+    if let Some(tpl) = cx.get_data::<EncodeIntoTemplate>().map(|t| t.0.clone())
+        && let Some(out) = JsObject::alloc_two_usize_from_template(&tpl, &proto, read, written, cx)
+    {
+        return Ok(out.into());
+    }
+    let tpl = JsObject::with_object_proto_in(proto.clone(), cx.heap_mut());
+    tpl.set(js_string!("read"), 0, false, cx)?;
+    tpl.set(js_string!("written"), 0, false, cx)?;
+    if let Some(out) = JsObject::alloc_two_usize_from_template(&tpl, &proto, read, written, cx) {
+        cx.insert_data(EncodeIntoTemplate(tpl));
+        return Ok(out.into());
+    }
+    let out = JsObject::with_object_proto_in(proto, cx.heap_mut());
+    out.set(js_string!("read"), read, false, cx)?;
+    out.set(js_string!("written"), written, false, cx)?;
+    Ok(out.into())
+}
+
 fn encoder_methods(context: &mut Context, prototype: &JsObject) -> JsResult<()> {
     let encoder = prototype;
     let encode = function(context, "encode", 1, |_, args, cx| {
@@ -417,74 +612,55 @@ fn encoder_methods(context: &mut Context, prototype: &JsObject) -> JsResult<()> 
         if input.is_undefined() {
             return uint8(cx, &[]);
         }
-        let js_str = input.to_string(cx)?;
-        if let Some(latin1) = js_str.as_str().as_latin1()
-            && latin1.is_ascii()
-        {
-            return uint8(cx, latin1);
+        let js_str = match input.as_string() {
+            Some(s) => s,
+            None => input.to_string(cx)?,
+        };
+        match js_str.as_str().variant() {
+            JsStrVariant::Latin1(latin1) => {
+                if latin1.is_ascii() {
+                    return uint8(cx, latin1);
+                }
+                let mut buf = vec![0u8; latin1.len() * 2];
+                let (_, written) = encode_latin1_into(latin1, &mut buf);
+                uint8(cx, &buf[..written])
+            }
+            JsStrVariant::Utf16(u16s) => {
+                let mut buf = vec![0u8; u16s.len() * 3];
+                let (_, written) = encode_utf16_into(u16s, &mut buf);
+                uint8(cx, &buf[..written])
+            }
         }
-        let text = js_str.to_std_string_lossy();
-        uint8(cx, text.as_bytes())
     });
     encoder.set(js_string!("encode"), encode, false, context)?;
     let encode_into = function(context, "encodeInto", 2, |_, args, cx| {
-        let js_str = arg(args, 0).to_string(cx)?;
-        let target = arg(args, 1);
-        let target = target
+        let input = arg(args, 0);
+        let js_str = match input.as_string() {
+            Some(s) => s,
+            None => input.to_string(cx)?,
+        };
+        let target_val = arg(args, 1);
+        let target_obj = target_val
             .as_object()
-            .and_then(|o| JsUint8Array::from_object(o.clone()).ok())
             .ok_or_else(|| type_error("encodeInto: the destination is not a Uint8Array"))?;
-        let offset = target.byte_offset(cx)?;
-        let room = target.byte_length(cx)?;
-        let mut written = 0usize;
-        let mut read = 0usize;
-        if let Some(buffer_obj) = target.buffer(cx)?.as_object()
-            && let Ok(buffer) = JsArrayBuffer::from_object(buffer_obj)
-        {
-            if let Some(mut all) = buffer.data_mut() {
-                let end = offset.saturating_add(room).min(all.len());
-                let dst = &mut all[offset.min(end)..end];
-                if let Some(latin1) = js_str.as_str().as_latin1()
-                    && latin1.is_ascii()
-                {
-                    let n = latin1.len().min(dst.len());
-                    dst[..n].copy_from_slice(&latin1[..n]);
-                    read = n;
-                    written = n;
-                } else {
-                    let text = js_str.to_std_string_lossy();
-                    let dst_len = dst.len();
-                    for c in text.chars() {
-                        let need = c.len_utf8();
-                        if written + need > dst_len {
-                            break;
-                        }
-                        c.encode_utf8(&mut dst[written..written + need]);
-                        written += need;
-                        read += c.len_utf16();
-                    }
+        match target_obj.with_uint8_array_bytes_mut(|dst| encode_js_str_into(&js_str, dst)) {
+            Some(Some((read, written))) => alloc_encode_into_result(read, written, cx),
+            None => Err(type_error(
+                "encodeInto: the destination is not a Uint8Array",
+            )),
+            Some(None) => {
+                // SharedArrayBuffer-backed Uint8Array fallback.
+                let target = JsUint8Array::from_object(target_obj)
+                    .map_err(|_| type_error("encodeInto: the destination is not a Uint8Array"))?;
+                let room = target.byte_length(cx)?;
+                let mut tmp = vec![0u8; room];
+                let (read, written) = encode_js_str_into(&js_str, &mut tmp);
+                for (idx, &byte) in tmp[..written].iter().enumerate() {
+                    target.set(idx, byte, true, cx)?;
                 }
-            }
-        } else {
-            let text = js_str.to_std_string_lossy();
-            for c in text.chars() {
-                let mut piece = [0u8; 4];
-                let piece = c.encode_utf8(&mut piece).as_bytes();
-                if written + piece.len() > room {
-                    break;
-                }
-                for byte in piece {
-                    target.set(written, *byte, true, cx)?;
-                    written += 1;
-                }
-                read += c.len_utf16();
+                alloc_encode_into_result(read, written, cx)
             }
         }
-        let proto = cx.intrinsics().constructors().object().prototype();
-        let out = JsObject::with_object_proto_in(proto, cx.heap_mut());
-        out.set(js_string!("read"), read, false, cx)?;
-        out.set(js_string!("written"), written, false, cx)?;
-        Ok(out.into())
     });
     encoder.set(js_string!("encodeInto"), encode_into, false, context)?;
     Ok(())

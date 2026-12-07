@@ -31,6 +31,7 @@ mod j3c_tests;
 mod tests;
 
 pub(crate) mod cell;
+pub(crate) mod clone_fast;
 pub(crate) mod dictionary;
 pub(crate) mod elements;
 pub(crate) mod guard;
