@@ -415,15 +415,37 @@ fn construct_encoder(
 /// allocates its result directly from a shared `ShapeCell` without running JS `[[Set]]`.
 struct EncodeIntoTemplate(JsObject);
 
-/// Single-pass SWAR UTF-8 encoder for Latin-1 (`0x00..=0xFF`) strings writing directly into `dst`.
-/// Returns `(read_code_units, written_bytes)`.
+/// Single-pass SIMD/SWAR UTF-8 encoder for Latin-1 (`0x00..=0xFF`) strings writing directly into
+/// `dst`. Returns `(read_code_units, written_bytes)`.
 #[inline]
 fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
     let src_len = src.len();
     let dst_len = dst.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
     let mut i = 0usize;
     let mut w = 0usize;
+
     while i < src_len {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: x86_64 always supports SSE2; bounds `i + 16 <= src_len` and `w + 16 <= dst_len`
+        // guarantee all unaligned 16-byte loads and stores stay within `src` and `dst`.
+        unsafe {
+            use std::arch::x86_64::{
+                __m128i, _mm_loadu_si128, _mm_movemask_epi8, _mm_storeu_si128,
+            };
+            while i + 16 <= src_len && w + 16 <= dst_len {
+                let v = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+                if _mm_movemask_epi8(v) == 0 {
+                    _mm_storeu_si128(dst_ptr.add(w).cast::<__m128i>(), v);
+                    i += 16;
+                    w += 16;
+                } else {
+                    break;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         while i + 8 <= src_len && w + 8 <= dst_len {
             let chunk = u64::from_ne_bytes([
                 src[i],
@@ -439,27 +461,40 @@ fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
                 dst[w..w + 8].copy_from_slice(&src[i..i + 8]);
                 i += 8;
                 w += 8;
-                continue;
-            }
-            break;
-        }
-        if i >= src_len {
-            break;
-        }
-        let b = src[i];
-        if b < 0x80 {
-            if w >= dst_len {
+            } else {
                 break;
             }
-            dst[w] = b;
-            w += 1;
-            i += 1;
-        } else {
+        }
+        // Drain remaining ASCII prefix before non-ASCII or buffer end.
+        while i < src_len && w < dst_len {
+            // SAFETY: `i < src_len` and `w < dst_len`.
+            let b = unsafe { *src_ptr.add(i) };
+            if b < 0x80 {
+                unsafe { *dst_ptr.add(w) = b };
+                i += 1;
+                w += 1;
+            } else {
+                break;
+            }
+        }
+        // Encode contiguous non-ASCII Latin-1 run without re-entering the SIMD header per unit.
+        while i < src_len {
+            // SAFETY: `i < src_len`.
+            let b = unsafe { *src_ptr.add(i) };
+            if b < 0x80 {
+                if w >= dst_len {
+                    return (i, w);
+                }
+                break;
+            }
             if w + 2 > dst_len {
-                break;
+                return (i, w);
             }
-            dst[w] = 0xC0 | (b >> 6);
-            dst[w + 1] = 0x80 | (b & 0x3F);
+            // SAFETY: `w + 2 <= dst_len`.
+            unsafe {
+                *dst_ptr.add(w) = 0xC0 | (b >> 6);
+                *dst_ptr.add(w + 1) = 0x80 | (b & 0x3F);
+            }
             w += 2;
             i += 1;
         }
@@ -467,102 +502,164 @@ fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
     (i, w)
 }
 
-/// Single-pass SWAR UTF-8 encoder for UTF-16 strings writing directly into `dst` (with WHATWG
+/// Single-pass SIMD/SWAR UTF-8 encoder for UTF-16 strings writing directly into `dst` (with WHATWG
 /// lone-surrogate replacement `U+FFFD`). Returns `(read_utf16_units, written_utf8_bytes)`.
 #[inline]
 fn encode_utf16_into(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
     let src_len = src.len();
     let dst_len = dst.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
     let mut i = 0usize;
     let mut w = 0usize;
+
     while i < src_len {
-        while i + 8 <= src_len && w + 8 <= dst_len {
-            let s = &src[i..i + 8];
-            if (s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7]) < 0x80 {
-                let d = &mut dst[w..w + 8];
-                d[0] = s[0] as u8;
-                d[1] = s[1] as u8;
-                d[2] = s[2] as u8;
-                d[3] = s[3] as u8;
-                d[4] = s[4] as u8;
-                d[5] = s[5] as u8;
-                d[6] = s[6] as u8;
-                d[7] = s[7] as u8;
-                i += 8;
-                w += 8;
-                continue;
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: x86_64 always supports SSE2; bounds checks ensure all unaligned loads/stores
+        // stay within `src` and `dst`.
+        unsafe {
+            use std::arch::x86_64::{
+                __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+                _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16, _mm_setzero_si128,
+                _mm_storel_epi64, _mm_storeu_si128,
+            };
+            let non_ascii_mask = _mm_set1_epi16(0xFF80_u16.cast_signed());
+            let zero = _mm_setzero_si128();
+            while i + 16 <= src_len && w + 16 <= dst_len {
+                let v0 = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+                let v1 = _mm_loadu_si128(src_ptr.add(i + 8).cast::<__m128i>());
+                let masked = _mm_and_si128(_mm_or_si128(v0, v1), non_ascii_mask);
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(masked, zero)) == 0xFFFF {
+                    let packed = _mm_packus_epi16(v0, v1);
+                    _mm_storeu_si128(dst_ptr.add(w).cast::<__m128i>(), packed);
+                    i += 16;
+                    w += 16;
+                } else {
+                    break;
+                }
             }
-            break;
-        }
-        if i + 4 <= src_len && w + 4 <= dst_len {
-            let s = &src[i..i + 4];
-            if (s[0] | s[1] | s[2] | s[3]) < 0x80 {
-                let d = &mut dst[w..w + 4];
-                d[0] = s[0] as u8;
-                d[1] = s[1] as u8;
-                d[2] = s[2] as u8;
-                d[3] = s[3] as u8;
-                i += 4;
-                w += 4;
-                continue;
+            if i + 8 <= src_len && w + 8 <= dst_len {
+                let v = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+                let masked = _mm_and_si128(v, non_ascii_mask);
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(masked, zero)) == 0xFFFF {
+                    let packed = _mm_packus_epi16(v, v);
+                    _mm_storel_epi64(dst_ptr.add(w).cast::<__m128i>(), packed);
+                    i += 8;
+                    w += 8;
+                }
             }
         }
-        // Drain remaining leading ASCII units before hitting the non-ASCII unit.
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            while i + 8 <= src_len && w + 8 <= dst_len {
+                let s = &src[i..i + 8];
+                if (s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7]) < 0x80 {
+                    let d = &mut dst[w..w + 8];
+                    d[0] = s[0] as u8;
+                    d[1] = s[1] as u8;
+                    d[2] = s[2] as u8;
+                    d[3] = s[3] as u8;
+                    d[4] = s[4] as u8;
+                    d[5] = s[5] as u8;
+                    d[6] = s[6] as u8;
+                    d[7] = s[7] as u8;
+                    i += 8;
+                    w += 8;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Drain remaining ASCII units before hitting non-ASCII or destination end.
         while i < src_len && w < dst_len {
-            let u = src[i];
+            // SAFETY: `i < src_len` and `w < dst_len`.
+            let u = unsafe { *src_ptr.add(i) };
             if u < 0x80 {
-                dst[w] = u as u8;
+                unsafe { *dst_ptr.add(w) = u as u8 };
                 w += 1;
                 i += 1;
             } else {
                 break;
             }
         }
-        if i >= src_len {
-            break;
-        }
-        let u = src[i];
-        if u < 0x80 {
-            // Destination is full (`w == dst_len`).
-            break;
-        }
-        if u < 0x800 {
-            if w + 2 > dst_len {
+
+        // Encode contiguous non-ASCII run without re-entering the SIMD ASCII loop per code unit.
+        while i < src_len {
+            // SAFETY: `i < src_len`.
+            let u = unsafe { *src_ptr.add(i) };
+            if u < 0x80 {
+                if w >= dst_len {
+                    return (i, w);
+                }
                 break;
             }
-            dst[w] = (0xC0 | (u >> 6)) as u8;
-            dst[w + 1] = (0x80 | (u & 0x3F)) as u8;
-            w += 2;
-            i += 1;
-        } else if !(0xD800..=0xDFFF).contains(&u) {
-            if w + 3 > dst_len {
-                break;
+            if u < 0x800 {
+                if w + 2 > dst_len {
+                    return (i, w);
+                }
+                // SAFETY: `w + 2 <= dst_len`.
+                unsafe {
+                    *dst_ptr.add(w) = (0xC0 | (u >> 6)) as u8;
+                    *dst_ptr.add(w + 1) = (0x80 | (u & 0x3F)) as u8;
+                }
+                w += 2;
+                i += 1;
+            } else if (u & 0xF800) != 0xD800 {
+                if w + 3 > dst_len {
+                    return (i, w);
+                }
+                // SAFETY: `w + 3 <= dst_len`.
+                unsafe {
+                    *dst_ptr.add(w) = (0xE0 | (u >> 12)) as u8;
+                    *dst_ptr.add(w + 1) = (0x80 | ((u >> 6) & 0x3F)) as u8;
+                    *dst_ptr.add(w + 2) = (0x80 | (u & 0x3F)) as u8;
+                }
+                w += 3;
+                i += 1;
+            } else if u <= 0xDBFF && i + 1 < src_len {
+                // SAFETY: `i + 1 < src_len`.
+                let low = unsafe { *src_ptr.add(i + 1) };
+                if (low & 0xFC00) == 0xDC00 {
+                    if w + 4 > dst_len {
+                        return (i, w);
+                    }
+                    let cp = 0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(low - 0xDC00));
+                    // SAFETY: `w + 4 <= dst_len`.
+                    unsafe {
+                        *dst_ptr.add(w) = (0xF0 | (cp >> 18)) as u8;
+                        *dst_ptr.add(w + 1) = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+                        *dst_ptr.add(w + 2) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+                        *dst_ptr.add(w + 3) = (0x80 | (cp & 0x3F)) as u8;
+                    }
+                    w += 4;
+                    i += 2;
+                } else {
+                    if w + 3 > dst_len {
+                        return (i, w);
+                    }
+                    // SAFETY: `w + 3 <= dst_len`.
+                    unsafe {
+                        *dst_ptr.add(w) = 0xEF;
+                        *dst_ptr.add(w + 1) = 0xBF;
+                        *dst_ptr.add(w + 2) = 0xBD;
+                    }
+                    w += 3;
+                    i += 1;
+                }
+            } else {
+                if w + 3 > dst_len {
+                    return (i, w);
+                }
+                // SAFETY: `w + 3 <= dst_len`.
+                unsafe {
+                    *dst_ptr.add(w) = 0xEF;
+                    *dst_ptr.add(w + 1) = 0xBF;
+                    *dst_ptr.add(w + 2) = 0xBD;
+                }
+                w += 3;
+                i += 1;
             }
-            dst[w] = (0xE0 | (u >> 12)) as u8;
-            dst[w + 1] = (0x80 | ((u >> 6) & 0x3F)) as u8;
-            dst[w + 2] = (0x80 | (u & 0x3F)) as u8;
-            w += 3;
-            i += 1;
-        } else if u <= 0xDBFF && i + 1 < src_len && (0xDC00..=0xDFFF).contains(&src[i + 1]) {
-            if w + 4 > dst_len {
-                break;
-            }
-            let cp = 0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(src[i + 1] - 0xDC00));
-            dst[w] = (0xF0 | (cp >> 18)) as u8;
-            dst[w + 1] = (0x80 | ((cp >> 12) & 0x3F)) as u8;
-            dst[w + 2] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
-            dst[w + 3] = (0x80 | (cp & 0x3F)) as u8;
-            w += 4;
-            i += 2;
-        } else {
-            if w + 3 > dst_len {
-                break;
-            }
-            dst[w] = 0xEF;
-            dst[w + 1] = 0xBF;
-            dst[w + 2] = 0xBD;
-            w += 3;
-            i += 1;
         }
     }
     (i, w)
