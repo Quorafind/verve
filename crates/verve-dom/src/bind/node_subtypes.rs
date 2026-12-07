@@ -41,23 +41,16 @@ pub const PARENT_NODE_METHODS: &[Method] = &[
     }),
     ("querySelector", 1, |this, args, cx| {
         let id = node_of(this)?;
-        let selector = query_selector(args, cx)?;
-        let found = read_dom(cx, |dom| {
-            let scope = dom.scope_of(id);
-            selector
-                .select(dom, dom.descendants(id), Some(scope), true)
-                .into_iter()
-                .next()
-        });
+        let selector = arg_text(args, 0, cx)?;
+        let found = read_dom(cx, |dom| dom.query_checked(id, &selector))
+            .map_err(|error| selector_syntax_error(cx, error))?;
         Ok(wrap_opt(cx, found))
     }),
     ("querySelectorAll", 1, |this, args, cx| {
         let id = node_of(this)?;
-        let selector = query_selector(args, cx)?;
-        let found = read_dom(cx, |dom| {
-            let scope = dom.scope_of(id);
-            selector.select(dom, dom.descendants(id), Some(scope), false)
-        });
+        let selector = arg_text(args, 0, cx)?;
+        let found = read_dom(cx, |dom| dom.query_all_checked(id, &selector))
+            .map_err(|error| selector_syntax_error(cx, error))?;
         Ok(node_list(found, cx))
     }),
     ("getElementsByClassName", 1, |this, args, cx| {
@@ -123,22 +116,19 @@ pub const PARENT_NODE_METHODS: &[Method] = &[
     }),
 ];
 
-/// `querySelector`'s selector, or its `SyntaxError`.
-pub fn query_selector(
-    args: &[JsValue],
+/// `querySelector`'s `SyntaxError`.
+fn selector_syntax_error(
     context: &mut Context,
-) -> JsResult<crate::css::SelectorList> {
-    let selector = arg_text(args, 0, context)?;
-    crate::css::SelectorList::parse(&selector).map_err(|error| {
-        dom_error(
-            context,
-            &format!(
-                "Failed to execute 'querySelector' on 'Document': {}",
-                error.0
-            ),
-            "SyntaxError",
-        )
-    })
+    error: crate::css::SelectorError,
+) -> boa_engine::JsError {
+    dom_error(
+        context,
+        &format!(
+            "Failed to execute 'querySelector' on 'Document': {}",
+            error.0
+        ),
+        "SyntaxError",
+    )
 }
 
 fn element_children(dom: &Dom, id: NodeId) -> Vec<NodeId> {
@@ -579,11 +569,7 @@ pub(super) fn install_fragment(context: &mut Context) -> JsResult<()> {
         &[("getElementById", 1, |this, args, cx| {
             let root = node_of(this)?;
             let wanted = arg_text(args, 0, cx)?;
-            let found = read_dom(cx, |dom| {
-                dom.descendants(root)
-                    .into_iter()
-                    .find(|n| dom.get(*n).and_then(|n| n.attr("id")) == Some(wanted.as_str()))
-            });
+            let found = read_dom(cx, |dom| dom.element_by_id(root, &wanted));
             Ok(wrap_opt(cx, found))
         })],
         &[],

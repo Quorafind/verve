@@ -61,6 +61,11 @@ impl Frames {
         self.documents.insert(world, doc);
     }
 
+    /// Whether any subframe currently owns a realm world.
+    pub(crate) fn has_worlds(&self) -> bool {
+        !self.worlds.is_empty()
+    }
+
     /// Lets go of the worlds of the documents no frame shows any more (`shown` says which do):
     /// answers them, for the caller to discard.
     pub(crate) fn retire_worlds(&mut self, shown: impl Fn(NodeId) -> bool) -> Vec<verve::WorldId> {
