@@ -167,6 +167,13 @@ pub trait ReadChar {
     fn utf8_byte_offset(&self) -> usize {
         0
     }
+
+    /// Seeks directly to a validated UTF-8 byte boundary inside [`Self::full_utf8_str`].
+    /// Returns `true` if supported and updated.
+    #[inline]
+    fn seek_utf8_byte_offset(&mut self, _offset: usize) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

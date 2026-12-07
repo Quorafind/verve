@@ -1968,7 +1968,7 @@ fn tee_pull(context: &mut Context, tee: &JsObject) -> JsResult<()> {
             tee.downcast_mut::<Tee>().expect("a tee").read_again = false;
             let mut chunk2 = chunk.clone();
             if !cancelled[1] && clone_for_branch2 {
-                match crate::clone::Cloned::from_value(&chunk, cx).and_then(|c| c.to_value(cx)) {
+                match crate::web::structured_clone(&chunk, &JsValue::undefined(), cx) {
                     Ok(cloned) => chunk2 = cloned,
                     Err(error) => {
                         let reason = error_value(error, cx);

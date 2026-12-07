@@ -116,12 +116,14 @@ where
 
         // It is a Syntax Error if any element of the LexicallyDeclaredNames of StatementList also
         // occurs in the VarDeclaredNames of StatementList.
-        for name in var_declared_names(&statement_list) {
-            if lexical_names.contains_key(&name) {
-                return Err(Error::general(
-                    "lexical name declared in var names",
-                    position,
-                ));
+        if !lexical_names.is_empty() {
+            for name in var_declared_names(&statement_list) {
+                if lexical_names.contains_key(&name) {
+                    return Err(Error::general(
+                        "lexical name declared in var names",
+                        position,
+                    ));
+                }
             }
         }
 

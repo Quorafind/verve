@@ -2,6 +2,7 @@
 
 mod cursor;
 mod expression;
+mod preparser;
 mod statement;
 
 pub(crate) mod function;
@@ -17,10 +18,10 @@ use crate::{
         cursor::Cursor,
         function::{FormalParameters, FunctionStatementList},
     },
-    source::ReadChar,
+    source::{ReadChar, UTF8SliceInput},
 };
 use boa_ast::{
-    Position, StatementList,
+    LinearPosition, Position, StatementList,
     function::{FormalParameterList, FunctionBody},
     operations::{
         ContainsSymbol, all_private_identifiers_valid, check_labels, contains,
@@ -366,6 +367,52 @@ impl<R> Parser<'_, R> {
     {
         self.cursor.set_identifier(identifier);
     }
+
+    /// Enables or disables zero-AST pre-parsing of eligible function bodies.
+    pub fn set_lazy_preparse(&mut self, lazy: bool)
+    where
+        R: ReadChar,
+    {
+        self.cursor.set_lazy_preparse(lazy);
+    }
+}
+
+impl Parser<'static, UTF8SliceInput<'static>> {
+    /// Re-parses a lazily pre-parsed function body slice in place, preserving original source
+    /// line/column coordinates and UTF-16 linear spans for stack traces and nested `.toString()`.
+    ///
+    /// # Errors
+    /// Returns a parse error if the slice fails to parse as a `FunctionBody`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_lazy_function_body(
+        slice: &str,
+        start_pos: Position,
+        start_linear_pos: LinearPosition,
+        strict: bool,
+        allow_yield: bool,
+        allow_await: bool,
+        identifier: u32,
+        interner: &mut Interner,
+    ) -> ParseResult<FunctionBody> {
+        let mut cursor = Cursor::new_at(
+            UTF8SliceInput::from_utf8_str(slice),
+            start_pos,
+            start_linear_pos,
+        );
+        cursor.set_strict(strict);
+        cursor.set_identifier(identifier);
+        let mut parser = FunctionStatementList::new(allow_yield, allow_await, "function body");
+        parser.parse_full_input(true);
+        let body = parser.parse(&mut cursor, interner)?;
+        match cursor.peek(0, interner)? {
+            None => Ok(body),
+            Some(token) => Err(Error::unexpected(
+                token.to_string(interner),
+                boa_ast::Spanned::span(token),
+                "function body",
+            )),
+        }
+    }
 }
 
 /// Parses a full script.
@@ -407,12 +454,14 @@ impl ScriptParser {
         }
 
         // It is a Syntax Error if any element of the LexicallyDeclaredNames of ScriptBody also occurs in the VarDeclaredNames of ScriptBody.
-        for name in var_declared_names(&script) {
-            if lexical_names.contains(&name) {
-                return Err(Error::general(
-                    "lexical name declared multiple times",
-                    Position::new(1, 1),
-                ));
+        if !lexical_names.is_empty() {
+            for name in var_declared_names(&script) {
+                if lexical_names.contains(&name) {
+                    return Err(Error::general(
+                        "lexical name declared multiple times",
+                        Position::new(1, 1),
+                    ));
+                }
             }
         }
 

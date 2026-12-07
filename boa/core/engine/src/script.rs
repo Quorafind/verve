@@ -147,6 +147,7 @@ impl Script {
         let path = src.path().map(Path::to_path_buf);
         let mut parser = Parser::new(src);
         parser.set_identifier(context.next_parser_identifier());
+        parser.set_lazy_preparse(true);
         if context.is_strict() {
             parser.set_strict();
         }
@@ -157,7 +158,7 @@ impl Script {
         scope.withdraw_bindings(global_lexicals.clone());
         let (mut code, source) = parsed?;
         if !context.optimizer_options().is_empty() {
-            context.optimize_statement_list(code.statements_mut());
+            crate::optimizer::Optimizer::new_shallow(context).apply(code.statements_mut());
         }
 
         let source_text = match source {
@@ -571,5 +572,180 @@ impl Script {
 
     pub(super) fn get_source(&self) -> SourceText {
         self.inner.source_text.clone()
+    }
+}
+
+#[cfg(test)]
+mod lazy_preparse_tests {
+    use crate::{Context, JsValue, Source};
+
+    fn eval_js(src: &str) -> JsValue {
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes(src))
+            .expect("script should evaluate without error")
+    }
+
+    #[test]
+    fn lazy_closures_shadowing_and_nested_var() {
+        let val = eval_js(
+            r#"
+            function make() {
+                let outer = 10;
+                let keep = 7;
+                function inner() {
+                    function shadowed() {
+                        var outer = 999;
+                        return outer;
+                    }
+                    let blockSum = 0;
+                    {
+                        let keep = 100;
+                        blockSum = keep;
+                    }
+                    return outer + keep + blockSum + shadowed();
+                }
+                outer += 5;
+                return inner();
+            }
+            make();
+            "#,
+        );
+        assert_eq!(
+            val.to_i32(&mut Context::default()).unwrap(),
+            15 + 7 + 100 + 999
+        );
+    }
+
+    #[test]
+    fn lazy_arrow_this_new_target_and_arguments() {
+        let val = eval_js(
+            r#"
+            function Box(v) {
+                const readThis = () => {
+                    const nested = () => this.v;
+                    return nested();
+                };
+                const readTarget = () => {
+                    return new.target === Box ? 1 : 0;
+                };
+                const readArgs = () => {
+                    return arguments[0] + arguments.length;
+                };
+                this.v = v;
+                this.res = readThis() + readTarget() * 100 + readArgs();
+            }
+            new Box(20).res;
+            "#,
+        );
+        assert_eq!(val.to_i32(&mut Context::default()).unwrap(), 20 + 100 + 21);
+    }
+
+    #[test]
+    fn lazy_named_function_expression_self_ref() {
+        let val = eval_js(
+            r#"
+            function wrap() {
+                let fact = 999;
+                const fn = function fact(n) {
+                    return n <= 1 ? 1 : n * fact(n - 1);
+                };
+                return fn(5) + fact;
+            }
+            wrap();
+            "#,
+        );
+        assert_eq!(val.to_i32(&mut Context::default()).unwrap(), 120 + 999);
+    }
+
+    #[test]
+    fn lazy_div_regex_and_template_runtime() {
+        let val = eval_js(
+            r#"
+            function calc(a, b) {
+                let x = a / b;
+                x /= 2;
+                const re = /foo\/bar/g;
+                const ok = re.test("foo/bar") ? 1 : 0;
+                const tpl = `${a / b}`;
+                const arr = [12];
+                const d = arr[0] / 3;
+                return x + ok + Number(tpl) + d;
+            }
+            calc(20, 5);
+            "#,
+        );
+        assert_eq!(val.to_i32(&mut Context::default()).unwrap(), 2 + 1 + 4 + 4);
+    }
+
+    #[test]
+    fn lazy_tostring_and_stack_line_numbers_with_unicode() {
+        let val = eval_js(
+            r#"
+            // Line 2 with emoji 🚀🔥 and 中文 to shift UTF-8 vs UTF-16 offsets
+            const prefix = "🚀🔥中文";
+            function targetFn(x) {
+                const nested = function innerFn(y) {
+                    return y + 1;
+                };
+                if (x < 0) {
+                    throw new Error("boom");
+                }
+                return nested(x) + "|" + nested.toString();
+            }
+            let stackLine = "";
+            try {
+                targetFn(-1);
+            } catch (e) {
+                stackLine = String(e.stack);
+            }
+            targetFn.toString() + "---" + targetFn(41) + "---" + stackLine;
+            "#,
+        );
+        let s = val
+            .as_string()
+            .expect("string result")
+            .to_std_string_escaped();
+        assert!(
+            s.contains("function targetFn(x) {"),
+            "outer lazy fn toString mismatch: {s}"
+        );
+        assert!(
+            s.contains("42|function innerFn(y) {"),
+            "nested fn toString inside re-parsed lazy fn mismatch: {s}"
+        );
+        // `throw new Error("boom");` is on line 9 of the raw string above
+        assert!(
+            s.contains(":9:"),
+            "expected accurate line 9 in stack trace, got: {s}"
+        );
+    }
+
+    #[test]
+    fn lazy_destructuring_arrows_and_nested_generator_runtime() {
+        let val = eval_js(
+            r#"
+            function makeRunner(factor) {
+                function run(pairs) {
+                    const sums = pairs.map(([a, b]) => a * factor + b);
+                    const objs = pairs.map(([a, b]) => ({ a, b }));
+                    const withDef = objs.map(({ a, b = 10 }) => a + b);
+                    function* gen(xs) {
+                        for (const x of xs) {
+                            yield x + factor;
+                        }
+                        yield* [100];
+                    }
+                    let total = 0;
+                    for (const v of gen(sums)) total += v;
+                    for (const v of withDef) total += v;
+                    return total;
+                }
+                return run([[1, 2], [3, 4]]);
+            }
+            makeRunner(10);
+            "#,
+        );
+        // sums = [12, 34], gen(sums) = [22, 44, 100] -> 166; withDef = [3, 7] -> 10; total = 176
+        assert_eq!(val.to_i32(&mut Context::default()).unwrap(), 176);
     }
 }

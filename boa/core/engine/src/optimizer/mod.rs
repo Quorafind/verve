@@ -9,6 +9,7 @@ use crate::Context;
 use bitflags::bitflags;
 use boa_ast::{
     Expression, StatementList,
+    function::FunctionBody,
     statement::Statement,
     visitor::{VisitWith, VisitorMut},
 };
@@ -91,75 +92,94 @@ impl fmt::Display for OptimizerStatistics {
 pub(crate) struct Optimizer<'context> {
     statistics: OptimizerStatistics,
     context: &'context mut Context,
+    enter_functions: bool,
 }
 
 impl<'context> Optimizer<'context> {
-    /// Create a optimizer.
+    /// Create a full AST optimizer that also descends into function bodies.
     pub(crate) fn new(context: &'context mut Context) -> Self {
         Self {
             statistics: OptimizerStatistics::default(),
             context,
+            enter_functions: true,
         }
     }
 
-    /// Run the constant folding optimization on an expression.
-    fn run_constant_folding_pass(&mut self, expr: &mut Expression) -> bool {
-        self.statistics.constant_folding_run_count += 1;
-
-        let mut has_changes = false;
-        for _ in 0..Self::MAX_PASS_ITERATIONS {
-            self.statistics.constant_folding_pass_count += 1;
-            let mut walker = Walker::new(|expr| -> PassAction<Expression> {
-                ConstantFolding::fold_expression(expr, self.context)
-            });
-            // NOTE: postoder traversal is optimal for constant folding,
-            // since it evaluates the tree bottom-up.
-            walker.walk_expression_postorder(expr);
-            if !walker.changed() {
-                break;
-            }
-            has_changes = true;
+    /// Create a shallow AST optimizer that optimizes top-level statements and expressions
+    /// without eagerly traversing unexecuted function bodies during cold script parsing.
+    pub(crate) fn new_shallow(context: &'context mut Context) -> Self {
+        Self {
+            statistics: OptimizerStatistics::default(),
+            context,
+            enter_functions: false,
         }
-        has_changes
     }
 
     /// Maximum number of iterations for optimization passes.
     /// This prevents infinite loops if a pass has a bug that keeps producing changes.
     const MAX_PASS_ITERATIONS: usize = 10;
 
-    /// Run the strength reduction optimization on an expression.
-    fn run_strength_reduction_pass(&mut self, expr: &mut Expression) -> bool {
-        self.statistics.strength_reduction_run_count += 1;
+    fn run_all(&mut self, expr: &mut Expression) {
+        let options = self.context.optimizer_options();
+        let fold = options.contains(OptimizerOptions::CONSTANT_FOLDING);
+        let reduce = options.contains(OptimizerOptions::STRENGTH_REDUCTION);
+        if !fold && !reduce {
+            return;
+        }
 
-        let mut has_changes = false;
+        if fold {
+            self.statistics.constant_folding_run_count += 1;
+        }
+        if reduce {
+            self.statistics.strength_reduction_run_count += 1;
+        }
+
+        let enter_functions = self.enter_functions;
+        // Postorder traversal evaluates bottom-up, so combining constant folding and strength
+        // reduction into a single walk halves traversal work and typically converges on pass 1.
         for _ in 0..Self::MAX_PASS_ITERATIONS {
-            self.statistics.strength_reduction_pass_count += 1;
-            let mut walker = Walker::new(|expr| -> PassAction<Expression> {
-                StrengthReduction::reduce_expression(expr)
-            });
+            if fold {
+                self.statistics.constant_folding_pass_count += 1;
+            }
+            if reduce {
+                self.statistics.strength_reduction_pass_count += 1;
+            }
+
+            let mut walker = Walker::new(
+                |expr| -> PassAction<Expression> {
+                    let mut changed = false;
+                    if fold {
+                        match ConstantFolding::fold_expression(expr, self.context) {
+                            PassAction::Keep => {}
+                            PassAction::Modified => changed = true,
+                            PassAction::Replace(new) => {
+                                *expr = new;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if reduce {
+                        match StrengthReduction::reduce_expression(expr) {
+                            PassAction::Keep => {}
+                            PassAction::Modified => changed = true,
+                            PassAction::Replace(new) => {
+                                *expr = new;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        PassAction::Modified
+                    } else {
+                        PassAction::Keep
+                    }
+                },
+                enter_functions,
+            );
             walker.walk_expression_postorder(expr);
             if !walker.changed() {
                 break;
             }
-            has_changes = true;
-        }
-        has_changes
-    }
-
-    fn run_all(&mut self, expr: &mut Expression) {
-        if self
-            .context
-            .optimizer_options()
-            .contains(OptimizerOptions::CONSTANT_FOLDING)
-        {
-            self.run_constant_folding_pass(expr);
-        }
-        if self
-            .context
-            .optimizer_options()
-            .contains(OptimizerOptions::STRENGTH_REDUCTION)
-        {
-            self.run_strength_reduction_pass(expr);
         }
     }
 
@@ -181,6 +201,16 @@ impl<'context> Optimizer<'context> {
 
 impl<'ast> VisitorMut<'ast> for Optimizer<'_> {
     type BreakTy = ();
+
+    fn visit_function_body_mut(
+        &mut self,
+        node: &'ast mut FunctionBody,
+    ) -> ControlFlow<Self::BreakTy> {
+        if !self.enter_functions {
+            return ControlFlow::Continue(());
+        }
+        node.visit_with_mut(self)
+    }
 
     fn visit_expression_mut(&mut self, node: &'ast mut Expression) -> ControlFlow<Self::BreakTy> {
         self.run_all(node);

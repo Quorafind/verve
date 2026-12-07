@@ -14,6 +14,7 @@
 
 mod bytes;
 mod copy;
+pub(crate) mod direct;
 mod tree;
 
 use boa_engine::{Context, JsResult, JsValue};

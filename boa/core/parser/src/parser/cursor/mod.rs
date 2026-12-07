@@ -21,6 +21,7 @@ pub(super) enum SemicolonResult<'s> {
 /// Token cursor.
 ///
 /// This internal structure gives basic testable operations to the parser.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 pub(super) struct Cursor<R> {
     buffered_lexer: BufferedLexer<R>,
@@ -37,6 +38,12 @@ pub(super) struct Cursor<R> {
 
     /// Tracks the number of tagged templates that are currently being parsed.
     tagged_templates_count: u32,
+
+    /// Whether eligible function bodies may be lazily pre-parsed without building AST nodes.
+    lazy_preparse: bool,
+
+    /// IIFE heuristic: when `true`, the immediately following parenthesized function is parsed eagerly.
+    eager_next_function: bool,
 }
 
 impl<R> Cursor<R>
@@ -51,7 +58,47 @@ where
             json_parse: false,
             identifier: 0,
             tagged_templates_count: 0,
+            lazy_preparse: false,
+            eager_next_function: false,
         }
+    }
+
+    /// Creates a new cursor starting at a specific source `pos` and `linear_pos`.
+    pub(super) fn new_at(reader: R, pos: boa_ast::Position, linear_pos: LinearPosition) -> Self {
+        Self {
+            buffered_lexer: Lexer::new_at(reader, pos, linear_pos).into(),
+            arrow: false,
+            json_parse: false,
+            identifier: 0,
+            tagged_templates_count: 0,
+            lazy_preparse: false,
+            eager_next_function: false,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn lazy_preparse(&self) -> bool {
+        self.lazy_preparse
+    }
+
+    #[inline]
+    pub(super) fn set_lazy_preparse(&mut self, lazy: bool) {
+        self.lazy_preparse = lazy;
+    }
+
+    #[inline]
+    pub(super) const fn eager_next_function(&self) -> bool {
+        self.eager_next_function
+    }
+
+    #[inline]
+    pub(super) fn set_eager_next_function(&mut self, eager: bool) {
+        self.eager_next_function = eager;
+    }
+
+    #[inline]
+    pub(super) fn take_eager_next_function(&mut self) -> bool {
+        std::mem::replace(&mut self.eager_next_function, false)
     }
 
     /// Sets the goal symbol of the cursor to `Module`.
@@ -312,6 +359,42 @@ where
     #[inline]
     pub(super) fn utf8_source(&self) -> Option<&str> {
         self.buffered_lexer.utf8_source()
+    }
+
+    #[inline]
+    pub(super) fn utf8_preparse_state(
+        &self,
+    ) -> Option<(&str, usize, boa_ast::Position, LinearPosition)> {
+        self.buffered_lexer.utf8_preparse_state()
+    }
+
+    #[inline]
+    pub(super) fn utf8_state_after_peek0(
+        &self,
+    ) -> Option<(&str, usize, boa_ast::Position, LinearPosition)> {
+        self.buffered_lexer.utf8_state_after_peek0()
+    }
+
+    #[inline]
+    pub(super) fn fast_forward_utf8(
+        &mut self,
+        byte_offset: usize,
+        pos: boa_ast::Position,
+        linear_pos: LinearPosition,
+    ) {
+        self.buffered_lexer
+            .fast_forward_utf8(byte_offset, pos, linear_pos);
+    }
+
+    #[inline]
+    pub(super) fn reset_to_utf8(
+        &mut self,
+        byte_offset: usize,
+        pos: boa_ast::Position,
+        linear_pos: LinearPosition,
+    ) {
+        self.buffered_lexer
+            .reset_to_utf8(byte_offset, pos, linear_pos);
     }
 
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {

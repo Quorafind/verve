@@ -34,7 +34,7 @@ mod sym;
 #[cfg(test)]
 mod tests;
 
-use alloc::{borrow::Cow, format, string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use raw::RawInterner;
 
 pub use sym::*;
@@ -415,32 +415,53 @@ impl Interner {
     {
         let string = string.into();
         self.get(string).unwrap_or_else(|| {
-            let (utf8, utf16) = match string {
-                JStrRef::Utf8(s) => (
-                    Some(Cow::Borrowed(s)),
-                    Cow::Owned(s.encode_utf16().collect()),
-                ),
-                JStrRef::Utf16(s) => (String::from_utf16(s).ok().map(Cow::Owned), Cow::Borrowed(s)),
+            let (index, utf16_index, is_latin1) = match string {
+                JStrRef::Utf8(s) => {
+                    let index = self.utf8_interner.intern(s.as_bytes());
+                    if s.is_ascii() {
+                        // Fast path: ASCII UTF-8 widens 1:1 to UTF-16 and is always Latin-1.
+                        let bytes = s.as_bytes();
+                        let utf16_index = if bytes.len() <= 64 {
+                            let mut stack = [0u16; 64];
+                            for (dst, &src) in stack[..bytes.len()].iter_mut().zip(bytes) {
+                                *dst = u16::from(src);
+                            }
+                            self.utf16_interner.intern(&stack[..bytes.len()])
+                        } else {
+                            let mut buf = Vec::with_capacity(bytes.len());
+                            buf.extend(bytes.iter().map(|&b| u16::from(b)));
+                            self.utf16_interner.intern(&buf)
+                        };
+                        (index, utf16_index, true)
+                    } else {
+                        let utf16: Vec<u16> = s.encode_utf16().collect();
+                        let is_latin1 = utf16.iter().all(|&c| c <= 0xFF);
+                        let utf16_index = self.utf16_interner.intern(&utf16);
+                        (index, utf16_index, is_latin1)
+                    }
+                }
+                JStrRef::Utf16(s) => {
+                    // We need a way to check for the strings that can be interned by `utf16_interner` but
+                    // not by `utf8_interner` (since there are some UTF-16 strings with surrogates that are
+                    // not representable in UTF-8), so we use the sentinel value `""` as a marker indicating
+                    // that the `Sym` corresponding to that string is only available in `utf16_interner`.
+                    //
+                    // We don't need to worry about matches with `""` inside `get`, because
+                    // `COMMON_STRINGS_UTF8` filters all the empty strings before interning.
+                    let index = if let Ok(utf8) = String::from_utf16(s) {
+                        self.utf8_interner.intern(utf8.as_bytes())
+                    } else {
+                        self.utf8_interner.intern_static(b"")
+                    };
+                    let utf16_index = self.utf16_interner.intern(s);
+                    let is_latin1 = s.iter().all(|&c| c <= 0xFF);
+                    (index, utf16_index, is_latin1)
+                }
             };
-
-            // We need a way to check for the strings that can be interned by `utf16_interner` but
-            // not by `utf8_interner` (since there are some UTF-16 strings with surrogates that are
-            // not representable in UTF-8), so we use the sentinel value `""` as a marker indicating
-            // that the `Sym` corresponding to that string is only available in `utf16_interner`.
-            //
-            // We don't need to worry about matches with `""` inside `get`, because
-            // `COMMON_STRINGS_UTF8` filters all the empty strings before interning.
-            let index = if let Some(utf8) = utf8 {
-                self.utf8_interner.intern(utf8.as_bytes())
-            } else {
-                self.utf8_interner.intern_static(b"")
-            };
-
-            let utf16_index = self.utf16_interner.intern(&utf16);
 
             assert_eq!(index, utf16_index);
 
-            self.latin1_flags.push(utf16.iter().all(|&c| c <= 0xFF));
+            self.latin1_flags.push(is_latin1);
 
             index
                 .checked_add(1 + COMMON_STRINGS_UTF8.len())
