@@ -4777,3 +4777,194 @@ fn t2_o21_fast_reg_sort_closure_regex_split_join_hash_and_map_entry_for_of() {
         .expect("stress o21 proto");
     assert_eq!(got_stress_proto, expected_proto);
 }
+
+#[test]
+fn t2_o22_thin_wb_cross_tlab_young_branchless_push_and_direct_concat() {
+    let script = r##"
+        // 1. Cross-TLAB young-set retention + non-GC diamond intersection: `parent` allocated
+        // before `child` and a non-GC `if/else` branch, then `parent.child = child` omits its
+        // write barrier on the fast path while `dirty_live_t2_objects_after_gc` protects GC.
+        function __o22_build_pair(i) {
+            const tag = "k" + i;
+            const parent = { id: i, child: null, sibling: null, label: "" };
+            const child = { val: i * 2, tag };
+            const sibling = { val: i * 3, tag };
+            if ((i & 1) === 0) {
+                parent.id = i + 1;
+            } else {
+                parent.id = i + 2;
+            }
+            parent.child = child;
+            parent.sibling = sibling;
+            parent.label = "node-" + i + "-" + child.tag + "-end";
+            return parent;
+        }
+
+        // 2. Old->old edge filtering (`mark_dirty_edge`) + compact Immix WB under heavy churn.
+        function makeNode(k) {
+            return { k, left: null, right: null };
+        }
+        function rotateTree(root, rounds) {
+            let cur = root;
+            for (let r = 0; r < rounds; r++) {
+                const l = cur.left;
+                if (l !== null) {
+                    cur.left = l.right;
+                    l.right = cur;
+                    cur = l;
+                }
+                const rr = cur.right;
+                if (rr !== null) {
+                    cur.right = rr.left;
+                    rr.left = cur;
+                    cur = rr;
+                }
+            }
+            return cur;
+        }
+
+        // 3. Branchless `TestDenseStore`/`GuardDenseStore` across Int32/Float64/Object/StringCell/LongString.
+        function pushMixed(n) {
+            const ints = [];
+            const objs = [];
+            const strs = [];
+            const longStr = "L".repeat(300);
+            for (let i = 0; i < n; i++) {
+                ints.push(i);
+                objs.push({ v: i, s: "k" + i });
+                strs.push((i & 15) === 0 ? longStr : ("p" + i + "_" + (i & 7)));
+            }
+            // Also widen PackedInt32 -> PackedNumber -> PackedAny cleanly via slow path.
+            ints.push(1.5);
+            ints.push("tail");
+            let s = 0;
+            for (const o of objs) {
+                s += o.v + o.s.length;
+            }
+            return ints.length + objs.length + strs.length + s + strs[0].length + strs[1].length;
+        }
+
+        // 4. Nursery `StringCell` kept live across repeated allocations (tests String stack_map!).
+        function stringAcrossAlloc(n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const liveStr = "live_" + i;
+                const liveChain = "c_" + i + "_" + (i * 3);
+                const trash = { a: { b: i }, c: [i, i + 1, i + 2, i + 3] };
+                acc += liveStr.length + liveChain.length + trash.a.b + trash.c[2];
+            }
+            return acc;
+        }
+
+        // Build a long-lived tree first, then churn allocations so nodes promote to old-gen,
+        // then rotate old->old edges and also link young nodes into old nodes.
+        let root = makeNode(0);
+        let tail = root;
+        for (let i = 1; i < 64; i++) {
+            const n = makeNode(i);
+            if ((i & 1) === 0) {
+                tail.left = n;
+            } else {
+                tail.right = n;
+            }
+            tail = n;
+        }
+
+        let checksum = 0;
+        const keep = [];
+        for (let i = 0; i < 600; i++) {
+            const p = __o22_build_pair(i);
+            checksum += p.id + p.child.val + p.sibling.val + p.label.length;
+            if ((i & 7) === 0) keep.push(p);
+        }
+        root = rotateTree(root, 400);
+        // Old-to-young link after promotion must survive subsequent allocations/GC.
+        root.left = makeNode(9999);
+        for (let r = 0; r < 12; r++) {
+            checksum += pushMixed(120);
+            checksum += stringAcrossAlloc(150);
+        }
+        let keepCheck = 0;
+        for (const p of keep) {
+            keepCheck += p.child.val + p.sibling.val + p.label.length;
+        }
+        globalThis.__o22_build_pair = __o22_build_pair;
+        checksum + ":" + keepCheck + ":" + root.k + ":" + root.left.k;
+    "##;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o22 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o22 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify O22-2: `__o22_build_pair` eliminates write barriers on `parent.child = child` and
+    // `parent.arr = arr` even though `child` and `arr` are allocated AFTER `parent`.
+    let pair_fobj = def
+        .global_object()
+        .get(crate::JsString::from("__o22_build_pair"), &mut def)
+        .expect("pair fn")
+        .as_object()
+        .expect("fn obj");
+    let (cb, _, _) =
+        crate::object::cell::cell_function_inline_info(pair_fobj.cell_ptr()).expect("cb");
+    let fb = crate::object::cell::cell_function_feedback_cell(pair_fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+    let mir = crate::vm::opt::debug_optimized_mir_with_self(
+        &mut def,
+        &cb,
+        fb,
+        Some(pair_fobj.cell_ptr()),
+    )
+    .expect("mir");
+    // Only `parent.label = ...` (after `CallRuntime(AddChain)`) may retain a write barrier;
+    // `parent.child = child` and `parent.arr = arr` (separated only by `Allocate`/`AllocElements`)
+    // must have `wb == false`!
+    let wb_stores: Vec<String> = mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(bid, b)| b.insts.iter().map(move |&iid| (bid, iid)))
+        .filter(|&(_, iid)| {
+            matches!(
+                mir.insts[iid].op,
+                boa_mir::Op::StoreField(_, _, _, _, true)
+                    | boa_mir::Op::StoreFieldChecked(_, _, _, true, _)
+            )
+        })
+        .map(|(bid, iid)| format!("{bid:?}:{iid:?}: {:?}", mir.insts[iid].op))
+        .collect();
+    assert!(
+        wb_stores.len() <= 1,
+        "expected <= 1 write-barriered store in __o22_build_pair (only post-AddChain label), found {}:\n{}",
+        wb_stores.len(),
+        wb_stores.join("\n"),
+    );
+
+    // Moving-GC strict (`move_all` + `verify`) + `T2Eager` stress test!
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o22 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o22 eval");
+    assert_eq!(got_stress, expected);
+}

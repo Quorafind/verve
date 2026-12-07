@@ -306,7 +306,8 @@ impl Lowerer<'_, '_> {
         self.b.switch_to_block(fast_bb);
         self.store_t(val_v, ptr, disp);
         if wb {
-            self.emit_write_barrier(obj_v, val_v);
+            let val_known_gc = self.func.values[val].ty == crate::ir::TypeSet::OBJECT;
+            self.emit_write_barrier(obj_v, val_v, val_known_gc);
         }
         self.b.ins().jump(done_bb, &[]);
 
@@ -318,23 +319,34 @@ impl Lowerer<'_, '_> {
         Ok(None)
     }
 
-    pub(super) fn emit_write_barrier(&mut self, owner: Value, value: Value) {
-        let is_gc = self.is_gc_cell_tag(value);
-        let (chk_bb, no_mask_bb, side_bb, bmp_bb, wb_bb, inv_bb, call_bb, cont_bb) = (
-            self.b.create_block(),
+    pub(super) fn emit_write_barrier(&mut self, owner: Value, value: Value, val_known_gc: bool) {
+        if self.inline_immix_wb {
+            self.emit_write_barrier_compact(owner, value, val_known_gc);
+            return;
+        }
+        let cont_bb = self.b.create_block();
+        let chk_bb = if val_known_gc {
+            None
+        } else {
+            let is_gc = self.is_gc_cell_tag(value);
+            let bb = self.b.create_block();
+            self.b.ins().brif(is_gc, bb, &[], cont_bb, &[]);
+            Some(bb)
+        };
+        let (no_mask_bb, side_bb, bmp_bb, wb_bb, inv_bb, call_bb) = (
             self.cold_block(),
             self.b.create_block(),
             self.b.create_block(),
             self.cold_block(),
             self.cold_block(),
             self.cold_block(),
-            self.b.create_block(),
         );
-        self.b.ins().brif(is_gc, chk_bb, &[], cont_bb, &[]);
 
         // Fast inline Immix bitmap filter when `block_mask` is configured (all live engine runs);
         // unit tests without real Immix blocks leave `block_mask == 0` and check `side_table_base`.
-        self.b.switch_to_block(chk_bb);
+        if let Some(bb) = chk_bb {
+            self.b.switch_to_block(bb);
+        }
         let block_mask = self.load_jcx_ptr(jit_context_offsets::BLOCK_MASK);
         self.br_nz(block_mask, side_bb, no_mask_bb);
 
@@ -381,6 +393,60 @@ impl Lowerer<'_, '_> {
         self.br_nz(fn_ptr, call_bb, cont_bb);
 
         self.b.switch_to_block(call_bb);
+        let sig = self.write_barrier_sig();
+        self.b
+            .ins()
+            .call_indirect(sig, fn_ptr, &[self.jcx, owner, value]);
+        self.meta.call_frame_states.push(None);
+        self.b.ins().jump(cont_bb, &[]);
+        self.b.switch_to_block(cont_bb);
+    }
+
+    /// Compact inline Immix write barrier for live engine execution: constant `IMMIX_BLOCK_MASK`,
+    /// optional tag-check elision when `val_known_gc`, and a single out-of-line cold call block.
+    fn emit_write_barrier_compact(&mut self, owner: Value, value: Value, val_known_gc: bool) {
+        let (bmp_bb, cold_bb, cont_bb) = (
+            self.b.create_block(),
+            self.cold_block(),
+            self.b.create_block(),
+        );
+        if !val_known_gc {
+            let side_bb = self.b.create_block();
+            let is_gc = self.is_gc_cell_tag(value);
+            self.b.ins().brif(is_gc, side_bb, &[], cont_bb, &[]);
+            self.b.switch_to_block(side_bb);
+        }
+        let owner_ptr = self.untag_pointer(owner);
+        let hdr = self.load_t(I64, owner_ptr, 0);
+        let special = self.b.ins().band_imm_s(hdr, WB_SPECIAL_MASK);
+        self.br_nz(special, cold_bb, bmp_bb);
+
+        self.b.switch_to_block(bmp_bb);
+        let block_base = self.b.ins().band_imm_s(owner_ptr, !BLOCK_OFF_MASK);
+        let side_ptr = self.load_t(
+            self.ptr_ty,
+            block_base,
+            jcx_offset(IMMIX_SIDE_TABLE_PTR_OFFSET),
+        );
+        let off = self.b.ins().band_imm_s(owner_ptr, BLOCK_OFF_MASK);
+        let word_byte = self.b.ins().ushr_imm_s(off, 6);
+        let word_byte = self.b.ins().band_imm_s(word_byte, !7);
+        let bit_shift = self.b.ins().ushr_imm_s(off, 3);
+        let word_base = self.b.ins().iadd(side_ptr, word_byte);
+        let mark_word = self.load_t(I64, word_base, jcx_offset(IMMIX_MARK_BITMAP_OFFSET));
+        let log_word = self.load_t(I64, word_base, jcx_offset(IMMIX_LOGGED_BITMAP_OFFSET));
+        let unlogged_old = self.b.ins().band_not(mark_word, log_word);
+        let shifted = self.b.ins().ushr(unlogged_old, bit_shift);
+        let need_wb = self.b.ins().band_imm_s(shifted, 1);
+        self.br_nz(need_wb, cold_bb, cont_bb);
+
+        self.b.switch_to_block(cold_bb);
+        let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        let fn_ptr = self.load_t(
+            self.ptr_ty,
+            table,
+            jcx_offset(RuntimeFn::WriteBarrier.table_byte_offset()),
+        );
         let sig = self.write_barrier_sig();
         self.b
             .ins()

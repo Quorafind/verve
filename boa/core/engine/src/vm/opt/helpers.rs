@@ -30,7 +30,8 @@ use crate::object::protectors::ProtectorKind;
 use crate::object::shape::v2::ShapeCell;
 use crate::object::string_cell::{
     MAX_HEAP_STRING_BYTES, alloc_latin1_string_cell_in, raw_string_len, raw_strings_equal,
-    raw_to_js_string, try_bump_alloc_latin1_string_cell, with_raw_js_str,
+    raw_to_js_string, string_cell_as_latin1, try_bump_alloc_latin1_string_cell,
+    try_bump_write_latin1_string_cell_direct, with_raw_js_str,
 };
 use crate::object::{ErasedObjectData, cell_to_js_object};
 use crate::value::JsValue;
@@ -57,7 +58,7 @@ pub(super) extern "C" fn rt_t2_write_barrier(
         return;
     }
     if let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(owner_bits)) {
-        boa_heap::mark_dirty_cell(cell);
+        boa_heap::mark_dirty_edge(cell, val);
     }
 }
 
@@ -257,6 +258,37 @@ fn primitive_to_ascii<'a>(
     }
 }
 
+/// Ultra-fast zero-safepoint path for `HeapString(Latin1) + Int32` (e.g. `'k' + i`, `'ab' + i`):
+/// skips `ryu_js::Buffer` setup, double tag decoding, and closure indirection.
+#[inline]
+fn try_bump_heap_latin1_plus_i32(
+    bump: &mut Bump,
+    lhs_raw: RawValue,
+    rhs_raw: RawValue,
+) -> Option<u64> {
+    if lhs_raw.tag() != ValueTag::HeapString {
+        return None;
+    }
+    let n = rhs_raw.as_i32()?;
+    let lhs_cell = boa_heap::heap_string_ptr_from_raw_value(lhs_raw)?;
+    // SAFETY: No GC runs before TLAB bump completes; `lhs_cell` is a live `StringCell`.
+    let lb = unsafe { string_cell_as_latin1(lhs_cell) }?;
+    let mut ibuf = [0u8; 12];
+    let rb = format_i32_bytes(n, &mut ibuf);
+    let total = lb.len() + rb.len();
+    if total > MAX_HEAP_STRING_BYTES {
+        return None;
+    }
+    try_bump_alloc_latin1_string_cell(bump, total, |dst| {
+        // SAFETY: `dst.len() == lb.len() + rb.len()`.
+        unsafe {
+            ptr::copy_nonoverlapping(lb.as_ptr(), dst.as_mut_ptr(), lb.len());
+            ptr::copy_nonoverlapping(rb.as_ptr(), dst.as_mut_ptr().add(lb.len()), rb.len());
+        }
+    })
+    .map(RawValue::to_bits)
+}
+
 /// Pure TLAB-only bump helper for `DirectT2Batch` binary `+` (`String + primitive` / `String + String`).
 /// Returns `UNDEFINED_BITS` and sets `jcx.code_invalidated = 1` on TLAB exhaustion or non-fast types
 /// so `DirectT2Batch` safely deopts and falls back to `JsObject::call`.
@@ -269,6 +301,9 @@ pub(super) extern "C" fn rt_direct_add_generic(
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
     let lhs_raw = RawValue::from_bits(lhs_bits);
     let rhs_raw = RawValue::from_bits(rhs_bits);
+    if let Some(bits) = try_bump_heap_latin1_plus_i32(&mut exec.jcx.bump, lhs_raw, rhs_raw) {
+        return bits;
+    }
     let mut ibuf = [0u8; 12];
     let mut rbuf = ryu_js::Buffer::new();
     let res = if lhs_raw.is_any_string() && rhs_raw.is_any_string() {
@@ -415,6 +450,9 @@ pub(super) extern "C" fn rt_t2_add_generic(
 
     let lhs_raw = RawValue::from_bits(lhs_bits);
     let rhs_raw = RawValue::from_bits(rhs_bits);
+    if let Some(bits) = try_bump_heap_latin1_plus_i32(&mut exec.jcx.bump, lhs_raw, rhs_raw) {
+        return bits;
+    }
     let mut ibuf = [0u8; 12];
     let mut rbuf = ryu_js::Buffer::new();
 
@@ -603,17 +641,30 @@ fn concat_slice_impl(
     // SAFETY: Caller packed `count` valid `u64` raw values onto its stack slot.
     let raws = unsafe { core::slice::from_raw_parts(raws_ptr, count) };
 
-    let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
-    let (fast_len, all_prim_or_str) = pack_latin1_parts(raws, &mut stack_buf);
+    // Fast path: pack Latin-1 parts directly into the active JIT nursery TLAB with zero
+    // intermediate stack buffer copy when >= 272 bytes remain in the bump window.
+    let mut all_prim_or_str = true;
+    if let Some(raw) = try_bump_write_latin1_string_cell_direct(&mut exec.jcx.bump, |dst| {
+        let (written, prim_ok) = pack_latin1_parts(raws, dst);
+        all_prim_or_str = prim_ok;
+        written
+    }) {
+        return raw.to_bits();
+    }
 
-    if let Some(written) = fast_len {
-        // SAFETY: `pack_latin1_parts` initialized `stack_buf[..written]`.
-        let slice =
-            unsafe { core::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), written) };
-        if let Some(bits) = finish_latin1_heap_string(exec, context, written, |dst| {
-            dst.copy_from_slice(slice);
-        }) {
-            return bits;
+    if all_prim_or_str {
+        let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
+        let (fast_len, prim_ok) = pack_latin1_parts(raws, &mut stack_buf);
+        all_prim_or_str = prim_ok;
+        if let Some(written) = fast_len {
+            // SAFETY: `pack_latin1_parts` initialized `stack_buf[..written]`.
+            let slice =
+                unsafe { core::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), written) };
+            if let Some(bits) = finish_latin1_heap_string(exec, context, written, |dst| {
+                dst.copy_from_slice(slice);
+            }) {
+                return bits;
+            }
         }
     }
 

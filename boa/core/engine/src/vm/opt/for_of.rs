@@ -576,7 +576,8 @@ impl GraphCtx {
         });
 
         self.b.switch_to_block(step_bb);
-        self.b.emit_void(Op::GuardDenseArray(arr), Some(fs));
+        // `emit_guard_standard_array_shape` in `arr_bb` already proved `arr` has one of the 7
+        // standard dense array shapes, and `GuardObject(elems)` below rejects empty `NULL` backing.
         let elems = self.b.emit_val(
             Op::LoadField(
                 arr,

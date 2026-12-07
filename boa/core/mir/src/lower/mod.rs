@@ -56,6 +56,10 @@ pub struct LowerOptions {
     pub verify_clif: bool,
     /// Cranelift backend optimization level.
     pub opt_level: OptLevel,
+    /// Emit compact inline Immix write barriers using constant `IMMIX_BLOCK_MASK` and a single
+    /// cold runtime-call block (enabled in live engine execution where `JitContext` always binds
+    /// a real Immix heap and runtime table).
+    pub inline_immix_wb: bool,
 }
 
 impl Default for LowerOptions {
@@ -64,6 +68,7 @@ impl Default for LowerOptions {
             verify_mir: cfg!(debug_assertions),
             verify_clif: cfg!(debug_assertions),
             opt_level: OptLevel::Speed,
+            inline_immix_wb: false,
         }
     }
 }
@@ -143,7 +148,7 @@ pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOut
     if let Some(fast_out) = fast_self::try_lower_and_compile(func, &*isa, *options)? {
         return Ok(fast_out);
     }
-    let (clif_func, meta) = lower_to_clif(func, &*isa)?;
+    let (clif_func, meta) = lower_to_clif(func, &*isa, options.inline_immix_wb)?;
     let (mut code, safepoints, mut meta) = compile_standard_clif(clif_func, meta, &*isa)?;
     let mut fast_reg_offset = None;
     if let Some(uses_env) = is_fast_reg_eligible(func)
@@ -327,7 +332,7 @@ fn prepare_clif(
         verify(func).map_err(LowerError::VerifyFailed)?;
     }
     let isa = cached_isa(options)?;
-    let (clif_func, meta) = lower_to_clif(func, &*isa)?;
+    let (clif_func, meta) = lower_to_clif(func, &*isa, options.inline_immix_wb)?;
     Ok((isa, clif_func, meta))
 }
 
@@ -423,6 +428,7 @@ pub(super) struct Lowerer<'a, 'b> {
     pub(super) call_conv: CallConv,
     pub(super) ptr_ty: Type,
     pub(super) mode: EntryMode,
+    pub(super) inline_immix_wb: bool,
     pub(super) jcx: Value,
     pub(super) args_ptr: Value,
     pub(super) out_ret: Value,
@@ -436,7 +442,11 @@ pub(super) struct Lowerer<'a, 'b> {
     pub(super) meta: LowerMeta,
 }
 
-fn lower_to_clif(func: &Func, isa: &dyn TargetIsa) -> Result<(Function, LowerMeta), LowerError> {
+fn lower_to_clif(
+    func: &Func,
+    isa: &dyn TargetIsa,
+    inline_immix_wb: bool,
+) -> Result<(Function, LowerMeta), LowerError> {
     let (call_conv, ptr_ty) = (CallConv::triple_default(isa.triple()), isa.pointer_type());
     let mut sig = Signature::new(call_conv);
     sig.params.extend([AbiParam::new(ptr_ty); 3]);
@@ -458,6 +468,7 @@ fn lower_to_clif(func: &Func, isa: &dyn TargetIsa) -> Result<(Function, LowerMet
             call_conv,
             ptr_ty,
             mode: EntryMode::Standard,
+            inline_immix_wb,
             jcx,
             args_ptr,
             out_ret,
@@ -530,6 +541,7 @@ fn lower_to_clif_fast_reg(
                 reg_params: [a0, a1, a2],
                 deopt_hole_bb: None,
             },
+            inline_immix_wb: false,
             jcx,
             args_ptr: jcx,
             out_ret: jcx,
@@ -695,7 +707,7 @@ impl Lowerer<'_, '_> {
     pub(super) fn bind_value(&mut self, vid: ValueId, cv: Value) {
         if self.func.values[vid].repr == Repr::Tagged {
             let ty = self.func.values[vid].ty;
-            if ty.is_empty() || ty.contains(TypeSet::OBJECT) {
+            if ty.is_empty() || ty.intersects(TypeSet::OBJECT | TypeSet::STRING) {
                 self.b.declare_value_needs_stack_map(cv);
             }
         }

@@ -529,6 +529,7 @@ fn lower_mir_to_opt_code(
         verify_mir: cfg!(debug_assertions),
         verify_clif: cfg!(debug_assertions),
         opt_level: OptLevel::Speed,
+        inline_immix_wb: true,
     };
     let output = lower_and_compile(&built.func, &lower_opts).ok()?;
     if output
@@ -995,6 +996,7 @@ pub(crate) fn diagnose_code_block(
         verify_mir: true,
         verify_clif: true,
         opt_level: OptLevel::Speed,
+        inline_immix_wb: true,
     };
     let output =
         lower_and_compile(&built.func, &lower_opts).map_err(|e| format!("lower error: {e:?}"))?;

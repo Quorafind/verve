@@ -702,7 +702,8 @@ impl GraphCtx {
         let arr = self.reg_val(this_reg);
         let val = self.state[arg_idx];
         let val_ty = self.state_ty[arg_idx];
-        let val_wb = val_ty.contains(TypeSet::OBJECT);
+        let val_wb = !self.perm_str_vals.contains(&val)
+            && val_ty.intersects(TypeSet::OBJECT | TypeSet::STRING);
         let proto_ref = self.consts.intern(self.snap.array_proto);
 
         let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());

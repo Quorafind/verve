@@ -1130,6 +1130,21 @@ fn snapshot_array_proto_dict_slots(
             }
         }
     }
+    // Order hot non-empty packed array shapes (`PackedAny`, `PackedInt32`, `PackedNumber`) first
+    // so `for-of` shape dispatch hits on the first comparison for object/numeric arrays.
+    shapes.sort_by_key(|&s| {
+        // SAFETY: `s` is a live `ShapeCell` collected from the realm array template under no-GC.
+        match unsafe { ShapeCell::from_cell(s) }.elements_kind {
+            ElementsKind::PackedAny => 0u8,
+            ElementsKind::PackedInt32 => 1,
+            ElementsKind::PackedNumber => 2,
+            ElementsKind::Empty => 3,
+            ElementsKind::HoleyAny => 4,
+            ElementsKind::HoleyInt32 => 5,
+            ElementsKind::HoleyNumber => 6,
+            _ => 7,
+        }
+    });
     let slots = code
         .ic
         .iter()

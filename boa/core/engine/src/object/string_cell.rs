@@ -168,6 +168,82 @@ pub(crate) fn try_bump_alloc_latin1_string_cell<F: FnOnce(&mut [u8])>(
     RawValue::from_heap_string_addr(addr)
 }
 
+/// Borrows a live Latin-1 `StringCell`'s bytes directly without `JsStrVariant` dispatch.
+/// Returns `None` if the cell is UTF-16 encoded.
+///
+/// # Safety
+/// Caller guarantees `cell` is a live, non-forwarded `StringCell` and no GC runs for `'a`.
+#[inline]
+#[must_use]
+pub(crate) unsafe fn string_cell_as_latin1<'a>(cell: CellPtr) -> Option<&'a [u8]> {
+    // SAFETY: Caller upholds liveness and immobility for `'a`.
+    let hdr = unsafe { cell_prefix_ref::<StringCellHeader>(cell) };
+    if (hdr.flags_and_hash.get() & STRING_CELL_FLAG_UTF16) != 0 {
+        return None;
+    }
+    // SAFETY: Inline data at `+16` holds `hdr.len` Latin-1 bytes.
+    Some(unsafe {
+        slice::from_raw_parts(cell.as_ptr().add(STRING_CELL_DATA_OFFSET), hdr.len as usize)
+    })
+}
+
+/// Attempts to write a variable-length Latin-1 string directly into the active JIT nursery TLAB
+/// without an intermediate stack buffer copy.
+///
+/// Invokes `fill` with a `MAX_HEAP_STRING_BYTES` uninitialized destination buffer inside the TLAB
+/// when at least `align_up(16 + MAX_HEAP_STRING_BYTES, 8)` bytes remain. Returns:
+/// - `Some(raw)` if `fill` returned `Some(len)` (committing the TLAB cursor only when `len >= 2`),
+/// - `None` if the TLAB has insufficient headroom or `fill` returned `None` (cursor untouched).
+#[inline]
+pub(crate) fn try_bump_write_latin1_string_cell_direct<F>(
+    bump: &mut Bump,
+    fill: F,
+) -> Option<RawValue>
+where
+    F: FnOnce(&mut [core::mem::MaybeUninit<u8>; MAX_HEAP_STRING_BYTES]) -> Option<usize>,
+{
+    const MAX_CELL_BYTES: usize =
+        align_up(STRING_CELL_DATA_OFFSET + MAX_HEAP_STRING_BYTES, CELL_ALIGN);
+    if bump.cursor == 0 || bump.limit.saturating_sub(bump.cursor) < MAX_CELL_BYTES {
+        return None;
+    }
+    let addr = bump.cursor;
+    let base = ptr::with_exposed_provenance_mut::<u8>(addr);
+    // SAFETY: `[addr + 16, addr + 16 + MAX_HEAP_STRING_BYTES)` is writable uninitialized nursery
+    // memory within `[bump.cursor, bump.limit)`.
+    let dst_buf = unsafe {
+        &mut *base
+            .add(STRING_CELL_DATA_OFFSET)
+            .cast::<[core::mem::MaybeUninit<u8>; MAX_HEAP_STRING_BYTES]>()
+    };
+    let written = fill(dst_buf)?;
+    if written == 0 {
+        return Some(crate::value::inner::pack_string_leaf(
+            StaticJsStrings::EMPTY_STRING,
+        ));
+    }
+    if written == 1 {
+        // SAFETY: `fill` initialized `dst_buf[0]`.
+        let b = unsafe { dst_buf[0].assume_init() };
+        return Some(crate::value::inner::pack_string_leaf(
+            StaticJsStrings::latin1_char(b),
+        ));
+    }
+    let total = align_up(STRING_CELL_DATA_OFFSET + written, CELL_ALIGN);
+    bump.cursor = addr + total;
+    // SAFETY: `[addr, addr + total)` is now committed 8-byte-aligned Immix nursery memory.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_ptr_alignment)]
+    unsafe {
+        base.cast::<CellHeader>()
+            .write(CellHeader::new(&STRING_CELL_SHAPE));
+        base.add(STRING_CELL_LEN_OFFSET)
+            .cast::<u32>()
+            .write(written as u32);
+        base.add(STRING_CELL_FLAGS_OFFSET).cast::<u32>().write(0);
+    }
+    RawValue::from_heap_string_addr(addr)
+}
+
 /// Returns the UTF-16 code-unit length of a live `StringCell`.
 #[inline]
 #[must_use]
