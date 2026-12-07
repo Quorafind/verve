@@ -83,16 +83,27 @@ impl LayoutEngine {
         }
         let mut matched_nodes = 0usize;
         let mut any_changed = false;
-        let mut hit_indices: Vec<usize> = Vec::with_capacity(updates.len());
-        for (item_idx, item) in list_ref.items.iter().enumerate() {
-            if let crate::display_list::PaintItem::Image { node, image, .. } = item
-                && let Some((_, new_key)) = updates.iter().find(|(n, _)| n == node)
-            {
-                matched_nodes += 1;
-                if *image != *new_key {
-                    any_changed = true;
-                    hit_indices.push(item_idx);
+        let segs = list_ref.items.segments();
+        let aligned = !list_ref.chunks().is_empty() && list_ref.chunks().len() == segs.len();
+        if !aligned {
+            return None;
+        }
+        let mut touched_segs: Vec<usize> = Vec::with_capacity(updates.len());
+        for (seg_idx, seg) in segs.iter().enumerate() {
+            let mut seg_changed = false;
+            for item in seg.iter() {
+                if let crate::display_list::PaintItem::Image { node, image, .. } = item
+                    && let Some((_, new_key)) = updates.iter().find(|(n, _)| n == node)
+                {
+                    matched_nodes += 1;
+                    if *image != *new_key {
+                        any_changed = true;
+                        seg_changed = true;
+                    }
                 }
+            }
+            if seg_changed {
+                touched_segs.push(seg_idx);
             }
         }
         if matched_nodes < updates.len() {
@@ -105,27 +116,27 @@ impl LayoutEngine {
             self.stats.reused_chunks = list_ref.chunks().len();
             return Some(false);
         }
-        let mut items = (*list_ref.items).clone();
-        for &item_idx in &hit_indices {
-            if let crate::display_list::PaintItem::Image { node, image, .. } = &mut items[item_idx]
-                && let Some((_, new_key)) = updates.iter().find(|(n, _)| n == node)
-            {
-                *image = *new_key;
-            }
-        }
+        let mut next_segs: Vec<Arc<[crate::display_list::PaintItem]>> =
+            segs.iter().map(Arc::clone).collect();
         let mut chunks = (*list_ref.chunks).clone();
-        let mut rebuilt = 0usize;
-        for chunk in &mut chunks {
-            if hit_indices.iter().any(|&i| chunk.range.contains(&i)) {
-                chunk.revision = next_revision();
-                rebuilt += 1;
+        for &seg_idx in &touched_segs {
+            let mut owned = segs[seg_idx].to_vec();
+            for item in &mut owned {
+                if let crate::display_list::PaintItem::Image { node, image, .. } = item
+                    && let Some((_, new_key)) = updates.iter().find(|(n, _)| n == node)
+                {
+                    *image = *new_key;
+                }
             }
+            next_segs[seg_idx] = Arc::from(owned);
+            chunks[seg_idx].revision = next_revision();
         }
+        let rebuilt = touched_segs.len();
         self.stats.rebuilt_chunks = rebuilt;
         self.stats.reused_chunks = chunks.len().saturating_sub(rebuilt);
         let list = DisplayList {
             revision: 0,
-            items: items.into(),
+            items: crate::display_list::PaintItems::from_segments(next_segs),
             chunks: chunks.into(),
             ..(**list_ref).clone()
         };
@@ -183,7 +194,7 @@ impl LayoutEngine {
         }
         let list = DisplayList {
             revision: 0,
-            items: items.into(),
+            items,
             chunks: chunks.into(),
             ..(**list_ref).clone()
         };
