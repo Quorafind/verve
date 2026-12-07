@@ -13,9 +13,9 @@ use super::{
     FIELD_ACCESSORS, FIELD_METHODS, FOCUS_METHODS, FORM_ACCESSORS, FORM_METHODS,
     HTML_ELEMENT_ACCESSORS, HTML_ELEMENT_METHODS, INPUT_ACCESSORS, LABEL_ACCESSORS,
     OPTION_ACCESSORS, PLAIN_HTML_CLASSES, PROGRESS_ACCESSORS, ROW_ACCESSORS, ROW_METHODS,
-    SECTION_ACCESSORS, SECTION_METHODS, SELECT_ACCESSORS, SELECT_METHODS, STYLE_METHODS,
-    STYLED_ACCESSORS, SVG_CLASSES, TABLE_ACCESSORS, TABLE_METHODS, TEXTAREA_ACCESSORS, list_tokens,
-    sandbox_list,
+    SECTION_ACCESSORS, SECTION_METHODS, SELECT_ACCESSORS, SELECT_METHODS, STYLE_ACCESSORS,
+    STYLE_METHODS, STYLED_ACCESSORS, SVG_CLASSES, TABLE_ACCESSORS, TABLE_METHODS,
+    TEXTAREA_ACCESSORS, list_tokens, sandbox_list,
 };
 use crate::bind::node::{
     CHILD_NODE_ACCESSORS, CHILD_NODE_METHODS, PARENT_NODE_ACCESSORS, PARENT_NODE_METHODS, read_dom,
@@ -347,7 +347,9 @@ const EXTRA_ACCESSORS: &[(&str, &[Accessor])] = &[
                 Some(
                     (|this, _, cx| {
                         let id = node_of(this)?;
-                        sandbox_list(cx, id)
+                        crate::bind::live::same_object(this, "sandbox", cx, |cx| {
+                            sandbox_list(cx, id)
+                        })
                     }) as boa_engine::native_function::NativeFunctionPointer,
                 ),
                 Some(
@@ -457,7 +459,7 @@ fn install_handouts(context: &mut Context) -> JsResult<()> {
             construct: illegal_constructor,
             parent: None,
             methods: STYLE_METHODS,
-            accessors: &[],
+            accessors: STYLE_ACCESSORS,
             statics: &[],
             global: true,
         },

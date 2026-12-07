@@ -1,5 +1,68 @@
 //! The shape a clone has in memory: a tree of plain Rust values, nothing a realm owns.
 
+use boa_engine::{
+    JsString,
+    string::{JsStr, JsStrVariant},
+};
+
+/// A string carried across realms, keeping Latin-1 compact (1 byte/unit) instead of unconditionally
+/// widening every ASCII string to UTF-16.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CloneText {
+    Latin1(Vec<u8>),
+    Utf16(Vec<u16>),
+}
+
+impl CloneText {
+    pub(crate) fn from_js(text: &JsString) -> Self {
+        match text.as_str().variant() {
+            JsStrVariant::Latin1(bytes) => Self::Latin1(bytes.to_vec()),
+            JsStrVariant::Utf16(units) => Self::Utf16(units.to_vec()),
+        }
+    }
+
+    pub(crate) fn from_str(text: &str) -> Self {
+        if text.is_ascii() {
+            Self::Latin1(text.as_bytes().to_vec())
+        } else {
+            Self::Utf16(text.encode_utf16().collect())
+        }
+    }
+
+    pub(crate) fn to_js_string(&self) -> JsString {
+        match self {
+            Self::Latin1(bytes) => JsString::from(JsStr::latin1(bytes)),
+            Self::Utf16(units) => JsString::from(units.as_slice()),
+        }
+    }
+
+    pub(crate) fn eq_ascii(&self, ascii: &str) -> bool {
+        match self {
+            Self::Latin1(bytes) => bytes.as_slice() == ascii.as_bytes(),
+            Self::Utf16(units) => {
+                units.len() == ascii.len()
+                    && units
+                        .iter()
+                        .zip(ascii.bytes())
+                        .all(|(&u, b)| u == u16::from(b))
+            }
+        }
+    }
+
+    pub(crate) fn to_string_lossy(&self) -> String {
+        match self {
+            Self::Latin1(bytes) => {
+                if bytes.is_ascii() {
+                    String::from_utf8(bytes.clone()).unwrap_or_default()
+                } else {
+                    bytes.iter().map(|&b| char::from(b)).collect()
+                }
+            }
+            Self::Utf16(units) => String::from_utf16_lossy(units),
+        }
+    }
+}
+
 /// A value copied out of a realm. Objects are numbered in the order they were first met, and
 /// met again they are [`Tree::Seen`] — cycles and shared parts come out as they went in.
 #[derive(Clone, Debug)]
@@ -8,13 +71,13 @@ pub(crate) enum Tree {
     Null,
     Bool(bool),
     Number(f64),
-    /// UTF-16, as JavaScript keeps it: a lone surrogate crosses as it is.
-    String(Vec<u16>),
+    /// Latin-1 or UTF-16, as JavaScript keeps it: a lone surrogate crosses as it is.
+    String(CloneText),
     BigInt(String),
     Date(f64),
     RegExp {
-        source: Vec<u16>,
-        flags: Vec<u16>,
+        source: CloneText,
+        flags: CloneText,
     },
     /// An `ArrayBuffer`'s bytes.
     ArrayBuffer(Vec<u8>),
@@ -42,17 +105,12 @@ pub(crate) enum Tree {
         modified: Option<f64>,
     },
     Array(Vec<Tree>),
-    Object(Vec<(Vec<u16>, Tree)>),
+    Object(Vec<(CloneText, Tree)>),
     /// An error: its own properties, with its name and message among them.
-    Error(Vec<(Vec<u16>, Tree)>),
+    Error(Vec<(CloneText, Tree)>),
     Map(Vec<(Tree, Tree)>),
     Set(Vec<Tree>),
     Seen(usize),
-}
-
-/// `text` as the UTF-16 units JavaScript keeps it in.
-pub(super) fn utf16(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
 }
 
 /// Which of JavaScript's views a [`Tree::View`] came from. The discriminants are the numbers

@@ -1555,10 +1555,15 @@ impl CachedModule {
 
 /// Reads the header [`Writer::finish`] wrote: what code is, this format's and this build's,
 /// compiled from `source_text` against `realm`'s global scope.
+///
+/// When `verify_source_digest` is `false` (authenticated paths where the embedder already keyed
+/// and MAC-verified the entry against the exact source text), skips recomputing the source digest
+/// over the entire file and reads `source_len` from the authenticated header.
 fn read_header(
     reader: &mut Reader<'_>,
     source_text: &SourceText,
     realm: &Realm,
+    verify_source_digest: bool,
 ) -> Read<(Scope, Kind, usize)> {
     if reader.take(4)? != MAGIC {
         return Err("not written-down code");
@@ -1569,10 +1574,17 @@ fn read_header(
     if reader.u64()? != fingerprint() {
         return Err("written by another build");
     }
-    let (source_len, digest) = source_text.len_and_digest();
-    if reader.u64()? != source_len as u64 || reader.u64()? != digest {
-        return Err("compiled from another source text");
-    }
+    let source_len = if verify_source_digest {
+        let (source_len, digest) = source_text.len_and_digest();
+        if reader.u64()? != source_len as u64 || reader.u64()? != digest {
+            return Err("compiled from another source text");
+        }
+        source_len
+    } else {
+        let source_len = usize::try_from(reader.u64()?).map_err(|_| "source too long")?;
+        let _digest = reader.u64()?;
+        source_len
+    };
     let global = realm.scope().clone();
     if reader.u64()? != global_digest(&global) {
         return Err("compiled against another global scope");
@@ -1766,7 +1778,7 @@ fn read_module_inner(
         bytes: slice,
         pos: 0,
     };
-    let (global, kind, source_len) = read_header(&mut reader, source_text, realm)?;
+    let (global, kind, source_len) = read_header(&mut reader, source_text, realm, eager_verify)?;
     if kind != Kind::Module {
         return Err("not a module's code");
     }
@@ -1909,7 +1921,7 @@ fn read_script_inner(
         bytes: slice,
         pos: 0,
     };
-    let (global, kind, source_len) = read_header(&mut reader, source_text, realm)?;
+    let (global, kind, source_len) = read_header(&mut reader, source_text, realm, eager_verify)?;
     if kind != Kind::Script {
         return Err("not a script's code");
     }
