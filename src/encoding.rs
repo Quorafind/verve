@@ -426,25 +426,42 @@ fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
     let mut i = 0usize;
     let mut w = 0usize;
 
-    while i < src_len {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: x86_64 always supports SSE2; bounds `i + 16 <= src_len` and `w + 16 <= dst_len`
-        // guarantee all unaligned 16-byte loads and stores stay within `src` and `dst`.
-        unsafe {
-            use std::arch::x86_64::{
-                __m128i, _mm_loadu_si128, _mm_movemask_epi8, _mm_storeu_si128,
-            };
-            while i + 16 <= src_len && w + 16 <= dst_len {
-                let v = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
-                if _mm_movemask_epi8(v) == 0 {
-                    _mm_storeu_si128(dst_ptr.add(w).cast::<__m128i>(), v);
-                    i += 16;
-                    w += 16;
-                } else {
-                    break;
-                }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: x86_64 always supports SSE2; bounds `i + 16 <= src_len` and `w + 16 <= dst_len`
+    // guarantee all unaligned 16-byte loads/stores stay within `src` and `dst`, and `ascii_prefix`
+    // (`0..=15`) copies only exact leading ASCII bytes without writing past `dst[w + ascii_prefix]`.
+    unsafe {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_movemask_epi8, _mm_storeu_si128};
+        'simd: while i + 16 <= src_len && w + 16 <= dst_len {
+            let v = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+            let mask = _mm_movemask_epi8(v) as u32;
+            if mask == 0 {
+                _mm_storeu_si128(dst_ptr.add(w).cast::<__m128i>(), v);
+                i += 16;
+                w += 16;
+                continue;
             }
+            let ascii_prefix = mask.trailing_zeros() as usize;
+            if ascii_prefix > 0 {
+                std::ptr::copy_nonoverlapping(src_ptr.add(i), dst_ptr.add(w), ascii_prefix);
+                i += ascii_prefix;
+                w += ascii_prefix;
+            }
+            while i < src_len && w + 2 <= dst_len {
+                let b = *src_ptr.add(i);
+                if b < 0x80 {
+                    continue 'simd;
+                }
+                *dst_ptr.add(w) = 0xC0 | (b >> 6);
+                *dst_ptr.add(w + 1) = 0x80 | (b & 0x3F);
+                w += 2;
+                i += 1;
+            }
+            break;
         }
+    }
+
+    while i < src_len {
         #[cfg(not(target_arch = "x86_64"))]
         while i + 8 <= src_len && w + 8 <= dst_len {
             let chunk = u64::from_ne_bytes([
@@ -513,42 +530,90 @@ fn encode_utf16_into(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
     let mut i = 0usize;
     let mut w = 0usize;
 
-    while i < src_len {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: x86_64 always supports SSE2; bounds checks ensure all unaligned loads/stores
-        // stay within `src` and `dst`.
-        unsafe {
-            use std::arch::x86_64::{
-                __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
-                _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16, _mm_setzero_si128,
-                _mm_storel_epi64, _mm_storeu_si128,
-            };
-            let non_ascii_mask = _mm_set1_epi16(0xFF80_u16.cast_signed());
-            let zero = _mm_setzero_si128();
-            while i + 16 <= src_len && w + 16 <= dst_len {
-                let v0 = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
-                let v1 = _mm_loadu_si128(src_ptr.add(i + 8).cast::<__m128i>());
-                let masked = _mm_and_si128(_mm_or_si128(v0, v1), non_ascii_mask);
-                if _mm_movemask_epi8(_mm_cmpeq_epi8(masked, zero)) == 0xFFFF {
-                    let packed = _mm_packus_epi16(v0, v1);
-                    _mm_storeu_si128(dst_ptr.add(w).cast::<__m128i>(), packed);
-                    i += 16;
-                    w += 16;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: x86_64 always supports SSE2; loop bounds guarantee all unaligned loads/stores stay
+    // within `src` and `dst`, and `ascii_prefix` (`0..=15`) copies only exact leading ASCII bytes
+    // without touching any destination bytes past `w + ascii_prefix`.
+    unsafe {
+        use std::arch::x86_64::{
+            __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+            _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_storeu_si128,
+        };
+        let non_ascii_mask = _mm_set1_epi16(0xFF80_u16.cast_signed());
+        let zero = _mm_setzero_si128();
+        'simd: while i + 16 <= src_len && w + 16 <= dst_len {
+            let v0 = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+            let v1 = _mm_loadu_si128(src_ptr.add(i + 8).cast::<__m128i>());
+            let masked = _mm_and_si128(_mm_or_si128(v0, v1), non_ascii_mask);
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(masked, zero)) == 0xFFFF {
+                let packed = _mm_packus_epi16(v0, v1);
+                _mm_storeu_si128(dst_ptr.add(w).cast::<__m128i>(), packed);
+                i += 16;
+                w += 16;
+                continue;
+            }
+            let bad0 = (!(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v0, non_ascii_mask), zero))
+                as u32))
+                & 0xFFFF;
+            let bad1 = (!(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v1, non_ascii_mask), zero))
+                as u32))
+                & 0xFFFF;
+            let ascii_prefix = ((bad0 | (bad1 << 16)).trailing_zeros() >> 1) as usize;
+            if ascii_prefix > 0 {
+                let mut tmp = [0u8; 16];
+                _mm_storeu_si128(tmp.as_mut_ptr().cast::<__m128i>(), _mm_packus_epi16(v0, v1));
+                std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_ptr.add(w), ascii_prefix);
+                i += ascii_prefix;
+                w += ascii_prefix;
+            }
+            // Fast contiguous non-ASCII loop while at least 4 output bytes remain.
+            while i < src_len && w + 4 <= dst_len {
+                let u = *src_ptr.add(i);
+                if u < 0x80 {
+                    continue 'simd;
+                }
+                if u >= 0x800 && u.wrapping_sub(0xD800) >= 0x0800 {
+                    *dst_ptr.add(w) = (0xE0 | (u >> 12)) as u8;
+                    *dst_ptr.add(w + 1) = (0x80 | ((u >> 6) & 0x3F)) as u8;
+                    *dst_ptr.add(w + 2) = (0x80 | (u & 0x3F)) as u8;
+                    w += 3;
+                    i += 1;
+                } else if u < 0x800 {
+                    *dst_ptr.add(w) = (0xC0 | (u >> 6)) as u8;
+                    *dst_ptr.add(w + 1) = (0x80 | (u & 0x3F)) as u8;
+                    w += 2;
+                    i += 1;
+                } else if u <= 0xDBFF && i + 1 < src_len {
+                    let low = *src_ptr.add(i + 1);
+                    if (low & 0xFC00) == 0xDC00 {
+                        let cp =
+                            0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(low - 0xDC00));
+                        *dst_ptr.add(w) = (0xF0 | (cp >> 18)) as u8;
+                        *dst_ptr.add(w + 1) = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+                        *dst_ptr.add(w + 2) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+                        *dst_ptr.add(w + 3) = (0x80 | (cp & 0x3F)) as u8;
+                        w += 4;
+                        i += 2;
+                    } else {
+                        *dst_ptr.add(w) = 0xEF;
+                        *dst_ptr.add(w + 1) = 0xBF;
+                        *dst_ptr.add(w + 2) = 0xBD;
+                        w += 3;
+                        i += 1;
+                    }
                 } else {
-                    break;
+                    *dst_ptr.add(w) = 0xEF;
+                    *dst_ptr.add(w + 1) = 0xBF;
+                    *dst_ptr.add(w + 2) = 0xBD;
+                    w += 3;
+                    i += 1;
                 }
             }
-            if i + 8 <= src_len && w + 8 <= dst_len {
-                let v = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
-                let masked = _mm_and_si128(v, non_ascii_mask);
-                if _mm_movemask_epi8(_mm_cmpeq_epi8(masked, zero)) == 0xFFFF {
-                    let packed = _mm_packus_epi16(v, v);
-                    _mm_storel_epi64(dst_ptr.add(w).cast::<__m128i>(), packed);
-                    i += 8;
-                    w += 8;
-                }
-            }
+            break;
         }
+    }
+
+    while i < src_len {
         #[cfg(not(target_arch = "x86_64"))]
         {
             while i + 8 <= src_len && w + 8 <= dst_len {
