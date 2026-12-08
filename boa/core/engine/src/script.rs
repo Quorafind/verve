@@ -208,8 +208,7 @@ impl Script {
         let Ok(Some(bytes)) = self.code_cache(context) else {
             return Ok(self);
         };
-        let units = self.inner.source_text.code_points().unwrap_or(&[]);
-        let source = String::from_utf16_lossy(units);
+        let source = self.inner.source_text.to_utf8_string();
         let path = self.inner.path.clone();
         let realm = self.inner.realm.clone();
         Self::from_code_cache(&bytes, &source, path.as_deref(), Some(realm), context).or(Ok(self))

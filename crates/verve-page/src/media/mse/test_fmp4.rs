@@ -343,6 +343,35 @@ fn trex_box(track_id: u32, def_dur: u32) -> Vec<u8> {
     full_box(b"trex", 0, 0, &b)
 }
 
+/// 构造带 `edts/elst`（跳过 `media_time` ticks 编码延迟）的 H.264 视频 init segment。
+pub(crate) fn video_init_segment_with_elst(
+    track_id: u32,
+    timescale: u32,
+    width: u32,
+    height: u32,
+    duration_ticks: u32,
+    edit_media_time: i32,
+) -> Vec<u8> {
+    let mut elst_body = Vec::new();
+    elst_body.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+    elst_body.extend_from_slice(&duration_ticks.to_be_bytes()); // segment_duration
+    elst_body.extend_from_slice(&edit_media_time.to_be_bytes()); // media_time
+    elst_body.extend_from_slice(&1i16.to_be_bytes()); // media_rate_integer
+    elst_body.extend_from_slice(&0i16.to_be_bytes()); // media_rate_fraction
+    let elst = full_box(b"elst", 0, 0, &elst_body);
+    let edts = mp4_box(b"edts", &elst);
+
+    let base_trak = video_trak_box(track_id, timescale, width, height);
+    let trak_children = &base_trak[8..];
+    let trak = mp4_box(b"trak", &[&edts[..], trak_children].concat());
+    let mvex = mp4_box(b"mvex", &trex_box(track_id, 0));
+    let moov = mp4_box(
+        b"moov",
+        &[mvhd_box(timescale, duration_ticks), trak, mvex].concat(),
+    );
+    [ftyp_box(), moov].concat()
+}
+
 /// 构造 H.264 视频 init segment（`ftyp + moov`）。
 pub(crate) fn video_init_segment(
     track_id: u32,

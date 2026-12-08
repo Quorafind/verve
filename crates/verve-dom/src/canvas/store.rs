@@ -199,6 +199,47 @@ impl CanvasStore {
         });
         self.objects.retain(|_, object| object.upgrade().is_some());
     }
+
+    /// Registers a weak JS handle for `id` so [`prune_dead`](Self::prune_dead) keeps the backing
+    /// store entry alive while script references it.
+    pub fn track_object(&mut self, id: CanvasId, class: &'static str, object: &JsObject) {
+        self.objects.insert((id, class), object.downgrade());
+    }
+
+    /// Reclaims unreachable offscreen canvases and transient canvas objects (gradients, patterns,
+    /// `Path2D`, `ImageBitmap`) once no live JS object or live canvas draw state references them.
+    pub fn prune_dead(&mut self) {
+        self.objects.retain(|_, object| object.upgrade().is_some());
+        let live_ids: HashSet<CanvasId> = self.objects.keys().map(|(id, _)| *id).collect();
+
+        let dead_offscreen: Vec<CanvasId> = self
+            .owners
+            .iter()
+            .filter(|(id, owner)| **owner == CanvasOwner::Offscreen && !live_ids.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dead_offscreen {
+            self.canvases.remove(&id);
+            self.modes.remove(&id);
+            self.owners.remove(&id);
+            #[cfg(feature = "gpu")]
+            self.gpu.forget(id);
+        }
+        self.canvases
+            .retain(|id, canvas| canvas.owner != CanvasOwner::Offscreen || live_ids.contains(id));
+
+        let mut used_gradients = HashSet::new();
+        let mut used_patterns = HashSet::new();
+        for canvas in self.canvases.values() {
+            canvas.referenced_paints(&mut used_gradients, &mut used_patterns);
+        }
+        self.gradients
+            .retain(|id, _| live_ids.contains(id) || used_gradients.contains(id));
+        self.patterns
+            .retain(|id, _| live_ids.contains(id) || used_patterns.contains(id));
+        self.paths.retain(|id, _| live_ids.contains(id));
+        self.bitmaps.retain(|id, _| live_ids.contains(id));
+    }
 }
 
 /// The script object for `id`: the one handed out before while a script still holds it, else a

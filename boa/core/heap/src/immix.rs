@@ -774,6 +774,16 @@ impl ImmixSpace {
         });
     }
 
+    /// Drops excess completely empty blocks from the free pool back to the allocator.
+    pub(crate) fn trim_free_pool(&mut self, max_pooled: usize) {
+        while self.free_blocks.len() > max_pooled {
+            if let Some(id) = self.free_blocks.pop() {
+                self.blocks.remove(&id);
+            }
+        }
+        self.free_blocks.shrink_to_fit();
+    }
+
     pub(crate) fn sweep_minor(&mut self, max_pooled: usize) {
         let young = core::mem::take(&mut self.young_blocks);
         for id in young {

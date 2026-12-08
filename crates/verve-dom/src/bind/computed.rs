@@ -5,6 +5,9 @@
 //! `getComputedStyle(element, '::nonsense')` about nothing, which has no values: what the
 //! declaration is about is kept on its [`Handle`], where a script cannot reach it.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use boa_engine::{Context, JsObject, JsResult, JsValue};
 use verve::native::{arg, arg_text, function, get, js_text, type_error};
 
@@ -77,9 +80,100 @@ fn style_of_target(context: &Context, id: NodeId, target: Target) -> Style {
             style.extend(crate::animation::inherited(context, id, &style));
             style
         }
-        Target::Part(part) => style_of_part(&state.dom, &styler, id, part),
+        Target::Part(part) => {
+            let mut style = style_of_part(&state.dom, &styler, id, part);
+            if let Some(animated) = state.animations.animated_pseudo(id, part, state.now) {
+                style.extend(animated);
+            }
+            style
+        }
         Target::Nothing => Style::new(),
     }
+}
+
+/// Zero-clone view over a target's computed properties, borrowing cached `Arc<Style>` maps for
+/// connected elements and only materializing an owned `Style` for pseudo-elements or cache misses.
+enum ComputedSource {
+    Borrowed {
+        cascaded: Arc<Style>,
+        shown: Option<Arc<Style>>,
+        animated: Option<Style>,
+    },
+    Owned(Style),
+}
+
+impl ComputedSource {
+    fn for_target(context: &Context, id: NodeId, target: Target) -> Self {
+        if target == Target::Nothing || !in_document(context, id) {
+            return Self::Owned(Style::new());
+        }
+        if target == Target::Element
+            && let Some((cascaded, shown)) = crate::animation::cached_cascade_and_shown(context, id)
+        {
+            let animated = {
+                let state = shared(context);
+                let state = state.borrow();
+                if state.animations.is_empty() {
+                    None
+                } else {
+                    state.animations.animated(id, state.now)
+                }
+            };
+            return Self::Borrowed {
+                cascaded,
+                shown,
+                animated,
+            };
+        }
+        Self::Owned(style_of_target(context, id, target))
+    }
+
+    fn raw(&self, property: &str) -> Option<&str> {
+        match self {
+            Self::Owned(style) => style.get(property).map(String::as_str),
+            Self::Borrowed {
+                cascaded,
+                shown,
+                animated,
+            } => {
+                let base = cascaded.get(property).map(String::as_str);
+                let val = animated
+                    .as_ref()
+                    .and_then(|a| a.get(property))
+                    .map(String::as_str)
+                    .or(base);
+                if let Some(shown) = shown
+                    && crate::css::is_inherited(property)
+                    && val == base
+                    && let Some(shown_val) = shown.get(property).map(String::as_str)
+                    && Some(shown_val) != base
+                {
+                    return Some(shown_val);
+                }
+                val
+            }
+        }
+    }
+
+    fn len(&self, context: &Context, id: NodeId, target: Target) -> usize {
+        match self {
+            Self::Borrowed {
+                cascaded,
+                shown: None,
+                animated: None,
+            } => cascaded.len(),
+            Self::Owned(style) => style.len(),
+            Self::Borrowed { .. } => style_of_target(context, id, target).len(),
+        }
+    }
+}
+
+fn root_font_size(context: &Context) -> f32 {
+    let html = shared(context).borrow().dom.html;
+    ComputedSource::for_target(context, html, Target::Element)
+        .raw("font-size")
+        .and_then(|size| crate::css::length(size, crate::css::ROOT_FONT_SIZE))
+        .unwrap_or(crate::css::ROOT_FONT_SIZE)
 }
 
 /// A node's — or one of its parts' — computed value of `property`: the cascade over every
@@ -88,20 +182,14 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
     if target == Target::Nothing || !in_document(context, id) {
         return String::new();
     }
-    // The `-webkit-mask-*` names are the `mask-*` ones.
-    let property = property
-        .strip_prefix("-webkit-")
-        .filter(|rest| rest.starts_with("mask"))
-        .unwrap_or(property);
-    let mut style = style_of_target(context, id, target);
-    // Lengths are read as pixels, as the browser's computed values are: `1em` is `16px`.
-    crate::css::computed_lengths(&mut style, || {
-        let html = shared(context).borrow().dom.html;
-        style_of_target(context, html, Target::Element)
-            .get("font-size")
-            .and_then(|size| crate::css::length(size, crate::css::ROOT_FONT_SIZE))
-            .unwrap_or(crate::css::ROOT_FONT_SIZE)
-    });
+    let _cause = verve::timing::cause_named("getComputedStyle");
+    let _timed = verve::timing::style();
+    let property = crate::css::unprefix_property(property);
+    let source = ComputedSource::for_target(context, id, target);
+    let font_size = source
+        .raw("font-size")
+        .and_then(|size| crate::css::length(size, crate::css::ROOT_FONT_SIZE))
+        .unwrap_or(crate::css::ROOT_FONT_SIZE);
     // A part has no tag of its own to take initial values from: `::before` is inline.
     let tag = match target {
         Target::Element => shared(context)
@@ -111,22 +199,36 @@ pub fn computed_value(context: &Context, id: NodeId, target: Target, property: &
             .and_then(|node| node.tag().map(str::to_owned)),
         Target::Part(_) | Target::Nothing => None,
     };
+    let mut cached_root: Option<f32> = None;
+    let mut resolve_one = |prop: &str| -> Cow<'_, str> {
+        match source.raw(prop) {
+            Some(raw) => crate::css::computed_length_value(prop, raw, font_size, || {
+                *cached_root.get_or_insert_with(|| root_font_size(context))
+            }),
+            None => Cow::Borrowed(crate::css::initial_value(prop, tag.as_deref()).unwrap_or("")),
+        }
+    };
     // A logical name reads the physical values its element's direction maps it to.
-    if let Some(value) = crate::css::logical_computed(&style, property, tag.as_deref()) {
-        return resolved_min_size(context, id, target, &style, property, value);
+    if let Some(value) =
+        crate::css::logical_computed(property, |p| source.raw(p), |p| resolve_one(p).into_owned())
+    {
+        return resolved_min_size(context, id, target, &source, property, value);
     }
     // A box shorthand is what its four longhands are, which an animation may be moving.
     if let Some(sides) = crate::css::box_sides(property) {
-        let side = |at: usize| crate::css::value_or_initial(&style, sides[at], tag.as_deref());
-        let values = [side(0), side(1), side(2), side(3)];
+        let v0 = resolve_one(sides[0]).into_owned();
+        let v1 = resolve_one(sides[1]).into_owned();
+        let v2 = resolve_one(sides[2]).into_owned();
+        let v3 = resolve_one(sides[3]).into_owned();
+        let values = [v0.as_str(), v1.as_str(), v2.as_str(), v3.as_str()];
         if values.iter().all(|v| !v.is_empty()) {
             return crate::css::sides_text(values);
         }
     }
-    let value = crate::css::value_or_initial(&style, property, tag.as_deref());
+    let value = resolve_one(property);
     // Shorthands and keyword lists are written as CSSOM has them: `flex: none` is `0 0 auto`.
-    let value = crate::css::computed_text(property, value).unwrap_or_else(|| value.to_owned());
-    resolved_min_size(context, id, target, &style, property, value)
+    let value = crate::css::computed_text(property, &value).unwrap_or_else(|| value.into_owned());
+    resolved_min_size(context, id, target, &source, property, value)
 }
 
 /// A minimum size of `auto` as `getComputedStyle` resolves it: `auto` on a flex or grid item,
@@ -135,7 +237,7 @@ fn resolved_min_size(
     context: &Context,
     id: NodeId,
     target: Target,
-    style: &Style,
+    source: &ComputedSource,
     property: &str,
     value: String,
 ) -> String {
@@ -146,7 +248,7 @@ fn resolved_min_size(
     if !min_size || value != "auto" {
         return value;
     }
-    let own = |name: &str| style.get(name).map(|v| v.trim().to_ascii_lowercase());
+    let own = |name: &str| source.raw(name).map(|v| v.trim().to_ascii_lowercase());
     let out_of_flow = matches!(own("position").as_deref(), Some("absolute" | "fixed"));
     let no_box = matches!(own("display").as_deref(), Some("none" | "contents"));
     let parent = match target {
@@ -155,8 +257,9 @@ fn resolved_min_size(
         Target::Nothing => None,
     };
     let in_flex_or_grid = parent.is_some_and(|parent| {
-        let display = style_of_target(context, parent, Target::Element)
-            .get("display")
+        let parent_source = ComputedSource::for_target(context, parent, Target::Element);
+        let display = parent_source
+            .raw("display")
             .map(|v| v.trim().to_ascii_lowercase())
             .unwrap_or_default();
         display
@@ -230,7 +333,10 @@ pub fn computed_style(context: &mut Context, id: NodeId, target: Target) -> JsRe
             let (id, target) = computed_target(&declaration).unwrap_or_default();
             match name.as_str() {
                 "constructor" => return get(&declaration, "constructor", cx),
-                "length" => return Ok(style_of_target(cx, id, target).len().into()),
+                "length" => {
+                    let len = ComputedSource::for_target(cx, id, target).len(cx, id, target);
+                    return Ok(len.into());
+                }
                 "cssText" => return Ok(js_text("")),
                 "parentRule" => return Ok(JsValue::null()),
                 _ => {}
@@ -257,7 +363,8 @@ pub fn computed_style(context: &mut Context, id: NodeId, target: Target) -> JsRe
                 }
                 if let Ok(at) = name.parse::<usize>() {
                     let (id, target) = computed_target(&declaration).unwrap_or_default();
-                    return Ok((at < style_of_target(cx, id, target).len()).into());
+                    let len = ComputedSource::for_target(cx, id, target).len(cx, id, target);
+                    return Ok((at < len).into());
                 }
             }
             // Whatever else the declaration's prototype has: `toString`, symbols.

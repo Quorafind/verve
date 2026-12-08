@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use super::codec_cfg::{avcc_to_annex_b, parse_avcc, parse_dops, parse_esds, parse_hvcc};
 use super::types::{
-    ParseError, ParsedSegment, RawSample, SegmentParser, TrackCodec, TrackConfig, TrackKind,
-    VideoCodec,
+    HNS_PER_SEC, ParseError, ParsedSegment, RawSample, SegmentParser, TrackCodec, TrackConfig,
+    TrackKind, VideoCodec, hns_to_secs,
 };
 
 /// 单个顶层 Box 安全上限（256 MiB），防止恶意畸形流触发内存耗尽。
@@ -136,7 +136,7 @@ impl Fmp4Parser {
         }
         for (tag, body) in &children {
             if tag == b"trak"
-                && let Some(mut track) = parse_trak(body)?
+                && let Some(mut track) = parse_trak(body, mvhd_timescale)?
             {
                 if let Some(trex) = trex_map.get(&track.track_id) {
                     track.default_sample_duration = trex.duration;
@@ -250,6 +250,10 @@ impl SegmentParser for Fmp4Parser {
         })();
         if consumed > 0 {
             buf.drain(..consumed);
+            // 释放大块分片解析后的多余容量，避免高水位容量伴随整个播放周期。
+            if buf.capacity() > 4 * 1024 * 1024 && buf.len() * 4 < buf.capacity() {
+                buf.shrink_to_fit();
+            }
         }
         self.pending = buf;
         result?;
@@ -257,7 +261,7 @@ impl SegmentParser for Fmp4Parser {
     }
 
     fn reset(&mut self) {
-        self.pending.clear();
+        self.pending = Vec::new();
         self.pending_moof = None;
     }
 }
@@ -295,11 +299,12 @@ fn extract_trun_samples(
         let hint_key = is_keyframe_from_flags(track.kind, flags);
         let (payload, is_keyframe) = format_sample_payload(&track.codec, raw_slice, hint_key)?;
 
-        let sample_dts = *dts as i128;
-        let sample_pts = sample_dts + i128::from(entry.cto);
+        let sample_dts = (*dts as i128) - i128::from(track.edit_media_time);
+        let sample_pts = (*dts as i128) + i128::from(entry.cto) - i128::from(track.edit_media_time);
+        let delay_secs = hns_to_secs(track.edit_delay_100ns);
         out.push(RawSample {
-            pts_secs: (sample_pts as f64) / timescale,
-            dts_secs: (sample_dts as f64) / timescale,
+            pts_secs: (sample_pts as f64) / timescale + delay_secs,
+            dts_secs: (sample_dts as f64) / timescale + delay_secs,
             duration_secs: f64::from(duration_ticks) / timescale,
             is_keyframe,
             data: payload,
@@ -404,10 +409,11 @@ fn parse_mvex(
     Ok(())
 }
 
-fn parse_trak(body: &[u8]) -> Result<Option<TrackConfig>, ParseError> {
+fn parse_trak(body: &[u8], mvhd_timescale: u32) -> Result<Option<TrackConfig>, ParseError> {
     let mut track_id = 0u32;
     let mut tkhd_dims = (0u32, 0u32);
     let mut mdia_body = None;
+    let mut edts_body = None;
     for (tag, child) in iter_children(body)? {
         match &tag {
             b"tkhd" => {
@@ -415,6 +421,7 @@ fn parse_trak(body: &[u8]) -> Result<Option<TrackConfig>, ParseError> {
                 track_id = id;
                 tkhd_dims = (w, h);
             }
+            b"edts" => edts_body = Some(child),
             b"mdia" => mdia_body = Some(child),
             _ => {}
         }
@@ -425,7 +432,68 @@ fn parse_trak(body: &[u8]) -> Result<Option<TrackConfig>, ParseError> {
     if track_id == 0 {
         return Ok(None);
     }
-    parse_mdia(mdia, track_id, tkhd_dims)
+    let Some(mut track) = parse_mdia(mdia, track_id, tkhd_dims)? else {
+        return Ok(None);
+    };
+    if let Some(edts) = edts_body {
+        let (edit_media_time, edit_delay_100ns) = parse_edts(edts, mvhd_timescale)?;
+        track.edit_media_time = edit_media_time;
+        track.edit_delay_100ns = edit_delay_100ns;
+    }
+    Ok(Some(track))
+}
+
+/// 解析 `trak/edts/elst`（Edit List Box），提取前导空编辑延迟与媒体起始偏移。
+fn parse_edts(body: &[u8], mvhd_timescale: u32) -> Result<(i64, i64), ParseError> {
+    for (tag, child) in iter_children(body)? {
+        if &tag == b"elst" {
+            return parse_elst(child, mvhd_timescale);
+        }
+    }
+    Ok((0, 0))
+}
+
+fn parse_elst(body: &[u8], mvhd_timescale: u32) -> Result<(i64, i64), ParseError> {
+    if body.len() < 8 {
+        return Ok((0, 0));
+    }
+    let version = body[0];
+    let entry_count = read_u32_be(body, 4)? as usize;
+    let entry_size = if version == 1 { 20usize } else { 12usize };
+    let mut pos = 8usize;
+    let mut edit_delay_100ns = 0i64;
+    let mut edit_media_time = 0i64;
+    for _ in 0..entry_count {
+        if pos + entry_size > body.len() {
+            break;
+        }
+        let (seg_dur, media_time, rate_int) = if version == 1 {
+            let dur = read_u64_be(body, pos)?;
+            let mt = read_i64_be(body, pos + 8)?;
+            let rate = read_i16_be(body, pos + 16)?;
+            (dur, mt, rate)
+        } else {
+            let dur = u64::from(read_u32_be(body, pos)?);
+            let mt = i64::from(read_i32_be(body, pos + 4)?);
+            let rate = read_i16_be(body, pos + 8)?;
+            (dur, mt, rate)
+        };
+        pos += entry_size;
+        if media_time == -1 {
+            if mvhd_timescale > 0 {
+                let hns =
+                    (u128::from(seg_dur) * (HNS_PER_SEC as u128)) / u128::from(mvhd_timescale);
+                edit_delay_100ns =
+                    edit_delay_100ns.saturating_add(i64::try_from(hns).unwrap_or(i64::MAX));
+            }
+            continue;
+        }
+        if media_time >= 0 && rate_int >= 1 {
+            edit_media_time = media_time;
+            break;
+        }
+    }
+    Ok((edit_media_time, edit_delay_100ns))
 }
 
 fn parse_tkhd(body: &[u8]) -> Result<(u32, u32, u32), ParseError> {
@@ -587,6 +655,8 @@ fn parse_video_entry(
         default_sample_duration: 0,
         default_sample_size: 0,
         default_sample_flags: 0,
+        edit_media_time: 0,
+        edit_delay_100ns: 0,
         config_generation: 1,
     }))
 }
@@ -650,6 +720,8 @@ fn parse_audio_entry(
         default_sample_duration: 0,
         default_sample_size: 0,
         default_sample_flags: 0,
+        edit_media_time: 0,
+        edit_delay_100ns: 0,
         config_generation: 1,
     }))
 }
@@ -923,11 +995,27 @@ fn read_i32_be(buf: &[u8], off: usize) -> Result<i32, ParseError> {
     Ok(i32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
+fn read_i16_be(buf: &[u8], off: usize) -> Result<i16, ParseError> {
+    let s = buf
+        .get(off..off + 2)
+        .ok_or_else(|| ParseError("读取 i16 越界".into()))?;
+    Ok(i16::from_be_bytes([s[0], s[1]]))
+}
+
 fn read_u64_be(buf: &[u8], off: usize) -> Result<u64, ParseError> {
     let s = buf
         .get(off..off + 8)
         .ok_or_else(|| ParseError("读取 u64 越界".into()))?;
     Ok(u64::from_be_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn read_i64_be(buf: &[u8], off: usize) -> Result<i64, ParseError> {
+    let s = buf
+        .get(off..off + 8)
+        .ok_or_else(|| ParseError("读取 i64 越界".into()))?;
+    Ok(i64::from_be_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
 }

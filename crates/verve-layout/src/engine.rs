@@ -12,7 +12,8 @@ use crate::chunks;
 use crate::display_list::DisplayList;
 use crate::edit::{self, Edits};
 use crate::engine_helpers::{
-    calm, canvas_frame_only, editable_caret, list_for, placements, rects_of, reread_markers,
+    calm, canvas_frame_only, editable_caret, list_for, opacity_change_only, placements, rects_of,
+    reread_markers,
 };
 use crate::engine_paint::{build_located, scroll_steady};
 use crate::fonts::FontRegistry;
@@ -80,6 +81,7 @@ pub(crate) struct PendingPaint {
     pub(crate) looks: Vec<usize>,
     pub(crate) calm: bool,
     pub(crate) canvas_only: bool,
+    pub(crate) opacity_only: bool,
     pub(crate) moved: bool,
 }
 
@@ -409,12 +411,13 @@ impl LayoutEngine {
         if (state.key.1, state.key.2) != (key.1, key.2) {
             return None;
         }
-        match classify(
+        let step = classify(
             (&state.snapshot, snapshot),
             &state.tree,
             changes,
             &*self.measurer,
-        ) {
+        );
+        match step {
             Step::Skip => {
                 state.adopt(snapshot, key);
                 let moved = state.moved_by(snapshot);
@@ -524,9 +527,44 @@ impl LayoutEngine {
         defer_paint: bool,
     ) -> bool {
         self.stats.relayout_nodes = install_subtree(&mut state.tree, &self.measurer, prepared);
+        state.tree.skip_float_dirty = true;
         let laid = settled(&mut state.tree);
+        state.tree.skip_float_dirty = false;
         let before = state.list.or_else(|| self.prior_list.take());
         self.lay_out(snapshot, key, (state.tree, laid), before, None, defer_paint)
+    }
+
+    fn defer_paint_step(
+        &mut self,
+        looks: Vec<usize>,
+        flags: (bool, bool, bool, bool),
+        (touched_svg, scroll_moved, moved): (bool, bool, bool),
+    ) -> bool {
+        let (calm, canvas_only, opacity_only, _) = flags;
+        let state = self.state.as_mut().expect("paint step has state");
+        if touched_svg {
+            if let Some(list) = state.list.take() {
+                self.prior_list = Some(list);
+            }
+            state.pending_paint = None;
+        } else if state.list.is_some() {
+            let pending = state.pending_paint.get_or_insert(PendingPaint {
+                looks: Vec::new(),
+                calm: true,
+                canvas_only: true,
+                opacity_only: true,
+                moved: false,
+            });
+            pending.looks.extend(looks);
+            pending.calm &= calm;
+            pending.canvas_only &= canvas_only;
+            pending.opacity_only &= opacity_only;
+            pending.moved |= moved;
+        }
+        if scroll_moved {
+            let _ = self.scroll(true);
+        }
+        true
     }
 
     fn apply_paint_step(
@@ -542,7 +580,11 @@ impl LayoutEngine {
             !state.tree.boxes[index].anonymous
                 && svg::is_root(snapshot, state.tree.boxes[index].node)
         });
+        let transform_changed = patches
+            .iter()
+            .any(|(i, p)| state.tree.boxes[*i].props.transform() != p.transform());
         let calm = !touched_svg
+            && !transform_changed
             && patches
                 .iter()
                 .all(|(index, props)| calm(&state.tree.boxes[*index].props, props));
@@ -550,6 +592,13 @@ impl LayoutEngine {
             && patches.iter().all(|(i, p)| {
                 let b = &state.tree.boxes[*i];
                 !b.anonymous && canvas_frame_only(&b.props, p, &state.snapshot, snapshot, b.node)
+            });
+        let opacity_only = !touched_svg
+            && !transform_changed
+            && !canvas_only
+            && patches.iter().all(|(i, p)| {
+                let b = &state.tree.boxes[*i];
+                !b.anonymous && opacity_change_only(&b.props, p, &state.snapshot, snapshot, b.node)
             });
         for (index, props) in patches {
             state.tree.boxes[index].props = props;
@@ -560,6 +609,12 @@ impl LayoutEngine {
             state.drawings = None;
             state.located = OnceLock::new();
         }
+        if transform_changed {
+            state.located = OnceLock::new();
+            state.placed_fresh = false;
+            state.painted_stale = true;
+            self.stats.moved = true;
+        }
         // An outside marker is read again with its item: its colour is its own style's.
         reread_markers(
             &mut state.tree,
@@ -569,29 +624,14 @@ impl LayoutEngine {
             &looks,
         );
         state.adopt(snapshot, key);
-        let moved = state.moved_by(snapshot);
+        let scroll_moved = state.moved_by(snapshot);
+        let moved = scroll_moved || transform_changed;
         if defer_paint {
-            if touched_svg {
-                if let Some(list) = state.list.take() {
-                    self.prior_list = Some(list);
-                }
-                state.pending_paint = None;
-            } else if state.list.is_some() {
-                let pending = state.pending_paint.get_or_insert(PendingPaint {
-                    looks: Vec::new(),
-                    calm: true,
-                    canvas_only: true,
-                    moved: false,
-                });
-                pending.looks.extend(looks);
-                pending.calm &= calm;
-                pending.canvas_only &= canvas_only;
-                pending.moved |= moved;
-            }
-            if moved {
-                let _ = self.scroll(true);
-            }
-            return true;
+            return self.defer_paint_step(
+                looks,
+                (calm, canvas_only, opacity_only, transform_changed),
+                (touched_svg, scroll_moved, moved),
+            );
         }
         if state.list.is_none() || state.pending_paint.is_some() {
             if let Some(pending) = state.pending_paint.take() {
@@ -603,13 +643,14 @@ impl LayoutEngine {
                     &merged,
                     pending.calm && calm,
                     pending.canvas_only && canvas_only,
+                    pending.opacity_only && opacity_only,
                     pending.moved || moved,
                 );
             }
             let _ = self.ensure_display_list();
             return true;
         }
-        self.repaint(&looks, calm, canvas_only, moved)
+        self.repaint(&looks, calm, canvas_only, opacity_only, moved)
     }
 
     /// The blocks `rereads` were read again from `snapshot` and nothing else changed: their lines
@@ -631,9 +672,11 @@ impl LayoutEngine {
         // not painted again by them, so the new looks have to keep it: `install` overwrites them.
         // A selection that highlights something is what the painter's tables here do not know.
         let quiet = self.selection.is_none_or(|(from, to)| from == to)
-            && rereads
-                .iter()
-                .all(|read| calm(&state.tree.boxes[read.index].props, &read.props));
+            && rereads.iter().all(|read| {
+                !state.tree.boxes[read.index].atomic
+                    && !crate::incremental::inside_an_atom(&state.tree, read.index)
+                    && calm(&state.tree.boxes[read.index].props, &read.props)
+            });
         self.stats.relayout_nodes = install(&mut state.tree, &self.measurer, rereads);
         let laid = settled(&mut state.tree);
         let steady = quiet && scroll_steady(&state, &laid, snapshot);
@@ -712,7 +755,8 @@ impl LayoutEngine {
         patch: PreparedPatch,
         defer_paint: bool,
     ) -> bool {
-        let (look_indices, dirty) = install_patch(&mut state.tree, &self.measurer, patch);
+        let (look_indices, dirty, out_of_flow_only) =
+            install_patch(&mut state.tree, &self.measurer, patch);
         if !look_indices.is_empty() {
             reread_markers(
                 &mut state.tree,
@@ -723,7 +767,9 @@ impl LayoutEngine {
             );
         }
         self.stats.relayout_nodes = dirty;
+        state.tree.skip_float_dirty = out_of_flow_only;
         let laid = settled(&mut state.tree);
+        state.tree.skip_float_dirty = false;
         let same_styles = Some((state.sticky, state.scrollers));
         let before = state.list.or_else(|| self.prior_list.take());
         self.lay_out(

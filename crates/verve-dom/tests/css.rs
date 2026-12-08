@@ -672,3 +672,92 @@ fn headings_defaults_and_indeterminate_controls_match_their_pseudo_classes() {
         );
     });
 }
+
+#[test]
+fn picture_source_srcset_update_syncs_img_and_skips_avif() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            url: "https://example.com/".into(),
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            document.body.innerHTML =
+                '<picture><source id="s1" srcset=""><source id="s2" srcset=""><img id="pic" src="https://example.com/fallback.jpg"></picture>';
+            "#,
+        );
+        let img = page.find("#pic");
+        let snap = page.document.update().snapshot;
+        assert_eq!(
+            snap.image_sources.get(&img).map(|(u, _)| u.as_str()),
+            Some("https://example.com/fallback.jpg")
+        );
+        // Lazy-loading sets `.avif` (even without `type="image/avif"`) and `.webp` on `<source>`.
+        page.eval(
+            r#"
+            document.getElementById('s1').setAttribute('srcset', 'https://example.com/cover.jpg@672w_378h_1c.avif');
+            document.getElementById('s2').setAttribute('srcset', 'https://example.com/cover.jpg@672w_378h_1c.webp');
+            "#,
+        );
+        let snap = page.document.update().snapshot;
+        assert_eq!(
+            snap.image_sources.get(&img).map(|(u, _)| u.as_str()),
+            Some("https://example.com/cover.jpg@672w_378h_1c.webp")
+        );
+    });
+}
+
+#[test]
+fn in_place_targeted_style_edit_avoids_full_restyle_and_matches_oracle() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            document.head.innerHTML = '<style id="dyn">.player { width: 800px; height: 450px; } #badge { color: rgb(1, 2, 3); }</style>';
+            document.body.innerHTML = '<div id="other">keep</div><div id="p" class="player"><span id="child">c</span></div><div id="badge">b</div>';
+            "#,
+        );
+        assert!(page.document.update().changes.restyled_all);
+
+        // Editing an existing `<style>` in place with bounded class/id selectors stays incremental.
+        page.eval(
+            r#"document.getElementById('dyn').textContent = '.player { width: 1280px; height: 720px; } #badge { color: rgb(9, 8, 7); }';"#,
+        );
+        let update = page.document.update();
+        assert!(!update.changes.restyled_all, "expected targeted restyle");
+        assert_eq!(
+            page.eval("getComputedStyle(document.getElementById('p')).width + '|' + getComputedStyle(document.getElementById('badge')).color"),
+            "1280px|rgb(9, 8, 7)"
+        );
+        assert!(page.document.restyle_disagreements().is_empty());
+    });
+}
+
+#[test]
+fn computed_style_fast_path_covers_relative_logical_box_and_min_size() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            document.head.innerHTML = `<style>
+              html { font-size: 20px; }
+              #box { font-size: 10px; margin: 0 2em 1rem 5px; line-height: 1.5; direction: rtl; min-width: auto; }
+              #flex { display: flex; }
+              #item { min-width: auto; }
+            </style>`;
+            document.body.innerHTML = '<div id="box"></div><div id="flex"><div id="item"></div></div>';
+            "#,
+        );
+        page.document.update();
+        assert_eq!(
+            page.eval(
+                r#"(() => {
+                  const b = getComputedStyle(document.getElementById('box'));
+                  const i = getComputedStyle(document.getElementById('item'));
+                  return [b.margin, b.marginInlineStart, b.lineHeight, b.minWidth, i.minWidth].join('|');
+                })()"#
+            ),
+            "0px 20px 20px 5px|20px|15px|0px|auto"
+        );
+    });
+}

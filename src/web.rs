@@ -498,6 +498,44 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         .duration_since(web_time::UNIX_EPOCH)
         .map_or(0., |d| d.as_millis() as f64);
     performance.set(js_string!("timeOrigin"), origin, false, context)?;
+    // Legacy Navigation Timing (`performance.timing` / `performance.navigation`) still read by
+    // many production websites for telemetry and first-paint calculations.
+    let timing = object(context);
+    let origin_ms = origin.floor();
+    for name in [
+        "navigationStart",
+        "fetchStart",
+        "domainLookupStart",
+        "domainLookupEnd",
+        "connectStart",
+        "connectEnd",
+        "secureConnectionStart",
+        "requestStart",
+        "responseStart",
+        "responseEnd",
+        "domLoading",
+        "domInteractive",
+        "domContentLoadedEventStart",
+        "domContentLoadedEventEnd",
+        "domComplete",
+        "loadEventStart",
+        "loadEventEnd",
+    ] {
+        timing.set(JsString::from(name), origin_ms, false, context)?;
+    }
+    for name in [
+        "unloadEventStart",
+        "unloadEventEnd",
+        "redirectStart",
+        "redirectEnd",
+    ] {
+        timing.set(JsString::from(name), 0, false, context)?;
+    }
+    performance.set(js_string!("timing"), timing, false, context)?;
+    let navigation = object(context);
+    navigation.set(js_string!("type"), 0, false, context)?;
+    navigation.set(js_string!("redirectCount"), 0, false, context)?;
+    performance.set(js_string!("navigation"), navigation, false, context)?;
     // No timeline is kept, so recording an entry records nothing. That
     // includes Node's `markResourceTiming`, which undici's `fetch` calls as
     // every response body ends.

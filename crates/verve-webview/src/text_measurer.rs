@@ -31,7 +31,7 @@ use crate::font_name;
 /// How many bytes of text and glyphs the shaping system shapes before it is replaced.
 const SHAPED_BUDGET: usize = 4 << 20;
 /// How many bytes of text and glyphs the kept runs hold before the cache starts over.
-const RUNS_BUDGET: usize = 32 << 20;
+const RUNS_BUDGET: usize = 8 << 20;
 /// How many font sizes are kept measured before the cache starts over.
 const KEPT_METRICS: usize = 8192;
 
@@ -213,13 +213,6 @@ struct ResolvedFont {
     fallbacks_id: Option<FontId>,
 }
 
-impl ResolvedFont {
-    /// Whether GPUI shaped a run in this font's primary face, with or without its fallbacks.
-    fn is_own(&self, id: FontId) -> bool {
-        id == self.primary_id || Some(id) == self.fallbacks_id
-    }
-}
-
 struct Inner {
     shaper: WindowTextSystem,
     /// How many bytes `shaper` has shaped since it was made.
@@ -248,6 +241,8 @@ struct Inner {
     runs: HashMap<(FontKey, u32), HashMap<String, Arc<ShapedRun>>>,
     run_order: VecDeque<((FontKey, u32), String, usize)>,
     run_bytes: usize,
+    /// Fallback `FontId`s already reported to `glyph_raster` for offscreen rasterization.
+    recorded_fallbacks: HashSet<FontId>,
 }
 
 /// About what a shaped run costs to keep.
@@ -327,6 +322,7 @@ impl GpuiMeasurer {
                 runs: HashMap::new(),
                 run_order: VecDeque::new(),
                 run_bytes: 0,
+                recorded_fallbacks: HashSet::new(),
             }),
         };
         Self::over(Arc::new(core))
@@ -557,6 +553,30 @@ fn hash_of(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Picks up to 4 distinct non-whitespace `(char, glyph_id)` samples from a shaped fallback run.
+fn collect_fallback_samples(text: &str, glyphs: &[gpui::ShapedGlyph]) -> Vec<(char, u16)> {
+    let mut samples = Vec::new();
+    for g in glyphs {
+        let Ok(gid) = u16::try_from(g.id.0) else {
+            continue;
+        };
+        if gid == 0 {
+            continue;
+        }
+        let Some(ch) = text.get(g.index..).and_then(|s| s.chars().next()) else {
+            continue;
+        };
+        if ch.is_whitespace() || samples.iter().any(|&(seen, _)| seen == ch) {
+            continue;
+        }
+        samples.push((ch, gid));
+        if samples.len() >= 4 {
+            break;
+        }
+    }
+    samples
 }
 
 fn line_gap_em(family: &str) -> f32 {
@@ -857,16 +877,48 @@ impl TextMeasurer for GpuiMeasurer {
         }
         crate::hooks::mark_text_trace(crate::hooks::TextTrace::ShapeStart);
         let layout = shape_line(&mut inner, &self.core.system, text, font, size);
-        let resolved = inner.fonts.get(&font);
+        let (own_ids, fallback_meta) = inner
+            .fonts
+            .get(&font)
+            .map(|r| {
+                (
+                    Some((r.primary_id, r.fallbacks_id)),
+                    Some((r.base.weight.0, r.base.style, r.fallbacks.clone())),
+                )
+            })
+            .unwrap_or((None, None));
         let glyphs: Vec<PlacedGlyph> = layout
             .runs
             .iter()
             .flat_map(|shaped| {
                 // A run in the page's own face is drawn with the key it resolved to; only a
                 // fallback face gets a key of its own.
-                let drawn = if resolved.is_some_and(|resolved| resolved.is_own(shaped.font_id)) {
+                let is_own = own_ids.is_some_and(|(primary, with_fb)| {
+                    shaped.font_id == primary || Some(shaped.font_id) == with_fb
+                });
+                let drawn = if is_own {
                     font
                 } else {
+                    if !inner.recorded_fallbacks.contains(&shaped.font_id) {
+                        let samples = collect_fallback_samples(text, &shaped.glyphs);
+                        if !samples.is_empty() {
+                            inner.recorded_fallbacks.insert(shaped.font_id);
+                            let (weight, style, fallbacks) = fallback_meta.clone().unwrap_or((
+                                400.,
+                                FontStyle::Normal,
+                                Vec::new(),
+                            ));
+                            crate::glyph_raster::register_fallback_hint(
+                                shaped.font_id,
+                                crate::glyph_raster::FallbackFontHint {
+                                    weight,
+                                    style,
+                                    fallbacks,
+                                    samples,
+                                },
+                            );
+                        }
+                    }
                     FontKey(shaped.font_id.0 as u64)
                 };
                 shaped.glyphs.iter().map(move |glyph| PlacedGlyph {

@@ -56,58 +56,61 @@ impl MediaQuery {
 
 fn query_matches(query: &str, env: &Environment) -> bool {
     let lower = query.to_ascii_lowercase();
-    let (negated, rest) = match lower.strip_prefix("not ") {
-        Some(rest) => (true, rest.trim().to_owned()),
-        None => (
-            false,
-            lower
-                .strip_prefix("only ")
-                .unwrap_or(&lower)
-                .trim()
-                .to_owned(),
-        ),
-    };
-    let mut holds = true;
-    for term in split_terms(&rest) {
-        let term = term.trim();
-        let ok = if let Some(inner) = term.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
-            feature_matches(inner.trim(), env)
-        } else {
-            match term {
-                "all" | "" => true,
-                "screen" => !env.print,
-                "print" => env.print,
-                _ => false,
-            }
-        };
-        holds &= ok;
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return true;
     }
-    holds != negated
+    let (negated, rest) = if let Some(rest) = trimmed.strip_prefix("not ") {
+        (true, rest.trim())
+    } else if trimmed.starts_with("not(") {
+        (true, trimmed[3..].trim())
+    } else if let Some(rest) = trimmed.strip_prefix("only ") {
+        (false, rest.trim())
+    } else {
+        (false, trimmed)
+    };
+    eval_media_expr(rest, env) != negated
 }
 
-/// `screen and (min-width: 1px) and (hover)` as its terms.
-fn split_terms(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut depth = 0;
-    let mut start = 0;
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b' ' if depth == 0 && text[i..].starts_with(" and ") => {
-                out.push(text[start..i].to_owned());
-                i += 5;
-                start = i;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
+/// Evaluates a media query / media condition expression supporting `and`, `or`, `not`, nested
+/// parenthesized groups, and minified forms without spaces around parens (e.g. `)and(`).
+fn eval_media_expr(expr: &str, env: &Environment) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return true;
     }
-    out.push(text[start..].to_owned());
-    out
+    let or_parts = split_keyword_top(trimmed, "or");
+    if or_parts.len() > 1 {
+        return or_parts.iter().any(|part| eval_media_expr(part, env));
+    }
+    let and_parts = split_keyword_top(trimmed, "and");
+    if and_parts.len() > 1 {
+        return and_parts.iter().all(|part| eval_media_expr(part, env));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("not ")
+        .or_else(|| trimmed.starts_with("not(").then(|| &trimmed[3..]))
+    {
+        return !eval_media_expr(rest.trim(), env);
+    }
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        let inner = inner.trim();
+        if inner.starts_with('(')
+            || inner.starts_with("not ")
+            || inner.starts_with("not(")
+            || split_keyword_top(inner, "and").len() > 1
+            || split_keyword_top(inner, "or").len() > 1
+        {
+            return eval_media_expr(inner, env);
+        }
+        return feature_matches(inner, env);
+    }
+    match trimmed {
+        "all" | "" => true,
+        "screen" => !env.print,
+        "print" => env.print,
+        _ => false,
+    }
 }
 
 fn feature_matches(feature: &str, env: &Environment) -> bool {
@@ -119,14 +122,17 @@ fn feature_matches(feature: &str, env: &Environment) -> bool {
         Some((name, value)) => (name.trim(), Some(value.trim())),
         None => (feature.trim(), None),
     };
-    let width = |v: Option<&str>| v.and_then(|v| media_length(v, env));
+    let width = |v: &str| media_length(v, env);
     match (name, value) {
-        ("min-width", v) => width(v).is_none_or(|w| env.width >= w),
-        ("max-width", v) => width(v).is_none_or(|w| env.width <= w),
-        ("width", v) => width(v).is_none_or(|w| env.width == w),
-        ("min-height", v) => width(v).is_none_or(|h| env.height >= h),
-        ("max-height", v) => width(v).is_none_or(|h| env.height <= h),
-        ("height", v) => width(v).is_none_or(|h| env.height == h),
+        ("min-width", Some(v)) => width(v).is_some_and(|w| env.width >= w),
+        ("max-width", Some(v)) => width(v).is_some_and(|w| env.width <= w),
+        ("width", Some(v)) => width(v).is_some_and(|w| (env.width - w).abs() < 0.01),
+        ("width", None) => env.width > 0.,
+        ("min-height", Some(v)) => width(v).is_some_and(|h| env.height >= h),
+        ("max-height", Some(v)) => width(v).is_some_and(|h| env.height <= h),
+        ("height", Some(v)) => width(v).is_some_and(|h| (env.height - h).abs() < 0.01),
+        ("height", None) => env.height > 0.,
+        ("min-width" | "max-width" | "min-height" | "max-height", None) => false,
         ("prefers-color-scheme", Some(v)) => (v == "dark") == env.dark,
         ("prefers-reduced-motion", Some(v)) => (v == "reduce") == env.reduced_motion,
         ("prefers-reduced-motion", None) => env.reduced_motion,
@@ -139,10 +145,10 @@ fn feature_matches(feature: &str, env: &Environment) -> bool {
         ("pointer" | "any-pointer", None) => true,
         ("orientation", Some(v)) => (v == "landscape") == (env.width >= env.height),
         ("min-resolution" | "-webkit-min-device-pixel-ratio", Some(v)) => {
-            resolution(v).is_none_or(|r| env.device_pixel_ratio >= r)
+            resolution(v).is_some_and(|r| env.device_pixel_ratio >= r)
         }
         ("max-resolution" | "-webkit-max-device-pixel-ratio", Some(v)) => {
-            resolution(v).is_none_or(|r| env.device_pixel_ratio <= r)
+            resolution(v).is_some_and(|r| env.device_pixel_ratio <= r)
         }
         ("display-mode", Some(v)) => v == "browser",
         ("scripting", Some(v)) => v == "enabled",
@@ -227,7 +233,7 @@ fn compare_range(a: f32, op: &str, b: f32) -> bool {
 /// units against the viewport `env` describes.
 fn media_length(text: &str, env: &Environment) -> Option<f32> {
     let length = length_calc(text, 16., ROOT_FONT_SIZE, env)?;
-    (length.percent == 0.).then_some(length.px)
+    (!length.has_percent).then_some(length.px)
 }
 
 /// A length in a container query, whose viewport units are the default viewport's.

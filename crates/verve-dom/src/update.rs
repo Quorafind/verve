@@ -64,6 +64,20 @@ impl Document {
         }
     }
 
+    /// Brings styles, images, and canvases up to date and reports whether any document change is
+    /// pending for the next [`Document::update`].
+    pub fn has_pending_update(&self) -> bool {
+        self.absorb();
+        self.sync_images();
+        self.commit_canvases();
+        let view = self.view.borrow();
+        !view.carried.is_empty()
+            || !view.changed.is_empty()
+            || !view.restyled.is_empty()
+            || !view.removed.is_empty()
+            || view.restyled_all
+    }
+
     /// Brings the styles up to date and answers a snapshot, with what changed since the last
     /// update. That includes what [`Document::set_layout_provider`]'s layout took on the way.
     pub fn update(&self) -> Update {
@@ -79,7 +93,23 @@ impl Document {
         self.absorb();
         self.sync_images();
         self.commit_canvases();
-        let snapshot = self.snapshot();
+        let cached = self.view.borrow_mut().cached_snapshot.take();
+        let reuse = {
+            let state = self.state.borrow();
+            let view = self.view.borrow();
+            let clean = view.changed.is_empty()
+                && view.restyled.is_empty()
+                && view.removed.is_empty()
+                && !view.restyled_all;
+            cached.and_then(|(key, snap)| {
+                (clean
+                    && state.layout_key() == key
+                    && state.scroll_offsets == snap.scroll_offsets
+                    && state.env.device_pixel_ratio == snap.device_pixel_ratio)
+                    .then_some(snap)
+            })
+        };
+        let snapshot = reuse.unwrap_or_else(|| self.snapshot());
         let mut view = self.view.borrow_mut();
         let mut nodes: Vec<NodeId> = view.changed.drain().collect();
         nodes.sort_unstable();

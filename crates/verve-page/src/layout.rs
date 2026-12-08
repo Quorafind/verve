@@ -195,12 +195,70 @@ impl PageLayout {
         (list, new)
     }
 
-    /// Does the `scrolls` that `Reveal` makes here, where the boxes are: the boxes that moved
-    /// are told to the document, which says `scroll` of them.
-    pub fn reveal(&self, runtime: &mut Runtime, document: &Document, scrolls: Vec<ScrollRequest>) {
+    /// Does the `scrolls` that scripts asked for: `Reveal` (immediate or smooth via [`Glides`]),
+    /// smooth `scrollTo`/`scrollBy` (including `scroll-behavior: smooth`), and cancelling any
+    /// running glide when an immediate `To`/`By` takes over that container.
+    pub fn reveal(
+        &mut self,
+        runtime: &mut Runtime,
+        document: &Document,
+        scrolls: Vec<ScrollRequest>,
+    ) {
         for scroll in scrolls {
-            if matches!(scroll, ScrollRequest::Reveal { .. }) {
-                self.scroll(runtime, document, &scroll);
+            match scroll {
+                ScrollRequest::To { node, .. } | ScrollRequest::By { node, .. } => {
+                    self.glides.end(node);
+                }
+                ScrollRequest::SmoothTo { node, left, top } => {
+                    document.ensure_layout();
+                    self.settle_glides();
+                    let here = self.engine.borrow().scroll_offset(node);
+                    let base = self.glides.target(node).unwrap_or(here);
+                    let wanted = [left.unwrap_or(base[0]), top.unwrap_or(base[1])];
+                    if let Some((here, to)) = self.engine.borrow().clamped_scroll(node, wanted)
+                        && (to != here || self.glides.target(node).is_some())
+                    {
+                        self.glides.aim(node, here, to, Instant::now());
+                    }
+                }
+                ScrollRequest::SmoothBy { node, left, top } => {
+                    document.ensure_layout();
+                    self.settle_glides();
+                    let here = self.engine.borrow().scroll_offset(node);
+                    let base = self.glides.target(node).unwrap_or(here);
+                    let wanted = [base[0] + left, base[1] + top];
+                    if let Some((here, to)) = self.engine.borrow().clamped_scroll(node, wanted)
+                        && (to != here || self.glides.target(node).is_some())
+                    {
+                        self.glides.aim(node, here, to, Instant::now());
+                    }
+                }
+                ScrollRequest::Reveal {
+                    node,
+                    block,
+                    inline,
+                    smooth,
+                } => {
+                    document.ensure_layout();
+                    self.settle_glides();
+                    let plan = self.engine.borrow().plan_reveal(node, block, inline);
+                    for (container, here, to, css_smooth) in plan {
+                        if to == here {
+                            continue;
+                        }
+                        if smooth || css_smooth {
+                            self.glides.aim(container, here, to, Instant::now());
+                        } else {
+                            self.glides.end(container);
+                            let step = ScrollRequest::To {
+                                node: container,
+                                left: Some(to[0]),
+                                top: Some(to[1]),
+                            };
+                            self.scroll(runtime, document, &step);
+                        }
+                    }
+                }
             }
         }
     }
@@ -650,6 +708,68 @@ mod tests {
             assert!(changed);
             assert!(!list.items.is_empty());
             assert!(layout.engine.borrow().has_display_list());
+        });
+    }
+
+    #[test]
+    fn smooth_scroll_to_css_scroll_behavior_and_smooth_reveal_glide_to_target() {
+        on_page(|| {
+            let (mut runtime, document, mut layout) = page();
+            layout.list();
+
+            // 1. Explicit `scrollTo({ top, behavior: 'smooth' })` glides rather than teleporting.
+            runtime
+                .eval("document.getElementById('s').scrollTo({ top: 200, behavior: 'smooth' });")
+                .expect("smooth scrollTo");
+            let (scrolls, _) = split_scrolls(document.take_requests());
+            layout.reveal(&mut runtime, &document, scrolls);
+            assert_eq!(top(&mut runtime), 0., "smooth scrollTo must not teleport");
+            assert_eq!(layout.gliding().len(), 1);
+            let now = Instant::now();
+            layout.glide(&mut runtime, &document, now + Duration::from_millis(60));
+            let mid = top(&mut runtime);
+            assert!(mid > 0. && mid < 200., "mid-glide offset: {mid}");
+            layout.glide(&mut runtime, &document, now + Duration::from_secs(3));
+            assert_eq!(top(&mut runtime), 200.);
+            assert!(layout.gliding().is_empty());
+
+            // 2. CSS `scroll-behavior: smooth` makes plain `scrollTo(0, 80)` smooth too.
+            runtime
+                .eval("const s = document.getElementById('s'); s.style.scrollBehavior = 'smooth'; s.scrollTo(0, 80);")
+                .expect("css scroll-behavior smooth");
+            let (scrolls, _) = split_scrolls(document.take_requests());
+            layout.reveal(&mut runtime, &document, scrolls);
+            assert_eq!(top(&mut runtime), 200., "CSS smooth scrollTo must glide");
+            assert_eq!(layout.gliding().len(), 1);
+            let t2 = Instant::now();
+            layout.glide(&mut runtime, &document, t2 + Duration::from_secs(3));
+            assert_eq!(top(&mut runtime), 80.);
+
+            // 3. Explicit `behavior: 'instant'` overrides CSS `scroll-behavior: smooth`.
+            runtime
+                .eval("document.getElementById('s').scrollTo({ top: 10, behavior: 'instant' });")
+                .expect("instant overrides css smooth");
+            let (scrolls, _) = split_scrolls(document.take_requests());
+            layout.reveal(&mut runtime, &document, scrolls);
+            assert!(layout.gliding().is_empty());
+            assert_eq!(top(&mut runtime), 10.);
+
+            // 4. `scrollIntoView({ behavior: 'smooth' })` glides into view.
+            runtime
+                .eval("document.getElementById('s').style.scrollBehavior = 'auto'; document.getElementById('s').children[20].scrollIntoView({ behavior: 'smooth', block: 'start' });")
+                .expect("smooth scrollIntoView");
+            let (scrolls, _) = split_scrolls(document.take_requests());
+            layout.reveal(&mut runtime, &document, scrolls);
+            assert_eq!(
+                top(&mut runtime),
+                10.,
+                "smooth scrollIntoView starts gliding"
+            );
+            assert_eq!(layout.gliding().len(), 1);
+            let t3 = Instant::now();
+            layout.glide(&mut runtime, &document, t3 + Duration::from_secs(3));
+            assert_eq!(top(&mut runtime), 600.);
+            assert!(layout.gliding().is_empty());
         });
     }
 }

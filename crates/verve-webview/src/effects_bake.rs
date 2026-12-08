@@ -577,7 +577,7 @@ pub(crate) fn bake_shadow_cutout(
     viewport: Rect,
     scale: f32,
 ) -> Option<Baked> {
-    let reach = blur.max(0.).ceil() + 2.;
+    let reach = (blur.max(0.) * 1.5).ceil() + 2.;
     let shape = Rect::new(
         bounds.x + offset[0] - spread - reach,
         bounds.y + offset[1] - spread - reach,

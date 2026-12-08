@@ -975,13 +975,9 @@ fn an_edit_beside_atoms_leaves_them_as_a_layout_from_nothing_has_them() {
             "document.getElementById('t').textContent = 'beside again';",
         ] {
             let stats = page.edit(script);
-            // Only the edit inside an atom is made again from nothing: the others read the one
-            // block, which does not lay its atoms out again.
-            if script.contains("'in'") {
-                assert_eq!(stats.relayout_nodes, page.from_scratch, "{script}");
-            } else {
-                assert!(stats.relayout_nodes < page.from_scratch, "{script}");
-            }
+            // Both edits beside an atom and edits inside a fixed-context atom re-layout
+            // incrementally while matching a layout from nothing.
+            assert!(stats.relayout_nodes < page.from_scratch, "{script}");
         }
     });
 }
@@ -1331,5 +1327,62 @@ fn same_size_canvas_frame_commit_repaints_without_full_relayout() {
             verve_layout::canvas_slot(first_key),
             verve_layout::canvas_slot(second_key)
         );
+    });
+}
+
+#[test]
+fn grid_item_percent_vertical_padding_resolves_against_grid_area_width() {
+    on_page(|| {
+        let page = small(
+            r#"<div style="display:grid; grid-template-columns: repeat(2, 1fr); column-gap: 20px; width: 516px">
+                 <div id="card" style="width: 100%; height: 0; padding-top: 56.25%"></div>
+               </div>"#,
+        );
+        let card = page.document.dom().query(page.document.dom().body, "#card");
+        let card = card.expect("#card");
+        let rect = page.engine.rect(card).expect("card rect");
+        // Each column is (516 - 20) / 2 = 248px; 56.25% of 248px is 139.5px (not 56.25% of 516px = 290.25px).
+        assert!((rect.width - 248.0).abs() < 1.0, "width={}", rect.width);
+        assert!((rect.height - 139.5).abs() < 1.0, "height={}", rect.height);
+    });
+}
+
+#[test]
+fn hoisted_float_and_restyled_all_still_allow_incremental_updates() {
+    on_page(|| {
+        let mut page = small(
+            r#"<div style="overflow: hidden">one line<div style="float: left; width: 40px; height: 20px"></div></div>
+               <div id="oof" style="position: fixed; top: 0; left: 0; width: 200px; height: 100px">
+                 <div id="bar" style="width: 50px; height: 10px"></div>
+               </div>
+               <div id="iso" style="overflow: hidden; width: 200px; height: 100px">
+                 <p id="txt">hello</p>
+               </div>"#,
+        );
+        // Updating a box inside a `position: fixed` OOF root must not force full BoxTree rebuild.
+        let s1 = page.edit("document.getElementById('bar').style.width = '120px';");
+        assert!(
+            !s1.full,
+            "OOF patch should not fall back to full layout: {s1:?}"
+        );
+
+        // Structural edit inside an isolated `overflow: hidden` fixed-size container uses Step::Subtree.
+        let s2 = page.edit(
+            "const d = document.createElement('div'); d.textContent = 'x'; document.getElementById('iso').appendChild(d);",
+        );
+        assert!(
+            !s2.full,
+            "isolated container should take Step::Subtree despite external hoisted float: {s2:?}"
+        );
+
+        // Appending a new `<style>` triggers `restyled_all`, yet a paint-only diff stays incremental.
+        let s3 = page.edit(
+            "const st = document.createElement('style'); st.textContent = '#bar { background: rgb(1,2,3); }'; document.head.appendChild(st);",
+        );
+        assert!(
+            !s3.full,
+            "restyled_all with small diff should stay incremental: {s3:?}"
+        );
+        assert_eq!(s3.relayout_nodes, 0, "{s3:?}");
     });
 }

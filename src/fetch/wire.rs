@@ -57,9 +57,9 @@ pub(crate) fn outgoing(
         }
         let taken = std::mem::replace(body, Body::Empty);
         *used = !matches!(taken, Body::Empty);
-        Ok(match &taken {
+        Ok(match taken {
             Body::Empty => OutgoingBody::None,
-            Body::Bytes(bytes) => OutgoingBody::Bytes(bytes.clone()),
+            Body::Bytes(bytes) => OutgoingBody::Bytes(bytes.into_vec()),
             Body::Stream(stream) => OutgoingBody::Stream(stream.to_js_object()),
         })
     })
@@ -109,7 +109,7 @@ pub(crate) fn fetched_response(fetched: Fetched, cx: &mut Context) -> JsResult<J
     let data = Response {
         body: match fetched.body {
             None => Body::Empty,
-            Some(FetchedBody::Bytes(bytes)) => Body::Bytes(bytes),
+            Some(FetchedBody::Bytes(bytes)) => Body::Bytes(bytes.into()),
             Some(FetchedBody::Stream(stream)) => Body::Stream(HeapObj::from(stream)),
         },
         used: false,

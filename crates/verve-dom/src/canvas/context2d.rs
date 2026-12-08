@@ -6,7 +6,7 @@
 //! when they are filled or stroked, and a stroke is widened before the transform, so a scaled
 //! context thins or thickens its lines the way the specification says.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -214,6 +214,28 @@ impl Canvas2d {
             .as_ref()
             .is_none_or(|mask| mask.data().iter().all(|value| *value == 0));
         self.draw.clip = mask.map(Rc::new);
+    }
+
+    /// Collects gradient and pattern ids referenced by this canvas's active and saved draw states
+    /// so dead-object sweeps never reclaim paint sources still bound to a live canvas.
+    pub(crate) fn referenced_paints(
+        &self,
+        gradients: &mut HashSet<CanvasId>,
+        patterns: &mut HashSet<CanvasId>,
+    ) {
+        for state in std::iter::once(&self.draw).chain(&self.saved) {
+            for paint in [&state.fill, &state.stroke] {
+                match paint {
+                    PaintSource::Gradient(id) => {
+                        gradients.insert(*id);
+                    }
+                    PaintSource::Pattern(id) => {
+                        patterns.insert(*id);
+                    }
+                    PaintSource::Color(_, _) => {}
+                }
+            }
+        }
     }
 }
 

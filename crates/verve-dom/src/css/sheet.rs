@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 
 use super::animate::Keyframes;
+use super::apply::says_revert;
 use super::media::{ContainerQuery, Environment, MediaQuery};
-use super::selector::{Pseudo, SelectorList};
+use super::selector::{Pseudo, SelectorList, TargetedKey};
 use super::supports;
 use super::syntax::{matching_brace, split_outside, split_slices, strip_comments};
 
@@ -236,6 +237,75 @@ impl Sheet {
                     != rule.media.iter().all(|m| m.matches(after))
         })
     }
+
+    /// If replacing `self` with `other` in place can only affect elements matching a bounded set of
+    /// subject IDs or classes, returns those keys so the caller can restyle only matching elements
+    /// instead of clearing the whole document's cascade. Returns `None` to fall back to full restyle.
+    pub(crate) fn targeted_diff(&self, other: &Sheet) -> Option<SheetTargets> {
+        const MAX_TARGETED_RULES: usize = 64;
+        if self.rules.is_empty()
+            || other.rules.is_empty()
+            || self.rules.len() + other.rules.len() > MAX_TARGETED_RULES
+            || self.font_faces != other.font_faces
+            || self.layers != other.layers
+            || self.properties != other.properties
+            || !self.keyframes.is_empty()
+            || !other.keyframes.is_empty()
+        {
+            return None;
+        }
+        let mut targets = SheetTargets::default();
+        for rule in self.rules.iter().chain(other.rules.iter()) {
+            collect_targeted_rule(rule, &mut targets)?;
+        }
+        Some(targets)
+    }
+}
+
+/// Subject IDs and classes that bound all elements reachable by a small in-place `<style>` edit.
+#[derive(Default)]
+pub(crate) struct SheetTargets {
+    pub(crate) ids: Vec<String>,
+    pub(crate) classes: Vec<String>,
+}
+
+fn collect_targeted_rule(rule: &Rule, targets: &mut SheetTargets) -> Option<()> {
+    if !rule.containers.is_empty() || !rule.scopes.is_empty() || rule.starting {
+        return None;
+    }
+    for decl in &rule.declarations {
+        if says_revert(decl)
+            || matches!(
+                decl.name.as_str(),
+                "animation-timeline"
+                    | "scroll-timeline"
+                    | "scroll-timeline-name"
+                    | "view-timeline"
+                    | "view-timeline-name"
+                    | "counter-reset"
+                    | "counter-increment"
+                    | "counter-set"
+                    | "quotes"
+            )
+        {
+            return None;
+        }
+    }
+    for selector in &rule.selectors.0 {
+        match selector.targeted_subject_key()? {
+            TargetedKey::Id(id) => {
+                if !targets.ids.iter().any(|existing| existing == id) {
+                    targets.ids.push(id.to_owned());
+                }
+            }
+            TargetedKey::Class(class) => {
+                if !targets.classes.iter().any(|existing| existing == class) {
+                    targets.classes.push(class.to_owned());
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 /// The top-level rules of a stylesheet as their own texts: what a CSSOM's `cssRules` lists.

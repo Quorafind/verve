@@ -324,6 +324,20 @@ thread_local! {
         RefCell::new(FunctionBuilderContext::new());
 }
 
+/// Releases peak-sized Cranelift compiler scratch arenas retained in thread-local caches.
+pub fn clear_thread_caches() {
+    CLIF_CTX_CACHE.with(|cell| {
+        if let Ok(mut ctx) = cell.try_borrow_mut() {
+            *ctx = ClifContext::new();
+        }
+    });
+    BUILDER_CTX_CACHE.with(|cell| {
+        if let Ok(mut bctx) = cell.try_borrow_mut() {
+            *bctx = FunctionBuilderContext::new();
+        }
+    });
+}
+
 fn prepare_clif(
     func: &Func,
     options: LowerOptions,

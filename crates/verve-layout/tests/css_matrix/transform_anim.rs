@@ -151,7 +151,7 @@ fn probe_transform_rotate() -> Result<(), String> {
         r#"#t { width: 100px; height: 40px; background: red; transform: rotate(45deg); }"#,
         r#"<div id="t"></div>"#,
     );
-    if *plain.list().items == *rotated.list().items {
+    if plain.list().items == rotated.list().items {
         Err("transform: rotate(45deg) 产出的 DisplayList 与未旋转完全相同".into())
     } else {
         Ok(())

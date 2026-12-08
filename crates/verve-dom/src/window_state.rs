@@ -21,6 +21,14 @@ pub enum ScrollRequest {
     },
     /// `scrollBy`: this much further.
     By { node: NodeId, left: f32, top: f32 },
+    /// `scrollTo({ behavior: 'smooth' })`, or `scrollTo` on a `scroll-behavior: smooth` box.
+    SmoothTo {
+        node: NodeId,
+        left: Option<f32>,
+        top: Option<f32>,
+    },
+    /// `scrollBy({ behavior: 'smooth' })`, or `scrollBy` on a `scroll-behavior: smooth` box.
+    SmoothBy { node: NodeId, left: f32, top: f32 },
     /// `scrollIntoView`: whatever scrolls `node`'s box, until `node` is in sight, lined up on
     /// each axis as asked; `smooth` when `behavior` said so.
     Reveal {

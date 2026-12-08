@@ -19,8 +19,12 @@ use verve_dom::{AppendMode, EndOfStreamError, MseErrorKind, intersect_mse_buffer
 use self::buffer::{AppendParams, TrackBuffer};
 use self::fmp4::Fmp4Parser;
 use self::types::{
-    EncodedSample, ParsedSegment, SegmentParser, TrackConfig, TrackKind, secs_to_hns,
+    EncodedSample, HNS_PER_SEC, ParsedSegment, SegmentParser, TrackConfig, TrackKind, secs_to_hns,
 };
+
+/// 存在活跃视频轨且尚未 `endOfStream` 时，允许音频轨领先视频已缓冲终点的最大容差（500ms）。
+/// 防止视频轨欠载时音频主时钟独自狂奔数秒导致画面定格与后续视频帧被当作迟到丢弃。
+const AUDIO_LEAD_TOLERANCE_HNS: i64 = HNS_PER_SEC / 2;
 
 /// 分配给每条已解析轨道的会话内唯一流编号（与下游 `IMFStreamDescriptor` 一一对应）。
 pub type StreamId = u32;
@@ -286,11 +290,13 @@ impl MseSession {
         }
     }
 
-    /// 彻底关闭会话，唤醒并解除一切等待中的下游阻塞。
+    /// 彻底关闭会话，释放全部轨道编码缓冲，并唤醒和解除一切等待中的下游阻塞。
     pub fn shutdown(&self) {
         let cb = {
             let mut inner = self.lock();
             inner.shutdown = true;
+            inner.streams.clear();
+            inner.buffers.clear();
             inner.on_change.take()
         };
         self.notify(cb);
@@ -350,17 +356,22 @@ impl MseSession {
     /// 返回所有活跃 `SourceBuffer` 交集后的整机已缓冲区间。
     pub fn overall_buffered(&self) -> Vec<(f64, f64)> {
         let inner = self.lock();
-        let per_buf: Vec<Vec<(f64, f64)>> = inner
-            .buffers
-            .values()
-            .filter(|b| b.has_init && !b.track_map.is_empty())
-            .map(|b| {
-                let ids: Vec<StreamId> = b.track_map.values().copied().collect();
-                inner.buffer_ranges_for(&ids)
-            })
-            .collect();
-        let refs: Vec<&[(f64, f64)]> = per_buf.iter().map(Vec::as_slice).collect();
-        intersect_mse_buffered(&refs, inner.ended)
+        inner.overall_buffered_locked()
+    }
+
+    /// 判断当前是否已有真实可播放的已缓冲媒体样本（防止仅收到 `moov` 时过早触发 `FrameReady`）。
+    pub fn has_playable_buffer(&self) -> bool {
+        let inner = self.lock();
+        if inner.streams.is_empty() {
+            return false;
+        }
+        if inner.ended {
+            return inner
+                .streams
+                .values()
+                .any(|(_, t)| t.max_end_100ns().is_some());
+        }
+        !inner.overall_buffered_locked().is_empty()
     }
 
     /// 将全部轨道读游标对齐到 `<= target_100ns` 的最近关键帧 GOP 起点。
@@ -385,6 +396,25 @@ impl MseSession {
         let mut inner = self.lock();
         let ended = inner.ended;
         let shutdown = inner.shutdown;
+        // 音频主时钟防超前门控：当会话未结束且存在活跃视频轨时，音频样本不得大幅超越视频轨已缓冲终点。
+        if !ended
+            && !shutdown
+            && let Some((_, track)) = inner.streams.get(&stream_id)
+            && track.config().kind == TrackKind::Audio
+            && let Some(next_pts) = track.peek_next_pts_100ns()
+        {
+            let mut has_video = false;
+            let mut min_video_end = i64::MAX;
+            for (&other_sid, (_, other_track)) in &inner.streams {
+                if other_sid != stream_id && other_track.config().kind == TrackKind::Video {
+                    has_video = true;
+                    min_video_end = min_video_end.min(other_track.max_end_100ns().unwrap_or(0));
+                }
+            }
+            if has_video && next_pts > min_video_end.saturating_add(AUDIO_LEAD_TOLERANCE_HNS) {
+                return SamplePull::WaitForData;
+            }
+        }
         let Some((_, track)) = inner.streams.get_mut(&stream_id) else {
             return SamplePull::EndOfStream;
         };
@@ -532,6 +562,20 @@ impl MseSessionInner {
             }
         }
         Ok((total_added, last_offset))
+    }
+
+    fn overall_buffered_locked(&self) -> Vec<(f64, f64)> {
+        let per_buf: Vec<Vec<(f64, f64)>> = self
+            .buffers
+            .values()
+            .filter(|b| b.has_init && !b.track_map.is_empty())
+            .map(|b| {
+                let ids: Vec<StreamId> = b.track_map.values().copied().collect();
+                self.buffer_ranges_for(&ids)
+            })
+            .collect();
+        let refs: Vec<&[(f64, f64)]> = per_buf.iter().map(Vec::as_slice).collect();
+        intersect_mse_buffered(&refs, self.ended)
     }
 
     fn buffer_ranges_for(&self, stream_ids: &[StreamId]) -> Vec<(f64, f64)> {

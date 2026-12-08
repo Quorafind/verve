@@ -10,8 +10,8 @@ use super::types::{
     EncodedSample, HNS_PER_SEC, RawSample, TrackConfig, TrackKind, hns_to_secs, secs_to_hns,
 };
 
-/// 单条视频轨默认内存缓冲上限（128 MiB）。
-pub const DEFAULT_VIDEO_QUOTA_BYTES: usize = 128 * 1024 * 1024;
+/// 单条视频轨默认内存缓冲上限（64 MiB，足以容纳数分钟 1080p 码流同时控制多标签页峰值内存）。
+pub const DEFAULT_VIDEO_QUOTA_BYTES: usize = 64 * 1024 * 1024;
 /// 单条音频轨默认内存缓冲上限（16 MiB）。
 pub const DEFAULT_AUDIO_QUOTA_BYTES: usize = 16 * 1024 * 1024;
 /// 合并相邻帧进同一连续 `buffered` 区间的最大空隙容差（150ms）。
@@ -191,7 +191,7 @@ impl TrackBuffer {
             let pts_secs = raw.pts_secs + offset;
             let dts_secs = raw.dts_secs + offset;
             let dur_secs = raw.duration_secs.max(0.0);
-            if pts_secs < 0.0 || dts_secs < 0.0 {
+            if pts_secs < 0.0 {
                 self.need_keyframe = true;
                 continue;
             }
@@ -401,8 +401,36 @@ impl TrackBuffer {
         Some(sample)
     }
 
+    /// 预览下一帧将要被拉取样本的 PTS（100ns），不推进读游标。
+    pub fn peek_next_pts_100ns(&self) -> Option<i64> {
+        if let Some(key) = self.cursor.gop_key
+            && let Some(group) = self.gops.get(&key)
+            && let Some(sample) = group.samples.get(self.cursor.sample_idx)
+        {
+            return Some(sample.pts_100ns);
+        }
+        let next_key = match self.cursor.last_dts {
+            Some(dts) => self
+                .gops
+                .range((Bound::Excluded(dts), Bound::Unbounded))
+                .next()
+                .map(|(&k, _)| k),
+            None => self.gops.keys().next().copied(),
+        }?;
+        self.gops
+            .get(&next_key)?
+            .samples
+            .first()
+            .map(|s| s.pts_100ns)
+    }
+
+    /// 返回当前缓冲中所有样本的最大结束时间（100ns），无样本返回 `None`。
+    pub fn max_end_100ns(&self) -> Option<i64> {
+        self.gops.values().map(|g| g.end_pts).max()
+    }
+
     /// 返回当前缓冲中所有样本的最大结束时间（秒），无样本返回 `None`。
     pub fn max_end_secs(&self) -> Option<f64> {
-        self.gops.values().map(|g| g.end_pts).max().map(hns_to_secs)
+        self.max_end_100ns().map(hns_to_secs)
     }
 }

@@ -177,7 +177,7 @@ fn measure(body: &[PaintItem]) -> (Option<Rect>, bool) {
     for item in body {
         match item {
             PaintItem::PushClip { .. }
-            | PaintItem::PushOpacity(_)
+            | PaintItem::PushOpacity { .. }
             | PaintItem::PushMask(_)
             | PaintItem::PushFilter(_)
             | PaintItem::PushBlendMode(_)
@@ -186,6 +186,8 @@ fn measure(body: &[PaintItem]) -> (Option<Rect>, bool) {
             }
             PaintItem::PushScroll { .. }
             | PaintItem::PopScroll
+            | PaintItem::PushSticky(_)
+            | PaintItem::PopSticky
             | PaintItem::PushTransform(_)
             | PaintItem::PopTransform => cullable = false,
             PaintItem::PopClip

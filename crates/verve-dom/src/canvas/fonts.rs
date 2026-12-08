@@ -58,9 +58,19 @@ pub struct FontFaceRule {
     pub italic: bool,
 }
 
+/// Identifies a resolved face, distinguishing document-local `@font-face` databases from the
+/// shared process-wide system font database so registering web fonts never clones system fonts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FaceId {
+    web: bool,
+    id: ID,
+}
+
 /// The system's fonts, scanned once for the whole process, and the faces the page added.
 pub struct FontStack {
     db: Arc<Database>,
+    /// Separate lightweight database holding only this document's `@font-face` faces.
+    web_db: Option<Database>,
     web: HashMap<String, Vec<WebFace>>,
     /// `@font-face` entries queued before the system font database is first needed.
     pending_web: Vec<PendingWebFont>,
@@ -83,6 +93,15 @@ struct WebFace {
 /// Scanned at most once per process: a renderer per window would otherwise pay for it each time.
 static SYSTEM: OnceLock<Arc<Database>> = OnceLock::new();
 
+/// Returns the process-wide system `fontdb::Database`, scanning system fonts at most once.
+pub fn system_font_database() -> Arc<Database> {
+    Arc::clone(SYSTEM.get_or_init(|| {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    }))
+}
+
 /// The bytes of a web font, kept as they came so `fontdb` may hand them out unchanged.
 struct SharedBytes(Arc<[u8]>);
 
@@ -98,6 +117,7 @@ impl FontStack {
     pub fn system() -> Self {
         Self {
             db: Arc::new(Database::new()),
+            web_db: None,
             web: HashMap::new(),
             pending_web: Vec::new(),
             system_loaded: false,
@@ -113,12 +133,7 @@ impl FontStack {
     /// Finds the system's fonts if they have not been found, then registers any queued `@font-face`s.
     pub(crate) fn warm(&mut self) {
         if !self.system_loaded {
-            let system = SYSTEM.get_or_init(|| {
-                let mut db = Database::new();
-                db.load_system_fonts();
-                Arc::new(db)
-            });
-            self.db = Arc::clone(system);
+            self.db = system_font_database();
             self.system_loaded = true;
             for face in std::mem::take(&mut self.pending_web) {
                 self.load_web_font(&face.family, &face.descriptors, face.bytes);
@@ -141,10 +156,13 @@ impl FontStack {
     }
 
     fn load_web_font(&mut self, family: &str, descriptors: &FontFaceRule, bytes: Arc<[u8]>) {
-        // The system database is shared by every stack: it is copied the first time a stack adds
-        // a face of its own, and not again.
+        // Store page-local `@font-face` fonts in a small private database so the shared process
+        // system database is never deep-cloned via `Arc::make_mut`.
         let source = fontdb::Source::Binary(Arc::new(SharedBytes(bytes)));
-        let ids = Arc::make_mut(&mut self.db).load_font_source(source);
+        let ids = self
+            .web_db
+            .get_or_insert_with(Database::new)
+            .load_font_source(source);
         for id in ids {
             self.web
                 .entry(family.to_owned())
@@ -159,23 +177,32 @@ impl FontStack {
 
     /// The face that draws `ch` for a family list, the way CSS picks one: the first family that
     /// has the character, a generic family's concrete names, then the default.
-    pub fn resolve(&self, families: &[&str], weight: u16, italic: bool, ch: char) -> Option<ID> {
+    pub fn resolve(
+        &self,
+        families: &[&str],
+        weight: u16,
+        italic: bool,
+        ch: char,
+    ) -> Option<FaceId> {
         for family in families {
             if let Some(faces) = self.web.get(*family) {
-                let picked = pick_web(faces, weight, italic);
-                if picked.is_some_and(|id| self.covers(id, ch)) {
+                let picked = pick_web(faces, weight, italic).map(|id| FaceId { web: true, id });
+                if picked.is_some_and(|face| self.covers(face, ch)) {
                     return picked;
                 }
             }
             for name in std::iter::once(*family).chain(generic_families(family).iter().copied()) {
-                let found = self.matching(Family::Name(name), weight, italic);
-                if let Some(id) = found.filter(|id| self.covers(*id, ch)) {
-                    return Some(id);
+                let found = self
+                    .matching(Family::Name(name), weight, italic)
+                    .map(|id| FaceId { web: false, id });
+                if let Some(face) = found.filter(|face| self.covers(*face, ch)) {
+                    return Some(face);
                 }
             }
         }
         self.matching(Family::SansSerif, weight, italic)
             .or_else(|| self.first_face())
+            .map(|id| FaceId { web: false, id })
     }
 
     /// The face of `family` nearest the weight and style asked for.
@@ -188,21 +215,31 @@ impl FontStack {
         })
     }
 
+    fn database_of(&self, face: FaceId) -> Option<&Database> {
+        if face.web {
+            self.web_db.as_ref()
+        } else {
+            Some(&self.db)
+        }
+    }
+
     /// Whether the face has a glyph for `ch`: the whole of per-character fallback.
-    pub(crate) fn covers(&self, id: ID, ch: char) -> bool {
-        self.db
-            .with_face_data(id, |data, index| {
-                rustybuzz::ttf_parser::Face::parse(data, index)
-                    .ok()
-                    .and_then(|face| face.glyph_index(ch))
-                    .is_some()
+    pub(crate) fn covers(&self, face: FaceId, ch: char) -> bool {
+        self.database_of(face)
+            .and_then(|db| {
+                db.with_face_data(face.id, |data, index| {
+                    rustybuzz::ttf_parser::Face::parse(data, index)
+                        .ok()
+                        .and_then(|parsed| parsed.glyph_index(ch))
+                        .is_some()
+                })
             })
             .unwrap_or(false)
     }
 
     /// The face's data, for shaping: `(bytes, index)`.
-    pub(crate) fn with_face<R>(&self, id: ID, f: impl FnOnce(&[u8], u32) -> R) -> Option<R> {
-        self.db.with_face_data(id, f)
+    pub(crate) fn with_face<R>(&self, face: FaceId, f: impl FnOnce(&[u8], u32) -> R) -> Option<R> {
+        self.database_of(face)?.with_face_data(face.id, f)
     }
 
     fn first_face(&self) -> Option<ID> {
@@ -249,5 +286,9 @@ mod tests {
         stack.warm();
         assert!(stack.is_warm());
         assert!(stack.pending_web.is_empty());
+        assert!(
+            Arc::ptr_eq(&stack.db, &system_font_database()),
+            "adding @font-face must keep sharing the process-wide system font database without cloning it"
+        );
     }
 }

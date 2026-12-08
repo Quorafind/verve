@@ -16,8 +16,8 @@ use verve_dom::{AutoplayPolicy, Document, FrameClock, LoadEvent, Options as DomO
 use verve_layout::TextMeasurer;
 use verve_page::{
     DragInput, MediaBackend, MediaFetchBroker, PageImages, PageInput, PageLayout, PageView,
-    VideoFrameTable, default_media_backend, dispatch_person_input, live_node, pump_media,
-    split_scrolls,
+    PointerKind, VideoFrameTable, default_media_backend, dispatch_person_input, live_node,
+    pump_media, split_scrolls,
 };
 
 use crate::cookies::BrowserCookies;
@@ -32,6 +32,11 @@ const HIDDEN_BEAT: Duration = Duration::from_secs(1);
 
 /// Quiet tabs run a one-shot GC + detached-DOM sweep + allocator purge after this delay.
 const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
+
+/// Active pages with ongoing animations, `rAF`, or media playback still run a periodic GC +
+/// detached-DOM sweep at this cadence so transient buffers and detached nodes never accumulate
+/// unboundedly without introducing frequent frame hitches.
+const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Hidden background tabs hibernate (release layout tree, decoded images, and transient caches)
 /// once idle in the background for this duration.
@@ -105,6 +110,8 @@ pub enum TabEvent {
     /// The page has work a person would miss if its tab were discarded (media playing), or no
     /// longer has.
     KeepAlive(bool),
+    /// The page entered (`true`) or exited (`false`) DOM fullscreen mode.
+    FullscreenChanged(bool),
 }
 
 /// High-level actions emitted by [`TabSession::poll`] for the browser UI.
@@ -118,6 +125,8 @@ pub enum TabAction {
     OpenTab(String),
     /// Page wrote text to the clipboard.
     WriteClipboard(String),
+    /// Active page entered (`true`) or exited (`false`) DOM fullscreen mode.
+    FullscreenChanged(bool),
 }
 
 /// One sandboxed web page running inside a dedicated Verve isolate thread.
@@ -135,6 +144,7 @@ pub struct WebPageGuest {
     said_wants_frame: bool,
     timers_ran: Instant,
     last_activity: Instant,
+    last_sweep: Instant,
     idle_swept: bool,
     hidden_since: Option<Instant>,
     hibernated: bool,
@@ -142,7 +152,12 @@ pub struct WebPageGuest {
     layout_uses: u64,
     layout_used_at: Instant,
     said_keep_alive: bool,
+    said_fullscreen: bool,
     needs_publish: bool,
+    has_published_snapshot: bool,
+    ack_pending: bool,
+    pending_pointer_move: Option<PageInput>,
+    pending_viewport: Option<(f32, f32)>,
     blocking_since: Option<Instant>,
     pending_events: Vec<TabEvent>,
     stopped: bool,
@@ -190,6 +205,7 @@ impl WebPageGuest {
             config.remote_fonts,
         );
         let mut images = PageImages::new();
+        images.set_scale(config.scale);
         if !config.visible {
             images.set_hidden(true, Instant::now());
         }
@@ -207,13 +223,19 @@ impl WebPageGuest {
             said_wants_frame: false,
             timers_ran: Instant::now(),
             last_activity: Instant::now(),
+            last_sweep: Instant::now(),
             idle_swept: false,
             hidden_since: (!config.visible).then(Instant::now),
             hibernated: false,
             layout_uses: 0,
             layout_used_at: Instant::now(),
             said_keep_alive: false,
+            said_fullscreen: false,
             needs_publish: config.visible,
+            has_published_snapshot: false,
+            ack_pending: false,
+            pending_pointer_move: None,
+            pending_viewport: None,
             blocking_since: None,
             pending_events: Vec::new(),
             stopped: false,
@@ -261,6 +283,7 @@ impl WebPageGuest {
     /// Evaluates a snippet inside the page (primarily for headless tests and diagnostics).
     pub fn eval_string(&mut self, script: &str) -> Result<String, String> {
         self.note_activity();
+        self.flush_viewport();
         let value = self.runtime.eval(script).map_err(|err| err.to_string())?;
         let text = verve::native::text_of(&value, self.runtime.context())
             .map_err(|err| err.to_string())?;
@@ -296,10 +319,34 @@ impl WebPageGuest {
         if !matches!(input, PageInput::Visibility(false)) {
             self.note_activity();
         }
-        match input {
-            PageInput::Viewport { width, height, .. } => {
-                self.document.set_viewport(&mut self.runtime, width, height);
+        // Coalesce consecutive pointer moves and viewport resizes within one isolate turn so
+        // high-rate mice or rapid fullscreen/resize transitions never run redundant reflows.
+        if matches!(
+            input,
+            PageInput::Pointer {
+                kind: PointerKind::Move,
+                ..
             }
+        ) {
+            self.pending_pointer_move = Some(input);
+            return;
+        }
+        if let PageInput::Viewport {
+            width,
+            height,
+            scale,
+        } = input
+        {
+            self.images.set_scale(scale);
+            self.pending_viewport = Some((width, height));
+            self.ack_pending = true;
+            return;
+        }
+        self.flush_viewport();
+        self.flush_pointer_move();
+        self.ack_pending = true;
+        match input {
+            PageInput::Viewport { .. } => {}
             PageInput::ColorScheme { dark } => {
                 self.document.set_color_scheme(&mut self.runtime, dark);
             }
@@ -332,6 +379,18 @@ impl WebPageGuest {
                     .settle_clipboard(&mut self.runtime, call, &data);
             }
             other => self.handle_person_input(other),
+        }
+    }
+
+    fn flush_viewport(&mut self) {
+        if let Some((width, height)) = self.pending_viewport.take() {
+            self.document.set_viewport(&mut self.runtime, width, height);
+        }
+    }
+
+    fn flush_pointer_move(&mut self) {
+        if let Some(input) = self.pending_pointer_move.take() {
+            self.handle_person_input(input);
         }
     }
 
@@ -462,6 +521,13 @@ impl WebPageGuest {
             .then(|| hidden.max(HIBERNATE_DELAY.saturating_sub(self.layout_used_at.elapsed())))
     }
 
+    fn periodic_sweep_due(&self) -> Option<Duration> {
+        if self.document.is_loading() || self.can_idle_sweep() || self.idle_swept {
+            return None;
+        }
+        Some(ACTIVE_SWEEP_INTERVAL.saturating_sub(self.last_sweep.elapsed()))
+    }
+
     fn maybe_idle_sweep(&mut self) {
         if self.hibernate_due().is_some_and(|due| due.is_zero()) {
             self.layout.hibernate(&self.document);
@@ -471,18 +537,25 @@ impl WebPageGuest {
                 self.hibernated = true;
             }
             verve_page::allocator::purge();
+            self.last_sweep = Instant::now();
             self.idle_swept = true;
             return;
         }
-        if !self.can_idle_sweep() {
+        if self.can_idle_sweep() {
+            if !self.document.is_hidden() && self.last_activity.elapsed() < IDLE_SWEEP_DELAY {
+                return;
+            }
+            self.document.sweep(&mut self.runtime);
+            verve_page::allocator::purge();
+            self.last_sweep = Instant::now();
+            self.idle_swept = true;
             return;
         }
-        if !self.document.is_hidden() && self.last_activity.elapsed() < IDLE_SWEEP_DELAY {
-            return;
+        if !self.document.is_loading() && self.last_sweep.elapsed() >= ACTIVE_SWEEP_INTERVAL {
+            self.document.sweep(&mut self.runtime);
+            verve_page::allocator::purge();
+            self.last_sweep = Instant::now();
         }
-        self.document.sweep(&mut self.runtime);
-        verve_page::allocator::purge();
-        self.idle_swept = true;
     }
 
     fn collect_load_events(&mut self) {
@@ -541,7 +614,13 @@ impl WebPageGuest {
         );
         if activity {
             self.document.pump_loads(&mut self.runtime);
-            self.media_next_due = self.media.tick(Instant::now());
+            self.media_next_due = Some(
+                self.media
+                    .tick(Instant::now())
+                    .map_or(Duration::from_millis(2), |d| {
+                        d.min(Duration::from_millis(2))
+                    }),
+            );
         }
         let keep_alive = self.document.media_audible();
         if keep_alive != self.said_keep_alive {
@@ -570,8 +649,18 @@ impl WebPageGuest {
                 Request::Title(title) => {
                     self.pending_events.push(TabEvent::TitleChanged(title));
                 }
+                Request::Fullscreen(_) => {
+                    self.needs_publish = true;
+                }
                 _ => {}
             }
+        }
+        let fullscreen = self.document.is_fullscreen();
+        if fullscreen != self.said_fullscreen {
+            self.said_fullscreen = fullscreen;
+            self.needs_publish = true;
+            self.pending_events
+                .push(TabEvent::FullscreenChanged(fullscreen));
         }
         self.layout
             .reveal(&mut self.runtime, &self.document, scrolls);
@@ -583,6 +672,8 @@ impl Guest for WebPageGuest {
     type Event = TabEvent;
 
     fn tick(&mut self) {
+        self.flush_viewport();
+        self.flush_pointer_move();
         if self.document.is_hidden() && self.timers_ran.elapsed() < HIDDEN_BEAT {
             self.runtime.run_due_free();
             self.runtime.run_workers();
@@ -628,6 +719,7 @@ impl Guest for WebPageGuest {
                 IDLE_SWEEP_DELAY.saturating_sub(self.last_activity.elapsed())
             }
         });
+        let active_sweep = self.periodic_sweep_due();
         let hibernate = self.hibernate_due();
         let blocking_release = self
             .blocking_since
@@ -639,13 +731,13 @@ impl Guest for WebPageGuest {
             .chain(self.media_next_due)
             .chain(release)
             .chain(idle_sweep)
+            .chain(active_sweep)
             .chain(hibernate)
             .chain(blocking_release)
             .min()
     }
 
     fn drain(&mut self, out: &mut Outbox<TabEvent>) {
-        self.serve_media();
         self.collect_load_events();
         self.collect_requests();
         for event in self.pending_events.drain(..) {
@@ -653,7 +745,9 @@ impl Guest for WebPageGuest {
         }
     }
 
-    fn publish(&mut self, applied: u64, ran: bool) -> Option<PageView> {
+    fn publish(&mut self, applied: u64, _ran: bool) -> Option<PageView> {
+        self.flush_viewport();
+        self.flush_pointer_move();
         if self.document.is_hidden() {
             self.said_wants_frame = false;
             return None;
@@ -667,21 +761,32 @@ impl Guest for WebPageGuest {
         } else {
             self.blocking_since = None;
         }
-        let forced = std::mem::take(&mut self.needs_publish);
+        let forced = std::mem::take(&mut self.needs_publish) || !self.has_published_snapshot;
+        let ack = std::mem::take(&mut self.ack_pending);
         self.document.commit_canvases();
         self.document.ensure_layout();
         self.layout.follow_focus(&mut self.runtime, &self.document);
         self.layout
             .show_selection(&mut self.runtime, &self.document);
-        let update = self.document.update();
-        self.document.wake_frames(&mut self.runtime);
-        let changed = !update.changes.is_empty();
         let (list, new_list) = self.layout.list();
-        self.images.sync(
-            &update.snapshot.images,
-            &update.snapshot.canvases,
-            (new_list.then_some(&*list), update.snapshot.viewport),
-        );
+        let doc_changed = forced
+            || new_list
+            || self.images.pending() > 0
+            || self.images.release_due()
+            || self.document.has_pending_update();
+        let update = doc_changed.then(|| {
+            let mut update = self.document.update();
+            self.has_published_snapshot = true;
+            self.images.sync(
+                &update.snapshot.images,
+                &update.snapshot.canvases,
+                (new_list.then_some(&*list), update.snapshot.viewport),
+            );
+            update.snapshot = update.snapshot.without_media_payloads();
+            update
+        });
+        self.document.wake_frames(&mut self.runtime);
+        let changed = update.as_ref().is_some_and(|u| !u.changes.is_empty());
         let (images, new_images) = self.images.table();
         let (list, moved) = self.images.animate(&list, Instant::now());
         let latest_videos = self.media.snapshot_frames();
@@ -693,26 +798,31 @@ impl Guest for WebPageGuest {
         let gliding = self.layout.gliding();
         let wants_frame = self.document.wants_frame() || !gliding.is_empty();
         let flipped = std::mem::replace(&mut self.said_wants_frame, wants_frame) != wants_frame;
+        let list_changed = forced || new_list || moved;
         let wanted = forced
-            || ran
+            || ack
             || changed
-            || new_list
+            || list_changed
             || new_images
             || new_videos
-            || moved
             || open_select.is_some()
             || flipped;
+        let ime_rect = update
+            .is_some()
+            .then(|| {
+                self.document
+                    .focused()
+                    .and_then(|field| list.caret_of(field))
+                    .or_else(|| self.document.caret_rect())
+            })
+            .flatten();
         wanted.then(|| PageView {
             applied,
-            update: Some(update),
+            update,
             wants_frame,
             gliding,
             cursor: None,
-            ime_rect: self
-                .document
-                .focused()
-                .and_then(|field| list.caret_of(field))
-                .or_else(|| self.document.caret_rect()),
+            ime_rect,
             drop_effect: self.drop_effect,
             display_list: Some(list),
             images,
@@ -735,6 +845,9 @@ impl Guest for WebPageGuest {
 /// the global object.
 fn build_sandbox_runtime() -> Runtime {
     let mut runtime = Runtime::new();
+    // Discard unconsumed page `console.*` lines so noisy sites/players cannot grow `Shared.console`
+    // without bound inside `verve-browser`.
+    runtime.set_console_sink(Some(Box::new(|_, _, _| {})));
     #[cfg(feature = "jit")]
     {
         let opts = runtime.jit_options_mut();
@@ -993,6 +1106,17 @@ impl TabSession {
         isolate.send(move |guest, _| guest.apply_input(input))
     }
 
+    /// Exits DOM fullscreen mode in the active isolate if one is open (e.g. on `Escape`).
+    pub fn exit_fullscreen(&self) {
+        if let Some(isolate) = &self.isolate {
+            let _ = isolate.send(|guest, _| {
+                if guest.document.exit_fullscreen(&mut guest.runtime) {
+                    guest.needs_publish = true;
+                }
+            });
+        }
+    }
+
     /// Sends an evaluation closure to the active isolate (used in tests and CLI verification).
     pub fn eval_blocking(&self, script: String, timeout: Duration) -> Result<String, String> {
         let isolate = self
@@ -1084,6 +1208,9 @@ impl TabSession {
                 }
                 TabEvent::ZoomDelta { .. } => {}
                 TabEvent::KeepAlive(on) => self.keep_alive = on,
+                TabEvent::FullscreenChanged(on) => {
+                    actions.push(TabAction::FullscreenChanged(on));
+                }
             }
         }
         if let Some((url, replace)) = pending_nav {

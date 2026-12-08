@@ -17,7 +17,7 @@ use verve_layout::ImageFrames;
 
 /// Frames of a picture that take longer to hold than this are not read: they would take more
 /// RAM than the pictures of a whole page should.
-const MOST_BYTES: usize = 256 << 20;
+const MOST_BYTES: usize = 32 << 20;
 
 /// A frame that asks to be shown for no longer than this is shown for [`SLOWEST_BLINK`], as
 /// Chromium does (`gif_image_decoder.cc`: "Many annoying ads specify a 0 duration to make an

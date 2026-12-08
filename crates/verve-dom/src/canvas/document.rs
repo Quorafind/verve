@@ -13,7 +13,7 @@ impl Document {
     /// Reads what the images this frame's changes name: an `<img>` whose `src` moved is a load,
     /// and images no element names any more are dropped.
     pub(crate) fn sync_images(&self) {
-        let (imgs, wanted) = {
+        let (mut imgs, wanted) = {
             let state = self.state.borrow();
             let view = self.view.borrow();
             let mut imgs = Vec::new();
@@ -24,8 +24,19 @@ impl Document {
                 let Some(node) = state.dom.get(id) else {
                     continue;
                 };
-                if node.tag() == Some("img") {
-                    imgs.push(id);
+                match node.tag() {
+                    Some("img") => imgs.push(id),
+                    Some("picture") => push_picture_imgs(&state.dom, id, &mut imgs),
+                    Some("source") => {
+                        if let Some(parent) = state
+                            .dom
+                            .parent(id)
+                            .filter(|p| state.dom.get(*p).and_then(|n| n.tag()) == Some("picture"))
+                        {
+                            push_picture_imgs(&state.dom, parent, &mut imgs);
+                        }
+                    }
+                    _ => {}
                 }
                 for property in [
                     "background-image",
@@ -56,6 +67,8 @@ impl Document {
         if imgs.is_empty() && wanted.is_empty() {
             return;
         }
+        imgs.sort_unstable();
+        imgs.dedup();
         let mut state = self.state.borrow_mut();
         for node in imgs {
             img::sync(&mut state, node);
@@ -160,5 +173,13 @@ impl Document {
             .fonts
             .get_or_insert_with(crate::canvas::FontStack::system);
         fonts.add_web_font(family, descriptors, bytes);
+    }
+}
+
+fn push_picture_imgs(dom: &crate::dom::Dom, picture: crate::NodeId, out: &mut Vec<crate::NodeId>) {
+    for &child in dom.children(picture) {
+        if dom.get(child).and_then(|n| n.tag()) == Some("img") {
+            out.push(child);
+        }
     }
 }

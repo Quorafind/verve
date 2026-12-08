@@ -322,11 +322,9 @@ fn border_image(style: &mut Style, key: &str, value: &str) {
     style.insert(key.to_owned(), value.to_owned());
     let varied = value.contains("var(");
     for (longhand, initial) in LONGHANDS {
+        note_var(style, longhand, varied);
         if varied {
-            style.insert(pending(longhand), String::new());
             style.insert(longhand.into(), initial.into());
-        } else {
-            style.remove(&pending(longhand));
         }
     }
     if varied {
@@ -473,11 +471,7 @@ fn background(style: &mut Style, _: &str, value: &str) {
     // as a guess, until the cascade reads the variable and opens the shorthand again.
     let varied = value.contains("var(");
     for longhand in LONGHANDS {
-        if varied {
-            style.insert(pending(longhand), String::new());
-        } else {
-            style.remove(&pending(longhand));
-        }
+        note_var(style, longhand, varied);
     }
     if varied {
         for (longhand, initial) in LONGHANDS.iter().zip(INITIAL) {
@@ -541,11 +535,9 @@ fn mask(style: &mut Style, key: &str, value: &str) {
     style.insert(key.to_owned(), value.to_owned());
     let varied = value.contains("var(");
     for (longhand, initial) in LONGHANDS {
+        note_var(style, longhand, varied);
         if varied {
-            style.insert(pending(longhand), String::new());
             style.insert(longhand.into(), initial.into());
-        } else {
-            style.remove(&pending(longhand));
         }
     }
     if varied {
@@ -734,11 +726,9 @@ fn list_style(style: &mut Style, key: &str, value: &str) {
     // shorthand again.
     let varied = value.contains("var(");
     for (longhand, initial) in LONGHANDS {
+        note_var(style, longhand, varied);
         if varied {
-            style.insert(pending(longhand), String::new());
             style.insert(longhand.into(), initial.into());
-        } else {
-            style.remove(&pending(longhand));
         }
     }
     if varied {
@@ -972,9 +962,7 @@ fn layers(style: &mut Style, key: &str, value: &str, slots: &[Slot]) {
     }
     let varied = value.contains("var(");
     for (slot, list) in slots.iter().zip(lists) {
-        if varied {
-            style.insert(pending(slot.longhand), String::new());
-        }
+        note_var(style, slot.longhand, varied);
         style.insert(slot.longhand.to_owned(), list.join(", "));
     }
     style.insert(key.to_owned(), value.to_owned());

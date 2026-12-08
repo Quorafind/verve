@@ -472,9 +472,10 @@ pub(crate) struct Load {
 }
 
 impl Load {
-    /// Drops cached ES module source strings once no module graph is still loading.
+    /// Drops cached ES module source strings once initial load has completed and no module graph
+    /// is still loading.
     pub(crate) fn clear_idle_module_sources(&self) {
-        if !self.active && self.pending.is_empty() && self.waiters.is_empty() {
+        if self.ready == Ready::Complete && self.pending.is_empty() && self.waiters.is_empty() {
             let mut mods = self.modules.borrow_mut();
             mods.clear();
             mods.shrink_to_fit();

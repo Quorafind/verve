@@ -19,14 +19,14 @@ use crate::cache::LayoutCache;
 use crate::fonts::FontRegistry;
 use crate::impact::Impact;
 use crate::incremental::{
-    Shown, inside_an_atom, is_comment, is_generated_part, ordinary, reaches_a_drawing,
-    restore_settled_styles, same_but_children, same_but_style, same_inputs,
+    Shown, inside_an_atom, is_comment, is_generated_part, media_sig, ordinary, reaches_a_drawing,
+    same_but_children, same_but_style, same_inputs,
 };
 use crate::inline::{Ifc, Parts};
 use crate::layout_tree::{CellPlacement, StylePool};
 use crate::marker::Marker;
 use crate::measure::TextMeasurer;
-use crate::props::{BoxProps, Display, Follow};
+use crate::props::{BoxProps, Display, Follow, Position};
 use crate::tree::{AtomRef, BoxNode, BoxTree, Builder, TreeFeatures, root_font_size};
 
 /// Containment requirement for one changed DOM node.
@@ -91,8 +91,6 @@ fn global_subtree_preconditions(
     changes: &Changes,
 ) -> bool {
     same_inputs(old, new, changes, tree)
-        && !tree.hoisted
-        && !tree.floats
         && !tree.features.has(TreeFeatures::ANCHOR)
         && !tree.features.has(TreeFeatures::SUBGRID)
         && old.dom.top_layer() == new.dom.top_layer()
@@ -203,7 +201,7 @@ fn collect_aux_requirements(
         }
     }
     for &node in old.media.keys().chain(new.media.keys()) {
-        if old.media.get(&node) != new.media.get(&node) && shown.is_shown(node) {
+        if media_sig(old, node) != media_sig(new, node) && shown.is_shown(node) {
             push(node, true);
         }
     }
@@ -268,6 +266,14 @@ fn is_isolated_container((old, new): (&Snapshot, &Snapshot), tree: &BoxTree, c: 
     let Some((old_start, old_end)) = subtree_range(tree, c) else {
         return false;
     };
+    if tree
+        .float_bfc_nodes
+        .iter()
+        .chain(tree.hoisted_parents.iter())
+        .any(|&idx| idx == c || (old_start..old_end).contains(&idx))
+    {
+        return false;
+    }
     old_subtree_is_self_contained(tree, c, old_start, old_end)
 }
 
@@ -297,6 +303,24 @@ fn has_fixed_clip_isolation(tree: &BoxTree, c: usize) -> bool {
         return false;
     };
     let is_px = |d: taffy::Dimension| d.into_raw().tag() == CompactLength::LENGTH_TAG;
+    let is_pct = |d: taffy::Dimension| d.into_raw().tag() == CompactLength::PERCENT_TAG;
+    if matches!(props.position, Position::Absolute | Position::Fixed)
+        && style.aspect_ratio.is_none()
+    {
+        let bound_clean = |d: taffy::Dimension| d.is_auto() || is_px(d) || is_pct(d);
+        let width_fixed = is_px(style.size.width)
+            || is_pct(style.size.width)
+            || (!style.inset.left.is_auto() && !style.inset.right.is_auto());
+        let height_fixed = is_px(style.size.height)
+            || is_pct(style.size.height)
+            || (!style.inset.top.is_auto() && !style.inset.bottom.is_auto());
+        return width_fixed
+            && height_fixed
+            && bound_clean(style.min_size.width)
+            && bound_clean(style.min_size.height)
+            && bound_clean(style.max_size.width)
+            && bound_clean(style.max_size.height);
+    }
     let bound_clean = |d: taffy::Dimension| d.is_auto() || is_px(d);
     is_px(style.size.width)
         && is_px(style.size.height)
@@ -460,7 +484,8 @@ pub(crate) fn install_subtree(
     let old_len = old_end - old_start;
     let delta = new_len as isize - old_len as isize;
 
-    restore_settled_styles(tree);
+    // Isolated container bounds stay invariant, so external settled Taffy styles remain valid and
+    // keep their layout cache hits without re-settling the whole page.
     free_old_subtree_taffy(tree, container, old_start, old_end);
     let (new_atoms, new_holders) = build_new_taffy_nodes(tree, measurer, &mut prepared);
     splice_box_tree(tree, prepared, delta, new_atoms, new_holders);
@@ -740,6 +765,12 @@ fn update_tree_metadata(
             *idx = remap_old(*idx as usize, old_end, delta) as u32;
         }
         for idx in &mut tree.top_layer {
+            *idx = remap_old(*idx, old_end, delta);
+        }
+        for idx in &mut tree.float_bfc_nodes {
+            *idx = remap_old(*idx, old_end, delta);
+        }
+        for idx in &mut tree.hoisted_parents {
             *idx = remap_old(*idx, old_end, delta);
         }
     }
