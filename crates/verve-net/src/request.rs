@@ -1,5 +1,5 @@
-//! One request on its way: it takes a connection from its pool, writes itself, reads the head
-//! and relays the body as the reader pulls it.
+//! One request on its way: it takes a connection from its pool, or a stream of the pool's HTTP/2
+//! session (`http2`), sends itself, reads the head and relays the body as the reader pulls it.
 //!
 //! As Chromium's network service fills a page's data pipe, the service hands the reader the first
 //! [`PUSHED`] bytes of a body without waiting to be asked, then one chunk of at most 64 KB for each
@@ -17,9 +17,9 @@ use verve_http1::{Action, Head, Mode, Parser};
 
 use crate::failure::Failure;
 use crate::guarded::Guarded;
-use crate::pool::{Handle, PoolKey};
+use crate::pool::{Connection, Handle, Lease, PoolKey};
 use crate::stream::{Stream, fill};
-use crate::{Request, wire};
+use crate::{Request, http2, wire};
 
 /// The pulls of a request that no chunk has answered yet, one message each.
 pub(crate) type Pulls = UnboundedReceiver<()>;
@@ -32,7 +32,7 @@ const PUSHED: usize = 512 * 1024;
 /// How much of a body the service holds that its reader has not been given. A page that never
 /// reads a body that fits, or that waits on a synchronous request meanwhile, then holds no
 /// connection for it.
-const READ_AHEAD: usize = 512 * 1024;
+pub(crate) const READ_AHEAD: usize = 512 * 1024;
 
 /// The most one chunk holds when the pieces read together are joined.
 const CHUNK: usize = 64 * 1024;
@@ -47,16 +47,24 @@ pub(crate) async fn run(pool: Handle, request: Request, sink: Guarded, mut pulls
 }
 
 /// Why an attempt on a connection stopped.
-enum Attempt {
-    /// The connection closed before a byte of the answer came: one taken from the idle list was
-    /// closed by the server while it idled, and the request is worth sending once more.
+pub(crate) enum Attempt {
+    /// The request is worth sending once more: on HTTP/1.1, a connection taken from the idle list
+    /// closed before a byte of the answer came (the server closed it while it idled); on HTTP/2,
+    /// the server did not take the stream, or a session that had carried requests broke.
     Lost(Failure),
     Failed(Failure),
 }
 
-/// Sends the request on a connection of its pool. One taken from the idle list that was dropped
-/// before it answered is tried again, once, on a connection that has just come up: whatever the
-/// method, as Chromium does.
+/// A response whose head the sink has: what of the body the reader has not been given yet, and
+/// how the body ended (complete, or failed after what `body` holds).
+pub(crate) struct Read {
+    pub body: Body,
+    pub ended: Result<(), Failure>,
+}
+
+/// Sends the request on a connection of its pool. One that was lost before it answered is tried
+/// again, once, on a connection that has just come up or another session: whatever the method,
+/// as Chromium does.
 async fn exchange(
     pool: &Handle,
     request: &Request,
@@ -64,27 +72,52 @@ async fn exchange(
     pulls: &mut Pulls,
 ) -> Result<(), Failure> {
     let key = Arc::new(PoolKey::of(request)?);
-    let bytes = wire::encode(request, &key);
+    let mut bytes = None;
     let mut fresh = false;
     loop {
-        let mut connection = pool.acquire(&key, fresh).await?;
-        let reused = connection.reused;
-        match answer(&mut connection.stream, request, &bytes, sink, pulls).await {
-            Ok(answered) => {
-                // The connection is free as soon as the response is read: what the reader has not
-                // pulled yet is in `body`.
-                if answered.keep && answered.ended.is_ok() {
-                    connection.used = true;
-                    pool.release(connection);
-                } else {
-                    drop(connection);
-                }
-                answered.body.drain(sink, pulls).await?;
-                return answered.ended;
+        let read = match pool.acquire(&key, fresh).await? {
+            Lease::Exclusive(connection) => {
+                let bytes = bytes.get_or_insert_with(|| wire::encode(request, &key));
+                http1(pool, connection, request, bytes, sink, pulls).await
             }
-            Err(Attempt::Lost(_)) if reused => fresh = true,
+            Lease::Shared(shared) => http2::answer(shared, request, sink, pulls).await,
+        };
+        match read {
+            Ok(read) => {
+                read.body.drain(sink, pulls).await?;
+                return read.ended;
+            }
+            Err(Attempt::Lost(_)) if !fresh => fresh = true,
             Err(Attempt::Lost(failure) | Attempt::Failed(failure)) => return Err(failure),
         }
+    }
+}
+
+/// The request on an HTTP/1.1 connection of its own. The connection goes back to the pool as soon
+/// as the response is read, before the reader has all of the body.
+async fn http1(
+    pool: &Handle,
+    mut connection: Connection,
+    request: &Request,
+    bytes: &[u8],
+    sink: &Guarded,
+    pulls: &mut Pulls,
+) -> Result<Read, Attempt> {
+    match answer(&mut connection.stream, request, bytes, sink, pulls).await {
+        Ok(answered) => {
+            if answered.keep && answered.ended.is_ok() {
+                connection.used = true;
+                pool.release(connection);
+            }
+            Ok(Read {
+                body: answered.body,
+                ended: answered.ended,
+            })
+        }
+        // A connection that came up for the request was not one the server could have closed
+        // while it idled.
+        Err(Attempt::Lost(failure)) if !connection.reused => Err(Attempt::Failed(failure)),
+        Err(attempt) => Err(attempt),
     }
 }
 
@@ -168,15 +201,15 @@ fn unanswered(silent: bool, failure: Failure) -> Attempt {
 
 /// A body read ahead of its reader: the chunks it has not been given, the pulls no chunk has
 /// answered yet, and how much it may still be given unasked.
-struct Body {
+pub(crate) struct Body {
     chunks: VecDeque<Vec<u8>>,
-    held: usize,
-    credit: usize,
+    pub held: usize,
+    pub credit: usize,
     free: usize,
 }
 
 impl Body {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             chunks: VecDeque::new(),
             held: 0,
@@ -186,7 +219,7 @@ impl Body {
     }
 
     /// Keeps a piece of the body, joined to the last chunk while that stays within [`CHUNK`].
-    fn keep(&mut self, bytes: Vec<u8>) {
+    pub(crate) fn keep(&mut self, bytes: Vec<u8>) {
         self.held += bytes.len();
         match self.chunks.back_mut() {
             Some(last) if last.len() + bytes.len() <= CHUNK => last.extend_from_slice(&bytes),
@@ -196,7 +229,7 @@ impl Body {
 
     /// Gives the reader the chunks it may have: one for each pull, and those that fit in what it
     /// may still be given unasked.
-    fn give(&mut self, sink: &Guarded) {
+    pub(crate) fn give(&mut self, sink: &Guarded) {
         while let Some(next) = self.chunks.front() {
             if self.credit > 0 {
                 self.credit -= 1;

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 
-/// The protocols offered in ALPN. `h2` joins `http/1.1` with HTTP/2 (step 4 of `docs/http.md`).
-const ALPN: [&[u8]; 1] = [b"http/1.1"];
+/// The protocols offered in ALPN, HTTP/2 first as browsers offer them.
+const ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
 
 /// Builds the configuration. Loading the system's roots takes a while: call it off the runtime's
 /// workers. `extra_roots` are DER certificates trusted besides the usual ones.

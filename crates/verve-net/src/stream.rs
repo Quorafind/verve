@@ -20,6 +20,14 @@ pub(crate) enum Stream {
 }
 
 impl Stream {
+    /// Whether the TLS handshake chose HTTP/2.
+    pub(crate) fn is_h2(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Tls(stream) => stream.get_ref().1.alpn_protocol() == Some(b"h2"),
+        }
+    }
+
     /// Whether the server has left an idle connection alone. One that reads anything (the end of
     /// the stream, a TLS alert, bytes nobody asked for) is not one to send a request on. A TLS
     /// 1.3 session ticket is read here too, as TLS reads it, and is not a reason to say no.

@@ -2,11 +2,12 @@
 //!
 //! A page's realm keeps everything the Fetch standard puts above the network (CORS, cookies,
 //! redirects, decoding) and hands the service the request it would have written to a socket. The
-//! service decides how the bytes travel: one pool of HTTP/1.1 connections per (scheme, host,
-//! port, route, credentials), shared by every tab, frame and worker, with late binding (a request
-//! takes the first connection of its pool that becomes free, never one opened for it), at most
-//! six connections per pool and 256 in all, TLS on one shared rustls configuration so sessions
-//! resume, and `CONNECT` or absolute-form requests through an HTTP proxy.
+//! service decides how the bytes travel: one pool of connections per (scheme, host, port, route,
+//! credentials), shared by every tab, frame and worker, with late binding (a request takes the
+//! first connection of its pool that becomes free, never one opened for it), at most six
+//! HTTP/1.1 connections per pool and 256 in all, TLS on one shared rustls configuration so
+//! sessions resume, and `CONNECT` or absolute-form requests through an HTTP proxy. A server that
+//! chooses `h2` in ALPN gets one HTTP/2 connection for the pool, each request on a stream of it.
 //!
 //! The API is the shape of the kernel's transport (`docs/http.md`, step 1): [`NetService::start`]
 //! takes a [`Request`] and a [`Sink`] to answer through. The first 512 KB of a body reach the sink
@@ -18,6 +19,7 @@
 mod connect;
 mod failure;
 mod guarded;
+mod http2;
 mod pool;
 mod request;
 mod service;
