@@ -261,12 +261,27 @@ impl Pool {
     /// Gives the idle connections to the oldest waiters that can take them: not a retry, which
     /// takes only a connection that has just come up (`offer_new`), so that it cannot meet a
     /// second connection the server has closed.
-    fn dispatch(&mut self) {
+    ///
+    /// In a pool that can open no more connections (`full`), a retry that none of the connect
+    /// jobs under way will reach also stops the waiters behind it: the idle connection they would
+    /// take is left for `Manager::make_room` to close, and the connection opened in its place
+    /// reaches the retry in its turn. Otherwise a steady queue would take every connection that
+    /// comes free, and the retry would wait until one closed.
+    fn dispatch(&mut self, full: bool) {
+        let mut stopped = false;
         for waiter in std::mem::take(&mut self.waiters) {
             if waiter.reply.is_closed() {
                 continue;
             }
-            let taken = if waiter.fresh { None } else { self.take_idle() };
+            // The connect jobs under way go to the first waiters left in the queue.
+            if waiter.fresh && full && self.waiters.len() >= self.connecting {
+                stopped = true;
+            }
+            let taken = if waiter.fresh || stopped {
+                None
+            } else {
+                self.take_idle()
+            };
             let Some(connection) = taken else {
                 self.waiters.push_back(waiter);
                 continue;
@@ -339,19 +354,21 @@ impl Manager {
     }
 
     fn acquire(&mut self, key: &Arc<PoolKey>, fresh: bool, reply: Reply) {
+        let full = self.is_full(key);
         let pool = self.pools.entry(Arc::clone(key)).or_default();
         pool.waiters.push_back(Waiter { reply, fresh });
-        pool.dispatch();
+        pool.dispatch(full);
         self.settle(key);
     }
 
     fn keep(&mut self, connection: Connection) {
         let key = Arc::clone(connection.key());
+        let full = self.is_full(&key);
         let Some(pool) = self.pools.get_mut(key.as_ref()) else {
             return;
         };
         pool.idle.push(Idle::new(connection));
-        pool.dispatch();
+        pool.dispatch(full);
         self.settle(&key);
         self.settle_when_full();
     }
@@ -404,6 +421,16 @@ impl Manager {
         if self.total.load(Ordering::Relaxed) >= self.limits.total {
             self.settle_all();
         }
+    }
+
+    /// Whether `key`'s pool can open a connection only by closing one: it is at its own limit, or
+    /// the process is at its own.
+    fn is_full(&self, key: &PoolKey) -> bool {
+        let count = self
+            .pools
+            .get(key)
+            .map_or(0, |pool| pool.count.load(Ordering::Relaxed));
+        count >= self.limits.per_pool || self.total.load(Ordering::Relaxed) >= self.limits.total
     }
 
     fn wants_connection(&mut self, key: &PoolKey) -> bool {
