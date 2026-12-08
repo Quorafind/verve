@@ -12,6 +12,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::AbortHandle;
 
+use crate::guarded::Guarded;
 use crate::pool::{self, Handle as Pools};
 use crate::{Request, Sink, request};
 
@@ -68,6 +69,7 @@ type Jobs = Mutex<HashMap<u64, Job>>;
 struct Job {
     abort: AbortHandle,
     pulls: UnboundedSender<()>,
+    sink: Guarded,
 }
 
 /// Takes a request out of the table when its task ends: finished, cancelled or panicked.
@@ -114,12 +116,14 @@ impl NetService {
             jobs: Arc::clone(&self.jobs),
             id,
         };
+        let sink = Guarded::new(sink);
         let pools = self.pools.clone();
+        let task_sink = sink.clone();
         // The task's end takes the entry out; holding the table until it is in keeps a task that
         // ends at once from finding the table without it.
         let mut jobs = lock(&self.jobs);
         let task = self.handle.spawn(async move {
-            request::run(pools, request, sink, credit).await;
+            request::run(pools, request, task_sink, credit).await;
             drop(registered);
         });
         jobs.insert(
@@ -127,6 +131,7 @@ impl NetService {
             Job {
                 abort: task.abort_handle(),
                 pulls,
+                sink,
             },
         );
     }
@@ -140,11 +145,16 @@ impl NetService {
         }
     }
 
-    /// Nobody wants request `id` any more: it stops, its sink is dropped without another call,
-    /// and a connection whose body was not finished is closed.
+    /// Nobody wants request `id` any more: it stops, its sink is dropped and not called again
+    /// (a call that is running when `cancel` is called finishes; none starts after `cancel`
+    /// returns), and a connection whose body was not finished is closed.
     pub fn cancel(&self, id: u64) {
         let job = lock(&self.jobs).remove(&id);
         if let Some(job) = job {
+            // The sink goes first. The task stops only when it next yields, and may be running on
+            // a worker now; it must not tell the sink what it finds, nor that its pulls are gone
+            // (`job.pulls` is dropped below).
+            job.sink.withdraw();
             job.abort.abort();
         }
     }

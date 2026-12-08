@@ -15,6 +15,7 @@
 
 mod connect;
 mod failure;
+mod guarded;
 mod pool;
 mod request;
 mod service;
@@ -76,7 +77,8 @@ pub struct Request {
 
 /// Where a request's answer goes. Its calls come from a thread of the service, one after another:
 /// `head` once, `chunk` for each pull answered, then `end` or `fail`, the last call. A request
-/// that is cancelled has its sink dropped, without a further call.
+/// that is cancelled has its sink dropped, and no call starts once `cancel` has returned (one
+/// that is running finishes).
 pub trait Sink: Send {
     /// The final head of the response. Informational (1xx) heads are not passed on.
     fn head(&mut self, status: u16, reason: String, headers: Vec<(String, String)>);

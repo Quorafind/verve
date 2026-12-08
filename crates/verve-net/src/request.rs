@@ -12,16 +12,17 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use verve_http1::{Action, Head, Mode, Parser};
 
 use crate::failure::Failure;
+use crate::guarded::Guarded;
 use crate::pool::{Handle, PoolKey};
 use crate::stream::{Stream, fill};
-use crate::{Request, Sink, wire};
+use crate::{Request, wire};
 
 /// The pulls of a request that no chunk has answered yet, one message each.
 pub(crate) type Pulls = UnboundedReceiver<()>;
 
 /// Runs `request` to its end, and tells `sink` how it ended.
-pub(crate) async fn run(pool: Handle, request: Request, mut sink: Box<dyn Sink>, mut pulls: Pulls) {
-    let outcome = exchange(&pool, &request, sink.as_mut(), &mut pulls).await;
+pub(crate) async fn run(pool: Handle, request: Request, sink: Guarded, mut pulls: Pulls) {
+    let outcome = exchange(&pool, &request, &sink, &mut pulls).await;
     match outcome {
         Ok(()) => sink.end(),
         Err(failure) => sink.fail(&failure.code, failure.message),
@@ -41,7 +42,7 @@ enum Attempt {
 async fn exchange(
     pool: &Handle,
     request: &Request,
-    sink: &mut dyn Sink,
+    sink: &Guarded,
     pulls: &mut Pulls,
 ) -> Result<(), Failure> {
     let key = Arc::new(PoolKey::of(request)?);
@@ -69,7 +70,7 @@ async fn answer(
     stream: &mut Stream,
     request: &Request,
     bytes: &[u8],
-    sink: &mut dyn Sink,
+    sink: &Guarded,
     pulls: &mut Pulls,
 ) -> Result<bool, Attempt> {
     let sent = async {
@@ -133,7 +134,7 @@ fn unanswered(silent: bool, failure: Failure) -> Attempt {
 async fn relay_body(
     stream: &mut Stream,
     parser: &mut Parser,
-    sink: &mut dyn Sink,
+    sink: &Guarded,
     pulls: &mut Pulls,
 ) -> Result<(), Failure> {
     // Whether a pull has been taken and no chunk has answered it.
