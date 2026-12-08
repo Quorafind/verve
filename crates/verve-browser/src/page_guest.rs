@@ -878,6 +878,8 @@ fn build_sandbox_runtime() -> Runtime {
     if let Some(proxy) = crate::proxy::detect() {
         runtime.set_proxy_env(Some(proxy));
     }
+    // Every tab's requests, its frames' and its workers' too, go over the process's connections.
+    runtime.set_transport(crate::net::transport());
     runtime.set_web_modules(true);
     let context = runtime.context();
     let global = context.global_object();
