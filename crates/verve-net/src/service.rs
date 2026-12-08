@@ -117,8 +117,8 @@ impl NetService {
         })
     }
 
-    /// Sends `request` and answers `sink`. The body is read ahead of the reader, up to 512 KB, and
-    /// reaches the sink a chunk for each [`NetService::pull`].
+    /// Sends `request` and answers `sink`. The first 512 KB of the body reach the sink as they are
+    /// read, the rest a chunk for each [`NetService::pull`].
     pub fn start(&self, request: Request, sink: Box<dyn Sink>) {
         let id = request.id;
         let (pulls, credit) = mpsc::unbounded_channel();
@@ -147,8 +147,9 @@ impl NetService {
         );
     }
 
-    /// The reader of request `id`'s body wants one more chunk: one chunk of at most 64 KB comes
-    /// for each pull. A pull before the head counts for the first chunk.
+    /// The reader of request `id`'s body wants one more chunk: past the first 512 KB, which come
+    /// unasked, one chunk of at most 64 KB comes for each pull. A pull counts whenever it comes,
+    /// before the head too.
     pub fn pull(&self, id: u64) {
         if let Some(job) = lock(&self.jobs).get(&id) {
             // A request that has finished has no one left to pull for.

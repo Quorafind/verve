@@ -9,9 +9,11 @@
 //! resume, and `CONNECT` or absolute-form requests through an HTTP proxy.
 //!
 //! The API is the shape of the kernel's transport (`docs/http.md`, step 1): [`NetService::start`]
-//! takes a [`Request`] and a [`Sink`] to answer through, and the reader of the body calls
-//! [`NetService::pull`] for each chunk it wants and [`NetService::cancel`] when it gives up. Every
-//! call returns at once; the answer is spoken to the sink from a thread of the service.
+//! takes a [`Request`] and a [`Sink`] to answer through. The first 512 KB of a body reach the sink
+//! unasked, as Chromium's network service fills a page's data pipe; the reader calls
+//! [`NetService::pull`] for each chunk it wants after that, and [`NetService::cancel`] when it
+//! gives up. Every call returns at once; the answer is spoken to the sink from a thread of the
+//! service.
 
 mod connect;
 mod failure;
@@ -76,13 +78,14 @@ pub struct Request {
 }
 
 /// Where a request's answer goes. Its calls come from a thread of the service, one after another:
-/// `head` once, `chunk` for each pull answered, then `end` or `fail`, the last call. A request
+/// `head` once, `chunk` for the first 512 KB and then for each pull answered, then `end` or
+/// `fail`, the last call. A request
 /// that is cancelled has its sink dropped, and no call starts once `cancel` has returned (one
 /// that is running finishes).
 pub trait Sink: Send {
     /// The final head of the response. Informational (1xx) heads are not passed on.
     fn head(&mut self, status: u16, reason: String, headers: Vec<(String, String)>);
-    /// Up to 64 KB of the body, for one pull.
+    /// Up to 64 KB of the body: unasked within the first 512 KB, else for one pull.
     fn chunk(&mut self, bytes: Vec<u8>);
     /// The response is complete.
     fn end(self: Box<Self>);
