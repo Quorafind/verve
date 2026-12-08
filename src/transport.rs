@@ -1,0 +1,163 @@
+//! The transport seam: what carries a realm's HTTP hops when the embedder would rather open the
+//! connections itself. With a [`Transport`] set ([`crate::Runtime::set_transport`]), `fetch`
+//! sends every `http:` and `https:` hop through it in place of `http.request`; what comes before
+//! the hop (CORS, cookies, the host's gates, permissions) and after the response head
+//! (redirects, content decoding, the body's stream) is the realm's own, as it is without one.
+//!
+//! The transport answers through a [`TransportReply`], from any thread. What it says is queued on
+//! the realm's inbox ([`crate::browser_net`]) and heard on the host's beat, the way a
+//! [`crate::browser_net::Responder`]'s is, and a synchronous `XMLHttpRequest` hears it in its
+//! [`crate::Focus`]. The body is pulled: the transport sends one chunk for each
+//! [`Transport::pull`], so a reader that stops reading stops the connection.
+
+use std::sync::Arc;
+
+use crate::browser_net::{Inbound, Inbox, ResponseHead};
+
+pub use crate::fetch::CacheMode;
+
+/// Carries a realm's HTTP hops in place of its own sockets.
+///
+/// A page's realm and each of its workers' realms call it from threads of their own, so it can be
+/// called from several threads at once.
+///
+/// What a transport says of a request, through its [`TransportReply`]:
+/// 1. A head, then the body, a chunk for each [`pull`](Self::pull).
+/// 2. An end after the last chunk, and a failure at any time. Neither waits for a pull: a response
+///    whose body its head completes (`Content-Length: 0`, `HEAD`, `204`, `304`) ends right after
+///    the head, and so may one whose last chunk has just gone. The realm keeps an end or a failure
+///    that comes before the response is in its reader's hands, the host's decision about the head
+///    being one reason it may not be, and hears it then.
+/// 3. A failure with no head, when the request got no answer. An end with no head is a hang-up,
+///    which fails the request as `ECONNRESET`.
+pub trait Transport: Send + Sync {
+    /// Sends `request`. The answer comes through `reply`, from any thread.
+    fn start(&self, request: TransportRequest, reply: TransportReply);
+
+    /// The reader of `id`'s body wants one more chunk: one chunk for each pull, as
+    /// [`crate::browser_net::BrowserNet::pull`] has it.
+    fn pull(&self, id: u64);
+
+    /// Nobody wants `id` any more: stop it, and free or close its connection. Said of a request
+    /// whose answer was not read to its end, or not at all, and of each request still out when
+    /// the realm that sent it goes away. It can cross the end of a request the realm has not
+    /// heard yet, so a transport ignores a cancel for an id it has finished.
+    fn cancel(&self, id: u64);
+}
+
+/// One hop of a fetch, as it would have gone on a socket.
+#[derive(Clone, Debug)]
+pub struct TransportRequest {
+    /// A number nothing else in the process has, taken for this hop (a redirect's next hop and
+    /// a preflight each have their own): the one [`Transport::pull`] and [`Transport::cancel`]
+    /// name it by.
+    pub id: u64,
+    /// The request's method as `Request` has normalised it: a standard one in upper case, any
+    /// other as given.
+    pub method: String,
+    /// The address, without its fragment and without credentials.
+    pub url: url::Url,
+    /// The headers as `fetch` finished them, in order and spelled as sent (a `host` is there
+    /// only when the caller set one). The transport adds `Host` (or `:authority`), `Connection`
+    /// and the framing, nothing else.
+    pub headers: Vec<(String, String)>,
+    /// Read whole.
+    pub body: Option<Vec<u8>>,
+    /// How the hop reaches its server.
+    pub route: TransportRoute,
+    /// A web page's realm: responses are read as browsers read them.
+    pub lenient: bool,
+    /// Whether the hop carries credentials, which a pool keeps apart from those that do not.
+    pub credentials: bool,
+    /// The `Request`'s `cache` mode.
+    pub cache: CacheMode,
+}
+
+/// How a hop reaches its server, as the realm resolved it: what the host chose for it
+/// ([`crate::browser_net::BrowserNet::proxy`]), else the realm's proxy configuration
+/// ([`crate::Runtime::set_proxy_env`], with `NO_PROXY` and `fetch`'s fallback to `HTTP_PROXY`
+/// for `https:`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportRoute {
+    /// Straight to the server.
+    Direct,
+    /// Through the `http:` proxy at `host`:`port`: a `CONNECT` tunnel for an `https:` address,
+    /// the request in absolute form for an `http:` one.
+    Proxy {
+        /// The proxy's host.
+        host: String,
+        /// The proxy's port.
+        port: u16,
+        /// The `Proxy-Authorization` value (`Basic …`) the proxy's URL gave, if it did.
+        authorization: Option<String>,
+    },
+}
+
+/// The answer to one [`TransportRequest`]: a head, chunks as they are pulled, then an end, or a
+/// failure. Dropped without an end or a failure, the request fails with `ECONNRESET`.
+pub struct TransportReply {
+    ticket: u64,
+    inbox: Arc<Inbox>,
+    finished: bool,
+}
+
+impl TransportReply {
+    pub(crate) fn new(ticket: u64, inbox: Arc<Inbox>) -> Self {
+        Self {
+            ticket,
+            inbox,
+            finished: false,
+        }
+    }
+
+    /// The one final head. Informational responses (1xx) are not passed on.
+    pub fn head(&self, status: u16, reason: String, headers: Vec<(String, String)>) {
+        let head = ResponseHead {
+            status,
+            status_text: reason,
+            headers,
+        };
+        self.inbox.push(self.ticket, Inbound::Head(head));
+    }
+
+    /// A piece of the body.
+    pub fn chunk(&self, bytes: Vec<u8>) {
+        self.inbox.push(self.ticket, Inbound::Chunk(bytes));
+    }
+
+    /// The body is complete.
+    pub fn end(mut self) {
+        self.finished = true;
+        self.inbox.push(self.ticket, Inbound::End);
+    }
+
+    /// The request failed. `code` is the Node-style code the realm's own path gives
+    /// (`ECONNREFUSED`, `ENOTFOUND`, `ECONNRESET`, `ETIMEDOUT`, a TLS one...), which becomes the
+    /// `cause` of `fetch`'s failure, and `message` its text.
+    pub fn fail(mut self, code: &str, message: String) {
+        self.finished = true;
+        let code = code.to_owned();
+        self.inbox
+            .push(self.ticket, Inbound::Broke { code, message });
+    }
+}
+
+impl Drop for TransportReply {
+    fn drop(&mut self) {
+        if !self.finished {
+            let (code, message) = ("ECONNRESET".to_owned(), "socket hang up".to_owned());
+            self.inbox
+                .push(self.ticket, Inbound::Broke { code, message });
+        }
+    }
+}
+
+impl crate::Runtime {
+    /// Sends this realm's `http:` and `https:` hops through `transport` from now on, as the
+    /// module documentation describes; `None` takes it away, and `fetch` uses the realm's own
+    /// client again. Hops already out finish as they began. The realm's workers are given the
+    /// realm's transport as they start.
+    pub fn set_transport(&mut self, transport: Option<Arc<dyn Transport>>) {
+        crate::shared(&self.context).browser.borrow_mut().transport = transport;
+    }
+}
