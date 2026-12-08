@@ -16,7 +16,20 @@ use crate::browser_net::{Inbound, Inbox, ResponseHead};
 
 pub use crate::fetch::CacheMode;
 
-/// Carries a realm's HTTP hops in place of its own sockets. Called on the realm's thread.
+/// Carries a realm's HTTP hops in place of its own sockets.
+///
+/// A page's realm and each of its workers' realms call it from threads of their own, so it can be
+/// called from several threads at once.
+///
+/// What a transport says of a request, through its [`TransportReply`]:
+/// 1. A head, then the body, a chunk for each [`pull`](Self::pull).
+/// 2. An end after the last chunk, and a failure at any time. Neither waits for a pull: a response
+///    whose body its head completes (`Content-Length: 0`, `HEAD`, `204`, `304`) ends right after
+///    the head, and so may one whose last chunk has just gone. The realm keeps an end or a failure
+///    that comes before the response is in its reader's hands, the host's decision about the head
+///    being one reason it may not be, and hears it then.
+/// 3. A failure with no head, when the request got no answer. An end with no head is a hang-up,
+///    which fails the request as `ECONNRESET`.
 pub trait Transport: Send + Sync {
     /// Sends `request`. The answer comes through `reply`, from any thread.
     fn start(&self, request: TransportRequest, reply: TransportReply);

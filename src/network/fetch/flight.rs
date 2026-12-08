@@ -25,7 +25,31 @@ pub(crate) struct Flight {
     hop: u32,
     /// The head has come: a second one is not heard.
     headed: bool,
+    /// The response's body has a stream to read it: what comes of the body is heard at once.
+    attached: bool,
+    /// What the transport said of the body, or of its end, between the head and the stream: the
+    /// host may take its time over the head, and a transport that has the whole answer need not
+    /// wait for a pull to end it.
+    held: Vec<Held>,
     transport: Arc<dyn Transport>,
+}
+
+/// One thing the transport said after the head.
+#[derive(Clone)]
+enum Held {
+    Chunk(Vec<u8>),
+    End,
+    Broke { code: String, message: String },
+}
+
+impl Held {
+    /// The end of a request that was never answered: the server hung up, as Node reports it.
+    fn hung_up() -> Self {
+        Self::Broke {
+            code: "ECONNRESET".to_owned(),
+            message: "socket hang up".to_owned(),
+        }
+    }
 }
 
 /// The transport this fetch's hop goes through: the realm's, for an `http:` or `https:` address.
@@ -75,6 +99,8 @@ pub(super) fn start(
         fetch: fetch.clone(),
         hop,
         headed: false,
+        attached: false,
+        held: Vec::new(),
         transport: Arc::clone(&transport),
     };
     crate::shared(cx)
@@ -123,6 +149,30 @@ fn route_of(fetch: &JsObject, url: &url::Url, cx: &mut Context) -> JsResult<Tran
     }
 }
 
+/// The response of the hop sent as `id` has a stream for its body: what the transport says of
+/// the body is heard as it comes from now on.
+pub(super) fn attach(id: u64, cx: &Context) {
+    if let Some(flight) = crate::shared(cx).browser.borrow_mut().flights.get_mut(&id) {
+        flight.attached = true;
+    }
+}
+
+/// The response of the hop sent as `id` is in its reader's hands: what the transport said of
+/// the body while it was not (an end that needed no pull, a failure) is heard now, in order.
+pub(super) fn replay(id: u64, cx: &mut Context) -> JsResult<()> {
+    let Some(mut flight) = of(id, cx) else {
+        return Ok(());
+    };
+    let held = std::mem::take(&mut flight.held);
+    if let Some(kept) = crate::shared(cx).browser.borrow_mut().flights.get_mut(&id) {
+        kept.held.clear();
+    }
+    for what in held {
+        flight.deliver(what, cx)?;
+    }
+    Ok(())
+}
+
 /// Asks the transport for one more chunk of the hop sent as `id`, if it is still out.
 pub(super) fn pull(id: u64, cx: &Context) {
     if let Some(flight) = of(id, cx) {
@@ -161,18 +211,51 @@ impl Flight {
     fn listen(&self, what: Inbound, cx: &mut Context) -> JsResult<()> {
         match what {
             Inbound::Head(head) => self.head(head, cx),
-            Inbound::Chunk(bytes) => self.chunk(&bytes, cx),
-            Inbound::End => {
+            Inbound::Chunk(bytes) => self.arrived(Held::Chunk(bytes), cx),
+            Inbound::End => self.arrived(Held::End, cx),
+            Inbound::Broke { code, message } => self.arrived(Held::Broke { code, message }, cx),
+            Inbound::Fail(_) | Inbound::Request(_) | Inbound::Response(_) => Ok(()),
+        }
+    }
+
+    /// The transport said something of the body or of the end of the hop. Heard at once when the
+    /// body has its stream; else kept, to be heard when it has. A failure before any head is the
+    /// fetch's, and an end before any head is a server that hung up unanswered.
+    fn arrived(&self, what: Held, cx: &mut Context) -> JsResult<()> {
+        let what = match what {
+            Held::End if !self.headed => Held::hung_up(),
+            what => what,
+        };
+        let unanswered = !self.headed && matches!(what, Held::Broke { .. });
+        if self.attached || unanswered {
+            return self.deliver(what, cx);
+        }
+        if let Some(flight) = crate::shared(cx)
+            .browser
+            .borrow_mut()
+            .flights
+            .get_mut(&self.id)
+        {
+            flight.held.push(what);
+        }
+        Ok(())
+    }
+
+    /// Hears what the transport said of the body: a chunk is a message's `data`, the end its
+    /// `end`, a failure its `error`.
+    fn deliver(&self, what: Held, cx: &mut Context) -> JsResult<()> {
+        match what {
+            Held::Chunk(bytes) => self.chunk(&bytes, cx),
+            Held::End => {
                 forget(self.id, cx);
                 body_end(&self.fetch, cx)
             }
-            Inbound::Broke { code, message } => {
+            Held::Broke { code, message } => {
                 forget(self.id, cx);
                 let cause = plain_error(cx, &message, Some(&code));
                 fail(&self.fetch, cause, cx);
                 Ok(())
             }
-            Inbound::Fail(_) | Inbound::Request(_) | Inbound::Response(_) => Ok(()),
         }
     }
 
