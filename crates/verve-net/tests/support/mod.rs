@@ -91,6 +91,19 @@ impl Call {
         )
     }
 
+    /// The chunks that come before the sink goes quiet for a short while; anything else fails the
+    /// test.
+    pub fn unasked(&self) -> Vec<Vec<u8>> {
+        let mut chunks = Vec::new();
+        while let Ok(event) = self.events.recv_timeout(QUIET) {
+            match event {
+                Event::Chunk(bytes) => chunks.push(bytes),
+                other => panic!("request {} heard {other:?} among its chunks", self.id),
+            }
+        }
+        chunks
+    }
+
     /// Whether the service dropped the sink, with no `end` or `fail`.
     pub fn is_dropped(&self) -> bool {
         loop {

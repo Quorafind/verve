@@ -1,5 +1,6 @@
-//! A body flows to its reader a chunk for each pull, a small one is read ahead so that it holds no
-//! connection, and a request nobody wants any more stops.
+//! A body's first 512 KB flow to its reader unasked and the rest a chunk for each pull, more is
+//! read ahead so that a body nobody reads yet holds no connection, and a request nobody wants any
+//! more stops.
 #![allow(clippy::unwrap_used)]
 
 mod support;
@@ -14,29 +15,49 @@ use verve_net::{NetConfig, NetService, Sink};
 /// The most a chunk holds.
 const CHUNK: usize = 64 * 1024;
 
-#[test]
-fn a_body_flows_one_chunk_for_each_pull() {
-    let server = Server::plain(|_, stream| {
-        if read_request(stream).is_none() {
-            return;
+/// The most of a body that comes before its reader asks.
+const PUSHED: usize = 512 * 1024;
+
+/// A server that answers `/big` with `size` bytes and any other path with the path.
+fn serving_big(size: usize) -> Server {
+    Server::plain(move |_, stream| {
+        while let Some(received) = read_request(stream) {
+            let body = if received.path() == "/big" {
+                vec![b'x'; size]
+            } else {
+                received.path().as_bytes().to_vec()
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            if stream.write_all(head.as_bytes()).is_err() || stream.write_all(&body).is_err() {
+                return;
+            }
         }
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n");
-        let _ = stream.write_all(&vec![b'x'; 1_000_000]);
-    });
+    })
+}
+
+#[test]
+fn the_first_512_kb_come_unasked_and_the_rest_one_chunk_for_each_pull() {
+    let server = serving_big(1_000_000);
     let service = NetService::new(NetConfig::default()).unwrap();
-    let call = start(&service, get(&server.url("/")));
+    let call = start(&service, get(&server.url("/big")));
     assert!(matches!(call.next(), Event::Head { status: 200, .. }));
-    assert!(call.is_quiet(), "no chunk comes before a pull");
+    let pushed = call.unasked();
+    let mut length: usize = pushed.iter().map(Vec::len).sum();
+    assert!(pushed.iter().all(|chunk| chunk.len() <= CHUNK));
+    assert!(
+        (PUSHED..PUSHED + CHUNK).contains(&length),
+        "{length} bytes came unasked"
+    );
     service.pull(call.id);
-    let Event::Chunk(first) = call.next() else {
+    let Event::Chunk(next) = call.next() else {
         panic!("a pull is answered with a chunk");
     };
-    assert!(!first.is_empty() && first.len() <= CHUNK);
+    assert!(!next.is_empty() && next.len() <= CHUNK);
     assert!(
         call.is_quiet(),
         "no second chunk comes without a second pull"
     );
-    let mut length = first.len();
+    length += next.len();
     loop {
         service.pull(call.id);
         match call.next() {
@@ -52,30 +73,41 @@ fn a_body_flows_one_chunk_for_each_pull() {
 }
 
 #[test]
-fn a_small_body_nobody_reads_yet_leaves_its_connection_to_the_next_request() {
-    let server = Server::plain(|_, stream| {
-        while let Some(received) = read_request(stream) {
-            if ok(stream, received.path()).is_err() {
-                return;
-            }
-        }
-    });
+fn a_small_body_comes_whole_with_no_pull() {
+    let server = serving_big(0);
+    let service = NetService::new(NetConfig::default()).unwrap();
+    let call = start(&service, get(&server.url("/small")));
+    assert!(matches!(call.next(), Event::Head { status: 200, .. }));
+    assert!(matches!(call.next(), Event::Chunk(bytes) if bytes == b"/small"));
+    assert!(matches!(call.next(), Event::End));
+}
+
+#[test]
+fn a_body_its_reader_has_not_asked_for_leaves_its_connection_to_the_next_request() {
+    // Past what comes unasked, the rest of `/big` is read ahead while its reader does not pull.
+    let server = serving_big(700_000);
     let config = NetConfig {
         max_per_pool: 1,
         ..NetConfig::default()
     };
     let service = NetService::new(config).unwrap();
-    // `/unread` is answered and read ahead; its reader has not pulled.
-    let unread = start(&service, get(&server.url("/unread")));
+    let unread = start(&service, get(&server.url("/big")));
     assert!(matches!(unread.next(), Event::Head { status: 200, .. }));
+    let mut length: usize = unread.unasked().iter().map(Vec::len).sum();
     // The pool's one connection is free for `/next` all the same.
     assert_eq!(
         fetch(&service, get(&server.url("/next"))).unwrap().text(),
         "/next"
     );
-    service.pull(unread.id);
-    assert!(matches!(unread.next(), Event::Chunk(bytes) if bytes == b"/unread"));
-    assert!(matches!(unread.next(), Event::End));
+    loop {
+        service.pull(unread.id);
+        match unread.next() {
+            Event::Chunk(bytes) => length += bytes.len(),
+            Event::End => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(length, 700_000);
     assert_eq!(server.accepted(), 1);
 }
 

@@ -1,11 +1,12 @@
 //! One request on its way: it takes a connection from its pool, writes itself, reads the head
 //! and relays the body as the reader pulls it.
 //!
-//! The service reads a body ahead of its reader, up to [`READ_AHEAD`] bytes the reader has not
-//! pulled, as Chromium's network service fills a page's data pipe: a response that fits is read
-//! whole and its connection goes back to the pool at once, whether the page reads the body later
-//! or never. A pull answers with one chunk of at most 64 KB. A request that is cancelled is
-//! dropped where it stands, so a body that is not finished closes its connection.
+//! As Chromium's network service fills a page's data pipe, the service hands the reader the first
+//! [`PUSHED`] bytes of a body without waiting to be asked, then one chunk of at most 64 KB for each
+//! pull. It also reads ahead of the reader, up to [`READ_AHEAD`] bytes it has not handed over: a
+//! response that fits is read whole and its connection goes back to the pool at once, whether the
+//! page reads the body later or never. A request that is cancelled is dropped where it stands, so
+//! a body that is not finished closes its connection.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -23,9 +24,18 @@ use crate::{Request, wire};
 /// The pulls of a request that no chunk has answered yet, one message each.
 pub(crate) type Pulls = UnboundedReceiver<()>;
 
-/// How much of a body is read before its reader asks for it. A page that never reads a small
-/// body, or that waits on a synchronous request meanwhile, then holds no connection for it.
+/// How much of a body goes to its reader before the reader asks. A page whose thread is busy
+/// with script hears a small response whole when it gets to it, not one chunk each time it
+/// comes back to ask for the next.
+const PUSHED: usize = 512 * 1024;
+
+/// How much of a body the service holds that its reader has not been given. A page that never
+/// reads a body that fits, or that waits on a synchronous request meanwhile, then holds no
+/// connection for it.
 const READ_AHEAD: usize = 512 * 1024;
+
+/// The most one chunk holds when the pieces read together are joined.
+const CHUNK: usize = 64 * 1024;
 
 /// Runs `request` to its end, and tells `sink` how it ended.
 pub(crate) async fn run(pool: Handle, request: Request, sink: Guarded, mut pulls: Pulls) {
@@ -110,7 +120,7 @@ async fn answer(
         && !wire::closes(&request.headers)
         && !matches!(parser.mode, Mode::UntilClose);
     sink.head(head.status, head.reason, head.headers);
-    let mut body = Body::default();
+    let mut body = Body::new();
     let ended = read_body(stream, &mut parser, sink, pulls, &mut body).await;
     Ok(Answered {
         keep: keep && parser.buffer.is_empty(),
@@ -156,28 +166,53 @@ fn unanswered(silent: bool, failure: Failure) -> Attempt {
     }
 }
 
-/// A body read ahead of its reader: the chunks no pull has asked for yet, and the pulls no chunk
-/// has answered yet.
-#[derive(Default)]
+/// A body read ahead of its reader: the chunks it has not been given, the pulls no chunk has
+/// answered yet, and how much it may still be given unasked.
 struct Body {
     chunks: VecDeque<Vec<u8>>,
     held: usize,
     credit: usize,
+    free: usize,
 }
 
 impl Body {
-    /// Answers the pulls it can with the chunks it holds.
-    fn give(&mut self, sink: &Guarded) {
-        while self.credit > 0
-            && let Some(chunk) = self.chunks.pop_front()
-        {
-            self.held -= chunk.len();
-            self.credit -= 1;
-            sink.chunk(chunk);
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            held: 0,
+            credit: 0,
+            free: PUSHED,
         }
     }
 
-    /// Hands the reader what is left, a chunk for each pull.
+    /// Keeps a piece of the body, joined to the last chunk while that stays within [`CHUNK`].
+    fn keep(&mut self, bytes: Vec<u8>) {
+        self.held += bytes.len();
+        match self.chunks.back_mut() {
+            Some(last) if last.len() + bytes.len() <= CHUNK => last.extend_from_slice(&bytes),
+            _ => self.chunks.push_back(bytes),
+        }
+    }
+
+    /// Gives the reader the chunks it may have: one for each pull, and those that fit in what it
+    /// may still be given unasked.
+    fn give(&mut self, sink: &Guarded) {
+        while let Some(next) = self.chunks.front() {
+            if self.credit > 0 {
+                self.credit -= 1;
+            } else if self.free > 0 {
+                self.free = self.free.saturating_sub(next.len());
+            } else {
+                return;
+            }
+            if let Some(chunk) = self.chunks.pop_front() {
+                self.held -= chunk.len();
+                sink.chunk(chunk);
+            }
+        }
+    }
+
+    /// Hands the reader what is left: what it may still have unasked, then a chunk for each pull.
     async fn drain(mut self, sink: &Guarded, pulls: &mut Pulls) -> Result<(), Failure> {
         loop {
             self.give(sink);
@@ -190,8 +225,8 @@ impl Body {
     }
 }
 
-/// Reads the body into `body` while it holds less than [`READ_AHEAD`], and answers each pull with
-/// a chunk as it goes: `Ok` once the response is complete.
+/// Reads the body into `body` while it holds less than [`READ_AHEAD`], and gives the reader what
+/// it may have each time the socket has no more for now: `Ok` once the response is complete.
 async fn read_body(
     stream: &mut Stream,
     parser: &mut Parser,
@@ -200,19 +235,17 @@ async fn read_body(
     body: &mut Body,
 ) -> Result<(), Failure> {
     loop {
-        body.give(sink);
         match parser.step() {
-            Ok(Some(Action::Body(bytes))) => {
-                body.held += bytes.len();
-                body.chunks.push_back(bytes);
-            }
+            Ok(Some(Action::Body(bytes))) => body.keep(bytes),
             Ok(Some(Action::End)) => return Ok(()),
             Ok(Some(_)) => {}
-            Ok(None) if body.held >= READ_AHEAD => {
-                pulls.recv().await.ok_or_else(Failure::stopped)?;
-                body.credit += 1;
-            }
             Ok(None) => {
+                body.give(sink);
+                if body.held >= READ_AHEAD {
+                    pulls.recv().await.ok_or_else(Failure::stopped)?;
+                    body.credit += 1;
+                    continue;
+                }
                 tokio::select! {
                     pull = pulls.recv() => {
                         pull.ok_or_else(Failure::stopped)?;
