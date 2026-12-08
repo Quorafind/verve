@@ -85,7 +85,7 @@ pub(super) fn start(
             id,
             method,
             url,
-            headers: agent::spelled(wire, hop.spelled.as_deref()),
+            headers: agent::merged(agent::spelled(wire, hop.spelled.as_deref())),
             body,
             route,
             lenient,
