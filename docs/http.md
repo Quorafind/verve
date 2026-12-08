@@ -222,9 +222,14 @@ servers. It runs on a multi-threaded tokio runtime with two workers named `verve
 
 ### Where step 2 left it
 
-Built, and checked with `cargo check` (the kernel too), clippy with `-D warnings` and the style
-check. The tests are written and compile, but they have not been run: the machine's build rules
-leave that to the one who merges.
+Built, with clippy at `-D warnings` and the style check clean. All tests pass: `verve-http1` and
+`verve-net`'s own, five runs in a row for `verve-net`, and the kernel's tests that read HTTP
+through the moved parser. A review against the locked rustls, tokio-rustls and tokio sources found
+eight faults, all fixed with a test where one can show them: a TLS connection closed without
+`close_notify`, a pool stalled at the process's limit, a sink called after `cancel`, a retry
+passed over in a full pool, idle connections that had never carried a request, tokio's task budget
+in the idle check, one timeout for every address of a name, and the table entry of a request
+removed by id alone.
 
 - **What is there.**
   - `crates/verve-http1` is the parser, moved with no change in behaviour (commit of its own),
@@ -250,14 +255,16 @@ leave that to the one who merges.
   - `Route` is `Direct` or `Proxy { host, port, authorization }` (the whole `Basic …` value).
     `CacheMode` has the six Fetch modes and is carried, not read.
   - `NetConfig` has `resolve`, `extra_roots` (DER, for tests), `max_per_pool` (6), `max_total`
-    (256), `idle_used` (300 s), `idle_unused` (10 s) and `connect_timeout` (30 s; it covers the
-    tunnel and the handshake, and fails with `ETIMEDOUT`).
+    (256), `idle_used` (300 s), `idle_unused` (10 s) and `connect_timeout` (30 s for each stage: the
+    lookup, each address, and the tunnel with the handshake; it fails with `ETIMEDOUT`).
 - **How it differs from the plan above.**
   - A connect job is made for each waiting request that has none under way, not for each
     arrival. A request that a released connection serves first leaves no job idle behind it.
-  - The retry of a dropped reused connection asks the pool for a connection that has served no
-    request, so it cannot meet a second stale one. A pool full of idle used connections gives up
-    its oldest for it.
+  - A connection taken from the idle list counts as reused, whether or not it carried a request
+    (Chromium's rule): one dropped before any answer sends its request again, once, whatever the
+    method, as Chromium does. The retry takes only a connection that has just come up, never one
+    from the list, so it cannot meet a second stale one. In a full pool the requests behind a
+    retry no connect job will reach do not take the idle connection; it is closed for a new one.
   - A cancelled request is dropped where it stands: its sink gets no call, not an error. The
     realm side must not turn that into one (`TransportReply`'s drop-as-`ECONNRESET` is for a
     request nobody cancelled).
@@ -270,8 +277,8 @@ leave that to the one who merges.
   - The threads are named by a counter, `verve-net-0`, `-1`, …; tokio gives the same names to its
     blocking threads (the system resolver's), so the counter passes 1.
 - **Not done.**
-  - No happy eyeballs: a name's addresses are tried one after another, each within the connect
-    timeout.
+  - No happy eyeballs: a name's addresses are tried one after another, each within its own
+    connect timeout.
   - No timeout on a response head, and no use of a server's `Keep-Alive: timeout`.
   - A request whose server answers before it has read the body (a 413 on an upload) fails on the
     write rather than reading the answer.
@@ -280,9 +287,9 @@ leave that to the one who merges.
     reads the certificate with `x509-parser` for it).
   - No client certificates, no SOCKS, no `Expect: 100-continue`.
 - **Check before relying on it.** The idle check (`Stream::is_open`) polls an idle connection
-  once with a waker that does nothing: rustls reads a TLS 1.3 session ticket there as it must,
-  and only an end of stream or unexpected data says no. If TLS connections turn out to be
-  discarded when they should be reused, that is the place.
+  once with a waker that does nothing, outside tokio's task budget: rustls reads a TLS 1.3
+  session ticket there as it must, and only an end of stream or unexpected data says no. If TLS
+  connections turn out to be discarded when they should be reused, that is the place.
 - **Where step 4 goes.**
   - `tls.rs` offers `h2` next to `http/1.1`, and `Dialer::handshake` is where the protocol the
     server chose is read and kept with the stream.
