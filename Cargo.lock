@@ -7350,7 +7350,6 @@ dependencies = [
  "hickory-resolver",
  "hkdf",
  "hmac",
- "httparse",
  "iana-time-zone",
  "libc",
  "md-5",
@@ -7386,6 +7385,7 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "verve-http1",
  "verve-napi",
  "wasmi",
  "wat",
@@ -7509,6 +7509,13 @@ dependencies = [
  "verve-page",
  "verve-webview",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "verve-http1"
+version = "0.1.0"
+dependencies = [
+ "httparse",
 ]
 
 [[package]]

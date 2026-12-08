@@ -1,0 +1,14 @@
+[package]
+name = "verve-http1"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Verve's HTTP/1.1 message parser: a head, then a body by its length, in chunks, or until the connection closes."
+publish = false
+
+# The parser of `verve`'s `http` module and of `verve-net`, in a crate of its own so the network
+# service builds and tests without the kernel. It reads bytes and knows no socket.
+
+[dependencies]
+# Incremental HTTP/1 head parsing without a blocking HTTP client or async runtime.
+httparse = "1.10"
