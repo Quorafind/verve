@@ -1,11 +1,13 @@
 //! The bytes of one connection: a TCP socket, or TLS over one.
 
+use std::future::{Future, poll_fn};
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::{Context, Poll, Waker};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::task::coop::unconstrained;
 use tokio_rustls::client::TlsStream;
 
 /// How much one read takes from a socket: the most a body chunk holds.
@@ -21,13 +23,16 @@ impl Stream {
     /// Whether the server has left an idle connection alone. One that reads anything (the end of
     /// the stream, a TLS alert, bytes nobody asked for) is not one to send a request on. A TLS
     /// 1.3 session ticket is read here too, as TLS reads it, and is not a reason to say no.
+    ///
+    /// The read runs outside tokio's budget for the task: a task that has spent it is told to
+    /// wait by every socket, and the check would take a connection the server closed for one
+    /// that is open.
     pub(crate) fn is_open(&mut self) -> bool {
         let mut context = Context::from_waker(Waker::noop());
         let mut byte = [0; 1];
         let mut buffer = ReadBuf::new(&mut byte);
-        Pin::new(self)
-            .poll_read(&mut context, &mut buffer)
-            .is_pending()
+        let read = poll_fn(|context| Pin::new(&mut *self).poll_read(context, &mut buffer));
+        pin!(unconstrained(read)).poll(&mut context).is_pending()
     }
 }
 
