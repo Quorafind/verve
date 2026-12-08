@@ -193,8 +193,10 @@ servers. It runs on a multi-threaded tokio runtime with two workers named `verve
 - **Requests.**
   - The service writes the request line, `Host`, `Connection: keep-alive` and the request's own
     headers exactly as given.
-  - It reads responses with the kernel's HTTP/1 parser. That parser becomes `pub` through
-    `verve::http1` (a re-export, no change in behaviour), and keeps `lenient` for web pages.
+  - It reads responses with the kernel's HTTP/1 parser, `lenient` for web pages. The parser
+    (`src/network/http/parser.rs`, which needs only `httparse`) moves into a crate of its own,
+    `crates/verve-http1`, that both the kernel and the service use. This is a pure move, so the
+    service's builds and tests do not compile the kernel.
   - Bodies follow chunked, `Content-Length`, close-delimited and `HEAD` framing.
   - 1xx heads are skipped.
 - **A dropped reused connection.** If a reused connection closes or resets before the response
@@ -279,8 +281,9 @@ servers. It runs on a multi-threaded tokio runtime with two workers named `verve
 - **Step 1** changes `src/network/fetch.rs`, `src/network/fetch/*`, `src/browser_net*`,
   `src/fetch.rs`, `src/fetch/wire.rs`, `src/worker.rs` (`Grant`), `src/network/dns.rs` (the
   lookup), `src/lib.rs` and `tests/`.
-- **Step 2** adds `crates/verve-net/`, the workspace entry, and `verve::http1` (the parser
-  re-export in `src/network/http/parser.rs` and `src/lib.rs`, in a commit of its own).
+- **Step 2** adds `crates/verve-net/`, the workspace entries, and `crates/verve-http1/`. The
+  parser's move out of `src/network/http/parser.rs`, with the imports in `src/network/http.rs`
+  and the kernel's `Cargo.toml`, is a commit of its own.
 
-The two meet only in `src/lib.rs`, where each adds a line: whichever merges second rebases. Step 3
-waits for both.
+The two steps touch no file in common except possibly `Cargo.lock`: whichever merges second
+rebases. Step 3 waits for both.
