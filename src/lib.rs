@@ -53,6 +53,8 @@ pub mod encoding;
 mod esm;
 mod esm_resolve;
 pub mod events;
+pub mod external_bytes;
+pub use external_bytes::ExternalBytes;
 mod fetch;
 mod fs;
 mod globals;

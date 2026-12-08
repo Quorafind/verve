@@ -4,6 +4,9 @@
 
 use super::color::{color, srgb_text};
 use super::syntax::{css_words, decimal, function_parts, split_outside, split_trimmed};
+use super::transform::parse_angle_rad;
+
+mod complex;
 
 /// One way to take a value part of the way to another: `None` when the two are not of the
 /// kind it knows.
@@ -13,6 +16,7 @@ type Lerp = fn(&str, &str, f32) -> Option<String>;
 const LERPS: &[Lerp] = &[
     number,
     measure,
+    angle_measure,
     mixed_px_percent,
     tint,
     visibility,
@@ -48,7 +52,15 @@ pub(crate) fn interpolate_property(property: &str, from: &str, to: &str, t: f32)
     if property == "aspect-ratio" {
         return aspect_ratio(from, to, t);
     }
-    let value = interpolate(from, to, t);
+    let (from_t, to_t) = (from.trim(), to.trim());
+    if t == 0. && super::color_value::interpolate(from_t, to_t, t).is_none() {
+        return from_t.to_owned();
+    }
+    if t == 1. && super::color_value::interpolate(from_t, to_t, t).is_none() {
+        return to_t.to_owned();
+    }
+    let value = complex::interpolate_special(property, from_t, to_t, t)
+        .unwrap_or_else(|| interpolate(from_t, to_t, t));
     if INTEGER_PROPERTIES.contains(&property)
         && let Ok(n) = value.parse::<f32>()
     {
@@ -184,6 +196,15 @@ pub(crate) fn can_interpolate(from: &str, to: &str) -> bool {
             .any(|lerp| lerp(from.trim(), to.trim(), 0.5).is_some())
 }
 
+/// Whether `property` can smoothly interpolate between `from` and `to` (including property-aware
+/// shadow, individual transform, 2D matrix decomposition, and filter list interpolation).
+pub(crate) fn can_interpolate_property(property: &str, from: &str, to: &str) -> bool {
+    let (from_t, to_t) = (from.trim(), to.trim());
+    from_t != to_t
+        && (can_interpolate(from_t, to_t)
+            || complex::can_interpolate_special(property, from_t, to_t))
+}
+
 fn number(from: &str, to: &str, t: f32) -> Option<String> {
     let (a, b) = (from.parse::<f32>().ok()?, to.parse::<f32>().ok()?);
     Some(decimal(a + (b - a) * t))
@@ -191,7 +212,7 @@ fn number(from: &str, to: &str, t: f32) -> Option<String> {
 
 /// A number with a unit (`12px`, `50%`, `90deg`, `0.3s`): both of the one unit, or one of them a
 /// bare `0`, which is that unit's.
-fn measure(from: &str, to: &str, t: f32) -> Option<String> {
+pub(super) fn measure(from: &str, to: &str, t: f32) -> Option<String> {
     let ((a, unit_a), (b, unit_b)) = (measured(from)?, measured(to)?);
     let unit = if unit_a.is_empty() { unit_b } else { unit_a };
     let alike =
@@ -199,9 +220,16 @@ fn measure(from: &str, to: &str, t: f32) -> Option<String> {
     alike.then(|| format!("{}{unit}", decimal(a + (b - a) * t)))
 }
 
+/// Cross-unit `<angle>` interpolation (`deg`, `rad`, `grad`, `turn`, or bare `0`), normalized to `deg`.
+pub(super) fn angle_measure(from: &str, to: &str, t: f32) -> Option<String> {
+    let (a, b) = (parse_angle_rad(from)?, parse_angle_rad(to)?);
+    let deg = (a + (b - a) * t).to_degrees();
+    Some(format!("{}deg", decimal(deg)))
+}
+
 /// Linearly interpolates between mixed `px`, `%`, and linear `calc(...)` combinations
 /// (CSS Values 4 §10), producing a `px`, `%`, or `calc(...)` expression.
-fn mixed_px_percent(from: &str, to: &str, t: f32) -> Option<String> {
+pub(super) fn mixed_px_percent(from: &str, to: &str, t: f32) -> Option<String> {
     let (a_px, a_pct) = linear_px_pct(from)?;
     let (b_px, b_pct) = linear_px_pct(to)?;
     let px = a_px + (b_px - a_px) * t;
@@ -228,35 +256,51 @@ fn linear_px_pct(text: &str) -> Option<(f32, f32)> {
         };
     }
     let (name, inner) = function_parts(trimmed)?;
-    if !name.eq_ignore_ascii_case("calc") {
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "calc" | "min" | "max" | "clamp"
+    ) || has_relative_unit(inner)
+    {
         return None;
     }
-    let mut px = 0.;
-    let mut pct = 0.;
-    let mut sign = 1.;
-    let mut saw = false;
-    for tok in css_words(inner) {
-        match tok {
-            "+" => sign = 1.,
-            "-" => sign = -1.,
-            other => {
-                let (n, unit) = measured(other)?;
-                match unit {
-                    "px" => px += sign * n,
-                    "%" => pct += sign * n,
-                    "" if n == 0. => {}
-                    _ => return None,
-                }
-                sign = 1.;
-                saw = true;
+    let resolved = super::calc::length_calc(
+        trimmed,
+        super::ROOT_FONT_SIZE,
+        super::ROOT_FONT_SIZE,
+        &super::media::Environment::default(),
+    )?;
+    Some((resolved.px, resolved.percent))
+}
+
+/// Returns true when a math expression contains font- or viewport-relative units that cannot be
+/// folded without layout/element metrics.
+fn has_relative_unit(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() || bytes[i] == b'.' {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
             }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i > start {
+                let unit = &text[start..i];
+                if !unit.eq_ignore_ascii_case("px") && !unit.eq_ignore_ascii_case("e") {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
         }
     }
-    saw.then_some((px, pct))
+    false
 }
 
 /// A number and the unit after it: `12px` as `(12, "px")`.
-fn measured(text: &str) -> Option<(f32, &str)> {
+pub(super) fn measured(text: &str) -> Option<(f32, &str)> {
     let split = text
         .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
         .unwrap_or(text.len());
@@ -266,7 +310,7 @@ fn measured(text: &str) -> Option<(f32, &str)> {
     Some((number.parse().ok()?, unit))
 }
 
-fn tint(from: &str, to: &str, t: f32) -> Option<String> {
+pub(super) fn tint(from: &str, to: &str, t: f32) -> Option<String> {
     if let Some(color) = super::color_value::interpolate(from, to, t) {
         return Some(color);
     }
@@ -294,7 +338,7 @@ fn visibility(from: &str, to: &str, t: f32) -> Option<String> {
 /// Lists and functions whose parts line up: `translateX(0px) scale(1)` to
 /// `translateX(10px) scale(1.2)`, each part moving on its own. `none` is the identity of what
 /// it is moved to or from.
-fn structure(from: &str, to: &str, t: f32) -> Option<String> {
+pub(super) fn structure(from: &str, to: &str, t: f32) -> Option<String> {
     let (identity_from, identity_to);
     let (from, to) = match (from, to) {
         ("none", other) => {
@@ -323,7 +367,7 @@ fn structure(from: &str, to: &str, t: f32) -> Option<String> {
         }
     }
     let ((name, a), (other, b)) = (function_parts(from)?, function_parts(to)?);
-    (name == other).then_some(())?;
+    name.eq_ignore_ascii_case(other).then_some(())?;
     // `repeat()`s of different counts are different lists: they do not move into each other.
     if name.eq_ignore_ascii_case("repeat") {
         let count = |args: &str| {
@@ -362,17 +406,36 @@ const ONE: &[&str] = &[
 
 /// What `none` stands for beside `value`, a list of functions: each function with its
 /// arguments made neutral — `rotate(90deg)` is `rotate(0deg)`, `scale(2)` is `scale(1)`.
-fn identity(value: &str) -> Option<String> {
+pub(super) fn identity(value: &str) -> Option<String> {
     let neutral: Option<Vec<String>> = css_words(value)
         .into_iter()
         .map(|word| {
             let (name, args) = function_parts(word)?;
-            let one = ONE.contains(&name.to_ascii_lowercase().as_str());
+            let lower = name.to_ascii_lowercase();
+            match lower.as_str() {
+                "matrix" => return Some("matrix(1, 0, 0, 1, 0, 0)".to_owned()),
+                "matrix3d" => {
+                    return Some(
+                        "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)".to_owned(),
+                    );
+                }
+                "drop-shadow" => {
+                    return Some("drop-shadow(0px 0px 0px rgba(0, 0, 0, 0))".to_owned());
+                }
+                _ => {}
+            }
+            let one = ONE.contains(&lower.as_str());
             let args: Option<Vec<String>> = split_outside(args, ',')
                 .iter()
                 .map(|arg| {
-                    let (_, unit) = measured(arg.trim())?;
-                    Some(format!("{}{unit}", if one { 1 } else { 0 }))
+                    let trimmed = arg.trim();
+                    if let Some((_, unit)) = measured(trimmed) {
+                        Some(format!("{}{unit}", if one { 1 } else { 0 }))
+                    } else if linear_px_pct(trimmed).is_some() {
+                        Some(if one { "1" } else { "0px" }.to_owned())
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             Some(format!("{name}({})", args?.join(", ")))
@@ -499,6 +562,102 @@ mod tests {
         assert_eq!(
             interpolate("repeat(2, 10px)", "repeat(2, 20px)", 0.5),
             "repeat(2, 15px)"
+        );
+    }
+
+    #[test]
+    fn box_and_text_shadow_interpolate_from_none_and_pad_layers() {
+        assert!(can_interpolate_property(
+            "box-shadow",
+            "none",
+            "0px 4px 12px rgba(0, 0, 0, 0.2)"
+        ));
+        assert_eq!(
+            interpolate_property("box-shadow", "none", "0px 4px 12px rgba(0, 0, 0, 0.4)", 0.5),
+            "0px 2px 6px 0px rgba(0, 0, 0, 0.2)"
+        );
+        assert_eq!(
+            interpolate_property("text-shadow", "none", "2px 4px 6px rgba(0, 0, 0, 0.5)", 0.5),
+            "1px 2px 3px rgba(0, 0, 0, 0.25)"
+        );
+        assert_eq!(
+            interpolate_property(
+                "box-shadow",
+                "0px 2px 4px rgb(0, 0, 0)",
+                "0px 4px 8px rgb(0, 0, 0), inset 0px 2px 4px rgba(255, 0, 0, 0.5)",
+                0.5
+            ),
+            "0px 3px 6px 0px rgb(0, 0, 0), inset 0px 1px 2px 0px rgba(255, 0, 0, 0.25)"
+        );
+    }
+
+    #[test]
+    fn individual_transforms_interpolate_from_none() {
+        assert!(can_interpolate_property("scale", "none", "1.2"));
+        assert_eq!(interpolate_property("scale", "none", "1.2", 0.5), "1.1");
+        assert_eq!(
+            interpolate_property("scale", "none", "2 1.5", 0.5),
+            "1.5 1.25"
+        );
+        assert!(can_interpolate_property("translate", "none", "0px -10px"));
+        assert_eq!(
+            interpolate_property("translate", "none", "10px -20px", 0.5),
+            "5px -10px"
+        );
+        assert!(can_interpolate_property("rotate", "none", "0.5turn"));
+        assert_eq!(
+            interpolate_property("rotate", "none", "0.5turn", 0.5),
+            "90deg"
+        );
+    }
+
+    #[test]
+    fn transform_falls_back_to_2d_matrix_decomposition() {
+        assert!(can_interpolate_property(
+            "transform",
+            "translateX(0px)",
+            "translate3d(20px, 10px, 0px)"
+        ));
+        assert_eq!(
+            interpolate_property(
+                "transform",
+                "translateX(0px)",
+                "translate3d(20px, 10px, 0px)",
+                0.5
+            ),
+            "matrix(1, 0, 0, 1, 10, 5)"
+        );
+        assert_eq!(
+            interpolate_property("transform", "none", "matrix(1, 0, 0, 1, 20, 40)", 0.5),
+            "matrix(1, 0, 0, 1, 10, 20)"
+        );
+        assert!(can_interpolate_property(
+            "transform",
+            "scale(1)",
+            "rotate(90deg)"
+        ));
+    }
+
+    #[test]
+    fn filters_and_angles_interpolate_across_units_and_drop_shadow() {
+        assert_eq!(interpolate("0deg", "1turn", 0.25), "90deg");
+        assert!(can_interpolate_property(
+            "filter",
+            "none",
+            "drop-shadow(0px 4px 8px rgba(0, 0, 0, 0.5))"
+        ));
+        assert_eq!(
+            interpolate_property(
+                "filter",
+                "none",
+                "drop-shadow(0px 4px 8px rgba(0, 0, 0, 0.5))",
+                0.5
+            ),
+            "drop-shadow(0px 2px 4px rgba(0, 0, 0, 0.25))"
+        );
+        assert_eq!(
+            interpolate_property("filter", "brightness(1)", "brightness(1.2) blur(4px)", 0.5),
+            "brightness(1.1) blur(2px)"
         );
     }
 }

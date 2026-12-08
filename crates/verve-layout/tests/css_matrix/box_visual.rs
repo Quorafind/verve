@@ -163,7 +163,7 @@ fn probe_gradients_shadow_opacity() -> Result<(), String> {
     let has_opacity = list
         .items
         .iter()
-        .any(|i| matches!(i, PaintItem::PushOpacity(o) if (*o - 0.5).abs() < 0.01));
+        .any(|i| matches!(i, PaintItem::PushOpacity { opacity: o, .. } if (*o - 0.5).abs() < 0.01));
     if !has_opacity {
         return Err("缺少 PushOpacity(0.5)".into());
     }
@@ -258,7 +258,7 @@ fn probe_filter_paint() -> Result<(), String> {
         r#"#t { width: 60px; height: 60px; background: red; filter: blur(6px); }"#,
         r#"<div id="t"></div>"#,
     );
-    if *plain.list().items == *filtered.list().items {
+    if plain.list().items == filtered.list().items {
         Err("filter: blur(6px) 产出的 DisplayList 与无滤镜完全相同".into())
     } else {
         Ok(())
@@ -274,7 +274,7 @@ fn probe_backdrop_filter_paint() -> Result<(), String> {
         r#"#t { width: 60px; height: 60px; background: rgba(0,0,0,0.2); backdrop-filter: blur(8px); }"#,
         r#"<div id="t"></div>"#,
     );
-    if *plain.list().items == *filtered.list().items {
+    if plain.list().items == filtered.list().items {
         Err("backdrop-filter: blur(8px) 未产生独立绘制原语".into())
     } else {
         Ok(())
@@ -290,7 +290,7 @@ fn probe_mix_blend_mode_paint() -> Result<(), String> {
         r#"#t { width: 60px; height: 60px; background: red; mix-blend-mode: multiply; }"#,
         r#"<div id="t"></div>"#,
     );
-    if *plain.list().items == *blended.list().items {
+    if plain.list().items == blended.list().items {
         Err("mix-blend-mode: multiply 未产生混合绘制原语".into())
     } else {
         Ok(())
@@ -306,7 +306,7 @@ fn probe_elliptical_radius() -> Result<(), String> {
         r#"#t { width: 100px; height: 100px; background: red; border-radius: 40px; }"#,
         r#"<div id="t"></div>"#,
     );
-    if *a.list().items == *b.list().items {
+    if a.list().items == b.list().items {
         Err("border-radius: 40px / 10px 与正圆角 40px 输出完全一致（丢失垂直半径）".into())
     } else {
         Ok(())
@@ -322,7 +322,7 @@ fn probe_bg_clip_text() -> Result<(), String> {
         r#"#t { background: linear-gradient(red, blue); color: transparent; }"#,
         r#"<div id="t">Hello</div>"#,
     );
-    if *a.list().items == *b.list().items {
+    if a.list().items == b.list().items {
         return Err("background-clip: text 未改变绘制输出".into());
     }
     let has_placed_clip = a
@@ -345,7 +345,7 @@ fn probe_border_image() -> Result<(), String> {
         r#"#t { width: 80px; height: 80px; border: 10px solid transparent; }"#,
         r#"<div id="t"></div>"#,
     );
-    if *a.list().items == *b.list().items {
+    if a.list().items == b.list().items {
         Err("border-image 未产生边框绘制输出".into())
     } else {
         Ok(())

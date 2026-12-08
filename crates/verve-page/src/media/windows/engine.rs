@@ -39,7 +39,9 @@ use super::mse_source::{MSE_URL_PREFIX, MseMediaEngineExtension};
 use crate::media::mse::MseSession;
 use crate::media::{MediaByteSource, VideoFrame, VideoFrameTable};
 
-const VIDEO_TICK_INTERVAL: Duration = Duration::from_millis(16);
+// 8ms 轮询克服 Windows 默认 15.6ms 时钟粒度把 16ms 拉长至 31.25ms 的掉帧问题；
+// 无新解码帧时 `OnVideoStreamTick` 仅耗时数微秒返回 `S_FALSE`，零 GPU 回读开销。
+const VIDEO_TICK_INTERVAL: Duration = Duration::from_millis(8);
 const AUDIO_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const TIME_PUSH_INTERVAL: Duration = Duration::from_millis(200);
 /// 全部播放器卸载后，后台 MF/D3D11 管理线程自动退出释放 GPU 与线程资源的默认宽限时间。
@@ -79,10 +81,26 @@ impl SharedBridge {
     }
 
     pub(crate) fn push_update(&self, node: NodeId, generation: u64, update: MediaUpdate) {
-        self.updates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((node, generation, update));
+        let mut guard = self.updates.lock().unwrap_or_else(|e| e.into_inner());
+        // 合并同节点积压的高频进度/缓冲通知，避免主线程忙碌后一次性补发多次 `timeupdate` 引发连环重排雪崩。
+        let coalesce = matches!(
+            update,
+            MediaUpdate::Time { .. } | MediaUpdate::Buffered { .. }
+        );
+        if coalesce
+            && let Some(slot) = guard.iter_mut().rev().find(|(n, g, u)| {
+                *n == node
+                    && *g == generation
+                    && std::mem::discriminant(u) == std::mem::discriminant(&update)
+            })
+        {
+            slot.2 = update;
+            drop(guard);
+            self.wake();
+            return;
+        }
+        guard.push((node, generation, update));
+        drop(guard);
         self.wake();
     }
 
@@ -164,8 +182,10 @@ struct PlayerEntry {
     has_video: bool,
     playing: bool,
     metadata_sent: bool,
+    mf_ready: bool,
     frame_ready_sent: bool,
     last_pts: Option<i64>,
+    last_pushed_time: Option<f64>,
     last_time_push: Instant,
     pending_play: Option<u64>,
     pending_pause: Option<u64>,
@@ -606,8 +626,10 @@ impl EngineWorker {
             has_video: false,
             playing: false,
             metadata_sent: false,
+            mf_ready: false,
             frame_ready_sent: false,
             last_pts: None,
+            last_pushed_time: None,
             last_time_push: Instant::now(),
             pending_play: None,
             pending_pause: None,
@@ -704,8 +726,10 @@ impl EngineWorker {
             has_video: false,
             playing: false,
             metadata_sent: false,
+            mf_ready: false,
             frame_ready_sent: false,
             last_pts: None,
+            last_pushed_time: None,
             last_time_push: Instant::now(),
             pending_play: None,
             pending_pause: None,
@@ -764,6 +788,7 @@ impl EngineWorker {
             MediaCommandKind::MseEndOfStream { error, .. } => {
                 if let Some(session) = self.mse_session(node, generation) {
                     session.end_of_stream(error);
+                    self.maybe_emit_mse_frame_ready(node, generation);
                 }
             }
             MediaCommandKind::MseAppendBuffer {
@@ -841,6 +866,40 @@ impl EngineWorker {
             },
         };
         self.bridge.push_update(node, generation, update);
+        self.maybe_emit_mse_frame_ready(node, generation);
+    }
+
+    fn maybe_emit_mse_frame_ready(&mut self, node: NodeId, generation: u64) {
+        let Some(player) = self
+            .players
+            .get_mut(&node)
+            .filter(|p| p.generation == generation)
+        else {
+            return;
+        };
+        if !player.metadata_sent || !player.mf_ready || player.frame_ready_sent {
+            return;
+        }
+        let playable = player.mse.as_ref().is_none_or(|s| s.has_playable_buffer());
+        if !playable {
+            return;
+        }
+        if player.has_video && !self.hidden {
+            self.frame_seq += 1;
+            let seq = self.frame_seq;
+            try_grab_frame(
+                node,
+                player,
+                &self.device,
+                &self.ctx,
+                seq,
+                &self.bridge,
+                true,
+            );
+        }
+        player.frame_ready_sent = true;
+        self.bridge
+            .push_update(node, generation, MediaUpdate::FrameReady);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1007,11 +1066,18 @@ impl EngineWorker {
         else {
             return;
         };
+        player.mf_ready = true;
         if !player.metadata_sent {
             emit_metadata(node, generation, player, &self.bridge);
         }
         if player.mse.is_none() {
             emit_buffered(node, generation, &player.engine, &self.bridge);
+        }
+        // MSE 模式下仅当真正存在可播放媒体样本时才进入 readyState >= 2/3，
+        // 避免仅追加 init segment (moov) 时 MF 过早触发 CANPLAY 导致播放器空缓冲起播黑屏。
+        let playable = player.mse.as_ref().is_none_or(|s| s.has_playable_buffer());
+        if !playable {
+            return;
         }
         if player.has_video && !self.hidden {
             self.frame_seq += 1;
@@ -1057,6 +1123,7 @@ impl EngineWorker {
             );
         }
         let req = player.pending_seek.take().unwrap_or(0);
+        player.last_pushed_time = Some(current_time);
         self.bridge.push_update(
             node,
             generation,
@@ -1073,7 +1140,7 @@ impl EngineWorker {
             if player.has_video && !self.hidden && player.width > 0 && player.height > 0 {
                 self.frame_seq += 1;
                 let seq = self.frame_seq;
-                try_grab_frame(
+                let grabbed = try_grab_frame(
                     node,
                     player,
                     &self.device,
@@ -1082,6 +1149,14 @@ impl EngineWorker {
                     &self.bridge,
                     false,
                 );
+                if grabbed && player.metadata_sent && !player.frame_ready_sent {
+                    let playable = player.mse.as_ref().is_none_or(|s| s.has_playable_buffer());
+                    if playable {
+                        player.frame_ready_sent = true;
+                        self.bridge
+                            .push_update(node, player.generation, MediaUpdate::FrameReady);
+                    }
+                }
             }
             if player.playing && now.duration_since(player.last_time_push) >= TIME_PUSH_INTERVAL {
                 // SAFETY: 读取当前播放进度。
@@ -1091,11 +1166,17 @@ impl EngineWorker {
                     if let Some(session) = &player.mse {
                         session.set_playback_time(current_time);
                     }
-                    self.bridge.push_update(
-                        node,
-                        player.generation,
-                        MediaUpdate::Time { current_time },
-                    );
+                    let moved = player
+                        .last_pushed_time
+                        .is_none_or(|prev| (current_time - prev).abs() >= 1e-4);
+                    if moved {
+                        player.last_pushed_time = Some(current_time);
+                        self.bridge.push_update(
+                            node,
+                            player.generation,
+                            MediaUpdate::Time { current_time },
+                        );
+                    }
                 }
             }
         }
@@ -1110,7 +1191,13 @@ fn emit_time(node: NodeId, generation: u64, player: &mut PlayerEntry, bridge: &S
         if let Some(session) = &player.mse {
             session.set_playback_time(current_time);
         }
-        bridge.push_update(node, generation, MediaUpdate::Time { current_time });
+        let moved = player
+            .last_pushed_time
+            .is_none_or(|prev| (current_time - prev).abs() >= 1e-4);
+        if moved {
+            player.last_pushed_time = Some(current_time);
+            bridge.push_update(node, generation, MediaUpdate::Time { current_time });
+        }
     }
 }
 
@@ -1196,9 +1283,9 @@ fn try_grab_frame(
     seq: u64,
     bridge: &SharedBridge,
     force: bool,
-) {
+) -> bool {
     if player.width == 0 || player.height == 0 {
-        return;
+        return false;
     }
     let mut pts = -1i64;
     // SAFETY: 直接调用 `IMFMediaEngine::OnVideoStreamTick` 虚表方法，严格区分 `S_OK` 与 `S_FALSE`。
@@ -1214,7 +1301,7 @@ fn try_grab_frame(
         false
     };
     if !should_grab {
-        return;
+        return false;
     }
     if let Some(frame) = player.grabber.grab(
         device,
@@ -1225,7 +1312,9 @@ fn try_grab_frame(
         seq,
     ) {
         bridge.set_frame(node, frame);
+        return true;
     }
+    false
 }
 
 fn map_mf_error(param1: i32, engine: &IMFMediaEngine) -> u16 {

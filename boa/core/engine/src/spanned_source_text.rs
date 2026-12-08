@@ -1,4 +1,7 @@
-use std::{cell::OnceCell, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    rc::Rc,
+};
 
 use boa_ast::LinearSpan;
 use boa_heap::Trace;
@@ -126,22 +129,22 @@ pub(crate) fn source_digest_utf8(s: &str) -> (usize, u64) {
 }
 struct Inner {
     /// Original UTF-8 source text when constructed lazily (e.g. from code cache),
-    /// converted to UTF-16 only on demand (e.g. `Function.prototype.toString()`).
-    utf8: Option<Box<str>>,
+    /// converted to UTF-16 only on demand and released once UTF-16 is materialized.
+    utf8: RefCell<Option<Box<str>>>,
     utf16: OnceCell<boa_ast::SourceText>,
 }
 
 impl Inner {
     fn new(source_text: boa_ast::SourceText) -> Self {
         Self {
-            utf8: None,
+            utf8: RefCell::new(None),
             utf16: OnceCell::from(source_text),
         }
     }
 
     fn from_utf8(source: &str) -> Self {
         Self {
-            utf8: Some(Box::from(source)),
+            utf8: RefCell::new(Some(Box::from(source))),
             utf16: OnceCell::new(),
         }
     }
@@ -149,9 +152,12 @@ impl Inner {
     #[inline]
     fn utf16(&self) -> &boa_ast::SourceText {
         self.utf16.get_or_init(|| {
+            // Release the UTF-8 copy as soon as UTF-16 is materialized so both encodings never
+            // stay resident simultaneously.
             let units = self
                 .utf8
-                .as_deref()
+                .borrow_mut()
+                .take()
                 .map_or_else(Vec::new, |s| s.encode_utf16().collect());
             boa_ast::SourceText::from_code_units(units)
         })
@@ -193,6 +199,7 @@ impl SourceText {
     }
 
     /// The source text's code units (materializing UTF-16 on demand if backed by UTF-8).
+    #[cfg(test)]
     pub(crate) fn code_points(&self) -> Option<&[u16]> {
         self.inner()
             .map(|text| text.get_code_points_from_pos(boa_ast::LinearPosition::new(0)))
@@ -207,7 +214,26 @@ impl SourceText {
             let units = utf16.get_code_points_from_pos(boa_ast::LinearPosition::new(0));
             return source_digest_u16(units);
         }
-        source_digest_utf8(inner.utf8.as_deref().unwrap_or(""))
+        let utf8 = inner.utf8.borrow();
+        source_digest_utf8(utf8.as_deref().unwrap_or(""))
+    }
+
+    /// Returns the full source text as an owned UTF-8 string without forcing UTF-16
+    /// materialization when still backed lazily by UTF-8.
+    pub(crate) fn to_utf8_string(&self) -> String {
+        let Some(inner) = self.source_text.as_deref() else {
+            return String::new();
+        };
+        if let Some(utf16) = inner.utf16.get() {
+            let units = utf16.get_code_points_from_pos(boa_ast::LinearPosition::new(0));
+            return String::from_utf16_lossy(units);
+        }
+        inner
+            .utf8
+            .borrow()
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_default()
     }
 }
 
@@ -287,7 +313,8 @@ impl SpannedSourceText {
         if let Some(utf16) = inner.utf16.get() {
             return Some(JsString::from(utf16.get_code_points_from_span(span)));
         }
-        let utf8 = inner.utf8.as_deref()?;
+        let utf8_guard = inner.utf8.borrow();
+        let utf8 = utf8_guard.as_deref()?;
         Some(slice_utf8_by_utf16_span(
             utf8,
             span.start().pos(),
@@ -463,5 +490,34 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn materializing_utf16_releases_utf8_copy_and_preserves_queries() {
+        let src = "function greet() { return '你好😀'; }";
+        let source_text = SourceText::from_utf8(src);
+        let digest_before = source_text.len_and_digest();
+
+        // Reading UTF-8 directly must not materialize UTF-16.
+        assert_eq!(source_text.to_utf8_string(), src);
+        let inner = source_text.source_text.as_deref().expect("inner");
+        assert!(inner.utf16.get().is_none());
+        assert!(inner.utf8.borrow().is_some());
+
+        // Materializing UTF-16 must immediately release the UTF-8 copy.
+        let units = source_text.code_points().expect("utf16 units");
+        let expected: Vec<u16> = src.encode_utf16().collect();
+        assert_eq!(units, expected.as_slice());
+        assert!(
+            inner.utf8.borrow().is_none(),
+            "UTF-8 buffer must be dropped once UTF-16 is materialized"
+        );
+        assert_eq!(source_text.len_and_digest(), digest_before);
+        assert_eq!(source_text.to_utf8_string(), src);
+
+        let span = LinearSpan::new(LinearPosition::new(0), LinearPosition::new(expected.len()));
+        let spanned = SpannedSourceText::new(source_text, Some(span));
+        let got: Vec<u16> = spanned.to_js_string().expect("js string").iter().collect();
+        assert_eq!(got, expected);
     }
 }

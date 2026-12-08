@@ -606,6 +606,9 @@ impl<'a> Parser<'a> {
             "scope" => Pseudo::Scope,
             "target" => Pseudo::Target,
             "modal" => Pseudo::Modal,
+            "fullscreen" | "-webkit-full-screen" | "-moz-full-screen" | "-ms-fullscreen" => {
+                Pseudo::Fullscreen
+            }
             "link" | "any-link" => Pseudo::Link,
             "defined" => Pseudo::Defined,
             "heading" => Pseudo::Heading(Vec::new()),
@@ -615,10 +618,8 @@ impl<'a> Parser<'a> {
             "last-of-type" => structural(0, 1, true, true),
             "only-child" => only(false),
             "only-of-type" => only(true),
-            "visited" | "target-within" | "fullscreen" | "popover-open" | "autofill"
-            | "-webkit-autofill" | "playing" | "paused" | "picture-in-picture" | "local-link" => {
-                Pseudo::Never
-            }
+            "visited" | "target-within" | "popover-open" | "autofill" | "-webkit-autofill"
+            | "playing" | "paused" | "picture-in-picture" | "local-link" => Pseudo::Never,
             "indeterminate" => Pseudo::Indeterminate,
             "open" => Pseudo::Open,
             "invalid" | "user-invalid" => Pseudo::Invalid,

@@ -11,7 +11,7 @@ use verve_page::VideoFrameTable;
 use super::rect_contains;
 use crate::plan::{Command, MaskPlan, Paint, Shape};
 
-fn quantize_px(value: f32, scale: f32) -> i64 {
+pub(super) fn quantize_px(value: f32, scale: f32) -> i64 {
     (f64::from(value) * f64::from(scale) * 64.0).round() as i64
 }
 

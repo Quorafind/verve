@@ -24,13 +24,12 @@ use crate::moving::{
 };
 use crate::perm::PermSpace;
 use crate::raw::{
-    BLOCK_SIZE, CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab,
-    LARGE_THRESHOLD, LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule,
-    WeakSlotRef, align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell,
-    read_shape_instance_kind,
+    CellHeader, CellPtr, CellRef, CellShape, EphemeronValueSlotRef, GlobalSlab, LARGE_THRESHOLD,
+    LINE_SIZE, RawGlobalSlot, RawRegion, RawValueSlotRef, ScopeArena, SizeRule, WeakSlotRef,
+    align_up, drop_raw_global, raw_global_cell_ptr, raw_global_from_cell, read_shape_instance_kind,
 };
 use crate::scope::{Local, Scope};
-use crate::stats::{HeapConfig, HeapStats};
+use crate::stats::{DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES, HeapConfig, HeapStats};
 use crate::trace::Trace;
 use crate::verify::{VerifyError, verify_heap, verify_heap_with_visitor};
 
@@ -38,6 +37,37 @@ static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static GLOBAL_COLLECTION_EPOCH: Cell<u64> = const { Cell::new(0) };
+    /// Live off-heap bytes (such as owned `ArrayBuffer` backing stores) held on this thread.
+    static THREAD_EXTERNAL_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Records `bytes` of newly allocated off-heap memory owned by a GC-managed object on this thread.
+#[inline]
+pub fn record_external_alloc(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    THREAD_EXTERNAL_BYTES.with(|total| {
+        total.set(total.get().saturating_add(bytes));
+    });
+}
+
+/// Records `bytes` of released off-heap memory previously registered with [`record_external_alloc`].
+#[inline]
+pub fn record_external_free(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    THREAD_EXTERNAL_BYTES.with(|total| {
+        total.set(total.get().saturating_sub(bytes));
+    });
+}
+
+/// Returns the total live off-heap bytes currently tracked on this thread.
+#[must_use]
+#[inline]
+pub fn thread_external_bytes() -> usize {
+    THREAD_EXTERNAL_BYTES.with(Cell::get)
 }
 
 /// Returns the monotonic garbage-collection epoch counter for the current thread.
@@ -302,6 +332,7 @@ pub struct Heap {
     stats: HeapStats,
     young_budget: usize,
     next_gc_threshold: usize,
+    next_external_gc_threshold: usize,
     zeal_every: Option<u32>,
     zeal_counter: u32,
     flags: HeapFlags,
@@ -343,6 +374,8 @@ impl Heap {
             pin_table: Rc::new(RefCell::new(PinTable::default())),
             young_budget: config.young_budget_bytes(),
             next_gc_threshold: config.gc_threshold_bytes,
+            next_external_gc_threshold: thread_external_bytes()
+                .saturating_add(DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES),
             config,
             stats: HeapStats::default(),
             zeal_every: None,
@@ -1165,16 +1198,16 @@ impl Heap {
         self.is_generational() && self.stats.young_allocated_bytes >= self.young_budget
     }
 
-    /// Returns `true` when old-generation (or total, in non-generational mode) live bytes reached
-    /// the full GC threshold.
+    /// Returns `true` when old-generation (or total, in non-generational mode) live bytes or
+    /// off-heap external allocations reached the full GC threshold.
     #[must_use]
-    pub const fn should_collect_full(&self) -> bool {
+    pub fn should_collect_full(&self) -> bool {
         let live = if self.is_generational() {
             self.stats.old_live_bytes
         } else {
             self.stats.live_bytes
         };
-        live >= self.next_gc_threshold
+        live >= self.next_gc_threshold || thread_external_bytes() >= self.next_external_gc_threshold
     }
 
     /// Returns `true` when a minor/full allocation budget or GC zeal trigger has been reached.
@@ -1376,14 +1409,7 @@ impl Heap {
             root_visitor,
         );
 
-        let max_pooled = if self.config.max_pooled_blocks > 0 {
-            self.config
-                .max_pooled_blocks
-                .max(self.young_budget / BLOCK_SIZE)
-        } else {
-            0
-        };
-        self.immix.sweep_minor(max_pooled);
+        self.immix.sweep_minor(self.config.max_pooled_blocks);
         self.large.sweep_minor();
         self.prune_dead_pins();
 
@@ -1400,6 +1426,11 @@ impl Heap {
     /// sticky-marked as old-generation cells.
     pub fn collect_full(&mut self, roots: &[CellPtr]) {
         self.collect_full_inner(roots, None);
+    }
+
+    /// Releases pooled empty Immix blocks above `max_pooled` back to the OS allocator.
+    pub fn trim_free_pools(&mut self, max_pooled: usize) {
+        self.immix.trim_free_pool(max_pooled);
     }
 
     fn collect_full_inner(&mut self, roots: &[CellPtr], root_visitor: Option<&Visitor>) {
@@ -1690,6 +1721,8 @@ impl Heap {
 
         self.zeal_counter = 0;
         self.next_gc_threshold = self.config.next_threshold(marked_bytes);
+        self.next_external_gc_threshold =
+            thread_external_bytes().saturating_add(DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES);
         bump_collection_epoch();
     }
 

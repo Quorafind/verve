@@ -98,12 +98,20 @@ impl HitWalk {
                     .unwrap_or([0.; 2]);
                 self.shift = [self.shift[0] + offset[0], self.shift[1] + offset[1]];
             }
-            PaintItem::PopScroll => {
+            PaintItem::PushSticky(spec) => {
+                self.shifts.push(self.shift);
+                let scroll = offset_of(spec.scroller)
+                    .or_else(|| list.scrolls.get(&spec.scroller).copied())
+                    .unwrap_or([0.; 2]);
+                let delta = spec.shift(scroll);
+                self.shift = [self.shift[0] - delta[0], self.shift[1] - delta[1]];
+            }
+            PaintItem::PopScroll | PaintItem::PopSticky => {
                 self.shift = self.shifts.pop().unwrap_or([0.; 2]);
             }
             PaintItem::PushTransform(tf) => {
                 self.transforms.push((self.transform, self.query_pt));
-                let tshift = list.scroll_shift(&tf.scrolls, offset_of);
+                let tshift = list.effect_shift(&tf.scrolls, tf.sticky.as_ref(), offset_of);
                 let in_window = Affine2D { m: tf.matrix }.around(-tshift[0], -tshift[1]);
                 let combined = match self.transform {
                     Some(prev) => (Affine2D { m: prev } * in_window).m,
@@ -228,6 +236,7 @@ mod tests {
             PaintItem::PushTransform(Box::new(TransformItem {
                 matrix: [1., 0., 0., 1., 50., 20.],
                 scrolls: Vec::new(),
+                sticky: None,
             })),
         ]);
         let seg4: Arc<[PaintItem]> = Arc::from(vec![PaintItem::Hitbox {

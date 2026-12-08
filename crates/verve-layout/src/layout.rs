@@ -15,7 +15,9 @@ use verve_dom::Rect;
 
 use crate::inline::Ifc;
 use crate::layout_tree::LayoutTree;
-use crate::props::{AnchorSide, Follow, IntrinsicSize, Position, VerticalPadding, default_svg_box};
+use crate::props::{
+    AnchorSide, Display, Follow, IntrinsicSize, Position, VerticalPadding, default_svg_box,
+};
 use crate::tree::{BoxTree, TreeFeatures};
 
 /// Where taffy put each box, by box index.
@@ -54,6 +56,9 @@ pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
     let features = tree.features;
     if features.has(TreeFeatures::SUBGRID) {
         let _ = resolve_subgrids(tree);
+    }
+    if features.has(TreeFeatures::INTRINSIC_HEIGHT) {
+        resolve_intrinsic_height_alignment(tree);
     }
     tree.compute();
     let count = tree.boxes.len();
@@ -103,8 +108,7 @@ pub(crate) fn settle(tree: &mut BoxTree) -> Laid {
         tree.compute();
         read_into(tree, &mut laid);
     }
-    if tree.floats && hoist_floats(tree, &laid) {
-        tree.hoisted = true;
+    if tree.floats && !tree.skip_float_dirty && hoist_floats(tree, &laid) {
         tree.compute();
         read_into(tree, &mut laid);
     }
@@ -126,7 +130,13 @@ fn hoist_floats(tree: &mut BoxTree, laid: &Laid) -> bool {
     if !tree.floats {
         return false;
     }
-    let mut moves: Vec<(taffy::NodeId, taffy::NodeId, Vec<taffy::NodeId>, bool)> = Vec::new();
+    let mut moves: Vec<(
+        usize,
+        taffy::NodeId,
+        taffy::NodeId,
+        Vec<taffy::NodeId>,
+        bool,
+    )> = Vec::new();
     for (parent, node) in tree.boxes.iter().enumerate() {
         let children = tree.children(parent);
         if node.props.display.is_flex_or_grid() || children.len() < 2 {
@@ -159,11 +169,11 @@ fn hoist_floats(tree: &mut BoxTree, laid: &Laid) -> bool {
             let wide: f32 = group.iter().map(|f| margin_box_width(tree, laid, *f)).sum();
             let before = lines.lines.len() == 1 && lines.width + wide <= room + 0.01;
             let list = group.iter().map(|f| tree.boxes[*f].taffy).collect();
-            moves.push((node.taffy, tree.boxes[holder].taffy, list, before));
+            moves.push((parent, node.taffy, tree.boxes[holder].taffy, list, before));
         }
     }
     let mut changed = false;
-    for (parent, holder, group, before) in moves {
+    for (parent_box, parent, holder, group, before) in moves {
         let Ok(mut order) = tree.taffy.children(parent) else {
             continue;
         };
@@ -182,7 +192,12 @@ fn hoist_floats(tree: &mut BoxTree, laid: &Laid) -> bool {
         };
         let put = if before { at_holder } else { at_holder + 1 };
         order.splice(put..put, group);
-        changed |= tree.taffy.set_children(parent, &order).is_ok();
+        if tree.taffy.set_children(parent, &order).is_ok() {
+            if !tree.hoisted_parents.contains(&parent_box) {
+                tree.hoisted_parents.push(parent_box);
+            }
+            changed = true;
+        }
     }
     changed
 }
@@ -369,6 +384,18 @@ fn resolve_percent_padding(tree: &mut BoxTree, laid: &Laid) -> bool {
         .map(|node| (node, node.props.padding_percent))
         .filter(|(_, shares)| *shares != [None; 2])
     {
+        // In-flow grid items resolve percentage padding against their grid area's inline size,
+        // which Taffy computes directly in grid track sizing and alignment.
+        if !node.props.position.is_out_of_flow()
+            && node.parent().is_some_and(|parent| {
+                matches!(
+                    tree.boxes[parent].props.display,
+                    Display::Grid | Display::InlineGrid
+                )
+            })
+        {
+            continue;
+        }
         let basis = node.parent().map_or(tree.viewport.0, |parent| {
             let [_, right, _, left] = laid.border[parent];
             let [_, pad_right, _, pad_left] = laid.padding[parent];
@@ -411,6 +438,58 @@ fn resolve_lpa(taffy: &LayoutTree<Ifc>, dim: taffy::LengthPercentageAuto, basis:
 
 fn resolve_opt_dim(taffy: &LayoutTree<Ifc>, dim: taffy::Dimension, basis: f32) -> Option<f32> {
     taffy.resolve_compact(dim.into_raw(), basis)
+}
+
+/// CSS Flexbox 1 §9.4 / Grid 1 §10.4: an item whose vertical size is an intrinsic keyword
+/// (`fit-content` / `min-content` / `max-content`) is not `auto`, so cross-axis `stretch` must
+/// not compress or expand it to the container's height.
+fn resolve_intrinsic_height_alignment(tree: &mut BoxTree) {
+    for index in 0..tree.boxes.len() {
+        let node = &tree.boxes[index];
+        if !node.props.intrinsic_height || node.props.position.is_out_of_flow() {
+            continue;
+        }
+        let Some(parent) = node.parent() else {
+            continue;
+        };
+        let parent_display = tree.boxes[parent].props.display;
+        let is_grid = matches!(parent_display, Display::Grid | Display::InlineGrid);
+        let is_flex = matches!(parent_display, Display::Flex | Display::InlineFlex);
+        if !is_grid && !is_flex {
+            continue;
+        }
+        let Ok(parent_style) = tree.taffy.style(tree.boxes[parent].taffy) else {
+            continue;
+        };
+        if is_flex
+            && !matches!(
+                parent_style.flex_direction,
+                taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse
+            )
+        {
+            continue;
+        }
+        let parent_stretches = matches!(
+            parent_style.align_items,
+            None | Some(taffy::AlignItems::STRETCH)
+        );
+        let taffy_node = node.taffy;
+        let Ok(current) = tree.taffy.style(taffy_node) else {
+            continue;
+        };
+        let self_stretches = current.align_self == Some(taffy::AlignItems::STRETCH)
+            || (current.align_self.is_none() && parent_stretches);
+        if !self_stretches {
+            continue;
+        }
+        let mut style = current.clone();
+        style.align_self = Some(if is_grid {
+            taffy::AlignItems::START
+        } else {
+            taffy::AlignItems::FLEX_START
+        });
+        let _ = tree.taffy.set_style(taffy_node, style);
+    }
 }
 
 /// Resolves CSS Sizing Level 3 intrinsic width keywords (`min-content`, `max-content`,

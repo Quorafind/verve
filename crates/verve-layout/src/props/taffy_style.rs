@@ -186,7 +186,14 @@ fn sizes(reader: &mut Reader, style: &mut taffy::Style) {
         let dim = reader.dim("width");
         reader.dimension_of(dim)
     };
-    let height = {
+    let height = if reader
+        .text("height")
+        .and_then(parse_intrinsic_size)
+        .is_some()
+    {
+        reader.intrinsic_height = true;
+        auto()
+    } else {
         let dim = reader.dim("height");
         reader.dimension_of(dim)
     };
@@ -485,6 +492,18 @@ fn intrinsic(
             style.size.height = length(size[1]);
             Follow::Natural(size)
         }
-        (true, true) => Follow::Nothing,
+        (true, true) => {
+            // When either axis is relative (`%`/`calc()`), it becomes indefinite against an
+            // `auto`-sized containing block (CSS Sizing 3 §5.2); preserving the intrinsic aspect
+            // ratio lets taffy derive the indefinite axis while leaving two definite axes alone.
+            let is_relative = |dim: Dimension| {
+                let raw = dim.into_raw();
+                raw.tag() == taffy::CompactLength::PERCENT_TAG || raw.is_calc()
+            };
+            if is_relative(style.size.width) || is_relative(style.size.height) {
+                style.aspect_ratio = Some(ratio);
+            }
+            Follow::Nothing
+        }
     }
 }

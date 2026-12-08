@@ -189,10 +189,15 @@ impl Compound {
         })
     }
 
-    /// Whether the compound, or a list in it, has a `:has()`, `:empty` or `:active`.
+    /// Whether the compound, or a list in it, has a `:has()`, `:empty`, `:active`, `:hover` or
+    /// `:fullscreen`.
     fn reads_state(&self) -> bool {
         self.pseudo.iter().any(|pseudo| match pseudo {
-            Pseudo::Has(_) | Pseudo::Empty | Pseudo::Active => true,
+            Pseudo::Has(_)
+            | Pseudo::Empty
+            | Pseudo::Active
+            | Pseudo::Hover
+            | Pseudo::Fullscreen => true,
             Pseudo::Not(list)
             | Pseudo::Is(list)
             | Pseudo::Where(list)

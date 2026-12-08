@@ -150,11 +150,11 @@ struct Xhr {
     #[boa_heap(ignore)]
     headers: Vec<(String, String)>,
     #[boa_heap(ignore)]
-    body: Option<Vec<u8>>,
+    body: Option<verve::ExternalBytes>,
     #[boa_heap(ignore)]
     response: Response,
     #[boa_heap(ignore)]
-    received: Vec<u8>,
+    received: verve::ExternalBytes,
     /// The response's `Content-Length`, 0 when it has none.
     #[boa_heap(ignore)]
     length: u64,
@@ -225,7 +225,7 @@ fn construct(new_target: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<
         headers: Vec::new(),
         body: None,
         response: Response::network_error(),
-        received: Vec::new(),
+        received: verve::ExternalBytes::new(),
         length: 0,
         object: HeapVal::undefined(),
         object_failed: false,

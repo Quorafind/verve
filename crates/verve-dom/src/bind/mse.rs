@@ -170,6 +170,20 @@ fn construct_media_source(
         verve::dom_events::host_target_in(prototype, MS_TAG | u64::from(id), context.heap_mut());
     let sbl = make_sbl(context, id, false)?;
     let active_sbl = make_sbl(context, id, true)?;
+    // Anchor both lists directly on the MediaSource JS object so their lifetime matches the
+    // MediaSource without creating permanent host-side strong roots.
+    native::hidden(
+        &object,
+        js_string!("__ms_source_buffers"),
+        sbl.clone(),
+        context,
+    )?;
+    native::hidden(
+        &object,
+        js_string!("__ms_active_source_buffers"),
+        active_sbl.clone(),
+        context,
+    )?;
     shared(context).borrow_mut().mse.sources.insert(
         id,
         MediaSourceRecord {
@@ -178,8 +192,8 @@ fn construct_media_source(
             ready_state: MediaSourceReadyState::Closed,
             duration: f64::NAN,
             live_seekable_range: None,
-            source_buffers_obj: Some(sbl),
-            active_source_buffers_obj: Some(active_sbl),
+            source_buffers_obj: Some(sbl.downgrade()),
+            active_source_buffers_obj: Some(active_sbl.downgrade()),
             source_buffers: Vec::new(),
             active_source_buffers: Vec::new(),
             attached: None,
@@ -297,7 +311,7 @@ fn ms_source_buffers(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResul
         .mse
         .sources
         .get(&id)
-        .and_then(|ms| ms.source_buffers_obj.clone())
+        .and_then(|ms| ms.source_buffers_obj.as_ref().and_then(|w| w.upgrade()))
         .ok_or_else(|| dom_error(cx, "无效的 MediaSource", "InvalidStateError"))?;
     Ok(list.into())
 }
@@ -309,7 +323,11 @@ fn ms_active_source_buffers(this: &JsValue, _: &[JsValue], cx: &mut Context) -> 
         .mse
         .sources
         .get(&id)
-        .and_then(|ms| ms.active_source_buffers_obj.clone())
+        .and_then(|ms| {
+            ms.active_source_buffers_obj
+                .as_ref()
+                .and_then(|w| w.upgrade())
+        })
         .ok_or_else(|| dom_error(cx, "无效的 MediaSource", "InvalidStateError"))?;
     Ok(list.into())
 }
@@ -352,7 +370,7 @@ fn ms_add_source_buffer(this: &JsValue, args: &[JsValue], cx: &mut Context) -> J
             buffer_id,
             SourceBufferRecord {
                 source_id,
-                object: sb_obj.clone(),
+                object: sb_obj.downgrade(),
                 mime: mime.clone(),
                 mode: AppendMode::Segments,
                 updating: false,
@@ -372,11 +390,14 @@ fn ms_add_source_buffer(this: &JsValue, args: &[JsValue], cx: &mut Context) -> J
                 .get_mut(&source_id)
                 .expect("checked media source");
             ms.source_buffers.push(buffer_id);
-            (ms.source_buffers_obj.clone(), ms.source_buffers.clone())
+            (
+                ms.source_buffers_obj.as_ref().and_then(|w| w.upgrade()),
+                ms.source_buffers.clone(),
+            )
         };
         let items: Vec<JsObject> = ids
             .iter()
-            .filter_map(|id| state.mse.buffers.get(id).map(|sb| sb.object.clone()))
+            .filter_map(|id| state.mse.buffers.get(id).and_then(|sb| sb.object.upgrade()))
             .collect();
         let _ = mse::send_mse_command(
             &mut state,
@@ -398,7 +419,7 @@ fn ms_add_source_buffer(this: &JsValue, args: &[JsValue], cx: &mut Context) -> J
 
 fn collect_buffer_objs(state: &crate::state::State, ids: &[u32]) -> Vec<JsObject> {
     ids.iter()
-        .filter_map(|id| state.mse.buffers.get(id).map(|sb| sb.object.clone()))
+        .filter_map(|id| state.mse.buffers.get(id).and_then(|sb| sb.object.upgrade()))
         .collect()
 }
 
@@ -449,8 +470,10 @@ fn detach_buffer_from_source(
         ms.source_buffers.retain(|id| *id != buffer_id);
         ms.active_source_buffers.retain(|id| *id != buffer_id);
         (
-            ms.source_buffers_obj.clone(),
-            ms.active_source_buffers_obj.clone(),
+            ms.source_buffers_obj.as_ref().and_then(|w| w.upgrade()),
+            ms.active_source_buffers_obj
+                .as_ref()
+                .and_then(|w| w.upgrade()),
             ms.source_buffers.clone(),
             ms.active_source_buffers.clone(),
         )
@@ -999,7 +1022,13 @@ fn sbl_iterator(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsResult<JsV
             &ms.source_buffers
         };
         ids.iter()
-            .filter_map(|id| state.mse.buffers.get(id).map(|sb| sb.object.clone().into()))
+            .filter_map(|id| {
+                state
+                    .mse
+                    .buffers
+                    .get(id)
+                    .and_then(|sb| sb.object.upgrade().map(Into::into))
+            })
             .collect()
     };
     let arr = native::array(cx, items);

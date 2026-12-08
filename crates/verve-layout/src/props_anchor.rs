@@ -210,22 +210,45 @@ pub(crate) fn intrinsic_svg<'a>(
     style.item_is_replaced = true;
     let dom_node = snapshot.dom.get(node);
     let said = |name: &str| text(name).is_some();
-    let attr_dim = |name: &str| {
+    let css_w = style.size.width != Dimension::AUTO;
+    let css_h = style.size.height != Dimension::AUTO;
+    let raw_attr = |name: &str| {
         dom_node
             .and_then(|n| n.attr(name))
-            .filter(|_| !said(name))
             .and_then(|v| svg_attr_dim(v, units))
     };
+    let abs_len = |dim: Dimension| {
+        let raw = dim.into_raw();
+        (raw.tag() == taffy::CompactLength::LENGTH_TAG).then(|| raw.value())
+    };
+    let attr_w = raw_attr("width");
+    let attr_h = raw_attr("height");
+    // Unstyled `<svg>` uses presentation attributes (including `%`); explicit CSS `width/height:
+    // auto` overrides percentage attributes while retaining absolute intrinsic SVG dimensions.
+    let pres_w = (!css_w)
+        .then_some(attr_w)
+        .flatten()
+        .filter(|d| !said("width") || abs_len(*d).is_some());
+    let pres_h = (!css_h)
+        .then_some(attr_h)
+        .flatten()
+        .filter(|d| !said("height") || abs_len(*d).is_some());
     let ratio = dom_node
         .and_then(|n| n.attr("viewBox").or_else(|| n.attr("viewbox")))
-        .and_then(parse_svg_viewbox);
-    if style.size.width == Dimension::AUTO
-        && let Some(dim) = attr_dim("width")
+        .and_then(parse_svg_viewbox)
+        .or_else(|| {
+            let (w, h) = (attr_w.and_then(abs_len)?, attr_h.and_then(abs_len)?);
+            (w > 0. && h > 0.).then(|| w / h)
+        });
+    if !css_w
+        && let Some(dim) = pres_w
+        && !(css_h && said("width") && ratio.is_some())
     {
         style.size.width = dim;
     }
-    if style.size.height == Dimension::AUTO
-        && let Some(dim) = attr_dim("height")
+    if !css_h
+        && let Some(dim) = pres_h
+        && !(css_w && said("height") && ratio.is_some())
     {
         style.size.height = dim;
     }

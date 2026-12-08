@@ -9,10 +9,31 @@
 
 use std::sync::Arc;
 
-use gpui::TextSystem;
+use gpui::{FontId, FontStyle, TextSystem};
 use verve_layout::FontKey;
 
 use crate::text_measurer::GpuiMeasurer;
+
+/// Hints captured when GPUI shapes a fallback font run whose `FontId` is not present in
+/// `TextSystem::get_font_for_id` (e.g. DirectWrite dynamic CJK/symbol fallback on Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(crate) struct FallbackFontHint {
+    pub weight: f32,
+    pub style: FontStyle,
+    pub fallbacks: Vec<String>,
+    /// Distinct non-whitespace `(char, glyph_id)` samples from the shaped run for exact matching.
+    pub samples: Vec<(char, u16)>,
+}
+
+/// Records shaping hints for a fallback `FontId` so offscreen software glyph rasterization can
+/// resolve the exact platform font face instead of mis-indexing glyphs in a wrong fallback font.
+pub(crate) fn register_fallback_hint(font_id: FontId, hint: FallbackFontHint) {
+    #[cfg(windows)]
+    win::register_fallback_hint(font_id, hint);
+    #[cfg(not(windows))]
+    let _ = (font_id, hint);
+}
 
 /// A single rasterized glyph as 8-bit coverage alpha, positioned relative to the baseline origin.
 pub(crate) struct GlyphBitmap {
@@ -46,6 +67,11 @@ impl GlyphRasterizer {
         }
     }
 
+    /// Releases all cached glyph bitmaps and platform DirectWrite handles.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// Rasterizes `glyph_id` in `font` at `size_px` (already multiplied by device scale factor).
     /// Returns `None` for empty glyphs (spaces), missing fonts, or unsupported platforms.
     pub(crate) fn rasterize(
@@ -73,22 +99,60 @@ impl GlyphRasterizer {
 mod win {
     use std::collections::HashMap;
     use std::mem::ManuallyDrop;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use gpui::{Font, FontId, FontStyle, TextSystem};
     use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_FACTORY_TYPE_ISOLATED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
-        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STYLE_OBLIQUE, DWRITE_FONT_WEIGHT,
-        DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_MEASURING_MODE_NATURAL,
+        DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
+        DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STYLE_OBLIQUE,
+        DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_MEASURING_MODE_NATURAL,
         DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXTURE_ALIASED_1x1,
         DWRITE_TEXTURE_CLEARTYPE_3x1, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection1,
-        IDWriteFontFace, IDWriteFontSet,
+        IDWriteFontFace, IDWriteFontFace3, IDWriteFontSet,
     };
     use windows_core::{Interface, PCWSTR};
 
-    use super::GlyphBitmap;
+    use super::{FallbackFontHint, GlyphBitmap};
 
     const MAX_CACHED_GLYPHS: usize = 4096;
+
+    /// Common Windows system fallback families probed before scanning the full `IDWriteFontSet`.
+    const COMMON_FALLBACK_FAMILIES: &[&str] = &[
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "SimSun",
+        "NSimSun",
+        "DengXian",
+        "Yu Gothic UI",
+        "Yu Gothic",
+        "Meiryo",
+        "Malgun Gothic",
+        "Segoe UI Symbol",
+        "Segoe UI Emoji",
+        "Segoe UI Historic",
+        "Cambria Math",
+        "Arial",
+        "Segoe UI",
+    ];
+
+    fn fallback_hints() -> &'static Mutex<HashMap<FontId, FallbackFontHint>> {
+        static HINTS: OnceLock<Mutex<HashMap<FontId, FallbackFontHint>>> = OnceLock::new();
+        HINTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn register_fallback_hint(font_id: FontId, hint: FallbackFontHint) {
+        let mut map = fallback_hints()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(font_id).or_insert(hint);
+    }
+
+    fn lookup_fallback_hint(font_id: FontId) -> Option<FallbackFontHint> {
+        let map = fallback_hints()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(&font_id).cloned()
+    }
 
     struct DWriteState {
         factory: IDWriteFactory,
@@ -146,14 +210,23 @@ mod win {
                 return found.clone();
             }
             let font_set = &self.state.as_ref()?.as_ref()?.font_set;
-            let resolved = text_system
-                .and_then(|ts| ts.get_font_for_id(font_id))
-                .and_then(|font| match_font_face(font_set, &font))
-                .or_else(|| {
+            let resolved =
+                if let Some(font) = text_system.and_then(|ts| ts.get_font_for_id(font_id)) {
+                    match_font_face(font_set, &font).or_else(|| {
+                        self.fallback_face
+                            .get_or_insert_with(|| fallback_face(font_set))
+                            .clone()
+                    })
+                } else if let Some(hint) = lookup_fallback_hint(font_id) {
+                    // DirectWrite dynamic fallback `FontId`s are absent from GPUI's `get_font_for_id`
+                    // map; match the exact face by verifying shaped `(char, glyph_id)` samples so we
+                    // never render another font's glyph indices with `Segoe UI`.
+                    resolve_fallback_face(font_set, &hint)
+                } else {
                     self.fallback_face
                         .get_or_insert_with(|| fallback_face(font_set))
                         .clone()
-                });
+                };
             self.faces.insert(font_id, resolved.clone());
             resolved
         }
@@ -163,7 +236,7 @@ mod win {
         // SAFETY: `DWriteCreateFactory` and COM queries are standard Windows DirectWrite APIs;
         // every COM interface is reference-counted and owned by `windows` smart pointers.
         unsafe {
-            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED).ok()?;
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
             let mut collection = None;
             factory
                 .GetSystemFontCollection(&mut collection, false)
@@ -174,18 +247,105 @@ mod win {
         }
     }
 
+    fn dwrite_weight_style(
+        weight: f32,
+        style: FontStyle,
+    ) -> (DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE) {
+        let w = DWRITE_FONT_WEIGHT(weight.round().clamp(1., 999.) as i32);
+        let s = match style {
+            FontStyle::Normal => DWRITE_FONT_STYLE_NORMAL,
+            FontStyle::Italic => DWRITE_FONT_STYLE_ITALIC,
+            FontStyle::Oblique => DWRITE_FONT_STYLE_OBLIQUE,
+        };
+        (w, s)
+    }
+
     fn match_font_face(font_set: &IDWriteFontSet, font: &Font) -> Option<IDWriteFontFace> {
         let mapped = gpui::font_name_with_fallbacks(&font.family, "");
         if mapped.is_empty() {
             return None;
         }
-        let weight = DWRITE_FONT_WEIGHT(font.weight.0.round().clamp(1., 999.) as i32);
-        let style = match font.style {
-            FontStyle::Normal => DWRITE_FONT_STYLE_NORMAL,
-            FontStyle::Italic => DWRITE_FONT_STYLE_ITALIC,
-            FontStyle::Oblique => DWRITE_FONT_STYLE_OBLIQUE,
-        };
+        let (weight, style) = dwrite_weight_style(font.weight.0, font.style);
         query_face(font_set, mapped, weight, style)
+    }
+
+    /// Returns whether every `(char, glyph_id)` sample maps to the exact same glyph index in `face`.
+    fn face_matches_samples(face: &IDWriteFontFace, samples: &[(char, u16)]) -> bool {
+        if samples.is_empty() {
+            return false;
+        }
+        let codepoints: Vec<u32> = samples.iter().map(|&(ch, _)| ch as u32).collect();
+        let mut indices = vec![0u16; codepoints.len()];
+        // SAFETY: `codepoints` and `indices` have equal length `codepoints.len()` and are valid
+        // for the duration of `GetGlyphIndices`.
+        let ok = unsafe {
+            face.GetGlyphIndices(
+                codepoints.as_ptr(),
+                codepoints.len() as u32,
+                indices.as_mut_ptr(),
+            )
+            .is_ok()
+        };
+        ok && indices
+            .iter()
+            .zip(samples)
+            .all(|(&actual, &(_, expected))| actual != 0 && actual == expected)
+    }
+
+    fn resolve_fallback_face(
+        font_set: &IDWriteFontSet,
+        hint: &FallbackFontHint,
+    ) -> Option<IDWriteFontFace> {
+        let (weight, style) = dwrite_weight_style(hint.weight, hint.style);
+        let candidates = hint
+            .fallbacks
+            .iter()
+            .map(String::as_str)
+            .chain(COMMON_FALLBACK_FAMILIES.iter().copied());
+        for family in candidates {
+            let mapped = gpui::font_name_with_fallbacks(family, "");
+            if mapped.is_empty() {
+                continue;
+            }
+            if let Some(face) = query_face(font_set, mapped, weight, style)
+                && face_matches_samples(&face, &hint.samples)
+            {
+                return Some(face);
+            }
+        }
+        // Fallback scan over the system font set, filtered quickly by `HasCharacter` on the first
+        // sample before verifying every `(char, glyph_id)` pair.
+        scan_font_set_for_samples(font_set, &hint.samples)
+    }
+
+    fn scan_font_set_for_samples(
+        font_set: &IDWriteFontSet,
+        samples: &[(char, u16)],
+    ) -> Option<IDWriteFontFace> {
+        let first_cp = samples.first()?.0 as u32;
+        // SAFETY: `font_set` is a valid immutable `IDWriteFontSet` and `i < count`.
+        let count = unsafe { font_set.GetFontCount() };
+        for i in 0..count {
+            // SAFETY: `i < count` bounds-checked against `GetFontCount()`.
+            let face3: IDWriteFontFace3 = match unsafe {
+                font_set
+                    .GetFontFaceReference(i)
+                    .and_then(|r| r.CreateFontFace())
+            } {
+                Ok(face) => face,
+                Err(_) => continue,
+            };
+            // SAFETY: `HasCharacter` is a pure read-only COM query on a live `IDWriteFontFace3`.
+            if !unsafe { face3.HasCharacter(first_cp) }.as_bool() {
+                continue;
+            }
+            if let Ok(face) = face3.cast::<IDWriteFontFace>()
+                && face_matches_samples(&face, samples)
+            {
+                return Some(face);
+            }
+        }
+        None
     }
 
     fn fallback_face(font_set: &IDWriteFontSet) -> Option<IDWriteFontFace> {

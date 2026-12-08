@@ -7,7 +7,7 @@ use boa_engine::{Context, JsResult, JsValue};
 use tiny_skia::{BlendMode, FilterQuality, IntRect, Pixmap, PixmapPaint, Transform};
 use verve::native::{self, arg, arg_text, get, text_of};
 
-use crate::bind::{Accessor, Kind, Method, dom_error, handle_of, native_instance};
+use crate::bind::{Accessor, Kind, Method, dom_error, handle_of};
 use crate::canvas::context2d::{Canvas2d, CanvasOwner};
 use crate::canvas::element::{export_arguments, exported_pixmap};
 use crate::canvas::image::{decode, pixmap_of, premultiply};
@@ -20,7 +20,7 @@ use crate::state::shared;
 /// An `ImageBitmap` object holding `pixmap`.
 pub fn make_bitmap(context: &mut Context, pixmap: Arc<Pixmap>) -> JsValue {
     let id = shared(context).borrow_mut().canvas.add_bitmap(pixmap);
-    native_instance(context, "ImageBitmap", Kind::Bitmap, id).into()
+    canvas_object(context, id, (Kind::Bitmap, "ImageBitmap")).into()
 }
 
 pub const BITMAP_METHODS: &[Method] = &[("close", 0, close_bitmap)];

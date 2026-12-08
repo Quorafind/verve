@@ -128,6 +128,10 @@ pub trait MediaBackend: Send {
 /// 等级联命令在单次排空中收敛，同时防止异常脚本导致无限循环。
 const MAX_PUMP_ROUNDS: usize = 8;
 
+/// 单轮 `pump_media` 软时间预算：防止 MSE 连续分片追加与 JS `updateend` 级联回调在同一 turn
+/// 内长时间冻结渲染帧和用户输入（超时后立刻让出，下个 turn 无缝续跑）。
+const MAX_PUMP_BUDGET: Duration = Duration::from_millis(12);
+
 /// 排空文档发出的媒体命令交给 `backend`，泵送后台字节流拉取请求，并把 `backend` 产出的异步回执注入文档。
 /// 返回本次是否至少应用了一条有效回执（或提交了命令/拉取了字节块）。
 pub fn pump_media(
@@ -136,9 +140,10 @@ pub fn pump_media(
     broker: &MediaFetchBroker,
     backend: &mut dyn MediaBackend,
 ) -> (bool, Option<String>) {
+    let started = Instant::now();
     let mut activity = false;
     let mut last_error = None;
-    for _ in 0..MAX_PUMP_ROUNDS {
+    for round in 0..MAX_PUMP_ROUNDS {
         let commands = document.take_media_commands();
         let had_commands = !commands.is_empty();
         for command in commands {
@@ -151,7 +156,7 @@ pub fn pump_media(
         }
         let fetched = broker.pump(document, runtime);
         activity |= fetched;
-        let updates = backend.poll_updates();
+        let updates = coalesce_updates(backend.poll_updates());
         let had_updates = !updates.is_empty();
         for (node, generation, update) in updates {
             match document.media_update(runtime, node, generation, update) {
@@ -164,6 +169,35 @@ pub fn pump_media(
         if !had_commands && !had_updates && !fetched {
             break;
         }
+        if round + 1 < MAX_PUMP_ROUNDS && started.elapsed() >= MAX_PUMP_BUDGET {
+            break;
+        }
     }
     (activity, last_error)
+}
+
+/// 合并同一 `(node, generation)` 积压的 `TimeUpdate` / `Buffered` 通知，仅保留最新值。
+fn coalesce_updates(updates: Vec<(NodeId, u64, MediaUpdate)>) -> Vec<(NodeId, u64, MediaUpdate)> {
+    if updates.len() <= 1 {
+        return updates;
+    }
+    let mut out: Vec<(NodeId, u64, MediaUpdate)> = Vec::with_capacity(updates.len());
+    for (node, generation, update) in updates {
+        let collapsible = matches!(
+            update,
+            MediaUpdate::Time { .. } | MediaUpdate::Buffered { .. }
+        );
+        if collapsible
+            && let Some(slot) = out.iter_mut().rev().find(|(n, g, u)| {
+                *n == node
+                    && *g == generation
+                    && std::mem::discriminant(u) == std::mem::discriminant(&update)
+            })
+        {
+            slot.2 = update;
+            continue;
+        }
+        out.push((node, generation, update));
+    }
+    out
 }

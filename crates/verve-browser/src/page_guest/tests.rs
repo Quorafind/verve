@@ -835,3 +835,32 @@ fn sandbox_runtime_clamps_per_tab_jit_budgets() {
     assert!(opts.max_total_code_bytes <= TAB_JIT_MAX_TOTAL_BYTES);
     assert!(opts.max_compiled_functions <= TAB_JIT_MAX_COMPILED_FUNCS);
 }
+
+#[test]
+fn consecutive_viewport_inputs_coalesce_to_single_resize() {
+    let mut guest = WebPageGuest::new(test_config((800., 600.)));
+    guest.load_url("about:blank");
+    guest
+        .eval_string("window.__resizes = []; window.addEventListener('resize', () => __resizes.push(innerWidth + 'x' + innerHeight)); 'ok'")
+        .expect("install resize listener");
+    guest.apply_input(PageInput::Viewport {
+        width: 1280.,
+        height: 820.,
+        scale: 1.,
+    });
+    guest.apply_input(PageInput::Viewport {
+        width: 1600.,
+        height: 900.,
+        scale: 1.,
+    });
+    guest.apply_input(PageInput::Viewport {
+        width: 1920.,
+        height: 1080.,
+        scale: 1.,
+    });
+    guest.tick();
+    let seen = guest
+        .eval_string("__resizes.join(',')")
+        .expect("read resizes");
+    assert_eq!(seen, "1920x1080");
+}

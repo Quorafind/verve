@@ -142,3 +142,66 @@ fn resize_and_intersection_observers_follow_the_painted_boxes() {
         assert_eq!(page.console(), "");
     });
 }
+
+#[test]
+fn resize_observer_reports_initial_box_after_existing_layout() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        });
+        page.eval("document.body.innerHTML = '<div id=\"carousel\"></div>';");
+        let carousel = page.find("#carousel");
+        // Layout is already known before JS attaches ResizeObserver.
+        page.document.set_layout(
+            &mut page.runtime,
+            [(carousel, Rect::new(0., 0., 500., 280.))],
+        );
+        page.eval(
+            r#"
+            globalThis.seen = [];
+            new ResizeObserver((entries) => {
+                for (const e of entries) seen.push(e.contentRect.width + 'x' + e.contentRect.height);
+            }).observe(document.getElementById('carousel'));
+            "#,
+        );
+        page.document.deliver_layout(&mut page.runtime);
+        assert_eq!(page.eval("seen.join(',')"), "500x280");
+        // A second tick with no geometry change does not re-fire.
+        page.document.deliver_layout(&mut page.runtime);
+        assert_eq!(page.eval("seen.join(',')"), "500x280");
+    });
+}
+
+#[test]
+fn intersection_observer_honors_root_margin_and_thresholds() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        });
+        page.eval(
+            r#"
+            document.body.innerHTML = '<div id="card"></div>';
+            globalThis.hits = [];
+            new IntersectionObserver((entries) => {
+                for (const e of entries) hits.push(e.isIntersecting + ':' + Math.round(e.intersectionRatio * 100));
+            }, { rootMargin: '50px 0px', threshold: [0, 0.5, 1] }).observe(document.getElementById('card'));
+            "#,
+        );
+        let card = page.find("#card");
+        // 620..720 is outside [0, 600] but intersects [-50, 650] by 30px (ratio 0.30).
+        page.document
+            .set_layout(&mut page.runtime, [(card, Rect::new(0., 620., 100., 100.))]);
+        // Moving to 610..710 stays in (0, 0.5) band (ratio 0.40) -> no extra notification.
+        page.document
+            .set_layout(&mut page.runtime, [(card, Rect::new(0., 610., 100., 100.))]);
+        // Moving to 590..690 crosses 0.5 threshold (ratio 0.60) -> fires again.
+        page.document
+            .set_layout(&mut page.runtime, [(card, Rect::new(0., 590., 100., 100.))]);
+        // Fully inside [-50, 650] crosses 1.0 threshold -> fires again.
+        page.document
+            .set_layout(&mut page.runtime, [(card, Rect::new(0., 500., 100., 100.))]);
+        assert_eq!(page.eval("hits.join(',')"), "true:30,true:60,true:100");
+    });
+}

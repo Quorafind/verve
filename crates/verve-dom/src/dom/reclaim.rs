@@ -70,6 +70,10 @@ impl Dom {
         if self.active.is_some_and(|a| gone.contains(&a)) {
             self.active = None;
         }
+        if self.fullscreen.is_some_and(|f| gone.contains(&f)) {
+            self.fullscreen = None;
+        }
+        self.top_layer.retain(|n| !gone.contains(n));
         let mut was_changed = false;
         for id in &freed {
             was_changed |= self.changed_set.remove(id);

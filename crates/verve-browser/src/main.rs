@@ -50,7 +50,9 @@ fn init_allocator() {
     unsafe {
         mi_option_set_default(MI_OPTION_EAGER_COMMIT, 0);
         mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 0);
+        // Brief purge delay prevents per-frame offscreen Pixmap / video buffer churn from
+        // triggering constant OS decommit + page faults while still returning idle memory quickly.
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
         mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
     }
     verve_page::allocator::register_purge(purge);
@@ -243,6 +245,7 @@ fn run_gui(initial_urls: Vec<String>) -> ExitCode {
             }),
             focus: true,
             show: true,
+            inactive_frame_interval: None,
             ..WindowOptions::default()
         };
         let Ok(handle) = cx.open_window(options, |window, cx| {

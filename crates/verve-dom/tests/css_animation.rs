@@ -1070,3 +1070,131 @@ fn animation_start_time_id_effect_and_timeline_are_writable() {
         assert_eq!(out, "fade,fade2,50,1,true,true,true");
     });
 }
+
+#[test]
+fn pseudo_element_transitions_and_keyframes_animate_and_report_pseudo_event() {
+    on_page(|| {
+        let mut page = box_page(
+            "@keyframes shimmer { from { opacity: 0.2 } to { opacity: 1 } }
+             #box::before { content: ''; animation: shimmer 100ms linear infinite }
+             #box::after { content: ''; opacity: 0; transform: scaleX(0); transition: opacity 100ms linear, transform 100ms linear }
+             #box.on::after { opacity: 1; transform: scaleX(1) }",
+            "<div id=box></div>",
+        );
+        page.eval("box.addEventListener('transitionend', e => seen.push(e.propertyName + '@' + e.pseudoElement));");
+        page.document.update();
+        frames(&mut page, &[0., 50.]);
+        let before_op = page.eval("getComputedStyle(box, '::before').opacity");
+        assert_eq!(before_op, "0.6");
+        let node = page.find("#box");
+        let snap = page.document.snapshot();
+        assert_eq!(
+            snap.pseudo
+                .get(&(node, verve_dom::css::PseudoElement::Before))
+                .and_then(|p| p.style.get("opacity"))
+                .map(String::as_str),
+            Some("0.6")
+        );
+
+        page.eval("box.className = 'on'");
+        page.document.update();
+        frames(&mut page, &[100., 150.]);
+        assert_eq!(page.eval("getComputedStyle(box, '::after').opacity"), "0.5");
+        assert_eq!(
+            page.eval("getComputedStyle(box, '::after').transform"),
+            "scaleX(0.5)"
+        );
+        frames(&mut page, &[210.]);
+        let ended = page.eval("seen.sort().join(',')");
+        assert_eq!(ended, "opacity@::after,transform@::after");
+    });
+}
+
+#[test]
+fn keyframes_translate_with_calc_var_interpolates_smoothly() {
+    on_page(|| {
+        let mut page = box_page(
+            ":root { --step: 64px; }
+             @keyframes roll {
+               from { transform: translateY(0px); }
+               to { transform: translateY(calc(var(--step) * -1)); }
+             }
+             #box { animation: roll 100ms linear forwards; }",
+            "<div id=box></div>",
+        );
+        page.document.update();
+        frames(&mut page, &[0., 50., 100.]);
+        assert_eq!(
+            page.eval("getComputedStyle(box).transform"),
+            "translateY(-64px)"
+        );
+        let mut mid = box_page(
+            ":root { --step: 64px; }
+             @keyframes roll {
+               from { transform: translateY(0px); }
+               to { transform: translateY(calc(var(--step) * -1)); }
+             }
+             #box { animation: roll 100ms linear forwards; }",
+            "<div id=box></div>",
+        );
+        mid.document.update();
+        frames(&mut mid, &[0., 50.]);
+        assert_eq!(
+            mid.eval("getComputedStyle(box).transform"),
+            "translateY(-32px)"
+        );
+    });
+}
+
+#[test]
+fn webkit_transition_prefix_and_compat_event_without_double_fire() {
+    on_page(|| {
+        let mut page = box_page(
+            "#box { transform: translateX(0px); transition: -webkit-transform 100ms linear; }
+             #box.go { transform: translateX(100px); }",
+            "<div id=box></div>",
+        );
+        page.eval(
+            "box.addEventListener('webkitTransitionEnd', e => seen.push('wk:' + e.propertyName));",
+        );
+        page.document.update();
+        frames(&mut page, &[0.]);
+        page.eval("box.className = 'go';");
+        page.document.update();
+        frames(&mut page, &[0., 50.]);
+        assert_eq!(
+            page.eval("getComputedStyle(box).transform"),
+            "translateX(50px)"
+        );
+        frames(&mut page, &[120.]);
+        assert_eq!(page.eval("seen.join(',')"), "wk:transform");
+
+        // Registering both standard and webkit listeners must not double-fire.
+        page.eval("seen.length = 0; box.addEventListener('transitionend', e => seen.push('std:' + e.propertyName)); box.className = '';");
+        page.document.update();
+        frames(&mut page, &[120., 250.]);
+        assert_eq!(page.eval("seen.join(',')"), "std:transform");
+    });
+}
+
+#[test]
+fn shorthand_var_does_not_overwrite_later_longhand_zero_duration() {
+    on_page(|| {
+        let mut page = box_page(
+            ":root { --t: 200ms; }
+             #box { transform: translateX(0px); transition: transform var(--t) linear; }
+             #box.snap { transform: translateX(100px); transition-duration: 0s; }",
+            "<div id=box></div>",
+        );
+        page.document.update();
+        frames(&mut page, &[0.]);
+        page.eval("box.className = 'snap';");
+        page.document.update();
+        frames(&mut page, &[0., 10.]);
+        assert_eq!(
+            page.eval("getComputedStyle(box).transform"),
+            "translateX(100px)",
+            "later transition-duration: 0s must snap immediately instead of using var(--t)"
+        );
+    });
+}

@@ -136,7 +136,12 @@ fn construct_path(
             .unwrap_or_default()
     };
     let id = shared(context).borrow_mut().canvas.add_path(builder);
-    Ok(handle_instance(new_target, Kind::Path, id, context)?.into())
+    let object = handle_instance(new_target, Kind::Path, id, context)?;
+    shared(context)
+        .borrow_mut()
+        .canvas
+        .track_object(id, "Path2D", &object);
+    Ok(object.into())
 }
 
 fn add_color_stop(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

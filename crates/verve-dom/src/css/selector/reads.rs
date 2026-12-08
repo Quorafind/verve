@@ -7,6 +7,12 @@ use crate::css::styler::RuleKey;
 use crate::dom::{Dom, NodeId};
 use crate::fxhash::FxHashMap;
 
+/// Minimal subject constraint guaranteeing any element matched by a selector holds this id or class.
+pub(in crate::css) enum TargetedKey<'a> {
+    Id(&'a str),
+    Class(&'a str),
+}
+
 /// What a compound asks of the siblings after its element.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reads {
@@ -161,6 +167,26 @@ impl Selector {
         };
         matches!(combinator, Combinator::Next | Combinator::Subsequent)
             || subject.is_sibling_sensitive(true)
+    }
+
+    /// Returns an id or class required on the subject compound when the selector stays strictly
+    /// within its own tree and targets no pseudo-element; `None` if broader matching is possible.
+    pub(in crate::css) fn targeted_subject_key(&self) -> Option<TargetedKey<'_>> {
+        let (subject, _) = self.parts.first()?;
+        if self
+            .parts
+            .iter()
+            .any(|(c, _)| c.element.is_some() || c.foreign || c.reach != Reach::Own)
+        {
+            return None;
+        }
+        if let Some(id) = &subject.id {
+            return Some(TargetedKey::Id(id));
+        }
+        subject
+            .classes
+            .first()
+            .map(|class| TargetedKey::Class(class))
     }
 
     /// What the subject must be — an id, `:root`, the rarest class, a tag, an attribute — for

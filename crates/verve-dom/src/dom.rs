@@ -179,6 +179,8 @@ pub struct Dom {
     target_fragment: Option<String>,
     /// Elements currently in the HTML Top Layer (e.g. `<dialog>` opened via `showModal()`).
     top_layer: Vec<NodeId>,
+    /// The element currently in fullscreen mode (`:fullscreen`), if any.
+    fullscreen: Option<NodeId>,
 }
 
 /// What changed since the arena was last asked.
@@ -256,6 +258,7 @@ impl Dom {
             inline_inherit: false,
             target_fragment: None,
             top_layer: Vec::new(),
+            fullscreen: None,
         };
         let document = dom.create_document();
         dom.slots[split(document).0].connected = true;
@@ -396,6 +399,36 @@ impl Dom {
     /// Elements currently in the Top Layer, bottom to top.
     pub fn top_layer(&self) -> &[NodeId] {
         &self.top_layer
+    }
+
+    /// The connected element currently in fullscreen mode, if any.
+    pub fn fullscreen(&self) -> Option<NodeId> {
+        self.fullscreen.filter(|&id| self.is_connected(id))
+    }
+
+    /// Whether `id` is currently the document's fullscreen element (`:fullscreen`).
+    pub fn is_fullscreen(&self, id: NodeId) -> bool {
+        self.fullscreen == Some(id) && self.is_connected(id)
+    }
+
+    /// Sets or clears the document's fullscreen element, keeping the Top Layer in sync and
+    /// marking affected nodes dirty for restyling. Returns the previous fullscreen element.
+    pub fn set_fullscreen(&mut self, next: Option<NodeId>) -> Option<NodeId> {
+        let next = next.filter(|&id| self.is_connected(id));
+        let prev = self.fullscreen;
+        if prev == next {
+            return prev;
+        }
+        self.fullscreen = next;
+        if let Some(old) = prev {
+            self.remove_top_layer(old);
+            self.mark(old);
+        }
+        if let Some(id) = next {
+            self.push_top_layer(id);
+            self.mark(id);
+        }
+        prev
     }
 
     /// Marks `id` changed.
@@ -818,7 +851,7 @@ impl Dom {
         self.hovered = path;
         for id in left.iter().chain(entered.iter()) {
             if self.exists(*id) {
-                self.mark(*id);
+                self.mark_subject(*id);
             }
         }
         (left, entered)
@@ -1039,6 +1072,12 @@ impl Dom {
         }
         if self.active.is_some_and(|active| self.contains(id, active)) {
             self.active = None;
+        }
+        if let Some(fs) = self.fullscreen
+            && self.contains(id, fs)
+        {
+            self.fullscreen = None;
+            self.remove_top_layer(fs);
         }
         self.roots.insert(id);
         self.relinked.push(id);

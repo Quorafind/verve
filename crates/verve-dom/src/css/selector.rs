@@ -13,6 +13,7 @@ mod visit;
 use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
 use form_state::{indeterminate, is_default};
 pub(super) use parse::Parser;
+pub(super) use reads::TargetedKey;
 pub(super) use visit::Visit;
 
 /// A comma-separated list of selectors: what `querySelector` and a rule's prelude are.
@@ -106,7 +107,9 @@ pub(super) enum Pseudo {
     Indeterminate,
     /// `:open`: a `<details>` or `<dialog>` open.
     Open,
-    /// What is never so here: `:visited`, `:fullscreen`…
+    /// `:fullscreen`: the element currently in fullscreen mode.
+    Fullscreen,
+    /// What is never so here: `:visited`…
     Never,
     Nth {
         a: i32,
@@ -616,6 +619,7 @@ impl Pseudo {
             },
             Pseudo::Target => dom.is_target(id),
             Pseudo::Modal => dom.is_in_top_layer(id),
+            Pseudo::Fullscreen => dom.is_fullscreen(id),
             Pseudo::Link => matches!(tag, "a" | "area") && node.attr("href").is_some(),
             Pseudo::Defined => true,
             Pseudo::Never => false,

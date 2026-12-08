@@ -200,6 +200,7 @@ impl Document {
         let mut state = self.state.borrow_mut();
         state.layout_hook = hook;
         state.laid = None;
+        state.observer_layout_gen = state.observer_layout_gen.wrapping_add(1);
     }
 
     /// Makes `provider` the one `Range.getClientRects` and `Range.getBoundingClientRect` ask for
@@ -301,6 +302,7 @@ impl Document {
         let mut state = self.state.borrow_mut();
         state.rects_stale = true;
         state.editing.caret = None;
+        state.observer_layout_gen = state.observer_layout_gen.wrapping_add(1);
     }
 
     /// The provider let its layout go (a background page releasing memory): every read of
@@ -313,6 +315,7 @@ impl Document {
         state.laid = None;
         state.rects_stale = true;
         state.editing.caret = None;
+        state.observer_layout_gen = state.observer_layout_gen.wrapping_add(1);
     }
 
     /// Lays the document out now if it changed since the provider last did: what a scroll alone
@@ -343,7 +346,7 @@ impl Document {
         let timed = verve::timing::layout();
         let layout = provider(&update);
         drop(timed);
-        {
+        let scroll_unchanged = {
             let mut state = self.state.borrow_mut();
             if layout.kept {
                 for node in &layout.gone {
@@ -370,9 +373,13 @@ impl Document {
                 state.rects_stale = false;
             }
             state.laid = Some(key);
-        }
-        // The drawer has yet to hear what changed.
-        self.view.borrow_mut().carried.merge(update.changes);
+            state.layout_key() == key && state.scroll_offsets == update.snapshot.scroll_offsets
+        };
+        // The drawer has yet to hear what changed; keep the freshly built snapshot so the
+        // immediately following `Document::update` can reuse it without deep-cloning again.
+        let mut view = self.view.borrow_mut();
+        view.carried.merge(update.changes);
+        view.cached_snapshot = scroll_unchanged.then_some((key, update.snapshot));
     }
 }
 

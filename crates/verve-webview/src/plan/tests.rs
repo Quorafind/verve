@@ -241,7 +241,10 @@ fn plan_of(items: Vec<PaintItem>) -> Plan {
 fn a_frame_moves_what_is_in_it_and_opacity_fades_it() {
     let items = vec![
         PaintItem::PushScroll { node: 9 },
-        PaintItem::PushOpacity(0.5),
+        PaintItem::PushOpacity {
+            node: 1,
+            opacity: 0.5,
+        },
         boxed(vec![Fill::Color(RED)], Border::NONE, Vec::new()),
         PaintItem::PopOpacity,
         PaintItem::PopScroll,
@@ -280,7 +283,10 @@ fn text_in_a_frame_moves_with_it_and_fades_with_its_group() {
     };
     let items = vec![
         PaintItem::PushScroll { node: 9 },
-        PaintItem::PushOpacity(0.5),
+        PaintItem::PushOpacity {
+            node: 1,
+            opacity: 0.5,
+        },
         PaintItem::Glyphs {
             node: 1,
             origin: [10., 30.],

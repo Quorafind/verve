@@ -5,9 +5,7 @@
 //! compete as Chromium has them compete; `getComputedStyle` reads a logical name back from the
 //! physical values.
 
-use super::cascade::Style;
 use super::syntax::css_words;
-use super::values::value_or_initial;
 
 /// The key under which a logical shorthand with a `var()` in it waits, with the direction it was
 /// read in (`1` for right to left) before its text, to be mapped when the `var()` is known.
@@ -246,23 +244,28 @@ fn border(rest: &str, value: &str, rtl: bool, wm: WritingMode) -> Option<Vec<(St
     })
 }
 
-/// `property`'s computed value read from the physical ones of `style`, when it is a logical
+/// `property`'s computed value read from its mapped physical properties, when it is a logical
 /// property: the values a script reads as `getComputedStyle(el).marginInlineStart`.
-pub(crate) fn computed(style: &Style, property: &str, tag: Option<&str>) -> Option<String> {
-    let rtl = style
-        .get("direction")
-        .is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"));
-    let wm = style
-        .get("writing-mode")
-        .map_or(WritingMode::HorizontalTb, |w| WritingMode::parse(w));
+pub(crate) fn computed_with<'a>(
+    property: &str,
+    mut read_raw: impl FnMut(&str) -> Option<&'a str>,
+    mut resolve: impl FnMut(&str) -> String,
+) -> Option<String> {
+    if !maybe_logical(property) {
+        return None;
+    }
+    let rtl = read_raw("direction").is_some_and(|d| d.trim().eq_ignore_ascii_case("rtl"));
+    let wm = read_raw("writing-mode").map_or(WritingMode::HorizontalTb, WritingMode::parse);
     let names = physical(property, "", rtl, wm)?;
-    let read = |name: &str| -> String {
+    let mut read = |name: &str| -> String {
         if name.matches('-').count() == 1 && name.starts_with("border-") {
             // A side's shorthand: width, style and color.
-            let part = |p: &str| value_or_initial(style, &format!("{name}-{p}"), tag).to_owned();
-            return format!("{} {} {}", part("width"), part("style"), part("color"));
+            let width = resolve(&format!("{name}-width"));
+            let style = resolve(&format!("{name}-style"));
+            let color = resolve(&format!("{name}-color"));
+            return format!("{width} {style} {color}");
         }
-        value_or_initial(style, name, tag).to_owned()
+        resolve(name)
     };
     let values: Vec<String> = names.iter().map(|(name, _)| read(name)).collect();
     Some(match values.as_slice() {

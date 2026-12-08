@@ -48,8 +48,8 @@ pub(crate) struct MediaSourceRecord {
     pub ready_state: MediaSourceReadyState,
     pub duration: f64,
     pub live_seekable_range: Option<(f64, f64)>,
-    pub source_buffers_obj: Option<JsObject>,
-    pub active_source_buffers_obj: Option<JsObject>,
+    pub source_buffers_obj: Option<WeakJsObject>,
+    pub active_source_buffers_obj: Option<WeakJsObject>,
     pub source_buffers: Vec<u32>,
     pub active_source_buffers: Vec<u32>,
     pub attached: Option<(NodeId, u64)>,
@@ -57,7 +57,7 @@ pub(crate) struct MediaSourceRecord {
 
 pub(crate) struct SourceBufferRecord {
     pub source_id: u32,
-    pub object: JsObject,
+    pub object: WeakJsObject,
     pub mime: String,
     pub mode: AppendMode,
     pub updating: bool,
@@ -139,6 +139,13 @@ impl MseStore {
         ms.source_buffers
             .iter()
             .any(|id| self.buffers.get(id).is_some_and(|sb| sb.updating))
+    }
+
+    /// 清理已被 JS GC 回收的 `SourceBuffer` / `MediaSource` 记录，避免切换流造成表膨胀。
+    pub(crate) fn prune_dead(&mut self) {
+        self.buffers.retain(|_, sb| sb.object.upgrade().is_some());
+        self.sources
+            .retain(|_, ms| ms.attached.is_some() || ms.object.upgrade().is_some());
     }
 
     fn queue_event(&mut self, event: PendingMseEvent) -> bool {
@@ -503,9 +510,12 @@ fn dispatch_update_start(context: &mut Context, buffer_id: u32, request_id: u64)
             return Ok(());
         }
         sb.updatestart_dispatched = true;
-        sb.object.clone()
+        sb.object.upgrade()
     };
-    fire_mse_event(context, &target, "updatestart")
+    if let Some(target) = target {
+        fire_mse_event(context, &target, "updatestart")?;
+    }
+    Ok(())
 }
 
 fn dispatch_aborted(context: &mut Context, buffer_id: u32, need_start: bool) -> JsResult<()> {
@@ -514,7 +524,7 @@ fn dispatch_aborted(context: &mut Context, buffer_id: u32, need_start: bool) -> 
         .mse
         .buffers
         .get(&buffer_id)
-        .map(|sb| sb.object.clone());
+        .and_then(|sb| sb.object.upgrade());
     if let Some(target) = target {
         if need_start {
             fire_mse_event(context, &target, "updatestart")?;
@@ -538,9 +548,13 @@ fn dispatch_list_changed(
         .get(&source_id)
         .and_then(|ms| {
             if active {
-                ms.active_source_buffers_obj.clone()
+                ms.active_source_buffers_obj
+                    .as_ref()
+                    .and_then(WeakJsObject::upgrade)
             } else {
-                ms.source_buffers_obj.clone()
+                ms.source_buffers_obj
+                    .as_ref()
+                    .and_then(WeakJsObject::upgrade)
             }
         });
     if let Some(target) = target {
@@ -617,8 +631,14 @@ pub(crate) fn detach(context: &mut Context, node: NodeId) -> JsResult<()> {
             let removed_ids = std::mem::take(&mut ms.source_buffers);
             let had_active = !ms.active_source_buffers.is_empty();
             ms.active_source_buffers.clear();
-            let sbl_obj = ms.source_buffers_obj.clone();
-            let active_obj = ms.active_source_buffers_obj.clone();
+            let sbl_obj = ms
+                .source_buffers_obj
+                .as_ref()
+                .and_then(WeakJsObject::upgrade);
+            let active_obj = ms
+                .active_source_buffers_obj
+                .as_ref()
+                .and_then(WeakJsObject::upgrade);
             if !was_open {
                 return Ok(());
             }
@@ -707,33 +727,10 @@ pub(crate) fn end_of_stream(
     source_id: u32,
     error: Option<EndOfStreamError>,
 ) -> JsResult<()> {
-    let (need_queue, media_error) = {
+    let (need_queue, media_error, ready_events) = {
         let state = shared(context);
         let mut state = state.borrow_mut();
-        let attached = {
-            let Some(ms) = state.mse.sources.get(&source_id) else {
-                return Err(dom_error(
-                    context,
-                    "无效的 MediaSource",
-                    "InvalidStateError",
-                ));
-            };
-            if ms.ready_state != MediaSourceReadyState::Open {
-                return Err(dom_error(
-                    context,
-                    "endOfStream 仅在 readyState 为 open 时可用",
-                    "InvalidStateError",
-                ));
-            }
-            if state.mse.any_updating(source_id) {
-                return Err(dom_error(
-                    context,
-                    "存在正在 updating 的 SourceBuffer 时不能调用 endOfStream",
-                    "InvalidStateError",
-                ));
-            }
-            ms.attached
-        };
+        let attached = validate_eos_open(context, &state, source_id)?;
         if let Some(ms) = state.mse.sources.get_mut(&source_id) {
             ms.ready_state = MediaSourceReadyState::Ended;
         }
@@ -742,45 +739,98 @@ pub(crate) fn end_of_stream(
             source_id,
             MediaCommandKind::MseEndOfStream { source_id, error },
         );
-        let mut media_err = None;
-        if let Some((node, generation)) = attached {
-            refresh_node_buffered(&mut state, node);
-            if let Some(err_kind) = error
-                && let Some(rec) = state.media.records.get_mut(&node)
-                && rec.data.generation == generation
-            {
-                let code = match (err_kind, rec.data.ready_state == 0) {
-                    (_, true) => 4,
-                    (EndOfStreamError::Network, false) => 2,
-                    (EndOfStreamError::Decode, false) => 3,
-                };
-                let msg = match err_kind {
-                    EndOfStreamError::Network => "MSE endOfStream(network)",
-                    EndOfStreamError::Decode => "MSE endOfStream(decode)",
-                };
-                rec.data.error = Some(MediaError {
-                    code,
-                    message: msg.to_owned(),
-                });
-                rec.terminal = true;
-                rec.data.paused = true;
-                media_err = Some(node);
-            }
-            let queued = state.mse.queue_event(PendingMseEvent::Ended {
-                source_id,
-                node,
-                generation,
-            });
-            (queued, media_err)
-        } else {
-            (false, None)
-        }
+        finish_eos_attached(&mut state, source_id, attached, error)
     };
     schedule_flush(context, need_queue);
     if let Some(node) = media_error {
         crate::media::fire(context, node, "error")?;
     }
+    if let Some((node, generation, evs)) = ready_events {
+        for ev in evs {
+            if !crate::media::same_generation(context, node, generation) {
+                break;
+            }
+            crate::media::fire(context, node, ev)?;
+        }
+    }
     Ok(())
+}
+
+fn validate_eos_open(
+    context: &mut Context,
+    state: &State,
+    source_id: u32,
+) -> JsResult<Option<(NodeId, u64)>> {
+    let Some(ms) = state.mse.sources.get(&source_id) else {
+        return Err(dom_error(
+            context,
+            "无效的 MediaSource",
+            "InvalidStateError",
+        ));
+    };
+    if ms.ready_state != MediaSourceReadyState::Open {
+        return Err(dom_error(
+            context,
+            "endOfStream 仅在 readyState 为 open 时可用",
+            "InvalidStateError",
+        ));
+    }
+    if state.mse.any_updating(source_id) {
+        return Err(dom_error(
+            context,
+            "存在正在 updating 的 SourceBuffer 时不能调用 endOfStream",
+            "InvalidStateError",
+        ));
+    }
+    Ok(ms.attached)
+}
+
+type EosReadyEvents = Option<(NodeId, u64, Vec<&'static str>)>;
+
+fn finish_eos_attached(
+    state: &mut State,
+    source_id: u32,
+    attached: Option<(NodeId, u64)>,
+    error: Option<EndOfStreamError>,
+) -> (bool, Option<NodeId>, EosReadyEvents) {
+    let Some((node, generation)) = attached else {
+        return (false, None, None);
+    };
+    refresh_node_buffered(state, node);
+    let mut media_err = None;
+    let mut ready_events = None;
+    if let Some(err_kind) = error
+        && let Some(rec) = state.media.records.get_mut(&node)
+        && rec.data.generation == generation
+    {
+        let code = match (err_kind, rec.data.ready_state == 0) {
+            (_, true) => 4,
+            (EndOfStreamError::Network, false) => 2,
+            (EndOfStreamError::Decode, false) => 3,
+        };
+        let msg = match err_kind {
+            EndOfStreamError::Network => "MSE endOfStream(network)",
+            EndOfStreamError::Decode => "MSE endOfStream(decode)",
+        };
+        rec.data.error = Some(MediaError {
+            code,
+            message: msg.to_owned(),
+        });
+        rec.terminal = true;
+        rec.data.paused = true;
+        media_err = Some(node);
+    } else {
+        let evs = crate::media::sync_mse_ready_state(state, node);
+        if !evs.is_empty() {
+            ready_events = Some((node, generation, evs));
+        }
+    }
+    let queued = state.mse.queue_event(PendingMseEvent::Ended {
+        source_id,
+        node,
+        generation,
+    });
+    (queued, media_err, ready_events)
 }
 
 /// 安排 `SourceBuffer.appendBuffer` / `remove` 的 `updatestart` 微任务。
@@ -890,6 +940,7 @@ struct AppliedBufferOutcome {
     active_items: Option<(Option<JsObject>, Vec<JsObject>)>,
     duration_changed: bool,
     need_queue: bool,
+    ready_events: Vec<&'static str>,
 }
 
 fn record_buffer_update(
@@ -925,7 +976,7 @@ fn record_buffer_update(
         sb.updatestart_dispatched = true;
         sb.updating = false;
         sb.pending_request_id = None;
-        (sb.object.clone(), need_start)
+        (sb.object.upgrade()?, need_start)
     };
     let mut active_sync = None;
     let mut duration_changed = false;
@@ -934,7 +985,9 @@ fn record_buffer_update(
         if payload.active && !ms.active_source_buffers.contains(&payload.buffer_id) {
             ms.active_source_buffers.push(payload.buffer_id);
             active_sync = Some((
-                ms.active_source_buffers_obj.clone(),
+                ms.active_source_buffers_obj
+                    .as_ref()
+                    .and_then(WeakJsObject::upgrade),
                 ms.active_source_buffers.clone(),
             ));
             need_queue = true;
@@ -954,7 +1007,7 @@ fn record_buffer_update(
     let active_items = active_sync.map(|(list_obj, ids)| {
         let objs = ids
             .iter()
-            .filter_map(|id| state.mse.buffers.get(id).map(|sb| sb.object.clone()))
+            .filter_map(|id| state.mse.buffers.get(id).and_then(|sb| sb.object.upgrade()))
             .collect();
         (list_obj, objs)
     });
@@ -966,12 +1019,14 @@ fn record_buffer_update(
         });
     }
     refresh_node_buffered(state, node);
+    let ready_events = crate::media::sync_mse_ready_state(state, node);
     Some(AppliedBufferOutcome {
         target,
         need_start,
         active_items,
         duration_changed,
         need_queue,
+        ready_events,
     })
 }
 
@@ -998,6 +1053,12 @@ fn apply_buffer_updated(
     }
     fire_mse_event(context, &outcome.target, "update")?;
     fire_mse_event(context, &outcome.target, "updateend")?;
+    for ev in outcome.ready_events {
+        if !crate::media::same_generation(context, node, generation) {
+            break;
+        }
+        crate::media::fire(context, node, ev)?;
+    }
     Ok(true)
 }
 
@@ -1033,14 +1094,16 @@ fn apply_buffer_error(
         sb.updatestart_dispatched = true;
         sb.updating = false;
         sb.pending_request_id = None;
-        (sb.object.clone(), need_start)
+        (sb.object.upgrade(), need_start)
     };
     let (target, need_start) = outcome;
-    if need_start {
-        fire_mse_event(context, &target, "updatestart")?;
+    if let Some(target) = target {
+        if need_start {
+            fire_mse_event(context, &target, "updatestart")?;
+        }
+        fire_mse_event(context, &target, "error")?;
+        fire_mse_event(context, &target, "updateend")?;
     }
-    fire_mse_event(context, &target, "error")?;
-    fire_mse_event(context, &target, "updateend")?;
     if kind == MseErrorKind::Decode {
         let still_open = shared(context)
             .borrow()

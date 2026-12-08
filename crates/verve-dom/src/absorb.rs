@@ -41,6 +41,7 @@ impl Document {
         // A new sheet restyles everything and the old styles are kept whole to compare with; a
         // change to some nodes keeps only the styles of the nodes it worked out again.
         let whole = full.then(|| view.computed.clone());
+        let before_pseudo = Arc::clone(view.computed.cascaded_pseudo_map());
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::CASCADE);
         let mut refreshed = view.computed.refresh(
             &state.dom,
@@ -57,14 +58,13 @@ impl Document {
         if let Some(whole) = &whole {
             view.restyled_all = true;
             before.clear();
-            for id in dom.subtree(dom.document) {
-                let old = whole.cascaded(id);
-                let new = view.computed.cascaded(id);
-                if !refreshed.is_same(&old, &new) {
-                    before.insert(id, old);
-                    restyled.push(id);
-                }
-            }
+            collect_full_restyle_diff(
+                whole,
+                &view.computed,
+                &mut refreshed,
+                &mut before,
+                &mut restyled,
+            );
         } else {
             for (id, old) in &before {
                 let new = view.computed.cascaded(*id);
@@ -87,12 +87,29 @@ impl Document {
         }
         // A box that is not what it was looks different, though its element may not.
         restyled.extend(view.computed.take_pseudo_changes());
+        if full {
+            restyled.extend(before_pseudo.keys().map(|(id, _)| *id));
+            restyled.extend(
+                view.computed
+                    .cascaded_pseudo_map()
+                    .keys()
+                    .map(|(id, _)| *id),
+            );
+            restyled.sort_unstable();
+            restyled.dedup();
+        }
         for id in &restyled {
             before
                 .entry(*id)
                 .or_insert_with(|| view.computed.cascaded(*id));
         }
-        let began = animation::restyle(state, &mut view.computed, &styler, &before, &restyled);
+        let began = animation::restyle(
+            state,
+            &mut view.computed,
+            &styler,
+            (&before, &before_pseudo),
+            &restyled,
+        );
         restyled.extend(began);
         let dom = &state.dom;
         if verve::timing::enabled() {
@@ -109,4 +126,28 @@ impl Document {
             }
         }
     }
+}
+
+fn collect_full_restyle_diff(
+    whole: &css::Computed,
+    current: &css::Computed,
+    refreshed: &mut css::Refreshed,
+    before: &mut HashMap<NodeId, Option<Arc<css::Style>>>,
+    restyled: &mut Vec<NodeId>,
+) {
+    for (id, new_style) in current.cascaded_entries() {
+        let old = whole.cascaded(id);
+        let new = Some(Arc::clone(new_style));
+        if !refreshed.is_same(&old, &new) {
+            before.insert(id, old);
+            restyled.push(id);
+        }
+    }
+    for (id, old_style) in whole.cascaded_entries() {
+        if current.cascaded(id).is_none() {
+            before.insert(id, Some(Arc::clone(old_style)));
+            restyled.push(id);
+        }
+    }
+    restyled.sort_unstable();
 }

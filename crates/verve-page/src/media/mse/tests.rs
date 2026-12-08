@@ -11,7 +11,7 @@ use super::codec_cfg::{parse_dops, parse_hvcc};
 use super::fmp4::Fmp4Parser;
 use super::test_fmp4::{
     AAC_LC_48K_STEREO_SILENCE, TestSample, audio_init_segment, h264_avcc_idr_frame, media_segment,
-    video_init_segment,
+    video_init_segment, video_init_segment_with_elst,
 };
 use super::types::{
     AudioCodec, HNS_PER_SEC, ParsedSegment, SegmentParser, TrackCodec, TrackKind, VideoCodec,
@@ -443,4 +443,173 @@ fn headless_mock_backend_plays_real_fmp4_end_to_end() {
     let _ = pump_media(&document, &mut runtime, &broker, &mut backend);
     assert_eq!(eval_str(&mut runtime, "String(v.ended)"), "true");
     assert!(!backend.snapshot_frames().is_empty());
+}
+
+#[test]
+fn fmp4_elst_aligns_bframe_pts_to_zero_and_keeps_negative_dts_keyframe() {
+    // 复现 FFmpeg/B 站 H.264 带 B 帧的 fMP4：首帧 dts=0, cto=2133 (timescale=16000),
+    // edts/elst 声明 media_time=2133 以把首帧 PTS 对齐到 0.0s（对应 dts=-0.1333125s）。
+    let init = video_init_segment_with_elst(1, 16_000, 64, 64, 80_000, 2_133);
+    let idr = h264_avcc_idr_frame(64, 64, 128, 128, 128, 0);
+    let p_frame = fake_non_idr_avcc(0xAA, 16);
+    let seg = media_segment(
+        1,
+        1,
+        0,
+        &[
+            TestSample {
+                duration: 533,
+                is_keyframe: true,
+                cto: 2_133,
+                data: &idr,
+            },
+            TestSample {
+                duration: 533,
+                is_keyframe: false,
+                cto: 2_133,
+                data: &p_frame,
+            },
+        ],
+    );
+
+    let session = MseSession::new(7);
+    session.add_source_buffer(1, "video/mp4");
+    let out_init = session
+        .append_buffer(1, AppendMode::Segments, 0., 0., f64::INFINITY, &init)
+        .expect("init");
+    assert!(out_init.buffered.is_empty());
+    assert!(!session.has_playable_buffer());
+
+    let out_seg = session
+        .append_buffer(1, AppendMode::Segments, 0., 0., f64::INFINITY, &seg)
+        .expect("media");
+    assert_eq!(out_seg.added_samples, 2);
+    assert!(session.has_playable_buffer());
+    assert_eq!(out_seg.buffered.len(), 1);
+    assert!(
+        out_seg.buffered[0].0.abs() < 1e-6,
+        "首帧 PTS 经 elst 校准后应从 0.0 开始，实际为 {:?}",
+        out_seg.buffered
+    );
+    let sid = session.streams_snapshot()[0].stream_id;
+    match session.pull_sample(sid) {
+        SamplePull::Sample { sample, .. } => {
+            assert!(sample.is_keyframe);
+            assert_eq!(sample.pts_100ns, 0);
+            assert!(sample.dts_100ns < 0);
+        }
+        other => panic!("expected first aligned keyframe, got {other:?}"),
+    }
+}
+
+#[test]
+fn audio_track_waits_for_underrunning_video_and_resumes_after_append() {
+    let session = MseSession::new(8);
+    session.add_source_buffer(10, "video/mp4");
+    session.add_source_buffer(11, "audio/mp4");
+
+    let v_init = video_init_segment(1, 1_000, 64, 64, 4_000);
+    let a_init = audio_init_segment(1, 1_000, 2, 4_000);
+    session
+        .append_buffer(10, AppendMode::Segments, 0., 0., f64::INFINITY, &v_init)
+        .expect("v init");
+    session
+        .append_buffer(11, AppendMode::Segments, 0., 0., f64::INFINITY, &a_init)
+        .expect("a init");
+    assert!(session.is_topology_ready());
+    assert!(!session.has_playable_buffer());
+
+    let idr = h264_avcc_idr_frame(64, 64, 128, 128, 128, 0);
+    // 视频仅缓冲 [0, 1.0s]，音频缓冲 [0, 3.0s]
+    let v_seg1 = media_segment(
+        1,
+        1,
+        0,
+        &[TestSample {
+            duration: 1_000,
+            is_keyframe: true,
+            cto: 0,
+            data: &idr,
+        }],
+    );
+    let a_seg = media_segment(
+        1,
+        1,
+        0,
+        &[
+            TestSample {
+                duration: 1_000,
+                is_keyframe: true,
+                cto: 0,
+                data: AAC_LC_48K_STEREO_SILENCE,
+            },
+            TestSample {
+                duration: 1_000,
+                is_keyframe: true,
+                cto: 0,
+                data: AAC_LC_48K_STEREO_SILENCE,
+            },
+            TestSample {
+                duration: 1_000,
+                is_keyframe: true,
+                cto: 0,
+                data: AAC_LC_48K_STEREO_SILENCE,
+            },
+        ],
+    );
+    session
+        .append_buffer(10, AppendMode::Segments, 0., 0., f64::INFINITY, &v_seg1)
+        .expect("v seg1");
+    session
+        .append_buffer(11, AppendMode::Segments, 0., 0., f64::INFINITY, &a_seg)
+        .expect("a seg");
+    assert!(session.has_playable_buffer());
+
+    let streams = session.streams_snapshot();
+    let a_sid = streams
+        .iter()
+        .find(|s| s.config.kind == TrackKind::Audio)
+        .expect("audio stream")
+        .stream_id;
+
+    // pts=0s 与 pts=1.0s (<= video_end 1.0s + 0.5s) 正常拉出
+    assert!(matches!(
+        session.pull_sample(a_sid),
+        SamplePull::Sample { .. }
+    ));
+    assert!(matches!(
+        session.pull_sample(a_sid),
+        SamplePull::Sample { .. }
+    ));
+    // pts=2.0s 超出视频终点 1.0s + 0.5s 容差，必须挂起等待视频分片
+    assert!(matches!(
+        session.pull_sample(a_sid),
+        SamplePull::WaitForData
+    ));
+
+    // 视频补齐 [1.0, 3.0s] 后，音频 pts=2.0s 立即放行
+    let v_seg2 = media_segment(
+        2,
+        1,
+        1_000,
+        &[TestSample {
+            duration: 2_000,
+            is_keyframe: true,
+            cto: 0,
+            data: &idr,
+        }],
+    );
+    session
+        .append_buffer(10, AppendMode::Segments, 0., 0., f64::INFINITY, &v_seg2)
+        .expect("v seg2");
+    match session.pull_sample(a_sid) {
+        SamplePull::Sample { sample, .. } => assert_eq!(sample.pts_100ns, 2 * HNS_PER_SEC),
+        other => panic!("expected audio sample after video caught up, got {other:?}"),
+    }
+
+    // shutdown 应立即清空已缓冲轨道数据，避免外部尚持有 Arc<MseSession> 时继续占内存。
+    session.shutdown();
+    assert!(session.is_shutdown());
+    assert!(session.streams_snapshot().is_empty());
+    assert!(!session.has_playable_buffer());
 }

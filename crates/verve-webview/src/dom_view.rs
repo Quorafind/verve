@@ -436,13 +436,40 @@ impl DomView {
         if before != Some(after) && std::mem::take(&mut state.composing) {
             state.ime_pause = true;
         }
-        state.snapshot = Some(snapshot);
+        state.snapshot = Some(snapshot.without_media_payloads());
         let moved = state.ime_rect != caret;
         state.ime_rect = caret;
         // The select of an open pop-up may have lost the focus, or be gone.
         let popup = state.popup.is_some() || state.pick.is_some();
         popup::sync(&mut state);
         moved || popup || settled || state.echo.borrow().active() || before != Some(after)
+    }
+
+    /// Lightweight acknowledgement when the page processed inputs or advanced a frame without
+    /// producing a new DOM snapshot (e.g. video-only frame or no-op input).
+    pub fn ack_frame(&mut self, applied: u64, gliding: &[NodeId]) -> bool {
+        let mut state = self.state.borrow_mut();
+        let restarted = applied < state.applied;
+        if restarted {
+            state.predicted_job = 0;
+            state.glides = Glides::default();
+        }
+        state.applied = applied;
+        state.hear_glides(gliding);
+        let settled = if restarted {
+            state.echo.replace(Echo::default()).active()
+        } else {
+            state.echo.borrow_mut().settle(applied)
+        };
+        if settled {
+            state.echo_stamp.set(state.echo_stamp.get() + 1);
+        }
+        let predicted = !state.predicted.is_empty() && state.applied >= state.predicted_job;
+        if predicted {
+            state.predicted.clear();
+            state.generation += 1;
+        }
+        settled || predicted
     }
 
     /// Gives the view what shapes the text the echo draws, and the cell in which whatever sends
@@ -480,6 +507,12 @@ impl DomView {
     pub fn close_popup(&mut self) -> bool {
         let mut state = self.state.borrow_mut();
         state.pick.take().is_some() | state.popup.take().is_some()
+    }
+
+    /// Releases undrawn (`idle > 0`) and retired sprite-atlas textures plus the thread-local SVG
+    /// pixmap cache once a foreground page has settled idle, without altering the visible frame.
+    pub fn trim_idle_caches(&mut self, window: &mut Window) {
+        self.state.borrow_mut().pictures.trim_idle_now(window);
     }
 
     /// Releases all GPU atlas textures and cached paint/snapshot trees held by this view (e.g.

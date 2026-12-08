@@ -240,6 +240,7 @@ impl TreeFeatures {
     pub(crate) const FOLLOW: u16 = 1 << 7;
     pub(crate) const GHOSTS: u16 = 1 << 8;
     pub(crate) const RELATIVE: u16 = 1 << 9;
+    pub(crate) const INTRINSIC_HEIGHT: u16 = 1 << 10;
 
     #[inline]
     pub(crate) fn has(self, flag: u16) -> bool {
@@ -269,6 +270,9 @@ impl TreeFeatures {
         }
         if props.intrinsic_width.is_some() {
             self.insert(Self::INTRINSIC_WIDTH);
+        }
+        if props.intrinsic_height {
+            self.insert(Self::INTRINSIC_HEIGHT);
         }
         if props.position.is_out_of_flow() {
             self.insert(Self::OUT_OF_FLOW);
@@ -329,8 +333,11 @@ pub(crate) struct BoxTree {
     /// Box indices belonging to any BFC that contains a float, dirtied before subsequent layouts
     /// instead of invalidating unrelated flex/grid/BFC subtrees.
     pub float_bfc_nodes: Vec<usize>,
-    /// Whether `hoist_floats` reordered any Taffy children in this tree.
-    pub hoisted: bool,
+    /// Whether `Step::Subtree` verified that no float BFC was touched so `compute_page` can skip
+    /// invalidating unrelated external `float_bfc_nodes`.
+    pub skip_float_dirty: bool,
+    /// Parent box indices whose Taffy children were reordered by `hoist_floats`.
+    pub hoisted_parents: Vec<usize>,
     /// Whether the tree was laid out once.
     pub laid_once: bool,
     /// For each atomic inline, the room (`avail`) it was last sized for, once it was: an atom
@@ -1105,7 +1112,8 @@ impl Builder<'_> {
             atom_at: vec![None; count],
             floats,
             float_bfc_nodes,
-            hoisted: false,
+            skip_float_dirty: false,
+            hoisted_parents: Vec::new(),
             laid_once: false,
             atom_sized: vec![None; atoms_count],
             markers: self.markers.into_iter().collect(),

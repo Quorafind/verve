@@ -45,7 +45,7 @@ use crate::screenshot::{GlyphCtx, filter_margin};
 #[derive(Default)]
 pub(crate) struct Pictures {
     by_gradient: HashMap<(ImageKey, u32), Picture>,
-    by_page: HashMap<ImageKey, (Arc<ImageFrames>, Picture)>,
+    by_page: HashMap<ImageKey, PagePicture>,
     /// SVG pictures by key and the size in pixels they were drawn at.
     by_vector: HashMap<(ImageKey, u32, u32), Picture>,
     /// Live video textures indexed by DOM `NodeId` and monotonic frame sequence number.
@@ -87,11 +87,34 @@ struct Picture {
     idle: u32,
 }
 
+/// Cached GPU texture for a single decoded page image frame (animated images upload only the
+/// currently displayed frame and retire the previous one on frame advance).
+struct PagePicture {
+    frames: Arc<ImageFrames>,
+    frame: usize,
+    picture: Picture,
+}
+
 /// How many bytes of pixels the page pictures that a frame did not draw are kept for, the least
 /// recently drawn going first: scrolling a picture out of the window and back must not make the
 /// window copy and upload its pixels again, but a page of hundreds of pictures must not be held
 /// whole.
-const IDLE_BYTES: usize = 16 << 20;
+const IDLE_BYTES: usize = 12 << 20;
+
+/// Maximum bytes of idle rasterized SVG pictures kept across scroll frames.
+const VECTOR_IDLE_BYTES: usize = 8 << 20;
+
+/// Hard upper bound on total offscreen effect bakes (`by_mask`) retained across frames.
+const MASK_BUDGET: usize = 24 << 20;
+
+/// How many consecutive frames an undrawn offscreen effect bake stays cached before retiring,
+/// balancing hover/scroll cache reuse against transient animation/video bake buildup (also capped
+/// by [`IDLE_BYTES`]).
+const MASK_IDLE_FRAMES: u32 = 30;
+
+/// How many consecutive frames an undrawn rasterized SVG stays cached so scrolling icons slightly
+/// past the viewport does not re-run CPU `resvg` rasterization on the way back.
+const VECTOR_IDLE_FRAMES: u32 = 60;
 
 /// An SVG is not drawn larger than this many pixels a side, or in more than this many in all.
 const MOST_SIDE: u32 = 8192;
@@ -194,17 +217,29 @@ impl Pictures {
         text_system: Option<&Arc<TextSystem>>,
     ) -> Option<Baked> {
         use std::hash::Hash;
-        let shift = [0., 0.];
+        let raw = effects_bake::commands_bounds(group);
+        let (dev_shift, shift) = raw
+            .map(|b| anchor_shift([b.x, b.y], scale))
+            .unwrap_or(([0, 0], [0., 0.]));
         let mut hasher = self.effect_hasher(list, scale, 3, group, shift);
-        matrix.map(f32::to_bits).hash(&mut hasher);
-        if let Some(raw) = effects_bake::commands_bounds(group) {
+        let [a, b, c, d, e, f] = matrix;
+        let [dx, dy] = shift;
+        let le = e + a * dx + c * dy - dx;
+        let lf = f + b * dx + d * dy - dy;
+        (
+            [a, b, c, d].map(f32::to_bits),
+            effect_key::quantize_px(le, scale),
+            effect_key::quantize_px(lf, scale),
+        )
+            .hash(&mut hasher);
+        if let Some(raw) = raw {
             let transformed = effects_bake::transform_rect(raw, matrix);
             hash_viewport_if_clipped(&mut hasher, viewport, transformed, shift, scale);
         } else {
             hash_rect_shifted(&mut hasher, viewport, shift, scale);
         }
         let key = hasher.finish();
-        self.bake_cached_shifted(key, [0, 0], |table, videos, glyphs| {
+        self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
             let ctx = glyphs.is_available().then_some(GlyphCtx {
                 rasterizer: glyphs,
                 text_system,
@@ -478,7 +513,7 @@ impl Pictures {
     ) -> Option<Baked> {
         use std::hash::Hash;
         let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
-        let reach = blur.max(0.).ceil() + 2.;
+        let reach = (blur.max(0.) * 1.5).ceil() + 2.;
         let shape = Rect::new(
             bounds.x + offset[0] - spread - reach,
             bounds.y + offset[1] - spread - reach,
@@ -570,8 +605,8 @@ impl Pictures {
             .copied()
             .collect();
         for key in gone {
-            if let Some((_, mut picture)) = self.by_page.remove(&key) {
-                picture.give_up(&mut self.retired);
+            if let Some(mut entry) = self.by_page.remove(&key) {
+                entry.picture.give_up(&mut self.retired);
             }
         }
         self.table = table;
@@ -626,17 +661,18 @@ impl Pictures {
         shown(&mut entry.1, opacity, &mut self.retired)
     }
 
-    /// The picture under `key` for a place `pixels` wide and high (in window pixels), shown at
-    /// `opacity`: the pixels the page has for it if it has them, else the drawing in `vectors` or
-    /// the table, rasterised at that size.
+    /// The picture under `key` (at animation frame `frame`) for a place `pixels` wide and high (in
+    /// window pixels), shown at `opacity`: the pixels the page has for it if it has them, else the
+    /// drawing in `vectors` or the table, rasterised at that size.
     pub(crate) fn page(
         &mut self,
         key: ImageKey,
+        frame: usize,
         opacity: f32,
         vectors: &[VectorSpec],
         pixels: [f32; 2],
     ) -> Option<Arc<RenderImage>> {
-        if let Some(picture) = self.image(key, opacity) {
+        if let Some(picture) = self.image(key, frame, opacity) {
             return Some(picture);
         }
         let source = vectors
@@ -680,15 +716,26 @@ impl Pictures {
         shown(picture, opacity, &mut self.retired)
     }
 
-    /// The picture the page loaded under `key`, shown at `opacity`; `None` before it is decoded.
-    pub(crate) fn image(&mut self, key: ImageKey, opacity: f32) -> Option<Arc<RenderImage>> {
+    /// The picture the page loaded under `key`, uploaded for the single requested `frame` and
+    /// shown at `opacity`; `None` before it is decoded.
+    pub(crate) fn image(
+        &mut self,
+        key: ImageKey,
+        frame: usize,
+        opacity: f32,
+    ) -> Option<Arc<RenderImage>> {
         let frames = Arc::clone(self.table.get(key)?);
+        let frame_count = frames.frames.len();
+        if frame_count == 0 {
+            return None;
+        }
+        let frame_idx = frame.min(frame_count - 1);
         let stale = self
             .by_page
             .get(&key)
-            .is_some_and(|(seen, _)| !Arc::ptr_eq(seen, &frames));
-        if stale && let Some((_, mut old)) = self.by_page.remove(&key) {
-            old.give_up(&mut self.retired);
+            .is_some_and(|seen| !Arc::ptr_eq(&seen.frames, &frames) || seen.frame != frame_idx);
+        if stale && let Some(mut old) = self.by_page.remove(&key) {
+            old.picture.give_up(&mut self.retired);
         }
         // A canvas that has a newer surface lets go of the older one at once: nothing draws it
         // again, and each is as big as the canvas.
@@ -700,88 +747,127 @@ impl Pictures {
                 .copied()
                 .collect();
             for old in older {
-                if let Some((_, mut picture)) = self.by_page.remove(&old) {
-                    picture.give_up(&mut self.retired);
+                if let Some(mut entry) = self.by_page.remove(&old) {
+                    entry.picture.give_up(&mut self.retired);
                 }
             }
         }
         let entry = match self.by_page.entry(key) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
-                let plain = Arc::new(page_picture(&frames)?);
-                slot.insert((
+                let plain = Arc::new(page_picture(&frames, frame_idx)?);
+                slot.insert(PagePicture {
                     frames,
-                    Picture {
+                    frame: frame_idx,
+                    picture: Picture {
                         plain,
                         faded: None,
                         drawn: false,
                         idle: 0,
                     },
-                ))
+                })
             }
         };
-        shown(&mut entry.1, opacity, &mut self.retired)
+        shown(&mut entry.picture, opacity, &mut self.retired)
     }
 
     /// The frame was drawn: the pictures it did not draw are given up.
     pub(crate) fn end_frame(&mut self) {
+        self.trim_masks();
+        let retired = &mut self.retired;
+        self.by_gradient
+            .retain(|_, picture| picture.keep(retired, 0));
+        // Keep scrolled-off SVG icons briefly so reversing scroll direction avoids re-rasterizing.
+        self.by_vector
+            .retain(|_, picture| picture.keep(retired, VECTOR_IDLE_FRAMES));
+        self.by_video
+            .retain(|_, (_, picture)| picture.keep(retired, 0));
+        self.by_page
+            .retain(|_, entry| entry.picture.keep(retired, u32::MAX));
+        self.trim_idle_vectors();
+        self.trim_idle_pages();
+        self.say_memory();
+    }
+
+    fn trim_masks(&mut self) {
         let retired = &mut self.retired;
         self.by_mask.retain(|_, entry| {
             if std::mem::take(&mut entry.drawn) {
                 entry.idle = 0;
                 return true;
             }
-            if entry.baked.is_none() {
+            entry.idle = entry.idle.saturating_add(1);
+            if entry.baked.is_none() || entry.idle > MASK_IDLE_FRAMES {
+                if let Some(baked) = entry.baked.take() {
+                    retired.push(baked.image);
+                }
                 return false;
             }
-            entry.idle = entry.idle.saturating_add(1);
             true
         });
-        let mut idle_masks: Vec<(u64, u32, usize)> = self
+        let mut mask_entries: Vec<(u64, u32, usize)> = self
             .by_mask
             .iter()
-            .filter(|(_, entry)| entry.idle > 0)
             .map(|(key, entry)| {
                 let bytes = entry.baked.as_ref().map_or(0, |b| bytes_of(&b.image));
                 (*key, entry.idle, bytes)
             })
             .collect();
-        idle_masks.sort_by_key(|(_, idle, _)| *idle);
-        let mut held_masks = 0;
-        for (key, _, bytes) in idle_masks {
-            held_masks += bytes;
-            if held_masks > IDLE_BYTES
+        mask_entries.sort_by_key(|(_, idle, _)| *idle);
+        let (mut held_idle_masks, mut held_all_masks) = (0usize, 0usize);
+        for (key, idle, bytes) in mask_entries {
+            held_all_masks += bytes;
+            let over_idle = if idle > 0 {
+                held_idle_masks += bytes;
+                held_idle_masks > IDLE_BYTES
+            } else {
+                false
+            };
+            if (over_idle || held_all_masks > MASK_BUDGET)
                 && let Some(entry) = self.by_mask.remove(&key)
                 && let Some(baked) = entry.baked
             {
                 retired.push(baked.image);
             }
         }
-        self.by_gradient
-            .retain(|_, picture| picture.keep(retired, 0));
-        // A drawing of a size or a text that a frame did not draw is no use to the next.
-        self.by_vector.retain(|_, picture| picture.keep(retired, 0));
-        self.by_video
-            .retain(|_, (_, picture)| picture.keep(retired, 0));
-        self.by_page
-            .retain(|_, (_, picture)| picture.keep(retired, u32::MAX));
+    }
+
+    fn trim_idle_vectors(&mut self) {
+        let mut idle_vectors: Vec<((ImageKey, u32, u32), u32, usize)> = self
+            .by_vector
+            .iter()
+            .filter(|(_, picture)| picture.idle > 0)
+            .map(|(key, picture)| (*key, picture.idle, weight(picture)))
+            .collect();
+        idle_vectors.sort_by_key(|(_, idle, _)| *idle);
+        let mut held = 0usize;
+        for (key, _, bytes) in idle_vectors {
+            held += bytes;
+            if held > VECTOR_IDLE_BYTES
+                && let Some(mut picture) = self.by_vector.remove(&key)
+            {
+                picture.give_up(&mut self.retired);
+            }
+        }
+    }
+
+    fn trim_idle_pages(&mut self) {
         let mut idle: Vec<(ImageKey, u32, usize)> = self
             .by_page
             .iter()
-            .filter(|(_, (_, picture))| picture.idle > 0)
-            .map(|(key, (_, picture))| (*key, picture.idle, weight(picture)))
+            .filter(|(_, entry)| entry.picture.idle > 0)
+            .map(|(key, entry)| (*key, entry.picture.idle, weight(&entry.picture)))
             .collect();
         idle.sort_by_key(|(_, idle, _)| *idle);
         let mut held = 0;
         for (key, _, bytes) in idle {
             held += bytes;
             if held > IDLE_BYTES
-                && let Some((_, mut picture)) = self.by_page.remove(&key)
+                && let Some(mut entry) = self.by_page.remove(&key)
             {
-                picture.give_up(&mut self.retired);
+                entry.picture.give_up(&mut self.retired);
             }
         }
-        self.say_memory();
     }
 
     /// Says what the pictures hold to the memory trace, if it is on and a second has gone: the
@@ -805,7 +891,7 @@ impl Pictures {
             })
         };
         let (gradients, gradient_bytes) = sum(&mut self.by_gradient.values());
-        let (pages, page_bytes) = sum(&mut self.by_page.values().map(|(_, picture)| picture));
+        let (pages, page_bytes) = sum(&mut self.by_page.values().map(|entry| &entry.picture));
         let (vectors, vector_bytes) = sum(&mut self.by_vector.values());
         let (videos, video_bytes) = sum(&mut self.by_video.values().map(|(_, picture)| picture));
         let retired: u64 = self
@@ -831,13 +917,47 @@ impl Pictures {
         std::mem::take(&mut self.retired)
     }
 
+    /// Immediately returns all undrawn (`idle > 0`) and previously retired atlas textures while
+    /// keeping everything drawn in the most recent frame intact so the foreground view stays crisp.
+    pub(crate) fn trim_idle_now(&mut self, window: &mut gpui::Window) {
+        let retired = &mut self.retired;
+        self.by_mask.retain(|_, entry| {
+            if entry.idle == 0 {
+                return true;
+            }
+            if let Some(baked) = entry.baked.take() {
+                retired.push(baked.image);
+            }
+            false
+        });
+        self.by_vector.retain(|_, picture| {
+            if picture.idle == 0 {
+                return true;
+            }
+            picture.give_up(retired);
+            false
+        });
+        self.by_page.retain(|_, entry| {
+            if entry.picture.idle == 0 {
+                return true;
+            }
+            entry.picture.give_up(retired);
+            false
+        });
+        for image in self.retired.drain(..) {
+            let _ = window.drop_image(image);
+        }
+        self.retired.shrink_to_fit();
+        crate::screenshot::clear_vector_cache();
+    }
+
     /// Drops every cached GPU/CPU picture immediately and returns them to GPUI's sprite atlas.
     pub(crate) fn clear_all(&mut self, window: &mut gpui::Window) {
         for (_, mut picture) in self.by_gradient.drain() {
             picture.give_up(&mut self.retired);
         }
-        for (_, (_, mut picture)) in self.by_page.drain() {
-            picture.give_up(&mut self.retired);
+        for (_, mut entry) in self.by_page.drain() {
+            entry.picture.give_up(&mut self.retired);
         }
         for (_, mut picture) in self.by_vector.drain() {
             picture.give_up(&mut self.retired);
@@ -855,6 +975,7 @@ impl Pictures {
         self.by_vector.shrink_to_fit();
         self.by_video.shrink_to_fit();
         self.by_mask.shrink_to_fit();
+        self.glyphs.clear();
         self.table = Arc::new(ImageTable::default());
         self.videos = Arc::new(VideoFrameTable::default());
         for image in self.retired.drain(..) {
@@ -881,12 +1002,13 @@ fn pixmap_to_baked(baked: crate::masked::Baked) -> Option<Baked> {
     })
 }
 
-/// Computes the integer device-pixel shift `(sx, sy)` and corresponding logical shift `(dx, dy)`
-/// so coordinates normalize to `[0, 1/scale)` while preserving subpixel alignment.
+/// Computes the integer device-pixel shift `(sx, sy)` and exact logical anchor shift `(dx, dy)`
+/// so coordinates normalize relative to the effect origin and remain cache-invariant across both
+/// integer and fractional smooth scrolling.
 fn anchor_shift(anchor: [f32; 2], scale: f32) -> ([i32; 2], [f32; 2]) {
-    let sx = (anchor[0] * scale).floor() as i32;
-    let sy = (anchor[1] * scale).floor() as i32;
-    ([sx, sy], [sx as f32 / scale, sy as f32 / scale])
+    let sx = (anchor[0] * scale).round() as i32;
+    let sy = (anchor[1] * scale).round() as i32;
+    ([sx, sy], anchor)
 }
 
 fn expand_rect(rect: Rect, margin: f32) -> Rect {
@@ -966,18 +1088,12 @@ fn bytes_of(image: &RenderImage) -> usize {
         .sum()
 }
 
-/// What the page decoded, as a GPUI picture with all its frames.
-fn page_picture(frames: &ImageFrames) -> Option<RenderImage> {
-    let all: Option<Vec<image::Frame>> = frames
-        .frames
-        .iter()
-        .map(|(bytes, _)| {
-            let image = image::RgbaImage::from_raw(frames.width, frames.height, bytes.to_vec())?;
-            Some(image::Frame::new(image))
-        })
-        .collect();
-    let all = all.filter(|all| !all.is_empty())?;
-    Some(RenderImage::new(all))
+/// Uploads only the single displayed frame of a decoded page image into a GPUI picture so
+/// multi-frame animations do not keep every frame resident in CPU RAM and the GPU sprite atlas.
+fn page_picture(frames: &ImageFrames, frame_idx: usize) -> Option<RenderImage> {
+    let (bytes, _) = frames.frames.get(frame_idx)?;
+    let image = image::RgbaImage::from_raw(frames.width, frames.height, bytes.to_vec())?;
+    Some(RenderImage::new(vec![image::Frame::new(image)]))
 }
 
 /// Converts a single decoded straight-alpha BGRA video frame into a GPUI sprite image.

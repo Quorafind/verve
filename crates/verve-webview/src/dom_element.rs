@@ -12,21 +12,21 @@ use gpui::{
     ElementId, ElementInputHandler, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, LayoutId, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, RenderImage, ScrollWheelEvent, StrikethroughStyle, Style, UnderlineStyle,
-    Window, linear_color_stop, linear_gradient, point, px, size, transparent_black,
+    Window, linear_color_stop, linear_gradient, point, px, size,
 };
 use verve_dom::{NodeId, Rect};
-use verve_layout::{
-    BlendMode, DecorationStyle, DisplayList, FilterOp, ImageKey, Rgba, VectorSpec, trace,
-};
+use verve_layout::{DecorationStyle, DisplayList, ImageKey, Rgba, VectorSpec, trace};
+
+mod effects;
+mod fast_path;
 
 use crate::cursor;
 use crate::dom_view::DomState;
-use crate::effects_bake;
 use crate::ime;
 use crate::input;
 use crate::masked;
 use crate::pictures::Baked;
-use crate::plan::{Command, MaskPlan, Paint, Shape, TextClipPlan};
+use crate::plan::{Command, Paint, Shape};
 use crate::screenshot;
 use crate::text_measurer::GpuiMeasurer;
 use crate::wheel;
@@ -544,6 +544,9 @@ impl DomElement {
         window: &mut Window,
     ) {
         let (offset, blur, spread, color, inset, cutout) = spec;
+        if color[3] <= 0. {
+            return;
+        }
         if !inset && cutout {
             let scale = window.scale_factor();
             let view = window.viewport_size();
@@ -687,415 +690,26 @@ impl DomElement {
                     self.paint_opacity_group(*alpha, group, list, origin, viewport, window, cx);
                     at += len + 1;
                 }
-                _ => {
-                    self.paint_command(&commands[at], list, origin, window);
-                    at += 1;
-                }
+                _ => at += self.paint_plain_step(commands, at, list, origin, window),
             }
         }
     }
 
-    /// A mask group: the picture the software painter made of it, and unmasked text fallback when
-    /// software glyph rasterization is unavailable.
-    fn paint_masked(
+    fn paint_plain_step(
         &self,
-        mask: &MaskPlan,
-        group: &[Command],
+        commands: &[Command],
+        at: usize,
         list: &DisplayList,
         origin: gpui::Point<Pixels>,
         window: &mut Window,
-        cx: &App,
-    ) {
-        let scale = window.scale_factor();
-        let seen = masked::device_rect(mask.bounds, scale)
-            .map(|(x, y, w, h)| Rect::new(x as f32, y as f32, w as f32, h as f32))
-            .map(|r| Rect::new(r.x / scale, r.y / scale, r.width / scale, r.height / scale));
-        let baked_glyphs = self.state.borrow_mut().pictures.glyphs_available();
-        if seen.is_some_and(|seen| self.shows(seen, None, origin, window)) {
-            let baked = self.state.borrow_mut().pictures.masked(
-                list,
-                (mask, group),
-                scale,
-                Some(cx.text_system()),
-            );
-            if let Some(baked) = baked {
-                paint_baked(baked, scale, origin, window);
-            }
-        }
-        if !baked_glyphs {
-            for command in group {
-                if matches!(command.shape, Shape::Glyphs { .. }) {
-                    self.paint_command(command, list, origin, window);
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_filtered(
-        &self,
-        bounds: Rect,
-        filters: &[FilterOp],
-        group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
-        window: &mut Window,
-        cx: &App,
-    ) {
-        let margin = screenshot::filter_margin(filters);
-        let seen = Rect::new(
-            bounds.x - margin,
-            bounds.y - margin,
-            bounds.width + 2. * margin,
-            bounds.height + 2. * margin,
-        );
-        if !self.shows(seen, None, origin, window) {
-            return;
-        }
-        let scale = window.scale_factor();
-        let baked = self.state.borrow_mut().pictures.filtered(
-            list,
-            (bounds, filters, group),
-            viewport,
-            scale,
-            Some(cx.text_system()),
-        );
-        if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_transformed(
-        &self,
-        matrix: [f32; 6],
-        group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
-        window: &mut Window,
-        cx: &App,
-    ) {
-        if let Some([tx, ty]) = effects_bake::pure_translation(matrix)
-            && group.iter().all(|cmd| cmd.clip.is_none())
+    ) -> usize {
+        if at + 1 < commands.len()
+            && self.try_paint_filled_border(&commands[at], &commands[at + 1], origin, window)
         {
-            let shifted_origin = point(origin.x + px(tx), origin.y + px(ty));
-            let shifted_view = Rect::new(
-                viewport.x - tx,
-                viewport.y - ty,
-                viewport.width,
-                viewport.height,
-            );
-            self.paint_commands(group, list, shifted_origin, shifted_view, window, cx);
-            return;
+            return 2;
         }
-        if self.try_paint_scaled_pictures(matrix, group, list, origin, window) {
-            return;
-        }
-        let Some(raw) = effects_bake::commands_bounds(group) else {
-            return;
-        };
-        let transformed = effects_bake::transform_rect(raw, matrix);
-        if !self.shows(transformed, None, origin, window) {
-            return;
-        }
-        let scale = window.scale_factor();
-        let baked = self.state.borrow_mut().pictures.transformed(
-            list,
-            (matrix, group),
-            viewport,
-            scale,
-            Some(cx.text_system()),
-        );
-        if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
-        }
-    }
-
-    /// Fast GPU path for axis-aligned positive scale + translate over plain pictures (e.g.
-    /// zoomed SVG maps and images): avoids CPU offscreen software baking on every zoom frame
-    /// while keeping the underlying vector rasterization size stable.
-    fn try_paint_scaled_pictures(
-        &self,
-        matrix: [f32; 6],
-        group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        window: &mut Window,
-    ) -> bool {
-        if matrix[1].abs() >= 1e-4
-            || matrix[2].abs() >= 1e-4
-            || matrix[0] <= 0.
-            || matrix[3] <= 0.
-            || group.is_empty()
-            || !group
-                .iter()
-                .all(|cmd| matches!(cmd.shape, Shape::Picture { .. }))
-        {
-            return false;
-        }
-        let [sx, _, _, sy, tx, ty] = matrix;
-        let map = |r: Rect| Rect::new(r.x * sx + tx, r.y * sy + ty, r.width * sx, r.height * sy);
-        let scale = window.scale_factor();
-        for cmd in group {
-            if let Shape::Picture {
-                bounds,
-                visible,
-                radii,
-                image,
-                frame,
-                alpha,
-            } = &cmd.shape
-            {
-                let (dst_bounds, dst_visible) = (map(*bounds), map(*visible));
-                if !self.shows(dst_visible, cmd.clip, origin, window) {
-                    continue;
-                }
-                let raster_pixels = [bounds.width * scale, bounds.height * scale];
-                let Some(picture) = self.state.borrow_mut().pictures.page(
-                    *image,
-                    *alpha,
-                    &list.vectors,
-                    raster_pixels,
-                ) else {
-                    continue;
-                };
-                let frame_idx = (*frame as usize).min(picture.frame_count().saturating_sub(1));
-                let scaled_radii = radii.map(|r| r * sx.min(sy));
-                let mask = cmd.clip.map(|clip| ContentMask {
-                    bounds: in_window(origin, clip),
-                });
-                window.with_content_mask(mask, |window| {
-                    let _ = window.paint_image(
-                        in_window(origin, dst_visible),
-                        in_window(origin, dst_bounds),
-                        corners(scaled_radii),
-                        picture,
-                        frame_idx,
-                        false,
-                    );
-                });
-            }
-        }
-        true
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_blended(
-        &self,
-        prior: &[Command],
-        mode: BlendMode,
-        group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
-        window: &mut Window,
-        cx: &App,
-    ) {
-        let Some(bounds) = effects_bake::commands_bounds(group) else {
-            return;
-        };
-        if !self.shows(bounds, None, origin, window) {
-            return;
-        }
-        let under = effects_bake::backdrop_slice(prior, bounds);
-        let scale = window.scale_factor();
-        let baked = self.state.borrow_mut().pictures.blended(
-            list,
-            (&under, mode, group),
-            viewport,
-            scale,
-            Some(cx.text_system()),
-        );
-        if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_backdrop_filter(
-        &self,
-        prior: &[Command],
-        (bounds, radii, filters, clip): (Rect, [f32; 4], &[FilterOp], Option<Rect>),
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
-        window: &mut Window,
-        cx: &App,
-    ) {
-        if !self.shows(bounds, clip, origin, window) {
-            return;
-        }
-        let margin = screenshot::filter_margin(filters);
-        let sample = Rect::new(
-            bounds.x - margin,
-            bounds.y - margin,
-            bounds.width + 2. * margin,
-            bounds.height + 2. * margin,
-        );
-        let under = effects_bake::backdrop_slice(prior, sample);
-        let scale = window.scale_factor();
-        let baked = self.state.borrow_mut().pictures.backdrop_filtered(
-            list,
-            (&under, bounds, radii, filters),
-            viewport,
-            scale,
-            Some(cx.text_system()),
-        );
-        if let Some(baked) = baked {
-            let mask = clip.map(|c| ContentMask {
-                bounds: in_window(origin, c),
-            });
-            window.with_content_mask(mask, |window| {
-                paint_baked(baked, scale, origin, window);
-            });
-        }
-    }
-
-    fn paint_text_clip(
-        &self,
-        plan: &Arc<TextClipPlan>,
-        group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &App,
-    ) {
-        if !self.shows(plan.bounds, None, origin, window) {
-            return;
-        }
-        let scale = window.scale_factor();
-        let has_glyphs = self.state.borrow_mut().pictures.glyphs_available();
-        if has_glyphs {
-            let baked = self.state.borrow_mut().pictures.text_clipped(
-                list,
-                (plan, group),
-                scale,
-                Some(cx.text_system()),
-            );
-            if let Some(baked) = baked {
-                paint_baked(baked, scale, origin, window);
-                return;
-            }
-        }
-        // Fallback when software glyph rasterization is unavailable: draw glyphs using the
-        // primary fill color so transparent text remains visible.
-        let fallback_color = primary_fill_color(&plan.fills);
-        for cmd in group {
-            if let Shape::Glyphs {
-                origin: at,
-                size,
-                color,
-                glyphs,
-                ..
-            } = &cmd.shape
-            {
-                let effective = if color[3] > 0.004 {
-                    *color
-                } else {
-                    fallback_color.unwrap_or(*color)
-                };
-                let mask = cmd.clip.map(|clip| ContentMask {
-                    bounds: in_window(origin, clip),
-                });
-                window.with_content_mask(mask, |window| {
-                    paint_glyphs(*at, *size, effective, glyphs, origin, window);
-                });
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_rounded_clip(
-        &self,
-        bounds: Rect,
-        radii: [f32; 4],
-        group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
-        window: &mut Window,
-        cx: &App,
-    ) {
-        if !self.shows(bounds, None, origin, window) {
-            return;
-        }
-        let scale = window.scale_factor();
-        let has_glyphs = self.state.borrow_mut().pictures.glyphs_available();
-        let baked = self.state.borrow_mut().pictures.rounded_clipped(
-            list,
-            (bounds, radii, group),
-            viewport,
-            scale,
-            Some(cx.text_system()),
-        );
-        if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
-        }
-        if !has_glyphs {
-            let mask = Some(ContentMask {
-                bounds: in_window(origin, bounds),
-            });
-            window.with_content_mask(mask, |window| {
-                for command in group {
-                    if matches!(command.shape, Shape::Glyphs { .. }) {
-                        self.paint_command(command, list, origin, window);
-                    }
-                }
-            });
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_opacity_group(
-        &self,
-        alpha: f32,
-        group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
-        window: &mut Window,
-        cx: &App,
-    ) {
-        let Some(bounds) = effects_bake::commands_bounds(group) else {
-            return;
-        };
-        if !self.shows(bounds, None, origin, window) {
-            return;
-        }
-        let scale = window.scale_factor();
-        let has_glyphs = self.state.borrow_mut().pictures.glyphs_available();
-        let baked = self.state.borrow_mut().pictures.opacity_group(
-            list,
-            (alpha, group),
-            viewport,
-            scale,
-            Some(cx.text_system()),
-        );
-        if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
-        }
-        if !has_glyphs {
-            for command in group {
-                if let Shape::Glyphs {
-                    origin: at,
-                    size,
-                    color,
-                    glyphs,
-                    ..
-                } = &command.shape
-                {
-                    let faded = [color[0], color[1], color[2], color[3] * alpha];
-                    let mask = command.clip.map(|clip| ContentMask {
-                        bounds: in_window(origin, clip),
-                    });
-                    window.with_content_mask(mask, |window| {
-                        paint_glyphs(*at, *size, faded, glyphs, origin, window);
-                    });
-                }
-            }
-        }
+        self.paint_command(&commands[at], list, origin, window);
+        1
     }
 
     /// Whether a rectangle of the page is in the window and in its clip.
@@ -1109,6 +723,57 @@ impl DomElement {
         let at = in_window(origin, bounds);
         let view = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
         at.intersects(&view) && clip.is_none_or(|clip| at.intersects(&in_window(origin, clip)))
+    }
+
+    /// Merges an opaque `Shape::Fill` immediately followed by a matching `Shape::Border` into a
+    /// single GPUI `quad` so rounded corners get exact inner/outer antialiasing without halo bleed.
+    fn try_paint_filled_border(
+        &self,
+        fill_cmd: &Command,
+        border_cmd: &Command,
+        origin: gpui::Point<Pixels>,
+        window: &mut Window,
+    ) -> bool {
+        let (
+            Shape::Fill {
+                bounds: fb,
+                radii: fr,
+                paint,
+            },
+            Shape::Border {
+                bounds: bb,
+                radii: br,
+                widths,
+                color,
+                dashed,
+            },
+        ) = (&fill_cmd.shape, &border_cmd.shape)
+        else {
+            return false;
+        };
+        if fill_cmd.clip != border_cmd.clip || fb != bb || fr != br || color[3] <= 0. {
+            return false;
+        }
+        let Some(background) = opaque_quad_background(paint) else {
+            return false;
+        };
+        if !self.shows(*fb, fill_cmd.clip, origin, window) {
+            return true;
+        }
+        let mask = fill_cmd.clip.map(|clip| ContentMask {
+            bounds: in_window(origin, clip),
+        });
+        window.with_content_mask(mask, |window| {
+            window.paint_quad(gpui::quad(
+                in_window(origin, *fb),
+                corners(*fr),
+                background,
+                border_edges(*widths),
+                hsla(*color),
+                border_style(*dashed),
+            ));
+        });
+        true
     }
 
     fn fill(
@@ -1158,18 +823,17 @@ impl DomElement {
             .state
             .borrow_mut()
             .pictures
-            .page(key, alpha, vectors, pixels)
+            .page(key, frame, alpha, vectors, pixels)
         else {
             return;
         };
-        let frame = frame.min(picture.frame_count().saturating_sub(1));
         // An error is a picture GPUI could not take; the page shows without it.
         let _ = window.paint_image(
             in_window(origin, visible),
             in_window(origin, bounds),
             corners(radii),
             picture,
-            frame,
+            0,
             false,
         );
     }
@@ -1232,23 +896,36 @@ fn shape_seen(shape: &Shape) -> Option<Option<Rect>> {
 }
 
 /// Draws one box shadow, inside the box or behind it.
+///
+/// CSS Backgrounds 3 §7.1.2 defines `blur-radius` as `2 * sigma`, whereas GPUI's shadow shader
+/// integrates with `blur_radius` directly as Gaussian standard deviation `sigma`.
 fn paint_shadow_shape(
     at: Bounds<Pixels>,
     radii: [f32; 4],
     (offset, blur, spread, color, inset): ([f32; 2], f32, f32, Rgba, bool),
     window: &mut Window,
 ) {
+    if color[3] <= 0. {
+        return;
+    }
+    let sigma = blur.max(0.) * 0.5;
     let shadow = gpui::BoxShadow {
         color: hsla(color),
         offset: point(px(offset[0]), px(offset[1])),
-        blur_radius: px(blur),
+        blur_radius: px(sigma),
         spread_radius: px(spread),
         inset,
     };
     if shadow.inset {
         window.paint_inset_shadows(at, corners(radii), &[shadow]);
     } else {
-        window.paint_drop_shadows(at, corners(radii), &[shadow]);
+        let shadow_w = f32::from(at.size.width) + 2. * spread;
+        let shadow_h = f32::from(at.size.height) + 2. * spread;
+        if shadow_w <= 0. || shadow_h <= 0. {
+            return;
+        }
+        let shadow_radii = screenshot::outer_shadow_radii(radii, spread, [shadow_w, shadow_h]);
+        window.paint_drop_shadows(at, corners(shadow_radii), &[shadow]);
     }
 }
 
@@ -1306,6 +983,43 @@ fn paint_decoration(
     }
 }
 
+fn border_edges(widths: [f32; 4]) -> Edges<Pixels> {
+    Edges {
+        top: px(widths[0]),
+        right: px(widths[1]),
+        bottom: px(widths[2]),
+        left: px(widths[3]),
+    }
+}
+
+fn border_style(dashed: bool) -> BorderStyle {
+    if dashed {
+        BorderStyle::Dashed
+    } else {
+        BorderStyle::Solid
+    }
+}
+
+fn opaque_quad_background(paint: &Paint) -> Option<Background> {
+    match paint {
+        Paint::Solid(c) if c[3] >= 0.999 => Some(hsla(*c).into()),
+        Paint::Linear { angle, from, to } if from.0[3] >= 0.999 && to.0[3] >= 0.999 => {
+            Some(linear_gradient(
+                *angle,
+                linear_color_stop(hsla(from.0), from.1),
+                linear_color_stop(hsla(to.0), to.1),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Returns the transparent backdrop color matching `border` so GPUI's straight-RGBA inner-border
+/// `lerp(background, border, t)` interpolates alpha without darkening RGB toward black.
+fn transparent_matching(border: Hsla) -> Hsla {
+    Hsla { a: 0., ..border }
+}
+
 /// Draws a border: one colour, each side as wide as `widths` (top, right, bottom, left) says.
 fn paint_border(
     bounds: Rect,
@@ -1316,24 +1030,17 @@ fn paint_border(
     origin: gpui::Point<Pixels>,
     window: &mut Window,
 ) {
-    let edges = Edges {
-        top: px(widths[0]),
-        right: px(widths[1]),
-        bottom: px(widths[2]),
-        left: px(widths[3]),
-    };
-    let style = if dashed {
-        BorderStyle::Dashed
-    } else {
-        BorderStyle::Solid
-    };
+    if color[3] <= 0. {
+        return;
+    }
+    let border = hsla(color);
     window.paint_quad(gpui::quad(
         in_window(origin, bounds),
         corners(radii),
-        transparent_black(),
-        edges,
-        hsla(color),
-        style,
+        transparent_matching(border),
+        border_edges(widths),
+        border,
+        border_style(dashed),
     ));
 }
 
@@ -1400,13 +1107,5 @@ fn paint_baked(baked: Baked, scale: f32, origin: gpui::Point<Pixels>, window: &m
     let _ = window.paint_image(at, at, Corners::default(), baked.image, 0, false);
 }
 
-fn primary_fill_color(fills: &[Command]) -> Option<Rgba> {
-    fills.iter().find_map(|cmd| match &cmd.shape {
-        Shape::Fill { paint, .. } | Shape::EllipticalFill { paint, .. } => match paint {
-            Paint::Solid(c) => Some(*c),
-            Paint::Linear { from, .. } => Some(from.0),
-            Paint::Raster { .. } => None,
-        },
-        _ => None,
-    })
-}
+#[cfg(test)]
+mod tests;

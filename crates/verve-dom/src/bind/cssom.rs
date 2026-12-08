@@ -4,6 +4,7 @@
 //! each number has one object, made the first time it is asked for, so `sheet.cssRules[0]` is
 //! the same object each time and wherever its list changes around it.
 
+use boa_engine::object::WeakJsObject;
 use boa_engine::{
     Context, JsObject, JsResult, JsString, JsValue, js_string, property::PropertyDescriptor,
 };
@@ -68,14 +69,14 @@ fn cached(context: &Context, facet: u8, id: Id) -> Option<JsObject> {
         .borrow()
         .cssom_objects
         .get(&(facet, id))
-        .cloned()
+        .and_then(WeakJsObject::upgrade)
 }
 
 fn remember(context: &Context, facet: u8, id: Id, object: &JsObject) {
     shared(context)
         .borrow_mut()
         .cssom_objects
-        .insert((facet, id), object.clone());
+        .insert((facet, id), object.downgrade());
 }
 
 fn refusal(context: &mut Context, refusal: Refusal, what: &str) -> boa_engine::JsError {

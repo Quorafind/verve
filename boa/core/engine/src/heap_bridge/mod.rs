@@ -183,9 +183,12 @@ impl Context {
         self.process_pending_finalizations();
     }
 
-    /// Runs garbage collection on [`Context::heap`].
+    /// Runs garbage collection on [`Context::heap`] and trims idle allocator/compiler caches.
     pub fn collect_gc(&mut self) {
         self.collect_heap();
+        self.heap.trim_free_pools(16);
+        #[cfg(feature = "jit")]
+        boa_mir::lower::clear_thread_caches();
     }
 
     /// Verifies structural integrity of [`Context::heap`] against all active roots.

@@ -25,17 +25,30 @@ use crate::url_bar::{START_URL, normalize_input};
 /// this duration; returning to foreground rebuilds them on the next frame.
 const SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(6);
 
+/// Foreground idle delay before returning undrawn/retired sprite-atlas textures and UI allocator
+/// pages back to the OS.
+const UI_IDLE_TRIM_DELAY: Duration = Duration::from_secs(2);
+
+/// Maximum time to hold back intermediate viewport resizes while the OS window settles into or
+/// out of fullscreen (avoids reflowing once for hidden chrome and a second time for monitor size).
+const FULLSCREEN_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Height of the top tab strip (`36px`) plus navigation toolbar (`42px`).
+const CHROME_BASE_HEIGHT: f32 = 78.;
+
 struct BrowserTab {
     session: Rc<RefCell<TabSession>>,
     view: Entity<DomView>,
     wants_frame: bool,
     frame_scheduled: bool,
+    in_flight_frame: Option<(u64, Instant)>,
     hidden_since: Option<Instant>,
     surface_released: bool,
     /// Latest hovered link URL written synchronously by `DomView::on_hover` without borrowing GPUI.
     hover_url: Rc<RefCell<String>>,
     rendered_hover_url: String,
     last_viewport: (f32, f32),
+    fullscreen: bool,
 }
 
 /// Top-level GPUI view hosting tabs, navigation chrome, address bar, and the active [`DomView`].
@@ -50,9 +63,17 @@ pub struct BrowserWindow {
     wake_tx: async_channel::Sender<()>,
     dark: bool,
     scale: f32,
+    rendered_win_title: String,
+    dom_fullscreen: bool,
+    /// Pending OS fullscreen transition `(target_fullscreen, started_at)`.
+    fullscreen_transition: Option<(bool, Instant)>,
     /// When background tabs are discarded, and when a wake-up to look again is already set.
     discard: Policy,
     discard_wake_at: Option<Instant>,
+    /// Foreground UI idle trim tracking (releases retired/idle GPU & allocator memory when quiet).
+    last_ui_activity: Instant,
+    ui_idle_trimmed: bool,
+    idle_trim_wake_at: Option<Instant>,
 }
 
 impl BrowserWindow {
@@ -82,8 +103,14 @@ impl BrowserWindow {
             wake_tx,
             dark,
             scale,
+            rendered_win_title: String::new(),
+            dom_fullscreen: false,
+            fullscreen_transition: None,
             discard: Policy::default(),
             discard_wake_at: None,
+            last_ui_activity: Instant::now(),
+            ui_idle_trimmed: false,
+            idle_trim_wake_at: None,
         };
         let urls = if initial_urls.is_empty() {
             vec![START_URL.to_owned()]
@@ -113,28 +140,11 @@ impl BrowserWindow {
                 && is_active
             {
                 self.tabs[idx].surface_released = false;
+                self.note_ui_activity(cx);
                 self.apply_page_view(idx, page_view, window, cx);
-                changed = true;
             }
             for action in actions {
-                match action {
-                    TabAction::MetaChanged => changed = true,
-                    TabAction::DocumentChanged(generation) => {
-                        self.tabs[idx].hover_url.borrow_mut().clear();
-                        self.tabs[idx].rendered_hover_url.clear();
-                        self.tabs[idx].view.update(cx, |v, cx| {
-                            v.release_surface(window);
-                            if v.note_document(generation) {
-                                cx.notify();
-                            }
-                        });
-                        changed = true;
-                    }
-                    TabAction::OpenTab(url) => to_open.push(url),
-                    TabAction::WriteClipboard(text) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
-                }
+                changed |= self.apply_tab_action(idx, is_active, action, &mut to_open, window, cx);
             }
             if is_active {
                 self.schedule_frame_if_needed(idx, window, cx);
@@ -155,10 +165,100 @@ impl BrowserWindow {
             changed = true;
         }
         changed |= self.discard_background_tabs(window, cx);
+        self.trim_ui_if_idle(window, cx);
+        if self.fullscreen_transition.is_some_and(|(want, since)| {
+            window.is_fullscreen() == want || since.elapsed() >= FULLSCREEN_SETTLE_TIMEOUT
+        }) {
+            self.sync_active_viewport(window, cx);
+            changed = true;
+        }
         if changed {
             self.sync_window_meta(window);
             cx.notify();
         }
+    }
+
+    fn apply_tab_action(
+        &mut self,
+        idx: usize,
+        is_active: bool,
+        action: TabAction,
+        to_open: &mut Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            TabAction::MetaChanged => true,
+            TabAction::DocumentChanged(generation) => {
+                self.tabs[idx].in_flight_frame = None;
+                self.tabs[idx].fullscreen = false;
+                self.tabs[idx].hover_url.borrow_mut().clear();
+                self.tabs[idx].rendered_hover_url.clear();
+                if is_active && self.dom_fullscreen {
+                    self.sync_fullscreen(false, window, cx);
+                }
+                self.tabs[idx].view.update(cx, |v, cx| {
+                    v.release_surface(window);
+                    if v.note_document(generation) {
+                        cx.notify();
+                    }
+                });
+                true
+            }
+            TabAction::OpenTab(url) => {
+                to_open.push(url);
+                false
+            }
+            TabAction::WriteClipboard(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                false
+            }
+            TabAction::FullscreenChanged(on) => {
+                self.tabs[idx].fullscreen = on;
+                if is_active {
+                    self.sync_fullscreen(on, window, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn sync_fullscreen(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dom_fullscreen == on {
+            return;
+        }
+        self.dom_fullscreen = on;
+        if on {
+            self.focus_active_page(window, cx);
+        }
+        if window.is_fullscreen() != on {
+            self.fullscreen_transition = Some((on, Instant::now()));
+            window.toggle_fullscreen();
+            let wake = self.wake_tx.clone();
+            let timer = cx
+                .background_executor()
+                .timer(FULLSCREEN_SETTLE_TIMEOUT + Duration::from_millis(10));
+            cx.background_executor()
+                .spawn(async move {
+                    timer.await;
+                    let _ = wake.try_send(());
+                })
+                .detach();
+        } else {
+            self.fullscreen_transition = None;
+        }
+    }
+
+    fn exit_active_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.fullscreen
+        {
+            tab.fullscreen = false;
+            tab.session.borrow().exit_fullscreen();
+        }
+        self.sync_fullscreen(false, window, cx);
     }
 
     /// Discards the background tabs the [`Policy`] picks, and sets a wake-up for when the next
@@ -197,6 +297,43 @@ impl BrowserWindow {
             self.wake_discard_after(due, cx);
         }
         discarded
+    }
+
+    /// Records foreground UI activity and schedules a debounced idle cache trim.
+    fn note_ui_activity(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.last_ui_activity = now;
+        self.ui_idle_trimmed = false;
+        let delay = UI_IDLE_TRIM_DELAY + Duration::from_millis(50);
+        let target = now + delay;
+        if self
+            .idle_trim_wake_at
+            .is_some_and(|armed| armed > now && armed <= target)
+        {
+            return;
+        }
+        self.idle_trim_wake_at = Some(target);
+        let wake = self.wake_tx.clone();
+        let timer = cx.background_executor().timer(delay);
+        cx.background_executor()
+            .spawn(async move {
+                timer.await;
+                let _ = wake.try_send(());
+            })
+            .detach();
+    }
+
+    /// Reclaims undrawn/retired sprite textures and UI-thread allocator pages once foreground
+    /// activity has been quiet for [`UI_IDLE_TRIM_DELAY`].
+    fn trim_ui_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui_idle_trimmed || self.last_ui_activity.elapsed() < UI_IDLE_TRIM_DELAY {
+            return;
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.view.update(cx, |v, _| v.trim_idle_caches(window));
+        }
+        verve_page::allocator::purge();
+        self.ui_idle_trimmed = true;
     }
 
     /// Wakes the window `due` from now to look at the background tabs again, unless an earlier
@@ -242,6 +379,7 @@ impl BrowserWindow {
             )
         };
         if let Some(generation) = reloaded {
+            tab.in_flight_frame = None;
             tab.hover_url.borrow_mut().clear();
             tab.rendered_hover_url.clear();
             tab.view.update(cx, |v, cx| {
@@ -263,15 +401,23 @@ impl BrowserWindow {
     ) {
         let tab = &mut self.tabs[idx];
         tab.wants_frame = page_view.wants_frame;
+        if tab
+            .in_flight_frame
+            .is_some_and(|(job, _)| page_view.applied >= job)
+        {
+            tab.in_flight_frame = None;
+        }
         tab.view.update(cx, |dom, cx| {
             let mut redraw = false;
-            if let Some(update) = page_view.update
-                && dom.set_page(
+            if let Some(update) = page_view.update {
+                if dom.set_page(
                     update.snapshot,
                     (page_view.ime_rect, page_view.applied, &page_view.gliding),
-                )
-            {
-                window.invalidate_character_coordinates();
+                ) {
+                    window.invalidate_character_coordinates();
+                    redraw = true;
+                }
+            } else if dom.ack_frame(page_view.applied, &page_view.gliding) {
                 redraw = true;
             }
             if let Some(list) = page_view.display_list
@@ -302,17 +448,24 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        const FRAME_STALL_TIMEOUT: Duration = Duration::from_millis(250);
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
         };
-        if !tab.wants_frame || tab.frame_scheduled {
+        if tab
+            .in_flight_frame
+            .is_some_and(|(_, sent)| sent.elapsed() >= FRAME_STALL_TIMEOUT)
+        {
+            tab.in_flight_frame = None;
+        }
+        if !tab.wants_frame || tab.frame_scheduled || tab.in_flight_frame.is_some() {
             return;
         }
         tab.frame_scheduled = true;
         let tab_id = tab.session.borrow().id();
         let entity = cx.entity().downgrade();
-        window.on_next_frame(move |window, cx| {
-            let _ = entity.update(cx, |this, cx| {
+        window.on_next_frame(move |_window, cx| {
+            let _ = entity.update(cx, |this, _cx| {
                 if let Some(tab) = this
                     .tabs
                     .iter_mut()
@@ -320,13 +473,15 @@ impl BrowserWindow {
                 {
                     tab.frame_scheduled = false;
                     if tab.wants_frame {
-                        let _ = tab
+                        let job = tab
                             .session
                             .borrow()
                             .send_input(PageInput::Frame { now: 0. });
+                        if job != 0 {
+                            tab.in_flight_frame = Some((job, Instant::now()));
+                        }
                     }
                 }
-                this.pump(window, cx);
             });
         });
     }
@@ -360,6 +515,7 @@ impl BrowserWindow {
         let jobs = Rc::new(Cell::new(0u64));
         let view = self.make_dom_view(Rc::clone(&session), Rc::clone(&hover_url), jobs, cx);
         if activate && self.active < self.tabs.len() {
+            self.exit_active_fullscreen(window, cx);
             self.mark_tab_hidden(self.active, cx);
         }
         self.tabs.push(BrowserTab {
@@ -367,11 +523,13 @@ impl BrowserWindow {
             view,
             wants_frame: false,
             frame_scheduled: false,
+            in_flight_frame: None,
             hidden_since: (!activate).then(Instant::now),
             surface_released: !activate,
             hover_url,
             rendered_hover_url: String::new(),
             last_viewport: vp,
+            fullscreen: false,
         });
         if activate {
             self.active = self.tabs.len() - 1;
@@ -439,7 +597,8 @@ impl BrowserWindow {
         }
         let bounds = window.viewport_size();
         let w = f32::from(bounds.width).max(320.);
-        let h = (f32::from(bounds.height) - 80.).max(240.);
+        let chrome_h = if self.dom_fullscreen { 0. } else { 80. };
+        let h = (f32::from(bounds.height) - chrome_h).max(240.);
         (w, h)
     }
 
@@ -466,6 +625,7 @@ impl BrowserWindow {
         if index >= self.tabs.len() || index == self.active {
             return;
         }
+        self.exit_active_fullscreen(window, cx);
         self.mark_tab_hidden(self.active, cx);
         self.active = index;
         let url = self.show_tab(self.active, window, cx);
@@ -479,6 +639,9 @@ impl BrowserWindow {
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
+        }
+        if index == self.active && self.dom_fullscreen {
+            self.sync_fullscreen(false, window, cx);
         }
         let closing = self.tabs.remove(index);
         closing.session.borrow_mut().close();
@@ -504,9 +667,13 @@ impl BrowserWindow {
 
     fn navigate_active(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
         let target = normalize_input(raw);
+        if self.dom_fullscreen {
+            self.sync_fullscreen(false, window, cx);
+        }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        tab.fullscreen = false;
         tab.hover_url.borrow_mut().clear();
         tab.rendered_hover_url.clear();
         let generation = {
@@ -536,11 +703,15 @@ impl BrowserWindow {
                 .then(|| (session.generation(), session.url().to_owned()))
         };
         if let Some((generation, url)) = moved {
+            tab.fullscreen = false;
             tab.hover_url.borrow_mut().clear();
             tab.rendered_hover_url.clear();
             tab.view.update(cx, |v, _| {
                 v.note_document(generation);
             });
+            if self.dom_fullscreen {
+                self.sync_fullscreen(false, window, cx);
+            }
             self.url_editor.reset_to(&url);
             self.sync_window_meta(window);
             cx.notify();
@@ -558,11 +729,15 @@ impl BrowserWindow {
                 .then(|| (session.generation(), session.url().to_owned()))
         };
         if let Some((generation, url)) = moved {
+            tab.fullscreen = false;
             tab.hover_url.borrow_mut().clear();
             tab.rendered_hover_url.clear();
             tab.view.update(cx, |v, _| {
                 v.note_document(generation);
             });
+            if self.dom_fullscreen {
+                self.sync_fullscreen(false, window, cx);
+            }
             self.url_editor.reset_to(&url);
             self.sync_window_meta(window);
             cx.notify();
@@ -584,11 +759,15 @@ impl BrowserWindow {
             }
         };
         if let Some(generation) = reloaded_gen {
+            tab.fullscreen = false;
             tab.hover_url.borrow_mut().clear();
             tab.rendered_hover_url.clear();
             tab.view.update(cx, |v, _| {
                 v.note_document(generation);
             });
+            if self.dom_fullscreen {
+                self.sync_fullscreen(false, window, cx);
+            }
         }
         self.sync_window_meta(window);
         cx.notify();
@@ -625,7 +804,36 @@ impl BrowserWindow {
             } else {
                 format!("{title} — Verve Browser")
             };
-            window.set_window_title(&win_title);
+            if self.rendered_win_title != win_title {
+                self.rendered_win_title = win_title;
+                window.set_window_title(&self.rendered_win_title);
+            }
+        }
+    }
+
+    fn capture_fullscreen_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        if ks.key == "escape" && self.dom_fullscreen {
+            self.exit_active_fullscreen(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+        } else if ks.key == "f11"
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+        {
+            if self.dom_fullscreen {
+                self.exit_active_fullscreen(window, cx);
+            } else {
+                window.toggle_fullscreen();
+            }
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -731,12 +939,40 @@ impl BrowserWindow {
         }
     }
 
+    fn expected_viewport(&self, window: &Window) -> (f32, f32) {
+        let bounds = window.viewport_size();
+        let w = f32::from(bounds.width);
+        let chrome_h = if self.dom_fullscreen {
+            0.
+        } else {
+            let loading = self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| t.session.borrow().is_loading());
+            CHROME_BASE_HEIGHT + if loading { 2. } else { 1. }
+        };
+        let h = (f32::from(bounds.height) - chrome_h).max(0.);
+        (w, h)
+    }
+
     fn sync_active_viewport(&mut self, window: &Window, cx: &Context<Self>) {
         self.scale = window.scale_factor();
+        if let Some((want_fs, since)) = self.fullscreen_transition {
+            if window.is_fullscreen() == want_fs || since.elapsed() >= FULLSCREEN_SETTLE_TIMEOUT {
+                self.fullscreen_transition = None;
+            } else {
+                return;
+            }
+        }
+        let expected = self.expected_viewport(window);
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
-        let (w, h) = tab.view.read(cx).viewport();
+        let (w, h) = if expected.0 > 0. && expected.1 > 0. {
+            expected
+        } else {
+            tab.view.read(cx).viewport()
+        };
         if w > 0. && h > 0. && (w, h) != tab.last_viewport {
             tab.last_viewport = (w, h);
             tab.session.borrow_mut().set_viewport(w, h, self.scale);
@@ -847,7 +1083,6 @@ impl Render for BrowserWindow {
             self.url_editor.reset_to(&cur);
         }
 
-        let tab_strip = self.render_tabs(cx);
         let (can_back, can_forward, loading, active_url, hover_url, active_view) = self
             .tabs
             .get(self.active)
@@ -873,7 +1108,12 @@ impl Render for BrowserWindow {
                 )
             });
 
-        let toolbar = self.render_toolbar(can_back, can_forward, loading, &active_url, window, cx);
+        let fullscreen = self.dom_fullscreen;
+        let bg = if fullscreen {
+            rgb(0x0000_0000)
+        } else {
+            rgb(0x00ff_ffff)
+        };
         let mut content = div()
             .id("browser-viewport")
             .relative()
@@ -881,27 +1121,36 @@ impl Render for BrowserWindow {
             .min_h(px(0.))
             .w_full()
             .overflow_hidden()
-            .bg(rgb(0x00ff_ffff));
+            .bg(bg);
         if let Some(view) = active_view {
             content = content.child(view);
         }
-        if !hover_url.is_empty() {
+        if !fullscreen && !hover_url.is_empty() {
             content = content.child(render_hover_pill(&hover_url));
         }
 
-        div()
+        let mut root = div()
             .id("browser-root")
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x00ff_ffff))
+            .bg(bg)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.capture_fullscreen_key(event, window, cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_global_shortcut(event, window, cx);
-            }))
-            .child(tab_strip)
-            .child(toolbar)
-            .child(render_loading_bar(loading))
-            .child(content)
+            }));
+        if !fullscreen {
+            let tab_strip = self.render_tabs(cx);
+            let toolbar =
+                self.render_toolbar(can_back, can_forward, loading, &active_url, window, cx);
+            root = root
+                .child(tab_strip)
+                .child(toolbar)
+                .child(render_loading_bar(loading));
+        }
+        root.child(content)
     }
 }
 
@@ -1047,5 +1296,82 @@ mod tests {
             session.upgrade().is_none(),
             "the closed tab's session, and with it its page, is dropped"
         );
+    }
+
+    #[gpui::test]
+    fn dom_fullscreen_hides_chrome_and_escape_exits(cx: &mut TestAppContext) {
+        let (wake_tx, _wake_rx) = async_channel::bounded::<()>(16);
+        let cookies = BrowserCookies::new();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            let measurer = Arc::new(GpuiMeasurer::new(Arc::clone(cx.text_system())));
+            BrowserWindow::new(
+                vec![START_URL.to_owned()],
+                measurer,
+                cookies,
+                wake_tx,
+                window,
+                cx,
+            )
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+
+        // Trigger requestFullscreen() inside the active page isolate.
+        let session = window.read_with(cx, |browser, _| Rc::clone(&browser.tabs[0].session));
+        let entered = session
+            .borrow()
+            .eval_blocking(
+                "document.body.requestFullscreen(); String(document.fullscreenElement === document.body)"
+                    .to_owned(),
+                Duration::from_secs(5),
+            )
+            .expect("eval fullscreen enter");
+        assert_eq!(entered, "true");
+
+        // Poll until the isolate delivers TabAction::FullscreenChanged(true).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let is_fs = window.update_in(cx, |browser, window, cx| {
+                browser.pump(window, cx);
+                browser.dom_fullscreen
+            });
+            if is_fs {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            window.read_with(cx, |browser, _| browser.dom_fullscreen
+                && browser.tabs[0].fullscreen),
+            "browser window enters DOM fullscreen mode"
+        );
+        cx.run_until_parked();
+
+        // Press Escape to exit fullscreen; both browser chrome and DOM state must clear.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            window.read_with(cx, |browser, _| !browser.dom_fullscreen
+                && !browser.tabs[0].fullscreen),
+            "Escape exits browser DOM fullscreen mode"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut cleared = false;
+        while Instant::now() < deadline {
+            let res = session
+                .borrow()
+                .eval_blocking(
+                    "String(document.fullscreenElement === null)".to_owned(),
+                    Duration::from_secs(5),
+                )
+                .expect("eval fullscreen exit");
+            if res == "true" {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cleared, "DOM fullscreenElement cleared after Escape");
     }
 }

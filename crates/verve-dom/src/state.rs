@@ -22,6 +22,7 @@ use crate::{Rect, Request, StorageBackend};
 use verve::WorldId;
 
 pub type Shared = Rc<RefCell<State>>;
+pub type ObserverLayoutMark = ((u64, (f32, f32)), u64);
 
 /// A stylesheet in the cascade, and where it came from.
 pub struct SheetRecord {
@@ -78,7 +79,11 @@ pub struct ObservedTarget {
     pub node: NodeId,
     /// The box it was last heard at (resize), or whether it was in sight (intersection).
     pub last: Option<[f32; 4]>,
+    /// Whether this target has been sampled at least once for `ResizeObserver`.
+    pub resize_seen: bool,
     pub intersecting: Option<bool>,
+    /// Threshold band index last reported for `IntersectionObserver` (`None` before first check).
+    pub threshold_band: Option<usize>,
     pub options: MutationOptions,
 }
 
@@ -168,8 +173,8 @@ pub struct State {
     /// reads in place of its element's text.
     pub cssom: crate::cssom::Cssom,
     /// The script object of each CSSOM sheet, rule, rule list, declaration block and media
-    /// list, by what it is of that number and the number.
-    pub cssom_objects: HashMap<(u8, u32), JsObject>,
+    /// list, held weakly so transient wrappers can be garbage collected.
+    pub cssom_objects: HashMap<(u8, u32), WeakJsObject>,
     /// The CSSOM's revision when the sheets were last read.
     pub cssom_seen: u64,
     /// Each `<link>`'s fetched sheet text and where it came from: what its CSSOM sheet is read
@@ -248,6 +253,10 @@ pub struct State {
     pub observers: Vec<ObserverRecord>,
     /// A microtask is queued to deliver mutation records.
     pub mutation_queued: bool,
+    /// Monotonic counter bumped whenever layout rects or scroll offsets are updated/invalidated.
+    pub observer_layout_gen: u64,
+    /// Last `(layout_key, observer_layout_gen)` sampled by `deliver_layout`.
+    pub observer_delivered: Option<ObserverLayoutMark>,
     pub frame_clock: FrameClock,
     pub frames: Vec<(u32, JsValue)>,
     /// The `XMLHttpRequest`s whose asynchronous fetch is under way, with their documents:
@@ -290,7 +299,8 @@ pub struct State {
     /// Persistent opaque origin identity per document (`data:`, `about:blank`, sandboxed frames),
     /// kept stable for the lifetime of the document and distinct after navigation/reload.
     pub opaque_origins: HashMap<NodeId, u64>,
-    pub fullscreen: Option<NodeId>,
+    /// Whether the active fullscreen session was entered via a `-webkit` prefixed API.
+    pub fullscreen_prefixed: bool,
     pub fonts: Fonts,
     /// Whether the window is out of sight (minimized, hidden): `document.hidden`.
     pub hidden: bool,
@@ -415,6 +425,8 @@ impl State {
             clipboard: crate::bind::clipboard::Pending::default(),
             observers: Vec::new(),
             mutation_queued: false,
+            observer_layout_gen: 0,
+            observer_delivered: None,
             frame_clock: FrameClock::Timer,
             frames: Vec::new(),
             xhrs: Vec::new(),
@@ -437,7 +449,7 @@ impl State {
             open_documents: HashMap::new(),
             last_modified: HashMap::new(),
             opaque_origins: HashMap::new(),
-            fullscreen: None,
+            fullscreen_prefixed: false,
             fonts: Default::default(),
             hidden: false,
             window_focused: true,
@@ -550,12 +562,22 @@ impl State {
         }
         let effective_before = self.effective_sheets();
         let found = found.unwrap_or_else(|| self.style_texts.clone());
-        self.replace_dynamic_sheets(&found, adopted);
+        let replaced_elements = self.replace_dynamic_sheets(&found, adopted);
         self.style_texts = found;
         self.order_sheets();
-        let effective_changed = pruned_effective || effective_before != self.effective_sheets();
+        let effective_after = self.effective_sheets();
+        let effective_changed = pruned_effective || effective_before != effective_after;
         if effective_changed {
-            self.sheets_changed();
+            let localized = !pruned_effective
+                && adopted_same
+                && self.try_targeted_style_invalidation(
+                    &effective_before,
+                    &effective_after,
+                    &replaced_elements,
+                );
+            if !localized {
+                self.sheets_changed();
+            }
         }
         effective_changed
     }
@@ -601,9 +623,10 @@ impl State {
         &mut self,
         found: &[(NodeId, String)],
         adopted: Vec<(u32, String, NodeId)>,
-    ) {
+    ) -> HashMap<NodeId, Sheet> {
         let mut old_elements: HashMap<NodeId, SheetRecord> = HashMap::new();
         let mut old_adopted: HashMap<(u32, NodeId), SheetRecord> = HashMap::new();
+        let mut replaced_elements: HashMap<NodeId, Sheet> = HashMap::new();
         let mut kept = Vec::with_capacity(self.sheets.len());
         for record in self.sheets.drain(..) {
             match record.owner {
@@ -621,7 +644,11 @@ impl State {
             let tree = self.dom.root_of(*id);
             let sheet = match old_elements.remove(id) {
                 Some(prev) if prev.sheet.source() == text.as_str() => prev.sheet,
-                _ => Sheet::parse(text),
+                Some(prev) => {
+                    replaced_elements.insert(*id, prev.sheet);
+                    Sheet::parse(text)
+                }
+                None => Sheet::parse(text),
             };
             self.sheets.push(SheetRecord {
                 owner: SheetOwner::Element(*id),
@@ -641,15 +668,105 @@ impl State {
                 tree,
             });
         }
+        replaced_elements
     }
 
     /// Ordered identity of every sheet that contributes rules, layers or keyframes.
-    fn effective_sheets(&self) -> Vec<(u64, NodeId)> {
+    fn effective_sheets(&self) -> Vec<(SheetOwner, u64, NodeId)> {
         self.sheets
             .iter()
             .filter(|r| r.sheet.has_effect())
-            .map(|r| (r.sheet.id(), r.tree))
+            .map(|r| (r.owner.clone(), r.sheet.id(), r.tree))
             .collect()
+    }
+
+    /// When only existing main-document `<style>` elements were edited in place with small,
+    /// subject-bounded rules, invalidates just matching DOM elements instead of clearing the
+    /// entire document cascade.
+    fn try_targeted_style_invalidation(
+        &mut self,
+        before: &[(SheetOwner, u64, NodeId)],
+        after: &[(SheetOwner, u64, NodeId)],
+        replaced: &HashMap<NodeId, Sheet>,
+    ) -> bool {
+        if before.len() != after.len() {
+            return false;
+        }
+        let mut targets = crate::css::SheetTargets::default();
+        let mut saw_diff = false;
+        for ((b_owner, b_id, b_tree), (a_owner, a_id, a_tree)) in before.iter().zip(after.iter()) {
+            if b_owner != a_owner || b_tree != a_tree {
+                return false;
+            }
+            if b_id == a_id {
+                continue;
+            }
+            let SheetOwner::Element(elem_id) = *a_owner else {
+                return false;
+            };
+            if *a_tree != self.dom.document {
+                return false;
+            }
+            let Some(old_sheet) = replaced.get(&elem_id) else {
+                return false;
+            };
+            let Some(new_sheet) = self
+                .sheets
+                .iter()
+                .find(|r| r.owner == SheetOwner::Element(elem_id))
+                .map(|r| &r.sheet)
+            else {
+                return false;
+            };
+            let Some(diff) = old_sheet.targeted_diff(new_sheet) else {
+                return false;
+            };
+            targets.ids.extend(diff.ids);
+            targets.classes.extend(diff.classes);
+            saw_diff = true;
+        }
+        if !saw_diff {
+            return false;
+        }
+        let Some(matched) = self.collect_targeted_nodes(&targets) else {
+            return false;
+        };
+        self.styler = None;
+        for id in matched {
+            self.dom.mark_style(id);
+        }
+        self.touch();
+        true
+    }
+
+    fn collect_targeted_nodes(&self, targets: &crate::css::SheetTargets) -> Option<Vec<NodeId>> {
+        const MAX_TARGETED_NODES: usize = 256;
+        let mut matched = Vec::new();
+        for id in self.dom.subtree(self.dom.document) {
+            let Some(node) = self.dom.get(id) else {
+                continue;
+            };
+            if !node.is_element() {
+                continue;
+            }
+            let hit_id = !targets.ids.is_empty()
+                && node
+                    .attr("id")
+                    .is_some_and(|val| targets.ids.iter().any(|wanted| wanted == val));
+            let hit_class = !hit_id
+                && !targets.classes.is_empty()
+                && node
+                    .classes()
+                    .iter()
+                    .any(|cls| targets.classes.iter().any(|wanted| wanted == cls.as_ref()));
+            if hit_id || hit_class {
+                if id == self.dom.html || matched.len() >= MAX_TARGETED_NODES {
+                    return None;
+                }
+                matched.push(id);
+            }
+        }
+        Some(matched)
     }
 
     /// Forgets the sheets of `<link>`s that left the document. Answers whether any removed sheet
@@ -919,6 +1036,8 @@ impl State {
             self.svg_boxes.remove(id);
             self.scroll_offsets.remove(id);
             self.custom.forget(*id);
+            self.cssom.release_element(*id);
+            self.link_sources.remove(id);
             self.field_history.remove(id);
             self.file_lists.remove(id);
             self.last_modified.remove(id);
@@ -940,8 +1059,8 @@ impl State {
             .retain(|(_, browsing, doc, _, _), _| kept(browsing) && !gone.contains(doc));
         self.pending_iframe_loads.retain(|id| !gone.contains(id));
         self.open_documents.retain(|doc, _| !gone.contains(doc));
-        if self.fullscreen.is_some_and(|id| gone.contains(&id)) {
-            self.fullscreen = None;
+        if self.dom.fullscreen().is_none() {
+            self.fullscreen_prefixed = false;
         }
         for observer in &mut self.observers {
             observer.targets.retain(|t| !gone.contains(&t.node));
@@ -953,5 +1072,19 @@ impl State {
             .observers
             .iter()
             .any(|o| o.watch == Watch::Mutation && !o.targets.is_empty());
+    }
+
+    /// Drops dead weak CSSOM wrapper entries and reclaims detached rules and orphaned sheets that
+    /// no live script object or adopted stylesheet list references any more.
+    pub fn prune_dead_cssom(&mut self) {
+        self.cssom_objects
+            .retain(|_, object| object.upgrade().is_some());
+        let alive_ids: HashSet<u32> = self.cssom_objects.keys().map(|(_, id)| *id).collect();
+        let adopted_ids: HashSet<u32> = self
+            .adopted
+            .values()
+            .flat_map(|sheets| sheets.iter().map(|(id, _)| *id))
+            .collect();
+        self.cssom.prune_dead(&alive_ids, &adopted_ids);
     }
 }

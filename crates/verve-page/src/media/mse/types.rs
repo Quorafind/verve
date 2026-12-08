@@ -105,6 +105,10 @@ pub struct TrackConfig {
     pub default_sample_duration: u32,
     pub default_sample_size: u32,
     pub default_sample_flags: u32,
+    /// 来自 `trak/edts/elst` 的轨道起始媒体偏移（单位：`timescale` ticks，>=0 时向左对齐演示时间轴）。
+    pub edit_media_time: i64,
+    /// 来自 `trak/edts/elst` 前导空编辑（`media_time == -1`）的演示延迟（100ns 单位）。
+    pub edit_delay_100ns: i64,
     /// 配置代数（ABR 清晰度/采样率变更时自增，用于触发下游动态格式切换）。
     pub config_generation: u32,
 }

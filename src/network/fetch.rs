@@ -31,7 +31,6 @@ use boa_engine::{
     js_string,
 };
 use boa_heap::Trace;
-use std::io::Write;
 use std::rc::Rc;
 
 use super::cors::{Cors, Tainting};
@@ -45,11 +44,13 @@ use crate::streams::{error_value, pending, reject, when};
 
 mod agent;
 pub(crate) mod auth;
+mod coding;
 mod cookies;
 mod local;
 mod policy;
 mod referrer;
 
+use coding::{Decoder, content_encodings};
 use policy::{blocked, cors_redirect, preflight_of, preflighted};
 
 /// The most redirects one fetch follows, as the standard says.
@@ -1009,6 +1010,9 @@ fn respond(
     };
     // An opaque response, or an opaque redirect, shows the page nothing.
     let hidden = matches!(kind, "opaque" | "opaqueredirect");
+    // Read `content-encoding` from the wire headers before CORS filtering strips non-safelisted
+    // response headers from what script sees: the body is still decoded per Fetch §4.5.
+    let encodings = content_encodings(&headers);
     let (status, status_text, headers) = match &cors {
         _ if hidden => (0, String::new(), Vec::new()),
         Some(cors) => (status, status_text, cors.visible_headers(headers)),
@@ -1025,12 +1029,6 @@ fn respond(
         watch(fetch, cx, Gate::completed);
         None
     } else {
-        let encodings = headers
-            .iter()
-            .filter(|(n, _)| n == "content-encoding")
-            .map(|(_, v)| v.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
         let decoders = Decoder::chain(&encodings);
         let source = JsObject::with_null_proto_in(cx.heap_mut());
         let pull = closure(
@@ -1330,159 +1328,5 @@ pub(crate) fn fetch_failed(cx: &mut Context, cause: JsValue) -> JsValue {
     type_error_with_cause(cx, "fetch failed", cause)
 }
 
-// ─── content-encoding ───────────────────────────────────────────────────────────────────────
-
-/// One coding undone, chunk by chunk.
-enum Decoder {
-    Gzip(flate2::write::MultiGzDecoder<Vec<u8>>),
-    Zlib(flate2::write::ZlibDecoder<Vec<u8>>),
-    Raw(flate2::write::DeflateDecoder<Vec<u8>>),
-    /// `deflate` before its first two bytes say which: servers send both zlib-wrapped and raw
-    /// deflate under that name, and undici reads both.
-    Deflate(Vec<u8>),
-    Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
-}
-
-impl Decoder {
-    /// The decoders for a `content-encoding` value, the last coding applied first undone. An
-    /// unknown coding leaves the body as it came, as undici does.
-    fn chain(value: &str) -> Vec<Decoder> {
-        let mut decoders = Vec::new();
-        for coding in value.split(',').rev() {
-            match coding.trim().to_ascii_lowercase().as_str() {
-                "gzip" | "x-gzip" => decoders.push(Decoder::Gzip(
-                    flate2::write::MultiGzDecoder::new(Vec::new()),
-                )),
-                "deflate" => decoders.push(Decoder::Deflate(Vec::new())),
-                "br" => decoders.push(Decoder::Brotli(Box::new(brotli::DecompressorWriter::new(
-                    Vec::new(),
-                    4096,
-                )))),
-                "" | "identity" => {}
-                _ => return Vec::new(),
-            }
-        }
-        decoders
-    }
-
-    /// `bytes` through every decoder in turn; `last` finishes them.
-    fn run(chain: &mut [Decoder], bytes: &[u8], last: bool) -> std::io::Result<Vec<u8>> {
-        let mut bytes = bytes.to_vec();
-        for decoder in chain {
-            bytes = decoder.write(&bytes)?;
-            if last {
-                bytes.extend(decoder.finish()?);
-            }
-        }
-        Ok(bytes)
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-        if bytes.is_empty() {
-            return Ok(Vec::new());
-        }
-        match self {
-            Decoder::Deflate(seen) => {
-                seen.extend_from_slice(bytes);
-                if seen.len() < 2 {
-                    return Ok(Vec::new());
-                }
-                let header = (u16::from(seen[0]) << 8) | u16::from(seen[1]);
-                let zlib = seen[0] & 0x0f == 8 && header % 31 == 0;
-                let seen = std::mem::take(seen);
-                *self = if zlib {
-                    Decoder::Zlib(flate2::write::ZlibDecoder::new(Vec::new()))
-                } else {
-                    Decoder::Raw(flate2::write::DeflateDecoder::new(Vec::new()))
-                };
-                self.write(&seen)
-            }
-            Decoder::Gzip(d) => {
-                d.write_all(bytes)?;
-                d.flush()?;
-                Ok(std::mem::take(d.get_mut()))
-            }
-            Decoder::Zlib(d) => {
-                d.write_all(bytes)?;
-                d.flush()?;
-                Ok(std::mem::take(d.get_mut()))
-            }
-            Decoder::Raw(d) => {
-                d.write_all(bytes)?;
-                d.flush()?;
-                Ok(std::mem::take(d.get_mut()))
-            }
-            Decoder::Brotli(d) => {
-                d.write_all(bytes)?;
-                d.flush()?;
-                Ok(std::mem::take(d.get_mut()))
-            }
-        }
-    }
-
-    fn finish(&mut self) -> std::io::Result<Vec<u8>> {
-        match self {
-            Decoder::Deflate(seen) if seen.is_empty() => Ok(Vec::new()),
-            Decoder::Deflate(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "truncated deflate body",
-            )),
-            Decoder::Gzip(d) => {
-                d.try_finish()?;
-                Ok(std::mem::take(d.get_mut()))
-            }
-            Decoder::Zlib(d) => {
-                d.try_finish()?;
-                Ok(std::mem::take(d.get_mut()))
-            }
-            Decoder::Raw(d) => {
-                d.try_finish()?;
-                Ok(std::mem::take(d.get_mut()))
-            }
-            Decoder::Brotli(d) => {
-                d.close()?;
-                Ok(std::mem::take(d.get_mut()))
-            }
-        }
-    }
-}
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decoders_undo_each_coding_in_pieces() {
-        let text = b"data: one\n\ndata: two\n\n".repeat(50);
-        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gzip.write_all(&text).unwrap();
-        let gzip = gzip.finish().unwrap();
-        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        zlib.write_all(&text).unwrap();
-        let zlib = zlib.finish().unwrap();
-        let mut raw =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        raw.write_all(&text).unwrap();
-        let raw = raw.finish().unwrap();
-        // Encoded once with Node's brotli: the decoder is tested without `zlib`'s optional
-        // encoder.
-        let br: Vec<u8> = vec![
-            27, 75, 4, 248, 29, 7, 110, 44, 199, 59, 55, 175, 179, 4, 33, 115, 107, 5, 157, 55, 58,
-            29, 86, 246, 118, 39, 49, 32, 168, 176, 10, 160, 132, 138, 81, 11, 124, 195, 15,
-        ];
-        for (coding, body) in [
-            ("gzip", gzip),
-            ("deflate", zlib),
-            ("deflate", raw),
-            ("br", br),
-        ] {
-            let mut chain = Decoder::chain(coding);
-            let mut out = Vec::new();
-            for piece in body.chunks(7) {
-                out.extend(Decoder::run(&mut chain, piece, false).unwrap());
-            }
-            out.extend(Decoder::run(&mut chain, &[], true).unwrap());
-            assert_eq!(out, text, "{coding}");
-        }
-        assert!(Decoder::chain("compress").is_empty());
-    }
-}
+mod tests;
