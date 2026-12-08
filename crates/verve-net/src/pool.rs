@@ -11,10 +11,12 @@
 //! chose HTTP/2 becomes the pool's session instead: every request of the pool takes a stream of it
 //! ([`Lease::Shared`]), and the pool opens no other connection while it is usable. A connection that
 //! comes up as HTTP/2 while the pool has a session is not needed and closes, and the pool's other
-//! connect jobs stop. A pool whose origin spoke HTTP/2 before opens one connection at a time, so
-//! that its requests wait for the session instead of opening connections of their own.
+//! connect jobs stop. A secure pool whose origin is not known to speak only HTTP/1.1 opens one
+//! connection first, and its other requests wait for it up to [`NetConfig::session_wait`] (300 ms,
+//! as Chromium throttles them) before they open their own: it may come up as a session that
+//! carries them all.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -246,10 +248,11 @@ pub(crate) fn spawn(runtime: &runtime::Handle, config: &NetConfig) -> Handle {
             total: config.max_total,
             idle_used: config.idle_used,
             idle_unused: config.idle_unused,
+            session_wait: config.session_wait,
         },
         dialer: Arc::new(Dialer::new(config)),
         sender: sender.clone(),
-        multiplexed: HashSet::new(),
+        protocols: HashMap::new(),
         jobs: 0,
     };
     runtime.spawn(manager.run(inbox));
@@ -262,6 +265,7 @@ struct Limits {
     total: usize,
     idle_used: Duration,
     idle_unused: Duration,
+    session_wait: Duration,
 }
 
 struct Manager {
@@ -271,8 +275,8 @@ struct Manager {
     limits: Limits,
     dialer: Arc<Dialer>,
     sender: UnboundedSender<Message>,
-    /// The origins whose last connection came up as HTTP/2.
-    multiplexed: HashSet<(String, u16)>,
+    /// Whether each origin's last connection came up as HTTP/2 (`true`) or HTTP/1.1.
+    protocols: HashMap<(String, u16), bool>,
     /// The connect jobs started, to name the next.
     jobs: u64,
 }
@@ -287,6 +291,9 @@ struct Pool {
     idle: Vec<Idle>,
     /// The HTTP/2 session that takes the pool's requests; only one that is usable is kept.
     session: Option<Session>,
+    /// Until when the pool's requests wait for the connection it is opening, which may come up as
+    /// a session, before they open connections of their own.
+    held_until: Option<Instant>,
     /// Oldest first.
     waiters: VecDeque<Waiter>,
 }
@@ -470,7 +477,7 @@ impl Manager {
                 Some(at) => tokio::select! {
                     message = inbox.recv() => message,
                     () = sleep_until(at) => {
-                        self.expire();
+                        self.tick();
                         continue;
                     }
                 },
@@ -517,11 +524,12 @@ impl Manager {
         pool.connecting.remove(&job);
         match outcome {
             Ok(Opened::Http1(connection)) => {
-                self.multiplexed.remove(&key.origin());
+                self.protocols.insert(key.origin(), false);
+                pool.held_until = None;
                 pool.offer_new(connection);
             }
             Ok(Opened::Http2(session)) => {
-                self.multiplexed.insert(key.origin());
+                self.protocols.insert(key.origin(), true);
                 pool.install(session, &self.sender);
             }
             Err(failure) => pool.fail_oldest(&failure),
@@ -581,10 +589,11 @@ impl Manager {
     }
 
     /// Whether `key`'s pool has requests waiting that no connect job under way is for. A pool
-    /// with a usable session needs no connection, and one whose origin spoke HTTP/2 before waits
-    /// for the one it is opening.
+    /// with a usable session needs no connection, and one that is held waits for the connection
+    /// it is opening.
     fn wants_connection(&mut self, key: &PoolKey) -> bool {
-        let multiplexed = self.multiplexed.contains(&key.origin());
+        let now = Instant::now();
+        let multiplex = self.may_multiplex(key);
         let Some(pool) = self.pools.get_mut(key) else {
             return false;
         };
@@ -593,10 +602,17 @@ impl Manager {
         if pool.waiters.is_empty() || pool.session.is_some() {
             return false;
         }
-        if multiplexed {
-            return pool.connecting.is_empty();
+        let held = multiplex && pool.held_until.is_some_and(|until| now < until);
+        if held && !pool.connecting.is_empty() {
+            return false;
         }
         pool.waiters.len() > pool.connecting.len()
+    }
+
+    /// Whether a connection of `key`'s pool may come up as HTTP/2: it is secure, and its origin
+    /// is not known to speak only HTTP/1.1.
+    fn may_multiplex(&self, key: &PoolKey) -> bool {
+        key.secure && self.protocols.get(&key.origin()) != Some(&false)
     }
 
     /// Whether the pool can have one more connection: a pool at its limit, or the process at its
@@ -631,11 +647,16 @@ impl Manager {
     }
 
     fn open(&mut self, key: &Arc<PoolKey>) {
+        let multiplex = self.may_multiplex(key);
         let Some(pool) = self.pools.get_mut(key.as_ref()) else {
             return;
         };
         let job = self.jobs;
         self.jobs += 1;
+        // The first connection of a pool that may speak HTTP/2 is waited for, for a while.
+        if multiplex && pool.connecting.is_empty() {
+            pool.held_until = Some(Instant::now() + self.limits.session_wait);
+        }
         let slot = Slot::take(key, &pool.count, &self.total, &self.sender);
         let task = tokio::spawn(connect(
             Arc::clone(&self.dialer),
@@ -645,6 +666,26 @@ impl Manager {
             self.sender.clone(),
         ));
         pool.connecting.insert(job, task.abort_handle());
+    }
+
+    /// What a deadline brings: the pools whose wait for their first connection is over open
+    /// connections of their own, and idle connections and sessions that have gone unused for too
+    /// long close.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let released: Vec<_> = self
+            .pools
+            .iter_mut()
+            .filter(|(_, pool)| pool.held_until.is_some_and(|until| until <= now))
+            .map(|(key, pool)| {
+                pool.held_until = None;
+                Arc::clone(key)
+            })
+            .collect();
+        for key in &released {
+            self.settle(key);
+        }
+        self.expire();
     }
 
     /// Closes the idle connections and sessions that have gone unused for too long.
@@ -674,7 +715,8 @@ impl Manager {
             .values()
             .filter_map(|pool| pool.session.as_ref())
             .filter_map(|session| session_deadline(session, &self.limits));
-        connections.chain(sessions).min()
+        let held = self.pools.values().filter_map(|pool| pool.held_until);
+        connections.chain(sessions).chain(held).min()
     }
 }
 

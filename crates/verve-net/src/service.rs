@@ -39,6 +39,10 @@ pub struct NetConfig {
     /// lookup, the connection to each of the name's addresses (a timed-out one passes to the
     /// next), and the proxy's tunnel with the TLS handshake: 30 s.
     pub connect_timeout: Duration,
+    /// How long the other requests of a secure pool wait for its first connection, which may
+    /// come up as an HTTP/2 session that carries them all, before they open their own: 300 ms,
+    /// as Chromium throttles them. Not for an origin known to speak only HTTP/1.1.
+    pub session_wait: Duration,
 }
 
 impl Default for NetConfig {
@@ -51,6 +55,7 @@ impl Default for NetConfig {
             idle_used: Duration::from_secs(300),
             idle_unused: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(30),
+            session_wait: Duration::from_millis(300),
         }
     }
 }
