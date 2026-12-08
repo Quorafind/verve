@@ -334,6 +334,7 @@ impl Manager {
         pool.idle.push(Idle::new(connection));
         pool.dispatch();
         self.settle(&key);
+        self.settle_when_full();
     }
 
     fn connected(&mut self, key: &Arc<PoolKey>, outcome: Result<Connection, Failure>) {
@@ -349,6 +350,7 @@ impl Manager {
             Err(failure) => pool.fail_oldest(&failure),
         }
         self.settle(key);
+        self.settle_when_full();
     }
 
     /// Starts connect jobs for the requests that wait with none under way for them, while the
@@ -376,6 +378,16 @@ impl Manager {
         }
         self.pools
             .retain(|_, pool| pool.count.load(Ordering::Relaxed) > 0 || !pool.waiters.is_empty());
+    }
+
+    /// Settles every pool with requests waiting when the process is at its limit: a connection
+    /// that has just become idle is room for the pools that wait on the process's limit, and
+    /// nothing else tells them, since no connection has closed. Below the limit no pool waits
+    /// for room, only for its own connections.
+    fn settle_when_full(&mut self) {
+        if self.total.load(Ordering::Relaxed) >= self.limits.total {
+            self.settle_all();
+        }
     }
 
     fn wants_connection(&mut self, key: &PoolKey) -> bool {
