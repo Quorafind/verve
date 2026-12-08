@@ -10,22 +10,22 @@
 //! code point of the same number.
 
 #[derive(Debug)]
-pub(super) struct Head {
-    pub(super) method: String,
-    pub(super) path: String,
-    pub(super) status: u16,
-    pub(super) reason: String,
-    pub(super) version: u8,
-    pub(super) headers: Vec<(String, String)>,
-    pub(super) upgrade: bool,
+pub struct Head {
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub reason: String,
+    pub version: u8,
+    pub headers: Vec<(String, String)>,
+    pub upgrade: bool,
 }
-pub(super) enum Action {
+pub enum Action {
     Head(Head),
     Body(Vec<u8>),
     Trailers(Vec<(String, String)>),
     End,
 }
-pub(super) enum Mode {
+pub enum Mode {
     Head,
     Length(usize),
     Size,
@@ -36,15 +36,15 @@ pub(super) enum Mode {
     End,
     Upgraded,
 }
-pub(super) struct Parser {
-    pub(super) buffer: Vec<u8>,
-    pub(super) mode: Mode,
+pub struct Parser {
+    pub buffer: Vec<u8>,
+    pub mode: Mode,
     response: bool,
-    pub(super) head_request: bool,
-    pub(super) lenient: bool,
+    pub head_request: bool,
+    pub lenient: bool,
 }
 impl Parser {
-    pub(super) fn new(response: bool) -> Self {
+    pub fn new(response: bool) -> Self {
         Self {
             buffer: Vec::new(),
             mode: Mode::Head,
@@ -56,7 +56,7 @@ impl Parser {
 
     /// The connection has ended. A lenient response's head cut short by it is the head: answers
     /// whether there is one to step to.
-    pub(super) fn close(&mut self) -> bool {
+    pub fn close(&mut self) -> bool {
         let cut = self.lenient
             && self.response
             && matches!(self.mode, Mode::Head)
@@ -66,7 +66,7 @@ impl Parser {
         }
         cut
     }
-    pub(super) fn step(&mut self) -> Result<Option<Action>, String> {
+    pub fn step(&mut self) -> Result<Option<Action>, String> {
         match self.mode {
             Mode::Head => {
                 let lenient = self.lenient && self.response;
