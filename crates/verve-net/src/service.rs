@@ -72,15 +72,23 @@ struct Job {
     sink: Guarded,
 }
 
-/// Takes a request out of the table when its task ends: finished, cancelled or panicked.
+/// Takes a request out of the table when its task ends: finished, cancelled or panicked. Only
+/// its own entry: a later request given the same id after a `cancel` keeps its own.
 struct Registered {
     jobs: Arc<Jobs>,
     id: u64,
+    sink: Guarded,
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        lock(&self.jobs).remove(&self.id);
+        let mut jobs = lock(&self.jobs);
+        if jobs
+            .get(&self.id)
+            .is_some_and(|job| job.sink.is(&self.sink))
+        {
+            jobs.remove(&self.id);
+        }
     }
 }
 
@@ -112,11 +120,12 @@ impl NetService {
     pub fn start(&self, request: Request, sink: Box<dyn Sink>) {
         let id = request.id;
         let (pulls, credit) = mpsc::unbounded_channel();
+        let sink = Guarded::new(sink);
         let registered = Registered {
             jobs: Arc::clone(&self.jobs),
             id,
+            sink: sink.clone(),
         };
-        let sink = Guarded::new(sink);
         let pools = self.pools.clone();
         let task_sink = sink.clone();
         // The task's end takes the entry out; holding the table until it is in keeps a task that
