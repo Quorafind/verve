@@ -9,6 +9,9 @@
 //! Header values are byte strings, as Node and the Fetch standard read them: a byte is the
 //! code point of the same number.
 
+/// A message head: a response's `status` and `reason`, or a request's `method` and `path`, with
+/// its minor `version` (`1` for HTTP/1.1), its headers as byte strings, in order, and whether it
+/// switches protocols.
 #[derive(Debug)]
 pub struct Head {
     pub method: String,
@@ -19,12 +22,15 @@ pub struct Head {
     pub headers: Vec<(String, String)>,
     pub upgrade: bool,
 }
+/// What a step of the parser found.
 pub enum Action {
     Head(Head),
     Body(Vec<u8>),
     Trailers(Vec<(String, String)>),
     End,
 }
+/// Where the parser is in a message: reading a head, or a body framed by a length, by chunks,
+/// or by the connection's end.
 pub enum Mode {
     Head,
     Length(usize),
@@ -36,6 +42,7 @@ pub enum Mode {
     End,
     Upgraded,
 }
+/// An incremental parser: bytes go onto `buffer`, and `step` takes what they make.
 pub struct Parser {
     pub buffer: Vec<u8>,
     pub mode: Mode,
@@ -44,6 +51,7 @@ pub struct Parser {
     pub lenient: bool,
 }
 impl Parser {
+    /// A parser of responses, or of requests.
     pub fn new(response: bool) -> Self {
         Self {
             buffer: Vec::new(),
@@ -66,6 +74,8 @@ impl Parser {
         }
         cut
     }
+    /// The next head, body chunk (at most 64 KB), trailers or end the buffer holds, or `None` when
+    /// it needs more bytes. An error is the `HPE_` code of what is wrong.
     pub fn step(&mut self) -> Result<Option<Action>, String> {
         match self.mode {
             Mode::Head => {
@@ -321,9 +331,12 @@ fn lenient_end(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// The parts of a lenient head: status, reason, minor version and headers.
+type LenientHead = (u16, String, u8, Vec<(String, String)>);
+
 /// A response's head, read as Chromium reads one: its status, reason, minor version and
 /// headers.
-fn lenient_head(bytes: &[u8]) -> Result<(u16, String, u8, Vec<(String, String)>), String> {
+fn lenient_head(bytes: &[u8]) -> Result<LenientHead, String> {
     let text = latin1(bytes);
     let mut lines = text
         .split('\n')
