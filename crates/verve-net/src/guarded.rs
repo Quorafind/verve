@@ -91,6 +91,11 @@ impl Guarded {
         }
     }
 
+    /// Whether `other` is this same request's sink, not another's.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Takes the sink away and drops it: nothing is told to it from now on.
     pub(crate) fn withdraw(&self) {
         let taken = mem::replace(&mut *self.state(), State::Done);
