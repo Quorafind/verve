@@ -117,7 +117,8 @@ impl NetService {
         })
     }
 
-    /// Sends `request` and answers `sink`. The body does not flow until [`NetService::pull`].
+    /// Sends `request` and answers `sink`. The body is read ahead of the reader, up to 512 KB, and
+    /// reaches the sink a chunk for each [`NetService::pull`].
     pub fn start(&self, request: Request, sink: Box<dyn Sink>) {
         let id = request.id;
         let (pulls, credit) = mpsc::unbounded_channel();

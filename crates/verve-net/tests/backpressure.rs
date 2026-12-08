@@ -1,4 +1,5 @@
-//! A body flows only for the pulls of its reader, and a request nobody wants any more stops.
+//! A body flows to its reader a chunk for each pull, a small one is read ahead so that it holds no
+//! connection, and a request nobody wants any more stops.
 #![allow(clippy::unwrap_used)]
 
 mod support;
@@ -48,6 +49,34 @@ fn a_body_flows_one_chunk_for_each_pull() {
         }
     }
     assert_eq!(length, 1_000_000);
+}
+
+#[test]
+fn a_small_body_nobody_reads_yet_leaves_its_connection_to_the_next_request() {
+    let server = Server::plain(|_, stream| {
+        while let Some(received) = read_request(stream) {
+            if ok(stream, received.path()).is_err() {
+                return;
+            }
+        }
+    });
+    let config = NetConfig {
+        max_per_pool: 1,
+        ..NetConfig::default()
+    };
+    let service = NetService::new(config).unwrap();
+    // `/unread` is answered and read ahead; its reader has not pulled.
+    let unread = start(&service, get(&server.url("/unread")));
+    assert!(matches!(unread.next(), Event::Head { status: 200, .. }));
+    // The pool's one connection is free for `/next` all the same.
+    assert_eq!(
+        fetch(&service, get(&server.url("/next"))).unwrap().text(),
+        "/next"
+    );
+    service.pull(unread.id);
+    assert!(matches!(unread.next(), Event::Chunk(bytes) if bytes == b"/unread"));
+    assert!(matches!(unread.next(), Event::End));
+    assert_eq!(server.accepted(), 1);
 }
 
 #[test]
