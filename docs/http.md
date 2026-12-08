@@ -189,17 +189,34 @@ below.
   (`src/network/fetch/source.rs`: `Message` or `Transport(id)`), `answered` (the head's
   preflight, gate and `proceed`), `feed` (decode and enqueue one chunk) and `body_end`. The Node
   path calls the same functions, so this part of the diff touches code both paths run.
+- **After the head.** What the transport says of the body before the body has a stream is kept on
+  the `Flight` and heard once the response is in its reader's hands (`Source::handed_over`, called
+  at the end of `respond`). The host may take its time over the head, and a transport may end a
+  request that needs no pull (`Content-Length: 0`, `HEAD`, `204`, `304`) right after its head, so
+  an end that came during the decision is not lost. An end with no head is a hang-up: the fetch
+  fails as the Node path does when the server closes the connection unanswered, `ECONNRESET`
+  with "socket hang up". The `Transport` documentation states what a transport may say, and when.
 - **Pulling.** `Hop::paused` means "the stream will want the next chunk". A chunk sets it before
   `feed` enqueues, so a pending read's pull inside `feed` asks for the next chunk at once, and
   `pull_body` asks the transport only when the flag is set. A chunk that decodes to nothing asks
   again by itself. There is never more than one pull out.
 - **Cancelling.** `Source::drain` is `cancel` on a transport: a redirect, a preflight, a `204`
   or `HEAD` answer, a stale hop. `teardown` cancels a hop still out. An end or a failure removes
-  the flight first, so the realm never cancels what the transport finished.
+  the flight first, so the realm never cancels what the transport finished. A realm that goes
+  away (`Runtime`'s `Drop`, which a worker's realm reaches when its thread ends, and the realm
+  that fetches a remote worker script) cancels each hop it still has out
+  (`flight::cancel_all`); a hop a transport keeps busy would hold one of its pool's connections
+  until the server closed it.
 - **Route.** `chosen_route` (what `set_route` does) picks the host's `BrowserNet::proxy`;
   `Route::Realm` resolves the realm's `ProxyEnv` with `proxy::Config::route(https, true, ...)`,
   so `NO_PROXY` and the `https:` fallback to `HTTP_PROXY` match the `fetch` path. A proxy the
-  realm cannot use fails the fetch with `ERR_PROXY_INVALID_CONFIG`, before the transport.
+  realm cannot use fails the fetch with `ERR_PROXY_INVALID_CONFIG`, before the transport. A
+  proxy the host names is held to the realm's own sockets' rule (`reactor.rs`, `ConnectVia`): it
+  must be one the embedder configured, or have an outbound rule of its own, else the fetch fails
+  with `EACCES` ("connect EACCES") and the transport is not asked.
+- **Headers.** The headers go to the transport as `http.request` would have been given them: a
+  name the host's `before_send` adds a second time is one header, at the place of its first, with
+  the value of its last (`agent::merged`).
 - **Workers.** `Grant` carries the transport, for the worker's realm and for the realm that
   fetches a remote worker script.
 - **Tests.** `tests/support/transport.rs` is a canned transport on a thread of its own; its log
@@ -221,6 +238,11 @@ below.
 - `Transport::cancel` may reach a transport after it finished the request, when the realm had not
   heard the end yet. A transport ignores it; the canned one logs `cancel after the end`.
 - `Inbound::Fail` carries a host's `NetError`, not a Node code, so `Inbound::Broke` is new.
+- A `Transport` is called from the threads of the realms that use it, not from one: a page's, and
+  each of its workers'. Its documentation says so.
+- The `cause` of a failure a transport reports is an error with the `code` and the `message` it
+  gave. The Node path's errors also have `errno`, `syscall`, `address` and `port`; a transport
+  does not give them, and nothing in the realm reads them.
 
 **What step 1 did not do.**
 - No `agent::retry`. A transport retries a request that a reused connection dropped before any
@@ -235,15 +257,16 @@ below.
   Node's own `http` and `https` do not use the transport.
 
 **Known issues and open questions.**
-- The tests were written and compiled (`cargo check -p verve --all-targets`, and
-  `-p verve-dom --test transport`) but not run, as agents do not run `cargo test`. Their
-  expectations come from reading the code. The least certain ones are the console message and the
-  `cause` of a Chromium-style failure (`TypeError: Failed to fetch` with a `null` cause), the host
-  events of a failed hop, the `AbortError` a body reads after an abort, and the pull counts of
-  the lazy reader (two).
+- The tests were written by an agent that does not run `cargo test`; the coordinator ran them,
+  with the review's fixes (below): all 35 of `tests/transport.rs` (four runs) and 4 of
+  `crates/verve-dom/tests/transport.rs` pass, as do the paths the refactor touches
+  (`fetch_network`, `browser_net`, `fetch`, `worker`, `network`, `proxy`, `network::fetch`, and
+  verve-dom's `cors` and `xhr`). Two of the first tests read `result` before their loops had
+  filled it, and were fixed.
 - A response whose body nobody reads, nor cancels, keeps its flight, and so the fetch, rooted
-  until the transport ends it. The Node path holds the message the same way. An idle timeout in
-  the transport bounds it; the realm does not yet cancel a body whose `Response` is collected.
+  until the transport ends it or its realm goes away. The Node path holds the message the same
+  way. An idle timeout in the transport bounds it; the realm does not yet cancel a body whose
+  `Response` is collected.
 - `cargo clippy -p verve --all-targets -- -D warnings` stops on three lints in files this step
   does not touch, with this toolchain (1.95): `type_complexity` in `src/blob.rs:17` and
   `src/network/http/parser.rs:326`, and `double_ended_iterator_last` in
@@ -251,6 +274,23 @@ below.
 - A synchronous `XMLHttpRequest` in a document cannot set a `timeout`, so the transport's wait
   for a hop that never answers has no test there; a worker's synchronous request can, and has
   none yet.
+
+**What the review changed.**
+- An end that came while the host was deciding about the head was lost, and the body never ended.
+  The flight now keeps what the transport says after the head until the response has a reader
+  (see "After the head"); an end with no head fails the fetch. Tests: an end or a failure that
+  needs no pull, under a host that decides late, and without a host; an end with no head.
+- The headers a transport gets are the ones `http.request` would send, a repeated name merged
+  (`agent::merged`). A test compares them with what the realm's own client writes to a loopback
+  server.
+- A realm that goes away cancels the hops it has out. Tests: a page realm that is dropped, and a
+  worker that is terminated.
+- A proxy the host names is checked against the permissions as the reactor checks it. Test: the
+  refused, the ruled and the configured cases.
+- The transport's contract says what it may say and when, and that it is called from several
+  threads. The public items have documentation.
+- The tests that asserted an absence (no pull after a cancel, no cancel after an end) now run
+  the realm on, and wait for the transport's thread to handle what it was sent, before they count.
 
 ## Step 2: `crates/verve-net`, HTTP/1.1
 
