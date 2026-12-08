@@ -1,10 +1,13 @@
 //! One request on its way: it takes a connection from its pool, writes itself, reads the head
 //! and relays the body as the reader pulls it.
 //!
-//! The service reads a socket for a body only while the reader has a pull outstanding, and a
-//! pull answers with one chunk of at most 64 KB. A request that is cancelled is dropped where it
-//! stands, so a body that is not finished closes its connection.
+//! The service reads a body ahead of its reader, up to [`READ_AHEAD`] bytes the reader has not
+//! pulled, as Chromium's network service fills a page's data pipe: a response that fits is read
+//! whole and its connection goes back to the pool at once, whether the page reads the body later
+//! or never. A pull answers with one chunk of at most 64 KB. A request that is cancelled is
+//! dropped where it stands, so a body that is not finished closes its connection.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use tokio::io::AsyncWriteExt;
@@ -19,6 +22,10 @@ use crate::{Request, wire};
 
 /// The pulls of a request that no chunk has answered yet, one message each.
 pub(crate) type Pulls = UnboundedReceiver<()>;
+
+/// How much of a body is read before its reader asks for it. A page that never reads a small
+/// body, or that waits on a synchronous request meanwhile, then holds no connection for it.
+const READ_AHEAD: usize = 512 * 1024;
 
 /// Runs `request` to its end, and tells `sink` how it ended.
 pub(crate) async fn run(pool: Handle, request: Request, sink: Guarded, mut pulls: Pulls) {
@@ -53,12 +60,17 @@ async fn exchange(
         let mut connection = pool.acquire(&key, fresh).await?;
         let reused = connection.reused;
         match answer(&mut connection.stream, request, &bytes, sink, pulls).await {
-            Ok(keep) => {
-                if keep {
+            Ok(answered) => {
+                // The connection is free as soon as the response is read: what the reader has not
+                // pulled yet is in `body`.
+                if answered.keep && answered.ended.is_ok() {
                     connection.used = true;
                     pool.release(connection);
+                } else {
+                    drop(connection);
                 }
-                return Ok(());
+                answered.body.drain(sink, pulls).await?;
+                return answered.ended;
             }
             Err(Attempt::Lost(_)) if reused => fresh = true,
             Err(Attempt::Lost(failure) | Attempt::Failed(failure)) => return Err(failure),
@@ -66,14 +78,24 @@ async fn exchange(
     }
 }
 
-/// Writes the request and relays the answer: whether the connection can carry another request.
+/// A response read from its connection.
+struct Answered {
+    /// Whether the connection can carry another request.
+    keep: bool,
+    /// What of the body the reader has not pulled yet.
+    body: Body,
+    /// How the body ended: complete, or failed after what `body` holds.
+    ended: Result<(), Failure>,
+}
+
+/// Writes the request, gives the sink the head, and reads the body ahead of the reader.
 async fn answer(
     stream: &mut Stream,
     request: &Request,
     bytes: &[u8],
     sink: &Guarded,
     pulls: &mut Pulls,
-) -> Result<bool, Attempt> {
+) -> Result<Answered, Attempt> {
     let sent = async {
         stream.write_all(bytes).await?;
         stream.flush().await
@@ -88,10 +110,13 @@ async fn answer(
         && !wire::closes(&request.headers)
         && !matches!(parser.mode, Mode::UntilClose);
     sink.head(head.status, head.reason, head.headers);
-    relay_body(stream, &mut parser, sink, pulls)
-        .await
-        .map_err(Attempt::Failed)?;
-    Ok(keep && parser.buffer.is_empty())
+    let mut body = Body::default();
+    let ended = read_body(stream, &mut parser, sink, pulls, &mut body).await;
+    Ok(Answered {
+        keep: keep && parser.buffer.is_empty(),
+        body,
+        ended,
+    })
 }
 
 /// Reads until the final head, passing over the informational ones.
@@ -131,43 +156,77 @@ fn unanswered(silent: bool, failure: Failure) -> Attempt {
     }
 }
 
-/// Hands the body to the sink, a chunk for each pull, reading the socket only for a pull.
-async fn relay_body(
+/// A body read ahead of its reader: the chunks no pull has asked for yet, and the pulls no chunk
+/// has answered yet.
+#[derive(Default)]
+struct Body {
+    chunks: VecDeque<Vec<u8>>,
+    held: usize,
+    credit: usize,
+}
+
+impl Body {
+    /// Answers the pulls it can with the chunks it holds.
+    fn give(&mut self, sink: &Guarded) {
+        while self.credit > 0
+            && let Some(chunk) = self.chunks.pop_front()
+        {
+            self.held -= chunk.len();
+            self.credit -= 1;
+            sink.chunk(chunk);
+        }
+    }
+
+    /// Hands the reader what is left, a chunk for each pull.
+    async fn drain(mut self, sink: &Guarded, pulls: &mut Pulls) -> Result<(), Failure> {
+        loop {
+            self.give(sink);
+            if self.chunks.is_empty() {
+                return Ok(());
+            }
+            pulls.recv().await.ok_or_else(Failure::stopped)?;
+            self.credit += 1;
+        }
+    }
+}
+
+/// Reads the body into `body` while it holds less than [`READ_AHEAD`], and answers each pull with
+/// a chunk as it goes: `Ok` once the response is complete.
+async fn read_body(
     stream: &mut Stream,
     parser: &mut Parser,
     sink: &Guarded,
     pulls: &mut Pulls,
+    body: &mut Body,
 ) -> Result<(), Failure> {
-    // Whether a pull has been taken and no chunk has answered it.
-    let mut taken = false;
     loop {
+        body.give(sink);
         match parser.step() {
             Ok(Some(Action::Body(bytes))) => {
-                take(pulls, &mut taken).await?;
-                taken = false;
-                sink.chunk(bytes);
+                body.held += bytes.len();
+                body.chunks.push_back(bytes);
             }
             Ok(Some(Action::End)) => return Ok(()),
             Ok(Some(_)) => {}
+            Ok(None) if body.held >= READ_AHEAD => {
+                pulls.recv().await.ok_or_else(Failure::stopped)?;
+                body.credit += 1;
+            }
             Ok(None) => {
-                take(pulls, &mut taken).await?;
-                match fill(stream, &mut parser.buffer).await {
-                    Ok(0) if matches!(parser.mode, Mode::UntilClose) => return Ok(()),
-                    Ok(0) => return Err(Failure::aborted()),
-                    Ok(_) => {}
-                    Err(error) => return Err(Failure::io("read", &error)),
+                tokio::select! {
+                    pull = pulls.recv() => {
+                        pull.ok_or_else(Failure::stopped)?;
+                        body.credit += 1;
+                    }
+                    filled = fill(stream, &mut parser.buffer) => match filled {
+                        Ok(0) if matches!(parser.mode, Mode::UntilClose) => return Ok(()),
+                        Ok(0) => return Err(Failure::aborted()),
+                        Ok(_) => {}
+                        Err(error) => return Err(Failure::io("read", &error)),
+                    },
                 }
             }
             Err(code) => return Err(Failure::parse(&code)),
         }
     }
-}
-
-/// Waits for a pull, unless one is taken already.
-async fn take(pulls: &mut Pulls, taken: &mut bool) -> Result<(), Failure> {
-    if !*taken {
-        pulls.recv().await.ok_or_else(Failure::stopped)?;
-        *taken = true;
-    }
-    Ok(())
 }
