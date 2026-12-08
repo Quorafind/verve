@@ -3,7 +3,7 @@ name = "verve-net"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Verve's network service: one pool of HTTP/1.1 connections for every tab, frame and worker of a process, with late binding, proxies and TLS."
+description = "Verve's network service: one pool of HTTP/1.1 and HTTP/2 connections for every tab, frame and worker of a process, with late binding, proxies and TLS."
 publish = false
 
 # The service runs on threads of its own and owns every connection a page's requests use. It has
@@ -23,6 +23,11 @@ webpki-roots = "1.0"
 rustls-native-certs = "0.8"
 # A request's address.
 url = "2.5"
+# HTTP/2, for a connection whose TLS handshake chose `h2`: the streams, their flow control and
+# HPACK. `http` holds the heads it takes and gives, `bytes` the pieces of a body.
+h2 = "0.4"
+http = "1"
+bytes = "1"
 
 [dev-dependencies]
 # TLS tests sign a certificate for their server as they run: the repository keeps no private key.

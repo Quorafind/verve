@@ -14,6 +14,8 @@ use std::time::Duration;
 use url::Url;
 use verve_net::{CacheMode, NetService, Request, Resolve, Route, Sink};
 
+pub mod h2server;
+
 /// How long a test waits for an event it expects, before it fails.
 pub const WAIT: Duration = Duration::from_secs(10);
 /// How long a test watches for an event that must not come.
@@ -416,6 +418,15 @@ pub struct Identity {
     /// The certificate in DER, to be trusted through `NetConfig::extra_roots`.
     pub certificate: Vec<u8>,
     config: Arc<rustls::ServerConfig>,
+}
+
+impl Identity {
+    /// The server configuration, choosing among `protocols` in ALPN (in its order of preference).
+    pub fn speaking(&self, protocols: &[&[u8]]) -> Arc<rustls::ServerConfig> {
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
+        Arc::new(config)
+    }
 }
 
 pub fn identity(name: &str) -> Identity {

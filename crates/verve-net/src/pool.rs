@@ -7,23 +7,29 @@
 //! most [`NetConfig::max_per_pool`] connections and the process [`NetConfig::max_total`], and
 //! gives up its oldest idle connection when a request needs the room.
 //!
-//! A connection a request holds is exclusive to it. HTTP/2 (step 4 of `docs/http.md`) changes
-//! this: one connection per pool, shared by the requests on its streams, so that a pool's queue is
-//! served by stream slots as well as by whole connections. `Idle` and `dispatch` are where it
-//! goes.
+//! An HTTP/1.1 connection a request holds is exclusive to it. A connection whose TLS handshake
+//! chose HTTP/2 becomes the pool's session instead: every request of the pool takes a stream of it
+//! ([`Lease::Shared`]), and the pool opens no other connection while it is usable. A connection that
+//! comes up as HTTP/2 while the pool has a session is not needed and closes, and the pool's other
+//! connect jobs stop. A pool whose origin spoke HTTP/2 before opens one connection at a time, so
+//! that its requests wait for the session instead of opening connections of their own.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
+use h2::client::SendRequest;
 use tokio::runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until};
 
 use crate::connect::Dialer;
 use crate::failure::Failure;
+use crate::http2::{self, Session, State};
 use crate::service::NetConfig;
 use crate::stream::Stream;
 use crate::{Request, Route};
@@ -66,6 +72,51 @@ impl PoolKey {
             route: request.route.clone(),
             credentials: request.credentials,
         })
+    }
+
+    /// The server the pool's connections go to, which speaks the same protocols whatever the
+    /// route and credentials.
+    fn origin(&self) -> (String, u16) {
+        (self.host.clone(), self.port)
+    }
+}
+
+/// What a request is given to send itself on.
+pub(crate) enum Lease {
+    /// An HTTP/1.1 connection, the request's alone until it gives it back.
+    Exclusive(Connection),
+    /// The pool's HTTP/2 session, shared with the other requests on it.
+    Shared(Shared),
+}
+
+/// A request's lease of an HTTP/2 session. Dropping it when the request is done lets the session
+/// idle once no request holds one.
+pub(crate) struct Shared {
+    pub sender: SendRequest<Bytes>,
+    pub state: Arc<State>,
+    /// Whether the session had carried a request before: one lost on it may be sent again.
+    pub reused: bool,
+    manager: UnboundedSender<Message>,
+}
+
+impl Shared {
+    fn of(session: &Session, manager: &UnboundedSender<Message>) -> Self {
+        Self {
+            sender: session.sender.clone(),
+            state: Arc::clone(&session.state),
+            reused: session.state.begin(),
+            manager: manager.clone(),
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if self.state.end() {
+            // The manager times the session's idling from now. A service that has stopped has
+            // nothing to time.
+            let _ = self.manager.send(Message::Quiet);
+        }
     }
 }
 
@@ -125,7 +176,13 @@ impl Drop for Slot {
     }
 }
 
-type Reply = oneshot::Sender<Result<Connection, Failure>>;
+type Reply = oneshot::Sender<Result<Lease, Failure>>;
+
+/// What a connect job brought up.
+enum Opened {
+    Http1(Connection),
+    Http2(Session),
+}
 
 enum Message {
     /// A request needs a connection. A `fresh` one must be a connection that has just come up,
@@ -140,10 +197,13 @@ enum Message {
     /// A connect job is over.
     Connected {
         key: Arc<PoolKey>,
-        outcome: Result<Connection, Failure>,
+        job: u64,
+        outcome: Result<Opened, Failure>,
     },
     /// A slot was dropped: a connection closed, or a connect job ended.
     Freed,
+    /// A session's last request let go of it.
+    Quiet,
 }
 
 /// What a request holds to ask the pools for connections.
@@ -153,13 +213,9 @@ pub(crate) struct Handle {
 }
 
 impl Handle {
-    /// The first connection of `key`'s pool to come free; the failure of the connect job that
-    /// was given this request's place when it failed.
-    pub(crate) async fn acquire(
-        &self,
-        key: &Arc<PoolKey>,
-        fresh: bool,
-    ) -> Result<Connection, Failure> {
+    /// The first connection of `key`'s pool to come free, or a stream of its session; the
+    /// failure of the connect job that was given this request's place when it failed.
+    pub(crate) async fn acquire(&self, key: &Arc<PoolKey>, fresh: bool) -> Result<Lease, Failure> {
         let (reply, answer) = oneshot::channel();
         let message = Message::Acquire {
             key: Arc::clone(key),
@@ -193,6 +249,8 @@ pub(crate) fn spawn(runtime: &runtime::Handle, config: &NetConfig) -> Handle {
         },
         dialer: Arc::new(Dialer::new(config)),
         sender: sender.clone(),
+        multiplexed: HashSet::new(),
+        jobs: 0,
     };
     runtime.spawn(manager.run(inbox));
     Handle { manager: sender }
@@ -213,16 +271,22 @@ struct Manager {
     limits: Limits,
     dialer: Arc<Dialer>,
     sender: UnboundedSender<Message>,
+    /// The origins whose last connection came up as HTTP/2.
+    multiplexed: HashSet<(String, u16)>,
+    /// The connect jobs started, to name the next.
+    jobs: u64,
 }
 
 #[derive(Default)]
 struct Pool {
     /// The connections open or opening, as their slots count them.
     count: Arc<AtomicUsize>,
-    /// The connect jobs under way.
-    connecting: usize,
+    /// The connect jobs under way, by number.
+    connecting: HashMap<u64, AbortHandle>,
     /// Oldest first.
     idle: Vec<Idle>,
+    /// The HTTP/2 session that takes the pool's requests; only one that is usable is kept.
+    session: Option<Session>,
     /// Oldest first.
     waiters: VecDeque<Waiter>,
 }
@@ -258,7 +322,20 @@ impl Idle {
 }
 
 impl Pool {
-    /// Gives the idle connections to the oldest waiters that can take them: not a retry, which
+    /// Forgets a session that takes no more requests: the requests on it hold it until they are
+    /// done, and then it closes.
+    fn prune(&mut self) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.state.is_usable())
+        {
+            self.session = None;
+        }
+    }
+
+    /// Gives every waiter a stream of the session, if the pool has one; else the idle
+    /// connections to the oldest waiters that can take them: not a retry, which
     /// takes only a connection that has just come up (`offer_new`), so that it cannot meet a
     /// second connection the server has closed.
     ///
@@ -267,14 +344,26 @@ impl Pool {
     /// take is left for `Manager::make_room` to close, and the connection opened in its place
     /// reaches the retry in its turn. Otherwise a steady queue would take every connection that
     /// comes free, and the retry would wait until one closed.
-    fn dispatch(&mut self, full: bool) {
+    fn dispatch(&mut self, full: bool, manager: &UnboundedSender<Message>) {
+        self.prune();
+        if let Some(session) = &self.session {
+            for waiter in std::mem::take(&mut self.waiters) {
+                if waiter.reply.is_closed() {
+                    continue;
+                }
+                let lease = Lease::Shared(Shared::of(session, manager));
+                // A request that gave up since drops its lease with the reply.
+                let _ = waiter.reply.send(Ok(lease));
+            }
+            return;
+        }
         let mut stopped = false;
         for waiter in std::mem::take(&mut self.waiters) {
             if waiter.reply.is_closed() {
                 continue;
             }
             // The connect jobs under way go to the first waiters left in the queue.
-            if waiter.fresh && full && self.waiters.len() >= self.connecting {
+            if waiter.fresh && full && self.waiters.len() >= self.connecting.len() {
                 stopped = true;
             }
             let taken = if waiter.fresh || stopped {
@@ -287,7 +376,9 @@ impl Pool {
                 continue;
             };
             // A request that gave up since leaves the connection to the next.
-            if let Err(Ok(connection)) = waiter.reply.send(Ok(connection)) {
+            if let Err(Ok(Lease::Exclusive(connection))) =
+                waiter.reply.send(Ok(Lease::Exclusive(connection)))
+            {
                 self.idle.push(Idle::new(connection));
             }
         }
@@ -310,14 +401,56 @@ impl Pool {
     fn offer_new(&mut self, connection: Connection) {
         let mut connection = connection;
         while let Some(waiter) = self.waiters.pop_front() {
-            match waiter.reply.send(Ok(connection)) {
+            match waiter.reply.send(Ok(Lease::Exclusive(connection))) {
                 Ok(()) => return,
-                Err(Ok(returned)) => connection = returned,
-                // Only a connection was sent.
-                Err(Err(_)) => return,
+                Err(Ok(Lease::Exclusive(returned))) => connection = returned,
+                // Only this connection was sent.
+                Err(_) => return,
             }
         }
         self.idle.push(Idle::new(connection));
+    }
+
+    /// Takes a session that has just come up: it serves every waiter, and the pool's other
+    /// connect jobs stop. One that comes up while the pool has a usable session is dropped, and
+    /// its connection closes.
+    fn install(&mut self, session: Session, manager: &UnboundedSender<Message>) {
+        self.prune();
+        if self.session.is_some() {
+            return;
+        }
+        self.session = Some(session);
+        for (_, job) in self.connecting.drain() {
+            job.abort();
+        }
+        self.dispatch(false, manager);
+    }
+
+    /// When the pool's oldest idle connection or idle session began idling.
+    fn oldest_idle(&self) -> Option<Instant> {
+        let connection = self.idle.first().map(|idle| idle.since);
+        let session = self
+            .session
+            .as_ref()
+            .and_then(|session| session.state.quiet())
+            .map(|(since, _)| since);
+        connection.into_iter().chain(session).min()
+    }
+
+    /// Closes the pool's oldest idle connection or idle session.
+    fn close_oldest_idle(&mut self) {
+        let connection = self.idle.first().map(|idle| idle.since);
+        let session = self
+            .session
+            .as_ref()
+            .and_then(|session| session.state.quiet())
+            .map(|(since, _)| since);
+        match (connection, session) {
+            (Some(connection), Some(session)) if session < connection => self.session = None,
+            (Some(_), _) => drop(self.idle.remove(0)),
+            (None, Some(_)) => self.session = None,
+            (None, None) => {}
+        }
     }
 
     /// Fails the oldest request still waiting: the connect job that was to serve it failed.
@@ -347,8 +480,10 @@ impl Manager {
             match message {
                 Message::Acquire { key, fresh, reply } => self.acquire(&key, fresh, reply),
                 Message::Release(connection) => self.keep(connection),
-                Message::Connected { key, outcome } => self.connected(&key, outcome),
+                Message::Connected { key, job, outcome } => self.connected(&key, job, outcome),
                 Message::Freed => self.settle_all(),
+                // The loop times the session's idling from its next deadline.
+                Message::Quiet => {}
             }
         }
     }
@@ -357,7 +492,7 @@ impl Manager {
         let full = self.is_full(key);
         let pool = self.pools.entry(Arc::clone(key)).or_default();
         pool.waiters.push_back(Waiter { reply, fresh });
-        pool.dispatch(full);
+        pool.dispatch(full, &self.sender);
         self.settle(key);
     }
 
@@ -368,18 +503,27 @@ impl Manager {
             return;
         };
         pool.idle.push(Idle::new(connection));
-        pool.dispatch(full);
+        pool.dispatch(full, &self.sender);
         self.settle(&key);
         self.settle_when_full();
     }
 
-    fn connected(&mut self, key: &Arc<PoolKey>, outcome: Result<Connection, Failure>) {
+    fn connected(&mut self, key: &Arc<PoolKey>, job: u64, outcome: Result<Opened, Failure>) {
         let Some(pool) = self.pools.get_mut(key.as_ref()) else {
             return;
         };
-        pool.connecting = pool.connecting.saturating_sub(1);
+        // A job stopped by a session that came up may have ended first: what it opened is used
+        // or dropped all the same.
+        pool.connecting.remove(&job);
         match outcome {
-            Ok(connection) => pool.offer_new(connection),
+            Ok(Opened::Http1(connection)) => {
+                self.multiplexed.remove(&key.origin());
+                pool.offer_new(connection);
+            }
+            Ok(Opened::Http2(session)) => {
+                self.multiplexed.insert(key.origin());
+                pool.install(session, &self.sender);
+            }
             Err(failure) => pool.fail_oldest(&failure),
         }
         self.settle(key);
@@ -400,6 +544,9 @@ impl Manager {
     /// Settles every pool with requests waiting, after a connection closed: its room may be what
     /// they wait for. Pools with nothing left in them are forgotten.
     fn settle_all(&mut self) {
+        for pool in self.pools.values_mut() {
+            pool.prune();
+        }
         let waiting: Vec<_> = self
             .pools
             .iter()
@@ -433,12 +580,23 @@ impl Manager {
         count >= self.limits.per_pool || self.total.load(Ordering::Relaxed) >= self.limits.total
     }
 
+    /// Whether `key`'s pool has requests waiting that no connect job under way is for. A pool
+    /// with a usable session needs no connection, and one whose origin spoke HTTP/2 before waits
+    /// for the one it is opening.
     fn wants_connection(&mut self, key: &PoolKey) -> bool {
+        let multiplexed = self.multiplexed.contains(&key.origin());
         let Some(pool) = self.pools.get_mut(key) else {
             return false;
         };
+        pool.prune();
         pool.waiters.retain(|waiter| !waiter.reply.is_closed());
-        pool.waiters.len() > pool.connecting
+        if pool.waiters.is_empty() || pool.session.is_some() {
+            return false;
+        }
+        if multiplexed {
+            return pool.connecting.is_empty();
+        }
+        pool.waiters.len() > pool.connecting.len()
     }
 
     /// Whether the pool can have one more connection: a pool at its limit, or the process at its
@@ -454,19 +612,20 @@ impl Manager {
         self.total.load(Ordering::Relaxed) < self.limits.total || self.evict(None)
     }
 
-    /// Closes the oldest idle connection, of the pool `only` or of any: whether there was one.
+    /// Closes the oldest idle connection or idle session, of the pool `only` or of any: whether
+    /// there was one.
     fn evict(&mut self, only: Option<&PoolKey>) -> bool {
         let oldest = self
             .pools
             .iter()
             .filter(|(key, _)| only.is_none_or(|only| only == key.as_ref()))
-            .filter_map(|(key, pool)| pool.idle.first().map(|idle| (idle.since, Arc::clone(key))))
+            .filter_map(|(key, pool)| pool.oldest_idle().map(|since| (since, Arc::clone(key))))
             .min_by_key(|(since, _)| *since);
         let Some((_, key)) = oldest else {
             return false;
         };
         if let Some(pool) = self.pools.get_mut(&key) {
-            drop(pool.idle.remove(0));
+            pool.close_oldest_idle();
         }
         true
     }
@@ -475,56 +634,92 @@ impl Manager {
         let Some(pool) = self.pools.get_mut(key.as_ref()) else {
             return;
         };
-        pool.connecting += 1;
+        let job = self.jobs;
+        self.jobs += 1;
         let slot = Slot::take(key, &pool.count, &self.total, &self.sender);
-        tokio::spawn(connect(
+        let task = tokio::spawn(connect(
             Arc::clone(&self.dialer),
             Arc::clone(key),
+            job,
             slot,
             self.sender.clone(),
         ));
+        pool.connecting.insert(job, task.abort_handle());
     }
 
-    /// Closes the idle connections that have gone unused for too long.
+    /// Closes the idle connections and sessions that have gone unused for too long.
     fn expire(&mut self) {
         let (now, limits) = (Instant::now(), self.limits);
         for pool in self.pools.values_mut() {
             pool.idle.retain(|idle| idle.deadline(&limits) > now);
+            let expired = pool
+                .session
+                .as_ref()
+                .and_then(|session| session_deadline(session, &limits))
+                .is_some_and(|deadline| deadline <= now);
+            if expired {
+                pool.session = None;
+            }
         }
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.pools
+        let connections = self
+            .pools
             .values()
             .flat_map(|pool| &pool.idle)
-            .map(|idle| idle.deadline(&self.limits))
-            .min()
+            .map(|idle| idle.deadline(&self.limits));
+        let sessions = self
+            .pools
+            .values()
+            .filter_map(|pool| pool.session.as_ref())
+            .filter_map(|session| session_deadline(session, &self.limits));
+        connections.chain(sessions).min()
     }
+}
+
+/// When an idle session is closed for lack of use, as an idle connection is: `None` while a
+/// request holds it.
+fn session_deadline(session: &Session, limits: &Limits) -> Option<Instant> {
+    let (since, used) = session.state.quiet()?;
+    let idle = if used {
+        limits.idle_used
+    } else {
+        limits.idle_unused
+    };
+    Some(since + idle)
 }
 
 /// A connect job: brings up a connection for `key`'s pool, for no request in particular, and
 /// tells the manager how it went.
+/// A connection that chose HTTP/2 runs on a task of its own, which holds the slot until the
+/// connection ends.
 async fn connect(
     dialer: Arc<Dialer>,
     key: Arc<PoolKey>,
+    job: u64,
     slot: Slot,
     manager: UnboundedSender<Message>,
 ) {
     // A failed job keeps its slot until the manager has heard of it: the pool is not forgotten
     // while a job's end is on its way.
     let (outcome, spare) = match dialer.open(&key).await {
+        Ok(stream) if stream.is_h2() => match http2::handshake(stream).await {
+            Ok(handshaken) => (Ok(Opened::Http2(handshaken.run(slot))), None),
+            Err(failure) => (Err(failure), Some(slot)),
+        },
         Ok(stream) => (
-            Ok(Connection {
+            Ok(Opened::Http1(Connection {
                 stream,
                 used: false,
                 reused: false,
                 slot,
-            }),
+            })),
             None,
         ),
         Err(failure) => (Err(failure), Some(slot)),
     };
     // A service that has stopped has no pool to tell.
-    let _ = manager.send(Message::Connected { key, outcome });
+    let _ = manager.send(Message::Connected { key, job, outcome });
     drop(spare);
 }

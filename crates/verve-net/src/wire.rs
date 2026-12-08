@@ -68,7 +68,7 @@ fn connection_has(headers: &[(String, String)], option: &str) -> bool {
         .any(|token| token.trim().eq_ignore_ascii_case(option))
 }
 
-fn has(headers: &[(String, String)], name: &str) -> bool {
+pub(crate) fn has(headers: &[(String, String)], name: &str) -> bool {
     headers
         .iter()
         .any(|(spelled, _)| spelled.eq_ignore_ascii_case(name))
@@ -82,7 +82,7 @@ fn add(head: &mut String, name: &str, value: &str) {
 }
 
 /// The length to send: the body's, or `0` for a `POST` or `PUT` with none, as browsers send it.
-fn content_length(request: &Request) -> Option<usize> {
+pub(crate) fn content_length(request: &Request) -> Option<usize> {
     let framed =
         has(&request.headers, "content-length") || has(&request.headers, "transfer-encoding");
     let empty_send = ["POST", "PUT"]
@@ -96,7 +96,7 @@ fn content_length(request: &Request) -> Option<usize> {
 }
 
 /// What `Host` says: the host, and the port when it is not the scheme's own.
-fn authority(url: &Url) -> String {
+pub(crate) fn authority(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     match url.port() {
         Some(port) => format!("{host}:{port}"),
@@ -117,7 +117,7 @@ fn target(url: &Url, absolute: bool) -> String {
 
 /// A head's bytes: a header is a byte string, each character a byte, as Node writes it; text
 /// beyond Latin-1 goes out as UTF-8.
-fn bytes_of(head: String) -> Vec<u8> {
+pub(crate) fn bytes_of(head: String) -> Vec<u8> {
     if head.chars().all(|c| u32::from(c) <= 0xff) {
         head.chars().map(|c| c as u8).collect()
     } else {
