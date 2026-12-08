@@ -1117,7 +1117,7 @@ fn respond(
     if let Some(resolvers) = with(fetch, |f| f.resolvers.take()) {
         let _ = resolvers.resolve(response.into(), cx);
     }
-    Ok(())
+    source.handed_over(cx)
 }
 
 // ─── The body, as it arrives ────────────────────────────────────────────────────────────────

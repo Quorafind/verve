@@ -64,8 +64,20 @@ impl Source {
                     invoke(message, "on", &[js_text(event), listener.into()], cx)?;
                 }
             }
-            Self::Transport(_) => with(fetch, |f| f.hop.paused = true),
+            Self::Transport(id) => {
+                with(fetch, |f| f.hop.paused = true);
+                flight::attach(*id, cx);
+            }
         }
         Ok(())
+    }
+
+    /// The response is in its reader's hands. What a transport said of the body before it had
+    /// a stream (its end, when it needed no pull) is heard now.
+    pub(super) fn handed_over(&self, cx: &mut Context) -> JsResult<()> {
+        match self {
+            Self::Message(_) => Ok(()),
+            Self::Transport(id) => flight::replay(*id, cx),
+        }
     }
 }
