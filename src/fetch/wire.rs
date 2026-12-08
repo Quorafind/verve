@@ -16,12 +16,19 @@ use crate::native::type_error;
 /// hop and heeds it nowhere else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CacheMode {
+    /// `default`: the cache is used as HTTP's rules say, and revalidated when it is stale.
     #[default]
     Default,
+    /// `no-store`: the cache is neither read nor written.
     NoStore,
+    /// `reload`: the cache is not read, and the response is stored.
     Reload,
+    /// `no-cache`: a stored response is revalidated before it is used.
     NoCache,
+    /// `force-cache`: a stored response is used, stale or not, and the network only when there
+    /// is none.
     ForceCache,
+    /// `only-if-cached`: a stored response is used, and the network never is.
     OnlyIfCached,
 }
 
