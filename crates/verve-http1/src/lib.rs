@@ -2,9 +2,10 @@
 //! until the connection closes.
 //!
 //! A client's parser can be `lenient`, as Node's `insecureHTTPParser` and as Chromium reads a
-//! response: lines may end in a bare LF, a head the connection's end cuts short is the head,
-//! a line that is no header is passed over, a value is any bytes but NUL, CR and LF, and a
-//! `Content-Length` given twice the same is one. A page's `fetch` reads with it.
+//! response: up to four bytes of junk before the status line are passed over, lines may end in a
+//! bare LF, a head the connection's end cuts short is the head, a line that is no header is
+//! passed over, a value is any bytes but NUL, CR and LF, and a `Content-Length` given twice the
+//! same is one. A page's `fetch` reads with it.
 //!
 //! Header values are byte strings, as Node and the Fetch standard read them: a byte is the
 //! code point of the same number.
@@ -49,6 +50,8 @@ pub struct Parser {
     response: bool,
     pub head_request: bool,
     pub lenient: bool,
+    /// The connection has ended: no more bytes will come.
+    closed: bool,
 }
 impl Parser {
     /// A parser of responses, or of requests.
@@ -59,12 +62,14 @@ impl Parser {
             response,
             head_request: false,
             lenient: false,
+            closed: false,
         }
     }
 
     /// The connection has ended. A lenient response's head cut short by it is the head: answers
     /// whether there is one to step to.
     pub fn close(&mut self) -> bool {
+        self.closed = true;
         let cut = self.lenient
             && self.response
             && matches!(self.mode, Mode::Head)
@@ -80,6 +85,15 @@ impl Parser {
         match self.mode {
             Mode::Head => {
                 let lenient = self.lenient && self.response;
+                if lenient {
+                    match status_line_start(&self.buffer) {
+                        Some(start) => {
+                            self.buffer.drain(..start);
+                        }
+                        None if self.buffer.len() < SLOP + 4 && !self.closed => return Ok(None),
+                        None => {}
+                    }
+                }
                 let end = if lenient {
                     lenient_end(&self.buffer)
                 } else {
@@ -318,6 +332,17 @@ fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
+/// How many bytes of junk a lenient parser passes over before a status line, as Chromium does: a
+/// server that wrote a body after a `304`, or one line end too many after a body, leaves them at
+/// the front of the next response on a kept connection.
+const SLOP: usize = 4;
+
+/// Where a response's status line starts, if it starts within [`SLOP`] bytes of junk.
+fn status_line_start(bytes: &[u8]) -> Option<usize> {
+    let last = bytes.len().checked_sub(4)?.min(SLOP);
+    (0..=last).find(|&at| bytes[at..at + 4].eq_ignore_ascii_case(b"HTTP"))
+}
+
 /// Where a head ends whose lines may end in a bare LF: just after its first empty line.
 fn lenient_end(bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
@@ -417,6 +442,37 @@ mod tests {
         );
         assert!(matches!(p.step().unwrap(), Some(Action::Body(v)) if v == b"hi"));
         assert!(matches!(p.step().unwrap(), Some(Action::End)));
+    }
+
+    #[test]
+    fn a_lenient_parser_passes_over_four_bytes_of_junk_before_the_status_line() {
+        for junk in [&b"TEST"[..], b"\r\n", b"\r\n\r\n"] {
+            let mut p = Parser::new(true);
+            p.lenient = true;
+            // The junk may come alone, the head after it.
+            p.buffer.extend_from_slice(junk);
+            assert!(p.step().unwrap().is_none());
+            p.buffer
+                .extend_from_slice(b"HTTP/1.1 399 X\r\nContent-Length: 2\r\n\r\nhi");
+            let Some(Action::Head(head)) = p.step().unwrap() else {
+                panic!("a head after {junk:?}");
+            };
+            assert_eq!(head.status, 399);
+            assert!(matches!(p.step().unwrap(), Some(Action::Body(v)) if v == b"hi"));
+        }
+        let mut five = Parser::new(true);
+        five.lenient = true;
+        five.buffer
+            .extend_from_slice(b"TESTSHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assert!(five.step().is_err(), "five bytes are too many");
+        let mut strict = Parser::new(true);
+        strict
+            .buffer
+            .extend_from_slice(b"TESTHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assert!(
+            strict.step().is_err(),
+            "a strict parser passes over nothing"
+        );
     }
 
     #[test]

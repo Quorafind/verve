@@ -135,6 +135,49 @@ fn no_content_and_not_modified_end_at_their_head_and_keep_the_connection() {
 }
 
 #[test]
+fn a_body_written_late_after_a_304_does_not_spoil_the_next_response_on_the_connection() {
+    // wptserve writes the body of a `304` anyway. It may come after the client has taken the
+    // response as complete and sent its next request: it is then the front of the next answer,
+    // which a page's parser passes over, as Chromium's does.
+    let server = Server::plain(|_, stream| {
+        let mut late: &[u8] = b"";
+        while let Some(received) = read_request(stream) {
+            let answer = match received.path() {
+                "/304" => b"HTTP/1.1 304 Not Modified\r\nContent-Length: 4\r\n\r\n".to_vec(),
+                path => {
+                    let body = path.as_bytes();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    [late, head.as_bytes(), body].concat()
+                }
+            };
+            late = if received.path() == "/304" {
+                b"TEST"
+            } else {
+                b""
+            };
+            if stream
+                .write_all(&answer)
+                .and_then(|()| stream.flush())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let service = service();
+    let page = |path: &str| {
+        let mut request = get(&server.url(path));
+        request.lenient = true;
+        request
+    };
+    let not_modified = fetch(&service, page("/304")).unwrap();
+    assert_eq!(not_modified.status, 304);
+    let next = fetch(&service, page("/next")).unwrap();
+    assert_eq!((next.status, next.text()), (200, "/next".to_owned()));
+    assert_eq!(server.accepted(), 1);
+}
+
+#[test]
 fn informational_heads_are_passed_over() {
     let server =
         canned(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
