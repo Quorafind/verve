@@ -43,6 +43,8 @@ pub struct Head {
     then: Then,
     /// The head is followed at once, with no pull, by an end or by this failure.
     at_once: Option<Then>,
+    /// The head is followed at once, with no pull, by every chunk and then by `then`.
+    pushed: bool,
 }
 
 impl Answer {
@@ -54,6 +56,7 @@ impl Answer {
             chunks: Vec::new(),
             then: Then::End,
             at_once: None,
+            pushed: false,
         })
     }
 
@@ -84,6 +87,13 @@ impl Answer {
     /// The head is followed at once, with no pull, by a failure with this Node code.
     pub fn fails_at_once(self, code: &'static str) -> Self {
         self.edit(|head| head.at_once = Some(Then::Fail(code)))
+    }
+
+    /// Every chunk, and then the end or the failure, come right after the head with no pull: a
+    /// body read ahead and handed over before its reader asked, as a network service fills a
+    /// page's data pipe.
+    pub fn pushed(self) -> Self {
+        self.edit(|head| head.pushed = true)
     }
 
     pub fn then(self, then: Then) -> Self {
@@ -229,6 +239,17 @@ impl Served<'_> {
                 reply.head(head.status, reason, head.headers);
                 if let Some(sudden) = head.at_once {
                     match sudden {
+                        Then::Fail(code) => reply.fail(code, format!("{code} mid-body")),
+                        _ => reply.end(),
+                    }
+                    self.finished.insert(id, path);
+                    return;
+                }
+                if head.pushed {
+                    for chunk in head.chunks {
+                        reply.chunk(chunk);
+                    }
+                    match head.then {
                         Then::Fail(code) => reply.fail(code, format!("{code} mid-body")),
                         _ => reply.end(),
                     }

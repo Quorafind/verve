@@ -22,7 +22,9 @@ pub use crate::fetch::CacheMode;
 /// called from several threads at once.
 ///
 /// What a transport says of a request, through its [`TransportReply`]:
-/// 1. A head, then the body, a chunk for each [`pull`](Self::pull).
+/// 1. A head, then the body: a chunk for each [`pull`](Self::pull), and any it sends unasked
+///    before (as a network service fills a page's data pipe), which the realm queues in the body's
+///    stream.
 /// 2. An end after the last chunk, and a failure at any time. Neither waits for a pull: a response
 ///    whose body its head completes (`Content-Length: 0`, `HEAD`, `204`, `304`) ends right after
 ///    the head, and so may one whose last chunk has just gone. The realm keeps an end or a failure
@@ -93,8 +95,8 @@ pub enum TransportRoute {
     },
 }
 
-/// The answer to one [`TransportRequest`]: a head, chunks as they are pulled, then an end, or a
-/// failure. Dropped without an end or a failure, the request fails with `ECONNRESET`.
+/// The answer to one [`TransportRequest`]: a head, chunks as they are pulled or before, then an
+/// end, or a failure. Dropped without an end or a failure, the request fails with `ECONNRESET`.
 pub struct TransportReply {
     ticket: u64,
     inbox: Arc<Inbox>,
