@@ -457,6 +457,9 @@ impl String {
         }
 
         // 3. Return result.
+        if let [unit] = result[..] {
+            return Ok(JsString::from_code_unit(unit).into());
+        }
         Ok(js_string!(&result[..]).into())
     }
 
@@ -505,10 +508,10 @@ impl String {
         match position {
             // 4. Let size be the length of S.
             // 6. Return the substring of S from position to position + 1.
-            IntegerOrInfinity::Integer(i) if i >= 0 && i < string.len() as i64 => {
-                let i = i as usize;
-                Ok(js_string!(string.get_expect(i..=i)).into())
-            }
+            IntegerOrInfinity::Integer(i) if i >= 0 && i < string.len() as i64 => Ok(string
+                .code_unit_at(i as usize)
+                .map_or_else(JsString::default, JsString::from_code_unit)
+                .into()),
             // 5. If position < 0 or position ≥ size, return the empty String.
             _ => Ok(js_string!().into()),
         }
@@ -549,7 +552,9 @@ impl String {
         };
 
         // 8. Return the substring of S from k to k + 1.
-        Ok(js_string!(s.get_expect(k..=k)).into())
+        Ok(s.code_unit_at(k)
+            .map_or_else(JsString::default, JsString::from_code_unit)
+            .into())
     }
 
     /// `String.prototype.codePointAt( index )`

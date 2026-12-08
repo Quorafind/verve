@@ -631,6 +631,18 @@ impl JsString {
         unsafe { ExternalString::create(JsStr::utf16(slice), on_drop) }
     }
 
+    /// The one-code-unit string of `unit`: when it is Latin-1, as `str[i]`, `charAt` and
+    /// `String.fromCharCode` of one unit mostly are, a static string, with no lookup and no
+    /// allocation.
+    #[inline]
+    #[must_use]
+    pub fn from_code_unit(unit: u16) -> Self {
+        match u8::try_from(unit) {
+            Ok(byte) => StaticJsStrings::latin1_char(byte),
+            Err(_) => Self::from_slice_skip_interning(JsStr::utf16(&[unit])),
+        }
+    }
+
     /// Create a [`JsString`] from an existing `JsString` and start, end
     /// range. `end` is 1 past the last character (or `== data.len()`
     /// for the last character).
