@@ -173,6 +173,15 @@ pub(super) fn replay(id: u64, cx: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
+/// Tells the transport to stop every hop of the realm still out, as the realm goes away: nobody
+/// is left to read them.
+pub(crate) fn cancel_all(cx: &Context) {
+    let flights = std::mem::take(&mut crate::shared(cx).browser.borrow_mut().flights);
+    for flight in flights.into_values() {
+        flight.transport.cancel(flight.id);
+    }
+}
+
 /// Asks the transport for one more chunk of the hop sent as `id`, if it is still out.
 pub(super) fn pull(id: u64, cx: &Context) {
     if let Some(flight) = of(id, cx) {

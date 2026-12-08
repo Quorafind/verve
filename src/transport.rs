@@ -39,8 +39,9 @@ pub trait Transport: Send + Sync {
     fn pull(&self, id: u64);
 
     /// Nobody wants `id` any more: stop it, and free or close its connection. Said of a request
-    /// whose answer was not read to its end, or not at all. It can cross the end of a request
-    /// the realm has not heard yet, so a transport ignores a cancel for an id it has finished.
+    /// whose answer was not read to its end, or not at all, and of each request still out when
+    /// the realm that sent it goes away. It can cross the end of a request the realm has not
+    /// heard yet, so a transport ignores a cancel for an id it has finished.
     fn cancel(&self, id: u64);
 }
 
