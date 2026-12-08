@@ -4,15 +4,18 @@
 
 mod support;
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use support::{
     Gate, QUIET, Server, WAIT, echo_paths, fetch, get, ok, read_all, read_request, read_together,
     start,
 };
-use verve_net::{NetConfig, NetService};
+use verve_net::{NetConfig, NetService, Resolve};
 
 #[test]
 fn a_pool_opens_six_connections_and_the_rest_wait_for_them() {
@@ -149,4 +152,56 @@ fn a_pool_that_waits_for_the_process_limit_gets_a_connection_another_pool_leaves
         assert_eq!(answer.unwrap().text(), "busy");
     }
     assert_eq!(read_all(&service, &waiter).unwrap().text(), "/waiting");
+}
+
+#[test]
+fn an_idle_connection_that_never_carried_a_request_is_retried_like_any_other() {
+    let (accepted, connections) = mpsc::channel();
+    let server = Server::plain(move |index, stream| {
+        let _ = accepted.send(index);
+        if index == 0 {
+            // The server closes this connection when it gets its first request, unanswered.
+            let _ = read_request(stream);
+        } else {
+            echo_paths(stream);
+        }
+    });
+    // The first name lookup waits for the test: the request that wanted its connection is
+    // cancelled by then, and the connection comes up for no one.
+    let (entered, in_lookup) = mpsc::channel();
+    let gate = Gate::closed();
+    let held = Arc::clone(&gate);
+    let lookups = AtomicUsize::new(0);
+    let resolve: Resolve = Arc::new(move |_| {
+        if lookups.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = entered.send(());
+            held.wait();
+        }
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    });
+    let config = NetConfig {
+        resolve: Some(resolve),
+        ..NetConfig::default()
+    };
+    let service = NetService::new(config).unwrap();
+    let url = server.url("/").replace("127.0.0.1", "slow.test");
+    let abandoned = start(&service, get(&url));
+    in_lookup
+        .recv_timeout(WAIT)
+        .expect("the connect job is looking the host up");
+    service.cancel(abandoned.id);
+    gate.open();
+    assert_eq!(
+        connections
+            .recv_timeout(WAIT)
+            .expect("the connection comes up"),
+        0
+    );
+    // Long enough for the connection to reach the idle list.
+    thread::sleep(QUIET);
+
+    // The request takes the idle connection, which the server closes; it goes to a connection
+    // that has just come up.
+    assert_eq!(fetch(&service, get(&url)).unwrap().text(), "/");
+    assert_eq!(server.accepted(), 2);
 }

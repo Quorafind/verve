@@ -31,14 +31,15 @@ pub(crate) async fn run(pool: Handle, request: Request, sink: Guarded, mut pulls
 
 /// Why an attempt on a connection stopped.
 enum Attempt {
-    /// The connection closed before a byte of the answer came: a reused one was closed by the
-    /// server while it idled, and the request is worth sending once more.
+    /// The connection closed before a byte of the answer came: one taken from the idle list was
+    /// closed by the server while it idled, and the request is worth sending once more.
     Lost(Failure),
     Failed(Failure),
 }
 
-/// Sends the request on a connection of its pool, on another one if a reused connection was
-/// dropped before it answered.
+/// Sends the request on a connection of its pool. One taken from the idle list that was dropped
+/// before it answered is tried again, once, on a connection that has just come up: whatever the
+/// method, as Chromium does.
 async fn exchange(
     pool: &Handle,
     request: &Request,
@@ -50,7 +51,7 @@ async fn exchange(
     let mut fresh = false;
     loop {
         let mut connection = pool.acquire(&key, fresh).await?;
-        let reused = connection.used;
+        let reused = connection.reused;
         match answer(&mut connection.stream, request, &bytes, sink, pulls).await {
             Ok(keep) => {
                 if keep {

@@ -72,8 +72,13 @@ impl PoolKey {
 /// A connection, held by the request that is using it or kept idle by its pool.
 pub(crate) struct Connection {
     pub stream: Stream,
-    /// Whether a request has been answered on it.
+    /// Whether a request has been answered on it: how long it may idle.
     pub used: bool,
+    /// Whether it came from the pool's idle list: the server may have closed it since, which a
+    /// request that finds it so (it is lost before any answer) may retry once, on a connection
+    /// that has just come up. That includes a connection that never carried a request: it may
+    /// have idled for 10 s. A connection handed over as it came up is not reused.
+    pub reused: bool,
     slot: Slot,
 }
 
@@ -123,8 +128,8 @@ impl Drop for Slot {
 type Reply = oneshot::Sender<Result<Connection, Failure>>;
 
 enum Message {
-    /// A request needs a connection. A `fresh` one must be a connection that has served no
-    /// request: the retry of a request that a reused connection dropped.
+    /// A request needs a connection. A `fresh` one must be a connection that has just come up,
+    /// never one from the idle list: the retry of a request that a connection from it dropped.
     Acquire {
         key: Arc<PoolKey>,
         fresh: bool,
@@ -253,13 +258,16 @@ impl Idle {
 }
 
 impl Pool {
-    /// Gives the idle connections to the oldest waiters that can take them.
+    /// Gives the idle connections to the oldest waiters that can take them: not a retry, which
+    /// takes only a connection that has just come up (`offer_new`), so that it cannot meet a
+    /// second connection the server has closed.
     fn dispatch(&mut self) {
         for waiter in std::mem::take(&mut self.waiters) {
             if waiter.reply.is_closed() {
                 continue;
             }
-            let Some(connection) = self.take_idle(waiter.fresh) else {
+            let taken = if waiter.fresh { None } else { self.take_idle() };
+            let Some(connection) = taken else {
                 self.waiters.push_back(waiter);
                 continue;
             };
@@ -270,20 +278,31 @@ impl Pool {
         }
     }
 
-    /// The most recently used idle connection that the server has not hung up on, one that
-    /// served no request when `fresh`.
-    fn take_idle(&mut self, fresh: bool) -> Option<Connection> {
-        while let Some(at) = self
-            .idle
-            .iter()
-            .rposition(|idle| !fresh || !idle.connection.used)
-        {
-            let mut idle = self.idle.remove(at);
+    /// The most recently idle connection that the server has not hung up on, marked as one that
+    /// came from the idle list.
+    fn take_idle(&mut self) -> Option<Connection> {
+        while let Some(mut idle) = self.idle.pop() {
             if idle.connection.stream.is_open() {
+                idle.connection.reused = true;
                 return Some(idle.connection);
             }
         }
         None
+    }
+
+    /// Gives a connection that has just come up to the oldest request still waiting, a retry or
+    /// not: the pool made it for its queue. One that nobody waits for any more is kept idle.
+    fn offer_new(&mut self, connection: Connection) {
+        let mut connection = connection;
+        while let Some(waiter) = self.waiters.pop_front() {
+            match waiter.reply.send(Ok(connection)) {
+                Ok(()) => return,
+                Err(Ok(returned)) => connection = returned,
+                // Only a connection was sent.
+                Err(Err(_)) => return,
+            }
+        }
+        self.idle.push(Idle::new(connection));
     }
 
     /// Fails the oldest request still waiting: the connect job that was to serve it failed.
@@ -343,10 +362,7 @@ impl Manager {
         };
         pool.connecting = pool.connecting.saturating_sub(1);
         match outcome {
-            Ok(connection) => {
-                pool.idle.push(Idle::new(connection));
-                pool.dispatch();
-            }
+            Ok(connection) => pool.offer_new(connection),
             Err(failure) => pool.fail_oldest(&failure),
         }
         self.settle(key);
@@ -474,6 +490,7 @@ async fn connect(
             Ok(Connection {
                 stream,
                 used: false,
+                reused: false,
                 slot,
             }),
             None,
