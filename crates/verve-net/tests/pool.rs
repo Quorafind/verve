@@ -205,3 +205,69 @@ fn an_idle_connection_that_never_carried_a_request_is_retried_like_any_other() {
     assert_eq!(fetch(&service, get(&url)).unwrap().text(), "/");
     assert_eq!(server.accepted(), 2);
 }
+
+#[test]
+fn a_retry_waits_its_turn_and_is_not_passed_by_the_requests_that_come_after_it() {
+    let (read_a, stale_read) = mpsc::channel();
+    let (arrived, order) = mpsc::channel();
+    let close_stale = Gate::closed();
+    let finish_w = Gate::closed();
+    let (closing, finishing) = (Arc::clone(&close_stale), Arc::clone(&finish_w));
+    let server = Server::plain(move |index, stream| {
+        if index == 0 {
+            // The first connection serves one request and then closes the next, unanswered,
+            // when the test says so.
+            let _ = read_request(stream);
+            let _ = ok(stream, "zero");
+            if read_request(stream).is_some() {
+                let _ = read_a.send(());
+                closing.wait();
+            }
+            return;
+        }
+        while let Some(received) = read_request(stream) {
+            let _ = arrived.send(received.path().to_owned());
+            if received.path() == "/w" {
+                finishing.wait();
+            }
+            if ok(stream, received.path()).is_err() {
+                return;
+            }
+        }
+    });
+    let config = NetConfig {
+        max_per_pool: 1,
+        ..NetConfig::default()
+    };
+    let service = NetService::new(config).unwrap();
+    assert_eq!(
+        fetch(&service, get(&server.url("/r0"))).unwrap().text(),
+        "zero"
+    );
+
+    // `/a` takes the idle connection, which the server will close on it.
+    let a = start(&service, get(&server.url("/a")));
+    stale_read
+        .recv_timeout(WAIT)
+        .expect("the server has the request on the old connection");
+    // `/w` waits for the pool's only connection, and gets the one the pool opens when `/a`
+    // lets go of the old one; `/a` goes after it, as a retry that needs a connection of its
+    // own.
+    let w = start(&service, get(&server.url("/w")));
+    assert!(w.is_quiet());
+    close_stale.open();
+    assert_eq!(order.recv_timeout(WAIT).unwrap(), "/w");
+    // `/w2` comes after the retry, and must not take the connection `/w` gives back.
+    let w2 = start(&service, get(&server.url("/w2")));
+    assert!(w2.is_quiet());
+    finish_w.open();
+    assert_eq!(read_all(&service, &w).unwrap().text(), "/w");
+    for answer in read_together(&service, vec![a, w2]) {
+        answer.unwrap();
+    }
+    assert_eq!(
+        order.try_iter().collect::<Vec<_>>(),
+        ["/a", "/w2"],
+        "a request that came after the retry was served before it"
+    );
+}
