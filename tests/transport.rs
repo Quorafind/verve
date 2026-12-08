@@ -670,11 +670,12 @@ fn gzip_deflate_and_br_bodies_are_decoded_as_they_arrive() {
     let result = run(
         &mut rt,
         &fake,
-        "result = [];
+        "const texts = [];
          for (const coding of ['gzip', 'deflate', 'br']) {
            const r = await fetch('http://a.test/' + coding);
-           result.push(await r.text());
-         }",
+           texts.push(await r.text());
+         }
+         result = texts;",
     );
     let expected = String::from_utf8(text).unwrap();
     assert_eq!(
@@ -822,11 +823,12 @@ fn a_failure_before_the_head_is_fetch_failed_with_the_transports_code_as_cause()
     let result = run(
         &mut rt,
         &fake,
-        "result = [];
+        "const seen = [];
          for (const code of ['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']) {
-           try { await fetch('http://a.test/' + code); result.push('resolved'); }
-           catch (e) { result.push([String(e), e.cause.code, e.cause.message].join('|')); }
-         }",
+           try { await fetch('http://a.test/' + code); seen.push('resolved'); }
+           catch (e) { seen.push([String(e), e.cause.code, e.cause.message].join('|')); }
+         }
+         result = seen;",
     );
     let expected: Vec<String> = CODES
         .iter()
