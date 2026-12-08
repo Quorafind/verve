@@ -213,6 +213,39 @@ fn an_image_has_its_size_when_it_loads_and_load_waits_for_it() {
 }
 
 #[test]
+fn an_elements_load_stops_at_the_document_and_never_reaches_the_window() {
+    // web-vitals' `whenReady`: a capturing window `load` listener that adds itself again while
+    // the page is not complete. Had an image's `load` reached the window, each image would have
+    // doubled the listeners.
+    let html = r#"<!doctype html><html><head><script>
+window.__log = [];
+function whenReady() {
+  if (document.readyState !== 'complete') addEventListener('load', whenReady, true);
+  __log.push('window:' + document.readyState);
+}
+whenReady();
+__log.length = 0;
+document.addEventListener('load', e => __log.push('document:' + e.target.nodeName), true);
+</script></head><body><img src="dot.png"><img src="dot.png?2"><img src="dot.png?3"></body></html>"#;
+    let mut page = page(&[("capture.html", html)]);
+    page.document
+        .navigate_initial(&mut page.runtime, "app://page/capture.html");
+    page.finish_loading();
+    page.settle_for(10.);
+    let log = page.log();
+    assert_eq!(
+        log.iter().filter(|l| *l == "document:IMG").count(),
+        3,
+        "a capturing document listener hears each image: {log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|l| l.starts_with("window:")).count(),
+        1,
+        "the window hears its own load alone: {log:?}"
+    );
+}
+
+#[test]
 fn a_module_graph_loads_through_an_import_map() {
     assert_eq!(
         logged("modules.html"),

@@ -30,6 +30,14 @@ pub fn parent(
     let (main, framed) = read_dom(context, |dom| {
         (id == dom.document, dom.iframe_host(id).is_some())
     });
+    // DOM: a document's parent is null for a `load` event, so an image's, a script's or a
+    // stylesheet's `load` never reaches the window, not even its capturing listeners. The
+    // window's own `load` is fired at the window. (A capturing window `load` listener that adds
+    // itself again until `readyState` is `complete`, as web-vitals' does, otherwise doubled its
+    // listeners with every image that loaded and pegged a core.)
+    if (main || framed) && verve::dom_events::event_type(&event.clone().into())? == "load" {
+        return Ok(None);
+    }
     if main {
         // The window's, seen from a frame's world; the running world's own global otherwise,
         // which an isolated world's listeners find their counterpart of.
