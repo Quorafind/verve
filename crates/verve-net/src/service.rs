@@ -35,8 +35,9 @@ pub struct NetConfig {
     pub idle_used: Duration,
     /// How long an idle connection that never has is kept: 10 s.
     pub idle_unused: Duration,
-    /// How long a connection may take to come up, the proxy's tunnel and the TLS handshake
-    /// included, before its connect job fails with `ETIMEDOUT`: 30 s.
+    /// How long each stage of a connection may take before it fails with `ETIMEDOUT`: the
+    /// lookup, the connection to each of the name's addresses (a timed-out one passes to the
+    /// next), and the proxy's tunnel with the TLS handshake: 30 s.
     pub connect_timeout: Duration,
 }
 

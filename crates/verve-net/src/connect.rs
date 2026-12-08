@@ -40,20 +40,22 @@ impl Dialer {
         }
     }
 
-    /// A connection to `key`'s origin, tunnelled and secured as its route and scheme say; it
-    /// fails with `ETIMEDOUT` when it takes longer than the connect timeout, the proxy's answer
-    /// to `CONNECT` and the TLS handshake included.
+    /// A connection to `key`'s origin, tunnelled and secured as its route and scheme say. Each
+    /// stage that waits on the network fails with `ETIMEDOUT` when it takes longer than the
+    /// connect timeout: the lookup, the connection to each address, and the proxy's answer to
+    /// `CONNECT` with the TLS handshake after it.
     pub(crate) async fn open(&self, key: &PoolKey) -> Result<Stream, Failure> {
-        timeout(self.connect_timeout, self.dial(key))
+        let tcp = match &key.route {
+            Route::Direct => self.tcp(&key.host, key.port).await?,
+            Route::Proxy { host, port, .. } => self.tcp(host, *port).await?,
+        };
+        timeout(self.connect_timeout, self.secure(tcp, key))
             .await
             .unwrap_or_else(|_| Err(Failure::timed_out(&format!("{}:{}", key.host, key.port))))
     }
 
-    async fn dial(&self, key: &PoolKey) -> Result<Stream, Failure> {
-        let mut tcp = match &key.route {
-            Route::Direct => self.tcp(&key.host, key.port).await?,
-            Route::Proxy { host, port, .. } => self.tcp(host, *port).await?,
-        };
+    /// The tunnel and the TLS of a connection, as its route and scheme want them.
+    async fn secure(&self, mut tcp: TcpStream, key: &PoolKey) -> Result<Stream, Failure> {
         if let Route::Proxy { authorization, .. } = &key.route
             && key.secure
         {
@@ -66,18 +68,22 @@ impl Dialer {
         }
     }
 
-    /// A socket to `host`, the first of its addresses that answers.
+    /// A socket to `host`, the first of its addresses that answers within the connect timeout.
     async fn tcp(&self, host: &str, port: u16) -> Result<TcpStream, Failure> {
+        let addresses = timeout(self.connect_timeout, self.addresses(host, port))
+            .await
+            .unwrap_or_else(|_| Err(Failure::timed_out(&format!("{host}:{port}"))))?;
         let mut refused = None;
-        for address in self.addresses(host, port).await? {
-            match TcpStream::connect(address).await {
-                Ok(stream) => {
+        for address in addresses {
+            match timeout(self.connect_timeout, TcpStream::connect(address)).await {
+                Ok(Ok(stream)) => {
                     // Without TCP_NODELAY a small request waits for an acknowledgement; the
                     // connection works as well when the option is refused.
                     let _ = stream.set_nodelay(true);
                     return Ok(stream);
                 }
-                Err(error) => refused = Some(Failure::connect(&error, address)),
+                Ok(Err(error)) => refused = Some(Failure::connect(&error, address)),
+                Err(_) => refused = Some(Failure::timed_out(&address.to_string())),
             }
         }
         Err(refused.unwrap_or_else(|| Failure::not_found(host)))
