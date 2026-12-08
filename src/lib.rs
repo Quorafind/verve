@@ -134,7 +134,7 @@ pub use embed::{
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
 pub use navigator::electron_user_agent;
-pub use network::dns::map_host;
+pub use network::dns::{map_host, mapped_host};
 pub use network::focus::Focus;
 pub use network::{ListenPermission, NetworkDiagnostics, NetworkRule, ProxyEnv};
 pub use permission::{FsAccess, Permissions};
