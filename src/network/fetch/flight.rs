@@ -121,11 +121,26 @@ fn route_of(fetch: &JsObject, url: &url::Url, cx: &mut Context) -> JsResult<Tran
     };
     match chosen_route(fetch, url) {
         Route::Direct => Ok(TransportRoute::Direct),
-        Route::Via { host, port } => Ok(TransportRoute::Proxy {
-            host,
-            port,
-            authorization: None,
-        }),
+        Route::Via { host, port } => {
+            // A proxy the host names is reached as the realm's own sockets reach it: one the
+            // embedder configured needs no outbound rule, any other does.
+            let state = crate::shared(cx);
+            let network = state.network.borrow();
+            let configured = crate::network::configured_proxies(&network)
+                .iter()
+                .any(|(h, p)| h.eq_ignore_ascii_case(&host) && *p == port);
+            let allowed = configured || network.permissions.allows_outbound(&host, port);
+            drop(network);
+            if !allowed {
+                let message = "connect EACCES";
+                return Err(crate::native::coded_error(cx, message, "EACCES"));
+            }
+            Ok(TransportRoute::Proxy {
+                host,
+                port,
+                authorization: None,
+            })
+        }
         Route::Unsupported(message) => Err(refused(&message, cx)),
         Route::Realm => {
             let Some(config) = crate::network::proxy_config(cx) else {
