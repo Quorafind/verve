@@ -237,3 +237,62 @@ fn while_a_connect_stalls_a_released_connection_serves_the_request_that_waited()
         .expect("the late connection is closed");
     assert_eq!(answered, 0);
 }
+
+/// Answers the first request of each connection with `bytes`, then drops the TLS stream: the
+/// socket closes with no `close_notify`, as most servers' do.
+fn leaving_abruptly(identity: &Identity, bytes: &'static [u8]) -> Server {
+    Server::tls(identity, move |_, stream| {
+        if read_request(stream).is_some() {
+            let _ = stream.write_all(bytes);
+            let _ = stream.flush();
+        }
+    })
+}
+
+#[test]
+fn a_secure_body_that_ends_with_the_connection_ends_there_though_no_close_notify_came() {
+    let identity = identity(NAME);
+    let server = leaving_abruptly(&identity, b"HTTP/1.0 200 OK\r\n\r\nuntil the end");
+    let service = NetService::new(config(&identity)).unwrap();
+    let response = fetch(&service, get(&secure(&server, "/"))).unwrap();
+    assert_eq!(response.text(), "until the end");
+}
+
+#[test]
+fn a_secure_connection_that_hangs_up_before_the_head_is_a_socket_hang_up() {
+    let identity = identity(NAME);
+    let server = leaving_abruptly(&identity, b"");
+    let service = NetService::new(config(&identity)).unwrap();
+    let failed = fetch(&service, get(&secure(&server, "/"))).unwrap_err();
+    assert_eq!(
+        (failed.code.as_str(), failed.message.as_str()),
+        ("ECONNRESET", "socket hang up")
+    );
+}
+
+#[test]
+fn a_secure_body_cut_short_is_aborted_not_an_io_error() {
+    let identity = identity(NAME);
+    let server = leaving_abruptly(
+        &identity,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort",
+    );
+    let service = NetService::new(config(&identity)).unwrap();
+    let failed = fetch(&service, get(&secure(&server, "/"))).unwrap_err();
+    assert_eq!(
+        (failed.code.as_str(), failed.message.as_str()),
+        ("ECONNRESET", "aborted")
+    );
+}
+
+#[test]
+fn a_secure_head_cut_short_is_read_as_a_browser_reads_it() {
+    let identity = identity(NAME);
+    let server = leaving_abruptly(&identity, b"HTTP/1.1 200 OK\r\nX-A: b\r\n");
+    let service = NetService::new(config(&identity)).unwrap();
+    let mut request = get(&secure(&server, "/"));
+    request.lenient = true;
+    let response = fetch(&service, request).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("x-a"), Some("b"));
+}
