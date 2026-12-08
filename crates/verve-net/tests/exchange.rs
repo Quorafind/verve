@@ -101,6 +101,40 @@ fn a_head_response_has_no_body_whatever_its_length_says() {
 }
 
 #[test]
+fn no_content_and_not_modified_end_at_their_head_and_keep_the_connection() {
+    let server = Server::plain(|_, stream| {
+        while let Some(received) = read_request(stream) {
+            let head: &[u8] = match received.path() {
+                "/204" => b"HTTP/1.1 204 No Content\r\n\r\n",
+                "/304" => b"HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\n\r\n",
+                path => {
+                    let _ = ok(stream, path);
+                    continue;
+                }
+            };
+            if stream
+                .write_all(head)
+                .and_then(|()| stream.flush())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let service = service();
+    let no_content = fetch(&service, get(&server.url("/204"))).unwrap();
+    assert_eq!((no_content.status, no_content.body.len()), (204, 0));
+    let not_modified = fetch(&service, get(&server.url("/304"))).unwrap();
+    assert_eq!((not_modified.status, not_modified.body.len()), (304, 0));
+    assert_eq!(not_modified.header("etag"), Some("\"x\""));
+    assert_eq!(
+        fetch(&service, get(&server.url("/after"))).unwrap().text(),
+        "/after"
+    );
+    assert_eq!(server.accepted(), 1);
+}
+
+#[test]
 fn informational_heads_are_passed_over() {
     let server =
         canned(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
