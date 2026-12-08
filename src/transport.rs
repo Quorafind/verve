@@ -52,6 +52,8 @@ pub struct TransportRequest {
     /// a preflight each have their own): the one [`Transport::pull`] and [`Transport::cancel`]
     /// name it by.
     pub id: u64,
+    /// The request's method as `Request` has normalised it: a standard one in upper case, any
+    /// other as given.
     pub method: String,
     /// The address, without its fragment and without credentials.
     pub url: url::Url,
@@ -82,7 +84,9 @@ pub enum TransportRoute {
     /// Through the `http:` proxy at `host`:`port`: a `CONNECT` tunnel for an `https:` address,
     /// the request in absolute form for an `http:` one.
     Proxy {
+        /// The proxy's host.
         host: String,
+        /// The proxy's port.
         port: u16,
         /// The `Proxy-Authorization` value (`Basic …`) the proxy's URL gave, if it did.
         authorization: Option<String>,
