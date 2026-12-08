@@ -1,6 +1,6 @@
 # HTTP: a network service for the browser
 
-Status: 2026-12-08. Plan; steps 1 and 2 started.
+Status: 2026-12-09. Steps 1–4 merged; step 5 next.
 
 ## Where we are
 
@@ -552,6 +552,96 @@ passing:
   with a slow reader, `GOAWAY` retry, and a mixed pool that falls back to `http/1.1`.
 - **Measurements.** Wikipedia and GitHub through the proxy. WPT runs `wpt serve --no-h2` and is
   not affected.
+
+### Where step 4 left it
+
+Built, with clippy at `-D warnings` and the style check clean. All of `verve-net`'s tests pass,
+three runs in a row. Among them:
+- `tests/http2.rs`: 13 tests against an `h2` server over loopback TLS (`tests/support/h2server.rs`,
+  from the same crate), covering:
+  - streams on one connection;
+  - requests made before the first connection is up;
+  - `GOAWAY` and its retry;
+  - a reset stream, a refused stream, and `MAX_CONCURRENT_STREAMS`;
+  - a body nobody reads, held to its stream window;
+  - a cancelled request;
+  - the head as sent;
+  - an idle session that expires;
+  - an origin that speaks only HTTP/1.1;
+  - a first connection that stalls in its proxy.
+- `http2.rs`'s own unit tests, on the head.
+
+- **What is there.**
+  - `tls.rs` offers `h2` before `http/1.1` in ALPN.
+  - A connection that comes up as `h2` becomes its pool's session (`http2.rs`, through the `h2`
+    crate 0.4). Every request of the pool takes a stream on it, and `h2` queues those past the
+    server's `MAX_CONCURRENT_STREAMS`. A second session that comes up for the pool is closed, and
+    the pool's other connects are aborted.
+  - The session's windows are Chromium's: 6 MB for each stream, 15 MB for the connection, and a
+    256 KB header list. Push is off.
+  - A body goes through the same `Body` as an HTTP/1.1 one: the first 512 KB are pushed, and the
+    read ahead is 512 KB. The service releases a stream's window as it takes the data in, so an
+    unread body holds at most its 6 MB window, plus the 512 KB read ahead.
+  - A session left idle expires as a connection does (300 s once used, 10 s before), and it
+    counts in the pool's six and the service's 256.
+- **Changes from the plan.**
+  - *The pool's other requests wait 300 ms, not until the first connection is up.*
+    - The A/B showed `github.githubassets.com` given twelve connections on first contact, six
+      for each of its two pools, with one of each carrying requests.
+    - A secure pool whose origin is not known to speak only HTTP/1.1 now opens one connection.
+      Its other requests wait for that connection up to `NetConfig::session_wait`, 300 ms, as in
+      Chromium's `kHTTP2ThrottleMs`. After the wait they open their own connections, as they
+      would if the first stalled in its proxy.
+    - An origin known to speak only HTTP/1.1 is not held.
+  - *A refused stream is retried.* A `RST_STREAM` with `REFUSED_STREAM`, which a server sends
+    for a stream it did not process, is sent once more, like a stream past a `GOAWAY`. It goes on
+    the same session if that is still usable.
+  - An I/O error or a `GOAWAY` on a session already used fails the request in the same way
+    (`Attempt::Lost`). The request is then sent once more on a fresh connection, as an HTTP/1.1
+    request on a reused connection is, and as Chromium's `ShouldResendRequest` does for a reused
+    session.
+  - Any other `RST_STREAM` fails only its own request, with `ERR_HTTP2_STREAM_ERROR`. A
+    `GOAWAY` with an error fails with `ERR_HTTP2_SESSION_ERROR`.
+- **WPT**, against step 3's runner (`*-http3d`). `wpt serve --no-h2` speaks HTTP/1.1 only, so
+  this checks that nothing else changed:
+
+  | set | step 4 | step 3 | difference |
+  |---|---|---|---|
+  | `xhr` | 1816/1826 | 1816/1826 | none |
+  | `cors` | 6508/6827 | 6424/6827 | +84: `request-bad-port.any.html`, which passes or fails by chance |
+  | `loads` | 2416/3773 | 2417/3773 | -1: `module/crossorigin.html` |
+  | `frames` | 371406/375278 | 371396/375278 | +10; -1 in `module/crossorigin.html` |
+
+  Run alone twice on each runner, `module/crossorigin.html` scores 3/8 or 4/8 on both.
+- **Load measurements**, made 2026-12-09. Same setup as step 3: three runs each of the step-3
+  probe and the step-4 probe, alternating, through `connlog.py` and the local proxy. Medians:
+
+  | page | first 50% of items | `load` | connections |
+  |---|---|---|---|
+  | Wikipedia, Rust article | 1.93 s → 1.48 s | 3.17 s → 2.58 s | 13 → 8 |
+  | MDN, JavaScript | 1.65 s → 0.99 s | 2.26 s → 1.14 s | 7 → 2 |
+  | GitHub, `rust-lang/rust` | 3.38 s → 3.01 s | 4.64 s → 4.09 s | 18–19 → 15–16 |
+  | bilibili home, 848 items | 5.06 s → 5.26 s | 6.97 s → 7.10 s | 33–38 → 14–23 |
+
+  - Bilibili is even. An earlier A/B the same day, without the 300 ms wait, had it 0.4 s
+    faster, so the difference is within its spread. Its two pools for each host, with and
+    without credentials, each take an `h2` session.
+  - GitHub's assets host still opens twelve connections. Its CONNECT through the proxy takes
+    more than 300 ms, so the waiting requests open their own; the ten not used carry only the
+    proxy's reply before they are aborted. `github.com` itself went from four connections to
+    one.
+- **Not done.**
+  - No connection coalescing: a host whose certificate the session of another host covers, at
+    the same address, still opens its own.
+  - A stream reset with `HTTP_1_1_REQUIRED` fails; it is not retried over HTTP/1.1.
+  - No `PING` before an idle session is used again. A session the network cut silently is
+    found when a stream on it fails, and that request is then sent once more.
+  - No stream priorities.
+  - Unread bodies hold their stream windows, so about three bodies over 6.5 MB that a page
+    does not read use up the 15 MB connection window. The session's other streams then stall,
+    a synchronous request among them. Chromium has the same windows.
+- **Where step 5 goes.** `request::run` consults the cache before `exchange` and stores what
+  `Body::keep` sees, for HTTP/1.1 and `h2` alike. The top-level site comes from the tab.
 
 ## Step 5: the HTTP cache
 
