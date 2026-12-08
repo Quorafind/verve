@@ -94,6 +94,7 @@ pub use fetch::{forbidden_request_header, xhr_body};
 pub(crate) use timers::{has_ref_timers, ref_timer, set_timer};
 pub use timers::{set_timeout, set_timeout_as};
 pub mod timing;
+pub mod transport;
 #[cfg(feature = "typescript")]
 mod typescript;
 mod uncaught;
@@ -134,7 +135,7 @@ pub use embed::{
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
 pub use navigator::electron_user_agent;
-pub use network::dns::map_host;
+pub use network::dns::{map_host, mapped_host};
 pub use network::focus::Focus;
 pub use network::{ListenPermission, NetworkDiagnostics, NetworkRule, ProxyEnv};
 pub use permission::{FsAccess, Permissions};

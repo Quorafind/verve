@@ -87,6 +87,19 @@ pub(super) fn spelled(
         .collect()
 }
 
+/// `headers` as the object `http.request` is given holds them: a name given twice is one header,
+/// at the place of its first, with the value of its last.
+pub(super) fn merged(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut kept: Vec<(String, String)> = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        match kept.iter_mut().find(|(known, _)| *known == name) {
+            Some(held) => held.1 = value,
+            None => kept.push((name, value)),
+        }
+    }
+    kept
+}
+
 /// The request to send again when `error` closed the reused connection it went on before any
 /// answer came: once per hop. `None` when it is the fetch's failure.
 pub(super) fn retry(

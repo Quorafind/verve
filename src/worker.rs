@@ -65,6 +65,7 @@ fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
     runtime.set_workers_node(grant.node);
     runtime.set_worker_setup(grant.setup);
     runtime.set_cookie_jar(grant.cookie_jar);
+    runtime.set_transport(grant.transport);
     runtime.set_local_modules(!grant.local_refused);
     if !grant.node {
         runtime.set_web_modules(true);
@@ -346,6 +347,9 @@ struct Grant {
     setup: Option<crate::WorkerSetup>,
     /// The cookie jar shared with the page that started the worker.
     cookie_jar: Option<Arc<dyn crate::browser_net::CookieJar>>,
+    /// The transport of the page that started the worker, which carries the worker's HTTP hops
+    /// too: see [`crate::Runtime::set_transport`].
+    transport: Option<Arc<dyn crate::transport::Transport>>,
     /// The `blob:` URL store shared with the page that started the worker.
     blobs: crate::blob::BlobStore,
     /// The `BroadcastChannel` hub shared with the page that started the worker.
@@ -483,6 +487,7 @@ fn fetch_remote_url(
     let mut fetcher = Runtime::new();
     fetcher.set_permissions(grant.permissions.clone());
     fetcher.set_cookie_jar(grant.cookie_jar.clone());
+    fetcher.set_transport(grant.transport.clone());
     for pem in &grant.trusted {
         let _ = fetcher.add_trusted_certificates(pem);
     }
@@ -1086,6 +1091,7 @@ fn grant_of(context: &Context) -> Grant {
         code_cache_protection: state.code_cache_protection.borrow().clone(),
         setup: state.worker_setup.get(),
         cookie_jar: state.browser.borrow().jar.clone(),
+        transport: state.browser.borrow().transport.clone(),
         blobs: state.blobs.borrow().clone(),
         broadcast: state.broadcast.borrow().clone(),
         trusted: network.trusted.clone(),
