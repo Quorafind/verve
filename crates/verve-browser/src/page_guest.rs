@@ -172,6 +172,13 @@ impl WebPageGuest {
     /// Constructs a web page guest wired to a specific [`MediaBackend`] (e.g. OS decoder or mock).
     pub fn new_with_media(config: PageConfig, mut media: Box<dyn MediaBackend>) -> Self {
         let mut runtime = build_sandbox_runtime();
+        // `VERVE_JS_PROFILE=<dir>` samples each page's JavaScript, as Electron renderers do;
+        // every page gets its own role so two pages of the process never share a file.
+        if verve::js_profile::Settings::from_env().is_some() {
+            static PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let page = PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            runtime.start_js_profile_from_env(&format!("page{page}"));
+        }
         // The page's requests carry the jar's cookies, as `document.cookie` reads them.
         runtime.set_cookie_jar(Some(Arc::new(config.cookies.clone())));
         let document = verve_dom::install(
