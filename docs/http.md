@@ -167,6 +167,91 @@ impl TransportReply {
   - a synchronous XHR and a worker's fetch;
   - the failure codes.
 
+### Where step 1 left it
+
+Step 1 is on `http/1-transport-seam`. `Runtime::set_transport` takes an `Arc<dyn Transport>`; the
+new module `src/transport.rs` holds the trait, `TransportRequest`, `TransportRoute` and
+`TransportReply`, and `src/network/fetch/flight.rs` is the realm's side of one hop out on a
+transport. A realm with no transport runs the code it ran before, except for the refactor named
+below.
+
+**How it is built.**
+- **Hops.** `dispatch` asks `flight::transport_for` first. An `http:` or `https:` hop with a
+  transport takes `fresh_id()` as its id, resets the fetch's message, puts a `Flight` in the
+  realm's `flights` map (rooted, as `custom::Custom` is) and calls `Transport::start`. Every hop
+  has an id of its own: a redirect's next hop and a preflight too.
+- **Answers.** `TransportReply` pushes onto the realm's `Inbox` through its `WakeSlot`, so the
+  beat and a `Focus` hear it as they hear a `Responder`. `Inbound` gained `Broke { code, message }`
+  for `fail` and for a reply dropped unanswered (`ECONNRESET`, "socket hang up"); `Fail` stays
+  what a host's `Responder` sends. `hear()` hands a ticket to `Flight::heard` when a flight owns
+  it, else to `custom::heard`, which drops what it does not know.
+- **The response source.** `on_response`'s work is split into `Source`
+  (`src/network/fetch/source.rs`: `Message` or `Transport(id)`), `answered` (the head's
+  preflight, gate and `proceed`), `feed` (decode and enqueue one chunk) and `body_end`. The Node
+  path calls the same functions, so this part of the diff touches code both paths run.
+- **Pulling.** `Hop::paused` means "the stream will want the next chunk". A chunk sets it before
+  `feed` enqueues, so a pending read's pull inside `feed` asks for the next chunk at once, and
+  `pull_body` asks the transport only when the flag is set. A chunk that decodes to nothing asks
+  again by itself. There is never more than one pull out.
+- **Cancelling.** `Source::drain` is `cancel` on a transport: a redirect, a preflight, a `204`
+  or `HEAD` answer, a stale hop. `teardown` cancels a hop still out. An end or a failure removes
+  the flight first, so the realm never cancels what the transport finished.
+- **Route.** `chosen_route` (what `set_route` does) picks the host's `BrowserNet::proxy`;
+  `Route::Realm` resolves the realm's `ProxyEnv` with `proxy::Config::route(https, true, ...)`,
+  so `NO_PROXY` and the `https:` fallback to `HTTP_PROXY` match the `fetch` path. A proxy the
+  realm cannot use fails the fetch with `ERR_PROXY_INVALID_CONFIG`, before the transport.
+- **Workers.** `Grant` carries the transport, for the worker's realm and for the realm that
+  fetches a remote worker script.
+- **Tests.** `tests/support/transport.rs` is a canned transport on a thread of its own; its log
+  counts `pull`s, `double pull`s and `cancel`s. `tests/transport.rs` drives the realm through it
+  and `crates/verve-dom/tests/transport.rs` drives a page (a synchronous XHR, the document's
+  loads, a worker). Nothing opens a socket but the one test of a realm with no transport, which
+  stays on the loopback.
+
+**Where it differs from the sketch.**
+- `TransportRequest` is `Clone` and `Debug` and `TransportRoute` is `PartialEq`, for the tests.
+- `CacheMode` is in `fetch::wire` and re-exported as `verve::transport::CacheMode`. It travels in
+  `Outgoing` and `Hop`; `InternalFetch` has no `cache`, because a host's own fetch has no
+  `Request` to read it from, and its hops go out with `Default`.
+- `mapped_host` answers `Option<IpAddr>`, as the table has one address for each domain. The
+  rename touched `src/network/proxy.rs` by one token.
+- The `url` of a request has no fragment, and no credentials: `fetch` takes them out of each hop's
+  address (`auth::of_url`) and sends them as `Authorization`. `headers` has a `host` only when
+  the caller set one.
+- `Transport::cancel` may reach a transport after it finished the request, when the realm had not
+  heard the end yet. A transport ignores it; the canned one logs `cancel after the end`.
+- `Inbound::Fail` carries a host's `NetError`, not a Node code, so `Inbound::Broke` is new.
+
+**What step 1 did not do.**
+- No `agent::retry`. A transport retries a request that a reused connection dropped before any
+  answer, once, as the table says.
+- No `ERR_PROXY_TUNNEL` to `UND_ERR_ABORTED` wrapping on the transport path: a proxy's refusal
+  reaches the page as the code the transport gives.
+- A response the fetch does not read (a redirect's, a preflight's) is cancelled, not drained into
+  the pool as the Node path does with `agent`'s sockets. The transport decides whether to close
+  the connection or to read the rest of a small body and keep it.
+- `cache` is carried and heeded nowhere.
+- Hops of other schemes (`data:`, `blob:`, `file:`, the host's custom schemes), WebSocket and
+  Node's own `http` and `https` do not use the transport.
+
+**Known issues and open questions.**
+- The tests were written and compiled (`cargo check -p verve --all-targets`, and
+  `-p verve-dom --test transport`) but not run, as agents do not run `cargo test`. Their
+  expectations come from reading the code. The least certain ones are the console message and the
+  `cause` of a Chromium-style failure (`TypeError: Failed to fetch` with a `null` cause), the host
+  events of a failed hop, the `AbortError` a body reads after an abort, and the pull counts of
+  the lazy reader (two).
+- A response whose body nobody reads, nor cancels, keeps its flight, and so the fetch, rooted
+  until the transport ends it. The Node path holds the message the same way. An idle timeout in
+  the transport bounds it; the realm does not yet cancel a body whose `Response` is collected.
+- `cargo clippy -p verve --all-targets -- -D warnings` stops on three lints in files this step
+  does not touch, with this toolchain (1.95): `type_complexity` in `src/blob.rs:17` and
+  `src/network/http/parser.rs:326`, and `double_ended_iterator_last` in
+  `src/network/fetch/referrer.rs:40`. With those allowed it is clean.
+- A synchronous `XMLHttpRequest` in a document cannot set a `timeout`, so the transport's wait
+  for a hop that never answers has no test there; a worker's synchronous request can, and has
+  none yet.
+
 ## Step 2: `crates/verve-net`, HTTP/1.1
 
 The service on its own. It has no dependency on the realm, and its tests run against loopback
