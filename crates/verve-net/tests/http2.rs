@@ -15,10 +15,10 @@ use std::time::Duration;
 use h2::Reason;
 use support::h2server::{Answer, Asked, H2Server};
 use support::{
-    Event, Gate, Identity, QUIET, Server, WAIT, echo_paths, fetch, get, identity, read_together,
-    resolving, start,
+    Event, Gate, Identity, Proxy, ProxyOptions, QUIET, Server, WAIT, echo_paths, fetch, get,
+    identity, read_together, resolving, start,
 };
-use verve_net::{NetConfig, NetService};
+use verve_net::{NetConfig, NetService, Route};
 
 const NAME: &str = "h2.test";
 const PUSHED: usize = 512 * 1024;
@@ -31,6 +31,23 @@ fn config(identity: &Identity) -> NetConfig {
         extra_roots: vec![identity.certificate.clone()],
         ..NetConfig::default()
     }
+}
+
+/// A service that waits as long as a test may for a pool's first connection.
+fn patient(identity: &Identity) -> NetConfig {
+    NetConfig {
+        session_wait: Duration::from_secs(60),
+        ..config(identity)
+    }
+}
+
+/// Waits until `count()` reaches `expected`, for as long as a test waits for an event.
+fn until(count: impl Fn() -> usize, expected: usize) -> usize {
+    let deadline = std::time::Instant::now() + WAIT;
+    while count() < expected && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    count()
 }
 
 fn url(port: u16, path: &str) -> String {
@@ -103,7 +120,7 @@ fn an_origin_that_spoke_http2_before_is_given_one_connection_at_a_time() {
             answer
         }
     });
-    let service = NetService::new(config(&identity)).unwrap();
+    let service = NetService::new(patient(&identity)).unwrap();
     assert_eq!(
         fetch(&service, get(&url(server.port, "/first")))
             .unwrap()
@@ -354,33 +371,80 @@ fn a_session_left_idle_is_closed_and_the_next_request_opens_another() {
 }
 
 #[test]
-fn a_server_that_speaks_only_http1_is_given_a_connection_for_each_request() {
+fn an_origin_known_to_speak_only_http1_opens_a_connection_for_each_request_at_once() {
     let identity = identity(NAME);
     let gate = Gate::closed();
     let held = Arc::clone(&gate);
-    // The server chooses nothing in ALPN: the connections speak HTTP/1.1.
-    let server = Server::tls(&identity, move |_, stream| {
-        held.wait();
+    // The server chooses nothing in ALPN: the connections speak HTTP/1.1. Those after the first
+    // wait at the gate.
+    let server = Server::tls(&identity, move |index, stream| {
+        if index > 0 {
+            held.wait();
+        }
         echo_paths(stream);
     });
-    let service = NetService::new(config(&identity)).unwrap();
+    let service = NetService::new(patient(&identity)).unwrap();
+    assert_eq!(
+        fetch(&service, get(&url(server.port, "/first")))
+            .unwrap()
+            .text(),
+        "/first"
+    );
     let calls: Vec<_> = paths(4)
         .iter()
         .map(|path| start(&service, get(&url(server.port, path))))
         .collect();
-    let deadline = std::time::Instant::now() + WAIT;
-    while server.accepted() < 4 && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(
-        server.accepted(),
-        4,
-        "each request opened a connection at once"
-    );
+    // The idle connection takes one; the others open theirs without waiting for one another.
+    assert_eq!(until(|| server.accepted(), 4), 4);
     gate.open();
     let texts: Vec<_> = read_together(&service, calls)
         .into_iter()
         .map(|response| response.unwrap().text())
         .collect();
     assert_eq!(texts, paths(4));
+}
+
+#[test]
+fn requests_waiting_for_a_first_connection_that_stalls_open_their_own_after_a_while() {
+    let identity = identity(NAME);
+    let carried = Arc::new(Mutex::new(HashSet::new()));
+    let seen = Arc::clone(&carried);
+    let server = H2Server::start(&identity, None, move |asked| {
+        seen.lock().unwrap().insert(asked.connection);
+        Answer::ok(asked.path.clone())
+    });
+    let proxy = Proxy::start(ProxyOptions {
+        authorization: None,
+        stall: Some(1),
+    });
+    let service = NetService::new(NetConfig {
+        session_wait: Duration::from_millis(100),
+        ..config(&identity)
+    })
+    .unwrap();
+    let calls: Vec<_> = paths(3)
+        .iter()
+        .map(|path| {
+            let mut request = get(&url(server.port, path));
+            request.route = Route::Proxy {
+                host: "127.0.0.1".to_owned(),
+                port: proxy.port(),
+                authorization: None,
+            };
+            start(&service, request)
+        })
+        .collect();
+    proxy.stalled.recv_timeout(WAIT).unwrap();
+    let texts: Vec<_> = read_together(&service, calls)
+        .into_iter()
+        .map(|response| response.unwrap().text())
+        .collect();
+    assert_eq!(texts, paths(3));
+    assert_eq!(carried.lock().unwrap().len(), 1, "one session carried them");
+    let connects = proxy
+        .heads()
+        .iter()
+        .filter(|head| head.starts_with("CONNECT "))
+        .count();
+    assert!(connects >= 2, "{connects} tunnels were asked for");
 }
