@@ -188,3 +188,27 @@ fn a_url_that_is_not_http_fails_before_any_connection() {
     let failed = fetch(&service(), get("ftp://127.0.0.1/")).unwrap_err();
     assert_eq!(failed.code, "ERR_INVALID_PROTOCOL");
 }
+
+#[test]
+fn a_retry_that_is_dropped_too_fails_the_request_with_the_hang_up() {
+    let server = Server::plain(|index, stream| {
+        if index == 0 {
+            let _ = read_request(stream);
+            let _ = ok(stream, "first");
+        }
+        // The second request on the first connection, and the first on every other, are closed
+        // unanswered.
+        let _ = read_request(stream);
+    });
+    let service = service();
+    assert_eq!(
+        fetch(&service, get(&server.url("/a"))).unwrap().text(),
+        "first"
+    );
+    let failed = fetch(&service, get(&server.url("/b"))).unwrap_err();
+    assert_eq!(
+        (failed.code.as_str(), failed.message.as_str()),
+        ("ECONNRESET", "socket hang up")
+    );
+    assert_eq!(server.accepted(), 2, "the request was tried once more");
+}
