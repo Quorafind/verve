@@ -127,11 +127,59 @@ pub(crate) fn source_digest_utf8(s: &str) -> (usize, u64) {
     }
     state.finish()
 }
+/// How many UTF-16 code units apart [`Utf16Seek`] marks a UTF-8 source.
+const SEEK_STRIDE: usize = 2048;
+
+/// Where slicing a UTF-8 source by UTF-16 positions starts scanning, so a slice costs its own
+/// length and not the length of the source before it: `Function.prototype.toString` on a
+/// function near the end of a 1.7 MB bundle otherwise walked the whole bundle on every call.
+struct Utf16Seek {
+    /// The source is all ASCII, so a code unit's index is its byte's.
+    ascii: bool,
+    /// `(code unit, byte)` of the first character that starts at or after each multiple of
+    /// [`SEEK_STRIDE`] code units, ascending.
+    marks: Vec<(usize, usize)>,
+}
+
+impl Utf16Seek {
+    fn new(text: &str) -> Self {
+        if text.is_ascii() {
+            return Self {
+                ascii: true,
+                marks: Vec::new(),
+            };
+        }
+        let mut marks = Vec::with_capacity(text.len() / SEEK_STRIDE + 1);
+        let (mut unit, mut next) = (0, SEEK_STRIDE);
+        for (byte, ch) in text.char_indices() {
+            if unit >= next {
+                marks.push((unit, byte));
+                next = unit + SEEK_STRIDE;
+            }
+            unit += ch.len_utf16();
+        }
+        Self {
+            ascii: false,
+            marks,
+        }
+    }
+
+    /// The `(byte, code unit)` of the last mark at or before code unit `start`.
+    fn before(&self, start: usize) -> (usize, usize) {
+        match self.marks.partition_point(|&(unit, _)| unit <= start) {
+            0 => (0, 0),
+            i => (self.marks[i - 1].1, self.marks[i - 1].0),
+        }
+    }
+}
+
 struct Inner {
     /// Original UTF-8 source text when constructed lazily (e.g. from code cache),
     /// converted to UTF-16 only on demand and released once UTF-16 is materialized.
     utf8: RefCell<Option<Box<str>>>,
     utf16: OnceCell<boa_ast::SourceText>,
+    /// Built on the first slice of `utf8`.
+    seek: OnceCell<Utf16Seek>,
 }
 
 impl Inner {
@@ -139,6 +187,7 @@ impl Inner {
         Self {
             utf8: RefCell::new(None),
             utf16: OnceCell::from(source_text),
+            seek: OnceCell::new(),
         }
     }
 
@@ -146,6 +195,7 @@ impl Inner {
         Self {
             utf8: RefCell::new(Some(Box::from(source))),
             utf16: OnceCell::new(),
+            seek: OnceCell::new(),
         }
     }
 
@@ -315,8 +365,10 @@ impl SpannedSourceText {
         }
         let utf8_guard = inner.utf8.borrow();
         let utf8 = utf8_guard.as_deref()?;
+        let seek = inner.seek.get_or_init(|| Utf16Seek::new(utf8));
         Some(slice_utf8_by_utf16_span(
             utf8,
+            seek,
             span.start().pos(),
             span.end().pos(),
         ))
@@ -324,19 +376,18 @@ impl SpannedSourceText {
 }
 
 /// Extracts the UTF-16 code-unit range `[start, end)` from a UTF-8 string without allocating
-/// a full UTF-16 copy of `text`.
-fn slice_utf8_by_utf16_span(text: &str, start: usize, end: usize) -> JsString {
+/// a full UTF-16 copy of `text`, scanning from the mark of `seek` (built over `text`) before it.
+fn slice_utf8_by_utf16_span(text: &str, seek: &Utf16Seek, start: usize, end: usize) -> JsString {
     if start >= end {
         return JsString::default();
     }
     let bytes = text.as_bytes();
-    if bytes.is_ascii() {
+    if seek.ascii {
         let end = end.min(bytes.len());
         let start = start.min(end);
         return JsString::from(JsStr::latin1(&bytes[start..end]));
     }
-    let mut byte_idx = 0usize;
-    let mut u16_pos = 0usize;
+    let (mut byte_idx, mut u16_pos) = seek.before(start);
     let len = bytes.len();
     // Skip forward to `start` (accelerating ASCII runs 8 bytes at a time).
     while byte_idx < len && u16_pos < start {
@@ -490,6 +541,37 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn slices_of_a_long_source_start_from_the_nearest_mark() {
+        // Many strides of ASCII, CJK and surrogate pairs, so marks land in every kind of run.
+        let mut src = String::new();
+        for i in 0..3000 {
+            src.push_str(&format!("function f{i}() {{ return '值{i}😀'; }}\n"));
+        }
+        let expected: Vec<u16> = src.encode_utf16().collect();
+        let source_text = SourceText::from_utf8(&src);
+        let stride = super::SEEK_STRIDE;
+        let mut ranges = vec![(0, 7), (expected.len() - 9, expected.len())];
+        for k in 1..expected.len() / stride {
+            for start in [k * stride - 3, k * stride - 1, k * stride, k * stride + 1] {
+                ranges.push((start, (start + 41).min(expected.len())));
+            }
+        }
+        for (start, end) in ranges {
+            let span = LinearSpan::new(LinearPosition::new(start), LinearPosition::new(end));
+            let got: Vec<u16> = SpannedSourceText::new(source_text.clone(), Some(span))
+                .to_js_string()
+                .expect("non-empty source")
+                .iter()
+                .collect();
+            assert_eq!(got, &expected[start..end], "range {start}..{end}");
+        }
+        let inner = source_text.source_text.as_deref().expect("inner");
+        assert!(inner.utf16.get().is_none());
+        let seek = inner.seek.get().expect("built on the first slice");
+        assert!(!seek.ascii && seek.marks.len() >= expected.len() / stride - 1);
     }
 
     #[test]
