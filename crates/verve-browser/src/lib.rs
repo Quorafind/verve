@@ -7,6 +7,7 @@ pub mod chrome;
 pub mod cookies;
 pub mod discard;
 pub mod history;
+pub mod net;
 pub mod page_guest;
 pub mod proxy;
 pub mod url_bar;

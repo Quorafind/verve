@@ -7445,6 +7445,7 @@ dependencies = [
  "verve",
  "verve-dom",
  "verve-layout",
+ "verve-net",
  "verve-page",
  "verve-webview",
  "windows-sys 0.61.2",
