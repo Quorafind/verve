@@ -1,0 +1,286 @@
+# HTTP: a network service for the browser
+
+Status: 2026-12-08. Plan; steps 1 and 2 started.
+
+## Where we are
+
+A page's requests go out through the runtime's `fetch` (`src/network/fetch.rs`): its own `fetch`
+and `XMLHttpRequest`, and also the DOM's own loads of the document, scripts, sheets, images, fonts,
+frames, media and worker scripts (`crates/verve-dom/src/load/net.rs` `through_fetch`). `fetch`
+sends each hop with the realm's `http.request` or `https.request`, which is Node's HTTP/1.1 client
+over the realm's reactor (`src/network/reactor.rs`). That is one mio thread per realm, with rustls
+on it and a new `ClientConfig` for every connection. The keep-alive pool is the realm's
+`__fetchAgent`: idle for 4 s, with no limit per host (`src/network/fetch/agent.rs`). A navigation
+makes a new realm and starts with no connection. Two tabs on one site share none, and neither do a
+page and its workers. Only WebSocket opens connections another way (`src/network/websocket.rs`).
+
+Measured on 2026-12-08. The Verve runs are headless `TabSession` loads; Chrome 143 was driven
+through CDP for comparison, with each run cold. This machine reaches foreign sites through a local
+HTTP proxy at `127.0.0.1:7890`, the way many users in China do.
+
+| en.wikipedia.org/wiki/Rust_(programming_language) | Chrome (HTTP/2) | Chrome (`--disable-http2`) | Verve |
+|---|---|---|---|
+| load | 2.9–5.0 s | 6.1 s | 4.6–13 s |
+| first paint | 1.6–2.6 s | 3.7 s | 8.2 s |
+| connections that carried a request | 4 | 16 | 47 |
+
+Chrome also opened 9 connections it never used: preconnects. It has two HTTP/2 connections to
+en.wikipedia.org, one for requests with credentials and one for requests without, because Chromium
+keeps those apart.
+
+- **A new connection is expensive.** Through the proxy, a new TLS connection waits 0.7–0.9 s for
+  the server's first byte. A request on a kept connection waits 0.22–0.28 s.
+- **Many new connections at once stall.** Some of them stall about 5 s inside the proxy. Chrome
+  over HTTP/1.1 meets the same stalls (5 of its 16 connections). Over HTTP/2 it rarely opens
+  enough connections to meet them.
+- **A request is bound to the connection opened for it.** `ClientRequest` takes its socket when it
+  is made (`src/network/http.rs`). On Wikipedia, a render-blocking stylesheet got a connection that
+  stalled while the document's own connection sat idle. First paint waited out the 5 s
+  `BLOCKING_SHEET_TIMEOUT` (`crates/verve-browser/src/page_guest.rs`). Chrome binds a request to
+  whichever connection of its origin is ready first; this is called late binding.
+- **No limit per host.** Verve held 24 connections to en.wikipedia.org and 22 to
+  thumb.wikimedia.org at once, and made 65 TLS handshakes for bilibili's home page.
+- **Nothing is cached.** Every navigation fetches every script, sheet and image again; bilibili's
+  app bundle alone is 1.7 MB. Request.`cache` is parsed (`src/fetch.rs`) and then dropped.
+
+The measuring tools live outside the repository, in `E:\verve-test\mem-ab\`:
+- `loadprobe.rs` reports when the display list reaches 50% and 90% of its items, when load ends,
+  and the CPU used;
+- `connlog.py` is a logging CONNECT proxy chained to the system proxy, and `connreport.py` reads
+  its log;
+- `chrome-load.mjs` times the same pages in Chrome.
+
+## What changes
+
+The browser gets a network service, `crates/verve-net`: one per process, on threads of its own,
+owning every connection its pages use. A realm keeps everything the Fetch standard puts above the
+network:
+- CORS and preflights;
+- cookies, `Referer`, and 401 credentials;
+- redirects;
+- content decoding;
+- the host's `BrowserNet` gates;
+- outbound permissions.
+
+For each hop, the realm hands the service the request it would have written to a socket, and reads
+back a response head and a body stream. The service decides how the bytes travel:
+- **Shared pool.** One pool per (scheme, host, port, route, credentials), shared by every tab,
+  frame and worker, and kept across navigations.
+- **Late binding.** A request takes the first connection of its pool that becomes free, whether a
+  new one or a released one. It never waits for one particular connection.
+- **Connection limits.** At most six HTTP/1.1 connections per pool, as browsers keep, and 256 in
+  all. One HTTP/2 connection carries every request of its pool (step 4).
+- **TLS.** rustls with one shared `ClientConfig`, so sessions resume, and the roots the kernel
+  uses (webpki-roots and the system's). ALPN offers `http/1.1`, plus `h2` from step 4.
+- **Proxies.** The route the realm resolved: direct, or through an HTTP proxy, as a `CONNECT`
+  tunnel for `https:` or an absolute-form request for `http:`.
+- **An HTTP cache** (RFC 9111), in memory and on disk, that honours the request's cache mode
+  (step 5).
+
+Node's `http`, `https` and `fetch`, Electron, WebSocket, and any realm whose embedder installs no
+transport work exactly as they do now.
+
+## Step 1: the kernel's transport seam (`src/`)
+
+A realm may be given a transport (`Runtime::set_transport`). With one set, `fetch` sends every
+`http:` and `https:` hop through it instead of `http.request`. Everything before the hop and after
+the response head is unchanged.
+
+```rust
+/// Carries a realm's HTTP hops in place of its own sockets. Called on the realm's thread.
+pub trait Transport: Send + Sync {
+    /// Sends `request`. The answer comes through `reply`, from any thread.
+    fn start(&self, request: TransportRequest, reply: TransportReply);
+    /// The reader of `id`'s body wants one more chunk (one chunk per pull, as `BrowserNet::pull`).
+    fn pull(&self, id: u64);
+    /// Nobody wants `id` any more: stop it, and free or close its connection.
+    fn cancel(&self, id: u64);
+}
+
+pub struct TransportRequest {
+    /// A `fresh_id()` taken for this hop, so a synchronous request's wait hears it.
+    pub id: u64,
+    pub method: String,
+    pub url: url::Url,
+    /// The headers as `wire_list` finished them, in order and spelled as sent. The transport adds
+    /// only `Host` (or `:authority`), `Connection` and the framing.
+    pub headers: Vec<(String, String)>,
+    /// Read whole, as today.
+    pub body: Option<Vec<u8>>,
+    /// Direct, or through an HTTP proxy: `Proxy { host, port, authorization }`. Resolved by the
+    /// realm from `BrowserNet::proxy` or its proxy configuration, as `set_route` and
+    /// `http.rs route` do today (`NO_PROXY`, and `fetch`'s fallback to `HTTP_PROXY` for `https:`).
+    pub route: TransportRoute,
+    /// A web page's realm: responses are read as browsers read them (`insecureHTTPParser` today).
+    pub lenient: bool,
+    /// Whether the request carries credentials (`Hop::credentials`); the pool keeps the two apart.
+    pub credentials: bool,
+    /// The Request's `cache` mode, carried from `src/fetch.rs` (it is dropped today).
+    pub cache: CacheMode,
+}
+
+/// `Send`. It queues on the realm's inbox and rings the realm's wake slot.
+impl TransportReply {
+    /// One final head. Informational responses (1xx) are not passed on.
+    pub fn head(&self, status: u16, reason: String, headers: Vec<(String, String)>);
+    pub fn chunk(&self, bytes: Vec<u8>);
+    pub fn end(self);
+    /// `code` is the Node-style code the realm path gives today (`ECONNREFUSED`, `ENOTFOUND`,
+    /// `ECONNRESET`, `ETIMEDOUT`, a TLS one…), which becomes `fetch`'s `cause` as it is now.
+    pub fn fail(self, code: &str, message: String);
+}
+// Dropped without `end` or `fail`: the request fails with `ECONNRESET`.
+```
+
+- **Delivery.** The reply reuses `browser_net`'s `Inbox`, its tickets and its delivery on the
+  beat (`browser_net::deliver`, and `deliver_after` inside a `Focus`). A synchronous
+  `XMLHttpRequest` therefore completes through a transport with no further work. The wake must be
+  the realm's slot (`realm_waker`), never the host's own closure, or a `Focus` naps 50 ms per step.
+- **Routing what arrives.** `hear()` sends a transport ticket to its fetch and hop, in place of
+  `custom::heard`:
+  - **Head:** what `on_response` does (preflight, `gate::ask_response`, `proceed`).
+  - **Chunk:** `on_body_data`.
+  - **End:** `on_body_end`.
+  - **Fail:** `on_request_error` before the head, `on_body_error` after it.
+- **Response source.** The response's source becomes an abstraction with two kinds: the Node
+  message, and the transport. The fetch uses the message in a few ways, and each maps to the
+  transport:
+
+  | The fetch does | With a transport |
+  |---|---|
+  | `drain`, `destroy` | `cancel` |
+  | `pause` | stop pulling |
+  | `resume`/`pull_body` | `pull` |
+  | `teardown` | `cancel` |
+  | `reusedSocket` and `agent::retry` | not used: the transport retries a request that a reused connection dropped before any answer itself, once |
+
+- **Workers.** A worker realm uses its page's transport: `Grant` gets the field.
+- **Host mapping.** `map_host` gets a public lookup (`verve::mapped_host`), so the service can
+  honour what `verve-wpt` maps.
+- **Request cache mode.** `cache` travels in `Outgoing`, `InternalFetch` and `Hop`, and nothing
+  reads it yet. Without a transport, nothing at all changes.
+- **Tests** (`tests/`) drive `fetch` through a transport written for them. It answers in a thread
+  of its own from a loopback server, or from canned responses, and checks:
+  - CORS and a preflight, cookies stored and sent, and a redirect chain;
+  - gzip and br decoding;
+  - abort before and after the head, `cancel` when a body is dropped, and one chunk per pull;
+  - a synchronous XHR and a worker's fetch;
+  - the failure codes.
+
+## Step 2: `crates/verve-net`, HTTP/1.1
+
+The service on its own. It has no dependency on the realm, and its tests run against loopback
+servers. It runs on a multi-threaded tokio runtime with two workers named `verve-net-{n}`, with
+`tokio-rustls` over rustls built with `ring`, as the kernel's is.
+
+- **API.** It mirrors the transport, so that step 3 is glue:
+  - `NetService::new(NetConfig)`, then `start(Request, Box<dyn Sink>)`, `pull(id)`, `cancel(id)`;
+  - `Request` has the fields of `TransportRequest`, and `Sink` has the four calls of
+    `TransportReply`.
+- **Config.**
+  - `NetConfig.resolve` is an optional host-mapping function, which step 3 points at
+    `verve::mapped_host`. Otherwise names go to the system resolver on a blocking thread.
+  - `extra_roots` is for tests.
+- **Pool.** Keyed by scheme, host, port, route and credentials, with late binding:
+  - A request with no free connection waits in its pool's queue. If the pool has fewer than six
+    connections open or opening, it starts a connect job that is not bound to any request.
+  - A connection that comes up, or is released with keep-alive, takes the oldest waiting request;
+    with none waiting, it idles.
+  - A failed connect job fails the oldest waiting request, and starts another connect job if
+    requests still wait and nothing is opening.
+  - An idle connection is closed after 300 s when it has served a request, and after 10 s when
+    it never has (as Chromium does).
+- **Requests.**
+  - The service writes the request line, `Host`, `Connection: keep-alive` and the request's own
+    headers exactly as given.
+  - It reads responses with the kernel's HTTP/1 parser. That parser becomes `pub` through
+    `verve::http1` (a re-export, no change in behaviour), and keeps `lenient` for web pages.
+  - Bodies follow chunked, `Content-Length`, close-delimited and `HEAD` framing.
+  - 1xx heads are skipped.
+- **A dropped reused connection.** If a reused connection closes or resets before the response
+  head, the request is sent once more on another connection.
+- **Body flow.** The service reads the socket only while the request has a pull outstanding: one
+  chunk per pull, of up to 64 KB.
+- **Cancel.** A cancelled request whose body is not finished closes its connection.
+- **Proxies.** `CONNECT host:port` carrying `Proxy-Authorization` when it is given, then TLS
+  inside the tunnel. An `http:` request through a proxy is sent in absolute form.
+- **Failures.** Errors become the Node-style codes listed in step 1.
+- **Tests** (`crates/verve-net/tests/`) use loopback servers only, bound to `127.0.0.1`, and TLS
+  with an `rcgen` certificate. They cover:
+  - reuse across requests;
+  - late binding: while one connect stalls in a test proxy, a released connection serves the
+    waiting request;
+  - six per pool;
+  - chunked, close-delimited and lenient responses;
+  - the retry on a dropped reused connection;
+  - backpressure and cancel;
+  - a `CONNECT` proxy with authorization;
+  - idle expiry;
+  - credentials kept apart.
+
+## Step 3: the browser uses it
+
+- **Install.** verve-browser makes one `NetService` per process and installs it as the transport
+  of every tab realm, its frames and its workers (`build_sandbox_runtime`). `verve-wpt` does the
+  same, with `resolve` pointed at `verve::mapped_host`.
+- **WPT.** No losses on the `cors`, `xhr`, `loads` and `frames` sets against the baselines in
+  `wpt-results/`. Every loss is checked alone on both runners before it counts.
+- **Load measurements**, through `connlog.py`:
+  - Wikipedia uses at most six connections per host;
+  - a waiting stylesheet takes the document's connection once it is free;
+  - a second page of the same site in the same tab opens no new connection;
+  - first paint no longer waits out `BLOCKING_SHEET_TIMEOUT`.
+
+## Step 4: HTTP/2
+
+- **ALPN and connections.** ALPN offers `h2`. An `h2` connection, through the `h2` crate, carries
+  every request of its pool, and a pool's waiting requests take streams up to the server's
+  `MAX_CONCURRENT_STREAMS`. While a pool's first connection is still negotiating, its other
+  requests wait for it and do not open more connections.
+- **Headers.** They are sent lower-cased, without connection-specific headers (`Connection`,
+  `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`), and with `:authority` in
+  place of `Host`.
+- **Flow control.** Windows are released as the reader pulls, with a large connection window like
+  Chromium's (15 MB per session, 6 MB per stream).
+- **Errors.** After a `GOAWAY`, streams the server did not process are retried on a new
+  connection. A `RST_STREAM` fails only its own request.
+- **Tests.** An `h2` server from the same crate, over loopback TLS: multiplexing, flow control
+  with a slow reader, `GOAWAY` retry, and a mixed pool that falls back to `http/1.1`.
+- **Measurements.** Wikipedia and GitHub through the proxy. WPT runs `wpt serve --no-h2` and is
+  not affected.
+
+## Step 5: the HTTP cache
+
+- **Store.** In memory, plus on disk under the browser's profile folder, with size caps and LRU
+  eviction.
+- **Partition.** Entries are partitioned by the top-level site, as Chromium partitions them; the
+  embedder tells the realm its site.
+- **Freshness.** From `max-age`, `Expires`, or a heuristic of a tenth of the age since
+  `Last-Modified`.
+- **Validation.** `If-None-Match` and `If-Modified-Since`; a 304 updates the stored headers.
+- **Matching.** `Vary` is honoured. `no-store` and `private` are respected (this is a private
+  cache).
+- **Cache modes.** `default`, `no-store`, `reload`, `no-cache`, `force-cache` and
+  `only-if-cached`.
+- **Acceptance.** WPT `fetch/http-cache/`, and the repeat-visit load times.
+
+## Later, each on its own
+
+- Preconnect to a navigation's origin when it starts, and `<link rel=preconnect>` and
+  `dns-prefetch`.
+- `<link rel=preload>`, and a preload scanner that fetches the scripts and sheets ahead of the
+  parser.
+- Content decoding in the service, off the page's thread.
+- Stream the document into the parser: `net.rs` reads it whole with `arrayBuffer()` today.
+- WebSocket through the service.
+
+## How the work is split
+
+- **Step 1** changes `src/network/fetch.rs`, `src/network/fetch/*`, `src/browser_net*`,
+  `src/fetch.rs`, `src/fetch/wire.rs`, `src/worker.rs` (`Grant`), `src/network/dns.rs` (the
+  lookup), `src/lib.rs` and `tests/`.
+- **Step 2** adds `crates/verve-net/`, the workspace entry, and `verve::http1` (the parser
+  re-export in `src/network/http/parser.rs` and `src/lib.rs`, in a commit of its own).
+
+The two meet only in `src/lib.rs`, where each adds a line: whichever merges second rebases. Step 3
+waits for both.
