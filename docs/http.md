@@ -326,8 +326,11 @@ servers. It runs on a multi-threaded tokio runtime with two workers named `verve
   - 1xx heads are skipped.
 - **A dropped reused connection.** If a reused connection closes or resets before the response
   head, the request is sent once more on another connection.
-- **Body flow.** The service reads the socket only while the request has a pull outstanding: one
-  chunk per pull, of up to 64 KB.
+- **Body flow.** As Chromium's network service fills a page's data pipe, the first 512 KB of a
+  body go to the reader as they are read, unasked, and the rest one chunk of up to 64 KB for each
+  pull. The service also reads ahead, up to 512 KB it has not handed over, so a response that fits
+  frees its connection as soon as it is read. (Step 2 read the socket only for a pull; step 3
+  found why that cannot work. See "Where step 3 left it".)
 - **Cancel.** A cancelled request whose body is not finished closes its connection.
 - **Proxies.** `CONNECT host:port` carrying `Proxy-Authorization` when it is given, then TLS
   inside the tunnel. An `http:` request through a proxy is sent in absolute form.
@@ -369,7 +372,7 @@ removed by id alone.
       and in order. Connections are counted by a `Slot` that is dropped with the connection or
       the connect job, which gives the room back at once.
     - `request.rs`: one request's task: take a connection, write, read the head, relay the body
-      by pulls.
+      (by pulls then; pushed and read ahead since step 3).
     - `connect.rs`: name, TCP, `CONNECT` tunnel, TLS. `wire.rs`: the request as bytes, and
       whether a response keeps the connection. `stream.rs`: plain or TLS. `tls.rs`: the shared
       `ClientConfig`. `failure.rs`: Node's codes.
@@ -441,6 +444,96 @@ removed by id alone.
   - a waiting stylesheet takes the document's connection once it is free;
   - a second page of the same site in the same tab opens no new connection;
   - first paint no longer waits out `BLOCKING_SHEET_TIMEOUT`.
+
+### Where step 3 left it
+
+Built, with clippy at `-D warnings` and the style check clean. Tests run, one crate at a time, all
+passing:
+- `verve-http1`;
+- `verve-net`: every test, the new ones in `backpressure` and `exchange` included;
+- the kernel's `transport` (38) and `verve-dom`'s `transport` (6);
+- the kernel's `network`, `fetch_network`, `proxy` and `fetch`, which read HTTP through the
+  parser.
+
+- **What is there.**
+  - `crates/verve-browser/src/net.rs` holds one `NetService` for the process, started on first use
+    with `resolve` pointed at `verve::mapped_host`.
+  - `build_sandbox_runtime` installs it in every tab, frame and worker realm. `verve-wpt` builds
+    its tabs the same way, so it uses it too.
+  - `VERVE_NET_SERVICE=0` leaves the tabs on their realm's own client, for A/B runs with one
+    binary.
+  - `verve-wpt` grows by 0.55 MB.
+- **What the browser found, and what changed for it.** Each fix has a test that fails without it.
+  - *A body read only on a pull deadlocks a synchronous request.*
+    - WPT `xhr/responsetype.any.js` sends about twenty asynchronous requests to `/`, finishes
+      some of them at `HEADERS_RECEIVED` without reading, then sends a synchronous one to the
+      same origin.
+    - The unread bodies held all six connections, and the page, waiting in its nested beat,
+      never pulled. Every later test in that process timed out.
+    - The service now reads a body ahead of its reader, up to 512 KB it has not handed over. A
+      response that fits frees its connection as soon as it is read.
+  - *One pull for every chunk costs a busy page a turn per response.*
+    - The first chunk of every response waited for the page to come back and pull.
+    - The first 512 KB of a body now go to the reader as they are read, as Chromium's network
+      service fills a page's data pipe. The pieces of one read are joined into chunks of up to
+      64 KB, and past the first 512 KB a chunk comes for each pull.
+    - The kernel's `Transport` contract now allows chunks before a pull: the realm already
+      queued them in the body's stream, and held them while the host decided about the head.
+  - *Junk before a status line.*
+    - wptserve writes a body after a `304`. When it arrived after the connection had gone back
+      to the pool, the next response on it began with `TEST`, and `xhr/send-redirect.htm` lost
+      its `399` case.
+    - A lenient parser now passes over up to four bytes before `HTTP`, as Chromium's
+      `HttpUtil::LocateStartOfStatusLine` does. This applies to the realm's own client too.
+- **WPT**, against the runner of steps 1 and 2 (`*-http12`). Each difference was run alone on
+  both runners, twice:
+
+  | set | step 3 | steps 1–2 | difference |
+  |---|---|---|---|
+  | `xhr` | 1816/1826 | 1816/1826 | none |
+  | `cors` | 6424/6827 | 6508/6827 | -84: `fetch/api/request/request-bad-port.any.html` |
+  | `loads` | 2417/3773 | 2414/3773 | +3: `module/crossorigin.html`, which varies from run to run |
+  | `frames` | 371396/375278 | 371405/375278 | -9: `Document.currentScript.html` -11, `module/crossorigin.html` +2 |
+
+  - The `request-bad-port` loss is not a real one: the test is 0/84 on both runners when run
+    alone, and passes or fails in full runs by chance.
+  - `Document.currentScript.html` is not a real loss either. It loads
+    `http://some.nonexistant.test/fail`, and on this machine the proxy's fake-IP DNS gives that
+    name an address. The connection to it hangs for 12.7 s, longer than the test's 10 s. Both
+    runners score 5/18 or 16/18 depending on how long that takes.
+- **Load measurements**, made 2026-12-09:
+  - Setup: through `connlog.py` and the local proxy, a new process for every run, three runs
+    for each of the realm's own client and the service, the two alternating.
+  - Medians:
+
+    | page | first 50% of items | `load` | connections |
+    |---|---|---|---|
+    | Wikipedia, Rust article | 3.6 s → 3.2 s | 10.4 s → 6.4 s | 37–40 → 13, at most 6 per host |
+    | MDN, JavaScript | 6.9 s → 2.7 s | 9.2 s → 5.3 s | 25–44 → 7 |
+    | bilibili home | 1.34–1.48 s → 1.28–1.29 s to 471 items | 5.2 s → 7.1 s | 55–64 → 34–39 |
+
+  - The proxy was slower on 2026-12-09 than on 2026-12-08, so compare these numbers with each
+    other, not with the measurements of 2026-12-08.
+  - Bilibili's `visual50` cannot be compared as measured:
+    - Through the service the page ends with about 1,400 display items, against 942: it loads
+      24 more images, its banner among them.
+    - `loadprobe`'s new `LOADPROBE_ITEMS` gives the time to fixed counts instead: 471 and 848
+      items come as soon or a little sooner through the service.
+    - Its `load` is later because its 0.8–1 MB banner PNGs wait their turn on six HTTP/1.1
+      connections to `i0.hdslb.com`. Step 4 fixes that.
+  - The blocking stylesheet of bilibili arrives in 180 ms, so first paint waits for no
+    timeout.
+  - Wikipedia opened twice in one process:
+    - The second load opens no connection: 13 in all, against 89 on the realm's own client.
+    - It reaches half of its items in 1.8 s, against 3.1 s for the first.
+- **Not done.**
+  - Six bodies over 1 MB that a page does not read, on one origin, with a synchronous request
+    to it, still deadlock. Chromium can too, in principle.
+  - A tab closed while its synchronous request waits never drops its realm, so its requests
+    are not cancelled. The wait has its `timeout`, if the page set one, and nothing else.
+  - Past the first 512 KB of a body, each 64 KB chunk takes a turn of the page.
+- **Where step 4 goes.** `request.rs`'s `Body` holds the push, read-ahead and credit logic. An
+  `h2` exchange can use it unchanged and let `READ_AHEAD` set its stream's flow-control window.
 
 ## Step 4: HTTP/2
 
