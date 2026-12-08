@@ -88,6 +88,17 @@ fn header<'a>(request: &'a TransportRequest, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// Runs the realm a moment longer, then waits for the transport's thread to catch up with what
+/// the realm sent it: a line that is not in the log yet is not one still on its way.
+fn quiet(rt: &mut Runtime, fake: &Fake) {
+    let until = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < until {
+        rt.run_due();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    fake.flush();
+}
+
 // ─── What the realm sends ───────────────────────────────────────────────────────────────────
 
 #[test]
@@ -266,6 +277,8 @@ struct Watching {
     via: Option<(String, u16)>,
     style: FailureStyle,
     events: Rc<RefCell<Vec<String>>>,
+    /// The headers it adds to each request, in order.
+    added: Vec<(&'static str, &'static str)>,
 }
 
 impl BrowserNet for Watching {
@@ -282,8 +295,9 @@ impl BrowserNet for Watching {
         decide: Decider<Decision>,
         _: &mut Context,
     ) {
-        head.headers
-            .push(("x-added".to_owned(), "by-host".to_owned()));
+        for (name, value) in &self.added {
+            head.headers.push(((*name).to_owned(), (*value).to_owned()));
+        }
         decide.decide(Decision::Continue(head));
     }
 
@@ -334,6 +348,7 @@ fn the_hosts_gates_and_route_apply_to_a_hop_on_the_transport() {
         via: Some(("127.0.0.1".to_owned(), 8888)),
         style: FailureStyle::Undici,
         events: Rc::clone(&events),
+        added: vec![("x-added", "by-host")],
     });
     let mut rt = realm(&fake);
     rt.set_browser_net(Some(net as Rc<dyn BrowserNet>));
@@ -365,6 +380,7 @@ fn a_failure_on_the_transport_is_told_to_the_host_and_rejects_in_its_style() {
         via: None,
         style: FailureStyle::Chromium,
         events: Rc::clone(&events),
+        added: vec![("x-added", "by-host")],
     });
     let mut rt = realm(&fake);
     rt.set_browser_net(Some(net as Rc<dyn BrowserNet>));
@@ -374,6 +390,241 @@ fn a_failure_on_the_transport_is_told_to_the_host_and_rejects_in_its_style() {
         *events.borrow(),
         ["sent", "failed net::ERR_CONNECTION_REFUSED"]
     );
+}
+
+/// A loopback server that answers one request with `own`, and sends what the request's head
+/// was, as the realm's own client wrote it, on the channel.
+fn capturing_server() -> (u16, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sent, head) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut seen = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while !seen.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).unwrap();
+            seen.extend_from_slice(&buffer[..read]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nown")
+            .unwrap();
+        let _ = sent.send(String::from_utf8_lossy(&seen).into_owned());
+    });
+    (port, head)
+}
+
+#[test]
+fn a_header_the_host_adds_twice_goes_once_as_on_the_realms_own_client() {
+    let added = vec![("x-twice", "first"), ("x-once", "1"), ("x-twice", "second")];
+    let watching = |added: &[(&'static str, &'static str)]| {
+        Rc::new(Watching {
+            via: None,
+            style: FailureStyle::Undici,
+            events: Rc::default(),
+            added: added.to_vec(),
+        }) as Rc<dyn BrowserNet>
+    };
+    let fake = Fake::new(|_| Answer::ok("."));
+    let mut rt = realm(&fake);
+    rt.set_browser_net(Some(watching(&added)));
+    run(
+        &mut rt,
+        &fake,
+        "await (await fetch('http://a.test/dup')).text(); result = 1;",
+    );
+    let on_transport: Vec<String> = fake.requests()[0]
+        .headers
+        .iter()
+        .filter(|(name, _)| name.starts_with("x-"))
+        .map(|(name, value)| format!("{name}: {value}"))
+        .collect();
+    assert_eq!(on_transport, ["x-twice: second", "x-once: 1"]);
+    // What the realm's own client writes for the same host.
+    let (port, head) = capturing_server();
+    let mut own = Runtime::new();
+    own.set_permissions(Permissions::all());
+    own.set_browser_net(Some(watching(&added)));
+    own.eval(&script(&format!(
+        "await (await fetch('http://127.0.0.1:{port}/dup')).text(); result = 1;"
+    )))
+    .unwrap();
+    finish(&mut own, &fake);
+    let on_wire: Vec<String> = head
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().starts_with("x-"))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    assert_eq!(on_wire, on_transport);
+}
+
+/// A host that takes its time over a response head: it decides from a thread of its own.
+struct Slow {
+    events: Rc<RefCell<Vec<String>>>,
+}
+
+impl BrowserNet for Slow {
+    fn custom(&self, _: &url::Url) -> bool {
+        false
+    }
+
+    fn handle(&self, _: RequestHead, _: Option<Vec<u8>>, _: Responder, _: &mut Context) {}
+
+    fn headers_received(
+        &self,
+        _: &RequestHead,
+        response: ResponseHead,
+        decide: Decider<ResponseDecision>,
+        _: &mut Context,
+    ) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            decide.decide(ResponseDecision::Continue(response));
+        });
+    }
+
+    fn notify(&self, event: NetEvent, _: &mut Context) {
+        let line = match event {
+            NetEvent::Sent(_) => "sent".to_owned(),
+            NetEvent::Started { response, .. } => format!("started {}", response.status),
+            NetEvent::Redirected { to, .. } => format!("redirected {to}"),
+            NetEvent::Completed { .. } => "completed".to_owned(),
+            NetEvent::Failed { error, .. } => format!("failed {}", error.name),
+        };
+        self.events.borrow_mut().push(line);
+    }
+}
+
+/// A realm whose host decides about each response head after a delay.
+fn slow_realm(fake: &Arc<Fake>) -> (Runtime, Rc<RefCell<Vec<String>>>) {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = realm(fake);
+    rt.set_browser_net(Some(Rc::new(Slow {
+        events: Rc::clone(&events),
+    }) as Rc<dyn BrowserNet>));
+    (rt, events)
+}
+
+#[test]
+fn an_end_that_needs_no_pull_is_heard_once_the_host_has_decided() {
+    let fake = Fake::new(|_| {
+        Answer::status(200)
+            .header("content-length", "0")
+            .ends_at_once()
+    });
+    let (mut rt, events) = slow_realm(&fake);
+    let result = run(
+        &mut rt,
+        &fake,
+        "const r = await fetch('http://a.test/empty'); result = [r.status, await r.text()];",
+    );
+    assert_eq!(result, r#"[200,""]"#);
+    assert_eq!(*events.borrow(), ["sent", "started 200", "completed"]);
+    quiet(&mut rt, &fake);
+    assert_eq!(fake.count("pull /empty"), 0, "{:?}", fake.log());
+}
+
+#[test]
+fn an_end_that_needs_no_pull_is_heard_with_no_host_too() {
+    let fake = Fake::new(|_| {
+        Answer::status(200)
+            .header("content-length", "0")
+            .ends_at_once()
+    });
+    let mut rt = realm(&fake);
+    let result = run(
+        &mut rt,
+        &fake,
+        "const r = await fetch('http://a.test/empty'); result = [r.status, await r.text()];",
+    );
+    assert_eq!(result, r#"[200,""]"#);
+}
+
+#[test]
+fn a_failure_that_needs_no_pull_is_the_bodys_once_the_host_has_decided() {
+    let fake = Fake::new(|_| Answer::status(200).fails_at_once("ECONNRESET"));
+    let (mut rt, _) = slow_realm(&fake);
+    let result = run(
+        &mut rt,
+        &fake,
+        "const r = await fetch('http://a.test/cut');
+         try { await r.text(); } catch (e) { result = [r.status, String(e), e.cause.code]; }",
+    );
+    assert_eq!(result, r#"[200,"TypeError: terminated","ECONNRESET"]"#);
+}
+
+#[test]
+fn an_end_with_no_head_is_a_server_that_hung_up() {
+    let fake = Fake::new(|_| Answer::EndOnly);
+    let mut rt = realm(&fake);
+    let result = run(
+        &mut rt,
+        &fake,
+        "try { await fetch('http://a.test/hung'); }
+         catch (e) { result = [String(e), e.cause.code, e.cause.message]; }",
+    );
+    assert_eq!(
+        result,
+        r#"["TypeError: fetch failed","ECONNRESET","socket hang up"]"#
+    );
+}
+
+#[test]
+fn a_proxy_the_host_names_needs_an_outbound_rule_unless_the_embedder_configured_it() {
+    let rule = |host: &str, port: Option<u16>| verve::NetworkRule {
+        host: Some(host.to_owned()),
+        port,
+    };
+    let through = |rules: Vec<verve::NetworkRule>, env: Option<ProxyEnv>| {
+        let fake = Fake::new(|_| Answer::ok("."));
+        let net = Rc::new(Watching {
+            via: Some(("127.0.0.1".to_owned(), 8888)),
+            style: FailureStyle::Undici,
+            events: Rc::default(),
+            added: Vec::new(),
+        });
+        let mut rt = Runtime::new();
+        rt.set_permissions(Permissions {
+            outbound: rules,
+            ..Permissions::default()
+        });
+        rt.set_transport(Some(Arc::clone(&fake) as Arc<dyn Transport>));
+        rt.set_browser_net(Some(net as Rc<dyn BrowserNet>));
+        rt.set_proxy_env(env);
+        let result = run(
+            &mut rt,
+            &fake,
+            "await (await fetch('http://a.test/')).text(); result = 'went';",
+        );
+        (result, fake.requests().len())
+    };
+    // Neither configured nor allowed: refused as the realm's own sockets refuse, before the
+    // transport is asked.
+    let refused = through(vec![rule("a.test", None)], None);
+    assert_eq!(
+        refused,
+        (
+            r#"["threw","TypeError: fetch failed","EACCES"]"#.to_owned(),
+            0
+        )
+    );
+    // An outbound rule for the proxy allows it.
+    let ruled = through(
+        vec![rule("a.test", None), rule("127.0.0.1", Some(8888))],
+        None,
+    );
+    assert_eq!(ruled, (r#""went""#.to_owned(), 1));
+    // So does the embedder's own configuration of that proxy.
+    let configured = through(
+        vec![rule("a.test", None)],
+        Some(ProxyEnv {
+            http_proxy: Some("http://127.0.0.1:8888".to_owned()),
+            ..ProxyEnv::default()
+        }),
+    );
+    assert_eq!(configured, (r#""went""#.to_owned(), 1));
 }
 
 // ─── CORS ───────────────────────────────────────────────────────────────────────────────────
@@ -486,6 +737,7 @@ fn a_refused_preflight_stops_the_request() {
         "await fetch('http://api.test/denied', { method: 'PUT', headers: { 'X-Custom': '1' } });",
     );
     assert_eq!(result, r#"["threw","TypeError: Failed to fetch",null]"#);
+    quiet(&mut rt, &fake);
     assert_eq!(fake.count("start OPTIONS /denied"), 1);
     assert_eq!(fake.count("start PUT /denied"), 0);
 }
@@ -579,6 +831,7 @@ fn a_redirect_chain_is_followed_hop_by_hop_across_origins() {
     // end, is not.
     fake.wait_for("cancel /a");
     fake.wait_for("cancel /b");
+    quiet(&mut rt, &fake);
     assert_eq!(fake.count("cancel after the end /c"), 0);
     assert_eq!(fake.count("cancel /c"), 0);
 }
@@ -716,6 +969,7 @@ fn an_abort_before_the_head_rejects_with_the_reason_and_cancels_the_hop() {
     );
     assert_eq!(result, r#"["AbortError"]"#);
     fake.wait_for("cancel /stall");
+    quiet(&mut rt, &fake);
     assert_eq!(fake.count("pull /stall"), 0);
 }
 
@@ -735,10 +989,12 @@ fn an_abort_after_the_head_errors_the_body_and_cancels_the_hop() {
     );
     assert_eq!(result, r#"["more","AbortError"]"#);
     fake.wait_for("cancel /endless");
+    quiet(&mut rt, &fake);
     assert_eq!(fake.count("cancel /endless"), 1);
-    // Cancelled, it is pulled no more.
+    // Cancelled, it is pulled no more, however long the realm runs on: a pull comes from the
+    // realm, and only while it runs.
     let pulls = fake.count("pull /endless");
-    std::thread::sleep(Duration::from_millis(100));
+    quiet(&mut rt, &fake);
     assert_eq!(fake.count("pull /endless"), pulls);
 }
 
@@ -759,8 +1015,41 @@ fn a_body_that_is_dropped_cancels_the_hop_and_one_that_is_read_does_not() {
     );
     assert_eq!(result, r#"["whole"]"#);
     fake.wait_for("cancel /dropped");
+    quiet(&mut rt, &fake);
     assert_eq!(fake.count("cancel /whole"), 0);
     assert_eq!(fake.count("cancel after the end /whole"), 0);
+}
+
+#[test]
+fn a_realm_that_is_dropped_cancels_every_request_it_still_has_out() {
+    let fake = Fake::new(|request| match request.url.path() {
+        "/endless" | "/unread" => Answer::ok("more").then(Then::Repeat),
+        _ => Answer::ok("whole"),
+    });
+    let mut rt = realm(&fake);
+    let result = run(
+        &mut rt,
+        &fake,
+        "globalThis.kept = [];
+         const reading = await fetch('http://a.test/endless');
+         const reader = reading.body.getReader();
+         await reader.read();
+         kept.push(reader, await fetch('http://a.test/unread'));
+         await (await fetch('http://a.test/done')).text();
+         result = ['out'];",
+    );
+    assert_eq!(result, r#"["out"]"#);
+    quiet(&mut rt, &fake);
+    assert_eq!(fake.count("cancel /endless"), 0, "{:?}", fake.log());
+    drop(rt);
+    fake.wait_for("cancel /endless");
+    fake.wait_for("cancel /unread");
+    fake.flush();
+    assert_eq!(fake.count("cancel /endless"), 1);
+    assert_eq!(fake.count("cancel /unread"), 1);
+    // What was read to its end is not cancelled.
+    assert_eq!(fake.count("cancel /done"), 0);
+    assert_eq!(fake.count("cancel after the end /done"), 0);
 }
 
 // ─── Pulling ────────────────────────────────────────────────────────────────────────────────
@@ -775,6 +1064,7 @@ fn the_body_is_pulled_a_chunk_at_a_time() {
         "const r = await fetch('http://a.test/chunks'); result = [await r.text()];",
     );
     assert_eq!(result, r#"["[0][1][2]"]"#);
+    quiet(&mut rt, &fake);
     // One pull for each chunk, and one that finds the end; never two at once.
     assert_eq!(fake.count("pull /chunks"), 4, "{:?}", fake.log());
     assert_eq!(fake.count("double pull /chunks"), 0);
@@ -794,6 +1084,7 @@ fn a_reader_that_stops_reading_stops_the_pulls() {
          result = [r.status];",
     );
     assert_eq!(result, "[200]");
+    quiet(&mut rt, &fake);
     // The stream pulls once when it is made (its high-water mark is one chunk) and once more
     // when the one read has emptied its queue; then it is full, and nothing pulls.
     assert_eq!(fake.count("pull /slow"), 2, "{:?}", fake.log());
@@ -931,4 +1222,44 @@ fn a_workers_fetch_goes_through_its_pages_transport() {
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].url.as_str(), "http://worker.test/data");
+}
+
+#[test]
+fn a_worker_that_is_terminated_cancels_the_requests_it_still_has_out() {
+    let fake = Fake::new(|_| Answer::ok("more").then(Then::Repeat));
+    let mut rt = realm(&fake);
+    rt.set_worker_permissions(Permissions::all());
+    rt.eval(
+        r#"
+        globalThis.heard = [];
+        const code = `
+            fetch('http://worker.test/endless')
+                .then(r => r.body.getReader().read())
+                .then(() => postMessage('reading'));
+        `;
+        const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+        globalThis.worker = new Worker(url);
+        worker.onmessage = (e) => heard.push(e.data);
+    "#,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut terminated = false;
+    while fake.count("cancel /endless") == 0 {
+        rt.wait_for_workers(Duration::from_millis(50));
+        rt.run_workers();
+        rt.run_due();
+        if !terminated && rt.eval("heard.length > 0").unwrap().to_boolean() {
+            rt.eval("worker.terminate()").unwrap();
+            terminated = true;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker's request was never cancelled: {:?}",
+            fake.log()
+        );
+    }
+    assert!(terminated, "the worker was cancelled before it was read");
+    fake.flush();
+    assert_eq!(fake.count("cancel /endless"), 1);
 }

@@ -30,6 +30,8 @@ pub enum Answer {
     Silent,
     /// A failure with this Node code, where the head should have been.
     Fail(&'static str),
+    /// An end where the head should have been: the server hung up unanswered.
+    EndOnly,
     /// The reply is dropped unanswered.
     Dropped,
 }
@@ -39,6 +41,8 @@ pub struct Head {
     headers: Vec<(String, String)>,
     chunks: Vec<Vec<u8>>,
     then: Then,
+    /// The head is followed at once, with no pull, by an end or by this failure.
+    at_once: Option<Then>,
 }
 
 impl Answer {
@@ -49,6 +53,7 @@ impl Answer {
             headers: Vec::new(),
             chunks: Vec::new(),
             then: Then::End,
+            at_once: None,
         })
     }
 
@@ -71,6 +76,16 @@ impl Answer {
         self.edit(|head| head.chunks.push(bytes.as_ref().to_vec()))
     }
 
+    /// The end comes right after the head, with no pull: a response whose head completes it.
+    pub fn ends_at_once(self) -> Self {
+        self.edit(|head| head.at_once = Some(Then::End))
+    }
+
+    /// The head is followed at once, with no pull, by a failure with this Node code.
+    pub fn fails_at_once(self, code: &'static str) -> Self {
+        self.edit(|head| head.at_once = Some(Then::Fail(code)))
+    }
+
     pub fn then(self, then: Then) -> Self {
         self.edit(|head| head.then = then)
     }
@@ -87,6 +102,8 @@ enum Command {
     Start(Box<TransportRequest>, TransportReply),
     Pull(u64),
     Cancel(u64),
+    /// Answered once every command before it has been handled.
+    Flush(Sender<()>),
 }
 
 /// The transport. Its log has a line for each thing asked of it, with the request's path:
@@ -140,6 +157,16 @@ impl Fake {
         }
     }
 
+    /// Waits until the transport's thread has handled everything sent to it so far, so a line
+    /// that is not in the log yet is not one still in the channel.
+    pub fn flush(&self) {
+        let (done, handled) = channel();
+        self.send(Command::Flush(done));
+        handled
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the transport's thread handles its commands");
+    }
+
     fn send(&self, command: Command) {
         // The thread ends with the test; a request that comes after is not answered.
         let _ = self.commands.send(command);
@@ -186,14 +213,110 @@ fn note(log: &Mutex<Vec<String>>, line: String) {
     log.lock().unwrap().push(line);
 }
 
+/// The transport's thread: what it has open, and what it has finished, by request id.
+struct Served<'a> {
+    open: HashMap<u64, Open>,
+    finished: HashMap<u64, String>,
+    log: &'a Mutex<Vec<String>>,
+}
+
+impl Served<'_> {
+    /// Answers a new request as `answered` says.
+    fn start(&mut self, id: u64, path: String, answered: Answer, reply: TransportReply) {
+        match answered {
+            Answer::Head(head) => {
+                let reason = verve::status_text(head.status).to_owned();
+                reply.head(head.status, reason, head.headers);
+                if let Some(sudden) = head.at_once {
+                    match sudden {
+                        Then::Fail(code) => reply.fail(code, format!("{code} mid-body")),
+                        _ => reply.end(),
+                    }
+                    self.finished.insert(id, path);
+                    return;
+                }
+                let chunks = head.chunks.into();
+                self.keep(id, path, reply, (chunks, head.then));
+            }
+            Answer::Silent => self.keep(id, path, reply, (VecDeque::new(), Then::End)),
+            Answer::Fail(code) => {
+                reply.fail(code, format!("{code} for {path}"));
+                self.finished.insert(id, path);
+            }
+            Answer::EndOnly => {
+                reply.end();
+                self.finished.insert(id, path);
+            }
+            Answer::Dropped => {
+                drop(reply);
+                self.finished.insert(id, path);
+            }
+        }
+    }
+
+    /// A request that waits for its pulls, with the chunks it owes and how its body ends.
+    fn keep(
+        &mut self,
+        id: u64,
+        path: String,
+        reply: TransportReply,
+        (chunks, then): (VecDeque<Vec<u8>>, Then),
+    ) {
+        let entry = Open {
+            reply,
+            path,
+            chunks,
+            last: Vec::new(),
+            then,
+            asked: false,
+        };
+        self.open.insert(id, entry);
+    }
+
+    /// One more chunk of `id`'s body, or its end.
+    fn pull(&mut self, id: u64) {
+        let Some(entry) = self.open.get_mut(&id) else {
+            return;
+        };
+        note(self.log, format!("pull {}", entry.path));
+        if std::mem::replace(&mut entry.asked, true) {
+            note(self.log, format!("double pull {}", entry.path));
+        }
+        if let Some(chunk) = entry.next_chunk() {
+            entry.asked = false;
+            entry.reply.chunk(chunk);
+            return;
+        }
+        let Some(entry) = self.open.remove(&id) else {
+            return;
+        };
+        match entry.then {
+            Then::Fail(code) => entry.reply.fail(code, format!("{code} mid-body")),
+            _ => entry.reply.end(),
+        }
+        self.finished.insert(id, entry.path);
+    }
+
+    fn cancel(&mut self, id: u64) {
+        match (self.open.remove(&id), self.finished.get(&id)) {
+            (Some(entry), _) => note(self.log, format!("cancel {}", entry.path)),
+            (None, Some(path)) => note(self.log, format!("cancel after the end {path}")),
+            (None, None) => note(self.log, format!("cancel of nothing {id}")),
+        }
+    }
+}
+
 fn serve(
     inbox: &Receiver<Command>,
     answer: &dyn Fn(&TransportRequest) -> Answer,
     requests: &Mutex<Vec<TransportRequest>>,
     log: &Mutex<Vec<String>>,
 ) {
-    let mut open: HashMap<u64, Open> = HashMap::new();
-    let mut finished: HashMap<u64, String> = HashMap::new();
+    let mut served = Served {
+        open: HashMap::new(),
+        finished: HashMap::new(),
+        log,
+    };
     for command in inbox {
         match command {
             Command::Start(request, reply) => {
@@ -202,73 +325,13 @@ fn serve(
                 let answered = answer(&request);
                 let id = request.id;
                 requests.lock().unwrap().push(*request);
-                match answered {
-                    Answer::Head(head) => {
-                        let reason = verve::status_text(head.status).to_owned();
-                        reply.head(head.status, reason, head.headers);
-                        let entry = Open {
-                            reply,
-                            path,
-                            chunks: head.chunks.into(),
-                            last: Vec::new(),
-                            then: head.then,
-                            asked: false,
-                        };
-                        open.insert(id, entry);
-                    }
-                    Answer::Silent => {
-                        let (chunks, then) = (VecDeque::new(), Then::End);
-                        let (last, asked) = (Vec::new(), false);
-                        let entry = Open {
-                            reply,
-                            path,
-                            chunks,
-                            last,
-                            then,
-                            asked,
-                        };
-                        open.insert(id, entry);
-                    }
-                    Answer::Fail(code) => {
-                        reply.fail(code, format!("{code} for {path}"));
-                        finished.insert(id, path);
-                    }
-                    Answer::Dropped => {
-                        drop(reply);
-                        finished.insert(id, path);
-                    }
-                }
+                served.start(id, path, answered, reply);
             }
-            Command::Pull(id) => {
-                let Some(entry) = open.get_mut(&id) else {
-                    continue;
-                };
-                note(log, format!("pull {}", entry.path));
-                if std::mem::replace(&mut entry.asked, true) {
-                    note(log, format!("double pull {}", entry.path));
-                }
-                match entry.next_chunk() {
-                    Some(chunk) => {
-                        entry.asked = false;
-                        entry.reply.chunk(chunk);
-                    }
-                    None => {
-                        let entry = open.remove(&id).expect("an open request");
-                        match entry.then {
-                            Then::Fail(code) => entry.reply.fail(code, format!("{code} mid-body")),
-                            _ => entry.reply.end(),
-                        }
-                        finished.insert(id, entry.path);
-                    }
-                }
+            Command::Pull(id) => served.pull(id),
+            Command::Cancel(id) => served.cancel(id),
+            Command::Flush(done) => {
+                let _ = done.send(());
             }
-            Command::Cancel(id) => match (open.remove(&id), finished.get(&id)) {
-                (Some(entry), _) => {
-                    note(log, format!("cancel {}", entry.path));
-                }
-                (None, Some(path)) => note(log, format!("cancel after the end {path}")),
-                (None, None) => note(log, format!("cancel of nothing {id}")),
-            },
         }
     }
 }
