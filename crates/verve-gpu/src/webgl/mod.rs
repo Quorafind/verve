@@ -28,6 +28,13 @@ pub struct SharedWebGlDevice {
     pub _errors: UncapturedErrors,
 }
 
+/// The shader-visible view descriptors the shared device reserves (`max_non_sampler_bindings`,
+/// which only D3D12 reads). wgpu's default of 1,000,000 is allocated up front: 31 MB of private
+/// memory on an NVIDIA card and 92 MB on an AMD iGPU, for contexts that use a few dozen. One
+/// context's bind-group caches hold at most 257 groups each, of up to 32 textures, so it peaks
+/// near 8.5k views; this leaves room for fifteen such contexts across every tab, for 4 MB.
+const WEBGL_VIEW_DESCRIPTORS: u32 = 131_072;
+
 fn shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
     static SHARED: OnceLock<Result<Arc<SharedWebGlDevice>, String>> = OnceLock::new();
     let res = SHARED.get_or_init(|| {
@@ -35,12 +42,16 @@ fn shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
         let adapter = request_adapter(wgpu::PowerPreference::None, false)
             .ok_or_else(|| "No GPU adapter available for WebGL".to_owned())?;
         let info = adapter.get_info();
+        let views = WEBGL_VIEW_DESCRIPTORS.min(adapter.limits().max_non_sampler_bindings);
         let (device, queue, errors) = request_device(
             &adapter,
             &wgpu::DeviceDescriptor {
                 label: Some("verve-webgl-shared"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits: wgpu::Limits {
+                    max_non_sampler_bindings: views,
+                    ..wgpu::Limits::default()
+                },
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
@@ -1256,5 +1267,15 @@ mod tests {
         assert!(ctx.is_gpu_initialized());
         let (_, _, pixels) = ctx.readback(false).expect("readback").expect("dirty");
         assert_eq!(&pixels[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn the_shared_device_reserves_a_bounded_view_heap() {
+        let gpu = shared_webgl_device().expect("device");
+        let views = gpu.device.limits().max_non_sampler_bindings;
+        assert!(
+            views <= WEBGL_VIEW_DESCRIPTORS,
+            "{views} view descriptors reserved up front"
+        );
     }
 }
