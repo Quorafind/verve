@@ -1,0 +1,179 @@
+//! The service itself: a tokio runtime on threads of its own, the pools' task on it, and the
+//! requests in flight by their ids, so that `pull` and `cancel` reach them from any thread.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::task::AbortHandle;
+
+use crate::guarded::Guarded;
+use crate::pool::{self, Handle as Pools};
+use crate::{Request, Sink, request};
+
+/// Maps a host name to an address the system's resolver would not give, for the hosts the
+/// embedder serves itself (`verve::mapped_host`); `None` leaves the name to the system.
+pub type Resolve = Arc<dyn Fn(&str) -> Option<IpAddr> + Send + Sync>;
+
+/// What the service is made with. `NetConfig::default()` is what a browser runs with.
+#[derive(Clone)]
+pub struct NetConfig {
+    /// Where a host name goes before the system resolver is asked.
+    pub resolve: Option<Resolve>,
+    /// DER certificates trusted besides Mozilla's roots and the system's: for tests.
+    pub extra_roots: Vec<Vec<u8>>,
+    /// The most connections one pool opens or has opening: 6.
+    pub max_per_pool: usize,
+    /// The most connections the process opens or has opening: 256.
+    pub max_total: usize,
+    /// How long an idle connection that has served a request is kept: 300 s.
+    pub idle_used: Duration,
+    /// How long an idle connection that never has is kept: 10 s.
+    pub idle_unused: Duration,
+    /// How long each stage of a connection may take before it fails with `ETIMEDOUT`: the
+    /// lookup, the connection to each of the name's addresses (a timed-out one passes to the
+    /// next), and the proxy's tunnel with the TLS handshake: 30 s.
+    pub connect_timeout: Duration,
+}
+
+impl Default for NetConfig {
+    fn default() -> Self {
+        Self {
+            resolve: None,
+            extra_roots: Vec::new(),
+            max_per_pool: 6,
+            max_total: 256,
+            idle_used: Duration::from_secs(300),
+            idle_unused: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// The network service. One per process; every call returns without waiting for the network.
+pub struct NetService {
+    /// Kept to be shut down in `drop`, without waiting for the threads.
+    runtime: Option<Runtime>,
+    handle: Handle,
+    pools: Pools,
+    jobs: Arc<Jobs>,
+}
+
+type Jobs = Mutex<HashMap<u64, Job>>;
+
+/// A request in flight, as `pull` and `cancel` reach it.
+struct Job {
+    abort: AbortHandle,
+    pulls: UnboundedSender<()>,
+    sink: Guarded,
+}
+
+/// Takes a request out of the table when its task ends: finished, cancelled or panicked. Only
+/// its own entry: a later request given the same id after a `cancel` keeps its own.
+struct Registered {
+    jobs: Arc<Jobs>,
+    id: u64,
+    sink: Guarded,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        let mut jobs = lock(&self.jobs);
+        if jobs
+            .get(&self.id)
+            .is_some_and(|job| job.sink.is(&self.sink))
+        {
+            jobs.remove(&self.id);
+        }
+    }
+}
+
+fn lock(jobs: &Jobs) -> MutexGuard<'_, HashMap<u64, Job>> {
+    jobs.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl NetService {
+    /// Starts the service: a runtime of two workers, `verve-net-0` and `verve-net-1`, and the
+    /// task that keeps its pools.
+    pub fn new(config: NetConfig) -> io::Result<Self> {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name_fn(|| format!("verve-net-{}", THREADS.fetch_add(1, Ordering::Relaxed)))
+            .enable_all()
+            .build()?;
+        let handle = runtime.handle().clone();
+        let pools = pool::spawn(&handle, &config);
+        Ok(Self {
+            runtime: Some(runtime),
+            handle,
+            pools,
+            jobs: Arc::default(),
+        })
+    }
+
+    /// Sends `request` and answers `sink`. The body does not flow until [`NetService::pull`].
+    pub fn start(&self, request: Request, sink: Box<dyn Sink>) {
+        let id = request.id;
+        let (pulls, credit) = mpsc::unbounded_channel();
+        let sink = Guarded::new(sink);
+        let registered = Registered {
+            jobs: Arc::clone(&self.jobs),
+            id,
+            sink: sink.clone(),
+        };
+        let pools = self.pools.clone();
+        let task_sink = sink.clone();
+        // The task's end takes the entry out; holding the table until it is in keeps a task that
+        // ends at once from finding the table without it.
+        let mut jobs = lock(&self.jobs);
+        let task = self.handle.spawn(async move {
+            request::run(pools, request, task_sink, credit).await;
+            drop(registered);
+        });
+        jobs.insert(
+            id,
+            Job {
+                abort: task.abort_handle(),
+                pulls,
+                sink,
+            },
+        );
+    }
+
+    /// The reader of request `id`'s body wants one more chunk: one chunk of at most 64 KB comes
+    /// for each pull. A pull before the head counts for the first chunk.
+    pub fn pull(&self, id: u64) {
+        if let Some(job) = lock(&self.jobs).get(&id) {
+            // A request that has finished has no one left to pull for.
+            let _ = job.pulls.send(());
+        }
+    }
+
+    /// Nobody wants request `id` any more: it stops, its sink is dropped and not called again
+    /// (a call that is running when `cancel` is called finishes; none starts after `cancel`
+    /// returns), and a connection whose body was not finished is closed.
+    pub fn cancel(&self, id: u64) {
+        let job = lock(&self.jobs).remove(&id);
+        if let Some(job) = job {
+            // The sink goes first. The task stops only when it next yields, and may be running on
+            // a worker now; it must not tell the sink what it finds, nor that its pulls are gone
+            // (`job.pulls` is dropped below).
+            job.sink.withdraw();
+            job.abort.abort();
+        }
+    }
+}
+
+impl Drop for NetService {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}

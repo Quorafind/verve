@@ -9,23 +9,29 @@
 //! Header values are byte strings, as Node and the Fetch standard read them: a byte is the
 //! code point of the same number.
 
+/// A message head: a response's `status` and `reason`, or a request's `method` and `path`, with
+/// its minor `version` (`1` for HTTP/1.1), its headers as byte strings, in order, and whether it
+/// switches protocols.
 #[derive(Debug)]
-pub(super) struct Head {
-    pub(super) method: String,
-    pub(super) path: String,
-    pub(super) status: u16,
-    pub(super) reason: String,
-    pub(super) version: u8,
-    pub(super) headers: Vec<(String, String)>,
-    pub(super) upgrade: bool,
+pub struct Head {
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub reason: String,
+    pub version: u8,
+    pub headers: Vec<(String, String)>,
+    pub upgrade: bool,
 }
-pub(super) enum Action {
+/// What a step of the parser found.
+pub enum Action {
     Head(Head),
     Body(Vec<u8>),
     Trailers(Vec<(String, String)>),
     End,
 }
-pub(super) enum Mode {
+/// Where the parser is in a message: reading a head, or a body framed by a length, by chunks,
+/// or by the connection's end.
+pub enum Mode {
     Head,
     Length(usize),
     Size,
@@ -36,15 +42,17 @@ pub(super) enum Mode {
     End,
     Upgraded,
 }
-pub(super) struct Parser {
-    pub(super) buffer: Vec<u8>,
-    pub(super) mode: Mode,
+/// An incremental parser: bytes go onto `buffer`, and `step` takes what they make.
+pub struct Parser {
+    pub buffer: Vec<u8>,
+    pub mode: Mode,
     response: bool,
-    pub(super) head_request: bool,
-    pub(super) lenient: bool,
+    pub head_request: bool,
+    pub lenient: bool,
 }
 impl Parser {
-    pub(super) fn new(response: bool) -> Self {
+    /// A parser of responses, or of requests.
+    pub fn new(response: bool) -> Self {
         Self {
             buffer: Vec::new(),
             mode: Mode::Head,
@@ -56,7 +64,7 @@ impl Parser {
 
     /// The connection has ended. A lenient response's head cut short by it is the head: answers
     /// whether there is one to step to.
-    pub(super) fn close(&mut self) -> bool {
+    pub fn close(&mut self) -> bool {
         let cut = self.lenient
             && self.response
             && matches!(self.mode, Mode::Head)
@@ -66,7 +74,9 @@ impl Parser {
         }
         cut
     }
-    pub(super) fn step(&mut self) -> Result<Option<Action>, String> {
+    /// The next head, body chunk (at most 64 KB), trailers or end the buffer holds, or `None` when
+    /// it needs more bytes. An error is the `HPE_` code of what is wrong.
+    pub fn step(&mut self) -> Result<Option<Action>, String> {
         match self.mode {
             Mode::Head => {
                 let lenient = self.lenient && self.response;
@@ -321,9 +331,12 @@ fn lenient_end(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// The parts of a lenient head: status, reason, minor version and headers.
+type LenientHead = (u16, String, u8, Vec<(String, String)>);
+
 /// A response's head, read as Chromium reads one: its status, reason, minor version and
 /// headers.
-fn lenient_head(bytes: &[u8]) -> Result<(u16, String, u8, Vec<(String, String)>), String> {
+fn lenient_head(bytes: &[u8]) -> Result<LenientHead, String> {
     let text = latin1(bytes);
     let mut lines = text
         .split('\n')

@@ -11,7 +11,7 @@
 #      list is not enforced there. Copies that predate the rule would be listed in ci/style/toolkit-copies.txt
 #      (empty since R1); a new copy fails.
 #   3. No dbg!, todo! or unimplemented! in library code; a TODO comment names its package (P31: …).
-#   4. Every new crate (verve-electron, verve-gpui, verve-layout) takes the workspace lints.
+#   4. Every new crate (verve-electron, verve-gpui, verve-layout, verve-net) takes the workspace lints.
 #   5. A realm is entered only in src/world.rs (`verve::in_realm` / `in_world`, which put the
 #      previous realm back); everyone else calls those.
 #
@@ -111,7 +111,7 @@ while IFS= read -r hit; do
 done < <(sources | xargs grep -nE '(//|/\*).*\b(TODO|FIXME|XXX)\b' | grep -vE '\bP[0-9]{2}\b' || true)
 
 # 4. New crates take the workspace lints.
-for crate in verve-napi verve-page verve-webview verve-browser verve-electron verve-gpui verve-layout; do
+for crate in verve-napi verve-page verve-webview verve-browser verve-electron verve-gpui verve-layout verve-net; do
     manifest="crates/$crate/Cargo.toml"
     [ -f "$manifest" ] || continue
     grep -qE '^\[lints\]' "$manifest" && grep -qE '^workspace *= *true' "$manifest" ||
