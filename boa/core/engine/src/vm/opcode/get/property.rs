@@ -2,11 +2,10 @@ use boa_jit_abi::FeedbackIcState;
 use boa_string::StaticJsStrings;
 
 use crate::{
-    Context, JsObject, JsResult, JsValue,
+    Context, JsObject, JsResult, JsString, JsValue,
     builtins::typed_array::object::{
         typed_array_element_get_shortcut, typed_array_length_guard, typed_array_length_read,
     },
-    js_string,
     object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
     vm::{
@@ -195,7 +194,7 @@ fn get_by_value<const PUSH_KEY: bool>(
             } else if let Some(string) = base.as_string() {
                 let value = string
                     .code_unit_at(index.get() as usize)
-                    .map_or_else(JsValue::undefined, |ch| js_string!([ch].as_slice()).into());
+                    .map_or_else(JsValue::undefined, |ch| JsString::from_code_unit(ch).into());
                 if can_cache
                     && key_value.as_i32().is_some_and(|i| i >= 0)
                     && let Some(fb) = context.vm.frame().feedback.get()
