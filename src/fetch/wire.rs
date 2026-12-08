@@ -11,6 +11,34 @@ use super::{
 };
 use crate::native::type_error;
 
+/// A `Request`'s `cache` mode, the `RequestCache` enum: how the request may use an HTTP cache.
+/// `fetch` carries it to the [`TransportRequest`](crate::transport::TransportRequest) of each
+/// hop and heeds it nowhere else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheMode {
+    #[default]
+    Default,
+    NoStore,
+    Reload,
+    NoCache,
+    ForceCache,
+    OnlyIfCached,
+}
+
+impl CacheMode {
+    /// The mode `name` spells; any other name, which a `Request` has refused already, is `default`.
+    fn of(name: &str) -> Self {
+        match name {
+            "no-store" => Self::NoStore,
+            "reload" => Self::Reload,
+            "no-cache" => Self::NoCache,
+            "force-cache" => Self::ForceCache,
+            "only-if-cached" => Self::OnlyIfCached,
+            _ => Self::Default,
+        }
+    }
+}
+
 /// A request as `fetch` sends it: `new Request(input, init)` made and taken apart, its body
 /// taken (the request is used up, as one handed to `fetch` is).
 pub(crate) struct Outgoing {
@@ -20,6 +48,7 @@ pub(crate) struct Outgoing {
     /// The `Request`'s `mode` and `credentials`, which only a page's request heeds.
     pub mode: String,
     pub credentials: String,
+    pub cache: CacheMode,
     pub headers: Vec<(String, String)>,
     /// How the headers' names were first given, which a page's request goes out with.
     pub spelled: Vec<String>,
@@ -71,6 +100,7 @@ pub(crate) fn outgoing(
         redirect: r.fields.redirect.clone(),
         mode: r.fields.mode.clone(),
         credentials: r.fields.credentials.clone(),
+        cache: CacheMode::of(&r.fields.cache),
         headers: headers_list(&r.headers.to_js_object()),
         spelled: header_spellings(&r.headers.to_js_object()),
         referrer: r.fields.referrer.clone(),

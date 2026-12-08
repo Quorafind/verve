@@ -23,6 +23,11 @@
 //! to it: it may answer the address itself, change the request before it is sent or the
 //! response head when it is back, and is told how the request ends. Without one nothing here
 //! changes.
+//!
+//! A realm whose host set a [`Transport`](crate::transport::Transport) sends each `http:` and
+//! `https:` hop through it, not through `http.request`: what comes before the hop and after its
+//! response head is the same, and the answer is read from the transport (`Source`) where it was
+//! read from the message. Without one nothing here changes either.
 
 use boa_engine::{
     Context, JsData, JsError, JsObject, JsResult, JsString, JsValue,
@@ -38,7 +43,7 @@ use crate::browser_net::{
     BrowserNet, Decision, Gate, NetError, NetEvent, RequestHead, ResourceType, ResponseDecision,
     ResponseHead, Route, fresh_id, gate,
 };
-use crate::fetch::{Fetched, FetchedBody, OutgoingBody};
+use crate::fetch::{CacheMode, Fetched, FetchedBody, OutgoingBody};
 use crate::native::{HeapResolvers, arg, closure, get, invoke, js_text, list_of, object, text_of};
 use crate::streams::{error_value, pending, reject, when};
 
@@ -46,12 +51,15 @@ mod agent;
 pub(crate) mod auth;
 mod coding;
 mod cookies;
+pub(crate) mod flight;
 mod local;
 mod policy;
 mod referrer;
+mod source;
 
 use coding::{Decoder, content_encodings};
 use policy::{blocked, cors_redirect, preflight_of, preflighted};
+use source::Source;
 
 /// The most redirects one fetch follows, as the standard says.
 const MAX_REDIRECTS: u32 = 20;
@@ -148,18 +156,23 @@ struct Hop {
     preflighted: Option<u32>,
     /// Answered and read to the end, failed, cancelled or aborted: nothing more to do.
     done: bool,
-    /// The message is paused because the body's queue is full.
+    /// The body's pieces are not coming until the reader pulls: the message is paused because
+    /// the body's queue is full, or no chunk is asked of the transport.
     paused: bool,
     decoders: Vec<Decoder>,
     /// The same-origin policy, for a page's request.
     cors: Option<Cors>,
     /// Its credentials mode is `omit`.
     omit: bool,
+    /// The `Request`'s `cache` mode, which a transport is told.
+    cache: CacheMode,
     /// The request as it last went on the wire, on a connection from the pool (`reused`); it
     /// is sent once more if that connection was closed under it ([`agent::retry`]).
     wire: Vec<(String, String)>,
     reused: bool,
     retried: bool,
+    /// The id the realm's transport carries the hop out now by, when it goes through one.
+    ticket: Option<u64>,
     /// For a page's request, how its headers' names were given: they go out so, and the
     /// browser's own as Chromium writes them ([`agent::spelled`]).
     spelled: Option<Vec<String>>,
@@ -176,6 +189,16 @@ impl Hop {
     /// its policy says, any other unless its mode is `omit`, a preflight never.
     fn credentials(&self) -> bool {
         !self.preflight && self.cors.as_ref().map_or(!self.omit, Cors::credentials)
+    }
+
+    /// The method and body that go out now: a preflight's `OPTIONS`, without a body, while it is
+    /// out.
+    fn outgoing(&self) -> (String, Option<Vec<u8>>) {
+        if self.preflight {
+            ("OPTIONS".to_owned(), None)
+        } else {
+            (self.method.clone(), self.body.clone())
+        }
     }
 }
 #[derive(Trace, JsData)]
@@ -194,6 +217,17 @@ struct Fetch {
     /// The host's watch over the request, when the realm has a hook.
     #[boa_heap(ignore)]
     gate: Option<Gate>,
+}
+
+impl Fetch {
+    /// Where the response being read comes from: the hop's transport, else its message.
+    fn source(&self) -> Option<Source> {
+        match self.hop.ticket {
+            Some(id) => Some(Source::Transport(id)),
+            None if self.message.is_undefined() => None,
+            None => Some(Source::Message(self.message.to_js_value())),
+        }
+    }
 }
 
 fn with<R>(fetch: &JsObject, f: impl FnOnce(&mut Fetch) -> R) -> R {
@@ -307,9 +341,11 @@ fn begin(
                 decoders: Vec::new(),
                 cors,
                 omit: outgoing.credentials == "omit",
+                cache: outgoing.cache,
                 wire: Vec::new(),
                 reused: false,
                 retried: false,
+                ticket: None,
                 spelled: crate::browser_net::web_page(cx).then_some(outgoing.spelled),
                 referrer,
                 auth: credentials,
@@ -565,20 +601,14 @@ fn note_redirect(fetch: &JsObject, response: ResponseHead, to: &str, cx: &mut Co
     watch(fetch, cx, |gate| gate.redirected(response, to));
 }
 
-/// Puts the request on the wire with these headers.
+/// Puts the request on the wire with these headers: through the realm's transport when it has
+/// one, else on its own client.
 fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> JsResult<()> {
-    let (url, method, body, hop) = with(fetch, |f| {
-        let preflight = f.hop.preflight;
-        (
-            f.hop.url.clone(),
-            if preflight {
-                "OPTIONS".to_owned()
-            } else {
-                f.hop.method.clone()
-            },
-            if preflight { None } else { f.hop.body.clone() },
-            f.hop.sends,
-        )
+    if let Some(transport) = flight::transport_for(fetch, cx) {
+        return flight::start(fetch, transport, &wire, cx);
+    }
+    let (url, (method, body), hop) = with(fetch, |f| {
+        (f.hop.url.clone(), f.hop.outgoing(), f.hop.sends)
     });
     let https = url.scheme() == "https";
     let host = url
@@ -617,6 +647,7 @@ fn dispatch(fetch: &JsObject, wire: Vec<(String, String)>, cx: &mut Context) -> 
     with(fetch, |f| {
         f.request = HeapVal::from_js_value(request.clone());
         f.message = HeapVal::undefined();
+        f.hop.ticket = None;
     });
     for (event, listener) in [
         ("response", on_response as Listener),
@@ -655,9 +686,7 @@ fn set_route(
     url: &url::Url,
     cx: &mut Context,
 ) -> JsResult<()> {
-    let net = with(fetch, |f| f.gate.as_ref().map(|g| Rc::clone(&g.net)));
-    let route = net.map_or(Route::Realm, |net| net.proxy(url));
-    match route {
+    match chosen_route(fetch, url) {
         Route::Realm => {}
         Route::Direct => crate::network::proxy::direct(options, cx)?,
         Route::Via { host, port } => {
@@ -673,6 +702,12 @@ fn set_route(
         }
     }
     Ok(())
+}
+
+/// The route the host chose for this hop, [`Route::Realm`] when it chose none.
+fn chosen_route(fetch: &JsObject, url: &url::Url) -> Route {
+    let net = with(fetch, |f| f.gate.as_ref().map(|g| Rc::clone(&g.net)));
+    net.map_or(Route::Realm, |net| net.proxy(url))
 }
 
 type Listener = fn(&JsValue, &[JsValue], &(HeapObj, u32), &mut Context) -> JsResult<JsValue>;
@@ -770,8 +805,9 @@ fn on_response(
 ) -> JsResult<JsValue> {
     let fetch = &fetch.to_js_object();
     let message = arg(args, 0);
+    let source = Source::Message(message.clone());
     if stale(fetch, *hop) {
-        drain(&message, cx)?;
+        source.drain(cx)?;
         return Ok(JsValue::undefined());
     }
     let status = get(&message, "statusCode", cx)?.as_number().unwrap_or(0.) as u16;
@@ -783,37 +819,53 @@ fn on_response(
     };
     let mut headers = Vec::new();
     for pair in list_of(&get(&message, "rawHeaders", cx)?, cx)?.chunks_exact(2) {
-        headers.push((
-            text_of(&pair[0], cx)?.to_ascii_lowercase(),
-            // Only HTTP white space: a `\x0b` or `\x0c` is part of the value.
-            text_of(&pair[1], cx)?
-                .trim_matches([' ', '\t', '\r', '\n'])
-                .to_owned(),
-        ));
+        let (name, value) = (text_of(&pair[0], cx)?, text_of(&pair[1], cx)?);
+        headers.push(wire_header(&(name, value)));
     }
     let head = ResponseHead {
         status,
         status_text,
         headers,
     };
+    answered(fetch, *hop, source, head, cx)?;
+    Ok(JsValue::undefined())
+}
+
+/// A header of a response as the fetch keeps it: its name lower-cased, its value without the
+/// HTTP white space around it.
+fn wire_header((name, value): &(String, String)) -> (String, String) {
+    (
+        name.to_ascii_lowercase(),
+        // Only HTTP white space: a `\x0b` or `\x0c` is part of the value.
+        value.trim_matches([' ', '\t', '\r', '\n']).to_owned(),
+    )
+}
+
+/// The response head of the fetch's hop `hop` is in, and `source` has the rest of the answer:
+/// the preflight is answered, or the host is shown the head, or it goes on at once.
+fn answered(
+    fetch: &JsObject,
+    hop: u32,
+    source: Source,
+    head: ResponseHead,
+    cx: &mut Context,
+) -> JsResult<()> {
     if with(fetch, |f| f.hop.preflight) {
-        preflighted(fetch, &message, &head, cx)?;
-        return Ok(JsValue::undefined());
+        return preflighted(fetch, &source, &head, cx);
     }
     let watch = with(fetch, |f| {
         f.gate.as_ref().map(|g| (Rc::clone(&g.net), g.head.clone()))
     });
     let Some((net, request)) = watch else {
-        proceed(fetch, &message, head, cx)?;
-        return Ok(JsValue::undefined());
+        return proceed(fetch, &source, head, cx);
     };
-    // The host sees the head first, and the message waits unread meanwhile.
-    let (waiting, hop) = ((fetch.clone(), message, head.clone()), *hop);
+    // The host sees the head first, and the answer waits unread meanwhile.
+    let waiting = (fetch.clone(), source, head.clone());
     gate::ask_response(cx, &net, &request, head, move |decision, cx| {
-        let (fetch, message, original) = waiting;
-        host_decided(&fetch, hop, message, original, decision, cx);
+        let (fetch, source, original) = waiting;
+        host_decided(&fetch, hop, source, original, decision, cx);
     });
-    Ok(JsValue::undefined())
+    Ok(())
 }
 
 /// The host has decided about a response head: it goes on, as it was or changed, or the request
@@ -821,24 +873,24 @@ fn on_response(
 fn host_decided(
     fetch: &JsObject,
     hop: u32,
-    message: JsValue,
+    source: Source,
     original: ResponseHead,
     decision: Option<ResponseDecision>,
     cx: &mut Context,
 ) {
     let outcome = if stale(fetch, hop) {
-        drain(&message, cx)
+        source.drain(cx)
     } else {
         match decision {
             Some(ResponseDecision::Cancel) => {
                 let blocked = gate::blocked(cx);
-                drain(&message, cx).map(|()| fail(fetch, blocked, cx))
+                source.drain(cx).map(|()| fail(fetch, blocked, cx))
             }
             Some(ResponseDecision::Continue(head)) => {
                 let headers = crate::browser_net::lowercase(head.headers);
-                proceed(fetch, &message, ResponseHead { headers, ..head }, cx)
+                proceed(fetch, &source, ResponseHead { headers, ..head }, cx)
             }
-            None => proceed(fetch, &message, original, cx),
+            None => proceed(fetch, &source, original, cx),
         }
     };
     if let Err(error) = outcome {
@@ -851,13 +903,13 @@ fn host_decided(
 /// the response.
 fn proceed(
     fetch: &JsObject,
-    message: &JsValue,
+    source: &Source,
     head: ResponseHead,
     cx: &mut Context,
 ) -> JsResult<()> {
     cookies::keep(fetch, &head, cx);
     if auth::again(fetch, &head) {
-        drain(message, cx)?;
+        source.drain(cx)?;
         send(fetch, cx);
         return Ok(());
     }
@@ -867,7 +919,7 @@ fn proceed(
         cors.check(&f.hop.url, &head.headers).err()
     });
     if let Some(refusal) = refused {
-        drain(message, cx)?;
+        source.drain(cx)?;
         blocked(fetch, &refusal, cx);
         return Ok(());
     }
@@ -882,13 +934,13 @@ fn proceed(
         match mode {
             Redirect::Manual => {}
             Redirect::Error => {
-                drain(message, cx)?;
+                source.drain(cx)?;
                 let cause = plain_error(cx, "unexpected redirect", None);
                 fail(fetch, cause, cx);
                 return Ok(());
             }
             Redirect::Follow => {
-                drain(message, cx)?;
+                source.drain(cx)?;
                 if let Some(refusal) = cors_redirect(fetch, &location) {
                     blocked(fetch, &refusal, cx);
                     return Ok(());
@@ -914,16 +966,7 @@ fn proceed(
             }
         }
     }
-    respond(fetch, message, head, cx)
-}
-
-/// Reads and drops a message the fetch has no use for, so its connection can go back to the
-/// pool.
-fn drain(message: &JsValue, cx: &mut Context) -> JsResult<()> {
-    let ignore = crate::native::function(cx, "", 1, |_, _, _| Ok(JsValue::undefined()));
-    invoke(message, "on", &[js_text("error"), ignore.into()], cx)?;
-    invoke(message, "resume", &[], cx)?;
-    Ok(())
+    respond(fetch, source, head, cx)
 }
 
 /// The next hop of a redirect, as the standard's HTTP-redirect fetch makes it.
@@ -975,10 +1018,10 @@ fn follow(fetch: &JsObject, status: u16, location: &str) -> Result<(), String> {
     })
 }
 
-/// The response, resolved: its body a stream the message feeds, or none.
+/// The response, resolved: its body a stream the answer feeds, or none.
 fn respond(
     fetch: &JsObject,
-    message: &JsValue,
+    source: &Source,
     head: ResponseHead,
     cx: &mut Context,
 ) -> JsResult<()> {
@@ -1020,7 +1063,7 @@ fn respond(
     };
     let null_body = hidden || method == "HEAD" || matches!(status, 101 | 103 | 204 | 205 | 304);
     let body = if null_body {
-        drain(message, cx)?;
+        source.drain(cx)?;
         finish(fetch, cx)?;
         if hidden {
             // Nobody reads an opaque body: its connection closes rather than read it through.
@@ -1030,7 +1073,7 @@ fn respond(
         None
     } else {
         let decoders = Decoder::chain(&encodings);
-        let source = JsObject::with_null_proto_in(cx.heap_mut());
+        let underlying = JsObject::with_null_proto_in(cx.heap_mut());
         let pull = closure(
             cx,
             "pull",
@@ -1045,22 +1088,14 @@ fn respond(
             cancel_body,
             HeapObj::from_js_object(fetch.clone()),
         );
-        source.set(js_string!("pull"), pull, false, cx)?;
-        source.set(js_string!("cancel"), cancel, false, cx)?;
-        let stream = crate::streams::new_readable(cx, &source.into(), &JsValue::undefined())?;
+        underlying.set(js_string!("pull"), pull, false, cx)?;
+        underlying.set(js_string!("cancel"), cancel, false, cx)?;
+        let stream = crate::streams::new_readable(cx, &underlying.into(), &JsValue::undefined())?;
         with(fetch, |f| {
-            f.message = HeapVal::from_js_value(message.clone());
             f.stream = Some(HeapObj::from_js_object(stream.clone()));
             f.hop.decoders = decoders;
         });
-        for (event, listener) in [
-            ("data", on_body_data as BodyListener),
-            ("end", on_body_end),
-            ("error", on_body_error),
-        ] {
-            let listener = closure(cx, "", 1, listener, HeapObj::from_js_object(fetch.clone()));
-            invoke(message, "on", &[js_text(event), listener.into()], cx)?;
-        }
+        source.attach(fetch, cx)?;
         Some(FetchedBody::Stream(stream))
     };
     let response = crate::fetch::fetched_response(
@@ -1098,6 +1133,32 @@ fn live_stream(fetch: &JsObject) -> Option<JsObject> {
     })
 }
 
+/// Undoes the body's content codings on a piece of it and queues what comes for the reader.
+/// `None` when nobody is left to queue it for, or the coding failed and with it the fetch; else
+/// the body's stream, and whether anything was queued (a coding's header comes to nothing).
+fn feed(fetch: &JsObject, bytes: &[u8], cx: &mut Context) -> JsResult<Option<(JsObject, bool)>> {
+    let Some(stream) = live_stream(fetch) else {
+        return Ok(None);
+    };
+    let decoded = with(fetch, |f| Decoder::run(&mut f.hop.decoders, bytes, false));
+    let bytes = match decoded {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let cause = plain_error(cx, &error.to_string(), Some("Z_DATA_ERROR"));
+            fail(fetch, cause, cx);
+            return Ok(None);
+        }
+    };
+    let queued = !bytes.is_empty();
+    if queued {
+        let chunk = crate::streams::u8array(bytes, cx)?;
+        if !crate::streams::source_enqueue(cx, &stream, chunk)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((stream, queued)))
+}
+
 fn on_body_data(
     _: &JsValue,
     args: &[JsValue],
@@ -1105,27 +1166,11 @@ fn on_body_data(
     cx: &mut Context,
 ) -> JsResult<JsValue> {
     let fetch = &fetch.to_js_object();
-    let Some(stream) = live_stream(fetch) else {
-        return Ok(JsValue::undefined());
-    };
     let bytes = crate::encoding::bytes_of(&arg(args, 0), cx)?.unwrap_or_default();
-    let decoded = with(fetch, |f| Decoder::run(&mut f.hop.decoders, &bytes, false));
-    let bytes = match decoded {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let cause = plain_error(cx, &error.to_string(), Some("Z_DATA_ERROR"));
-            fail(fetch, cause, cx);
-            return Ok(JsValue::undefined());
-        }
-    };
-    if !bytes.is_empty() {
-        let chunk = crate::streams::u8array(bytes, cx)?;
-        if !crate::streams::source_enqueue(cx, &stream, chunk)? {
-            return Ok(JsValue::undefined());
-        }
-    }
     // A full queue pauses the message — and with it the socket — until the reader pulls.
-    if crate::streams::source_desired_size(&stream).is_some_and(|size| size <= 0.) {
+    if let Some((stream, _)) = feed(fetch, &bytes, cx)?
+        && crate::streams::source_desired_size(&stream).is_some_and(|size| size <= 0.)
+    {
         let message = with(fetch, |f| {
             f.hop.paused = true;
             f.message.to_js_value()
@@ -1136,9 +1181,14 @@ fn on_body_data(
 }
 
 fn on_body_end(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
-    let fetch = &fetch.to_js_object();
+    body_end(&fetch.to_js_object(), cx)?;
+    Ok(JsValue::undefined())
+}
+
+/// The body is at its end: what the content codings still hold is queued, and the stream closes.
+fn body_end(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
     let Some(stream) = live_stream(fetch) else {
-        return Ok(JsValue::undefined());
+        return Ok(());
     };
     match with(fetch, |f| Decoder::run(&mut f.hop.decoders, &[], true)) {
         Ok(rest) => {
@@ -1155,7 +1205,7 @@ fn on_body_end(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) ->
             fail(fetch, cause, cx);
         }
     }
-    Ok(JsValue::undefined())
+    Ok(())
 }
 
 fn on_body_error(
@@ -1171,13 +1221,14 @@ fn on_body_error(
     Ok(JsValue::undefined())
 }
 
-/// The source's `pull`: the reader wants more, so a paused message flows again.
+/// The source's `pull`: the reader wants more, so a paused message flows again, or the
+/// transport is asked for the next chunk.
 fn pull_body(_: &JsValue, _: &[JsValue], fetch: &HeapObj, cx: &mut Context) -> JsResult<JsValue> {
-    let message = with(&fetch.to_js_object(), |f| {
-        std::mem::take(&mut f.hop.paused).then(|| f.message.to_js_value())
+    let waiting = with(&fetch.to_js_object(), |f| {
+        std::mem::take(&mut f.hop.paused).then(|| f.source())
     });
-    if let Some(message) = message {
-        invoke(&message, "resume", &[], cx)?;
+    if let Some(source) = waiting.flatten() {
+        source.resume(cx)?;
     }
     Ok(JsValue::undefined())
 }
@@ -1278,8 +1329,12 @@ fn finish(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-/// Closes this hop's connection: it is not handed back to the pool half read.
+/// Closes this hop's connection: it is not handed back to the pool half read. A hop on the
+/// transport is cancelled, which frees or closes its connection as the transport sees fit.
 fn teardown(fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
+    if let Some(id) = with(fetch, |f| f.hop.ticket) {
+        flight::cancel(id, cx);
+    }
     let request = with(fetch, |f| f.request.to_js_value());
     if request.is_object() {
         let socket = get(&request, "socket", cx)?;

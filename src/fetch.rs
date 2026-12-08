@@ -36,6 +36,7 @@ pub use guard::forbidden_request_header;
 mod wire;
 use guard::Guard;
 
+pub use wire::CacheMode;
 pub(crate) use wire::{
     Fetched, FetchedBody, Outgoing, OutgoingBody, fetched_response, outgoing, read_stream,
 };
