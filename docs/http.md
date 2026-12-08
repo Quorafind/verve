@@ -220,6 +220,90 @@ servers. It runs on a multi-threaded tokio runtime with two workers named `verve
   - idle expiry;
   - credentials kept apart.
 
+### Where step 2 left it
+
+Built, with clippy at `-D warnings` and the style check clean. All tests pass: `verve-http1` and
+`verve-net`'s own, five runs in a row for `verve-net`, and the kernel's tests that read HTTP
+through the moved parser. A review against the locked rustls, tokio-rustls and tokio sources found
+eight faults, all fixed with a test where one can show them: a TLS connection closed without
+`close_notify`, a pool stalled at the process's limit, a sink called after `cancel`, a retry
+passed over in a full pool, idle connections that had never carried a request, tokio's task budget
+in the idle check, one timeout for every address of a name, and the table entry of a request
+removed by id alone.
+
+- **What is there.**
+  - `crates/verve-http1` is the parser, moved with no change in behaviour (commit of its own),
+    then given doc comments and a name for the one type clippy found too complex. It does not
+    take `[lints] workspace = true`: the parser's `step` is far over the 80-line limit, and this
+    step does not rewrite it.
+  - `crates/verve-net` is about 1,500 lines in `src/`, unit tests included, and depends on nothing
+    of the kernel:
+    - `service.rs`: `NetService`, `NetConfig`, and the table of requests in flight by id, which
+      is how `pull` and `cancel` reach a request from any thread.
+    - `pool.rs`: one task that owns every pool, so that the pool's decisions are made in one place
+      and in order. Connections are counted by a `Slot` that is dropped with the connection or
+      the connect job, which gives the room back at once.
+    - `request.rs`: one request's task: take a connection, write, read the head, relay the body
+      by pulls.
+    - `connect.rs`: name, TCP, `CONNECT` tunnel, TLS. `wire.rs`: the request as bytes, and
+      whether a response keeps the connection. `stream.rs`: plain or TLS. `tls.rs`: the shared
+      `ClientConfig`. `failure.rs`: Node's codes.
+- **The API as built.**
+  - `NetService::new(NetConfig)` returns `io::Result`: the runtime may fail to start.
+  - `Sink::head` and `chunk` take `&mut self`; `end` and `fail` take `self: Box<Self>`, so the
+    last call is the last one by type.
+  - `Route` is `Direct` or `Proxy { host, port, authorization }` (the whole `Basic …` value).
+    `CacheMode` has the six Fetch modes and is carried, not read.
+  - `NetConfig` has `resolve`, `extra_roots` (DER, for tests), `max_per_pool` (6), `max_total`
+    (256), `idle_used` (300 s), `idle_unused` (10 s) and `connect_timeout` (30 s for each stage: the
+    lookup, each address, and the tunnel with the handshake; it fails with `ETIMEDOUT`).
+- **How it differs from the plan above.**
+  - A connect job is made for each waiting request that has none under way, not for each
+    arrival. A request that a released connection serves first leaves no job idle behind it.
+  - A connection taken from the idle list counts as reused, whether or not it carried a request
+    (Chromium's rule): one dropped before any answer sends its request again, once, whatever the
+    method, as Chromium does. The retry takes only a connection that has just come up, never one
+    from the list, so it cannot meet a second stale one. In a full pool the requests behind a
+    retry no connect job will reach do not take the idle connection; it is closed for a new one.
+  - A cancelled request is dropped where it stands: its sink gets no call, not an error. The
+    realm side must not turn that into one (`TransportReply`'s drop-as-`ECONNRESET` is for a
+    request nobody cancelled).
+  - A pull before the head counts for the first chunk. A response that the parser can finish
+    from what it holds (a body of known length, `HEAD`, 204, 304) ends with no further pull.
+  - A refused tunnel fails with `ERR_PROXY_TUNNEL`; the status is in the message
+    (`… through the proxy: HTTP/1.1 407 …`), so step 3 reads it from there if `fetch`'s cause
+    needs it as a field.
+  - `resolve` is asked for the proxy's host too, as `map_host` answers any connect.
+  - The threads are named by a counter, `verve-net-0`, `-1`, …; tokio gives the same names to its
+    blocking threads (the system resolver's), so the counter passes 1.
+- **Not done.**
+  - No happy eyeballs: a name's addresses are tried one after another, each within its own
+    connect timeout.
+  - No timeout on a response head, and no use of a server's `Keep-Alive: timeout`.
+  - A request whose server answers before it has read the body (a 413 on an upload) fails on the
+    write rather than reading the answer.
+  - A `101` response fails: WebSocket does not go through the service.
+  - `DEPTH_ZERO_SELF_SIGNED_CERT` is not told from `UNABLE_TO_VERIFY_LEAF_SIGNATURE` (the kernel
+    reads the certificate with `x509-parser` for it).
+  - No client certificates, no SOCKS, no `Expect: 100-continue`.
+- **Check before relying on it.** The idle check (`Stream::is_open`) polls an idle connection
+  once with a waker that does nothing, outside tokio's task budget: rustls reads a TLS 1.3
+  session ticket there as it must, and only an end of stream or unexpected data says no. If TLS
+  connections turn out to be discarded when they should be reused, that is the place.
+- **Where step 4 goes.**
+  - `tls.rs` offers `h2` next to `http/1.1`, and `Dialer::handshake` is where the protocol the
+    server chose is read and kept with the stream.
+  - `pool.rs`: `Connection` is exclusive today. An `h2` connection is one object per pool that
+    requests take streams of; `Idle`, `Pool::dispatch` and `wants_connection` are the three places
+    that count whole connections. For a pool whose protocol is not known yet, `wants_connection`
+    allows one connect under way and the rest wait for it.
+  - `request.rs`: `answer` is the HTTP/1 exchange; an `h2` request gets an exchange of its own
+    behind `exchange`'s loop, with the same `Sink` and pull credit.
+- **Tests to run.** `cargo test -p verve-http1`, `cargo test -p verve-net` (the unit tests in
+  `wire` and `failure`, and `exchange`, `backpressure`, `pool` and `tls` under `tests/`), and
+  the kernel's tests that read HTTP through the moved parser: `network`, `fetch_network`,
+  `proxy` and `fetch`.
+
 ## Step 3: the browser uses it
 
 - **Install.** verve-browser makes one `NetService` per process and installs it as the transport

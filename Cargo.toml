@@ -20,10 +20,12 @@ path = "src/bin/verve.rs"
 # `verve-electron`: Electron on Verve, the app's processes and the messages between them.
 # `verve-gpui`: the shell those processes' windows are drawn by, and the `electron` binary.
 # `verve-layout`: the boxes of a page, laid out on its own thread, and the display list that draws them.
+# `verve-http1`: the HTTP/1 message parser the kernel's `http` module reads with, in a crate of its own.
+# `verve-net`: the browser's network service: one pool of connections for every tab, frame and worker of a process.
 # `verve-page`: shared page engine glue (layout/DOM bridge, async image decode, input protocol), with zero GPUI/Electron deps.
 # `verve-webview`: embeddable GPUI webview component (`DomView`, `DomElement`, `GpuiMeasurer`, `screenshot`), zero Electron deps.
 # `verve-browser`: standalone multi-tab sandboxed web browser, zero Electron deps.
-members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout"]
+members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout", "crates/verve-http1", "crates/verve-net"]
 # Boa keeps its own workspace, as upstream has it, so `git subtree pull` stays a plain merge.
 exclude = ["boa", "patches/taffy"]
 
@@ -125,8 +127,9 @@ rustls-pemfile = "2.2"
 # the `x509` feature.
 x509-parser = { version = "0.18", optional = true }
 
-# Incremental HTTP/1 head parsing without a blocking HTTP client or async runtime.
-httparse = "1.10"
+# The HTTP/1 message parser `http` reads with: a crate of its own, so that `verve-net` uses it
+# without compiling the kernel.
+verve-http1 = { path = "crates/verve-http1" }
 
 # RFC 6455 client framing/validation over existing native Duplex sockets, without TLS duplication.
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
