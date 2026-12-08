@@ -47,7 +47,7 @@ impl Source {
     }
 
     /// Makes the body's pieces reach `fetch`: a message's `data`, `end` and `error` are listened
-    /// to, and a transport's chunks come as the reader pulls, none until it does.
+    /// to, and a transport's chunks come as the reader pulls, after any it sent unasked.
     pub(super) fn attach(&self, fetch: &JsObject, cx: &mut Context) -> JsResult<()> {
         match self {
             Self::Message(message) => {

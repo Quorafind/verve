@@ -555,6 +555,57 @@ fn a_failure_that_needs_no_pull_is_the_bodys_once_the_host_has_decided() {
     assert_eq!(result, r#"[200,"TypeError: terminated","ECONNRESET"]"#);
 }
 
+/// Reads `/pushed` chunk by chunk into `seen`, which the script declares before it.
+const READ_BODY: &str = "const r = await fetch('http://a.test/pushed'); \
+    const reader = r.body.getReader(); \
+    for (;;) { const { done, value } = await reader.read(); if (done) break; \
+    seen.push(new TextDecoder().decode(value)); }";
+
+#[test]
+fn chunks_that_come_before_any_pull_are_queued_and_read_in_order() {
+    let fake = Fake::new(|_| Answer::ok("one ").chunk("two ").chunk("three").pushed());
+    let mut rt = realm(&fake);
+    let result = run(
+        &mut rt,
+        &fake,
+        &format!("const seen = []; {READ_BODY} result = seen;"),
+    );
+    assert_eq!(result, r#"["one ","two ","three"]"#);
+}
+
+#[test]
+fn chunks_that_come_before_the_host_has_decided_are_heard_once_it_has() {
+    let fake = Fake::new(|_| Answer::ok("one ").chunk("two ").chunk("three").pushed());
+    let (mut rt, events) = slow_realm(&fake);
+    let result = run(
+        &mut rt,
+        &fake,
+        "const r = await fetch('http://a.test/pushed'); result = [r.status, await r.text()];",
+    );
+    assert_eq!(result, r#"[200,"one two three"]"#);
+    assert_eq!(*events.borrow(), ["sent", "started 200", "completed"]);
+}
+
+#[test]
+fn a_failure_after_chunks_that_came_before_any_pull_errors_the_body_after_them() {
+    let fake = Fake::new(|_| {
+        Answer::ok("one ")
+            .chunk("two")
+            .then(Then::Fail("ECONNRESET"))
+            .pushed()
+    });
+    let mut rt = realm(&fake);
+    let result = run(
+        &mut rt,
+        &fake,
+        &format!(
+            "const seen = []; try {{ {READ_BODY} }} catch (e) {{ seen.push('threw'); }} \
+             result = seen;"
+        ),
+    );
+    assert_eq!(result, r#"["one ","two","threw"]"#);
+}
+
 #[test]
 fn an_end_with_no_head_is_a_server_that_hung_up() {
     let fake = Fake::new(|_| Answer::EndOnly);

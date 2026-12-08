@@ -11,10 +11,15 @@
 
 mod common;
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use boa_engine::Context;
 use common::{Page, on_page};
+use verve::browser_net::{
+    BrowserNet, Decider, RequestHead, Responder, ResponseDecision, ResponseHead,
+};
 use verve::transport::Transport;
 use verve_dom::{LoadRequest, LoadResult, Loader, Options};
 
@@ -101,6 +106,68 @@ fn a_synchronous_request_completes_through_a_transport_without_waiting_on_naps()
         assert_eq!(requests[0].url.as_str(), "http://page.test/many");
         assert!(requests[0].lenient, "a page's realm reads as browsers read");
         assert_eq!(fake.count("double pull /many"), 0);
+    });
+}
+
+#[test]
+fn a_synchronous_request_hears_a_body_that_came_before_any_pull() {
+    on_page(|| {
+        let fake = Fake::new(|request| match request.url.path() {
+            "/pushed" => Answer::ok("one ").chunk("two").pushed(),
+            _ => Answer::status(404),
+        });
+        let mut page = page_on(&fake);
+        let seen = page.eval(
+            "const x = new XMLHttpRequest();
+             x.open('GET', '/pushed', false);
+             x.send();
+             [x.status, x.responseText].join(' ')",
+        );
+        assert_eq!(seen, "200 one two", "{}", page.console());
+    });
+}
+
+/// A host that decides about each response head from a thread of its own, after a while.
+struct SlowHost;
+
+impl BrowserNet for SlowHost {
+    fn custom(&self, _: &url::Url) -> bool {
+        false
+    }
+
+    fn handle(&self, _: RequestHead, _: Option<Vec<u8>>, _: Responder, _: &mut Context) {}
+
+    fn headers_received(
+        &self,
+        _: &RequestHead,
+        response: ResponseHead,
+        decide: Decider<ResponseDecision>,
+        _: &mut Context,
+    ) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            decide.decide(ResponseDecision::Continue(response));
+        });
+    }
+}
+
+#[test]
+fn a_synchronous_request_hears_a_body_that_came_while_its_host_decided_about_the_head() {
+    on_page(|| {
+        let fake = Fake::new(|request| match request.url.path() {
+            "/pushed" => Answer::ok("one ").chunk("two").pushed(),
+            _ => Answer::status(404),
+        });
+        let mut page = page_on(&fake);
+        page.runtime
+            .set_browser_net(Some(Rc::new(SlowHost) as Rc<dyn BrowserNet>));
+        let seen = page.eval(
+            "const x = new XMLHttpRequest();
+             x.open('GET', '/pushed', false);
+             x.send();
+             [x.status, x.responseText].join(' ')",
+        );
+        assert_eq!(seen, "200 one two", "{}", page.console());
     });
 }
 

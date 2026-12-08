@@ -299,7 +299,8 @@ impl Flight {
         answered(&self.fetch, self.hop, Source::Transport(self.id), head, cx)
     }
 
-    /// A chunk of the body, which answers the pull that asked for it.
+    /// A chunk of the body: the answer to the pull that is out, or one the transport sent unasked,
+    /// queued all the same.
     fn chunk(&self, bytes: &[u8], cx: &mut Context) -> JsResult<()> {
         // No pull is out now; the stream's queue may ask for the next one as it takes this.
         with(&self.fetch, |f| f.hop.paused = true);
