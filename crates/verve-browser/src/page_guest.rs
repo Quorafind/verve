@@ -6,6 +6,7 @@
 //! page is reclaimed immediately.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -163,6 +164,7 @@ pub struct WebPageGuest {
     blocking_since: Option<Instant>,
     pending_events: Vec<TabEvent>,
     stopped: bool,
+    trace_dumped: bool,
 }
 
 impl WebPageGuest {
@@ -173,6 +175,9 @@ impl WebPageGuest {
 
     /// Constructs a web page guest wired to a specific [`MediaBackend`] (e.g. OS decoder or mock).
     pub fn new_with_media(config: PageConfig, mut media: Box<dyn MediaBackend>) -> Self {
+        if verve::timing::enabled() {
+            verve::timing::reset();
+        }
         let partition = crate::net::Partition::default();
         let mut runtime = build_sandbox_runtime(&partition);
         // `VERVE_JS_PROFILE=<dir>` samples each page's JavaScript, as Electron renderers do;
@@ -250,6 +255,7 @@ impl WebPageGuest {
             blocking_since: None,
             pending_events: Vec::new(),
             stopped: false,
+            trace_dumped: false,
         }
     }
 
@@ -324,6 +330,67 @@ impl WebPageGuest {
             ]);
         }
         out
+    }
+
+    /// Flushes persistent code-cache entries and prints `[trace]` diagnostics when enabled.
+    pub fn flush_and_trace(&mut self) {
+        self.runtime.flush_code_cache();
+        if verve::timing::enabled() && !self.trace_dumped {
+            self.trace_dumped = true;
+            let acc = verve::timing::snapshot();
+            let mut parts = Vec::new();
+            for (i, name) in verve::timing::NAMES.iter().enumerate() {
+                if acc.us[i] > 0 || acc.n[i] > 0 {
+                    parts.push(format!(
+                        "{name}={:.1}ms({})",
+                        acc.us[i] as f64 / 1000.0,
+                        acc.n[i]
+                    ));
+                }
+            }
+            let mut counts = Vec::new();
+            for (i, name) in verve::timing::COUNTERS.iter().enumerate() {
+                if acc.counts[i] > 0 {
+                    counts.push(format!("{name}={}", acc.counts[i]));
+                }
+            }
+            let jit = self.runtime.jit_stats();
+            let heap = self.runtime.context().heap().stats();
+            let cc = self.runtime.code_cache_stats();
+            eprintln!(
+                "[trace] wall={:.1}ms host_calls={} gc={} (minor={} full={} alloc={}MB live={}MB moved={})",
+                acc.wall_us as f64 / 1000.0,
+                acc.host_calls,
+                acc.gc,
+                heap.minor_collections,
+                heap.full_collections,
+                heap.allocated_bytes / (1024 * 1024),
+                heap.live_bytes / (1024 * 1024),
+                heap.moved_objects,
+            );
+            eprintln!("[trace] accounts: {}", parts.join(" "));
+            eprintln!("[trace] counters: {}", counts.join(" "));
+            eprintln!(
+                "[trace] jit: compiled={} rejected={} entries={} compile_ms={:.1} code_kb={} live_kb={}",
+                jit.compiled,
+                jit.rejected,
+                jit.entries,
+                jit.compile_time.as_secs_f64() * 1000.0,
+                jit.code_bytes / 1024,
+                jit.live_code_bytes / 1024,
+            );
+            if let Some(cc) = cc {
+                eprintln!("[trace] code_cache: {cc:?}");
+            }
+            let mut forced = acc.forced;
+            forced.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+            for (cause, [n, us]) in forced.into_iter().take(12) {
+                eprintln!(
+                    "[trace] forced: {:.1}ms ({n}x) <- {cause}",
+                    us as f64 / 1000.0
+                );
+            }
+        }
     }
 
     /// Applies one shell input message to this page.
@@ -849,7 +916,7 @@ impl Guest for WebPageGuest {
     }
 
     fn shutdown(&mut self) {
-        self.runtime.flush_code_cache();
+        self.flush_and_trace();
     }
 }
 
@@ -892,7 +959,65 @@ fn build_sandbox_runtime(partition: &crate::net::Partition) -> Runtime {
     for name in verve::NODE_GLOBALS {
         let _ = global.delete_property_or_throw(JsString::from(name), context);
     }
+    if let Some(dir) = browser_code_cache_dir() {
+        let _ = runtime.set_code_cache_dir_with_user_secret(&dir);
+    }
     runtime
+}
+
+/// Resolves the browser's persistent JS bytecode cache directory, honoring `VERVE_CODE_CACHE`.
+///
+/// - `VERVE_CODE_CACHE=0|off|false|no` disables the disk cache.
+/// - `VERVE_CODE_CACHE=<absolute path>` uses that directory.
+/// - Otherwise uses the platform user cache folder (`%LOCALAPPDATA%\Verve\browser-code-cache` on
+///   Windows; `$XDG_CACHE_HOME/verve/browser-code-cache` or `$HOME/.cache/verve/browser-code-cache`
+///   on Unix). Unit tests stay off disk unless `VERVE_CODE_CACHE` is set explicitly.
+fn browser_code_cache_dir() -> Option<PathBuf> {
+    browser_code_cache_dir_from(
+        std::env::var_os("VERVE_CODE_CACHE").map(PathBuf::from),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        cfg!(windows),
+        cfg!(test),
+    )
+}
+
+fn browser_code_cache_dir_from(
+    override_env: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    xdg_cache_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    windows: bool,
+    in_test: bool,
+) -> Option<PathBuf> {
+    if let Some(val) = override_env {
+        if let Some(s) = val.to_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            {
+                return None;
+            }
+        }
+        return val.is_absolute().then_some(val);
+    }
+    if in_test {
+        return None;
+    }
+    let abs = |p: Option<PathBuf>| p.filter(|path| path.is_absolute());
+    let base = if windows {
+        abs(local_app_data)?.join("Verve")
+    } else {
+        match abs(xdg_cache_home) {
+            Some(cache) => cache.join("verve"),
+            None => abs(home)?.join(".cache/verve"),
+        }
+    };
+    Some(base.join("browser-code-cache"))
 }
 
 /// Owns one browser tab's navigation history and live [`Isolate<WebPageGuest>`].
@@ -1162,6 +1287,16 @@ impl TabSession {
         });
         rx.recv_timeout(timeout)
             .map_err(|_| "guest job timed out".to_owned())
+    }
+
+    /// Flushes persistent caches and prints startup trace summaries when enabled.
+    pub fn flush_and_trace_blocking(&self, timeout: Duration) {
+        let _ = self.with_guest_blocking(
+            |guest| {
+                guest.flush_and_trace();
+            },
+            timeout,
+        );
     }
 
     /// Drains the newest view and any queued page events from the active isolate.
