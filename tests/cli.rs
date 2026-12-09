@@ -848,3 +848,56 @@ fn dash_a_and_allow_run_both_let_a_script_start_programs() {
     let none = eval("console.log(process.permission.has('child'))", &[]);
     assert_eq!(none.stdout, "false\n", "{}", none.stderr);
 }
+
+/// What an agent run with `-A` that starts `process.execPath` to run a script relies on (codex-acp
+/// starts its own bundled CLI that way): the child is as permitted as its parent, as in Node, and
+/// no more.
+#[test]
+fn a_child_that_is_this_executable_is_as_permitted_as_its_parent() {
+    let dir = Dir::new("inherit-permissions");
+    dir.file("inside/f.txt", "x");
+    dir.file("outside/g.txt", "y");
+    let probe = dir.file(
+        "probe.js",
+        "const fs = require('fs'); const t = (p) => { try { return fs.readdirSync(p).length; } catch (e) { return e.code; } }; console.log(t('inside'), t('outside'));",
+    );
+    let probe = probe.to_string_lossy().into_owned();
+    let parent = "const r = require('child_process').spawnSync(process.execPath, [process.argv[1]]); console.log(r.status, String(r.stdout).trim(), String(r.stderr).split('\\n')[0]);";
+    let all = verve(&["-A", "-e", parent, &probe], &dir.0, b"");
+    assert_eq!(all.stdout, "0 1 1 \n", "{}", all.stderr);
+    // A parent allowed to read one folder starts a child that can read that folder alone, even
+    // from another working directory.
+    let narrow = verve(
+        &[
+            "--allow-run",
+            "--allow-read=inside,probe.js",
+            "-e",
+            parent,
+            &probe,
+        ],
+        &dir.0,
+        b"",
+    );
+    assert_eq!(
+        narrow.stdout, "0 1 ERR_ACCESS_DENIED \n",
+        "{}",
+        narrow.stderr
+    );
+    let moved = "const r = require('child_process').spawnSync(process.execPath, [process.argv[1]], { cwd: require('path').join(process.cwd(), 'outside') }); console.log(r.status, String(r.stdout).trim());";
+    let elsewhere = verve(
+        &[
+            "--allow-run",
+            "--allow-read=inside,probe.js",
+            "-e",
+            moved,
+            &probe,
+        ],
+        &dir.0,
+        b"",
+    );
+    assert_eq!(
+        elsewhere.stdout, "0 ERR_ACCESS_DENIED ERR_ACCESS_DENIED\n",
+        "{}",
+        elsewhere.stderr
+    );
+}
