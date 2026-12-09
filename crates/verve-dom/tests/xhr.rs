@@ -26,7 +26,7 @@ use verve_dom::Options;
 /// - `/slow`: `late` after two seconds.
 /// - `/headers`: headers to combine and sort.
 fn answer(stream: TcpStream) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut reader = BufReader::new(stream.try_clone().expect("a second handle"));
     let mut first = String::new();
     reader.read_line(&mut first).unwrap_or_default();
     let mut headers = Vec::new();
@@ -85,7 +85,7 @@ fn answer(stream: TcpStream) {
         "/bytes" => {
             let (kind, hex) = query.split_once('&').unwrap_or((query, ""));
             let bytes: Vec<u8> = (0..hex.len() / 2)
-                .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+                .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hex bytes"))
                 .collect();
             let kind = kind.replace("%20", " ");
             let head = if kind == "-" {
@@ -102,7 +102,7 @@ fn answer(stream: TcpStream) {
             );
             for hex in query.split(',') {
                 let bytes: Vec<u8> = (0..hex.len() / 2)
-                    .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+                    .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hex bytes"))
                     .collect();
                 let _ = write!(stream, "{:x}\r\n", bytes.len());
                 let _ = stream.write_all(&bytes);
@@ -202,7 +202,7 @@ fn answer(stream: TcpStream) {
 
 fn serve() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback port");
-    let port = listener.local_addr().unwrap().port();
+    let port = listener.local_addr().expect("its address").port();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || answer(stream));
@@ -236,7 +236,7 @@ fn run(page: &mut Page) -> Vec<String> {
     }
     let so_far = page.eval("JSON.stringify(out)");
     assert_eq!(page.eval("done"), "true", "{so_far} {}", page.console());
-    serde_json::from_str(&page.eval("JSON.stringify(out)")).unwrap()
+    serde_json::from_str(&page.eval("JSON.stringify(out)")).expect("a list of results")
 }
 
 /// Records each event of `x` (and its upload's) as the WPT event-order helper does.
