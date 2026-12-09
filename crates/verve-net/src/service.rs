@@ -12,6 +12,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::AbortHandle;
 
+use crate::cache::{Cache, CacheConfig};
 use crate::guarded::Guarded;
 use crate::pool::{self, Handle as Pools};
 use crate::{Request, Sink, request};
@@ -43,6 +44,8 @@ pub struct NetConfig {
     /// come up as an HTTP/2 session that carries them all, before they open their own: 300 ms,
     /// as Chromium throttles them. Not for an origin known to speak only HTTP/1.1.
     pub session_wait: Duration,
+    /// The HTTP cache: 64 MB in memory, and no folder on disk.
+    pub cache: CacheConfig,
 }
 
 impl Default for NetConfig {
@@ -56,6 +59,7 @@ impl Default for NetConfig {
             idle_unused: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(30),
             session_wait: Duration::from_millis(300),
+            cache: CacheConfig::default(),
         }
     }
 }
@@ -66,6 +70,7 @@ pub struct NetService {
     runtime: Option<Runtime>,
     handle: Handle,
     pools: Pools,
+    cache: Arc<Cache>,
     jobs: Arc<Jobs>,
 }
 
@@ -118,6 +123,7 @@ impl NetService {
             runtime: Some(runtime),
             handle,
             pools,
+            cache: Arc::new(Cache::new(&config.cache)),
             jobs: Arc::default(),
         })
     }
@@ -134,12 +140,13 @@ impl NetService {
             sink: sink.clone(),
         };
         let pools = self.pools.clone();
+        let cache = Arc::clone(&self.cache);
         let task_sink = sink.clone();
         // The task's end takes the entry out; holding the table until it is in keeps a task that
         // ends at once from finding the table without it.
         let mut jobs = lock(&self.jobs);
         let task = self.handle.spawn(async move {
-            request::run(pools, request, task_sink, credit).await;
+            request::run(pools, cache, request, task_sink, credit).await;
             drop(registered);
         });
         jobs.insert(

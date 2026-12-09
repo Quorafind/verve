@@ -140,6 +140,7 @@ pub fn get(url: &str) -> Request {
         lenient: false,
         credentials: false,
         cache: CacheMode::Default,
+        partition: String::new(),
     }
 }
 

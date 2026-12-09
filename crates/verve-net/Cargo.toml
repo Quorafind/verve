@@ -28,6 +28,9 @@ url = "2.5"
 h2 = "0.4"
 http = "1"
 bytes = "1"
+# The HTTP cache: the dates of its heads, and the names of its files on disk.
+httpdate = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
 # TLS tests sign a certificate for their server as they run: the repository keeps no private key.

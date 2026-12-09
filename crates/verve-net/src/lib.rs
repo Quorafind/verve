@@ -16,6 +16,7 @@
 //! gives up. Every call returns at once; the answer is spoken to the sink from a thread of the
 //! service.
 
+mod cache;
 mod connect;
 mod failure;
 mod guarded;
@@ -27,6 +28,7 @@ mod stream;
 mod tls;
 mod wire;
 
+pub use cache::CacheConfig;
 pub use service::{NetConfig, NetService, Resolve};
 
 use url::Url;
@@ -44,8 +46,7 @@ pub enum Route {
     },
 }
 
-/// The Fetch standard's cache modes. The service carries the mode for the HTTP cache (step 5 of
-/// `docs/http.md`); nothing reads it yet.
+/// The Fetch standard's cache modes, which the service's HTTP cache follows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CacheMode {
     #[default]
@@ -74,9 +75,13 @@ pub struct Request {
     /// A web page's request: the response is read as browsers read it (bare LF line ends, a head
     /// the connection cuts short, a `Content-Length` given twice).
     pub lenient: bool,
-    /// Whether the request carries credentials: the pool keeps the two apart.
+    /// Whether the request carries credentials: the pool keeps the two apart, and so does the
+    /// cache.
     pub credentials: bool,
     pub cache: CacheMode,
+    /// The top-level site of the page that sent it (`https://example.com`): the cache keeps the
+    /// responses of each site apart. Empty for one the embedder does not partition.
+    pub partition: String,
 }
 
 /// Where a request's answer goes. Its calls come from a thread of the service, one after another:
