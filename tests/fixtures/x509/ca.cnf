@@ -1,0 +1,15 @@
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+C = US
+ST = California
+L = San Francisco
+O = Verve Test
+OU = Certificate Authority
+CN = Verve Test Root CA
+[v3_ca]
+basicConstraints = critical, CA:TRUE, pathlen:1
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash

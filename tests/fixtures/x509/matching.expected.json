@@ -1,0 +1,851 @@
+[
+ [
+  "leaf.checkHost(\"verve.test\")",
+  "verve.test"
+ ],
+ [
+  "leaf.checkHost(\"VERVE.TEST\")",
+  "verve.test"
+ ],
+ [
+  "leaf.checkHost(\"verve.test.\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(\"a.verve.test\")",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(\"A.Verve.Test\")",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(\"a.b.verve.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(\".verve.test\")",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(\"x.y.multi.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(\"y.multi.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(\"fx.partial.test\")",
+  "f*.partial.test"
+ ],
+ [
+  "leaf.checkHost(\"f.partial.test\")",
+  "f*.partial.test"
+ ],
+ [
+  "leaf.checkHost(\"g.partial.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(\"other.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(\"127.0.0.1\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(\"\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(\"xn--verve.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(\"verve.test\\u0000\")",
+  "verve.test"
+ ],
+ [
+  "leaf.checkHost(\"a\\u0000b\")",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE Invalid name"
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {\"wildcards\":false})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {\"wildcards\":false})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {\"wildcards\":false})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {\"partialWildcards\":false})",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {\"partialWildcards\":false})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {\"partialWildcards\":false})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {\"multiLabelWildcards\":true})",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {\"multiLabelWildcards\":true})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {\"multiLabelWildcards\":true})",
+  "f*.partial.test"
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {\"singleLabelSubdomains\":true})",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {\"singleLabelSubdomains\":true})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {\"singleLabelSubdomains\":true})",
+  "f*.partial.test"
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {\"subject\":\"always\"})",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {\"subject\":\"always\"})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {\"subject\":\"always\"})",
+  "f*.partial.test"
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {\"subject\":\"never\"})",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {\"subject\":\"never\"})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {\"subject\":\"never\"})",
+  "f*.partial.test"
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {\"subject\":\"default\"})",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {\"subject\":\"default\"})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {\"subject\":\"default\"})",
+  "f*.partial.test"
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {\"subject\":\"bad\"})",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE The property 'options.subject' is invalid."
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {\"subject\":\"bad\"})",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE The property 'options.subject' is invalid."
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {\"subject\":\"bad\"})",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE The property 'options.subject' is invalid."
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {\"wildcards\":\"x\"})",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"options.wildcards\" property must be of type boolean."
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {\"wildcards\":\"x\"})",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"options.wildcards\" property must be of type boolean."
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {\"wildcards\":\"x\"})",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"options.wildcards\" property must be of type boolean."
+ ],
+ [
+  "leaf.checkHost(a.verve.test, {})",
+  "*.verve.test"
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, {})",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, {})",
+  "f*.partial.test"
+ ],
+ [
+  "leaf.checkHost(a.verve.test, null)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"options\" argument must be of type object."
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, null)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"options\" argument must be of type object."
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, null)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"options\" argument must be of type object."
+ ],
+ [
+  "leaf.checkHost(a.verve.test, \"x\")",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"options\" argument must be of type object."
+ ],
+ [
+  "leaf.checkHost(x.y.multi.test, \"x\")",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"options\" argument must be of type object."
+ ],
+ [
+  "leaf.checkHost(fx.partial.test, \"x\")",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"options\" argument must be of type object."
+ ],
+ [
+  "leaf.checkHost(verve.test, always)",
+  "verve.test"
+ ],
+ [
+  "ed.checkHost(ed.verve.test)",
+  "ed.verve.test"
+ ],
+ [
+  "ed.checkHost(ED.verve.test)",
+  "ed.verve.test"
+ ],
+ [
+  "ed.checkHost(ed.verve.test, never)",
+  "<undefined>"
+ ],
+ [
+  "ed.checkHost(other)",
+  "<undefined>"
+ ],
+ [
+  "p384.checkHost(p384.verve.test)",
+  "p384.verve.test"
+ ],
+ [
+  "cnonly.checkHost(old.cn.test)",
+  "old.cn.test"
+ ],
+ [
+  "cnonly.checkHost(www.cn.test)",
+  "*.cn.test"
+ ],
+ [
+  "cnonly.checkHost(www.cn.test, never)",
+  "<undefined>"
+ ],
+ [
+  "cnonly.checkHost(a.b.cn.test)",
+  "<undefined>"
+ ],
+ [
+  "cnonly.checkHost(a.b.cn.test, multi)",
+  "*.cn.test"
+ ],
+ [
+  "exotic.checkHost(a,b.test)",
+  "a,b.test"
+ ],
+ [
+  "exotic.checkHost(plain.test)",
+  "plain.test"
+ ],
+ [
+  "exotic.checkHost(ünicode.test)",
+  "Ã¼nicode.test"
+ ],
+ [
+  "exotic.checkHost(Café Zürich, always)",
+  "CafÃ© ZÃ¼rich"
+ ],
+ [
+  "exotic.checkHost(empty)",
+  "<undefined>"
+ ],
+ [
+  "checkHost(number)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"name\" argument must be of type string."
+ ],
+ [
+  "checkHost(undefined)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"name\" argument must be of type string."
+ ],
+ [
+  "leaf.checkEmail(\"ops@verve.test\")",
+  "ops@verve.test"
+ ],
+ [
+  "leaf.checkEmail(\"OPS@verve.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkEmail(\"ops@VERVE.TEST\")",
+  "ops@VERVE.TEST"
+ ],
+ [
+  "leaf.checkEmail(\"Mixed@Verve.Test\")",
+  "Mixed@Verve.Test"
+ ],
+ [
+  "leaf.checkEmail(\"mixed@verve.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkEmail(\"Mixed@verve.test\")",
+  "Mixed@verve.test"
+ ],
+ [
+  "leaf.checkEmail(\"admin@verve.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkEmail(\"nobody@verve.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkEmail(\"verve.test\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkEmail(\"a\\u0000b\")",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE Invalid name"
+ ],
+ [
+  "leaf.checkEmail(admin, always)",
+  "admin@verve.test"
+ ],
+ [
+  "leaf.checkEmail(admin, never)",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkEmail(admin, default)",
+  "<undefined>"
+ ],
+ [
+  "ca.checkEmail(x@y)",
+  "<undefined>"
+ ],
+ [
+  "checkEmail(number)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"email\" argument must be of type string."
+ ],
+ [
+  "leaf.checkIP(\"127.0.0.1\")",
+  "127.0.0.1"
+ ],
+ [
+  "leaf.checkIP(\"192.168.1.1\")",
+  "192.168.1.1"
+ ],
+ [
+  "leaf.checkIP(\"192.168.1.2\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkIP(\"::1\")",
+  "::1"
+ ],
+ [
+  "leaf.checkIP(\"0:0:0:0:0:0:0:1\")",
+  "0:0:0:0:0:0:0:1"
+ ],
+ [
+  "leaf.checkIP(\"2001:db8::1\")",
+  "2001:db8::1"
+ ],
+ [
+  "leaf.checkIP(\"2001:DB8:0:0:0:0:0:1\")",
+  "2001:DB8:0:0:0:0:0:1"
+ ],
+ [
+  "leaf.checkIP(\"2001:db8:0:0:0:0:0:1\")",
+  "2001:db8:0:0:0:0:0:1"
+ ],
+ [
+  "leaf.checkIP(\"::ffff:127.0.0.1\")",
+  "<undefined>"
+ ],
+ [
+  "leaf.checkIP(\"localhost\")",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE Invalid IP"
+ ],
+ [
+  "leaf.checkIP(\"1.2.3\")",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE Invalid IP"
+ ],
+ [
+  "leaf.checkIP(\"256.0.0.1\")",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE Invalid IP"
+ ],
+ [
+  "leaf.checkIP(\"\")",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE Invalid IP"
+ ],
+ [
+  "exotic.checkIP(10.0.0.1)",
+  "10.0.0.1"
+ ],
+ [
+  "exotic.checkIP(fe80::1:2)",
+  "fe80::1:2"
+ ],
+ [
+  "exotic.checkIP(FE80:0:0:0:0:0:1:2)",
+  "FE80:0:0:0:0:0:1:2"
+ ],
+ [
+  "exotic.checkIP(10.0.0.2)",
+  "<undefined>"
+ ],
+ [
+  "checkIP(number)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"ip\" argument must be of type string."
+ ],
+ [
+  "leaf.checkIssued(ca)",
+  true
+ ],
+ [
+  "ca.checkIssued(leaf)",
+  false
+ ],
+ [
+  "ca.checkIssued(ca)",
+  true
+ ],
+ [
+  "leaf.checkIssued(leaf)",
+  false
+ ],
+ [
+  "leaf.checkIssued(ed)",
+  false
+ ],
+ [
+  "cnonly.checkIssued(cnonly)",
+  false
+ ],
+ [
+  "checkIssued({})",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"otherCert\" argument must be an instance of X509Certificate."
+ ],
+ [
+  "checkIssued(string)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"otherCert\" argument must be an instance of X509Certificate."
+ ],
+ [
+  "leaf.verify(ca.publicKey)",
+  true
+ ],
+ [
+  "leaf.verify(leaf.publicKey)",
+  false
+ ],
+ [
+  "p384.verify(ca.publicKey)",
+  false
+ ],
+ [
+  "verify({})",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"pkey\" argument must be an instance of KeyObject."
+ ],
+ [
+  "verify()",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"pkey\" argument must be an instance of KeyObject."
+ ],
+ [
+  "verify(private key)",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE The argument 'pkey' is invalid."
+ ],
+ [
+  "verify(secret key)",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE The argument 'pkey' is invalid."
+ ],
+ [
+  "verify(pem string)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"pkey\" argument must be an instance of KeyObject."
+ ],
+ [
+  "leaf.checkPrivateKey(public key)",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE The argument 'pkey' is invalid."
+ ],
+ [
+  "checkPrivateKey(pem string)",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"pkey\" argument must be an instance of KeyObject."
+ ],
+ [
+  "checkPrivateKey()",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"pkey\" argument must be an instance of KeyObject."
+ ],
+ [
+  "checkPrivateKey({})",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"pkey\" argument must be an instance of KeyObject."
+ ],
+ [
+  "checkPrivateKey(secret key)",
+  "THROWS TypeError ERR_INVALID_ARG_VALUE The argument 'pkey' is invalid."
+ ],
+ [
+  "DER Buffer",
+  "7B"
+ ],
+ [
+  "DER Uint8Array",
+  "7B"
+ ],
+ [
+  "DER DataView",
+  "7B"
+ ],
+ [
+  "DER ArrayBuffer",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView."
+ ],
+ [
+  "DER with trailing bytes",
+  "7B"
+ ],
+ [
+  "PEM string",
+  "7B"
+ ],
+ [
+  "PEM Buffer",
+  "7B"
+ ],
+ [
+  "PEM with CRLF",
+  "7B"
+ ],
+ [
+  "PEM after other text",
+  "7B"
+ ],
+ [
+  "PEM after another kind of block",
+  "7B"
+ ],
+ [
+  "PEM bundle",
+  "7B"
+ ],
+ [
+  "PEM TRUSTED CERTIFICATE",
+  "7B"
+ ],
+ [
+  "PEM X509 CERTIFICATE",
+  "7B"
+ ],
+ [
+  "garbage string",
+  "THROWS Error ERR_OSSL_PEM_NO_START_LINE error:0480006C:PEM routines::no start line"
+ ],
+ [
+  "garbage Buffer",
+  "THROWS Error ERR_OSSL_PEM_NO_START_LINE error:0480006C:PEM routines::no start line"
+ ],
+ [
+  "empty string",
+  "THROWS Error ERR_OSSL_PEM_NO_START_LINE error:0480006C:PEM routines::no start line"
+ ],
+ [
+  "empty Buffer",
+  "THROWS Error ERR_OSSL_PEM_NO_START_LINE error:0480006C:PEM routines::no start line"
+ ],
+ [
+  "truncated DER",
+  "THROWS Error ERR_OSSL_PEM_NO_START_LINE error:0480006C:PEM routines::no start line"
+ ],
+ [
+  "private key PEM",
+  "THROWS Error ERR_OSSL_PEM_NO_START_LINE error:0480006C:PEM routines::no start line"
+ ],
+ [
+  "PEM body that is not a certificate",
+  "THROWS Error ERR_OSSL_ASN1_WRONG_TAG error:068000A8:asn1 encoding routines::wrong tag"
+ ],
+ [
+  "PEM without its end",
+  "THROWS Error ERR_OSSL_PEM_BAD_END_LINE error:04800066:PEM routines::bad end line"
+ ],
+ [
+  "DER sequence that is not a certificate",
+  "THROWS Error ERR_OSSL_PEM_NO_START_LINE error:0480006C:PEM routines::no start line"
+ ],
+ [
+  "number",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView."
+ ],
+ [
+  "undefined",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView."
+ ],
+ [
+  "null",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView."
+ ],
+ [
+  "object",
+  "THROWS TypeError ERR_INVALID_ARG_TYPE The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView."
+ ],
+ [
+  "call without new",
+  "THROWS TypeError undefined Class constructor X509Certificate cannot be invoked without 'new'"
+ ],
+ [
+  "class",
+  [
+   "function",
+   "X509Certificate",
+   1,
+   [],
+   "[object Object]",
+   true
+  ]
+ ],
+ [
+  "members",
+  [
+   [
+    "subject",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "subjectAltName",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "issuer",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "issuerCertificate",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "infoAccess",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "validFrom",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "validTo",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "validFromDate",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "validToDate",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "fingerprint",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "fingerprint256",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "fingerprint512",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "keyUsage",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "serialNumber",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "raw",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "publicKey",
+    "function",
+    null,
+    false,
+    true
+   ],
+   [
+    "ca",
+    "function",
+    null,
+    false,
+    true
+   ]
+  ]
+ ],
+ [
+  "methods",
+  [
+   [
+    "toString",
+    "function",
+    true,
+    false,
+    true
+   ],
+   [
+    "toJSON",
+    "function",
+    true,
+    false,
+    true
+   ],
+   [
+    "checkHost",
+    "function",
+    true,
+    false,
+    true
+   ],
+   [
+    "checkEmail",
+    "function",
+    true,
+    false,
+    true
+   ],
+   [
+    "checkIP",
+    "function",
+    true,
+    false,
+    true
+   ],
+   [
+    "checkIssued",
+    "function",
+    true,
+    false,
+    true
+   ],
+   [
+    "checkPrivateKey",
+    "function",
+    true,
+    false,
+    true
+   ],
+   [
+    "verify",
+    "function",
+    true,
+    false,
+    true
+   ],
+   [
+    "toLegacyObject",
+    "function",
+    true,
+    false,
+    true
+   ]
+  ]
+ ],
+ [
+  "JSON.stringify",
+  true
+ ],
+ [
+  "String()",
+  true
+ ],
+ [
+  "same object each time",
+  [
+   true,
+   true,
+   true,
+   true
+  ]
+ ],
+ [
+  "raw is a Buffer",
+  true
+ ],
+ [
+  "issuerCertificate",
+  "<undefined>"
+ ],
+ [
+  "subclass",
+  [
+   true,
+   true,
+   6,
+   "7B"
+  ]
+ ]
+]

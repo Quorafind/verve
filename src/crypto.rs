@@ -9,6 +9,8 @@ mod ops;
 mod pkcs12;
 pub mod primitives;
 mod subtle_asym;
+#[cfg_attr(not(feature = "x509"), path = "crypto/x509_off.rs")]
+mod x509;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use boa_engine::{
     Context, JsData, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, heap::HeapObj,
@@ -2430,6 +2432,7 @@ pub(crate) fn module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     )?;
 
     node_asym::install_classes(context, &module)?;
+    x509::install(context, &module)?;
 
     let (key_object, _) = crate::native::class(
         context,

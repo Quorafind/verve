@@ -1,0 +1,12 @@
+[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = v3
+[dn]
+C = NL
+O = CN Only
+0.CN = old.cn.test
+1.CN = *.cn.test
+[v3]
+basicConstraints = CA:TRUE
+keyUsage = digitalSignature

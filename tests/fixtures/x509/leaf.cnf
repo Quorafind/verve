@@ -1,0 +1,18 @@
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+C = DE
+ST = Berlin
+O = Verve Test
+OU = Dev
+CN = verve.test
+emailAddress = admin@verve.test
+[v3_leaf]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth, clientAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+subjectAltName = DNS:verve.test, DNS:*.verve.test, DNS:*.*.multi.test, DNS:f*.partial.test, IP:127.0.0.1, IP:192.168.1.1, IP:2001:db8::1, IP:::1, email:ops@verve.test, email:Mixed@Verve.Test, URI:https://verve.test/path, otherName:1.2.3.4;UTF8:other
+authorityInfoAccess = OCSP;URI:http://ocsp.verve.test, caIssuers;URI:http://ca.verve.test/ca.crt
