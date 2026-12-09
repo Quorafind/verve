@@ -1073,6 +1073,15 @@ pub(crate) fn deliver_stdin(context: &mut Context) -> bool {
     delivered
 }
 
+/// Whether `process.stdin` is being read by the thread that feeds it: the input is then its own,
+/// and `fs` leaves it alone.
+pub(crate) fn stdin_is_streaming(context: &Context) -> bool {
+    profile(context).is_some_and(|profile| {
+        let stdin = profile.stdin.borrow();
+        stdin.chunks.is_some() && !stdin.ended
+    })
+}
+
 /// Whether the process's input keeps it running: it is being read — flowing, or listened to
 /// for `readable` — has not ended, and was not `unref()`ed.
 pub(crate) fn stdin_keeps_alive(context: &mut Context) -> bool {
