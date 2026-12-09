@@ -21,6 +21,10 @@ pub use self::effects::blur_pixels;
 mod element;
 #[cfg(feature = "canvas")]
 mod fonts;
+#[cfg(feature = "canvas")]
+pub use self::fonts::prewarm_system_font_database;
+#[cfg(not(feature = "canvas"))]
+pub fn prewarm_system_font_database() {}
 #[cfg(feature = "gpu")]
 pub(crate) mod gpu_store;
 mod image;

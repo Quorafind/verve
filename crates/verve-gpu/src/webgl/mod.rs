@@ -9,6 +9,7 @@ pub mod texture;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::glsl::{self, GlType, ProgramReflection, SamplerKind, ShaderStage, UniformInfo};
@@ -19,13 +20,21 @@ use batch::{Bg0Key, Bg1Key, PendingPass, UniformRingPool};
 use constants as gl;
 use state::*;
 
-/// Shared logical GPU device/queue reused across WebGL contexts to conserve memory and startup time.
+/// Shared logical GPU device/queue and immutable fallback resources reused across WebGL contexts
+/// to conserve memory and avoid recreating 1×1 placeholder textures/samplers per context.
 pub struct SharedWebGlDevice {
     pub adapter_name: String,
     pub adapter_vendor: String,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub _errors: UncapturedErrors,
+    pub(crate) fallback_2d_view: wgpu::TextureView,
+    pub(crate) fallback_cube_view: wgpu::TextureView,
+    pub(crate) fallback_3d_view: wgpu::TextureView,
+    pub(crate) fallback_2d_array_view: wgpu::TextureView,
+    pub(crate) fallback_depth_view: wgpu::TextureView,
+    pub(crate) fallback_sampler: wgpu::Sampler,
+    pub(crate) fallback_cmp_sampler: wgpu::Sampler,
 }
 
 /// The shader-visible view descriptors the shared device reserves (`max_non_sampler_bindings`,
@@ -35,14 +44,30 @@ pub struct SharedWebGlDevice {
 /// near 8.5k views; this leaves room for fifteen such contexts across every tab, for 4 MB.
 const WEBGL_VIEW_DESCRIPTORS: u32 = 131_072;
 
+static SHARED_WEBGL_DEVICE: OnceLock<Result<Arc<SharedWebGlDevice>, String>> = OnceLock::new();
+static PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn gpu_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("VERVE_GPU_TRACE").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
 fn shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
-    static SHARED: OnceLock<Result<Arc<SharedWebGlDevice>, String>> = OnceLock::new();
-    let res = SHARED.get_or_init(|| {
-        // Default WebGL power preference avoids forcibly waking discrete GPUs on hybrid systems.
-        let adapter = request_adapter(wgpu::PowerPreference::None, false)
+    let res = SHARED_WEBGL_DEVICE.get_or_init(|| {
+        let t0 = std::time::Instant::now();
+        let _ = crate::shared_instance();
+        let inst_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        // Prefer low-power integrated adapters on hybrid laptops to save ~50 MB of driver private
+        // memory and shorten device creation; discrete-only machines still return their hardware GPU.
+        let adapter = request_adapter(wgpu::PowerPreference::LowPower, false)
             .ok_or_else(|| "No GPU adapter available for WebGL".to_owned())?;
+        let adapter_ms = t1.elapsed().as_secs_f64() * 1000.0;
         let info = adapter.get_info();
         let views = WEBGL_VIEW_DESCRIPTORS.min(adapter.limits().max_non_sampler_bindings);
+        let t2 = std::time::Instant::now();
         let (device, queue, errors) = request_device(
             &adapter,
             &wgpu::DeviceDescriptor {
@@ -58,84 +83,124 @@ fn shared_webgl_device() -> Result<Arc<SharedWebGlDevice>, GpuError> {
             },
         )
         .map_err(|e| e.message)?;
-        Ok(Arc::new(SharedWebGlDevice {
-            adapter_name: info.name,
-            adapter_vendor: format!("0x{:x}", info.vendor),
-            device,
-            queue,
-            _errors: errors,
-        }))
-    });
-    res.clone().map_err(GpuError::internal)
-}
-
-/// Lazily initialized `wgpu` device handles and fallback resources for a [`WebGlContext`].
-///
-/// Kept `None` until the context actually compiles/links a GPU program, uploads GPU textures,
-/// renders, or reads back pixels, so fingerprint/capability-only `getContext('webgl')` calls
-/// incur zero graphics driver initialization or VRAM overhead.
-pub(crate) struct WebGlBackend {
-    pub(crate) gpu: Arc<SharedWebGlDevice>,
-    pub(crate) uniform_pool: UniformRingPool,
-    pub(crate) generic_attrib_buf: wgpu::Buffer,
-    pub(crate) fallback_2d_view: wgpu::TextureView,
-    pub(crate) fallback_cube_view: wgpu::TextureView,
-    pub(crate) fallback_3d_view: wgpu::TextureView,
-    pub(crate) fallback_2d_array_view: wgpu::TextureView,
-    pub(crate) fallback_depth_view: wgpu::TextureView,
-    pub(crate) fallback_sampler: wgpu::Sampler,
-    pub(crate) fallback_cmp_sampler: wgpu::Sampler,
-}
-
-impl WebGlBackend {
-    fn create(generic_attribs: &[[f32; 4]; MAX_VERTEX_ATTRIBS]) -> Result<Self, GpuError> {
-        let gpu = shared_webgl_device()?;
+        let dev_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let t3 = std::time::Instant::now();
         let fallback_2d_view = make_fallback_tex(
-            &gpu.device,
-            &gpu.queue,
+            &device,
+            &queue,
             wgpu::TextureDimension::D2,
             1,
             wgpu::TextureViewDimension::D2,
             wgpu::TextureFormat::Rgba8Unorm,
         );
         let fallback_cube_view = make_fallback_tex(
-            &gpu.device,
-            &gpu.queue,
+            &device,
+            &queue,
             wgpu::TextureDimension::D2,
             6,
             wgpu::TextureViewDimension::Cube,
             wgpu::TextureFormat::Rgba8Unorm,
         );
         let fallback_3d_view = make_fallback_tex(
-            &gpu.device,
-            &gpu.queue,
+            &device,
+            &queue,
             wgpu::TextureDimension::D3,
             1,
             wgpu::TextureViewDimension::D3,
             wgpu::TextureFormat::Rgba8Unorm,
         );
         let fallback_2d_array_view = make_fallback_tex(
-            &gpu.device,
-            &gpu.queue,
+            &device,
+            &queue,
             wgpu::TextureDimension::D2,
             1,
             wgpu::TextureViewDimension::D2Array,
             wgpu::TextureFormat::Rgba8Unorm,
         );
         let fallback_depth_view = make_fallback_tex(
-            &gpu.device,
-            &gpu.queue,
+            &device,
+            &queue,
             wgpu::TextureDimension::D2,
             1,
             wgpu::TextureViewDimension::D2,
             wgpu::TextureFormat::Depth32Float,
         );
-        let fallback_sampler = SamplerParams::default().build_wgpu(&gpu.device, false);
-        let fallback_cmp_sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+        let fallback_sampler = SamplerParams::default().build_wgpu(&device, false);
+        let fallback_cmp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("webgl-fallback-cmp"),
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+        let fallback_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        if gpu_trace_enabled() {
+            eprintln!(
+                "[gpu] shared_webgl_device: inst={inst_ms:.1}ms adapter={adapter_ms:.1}ms device={dev_ms:.1}ms fallback={fallback_ms:.1}ms total={:.1}ms name={:?} type={:?} backend={:?}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                info.name,
+                info.device_type,
+                info.backend
+            );
+        }
+        Ok(Arc::new(SharedWebGlDevice {
+            adapter_name: info.name,
+            adapter_vendor: format!("0x{:x}", info.vendor),
+            device,
+            queue,
+            _errors: errors,
+            fallback_2d_view,
+            fallback_cube_view,
+            fallback_3d_view,
+            fallback_2d_array_view,
+            fallback_depth_view,
+            fallback_sampler,
+            fallback_cmp_sampler,
+        }))
+    });
+    res.clone().map_err(GpuError::internal)
+}
+
+/// Starts enumerating the shared WebGL adapter/device on a short-lived background thread so
+/// resource setup, shader compilation, program linking, and page JS overlap with graphics driver
+/// initialization.
+///
+/// Only triggered once a page actually creates WebGL buffers/textures/shaders/programs (not on
+/// pure `getContext('webgl')` + `getParameter` capability probes), so non-WebGL pages pay zero
+/// GPU driver memory overhead. Set `VERVE_GPU_PREWARM=0` to disable background prewarm.
+pub fn prewarm_shared_webgl_device() {
+    if SHARED_WEBGL_DEVICE.get().is_some() {
+        return;
+    }
+    if std::env::var_os("VERVE_GPU_PREWARM").is_some_and(|v| v == "0") {
+        return;
+    }
+    if PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("webgl-gpu-init".into())
+        .spawn(|| {
+            let _ = shared_webgl_device();
+        });
+    if spawned.is_err() {
+        PREWARM_STARTED.store(false, Ordering::Release);
+    }
+}
+
+/// Lazily initialized per-context `wgpu` handles for a [`WebGlContext`].
+///
+/// Kept `None` until the context actually uploads GPU textures, clears, draws, or reads back
+/// pixels, so fingerprint/capability-only `getContext('webgl')` calls incur zero graphics driver
+/// initialization or VRAM overhead, and resource setup / `compileShader` / `linkProgram` can
+/// overlap with background adapter enumeration.
+pub(crate) struct WebGlBackend {
+    pub(crate) gpu: Arc<SharedWebGlDevice>,
+    pub(crate) uniform_pool: UniformRingPool,
+    pub(crate) generic_attrib_buf: wgpu::Buffer,
+}
+
+impl WebGlBackend {
+    fn create(generic_attribs: &[[f32; 4]; MAX_VERTEX_ATTRIBS]) -> Result<Self, GpuError> {
+        let gpu = shared_webgl_device()?;
         let uniform_pool = UniformRingPool::new(&gpu.device);
         let generic_attrib_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("webgl-generic-attribs"),
@@ -152,13 +217,6 @@ impl WebGlBackend {
             gpu,
             uniform_pool,
             generic_attrib_buf,
-            fallback_2d_view,
-            fallback_cube_view,
-            fallback_3d_view,
-            fallback_2d_array_view,
-            fallback_depth_view,
-            fallback_sampler,
-            fallback_cmp_sampler,
         })
     }
 }
@@ -292,6 +350,9 @@ impl WebGlContext {
         if let Some(backend) = &self.backend {
             return &backend.gpu.adapter_name;
         }
+        if let Some(Ok(gpu)) = SHARED_WEBGL_DEVICE.get() {
+            return &gpu.adapter_name;
+        }
         if cfg!(target_os = "windows") {
             "Direct3D12 (Verve)"
         } else if cfg!(target_os = "macos") {
@@ -302,9 +363,13 @@ impl WebGlContext {
     }
 
     pub fn vendor_name(&self) -> &str {
-        self.backend
-            .as_ref()
-            .map_or("Verve", |backend| backend.gpu.adapter_vendor.as_str())
+        if let Some(backend) = &self.backend {
+            return backend.gpu.adapter_vendor.as_str();
+        }
+        if let Some(Ok(gpu)) = SHARED_WEBGL_DEVICE.get() {
+            return gpu.adapter_vendor.as_str();
+        }
+        "Verve"
     }
 
     pub fn drawing_buffer_size(&self) -> (u32, u32) {
@@ -344,6 +409,7 @@ impl WebGlContext {
     // ─── Buffers ────────────────────────────────────────────────────────────────────────────
 
     pub fn create_buffer(&mut self) -> u32 {
+        prewarm_shared_webgl_device();
         let id = self.alloc_id();
         self.buffers.insert(id, GlBuffer::new());
         id
@@ -566,6 +632,7 @@ impl WebGlContext {
                 deleted: false,
             },
         );
+        prewarm_shared_webgl_device();
         id
     }
 
@@ -576,12 +643,14 @@ impl WebGlContext {
     }
 
     pub fn compile_shader(&mut self, id: u32) {
+        let mut compiled = false;
         if let Some(s) = self.shaders.get_mut(&id) {
             match glsl::compile_shader(&s.source) {
                 Ok(ast) => {
                     s.ast = Some(ast);
                     s.compiled = true;
                     s.log.clear();
+                    compiled = true;
                 }
                 Err(err) => {
                     s.ast = None;
@@ -589,6 +658,9 @@ impl WebGlContext {
                     s.log = err;
                 }
             }
+        }
+        if compiled {
+            prewarm_shared_webgl_device();
         }
     }
 
@@ -599,6 +671,7 @@ impl WebGlContext {
     }
 
     pub fn create_program(&mut self) -> u32 {
+        prewarm_shared_webgl_device();
         let id = self.alloc_id();
         self.programs.insert(id, GlProgram::new());
         id
@@ -666,33 +739,10 @@ impl WebGlContext {
                 return;
             }
         };
-        let Some(gpu) = self.ensure_gpu() else {
-            if let Some(p) = self.programs.get_mut(&prog_id) {
-                p.linked = false;
-                p.log = "GPU device unavailable".into();
-            }
-            return;
-        };
-        let vs_module = Arc::new(
-            gpu.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("webgl-vs"),
-                    source: wgpu::ShaderSource::Wgsl(translated.vertex_wgsl.into()),
-                }),
-        );
-        let fs_module = Arc::new(
-            gpu.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("webgl-fs"),
-                    source: wgpu::ShaderSource::Wgsl(translated.fragment_wgsl.into()),
-                }),
-        );
         let binding_size = u64::from(translated.reflection.default_uniform_size)
             .max(16)
             .div_ceil(16)
             * 16;
-        let (bgl0, bgl1, pipeline_layout) =
-            build_program_layouts(&gpu.device, &translated.reflection, binding_size);
         if let Some(p) = self.programs.get_mut(&prog_id) {
             p.generation += 1;
             p.linked = true;
@@ -702,11 +752,71 @@ impl WebGlContext {
             p.sampler_units = vec![0u32; translated.reflection.samplers.len()];
             p.ubo_bindings = (0..translated.reflection.uniform_blocks.len() as u32).collect();
             p.reflection = Some(Arc::new(translated.reflection));
+            p.vertex_wgsl = Some(translated.vertex_wgsl);
+            p.fragment_wgsl = Some(translated.fragment_wgsl);
+            // Defer wgpu shader-module and layout creation until first draw so linkProgram does
+            // not synchronously block the page thread on GPU adapter enumeration.
+            p.vs_module = None;
+            p.fs_module = None;
+            p.bgl0 = None;
+            p.bgl1 = None;
+            p.pipeline_layout = None;
+        }
+        prewarm_shared_webgl_device();
+    }
+
+    /// Lazily compiles a linked program's translated WGSL into `wgpu` shader modules and layouts.
+    pub(crate) fn ensure_program_gpu(&mut self, prog_id: u32) -> bool {
+        let Some(p) = self.programs.get(&prog_id) else {
+            return false;
+        };
+        if !p.linked {
+            return false;
+        }
+        if p.vs_module.is_some()
+            && p.fs_module.is_some()
+            && p.bgl0.is_some()
+            && p.pipeline_layout.is_some()
+        {
+            return true;
+        }
+        let (Some(vs_wgsl), Some(fs_wgsl), Some(refl)) = (
+            p.vertex_wgsl.clone(),
+            p.fragment_wgsl.clone(),
+            p.reflection.as_ref().map(Arc::clone),
+        ) else {
+            return false;
+        };
+        let binding_size = p.default_uniform_binding_size;
+        let Some(gpu) = self.ensure_gpu() else {
+            return false;
+        };
+        let vs_module = Arc::new(
+            gpu.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("webgl-vs"),
+                    source: wgpu::ShaderSource::Wgsl(vs_wgsl.into()),
+                }),
+        );
+        let fs_module = Arc::new(
+            gpu.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("webgl-fs"),
+                    source: wgpu::ShaderSource::Wgsl(fs_wgsl.into()),
+                }),
+        );
+        let (bgl0, bgl1, pipeline_layout) = build_program_layouts(&gpu.device, &refl, binding_size);
+        if let Some(p) = self.programs.get_mut(&prog_id) {
             p.vs_module = Some(vs_module);
             p.fs_module = Some(fs_module);
             p.bgl0 = Some(bgl0);
             p.bgl1 = bgl1;
             p.pipeline_layout = Some(pipeline_layout);
+            p.vertex_wgsl = None;
+            p.fragment_wgsl = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1277,5 +1387,86 @@ mod tests {
             views <= WEBGL_VIEW_DESCRIPTORS,
             "{views} view descriptors reserved up front"
         );
+    }
+
+    #[test]
+    fn compile_and_link_program_defer_gpu_until_draw() {
+        let mut ctx = WebGlContext::new(true, 16, 16, WebGlAttributes::default()).expect("gl2");
+        let vs_src = r#"#version 300 es
+            layout(location = 0) in vec2 aPos;
+            void main() { gl_Position = vec4(aPos, 0.0, 1.0); }"#;
+        let fs_src = r#"#version 300 es
+            precision highp float;
+            uniform vec4 uColor;
+            out vec4 outColor;
+            void main() { outColor = uColor; }"#;
+
+        let vs = ctx.create_shader(gl::VERTEX_SHADER);
+        ctx.shader_source(vs, vs_src.into());
+        ctx.compile_shader(vs);
+        assert!(ctx.shaders[&vs].compiled);
+
+        let fs = ctx.create_shader(gl::FRAGMENT_SHADER);
+        ctx.shader_source(fs, fs_src.into());
+        ctx.compile_shader(fs);
+        assert!(ctx.shaders[&fs].compiled);
+
+        let prog = ctx.create_program();
+        ctx.attach_shader(prog, vs);
+        ctx.attach_shader(prog, fs);
+        ctx.link_program(prog);
+        assert!(ctx.programs[&prog].linked);
+        assert!(
+            !ctx.is_gpu_initialized(),
+            "link_program must stay CPU-only so driver init overlaps in the background"
+        );
+        assert!(ctx.programs[&prog].vs_module.is_none());
+        assert!(ctx.programs[&prog].vertex_wgsl.is_some());
+
+        // Reflection queries, uniform writes, and VBO staging all stay CPU-only.
+        assert_eq!(ctx.get_attrib_location(prog, "aPos"), 0);
+        let u_color = ctx.get_uniform_index(prog, "uColor").expect("uColor");
+        ctx.use_program(prog);
+        ctx.set_uniform_floats(prog, u_color, 4, &[0.0, 0.0, 1.0, 1.0]);
+
+        let verts: [f32; 12] = [
+            -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+        ];
+        let vbo = ctx.create_buffer();
+        ctx.bind_buffer(gl::ARRAY_BUFFER, vbo);
+        ctx.buffer_data(
+            gl::ARRAY_BUFFER,
+            bytemuck::cast_slice(&verts),
+            gl::STATIC_DRAW,
+        );
+        ctx.enable_vertex_attrib_array(0, true);
+        ctx.vertex_attrib_pointer(0, 2, gl::FLOAT, false, 0, 0, false);
+        assert!(!ctx.is_gpu_initialized());
+
+        // First draw lazily materializes the shader modules and renders blue.
+        ctx.draw_arrays_instanced(gl::TRIANGLES, 0, 6, 1);
+        assert!(ctx.is_gpu_initialized());
+        assert!(ctx.programs[&prog].vs_module.is_some());
+        assert!(ctx.programs[&prog].vertex_wgsl.is_none());
+        let (_, _, px) = ctx.readback(false).expect("readback").expect("dirty");
+        assert_eq!(&px[0..4], &[0, 0, 255, 255]);
+
+        // Relinking the program invalidates cached modules and re-materializes on next draw.
+        ctx.shader_source(
+            fs,
+            r#"#version 300 es
+            precision highp float;
+            out vec4 outColor;
+            void main() { outColor = vec4(1.0, 0.0, 0.0, 1.0); }"#
+                .into(),
+        );
+        ctx.compile_shader(fs);
+        ctx.link_program(prog);
+        assert!(ctx.programs[&prog].linked);
+        assert!(ctx.programs[&prog].vs_module.is_none());
+        ctx.draw_arrays_instanced(gl::TRIANGLES, 0, 6, 1);
+        assert!(ctx.programs[&prog].vs_module.is_some());
+        let (_, _, px2) = ctx.readback(false).expect("readback").expect("dirty");
+        assert_eq!(&px2[0..4], &[255, 0, 0, 255]);
     }
 }

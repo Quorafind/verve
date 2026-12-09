@@ -207,10 +207,33 @@ fn segments<'a>(
     text: &'a str,
 ) -> Vec<(FaceId, &'a str)> {
     let mut out: Vec<(FaceId, &str)> = Vec::new();
+    if text.is_empty() {
+        return out;
+    }
+    let (candidates, fallback) = fonts.candidate_faces(families, style.weight, style.italic);
+    // Deduplicate unique characters in the string so each candidate face parses its TTF `cmap`
+    // at most once per `fillText`/`measureText` call instead of once per character.
+    let mut pending_chars: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if !pending_chars.contains(&ch) {
+            pending_chars.push(ch);
+        }
+    }
+    for &face in &candidates {
+        if pending_chars.is_empty() {
+            break;
+        }
+        fonts.ensure_coverage_batch(face, &pending_chars);
+        pending_chars.retain(|&ch| !fonts.covers(face, ch));
+    }
     let mut start = 0;
     let mut current: Option<FaceId> = None;
     for (at, ch) in text.char_indices() {
-        let face = fonts.resolve(families, style.weight, style.italic, ch);
+        let face = candidates
+            .iter()
+            .copied()
+            .find(|&f| fonts.covers(f, ch))
+            .or(fallback);
         match (face, current) {
             (Some(face), Some(current)) if face == current => {}
             (face, _) => {

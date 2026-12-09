@@ -104,11 +104,17 @@ fn preferred_backends() -> wgpu::Backends {
 pub fn shared_instance() -> &'static wgpu::Instance {
     static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
     INSTANCE.get_or_init(|| {
-        wgpu::Instance::new(wgpu::InstanceDescriptor {
+        let mut desc = wgpu::InstanceDescriptor {
             backends: preferred_backends(),
             flags: wgpu::InstanceFlags::empty().with_env(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
-        })
+        };
+        if cfg!(target_os = "windows") {
+            // Use the inbox FXC compiler (`d3dcompiler_47.dll`) rather than probing/loading
+            // `dxcompiler.dll` (`Dx12Compiler::Auto`), avoiding ~200 ms of cold DX12 startup.
+            desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        }
+        wgpu::Instance::new(desc)
     })
 }
 

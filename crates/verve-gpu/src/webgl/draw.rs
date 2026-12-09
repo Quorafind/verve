@@ -340,9 +340,11 @@ impl WebGlContext {
             self.set_error(gl::INVALID_ENUM);
             return;
         };
+        let t_draw = super::gpu_trace_enabled().then(std::time::Instant::now);
         let Some(gpu) = self.ensure_gpu() else {
             return;
         };
+        let gpu_ms = t_draw.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let target_fbo = self.state.draw_fbo;
         if self
             .pending
@@ -366,6 +368,11 @@ impl WebGlContext {
         else {
             return;
         };
+        let t_prog = t_draw.map(|_| std::time::Instant::now());
+        if !self.ensure_program_gpu(prog_id) {
+            return;
+        }
+        let prog_ms = t_prog.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
         // Stage this draw's uniform snapshot into the persistent dynamic uniform ring buffer.
         let uniform_offset = self.stage_draw_uniform(prog_id, binding_size, &meta);
@@ -391,9 +398,19 @@ impl WebGlContext {
             slot_keys,
             &meta,
         );
+        let t_pipe = t_draw.map(|_| std::time::Instant::now());
         let Some(pipeline) = self.get_or_create_pipeline(&key, &refl) else {
             return;
         };
+        if let Some(t0) = t_draw {
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if total_ms >= 5.0 {
+                let pipe_ms = t_pipe.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                eprintln!(
+                    "[gpu] execute_draw: total={total_ms:.1}ms ensure_gpu={gpu_ms:.1}ms program={prog_ms:.1}ms pipeline={pipe_ms:.1}ms"
+                );
+            }
+        }
 
         let Some(bg0) = self.get_or_create_bg0(prog_id, prog_gen, binding_size, &refl) else {
             return;
@@ -686,6 +703,9 @@ impl WebGlContext {
     ) -> Option<Arc<wgpu::RenderPipeline>> {
         if let Some(cached) = self.pipelines.get(key) {
             return Some(Arc::clone(cached));
+        }
+        if !self.ensure_program_gpu(key.program_id) {
+            return None;
         }
         let prog = self.programs.get(&key.program_id)?;
         let vs_mod = prog.vs_module.as_ref()?;
