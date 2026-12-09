@@ -94,6 +94,19 @@ impl OriginValue {
         self == other
     }
 
+    /// The schemeful site of a tuple origin, serialized: its scheme and its registrable domain
+    /// (`https://example.com` for `https://a.example.com:8443`), or its host when it has none
+    /// (an IP address, `localhost`). `None` for an opaque origin.
+    pub fn site(&self) -> Option<String> {
+        match self {
+            Self::Opaque(_) => None,
+            Self::Tuple { scheme, host, .. } => {
+                let domain = registrable_domain(host).unwrap_or_else(|| host.clone());
+                Some(format!("{scheme}://{domain}"))
+            }
+        }
+    }
+
     /// WHATWG "schemefully same site" comparison.
     pub fn is_same_site(&self, other: &Self) -> bool {
         match (self, other) {
@@ -470,6 +483,24 @@ mod tests {
                 pair[1]
             );
         }
+    }
+
+    #[test]
+    fn a_site_is_the_scheme_and_the_registrable_domain() {
+        let site = |input: &str| OriginValue::parse(input).and_then(|origin| origin.site());
+        assert_eq!(
+            site("https://a.b.example.com:8443").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            site("http://sub.site.co.uk").as_deref(),
+            Some("http://site.co.uk")
+        );
+        assert_eq!(
+            site("http://127.0.0.1:8000").as_deref(),
+            Some("http://127.0.0.1")
+        );
+        assert_eq!(OriginValue::new_opaque().site(), None);
     }
 
     #[test]
