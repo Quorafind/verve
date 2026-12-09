@@ -27,7 +27,7 @@ use url::Position;
 use crate::failure::Failure;
 use crate::guarded::Guarded;
 use crate::pool::Shared;
-use crate::request::{Attempt, Body, Pulls, READ_AHEAD, Read};
+use crate::request::{Attempt, Body, Keeping, Pulls, READ_AHEAD, Read};
 use crate::stream::Stream;
 use crate::{Request, wire};
 
@@ -175,6 +175,7 @@ pub(crate) async fn answer(
     request: &Request,
     sink: &Guarded,
     pulls: &mut Pulls,
+    keeping: &mut Keeping,
 ) -> Result<Read, Attempt> {
     let head = head_of(request).map_err(Attempt::Failed)?;
     let lost = |error: h2::Error| before_head(&shared, &error);
@@ -187,12 +188,14 @@ pub(crate) async fn answer(
     }
     .map_err(lost)?;
     let (parts, mut stream) = response.into_parts();
-    sink.head(
+    let mut body = Body::new();
+    keeping.head(
+        sink,
         parts.status.as_u16(),
         String::new(),
         headers_of(&parts.headers),
+        &mut body,
     );
-    let mut body = Body::new();
     let ended = read_body(&mut stream, sink, pulls, &mut body)
         .await
         .map_err(|error| match error {
@@ -434,6 +437,7 @@ mod tests {
             lenient: false,
             credentials: false,
             cache: CacheMode::Default,
+            partition: String::new(),
         }
     }
 

@@ -10,11 +10,16 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::SystemTime;
+
+use url::Position;
 
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedReceiver;
 use verve_http1::{Action, Head, Mode, Parser};
 
+use crate::cache::rules::{self, Times};
+use crate::cache::{Cache, Entry, Key, Lookup};
 use crate::failure::Failure;
 use crate::guarded::Guarded;
 use crate::pool::{Connection, Handle, Lease, PoolKey};
@@ -38,11 +43,191 @@ pub(crate) const READ_AHEAD: usize = 512 * 1024;
 const CHUNK: usize = 64 * 1024;
 
 /// Runs `request` to its end, and tells `sink` how it ended.
-pub(crate) async fn run(pool: Handle, request: Request, sink: Guarded, mut pulls: Pulls) {
-    let outcome = exchange(&pool, &request, &sink, &mut pulls).await;
+pub(crate) async fn run(
+    pool: Handle,
+    cache: Arc<Cache>,
+    mut request: Request,
+    sink: Guarded,
+    mut pulls: Pulls,
+) {
+    let outcome = through_cache(&pool, &cache, &mut request, &sink, &mut pulls).await;
     match outcome {
         Ok(()) => sink.end(),
         Err(failure) => sink.fail(&failure.code, failure.message),
+    }
+}
+
+/// Answers `request` from the cache, or from the network with what the cache wants of the answer:
+/// a `304` to a validation is answered with the stored response, freshened, and a response that
+/// may be stored is kept as it is read.
+async fn through_cache(
+    pool: &Handle,
+    cache: &Cache,
+    request: &mut Request,
+    sink: &Guarded,
+    pulls: &mut Pulls,
+) -> Result<(), Failure> {
+    let asked = request.headers.clone();
+    let key = Key::of(request);
+    let (validating, store) = match cache.consult(request, &asked, &key).await {
+        Lookup::Use(entry) => return serve(&entry, Vec::new(), sink, pulls).await,
+        Lookup::Miss => return Err(Failure::cache_miss()),
+        Lookup::Unavailable => return serve(&Entry::unavailable(), Vec::new(), sink, pulls).await,
+        Lookup::Validate(entry) => (Some(entry), true),
+        Lookup::Network { store } => (None, store),
+    };
+    let mut keeping = Keeping {
+        validating: validating.is_some(),
+        limit: store.then(|| cache.entry_limit()),
+        asked,
+        requested: SystemTime::now(),
+        head: None,
+        validated: None,
+        status: None,
+        locations: Vec::new(),
+    };
+    let read = exchange(pool, request, sink, pulls, &mut keeping).await?;
+    let succeeded = keeping
+        .status
+        .is_some_and(|status| (200..400).contains(&status));
+    if !matches!(
+        request.method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "TRACE"
+    ) && succeeded
+    {
+        cache.invalidate(&key);
+        // The URLs the response names as changed too, on the request's own origin.
+        for location in &keeping.locations {
+            let Ok(url) = request.url.join(location) else {
+                continue;
+            };
+            if url.origin() == request.url.origin() {
+                cache.invalidate(&Key {
+                    url: url[..Position::AfterQuery].to_owned(),
+                    ..key.clone()
+                });
+            }
+        }
+    }
+    let times = |received| Times {
+        requested: keeping.requested,
+        received,
+    };
+    if let (Some(stored), Some((headers, received))) = (validating, keeping.validated.take()) {
+        // The cookies a `304` sets are set: they are not stored, but the realm reads them here.
+        let cookies = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .cloned()
+            .collect();
+        let entry = cache.freshen(key, &stored, &headers, times(received));
+        return serve(&entry, cookies, sink, pulls).await;
+    }
+    let mut body = read.body;
+    if let (Ok(()), Some((bytes, _)), Some(head)) =
+        (&read.ended, body.record.take(), keeping.head.take())
+    {
+        let names = rules::vary_names(&head.headers).unwrap_or_default();
+        cache.store(
+            key,
+            Entry {
+                status: head.status,
+                reason: head.reason,
+                headers: rules::stored_headers(&head.headers),
+                body: bytes,
+                vary: rules::vary_values(&names, &keeping.asked),
+                times: times(head.received),
+            },
+        );
+    }
+    body.drain(sink, pulls).await?;
+    read.ended
+}
+
+/// Answers the reader with a stored response, and with `extra` headers after its own.
+async fn serve(
+    entry: &Entry,
+    extra: Vec<(String, String)>,
+    sink: &Guarded,
+    pulls: &mut Pulls,
+) -> Result<(), Failure> {
+    let mut headers = entry.headers.clone();
+    headers.extend(extra);
+    sink.head(entry.status, entry.reason.clone(), headers);
+    let mut body = Body::new();
+    for piece in entry.body.chunks(CHUNK) {
+        body.keep(piece.to_vec());
+    }
+    body.drain(sink, pulls).await
+}
+
+/// What the cache wants of a response from the network.
+pub(crate) struct Keeping {
+    /// A `304` validates the stored response: it is not passed on.
+    validating: bool,
+    /// Whether a response that may be stored is kept as it is read, and the most its body may be.
+    limit: Option<usize>,
+    /// The request's headers as the page gave them.
+    asked: Vec<(String, String)>,
+    requested: SystemTime,
+    /// The head of the response being kept.
+    head: Option<Kept>,
+    /// The headers of the `304` that validated the stored response, and when it came.
+    validated: Option<(Vec<(String, String)>, SystemTime)>,
+    /// The status of the final head.
+    pub status: Option<u16>,
+    /// The final head's `Location` and `Content-Location`.
+    locations: Vec<String>,
+}
+
+struct Kept {
+    status: u16,
+    reason: String,
+    headers: Vec<(String, String)>,
+    received: SystemTime,
+}
+
+impl Keeping {
+    /// Gives the sink the response's head, unless it is a `304` that validates the stored
+    /// response, and starts keeping its body if it may be stored.
+    pub(crate) fn head(
+        &mut self,
+        sink: &Guarded,
+        status: u16,
+        reason: String,
+        headers: Vec<(String, String)>,
+        body: &mut Body,
+    ) {
+        self.status = Some(status);
+        self.locations = headers
+            .iter()
+            .filter(|(name, _)| {
+                name.eq_ignore_ascii_case("location")
+                    || name.eq_ignore_ascii_case("content-location")
+            })
+            .map(|(_, value)| value.clone())
+            .collect();
+        let received = SystemTime::now();
+        if self.validating && status == 304 {
+            self.validated = Some((headers, received));
+            return;
+        }
+        let times = Times {
+            requested: self.requested,
+            received,
+        };
+        if let Some(limit) = self.limit
+            && rules::storable(&self.asked, status, &headers, times)
+        {
+            body.record = Some((Vec::new(), limit));
+            self.head = Some(Kept {
+                status,
+                reason: reason.clone(),
+                headers: headers.clone(),
+                received,
+            });
+        }
+        sink.head(status, reason, headers);
     }
 }
 
@@ -70,7 +255,8 @@ async fn exchange(
     request: &Request,
     sink: &Guarded,
     pulls: &mut Pulls,
-) -> Result<(), Failure> {
+    keeping: &mut Keeping,
+) -> Result<Read, Failure> {
     let key = Arc::new(PoolKey::of(request)?);
     let mut bytes = None;
     let mut fresh = false;
@@ -78,15 +264,12 @@ async fn exchange(
         let read = match pool.acquire(&key, fresh).await? {
             Lease::Exclusive(connection) => {
                 let bytes = bytes.get_or_insert_with(|| wire::encode(request, &key));
-                http1(pool, connection, request, bytes, sink, pulls).await
+                http1(pool, connection, request, bytes, sink, pulls, keeping).await
             }
-            Lease::Shared(shared) => http2::answer(shared, request, sink, pulls).await,
+            Lease::Shared(shared) => http2::answer(shared, request, sink, pulls, keeping).await,
         };
         match read {
-            Ok(read) => {
-                read.body.drain(sink, pulls).await?;
-                return read.ended;
-            }
+            Ok(read) => return Ok(read),
             Err(Attempt::Lost(_)) if !fresh => fresh = true,
             Err(Attempt::Lost(failure) | Attempt::Failed(failure)) => return Err(failure),
         }
@@ -102,8 +285,9 @@ async fn http1(
     bytes: &[u8],
     sink: &Guarded,
     pulls: &mut Pulls,
+    keeping: &mut Keeping,
 ) -> Result<Read, Attempt> {
-    match answer(&mut connection.stream, request, bytes, sink, pulls).await {
+    match answer(&mut connection.stream, request, bytes, sink, pulls, keeping).await {
         Ok(answered) => {
             if answered.keep && answered.ended.is_ok() {
                 connection.used = true;
@@ -138,6 +322,7 @@ async fn answer(
     bytes: &[u8],
     sink: &Guarded,
     pulls: &mut Pulls,
+    keeping: &mut Keeping,
 ) -> Result<Answered, Attempt> {
     let sent = async {
         stream.write_all(bytes).await?;
@@ -152,8 +337,8 @@ async fn answer(
     let keep = wire::persists(head.version, &head.headers)
         && !wire::closes(&request.headers)
         && !matches!(parser.mode, Mode::UntilClose);
-    sink.head(head.status, head.reason, head.headers);
     let mut body = Body::new();
+    keeping.head(sink, head.status, head.reason, head.headers, &mut body);
     let ended = read_body(stream, &mut parser, sink, pulls, &mut body).await;
     Ok(Answered {
         keep: keep && parser.buffer.is_empty(),
@@ -206,6 +391,9 @@ pub(crate) struct Body {
     pub held: usize,
     pub credit: usize,
     free: usize,
+    /// The whole body as it is read, for the cache, and the most it may be: dropped when it
+    /// grows past that.
+    pub record: Option<(Vec<u8>, usize)>,
 }
 
 impl Body {
@@ -215,11 +403,19 @@ impl Body {
             held: 0,
             credit: 0,
             free: PUSHED,
+            record: None,
         }
     }
 
     /// Keeps a piece of the body, joined to the last chunk while that stays within [`CHUNK`].
     pub(crate) fn keep(&mut self, bytes: Vec<u8>) {
+        if let Some((record, limit)) = &mut self.record {
+            if record.len() + bytes.len() > *limit {
+                self.record = None;
+            } else {
+                record.extend_from_slice(&bytes);
+            }
+        }
         self.held += bytes.len();
         match self.chunks.back_mut() {
             Some(last) if last.len() + bytes.len() <= CHUNK => last.extend_from_slice(&bytes),

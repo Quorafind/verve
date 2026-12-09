@@ -53,6 +53,11 @@ impl Failure {
         Self::new("ECONNRESET", "aborted")
     }
 
+    /// An `only-if-cached` request with nothing stored for it.
+    pub(crate) fn cache_miss() -> Self {
+        Self::new("ERR_CACHE_MISS", "the response is not in the cache")
+    }
+
     /// The service stopped, or the request's own entry in it is gone.
     pub(crate) fn stopped() -> Self {
         Self::new("ECONNABORTED", "the network service stopped")

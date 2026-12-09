@@ -144,6 +144,7 @@ mod tests {
             lenient: false,
             credentials: false,
             cache: CacheMode::Default,
+            partition: String::new(),
         }
     }
 
