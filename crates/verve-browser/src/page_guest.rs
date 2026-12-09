@@ -354,7 +354,6 @@ impl WebPageGuest {
                     counts.push(format!("{name}={}", acc.counts[i]));
                 }
             }
-            let jit = self.runtime.jit_stats();
             let heap = self.runtime.context().heap().stats();
             let cc = self.runtime.code_cache_stats();
             eprintln!(
@@ -370,15 +369,20 @@ impl WebPageGuest {
             );
             eprintln!("[trace] accounts: {}", parts.join(" "));
             eprintln!("[trace] counters: {}", counts.join(" "));
-            eprintln!(
-                "[trace] jit: compiled={} rejected={} entries={} compile_ms={:.1} code_kb={} live_kb={}",
-                jit.compiled,
-                jit.rejected,
-                jit.entries,
-                jit.compile_time.as_secs_f64() * 1000.0,
-                jit.code_bytes / 1024,
-                jit.live_code_bytes / 1024,
-            );
+            // The runtime has JIT statistics only when it is built with the JIT.
+            #[cfg(feature = "jit")]
+            {
+                let jit = self.runtime.jit_stats();
+                eprintln!(
+                    "[trace] jit: compiled={} rejected={} entries={} compile_ms={:.1} code_kb={} live_kb={}",
+                    jit.compiled,
+                    jit.rejected,
+                    jit.entries,
+                    jit.compile_time.as_secs_f64() * 1000.0,
+                    jit.code_bytes / 1024,
+                    jit.live_code_bytes / 1024,
+                );
+            }
             if let Some(cc) = cc {
                 eprintln!("[trace] code_cache: {cc:?}");
             }
