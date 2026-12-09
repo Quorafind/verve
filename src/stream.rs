@@ -4446,6 +4446,7 @@ pub(crate) fn stream_module(context: &mut Context, _: &str) -> JsResult<JsValue>
     });
     pass_through_prototype.set(js_string!("_transform"), pass, false, context)?;
 
+    web::install(context, &readable, &writable, &duplex)?;
     for (name, value) in [
         ("Stream", stream.clone()),
         ("Readable", readable),
@@ -4508,6 +4509,7 @@ pub(crate) fn legacy_module(context: &mut Context, name: &str) -> JsResult<JsVal
 }
 
 mod file;
+mod web;
 
 pub(crate) use file::{create_read_stream, create_write_stream};
 

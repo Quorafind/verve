@@ -1059,12 +1059,12 @@ fn readable_close(context: &mut Context, stream: &JsObject) {
     let Some((requests, reader)) = taken else {
         return;
     };
+    if let Some(reader) = reader {
+        settle_closed(context, &reader, Ok(()));
+    }
     for request in requests {
         let done = step_result(JsValue::undefined(), true, context);
         let _ = request.resolvers().resolve(done, context);
-    }
-    if let Some(reader) = reader {
-        settle_closed(context, &reader, Ok(()));
     }
 }
 
@@ -1084,11 +1084,12 @@ fn readable_error(context: &mut Context, stream: &JsObject, reason: JsValue) {
     let Some((requests, reader)) = taken else {
         return;
     };
+    // The reader's `closed` settles before the waiting reads do, as the standard has it.
+    if let Some(reader) = reader {
+        settle_closed(context, &reader, Err(reason.clone()));
+    }
     for request in requests {
         let _ = request.resolvers().reject(reason.clone(), context);
-    }
-    if let Some(reader) = reader {
-        settle_closed(context, &reader, Err(reason));
     }
 }
 
@@ -2511,6 +2512,11 @@ pub(crate) struct Writable {
 
 fn with_writable<R>(stream: &JsObject, f: impl FnOnce(&mut Writable) -> R) -> R {
     f(&mut stream.downcast_mut::<Writable>().expect("a WritableStream"))
+}
+
+/// Whether `value` is a `WritableStream` made here.
+pub(crate) fn is_writable(value: &JsValue) -> bool {
+    value.as_object().is_some_and(|o| o.is::<Writable>())
 }
 
 fn writable_of(value: &JsValue) -> JsResult<JsObject> {
