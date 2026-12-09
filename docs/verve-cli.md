@@ -72,7 +72,7 @@ By default, `verve run` enforces zero-trust permissions (like Deno and `node --p
 | Web / Node workers | `--allow-worker` | — |
 | Spawn child processes | `--allow-run` | `--allow-child-process` |
 
-Paths are canonicalized (resolving `..` and symlinks) before checking grants. Scripts can inspect capabilities via `process.permission.has(scope, reference)`.
+Paths are canonicalized (resolving `..` and symlinks) before checking grants. Scripts can inspect capabilities via `process.permission.has(scope, reference)`. A child process that is this very executable (`spawn(process.execPath, ...)`) is started with the same permission flags as its parent, with paths made absolute, so it is never more permitted than its parent.
 
 ---
 

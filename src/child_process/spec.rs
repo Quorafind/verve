@@ -14,6 +14,67 @@ use crate::native::{
 
 use super::signals;
 
+/// A child that is this very executable is as permitted as this process and no more, as in
+/// Node: the permission flags of `process.execArgv` go in front of its arguments (an agent
+/// run with `-A` that starts `process.execPath` to run a script gets that script run with `-A`).
+/// Paths are made absolute, since the child may start elsewhere.
+fn inherit_permissions(file: &str, args: &mut Vec<String>, context: &mut Context) -> JsResult<()> {
+    let process = global(context, "process")?;
+    if text_of(&get(&process, "execPath", context)?, context)? != file {
+        return Ok(());
+    }
+    let own = list_of(&get(&process, "execArgv", context)?, context)?;
+    let mut own = own.iter().map(crate::print);
+    let mut flags = Vec::new();
+    while let Some(flag) = own.next() {
+        let (name, value) = match flag.split_once('=') {
+            Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+            None => (flag.clone(), None),
+        };
+        let value = match (name.as_str(), value) {
+            ("--allow-fs-read" | "--allow-fs-write", None) => own.next(),
+            (_, value) => value,
+        };
+        let granted = match name.as_str() {
+            "-A"
+            | "--allow-all"
+            | "--permission"
+            | "--allow-worker"
+            | "--allow-child-process"
+            | "--allow-run"
+            | "--allow-addons"
+            | "--no-addons"
+            | "--allow-net" => None,
+            "--allow-read" | "--allow-write" | "--allow-fs-read" | "--allow-fs-write" => {
+                Some(value.as_deref().map(absolute_list))
+            }
+            _ => continue,
+        };
+        flags.push(match (granted, value) {
+            (Some(Some(paths)), _) => format!("{name}={paths}"),
+            (_, Some(value)) => format!("{name}={value}"),
+            _ => name,
+        });
+    }
+    flags.retain(|flag| !args.contains(flag));
+    let at = usize::from(args.first().is_some_and(|first| first == "run"));
+    args.splice(at..at, flags);
+    Ok(())
+}
+
+/// A comma-separated list of paths with each made absolute (`*` stays).
+fn absolute_list(list: &str) -> String {
+    list.split(',')
+        .map(|path| match path {
+            "*" | "" => path.to_owned(),
+            _ => crate::permission::absolute(std::path::Path::new(path))
+                .to_string_lossy()
+                .into_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// One entry of `stdio`: what the child finds on the descriptor of that index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stdio {
@@ -116,6 +177,7 @@ pub(crate) fn parse(
             .join(" ");
         (file, args, verbatim) = shell_command(&shell, &command, cfg!(windows), verbatim);
     }
+    inherit_permissions(&file, &mut args, context)?;
     let argv0 = get(&options, "argv0", context)?;
     args.insert(
         0,
