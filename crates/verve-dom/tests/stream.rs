@@ -232,6 +232,40 @@ fn a_body_that_breaks_off_leaves_the_page_that_had_come() {
 }
 
 #[test]
+fn the_page_is_not_shown_while_the_rest_of_it_is_still_arriving() {
+    on_page(|| {
+        let first = "<!doctype html><title>t</title><p id=first>first</p>";
+        let rest = "<p id=last>last</p>";
+        let (port, _) = serve(
+            "text/html; charset=utf-8",
+            vec![first.as_bytes().to_vec(), rest.as_bytes().to_vec()],
+            false,
+        );
+        let mut page = new_page();
+        let url = format!("http://127.0.0.1:{port}/page");
+        page.document.navigate_initial(&mut page.runtime, &url);
+        let deadline = std::time::Instant::now() + WAIT;
+        let (mut committed, mut held_while_arriving, mut loaded) = (false, false, false);
+        while !loaded && std::time::Instant::now() < deadline {
+            page.settle();
+            page.runtime.run_network_until(None);
+            page.document.pump_loads(&mut page.runtime);
+            for event in page.document.take_load_events() {
+                committed |= matches!(event, LoadEvent::Committed(_));
+                loaded |= event == LoadEvent::Loaded;
+            }
+            if committed && !loaded && page.eval("!!document.getElementById('first')") == "true" {
+                held_while_arriving |= page.document.holds_paint();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(loaded);
+        assert!(held_while_arriving, "held while the rest was coming");
+        assert!(!page.document.holds_paint(), "shown once it has all come");
+    });
+}
+
+#[test]
 fn a_page_that_is_not_markup_is_read_whole() {
     on_page(|| {
         let (port, _) = serve(
