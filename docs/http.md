@@ -1,6 +1,6 @@
 # HTTP: a network service for the browser
 
-Status: 2026-12-09. Steps 1–5 merged.
+Status: 2026-12-09. Steps 1–6 merged.
 
 ## Where we are
 
@@ -760,6 +760,160 @@ Built, with clippy at `-D warnings` clean for `verve-net` and for what changed i
   - The disk cache's index lives in memory and is rebuilt by listing the folder: thousands of
     entries cost a listing on the first miss.
 
+## Step 6: the document is read as it arrives
+
+The page's own load timelines after step 5 show the delay. Wikipedia's document arrives from
+0.69 to 0.95 s, and its first subresource goes out at about 1.1 s. GitHub's arrives from 1.1 to
+1.5 s, and its assets connection opens at 1.55 s. `load/net.rs` reads the whole document with
+`arrayBuffer()` before the parser sees any of it. The sheets and scripts in `<head>` wait for the
+whole page.
+
+- **Head.** For the window's document, `load/net.rs` passes the response's head on at once, then
+  reads `response.body` with a reader. Each piece goes to a queue of its own (`Pieces`, by the
+  load's token), next to the inbox of whole results. `LoadResult` stays as it is: a `Loader`
+  answers whole, and frames, the scripts, the sheets and the rest still read whole.
+- **Encoding.** The document commits once its encoding is known, as `charset::read_document`
+  chooses it:
+  - from a `charset` in `Content-Type`, after the first three bytes (where a byte order mark
+    would be);
+  - or from a prescan of the first 1024 bytes;
+  - or at the end, if the document is shorter.
+  An `encoding_rs` decoder with BOM sniffing then decodes it piece by piece, and a character
+  split between pieces comes out whole. A document of a scheme that is not a network scheme (a
+  custom scheme's) is still held to its end: one that is all UTF-8 is read as UTF-8.
+- **Parser.** `Committed`, the encoding and `lastModified` are set at the commit. The
+  `StreamParser` is made then, and `feed()` gets each piece. At the end comes `finish()`. The
+  parser already stops at the end of what it has (`NeedMore`), and `document.write` goes in at
+  its insertion point.
+- **Errors.** A body that breaks off after some of the page has come leaves that page, as
+  Chromium does. One that breaks off before anything has come fails the load.
+- **Rendering between scripts.** Streaming moves the scripts' requests earlier. On a repeat
+  visit their answers come from the cache before the parse ends, and `advance` ran every ready
+  script in one go, before the sheet that the page waited for was taken. On GitHub that held
+  the first paint until load: four scripts, about 0.8 s together. As in HTML, where each script
+  is a task and the page may render between tasks:
+  - `advance` runs one script at a time. What arrived meanwhile is taken before the next one
+    runs.
+  - A page that can be shown is shown before the next script runs, unless markup has come that
+    the parser has not read yet (`StreamParser::has_unread`). The parser reads that first, so
+    what is shown is all that has come.
+  - `pump_loads` returns once the page can first be shown, and once a page already shown has
+    been read to its end. `pending_loads()` counts one more until the next call, so the
+    browser and Electron guests call again within 5 ms.
+- **Painting while it is read.** A page shown before it has all been read is laid out again
+  once the rest is read. Wikipedia's article has 9,733 display items and takes about 0.4 s to
+  lay out. It was shown while its parser waited for a script from the cache, then laid out a
+  second time, so its repeat visit loaded 0.4 s later than before.
+  - `Document::holds_paint()` holds the browser's frames while the document is still being
+    read, for at most a second after it commits, as head sheets already held them. It is
+    still being read while more of it is arriving, or while its parser waits for a script.
+  - The browser's `publish` asks it instead of `has_blocking_sheets()`.
+  - A document read within the second is laid out once, whole. A slower one is shown as it
+    grows after that second.
+- **Not markup.** Text, pictures and what is saved are held to the end and read whole, as
+  before. Attachments are still caught at the head.
+- **Tests.** `crates/verve-dom/tests/stream.rs`, against a server on the loopback that sends the
+  page in chunks:
+  - the sheet in `<head>` is asked for before the rest of the page is sent;
+  - the encoding comes from a `<meta>` in the first bytes, and a UTF-8 character split between
+    pieces;
+  - a body that breaks off;
+  - the page is held from painting while the rest of it arrives;
+  - a page that is not markup.
+
+  And in `tests/load.rs`: a page whose sheet and deferred scripts come at once is shown before
+  the scripts run, and `pending_loads()` says there is more.
+- **Acceptance.** The WPT sets of steps 3 and 5 against their `*-http5` baselines, and first
+  requests in the load timelines.
+
+### Where step 6 left it
+
+Built, with clippy clean in what changed. Two lints in the files it touches were there before:
+`load/net.rs`'s `iter().any()` and the length of `page_guest.rs`'s `publish`. Tests pass:
+- `verve-dom`, every test (70 binaries, 901 tests), among them `tests/stream.rs` (5) and the new
+  test in `tests/load.rs`;
+- `verve-browser` (35), `verve-electron` (641) and `verve-page` (42).
+
+- **What is there.**
+  - `load/net.rs` reads the window's document with `response.body.getReader()`. Each piece goes
+    to `Pieces`: the head first, then the bytes, then the end or the error that broke it off.
+  - `load.rs` holds the bytes until the encoding is known (`charset::document_encoding`, the
+    choice `read_document` makes, now made on the first bytes). It commits, then decodes each
+    piece and feeds it to the `StreamParser`.
+  - `advance` runs one script at a time. A page that can be shown is shown before the next one
+    runs, unless the parser has markup it has not read (`StreamParser::has_unread`).
+    `pump_loads` returns for it.
+  - `Document::holds_paint()` holds the browser's frames while the document is still being
+    read, for at most a second after it commits.
+- **Changes from the plan.**
+  - *Rendering between scripts* and *painting while it is read* were not in the plan. The A/B
+    runs found the need for them:
+    - GitHub's repeat visit painted only at `load`, as its scripts all ran before its sheet was
+      taken;
+    - Wikipedia's repeat visit laid its article out twice, 0.4 s each time.
+  - A document of a scheme that is not a network scheme is still read whole, as is one that is
+    not markup.
+- **WPT**, against step 5's runner (`*-http5`):
+
+  | set | step 6 | step 5 | difference |
+  |---|---|---|---|
+  | `stream` (new set, below) | 8028/8520 | 8028/8520 | none |
+  | `loads` | 2424/3773 | 2415/3772 | +9 |
+  | `frames` | 371407/375278 | 371405/375278 | +2: `module/crossorigin.html` |
+  | `xhr` | 1816/1826 | 1816/1826 | none |
+  | `cors` | 6567/6827 | 6483/6827 | +84: `request-bad-port.any.worker.html` |
+  | `fetch/http-cache` | 240/280 | 240/280 | none |
+  | `messages` | 877/1630 | 877/1630 | none |
+  | `nodes` | 11683/13887 | 11680/13884 | +3 |
+  | `forms` | 4115/4937 | 4105/4927 | +10 |
+  | `domparsing` | 354/2537 | 354/2537 | none |
+
+  - The `stream` set holds the tests of the parser and the document's encoding:
+    `html/webappapis/dynamic-markup-insertion`, and `charset`, `speculative-charset`,
+    `speculative-parsing`, `xmldecl` and `parsing` under `html/syntax`. It is even. Those tests
+    load their documents from the WPT server, which sends them whole; streaming changes how
+    they are read, not what comes of it.
+  - Nothing was lost. Two `mode-no-cors` subtests show as lost and gained because their names
+    carry the server's port.
+  - `loads` gains in the `load-error-events` tests of CSS, JSON and inline module scripts (+8).
+    With step 5 those files timed out before these subtests ran; now they run, and pass. The
+    gain came in both full runs of this step. That `module/currentScript-null.html` passed this
+    time (+1) is chance, as with step 5.
+  - `module/crossorigin.html`, `request-bad-port` and `NodeList-static-length-getter-tampered-*`
+    (the `nodes` gain) pass or fail by chance. `forms` gains two runs of
+    `focus-dynamic-type-change-on-blur.html` that timed out with step 5.
+- **Load times**, measured 2026-12-09 on 5cdc385f5, the tip this step was rebased on. Same setup
+  as step 5: through `connlog.py` and the local proxy, three rounds, the two probes alternating.
+  Each run loads the page twice in one process, the second time in a new tab. Medians, step 5 →
+  step 6:
+
+  | page, visit | first 50% of items | `load` | CPU at `load` |
+  |---|---|---|---|
+  | Wikipedia, Rust article, first | 1.53 s → 1.27 s | 2.60 s → 2.47 s | 1.58 s → 1.48 s |
+  | Wikipedia, second | 1.02 s → 0.73 s | 1.46 s → 1.15 s | 1.03 s → 0.97 s |
+  | MDN, JavaScript, first | 1.86 s → 0.83 s | 2.16 s → 1.10 s | 0.27 s → 0.23 s |
+  | MDN, second | 0.23 s → 0.05 s | 0.28 s → 0.25 s | 0.28 s → 0.27 s |
+  | GitHub, `rust-lang/rust`, first | 3.66 s → 2.91 s | 4.51 s → 3.70 s | 0.89 s → 0.91 s |
+  | GitHub, second | 0.49 s → 0.54 s | 1.13 s → 1.09 s | 0.86 s → 0.83 s |
+  | bilibili home, first | 4.43 s → 4.73 s | 6.42 s → 6.91 s | 6.14 s → 6.45 s |
+  | bilibili, second | 4.46 s → 4.19 s | 6.55 s → 4.35 s | 6.50 s → 4.38 s |
+
+  - The subresources go out while the document is still arriving. In GitHub's connection logs,
+    the assets connection opens 63 ms after the document's first byte, against 340–660 ms with
+    step 5.
+  - The network moves single runs more than this step does. MDN's first visit reached 50% in
+    1.07–2.55 s with step 5. One of GitHub's step-6 rounds met the proxy's stalls: its document
+    waited 2.2 s for its first request and its assets 2.9 s. Its other two second visits reached
+    50% in 0.50 and 0.54 s, against 0.47–0.50 s.
+  - Bilibili is bound by its scripts. Its runs reached 50% anywhere from 1.2 s to 5.0 s with
+    either build.
+- **Not done.**
+  - Frames still read their documents whole (on the Later list).
+  - There is no preload scanner. While the parser waits for a script, the markup after it is
+    not looked through for more requests (on the Later list).
+  - Electron's renderer has no paint hold, for sheets or for this. It shows a page loaded over
+    the network as it grows, as before; its own custom-scheme and `file:` pages are read whole.
+
 ## Later, each on its own
 
 - Preconnect to a navigation's origin when it starts, and `<link rel=preconnect>` and
@@ -767,7 +921,7 @@ Built, with clippy at `-D warnings` clean for `verve-net` and for what changed i
 - `<link rel=preload>`, and a preload scanner that fetches the scripts and sheets ahead of the
   parser.
 - Content decoding in the service, off the page's thread.
-- Stream the document into the parser: `net.rs` reads it whole with `arrayBuffer()` today.
+- Stream a frame's document into its parser, as step 6 does the window's.
 - WebSocket through the service.
 
 ## How the work is split
