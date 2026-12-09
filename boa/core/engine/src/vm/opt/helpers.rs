@@ -62,21 +62,50 @@ pub(super) extern "C" fn rt_t2_write_barrier(
     }
 }
 
-pub(super) extern "C" fn rt_t2_get_global_decl(jcx: *mut JitContext, idx_bits: u64) -> u64 {
+/// Zero-GC helper reading a declarative global (`env_bits == UNDEFINED_BITS`) or ES module
+/// (`env_bits` pointing to a `HeapBox<DeclarativeEnvironment>` cell) binding slot.
+pub(super) extern "C" fn rt_t2_get_global_decl(
+    jcx: *mut JitContext,
+    env_bits: u64,
+    idx_bits: u64,
+) -> u64 {
     // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx`; read-only access never triggers GC.
-    let context = unsafe { &*(*jcx.cast::<T2ExecCtx>()).context };
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
     let Some(idx_i32) = RawValue::from_bits(idx_bits).as_i32() else {
         return HOLE_BITS;
     };
     let Ok(idx) = u32::try_from(idx_i32) else {
         return HOLE_BITS;
     };
-    let env = context.vm.frame().realm.environment();
-    if env.poisoned() {
+    let val_opt = if env_bits == UNDEFINED_BITS {
+        let env = context.vm.frame().realm.environment();
+        if env.poisoned() {
+            return HOLE_BITS;
+        }
+        env.get(idx)
+    } else {
+        let Some(env_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(env_bits))
+        else {
+            return HOLE_BITS;
+        };
+        let decl =
+            crate::object::managed_box_ref::<crate::environments::DeclarativeEnvironment>(env_cell);
+        if decl.poisoned() {
+            return HOLE_BITS;
+        }
+        decl.get(idx)
+    };
+    let Some(v) = val_opt else {
         return HOLE_BITS;
+    };
+    let traced = TracedValue::from_js_value(v);
+    let bits = traced.to_bits();
+    if is_external_rc_bits(bits) {
+        pin_rc_return(exec, context, traced);
     }
-    env.get(idx)
-        .map_or(HOLE_BITS, |v| TracedValue::from_js_value(v).to_bits())
+    bits
 }
 
 /// Zero-GC helper writing a possibly refcounted [`RawValue`] into an object's fixed in-object slot.
@@ -258,6 +287,46 @@ fn primitive_to_ascii<'a>(
     }
 }
 
+/// Ultra-fast zero-safepoint path for `HeapString(Latin1) + HeapString(Latin1)`
+/// (e.g. `curNumber += c` in character-by-character parsers).
+#[inline]
+fn try_bump_heap_latin1_plus_heap_latin1(
+    bump: &mut Bump,
+    lhs_raw: RawValue,
+    rhs_raw: RawValue,
+) -> Option<u64> {
+    if lhs_raw.tag() != ValueTag::HeapString || rhs_raw.tag() != ValueTag::HeapString {
+        return None;
+    }
+    let lhs_cell = boa_heap::heap_string_ptr_from_raw_value(lhs_raw)?;
+    let rhs_cell = boa_heap::heap_string_ptr_from_raw_value(rhs_raw)?;
+    // SAFETY: No GC runs before TLAB bump completes; both cells are live `StringCell`s.
+    let (lb, rb) = unsafe {
+        (
+            string_cell_as_latin1(lhs_cell)?,
+            string_cell_as_latin1(rhs_cell)?,
+        )
+    };
+    if lb.is_empty() {
+        return Some(rhs_raw.to_bits());
+    }
+    if rb.is_empty() {
+        return Some(lhs_raw.to_bits());
+    }
+    let total = lb.len() + rb.len();
+    if total > MAX_HEAP_STRING_BYTES {
+        return None;
+    }
+    try_bump_alloc_latin1_string_cell(bump, total, |dst| {
+        // SAFETY: `dst.len() == lb.len() + rb.len()`.
+        unsafe {
+            ptr::copy_nonoverlapping(lb.as_ptr(), dst.as_mut_ptr(), lb.len());
+            ptr::copy_nonoverlapping(rb.as_ptr(), dst.as_mut_ptr().add(lb.len()), rb.len());
+        }
+    })
+    .map(RawValue::to_bits)
+}
+
 /// Ultra-fast zero-safepoint path for `HeapString(Latin1) + Int32` (e.g. `'k' + i`, `'ab' + i`):
 /// skips `ryu_js::Buffer` setup, double tag decoding, and closure indirection.
 #[inline]
@@ -301,6 +370,10 @@ pub(super) extern "C" fn rt_direct_add_generic(
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
     let lhs_raw = RawValue::from_bits(lhs_bits);
     let rhs_raw = RawValue::from_bits(rhs_bits);
+    if let Some(bits) = try_bump_heap_latin1_plus_heap_latin1(&mut exec.jcx.bump, lhs_raw, rhs_raw)
+    {
+        return bits;
+    }
     if let Some(bits) = try_bump_heap_latin1_plus_i32(&mut exec.jcx.bump, lhs_raw, rhs_raw) {
         return bits;
     }
@@ -450,6 +523,10 @@ pub(super) extern "C" fn rt_t2_add_generic(
 
     let lhs_raw = RawValue::from_bits(lhs_bits);
     let rhs_raw = RawValue::from_bits(rhs_bits);
+    if let Some(bits) = try_bump_heap_latin1_plus_heap_latin1(&mut exec.jcx.bump, lhs_raw, rhs_raw)
+    {
+        return bits;
+    }
     if let Some(bits) = try_bump_heap_latin1_plus_i32(&mut exec.jcx.bump, lhs_raw, rhs_raw) {
         return bits;
     }
@@ -1085,6 +1162,59 @@ pub(super) extern "C" fn rt_t2_array_push_slow(
         },
     );
     let mode = RawValue::from_bits(mode_bits).as_i32().unwrap_or(0);
+    if mode == 3 {
+        // Generic keyed property read `obj[key]` (dictionary objects, megamorphic sites, etc.).
+        let key_raw = RawValue::from_bits(val_bits);
+        if let Some(idx_i32) = key_raw.as_i32()
+            && let Ok(idx) = u32::try_from(idx_i32)
+            && let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(arr_bits))
+            && crate::object::cell::cell_is_ordinary(obj_cell)
+        {
+            let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
+            if ptr::eq(obj.vtable(), &ORDINARY_INTERNAL_METHODS) {
+                let fast_val = {
+                    let guard = obj.borrow();
+                    guard
+                        .properties()
+                        .get(&crate::property::PropertyKey::from(idx))
+                        .and_then(|desc| desc.value().cloned())
+                };
+                if let Some(val) = fast_val {
+                    let traced = TracedValue::from_js_value(val);
+                    let bits = traced.to_bits();
+                    if is_external_rc_bits(bits) {
+                        pin_rc_return(exec, context, traced);
+                    }
+                    return bits;
+                }
+            }
+        }
+        let obj_val = TracedValue::clone_from_raw(RawValue::from_bits(arr_bits)).into_js_value();
+        let key_val = TracedValue::clone_from_raw(key_raw).into_js_value();
+        if context.heap.should_collect() {
+            let _ = context.collect_heap_auto();
+        }
+        let res = (|| -> crate::JsResult<JsValue> {
+            let key = key_val.to_property_key(context)?;
+            let obj = obj_val.to_object(context)?;
+            obj.get(key, context)
+        })();
+        return match res {
+            Ok(val) => {
+                let traced = TracedValue::from_js_value(val);
+                let bits = traced.to_bits();
+                if is_external_rc_bits(bits) {
+                    pin_rc_return(exec, context, traced);
+                }
+                bits
+            }
+            Err(err) => {
+                context.vm.pending_exception = Some(err);
+                exec.jcx.pending_exception = 1;
+                UNDEFINED_BITS
+            }
+        };
+    }
     if mode == 2 {
         // `StoreRegexp` literal construction: extract immutable `JsString` handles before any GC.
         let pat_js = TracedValue::clone_from_raw(RawValue::from_bits(arr_bits)).into_js_value();
@@ -2174,5 +2304,132 @@ pub(super) extern "C" fn rt_t2_iter_step(
                 bits
             }
         },
+    }
+}
+
+/// Zero-GC fallback for `IntrinsicOp::StringChar(str, idx)` handling `Static`, `Slice`, `Rope`,
+/// and UTF-16 strings whose code unit at `idx` fits in Latin-1 (`<= 0xFF`).
+///
+/// Returns the canonical immortal 1-byte Latin-1 `StringCell` (`HEAP_STRING_TAG`) or `HOLE_BITS`
+/// when `idx` is out of bounds or the code unit is non-Latin-1 (`> 0xFF`), signaling cold deopt.
+pub(super) extern "C" fn rt_t2_string_char(jcx: *mut JitContext, str_bits: u64, idx: u64) -> u64 {
+    let raw = RawValue::from_bits(str_bits);
+    if !raw.is_any_string() {
+        return HOLE_BITS;
+    }
+    let Ok(i) = usize::try_from(idx) else {
+        return HOLE_BITS;
+    };
+    // SAFETY: No GC runs during read-only inspection of the live string argument.
+    let byte_opt = unsafe {
+        with_raw_js_str(raw, |s| match s.variant() {
+            JsStrVariant::Latin1(b) => b.get(i).copied(),
+            JsStrVariant::Utf16(u) => u.get(i).copied().and_then(|cu| u8::try_from(cu).ok()),
+        })
+        .flatten()
+    };
+    let Some(byte) = byte_opt else {
+        return HOLE_BITS;
+    };
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    let table_ptr = if exec.jcx.perm_latin1_chars != 0 {
+        exec.jcx.perm_latin1_chars as *const u64
+    } else if !exec.context.is_null() {
+        // SAFETY: `exec.context` points to the live active `Context`; `PermSpace` alloc never GCs.
+        let context = unsafe { &mut *exec.context };
+        let ptr = context.perm_latin1_char_table();
+        exec.jcx.perm_latin1_chars = ptr as usize;
+        ptr
+    } else {
+        return HOLE_BITS;
+    };
+    // SAFETY: `table_ptr` points to 256 initialized `u64` raw values owned by `Context`.
+    let bits = unsafe { *table_ptr.add(usize::from(byte)) };
+    if bits != 0 { bits } else { HOLE_BITS }
+}
+
+/// Zero-GC lexicographic UTF-16 code-unit comparison for two guarded strings.
+/// Returns NaN-boxed `Int32(-1 | 0 | 1)`.
+pub(super) extern "C" fn rt_t2_string_cmp(
+    _jcx: *mut JitContext,
+    lhs_bits: u64,
+    rhs_bits: u64,
+) -> u64 {
+    if lhs_bits == rhs_bits {
+        return RawValue::from_i32(0).to_bits();
+    }
+    let lhs = RawValue::from_bits(lhs_bits);
+    let rhs = RawValue::from_bits(rhs_bits);
+    // SAFETY: No GC runs while comparing two live string operands.
+    let ord = unsafe {
+        with_raw_js_str(lhs, |ls| with_raw_js_str(rhs, |rs| ls.cmp(&rs)))
+            .flatten()
+            .unwrap_or(core::cmp::Ordering::Equal)
+    };
+    let code = match ord {
+        core::cmp::Ordering::Less => -1i32,
+        core::cmp::Ordering::Equal => 0i32,
+        core::cmp::Ordering::Greater => 1i32,
+    };
+    RawValue::from_i32(code).to_bits()
+}
+
+/// Zero-GC `parseFloat(arg)` fast path for string and numeric operands.
+/// Returns NaN-boxed `Int32`/`Float64`, or `HOLE_BITS` for non-string/non-numeric arguments so
+/// the caller deoptimizes to full `ToString(arg)` coercion.
+pub(super) extern "C" fn rt_t2_parse_float(_jcx: *mut JitContext, arg_bits: u64) -> u64 {
+    let raw = RawValue::from_bits(arg_bits);
+    match raw.tag() {
+        ValueTag::Int32 => arg_bits,
+        ValueTag::Float64 => {
+            if let Some(f) = raw.as_f64()
+                && f == 0.0
+                && f.is_sign_negative()
+            {
+                return RawValue::from_i32(0).to_bits();
+            }
+            arg_bits
+        }
+        ValueTag::HeapString | ValueTag::String => {
+            // SAFETY: No GC runs while parsing bytes directly out of the live string operand.
+            let f = unsafe {
+                with_raw_js_str(raw, crate::builtins::number::parse_float_js_str)
+                    .unwrap_or(f64::NAN)
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let as_i32 = f as i32;
+            if f.is_finite() && f64::from(as_i32) == f && !(f == 0.0 && f.is_sign_negative()) {
+                RawValue::from_i32(as_i32).to_bits()
+            } else {
+                RawValue::from_f64(f).to_bits()
+            }
+        }
+        _ => HOLE_BITS,
+    }
+}
+
+/// Zero-GC `Number(arg)` fast path for primitives and strings.
+/// Returns NaN-boxed `Int32`/`Float64`, or `HOLE_BITS` for objects/symbols/bigints so the caller
+/// deoptimizes to full `ToNumeric` / `ToPrimitive` coercion.
+pub(super) extern "C" fn rt_t2_to_number(_jcx: *mut JitContext, arg_bits: u64) -> u64 {
+    let raw = RawValue::from_bits(arg_bits);
+    match raw.tag() {
+        ValueTag::Int32 | ValueTag::Float64 => arg_bits,
+        ValueTag::Bool => RawValue::from_i32(i32::from(raw.as_bool() == Some(true))).to_bits(),
+        ValueTag::Null => RawValue::from_i32(0).to_bits(),
+        ValueTag::Undefined => RawValue::from_f64(f64::NAN).to_bits(),
+        ValueTag::HeapString | ValueTag::String => {
+            // SAFETY: No GC runs while parsing bytes directly out of the live string operand.
+            let f = unsafe { with_raw_js_str(raw, |s| s.to_number()).unwrap_or(f64::NAN) };
+            #[allow(clippy::cast_possible_truncation)]
+            let as_i32 = f as i32;
+            if f.is_finite() && f64::from(as_i32) == f && !(f == 0.0 && f.is_sign_negative()) {
+                RawValue::from_i32(as_i32).to_bits()
+            } else {
+                RawValue::from_f64(f).to_bits()
+            }
+        }
+        _ => HOLE_BITS,
     }
 }

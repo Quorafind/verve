@@ -5,19 +5,25 @@
 
 use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{
-    ARRAY_FLAGS_OFFSET, CONTEXT_SLOTS_OFFSET, ELEMENTS_CAPACITY_OFFSET, ELEMENTS_FLAGS_OFFSET,
-    INOBJECT_SLOTS_OFFSET, OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET, OBJECT_SLOTS_OFFSET,
-    ObjectFlags, RuntimeFn, SLOT_ARRAY_DATA_OFFSET, SLOT_ARRAY_USED_OFFSET,
+    ARRAY_FLAGS_OFFSET, CONTEXT_PARENT_OFFSET, CONTEXT_SLOTS_OFFSET, ELEMENTS_CAPACITY_OFFSET,
+    ELEMENTS_FLAGS_OFFSET, INOBJECT_SLOTS_OFFSET, OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET,
+    OBJECT_SLOTS_OFFSET, ObjectFlags, RuntimeFn, SLOT_ARRAY_DATA_OFFSET, SLOT_ARRAY_USED_OFFSET,
 };
 
-// Compile-time check that `boa_mir`'s `STRING_LENGTH_OFFSET` (40) matches `JsStringVTable::len`.
-const _: () = assert!(boa_string::JS_STRING_LEN_OFFSET == 40);
+// Compile-time checks that `boa_jit_abi` / `boa_mir` string layout constants match `boa_string`.
+const _: () = {
+    assert!(boa_string::JS_STRING_LEN_OFFSET == boa_jit_abi::JS_STRING_LEN_OFFSET);
+    assert!(boa_string::JS_STRING_KIND_OFFSET == boa_jit_abi::JS_STRING_KIND_OFFSET);
+    assert!(boa_string::JS_STRING_KIND_LATIN1_SEQ == boa_jit_abi::JS_STRING_KIND_LATIN1_SEQ);
+    assert!(boa_string::JS_STRING_SEQ_DATA_OFFSET == boa_jit_abi::JS_STRING_SEQ_DATA_OFFSET);
+};
 
 use boa_mir::{
     BitOp, ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, Op, ProtectorId, Repr,
     Terminator, TypeSet, ValueId,
 };
 
+use crate::heap::TracedValue;
 use crate::object::dictionary::NAME_DICT_VERSION_OFFSET;
 use crate::object::protectors::ProtectorKind;
 use crate::vm::opcode::{IndexOperand, Instruction, RegisterOperand};
@@ -232,10 +238,24 @@ impl GraphCtx {
             }
             BindingMeta::GlobalDeclarative(slot_idx) => {
                 self.uses_env_chain = true;
+                let env_raw = self.c_val(ConstVal::Undefined);
                 let idx_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
                 let idx_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(idx_i32)));
                 let val = self.b.emit_val(
-                    Op::CallRuntime(RuntimeFn::GetNamedGeneric, vec![idx_raw]),
+                    Op::CallRuntime(RuntimeFn::GetNamedGeneric, vec![env_raw, idx_raw]),
+                    Some(fs),
+                );
+                self.b.emit_void(Op::GuardNotHole(val), Some(fs));
+                self.set_reg(dst, val, TypeSet::ANY_JS);
+                Ok(())
+            }
+            BindingMeta::ModuleDeclarative { env_cell, slot_idx } => {
+                self.uses_env_chain = true;
+                let env_val = self.c_heap(env_cell);
+                let idx_i32 = i32::try_from(slot_idx).map_err(|_| BuildFailure::Unsupported)?;
+                let idx_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(idx_i32)));
+                let val = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::GetNamedGeneric, vec![env_val, idx_raw]),
                     Some(fs),
                 );
                 self.b.emit_void(Op::GuardNotHole(val), Some(fs));
@@ -244,6 +264,7 @@ impl GraphCtx {
             }
             BindingMeta::StackConst {
                 env_idx,
+                parent_hops,
                 expected_ctx,
                 val,
                 validity,
@@ -257,9 +278,10 @@ impl GraphCtx {
                     }
                     self.env_stack_idx = Some(env_idx);
                 }
+                let env_val = self.load_env_at_hops(parent_hops, fs);
                 let ctx_ref = self.consts.intern(expected_ctx);
                 self.b
-                    .emit_void(Op::GuardFunction(self.env_param, ctx_ref), Some(fs));
+                    .emit_void(Op::GuardFunction(env_val, ctx_ref), Some(fs));
                 let v_ref = self.consts.intern(validity);
                 self.b.emit_void(Op::GuardValidity(v_ref), Some(fs));
                 let (v, ty) = match val {
@@ -274,7 +296,12 @@ impl GraphCtx {
                 self.set_reg(dst, v, ty);
                 Ok(())
             }
-            BindingMeta::StackDeclarative { env_idx, slot_idx } => {
+            BindingMeta::StackDeclarative {
+                env_idx,
+                parent_hops,
+                slot_idx,
+                ..
+            } => {
                 self.uses_env_chain = true;
                 if self.inline_frame.is_none() {
                     if let Some(prev) = self.env_stack_idx
@@ -284,11 +311,12 @@ impl GraphCtx {
                     }
                     self.env_stack_idx = Some(env_idx);
                 }
+                let env_val = self.load_env_at_hops(parent_hops, fs);
                 let byte_off = u32_off(CONTEXT_SLOTS_OFFSET)
                     .checked_add(slot_idx.checked_mul(8).ok_or(BuildFailure::Unsupported)?)
                     .ok_or(BuildFailure::Unsupported)?;
                 let val = self.b.emit_val(
-                    Op::LoadField(self.env_param, FieldKind::Context, byte_off, Repr::Tagged),
+                    Op::LoadField(env_val, FieldKind::Context, byte_off, Repr::Tagged),
                     None,
                 );
                 self.b.emit_void(Op::GuardNotHole(val), Some(fs));
@@ -297,6 +325,127 @@ impl GraphCtx {
             }
             BindingMeta::Other => Err(BuildFailure::Unsupported),
         }
+    }
+
+    fn load_env_at_hops(&mut self, parent_hops: u8, fs: boa_mir::FsId) -> ValueId {
+        let mut cur = self.env_param;
+        for _ in 0..parent_hops {
+            cur = self.b.emit_val(
+                Op::LoadField(
+                    cur,
+                    FieldKind::Fixed,
+                    u32_off(CONTEXT_PARENT_OFFSET),
+                    Repr::Tagged,
+                ),
+                None,
+            );
+            self.b.emit_void(Op::GuardObject(cur), Some(fs));
+        }
+        cur
+    }
+
+    pub(super) fn emit_set_name(
+        &mut self,
+        src: RegisterOperand,
+        binding_index: IndexOperand,
+        pc: u32,
+    ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
+        let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+        let meta = self
+            .snap
+            .bindings
+            .get(usize::from(binding_index))
+            .copied()
+            .unwrap_or(BindingMeta::Other);
+        let BindingMeta::StackDeclarative {
+            env_idx,
+            parent_hops,
+            slot_idx,
+            is_lexical,
+            can_store: true,
+        } = meta
+        else {
+            return Err(BuildFailure::Unsupported);
+        };
+        let val = self.reg_val(src);
+        let val_ty = self.state_ty[usize::from(src)];
+        // `FunctionEnvironment` may participate in `StackConst` folding for `Object` slots, so
+        // only inline scalar/string stores there and guard that the previous slot value is also
+        // non-Object (impossible to be `StackConst`-folded).
+        if !is_lexical
+            && !matches!(
+                val_ty,
+                TypeSet::INT32 | TypeSet::DOUBLE | TypeSet::BOOL | TypeSet::STRING
+            )
+        {
+            return Err(BuildFailure::Unsupported);
+        }
+        self.uses_env_chain = true;
+        if self.inline_frame.is_none() {
+            if let Some(prev) = self.env_stack_idx
+                && prev != env_idx
+            {
+                return Err(BuildFailure::Unsupported);
+            }
+            self.env_stack_idx = Some(env_idx);
+        }
+        let env_val = self.load_env_at_hops(parent_hops, fs);
+        let byte_off = u32_off(CONTEXT_SLOTS_OFFSET)
+            .checked_add(slot_idx.checked_mul(8).ok_or(BuildFailure::Unsupported)?)
+            .ok_or(BuildFailure::Unsupported)?;
+        let old = self.b.emit_val(
+            Op::LoadField(env_val, FieldKind::Context, byte_off, Repr::Tagged),
+            None,
+        );
+        if is_lexical {
+            self.b.emit_void(Op::GuardNotHole(old), Some(fs));
+            self.b.emit_void(Op::GuardNotRc(old), Some(fs));
+        } else {
+            match val_ty {
+                TypeSet::INT32 => {
+                    self.b.emit_void(Op::GuardInt32(old), Some(fs));
+                }
+                TypeSet::DOUBLE => {
+                    self.b.emit_void(Op::GuardNumber(old), Some(fs));
+                }
+                TypeSet::STRING => {
+                    self.b.emit_void(Op::GuardString(old), Some(fs));
+                    self.b.emit_void(Op::GuardNotRc(old), Some(fs));
+                }
+                TypeSet::BOOL => {
+                    let t = self.c_val(ConstVal::Raw(RawValue::TRUE));
+                    let f = self.c_val(ConstVal::Raw(RawValue::FALSE));
+                    let is_t = self.b.emit_val(Op::CmpTaggedIdentity(old, t), None);
+                    let (ok_bb, chk_f_bb) = (self.b.create_block(), self.b.create_block());
+                    self.b.terminate(Terminator::Branch {
+                        cond: is_t,
+                        then_target: ok_bb,
+                        then_args: Vec::new(),
+                        else_target: chk_f_bb,
+                        else_args: Vec::new(),
+                    });
+                    self.b.switch_to_block(chk_f_bb);
+                    let is_f = self.b.emit_val(Op::CmpTaggedIdentity(old, f), None);
+                    self.emit_deopt_if_false(is_f, fs, DeoptReason::GuardFail);
+                    self.b.terminate(Terminator::Jump {
+                        target: ok_bb,
+                        args: Vec::new(),
+                    });
+                    self.b.switch_to_block(ok_bb);
+                }
+                _ => return Err(BuildFailure::Unsupported),
+            }
+        }
+        if self.may_be_rc(src) {
+            self.b.emit_void(Op::GuardNotRc(val), Some(fs));
+        }
+        let wb = self.may_be_object(src);
+        self.b.emit_void(
+            Op::StoreField(env_val, FieldKind::Context, byte_off, val, wb),
+            None,
+        );
+        Ok(())
     }
 
     pub(super) fn emit_get_name_global(
@@ -318,7 +467,7 @@ impl GraphCtx {
                     | MonoIc::ProtoLoad { .. }
             ) | IcPlan::Poly(_)
         ) {
-            return self.emit_get_named_from_val(dst, obj, slot, pc, None);
+            return self.emit_get_named_from_val(dst, obj, slot, pc, None, None);
         }
         // Dictionary-mode global object fast path guarded by `(shape, dict_cell, version)` plus
         // entry check on unpoisoned global declarative environment length.
@@ -544,6 +693,7 @@ impl GraphCtx {
         self.set_reg(dst, out_val, TypeSet::ANY_JS);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_get_named(
         &mut self,
         dst: RegisterOperand,
@@ -551,10 +701,29 @@ impl GraphCtx {
         ic_index: IndexOperand,
         slot: IndexOperand,
         pc: u32,
+        next_pc: u32,
         block_tail: &[DecodedInst],
     ) -> Result<bool, BuildFailure> {
         let obj = self.reg_val(value);
-        if matches!(self.ic_plan(slot), IcPlan::Mono(MonoIc::Uninitialized)) {
+        let plan = self.ic_plan(slot);
+        let ic_fb = Some((ic_index, next_pc));
+        if matches!(plan, IcPlan::Mono(MonoIc::Uninitialized)) {
+            if let Some(fb_ic) = self
+                .snap
+                .fallback_named_get_ic
+                .get(usize::from(ic_index))
+                .copied()
+                .flatten()
+            {
+                return self.emit_get_named_with_plan(
+                    dst,
+                    obj,
+                    IcPlan::Mono(fb_ic),
+                    pc,
+                    Some((usize::from(value), block_tail)),
+                    ic_fb,
+                );
+            }
             if let Some(mslot) = self
                 .snap
                 .math_dict_slots
@@ -594,7 +763,14 @@ impl GraphCtx {
                 return Ok(false);
             }
         }
-        self.emit_get_named_from_val(dst, obj, slot, pc, Some((usize::from(value), block_tail)))
+        self.emit_get_named_from_val(
+            dst,
+            obj,
+            slot,
+            pc,
+            Some((usize::from(value), block_tail)),
+            ic_fb,
+        )
     }
 
     fn emit_get_named_from_val(
@@ -604,14 +780,48 @@ impl GraphCtx {
         slot: IndexOperand,
         pc: u32,
         fuse_ctx: Option<(usize, &[DecodedInst])>,
+        ic_fb: Option<(IndexOperand, u32)>,
+    ) -> Result<bool, BuildFailure> {
+        let plan = self.ic_plan(slot);
+        self.emit_get_named_with_plan(dst, obj, plan, pc, fuse_ctx, ic_fb)
+    }
+
+    fn emit_get_named_with_plan(
+        &mut self,
+        dst: RegisterOperand,
+        obj: ValueId,
+        plan: IcPlan,
+        pc: u32,
+        fuse_ctx: Option<(usize, &[DecodedInst])>,
+        ic_fb: Option<(IndexOperand, u32)>,
     ) -> Result<bool, BuildFailure> {
         let fs = if let Some(ref pending) = self.pending_poly_method {
             pending.get_fs
         } else {
             self.frame_state(pc).ok_or(BuildFailure::Unsupported)?
         };
-        match self.ic_plan(slot) {
-            IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
+        match plan {
+            IcPlan::Mono(MonoIc::Uninitialized) => {
+                if self.snap.deopt_count >= 1
+                    && !self.in_osr_tail
+                    && let Some((ic_index, next_pc)) = ic_fb
+                    && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.cur_strict == self.outer_strict
+                    && self.pending_poly_method.is_none()
+                    && let Ok(name_val) = self.emit_ic_name_const(ic_index)
+                    && let Some(after_fs) = self.after_call_frame_state(next_pc, dst)
+                {
+                    self.is_pure_read_only = false;
+                    let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(3)));
+                    let ret = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![obj, name_val, mode]),
+                        Some(after_fs),
+                    );
+                    self.set_reg(dst, ret, TypeSet::ANY_JS);
+                    return Ok(false);
+                }
+                self.emit_cold_unreached_or_needs_fb(pc)
+            }
             IcPlan::Mono(MonoIc::OwnFixedLoad { shape, slot_index }) => {
                 let sref = self.consts.intern(shape);
                 self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
@@ -789,10 +999,31 @@ impl GraphCtx {
                     });
                     self.b.switch_to_block(miss_bb);
                 }
-                self.b.terminate(Terminator::Deopt {
-                    fs,
-                    reason: DeoptReason::ShapeMismatch,
-                });
+                if self.snap.deopt_count >= 2
+                    && !self.in_osr_tail
+                    && let Some((ic_index, next_pc)) = ic_fb
+                    && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.cur_strict == self.outer_strict
+                    && self.pending_poly_method.is_none()
+                    && let Ok(name_val) = self.emit_ic_name_const(ic_index)
+                    && let Some(after_fs) = self.after_call_frame_state(next_pc, dst)
+                {
+                    self.is_pure_read_only = false;
+                    let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(3)));
+                    let ret = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![obj, name_val, mode]),
+                        Some(after_fs),
+                    );
+                    self.b.terminate(Terminator::Jump {
+                        target: merge_bb,
+                        args: vec![ret],
+                    });
+                } else {
+                    self.b.terminate(Terminator::Deopt {
+                        fs,
+                        reason: DeoptReason::ShapeMismatch,
+                    });
+                }
                 self.b.switch_to_block(merge_bb);
                 self.set_reg(dst, res, TypeSet::ANY_JS);
                 if poly_fns
@@ -832,7 +1063,25 @@ impl GraphCtx {
                 self.box_set_i32(dst, len);
                 Ok(false)
             }
-            IcPlan::Mono(_) => Err(BuildFailure::Unsupported),
+            IcPlan::Mono(_) => {
+                if let Some((ic_index, next_pc)) = ic_fb
+                    && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.cur_strict == self.outer_strict
+                    && self.pending_poly_method.is_none()
+                    && let Ok(name_val) = self.emit_ic_name_const(ic_index)
+                    && let Some(after_fs) = self.after_call_frame_state(next_pc, dst)
+                {
+                    self.is_pure_read_only = false;
+                    let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(3)));
+                    let ret = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![obj, name_val, mode]),
+                        Some(after_fs),
+                    );
+                    self.set_reg(dst, ret, TypeSet::ANY_JS);
+                    return Ok(false);
+                }
+                Err(BuildFailure::Unsupported)
+            }
         }
     }
 
@@ -898,7 +1147,19 @@ impl GraphCtx {
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (obj, val) = (self.reg_val(object), self.reg_val(value));
         let wb = self.may_be_object(value);
-        match self.ic_plan(slot) {
+        let mut plan = self.ic_plan(slot);
+        if matches!(plan, IcPlan::Mono(MonoIc::Uninitialized))
+            && !self.snap.is_length_ic(ic_index)
+            && let Some(fb_ic) = self
+                .snap
+                .fallback_named_set_ic
+                .get(usize::from(ic_index))
+                .copied()
+                .flatten()
+        {
+            plan = IcPlan::Mono(fb_ic);
+        }
+        match plan {
             IcPlan::Mono(MonoIc::Uninitialized) if self.snap.is_length_ic(ic_index) => {
                 let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
                 if self.state_ty[usize::from(value)] == TypeSet::INT32 {
@@ -911,7 +1172,22 @@ impl GraphCtx {
                 }
                 Ok(false)
             }
-            IcPlan::Mono(MonoIc::Uninitialized) => self.emit_cold_unreached_or_needs_fb(pc),
+            IcPlan::Mono(MonoIc::Uninitialized) => {
+                if self.snap.deopt_count >= 1
+                    && !self.in_osr_tail
+                    && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.cur_strict == self.outer_strict
+                    && let Ok(name_val) = self.emit_ic_name_const(ic_index)
+                    && let Some(post_fs) = self.frame_state(next_pc)
+                {
+                    let _ = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::SetKeyedGeneric, vec![obj, name_val, val]),
+                        Some(post_fs),
+                    );
+                    return Ok(false);
+                }
+                self.emit_cold_unreached_or_needs_fb(pc)
+            }
             IcPlan::Mono(MonoIc::OwnFixedStore { shape, slot_index }) => {
                 let sref = self.consts.intern(shape);
                 self.b.emit_void(Op::GuardShape(obj, sref), Some(fs));
@@ -961,14 +1237,44 @@ impl GraphCtx {
                     });
                     self.b.switch_to_block(miss_bb);
                 }
-                self.b.terminate(Terminator::Deopt {
-                    fs,
-                    reason: DeoptReason::ShapeMismatch,
-                });
+                if self.snap.deopt_count >= 2
+                    && !self.in_osr_tail
+                    && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.cur_strict == self.outer_strict
+                    && let Ok(name_val) = self.emit_ic_name_const(ic_index)
+                    && let Some(post_fs) = self.frame_state(next_pc)
+                {
+                    let _ = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::SetKeyedGeneric, vec![obj, name_val, val]),
+                        Some(post_fs),
+                    );
+                    self.b.terminate(Terminator::Jump {
+                        target: merge_bb,
+                        args: Vec::new(),
+                    });
+                } else {
+                    self.b.terminate(Terminator::Deopt {
+                        fs,
+                        reason: DeoptReason::ShapeMismatch,
+                    });
+                }
                 self.b.switch_to_block(merge_bb);
                 Ok(false)
             }
-            IcPlan::Mono(_) => Err(BuildFailure::Unsupported),
+            IcPlan::Mono(_) => {
+                if !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.cur_strict == self.outer_strict
+                    && let Ok(name_val) = self.emit_ic_name_const(ic_index)
+                    && let Some(post_fs) = self.frame_state(next_pc)
+                {
+                    let _ = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::SetKeyedGeneric, vec![obj, name_val, val]),
+                        Some(post_fs),
+                    );
+                    return Ok(false);
+                }
+                Err(BuildFailure::Unsupported)
+            }
         }
     }
 
@@ -1277,6 +1583,7 @@ impl GraphCtx {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_get_keyed(
         &mut self,
         dst: RegisterOperand,
@@ -1285,6 +1592,7 @@ impl GraphCtx {
         object: RegisterOperand,
         slot: IndexOperand,
         pc: u32,
+        next_pc: u32,
     ) -> Result<bool, BuildFailure> {
         if u32::from(receiver) != u32::from(object) {
             return Err(BuildFailure::Unsupported);
@@ -1334,7 +1642,38 @@ impl GraphCtx {
                 }
                 Ok(false)
             }
-            _ => Err(BuildFailure::Unsupported),
+            IcPlan::Mono(MonoIc::StringChar) => {
+                self.b.emit_void(Op::GuardString(obj), Some(fs));
+                let idx = self.guard_unbox_i32(key, fs);
+                let len = self
+                    .b
+                    .emit_val(Op::Intrinsic(IntrinsicOp::StringLength(obj)), None);
+                self.b.emit_void(Op::GuardBounds(idx, len), Some(fs));
+                let ch = self
+                    .b
+                    .emit_val(Op::Intrinsic(IntrinsicOp::StringChar(obj, idx)), Some(fs));
+                self.perm_str_vals.insert(ch);
+                self.latin1_char_vals.insert(ch, None);
+                self.set_reg(dst, ch, TypeSet::STRING);
+                Ok(false)
+            }
+            _ => {
+                if !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.cur_strict == self.outer_strict
+                    && let Some(after_fs) = self.after_call_frame_state(next_pc, dst)
+                {
+                    self.is_pure_read_only = false;
+                    let key_val = self.reg_val(key);
+                    let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(3)));
+                    let ret = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![obj, key_val, mode]),
+                        Some(after_fs),
+                    );
+                    self.set_reg(dst, ret, TypeSet::ANY_JS);
+                    return Ok(false);
+                }
+                Err(BuildFailure::Unsupported)
+            }
         }
     }
 
@@ -1561,8 +1900,32 @@ impl GraphCtx {
                     .emit_void(Op::StoreTypedRaw(data, idx, unboxed, kind), None);
                 Ok(false)
             }
-            _ => Err(BuildFailure::Unsupported),
+            _ => {
+                if !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+                    && self.cur_strict == self.outer_strict
+                    && let Some(post_fs) = self.frame_state(next_pc)
+                {
+                    let key_val = self.reg_val(key);
+                    let _ = self.b.emit_val(
+                        Op::CallRuntime(RuntimeFn::SetKeyedGeneric, vec![obj, key_val, val]),
+                        Some(post_fs),
+                    );
+                    return Ok(false);
+                }
+                Err(BuildFailure::Unsupported)
+            }
         }
+    }
+
+    fn emit_ic_name_const(&mut self, ic_index: IndexOperand) -> Result<ValueId, BuildFailure> {
+        let Some(s) = self.snap.ic_names.get(usize::from(ic_index)).cloned() else {
+            return Err(BuildFailure::Unsupported);
+        };
+        let tv = TracedValue::from_js_value(s.clone().into());
+        let raw = tv.raw();
+        drop(tv);
+        self.string_consts.push(s);
+        Ok(self.c_val(ConstVal::Raw(raw)))
     }
 
     pub(super) fn emit_init_in_object_slot(

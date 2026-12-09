@@ -1,5 +1,8 @@
 use super::iter::{CodePointsIter, Windows};
-use crate::{CodePoint, Iter, display::JsStrDisplayLossy, is_trimmable_whitespace};
+use crate::{
+    CodePoint, Iter, display::JsStrDisplayLossy, is_trimmable_whitespace,
+    is_trimmable_whitespace_latin1,
+};
 use std::{
     hash::{Hash, Hasher},
     slice::SliceIndex,
@@ -322,6 +325,31 @@ impl<'a> JsStr<'a> {
     /// Abstract operation `StringToNumber ( str )`
     ///
     /// More information:
+    /// Returns a zero-allocation subslice with leading ECMAScript whitespace removed.
+    #[inline]
+    #[must_use]
+    pub fn trim_start(&self) -> Self {
+        match self.variant() {
+            JsStrVariant::Latin1(v) => {
+                let start = v
+                    .iter()
+                    .position(|c| !is_trimmable_whitespace_latin1(*c))
+                    .unwrap_or(v.len());
+                Self::latin1(&v[start..])
+            }
+            JsStrVariant::Utf16(v) => {
+                let start = v
+                    .iter()
+                    .copied()
+                    .position(|r| {
+                        !char::from_u32(u32::from(r)).is_some_and(is_trimmable_whitespace)
+                    })
+                    .unwrap_or(v.len());
+                Self::utf16(&v[start..])
+            }
+        }
+    }
+
     /// - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-stringtonumber

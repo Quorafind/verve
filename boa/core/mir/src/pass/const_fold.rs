@@ -332,7 +332,9 @@ fn fold_intrinsic(iop: IntrinsicOp, consts: &HashMap<ValueId, ConstVal>) -> Opti
         | IntrinsicOp::SetArrayLength(_, _)
         | IntrinsicOp::InitArrayHeader(_, _)
         | IntrinsicOp::StringLength(_)
-        | IntrinsicOp::StringConcat(_, _) => {
+        | IntrinsicOp::StringConcat(_, _)
+        | IntrinsicOp::StringChar(_, _)
+        | IntrinsicOp::Latin1CharByte(_) => {
             return None;
         }
     };

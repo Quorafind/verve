@@ -120,7 +120,17 @@ fn set_by_name(
         if name_str != js_str!("length")
             && let Some(fb) = context.vm.frame().feedback.get()
         {
-            attach_add_named(fb, slot_idx, &from, &name, &object, context);
+            let attached = attach_add_named(fb, slot_idx, &from, &name, &object, context);
+            if !attached && let Some(live_fb) = context.vm.frame().feedback.get() {
+                if FeedbackVector::ic_state(live_fb, slot_idx) != FeedbackIcState::Megamorphic {
+                    FeedbackVector::set_ic_head(
+                        live_fb,
+                        slot_idx,
+                        FeedbackIcState::Megamorphic,
+                        None,
+                    );
+                }
+            }
         }
         return Ok(());
     }
@@ -134,11 +144,16 @@ fn set_by_name(
     let prop_slot = *prop_ctx.slot();
     if succeeded
         && same_obj
-        && prop_slot.is_cacheable()
         && name_str != js_str!("length")
         && let Some(fb) = prop_ctx.vm.frame().feedback.get()
     {
-        attach_set_named(fb, slot_idx, &name_str, &object, prop_slot, prop_ctx);
+        let attached = prop_slot.is_cacheable()
+            && attach_set_named(fb, slot_idx, &name_str, &object, prop_slot, prop_ctx);
+        if !attached && let Some(live_fb) = prop_ctx.vm.frame().feedback.get() {
+            if FeedbackVector::ic_state(live_fb, slot_idx) != FeedbackIcState::Megamorphic {
+                FeedbackVector::set_ic_head(live_fb, slot_idx, FeedbackIcState::Megamorphic, None);
+            }
+        }
     }
 
     Ok(())
@@ -308,6 +323,14 @@ impl SetPropertyByValue {
                 &object, &key_prop, &receiver,
             )
             .into());
+        }
+
+        if same_obj
+            && (!object.is_array() || !key_val.as_i32().is_some_and(|i| i >= 0))
+            && let Some(fb) = context.vm.frame().feedback.get()
+            && FeedbackVector::ic_state(fb, slot_idx) == FeedbackIcState::Uninitialized
+        {
+            FeedbackVector::set_ic_head(fb, slot_idx, FeedbackIcState::Megamorphic, None);
         }
 
         Ok(())

@@ -29,6 +29,8 @@ use cow_utils::CowUtils;
 use num_traits::float::FloatCore;
 
 mod globals;
+#[cfg(feature = "jit")]
+pub(crate) use globals::parse_float_js_str;
 pub(crate) use globals::{IsFinite, IsNaN, ParseFloat, ParseInt};
 
 mod conversions;

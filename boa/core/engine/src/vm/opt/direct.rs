@@ -25,6 +25,7 @@ use super::graph::MAX_T2_ARGS;
 use super::helpers::{rt_direct_add_generic, rt_direct_concat_slice};
 use super::runtime::{
     MAX_DEOPT_SLOTS, T2EntryFn, T2ExecCtx, T2Trampolines, build_runtime_table, dependencies_intact,
+    requests_flags_ptr,
 };
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX};
 
@@ -79,7 +80,7 @@ pub(crate) fn js_value_to_raw_fast(value: &JsValue) -> Option<RawValue> {
 const MAX_DIRECT_DEOPT_RETRIES: u8 = 4;
 /// Number of fallback calls skipped before probing `FeedbackVector` again after a deopt so the
 /// callback has time to cross `T2_INVOCATION_THRESHOLD` and recompile with widened feedback.
-const DEOPT_REWARM_SKIP: u8 = 24;
+const DEOPT_REWARM_SKIP: u8 = 52;
 
 /// Reusable zero-frame direct caller for a pure read-only T2-compiled JS callback.
 ///
@@ -266,11 +267,26 @@ impl DirectT2Batch {
     }
 }
 
+/// Cold request poll for `DirectT2Callback`: serves profiler samples in place without deopting,
+/// and returns `1` on pending `INTERRUPT` (leaving the bit set) so the caller exits cleanly to
+/// the standard JS call path where `check_interrupt` throws `RuntimeLimitError::Interrupted`.
+extern "C" fn rt_direct_poll_requests(jcx: *mut JitContext) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    if exec.context.is_null() {
+        return 0;
+    }
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+    u64::from(context.serve_direct_requests())
+}
+
 impl DirectT2Callback {
     /// Wraps `callback` for lazy direct T2 invocation once its `OptCode` is compiled and ready.
     #[inline]
     pub(crate) fn new(callback: JsObject) -> Self {
         let mut table = build_runtime_table(T2Trampolines::null());
+        table[RuntimeFn::TieringCheck.index()] = rt_direct_poll_requests as *const u8;
         table[RuntimeFn::AddGeneric.index()] = rt_direct_add_generic as *const u8;
         table[RuntimeFn::ConcatSlice.index()] = rt_direct_concat_slice as *const u8;
         table[RuntimeFn::AddChain.index()] = rt_direct_concat_slice as *const u8;
@@ -375,6 +391,8 @@ impl DirectT2Callback {
                 code_invalidated: inv_ptr,
                 self_depth: init_self_depth,
                 self_entry: target.entry_ptr as usize,
+                requests_flags_ptr: requests_flags_ptr(context),
+                perm_latin1_chars: context.perm_latin1_chars_ptr_or_null(),
                 ..JitContext::default()
             },
             context: ptr::from_mut(context),
@@ -464,7 +482,6 @@ impl DirectT2Callback {
             || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
             || opts.deopt_stress != DeoptStress::Off
             || context.vm.baseline.is_unavailable()
-            || context.vm.requests.is_some()
             || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
             || context.vm.frames.is_empty()
         {
@@ -615,6 +632,8 @@ fn invoke_direct(
             code_invalidated: target.inv_ptr,
             self_depth: init_self_depth,
             self_entry: target.entry_ptr as usize,
+            requests_flags_ptr: requests_flags_ptr(context),
+            perm_latin1_chars: context.perm_latin1_chars_ptr_or_null(),
             ..JitContext::default()
         },
         context: ptr::from_mut(context),

@@ -75,6 +75,12 @@ impl DeclarativeEnvironment {
         FunctionEnvironment::ensure_const_validities(this, heap);
     }
 
+    /// Ensures every initialized, never-overwritten module environment slot has a live
+    /// [`ValidityCell`](crate::object::prototype::ValidityCell) for T2 constant folding.
+    pub(crate) fn ensure_module_const_validities(this: &HeapBox<Self>, heap: &mut Heap) {
+        ModuleEnvironment::ensure_const_validities(this, heap);
+    }
+
     /// Returns a reference to the kind of the environment.
     pub(crate) const fn kind(&self) -> &DeclarativeEnvironmentKind {
         &self.kind
@@ -83,6 +89,11 @@ impl DeclarativeEnvironment {
     /// Returns whether this environment is a function environment.
     pub(crate) fn is_function(&self) -> bool {
         matches!(self.kind(), DeclarativeEnvironmentKind::Function(_))
+    }
+
+    /// Returns whether this environment is a lexical block environment.
+    pub(crate) fn is_lexical(&self) -> bool {
+        matches!(self.kind(), DeclarativeEnvironmentKind::Lexical(_))
     }
 
     /// Gets the binding value from the environment by index.
@@ -269,7 +280,8 @@ impl DeclarativeEnvironmentKind {
         match self {
             Self::Lexical(inner) => inner.set_poisoned(poisoned),
             Self::Function(inner) => inner.set_poisoned(poisoned),
-            Self::Global(_) | Self::Module(_) => {}
+            Self::Module(inner) => inner.set_poisoned(poisoned),
+            Self::Global(_) => {}
         }
     }
 

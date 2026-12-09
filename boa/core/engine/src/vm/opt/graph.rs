@@ -26,9 +26,9 @@ use super::for_of::{ForOfPlan, analyze_for_of_handlers};
 use super::snapshot::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
 
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
-pub(super) const MAX_T2_REGISTERS: u32 = 64;
+pub(super) const MAX_T2_REGISTERS: u32 = 120;
 /// Maximum bytecode length compiled by T2.
-pub(super) const MAX_T2_BYTECODE_LEN: usize = 4096;
+pub(super) const MAX_T2_BYTECODE_LEN: usize = 16384;
 /// Maximum formal argument index copied into the stack argument buffer for T2 calls (`0..14`).
 pub(crate) const MAX_T2_ARGS: u32 = 14;
 
@@ -241,6 +241,13 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         &ctx.snap,
         &ctx.live_in,
     );
+    ctx.latin1_char_reg_in = compute_latin1_char_regs(
+        &scanned.decoded,
+        &scanned.all_leaders,
+        code.register_count as usize,
+        &ctx.snap,
+        0,
+    );
     ctx.emit_blocks_in(&scanned.decoded, &scanned.all_leaders, &scanned.reachable)?;
     Ok(BuiltMir {
         func: ctx.b.finish(),
@@ -295,7 +302,11 @@ pub(super) fn scan_ctor_bytecode(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<
             if next_pc < bytes.len() {
                 leader_set.insert(next_u32);
             }
-        } else if matches!(instr, Instruction::Return) && next_pc < bytes.len() {
+        } else if matches!(
+            instr,
+            Instruction::Return | Instruction::Throw { .. } | Instruction::ThrowNewTypeError { .. }
+        ) && next_pc < bytes.len()
+        {
             leader_set.insert(next_u32);
         }
         decoded.push(DecodedInst {
@@ -333,7 +344,11 @@ pub(super) fn scan_for_t2(
             if next_pc < bytes.len() {
                 leader_set.insert(next_u32);
             }
-        } else if matches!(instr, Instruction::Return) && next_pc < bytes.len() {
+        } else if matches!(
+            instr,
+            Instruction::Return | Instruction::Throw { .. } | Instruction::ThrowNewTypeError { .. }
+        ) && next_pc < bytes.len()
+        {
             leader_set.insert(next_u32);
         }
         decoded.push(DecodedInst {
@@ -396,7 +411,8 @@ pub(super) fn scan_for_t2(
             }
             if matches!(
                 item.instr,
-                Instruction::SetPropertyByName { .. }
+                Instruction::SetName { .. }
+                    | Instruction::SetPropertyByName { .. }
                     | Instruction::SetPropertyByValue { .. }
                     | Instruction::This { .. }
                     | Instruction::StoreEmptyObject { .. }
@@ -431,7 +447,12 @@ pub(super) fn scan_for_t2(
                 terminated = true;
                 break;
             }
-            if matches!(item.instr, Instruction::Return) {
+            if matches!(
+                item.instr,
+                Instruction::Return
+                    | Instruction::Throw { .. }
+                    | Instruction::ThrowNewTypeError { .. }
+            ) {
                 terminated = true;
                 break;
             }
@@ -483,6 +504,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::IsObject { .. }
                 | Instruction::GetPrototype { .. }
                 | Instruction::GetName { .. }
+                | Instruction::SetName { .. }
                 | Instruction::GetNameGlobal { .. }
                 | Instruction::GetPropertyByName { .. }
                 | Instruction::GetPropertyByNameWithThis { .. }
@@ -506,6 +528,8 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::Pop
                 | Instruction::CheckReturn
                 | Instruction::Return
+                | Instruction::Throw { .. }
+                | Instruction::ThrowNewTypeError { .. }
                 | Instruction::Inc { .. }
                 | Instruction::Dec { .. }
                 | Instruction::Neg { .. }
@@ -518,6 +542,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::JumpIfNotUndefined { .. }
                 | Instruction::JumpIfNullOrUndefined { .. }
                 | Instruction::JumpIfNotEqual { .. }
+                | Instruction::Case { .. }
                 | Instruction::LogicalAnd { .. }
                 | Instruction::LogicalOr { .. }
                 | Instruction::Coalesce { .. }
@@ -534,6 +559,7 @@ pub(super) fn branch_target(instr: &Instruction) -> Option<u32> {
         | Instruction::JumpIfNotUndefined { address, .. }
         | Instruction::JumpIfNullOrUndefined { address, .. }
         | Instruction::JumpIfNotEqual { address, .. }
+        | Instruction::Case { address, .. }
         | Instruction::LogicalAnd { address, .. }
         | Instruction::LogicalOr { address, .. }
         | Instruction::Coalesce { address, .. }
@@ -1177,6 +1203,9 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::LogicalOr { value, .. }
         | Instruction::Coalesce { value, .. } => (rb(value), 0),
         Instruction::JumpIfNotEqual { lhs, rhs, .. } => (rb(lhs) | rb(rhs), 0),
+        Instruction::Case {
+            value, condition, ..
+        } => (rb(value) | rb(condition), 0),
         Instruction::ConcatToString { dst, ref values } => {
             let mut reads = 0u128;
             for &v in values {
@@ -1317,6 +1346,12 @@ pub(super) struct GraphCtx {
     /// SSA `ValueId`s known to hold immortal `PermSpace` `StringCell`s (`HEAP_STRING_TAG`):
     /// neither external RC leaves nor young GC pointers (skip `TestNotRc`, `StoreFieldRc`, and WB).
     pub(super) perm_str_vals: FxHashSet<ValueId>,
+    /// SSA `ValueId`s proven to hold a canonical 1-byte Latin-1 immortal `StringCell` (`Some(byte)`
+    /// for single-byte literals, `None` for runtime `StringChar` results / merged block params).
+    pub(super) latin1_char_vals: FxHashMap<ValueId, Option<u8>>,
+    /// Per-block-leader entry bitmask of virtual registers proven to hold a canonical 1-byte
+    /// Latin-1 immortal `StringCell` along all paths from entry (outer function / OSR only).
+    pub(super) latin1_char_reg_in: FxHashMap<u32, u128>,
     /// Verified synchronous array `for-of` loop lowering plan for the outer function.
     pub(super) for_of: ForOfPlan,
 }
@@ -1413,6 +1448,8 @@ impl GraphCtx {
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
             perm_str_vals: FxHashSet::default(),
+            latin1_char_vals: FxHashMap::default(),
+            latin1_char_reg_in: FxHashMap::default(),
             for_of,
         }
     }
@@ -1481,6 +1518,8 @@ impl GraphCtx {
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
             perm_str_vals: FxHashSet::default(),
+            latin1_char_vals: FxHashMap::default(),
+            latin1_char_reg_in: FxHashMap::default(),
             for_of: ForOfPlan::default(),
         }
     }
@@ -1674,6 +1713,7 @@ impl GraphCtx {
             self.cur_block_is_header = leader_pc == 0;
             self.state = self.block_params[&bb].clone();
             self.state_ty.fill(TypeSet::ANY_JS);
+            self.seed_block_latin1_chars(leader_pc);
             for slot in &mut self.reg_known_fns {
                 *slot = None;
             }
@@ -1901,6 +1941,14 @@ impl GraphCtx {
                 self.terminate_return();
                 return Ok(true);
             }
+            Instruction::Throw { .. } | Instruction::ThrowNewTypeError { .. } => {
+                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                self.b.terminate(Terminator::Deopt {
+                    fs,
+                    reason: DeoptReason::GuardFail,
+                });
+                return Ok(true);
+            }
             Instruction::Jump { address } | Instruction::JumpLoop { address } => {
                 if !self.vstack.is_empty() {
                     return Err(BuildFailure::Unsupported);
@@ -1932,6 +1980,10 @@ impl GraphCtx {
                 self.emit_get_name(dst, binding_index, pc)?;
                 Ok(false)
             }
+            Instruction::SetName { src, binding_index } => {
+                self.emit_set_name(src, binding_index, pc)?;
+                Ok(false)
+            }
             Instruction::GetNameGlobal {
                 dst,
                 binding_index,
@@ -1951,7 +2003,7 @@ impl GraphCtx {
                 ic_index,
                 slot,
                 ..
-            } => self.emit_get_named(dst, value, ic_index, slot, pc, block_tail),
+            } => self.emit_get_named(dst, value, ic_index, slot, pc, next_pc, block_tail),
             Instruction::GetPropertyByNameWithThis {
                 dst,
                 value,
@@ -1977,7 +2029,7 @@ impl GraphCtx {
                 receiver,
                 object,
                 slot,
-            } => self.emit_get_keyed(dst, key, receiver, object, slot, pc),
+            } => self.emit_get_keyed(dst, key, receiver, object, slot, pc, next_pc),
             Instruction::SetPropertyByValue {
                 value,
                 key,
@@ -2046,6 +2098,13 @@ impl GraphCtx {
             }
             Instruction::JumpIfNotEqual { address, lhs, rhs } => self
                 .emit_jump_not_eq(address, lhs, rhs, pc, next_pc)
+                .ok_or(BuildFailure::Unsupported),
+            Instruction::Case {
+                address,
+                value,
+                condition,
+            } => self
+                .emit_case(address, value, condition, pc, next_pc)
                 .ok_or(BuildFailure::Unsupported),
             _ => self
                 .emit_arith_or_bit(instr, pc, next_pc)
@@ -2398,6 +2457,59 @@ impl GraphCtx {
         Some(())
     }
 
+    pub(super) fn seed_block_latin1_chars(&mut self, leader_pc: u32) {
+        if self.inline_frame.is_some() {
+            return;
+        }
+        let Some(&mask) = self.latin1_char_reg_in.get(&leader_pc) else {
+            return;
+        };
+        if mask == 0 {
+            return;
+        }
+        let limit = (self.reg_count + 1).min(128);
+        let mut bits = mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if idx < limit {
+                let val = self.state[idx];
+                self.state_ty[idx] = TypeSet::STRING;
+                self.perm_str_vals.insert(val);
+                self.latin1_char_vals.entry(val).or_insert(None);
+            }
+        }
+    }
+
+    fn latin1_char_byte_val(&mut self, reg: RegisterOperand) -> Option<ValueId> {
+        let v = self.reg_val(reg);
+        let opt_byte = *self.latin1_char_vals.get(&v)?;
+        Some(match opt_byte {
+            Some(b) => self.c_i32(i32::from(b)),
+            None => self
+                .b
+                .emit_val(Op::Intrinsic(IntrinsicOp::Latin1CharByte(v)), None),
+        })
+    }
+
+    fn emit_case(
+        &mut self,
+        address: Address,
+        value: RegisterOperand,
+        condition: RegisterOperand,
+        pc: u32,
+        next_pc: u32,
+    ) -> Option<bool> {
+        if !self.vstack.is_empty() {
+            return None;
+        }
+        let cond = self.emit_strict_eq_bool_inner(value, condition, None, pc)?;
+        let jump_bb = *self.pc_to_block.get(&u32::from(address))?;
+        let fall_bb = *self.pc_to_block.get(&next_pc)?;
+        self.branch_state(cond, jump_bb, fall_bb);
+        Some(true)
+    }
+
     fn emit_cmp_bool(
         &mut self,
         op: RelCmp,
@@ -2408,9 +2520,40 @@ impl GraphCtx {
     ) -> Option<ValueId> {
         let fs = self.frame_state(pc)?;
         let bits = self.slot_bits(slot);
+        let (l_ty, r_ty) = (
+            self.state_ty[usize::from(lhs)],
+            self.state_ty[usize::from(rhs)],
+        );
+        let has_str = l_ty == TypeSet::STRING
+            || r_ty == TypeSet::STRING
+            || (bits & compare_bits::STRING) != 0;
+        if has_str {
+            if self.latin1_char_vals.contains_key(&self.reg_val(lhs))
+                && self.latin1_char_vals.contains_key(&self.reg_val(rhs))
+                && let (Some(a), Some(b)) = (
+                    self.latin1_char_byte_val(lhs),
+                    self.latin1_char_byte_val(rhs),
+                )
+            {
+                return Some(self.b.emit_val(Op::CmpI32(op.to_int(), a, b), None));
+            }
+            let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+            self.b.emit_void(Op::GuardString(lv), Some(fs));
+            self.b.emit_void(Op::GuardString(rv), Some(fs));
+            let cmp_raw = self.b.emit_val(
+                Op::CallRuntime(RuntimeFn::StringCmp, vec![lv, rv]),
+                Some(fs),
+            );
+            let cmp_i32 = self.b.emit_val(Op::UnboxInt32(cmp_raw), None);
+            let zero = self.c_i32(0);
+            return Some(
+                self.b
+                    .emit_val(Op::CmpI32(op.to_int(), cmp_i32, zero), None),
+            );
+        }
         let use_float = (bits & compare_bits::NUMBER) != 0
-            || self.state_ty[usize::from(lhs)] == TypeSet::DOUBLE
-            || self.state_ty[usize::from(rhs)] == TypeSet::DOUBLE;
+            || l_ty == TypeSet::DOUBLE
+            || r_ty == TypeSet::DOUBLE;
         if use_float {
             let (a, b) = (self.guard_unbox_f64(lhs, fs), self.guard_unbox_f64(rhs, fs));
             return Some(self.b.emit_val(Op::CmpF64(op.to_float(), a, b), None));
@@ -2449,16 +2592,38 @@ impl GraphCtx {
         slot: IndexOperand,
         pc: u32,
     ) -> Option<ValueId> {
+        self.emit_strict_eq_bool_inner(lhs, rhs, Some(slot), pc)
+    }
+
+    fn emit_strict_eq_bool_inner(
+        &mut self,
+        lhs: RegisterOperand,
+        rhs: RegisterOperand,
+        slot: Option<IndexOperand>,
+        pc: u32,
+    ) -> Option<ValueId> {
         let (l_ty, r_ty) = (
             self.state_ty[usize::from(lhs)],
             self.state_ty[usize::from(rhs)],
         );
         let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+        if self.latin1_char_vals.contains_key(&lv)
+            && self.latin1_char_vals.contains_key(&rv)
+            && let (Some(a), Some(b)) = (
+                self.latin1_char_byte_val(lhs),
+                self.latin1_char_byte_val(rhs),
+            )
+        {
+            return Some(self.b.emit_val(Op::CmpI32(IntCmp::Eq, a, b), None));
+        }
+        if self.perm_str_vals.contains(&lv) && self.perm_str_vals.contains(&rv) {
+            return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
+        }
         if is_identity_safe_ty(l_ty) || is_identity_safe_ty(r_ty) {
             return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
         }
         let fs = self.frame_state(pc)?;
-        let bits = self.slot_bits(slot);
+        let bits = slot.map_or(0, |s| self.slot_bits(s));
         let has_id_only = (bits
             & (compare_bits::RECEIVER | compare_bits::NULLISH | compare_bits::OTHER))
             != 0
@@ -2513,7 +2678,22 @@ impl GraphCtx {
                 .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
             return Some(self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None));
         }
-        self.emit_cmp_bool(RelCmp::StrictEq, lhs, rhs, slot, pc)
+        if let Some(slot) = slot {
+            return self.emit_cmp_bool(RelCmp::StrictEq, lhs, rhs, slot, pc);
+        }
+        if l_ty == TypeSet::DOUBLE || r_ty == TypeSet::DOUBLE {
+            let (a, b) = (self.guard_unbox_f64(lhs, fs), self.guard_unbox_f64(rhs, fs));
+            return Some(self.b.emit_val(Op::CmpF64(FloatCmp::Eq, a, b), None));
+        }
+        if l_ty == TypeSet::INT32 || r_ty == TypeSet::INT32 {
+            let (a, b) = (self.guard_unbox_i32(lhs, fs), self.guard_unbox_i32(rhs, fs));
+            return Some(self.b.emit_val(Op::CmpI32(IntCmp::Eq, a, b), None));
+        }
+        let t_raw = self.c_val(ConstVal::Raw(RawValue::TRUE));
+        let raw_eq = self
+            .b
+            .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
+        Some(self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None))
     }
 
     fn emit_abstract_eq_bool(
@@ -2719,7 +2899,7 @@ impl GraphCtx {
         self.b.emit_val(Op::ToBool(v), Some(fs))
     }
 
-    fn box_bool_inverted(&mut self, cond: ValueId, invert: bool) -> ValueId {
+    pub(super) fn box_bool_inverted(&mut self, cond: ValueId, invert: bool) -> ValueId {
         let (t_bb, f_bb, merge) = (
             self.b.create_block(),
             self.b.create_block(),
@@ -2771,4 +2951,178 @@ const fn is_identity_safe_ty(ty: TypeSet) -> bool {
         ty,
         TypeSet::NULL | TypeSet::UNDEFINED | TypeSet::BOOL | TypeSet::OBJECT
     )
+}
+
+/// Forward must-dataflow analysis identifying virtual registers (and accumulator) proven to hold a
+/// canonical 1-byte Latin-1 immortal `StringCell` (`HEAP_STRING_TAG`) at each basic-block entry
+/// along all reachable paths from `entry_pc`.
+pub(super) fn compute_latin1_char_regs(
+    decoded: &[DecodedInst],
+    all_leaders: &[u32],
+    reg_count: usize,
+    snap: &OptSnapshot,
+    entry_pc: u32,
+) -> FxHashMap<u32, u128> {
+    let mut out_map = FxHashMap::default();
+    let Ok(entry_bi) = all_leaders.binary_search(&entry_pc) else {
+        return out_map;
+    };
+    let n_blocks = all_leaders.len();
+    let slot_count = reg_count + 1;
+    let all_bits: u128 = if slot_count >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << slot_count) - 1
+    };
+    let acc_bit: u128 = if reg_count < 128 {
+        1u128 << reg_count
+    } else {
+        0
+    };
+    let rb = |r: RegisterOperand| -> u128 {
+        let i = usize::from(r);
+        if i < reg_count && i < 128 {
+            1u128 << i
+        } else {
+            0
+        }
+    };
+    let mut leader_idx: FxHashMap<u32, usize> = FxHashMap::default();
+    for (i, &lpc) in all_leaders.iter().enumerate() {
+        leader_idx.insert(lpc, i);
+    }
+
+    let mut in_mask: Vec<Option<u128>> = vec![None; n_blocks];
+    let mut worklist = VecDeque::new();
+    in_mask[entry_bi] = Some(0u128);
+    worklist.push_back(entry_bi);
+
+    while let Some(bi) = worklist.pop_front() {
+        let mut mask = in_mask[bi].unwrap_or(0);
+        let lpc = all_leaders[bi];
+        let next_leader = all_leaders.get(bi + 1).copied();
+        let start = decoded.partition_point(|d| d.pc < lpc);
+        let end = next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
+        let mut terminated = false;
+        let mut succs = [None; 2];
+        let mut n_succs = 0usize;
+
+        for item in &decoded[start..end] {
+            if !is_supported_instr(&item.instr) {
+                terminated = true;
+                break;
+            }
+            match item.instr {
+                Instruction::StoreLiteral { dst, index } => {
+                    let is_1b = snap
+                        .string_literal_bytes
+                        .get(usize::from(index))
+                        .copied()
+                        .flatten()
+                        .is_some();
+                    let bit = rb(dst);
+                    if is_1b {
+                        mask |= bit;
+                    } else {
+                        mask &= !bit;
+                    }
+                }
+                Instruction::GetPropertyByValue { dst, slot, .. }
+                | Instruction::GetPropertyByValuePush { dst, slot, .. } => {
+                    let is_sc = matches!(
+                        snap.ic_entries.get(usize::from(slot)),
+                        Some(super::snapshot::IcPlan::Mono(
+                            super::snapshot::MonoIc::StringChar
+                        ))
+                    );
+                    let bit = rb(dst);
+                    if is_sc {
+                        mask |= bit;
+                    } else {
+                        mask &= !bit;
+                    }
+                }
+                Instruction::Move { dst, src } => {
+                    let (db, sb) = (rb(dst), rb(src));
+                    if sb != 0 && (mask & sb) != 0 {
+                        mask |= db;
+                    } else {
+                        mask &= !db;
+                    }
+                }
+                Instruction::SetAccumulator { src } => {
+                    let sb = rb(src);
+                    if sb != 0 && (mask & sb) != 0 {
+                        mask |= acc_bit;
+                    } else {
+                        mask &= !acc_bit;
+                    }
+                }
+                Instruction::SetRegisterFromAccumulator { dst } => {
+                    let db = rb(dst);
+                    if acc_bit != 0 && (mask & acc_bit) != 0 {
+                        mask |= db;
+                    } else {
+                        mask &= !db;
+                    }
+                }
+                _ => {
+                    let (_, w) = instr_reg_rw(&item.instr, reg_count, all_bits);
+                    mask &= !w;
+                }
+            }
+            if let Some(target) = branch_target(&item.instr) {
+                if let Some(&ti) = leader_idx.get(&target) {
+                    succs[n_succs] = Some(ti);
+                    n_succs += 1;
+                }
+                if !matches!(
+                    item.instr,
+                    Instruction::Jump { .. } | Instruction::JumpLoop { .. }
+                ) && let Some(nl) = next_leader
+                    && let Some(&ni) = leader_idx.get(&nl)
+                {
+                    succs[n_succs] = Some(ni);
+                    n_succs += 1;
+                }
+                terminated = true;
+                break;
+            }
+            if matches!(
+                item.instr,
+                Instruction::Return
+                    | Instruction::Throw { .. }
+                    | Instruction::ThrowNewTypeError { .. }
+            ) {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated
+            && let Some(nl) = next_leader
+            && let Some(&ni) = leader_idx.get(&nl)
+        {
+            succs[n_succs] = Some(ni);
+            n_succs += 1;
+        }
+        for si in succs[..n_succs].iter().flatten().copied() {
+            let merged = match in_mask[si] {
+                None => mask,
+                Some(prev) => prev & mask,
+            };
+            if in_mask[si] != Some(merged) {
+                in_mask[si] = Some(merged);
+                worklist.push_back(si);
+            }
+        }
+    }
+
+    for (bi, &lpc) in all_leaders.iter().enumerate() {
+        if let Some(m) = in_mask[bi]
+            && m != 0
+        {
+            out_map.insert(lpc, m);
+        }
+    }
+    out_map
 }

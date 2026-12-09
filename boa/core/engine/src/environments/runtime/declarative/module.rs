@@ -1,13 +1,16 @@
 use std::cell::RefCell;
 
 use boa_ast::scope::Scope;
-use boa_heap::Trace;
+use boa_heap::{CellPtr, Heap, RawValue, Trace};
 
 use crate::{
     JsString, JsValue,
-    heap::{HeapRefCell, HeapVal},
+    heap::{HeapBox, HeapRefCell, HeapVal},
     module::{HeapModule, Module},
+    object::prototype::{HeapValidityCell, ValidityCell},
 };
+
+use super::DeclarativeEnvironment;
 
 /// Type of accessor used to access an indirect binding.
 #[derive(Debug, Clone)]
@@ -41,6 +44,9 @@ enum BindingType {
 #[derive(Debug, Trace)]
 pub(crate) struct ModuleEnvironment {
     bindings: HeapRefCell<Vec<BindingType>>,
+    #[boa_heap(ignore)]
+    mutated: RefCell<Vec<bool>>,
+    slot_validities: HeapRefCell<Vec<Option<HeapValidityCell>>>,
 
     // Safety: Nothing in CompileTimeEnvironment needs tracing.
     #[boa_heap(ignore)]
@@ -48,12 +54,123 @@ pub(crate) struct ModuleEnvironment {
 }
 
 impl ModuleEnvironment {
-    /// Creates a new `LexicalEnvironment`.
+    /// Creates a new `ModuleEnvironment`.
     pub(crate) fn new(bindings: u32, compile: Scope) -> Self {
         Self {
             bindings: HeapRefCell::new(vec![BindingType::Direct(None); bindings as usize]),
+            mutated: RefCell::new(Vec::new()),
+            slot_validities: HeapRefCell::new(Vec::new()),
             compile,
         }
+    }
+
+    /// Invalidates all const validities when this module environment becomes poisoned by `eval`.
+    #[inline]
+    pub(crate) fn set_poisoned(&self, poisoned: bool) {
+        if poisoned {
+            let validities = self.slot_validities.borrow();
+            for vc in validities.iter().flatten() {
+                vc.invalidate();
+            }
+        }
+    }
+
+    fn mark_slot_mutated(&self, idx: usize) {
+        let mut mutated = self.mutated.borrow_mut();
+        if mutated.len() <= idx {
+            mutated.resize(idx + 1, false);
+        }
+        mutated[idx] = true;
+        drop(mutated);
+        if let Some(Some(vc)) = self.slot_validities.borrow().get(idx) {
+            vc.invalidate();
+        }
+    }
+
+    /// Ensures every initialized, never-overwritten direct binding on this module environment has
+    /// a live [`ValidityCell`] so T2 snapshots can constant-fold immutable ES module bindings.
+    pub(crate) fn ensure_const_validities(
+        owner: &HeapBox<DeclarativeEnvironment>,
+        heap: &mut Heap,
+    ) {
+        if owner.poisoned() {
+            return;
+        }
+        let needed: Vec<usize> = {
+            let Some(module) = owner.kind().as_module() else {
+                return;
+            };
+            let bindings = module.bindings.borrow();
+            let mutated = module.mutated.borrow();
+            let validities = module.slot_validities.borrow();
+            let mut out = Vec::new();
+            for (idx, binding) in bindings.iter().enumerate() {
+                if mutated.get(idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                let BindingType::Direct(Some(val)) = binding else {
+                    continue;
+                };
+                if val.raw().is_hole() {
+                    continue;
+                }
+                if !validities
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(HeapValidityCell::is_valid)
+                {
+                    out.push(idx);
+                }
+            }
+            out
+        };
+        if needed.is_empty() {
+            return;
+        }
+        let mut touched = false;
+        for idx in needed {
+            let vc = ValidityCell::new_in(heap);
+            if owner.poisoned() {
+                return;
+            }
+            let Some(module) = owner.kind().as_module() else {
+                return;
+            };
+            if module.mutated.borrow().get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let mut validities = module.slot_validities.borrow_mut();
+            if validities.len() <= idx {
+                validities.resize(idx + 1, None);
+            }
+            validities[idx] = Some(HeapValidityCell::from_cell_ptr(vc));
+            touched = true;
+        }
+        if touched {
+            owner.mark_dirty();
+        }
+    }
+
+    /// Zero-GC snapshot of a never-overwritten initialized direct module binding.
+    pub(crate) fn const_slot_snapshot(&self, index: u32) -> Option<(RawValue, CellPtr)> {
+        let idx = index as usize;
+        if self.mutated.borrow().get(idx).copied().unwrap_or(false) {
+            return None;
+        }
+        let raw = match self.bindings.borrow().get(idx)? {
+            BindingType::Direct(Some(val)) => val.raw(),
+            _ => return None,
+        };
+        if raw.is_hole() {
+            return None;
+        }
+        let vc = self
+            .slot_validities
+            .borrow()
+            .get(idx)?
+            .as_ref()?
+            .cell_ptr()?;
+        ValidityCell::is_valid_cell(vc).then_some((raw, vc))
     }
 
     /// Gets the compile time environment of this module environment.
@@ -105,13 +222,22 @@ impl ModuleEnvironment {
     /// Panics if the binding value is out of range.
     #[track_caller]
     pub(super) fn set(&self, index: u32, value: JsValue) {
-        let mut bindings = self.bindings.borrow_mut();
-
-        match &mut bindings[index as usize] {
-            BindingType::Direct(v) => *v = Some(HeapVal::from_js_value(value)),
-            BindingType::Indirect(_) => {
-                panic!("cannot modify indirect references to other environments")
+        let idx = index as usize;
+        let was_initialized = {
+            let mut bindings = self.bindings.borrow_mut();
+            match &mut bindings[idx] {
+                BindingType::Direct(v) => {
+                    let prev = v.is_some();
+                    *v = Some(HeapVal::from_js_value(value));
+                    prev
+                }
+                BindingType::Indirect(_) => {
+                    panic!("cannot modify indirect references to other environments")
+                }
             }
+        };
+        if was_initialized {
+            self.mark_slot_mutated(idx);
         }
     }
 
@@ -127,11 +253,14 @@ impl ModuleEnvironment {
         target_module: &Module,
         target_binding: JsString,
     ) {
-        let mut bindings = self.bindings.borrow_mut();
-
-        bindings[index as usize] = BindingType::Indirect(IndirectBinding {
-            module: target_module.to_heap(),
-            accessor: RefCell::new(BindingAccessor::Identifier(target_binding)),
-        });
+        let idx = index as usize;
+        {
+            let mut bindings = self.bindings.borrow_mut();
+            bindings[idx] = BindingType::Indirect(IndirectBinding {
+                module: target_module.to_heap(),
+                accessor: RefCell::new(BindingAccessor::Identifier(target_binding)),
+            });
+        }
+        self.mark_slot_mutated(idx);
     }
 }

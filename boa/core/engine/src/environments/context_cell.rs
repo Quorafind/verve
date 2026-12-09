@@ -42,6 +42,19 @@ const _: () = {
     );
 };
 
+/// Returns the parent `ContextCell` pointer stored at `ContextHeader::parent`, if any.
+///
+/// # Safety
+/// `cell` must be a live, non-forwarded `ContextCell` under no-GC.
+#[inline]
+pub(crate) unsafe fn context_cell_parent(cell: CellPtr) -> Option<CellPtr> {
+    // SAFETY: Caller guarantees `cell` is a live `ContextCell` under no-GC.
+    let raw = unsafe { cell_prefix_ref::<ContextHeader>(cell) }
+        .parent
+        .get();
+    cell_ptr_from_raw_value(raw)
+}
+
 fn context_cell_size(cell: CellRef<'_>) -> usize {
     // SAFETY: `length` (`u32`) is initialized at 4-byte-aligned offset `16`; reading directly
     // avoids recursing into `CellRef::byte_size`.

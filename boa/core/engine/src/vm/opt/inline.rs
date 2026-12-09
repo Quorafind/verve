@@ -1051,6 +1051,11 @@ fn check_ctor_branch_operands(instr: &Instruction, reg_is_this: &[bool]) -> bool
         | Instruction::LogicalOr { value, .. }
         | Instruction::Coalesce { value, .. } => !reg_is_this[usize::from(value)],
         Instruction::JumpIfNotEqual { lhs, rhs, .. }
+        | Instruction::Case {
+            value: lhs,
+            condition: rhs,
+            ..
+        }
         | Instruction::JumpIfNotLessThan { lhs, rhs, .. }
         | Instruction::JumpIfNotLessThanOrEqual { lhs, rhs, .. }
         | Instruction::JumpIfNotGreaterThan { lhs, rhs, .. }

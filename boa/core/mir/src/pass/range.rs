@@ -856,6 +856,9 @@ impl RangeAnalyzer {
         {
             return (None, IntRange::NON_NEG_I32);
         }
+        if let Op::Intrinsic(IntrinsicOp::Latin1CharByte(_)) = *op {
+            return (None, IntRange::new(0, 255));
+        }
         if let Op::TruncateToInt32(f) = *op {
             return (None, self.get_f64(f).trunc_to_int_range());
         }

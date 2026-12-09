@@ -343,6 +343,26 @@ impl FeedbackVector {
         let hdr = Self::header(cell);
         hdr.invocation_count.set(0);
         hdr.profiler_ticks.set(0);
+        hdr.epoch.set(0);
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn reset_profiler_ticks(cell: CellPtr) {
+        Self::header(cell).profiler_ticks.set(0);
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn t2_retry_after_invoc(cell: CellPtr) -> u32 {
+        Self::header(cell).epoch.get() as u32
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn set_t2_retry_after_invoc(cell: CellPtr, target: u32) {
+        Self::header(cell).epoch.set(u64::from(target));
     }
 
     #[inline]
@@ -371,6 +391,13 @@ impl FeedbackVector {
     pub(crate) fn or_flags(cell: CellPtr, bits: u16) {
         let hdr = Self::header(cell);
         hdr.flags.set(hdr.flags.get() | bits);
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn clear_flags(cell: CellPtr, bits: u16) {
+        let hdr = Self::header(cell);
+        hdr.flags.set(hdr.flags.get() & !bits);
     }
 
     /// Returns the attached T2 optimized code cell, if still live.
