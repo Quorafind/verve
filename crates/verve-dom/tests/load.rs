@@ -594,6 +594,32 @@ fn defer_scripts_keep_their_order_when_they_arrive_out_of_order() {
 }
 
 #[test]
+fn the_page_is_shown_before_the_scripts_that_waited_for_its_sheet_run() {
+    let files = [
+        ("s.css", "p { color: rgb(1, 2, 3) }"),
+        ("a.js", "(window.__log ||= []).push('a')"),
+        ("b.js", "(window.__log ||= []).push('b')"),
+    ];
+    let html = "<link rel=stylesheet href=s.css><script defer src=a.js></script>
+        <script defer src=b.js></script><p>text";
+    let (mut page, held) = held_page(&files, html);
+    let _ = page.document.take_load_events();
+    // The scripts and the sheet all come at once, as from the cache.
+    assert_eq!(held.release_reversed(), 3);
+    page.document.pump_loads(&mut page.runtime);
+    assert!(
+        page.document
+            .take_load_events()
+            .contains(&LoadEvent::FirstPaintable)
+    );
+    // The embedder shows the page before the scripts run, and is told there is more to do.
+    assert_eq!(page.eval("String(window.__log)"), "undefined");
+    assert!(page.document.pending_loads() > 0);
+    page.finish_loading();
+    assert_eq!(page.log(), ["a", "b"]);
+}
+
+#[test]
 fn what_is_inside_a_template_neither_runs_nor_loads() {
     let mut page = page(&[]);
     let html = "<script>window.__log = [];</script><template><script>__log.push('ran')</script>

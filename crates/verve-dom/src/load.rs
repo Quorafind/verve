@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use boa_engine::object::builtins::JsFunction;
 use url::Url;
@@ -208,6 +209,10 @@ impl Ready {
 }
 
 type Inbox = Rc<RefCell<Vec<(u64, LoadResult)>>>;
+
+/// How long the window's document may hold its paint back while it is still being read
+/// ([`Document::holds_paint`]).
+const ARRIVING_HOLD: Duration = Duration::from_secs(1);
 
 /// The pieces of the window's document as the realm's `fetch` reads them, by the token of its
 /// load: the page is read as they come.
@@ -511,6 +516,10 @@ pub(crate) struct Load {
     pub module_scripts_started: usize,
     pub phase: Phase,
     painted: bool,
+    /// The last [`Document::pump_loads`] stopped so the page could be shown, with more to do.
+    resume: bool,
+    /// When the window's document committed.
+    committed_at: Option<Instant>,
 }
 
 impl Load {
@@ -593,15 +602,36 @@ impl Document {
         self.state.borrow().url.to_string()
     }
 
-    /// How many requests are out or about to be, waiting for an answer.
+    /// How many requests are out or about to be, waiting for an answer, and one more when the
+    /// last [`Document::pump_loads`] stopped to let the page be shown and has more to do.
     pub fn pending_loads(&self) -> usize {
         let state = self.state.borrow();
-        state.load.waiting.len() + state.requests.iter().filter(|r| is_load_request(r)).count()
+        state.load.waiting.len()
+            + state.requests.iter().filter(|r| is_load_request(r)).count()
+            + usize::from(state.load.resume)
     }
 
     /// Whether any render-blocking `<link rel="stylesheet">` in `<head>` is still fetching.
     pub fn has_blocking_sheets(&self) -> bool {
         self.state.borrow().load.blocking_sheets > 0
+    }
+
+    /// Whether the page is not to be shown yet. A render-blocking sheet is still fetching
+    /// ([`Document::has_blocking_sheets`]), or, for up to a second after the window's document
+    /// committed, it is still being read: more of it is still arriving, or its parser waits for
+    /// a script. A page shown as it grows is laid out again for each part read after it was
+    /// shown; one read within that time is laid out once, whole.
+    pub fn holds_paint(&self) -> bool {
+        let state = self.state.borrow();
+        let load = &state.load;
+        let main = state.dom.document;
+        let reading = load.streaming.is_some()
+            || (load.parser.is_some()
+                && (load.scripts.iter()).any(|s| s.flow == Flow::Blocking && s.home == main));
+        let recent = load
+            .committed_at
+            .is_some_and(|at| at.elapsed() < ARRIVING_HOLD);
+        load.blocking_sheets > 0 || (reading && recent)
     }
 
     /// Whether the page still has something coming that [`Document::pump_loads`] has to take.
@@ -704,9 +734,11 @@ impl Document {
             runtime.run_microtasks();
             return self.deliver(runtime);
         }
+        self.state.borrow_mut().load.resume = false;
         let mut did = false;
         loop {
             runtime.run_microtasks();
+            let was = self.shown();
             let mut moved = self.route_requests(runtime);
             moved |= self.deliver(runtime);
             moved |= self.advance(runtime);
@@ -714,6 +746,14 @@ impl Document {
                 return did;
             }
             did = true;
+            // HTML renders between tasks. Once the page can first be shown, and once all of
+            // it has been read, the embedder renders it before the scripts waiting for it run:
+            // they run when it next calls.
+            let now = self.shown();
+            if now.0 && now != was {
+                self.state.borrow_mut().load.resume = true;
+                return true;
+            }
         }
     }
 
@@ -791,6 +831,12 @@ impl Document {
             }
             None => (CorsMode::NoCors, None),
         }
+    }
+
+    /// Whether the page could be shown, and whether all of it has been read.
+    fn shown(&self) -> (bool, bool) {
+        let load = &self.state.borrow().load;
+        (load.painted, load.phase >= Phase::Read)
     }
 
     /// Takes the results that came back.
@@ -966,6 +1012,7 @@ impl Document {
             .and_then(|(_, value)| crate::cookies::parse_http_date(value))
             .map(|secs| secs as f64 * 1000.0);
         let mut state = self.state.borrow_mut();
+        state.load.committed_at = Some(Instant::now());
         let document = state.dom.document;
         state.dom.set_document_encoding(document, encoding);
         if let Some(ms) = last_modified {
@@ -1014,8 +1061,17 @@ impl Document {
 
     /// Runs what can run, reads on, and moves the page through its phases.
     fn advance(&self, runtime: &mut verve::Runtime) -> bool {
+        // A page that can be shown is shown before the next script runs, unless markup has come
+        // that the parser has not read yet: it reads that first, after the script.
+        let unread =
+            (self.state.borrow().load.parser.as_ref()).is_some_and(StreamParser::has_unread);
+        if !unread && self.first_paintable() {
+            return true;
+        }
         let mut did = false;
-        while let Some(script) = self.next_script() {
+        // One script at a time, as each is a task of its own: what arrived meanwhile (a sheet
+        // the page waits for to be shown) is taken before the next runs.
+        if let Some(script) = self.next_script() {
             script::execute(self, runtime, script);
             did = true;
         }

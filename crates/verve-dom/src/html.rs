@@ -211,6 +211,12 @@ impl StreamParser {
         self.eof = true;
     }
 
+    /// Whether a [`StreamParser::step`] has something to read: markup it was given and has not
+    /// read (perhaps only the start of a tag), or the end.
+    pub fn has_unread(&self) -> bool {
+        !self.text.is_empty() || self.eof
+    }
+
     /// Reads on to the next `<script>`, or as far as the markup given goes.
     pub fn step(&mut self, dom: &mut Dom) -> Step {
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);

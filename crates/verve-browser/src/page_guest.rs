@@ -43,8 +43,9 @@ const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// once idle in the background for this duration.
 const HIBERNATE_DELAY: Duration = Duration::from_secs(6);
 
-/// Maximum duration to hold back first paint while render-blocking `<head>` stylesheets load,
-/// preventing FOUC while guaranteeing progress if a stylesheet server hangs.
+/// Maximum duration to hold back paint while render-blocking `<head>` stylesheets load (or the
+/// document is still being read: `Document::holds_paint`), preventing FOUC while guaranteeing
+/// progress if a stylesheet server hangs.
 const BLOCKING_SHEET_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
@@ -836,7 +837,7 @@ impl Guest for WebPageGuest {
             self.said_wants_frame = false;
             return None;
         }
-        if !self.stopped && self.document.has_blocking_sheets() {
+        if !self.stopped && self.document.holds_paint() {
             let since = *self.blocking_since.get_or_insert_with(Instant::now);
             if since.elapsed() < BLOCKING_SHEET_TIMEOUT {
                 self.needs_publish = true;
