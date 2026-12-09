@@ -209,6 +209,45 @@ impl Ready {
 
 type Inbox = Rc<RefCell<Vec<(u64, LoadResult)>>>;
 
+/// The pieces of the window's document as the realm's `fetch` reads them, by the token of its
+/// load: the page is read as they come.
+type Pieces = Rc<RefCell<Vec<(u64, Piece)>>>;
+
+/// A piece of a document read as it arrives.
+pub(crate) enum Piece {
+    /// Its head: a result whose body is empty.
+    Head(LoadResult),
+    Bytes(Vec<u8>),
+    End,
+    /// The body broke off.
+    Failed(LoadError),
+}
+
+/// The window's document as it arrives ([`Piece`]): what it is, and how far it has been read.
+struct Streaming {
+    head: LoadResult,
+    /// Markup, read as it comes; anything else is read whole at its end.
+    markup: bool,
+    /// The bytes held until the document's encoding is known (its first 1024, when the head
+    /// names none), or all of a document that is not markup.
+    held: Vec<u8>,
+    /// Its decoder, once its encoding is known and the document committed.
+    decoder: Option<encoding_rs::Decoder>,
+}
+
+impl Streaming {
+    /// Whether enough is held to know the document's encoding: the first 1024 bytes, or the
+    /// first three (where a byte order mark would be) when its `Content-Type` names one. That of
+    /// a document of no network scheme (a custom scheme's) is known at its end: one that is all
+    /// UTF-8 is read as that.
+    fn knows_encoding(&self) -> bool {
+        let named = crate::charset::declares_encoding(self.head.mime.as_deref());
+        self.markup
+            && net::is_network(self.head.url.scheme())
+            && (self.held.len() >= 1024 || (named && self.held.len() >= 3))
+    }
+}
+
 /// What a request in flight is for.
 pub(crate) enum Wait {
     Document,
@@ -413,6 +452,9 @@ pub(crate) struct Load {
     pub forced: HashSet<crate::dom::NodeId>,
     pub parser: Option<StreamParser>,
     inbox: Inbox,
+    pieces: Pieces,
+    /// The window's document while it arrives.
+    streaming: Option<Streaming>,
     next: u64,
     waiting: HashMap<u64, Wait>,
     pub scripts: Vec<Script>,
@@ -753,17 +795,29 @@ impl Document {
 
     /// Takes the results that came back.
     fn deliver(&self, runtime: &mut verve::Runtime) -> bool {
-        let items = {
+        let (items, pieces) = {
             let state = self.state.borrow();
             let mut inbox = state.load.inbox.borrow_mut();
-            std::mem::take(&mut *inbox)
+            let mut pieces = state.load.pieces.borrow_mut();
+            (std::mem::take(&mut *inbox), std::mem::take(&mut *pieces))
         };
-        let did = !items.is_empty();
+        let did = !items.is_empty() || !pieces.is_empty();
         for (token, result) in items {
             let wait = self.state.borrow_mut().load.waiting.remove(&token);
             if let Some(wait) = wait {
                 self.arrived(runtime, wait, result);
             }
+        }
+        for (token, piece) in pieces {
+            let mut state = self.state.borrow_mut();
+            if !matches!(state.load.waiting.get(&token), Some(Wait::Document)) {
+                continue;
+            }
+            if matches!(piece, Piece::End | Piece::Failed(_)) {
+                state.load.waiting.remove(&token);
+            }
+            drop(state);
+            self.document_piece(piece);
         }
         did
     }
@@ -796,6 +850,136 @@ impl Document {
         }
     }
 
+    /// A piece of the window's document, read through the realm's `fetch` as it arrives: it
+    /// commits once its encoding is known, and the parser reads each piece as it comes.
+    fn document_piece(&self, piece: Piece) {
+        let mut streaming = self.state.borrow_mut().load.streaming.take();
+        match piece {
+            Piece::Head(head) => {
+                let markup = matches!(
+                    frames::Kind::of(head.mime.as_deref()),
+                    frames::Kind::Html | frames::Kind::Xml | frames::Kind::Other
+                );
+                streaming = Some(Streaming {
+                    head,
+                    markup,
+                    held: Vec::new(),
+                    decoder: None,
+                });
+            }
+            Piece::Bytes(bytes) => {
+                let Some(stream) = streaming.as_mut() else {
+                    return;
+                };
+                match stream.decoder.as_mut() {
+                    Some(decoder) => {
+                        let text = decode(decoder, &bytes, false);
+                        self.read_on(&text, false);
+                    }
+                    None => {
+                        stream.held.extend_from_slice(&bytes);
+                        if stream.knows_encoding() {
+                            self.commit_stream(stream);
+                        }
+                    }
+                }
+            }
+            Piece::End => {
+                if let Some(stream) = streaming.take() {
+                    self.end_stream(stream);
+                }
+            }
+            Piece::Failed(error) => {
+                let Some(stream) = streaming.take() else {
+                    return;
+                };
+                if stream.decoder.is_none() && stream.held.is_empty() {
+                    // Nothing came: the load fails, as one whose body could not be read did.
+                    return self.fail(stream.head.url.as_str(), error.code, &error.description);
+                }
+                // What came is the page, as Chromium shows what it had read.
+                self.end_stream(stream);
+            }
+        }
+        self.state.borrow_mut().load.streaming = streaming;
+    }
+
+    /// The document's encoding is known from what is held: it commits, and the parser reads
+    /// what is held.
+    fn commit_stream(&self, stream: &mut Streaming) {
+        let url = &stream.head.url;
+        let local = !net::is_network(url.scheme());
+        let mime = stream.head.mime.as_deref();
+        let encoding = crate::charset::document_encoding(&stream.held, mime, local, None);
+        let mut decoder = encoding.new_decoder();
+        let text = decode(&mut decoder, &std::mem::take(&mut stream.held), false);
+        // A byte order mark the decoder found wins over the encoding chosen.
+        self.commit(url.clone(), &stream.head.headers, decoder.encoding());
+        stream.decoder = Some(decoder);
+        let mut state = self.state.borrow_mut();
+        let mut parser = StreamParser::new(&state.dom, state.dom.document);
+        parser.feed(&text);
+        state.load.parser = Some(parser);
+    }
+
+    /// The document has all come: the parser reads the rest and its end. One that is not markup,
+    /// and one too short to have committed, is read whole.
+    fn end_stream(&self, mut stream: Streaming) {
+        if stream.markup && stream.decoder.is_none() {
+            self.commit_stream(&mut stream);
+        }
+        match stream.decoder.as_mut() {
+            Some(decoder) => {
+                let text = decode(decoder, &[], true);
+                self.read_on(&text, true);
+            }
+            None => {
+                let mut result = stream.head;
+                result.body = Ok(stream.held);
+                self.document_arrived(result);
+            }
+        }
+    }
+
+    /// More of the window's document, for its parser; `last` when it is the end.
+    fn read_on(&self, text: &str, last: bool) {
+        let mut state = self.state.borrow_mut();
+        if let Some(parser) = state.load.parser.as_mut() {
+            parser.feed(text);
+            if last {
+                parser.finish();
+            }
+        }
+    }
+
+    /// The window's document has come from `url`: the page is the one there, read in
+    /// `encoding`.
+    fn commit(
+        &self,
+        url: Url,
+        headers: &[(String, String)],
+        encoding: &'static encoding_rs::Encoding,
+    ) {
+        let last_modified = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
+            .and_then(|(_, value)| crate::cookies::parse_http_date(value))
+            .map(|secs| secs as f64 * 1000.0);
+        let mut state = self.state.borrow_mut();
+        let document = state.dom.document;
+        state.dom.set_document_encoding(document, encoding);
+        if let Some(ms) = last_modified {
+            state.last_modified.insert(document, ms);
+        }
+        state
+            .load
+            .events
+            .push(LoadEvent::Committed(url.to_string()));
+        // The document is the one at the address it was committed at.
+        state.addresses = vec![url.to_string()];
+        state.set_url(url);
+    }
+
     fn document_arrived(&self, result: LoadResult) {
         if is_attachment(&result.headers) && result.body.is_ok() {
             // The browser saves what it is told to save and shows nothing: the load fails, and
@@ -822,27 +1006,7 @@ impl Document {
                     kind => kind,
                 };
                 let (text, encoding) = frames::markup_of(kind, &bytes, mime, &url, None);
-                let last_modified = result
-                    .headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("last-modified"))
-                    .and_then(|(_, value)| crate::cookies::parse_http_date(value))
-                    .map(|secs| secs as f64 * 1000.0);
-                {
-                    let mut state = self.state.borrow_mut();
-                    let document = state.dom.document;
-                    state.dom.set_document_encoding(document, encoding);
-                    if let Some(ms) = last_modified {
-                        state.last_modified.insert(document, ms);
-                    }
-                    state
-                        .load
-                        .events
-                        .push(LoadEvent::Committed(url.to_string()));
-                    // The document is the one at the address it was committed at.
-                    state.addresses = vec![url.to_string()];
-                    state.set_url(url);
-                }
+                self.commit(url, &result.headers, encoding);
                 self.begin(&text);
             }
         }
@@ -1032,6 +1196,17 @@ impl Document {
         self.state.borrow_mut().load.events.push(LoadEvent::Loaded);
         true
     }
+}
+
+/// What `decoder` reads `bytes` as; `last` at the end of its input.
+fn decode(decoder: &mut encoding_rs::Decoder, bytes: &[u8], last: bool) -> String {
+    let room = decoder
+        .max_utf8_buffer_length(bytes.len())
+        .unwrap_or(bytes.len().saturating_mul(3).saturating_add(16));
+    let mut text = String::with_capacity(room);
+    // With that much room, the decoder reads all of `bytes`.
+    let _ = decoder.decode_to_string(bytes, &mut text, last);
+    text
 }
 
 /// Whether a response says it is to be saved, not shown (`Content-Disposition: attachment`).
