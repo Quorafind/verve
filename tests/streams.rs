@@ -297,3 +297,87 @@ fn compression_streams_round_trip_and_agree_with_zlib() {
         ]
     );
 }
+
+/// The promises a stream rejects of its own accord (a reader's `closed`, a writer's `ready` and
+/// `closed`) are marked handled by the standard, so the host never reports them. Each case here
+/// ends as Node ends it, quietly: a released lock, an errored stream met by a late reader or
+/// writer, and the readers and writers `pipeTo`, `tee`, `for await` and `TransformStream` take
+/// for themselves.
+#[test]
+fn a_stream_rejecting_its_own_promises_is_no_unhandled_rejection() {
+    let dir = common::Dir::new("streams-handled");
+    let script = dir.file(
+        "handled.js",
+        r#"
+        const boom = new Error('boom');
+        const cases = {
+            writerRelease() { new WritableStream({}).getWriter().releaseLock(); },
+            writerReleaseUnderBackpressure() { new WritableStream({}, { highWaterMark: 0 }).getWriter().releaseLock(); },
+            writerReleaseWhileClosing() {
+                const w = new WritableStream({ close() { return new Promise(() => {}); } }).getWriter();
+                w.close();
+                w.releaseLock();
+            },
+            writerReleaseAfterClose() { const w = new WritableStream({}).getWriter(); w.close(); w.closed.then(() => w.releaseLock()); },
+            writerAbort() { new WritableStream({}).getWriter().abort(boom); },
+            writerErroredBeforeAcquire() { const ws = new WritableStream({ start(c) { c.error(boom); } }); setTimeout(() => ws.getWriter(), 5); },
+            writerErroredAfterAcquire() { let c; const w = new WritableStream({ start(x) { c = x; } }).getWriter(); setTimeout(() => c.error(boom), 5); },
+            writerWriteFails() { const w = new WritableStream({ write() { throw boom; } }).getWriter(); w.write(1).catch(() => {}); },
+            writerCloseFails() { const w = new WritableStream({ close() { throw boom; } }).getWriter(); w.close().catch(() => {}); },
+            readerRelease() { new ReadableStream({}).getReader().releaseLock(); },
+            readerReleaseOfAClosedStream() { new ReadableStream({ start(c) { c.close(); } }).getReader().releaseLock(); },
+            readerErroredBeforeAcquire() { new ReadableStream({ start(c) { c.error(boom); } }).getReader(); },
+            readerErroredAfterAcquire() { let c; new ReadableStream({ start(x) { c = x; } }).getReader(); c.error(boom); },
+            readerCancelThenRelease() { const r = new ReadableStream({}).getReader(); r.cancel(boom); r.releaseLock(); },
+            transformSidesReleased() { const t = new TransformStream(); t.writable.getWriter().releaseLock(); t.readable.getReader().releaseLock(); },
+            transformFails() {
+                const t = new TransformStream({ transform() { throw boom; } });
+                const w = t.writable.getWriter();
+                const r = t.readable.getReader();
+                w.write(1).catch(() => {});
+                r.read().catch(() => {});
+            },
+            pipeToASourceThatFails() { new ReadableStream({ start(c) { c.error(boom); } }).pipeTo(new WritableStream()).catch(() => {}); },
+            pipeToASinkThatFails() {
+                new ReadableStream({ pull(c) { c.enqueue(1); } }).pipeTo(new WritableStream({ write() { throw boom; } })).catch(() => {});
+            },
+            teeOfAFailedStream() { new ReadableStream({ start(c) { c.error(boom); } }).tee(); },
+            forAwaitOverAFailure() {
+                const rs = new ReadableStream({ start(c) { c.enqueue(1); c.error(boom); } });
+                (async () => { try { for await (const _ of rs) {} } catch {} })();
+            },
+            aTextEncoderStreamsWriterReleased() { new TextEncoderStream().writable.getWriter().releaseLock(); },
+            aResponsesBodyReleased() { new Response('x').body.getReader().releaseLock(); },
+        };
+        (async () => {
+            const loose = [];
+            let current = '';
+            process.on('unhandledRejection', (reason) => loose.push(current + ': ' + (reason && reason.message || reason)));
+            for (const [name, run] of Object.entries(cases)) {
+                current = name;
+                run();
+                await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            console.log(JSON.stringify(loose));
+        })();
+        "#,
+    );
+    let script = script.to_string_lossy().into_owned();
+    let ran = common::verve(&["-A", &script], &dir.0, b"");
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout.trim(), "[]", "{}", ran.stderr);
+}
+
+#[test]
+fn releasing_a_writers_lock_exits_cleanly() {
+    // What pi-acp does when its input closes: it releases the writer it took of a stream. Node
+    // exits 0 with nothing on standard error.
+    for source in [
+        "new WritableStream({}).getWriter().releaseLock()",
+        "new ReadableStream({}).getReader().releaseLock()",
+    ] {
+        let ran = common::verve(&["-A", "-e", source], &std::env::temp_dir(), b"");
+        assert_eq!(ran.code, 0, "{source}: {}", ran.stderr);
+        assert_eq!(ran.stderr, "", "{source}");
+    }
+}

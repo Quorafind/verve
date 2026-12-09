@@ -142,6 +142,17 @@ pub(crate) fn ignore<T>(_: &T, _: JsValue, _: &mut Context) -> JsResult<JsValue>
     Ok(JsValue::undefined())
 }
 
+/// Sets `promise`'s [[PromiseIsHandled]], as the standard does for the promises a stream
+/// rejects of its own accord (a reader's `closed`, a writer's `ready` and `closed`): nobody has
+/// to listen to them to keep the host from reporting an unhandled rejection. Boa has no
+/// setter for the flag, so a reaction that ignores the reason is attached, which sets it.
+fn mark_handled(context: &mut Context, promise: &JsObject) {
+    if let Ok(promise) = JsPromise::from_object(promise.clone()) {
+        let ignore = crate::native::function(context, "", 1, |_, _, _| Ok(JsValue::undefined()));
+        let _ = promise.then(None, JsFunction::from_object(ignore), context);
+    }
+}
+
 /// Calls `method` of an underlying source, sink or transformer with it as `this`, and answers a
 /// promise of what it answered — rejected if it threw, resolved with nothing if there is no such
 /// method.
@@ -1457,6 +1468,7 @@ fn acquire_reader_on(
         }
         Phase::Errored => {
             let _ = resolvers.reject(error, context);
+            mark_handled(context, &closed);
             None
         }
     };
@@ -1475,11 +1487,12 @@ fn reader_stream(reader: &JsObject) -> Option<JsObject> {
 }
 
 /// Settles a reader's `closed`; once settled, it is replaced by a promise already settled
-/// (what `releaseLock` does).
+/// (what `releaseLock` does). A rejection is marked handled, as the standard has it.
 fn settle_closed(context: &mut Context, reader: &JsObject, outcome: Result<(), JsValue>) {
     let resolvers = reader
         .downcast_mut::<Reader>()
         .and_then(|mut r| r.closed_resolvers.take());
+    let rejected = outcome.is_err();
     match (resolvers, outcome) {
         (Some(resolvers), outcome) => settle_heap(&resolvers, outcome, context),
         (None, Ok(())) => {}
@@ -1489,6 +1502,14 @@ fn settle_closed(context: &mut Context, reader: &JsObject, outcome: Result<(), J
             if let Some(mut r) = reader.downcast_mut::<Reader>() {
                 r.closed = HeapObj::from(closed);
             }
+        }
+    }
+    if rejected {
+        let closed = reader
+            .downcast_ref::<Reader>()
+            .map(|r| r.closed.to_js_object());
+        if let Some(closed) = closed {
+            mark_handled(context, &closed);
         }
     }
 }
@@ -1521,14 +1542,6 @@ pub(crate) fn release_reader(context: &mut Context, reader: &JsObject) {
     }
     let reason = type_error_value("The reader was released", context);
     settle_closed(context, reader, Err(reason));
-    // The standard marks this rejection handled: letting go of a reader is no one's error.
-    let closed = reader
-        .downcast_ref::<Reader>()
-        .map(|r| r.closed.to_js_object());
-    if let Some(closed) = closed.and_then(|c| JsPromise::from_object(c).ok()) {
-        let ignore = crate::native::function(context, "", 1, |_, _, _| Ok(JsValue::undefined()));
-        let _ = closed.then(None, JsFunction::from_object(ignore), context);
-    }
     if let Some(mut r) = reader.downcast_mut::<Reader>() {
         r.stream = None;
     }
@@ -2673,6 +2686,7 @@ fn acquire_writer_on(
         WPhase::Writable if backpressure && !closing => Some(ready_resolvers),
         WPhase::Erroring | WPhase::Errored => {
             let _ = ready_resolvers.reject(error.clone(), context);
+            mark_handled(context, &ready);
             None
         }
         _ => {
@@ -2688,6 +2702,7 @@ fn acquire_writer_on(
         }
         WPhase::Errored => {
             let _ = closed_resolvers.reject(error, context);
+            mark_handled(context, &closed);
             None
         }
     };
@@ -2704,7 +2719,7 @@ fn acquire_writer_on(
 }
 
 /// Settles a writer's `ready` (or `closed`), replacing it with a settled promise if it was
-/// settled already.
+/// settled already. A rejection is marked handled, as the standard has it.
 fn settle_writer(
     context: &mut Context,
     writer: &JsObject,
@@ -2718,6 +2733,7 @@ fn settle_writer(
             w.closed_resolvers.take()
         }
     });
+    let rejected = outcome.is_err();
     match (resolvers, outcome) {
         (Some(resolvers), outcome) => settle_heap(&resolvers, outcome, context),
         (None, outcome) => {
@@ -2734,6 +2750,18 @@ fn settle_writer(
                     w.closed = promise;
                 }
             }
+        }
+    }
+    if rejected {
+        let promise = writer.downcast_ref::<Writer>().map(|w| {
+            if ready {
+                w.ready.to_js_object()
+            } else {
+                w.closed.to_js_object()
+            }
+        });
+        if let Some(promise) = promise {
+            mark_handled(context, &promise);
         }
     }
 }
