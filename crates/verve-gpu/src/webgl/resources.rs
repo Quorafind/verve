@@ -1,14 +1,15 @@
 //! WebGL texture, sampler, framebuffer, renderbuffer, and state-toggle operations.
 
-use super::WebGlContext;
 use super::constants as gl;
 use super::state::*;
 use super::texture;
+use super::{WebGlContext, prewarm_shared_webgl_device};
 
 impl WebGlContext {
     // ─── Textures & Samplers ────────────────────────────────────────────────────────────────
 
     pub fn create_texture(&mut self) -> u32 {
+        prewarm_shared_webgl_device();
         let id = self.alloc_id();
         self.textures.insert(id, GlTexture::new());
         id

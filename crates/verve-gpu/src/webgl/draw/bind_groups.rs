@@ -41,6 +41,9 @@ impl WebGlContext {
             let unit = sampler_units.get(idx).copied().unwrap_or(0) as usize;
             resolved_tex.push(self.resolve_sampler_unit(unit, sinfo.kind));
         }
+        if !self.ensure_program_gpu(prog_id) {
+            return None;
+        }
         let bgl0 = self.programs.get(&prog_id)?.bgl0.as_ref()?;
         let backend = self.backend.as_ref()?;
         let mut entries = Vec::with_capacity(1 + refl.samplers.len() * 2);
@@ -170,6 +173,9 @@ impl WebGlContext {
         if let Some(cached) = self.bg1_cache.get(&key) {
             return Some(Arc::clone(cached));
         }
+        if !self.ensure_program_gpu(prog_id) {
+            return None;
+        }
         let bgl1 = self.programs.get(&prog_id)?.bgl1.as_ref()?;
         let entries: Vec<wgpu::BindGroupEntry<'_>> = refl
             .uniform_blocks
@@ -246,24 +252,22 @@ impl WebGlContext {
             return (view, smp);
         }
         // Return fallback 1×1 black texture matching the expected sampler view dimension.
-        let backend = self.backend.as_ref().expect("backend initialized");
+        let gpu = &self.backend.as_ref().expect("backend initialized").gpu;
         let view = match kind {
             SamplerKind::Cube | SamplerKind::ICube | SamplerKind::UCube => {
-                backend.fallback_cube_view.clone()
+                gpu.fallback_cube_view.clone()
             }
-            SamplerKind::D3 | SamplerKind::I3D | SamplerKind::U3D => {
-                backend.fallback_3d_view.clone()
-            }
+            SamplerKind::D3 | SamplerKind::I3D | SamplerKind::U3D => gpu.fallback_3d_view.clone(),
             SamplerKind::D2Array | SamplerKind::I2DArray | SamplerKind::U2DArray => {
-                backend.fallback_2d_array_view.clone()
+                gpu.fallback_2d_array_view.clone()
             }
-            SamplerKind::D2Shadow => backend.fallback_depth_view.clone(),
-            _ => backend.fallback_2d_view.clone(),
+            SamplerKind::D2Shadow => gpu.fallback_depth_view.clone(),
+            _ => gpu.fallback_2d_view.clone(),
         };
         let smp = if kind.is_shadow() {
-            backend.fallback_cmp_sampler.clone()
+            gpu.fallback_cmp_sampler.clone()
         } else {
-            override_sampler.unwrap_or_else(|| backend.fallback_sampler.clone())
+            override_sampler.unwrap_or_else(|| gpu.fallback_sampler.clone())
         };
         (view, smp)
     }
