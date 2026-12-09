@@ -1,6 +1,6 @@
 # HTTP: a network service for the browser
 
-Status: 2026-12-09. Steps 1–4 merged; step 5 next.
+Status: 2026-12-09. Steps 1–5 merged.
 
 ## Where we are
 
@@ -657,6 +657,108 @@ three runs in a row. Among them:
 - **Cache modes.** `default`, `no-store`, `reload`, `no-cache`, `force-cache` and
   `only-if-cached`.
 - **Acceptance.** WPT `fetch/http-cache/`, and the repeat-visit load times.
+
+### Where step 5 left it
+
+Built, with clippy at `-D warnings` clean for `verve-net` and for what changed in `verve-browser`
+(`page_guest.rs`'s `publish` was over clippy's line limit before). Tests pass:
+- `verve-net`, every test, among them:
+  - `tests/cache.rs`, 19 tests: what is stored, freshness, validation and `304`, the six cache
+    modes, `Vary`, the partition and credentials, invalidation, the entry limit, the disk cache
+    read by a later service, and a response over HTTP/2;
+  - the unit tests of `cache/rules.rs` (freshness, age, what may be stored, `Pragma`, a `304`'s
+    headers, `Vary`) and `cache/disk.rs` (the file format, eviction, a reopened folder);
+- the kernel's `origin` tests, with the new `OriginValue::site`;
+- `verve-browser`'s `page_guest` tests (14).
+
+- **What is there.**
+  - `crates/verve-net/src/cache/`, a private cache in front of `request::exchange`, for
+    HTTP/1.1 and HTTP/2 alike:
+    - `rules.rs` holds RFC 9111 as functions of the heads: what may be stored, freshness,
+      age, the request's own `Cache-Control`, and how a `304` freshens a stored head.
+    - `mod.rs` decides what to do with each request: use the stored response, validate it,
+      or go to the network and store the answer. It keeps 64 MB of bodies in memory, at most an
+      eighth of that per entry, and drops the least recently used past the limit.
+    - `disk.rs`, when `CacheConfig::folder` names a folder, keeps a file for each entry, up to
+      512 MB. Each file is written under a temporary name and renamed into place, and the
+      folder's index is rebuilt from it on first use.
+  - The key is the top-level site, whether the request carries credentials, and the URL without
+    its fragment. A response is stored with the request's values of the headers it varies on,
+    one variant for each URL.
+  - Stored heads lose `Set-Cookie` and the connection's headers. A `304` that validates a stored
+    response passes its own `Set-Cookie` on, so the realm still sets it.
+  - The bytes of a response that may be stored are kept as `Body::keep` takes them in, up to
+    the entry limit. The entry is stored once the response has ended whole.
+  - The cache modes follow Fetch's HTTP-network-or-cache fetch:
+    - `no-store` and `reload` send `Pragma: no-cache` and `Cache-Control: no-cache`;
+    - `no-cache` sends `Cache-Control: max-age=0`;
+    - a page's own conditional request counts as `no-store`;
+    - `only-if-cached` with nothing stored fails with `ERR_CACHE_MISS`.
+  - Following RFC 9111 and the WPT tests:
+    - a request's `Cache-Control: only-if-cached` with nothing usable stored is answered `504`;
+    - a successful unsafe method drops the stored URL, and its `Location` and
+      `Content-Location` on the same origin;
+    - a response with `Pragma: no-cache` is validated each time unless it is `immutable`, as
+      Chromium and Firefox now do;
+    - `public` allows the heuristic freshness for any status.
+  - The browser (`crates/verve-browser/src/net.rs`) gives each tab a `Partition`. The tab sets
+    it from the URL it loads and the URL it commits. Its transport, which its frames and workers
+    share, puts the partition on every request.
+- **Changes from the plan.**
+  - *No profile folder.* The browser keeps its cookies in memory and has no folder of its own,
+    so the cache is in memory unless `VERVE_CACHE_DIR` names a folder. `VERVE_HTTP_CACHE=0`
+    turns it off.
+  - *The partition is the tab's top-level site.* Frames are not keyed apart from their top-level
+    document (Chromium also keys by the frame's site), and a link's navigation request carries
+    the site of the document it leaves.
+- **WPT**, against step 4's runner (`*-http4`):
+
+  | set | step 5 | step 4 | difference |
+  |---|---|---|---|
+  | `fetch/http-cache` (new) | 240/280 | 143/280 | +97, no losses |
+  | `xhr` | 1816/1826 | 1816/1826 | none |
+  | `cors` | 6483/6827 | 6508/6827 | +59, and -84 in `request-bad-port.any.worker.html` |
+  | `loads` | 2415/3772 | 2416/3773 | -1: `module/currentScript-null.html` |
+  | `frames` | 371405/375278 | 371406/375278 | -1: `module/crossorigin.html` |
+
+  - The `cors` gains:
+    - every `request-cache-*` test, in a window and in a worker: `default` 8/8, `force-cache`
+      16/16, `only-if-cached` 14/14, `reload` 12/12;
+    - `cors/304.htm` 4/4;
+    - `basic/conditional-get` 1/1.
+  - `request-bad-port` scores 168/168 run alone on both runners.
+  - `module/currentScript-null.html` passes or fails by chance on both runners, alone, cache or
+    no cache: its inline module's import fails at times with "Failed to fetch dynamically
+    imported module". That is a module-loading race in the kernel, left for later.
+  - `fetch/http-cache` still fails:
+    - `partial` (ranges: none are stored or served from the cache);
+    - `no-vary-search` (tentative);
+    - `post-patch` (a `POST` response used for a later `GET`);
+    - one `vary` test, which wants two variants kept for one URL;
+    - `split-cache.html`, which needs popups that are top-level documents of their own.
+- **Repeat visits**, measured 2026-12-09. Same setup as steps 3 and 4: through `connlog.py` and
+  the local proxy, three rounds, the step-4 probe and the step-5 probe alternating. Each run
+  loads the page twice in one process, the second time in a new tab. Medians:
+
+  | page, second visit | first 50% of items | `load` | bytes down, both visits |
+  |---|---|---|---|
+  | Wikipedia, Rust article | 0.99 s → 0.88 s | 2.10 s → 1.55 s | 189 KB → 71 KB |
+  | MDN, JavaScript | 0.55 s → 0.30 s | 0.77 s → 0.36 s | 67 KB → 42 KB |
+  | GitHub, `rust-lang/rust` | 0.86 s → 0.63 s | 1.93 s → 1.55 s | 146 KB → 94 KB |
+  | bilibili home | 471 items: 0.75 s → 0.64 s | 8.25 s → 7.91 s | 1.79 MB → 0.75 MB |
+
+  - The first visits are even, as they should be: nothing is stored yet.
+  - Bilibili's `load` waits on its own scripts and timers more than on the network, so the
+    cache moves it little.
+- **Not done.**
+  - Ranges: a request with `Range` goes to the network, and a `206` is not stored.
+  - One variant for each URL.
+  - No stale-while-revalidate.
+  - The cache does not share one network request between two requests for one URL made at
+    once; each goes to the network.
+  - Frames are not keyed by their own site.
+  - The disk cache's index lives in memory and is rebuilt by listing the folder: thousands of
+    entries cost a listing on the first miss.
 
 ## Later, each on its own
 
