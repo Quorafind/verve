@@ -274,6 +274,51 @@ fn stdin_is_read_as_an_async_iterator_and_by_readline() {
     assert_eq!(data.stdout, "end 5\n");
 }
 
+/// The shape of an ACP agent or an MCP server on stdio: the standard streams turned into web
+/// streams, a line of JSON read from one and answered on the other, and a process that exits
+/// by itself once its input is closed.
+#[test]
+fn the_standard_streams_become_web_streams_and_back() {
+    let source = "const { Readable, Writable } = require('stream');
+         const input = Readable.toWeb(process.stdin).pipeThrough(new TextDecoderStream());
+         const output = Writable.toWeb(process.stdout).getWriter();
+         (async () => {
+             let seen = '';
+             for await (const text of input) {
+                 seen += text;
+                 for (let at; (at = seen.indexOf('\\n')) >= 0; seen = seen.slice(at + 1)) {
+                     const message = JSON.parse(seen.slice(0, at));
+                     await output.write(new TextEncoder().encode(JSON.stringify({ id: message.id, result: message.method }) + '\\n'));
+                 }
+             }
+             await output.write(new TextEncoder().encode('closed\\n'));
+         })();";
+    let ran = verve(
+        &["-A", "-e", source],
+        &std::env::temp_dir(),
+        b"{\"id\":1,\"method\":\"initialize\"}\n{\"id\":2,\"method\":\"x\"}\n",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.stdout,
+        "{\"id\":1,\"result\":\"initialize\"}\n{\"id\":2,\"result\":\"x\"}\nclosed\n"
+    );
+    // Input that is a web stream's source is read to its end, and what is written to the web
+    // stream of stdout reaches it whole.
+    let piped = verve(
+        &[
+            "-A",
+            "-e",
+            "const { Readable, Writable } = require('stream'); Readable.toWeb(process.stdin).pipeTo(Writable.toWeb(process.stdout)).then(() => console.error('piped'));",
+        ],
+        &std::env::temp_dir(),
+        "caf\u{e9} ".repeat(5000).as_bytes(),
+    );
+    assert_eq!(piped.code, 0, "{}", piped.stderr);
+    assert_eq!(piped.stdout, "caf\u{e9} ".repeat(5000));
+    assert_eq!(piped.stderr, "piped\n");
+}
+
 /// Input that stays open does not keep a process that stopped reading it: what Code Mode's
 /// runner does, closing its readline once it has answered.
 #[test]
