@@ -607,9 +607,47 @@ impl Lowerer<'_, '_> {
         let entry_clif = self.clif_block(entry_mir)?;
         self.b.ins().jump(entry_clif, &[]);
 
+        let mut rpo_pos = vec![usize::MAX; self.func.blocks.len()];
+        for (pos, &bid) in rpo.iter().enumerate() {
+            rpo_pos[bid.index()] = pos;
+        }
+        let mut is_loop_header = vec![false; self.func.blocks.len()];
+        for (pos, &bid) in rpo.iter().enumerate() {
+            let mut mark = |target: BlockId| {
+                if rpo_pos[target.index()] <= pos {
+                    is_loop_header[target.index()] = true;
+                }
+            };
+            match &self.func.blocks[bid].term {
+                Terminator::Jump { target, .. } => mark(*target),
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    mark(*then_target);
+                    mark(*else_target);
+                }
+                Terminator::Switch {
+                    cases,
+                    default_target,
+                    ..
+                } => {
+                    for (_, target, _) in cases {
+                        mark(*target);
+                    }
+                    mark(*default_target);
+                }
+                Terminator::Return(_) | Terminator::Deopt { .. } => {}
+            }
+        }
+
         for &bid in rpo {
             let bb = self.clif_block(bid)?;
             self.b.switch_to_block(bb);
+            if is_loop_header[bid.index()] {
+                self.emit_requests_poll();
+            }
             for &iid in &self.func.blocks[bid].insts {
                 self.lower_inst(iid)?;
             }
@@ -797,6 +835,29 @@ impl Lowerer<'_, '_> {
             self.exception_block = Some(bb);
             bb
         }
+    }
+
+    pub(super) fn fast_reg_exit_block(&mut self) -> Block {
+        if let EntryMode::FastReg {
+            ref mut deopt_hole_bb,
+            ..
+        } = self.mode
+        {
+            if let Some(bb) = *deopt_hole_bb {
+                return bb;
+            }
+            let bb = self.b.create_block();
+            self.b.set_cold_block(bb);
+            if let EntryMode::FastReg {
+                ref mut deopt_hole_bb,
+                ..
+            } = self.mode
+            {
+                *deopt_hole_bb = Some(bb);
+            }
+            return bb;
+        }
+        self.exception_exit_block()
     }
 }
 

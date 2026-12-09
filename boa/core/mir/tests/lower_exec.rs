@@ -1123,11 +1123,22 @@ fn exec_to_bool() {
         exec2.call(&mut jcx, &[obj_host_raw.to_bits()]).0,
         Status::Deopt as u32
     );
-    let str_raw = RawValue::from_string_addr(0x0000_0020_0000).unwrap();
-    assert_eq!(
-        exec2.call(&mut jcx, &[str_raw.to_bits()]).0,
-        Status::Deopt as u32
-    );
+    let empty_str_vtable = [0u8; 64];
+    let mut nonempty_str_vtable = [0u8; 64];
+    nonempty_str_vtable[boa_jit_abi::JS_STRING_LEN_OFFSET..boa_jit_abi::JS_STRING_LEN_OFFSET + 8]
+        .copy_from_slice(&5u64.to_le_bytes());
+    let empty_str_raw = RawValue::from_string_addr(empty_str_vtable.as_ptr() as usize).unwrap();
+    let nonempty_str_raw =
+        RawValue::from_string_addr(nonempty_str_vtable.as_ptr() as usize).unwrap();
+    let (st_empty, ret_empty) = exec2.call(&mut jcx, &[empty_str_raw.to_bits()]);
+    assert_eq!(st_empty, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ret_empty).as_bool(), Some(false));
+    let (st_nonempty, ret_nonempty) = exec2.call(&mut jcx, &[nonempty_str_raw.to_bits()]);
+    assert_eq!(st_nonempty, Status::Ok as u32);
+    assert_eq!(RawValue::from_bits(ret_nonempty).as_bool(), Some(true));
+
+    let bigint_raw = boa_jit_abi::BIGINT_TAG | 0x0000_0020_0000;
+    assert_eq!(exec2.call(&mut jcx, &[bigint_raw]).0, Status::Deopt as u32);
 }
 
 #[repr(C)]

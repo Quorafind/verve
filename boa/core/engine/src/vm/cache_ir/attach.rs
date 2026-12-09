@@ -43,7 +43,10 @@ fn attach_compiled_stub(
 ) -> FeedbackIcState {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     if context.vm.jit_options.enabled {
-        let entry = context.vm.baseline.compile_ic_stub(&stub);
+        let char_table = matches!(stub.fast, super::stub::FastStub::StringChar)
+            .then(|| context.perm_latin1_char_table() as usize)
+            .unwrap_or(0);
+        let entry = context.vm.baseline.compile_ic_stub(&stub, char_table);
         stub.jit_entry.set(entry);
     }
     attach_stub_to_slot(fb_cell, fb_slot, stub, &mut context.heap)
@@ -228,6 +231,10 @@ pub(crate) fn attach_get_length(
 }
 
 /// Attaches a `GetNamed` / `GetGlobal` stub after the spec slow path produced `slot`.
+///
+/// Returns `true` if a stub was attached or the slot is already `Megamorphic`, or `false` when
+/// the receiver/holder cannot be represented by a shared-shape IC stub (e.g. unique/dictionary
+/// shape, own accessor, or non-ordinary prototype chain).
 pub(crate) fn attach_get_named(
     fb_cell: CellPtr,
     fb_slot: u32,
@@ -236,14 +243,14 @@ pub(crate) fn attach_get_named(
     object: &JsObject,
     slot: Slot,
     context: &mut Context,
-) {
+) -> bool {
     if !slot.is_cacheable() {
-        return;
+        return false;
     }
     let shape_cell = cell_shape_ptr(object.cell_ptr());
     let shape = ShapeView::from_cell(shape_cell);
     if shape.is_unique() {
-        return;
+        return false;
     }
     let key = PropertyKey::from(name.clone());
     let in_proto = slot.attributes.contains(SlotAttributes::PROTOTYPE);
@@ -252,25 +259,24 @@ pub(crate) fn attach_get_named(
     if !in_proto {
         // Own accessors share a shape across instances with distinct getter functions; skip.
         if accessor {
-            return;
+            return false;
         }
         let Some(current) = shape.lookup(&key) else {
-            return;
+            return false;
         };
         if current.index != slot.index
             || slot_descriptor_attrs(current) != slot_descriptor_attrs(slot)
         {
-            return;
+            return false;
         }
-        attach_own_get_data(
+        return attach_own_get_data(
             fb_cell, fb_slot, kind, name, shape_cell, shape, slot, context,
         );
-        return;
     }
 
     attach_proto_get(
         fb_cell, fb_slot, kind, name, shape_cell, shape, &key, slot, context,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -283,11 +289,11 @@ fn attach_own_get_data(
     shape: ShapeView<'_>,
     slot: Slot,
     context: &mut Context,
-) {
+) -> bool {
     let (in_obj, phys) = split_shared_slot(shape, slot.index);
     if FeedbackVector::ic_state(fb_cell, fb_slot) == FeedbackIcState::Megamorphic {
         insert_megamorphic(shape_cell, name, in_obj, None, phys, None, context);
-        return;
+        return true;
     }
     let mut w = CacheIrWriter::new(kind.input_count());
     let o = w.guard_to_object(w.input(0));
@@ -300,7 +306,7 @@ fn attach_own_get_data(
     w.return_value(val);
     let (ops, fields) = w.finish();
     let Ok(stub) = CacheIrStub::new(kind, ops, fields) else {
-        return;
+        return false;
     };
     let shape_root = TempRoot::new(shape_cell);
     let state = attach_compiled_stub(fb_cell, fb_slot, stub, context);
@@ -315,6 +321,7 @@ fn attach_own_get_data(
             context,
         );
     }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,24 +335,24 @@ fn attach_proto_get(
     key: &PropertyKey,
     slot: Slot,
     context: &mut Context,
-) {
+) -> bool {
     let Some(direct_proto) = shape.prototype_ptr() else {
-        return;
+        return false;
     };
     let Some(holder_cell) = resolve_prototype_holder(direct_proto, key, slot) else {
-        return;
+        return false;
     };
     let accessor = slot.attributes.is_accessor_descriptor();
     let getter_cell = if accessor {
         if !slot.attributes.has_get() {
-            return;
+            return false;
         }
         let Ok(holder_ref) = cell_try_borrow::<ErasedObjectData>(holder_cell) else {
-            return;
+            return false;
         };
         let getter = holder_ref.properties().get_slot_accessor(slot.index, false);
         let Some(g_obj) = getter.as_object() else {
-            return;
+            return false;
         };
         Some(g_obj.cell_ptr())
     } else {
@@ -367,7 +374,7 @@ fn attach_proto_get(
     let live_validity = validity_root.cell_ptr();
     let holder_shape = ShapeView::from_cell(cell_shape_ptr(live_holder));
     if holder_shape.is_unique() {
-        return;
+        return false;
     }
     let (in_obj, phys) = split_shared_slot(holder_shape, slot.index);
 
@@ -383,7 +390,7 @@ fn attach_proto_get(
                 context,
             );
         }
-        return;
+        return true;
     }
 
     let mut w = CacheIrWriter::new(kind.input_count());
@@ -401,7 +408,7 @@ fn attach_proto_get(
     w.return_value(val);
     let (ops, fields) = w.finish();
     let Ok(stub) = CacheIrStub::new(kind, ops, fields) else {
-        return;
+        return false;
     };
     let state = attach_compiled_stub(live_fb, fb_slot, stub, context);
     if state == FeedbackIcState::Megamorphic && !accessor {
@@ -415,9 +422,13 @@ fn attach_proto_get(
             context,
         );
     }
+    true
 }
 
 /// Attaches a `SetNamed` stub for an own writable data slot or a prototype setter.
+///
+/// Returns `true` if a stub was attached or the slot is already `Megamorphic`, or `false` when
+/// the receiver/property cannot be cached by a shared-shape IC stub.
 pub(crate) fn attach_set_named(
     fb_cell: CellPtr,
     fb_slot: u32,
@@ -425,14 +436,14 @@ pub(crate) fn attach_set_named(
     object: &JsObject,
     slot: Slot,
     context: &mut Context,
-) {
+) -> bool {
     if !slot.is_cacheable() {
-        return;
+        return false;
     }
     let shape_cell = cell_shape_ptr(object.cell_ptr());
     let shape = ShapeView::from_cell(shape_cell);
     if shape.is_unique() {
-        return;
+        return false;
     }
     let key = PropertyKey::from(name.clone());
     let in_proto = slot.attributes.contains(SlotAttributes::PROTOTYPE);
@@ -440,20 +451,20 @@ pub(crate) fn attach_set_named(
 
     if !in_proto {
         if accessor || shape.is_prototype_or_watched() || object.is_prototype_or_watched() {
-            return;
+            return false;
         }
         let Some(current) = shape.lookup(&key) else {
-            return;
+            return false;
         };
         if current.index != slot.index
             || slot_descriptor_attrs(current) != slot_descriptor_attrs(slot)
         {
-            return;
+            return false;
         }
         let (in_obj, phys) = split_shared_slot(shape, slot.index);
         if FeedbackVector::ic_state(fb_cell, fb_slot) == FeedbackIcState::Megamorphic {
             insert_megamorphic(shape_cell, name, in_obj, None, phys, None, context);
-            return;
+            return true;
         }
         let mut w = CacheIrWriter::new(IcKind::SetNamed.input_count());
         let (recv, val) = (w.input(0), w.input(1));
@@ -481,14 +492,15 @@ pub(crate) fn attach_set_named(
                     context,
                 );
             }
+            return true;
         }
-        return;
+        return false;
     }
 
     if !accessor || !slot.attributes.has_set() {
-        return;
+        return false;
     }
-    attach_proto_setter(fb_cell, fb_slot, shape_cell, shape, &key, slot, context);
+    attach_proto_setter(fb_cell, fb_slot, shape_cell, shape, &key, slot, context)
 }
 
 fn attach_proto_setter(
@@ -499,23 +511,23 @@ fn attach_proto_setter(
     key: &PropertyKey,
     slot: Slot,
     context: &mut Context,
-) {
+) -> bool {
     if FeedbackVector::ic_state(fb_cell, fb_slot) == FeedbackIcState::Megamorphic {
-        return;
+        return true;
     }
     let Some(direct_proto) = shape.prototype_ptr() else {
-        return;
+        return false;
     };
     let Some(holder_cell) = resolve_prototype_holder(direct_proto, key, slot) else {
-        return;
+        return false;
     };
     let setter_cell = {
         let Ok(holder_ref) = cell_try_borrow::<ErasedObjectData>(holder_cell) else {
-            return;
+            return false;
         };
         let setter = holder_ref.properties().get_slot_accessor(slot.index, true);
         let Some(s_obj) = setter.as_object() else {
-            return;
+            return false;
         };
         s_obj.cell_ptr()
     };
@@ -536,10 +548,15 @@ fn attach_proto_setter(
     let (ops, fields) = w.finish();
     if let Ok(stub) = CacheIrStub::new(IcKind::SetNamed, ops, fields) {
         let _ = attach_compiled_stub(fb_root.cell_ptr(), fb_slot, stub, context);
+        return true;
     }
+    false
 }
 
 /// Attaches an `AddSlotAndChangeShape` stub after creating a new own property on `object`.
+///
+/// Returns `true` if a stub was attached or the slot is already `Megamorphic`, or `false` when
+/// the transition cannot be cached.
 pub(crate) fn attach_add_named(
     fb_cell: CellPtr,
     fb_slot: u32,
@@ -547,38 +564,38 @@ pub(crate) fn attach_add_named(
     key: &PropertyKey,
     object: &JsObject,
     context: &mut Context,
-) {
+) -> bool {
     if FeedbackVector::ic_state(fb_cell, fb_slot) == FeedbackIcState::Megamorphic {
-        return;
+        return true;
     }
     let from_view = from.as_view();
     if !from_view.is_shared()
         || from_view.is_prototype_or_watched()
         || object.is_prototype_or_watched()
     {
-        return;
+        return false;
     }
     let (to_cell, index, direct_proto) = {
         let Ok(borrowed) = object.try_borrow() else {
-            return;
+            return false;
         };
         let to = borrowed.shape();
         if !to.is_shared() || to.is_prototype_or_watched() {
-            return;
+            return false;
         }
         let Some(Slot { index, attributes }) = to.lookup(key) else {
-            return;
+            return false;
         };
         if attributes.is_accessor_descriptor()
             || index as usize + 1 != borrowed.properties().slot_count()
         {
-            return;
+            return false;
         }
         let direct_proto = to.prototype_ptr();
         if let Some(proto_cell) = direct_proto
             && !prototype_chain_is_ordinary(proto_cell)
         {
-            return;
+            return false;
         }
         (to.cell_ptr(), index, direct_proto)
     };
@@ -604,7 +621,9 @@ pub(crate) fn attach_add_named(
     let (ops, fields) = w.finish();
     if let Ok(stub) = CacheIrStub::new(IcKind::SetNamed, ops, fields) {
         let _ = attach_compiled_stub(fb_root.cell_ptr(), fb_slot, stub, context);
+        return true;
     }
+    false
 }
 
 /// Attaches a `GetKeyed` stub for dense Array, `TypedArray`, or String indexing.

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use boa_heap::{CellPtr, RawValue, ValueTag, Visitor};
 use boa_jit_abi::{
     Bump, InstanceType, JitContext, MAX_T2_SELF_RECURSION, NULL_BITS, ObjectFlags, RuntimeFn,
-    Status, UNDEFINED_BITS,
+    Status, UNDEFINED_BITS, ZERO_REQUEST_FLAG,
 };
 use boa_masm::Assembler;
 use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
@@ -45,9 +45,10 @@ use super::helpers::{
     rt_t2_add_chain, rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice,
     rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_get_sync_iter, rt_t2_iter_step,
     rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set, rt_t2_new_map, rt_t2_new_set,
-    rt_t2_regexp_exec_bool, rt_t2_set_add, rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has,
-    rt_t2_set_keyed_generic, rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain,
-    rt_t2_string_append_owned, rt_t2_write_barrier,
+    rt_t2_parse_float, rt_t2_regexp_exec_bool, rt_t2_set_add, rt_t2_set_array_length,
+    rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic, rt_t2_store_inobject_rc,
+    rt_t2_strict_eq, rt_t2_string_append_chain, rt_t2_string_append_owned, rt_t2_string_char,
+    rt_t2_string_cmp, rt_t2_to_number, rt_t2_write_barrier,
 };
 use super::native_call::{
     NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline,
@@ -519,6 +520,40 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_c
         .map_or(UNDEFINED_BITS, RawValue::to_bits)
 }
 
+/// Returns a stable pointer to `Requests::flags` (`AtomicU8`), or [`ZERO_REQUEST_FLAG`] when no
+/// interrupt/sampling handle is attached to `context`.
+#[inline]
+pub(super) fn requests_flags_ptr(context: &Context) -> usize {
+    context.vm.requests.as_deref().map_or_else(
+        || ptr::from_ref(&ZERO_REQUEST_FLAG) as usize,
+        |r| r.flags.as_ptr() as usize,
+    )
+}
+
+/// Cold zero-GC runtime helper invoked from T2 loop headers and self-recursion sites when
+/// `*(jcx.requests_flags_ptr) != 0`.
+///
+/// Returns `0` when execution should continue (e.g. a profiler sample was taken) and `1` when an
+/// uncatchable host interrupt has been stored in `context.vm.pending_exception`.
+pub(super) extern "C" fn rt_t2_poll_requests(jcx: *mut JitContext) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    if exec.context.is_null() {
+        return 0;
+    }
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+    let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
+    match context.serve_requests() {
+        Ok(()) => 0,
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            1
+        }
+    }
+}
+
 extern "C" fn rt_t2_call_generic(
     jcx: *mut JitContext,
     callee_bits: u64,
@@ -530,6 +565,19 @@ extern "C" fn rt_t2_call_generic(
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
     // SAFETY: `exec.context` points to the live active `Context`.
     let context = unsafe { &mut *exec.context };
+    if context
+        .vm
+        .requests
+        .as_deref()
+        .is_some_and(|r| r.flags.load(core::sync::atomic::Ordering::Relaxed) != 0)
+    {
+        let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
+        if let Err(err) = context.serve_requests() {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            return UNDEFINED_BITS;
+        }
+    }
     let argc = usize::try_from(argc_u64).unwrap_or(0);
 
     let args_slice: &[u64] = if argc == 0 || args_ptr.is_null() {
@@ -573,6 +621,11 @@ extern "C" fn rt_t2_call_generic(
         },
     );
     let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
+    if let Err(err) = context.check_interrupt() {
+        context.vm.pending_exception = Some(err);
+        exec.jcx.pending_exception = 1;
+        return UNDEFINED_BITS;
+    }
 
     // Fast path 2: direct `RegExp.prototype.exec(string)` avoiding `JsObject::call` and string clone.
     if let Some(res_bits) =
@@ -612,6 +665,10 @@ extern "C" fn rt_t2_call_generic(
         }
         callee_obj.call(&this_val, &js_args, context)
     };
+
+    // Refresh in case the callee attached the first interrupt/sample handle or Latin-1 char table.
+    exec.jcx.requests_flags_ptr = requests_flags_ptr(context);
+    exec.jcx.perm_latin1_chars = context.perm_latin1_chars_ptr_or_null();
 
     match call_res {
         Ok(val) => {
@@ -666,6 +723,11 @@ extern "C" fn rt_t2_construct_generic(
         },
     );
     let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
+    if let Err(err) = context.check_interrupt() {
+        context.vm.pending_exception = Some(err);
+        exec.jcx.pending_exception = 1;
+        return UNDEFINED_BITS;
+    }
 
     let args_slice: &[u64] = if argc == 0 || args_ptr.is_null() {
         &[]
@@ -702,6 +764,10 @@ extern "C" fn rt_t2_construct_generic(
         }
         ctor_obj.construct(&js_args, None, context)
     };
+
+    // Refresh in case the constructor attached the first interrupt/sample handle or Latin-1 table.
+    exec.jcx.requests_flags_ptr = requests_flags_ptr(context);
+    exec.jcx.perm_latin1_chars = context.perm_latin1_chars_ptr_or_null();
 
     match ctor_res {
         Ok(obj) => obj
@@ -802,7 +868,6 @@ impl Drop for DirectShadowGuard {
 fn compute_fast_call_limit(context: &Context, parent_fast_depth: usize) -> u32 {
     let opts = context.vm.jit_options;
     if opts.deopt_stress != DeoptStress::Off
-        || context.vm.requests.is_some()
         || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
     {
         return 0;
@@ -839,7 +904,6 @@ fn try_direct_t2_call(
     let parent_native_depth = parent_exec.fast_call_depth as usize;
     let opts = context.vm.jit_options;
     if opts.deopt_stress != DeoptStress::Off
-        || context.vm.requests.is_some()
         || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
         || context
             .vm
@@ -1040,6 +1104,8 @@ fn try_direct_t2_call(
             code_invalidated: inv_ptr,
             self_depth: init_self_depth,
             self_entry: entry_ptr as usize,
+            requests_flags_ptr: requests_flags_ptr(context),
+            perm_latin1_chars: context.perm_latin1_chars_ptr_or_null(),
             ..JitContext::default()
         },
         context: ptr::from_mut(context),
@@ -1127,7 +1193,15 @@ fn try_direct_t2_call(
     }
     if status == Status::Exception as u32 {
         context.vm.t2_rc_pin_pool.truncate(child_rc_base);
-        if has_for_of_handlers && !context.protectors().is_intact(ProtectorKind::ArrayIterator) {
+        let is_engine_err = context
+            .vm
+            .pending_exception
+            .as_ref()
+            .is_some_and(|e| e.as_engine().is_some());
+        if !is_engine_err
+            && has_for_of_handlers
+            && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
+        {
             close_invalidated_array_iter_on_throw(context);
         }
         if parent_had_bump {
@@ -1213,6 +1287,7 @@ fn try_direct_t2_call(
 pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeFn::COUNT] {
     let mut table = [ptr::null::<u8>(); RuntimeFn::COUNT];
     table[RuntimeFn::Deoptimize.index()] = rt_t2_deoptimize as *const u8;
+    table[RuntimeFn::TieringCheck.index()] = rt_t2_poll_requests as *const u8;
     table[RuntimeFn::WriteBarrier.index()] = rt_t2_write_barrier as *const u8;
     table[RuntimeFn::GetNamedGeneric.index()] = rt_t2_get_global_decl as *const u8;
     table[RuntimeFn::SetNamedGeneric.index()] = rt_t2_store_inobject_rc as *const u8;
@@ -1240,6 +1315,10 @@ pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeF
     table[RuntimeFn::SetDelete.index()] = rt_t2_set_delete as *const u8;
     table[RuntimeFn::GetSyncIter.index()] = tramps.get_sync_iter;
     table[RuntimeFn::IterStep.index()] = tramps.iter_step;
+    table[RuntimeFn::StringChar.index()] = rt_t2_string_char as *const u8;
+    table[RuntimeFn::StringCmp.index()] = rt_t2_string_cmp as *const u8;
+    table[RuntimeFn::ParseFloat.index()] = rt_t2_parse_float as *const u8;
+    table[RuntimeFn::ToNumber.index()] = rt_t2_to_number as *const u8;
     table
 }
 
@@ -1477,6 +1556,8 @@ fn invoke_opt_code(
             code_invalidated: launch.inv_ptr,
             self_depth: launch.init_self_depth,
             self_entry: if is_osr { 0 } else { launch.entry_ptr as usize },
+            requests_flags_ptr: requests_flags_ptr(context),
+            perm_latin1_chars: context.perm_latin1_chars_ptr_or_null(),
             ..JitContext::default()
         },
         context: ptr::from_mut(context),
@@ -1544,17 +1625,24 @@ fn invoke_opt_code(
         }
         _ => {
             context.vm.t2_rc_pin_pool.truncate(rc_base);
-            if exec_ctx.active_generic_iters > 0 {
-                close_active_generic_iters_on_throw(
-                    context,
-                    exec_ctx.active_generic_iters,
-                    base_iter_len,
-                );
-            }
-            if launch.has_for_of_handlers
-                && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
-            {
-                close_invalidated_array_iter_on_throw(context);
+            let is_engine_err = context
+                .vm
+                .pending_exception
+                .as_ref()
+                .is_some_and(|e| e.as_engine().is_some());
+            if !is_engine_err {
+                if exec_ctx.active_generic_iters > 0 {
+                    close_active_generic_iters_on_throw(
+                        context,
+                        exec_ctx.active_generic_iters,
+                        base_iter_len,
+                    );
+                }
+                if launch.has_for_of_handlers
+                    && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
+                {
+                    close_invalidated_array_iter_on_throw(context);
+                }
             }
             Some(context.handle_throw())
         }

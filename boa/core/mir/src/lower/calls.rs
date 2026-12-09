@@ -7,12 +7,14 @@ use boa_jit_abi::{
 };
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I8, I32, I64};
-use cranelift_codegen::ir::{InstBuilder, SigRef, StackSlotData, StackSlotKind, Value};
+use cranelift_codegen::ir::{
+    InstBuilder, MemFlagsData, SigRef, StackSlotData, StackSlotKind, Value,
+};
 
 use crate::index::{BuiltinId, FsId, ValueId};
 use crate::ir::{CallTarget, DeoptReason};
 
-use super::{LowerError, Lowerer, ValRes, jcx_offset};
+use super::{EntryMode, LowerError, Lowerer, ValRes, jcx_offset};
 
 const WB_SPECIAL_MASK: i64 = 0x3;
 const BLOCK_OFF_MASK: i64 = 0x7FFF;
@@ -22,7 +24,46 @@ const _: () = {
 };
 
 impl Lowerer<'_, '_> {
+    pub(super) fn emit_requests_poll(&mut self) {
+        let req_ptr = self.load_jcx_ptr(jit_context_offsets::REQUESTS_FLAGS_PTR);
+        let flag = self
+            .b
+            .ins()
+            .atomic_load(I8, MemFlagsData::trusted(), req_ptr);
+        let (cold_bb, cont_bb) = (self.cold_block(), self.b.create_block());
+        self.br_nz(flag, cold_bb, cont_bb);
+
+        self.b.switch_to_block(cold_bb);
+        let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        let load_fn_bb = self.cold_block();
+        self.br_nz(table, load_fn_bb, cont_bb);
+
+        self.b.switch_to_block(load_fn_bb);
+        let fn_ptr = self.load_t(
+            self.ptr_ty,
+            table,
+            jcx_offset(RuntimeFn::TieringCheck.table_byte_offset()),
+        );
+        let call_bb = self.cold_block();
+        self.br_nz(fn_ptr, call_bb, cont_bb);
+
+        self.b.switch_to_block(call_bb);
+        let sig = self.runtime_call_sig(0);
+        let call = self.b.ins().call_indirect(sig, fn_ptr, &[self.jcx]);
+        self.meta.call_frame_states.push(None);
+        let interrupted = self.b.inst_results(call)[0];
+        let exit_bb = if matches!(self.mode, EntryMode::FastReg { .. }) {
+            self.fast_reg_exit_block()
+        } else {
+            self.exception_exit_block()
+        };
+        self.br_nz(interrupted, exit_bb, cont_bb);
+
+        self.b.switch_to_block(cont_bb);
+    }
+
     pub(super) fn lower_call_self(&mut self, args: &[ValueId], fs: FsId) -> ValRes {
+        self.emit_requests_poll();
         let entry = self.load_jcx_ptr(jit_context_offsets::SELF_ENTRY);
         let depth_off = jcx_offset(jit_context_offsets::SELF_DEPTH);
         let depth = self.load_t(I32, self.jcx, depth_off);
@@ -71,7 +112,16 @@ impl Lowerer<'_, '_> {
             .b
             .ins()
             .icmp_imm_s(IntCC::Equal, status, i64::from(Status::Ok as u32));
-        self.b.ins().brif(is_ok, ok_bb, &[], deopt_bb, &[]);
+        let non_ok_bb = self.cold_block();
+        self.b.ins().brif(is_ok, ok_bb, &[], non_ok_bb, &[]);
+
+        self.b.switch_to_block(non_ok_bb);
+        let is_exc =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, status, i64::from(Status::Exception as u32));
+        let exc_bb = self.exception_exit_block();
+        self.b.ins().brif(is_exc, exc_bb, &[], deopt_bb, &[]);
 
         self.b.switch_to_block(ok_bb);
         Ok(self.b.ins().stack_load(self.ptr_ty, I64, ret_slot, 0))
@@ -488,7 +538,7 @@ impl Lowerer<'_, '_> {
         Ok(())
     }
 
-    fn runtime_call_sig(&mut self, extra_argc: usize) -> SigRef {
+    pub(super) fn runtime_call_sig(&mut self, extra_argc: usize) -> SigRef {
         if let Some(&sig) = self.sigs.rt.get(&extra_argc) {
             return sig;
         }

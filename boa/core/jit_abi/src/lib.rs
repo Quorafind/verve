@@ -140,6 +140,14 @@ pub const STRING_CELL_FLAGS_OFFSET: usize = 12;
 pub const STRING_CELL_DATA_OFFSET: usize = 16;
 /// `StringCellHeader::flags_and_hash` bit 0: code units are UTF-16 (`u16`) instead of Latin-1 (`u8`).
 pub const STRING_CELL_FLAG_UTF16: u32 = 1 << 0;
+/// Byte offset of `JsStringVTable::len` (`usize`) from a raw `STRING_TAG` pointer (5 fn ptrs = 40).
+pub const JS_STRING_LEN_OFFSET: usize = 40;
+/// Byte offset of `JsStringVTable::kind` (`u8`) from a raw `STRING_TAG` pointer.
+pub const JS_STRING_KIND_OFFSET: usize = 48;
+/// `JsStringKind::Latin1Sequence` discriminant stored at `JS_STRING_KIND_OFFSET`.
+pub const JS_STRING_KIND_LATIN1_SEQ: u8 = 0;
+/// Byte offset of inline Latin-1 bytes in a `SequenceString<u8>` (`STRING_TAG` + `Latin1Sequence`).
+pub const JS_STRING_SEQ_DATA_OFFSET: usize = 64;
 /// Byte offset of `ShapeCell::instance_kind` (`&'static CellKind`).
 pub const SHAPE_INSTANCE_KIND_OFFSET: usize = 8;
 /// Byte offset of `ShapeCell::instance_type` (`InstanceType` / `u8`).
@@ -860,9 +868,13 @@ pub struct Bump {
     pub limit: usize,
 }
 
+/// Static read-only zero byte used as the default [`JitContext::requests_flags_ptr`] when no
+/// host interrupt or sampling handle is attached to the VM.
+pub static ZERO_REQUEST_FLAG: u8 = 0;
+
 /// Machine-code-visible execution state shared between the runtime and JIT tiers.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JitContext {
     /// Bump allocation cursor and limit for inline allocation fast paths.
     pub bump: Bump,
@@ -890,6 +902,35 @@ pub struct JitContext {
     pub self_depth: u32,
     /// Native entry pointer of the active T2 `OptCode` for direct `Op::CallSelf` recursion.
     pub self_entry: usize,
+    /// Pointer to the active VM's `Requests::flags` byte (`AtomicU8`), or [`ZERO_REQUEST_FLAG`]
+    /// when no host interrupt or profiler handle is attached.
+    pub requests_flags_ptr: usize,
+    /// Pointer to the 256-entry table of immortal `PermSpace` 1-byte Latin-1 `StringCell` raw
+    /// values (`HEAP_STRING_TAG`), or `0` if not yet initialized.
+    pub perm_latin1_chars: usize,
+}
+
+impl Default for JitContext {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            bump: Bump::default(),
+            young_limit: 0,
+            side_table_base: 0,
+            block_mask: 0,
+            stack_limit: 0,
+            runtime_table: 0,
+            deopt_buf: 0,
+            const_pool: 0,
+            code_invalidated: 0,
+            pending_exception: 0,
+            interrupt_flag: 0,
+            self_depth: 0,
+            self_entry: 0,
+            requests_flags_ptr: core::ptr::from_ref(&ZERO_REQUEST_FLAG) as usize,
+            perm_latin1_chars: 0,
+        }
+    }
 }
 
 /// Fixed byte offsets of [`JitContext`] and [`Bump`] fields checked at compile time.
@@ -930,6 +971,10 @@ pub mod jit_context_offsets {
     pub const SELF_DEPTH: usize = offset_of!(JitContext, self_depth);
     /// Byte offset of `JitContext::self_entry`.
     pub const SELF_ENTRY: usize = offset_of!(JitContext, self_entry);
+    /// Byte offset of `JitContext::requests_flags_ptr`.
+    pub const REQUESTS_FLAGS_PTR: usize = offset_of!(JitContext, requests_flags_ptr);
+    /// Byte offset of `JitContext::perm_latin1_chars`.
+    pub const PERM_LATIN1_CHARS: usize = offset_of!(JitContext, perm_latin1_chars);
 }
 
 const _: () = {
@@ -948,6 +993,8 @@ const _: () = {
     assert!(jit_context_offsets::CODE_INVALIDATED == 9 * WORD);
     assert!(jit_context_offsets::PENDING_EXCEPTION == 10 * WORD);
     assert!(jit_context_offsets::INTERRUPT_FLAG == 10 * WORD + 1);
+    assert!(jit_context_offsets::REQUESTS_FLAGS_PTR == 12 * WORD);
+    assert!(jit_context_offsets::PERM_LATIN1_CHARS == 13 * WORD);
 
     assert!(HEAP_SHAPE_BIT == 0x4);
     assert!((FORWARDING_BIT & HEAP_SHAPE_BIT) == 0);
@@ -1117,11 +1164,19 @@ pub enum RuntimeFn {
     GetSyncIter = 29,
     /// Synchronous `IteratorStep + IteratorValue` helper for non-array `for-of` loops (`HOLE_BITS` = done).
     IterStep = 30,
+    /// Zero-GC string single-code-unit indexed lookup fallback (`HOLE_BITS` on non-Latin-1 / OOB).
+    StringChar = 31,
+    /// Zero-GC lexicographic string comparison returning NaN-boxed `Int32(-1 | 0 | 1)`.
+    StringCmp = 32,
+    /// Zero-GC `parseFloat(val)` fast path for strings/numbers (`HOLE_BITS` on other types).
+    ParseFloat = 33,
+    /// Zero-GC `Number(val)` fast path for primitives/strings (`HOLE_BITS` on objects/symbols/bigints).
+    ToNumber = 34,
 }
 
 impl RuntimeFn {
     /// Total number of runtime helper entries in the dispatch table.
-    pub const COUNT: usize = 31;
+    pub const COUNT: usize = 35;
 
     /// Returns the zero-based table slot index for this helper.
     #[must_use]

@@ -9,8 +9,8 @@ use boa_jit_abi::{
     ObjectFlags, RuntimeFn, call_state,
 };
 use boa_mir::{
-    BitOp, CallTarget, ConstVal, FieldKind, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId, Repr,
-    Terminator, TypeSet, ValueId,
+    BitOp, CallTarget, ConstVal, FieldKind, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op,
+    ProtectorId, Repr, Terminator, TypeSet, ValueId,
 };
 use rustc_hash::FxHashMap;
 
@@ -150,6 +150,93 @@ impl GraphCtx {
                 return Ok(false);
             }
 
+            // Fast path 1f: zero-GC `parseFloat(x)` for strings/numbers (deopts on non-string/number).
+            if argc == 1
+                && self.snap.parse_float_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let arg0 = self.state[start];
+                let ret = self
+                    .b
+                    .emit_val(Op::CallRuntime(RuntimeFn::ParseFloat, vec![arg0]), Some(fs));
+                self.b.emit_void(Op::GuardNotHole(ret), Some(fs));
+                self.set_reg(dst, ret, TypeSet::NUMBER);
+                return Ok(false);
+            }
+
+            // Fast path 1h: zero-GC `Number(x)` for primitives/strings (deopts on objects/symbols/bigints).
+            if argc <= 1
+                && self.snap.number_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                if argc == 0 {
+                    let zero = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
+                    self.set_reg(dst, zero, TypeSet::INT32);
+                } else {
+                    let arg0 = self.state[start];
+                    let ret = self
+                        .b
+                        .emit_val(Op::CallRuntime(RuntimeFn::ToNumber, vec![arg0]), Some(fs));
+                    self.b.emit_void(Op::GuardNotHole(ret), Some(fs));
+                    self.set_reg(dst, ret, TypeSet::NUMBER);
+                }
+                return Ok(false);
+            }
+
+            // Fast path 1i: inline global `isNaN(x)` for numeric operands (`x !== x`).
+            if argc == 1
+                && self.snap.is_nan_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                if self.state_ty[start] == TypeSet::INT32 {
+                    let fval = self.c_val(ConstVal::Raw(RawValue::FALSE));
+                    self.set_reg(dst, fval, TypeSet::BOOL);
+                } else {
+                    let arg0 = self.state[start];
+                    let f = self.guard_unbox_f64_val(arg0, fs);
+                    let is_nan = self.b.emit_val(Op::CmpF64(FloatCmp::Ne, f, f), None);
+                    let boxed = self.box_bool_inverted(is_nan, false);
+                    self.set_reg(dst, boxed, TypeSet::BOOL);
+                }
+                return Ok(false);
+            }
+
+            // Fast path 1g: inline `String.prototype.charCodeAt(i)` for in-bounds Latin-1 code units.
+            if argc == 1
+                && self.snap.string_char_code_at_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let str_val = self.reg_val(this_reg);
+                self.b.emit_void(Op::GuardString(str_val), Some(fs));
+                let idx_val = self.state[start];
+                let idx = self.guard_unbox_i32_val(idx_val, fs);
+                let len = self
+                    .b
+                    .emit_val(Op::Intrinsic(IntrinsicOp::StringLength(str_val)), None);
+                self.b.emit_void(Op::GuardBounds(idx, len), Some(fs));
+                let ch = self.b.emit_val(
+                    Op::Intrinsic(IntrinsicOp::StringChar(str_val, idx)),
+                    Some(fs),
+                );
+                let byte = self
+                    .b
+                    .emit_val(Op::Intrinsic(IntrinsicOp::Latin1CharByte(ch)), None);
+                self.box_set_i32(dst, byte);
+                return Ok(false);
+            }
+
             // Fast path 2: pure direct native self-recursion (`fib`, including CJS/ESM closure-scoped).
             if self.pure_for_self_call
                 && !self.uses_this
@@ -277,6 +364,9 @@ impl GraphCtx {
         if let Some(perm_raw) = self.snap.string_literal_raws.get(idx).copied().flatten() {
             let v = self.c_val(ConstVal::Raw(perm_raw));
             self.perm_str_vals.insert(v);
+            if let Some(b) = self.snap.string_literal_bytes.get(idx).copied().flatten() {
+                self.latin1_char_vals.insert(v, Some(b));
+            }
             return Ok(v);
         }
         let Some(s) = self

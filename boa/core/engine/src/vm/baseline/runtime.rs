@@ -160,7 +160,7 @@ pub(crate) extern "C" fn rt_exec_opcode(
     if opcode == Opcode::JumpLoop
         && matches!(flow, ControlFlow::Continue(()))
         && context.vm.frames.len() == depth
-        && let Some(osr_flow) = crate::vm::opt::try_enter_osr(context)
+        && let Some(osr_flow) = crate::vm::opt::try_enter_osr(context, true)
     {
         flow = osr_flow;
     }

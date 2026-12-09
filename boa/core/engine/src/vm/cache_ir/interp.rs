@@ -218,6 +218,18 @@ fn fast_run_get(
         FastStub::StringLength => receiver.as_string().map_or(StubOutcome::Miss, |s| {
             StubOutcome::Hit(JsValue::new(s.len() as u32))
         }),
+        FastStub::StringChar => {
+            let (Some(s), Some(idx)) = (
+                receiver.as_string(),
+                key.and_then(JsValue::as_i32)
+                    .and_then(|i| usize::try_from(i).ok()),
+            ) else {
+                return StubOutcome::Miss;
+            };
+            s.code_unit_at(idx).map_or(StubOutcome::Miss, |ch| {
+                StubOutcome::Hit(JsString::from_code_unit(ch).into())
+            })
+        }
         FastStub::DenseElementLoad => {
             let (Some(o), Some(idx)) = (
                 receiver.as_object().filter(|o| cell_is_array(o.cell_ptr())),

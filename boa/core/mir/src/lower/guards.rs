@@ -3,11 +3,12 @@
 use boa_jit_abi::{
     ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAG_DETACHED, ARRAY_BUFFER_FLAG_RESIZABLE,
     ARRAY_BUFFER_FLAGS_OFFSET, ARRAY_FLAGS_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET,
-    HEAP_SHAPE_BIT, HEAP_STRING_TAG, HOLE_BITS, InstanceType, NULL_BITS, OBJECT_ELEMENTS_OFFSET,
-    OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags, SHAPE_ELEMENTS_KIND_OFFSET,
-    SHAPE_INSTANCE_TYPE_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG, TAG_MASK,
-    TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET,
-    TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET, UNDEFINED_BITS, jit_context_offsets,
+    HEAP_SHAPE_BIT, HEAP_STRING_TAG, HOLE_BITS, InstanceType, JS_STRING_LEN_OFFSET, NULL_BITS,
+    OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags,
+    SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG,
+    TAG_MASK, TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET,
+    TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET,
+    UNDEFINED_BITS, jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
@@ -548,13 +549,21 @@ impl Lowerer<'_, '_> {
         self.b.ins().jump(done_bb, &[BlockArg::Value(hs_nz)]);
 
         self.b.switch_to_block(chk_ext_rc);
-        // Reject String (0x7FFD) and BigInt (0x7FFF); all remaining top16 values are IEEE-754 f64.
-        let rc_diff = self.b.ins().iadd_imm_s(top16, -0x7FFD);
-        let is_float = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThan, rc_diff, 2);
-        self.b.ins().brif(is_float, chk_float, &[], deopt_bb, &[]);
+        // Handle external String (`0x7FFD`) inline by testing `JsStringVTable::len != 0`.
+        let is_str = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FFD);
+        let (do_str, chk_bigint) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(is_str, do_str, &[], chk_bigint, &[]);
+
+        self.b.switch_to_block(do_str);
+        let str_ptr = self.untag_pointer(v);
+        let str_len = self.load_t(I64, str_ptr, jcx_offset(JS_STRING_LEN_OFFSET));
+        let str_nz = self.b.ins().icmp_imm_s(IntCC::NotEqual, str_len, 0);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(str_nz)]);
+
+        self.b.switch_to_block(chk_bigint);
+        // Reject BigInt (`0x7FFF`); all remaining top16 values are IEEE-754 f64.
+        let is_bigint = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FFF);
+        self.b.ins().brif(is_bigint, deopt_bb, &[], chk_float, &[]);
 
         self.b.switch_to_block(chk_float);
         let f = self.b.ins().bitcast(F64, MemFlagsData::new(), v);

@@ -182,11 +182,11 @@ impl BaselineEngine {
 
     /// Compiles (or reuses) shared native x86-64 machine code for a `CacheIR` stub pattern.
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn compile_ic_stub(&mut self, stub: &CacheIrStub) -> usize {
+    pub(crate) fn compile_ic_stub(&mut self, stub: &CacheIrStub, char_table_ptr: usize) -> usize {
         if self.unavailable.is_some() {
             return 0;
         }
-        self.ic_stubs.get_or_compile(stub)
+        self.ic_stubs.get_or_compile(stub, char_table_ptr)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -413,7 +413,7 @@ pub(crate) fn try_enter_t1_at_depth(
     let code_cell_ptr = ensure_frame_baseline_code(context, &opts)?;
     let code_root = TempRoot::new(code_cell_ptr);
     if context.vm.frame().pc > 0
-        && let Some(flow) = crate::vm::opt::try_enter_osr(context)
+        && let Some(flow) = crate::vm::opt::try_enter_osr(context, false)
     {
         return Some(flow);
     }
@@ -474,7 +474,21 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
     let start = Instant::now();
     // Re-read CodeBlock after potential GC during SFI allocation.
     let cb = context.vm.frame().code_block.clone();
-    let compiled = compiler::compile_baseline(&cb, opts.max_bytecode_len, &live, &mut context.heap);
+    let string_consts: Vec<Option<boa_jit_abi::RawValue>> = cb
+        .constants
+        .iter()
+        .map(|c| match c {
+            crate::vm::Constant::String(s) => context.intern_perm_latin1_string(s),
+            _ => None,
+        })
+        .collect();
+    let compiled = compiler::compile_baseline(
+        &cb,
+        &string_consts,
+        opts.max_bytecode_len,
+        &live,
+        &mut context.heap,
+    );
     let elapsed = start.elapsed();
 
     let live_sfi = sfi_root.cell_ptr();

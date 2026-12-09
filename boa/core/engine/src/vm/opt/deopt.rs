@@ -30,7 +30,10 @@ use super::code::OptCode;
 use super::runtime::MAX_DEOPT_SLOTS;
 
 /// Maximum deoptimizations before marking a function `NO_SPECULATION` to prevent deopt loops.
-const MAX_DEOPTS_BEFORE_BAIL: u16 = 8;
+const MAX_DEOPTS_BEFORE_BAIL: u16 = 6;
+/// Maximum OSR deoptimizations before marking a function `OSR_FAILED` so unstable loops stop
+/// triggering synchronous Cranelift recompiles while still allowing whole-function T2.
+const MAX_OSR_DEOPTS_BEFORE_BAIL: u16 = 3;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume_deopted_direct_t2(
@@ -88,7 +91,19 @@ pub(super) fn resume_deopted_direct_t2(
             if let Some(base_code) = SharedFunctionInfo::from_cell(sfi).baseline_code_cell() {
                 CodeCell::set_opt_code(base_code, None);
             }
-            if SharedFunctionInfo::increment_deopt_count(sfi) >= MAX_DEOPTS_BEFORE_BAIL {
+            let deopts = SharedFunctionInfo::increment_deopt_count(sfi);
+            if super::opt_trace_enabled() {
+                // SAFETY: `opt_root` roots the live `OptCode`.
+                let reason = unsafe {
+                    OptCode::from_cell(opt_root.cell_ptr()).deopt_layouts[deopt_id as usize].reason
+                };
+                let pc = materialized_chain.first().map_or(0, |f| f.pc);
+                eprintln!(
+                    "[deopt] kind=direct reason={reason:?} pc={pc} deopts={deopts} fn={}",
+                    super::format_cb_loc(&context.vm.frame().code_block)
+                );
+            }
+            if deopts >= MAX_DEOPTS_BEFORE_BAIL {
                 FeedbackVector::or_flags(fb, feedback_flags::NO_SPECULATION);
             }
         }
@@ -146,17 +161,34 @@ pub(super) fn handle_t2_deopt(
                     CodeCell::set_osr_code(bc, next);
                 }
             }
+            // Cool down OSR ticks so T1 executes enough loop iterations to collect widened
+            // feedback instead of recompiling the same OSR loop on the very next back-edge.
+            FeedbackVector::reset_profiler_ticks(fb);
         } else {
             FeedbackVector::set_optimized_code(fb, None);
+            FeedbackVector::set_osr_code(fb, None);
             FeedbackVector::reset_tiering_counters(fb);
             if let Some(bc) = base_code {
                 CodeCell::set_opt_code(bc, None);
+                CodeCell::set_osr_code(bc, None);
             }
         }
-        if let Some(sfi) = sfi_opt
-            && SharedFunctionInfo::increment_deopt_count(sfi) >= MAX_DEOPTS_BEFORE_BAIL
-        {
-            FeedbackVector::or_flags(fb, feedback_flags::NO_SPECULATION);
+        if let Some(sfi) = sfi_opt {
+            let deopts = SharedFunctionInfo::increment_deopt_count(sfi);
+            if super::opt_trace_enabled() {
+                let pc = materialized.first().map_or(0, |f| f.pc);
+                eprintln!(
+                    "[deopt] kind={} reason={reason:?} pc={pc} deopts={deopts} fn={}",
+                    if is_osr { "osr" } else { "fn" },
+                    super::format_cb_loc(&context.vm.frame().code_block)
+                );
+            }
+            if is_osr && deopts >= MAX_OSR_DEOPTS_BEFORE_BAIL {
+                FeedbackVector::or_flags(fb, feedback_flags::OSR_FAILED);
+            }
+            if deopts >= MAX_DEOPTS_BEFORE_BAIL {
+                FeedbackVector::or_flags(fb, feedback_flags::NO_SPECULATION);
+            }
         }
     }
 

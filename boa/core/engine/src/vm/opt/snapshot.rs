@@ -60,6 +60,10 @@ impl HeapConstPool {
     pub(crate) fn resolve(&self, href: HeapRef) -> Option<CellPtr> {
         self.cells.get(href.index()).copied()
     }
+
+    pub(crate) fn into_cells(self) -> Vec<CellPtr> {
+        self.cells
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -73,7 +77,7 @@ pub(crate) enum MathIntrinsic {
     Clz32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MonoIc {
     Uninitialized,
     Unsupported,
@@ -102,6 +106,7 @@ pub(crate) enum MonoIc {
     },
     ArrayLength,
     StringLength,
+    StringChar,
     TypedArrayLength(MirTypedKind),
     DenseElementLoad,
     DenseElementStore,
@@ -145,12 +150,20 @@ pub(crate) enum BindingMeta {
         val: GlobalConstVal,
         validity: CellPtr,
     },
+    ModuleDeclarative {
+        env_cell: CellPtr,
+        slot_idx: u32,
+    },
     StackDeclarative {
         env_idx: u32,
+        parent_hops: u8,
         slot_idx: u32,
+        is_lexical: bool,
+        can_store: bool,
     },
     StackConst {
         env_idx: u32,
+        parent_hops: u8,
         expected_ctx: CellPtr,
         val: GlobalConstVal,
         validity: CellPtr,
@@ -212,8 +225,13 @@ pub(crate) type AllocShape = (CellPtr, u16);
 
 /// Compile-time snapshot of live feedback, realm objects, and binding metadata (zero GC).
 pub(crate) struct OptSnapshot {
+    pub(crate) deopt_count: u16,
     pub(crate) fb_bits: Vec<u8>,
     pub(crate) ic_entries: Vec<IcPlan>,
+    /// Unambiguous monomorphic named-load IC per `ic_index`, reused by unvisited cold sites.
+    pub(crate) fallback_named_get_ic: Vec<Option<MonoIc>>,
+    /// Unambiguous monomorphic named-store IC per `ic_index`, reused by unvisited cold sites.
+    pub(crate) fallback_named_set_ic: Vec<Option<MonoIc>>,
     pub(crate) call_entries: Vec<(u8, Option<CellPtr>)>,
     pub(crate) global_object: CellPtr,
     pub(crate) global_dict_slots: Vec<Option<DictSlot>>,
@@ -231,6 +249,10 @@ pub(crate) struct OptSnapshot {
     pub(crate) array_push_fn: Option<CellPtr>,
     pub(crate) array_pop_fn: Option<CellPtr>,
     pub(crate) regexp_exec_fn: Option<CellPtr>,
+    pub(crate) parse_float_fn: Option<CellPtr>,
+    pub(crate) number_fn: Option<CellPtr>,
+    pub(crate) is_nan_fn: Option<CellPtr>,
+    pub(crate) string_char_code_at_fn: Option<CellPtr>,
     pub(crate) map_ctor_fn: Option<CellPtr>,
     pub(crate) map_default_shape: Option<CellPtr>,
     pub(crate) set_ctor_fn: Option<CellPtr>,
@@ -245,6 +267,8 @@ pub(crate) struct OptSnapshot {
     pub(crate) string_literals: Vec<Option<JsString>>,
     /// Immortal `PermSpace` `StringCell` (`HEAP_STRING_TAG`) equivalents for short Latin-1 literals.
     pub(crate) string_literal_raws: Vec<Option<RawValue>>,
+    /// Single Latin-1 byte for 1-byte Latin-1 string literals (paired with `string_literal_raws`).
+    pub(crate) string_literal_bytes: Vec<Option<u8>>,
     pub(crate) empty_obj_shape: Option<AllocShape>,
     pub(crate) object_literal_shapes: Vec<Option<AllocShape>>,
     pub(crate) empty_array_shape: Option<CellPtr>,
@@ -253,6 +277,8 @@ pub(crate) struct OptSnapshot {
     pub(crate) packed_array_shapes: [Option<CellPtr>; 3],
     pub(crate) array_literals: Vec<Option<(CellPtr, CellPtr, u32)>>,
     pub(crate) is_length_ic: Vec<bool>,
+    /// Property key strings from `CodeBlock::ic` for megamorphic named get/set runtime fallback.
+    pub(crate) ic_names: Vec<JsString>,
     pub(crate) super_meta: Option<SuperMeta>,
     pub(crate) inline_callees: FxHashMap<usize, InlineCallee>,
     pub(crate) inline_ctors: FxHashMap<usize, CtorSnap>,
@@ -322,6 +348,7 @@ impl OptSnapshot {
             .iter()
             .map(|name| *name == crate::js_str!("length"))
             .collect();
+        let ic_names: Vec<JsString> = code.ic.iter().cloned().collect();
         let global_object = context.global_object().cell_ptr();
         let (global_dict_slots, global_env_len, global_env_validity) =
             snapshot_global_dict_slots(context, code, global_object);
@@ -370,8 +397,10 @@ impl OptSnapshot {
         let (empty_obj_shape, object_literal_shapes) = snapshot_object_shapes(context, code);
         let (empty_array_shape, packed_array_shapes, array_literals) =
             snapshot_array_shapes(array_base_shape, array_proto, code);
-        let (string_literals, string_literal_raws) = snapshot_string_literals(context, code);
+        let (string_literals, string_literal_raws, string_literal_bytes) =
+            snapshot_string_literals(context, code);
         let array_proto_obj = context.intrinsics().constructors().array().prototype();
+        let string_proto_obj = context.intrinsics().constructors().string().prototype();
         let regexp_proto_obj = context.intrinsics().constructors().regexp().prototype();
         let map_ctor = context.intrinsics().constructors().map();
         let set_ctor = context.intrinsics().constructors().set();
@@ -380,6 +409,34 @@ impl OptSnapshot {
         let array_push_fn = snapshot_builtin_method(&array_proto_obj, "push", Array::push);
         let array_pop_fn = snapshot_builtin_method(&array_proto_obj, "pop", Array::pop);
         let regexp_exec_fn = snapshot_builtin_method(&regexp_proto_obj, "exec", RegExp::exec);
+        let parse_float_fn = Some(
+            crate::object::JsObject::from(context.intrinsics().objects().parse_float()).cell_ptr(),
+        );
+        let number_fn = Some(
+            context
+                .intrinsics()
+                .constructors()
+                .number()
+                .constructor()
+                .cell_ptr(),
+        );
+        let is_nan_fn =
+            Some(crate::object::JsObject::from(context.intrinsics().objects().is_nan()).cell_ptr());
+        let string_char_code_at_fn = snapshot_builtin_method(
+            &string_proto_obj,
+            "charCodeAt",
+            crate::builtins::String::char_code_at,
+        );
+        let map_get_fn = snapshot_builtin_method(&map_proto_obj, "get", Map::get);
+        let map_set_fn = snapshot_builtin_method(&map_proto_obj, "set", Map::set);
+        let map_has_fn = snapshot_builtin_method(&map_proto_obj, "has", Map::has);
+        let map_delete_fn = snapshot_builtin_method(&map_proto_obj, "delete", Map::delete);
+        let set_add_fn = snapshot_builtin_method(&set_proto_obj, "add", Set::add);
+        let set_has_fn = snapshot_builtin_method(&set_proto_obj, "has", Set::has);
+        let set_delete_fn = snapshot_builtin_method(&set_proto_obj, "delete", Set::delete);
+        let map_ctor_fn = Some(map_ctor.constructor().cell_ptr());
+        let set_ctor_fn = Some(set_ctor.constructor().cell_ptr());
+        let math_fns = snapshot_math_fns(context);
         let map_base_shape = context
             .root_shape
             .for_type::<OrderedMap<JsValue>>()
@@ -387,9 +444,26 @@ impl OptSnapshot {
         // SAFETY: `map_base_shape` is a live `ShapeCell` under no-GC.
         let map_default_shape = unsafe { ShapeCell::from_cell(map_base_shape) }
             .lookup_prototype_transition(Some(map_proto_obj.cell_ptr()));
+        let uses_string_char = ic_entries
+            .iter()
+            .any(|p| matches!(p, IcPlan::Mono(MonoIc::StringChar)))
+            || call_entries
+                .iter()
+                .any(|&(_, t)| t.is_some() && t == string_char_code_at_fn);
+        if uses_string_char {
+            let _ = context.perm_latin1_char_table();
+        }
+        let (fallback_named_get_ic, fallback_named_set_ic) =
+            snapshot_named_ic_fallbacks(code, &ic_entries);
+        let deopt_count = code.sfi.get().map_or(0, |s| {
+            crate::vm::sfi::SharedFunctionInfo::from_cell(s).deopt_count()
+        });
         Self {
+            deopt_count,
             fb_bits,
             ic_entries,
+            fallback_named_get_ic,
+            fallback_named_set_ic,
             call_entries,
             global_object,
             global_dict_slots,
@@ -403,34 +477,100 @@ impl OptSnapshot {
             global_env_len,
             global_env_validity,
             self_fn,
-            math_fns: snapshot_math_fns(context),
+            math_fns,
             array_push_fn,
             array_pop_fn,
             regexp_exec_fn,
-            map_ctor_fn: Some(map_ctor.constructor().cell_ptr()),
+            parse_float_fn,
+            number_fn,
+            is_nan_fn,
+            string_char_code_at_fn,
+            map_ctor_fn,
             map_default_shape,
-            set_ctor_fn: Some(set_ctor.constructor().cell_ptr()),
-            map_get_fn: snapshot_builtin_method(&map_proto_obj, "get", Map::get),
-            map_set_fn: snapshot_builtin_method(&map_proto_obj, "set", Map::set),
-            map_has_fn: snapshot_builtin_method(&map_proto_obj, "has", Map::has),
-            map_delete_fn: snapshot_builtin_method(&map_proto_obj, "delete", Map::delete),
-            set_add_fn: snapshot_builtin_method(&set_proto_obj, "add", Set::add),
-            set_has_fn: snapshot_builtin_method(&set_proto_obj, "has", Set::has),
-            set_delete_fn: snapshot_builtin_method(&set_proto_obj, "delete", Set::delete),
+            set_ctor_fn,
+            map_get_fn,
+            map_set_fn,
+            map_has_fn,
+            map_delete_fn,
+            set_add_fn,
+            set_has_fn,
+            set_delete_fn,
             bindings,
             string_literals,
             string_literal_raws,
+            string_literal_bytes,
             empty_obj_shape,
             object_literal_shapes,
             empty_array_shape,
             packed_array_shapes,
             array_literals,
             is_length_ic,
+            ic_names,
             super_meta,
             inline_callees,
             inline_ctors,
         }
     }
+}
+
+fn snapshot_named_ic_fallbacks(
+    code: &CodeBlock,
+    ic_entries: &[IcPlan],
+) -> (Vec<Option<MonoIc>>, Vec<Option<MonoIc>>) {
+    use crate::vm::opcode::Instruction;
+    let mut get_by_name: FxHashMap<JsString, Option<MonoIc>> = FxHashMap::default();
+    let mut set_by_name: FxHashMap<JsString, Option<MonoIc>> = FxHashMap::default();
+    let record = |map: &mut FxHashMap<JsString, Option<MonoIc>>, name: &JsString, ic: MonoIc| {
+        map.entry(name.clone())
+            .and_modify(|slot| {
+                if *slot != Some(ic) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(ic));
+    };
+    let bytes = &code.bytecode.bytes;
+    let mut pc = 0usize;
+    while pc < bytes.len() {
+        let (instr, next_pc) = code.bytecode.next_instruction(pc);
+        match instr {
+            Instruction::GetPropertyByName { ic_index, slot, .. }
+            | Instruction::GetLengthProperty { ic_index, slot, .. } => {
+                if let Some(name) = code.ic.get(usize::from(ic_index))
+                    && let Some(IcPlan::Mono(
+                        ic @ (MonoIc::OwnFixedLoad { .. }
+                        | MonoIc::OwnDynamicLoad { .. }
+                        | MonoIc::ArrayLength
+                        | MonoIc::StringLength),
+                    )) = ic_entries.get(usize::from(slot))
+                {
+                    record(&mut get_by_name, name, *ic);
+                }
+            }
+            Instruction::SetPropertyByName { ic_index, slot, .. } => {
+                if let Some(name) = code.ic.get(usize::from(ic_index))
+                    && let Some(IcPlan::Mono(
+                        ic @ (MonoIc::OwnFixedStore { .. } | MonoIc::OwnDynamicStore { .. }),
+                    )) = ic_entries.get(usize::from(slot))
+                {
+                    record(&mut set_by_name, name, *ic);
+                }
+            }
+            _ => {}
+        }
+        pc = next_pc;
+    }
+    let get_out = code
+        .ic
+        .iter()
+        .map(|name| get_by_name.get(name).copied().flatten())
+        .collect();
+    let set_out = code
+        .ic
+        .iter()
+        .map(|name| set_by_name.get(name).copied().flatten())
+        .collect();
+    (get_out, set_out)
 }
 
 fn snapshot_bindings(
@@ -439,9 +579,49 @@ fn snapshot_bindings(
     depth: u8,
     callee_env_cell: Option<CellPtr>,
 ) -> Vec<BindingMeta> {
+    const MAX_PARENT_HOPS: u8 = 8;
     let env = context.vm.frame().realm.environment();
     let global_env = (!env.poisoned()).then(|| env.kind().as_global()).flatten();
     let frame_envs = &context.vm.frame().environments;
+
+    // Choose the deepest live `ContextCell`-backed stack environment referenced by `code.bindings`
+    // as `base_env_idx` so outer stack scopes are reached via `ContextHeader::parent` hops.
+    let base_env_idx = if depth == 0 {
+        code.bindings
+            .iter()
+            .filter_map(|b| match b.scope() {
+                BindingLocatorScope::Stack(idx) => {
+                    let decl = frame_envs.get(idx as usize)?.as_declarative()?;
+                    (!decl.poisoned() && decl.context_cell().is_some()).then_some(idx)
+                }
+                _ => None,
+            })
+            .max()
+    } else {
+        None
+    };
+    let base_ctx = if depth == 0 {
+        base_env_idx.and_then(|idx| {
+            frame_envs
+                .get(idx as usize)
+                .and_then(|e| e.as_declarative())
+                .and_then(|d| d.context_cell())
+        })
+    } else {
+        callee_env_cell
+    };
+    let find_hops = |target_ctx: CellPtr| -> Option<u8> {
+        let mut cur = base_ctx?;
+        for hops in 0..=MAX_PARENT_HOPS {
+            if cur == target_ctx {
+                return Some(hops);
+            }
+            // SAFETY: `cur` is a live `ContextCell` reachable from the active frame under no-GC.
+            cur = unsafe { crate::environments::context_cell::context_cell_parent(cur) }?;
+        }
+        None
+    };
+
     code.bindings
         .iter()
         .map(|b| match b.scope() {
@@ -468,6 +648,36 @@ fn snapshot_bindings(
                 } else {
                     None
                 };
+                if let Some(decl) = target_decl
+                    && let Some(mod_env) = decl.kind().as_module()
+                {
+                    if decl.poisoned() {
+                        return BindingMeta::Other;
+                    }
+                    if let Some((raw, validity)) = mod_env.const_slot_snapshot(slot_idx)
+                        && let Some(val) = global_const_val_from_raw(raw)
+                    {
+                        return BindingMeta::GlobalConst { val, validity };
+                    }
+                    return BindingMeta::ModuleDeclarative {
+                        env_cell: decl.cell_ptr(),
+                        slot_idx,
+                    };
+                }
+                let (resolved_env_idx, parent_hops) = if depth == 0 {
+                    if let (Some(base_idx), Some(t_ctx)) =
+                        (base_env_idx, target_decl.and_then(|d| d.context_cell()))
+                    {
+                        let Some(hops) = find_hops(t_ctx) else {
+                            return BindingMeta::Other;
+                        };
+                        (base_idx, hops)
+                    } else {
+                        (env_idx, 0)
+                    }
+                } else {
+                    (env_idx, 0)
+                };
                 let allow_stack_const = depth > 0
                     || code.sfi.get().is_none_or(|sfi| {
                         crate::vm::sfi::SharedFunctionInfo::from_cell(sfi).deopt_count() == 0
@@ -484,13 +694,26 @@ fn snapshot_bindings(
                     && let Some(val @ GlobalConstVal::Object(_)) = global_const_val_from_raw(raw)
                 {
                     return BindingMeta::StackConst {
-                        env_idx,
+                        env_idx: resolved_env_idx,
+                        parent_hops,
                         expected_ctx: func_env.context_cell(),
                         val,
                         validity,
                     };
                 }
-                BindingMeta::StackDeclarative { env_idx, slot_idx }
+                let is_lexical = target_decl.is_some_and(|d| d.is_lexical());
+                let can_store = target_decl.is_some_and(|d| {
+                    !d.poisoned()
+                        && !d.is_deleted_binding(slot_idx)
+                        && (is_lexical || d.is_function())
+                });
+                BindingMeta::StackDeclarative {
+                    env_idx: resolved_env_idx,
+                    parent_hops,
+                    slot_idx,
+                    is_lexical,
+                    can_store,
+                }
             }
             BindingLocatorScope::GlobalObject => BindingMeta::Other,
         })
@@ -818,20 +1041,32 @@ fn snapshot_array_shapes(
 fn snapshot_string_literals(
     context: &mut Context,
     code: &CodeBlock,
-) -> (Vec<Option<JsString>>, Vec<Option<RawValue>>) {
+) -> (
+    Vec<Option<JsString>>,
+    Vec<Option<RawValue>>,
+    Vec<Option<u8>>,
+) {
     let mut lits = Vec::with_capacity(code.constants.len());
     let mut raws = Vec::with_capacity(code.constants.len());
+    let mut bytes_out = Vec::with_capacity(code.constants.len());
     for c in &code.constants {
         if let Constant::String(s) = c {
             let perm = context.intern_perm_latin1_string(s);
+            let single_byte = perm.and_then(|_| {
+                let js_str = s.as_str();
+                let b = js_str.as_latin1()?;
+                (b.len() == 1).then(|| b[0])
+            });
             lits.push(Some(s.clone()));
             raws.push(perm);
+            bytes_out.push(single_byte);
         } else {
             lits.push(None);
             raws.push(None);
+            bytes_out.push(None);
         }
     }
-    (lits, raws)
+    (lits, raws, bytes_out)
 }
 
 fn snapshot_builtin_method(
@@ -1214,6 +1449,9 @@ fn snapshot_ic_slot(fb: CellPtr, slot: u32) -> IcPlan {
     if state == FeedbackIcState::Uninitialized {
         return IcPlan::Mono(MonoIc::Uninitialized);
     }
+    if state == FeedbackIcState::Megamorphic {
+        return IcPlan::Mono(MonoIc::Unsupported);
+    }
     let Some(mut cur_opt) = FeedbackVector::ic_stub_head(fb, slot) else {
         return IcPlan::Mono(MonoIc::Uninitialized);
     };
@@ -1319,6 +1557,7 @@ fn classify_stub(stub: &CacheIrStub) -> MonoIc {
         }),
         FastStub::ArrayLength => MonoIc::ArrayLength,
         FastStub::StringLength => MonoIc::StringLength,
+        FastStub::StringChar => MonoIc::StringChar,
         FastStub::DenseElementLoad => MonoIc::DenseElementLoad,
         FastStub::DenseElementStore => MonoIc::DenseElementStore,
         FastStub::TypedElementLoad | FastStub::TypedElementStore | FastStub::None => {

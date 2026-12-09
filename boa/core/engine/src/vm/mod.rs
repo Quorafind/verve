@@ -173,6 +173,10 @@ pub struct Vm {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) t2_rc_pin_pool: Vec<crate::heap::TracedValue>,
 
+    /// Per-VM background T2 compiler queue and moving-GC roots for in-flight jobs.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) bg_opt: opt::bg::BgOptState,
+
     /// Reusable `boa_regex` R2 JIT backtracking stack (avoids per-call TLS `RefCell` borrow).
     pub(crate) regex_bt_stack: Vec<u64>,
 
@@ -316,6 +320,8 @@ impl Vm {
             active_t2_execs: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             t2_rc_pin_pool: Vec::new(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            bg_opt: opt::bg::BgOptState::new(),
             regex_bt_stack: Vec::new(),
             #[cfg(feature = "trace")]
             trace: false,

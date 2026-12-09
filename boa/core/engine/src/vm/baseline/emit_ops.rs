@@ -8,8 +8,9 @@
 
 use boa_jit_abi::{
     BOOLEAN_TAG, CANONICAL_NAN, FALSE_BITS, FEEDBACK_SLOT_BITS_OFFSET, FEEDBACK_SLOT_SIZE,
-    FEEDBACK_VECTOR_BUDGET_OFFSET, FEEDBACK_VECTOR_SLOTS_OFFSET, INT32_TAG, NULL_BITS, TRUE_BITS,
-    UNDEFINED_BITS, compare_bits, type_bits,
+    FEEDBACK_VECTOR_BUDGET_OFFSET, FEEDBACK_VECTOR_SLOTS_OFFSET, INT32_TAG, NULL_BITS,
+    STRING_CELL_DATA_OFFSET, STRING_CELL_FLAG_UTF16, STRING_CELL_FLAGS_OFFSET,
+    STRING_CELL_LEN_OFFSET, TRUE_BITS, UNDEFINED_BITS, compare_bits, type_bits,
 };
 use boa_masm::Label;
 use boa_masm::macro_asm::MacroAssembler;
@@ -82,7 +83,15 @@ fn fb_bits_offset(slot: IndexOperand) -> Option<i32> {
     i32::try_from(off).ok()
 }
 
-impl BaselineCompiler {
+/// Nullish jump condition for `JumpIfNotUndefined`, `JumpIfNullOrUndefined`, and `Coalesce`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NullishJumpKind {
+    NotUndefined,
+    NullOrUndefined,
+    NotNullOrUndefined,
+}
+
+impl BaselineCompiler<'_> {
     /// Records monotonic feedback `bits` at `slot` using `R14` (`FB`) if non-null.
     pub(crate) fn emit_or_feedback_bits(&mut self, slot: IndexOperand, bits: u8) {
         if !self.has_feedback {
@@ -405,6 +414,7 @@ impl BaselineCompiler {
         let done = self.masm.new_label();
         let slow = self.push_slow_opcode(pc, next_pc, done);
         let try_f64 = self.masm.new_label();
+        let try_str = self.masm.new_label();
 
         let asm = self.masm.asm_mut();
         asm.mov_rm(Gpr::Rax, reg_mem(lhs));
@@ -412,7 +422,7 @@ impl BaselineCompiler {
         asm.mov_rr(Gpr::R10, Gpr::Rax);
         asm.shr_imm(Gpr::R10, 48);
         asm.cmp32_ri(Gpr::R10, INT32_HI);
-        asm.jcc(Cond::Ne, try_f64);
+        asm.jcc(Cond::Ne, try_str);
         asm.mov_rr(Gpr::R11, Gpr::Rdx);
         asm.shr_imm(Gpr::R11, 48);
         asm.cmp32_ri(Gpr::R11, INT32_HI);
@@ -424,6 +434,81 @@ impl BaselineCompiler {
         asm.mov_ri64(Gpr::R10, BOOLEAN_TAG);
         asm.or_rr(Gpr::Rax, Gpr::R10);
         self.emit_or_feedback_bits(fb_slot, compare_bits::INT32);
+        self.emit_store_non_rc_rax(dst);
+        self.masm.jump(done);
+
+        // Fast path for Latin-1 `HeapString` comparisons (`c === 'M'`, `c >= '0'`, `c <= '9'`).
+        let _ = self.masm.bind(try_str);
+        let asm = self.masm.asm_mut();
+        asm.cmp32_ri(Gpr::R10, HEAP_STRING_HI);
+        asm.jcc(Cond::Ne, try_f64);
+        asm.mov_rr(Gpr::R11, Gpr::Rdx);
+        asm.shr_imm(Gpr::R11, 48);
+        asm.cmp32_ri(Gpr::R11, HEAP_STRING_HI);
+        asm.jcc(Cond::Ne, slow);
+        if matches!(op, CmpOp::StrictEq | CmpOp::StrictNe) {
+            let not_same = self.masm.new_label();
+            let asm = self.masm.asm_mut();
+            asm.cmp_rr(Gpr::Rax, Gpr::Rdx);
+            asm.jcc(Cond::Ne, not_same);
+            self.masm.load_imm64(
+                Gpr::Rax,
+                if op == CmpOp::StrictEq {
+                    TRUE_BITS
+                } else {
+                    FALSE_BITS
+                },
+            );
+            self.emit_or_feedback_bits(fb_slot, compare_bits::STRING);
+            self.emit_store_non_rc_rax(dst);
+            self.masm.jump(done);
+            let _ = self.masm.bind(not_same);
+        }
+        // Single-byte Latin-1 `StringCell` comparison (`len == 1 && !UTF16`).
+        let asm = self.masm.asm_mut();
+        asm.shl_imm(Gpr::Rax, 16);
+        asm.shr_imm(Gpr::Rax, 16);
+        asm.shl_imm(Gpr::Rdx, 16);
+        asm.shr_imm(Gpr::Rdx, 16);
+        asm.mov32_rm(Gpr::R10, Mem::disp(Gpr::Rax, STRING_CELL_LEN_OFFSET as i32));
+        asm.cmp32_ri(Gpr::R10, 1);
+        asm.jcc(Cond::Ne, slow);
+        asm.mov32_rm(Gpr::R11, Mem::disp(Gpr::Rdx, STRING_CELL_LEN_OFFSET as i32));
+        asm.cmp32_ri(Gpr::R11, 1);
+        asm.jcc(Cond::Ne, slow);
+        asm.mov32_rm(
+            Gpr::R10,
+            Mem::disp(Gpr::Rax, STRING_CELL_FLAGS_OFFSET as i32),
+        );
+        asm.mov32_rm(
+            Gpr::R11,
+            Mem::disp(Gpr::Rdx, STRING_CELL_FLAGS_OFFSET as i32),
+        );
+        asm.or32_rr(Gpr::R10, Gpr::R11);
+        asm.test32_ri(Gpr::R10, STRING_CELL_FLAG_UTF16);
+        asm.jcc(Cond::Ne, slow);
+        asm.movzx_rm8(
+            Gpr::Rax,
+            Mem::disp(Gpr::Rax, STRING_CELL_DATA_OFFSET as i32),
+        );
+        asm.movzx_rm8(
+            Gpr::Rdx,
+            Mem::disp(Gpr::Rdx, STRING_CELL_DATA_OFFSET as i32),
+        );
+        asm.cmp32_rr(Gpr::Rax, Gpr::Rdx);
+        let ucond = match op {
+            CmpOp::Lt => Cond::B,
+            CmpOp::Le => Cond::Be,
+            CmpOp::Gt => Cond::A,
+            CmpOp::Ge => Cond::Ae,
+            CmpOp::StrictEq => Cond::E,
+            CmpOp::StrictNe => Cond::Ne,
+        };
+        asm.setcc_r(ucond, Gpr::Rax);
+        asm.and32_ri(Gpr::Rax, 1);
+        asm.mov_ri64(Gpr::R10, BOOLEAN_TAG);
+        asm.or_rr(Gpr::Rax, Gpr::R10);
+        self.emit_or_feedback_bits(fb_slot, compare_bits::STRING);
         self.emit_store_non_rc_rax(dst);
         self.masm.jump(done);
 
@@ -485,6 +570,7 @@ impl BaselineCompiler {
         let done = self.masm.new_label();
         let slow = self.push_slow_opcode(pc, next_pc, done);
         let try_f64 = self.masm.new_label();
+        let try_str = self.masm.new_label();
 
         let asm = self.masm.asm_mut();
         asm.mov_rm(Gpr::Rax, reg_mem(lhs));
@@ -492,7 +578,7 @@ impl BaselineCompiler {
         asm.mov_rr(Gpr::R10, Gpr::Rax);
         asm.shr_imm(Gpr::R10, 48);
         asm.cmp32_ri(Gpr::R10, INT32_HI);
-        asm.jcc(Cond::Ne, try_f64);
+        asm.jcc(Cond::Ne, try_str);
         asm.mov_rr(Gpr::R11, Gpr::Rdx);
         asm.shr_imm(Gpr::R11, 48);
         asm.cmp32_ri(Gpr::R11, INT32_HI);
@@ -502,6 +588,58 @@ impl BaselineCompiler {
         let asm = self.masm.asm_mut();
         asm.cmp32_rr(Gpr::Rax, Gpr::Rdx);
         asm.jcc(op.int_cond().invert(), target);
+        asm.jmp(done);
+
+        // Single-byte Latin-1 `HeapString` relational comparison + jump (`c >= '0'`, `c <= '9'`).
+        let _ = self.masm.bind(try_str);
+        let asm = self.masm.asm_mut();
+        asm.cmp32_ri(Gpr::R10, HEAP_STRING_HI);
+        asm.jcc(Cond::Ne, try_f64);
+        asm.mov_rr(Gpr::R11, Gpr::Rdx);
+        asm.shr_imm(Gpr::R11, 48);
+        asm.cmp32_ri(Gpr::R11, HEAP_STRING_HI);
+        asm.jcc(Cond::Ne, slow);
+        asm.shl_imm(Gpr::Rax, 16);
+        asm.shr_imm(Gpr::Rax, 16);
+        asm.shl_imm(Gpr::Rdx, 16);
+        asm.shr_imm(Gpr::Rdx, 16);
+        asm.mov32_rm(Gpr::R10, Mem::disp(Gpr::Rax, STRING_CELL_LEN_OFFSET as i32));
+        asm.cmp32_ri(Gpr::R10, 1);
+        asm.jcc(Cond::Ne, slow);
+        asm.mov32_rm(Gpr::R11, Mem::disp(Gpr::Rdx, STRING_CELL_LEN_OFFSET as i32));
+        asm.cmp32_ri(Gpr::R11, 1);
+        asm.jcc(Cond::Ne, slow);
+        asm.mov32_rm(
+            Gpr::R10,
+            Mem::disp(Gpr::Rax, STRING_CELL_FLAGS_OFFSET as i32),
+        );
+        asm.mov32_rm(
+            Gpr::R11,
+            Mem::disp(Gpr::Rdx, STRING_CELL_FLAGS_OFFSET as i32),
+        );
+        asm.or32_rr(Gpr::R10, Gpr::R11);
+        asm.test32_ri(Gpr::R10, STRING_CELL_FLAG_UTF16);
+        asm.jcc(Cond::Ne, slow);
+        self.emit_or_feedback_bits(fb_slot, compare_bits::STRING);
+        let asm = self.masm.asm_mut();
+        asm.movzx_rm8(
+            Gpr::Rax,
+            Mem::disp(Gpr::Rax, STRING_CELL_DATA_OFFSET as i32),
+        );
+        asm.movzx_rm8(
+            Gpr::Rdx,
+            Mem::disp(Gpr::Rdx, STRING_CELL_DATA_OFFSET as i32),
+        );
+        asm.cmp32_rr(Gpr::Rax, Gpr::Rdx);
+        let not_ucond = match op {
+            CmpOp::Lt => Cond::Ae,
+            CmpOp::Le => Cond::A,
+            CmpOp::Gt => Cond::Be,
+            CmpOp::Ge => Cond::B,
+            CmpOp::StrictEq => Cond::Ne,
+            CmpOp::StrictNe => Cond::E,
+        };
+        asm.jcc(not_ucond, target);
         asm.jmp(done);
 
         let _ = self.masm.bind(try_f64);
@@ -574,27 +712,147 @@ impl BaselineCompiler {
         let _ = self.masm.bind(done);
     }
 
-    /// Emits inline `JumpIfNotUndefined` or `JumpIfNullOrUndefined`.
+    /// Emits inline `JumpIfNotUndefined`, `JumpIfNullOrUndefined`, or `Coalesce`.
     pub(crate) fn emit_jump_if_nullish(
         &mut self,
-        only_not_undefined: bool,
+        kind: NullishJumpKind,
         address: Address,
         value: RegisterOperand,
     ) {
         let target = self.label_for_pc(u32::from(address));
         let asm = self.masm.asm_mut();
         asm.mov_rm(Gpr::Rax, reg_mem(value));
-        if only_not_undefined {
-            asm.mov_ri64(Gpr::R10, UNDEFINED_BITS);
-            asm.cmp_rr(Gpr::Rax, Gpr::R10);
-            asm.jcc(Cond::Ne, target);
-        } else {
-            // `(raw & !1) == NULL_BITS` matches `NULL_BITS` and `UNDEFINED_BITS` exclusively.
-            asm.and_ri(Gpr::Rax, !1);
-            asm.mov_ri64(Gpr::R10, NULL_BITS);
-            asm.cmp_rr(Gpr::Rax, Gpr::R10);
-            asm.jcc(Cond::E, target);
+        match kind {
+            NullishJumpKind::NotUndefined => {
+                asm.mov_ri64(Gpr::R10, UNDEFINED_BITS);
+                asm.cmp_rr(Gpr::Rax, Gpr::R10);
+                asm.jcc(Cond::Ne, target);
+            }
+            NullishJumpKind::NullOrUndefined => {
+                // `(raw & !1) == NULL_BITS` matches `NULL_BITS` and `UNDEFINED_BITS` exclusively.
+                asm.and_ri(Gpr::Rax, !1);
+                asm.mov_ri64(Gpr::R10, NULL_BITS);
+                asm.cmp_rr(Gpr::Rax, Gpr::R10);
+                asm.jcc(Cond::E, target);
+            }
+            NullishJumpKind::NotNullOrUndefined => {
+                asm.and_ri(Gpr::Rax, !1);
+                asm.mov_ri64(Gpr::R10, NULL_BITS);
+                asm.cmp_rr(Gpr::Rax, Gpr::R10);
+                asm.jcc(Cond::Ne, target);
+            }
         }
+    }
+
+    /// Emits inline `Case` (`if value === condition { goto target }`) with fast paths for
+    /// `Int32` and `HeapString` (including single-instruction pointer hit and 1-byte Latin-1
+    /// comparison), eliminating `T1Exit::JumpPc` on `switch` statements.
+    pub(crate) fn emit_case(
+        &mut self,
+        address: Address,
+        value: RegisterOperand,
+        condition: RegisterOperand,
+        pc: u32,
+        next_pc: u32,
+    ) {
+        self.emit_strict_eq_jump(true, address, value, condition, pc, next_pc);
+    }
+
+    /// Emits inline `JumpIfNotEqual` (`if lhs != rhs { goto target }`) for `Int32` and
+    /// `HeapString` operands.
+    pub(crate) fn emit_jump_if_not_equal(
+        &mut self,
+        address: Address,
+        lhs: RegisterOperand,
+        rhs: RegisterOperand,
+        pc: u32,
+        next_pc: u32,
+    ) {
+        self.emit_strict_eq_jump(false, address, lhs, rhs, pc, next_pc);
+    }
+
+    fn emit_strict_eq_jump(
+        &mut self,
+        jump_on_eq: bool,
+        address: Address,
+        lhs: RegisterOperand,
+        rhs: RegisterOperand,
+        pc: u32,
+        next_pc: u32,
+    ) {
+        let target = self.label_for_pc(u32::from(address));
+        let done = self.masm.new_label();
+        let slow = self.push_slow_opcode(pc, next_pc, done);
+        let check_heap_str = self.masm.new_label();
+        let on_eq = if jump_on_eq { target } else { done };
+        let on_ne = if jump_on_eq { done } else { target };
+
+        let asm = self.masm.asm_mut();
+        asm.mov_rm(Gpr::Rax, reg_mem(lhs));
+        asm.mov_rm(Gpr::Rdx, reg_mem(rhs));
+        asm.mov_rr(Gpr::R10, Gpr::Rax);
+        asm.shr_imm(Gpr::R10, 48);
+        asm.mov_rr(Gpr::R11, Gpr::Rdx);
+        asm.shr_imm(Gpr::R11, 48);
+
+        // Int32 fast path: both `INT32_TAG` -> direct 32-bit compare.
+        asm.cmp32_ri(Gpr::R10, INT32_HI);
+        asm.jcc(Cond::Ne, check_heap_str);
+        asm.cmp32_ri(Gpr::R11, INT32_HI);
+        asm.jcc(Cond::Ne, slow);
+        asm.cmp32_rr(Gpr::Rax, Gpr::Rdx);
+        asm.jcc(Cond::E, on_eq);
+        if !jump_on_eq {
+            asm.jmp(target);
+        } else {
+            asm.jmp(done);
+        }
+
+        // HeapString fast path: bit equality -> equal; different len or 1-byte Latin-1 -> exact.
+        let _ = self.masm.bind(check_heap_str);
+        let asm = self.masm.asm_mut();
+        asm.cmp32_ri(Gpr::R10, HEAP_STRING_HI);
+        asm.jcc(Cond::Ne, slow);
+        asm.cmp32_ri(Gpr::R11, HEAP_STRING_HI);
+        asm.jcc(Cond::Ne, slow);
+        asm.cmp_rr(Gpr::Rax, Gpr::Rdx);
+        asm.jcc(Cond::E, on_eq);
+
+        asm.shl_imm(Gpr::Rax, 16);
+        asm.shr_imm(Gpr::Rax, 16);
+        asm.shl_imm(Gpr::Rdx, 16);
+        asm.shr_imm(Gpr::Rdx, 16);
+        asm.mov32_rm(Gpr::R10, Mem::disp(Gpr::Rax, STRING_CELL_LEN_OFFSET as i32));
+        asm.mov32_rm(Gpr::R11, Mem::disp(Gpr::Rdx, STRING_CELL_LEN_OFFSET as i32));
+        asm.cmp32_rr(Gpr::R10, Gpr::R11);
+        asm.jcc(Cond::Ne, on_ne);
+        asm.cmp32_ri(Gpr::R10, 1);
+        asm.jcc(Cond::Ne, slow);
+        asm.mov32_rm(
+            Gpr::R10,
+            Mem::disp(Gpr::Rax, STRING_CELL_FLAGS_OFFSET as i32),
+        );
+        asm.mov32_rm(
+            Gpr::R11,
+            Mem::disp(Gpr::Rdx, STRING_CELL_FLAGS_OFFSET as i32),
+        );
+        asm.or32_rr(Gpr::R10, Gpr::R11);
+        asm.test32_ri(Gpr::R10, STRING_CELL_FLAG_UTF16);
+        asm.jcc(Cond::Ne, slow);
+        asm.movzx_rm8(
+            Gpr::Rax,
+            Mem::disp(Gpr::Rax, STRING_CELL_DATA_OFFSET as i32),
+        );
+        asm.movzx_rm8(
+            Gpr::Rdx,
+            Mem::disp(Gpr::Rdx, STRING_CELL_DATA_OFFSET as i32),
+        );
+        asm.cmp32_rr(Gpr::Rax, Gpr::Rdx);
+        asm.jcc(Cond::E, on_eq);
+        if !jump_on_eq {
+            asm.jmp(target);
+        }
+        let _ = self.masm.bind(done);
     }
 
     /// Emits inline `JumpLoop` deducting `FeedbackVector::budget` directly and jumping back with
@@ -605,7 +863,7 @@ impl BaselineCompiler {
         let target = self.label_for_pc(target_u32);
         let done = self.masm.new_label();
         let slow = self.push_slow_opcode(pc, next_pc, done);
-        let back_dist = next_pc.saturating_sub(target_u32).max(1) as i32;
+        let back_dist = next_pc.saturating_sub(target_u32).clamp(1, 256) as i32;
 
         let asm = self.masm.asm_mut();
         // Check `rctx.loop_limit_active == 0` and `R14 (FB) != null`.

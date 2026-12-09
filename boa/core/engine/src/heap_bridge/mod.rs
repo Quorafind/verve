@@ -99,6 +99,8 @@ impl Vm {
         if !self.active_t2_execs.is_empty() {
             crate::vm::opt::native_call::trace_active_t2_execs(&self.active_t2_execs, visitor);
         }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        self.bg_opt.trace_roots(visitor);
     }
 }
 

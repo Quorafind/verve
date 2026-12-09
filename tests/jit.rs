@@ -191,3 +191,388 @@ fn background_jit_does_not_leak_in_flight_slots_for_one_shot_functions() {
         assert_eq!(verve::print(&v), "399000");
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn t2_compiles_and_interrupts_loop_when_interrupt_handle_is_attached() {
+    use verve::boa_engine::Source;
+    use verve::boa_engine::error::{EngineError, RuntimeLimitError};
+
+    let mut rt = Runtime::new();
+    rt.set_jit_enabled(true);
+    let handle = rt.interrupt_handle();
+    let before = rt.jit_stats().compiled;
+
+    rt.eval(
+        "function spin(forever) {
+            let s = 0;
+            for (let i = 0; forever || i < 200; i++) {
+                s = (s + i) | 0;
+            }
+            return s;
+        }
+        let total = 0;
+        for (let k = 0; k < 40; k++) total = (total + spin(false)) | 0;
+        total",
+    )
+    .expect("warmup runs");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut compiled_delta = rt.jit_stats().compiled - before;
+    while compiled_delta < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        rt.eval("spin(false)").expect("warmup poll runs");
+        compiled_delta = rt.jit_stats().compiled - before;
+    }
+    assert!(
+        compiled_delta >= 2,
+        "spin must tier up past T1 into T2 even with an interrupt handle attached (compiled_delta={compiled_delta})"
+    );
+
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        handle.interrupt();
+    });
+    let err = rt
+        .context()
+        .eval(Source::from_bytes(
+            "try { spin(true); } catch (e) { 'caught'; }",
+        ))
+        .expect_err("T2 endless loop must be interrupted");
+    stopper.join().expect("stopper thread joins");
+    assert_eq!(
+        err.as_engine(),
+        Some(&EngineError::RuntimeLimit(RuntimeLimitError::Interrupted))
+    );
+
+    let resumed = rt.eval("spin(false)").expect("resumes after interrupt");
+    assert_eq!(verve::print(&resumed), "19900");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn t2_fast_self_recursion_is_interruptible() {
+    use verve::boa_engine::Source;
+    use verve::boa_engine::error::{EngineError, RuntimeLimitError};
+
+    let mut rt = Runtime::new();
+    rt.set_jit_enabled(true);
+    let handle = rt.interrupt_handle();
+    let before = rt.jit_stats().compiled;
+
+    let warm = rt
+        .eval(
+            "function fib(n) {
+                if (n < 2) return n;
+                return (fib(n - 1) + fib(n - 2)) | 0;
+            }
+            let out = 0;
+            for (let i = 0; i < 40; i++) out = fib(15);
+            out",
+        )
+        .expect("fib warmup runs");
+    assert_eq!(verve::print(&warm), "610");
+    assert!(
+        rt.jit_stats().compiled - before >= 2,
+        "fib must compile to T2 fast_self with interrupt handle attached"
+    );
+
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        handle.interrupt();
+    });
+    let err = rt
+        .context()
+        .eval(Source::from_bytes("fib(44)"))
+        .expect_err("deep T2 fast_self recursion must be interrupted");
+    stopper.join().expect("stopper thread joins");
+    assert_eq!(
+        err.as_engine(),
+        Some(&EngineError::RuntimeLimit(RuntimeLimitError::Interrupted))
+    );
+
+    let ok = rt.eval("fib(20)").expect("fib works after interrupt");
+    assert_eq!(verve::print(&ok), "6765");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn t2_direct_callback_and_native_calls_respect_interrupt_and_sample() {
+    use verve::boa_engine::Source;
+    use verve::boa_engine::error::{EngineError, RuntimeLimitError};
+
+    let mut rt = Runtime::new();
+    rt.set_jit_enabled(true);
+    let handle = rt.interrupt_handle();
+    let sampler = rt.context().sample_handle();
+    let profile = rt.context().start_js_profile();
+
+    // Warm both a mutual-recursion pair (T2-to-T2 native trampoline) and a DirectT2Callback.
+    let val = rt
+        .eval(
+            "function a(n) { return n <= 0 ? 1 : b(n - 1); }
+             function b(n) { return n <= 0 ? 1 : a(n - 1); }
+             function cb(x) {
+                 let s = x | 0;
+                 for (let i = 0; i < 20; i++) s = (s + i) | 0;
+                 return s;
+             }
+             let arr = [1, 2, 3, 4, 5, 6, 7, 8];
+             let sum = 0;
+             for (let k = 0; k < 50; k++) {
+                 sum += a(12) + arr.map(cb)[0];
+             }
+             sum",
+        )
+        .expect("warmup runs");
+    assert_eq!(verve::print(&val), "9600");
+
+    // Sample while DirectT2Callback runs a tight loop; then interrupt a spin inside map callback.
+    rt.eval(
+        "function cbSpin(x) {
+            let s = x | 0;
+            for (let i = 0; x < 0 || i < 50; i++) s = (s + i) | 0;
+            return s;
+        }
+        let warmArr = [1, 2, 3, 4, 5, 6, 7, 8];
+        for (let k = 0; k < 50; k++) warmArr.map(cbSpin);",
+    )
+    .expect("cbSpin warmup runs");
+
+    let stopper = std::thread::spawn(move || {
+        for _ in 0..8 {
+            sampler.request();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        handle.interrupt();
+    });
+    let err = rt
+        .context()
+        .eval(Source::from_bytes("[-1].map(cbSpin)"))
+        .expect_err("DirectT2Callback endless loop must be interrupted");
+    stopper.join().expect("stopper thread joins");
+    assert_eq!(
+        err.as_engine(),
+        Some(&EngineError::RuntimeLimit(RuntimeLimitError::Interrupted))
+    );
+    assert!(
+        profile.samples() >= 1,
+        "sampler must capture samples during T2 execution"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn t2_string_indexing_switch_cmp_parse_float_and_char_code_at_match_t0() {
+    let script = r#"
+        function scan(s, extraIdx) {
+            let digits = 0, cmd = 0, punct = 0, ccSum = 0;
+            for (let i = 0; i < s.length; i++) {
+                const c = s[i];
+                ccSum += s.charCodeAt(i);
+                if (c >= '0' && c <= '9') {
+                    digits++;
+                } else if (c === ' ' || c === ',' || c === '.' || c === '-') {
+                    punct++;
+                } else {
+                    switch (c) {
+                        case 'M': case 'm': cmd += 1; break;
+                        case 'L': case 'l': cmd += 2; break;
+                        case 'C': case 'c': cmd += 3; break;
+                        case 'Z': case 'z': cmd += 4; break;
+                        default: cmd += 5; break;
+                    }
+                }
+            }
+            const oob = s[extraIdx];
+            const oobCc = s.charCodeAt(extraIdx);
+            const fallback = oob ?? 'X';
+            return `${digits}:${cmd}:${punct}:${ccSum}:${fallback}:${Number.isNaN(oobCc)}`;
+        }
+
+        function parseNums(arr) {
+            let acc = 0;
+            let negZero = false;
+            for (let i = 0; i < arr.length; i++) {
+                const v = parseFloat(arr[i]);
+                if (Object.is(v, -0)) negZero = true;
+                else if (!Number.isNaN(v)) acc += v;
+            }
+            return `${acc.toFixed(4)}:${negZero}`;
+        }
+
+        function cmpStrings(a, b) {
+            return (a < b ? 1 : 0) | (a <= b ? 2 : 0) | (a > b ? 4 : 0) | (a >= b ? 8 : 0);
+        }
+
+        const seq = 'M10.5,-20.25L30,40C1,2 3,4 5,6z';
+        const sliced = ('xxx' + seq + 'yyy').slice(3, 3 + seq.length);
+        let rope = '';
+        for (let k = 0; k < 20; k++) rope += 'M1,2L3,4z';
+        const utf16Ascii = ('M12z\u4e2d').slice(0, 4);
+        const utf16Wide = 'M1\u4e2dz';
+
+        const out = [];
+        for (let w = 0; w < 45; w++) {
+            out.push(scan(seq, seq.length));
+        }
+        out.push(scan(sliced, -1));
+        out.push(scan(rope, 10000));
+        out.push(scan(utf16Ascii, 4));
+        out.push(scan(utf16Wide, 99));
+
+        const numInputs = [
+            '12.5', '  -3.25e1', '\u00a0+42px', '-0', 'Infinity', '-Infinity',
+            'NaN', 'abc', 7, -0.0, { toString() { return '1.5'; } },
+        ];
+        for (let w = 0; w < 45; w++) {
+            parseNums(['10.5', '-2.5', '1e2', '0']);
+        }
+        out.push(parseNums(numInputs));
+
+        let cmpAcc = 0;
+        const pairs = [
+            ['0', '9'], ['9', '0'], ['5', '5'], ['abc', 'abd'], ['ab', 'abc'],
+            ['\u00ff', '\u0100'], ['\u4e2d', 'a'], ['', 'a'],
+        ];
+        for (let w = 0; w < 45; w++) {
+            for (let p = 0; p < pairs.length; p++) {
+                cmpAcc += cmpStrings(pairs[p][0], pairs[p][1]);
+            }
+        }
+        out.push(String(cmpAcc));
+        out.join('|');
+    "#;
+
+    let mut t0_rt = Runtime::new();
+    t0_rt.set_jit_enabled(false);
+    let expected = t0_rt.eval(script).expect("T0 eval succeeds");
+
+    let mut jit_rt = Runtime::new();
+    jit_rt.set_jit_enabled(true);
+    let actual = jit_rt.eval(script).expect("JIT eval succeeds");
+    assert_eq!(verve::print(&actual), verve::print(&expected));
+    assert!(
+        jit_rt.jit_stats().compiled >= 4,
+        "expected hot string/switch/parseFloat helpers to compile to T1/T2: {:?}",
+        jit_rt.jit_stats()
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn t2_nested_closure_parent_hops_and_set_name_match_t0() {
+    let script = r#"
+        (function moduleWrapper() {
+            const STEP_A = 3;
+            const STEP_B = 7;
+            const CONST_OBJ = { bonus: 11 };
+
+            function runParser(str) {
+                const out = [];
+                let mode = -1;
+                let rel = false;
+                let acc = 0;
+
+                function flush() {
+                    if (mode === -1) return;
+                    if (mode === STEP_A) {
+                        out.push(rel ? acc + CONST_OBJ.bonus : acc);
+                    } else if (mode === STEP_B) {
+                        out.push(rel ? acc * 2 : acc + 1);
+                    }
+                    acc = 0;
+                }
+
+                for (let i = 0; i < str.length; i++) {
+                    const c = str[i];
+                    if (c >= '0' && c <= '9') {
+                        acc = acc * 10 + (c.charCodeAt(0) - 48);
+                        continue;
+                    }
+                    flush();
+                    switch (c) {
+                        case 'a': case 'A': mode = STEP_A; rel = c === 'a'; break;
+                        case 'b': case 'B': mode = STEP_B; rel = c === 'b'; break;
+                        default: mode = -1; break;
+                    }
+                }
+                flush();
+                let sum = 0;
+                for (let k = 0; k < out.length; k++) sum += out[k];
+                return sum;
+            }
+
+            const sample = 'A12b34a5B6A78b9'.repeat(20);
+            let total = 0;
+            for (let r = 0; r < 35; r++) total += runParser(sample);
+            return total;
+        })();
+    "#;
+
+    let mut t0_rt = Runtime::new();
+    t0_rt.set_jit_enabled(false);
+    let expected = t0_rt.eval(script).expect("T0 nested closure eval succeeds");
+
+    let mut jit_rt = Runtime::new();
+    jit_rt.set_jit_enabled(true);
+    let actual = jit_rt
+        .eval(script)
+        .expect("JIT nested closure eval succeeds");
+    assert_eq!(verve::print(&actual), verve::print(&expected));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn t2_dict_keyed_megamorphic_number_isnan_and_throw_match_t0() {
+    let script = r#"
+        (function () {
+            const table = {};
+            table[1] = 10; table[2] = 20; table[4] = 40; table[8] = 80;
+            const keys = [1, 2, 4, 8, 99];
+            const strs = ["12.5", "-0", " 3.5 ", "", "nope", "0x10", "Infinity", null, true, false, undefined];
+
+            function hotKernel(arr, dict, objects, failAt) {
+                let total = 0;
+                for (let i = 0; i < arr.length; i++) {
+                    if (i === failAt) throw new SyntaxError("boom:" + i);
+                    const s = arr[i];
+                    const n = Number(s);
+                    if (!isNaN(n)) total += n;
+                    const k = keys[i % keys.length];
+                    const tv = dict[k];
+                    if (tv) total += tv;
+                    const obj = objects[i % objects.length];
+                    obj.acc = (obj.acc || 0) + (s ? 1 : 0);
+                    total += obj.acc;
+                }
+                return total;
+            }
+
+            const objs = [
+                { a: 1, acc: 0 }, { b: 1, acc: 0 }, { c: 1, acc: 0 },
+                { d: 1, acc: 0 }, { e: 1, acc: 0 }, { f: 1, acc: 0 },
+            ];
+            let sum = 0;
+            for (let r = 0; r < 60; r++) {
+                sum += hotKernel(strs, table, objs, -1);
+            }
+            let caught = "";
+            try {
+                hotKernel(strs, table, objs, 3);
+            } catch (e) {
+                caught = e.name + ":" + e.message;
+            }
+            return `${sum}:${Object.is(Number("-0"), -0)}:${caught}`;
+        })();
+    "#;
+
+    let mut t0_rt = Runtime::new();
+    t0_rt.set_jit_enabled(false);
+    let expected = t0_rt.eval(script).expect("T0 eval succeeds");
+
+    let mut jit_rt = Runtime::new();
+    jit_rt.set_jit_enabled(true);
+    let actual = jit_rt.eval(script).expect("JIT eval succeeds");
+    assert_eq!(verve::print(&actual), verve::print(&expected));
+}

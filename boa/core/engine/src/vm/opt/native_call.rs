@@ -396,6 +396,7 @@ pub(super) fn emit_native_t2_call_trampoline(
     let jcx_pending_exc_off = jit_context_offsets::PENDING_EXCEPTION as i32;
     let jcx_self_depth_off = jit_context_offsets::SELF_DEPTH as i32;
     let jcx_self_entry_off = jit_context_offsets::SELF_ENTRY as i32;
+    let jcx_requests_flags_ptr_off = jit_context_offsets::REQUESTS_FLAGS_PTR as i32;
 
     let p = OPT_CELL_PAYLOAD_OFFSET as i32;
     let opt_entry_off = p + offset_of!(OptFastHeader, entry_ptr) as i32;
@@ -432,10 +433,14 @@ pub(super) fn emit_native_t2_call_trampoline(
     asm.lea(Gpr::Rax, Mem::disp(Gpr::Rsp, 8));
     asm.mov_mr(Mem::disp(jcx_reg, sf_sp_off), Gpr::Rax);
 
-    // 2. Unified depth / stress / interrupt / loop-limit / recursion-limit gate.
+    // 2. Unified depth / stress / loop-limit / recursion-limit gate + host request poll.
     asm.mov32_rm(Gpr::Rax, Mem::disp(jcx_reg, fast_depth_off));
     asm.cmp32_rm(Gpr::Rax, Mem::disp(jcx_reg, fast_limit_off));
     asm.jcc(Cond::Ae, l_fallback);
+    asm.mov_rm(Gpr::Rax, Mem::disp(jcx_reg, jcx_requests_flags_ptr_off));
+    asm.movzx_rm8(Gpr::Rax, Mem::base(Gpr::Rax));
+    asm.test32_rr(Gpr::Rax, Gpr::Rax);
+    asm.jcc(Cond::Ne, l_fallback);
 
     // 3. `callee_bits` must be `OBJECT_TAG` -> `r10 = callee_cell`, `r11 = POINTER_MASK`.
     asm.mov_rr(Gpr::R10, callee_reg);

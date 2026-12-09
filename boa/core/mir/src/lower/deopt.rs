@@ -96,11 +96,13 @@ impl Lowerer<'_, '_> {
         let id_arg = self.b.ins().iconst(I32, i64::from(exit.deopt_id));
         if !exit.live_values.is_empty() || exit.call_ret.is_some() {
             let buf = self.load_jcx_ptr(jit_context_offsets::DEOPT_BUF);
-            let spill_bb = self.cold_block();
-            self.b
-                .ins()
-                .brif(buf, spill_bb, &[], tail_bb, &[BlockArg::Value(id_arg)]);
-            self.b.switch_to_block(spill_bb);
+            if !self.inline_immix_wb {
+                let spill_bb = self.cold_block();
+                self.b
+                    .ins()
+                    .brif(buf, spill_bb, &[], tail_bb, &[BlockArg::Value(id_arg)]);
+                self.b.switch_to_block(spill_bb);
+            }
             for (slot, &vid) in exit.live_values.iter().enumerate() {
                 let encoded = self.encode_deopt_value(vid)?;
                 let off = slot

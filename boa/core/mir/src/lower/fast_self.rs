@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use boa_jit_abi::{INT32_TAG, MAX_T2_SELF_RECURSION, Status, jit_context_offsets};
+use boa_jit_abi::{INT32_TAG, MAX_T2_SELF_RECURSION, RuntimeFn, Status, jit_context_offsets};
 use cranelift_codegen::Context as ClifContext;
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
@@ -20,7 +20,7 @@ use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, ExtFuncData, ExternalName, FuncRef, Function, InstBuilder,
-    Signature, UserExternalName, UserFuncName, Value,
+    MemFlagsData, SigRef, Signature, Type, UserExternalName, UserFuncName, Value,
 };
 use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -43,8 +43,10 @@ use super::{
 const MAX_FAST_ARGS: usize = 4;
 /// Reserved `args_buf` parameter index for a single captured closure environment `ContextCell`.
 const ENV_PARAM_IDX: u16 = 14;
-/// Return sentinel indicating deoptimization from `fast_self` (non-zero upper 32 bits).
+/// Return sentinel indicating deoptimization from `fast_self` (upper 32 bits == 1).
 const DEOPT_SENTINEL: i64 = 1_i64 << 32;
+/// Return sentinel indicating an engine interrupt exception from `fast_self` (upper 32 bits == 2).
+const EXC_SENTINEL: i64 = 2_i64 << 32;
 /// `x86-64` `INT3` trap byte used to pad the 16-byte gap between wrapper and inner function.
 const X64_INT3_PAD: u8 = 0xCC;
 
@@ -699,8 +701,9 @@ fn visit_term_edge_args(func: &Func, bid: BlockId, mut f: impl FnMut(ValueId, Va
     }
 }
 
-fn fast_sig(real_argc: usize) -> Signature {
+fn fast_sig(real_argc: usize, ptr_ty: Type) -> Signature {
     let mut sig = Signature::new(CallConv::Fast);
+    sig.params.push(AbiParam::new(ptr_ty));
     sig.params.push(AbiParam::new(I32));
     for _ in 0..real_argc {
         sig.params.push(AbiParam::new(I32));
@@ -709,8 +712,8 @@ fn fast_sig(real_argc: usize) -> Signature {
     sig
 }
 
-fn import_fast_self_ref(clif: &mut Function, real_argc: usize) -> FuncRef {
-    let sig_ref = clif.import_signature(fast_sig(real_argc));
+fn import_fast_self_ref(clif: &mut Function, real_argc: usize, ptr_ty: Type) -> FuncRef {
+    let sig_ref = clif.import_signature(fast_sig(real_argc, ptr_ty));
     let uref = clif.declare_imported_user_function(UserExternalName::new(0, 0));
     clif.import_function(ExtFuncData {
         name: ExternalName::User(uref),
@@ -720,28 +723,127 @@ fn import_fast_self_ref(clif: &mut Function, real_argc: usize) -> FuncRef {
     })
 }
 
+fn emit_inner_requests_poll(
+    b: &mut FunctionBuilder<'_>,
+    jcx: Value,
+    ptr_ty: Type,
+    poll_sig: SigRef,
+    exc_bb: Block,
+) {
+    let req_ptr = b.ins().load(
+        ptr_ty,
+        MemFlagsData::trusted(),
+        jcx,
+        jcx_offset(jit_context_offsets::REQUESTS_FLAGS_PTR),
+    );
+    let flag = b.ins().atomic_load(I8, MemFlagsData::trusted(), req_ptr);
+    let (cold_bb, cont_bb) = (b.create_block(), b.create_block());
+    b.set_cold_block(cold_bb);
+    let nz = b.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
+    b.ins().brif(nz, cold_bb, &[], cont_bb, &[]);
+
+    b.switch_to_block(cold_bb);
+    let table = b.ins().load(
+        ptr_ty,
+        MemFlagsData::trusted(),
+        jcx,
+        jcx_offset(jit_context_offsets::RUNTIME_TABLE),
+    );
+    let load_fn_bb = b.create_block();
+    b.set_cold_block(load_fn_bb);
+    let has_table = b.ins().icmp_imm_s(IntCC::NotEqual, table, 0);
+    b.ins().brif(has_table, load_fn_bb, &[], cont_bb, &[]);
+
+    b.switch_to_block(load_fn_bb);
+    let fn_ptr = b.ins().load(
+        ptr_ty,
+        MemFlagsData::trusted(),
+        table,
+        jcx_offset(RuntimeFn::TieringCheck.table_byte_offset()),
+    );
+    let call_bb = b.create_block();
+    b.set_cold_block(call_bb);
+    let has_fn = b.ins().icmp_imm_s(IntCC::NotEqual, fn_ptr, 0);
+    b.ins().brif(has_fn, call_bb, &[], cont_bb, &[]);
+
+    b.switch_to_block(call_bb);
+    let call = b.ins().call_indirect(poll_sig, fn_ptr, &[jcx]);
+    let interrupted = b.inst_results(call)[0];
+    let is_exc = b.ins().icmp_imm_s(IntCC::NotEqual, interrupted, 0);
+    b.ins().brif(is_exc, exc_bb, &[], cont_bb, &[]);
+
+    b.switch_to_block(cont_bb);
+}
+
 fn build_inner_clif(
     func: &Func,
     plan: &FastSelfPlan,
     isa: &dyn TargetIsa,
 ) -> Result<Function, LowerError> {
-    let mut clif = Function::with_name_signature(UserFuncName::default(), fast_sig(plan.real_argc));
-    let self_ref = import_fast_self_ref(&mut clif, plan.real_argc);
+    let ptr_ty = isa.pointer_type();
+    let mut clif =
+        Function::with_name_signature(UserFuncName::default(), fast_sig(plan.real_argc, ptr_ty));
+    let self_ref = import_fast_self_ref(&mut clif, plan.real_argc, ptr_ty);
+    let mut poll_sig_data = Signature::new(CallConv::triple_default(isa.triple()));
+    poll_sig_data.params.push(AbiParam::new(ptr_ty));
+    poll_sig_data.returns.push(AbiParam::new(I64));
     let mut build_with = |bctx: &mut FunctionBuilderContext| -> Result<(), LowerError> {
         let mut b = FunctionBuilder::new(&mut clif, bctx);
+        let poll_sig = b.import_signature(poll_sig_data.clone());
         let prologue = b.create_block();
         b.append_block_params_for_function_params(prologue);
         b.switch_to_block(prologue);
         let p = b.block_params(prologue).to_vec();
-        let rem_depth = p[0];
-        let arg_vals = p[1..].to_vec();
+        let jcx = p[0];
+        let rem_depth = p[1];
+        let arg_vals = p[2..].to_vec();
 
         let deopt_bb = b.create_block();
         b.set_cold_block(deopt_bb);
+        let exc_bb = b.create_block();
+        b.set_cold_block(exc_bb);
 
         let mut blocks: Vec<Option<Block>> = vec![None; func.blocks.len()];
         let mut values: Vec<Option<Value>> = vec![None; func.values.len()];
-        let ptr_ty = isa.pointer_type();
+
+        let mut rpo_pos = vec![usize::MAX; func.blocks.len()];
+        for (pos, &bid) in plan.rpo.iter().enumerate() {
+            rpo_pos[bid.index()] = pos;
+        }
+        let mut is_loop_header = vec![false; func.blocks.len()];
+        for (pos, &bid) in plan.rpo.iter().enumerate() {
+            let mut mark = |target: BlockId| {
+                if rpo_pos[target.index()] <= pos {
+                    is_loop_header[target.index()] = true;
+                }
+            };
+            if let Some(&target) = plan.simplified_branch.get(&bid) {
+                mark(target);
+                continue;
+            }
+            match &func.blocks[bid].term {
+                Terminator::Jump { target, .. } => mark(*target),
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    mark(*then_target);
+                    mark(*else_target);
+                }
+                Terminator::Switch {
+                    cases,
+                    default_target,
+                    ..
+                } => {
+                    for (_, target, _) in cases {
+                        mark(*target);
+                    }
+                    mark(*default_target);
+                }
+                Terminator::Return(_) | Terminator::Deopt { .. } => {}
+            }
+        }
 
         for &bid in &plan.rpo {
             let bb = b.create_block();
@@ -763,13 +865,17 @@ fn build_inner_clif(
             let bb = blocks[bid.index()]
                 .ok_or_else(|| LowerError::Cranelift("missing fast_self block".to_owned()))?;
             b.switch_to_block(bb);
+            if is_loop_header[bid.index()] {
+                emit_inner_requests_poll(&mut b, jcx, ptr_ty, poll_sig, exc_bb);
+            }
             for &iid in &func.blocks[bid].insts {
                 if plan.skip_inst[iid.index()] {
                     continue;
                 }
                 let inst = &func.insts[iid];
                 let out = lower_inner_op(
-                    &mut b, &inst.op, &values, &arg_vals, rem_depth, self_ref, deopt_bb,
+                    &mut b, &inst.op, &values, &arg_vals, jcx, ptr_ty, poll_sig, rem_depth,
+                    self_ref, deopt_bb, exc_bb,
                 )?;
                 if let (Some(vid), Some(cv)) = (inst.result, out) {
                     values[vid.index()] = Some(cv);
@@ -787,6 +893,9 @@ fn build_inner_clif(
         b.switch_to_block(deopt_bb);
         let sentinel = b.ins().iconst(I64, DEOPT_SENTINEL);
         b.ins().return_(&[sentinel]);
+        b.switch_to_block(exc_bb);
+        let exc_sentinel = b.ins().iconst(I64, EXC_SENTINEL);
+        b.ins().return_(&[exc_sentinel]);
         b.seal_all_blocks();
         b.finalize(isa.frontend_config());
         Ok(())
@@ -810,14 +919,19 @@ fn inner_val(values: &[Option<Value>], vid: ValueId) -> Result<Value, LowerError
         .ok_or_else(|| LowerError::Cranelift(format!("undefined fast_self value {vid}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_inner_op(
     b: &mut FunctionBuilder<'_>,
     op: &Op,
     values: &[Option<Value>],
     arg_vals: &[Value],
+    jcx: Value,
+    ptr_ty: Type,
+    poll_sig: SigRef,
     rem_depth: Value,
     self_ref: FuncRef,
     deopt_bb: Block,
+    exc_bb: Block,
 ) -> Result<Option<Value>, LowerError> {
     let val = match op {
         Op::Param(i) => arg_vals[usize::from(*i)],
@@ -858,9 +972,13 @@ fn lower_inner_op(
             args,
             values,
             arg_vals.len(),
+            jcx,
+            ptr_ty,
+            poll_sig,
             rem_depth,
             self_ref,
             deopt_bb,
+            exc_bb,
         )?,
         _ => return Err(LowerError::UnsupportedOp("fast_self op")),
     };
@@ -939,22 +1057,29 @@ fn lower_inner_intrinsic(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_inner_call_self(
     b: &mut FunctionBuilder<'_>,
     args: &[ValueId],
     values: &[Option<Value>],
     real_argc: usize,
+    jcx: Value,
+    ptr_ty: Type,
+    poll_sig: SigRef,
     rem_depth: Value,
     self_ref: FuncRef,
     deopt_bb: Block,
+    exc_bb: Block,
 ) -> Result<Value, LowerError> {
+    emit_inner_requests_poll(b, jcx, ptr_ty, poll_sig, exc_bb);
     let has_depth = b.ins().icmp_imm_s(IntCC::NotEqual, rem_depth, 0);
     let call_bb = b.create_block();
     b.ins().brif(has_depth, call_bb, &[], deopt_bb, &[]);
     b.switch_to_block(call_bb);
 
     let next_rem = b.ins().iadd_imm_s(rem_depth, -1);
-    let mut call_args = Vec::with_capacity(real_argc + 1);
+    let mut call_args = Vec::with_capacity(real_argc + 2);
+    call_args.push(jcx);
     call_args.push(next_rem);
     for &a in &args[..real_argc] {
         call_args.push(inner_val(values, a)?);
@@ -964,7 +1089,14 @@ fn lower_inner_call_self(
     let hi = b.ins().ushr_imm_s(packed, 32);
     let ok = b.ins().icmp_imm_s(IntCC::Equal, hi, 0);
     let ok_bb = b.create_block();
-    b.ins().brif(ok, ok_bb, &[], deopt_bb, &[]);
+    let non_ok_bb = b.create_block();
+    b.set_cold_block(non_ok_bb);
+    b.ins().brif(ok, ok_bb, &[], non_ok_bb, &[]);
+
+    b.switch_to_block(non_ok_bb);
+    let is_exc = b.ins().icmp_imm_s(IntCC::Equal, hi, 2);
+    b.ins().brif(is_exc, exc_bb, &[], deopt_bb, &[]);
+
     b.switch_to_block(ok_bb);
     Ok(b.ins().ireduce(I32, packed))
 }
@@ -1175,7 +1307,7 @@ fn build_wrapper_clif(
     sig.returns.push(AbiParam::new(I32));
 
     let mut clif = Function::with_name_signature(UserFuncName::default(), sig);
-    let inner_ref = import_fast_self_ref(&mut clif, plan.real_argc);
+    let inner_ref = import_fast_self_ref(&mut clif, plan.real_argc, ptr_ty);
     let needed_vals = collect_wrapper_needed_vals(func, plan)?;
 
     let mut build_with = |bctx: &mut FunctionBuilderContext| -> Result<LowerMeta, LowerError> {
@@ -1227,6 +1359,10 @@ fn build_wrapper_clif(
         emit_wrapper_call_and_return(&mut lowerer, plan, inner_ref, &i32_args)?;
 
         lowerer.emit_pending_deopts()?;
+        if let Some(bb) = lowerer.exception_block {
+            lowerer.b.switch_to_block(bb);
+            lowerer.ret_status(Status::Exception);
+        }
         lowerer.b.seal_all_blocks();
         lowerer.b.finalize(isa.frontend_config());
         Ok(lowerer.meta)
@@ -1278,14 +1414,25 @@ fn emit_wrapper_call_and_return(
     let max_v = lowerer.b.ins().iconst(I32, max_depth);
     let rem = lowerer.b.ins().isub(max_v, depth);
 
-    let mut call_args = Vec::with_capacity(plan.real_argc + 1);
+    let mut call_args = Vec::with_capacity(plan.real_argc + 2);
+    call_args.push(lowerer.jcx);
     call_args.push(rem);
     call_args.extend_from_slice(i32_args);
     let call = lowerer.b.ins().call(inner_ref, &call_args);
     let packed = lowerer.b.inst_results(call)[0];
     let hi = lowerer.b.ins().ushr_imm_s(packed, 32);
     let ok = lowerer.b.ins().icmp_imm_s(IntCC::Equal, hi, 0);
-    lowerer.emit_guard_check(ok, plan.entry_fs, DeoptReason::GuardFail)?;
+    let ok_bb = lowerer.b.create_block();
+    let non_ok_bb = lowerer.cold_block();
+    lowerer.b.ins().brif(ok, ok_bb, &[], non_ok_bb, &[]);
+
+    lowerer.b.switch_to_block(non_ok_bb);
+    let is_exc = lowerer.b.ins().icmp_imm_s(IntCC::Equal, hi, 2);
+    let exc_bb = lowerer.exception_exit_block();
+    let deopt_bb = lowerer.register_deopt(plan.entry_fs, DeoptReason::GuardFail)?;
+    lowerer.b.ins().brif(is_exc, exc_bb, &[], deopt_bb, &[]);
+
+    lowerer.b.switch_to_block(ok_bb);
 
     let res32 = lowerer.b.ins().ireduce(I32, packed);
     let wide = lowerer.b.ins().uextend(I64, res32);
