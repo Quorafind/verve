@@ -321,16 +321,16 @@ pub(crate) fn decode_pem_block(input: &[u8]) -> Option<PemBlock> {
     Some((label, headers, der))
 }
 
-struct Tlv<'a> {
-    tag: u8,
-    full: &'a [u8],
-    body: &'a [u8],
-    rest: &'a [u8],
+pub(super) struct Tlv<'a> {
+    pub(super) tag: u8,
+    pub(super) full: &'a [u8],
+    pub(super) body: &'a [u8],
+    pub(super) rest: &'a [u8],
 }
 
 /// Minimal ASN.1 DER tag-length-value cursor, used to extract SPKI from X.509 certificates and
 /// handle RFC 8410 Ed25519/X25519 PKCS#8 v1/v2 without extra dependencies.
-fn read_tlv(input: &[u8]) -> Option<Tlv<'_>> {
+pub(super) fn read_tlv(input: &[u8]) -> Option<Tlv<'_>> {
     let &tag = input.first()?;
     let &first_len = input.get(1)?;
     let (len, header_len) = if first_len & 0x80 == 0 {

@@ -1,0 +1,46 @@
+[req]
+distinguished_name = dn
+prompt = no
+utf8 = yes
+string_mask = utf8only
+x509_extensions = v3
+[dn]
+C = FR
+0.O = Acme, Inc.
+1.O = Second + Org
+OU = "#hash lead"
+0.CN = Café Zürich
+1.CN = "trailing "
++2.serialNumber = 1234
+0.DC = example
+1.DC = com
+[v3]
+basicConstraints = CA:TRUE
+keyUsage = keyCertSign
+subjectAltName = @alt
+authorityInfoAccess = @aia
+extendedKeyUsage = 1.3.6.1.5.5.7.3.3, codeSigning, 1.2.3.4.5
+[alt]
+DNS.0 = a,b.test
+DNS.1 = quo\"te'x.test
+DNS.2 = ünicode.test
+DNS.3 = plain.test
+dirName.0 = dn_alt
+RID.0 = 1.2.3.4.5
+otherName.0 = 1.3.6.1.4.1.311.20.2.3;UTF8:user@upn.test
+otherName.1 = 1.3.6.1.5.5.7.8.9;UTF8:ünï@smtp.test
+otherName.2 = 1.3.6.1.5.5.7.8.5;UTF8:xmpp@x.test
+otherName.3 = 1.3.6.1.5.5.7.8.7;IA5:_srv.test
+otherName.4 = 1.3.6.1.4.1.311.20.2.3;UTF8:us\"er,@upn.test
+IP.0 = 10.0.0.1
+IP.1 = fe80::1:2
+email.0 = copy
+URI.0 = http://x.test/a b
+[dn_alt]
+C = US
+CN = Alt Dir, Name
+[aia]
+caIssuers;URI.0 = http://x.test/ca
+OCSP;URI.0 = http://x.test/o"cs,p
+1.3.6.1.5.5.7.48.5;DNS.0 = repo.test
+1.2.3.4;URI.0 = http://unknown.test/

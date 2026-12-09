@@ -35,7 +35,7 @@ Switched off, the API still exists where Node/Electron code probes for it and sa
 | `typescript` | oxc_* | ~1.1 MiB | `module.stripTypeScriptTypes` throws `ERR_NOT_SUPPORTED` |
 | `wasm` | wasmi, wasmparser | ~0.7 MiB | no `WebAssembly` global |
 | `dns-records` | hickory-resolver, tokio | ~0.3 MiB | `resolve4/6/Txt/Srv` fail `ENOSYS`; `lookup` stays |
-| `x509` | x509-parser | ~66 KiB | `getPeerCertificate` has `raw` and fingerprints only; hostname check falls back to `subjectaltname` text |
+| `x509` | x509-parser | ~66 KiB | `getPeerCertificate` has `raw` and fingerprints only; hostname check falls back to `subjectaltname` text; `new crypto.X509Certificate` throws `ERR_NOT_SUPPORTED` |
 | `brotli` | brotli encoder | ~0.3 MiB | `zlib.brotliCompress*` throws `ERR_NOT_SUPPORTED`; decoding (`fetch` `br`) stays |
 | `npm` | ureq, tar | small (not in top 45) | no installer |
 | `jit` (off by default) | adds Cranelift | **+5.9 MB** whole binary | see below |
