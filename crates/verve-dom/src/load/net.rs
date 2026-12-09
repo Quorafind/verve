@@ -9,7 +9,9 @@ use boa_heap::Trace;
 use url::Url;
 use verve::native::{self, closure, get, invoke, js_text, object};
 
-use super::{CorsMode, Destination, Inbox, LoadError, LoadRequest, LoadResult, Wait};
+use super::{
+    CorsMode, Destination, Inbox, LoadError, LoadRequest, LoadResult, Piece, Pieces, Wait,
+};
 use crate::dom::NodeId;
 use crate::state::shared;
 
@@ -162,6 +164,9 @@ fn send(
         request.destination,
         Destination::Document | Destination::Frame
     );
+    // The window's document is read as it arrives.
+    let pieces = matches!(request.destination, Destination::Document)
+        .then(|| shared(context).borrow().load.pieces.clone());
     let claimed = loader
         .as_ref()
         .is_some_and(|l| l.handles(&scheme) || !is_network(&scheme));
@@ -208,7 +213,7 @@ fn send(
             through_fetch(
                 context,
                 (request.url, &request.headers, cors),
-                (inbox, token),
+                (inbox, token, pieces),
                 document,
             );
         }
@@ -229,6 +234,9 @@ struct Reply {
     response: Option<HeapObj>,
     /// Whether this is the load of a document, which may turn out to be an attachment.
     document: bool,
+    /// Where the pieces of a body read as it arrives go: the window's document's.
+    #[boa_heap(ignore)]
+    pieces: Option<Pieces>,
 }
 
 impl Reply {
@@ -266,16 +274,15 @@ impl Reply {
         self.fail_with(None);
     }
 
+    /// A piece of a body read as it arrives.
+    fn piece(&self, piece: Piece) {
+        if let Some(pieces) = &self.pieces {
+            pieces.borrow_mut().push((self.token, piece));
+        }
+    }
+
     fn fail_with(&self, detail: Option<String>) {
-        let description = match detail.filter(|d| !d.is_empty()) {
-            Some(detail) => format!("ERR_FAILED: {detail}"),
-            None => "ERR_FAILED".into(),
-        };
-        let error = LoadError {
-            code: -2,
-            description,
-        };
-        self.push(0, None, None, Vec::new(), Err(error));
+        self.push(0, None, None, Vec::new(), Err(broken(detail)));
     }
 }
 
@@ -290,7 +297,7 @@ struct CorsLoad {
 fn through_fetch(
     context: &mut Context,
     (url, headers, cors): (Url, &[(String, String)], Option<CorsLoad>),
-    (inbox, token): (Inbox, u64),
+    (inbox, token, pieces): (Inbox, u64, Option<Pieces>),
     document: bool,
 ) {
     let reply = Reply {
@@ -299,6 +306,7 @@ fn through_fetch(
         url,
         response: None,
         document,
+        pieces,
     };
     let started = (|| -> JsResult<()> {
         // The runtime's own `fetch`, not the page's: a page that wraps `window.fetch` does not
@@ -381,6 +389,7 @@ fn copy_of(reply: &Reply) -> Reply {
         url: reply.url.clone(),
         response: reply.response.clone(),
         document: reply.document,
+        pieces: reply.pieces.clone(),
     }
 }
 
@@ -468,6 +477,9 @@ fn read_response(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsRe
     if reply.document && save_instead(&response, reply, context)? {
         return Ok(());
     }
+    if reply.pieces.is_some() {
+        return stream(&response, reply, context);
+    }
     let body = invoke(&response.clone().into(), "arrayBuffer", &[], context)?;
     let mut next = copy_of(reply);
     next.response = Some(HeapObj::from_js_object(response));
@@ -519,10 +531,28 @@ fn read_body(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult
         .response
         .as_ref()
         .map_or_else(JsValue::default, |r| r.to_js_object().into());
-    let status = get(&response, "status", context)?
+    let (status, finally, mime, kept_headers) = head_of(&response, context)?;
+    let bytes = args
+        .first()
+        .and_then(JsValue::as_object)
+        .and_then(|o| JsArrayBuffer::from_object(o.clone()).ok())
+        .and_then(|buffer| buffer.data().map(|data| data.to_vec()));
+    match bytes {
+        Some(bytes) => reply.push(status, finally, mime, kept_headers, Ok(bytes)),
+        None => reply.fail(),
+    }
+    Ok(())
+}
+
+/// What a load keeps of a response's head: its status, where it came from after redirects, its
+/// `Content-Type` and the headers a page's loads read.
+type Head = (u16, Option<Url>, Option<String>, Vec<(String, String)>);
+
+fn head_of(response: &JsValue, context: &mut Context) -> JsResult<Head> {
+    let status = get(response, "status", context)?
         .to_u32(context)
         .unwrap_or(0) as u16;
-    let headers_obj = get(&response, "headers", context)?;
+    let headers_obj = get(response, "headers", context)?;
     let read_header = |name: &str, cx: &mut Context| -> JsResult<Option<String>> {
         let val = invoke(&headers_obj, "get", &[js_text(name)], cx)?;
         Ok(val.as_string().map(|m| m.to_std_string_escaped()))
@@ -548,22 +578,95 @@ fn read_body(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult
     // The runtime's own getter, not the page's: `Response.prototype.url` may be replaced.
     let getter = shared(context).borrow().load.original_response_url.clone();
     let finally = match getter.as_ref().and_then(JsValue::as_callable) {
-        Some(getter) => getter.call(&response, &[], context)?,
+        Some(getter) => getter.call(response, &[], context)?,
         None => JsValue::undefined(),
     };
     let finally = finally
         .as_string()
         .and_then(|u| Url::parse(&u.to_std_string_escaped()).ok());
-    let bytes = args
-        .first()
-        .and_then(JsValue::as_object)
-        .and_then(|o| JsArrayBuffer::from_object(o.clone()).ok())
-        .and_then(|buffer| buffer.data().map(|data| data.to_vec()));
-    match bytes {
-        Some(bytes) => reply.push(status, finally, mime, kept_headers, Ok(bytes)),
-        None => reply.fail(),
+    Ok((status, finally, mime, kept_headers))
+}
+
+/// The window's document: its head goes now, and its body piece by piece as a reader of the
+/// response's body reads it.
+fn stream(response: &JsObject, reply: &Reply, context: &mut Context) -> JsResult<()> {
+    let response: JsValue = response.clone().into();
+    let (status, finally, mime, headers) = head_of(&response, context)?;
+    reply.piece(Piece::Head(LoadResult {
+        status,
+        url: finally.unwrap_or_else(|| reply.url.clone()),
+        mime,
+        headers,
+        body: Ok(Vec::new()),
+    }));
+    let body = get(&response, "body", context)?;
+    if body.is_null() || body.is_undefined() {
+        reply.piece(Piece::End);
+        return Ok(());
     }
+    let reader = invoke(&body, "getReader", &[], context)?;
+    let Some(reader) = reader.as_object() else {
+        reply.piece(Piece::Failed(broken(None)));
+        return Ok(());
+    };
+    let mut next = copy_of(reply);
+    next.response = Some(HeapObj::from_js_object(reader.clone()));
+    read_next(&next, context)
+}
+
+/// Asks the reader in `reply.response` for the next piece of the body.
+fn read_next(reply: &Reply, context: &mut Context) -> JsResult<()> {
+    let reader: JsValue = reply
+        .response
+        .as_ref()
+        .map_or_else(JsValue::default, |r| r.to_js_object().into());
+    let read = invoke(&reader, "read", &[], context)?;
+    let on_piece = closure(context, "piece", 0, got_piece, copy_of(reply));
+    let on_error = closure(context, "broke", 0, broke, copy_of(reply));
+    invoke(&read, "then", &[on_piece.into(), on_error.into()], context)?;
     Ok(())
+}
+
+fn got_piece(
+    _: &JsValue,
+    args: &[JsValue],
+    reply: &Reply,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    if take_piece(args, reply, context).is_err() {
+        reply.piece(Piece::Failed(broken(None)));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn take_piece(args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult<()> {
+    let result = args.first().cloned().unwrap_or_default();
+    if get(&result, "done", context)?.to_boolean() {
+        reply.piece(Piece::End);
+        return Ok(());
+    }
+    let value = get(&result, "value", context)?;
+    let bytes = verve::encoding::bytes_of(&value, context)?.unwrap_or_default();
+    reply.piece(Piece::Bytes(bytes));
+    read_next(reply, context)
+}
+
+fn broke(_: &JsValue, args: &[JsValue], reply: &Reply, context: &mut Context) -> JsResult<JsValue> {
+    let detail = describe_rejection(args.first(), context);
+    reply.piece(Piece::Failed(broken(detail)));
+    Ok(JsValue::undefined())
+}
+
+/// Why a body broke off, as a load that fails says it.
+fn broken(detail: Option<String>) -> LoadError {
+    let description = match detail.filter(|d| !d.is_empty()) {
+        Some(detail) => format!("ERR_FAILED: {detail}"),
+        None => "ERR_FAILED".into(),
+    };
+    LoadError {
+        code: -2,
+        description,
+    }
 }
 
 /// The page's own `fetch` of an address the loader answers: a promise for a `Response`.

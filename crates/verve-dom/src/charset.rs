@@ -74,12 +74,29 @@ pub(crate) fn read_document(
     local: bool,
     parent: Option<&'static Encoding>,
 ) -> (String, &'static Encoding) {
-    let encoding = declared(content_type)
-        .or_else(|| prescan::prescan(&bytes[..bytes.len().min(1024)]))
-        .unwrap_or_else(|| undeclared(bytes, local, parent));
+    let encoding = document_encoding(bytes, content_type, local, parent);
     // A byte order mark wins over what was declared.
     let (text, used, _) = encoding.decode(bytes);
     (text.into_owned(), used)
+}
+
+/// The encoding [`read_document`] reads a document in, from its first bytes: all of them, or at
+/// least the first 1024 unless its `Content-Type` names one ([`declares_encoding`]). A byte order
+/// mark is not looked for: the decoder that reads the document finds it.
+pub(crate) fn document_encoding(
+    first: &[u8],
+    content_type: Option<&str>,
+    local: bool,
+    parent: Option<&'static Encoding>,
+) -> &'static Encoding {
+    declared(content_type)
+        .or_else(|| prescan::prescan(&first[..first.len().min(1024)]))
+        .unwrap_or_else(|| undeclared(first, local, parent))
+}
+
+/// Whether a `Content-Type` names the encoding of what it heads.
+pub(crate) fn declares_encoding(content_type: Option<&str>) -> bool {
+    declared(content_type).is_some()
 }
 
 /// A text document's text (`text/plain` and the like), and the encoding it is in: as
