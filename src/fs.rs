@@ -7,9 +7,10 @@
 //! `path` and Node's message format.
 //!
 //! File descriptors are this realm's own: `openSync` answers a number that stands for a file
-//! kept open here, and `readSync`, `writeSync`, `fstatSync`, `closeSync` take it; 1 and 2 write
-//! to the console. `watch` and `watchFile` answer watchers that never fire — nothing here
-//! watches the disk — and close as they should. Paths are strings, `Buffer`s, or `file:` URLs.
+//! kept open here, and `readSync`, `writeSync`, `fstatSync`, `closeSync` take it; 0, 1 and 2 are
+//! a process's standard streams, and a console's 1 and 2 when there is none. `watch` and
+//! `watchFile` answer watchers that never fire — nothing here watches the disk — and close as
+//! they should. Paths are strings, `Buffer`s, or `file:` URLs.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -413,8 +414,7 @@ fn write_file(
     let bytes = bytes_in(&arg(args, 1), encoding.as_deref(), context)?;
     if target.is_number() {
         let fd = fd_of(&target, context)?;
-        if fd == 1 || fd == 2 {
-            fd::console_write(fd, &bytes, context);
+        if fd::console_write(fd, &bytes, context) {
             return Ok(JsValue::undefined());
         }
         with_fd(context, fd, "write", |open| {
@@ -1002,8 +1002,7 @@ fn write(args: &[JsValue], context: &mut Context) -> JsResult<(usize, JsValue)> 
             "ERR_INVALID_ARG_TYPE",
         ));
     };
-    if fd == 1 || fd == 2 {
-        fd::console_write(fd, &bytes, context);
+    if fd::console_write(fd, &bytes, context) {
         return Ok((bytes.len(), data));
     }
     let written = with_fd(context, fd, "write", |open| {
@@ -1402,7 +1401,7 @@ const OPERATIONS: &[(&str, usize, Operation, bool)] = &[
             let modified = time_of(&arg(args, 2), cx)?;
             with_fd(cx, fd, "futime", |open| match &mut open.handle {
                 Handle::Disk(file) => set_times(file, accessed, modified),
-                Handle::Overlay { .. } => Ok(()),
+                Handle::Overlay { .. } | Handle::Std(_) => Ok(()),
             })?;
             Ok(JsValue::undefined())
         },

@@ -332,6 +332,166 @@ fn stdin_answers_as_it_arrives() {
     assert!(child.wait().unwrap().success());
 }
 
+/// A hook script reads the JSON it is given from descriptor 0, as `fs.readFileSync(0)`: all of
+/// what was piped in, as text or as bytes, then nothing.
+#[test]
+fn fs_reads_what_was_piped_to_descriptor_zero() {
+    let input = br#"{"tool":"Bash","note":"hello"}"#;
+    let ran = verve(
+        &[
+            "-e",
+            "const fs = require('fs');
+             const first = fs.readFileSync(0, 'utf8');
+             const again = fs.readFileSync(0, 'utf8');
+             const event = JSON.parse(first);
+             console.log(event.tool, first.length, JSON.stringify(again));",
+        ],
+        &std::env::temp_dir(),
+        input,
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, format!("Bash {} \"\"\n", input.len()));
+    // Text echoed as it came, and bytes that are no text.
+    let echoed = verve(
+        &[
+            "-A",
+            "-e",
+            "process.stdout.write(require('fs').readFileSync(0, 'utf8'))",
+        ],
+        &std::env::temp_dir(),
+        b"hi\n",
+    );
+    assert_eq!((echoed.code, echoed.stdout.as_str()), (0, "hi\n"));
+    let bytes = verve(
+        &[
+            "-e",
+            "const b = require('fs').readFileSync(0); console.log(b.length, b[0], b[3], Buffer.isBuffer(b))",
+        ],
+        &std::env::temp_dir(),
+        &[0xff, 0, 0x7f, 0x80],
+    );
+    assert_eq!(bytes.stdout, "4 255 128 true\n");
+    let empty = verve(
+        &[
+            "-e",
+            "console.log(JSON.stringify(require('fs').readFileSync(0, 'utf8')))",
+        ],
+        &std::env::temp_dir(),
+        b"",
+    );
+    assert_eq!(empty.stdout, "\"\"\n");
+}
+
+#[test]
+fn fs_reads_descriptor_zero_in_every_form_it_takes() {
+    let ran = verve(
+        &[
+            "-e",
+            "const fs = require('fs');
+             const buffer = Buffer.alloc(8);
+             const n = fs.readSync(0, buffer, 0, 8, null);
+             const rest = fs.readSync(0, { buffer: Buffer.alloc(64) });
+             const end = fs.readSync(0, Buffer.alloc(4));
+             const out = [n, buffer.toString('utf8', 0, n), rest, end];
+             fs.readFile(0, 'utf8', (error, text) => {
+                 out.push(error && error.code, JSON.stringify(text));
+                 console.log(out.join('|'));
+             });",
+        ],
+        &std::env::temp_dir(),
+        b"12345678tail",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    // One `read` brings what the pipe has: the first call gets 8 bytes, the next the 4 left.
+    assert_eq!(ran.stdout, "8|12345678|4|0||\"\"\n");
+}
+
+#[test]
+fn fs_writes_to_descriptors_one_and_two_as_given() {
+    let ran = verve(
+        &[
+            "-e",
+            "const fs = require('fs');
+             fs.writeSync(1, 'a');
+             fs.writeSync(1, Buffer.from([0x62, 0xc3, 0xa9, 0x00, 0x63]));
+             fs.writeFileSync(1, 'd');
+             fs.appendFileSync(1, 'e\\n');
+             fs.writeSync(2, 'to stderr');
+             fs.writeFileSync(2, ' and more\\n');
+             const wrote = fs.writeSync(1, 'xyz', null, 'utf8');
+             process.stdout.write(`|${wrote}\\n`);
+             fs.write(1, 'cb ', (error, n) => {
+                 process.stdout.write(`${error} ${n}\\n`);
+                 fs.writeFile(1, 'second ', (error) => process.stdout.write(`${error}\\n`));
+             });",
+        ],
+        &std::env::temp_dir(),
+        b"",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stderr, "to stderr and more\n");
+    // Each as it was given: no newline is made of the end of a write, and none is lost.
+    assert_eq!(ran.stdout, "ab\u{e9}\0cde\nxyz|3\ncb null 3\nsecond null\n");
+}
+
+#[test]
+fn the_standard_descriptors_answer_fstat_and_refuse_the_wrong_direction() {
+    let ran = verve(
+        &[
+            "-e",
+            "const fs = require('fs');
+             const kinds = [0, 1, 2].map((fd) => { const s = fs.fstatSync(fd); return [s.isFIFO(), s.isCharacterDevice(), s.isFile()].map(Number).join(''); });
+             const code = (f) => { try { f(); } catch (e) { return `${e.code} ${e.message}`; } };
+             console.log(kinds.join(' '));
+             console.log(code(() => fs.readSync(1, Buffer.alloc(1), 0, 1, null)));
+             console.log(code(() => fs.writeSync(0, 'x')));
+             console.log(code(() => fs.fstatSync(7)));
+             console.log(code(() => fs.closeSync(1)), fs.readFileSync(0, 'utf8'));",
+        ],
+        &std::env::temp_dir(),
+        b"after",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    // The test hands the process pipes for all three.
+    assert_eq!(lines[0], "100 100 100", "{}", ran.stdout);
+    assert_eq!(lines[1], "EBADF EBADF: bad file descriptor, read");
+    assert_eq!(lines[2], "EBADF EBADF: bad file descriptor, write");
+    assert_eq!(lines[3], "EBADF EBADF: bad file descriptor, fstat");
+    assert_eq!(lines[4], "undefined after");
+}
+
+/// Input `process.stdin` is already reading is its own: `fs` answers `EAGAIN`, as it does for a
+/// pipe Node has put in non-blocking mode, rather than wait for it for ever.
+#[test]
+fn fs_leaves_input_that_process_stdin_is_reading_alone() {
+    let mut child = command(
+        &[
+            "-e",
+            "const fs = require('fs');
+             process.stdin.on('data', (chunk) => console.log('stdin', String(chunk).trim()));
+             setTimeout(() => {
+                 try { fs.readFileSync(0); } catch (e) { console.log(e.code, e.message); }
+                 process.exit(0);
+             }, 300);",
+        ],
+        &std::env::temp_dir(),
+    )
+    .spawn()
+    .unwrap();
+    // The input stays open, so the thread that reads it is blocked in the read, as it would be.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"streamed\n").unwrap();
+    stdin.flush().unwrap();
+    let ran = wait(child, Instant::now());
+    drop(stdin);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.stdout,
+        "stdin streamed\nEAGAIN EAGAIN: resource temporarily unavailable, read\n"
+    );
+}
+
 #[test]
 fn stdout_keeps_order_under_load_and_calls_back() {
     let ran = eval(

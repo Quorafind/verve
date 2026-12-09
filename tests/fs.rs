@@ -179,6 +179,40 @@ fn descriptors_read_and_write_at_positions() {
     assert!(rt.take_console().iter().any(|l| l.text == "to the console"));
 }
 
+/// A realm that is not a process of its own has no input to read and no output of its own: the
+/// standard descriptors are the embedder's console, which takes lines.
+#[test]
+fn a_realm_that_is_not_a_process_has_no_standard_input() {
+    let dir = folder("no-stdin");
+    let mut rt = Runtime::new();
+    let result = run_in(
+        &mut rt,
+        &dir,
+        r#"
+        const fs = require('fs');
+        const code = (f) => { try { f(); } catch (e) { return e.code; } };
+        fs.writeSync(1, 'written to one');
+        fs.writeFileSync(2, 'written to two\n');
+        exports.result = [
+            code(() => fs.readFileSync(0)),
+            code(() => fs.readSync(0, Buffer.alloc(1), 0, 1, null)),
+            code(() => fs.fstatSync(0)),
+            code(() => fs.closeSync(0)),
+        ];
+    "#,
+    );
+    assert_eq!(result, ["EBADF", "EBADF", "EBADF", "EBADF"]);
+    let console: Vec<String> = rt.take_console().into_iter().map(|l| l.text).collect();
+    assert!(
+        console.contains(&"written to one".to_owned()),
+        "{console:?}"
+    );
+    assert!(
+        console.contains(&"written to two".to_owned()),
+        "{console:?}"
+    );
+}
+
 #[test]
 fn callbacks_and_promises() {
     let dir = folder("async");
