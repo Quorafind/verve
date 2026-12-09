@@ -141,6 +141,8 @@ pub struct WebPageGuest {
     published_videos: Arc<VideoFrameTable>,
     drop_effect: Option<verve_dom::DropEffect>,
     url: String,
+    /// The site of the top-level document, which the page's requests carry for the HTTP cache.
+    partition: crate::net::Partition,
     said_wants_frame: bool,
     timers_ran: Instant,
     last_activity: Instant,
@@ -171,7 +173,8 @@ impl WebPageGuest {
 
     /// Constructs a web page guest wired to a specific [`MediaBackend`] (e.g. OS decoder or mock).
     pub fn new_with_media(config: PageConfig, mut media: Box<dyn MediaBackend>) -> Self {
-        let mut runtime = build_sandbox_runtime();
+        let partition = crate::net::Partition::default();
+        let mut runtime = build_sandbox_runtime(&partition);
         // `VERVE_JS_PROFILE=<dir>` samples each page's JavaScript, as Electron renderers do;
         // every page gets its own role so two pages of the process never share a file.
         if verve::js_profile::Settings::from_env().is_some() {
@@ -227,6 +230,7 @@ impl WebPageGuest {
             published_videos: Arc::new(VideoFrameTable::default()),
             drop_effect: None,
             url: String::new(),
+            partition,
             said_wants_frame: false,
             timers_ran: Instant::now(),
             last_activity: Instant::now(),
@@ -283,6 +287,7 @@ impl WebPageGuest {
             self.show_error_page(url, -301, "ERR_DISALLOWED_URL_SCHEME");
             return;
         }
+        self.partition.set(url);
         self.document.navigate_initial(&mut self.runtime, url);
         self.collect_load_events();
     }
@@ -571,6 +576,7 @@ impl WebPageGuest {
             match event {
                 LoadEvent::Started => self.pending_events.push(TabEvent::LoadStarted),
                 LoadEvent::Committed(url) => {
+                    self.partition.set(&url);
                     self.url.clone_from(&url);
                     self.pending_events.push(TabEvent::Committed { url });
                 }
@@ -850,7 +856,7 @@ impl Guest for WebPageGuest {
 /// Builds a strictly sandboxed browser [`Runtime`]: outbound network allowed (to its workers
 /// too), zero filesystem access, web-standard ESM resolution, and all Node globals removed from
 /// the global object.
-fn build_sandbox_runtime() -> Runtime {
+fn build_sandbox_runtime(partition: &crate::net::Partition) -> Runtime {
     let mut runtime = Runtime::new();
     // Discard unconsumed page `console.*` lines so noisy sites/players cannot grow `Shared.console`
     // without bound inside `verve-browser`.
@@ -879,7 +885,7 @@ fn build_sandbox_runtime() -> Runtime {
         runtime.set_proxy_env(Some(proxy));
     }
     // Every tab's requests, its frames' and its workers' too, go over the process's connections.
-    runtime.set_transport(crate::net::transport());
+    runtime.set_transport(crate::net::transport(partition));
     runtime.set_web_modules(true);
     let context = runtime.context();
     let global = context.global_object();
