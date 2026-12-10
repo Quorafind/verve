@@ -170,6 +170,7 @@ pub(super) struct ScannedT2 {
     pub(super) max_arg_count: u32,
     pub(super) pure_for_self_call: bool,
     pub(super) for_of: ForOfPlan,
+    pub(super) try_handler_ranges: Vec<(u32, u32)>,
 }
 
 /// Attempts to build a verified MIR [`Func`] from `code` and optional live `fb_cell`.
@@ -196,9 +197,15 @@ pub(crate) fn build_mir_from_bytecode_with_self(
     {
         return Err(BuildFailure::Unsupported);
     }
+    if !code.handlers.is_empty()
+        && (code.is_generator() || code.is_async() || code.is_async_generator())
+    {
+        return Err(BuildFailure::Unsupported);
+    }
 
     let scanned = scan_for_t2(bytes, &code.handlers).ok_or(BuildFailure::Unsupported)?;
     let has_for_of_handlers = !scanned.for_of.loops.is_empty();
+    let has_try_handlers = !scanned.try_handler_ranges.is_empty();
     let live_in = compute_reg_liveness_with_for_of(
         &scanned.decoded,
         &scanned.all_leaders,
@@ -228,7 +235,11 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         &scanned.reachable,
         live_in,
         scanned.for_of,
+        scanned.try_handler_ranges,
     );
+    if has_try_handlers {
+        ctx.is_pure_read_only = false;
+    }
     ctx.caller_has_loop = has_loop;
     ctx.outer_bytecode_len = bytes.len();
     if bytes.len() <= super::inline::MEDIUM_CALLER_BYTECODE_LEN {
@@ -280,7 +291,8 @@ pub(super) fn scan_ctor_bytecode(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<
         let (instr, next_pc) = bc.next_instruction(pc);
         let pc_u32 = u32::try_from(pc).ok()?;
         let next_u32 = u32::try_from(next_pc).ok()?;
-        let ctor_ok = is_supported_instr(&instr)
+        let ctor_ok = (is_supported_instr(&instr)
+            && !matches!(instr, Instruction::JumpTable { .. }))
             || matches!(
                 instr,
                 Instruction::SuperCall { .. }
@@ -344,6 +356,13 @@ pub(super) fn scan_for_t2(
             if next_pc < bytes.len() {
                 leader_set.insert(next_u32);
             }
+        } else if let Instruction::JumpTable { ref addresses, .. } = instr {
+            for &addr in addresses {
+                leader_set.insert(u32::from(addr));
+            }
+            if next_pc < bytes.len() {
+                leader_set.insert(next_u32);
+            }
         } else if matches!(
             instr,
             Instruction::Return | Instruction::Throw { .. } | Instruction::ThrowNewTypeError { .. }
@@ -358,7 +377,32 @@ pub(super) fn scan_for_t2(
         });
         pc = next_pc;
     }
-    let for_of = analyze_for_of_handlers(&decoded, handlers)?;
+    let has_iter_ops = decoded.iter().any(|d| {
+        matches!(
+            d.instr,
+            Instruction::GetIterator { .. }
+                | Instruction::GetAsyncIterator { .. }
+                | Instruction::IteratorNext
+                | Instruction::IteratorReturn { .. }
+                | Instruction::IteratorPop { .. }
+                | Instruction::CreateForInIterator { .. }
+        )
+    });
+    let (for_of, try_handler_ranges) =
+        if let Some(plan) = analyze_for_of_handlers(&decoded, handlers) {
+            (plan, Vec::new())
+        } else if !has_iter_ops
+            && handlers.len() <= 8
+            && handlers.iter().all(|h| h.environment_count == 0)
+        {
+            let ranges = handlers
+                .iter()
+                .map(|h| (u32::from(h.start), u32::from(h.end)))
+                .collect();
+            (ForOfPlan::default(), ranges)
+        } else {
+            return None;
+        };
     for spec in &for_of.loops {
         leader_set.insert(spec.loop_pc);
         if let Some(entry) = spec.entry {
@@ -378,7 +422,7 @@ pub(super) fn scan_for_t2(
     reachable.insert(0u32);
     queue.push_back(0u32);
     let mut max_args = 0u32;
-    let mut pure_for_self_call = for_of.loops.is_empty();
+    let mut pure_for_self_call = for_of.loops.is_empty() && try_handler_ranges.is_empty();
 
     while let Some(lpc) = queue.pop_front() {
         let pos = all_leaders.binary_search(&lpc).unwrap_or(0);
@@ -432,6 +476,21 @@ pub(super) fn scan_for_t2(
                 }
                 max_args = max_args.max(idx + 1);
             }
+            if let Instruction::JumpTable { ref addresses, .. } = item.instr {
+                for &addr in addresses {
+                    let target = u32::from(addr);
+                    if reachable.insert(target) {
+                        queue.push_back(target);
+                    }
+                }
+                if let Some(nl) = next_leader
+                    && reachable.insert(nl)
+                {
+                    queue.push_back(nl);
+                }
+                terminated = true;
+                break;
+            }
             if let Some(target) = branch_target(&item.instr) {
                 if reachable.insert(target) {
                     queue.push_back(target);
@@ -473,6 +532,7 @@ pub(super) fn scan_for_t2(
         max_arg_count: max_args,
         pure_for_self_call,
         for_of,
+        try_handler_ranges,
     })
 }
 
@@ -535,6 +595,9 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::Neg { .. }
                 | Instruction::BitNot { .. }
                 | Instruction::LogicalNot { .. }
+                | Instruction::TypeOf { .. }
+                | Instruction::In { .. }
+                | Instruction::InstanceOf { .. }
                 | Instruction::Jump { .. }
                 | Instruction::JumpLoop { .. }
                 | Instruction::JumpIfTrue { .. }
@@ -542,6 +605,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::JumpIfNotUndefined { .. }
                 | Instruction::JumpIfNullOrUndefined { .. }
                 | Instruction::JumpIfNotEqual { .. }
+                | Instruction::JumpTable { .. }
                 | Instruction::Case { .. }
                 | Instruction::LogicalAnd { .. }
                 | Instruction::LogicalOr { .. }
@@ -651,6 +715,26 @@ fn compute_reg_liveness_with_for_of(
             let (r, w) = instr_reg_rw(&item.instr, reg_count, all_live);
             use_mask |= r & !kill;
             kill |= w;
+            if let Instruction::JumpTable { ref addresses, .. } = item.instr {
+                for &addr in addresses {
+                    let target = u32::from(addr);
+                    if let Some(&ti) = leader_idx.get(&target) {
+                        succs.push((ti, 0));
+                    } else {
+                        use_mask |= all_live & !kill;
+                    }
+                }
+                if let Some(nl) = next_leader
+                    && let Some(&ni) = leader_idx.get(&nl)
+                {
+                    succs.push((ni, 0));
+                } else {
+                    let acc = 1u128 << reg_count;
+                    use_mask |= acc & !kill;
+                }
+                terminated = true;
+                break;
+            }
             if let Some(target) = branch_target(&item.instr) {
                 if let Some(&ti) = leader_idx.get(&target) {
                     succs.push((ti, 0));
@@ -740,6 +824,7 @@ fn compute_reg_liveness_with_for_of(
                     Instruction::Return
                         | Instruction::Throw { .. }
                         | Instruction::ThrowNewTypeError { .. }
+                        | Instruction::JumpTable { .. }
                 )
             {
                 eff_end = start + offset + 1;
@@ -1192,9 +1277,13 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         Instruction::Neg { value }
         | Instruction::BitNot { value }
         | Instruction::LogicalNot { value }
+        | Instruction::TypeOf { value }
         | Instruction::GetHomeObject { function: value }
         | Instruction::IsObject { value }
         | Instruction::GetPrototype { object: value } => (rb(value), rb(value)),
+        Instruction::In { dst, lhs, rhs } | Instruction::InstanceOf { dst, lhs, rhs } => {
+            (rb(lhs) | rb(rhs), rb(dst))
+        }
         Instruction::JumpIfTrue { value, .. }
         | Instruction::JumpIfFalse { value, .. }
         | Instruction::JumpIfNotUndefined { value, .. }
@@ -1203,6 +1292,7 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::LogicalOr { value, .. }
         | Instruction::Coalesce { value, .. } => (rb(value), 0),
         Instruction::JumpIfNotEqual { lhs, rhs, .. } => (rb(lhs) | rb(rhs), 0),
+        Instruction::JumpTable { index, .. } => (rb(RegisterOperand::from(index)), 0),
         Instruction::Case {
             value, condition, ..
         } => (rb(value) | rb(condition), 0),
@@ -1354,6 +1444,10 @@ pub(super) struct GraphCtx {
     pub(super) latin1_char_reg_in: FxHashMap<u32, u128>,
     /// Verified synchronous array `for-of` loop lowering plan for the outer function.
     pub(super) for_of: ForOfPlan,
+    /// Enclosing outer-frame `try/catch/finally` handler ranges `[start, end)` (empty when none).
+    pub(super) try_handler_ranges: Vec<(u32, u32)>,
+    /// Current outer-frame bytecode PC (kept steady while lowering inlined callees).
+    pub(super) cur_outer_pc: u32,
 }
 
 impl GraphCtx {
@@ -1368,12 +1462,19 @@ impl GraphCtx {
         leaders: &[u32],
         live_in: FxHashMap<u32, u128>,
         for_of: ForOfPlan,
+        try_handler_ranges: Vec<(u32, u32)>,
     ) -> Self {
         let mut b = FuncBuilder::new();
         let entry_block = b.entry_block();
         let mut pc_to_block = FxHashMap::default();
         let mut block_params = FxHashMap::default();
-        let slot_count = reg_count + 1 + for_of.extra_slots();
+        let has_try_vstack = !try_handler_ranges.is_empty() && for_of.loops.is_empty();
+        let extra_slots = if has_try_vstack {
+            2
+        } else {
+            for_of.extra_slots()
+        };
+        let slot_count = reg_count + 1 + extra_slots;
 
         for &pc in leaders {
             let bb = b.create_block();
@@ -1394,7 +1495,10 @@ impl GraphCtx {
         let env_param = b.emit_val(Op::Param(ENV_PARAM_IDX), None);
         let this_param = b.emit_val(Op::Param(THIS_PARAM_IDX), None);
         let undef = b.emit_val(Op::Const(ConstVal::Undefined), None);
-        let init_state = vec![undef; slot_count];
+        let mut init_state = vec![undef; slot_count];
+        if has_try_vstack {
+            init_state[reg_count + 1] = b.emit_val(Op::Const(ConstVal::Raw(RawValue::FALSE)), None);
+        }
         let pc0_bb = pc_to_block[&0];
         b.terminate(Terminator::Jump {
             target: pc0_bb,
@@ -1451,6 +1555,8 @@ impl GraphCtx {
             latin1_char_vals: FxHashMap::default(),
             latin1_char_reg_in: FxHashMap::default(),
             for_of,
+            try_handler_ranges,
+            cur_outer_pc: 0,
         }
     }
 
@@ -1521,6 +1627,8 @@ impl GraphCtx {
             latin1_char_vals: FxHashMap::default(),
             latin1_char_reg_in: FxHashMap::default(),
             for_of: ForOfPlan::default(),
+            try_handler_ranges: Vec::new(),
+            cur_outer_pc: 0,
         }
     }
 
@@ -1543,10 +1651,45 @@ impl GraphCtx {
         self.reg_known_fns[idx] = None;
     }
 
+    #[inline]
+    fn has_try_vstack(&self) -> bool {
+        self.inline_frame.is_none()
+            && !self.try_handler_ranges.is_empty()
+            && self.for_of.loops.is_empty()
+    }
+
+    /// Moves a single pending `PushFromRegister` value (emitted by `try { return expr; } finally`)
+    /// into the cross-block `(flag, value)` SSA slots so it survives `Jump`/`JumpTable` into `finally`.
+    fn flush_try_vstack(&mut self) -> Result<(), BuildFailure> {
+        if self.vstack.is_empty() {
+            return Ok(());
+        }
+        if self.has_try_vstack() && self.vstack.len() == 1 {
+            let (v, ty) = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
+            let flag_slot = self.reg_count + 1;
+            let val_slot = self.reg_count + 2;
+            let t_val = self.c_val(ConstVal::Raw(RawValue::TRUE));
+            self.state[flag_slot] = t_val;
+            self.state_ty[flag_slot] = TypeSet::BOOL;
+            self.state[val_slot] = v;
+            self.state_ty[val_slot] = ty;
+            return Ok(());
+        }
+        Err(BuildFailure::Unsupported)
+    }
+
+    #[inline]
+    fn cur_outer_in_try(&self) -> bool {
+        self.try_handler_ranges
+            .iter()
+            .any(|&(s, e)| self.cur_outer_pc >= s && self.cur_outer_pc < e)
+    }
+
     pub(super) fn frame_state(&mut self, pc: u32) -> Option<FsId> {
         if !self.vstack.is_empty() {
             return None;
         }
+        let in_try = self.cur_outer_in_try();
         let (function, outer, this, args, context) = match self.inline_frame.as_ref() {
             None => (
                 FunctionRef::new(0),
@@ -1573,9 +1716,14 @@ impl GraphCtx {
                 },
             ),
         };
-        let live_mask = self.live_in.get(&pc).copied().unwrap_or(u128::MAX);
+        let live_mask = if self.inline_frame.is_none() && in_try {
+            u128::MAX
+        } else {
+            self.live_in.get(&pc).copied().unwrap_or(u128::MAX)
+        };
         let base_slots = self.reg_count + 1;
         let has_iters = self.inline_frame.is_none() && !self.for_of.loops.is_empty();
+        let has_try_vstack = self.has_try_vstack();
         let registers = self
             .state
             .iter()
@@ -1587,6 +1735,8 @@ impl GraphCtx {
                     } else {
                         FsValue::OptimizedOut
                     }
+                } else if has_try_vstack {
+                    FsValue::Value(v)
                 } else if has_iters && self.for_of.is_active_at((i - base_slots) / 2, pc) {
                     FsValue::Value(v)
                 } else {
@@ -1594,7 +1744,7 @@ impl GraphCtx {
                 }
             })
             .collect();
-        Some(self.b.create_frame_state(FrameState {
+        let fs_id = self.b.create_frame_state(FrameState {
             function,
             bytecode_offset: pc,
             outer,
@@ -1603,7 +1753,11 @@ impl GraphCtx {
             registers,
             context,
             after_call: None,
-        }))
+        });
+        if in_try {
+            self.b.record_try_exc_pc(fs_id, self.cur_outer_pc);
+        }
+        Some(fs_id)
     }
 
     pub(super) fn after_call_frame_state(
@@ -1614,6 +1768,7 @@ impl GraphCtx {
         if !self.vstack.is_empty() {
             return None;
         }
+        let in_try = self.cur_outer_in_try();
         let (function, outer, this, args, context) = match self.inline_frame.as_ref() {
             None => (
                 FunctionRef::new(0),
@@ -1642,20 +1797,31 @@ impl GraphCtx {
         };
         let dst_idx = usize::from(dst);
         let dst_reg = u16::try_from(u32::from(dst)).ok()?;
-        let live_mask = self.live_in.get(&next_pc).copied().unwrap_or(u128::MAX);
+        let preserve_outer_try = self.inline_frame.is_none() && in_try;
+        let live_mask = if preserve_outer_try {
+            u128::MAX
+        } else {
+            self.live_in.get(&next_pc).copied().unwrap_or(u128::MAX)
+        };
         let base_slots = self.reg_count + 1;
         let has_iters = self.inline_frame.is_none() && !self.for_of.loops.is_empty();
+        let has_try_vstack = self.has_try_vstack();
         let registers = self
             .state
             .iter()
             .enumerate()
             .map(|(i, &v)| {
                 if i < base_slots {
-                    if i != dst_idx && i < 128 && ((live_mask >> i) & 1) != 0 {
+                    if (i != dst_idx || preserve_outer_try)
+                        && i < 128
+                        && ((live_mask >> i) & 1) != 0
+                    {
                         FsValue::Value(v)
                     } else {
                         FsValue::OptimizedOut
                     }
+                } else if has_try_vstack {
+                    FsValue::Value(v)
                 } else if i != dst_idx
                     && has_iters
                     && self.for_of.is_active_at((i - base_slots) / 2, next_pc)
@@ -1666,7 +1832,7 @@ impl GraphCtx {
                 }
             })
             .collect();
-        Some(self.b.create_frame_state(FrameState {
+        let fs_id = self.b.create_frame_state(FrameState {
             function,
             bytecode_offset: next_pc,
             outer,
@@ -1675,7 +1841,11 @@ impl GraphCtx {
             registers,
             context,
             after_call: Some(Reg::new(dst_reg)),
-        }))
+        });
+        if in_try {
+            self.b.record_try_exc_pc(fs_id, self.cur_outer_pc);
+        }
+        Some(fs_id)
     }
 
     #[inline]
@@ -1729,6 +1899,9 @@ impl GraphCtx {
                 if item.pc >= next_pc_bound || terminated {
                     break;
                 }
+                if self.inline_frame.is_none() {
+                    self.cur_outer_pc = item.pc;
+                }
                 let ctor_special = self.inline_is_ctor
                     && matches!(
                         item.instr,
@@ -1760,6 +1933,9 @@ impl GraphCtx {
                     self.emit_instr(&item.instr, item.pc, item.next_pc, &block_slice[idx + 1..])?;
             }
 
+            if !terminated {
+                self.flush_try_vstack()?;
+            }
             if !self.vstack.is_empty() || self.pending_poly_method.is_some() {
                 return Err(BuildFailure::Unsupported);
             }
@@ -1895,6 +2071,61 @@ impl GraphCtx {
             Instruction::IsObject { value } => {
                 return self.emit_is_object(value, pc);
             }
+            Instruction::TypeOf { value } => {
+                let ty = self.state_ty[usize::from(value)];
+                let folded =
+                    if ty == TypeSet::INT32 || ty == TypeSet::DOUBLE || ty == TypeSet::NUMBER {
+                        Some(crate::js_string!("number"))
+                    } else if ty == TypeSet::STRING {
+                        Some(crate::js_string!("string"))
+                    } else if ty == TypeSet::BOOL {
+                        Some(crate::js_string!("boolean"))
+                    } else if ty == TypeSet::UNDEFINED {
+                        Some(crate::js_string!("undefined"))
+                    } else if ty == TypeSet::NULL {
+                        Some(crate::js_string!("object"))
+                    } else if ty == TypeSet::SYMBOL {
+                        Some(crate::js_string!("symbol"))
+                    } else if ty == TypeSet::BIGINT {
+                        Some(crate::js_string!("bigint"))
+                    } else {
+                        None
+                    };
+                let res = if let Some(s) = folded {
+                    let raw = crate::value::inner::pack_string_leaf(s.clone());
+                    self.string_consts.push(s);
+                    self.c_val(ConstVal::Raw(raw))
+                } else {
+                    let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                    let v = self.reg_val(value);
+                    self.b
+                        .emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![v]), Some(fs))
+                };
+                self.set_reg(value, res, TypeSet::STRING);
+            }
+            Instruction::In { dst, lhs, rhs } => {
+                self.is_pure_read_only = false;
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+                let res = self
+                    .b
+                    .emit_val(Op::CallRuntime(RuntimeFn::In, vec![lv, rv]), Some(after_fs));
+                self.set_reg(dst, res, TypeSet::BOOL);
+            }
+            Instruction::InstanceOf { dst, lhs, rhs } => {
+                self.is_pure_read_only = false;
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+                let res = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::InstanceOf, vec![lv, rv]),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, res, TypeSet::BOOL);
+            }
             Instruction::GetPrototype { object } => {
                 if self.inline_is_ctor {
                     self.emit_inlined_ctor_get_super_proto(object)?;
@@ -1916,7 +2147,22 @@ impl GraphCtx {
                 self.vstack.push((self.state[s], self.state_ty[s]));
             }
             Instruction::PopIntoRegister { dst } => {
-                let (v, ty) = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
+                let (v, ty) = if let Some(pair) = self.vstack.pop() {
+                    pair
+                } else if self.has_try_vstack() {
+                    let flag_slot = self.reg_count + 1;
+                    let val_slot = self.reg_count + 2;
+                    let pair = (self.state[val_slot], self.state_ty[val_slot]);
+                    let f_val = self.c_val(ConstVal::Raw(RawValue::FALSE));
+                    let undef = self.c_val(ConstVal::Undefined);
+                    self.state[flag_slot] = f_val;
+                    self.state_ty[flag_slot] = TypeSet::BOOL;
+                    self.state[val_slot] = undef;
+                    self.state_ty[val_slot] = TypeSet::UNDEFINED;
+                    pair
+                } else {
+                    return Err(BuildFailure::Unsupported);
+                };
                 self.set_reg(dst, v, ty);
             }
             Instruction::SuperCall { argument_count } => {
@@ -1931,7 +2177,20 @@ impl GraphCtx {
                 }
             }
             Instruction::Pop => {
-                let _ = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
+                if self.vstack.pop().is_none() {
+                    if self.has_try_vstack() {
+                        let flag_slot = self.reg_count + 1;
+                        let val_slot = self.reg_count + 2;
+                        let f_val = self.c_val(ConstVal::Raw(RawValue::FALSE));
+                        let undef = self.c_val(ConstVal::Undefined);
+                        self.state[flag_slot] = f_val;
+                        self.state_ty[flag_slot] = TypeSet::BOOL;
+                        self.state[val_slot] = undef;
+                        self.state_ty[val_slot] = TypeSet::UNDEFINED;
+                    } else {
+                        return Err(BuildFailure::Unsupported);
+                    }
+                }
             }
             Instruction::CheckReturn => {}
             Instruction::Return => {
@@ -1950,9 +2209,7 @@ impl GraphCtx {
                 return Ok(true);
             }
             Instruction::Jump { address } | Instruction::JumpLoop { address } => {
-                if !self.vstack.is_empty() {
-                    return Err(BuildFailure::Unsupported);
-                }
+                self.flush_try_vstack()?;
                 let target = *self
                     .pc_to_block
                     .get(&u32::from(address))
@@ -1961,6 +2218,44 @@ impl GraphCtx {
                     target,
                     args: self.state.clone(),
                 });
+                return Ok(true);
+            }
+            Instruction::JumpTable {
+                index,
+                ref addresses,
+            } => {
+                self.flush_try_vstack()?;
+                let idx_usize = index as usize;
+                if idx_usize >= self.reg_count {
+                    return Err(BuildFailure::Unsupported);
+                }
+                let idx_val = self.state[idx_usize];
+                for (i, &addr) in addresses.iter().enumerate() {
+                    let target = *self
+                        .pc_to_block
+                        .get(&u32::from(addr))
+                        .ok_or(BuildFailure::Unsupported)?;
+                    let i_i32 = i32::try_from(i).map_err(|_| BuildFailure::Unsupported)?;
+                    let k_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(i_i32)));
+                    let matched = self.b.emit_val(Op::CmpTaggedIdentity(idx_val, k_raw), None);
+                    let next_bb = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond: matched,
+                        then_target: target,
+                        then_args: self.state.clone(),
+                        else_target: next_bb,
+                        else_args: Vec::new(),
+                    });
+                    self.b.switch_to_block(next_bb);
+                }
+                if let Some(&fallthrough) = self.pc_to_block.get(&next_pc) {
+                    self.b.terminate(Terminator::Jump {
+                        target: fallthrough,
+                        args: self.state.clone(),
+                    });
+                } else {
+                    self.terminate_return();
+                }
                 return Ok(true);
             }
             _ => return self.emit_mem_or_compute(instr, pc, next_pc, block_tail),
@@ -2678,14 +2973,23 @@ impl GraphCtx {
                 .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
             return Some(self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None));
         }
-        if let Some(slot) = slot {
+        let has_non_num = (bits
+            & (compare_bits::SYMBOL
+                | compare_bits::RECEIVER
+                | compare_bits::NULLISH
+                | compare_bits::OTHER))
+            != 0;
+        if let Some(slot) = slot
+            && !has_non_num
+            && (bits & (compare_bits::INT32 | compare_bits::NUMBER)) != 0
+        {
             return self.emit_cmp_bool(RelCmp::StrictEq, lhs, rhs, slot, pc);
         }
-        if l_ty == TypeSet::DOUBLE || r_ty == TypeSet::DOUBLE {
+        if !has_non_num && (l_ty == TypeSet::DOUBLE || r_ty == TypeSet::DOUBLE) {
             let (a, b) = (self.guard_unbox_f64(lhs, fs), self.guard_unbox_f64(rhs, fs));
             return Some(self.b.emit_val(Op::CmpF64(FloatCmp::Eq, a, b), None));
         }
-        if l_ty == TypeSet::INT32 || r_ty == TypeSet::INT32 {
+        if !has_non_num && (l_ty == TypeSet::INT32 || r_ty == TypeSet::INT32) {
             let (a, b) = (self.guard_unbox_i32(lhs, fs), self.guard_unbox_i32(rhs, fs));
             return Some(self.b.emit_val(Op::CmpI32(IntCmp::Eq, a, b), None));
         }

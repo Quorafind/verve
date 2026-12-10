@@ -94,7 +94,7 @@ impl EnvironmentStack {
             if let Some(decl) = env.as_declarative()
                 && let Some(function_env) = decl.kind().as_function()
             {
-                return Some((decl.clone(), function_env.compile().clone()));
+                return Some((decl.clone(), function_env.compile()));
             }
         }
         None
@@ -562,7 +562,8 @@ impl Context {
             && let Environment::Declarative(env) = self.environment_expect(index)
             && let Some(function_env) = env.kind().as_function()
         {
-            let mut scope = function_env.compile().outer();
+            let compiled_scope = function_env.compile();
+            let mut scope = compiled_scope.outer();
             while let Some(current_scope) = scope {
                 if let Some(binding) = current_scope.get_binding(locator.name()) {
                     locator.set_scope(binding.scope());

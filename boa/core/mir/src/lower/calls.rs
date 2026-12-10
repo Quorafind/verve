@@ -120,7 +120,11 @@ impl Lowerer<'_, '_> {
             self.b
                 .ins()
                 .icmp_imm_s(IntCC::Equal, status, i64::from(Status::Exception as u32));
-        let exc_bb = self.exception_exit_block();
+        let exc_bb = if self.func.try_exc_pc(fs).is_some() {
+            deopt_bb
+        } else {
+            self.exception_exit_block()
+        };
         self.b.ins().brif(is_exc, exc_bb, &[], deopt_bb, &[]);
 
         self.b.switch_to_block(ok_bb);
@@ -264,7 +268,7 @@ impl Lowerer<'_, '_> {
         let ret = self.b.inst_results(call)[0];
         self.meta.call_frame_states.push(Some(fs));
 
-        self.emit_exception_check();
+        self.emit_exception_check(fs)?;
         let after_ret = self.func.frame_states[fs]
             .after_call
             .is_some()
@@ -506,15 +510,21 @@ impl Lowerer<'_, '_> {
         self.b.switch_to_block(cont_bb);
     }
 
-    pub(super) fn emit_exception_check(&mut self) {
+    pub(super) fn emit_exception_check(&mut self, fs: FsId) -> Result<(), LowerError> {
         let flag = self.load_t(
             I8,
             self.jcx,
             jcx_offset(jit_context_offsets::PENDING_EXCEPTION),
         );
-        let (exc_bb, cont_bb) = (self.exception_exit_block(), self.b.create_block());
+        let exc_bb = if self.func.try_exc_pc(fs).is_some() {
+            self.register_deopt(fs, DeoptReason::GuardFail)?
+        } else {
+            self.exception_exit_block()
+        };
+        let cont_bb = self.b.create_block();
         self.br_nz(flag, exc_bb, cont_bb);
         self.b.switch_to_block(cont_bb);
+        Ok(())
     }
 
     pub(super) fn emit_invalidation_check(&mut self, fs: FsId) -> Result<(), LowerError> {

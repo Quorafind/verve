@@ -175,6 +175,37 @@ impl Scope {
         }
     }
 
+    /// Returns `true` if this scope shares its inner binding table with other `Scope` handles.
+    #[inline]
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        Rc::strong_count(&self.inner) > 1
+    }
+
+    /// Creates an independent shallow copy of this scope's own binding table while keeping the
+    /// same outer chain, scope index, and unique id. Used for copy-on-write isolation when a
+    /// non-strict direct `eval` adds bindings to one invocation of a function environment.
+    #[must_use]
+    pub fn clone_shallow(&self) -> Self {
+        Self {
+            inner: Rc::new(Inner {
+                unique_id: self.inner.unique_id,
+                outer: self.inner.outer.clone(),
+                index: Cell::new(self.inner.index.get()),
+                bindings: RefCell::new(self.inner.bindings.borrow().clone()),
+                positions: RefCell::new(self.inner.positions.borrow().clone()),
+                sym_positions: Transient(RefCell::new(self.inner.sym_positions.0.borrow().clone())),
+                function: self.inner.function,
+                arrow: Cell::new(self.inner.arrow.get()),
+                this_escaped: Cell::new(self.inner.this_escaped.get()),
+                has_super_or_new_target: Transient(Cell::new(
+                    self.inner.has_super_or_new_target.0.get(),
+                )),
+                context: self.inner.context.clone(),
+            }),
+        }
+    }
+
     /// The binding with the given name in this scope.
     fn binding(&self, name: &JsString) -> Option<Binding> {
         let position = *self.inner.positions.borrow().get(name)?;

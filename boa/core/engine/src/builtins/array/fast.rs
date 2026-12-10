@@ -244,6 +244,27 @@ impl Array {
         obj.properties().get_dense_property(idx)
     }
 
+    /// Zero-clone raw element read for T2 `Array.prototype.forEach` batch execution.
+    /// Returns `None` if `o` is no longer a dense array, `index` is out of bounds, or the slot is a hole.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn dense_raw_element_at(o: &JsObject, index: u64) -> Option<boa_heap::RawValue> {
+        if !o.is_array() {
+            return None;
+        }
+        let idx = u32::try_from(index).ok()?;
+        if idx >= o.array_length() {
+            return None;
+        }
+        let obj = o.try_borrow().ok()?;
+        let elems = obj.properties().dense_elements()?;
+        if idx >= elems.capacity() {
+            return None;
+        }
+        let raw = elems.get_raw(idx);
+        (!raw.is_hole()).then_some(raw)
+    }
+
     /// Dense fast path for `Array.prototype.concat`. Returns `None` to fall back to the full spec
     /// algorithm whenever any guard fails.
     pub(crate) fn concat_dense(

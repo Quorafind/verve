@@ -417,7 +417,9 @@ fn clone_fs_replacing_rec(
     for r in &mut cloned.registers {
         *r = replace_fs_val_rec(func, *r, target, repl, alloc_cache);
     }
-    func.frame_states.push(cloned)
+    let new_id = func.frame_states.push(cloned);
+    func.propagate_try_exc_pc(fs_id, new_id);
+    new_id
 }
 
 fn replace_fs_val_rec(

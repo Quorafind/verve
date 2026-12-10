@@ -1343,11 +1343,9 @@ fn ctor_snapshot_ready(
                 let ready = match plan {
                     Some(IcPlan::Poly(v)) => !v.is_empty(),
                     Some(IcPlan::Mono(MonoIc::Uninitialized)) => snap
-                        .math_dict_slots
+                        .builtin_dict_slots
                         .get(usize::from(ic_index))
-                        .copied()
-                        .flatten()
-                        .is_some(),
+                        .is_some_and(|v| !v.is_empty()),
                     Some(IcPlan::Mono(MonoIc::Unsupported)) | None => false,
                     Some(IcPlan::Mono(_)) => true,
                 };
@@ -1615,11 +1613,9 @@ fn callee_snapshot_ready(
                     let ready = match snap.ic_entries.get(usize::from(slot)) {
                         Some(IcPlan::Poly(v)) => !v.is_empty(),
                         Some(IcPlan::Mono(MonoIc::Uninitialized)) => {
-                            snap.math_dict_slots
+                            snap.builtin_dict_slots
                                 .get(usize::from(ic_index))
-                                .copied()
-                                .flatten()
-                                .is_some()
+                                .is_some_and(|v| !v.is_empty())
                                 || snap
                                     .proto_dict_slots
                                     .get(usize::from(ic_index))

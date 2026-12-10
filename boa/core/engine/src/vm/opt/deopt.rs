@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
+use std::ops::ControlFlow;
+
 use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{
     CELL_ALIGN, INOBJECT_SLOTS_OFFSET, InstanceType, ObjectFlags, UNDEFINED_BITS, feedback_flags,
@@ -54,16 +56,26 @@ pub(super) fn resume_deopted_direct_t2(
         js_args.push(TracedValue::clone_from_raw(RawValue::from_bits(bits)).into_js_value());
     }
 
+    let try_exc_pc = if context.vm.pending_exception.is_some() {
+        // SAFETY: `opt_root` roots the live `OptCode`.
+        unsafe { OptCode::from_cell(opt_root.cell_ptr()).try_exc_pc_for_deopt(deopt_id) }
+    } else {
+        None
+    };
+
     // SAFETY: `opt_root` roots the live `OptCode`.
-    unsafe {
-        let opt = OptCode::from_cell(opt_root.cell_ptr());
-        if rc_pin_spill {
-            opt.invalidated.set(0);
-        } else {
-            opt.invalidate();
+    if try_exc_pc.is_none() {
+        unsafe {
+            let opt = OptCode::from_cell(opt_root.cell_ptr());
+            if rc_pin_spill {
+                opt.invalidated.set(0);
+            } else {
+                opt.invalidate();
+            }
         }
     }
-    let materialized_chain = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf);
+    let materialized_chain =
+        materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf, try_exc_pc.is_some());
 
     context.vm.stack.push(this_val);
     context.vm.stack.push(callee_obj.clone());
@@ -84,7 +96,10 @@ pub(super) fn resume_deopted_direct_t2(
         return Err(err);
     }
 
-    if !rc_pin_spill && let Some(fb) = context.vm.frame().feedback.get() {
+    if try_exc_pc.is_none()
+        && !rc_pin_spill
+        && let Some(fb) = context.vm.frame().feedback.get()
+    {
         FeedbackVector::set_optimized_code(fb, None);
         FeedbackVector::reset_tiering_counters(fb);
         if let Some(sfi) = context.vm.frame().code_block.sfi.get() {
@@ -109,8 +124,33 @@ pub(super) fn resume_deopted_direct_t2(
         }
     }
 
+    // SAFETY: `opt_root` roots the live `OptCode`.
+    let has_for_of_handlers =
+        unsafe { OptCode::from_cell(opt_root.cell_ptr()).has_for_of_handlers };
     context.vm.frame_mut().set_exit_early(true);
-    let _pushed = apply_materialized_chain(context, materialized_chain, 0)?;
+    if let Some(exc_pc) = try_exc_pc {
+        if let Some(outer) = materialized_chain.into_iter().next() {
+            write_frame_registers_and_pc(
+                context,
+                outer.registers,
+                exc_pc.saturating_add(1),
+                0,
+                false,
+                false,
+            );
+        }
+        if let Some(err) = context.vm.pending_exception.take()
+            && let ControlFlow::Break(record) = context.handle_error(err)
+        {
+            if let Some(frame) = context.vm.pop_frame() {
+                context.vm.stack.truncate_to_frame(&frame);
+            }
+            return record.consume();
+        }
+    } else {
+        let _pushed =
+            apply_materialized_chain(context, materialized_chain, 0, has_for_of_handlers)?;
+    }
 
     context.vm.host_call_depth += 1;
     let result = context.run().consume();
@@ -119,6 +159,35 @@ pub(super) fn resume_deopted_direct_t2(
         context.vm.stack.truncate_to_frame(&frame);
     }
     result
+}
+
+/// Materializes the outermost T2 frame on an in-frame `try/catch/finally` exception without
+/// invalidating the compiled `OptCode` or bumping `deopt_count`, then dispatches `pending_exception`
+/// through `Context::handle_error` at `exc_pc`.
+pub(super) fn handle_t2_try_exception(
+    context: &mut Context,
+    opt_root: &TempRoot,
+    deopt_id: u32,
+    deopt_buf: &[u64],
+    exc_pc: u32,
+    base_iter_len: usize,
+) -> ControlFlow<crate::vm::CompletionRecord> {
+    let materialized = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf, true);
+    if let Some(outer) = materialized.into_iter().next() {
+        write_frame_registers_and_pc(
+            context,
+            outer.registers,
+            exc_pc.saturating_add(1),
+            base_iter_len,
+            false,
+            false,
+        );
+    }
+    if let Some(err) = context.vm.pending_exception.take() {
+        context.handle_error(err)
+    } else {
+        ControlFlow::Continue(())
+    }
 }
 
 pub(super) fn handle_t2_deopt(
@@ -131,18 +200,19 @@ pub(super) fn handle_t2_deopt(
     base_iter_len: usize,
 ) -> bool {
     // SAFETY: `opt_root` roots the live `OptCode` and no GC runs while reading metadata.
-    let reason = unsafe {
+    let (reason, has_for_of_handlers) = unsafe {
         let opt = OptCode::from_cell(opt_root.cell_ptr());
         let layout = &opt.deopt_layouts[deopt_id as usize];
         let reason = layout.reason;
+        let has_for_of = opt.has_for_of_handlers;
         if rc_pin_spill {
             opt.invalidated.set(0);
         } else if !(is_osr && reason == DeoptReason::Unreached) {
             opt.invalidate();
         }
-        reason
+        (reason, has_for_of)
     };
-    let materialized = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf);
+    let materialized = materialize_frame_chain_js(context, opt_root, deopt_id, deopt_buf, false);
 
     // Clear the invalidated optimized code on the active outer frame BEFORE pushing any
     // inlined callee frames on top of `context.vm.frames`.
@@ -192,7 +262,9 @@ pub(super) fn handle_t2_deopt(
         }
     }
 
-    let pushed = apply_materialized_chain(context, materialized, base_iter_len).unwrap_or(0);
+    let pushed =
+        apply_materialized_chain(context, materialized, base_iter_len, has_for_of_handlers)
+            .unwrap_or(0);
     if pushed > 0 && context.vm.jit_options.enabled {
         context.vm.jit_check_pending.set(true);
     }
@@ -215,12 +287,20 @@ fn apply_materialized_chain(
     context: &mut Context,
     frames: Vec<MaterializedFrame>,
     base_iter_len: usize,
+    has_for_of_handlers: bool,
 ) -> crate::JsResult<usize> {
     let mut iter = frames.into_iter();
     let Some(outer) = iter.next() else {
         return Ok(0);
     };
-    write_frame_registers_and_pc(context, outer.registers, outer.pc, base_iter_len);
+    write_frame_registers_and_pc(
+        context,
+        outer.registers,
+        outer.pc,
+        base_iter_len,
+        has_for_of_handlers,
+        true,
+    );
     let mut pending_ret_dst = outer.after_call;
     let mut pushed = 0usize;
 
@@ -261,7 +341,7 @@ fn apply_materialized_chain(
         }
 
         context.vm.frame_mut().ret_dst = pending_ret_dst.unwrap_or(CallFrame::DISCARD_RET);
-        write_frame_registers_and_pc(context, inner.registers, inner.pc, 0);
+        write_frame_registers_and_pc(context, inner.registers, inner.pc, 0, false, false);
         pending_ret_dst = inner.after_call;
         pushed += 1;
     }
@@ -273,6 +353,8 @@ fn write_frame_registers_and_pc(
     registers: Vec<JsValue>,
     pc: u32,
     base_iter_len: usize,
+    has_for_of_handlers: bool,
+    restore_try_vstack: bool,
 ) {
     let reg_count = context.vm.frame().code_block.register_count as usize;
     let extra_start = reg_count + 1;
@@ -289,7 +371,7 @@ fn write_frame_registers_and_pc(
             extra_iters.push(js_val);
         }
     }
-    if extra_iters.len() >= 2 {
+    if has_for_of_handlers && extra_iters.len() >= 2 {
         let mut existing_generic: Vec<Option<StoredIteratorRecord>> = {
             let iters = &mut context.vm.frame_mut().iterators;
             if base_iter_len < iters.len() {
@@ -318,6 +400,12 @@ fn write_frame_registers_and_pc(
                 }
             }
         }
+    } else if !has_for_of_handlers
+        && restore_try_vstack
+        && extra_iters.len() == 2
+        && extra_iters[0].as_boolean() == Some(true)
+    {
+        context.vm.stack.push(extra_iters[1].clone());
     }
     context.vm.frame_mut().pc = pc;
 }
@@ -330,6 +418,7 @@ fn materialize_frame_chain_js(
     opt_root: &TempRoot,
     deopt_id: u32,
     deopt_buf: &[u64],
+    skip_after_call: bool,
 ) -> Vec<MaterializedFrame> {
     // Phase 1 (zero GC): walk `fs -> fs.outer -> ...` and decode every raw `deopt_buf` slot into
     // GC-rooted `JsValue`s before any heap allocation can occur.
@@ -352,15 +441,19 @@ fn materialize_frame_chain_js(
             let raw = decode_deopt_slot(bits, repr);
             slots.push(TracedValue::clone_from_raw(raw).into_js_value());
         }
-        let after_call_ret = chain.first().and_then(|inner| {
-            inner.after_call.map(|_| {
-                let ret_bits = deopt_buf
-                    .get(layout.value_reprs.len())
-                    .copied()
-                    .unwrap_or(UNDEFINED_BITS);
-                TracedValue::clone_from_raw(RawValue::from_bits(ret_bits)).into_js_value()
+        let after_call_ret = if skip_after_call {
+            None
+        } else {
+            chain.first().and_then(|inner| {
+                inner.after_call.map(|_| {
+                    let ret_bits = deopt_buf
+                        .get(layout.value_reprs.len())
+                        .copied()
+                        .unwrap_or(UNDEFINED_BITS);
+                    TracedValue::clone_from_raw(RawValue::from_bits(ret_bits)).into_js_value()
+                })
             })
-        });
+        };
         let has_mat = chain.iter().any(|fs| {
             matches!(fs.this, FsValue::Materialize(_))
                 || matches!(fs.context, FsValue::Materialize(_))

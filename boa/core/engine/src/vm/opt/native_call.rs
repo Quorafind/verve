@@ -266,6 +266,10 @@ extern "C" fn rt_t2_native_call_deopt(
 
     let deopt_id = exec.last_deopt_id;
     let spill = core::mem::replace(&mut exec.rc_pin_spill, false);
+    // Clear any in-callee pending-exception flag; if the deopted callee's `try/catch` handles the
+    // exception and returns normally, the caller must not observe a stale flag. If it rethrows,
+    // the `Err(err)` arm below re-sets `pending_exception = 1`.
+    exec.jcx.pending_exception = 0;
 
     let Some(child_opt_cell) = CellPtr::from_addr(child_opt_addr) else {
         return UNDEFINED_BITS;

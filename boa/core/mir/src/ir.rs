@@ -58,6 +58,27 @@ pub struct Func {
     pub entry: BlockId,
     /// Optional OSR entry `(block, loop_header_bytecode_offset)`.
     pub osr_entry: Option<(BlockId, u32)>,
+    /// Mapping `(fs_id, outer_try_pc)` for `FrameState`s emitted inside an enclosing outer
+    /// `try/catch/finally` handler so thrown JS exceptions deoptimize to `outer_try_pc` and
+    /// dispatch to the in-frame handler rather than unwinding out of the function.
+    pub try_exc_pcs: Vec<(FsId, u32)>,
+}
+
+impl Func {
+    /// Returns the enclosing outer-frame `try` bytecode PC for `fs`, if any.
+    #[must_use]
+    pub fn try_exc_pc(&self, fs: FsId) -> Option<u32> {
+        self.try_exc_pcs
+            .iter()
+            .find_map(|&(id, pc)| (id == fs).then_some(pc))
+    }
+
+    /// Propagates any `try_exc_pcs` mapping from `old_fs` to a cloned `new_fs`.
+    pub fn propagate_try_exc_pc(&mut self, old_fs: FsId, new_fs: FsId) {
+        if let Some(pc) = self.try_exc_pc(old_fs) {
+            self.try_exc_pcs.push((new_fs, pc));
+        }
+    }
 }
 /// Basic block with SSA parameters, linear instructions, and an explicit terminator.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -205,3 +205,34 @@ fn intersection_observer_honors_root_margin_and_thresholds() {
         assert_eq!(page.eval("hits.join(',')"), "true:30,true:60,true:100");
     });
 }
+
+#[test]
+fn intersection_observer_entry_exposes_webidl_prototype_getters() {
+    on_page(|| {
+        let mut page = Page::new(Options {
+            viewport: (800., 600.),
+            ..Options::default()
+        });
+        // Polyfills feature-detect `"intersectionRatio" in IntersectionObserverEntry.prototype`.
+        assert_eq!(
+            page.eval(
+                r#"
+                const proto = IntersectionObserverEntry.prototype;
+                const keys = [
+                    'time', 'rootBounds', 'boundingClientRect', 'intersectionRect',
+                    'isIntersecting', 'intersectionRatio', 'target'
+                ];
+                const allGetters = keys.every(k => {
+                    const d = Object.getOwnPropertyDescriptor(proto, k);
+                    return k in proto && d && typeof d.get === 'function' && d.set === undefined;
+                });
+                let threw = false;
+                try { Object.getOwnPropertyDescriptor(proto, 'intersectionRatio').get.call({}); }
+                catch (e) { threw = e instanceof TypeError; }
+                `${allGetters}|${threw}`
+                "#
+            ),
+            "true|true"
+        );
+    });
+}

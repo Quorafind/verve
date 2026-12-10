@@ -27,6 +27,7 @@ impl FuncBuilder {
                 allocations: IndexVec::new(),
                 entry: BlockId::new(0),
                 osr_entry: None,
+                try_exc_pcs: Vec::new(),
             },
             BlockId::new(0),
         );
@@ -74,6 +75,10 @@ impl FuncBuilder {
     /// Registers a [`FrameState`] and returns its [`FsId`].
     pub fn create_frame_state(&mut self, state: FrameState) -> FsId {
         self.0.frame_states.push(state)
+    }
+    /// Associates `fs` with an enclosing outer-frame `try/catch/finally` bytecode PC.
+    pub fn record_try_exc_pc(&mut self, fs: FsId, outer_pc: u32) {
+        self.0.try_exc_pcs.push((fs, outer_pc));
     }
     /// Registers a [`VirtualObject`] description and returns its [`AllocId`].
     pub fn create_virtual_object(&mut self, obj: VirtualObject) -> AllocId {

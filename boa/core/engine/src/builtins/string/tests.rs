@@ -1036,3 +1036,36 @@ fn replace_all_of_many_matches_replaces_every_one() {
         TestAction::assert_eq("withEmpty", js_str!("-a-b-c-a-b-c-")),
     ]);
 }
+
+#[test]
+fn replace_substitution_length_overflow_throws_range_error() {
+    // Regression test for test262 staging/sm/String/replace-math.js:
+    // expanding captures beyond `String::MAX_STRING_LENGTH` must throw a `RangeError`
+    // rather than aborting the process on an out-of-memory allocation.
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function puff(x, n) {
+                while (x.length < n) {
+                    x += x;
+                }
+                return x.substring(0, n);
+            }
+            var x = puff("1", 1 << 20);
+            var rep = puff("$1", 1 << 16);
+        "#}),
+        TestAction::assert_native_error(
+            "x.replace(/(.+)/g, rep)",
+            JsNativeErrorKind::Range,
+            "invalid string length",
+        ),
+        // Verify normal `$` substitutions still work accurately.
+        TestAction::assert_eq(
+            "'abc'.replace(/(b)/, '$$|$&|$`|$\\'|$1|$2')",
+            js_str!("a$|b|a|c|b|$2c"),
+        ),
+        TestAction::assert_eq(
+            "'abc'.replace(/(?<mid>b)/, '[$<mid>][$<missing>]')",
+            js_str!("a[b][]c"),
+        ),
+    ]);
+}

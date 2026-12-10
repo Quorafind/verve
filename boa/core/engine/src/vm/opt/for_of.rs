@@ -20,7 +20,7 @@ use crate::object::protectors::ProtectorKind;
 use crate::vm::code_block::Handler;
 use crate::vm::opcode::{Instruction, RegisterOperand};
 
-use super::graph::{BuildFailure, DecodedInst, GraphCtx};
+use super::graph::{BuildFailure, DecodedInst, GraphCtx, branch_target};
 use super::helpers::{
     ITER_STEP_DEOPT_BITS, ITER_STEP_MODE_DISCARD, ITER_STEP_MODE_ENTRY_KEY,
     ITER_STEP_MODE_ENTRY_VALUE, ITER_STEP_MODE_NORMAL,
@@ -317,18 +317,31 @@ pub(super) fn analyze_for_of_handlers(
         let exit_idx = *pc_to_idx.get(&exit_pc)?;
         let (_, after_exit_pc) = match_sync_iterator_close(decoded, exit_idx)?;
 
-        // Conservatively forbid early `IteratorReturn` / `IteratorPop` / `Return` inside the body
-        // (nested `for-of` loops are allowed since their own `IteratorReturn` lives inside their
-        // own catch/exit blocks, verified recursively on their iteration).
+        // Conservatively forbid early `IteratorReturn` / `IteratorPop` / `Return` and any branch
+        // escaping `[body_start_pc, continue_pc]` (such as `break` jumping to `exit_pc`, or
+        // labeled `break`/`continue` jumping to an outer loop) inside the body. Nested `for-of`
+        // loops without early exits remain allowed because their own branches stay inside the
+        // enclosing `[body_start_pc, continue_pc]` range and are validated on their own iteration.
         let body_start_idx = *pc_to_idx.get(&body_start_pc)?;
         if decoded[body_start_idx..catch_idx - 1].iter().any(|d| {
-            matches!(
-                d.instr,
-                Instruction::Return
-                    | Instruction::IteratorPop { .. }
-                    | Instruction::GetAsyncIterator { .. }
-                    | Instruction::CreateForInIterator { .. }
-            )
+            let escapes_body = branch_target(&d.instr)
+                .is_some_and(|t| t < body_start_pc || t > continue_pc)
+                || matches!(
+                    d.instr,
+                    Instruction::JumpTable { ref addresses, .. }
+                        if addresses.iter().any(|&a| {
+                            let t = u32::from(a);
+                            t < body_start_pc || t > continue_pc
+                        })
+                );
+            escapes_body
+                || matches!(
+                    d.instr,
+                    Instruction::Return
+                        | Instruction::IteratorPop { .. }
+                        | Instruction::GetAsyncIterator { .. }
+                        | Instruction::CreateForInIterator { .. }
+                )
         }) {
             return None;
         }

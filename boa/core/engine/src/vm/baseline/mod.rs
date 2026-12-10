@@ -93,6 +93,12 @@ pub(crate) struct BaselineEngine {
     #[cfg(target_arch = "x86_64")]
     t2_iter_step_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
+    t2_reflect_get_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_in_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_instance_of_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
     t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
     #[cfg(target_arch = "x86_64")]
     ic_stubs: IcStubCache,
@@ -150,6 +156,12 @@ impl BaselineEngine {
             t2_get_sync_iter_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_iter_step_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_reflect_get_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_in_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_instance_of_trampoline: None,
             #[cfg(target_arch = "x86_64")]
             t2_runtime_table: None,
             #[cfg(target_arch = "x86_64")]
@@ -351,6 +363,24 @@ impl BaselineEngine {
                 &mut self.t2_iter_step_trampoline,
                 live,
                 T2SafepointTrampoline::new_iter_step,
+                unavail,
+            ),
+            reflect_get: ensure(
+                &mut self.t2_reflect_get_trampoline,
+                live,
+                T2SafepointTrampoline::new_reflect_get,
+                unavail,
+            ),
+            in_op: ensure(
+                &mut self.t2_in_trampoline,
+                live,
+                T2SafepointTrampoline::new_in,
+                unavail,
+            ),
+            instance_of: ensure(
+                &mut self.t2_instance_of_trampoline,
+                live,
+                T2SafepointTrampoline::new_instance_of,
                 unavail,
             ),
         }
