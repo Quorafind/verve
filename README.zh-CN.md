@@ -213,7 +213,7 @@ docs/                      用户指南、兼容矩阵、JIT 与架构文档
 
 ---
 
-## 已知限制（v0.2.0 / v39.2.0-verve.2 / browser v0.1.0）
+## 已知限制（v0.2.0 / v39.2.0-verve.3 / browser v0.1.1）
 
 - **JIT v2 的 AArch64 后端**：T1/T2 原生代码生成目前覆盖 `x86_64`；`aarch64` 构建会自动安全运行在 T0 解释器模式。
 - **Chromium 专有特性**：WebRTC、`printToPDF`、`desktopCapturer`、Chrome 扩展、`<webview>`、Widevine/DRM 以及 Chrome DevTools 协议不在支持范围内（`WebGL 1/2` 与 `WebGPU` 已在 `verve-browser` 默认启用，亦可通过 `verve-dom` 的 `gpu` feature 按需开启；性能剖析请用 `VERVE_TRACE_STARTUP` 与 `VERVE_JS_PROFILE`，见 [docs/electron/perf.md](docs/electron/perf.md)）。

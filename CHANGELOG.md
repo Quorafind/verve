@@ -4,6 +4,28 @@ All notable changes to **Verve** (`verve` CLI, Verve `electron` runtime, and `ve
 
 ---
 
+## [electron v39.2.0-verve.3 / browser v0.1.1] — 2026-12-10
+
+Major browser and Electron performance, networking, rendering, and engine stability release.
+
+### Networking, Streaming & First-Paint Performance (`verve-net`, `verve-dom`, `verve-browser`, `verve-electron`)
+- **Shared browser network service (`verve-net`)**: Process-wide connection pool with **HTTP/2 multiplexing**, 300 ms secure-session coalescing, read-ahead streaming (512 KB pushed), and top-level-site-partitioned HTTP caching (64 MiB memory + optional disk cache).
+- **Streaming HTML parser & speculative Preload Scanner**: Streams top-level HTML as chunks arrive and looks ahead past blocking `<script>` tags to fetch upcoming stylesheets and scripts in parallel, eliminating 5–11-stage serial waterfalls (cutting real-world cold loads by 260–540 ms on Baidu, 163, Bing, and Bilibili).
+- **Zero-flash navigation & responsive first paint**: Suppresses blank `about:blank` frames prior to document commit, keeps previous frames visible across in-page navigations, tightens paint-hold coalescing (`200 ms` arriving / `1.5 s` blocking-sheet ceiling), pre-decodes images during paint hold, and eliminates loading-bar viewport jitter.
+- **Async CSS `<link>` & dynamic `import()`**: Supports `rel="preload" as="style"` / `media="print" onload="this.media='all'"` patterns, `<link rel="modulepreload">`, and async network `import(expr)` module graphs.
+
+### Image Pipeline & GPU Rendering (`verve-page`, `verve-layout`, `verve-webview`)
+- **Parallel image decoding & `opt-level = 3` codecs**: Multi-threaded decode pool with `images_generation` dirty tracking, `opt-level = 3` for image codecs and `tiny-skia` in release builds, and GPU-side sampling for cover images (`<= 512×512`) instead of redundant CPU downscaling.
+- **GPU fast paths & viewport-decoupled offscreen caching**: Extends GPU rounded-clip fast paths to overflowing cover cards, single-corner clips, flattened opacity/transform groups, and live `<video>` PIP containers; renders square outer box-shadows via 4 GPU strips; decouples modest offscreen effect bakes from viewport clipping so scrolling no longer triggers per-frame CPU re-bakes; collapses `1×N`/`N×1` seamless tiled backgrounds into a single stretched quad.
+- **Incremental DOM, CSS & layout**: Added sibling style sharing, COW inherited styles, isolated subtree incremental relayout (`Step::Subtree`), intrinsic image-size fast path, and segmented spatial hit-testing.
+
+### JS Engine, JIT v2 & Host Hardening (`verve`, `boa_engine`, `verve-electron`, `verve-browser`)
+- **JIT v2 & parser throughput (O20–O23b, P1–P2, E1–E2, H1–H1c)**: Background T2 Cranelift compilation, lazy zero-AST PreParser, zero-copy UTF-8 lexer, fast `structuredClone`, SSE2 `TextEncoder.encodeInto`, zero-copy WebAssembly memory, proxy-free N-API callbacks, and persistent disk bytecode code cache in `verve-browser`.
+- **Node.js & Web Streams compatibility**: Added `crypto.X509Certificate`, `stream.Readable` / `Writable` / `Duplex` `toWeb()` & `fromWeb()` interop, `fs` read/write support for standard file descriptors (`0`/`1`/`2`), inherited executable permissions for self-spawned `child_process`, and spec-compliant handled rejection marking on Web Streams.
+- **Correctness fixes**: Eliminated mixed-type strict-equality JIT deoptimization loops, drained background JIT compiles before GC, cleared dead register call slots so N-API external Buffers collect reliably, added COW Scope forking for sloppy direct `eval`, and guarded `String.prototype.replace` substitution against OOM allocation aborts (1,483/1,483 `test262` staging passing with 0 panics).
+
+---
+
 ## [v0.2.0 / electron v39.2.0-verve.2 / browser v0.1.0] — 2026-12-07
 
 Major engine, web-standards, and multi-product release introducing **JIT v2**, **Node-API (N-API v10)**, and the inaugural **Verve Browser** release.
