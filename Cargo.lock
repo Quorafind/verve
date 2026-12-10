@@ -2843,6 +2843,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cb093c84e8bd9b188d4c4a8cb6579fc016968d14c99882163cd3ff402a4f155"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3068,6 +3087,12 @@ name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
+name = "httpdate"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "iana-time-zone"
@@ -6934,7 +6959,43 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "socket2",
+ "tokio-macros",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "libc",
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -7350,7 +7411,6 @@ dependencies = [
  "hickory-resolver",
  "hkdf",
  "hmac",
- "httparse",
  "iana-time-zone",
  "libc",
  "md-5",
@@ -7386,6 +7446,7 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "verve-http1",
  "verve-napi",
  "wasmi",
  "wat",
@@ -7411,7 +7472,7 @@ dependencies = [
 
 [[package]]
 name = "verve-browser"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "cookie",
@@ -7423,6 +7484,7 @@ dependencies = [
  "verve",
  "verve-dom",
  "verve-layout",
+ "verve-net",
  "verve-page",
  "verve-webview",
  "windows-sys 0.61.2",
@@ -7512,6 +7574,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "verve-http1"
+version = "0.1.0"
+dependencies = [
+ "httparse",
+]
+
+[[package]]
 name = "verve-layout"
 version = "0.1.0"
 dependencies = [
@@ -7531,6 +7600,25 @@ dependencies = [
  "boa_heap",
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "verve-net"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "h2",
+ "http",
+ "httpdate",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "verve-http1",
+ "webpki-roots",
 ]
 
 [[package]]

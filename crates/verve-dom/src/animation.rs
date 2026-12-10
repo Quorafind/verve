@@ -15,10 +15,18 @@ use std::sync::Arc;
 use boa_engine::{Context, JsObject, JsValue};
 
 use crate::bind;
-use crate::css::{AnimationEvent, AnimationOutcome, Computed, Style, Styler, is_inherited};
+use crate::css::{
+    AnimationEvent, AnimationOutcome, Computed, PseudoBox, PseudoElement, Style, Styler,
+    is_inherited,
+};
 use crate::dom::{Dom, NodeId};
 use crate::state::{FrameClock, State, shared};
 use crate::{Document, Request};
+
+type BeforeStyles<'a> = (
+    &'a HashMap<NodeId, Option<Arc<Style>>>,
+    &'a HashMap<(NodeId, PseudoElement), PseudoBox>,
+);
 
 /// Starts and stops the transitions and animations a restyle of `restyled` asks for, given the
 /// styles `before` (by node), and puts the values they give over the cascade's. Answers the nodes whose
@@ -27,16 +35,20 @@ pub(crate) fn restyle(
     state: &mut State,
     computed: &mut Computed,
     styler: &Styler,
-    before: &HashMap<NodeId, Option<Arc<Style>>>,
+    before: BeforeStyles<'_>,
     restyled: &[NodeId],
 ) -> Vec<NodeId> {
     let was_empty = state.animations.is_empty();
     let dom = &state.dom;
     let cascaded: &Computed = computed;
     let parent = |node: NodeId| dom.parent(node).and_then(|p| cascaded.cascaded(p));
-    state
-        .animations
-        .restart(dom, styler, (before, cascaded), restyled, &parent);
+    state.animations.restart(
+        dom,
+        styler,
+        (before.0, before.1, cascaded),
+        restyled,
+        &parent,
+    );
     // The embedder is asked for a frame when there is something to move, or to tell: what a
     // restyle cancelled is told on the next frame.
     let wanted = (was_empty && !state.animations.is_empty()) || state.animations.has_events();
@@ -47,8 +59,8 @@ pub(crate) fn restyle(
     overlay(state, computed)
 }
 
-/// The style of every node an animation drives at the time of the last frame, and of the
-/// descendants that inherit what it animates.
+/// The style of every node and pseudo-element an animation drives at the time of the last frame,
+/// and of the descendants that inherit what it animates.
 fn overlay(state: &State, computed: &mut Computed) -> Vec<NodeId> {
     let mut shown = state
         .animations
@@ -57,7 +69,17 @@ fn overlay(state: &State, computed: &mut Computed) -> Vec<NodeId> {
     for node in animated {
         pass_down(state, computed, node, &mut shown);
     }
-    computed.set_overlay(shown)
+    let pseudo_shown = state
+        .animations
+        .pseudo_styles(state.now, |node, part| computed.cascaded_pseudo(node, part));
+    let mut changed = computed.set_overlay(shown);
+    let pseudo_changed = computed.set_pseudo_overlay(pseudo_shown);
+    if !pseudo_changed.is_empty() {
+        changed.extend(pseudo_changed);
+        changed.sort_unstable();
+        changed.dedup();
+    }
+    changed
 }
 
 /// What `node`'s animations make of the properties its descendants inherit, given to the
@@ -166,6 +188,27 @@ pub(crate) fn cached_cascade(context: &Context, node: NodeId) -> Option<Arc<Styl
     document.view.borrow().computed.cascaded(node)
 }
 
+/// Returns `(cascaded, shown_overlay)` for a connected node without cloning its `Style`.
+/// `shown_overlay` is `Some` only when an animation overlay differs from `cascaded`.
+pub(crate) fn cached_cascade_and_shown(
+    context: &Context,
+    node: NodeId,
+) -> Option<(Arc<Style>, Option<Arc<Style>>)> {
+    let document = Document::at(context)?;
+    document.absorb();
+    if !document.state.borrow().dom.is_connected(node) {
+        return None;
+    }
+    let view = document.view.borrow();
+    let cascaded = view.computed.cascaded(node)?;
+    let shown = view
+        .computed
+        .style_arc(node)
+        .filter(|shown| !Arc::ptr_eq(shown, &cascaded))
+        .cloned();
+    Some((cascaded, shown))
+}
+
 /// Moves the transitions and animations to `now`: brings the styles up to date, which begins
 /// what the cascade now asks for, advances the store, and delivers the events it reached.
 /// Answers whether anything is still moving.
@@ -263,20 +306,28 @@ fn deliver(context: &mut Context, events: Vec<AnimationEvent>) {
             } else {
                 "animationName"
             };
+            let pseudo_text = match event.pseudo {
+                Some(PseudoElement::Before) => "::before",
+                Some(PseudoElement::After) => "::after",
+                _ => "",
+            };
             let init = [
                 ("bubbles", true.into()),
                 (name_key, verve::native::js_text(&event.name)),
                 ("elapsedTime", (event.elapsed / 1000.).into()),
-                ("pseudoElement", verve::native::js_text("")),
+                ("pseudoElement", verve::native::js_text(pseudo_text)),
             ];
-            Some(bind::events::fire_at(
-                context,
-                event.node,
-                kind.class(),
-                kind.name(),
-                &init,
-                true,
-            ))
+            let standard = kind.name();
+            let result =
+                bind::events::fire_at(context, event.node, kind.class(), standard, &init, true);
+            if result.is_ok()
+                && let Some(legacy) = webkit_event_name(standard)
+                && should_fire_webkit(context, event.node, standard, legacy)
+            {
+                let _ =
+                    bind::events::fire_at(context, event.node, kind.class(), legacy, &init, true);
+            }
+            Some(result)
         };
         if let Some(Err(error)) = fired {
             verve::report(context, &error);
@@ -285,6 +336,46 @@ fn deliver(context: &mut Context, events: Vec<AnimationEvent>) {
             settle(context, event.id, outcome, event.time);
         }
     }
+}
+
+fn webkit_event_name(standard: &str) -> Option<&'static str> {
+    match standard {
+        "transitionend" => Some("webkitTransitionEnd"),
+        "animationstart" => Some("webkitAnimationStart"),
+        "animationiteration" => Some("webkitAnimationIteration"),
+        "animationend" => Some("webkitAnimationEnd"),
+        _ => None,
+    }
+}
+
+/// Dispatches legacy `webkit*` animation/transition events only when no standard listener is
+/// registered along the bubble path and a legacy listener is present (matching Chromium).
+fn should_fire_webkit(context: &mut Context, node: NodeId, standard: &str, legacy: &str) -> bool {
+    let mut path = Vec::new();
+    let mut cur = Some(node);
+    {
+        let state = shared(context);
+        let state = state.borrow();
+        while let Some(id) = cur {
+            path.push(id);
+            cur = state.dom.parent(id);
+        }
+    }
+    let mut has_legacy = false;
+    for id in path {
+        let target = bind::node::wrap(context, id);
+        if verve::dom_events::listens(&target, &[standard], context) {
+            return false;
+        }
+        if verve::dom_events::listens(&target, &[legacy], context) {
+            has_legacy = true;
+        }
+    }
+    let global: JsValue = context.global_object().into();
+    if verve::dom_events::listens(&global, &[standard], context) {
+        return false;
+    }
+    has_legacy || verve::dom_events::listens(&global, &[legacy], context)
 }
 
 /// Settles the `finished` promise of animation `id`: resolved with its object when it finished,

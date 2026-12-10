@@ -17,7 +17,7 @@ use verve_layout::ImageFrames;
 
 /// Frames of a picture that take longer to hold than this are not read: they would take more
 /// RAM than the pictures of a whole page should.
-const MOST_BYTES: usize = 256 << 20;
+const MOST_BYTES: usize = 32 << 20;
 
 /// A frame that asks to be shown for no longer than this is shown for [`SLOWEST_BLINK`], as
 /// Chromium does (`gif_image_decoder.cc`: "Many annoying ads specify a 0 duration to make an
@@ -26,10 +26,73 @@ const MOST_BYTES: usize = 256 << 20;
 const BLINK: Duration = Duration::from_millis(10);
 const SLOWEST_BLINK: Duration = Duration::from_millis(100);
 
+/// Fast header/chunk pre-filter: returns `false` for formats that cannot animate (JPEG, BMP, ICO)
+/// and for static PNG/WebP files lacking `acTL`/`ANIM` chunks, avoiding full decoder setup.
+fn may_be_animated(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return png_has_actl(bytes).then_some(ImageFormat::Png);
+    }
+    if &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return webp_has_anim(bytes).then_some(ImageFormat::WebP);
+    }
+    None
+}
+
+/// Walks PNG chunk headers (each `len + type + payload + crc`) until `acTL` or `IDAT`.
+fn png_has_actl(bytes: &[u8]) -> bool {
+    let mut pos = 8usize;
+    while let Some(header) = bytes.get(pos..pos + 8) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let tag = &header[4..8];
+        if tag == b"acTL" {
+            return true;
+        }
+        if tag == b"IDAT" || tag == b"IEND" {
+            return false;
+        }
+        let Some(next) = pos.checked_add(12).and_then(|p| p.checked_add(len)) else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
+
+/// Walks RIFF chunks in a WebP container to check for `VP8X` animation bit or `ANIM` chunk.
+fn webp_has_anim(bytes: &[u8]) -> bool {
+    let mut pos = 12usize;
+    while let Some(header) = bytes.get(pos..pos + 8) {
+        let tag = &header[0..4];
+        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if tag == b"ANIM" {
+            return true;
+        }
+        if tag == b"VP8X" {
+            return bytes.get(pos + 8).is_some_and(|flags| (flags & 0x02) != 0);
+        }
+        if tag == b"VP8 " || tag == b"VP8L" {
+            return false;
+        }
+        let padded = len.saturating_add(len & 1);
+        let Some(next) = pos.checked_add(8).and_then(|p| p.checked_add(padded)) else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
+
 /// The frames of an animated picture, or `None` when `bytes` are not one (a still picture, or
 /// not a picture at all).
 pub fn animated(bytes: &[u8]) -> Option<ImageFrames> {
-    let frames = match image::guess_format(bytes).ok()? {
+    let format = may_be_animated(bytes)?;
+    let frames = match format {
         ImageFormat::Gif => {
             let decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
             let mut read = read(decoder.into_frames())?;
@@ -222,5 +285,47 @@ mod tests {
         assert_eq!(gif_loops(&bytes), 0);
         let bytes = [&b"GIF89aNETSCAPE2.0"[..], &[3, 1, 2, 0, 0]].concat();
         assert_eq!(gif_loops(&bytes), 3);
+    }
+
+    #[test]
+    fn static_jpeg_png_and_webp_are_filtered_out_without_animation_decode() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1];
+        assert!(may_be_animated(&jpeg).is_none());
+
+        // Static PNG: signature + IHDR + IDAT (no acTL).
+        let mut static_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        static_png.extend_from_slice(&0u32.to_be_bytes());
+        static_png.extend_from_slice(b"IHDR");
+        static_png.extend_from_slice(&[0; 4]);
+        static_png.extend_from_slice(&0u32.to_be_bytes());
+        static_png.extend_from_slice(b"IDAT");
+        static_png.extend_from_slice(&[0; 4]);
+        assert!(may_be_animated(&static_png).is_none());
+
+        // APNG: signature + IHDR + acTL + IDAT.
+        let mut apng = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        apng.extend_from_slice(&0u32.to_be_bytes());
+        apng.extend_from_slice(b"IHDR");
+        apng.extend_from_slice(&[0; 4]);
+        apng.extend_from_slice(&0u32.to_be_bytes());
+        apng.extend_from_slice(b"acTL");
+        apng.extend_from_slice(&[0; 4]);
+        assert_eq!(may_be_animated(&apng), Some(ImageFormat::Png));
+
+        // Static VP8 WebP vs animated VP8X WebP.
+        let static_webp = [
+            &b"RIFF\x10\x00\x00\x00WEBP"[..],
+            &b"VP8 \x00\x00\x00\x00"[..],
+        ]
+        .concat();
+        assert!(may_be_animated(&static_webp).is_none());
+
+        let anim_webp = [
+            &b"RIFF\x18\x00\x00\x00WEBP"[..],
+            &b"VP8X\x0A\x00\x00\x00"[..],
+            &[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ]
+        .concat();
+        assert_eq!(may_be_animated(&anim_webp), Some(ImageFormat::WebP));
     }
 }

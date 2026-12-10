@@ -243,18 +243,32 @@ impl Eval {
             }
         });
 
-        let (var_environment, mut variable_scope) =
-            if let Some(e) = context.vm.frame().environments.outer_function_environment() {
-                (e.0, e.1)
+        let (var_environment, mut variable_scope, forked_from) = if let Some((env, scope)) =
+            context.vm.frame().environments.outer_function_environment()
+        {
+            if direct
+                && !strict
+                && let Some(func_env) = env.kind().as_function()
+                && let Some((old_scope, forked)) = func_env.fork_scope_if_shared()
+            {
+                (env, forked, Some(old_scope))
             } else {
-                (
-                    context.realm().environment().clone(),
-                    context.realm().scope().clone(),
-                )
-            };
+                (env, scope, None)
+            }
+        } else {
+            (
+                context.realm().environment().clone(),
+                context.realm().scope().clone(),
+                None,
+            )
+        };
 
-        let lexical_scope = lexical_scope.unwrap_or(context.realm().scope().clone());
-        let lexical_scope = Scope::new(lexical_scope, strict);
+        let parent_lexical = lexical_scope.unwrap_or_else(|| context.realm().scope().clone());
+        let parent_lexical = match forked_from {
+            Some(ref old) if parent_lexical.ptr_eq(old) => variable_scope.clone(),
+            _ => parent_lexical,
+        };
+        let lexical_scope = Scope::new(parent_lexical, strict);
 
         let mut annex_b_function_names = Vec::new();
 

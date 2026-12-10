@@ -11,8 +11,9 @@
 use boa_engine::{
     Context, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
     native_function::NativeFunctionPointer,
-    object::builtins::{JsArrayBuffer, JsUint8Array},
+    object::builtins::{AlignedVec, JsArrayBuffer, JsDataView, JsTypedArray, JsUint8Array},
     property::Attribute,
+    string::JsStrVariant,
 };
 
 use crate::native::{arg, arg_text, constructor, function, type_error};
@@ -26,9 +27,21 @@ use self::decoding::{construct_decoder, decoder_methods};
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Writes `bytes` as lowercase hexadecimal ASCII bytes into a freshly allocated buffer.
+pub(crate) fn hex_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX_DIGITS[(byte >> 4) as usize]);
+        out.push(HEX_DIGITS[(byte & 0x0f) as usize]);
+    }
+    out
+}
+
 /// `bytes` as lowercase hexadecimal: the digests and names that are written in hex.
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    String::from_utf8(hex_bytes(bytes)).unwrap_or_default()
 }
 
 /// Base64 as `btoa` and Node write it; `url` for the URL-safe alphabet without padding.
@@ -91,7 +104,7 @@ pub fn forgiving_base64(text: &str) -> Option<Vec<u8>> {
         .filter(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
         .collect();
     let mut body = text.as_slice();
-    if body.len() % 4 == 0 {
+    if body.len().is_multiple_of(4) {
         body = body
             .strip_suffix(b"==")
             .or_else(|| body.strip_suffix(b"="))
@@ -121,32 +134,114 @@ pub fn forgiving_base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The bytes of an `ArrayBuffer`, a typed array or a `DataView`.
-pub fn bytes_of(value: &JsValue, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
+/// Borrows the backing `ArrayBuffer` slice of an `ArrayBuffer`, typed array or `DataView`
+/// without copying, passing `&[u8]` to `f`. Returns `Ok(None)` if `value` is not a byte view.
+pub(crate) fn with_bytes_of<R>(
+    value: &JsValue,
+    context: &mut Context,
+    f: impl FnOnce(&[u8]) -> R,
+) -> JsResult<Option<R>> {
     let Some(object) = value.as_object() else {
         return Ok(None);
     };
     if let Ok(buffer) = JsArrayBuffer::from_object(object.clone()) {
-        return Ok(Some(buffer.data().map(|d| d.to_vec()).unwrap_or_default()));
+        return Ok(Some(match buffer.data() {
+            Some(d) => f(&d),
+            None => f(&[]),
+        }));
     }
-    let buffer = object.get(js_string!("buffer"), context)?;
-    let Some(buffer) = buffer.as_object() else {
+    let (buffer_val, offset, length) = if let Ok(typed) = JsTypedArray::from_object(object.clone())
+    {
+        (
+            typed.buffer(context)?,
+            typed.byte_offset(context)?,
+            typed.byte_length(context)?,
+        )
+    } else if let Ok(view) = JsDataView::from_object(object.clone()) {
+        (
+            view.buffer(context)?,
+            view.byte_offset(context)? as usize,
+            view.byte_length(context)? as usize,
+        )
+    } else {
+        let buffer = object.get(js_string!("buffer"), context)?;
+        if !buffer.is_object() {
+            return Ok(None);
+        }
+        let offset = object
+            .get(js_string!("byteOffset"), context)?
+            .to_number(context)? as usize;
+        let length = object
+            .get(js_string!("byteLength"), context)?
+            .to_number(context)? as usize;
+        (buffer, offset, length)
+    };
+    let Some(buffer_obj) = buffer_val.as_object() else {
         return Ok(None);
     };
-    let Ok(buffer) = JsArrayBuffer::from_object(buffer.clone()) else {
+    let Ok(buffer) = JsArrayBuffer::from_object(buffer_obj) else {
         return Ok(None);
     };
-    let offset = object
-        .get(js_string!("byteOffset"), context)?
-        .to_number(context)? as usize;
-    let length = object
-        .get(js_string!("byteLength"), context)?
-        .to_number(context)? as usize;
     let Some(all) = buffer.data() else {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(f(&[])));
     };
-    let end = (offset + length).min(all.len());
-    Ok(Some(all[offset.min(end)..end].to_vec()))
+    let end = offset.saturating_add(length).min(all.len());
+    Ok(Some(f(&all[offset.min(end)..end])))
+}
+
+/// The bytes of an `ArrayBuffer`, a typed array or a `DataView`.
+pub fn bytes_of(value: &JsValue, context: &mut Context) -> JsResult<Option<Vec<u8>>> {
+    with_bytes_of(value, context, <[u8]>::to_vec)
+}
+
+/// Borrows a mutable sub-range `[offset..offset+size]` of an `ArrayBuffer`, typed array or
+/// `DataView` directly in place, returning `Ok(true)` if the fast path handled it and `Ok(false)`
+/// if the caller should fall back to generic JS property access (e.g. `SharedArrayBuffer`).
+pub(crate) fn with_bytes_mut_of(
+    value: &JsValue,
+    sub_offset: Option<usize>,
+    sub_size: Option<usize>,
+    context: &mut Context,
+    f: impl FnOnce(&mut [u8]),
+) -> JsResult<bool> {
+    let Some(object) = value.as_object() else {
+        return Ok(false);
+    };
+    let (buffer_val, start, length) = if let Ok(buffer) = JsArrayBuffer::from_object(object.clone())
+    {
+        let length = buffer.data().map_or(0, |d| d.len());
+        (JsValue::from(object), 0, length)
+    } else if let Ok(typed) = JsTypedArray::from_object(object.clone()) {
+        (
+            typed.buffer(context)?,
+            typed.byte_offset(context)?,
+            typed.byte_length(context)?,
+        )
+    } else if let Ok(view) = JsDataView::from_object(object.clone()) {
+        (
+            view.buffer(context)?,
+            view.byte_offset(context)? as usize,
+            view.byte_length(context)? as usize,
+        )
+    } else {
+        return Ok(false);
+    };
+    let Some(buffer_obj) = buffer_val.as_object() else {
+        return Ok(false);
+    };
+    let Ok(ab) = JsArrayBuffer::from_object(buffer_obj) else {
+        return Ok(false);
+    };
+    let from = sub_offset.unwrap_or(0).min(length);
+    let count = sub_size.unwrap_or(length - from).min(length - from);
+    if count > 0
+        && let Some(mut data) = ab.data_mut()
+    {
+        let begin = start.saturating_add(from).min(data.len());
+        let end = begin.saturating_add(count).min(data.len());
+        f(&mut data[begin..end]);
+    }
+    Ok(true)
 }
 
 // ─── data: and percent-encoding ──────────────────────────────────────────────────────────────────────────────────
@@ -279,8 +374,18 @@ fn btoa(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
 
 // ─── TextEncoder and TextDecoder ────────────────────────────────────────────────────────────
 
-fn uint8(context: &mut Context, bytes: Vec<u8>) -> JsResult<JsValue> {
-    Ok(JsUint8Array::from_iter(bytes, context)?.into())
+/// Creates a `Uint8Array` backed by a single `memcpy` into an `AlignedVec` `ArrayBuffer`.
+pub(crate) fn uint8_array_from_slice(
+    context: &mut Context,
+    bytes: &[u8],
+) -> JsResult<JsUint8Array> {
+    let block = AlignedVec::from_slice(0, bytes);
+    let buffer = JsArrayBuffer::from_byte_block(block, context)?;
+    JsUint8Array::from_array_buffer(buffer, context)
+}
+
+fn uint8(context: &mut Context, bytes: &[u8]) -> JsResult<JsValue> {
+    Ok(uint8_array_from_slice(context, bytes)?.into())
 }
 
 /// The object a constructor makes: on `new_target`'s prototype, so `TextDecoder.prototype.decode`
@@ -306,45 +411,418 @@ fn construct_encoder(
     Ok(encoder.into())
 }
 
+/// Private `{ read, written }` template object held per-`Context` so `TextEncoder.encodeInto`
+/// allocates its result directly from a shared `ShapeCell` without running JS `[[Set]]`.
+struct EncodeIntoTemplate(JsObject);
+
+/// Single-pass SIMD/SWAR UTF-8 encoder for Latin-1 (`0x00..=0xFF`) strings writing directly into
+/// `dst`. Returns `(read_code_units, written_bytes)`.
+#[inline]
+fn encode_latin1_into(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
+    let src_len = src.len();
+    let dst_len = dst.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    let mut w = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: x86_64 always supports SSE2; bounds `i + 16 <= src_len` and `w + 16 <= dst_len`
+    // guarantee all unaligned 16-byte loads/stores stay within `src` and `dst`, and `ascii_prefix`
+    // (`0..=15`) copies only exact leading ASCII bytes without writing past `dst[w + ascii_prefix]`.
+    unsafe {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_movemask_epi8, _mm_storeu_si128};
+        'simd: while i + 16 <= src_len && w + 16 <= dst_len {
+            let v = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+            let mask = _mm_movemask_epi8(v) as u32;
+            if mask == 0 {
+                _mm_storeu_si128(dst_ptr.add(w).cast::<__m128i>(), v);
+                i += 16;
+                w += 16;
+                continue;
+            }
+            let ascii_prefix = mask.trailing_zeros() as usize;
+            if ascii_prefix > 0 {
+                std::ptr::copy_nonoverlapping(src_ptr.add(i), dst_ptr.add(w), ascii_prefix);
+                i += ascii_prefix;
+                w += ascii_prefix;
+            }
+            while i < src_len && w + 2 <= dst_len {
+                let b = *src_ptr.add(i);
+                if b < 0x80 {
+                    continue 'simd;
+                }
+                *dst_ptr.add(w) = 0xC0 | (b >> 6);
+                *dst_ptr.add(w + 1) = 0x80 | (b & 0x3F);
+                w += 2;
+                i += 1;
+            }
+            break;
+        }
+    }
+
+    while i < src_len {
+        #[cfg(not(target_arch = "x86_64"))]
+        while i + 8 <= src_len && w + 8 <= dst_len {
+            let chunk = u64::from_ne_bytes([
+                src[i],
+                src[i + 1],
+                src[i + 2],
+                src[i + 3],
+                src[i + 4],
+                src[i + 5],
+                src[i + 6],
+                src[i + 7],
+            ]);
+            if (chunk & 0x8080_8080_8080_8080) == 0 {
+                dst[w..w + 8].copy_from_slice(&src[i..i + 8]);
+                i += 8;
+                w += 8;
+            } else {
+                break;
+            }
+        }
+        // Drain remaining ASCII prefix before non-ASCII or buffer end.
+        while i < src_len && w < dst_len {
+            // SAFETY: `i < src_len` and `w < dst_len`.
+            let b = unsafe { *src_ptr.add(i) };
+            if b < 0x80 {
+                unsafe { *dst_ptr.add(w) = b };
+                i += 1;
+                w += 1;
+            } else {
+                break;
+            }
+        }
+        // Encode contiguous non-ASCII Latin-1 run without re-entering the SIMD header per unit.
+        while i < src_len {
+            // SAFETY: `i < src_len`.
+            let b = unsafe { *src_ptr.add(i) };
+            if b < 0x80 {
+                if w >= dst_len {
+                    return (i, w);
+                }
+                break;
+            }
+            if w + 2 > dst_len {
+                return (i, w);
+            }
+            // SAFETY: `w + 2 <= dst_len`.
+            unsafe {
+                *dst_ptr.add(w) = 0xC0 | (b >> 6);
+                *dst_ptr.add(w + 1) = 0x80 | (b & 0x3F);
+            }
+            w += 2;
+            i += 1;
+        }
+    }
+    (i, w)
+}
+
+/// Single-pass SIMD/SWAR UTF-8 encoder for UTF-16 strings writing directly into `dst` (with WHATWG
+/// lone-surrogate replacement `U+FFFD`). Returns `(read_utf16_units, written_utf8_bytes)`.
+#[inline]
+fn encode_utf16_into(src: &[u16], dst: &mut [u8]) -> (usize, usize) {
+    let src_len = src.len();
+    let dst_len = dst.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    let mut w = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: x86_64 always supports SSE2; loop bounds guarantee all unaligned loads/stores stay
+    // within `src` and `dst`, and `ascii_prefix` (`0..=15`) copies only exact leading ASCII bytes
+    // without touching any destination bytes past `w + ascii_prefix`.
+    unsafe {
+        use std::arch::x86_64::{
+            __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+            _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_storeu_si128,
+        };
+        let non_ascii_mask = _mm_set1_epi16(0xFF80_u16.cast_signed());
+        let zero = _mm_setzero_si128();
+        'simd: while i + 16 <= src_len && w + 16 <= dst_len {
+            let v0 = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+            let v1 = _mm_loadu_si128(src_ptr.add(i + 8).cast::<__m128i>());
+            let masked = _mm_and_si128(_mm_or_si128(v0, v1), non_ascii_mask);
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(masked, zero)) == 0xFFFF {
+                let packed = _mm_packus_epi16(v0, v1);
+                _mm_storeu_si128(dst_ptr.add(w).cast::<__m128i>(), packed);
+                i += 16;
+                w += 16;
+                continue;
+            }
+            let bad0 = (!(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v0, non_ascii_mask), zero))
+                as u32))
+                & 0xFFFF;
+            let bad1 = (!(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v1, non_ascii_mask), zero))
+                as u32))
+                & 0xFFFF;
+            let ascii_prefix = ((bad0 | (bad1 << 16)).trailing_zeros() >> 1) as usize;
+            if ascii_prefix > 0 {
+                let mut tmp = [0u8; 16];
+                _mm_storeu_si128(tmp.as_mut_ptr().cast::<__m128i>(), _mm_packus_epi16(v0, v1));
+                std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_ptr.add(w), ascii_prefix);
+                i += ascii_prefix;
+                w += ascii_prefix;
+            }
+            // Fast contiguous non-ASCII loop while at least 4 output bytes remain.
+            while i < src_len && w + 4 <= dst_len {
+                let u = *src_ptr.add(i);
+                if u < 0x80 {
+                    continue 'simd;
+                }
+                if u >= 0x800 && u.wrapping_sub(0xD800) >= 0x0800 {
+                    *dst_ptr.add(w) = (0xE0 | (u >> 12)) as u8;
+                    *dst_ptr.add(w + 1) = (0x80 | ((u >> 6) & 0x3F)) as u8;
+                    *dst_ptr.add(w + 2) = (0x80 | (u & 0x3F)) as u8;
+                    w += 3;
+                    i += 1;
+                } else if u < 0x800 {
+                    *dst_ptr.add(w) = (0xC0 | (u >> 6)) as u8;
+                    *dst_ptr.add(w + 1) = (0x80 | (u & 0x3F)) as u8;
+                    w += 2;
+                    i += 1;
+                } else if u <= 0xDBFF && i + 1 < src_len {
+                    let low = *src_ptr.add(i + 1);
+                    if (low & 0xFC00) == 0xDC00 {
+                        let cp =
+                            0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(low - 0xDC00));
+                        *dst_ptr.add(w) = (0xF0 | (cp >> 18)) as u8;
+                        *dst_ptr.add(w + 1) = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+                        *dst_ptr.add(w + 2) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+                        *dst_ptr.add(w + 3) = (0x80 | (cp & 0x3F)) as u8;
+                        w += 4;
+                        i += 2;
+                    } else {
+                        *dst_ptr.add(w) = 0xEF;
+                        *dst_ptr.add(w + 1) = 0xBF;
+                        *dst_ptr.add(w + 2) = 0xBD;
+                        w += 3;
+                        i += 1;
+                    }
+                } else {
+                    *dst_ptr.add(w) = 0xEF;
+                    *dst_ptr.add(w + 1) = 0xBF;
+                    *dst_ptr.add(w + 2) = 0xBD;
+                    w += 3;
+                    i += 1;
+                }
+            }
+            break;
+        }
+    }
+
+    while i < src_len {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            while i + 8 <= src_len && w + 8 <= dst_len {
+                let s = &src[i..i + 8];
+                if (s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7]) < 0x80 {
+                    let d = &mut dst[w..w + 8];
+                    d[0] = s[0] as u8;
+                    d[1] = s[1] as u8;
+                    d[2] = s[2] as u8;
+                    d[3] = s[3] as u8;
+                    d[4] = s[4] as u8;
+                    d[5] = s[5] as u8;
+                    d[6] = s[6] as u8;
+                    d[7] = s[7] as u8;
+                    i += 8;
+                    w += 8;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Drain remaining ASCII units before hitting non-ASCII or destination end.
+        while i < src_len && w < dst_len {
+            // SAFETY: `i < src_len` and `w < dst_len`.
+            let u = unsafe { *src_ptr.add(i) };
+            if u < 0x80 {
+                unsafe { *dst_ptr.add(w) = u as u8 };
+                w += 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Encode contiguous non-ASCII run without re-entering the SIMD ASCII loop per code unit.
+        while i < src_len {
+            // SAFETY: `i < src_len`.
+            let u = unsafe { *src_ptr.add(i) };
+            if u < 0x80 {
+                if w >= dst_len {
+                    return (i, w);
+                }
+                break;
+            }
+            if u < 0x800 {
+                if w + 2 > dst_len {
+                    return (i, w);
+                }
+                // SAFETY: `w + 2 <= dst_len`.
+                unsafe {
+                    *dst_ptr.add(w) = (0xC0 | (u >> 6)) as u8;
+                    *dst_ptr.add(w + 1) = (0x80 | (u & 0x3F)) as u8;
+                }
+                w += 2;
+                i += 1;
+            } else if (u & 0xF800) != 0xD800 {
+                if w + 3 > dst_len {
+                    return (i, w);
+                }
+                // SAFETY: `w + 3 <= dst_len`.
+                unsafe {
+                    *dst_ptr.add(w) = (0xE0 | (u >> 12)) as u8;
+                    *dst_ptr.add(w + 1) = (0x80 | ((u >> 6) & 0x3F)) as u8;
+                    *dst_ptr.add(w + 2) = (0x80 | (u & 0x3F)) as u8;
+                }
+                w += 3;
+                i += 1;
+            } else if u <= 0xDBFF && i + 1 < src_len {
+                // SAFETY: `i + 1 < src_len`.
+                let low = unsafe { *src_ptr.add(i + 1) };
+                if (low & 0xFC00) == 0xDC00 {
+                    if w + 4 > dst_len {
+                        return (i, w);
+                    }
+                    let cp = 0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(low - 0xDC00));
+                    // SAFETY: `w + 4 <= dst_len`.
+                    unsafe {
+                        *dst_ptr.add(w) = (0xF0 | (cp >> 18)) as u8;
+                        *dst_ptr.add(w + 1) = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+                        *dst_ptr.add(w + 2) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+                        *dst_ptr.add(w + 3) = (0x80 | (cp & 0x3F)) as u8;
+                    }
+                    w += 4;
+                    i += 2;
+                } else {
+                    if w + 3 > dst_len {
+                        return (i, w);
+                    }
+                    // SAFETY: `w + 3 <= dst_len`.
+                    unsafe {
+                        *dst_ptr.add(w) = 0xEF;
+                        *dst_ptr.add(w + 1) = 0xBF;
+                        *dst_ptr.add(w + 2) = 0xBD;
+                    }
+                    w += 3;
+                    i += 1;
+                }
+            } else {
+                if w + 3 > dst_len {
+                    return (i, w);
+                }
+                // SAFETY: `w + 3 <= dst_len`.
+                unsafe {
+                    *dst_ptr.add(w) = 0xEF;
+                    *dst_ptr.add(w + 1) = 0xBF;
+                    *dst_ptr.add(w + 2) = 0xBD;
+                }
+                w += 3;
+                i += 1;
+            }
+        }
+    }
+    (i, w)
+}
+
+#[inline]
+fn encode_js_str_into(js_str: &JsString, dst: &mut [u8]) -> (usize, usize) {
+    match js_str.as_str().variant() {
+        JsStrVariant::Latin1(latin1) => {
+            if latin1.is_ascii() {
+                let n = latin1.len().min(dst.len());
+                dst[..n].copy_from_slice(&latin1[..n]);
+                (n, n)
+            } else {
+                encode_latin1_into(latin1, dst)
+            }
+        }
+        JsStrVariant::Utf16(u16s) => encode_utf16_into(u16s, dst),
+    }
+}
+
+#[inline]
+fn alloc_encode_into_result(read: usize, written: usize, cx: &mut Context) -> JsResult<JsValue> {
+    let proto = cx.intrinsics().constructors().object().prototype();
+    if let Some(tpl) = cx.get_data::<EncodeIntoTemplate>().map(|t| t.0.clone())
+        && let Some(out) = JsObject::alloc_two_usize_from_template(&tpl, &proto, read, written, cx)
+    {
+        return Ok(out.into());
+    }
+    let tpl = JsObject::with_object_proto_in(proto.clone(), cx.heap_mut());
+    tpl.set(js_string!("read"), 0, false, cx)?;
+    tpl.set(js_string!("written"), 0, false, cx)?;
+    if let Some(out) = JsObject::alloc_two_usize_from_template(&tpl, &proto, read, written, cx) {
+        cx.insert_data(EncodeIntoTemplate(tpl));
+        return Ok(out.into());
+    }
+    let out = JsObject::with_object_proto_in(proto, cx.heap_mut());
+    out.set(js_string!("read"), read, false, cx)?;
+    out.set(js_string!("written"), written, false, cx)?;
+    Ok(out.into())
+}
+
 fn encoder_methods(context: &mut Context, prototype: &JsObject) -> JsResult<()> {
     let encoder = prototype;
     let encode = function(context, "encode", 1, |_, args, cx| {
         let input = arg(args, 0);
-        let text = if input.is_undefined() {
-            String::new()
-        } else {
-            input.to_string(cx)?.to_std_string_lossy()
+        if input.is_undefined() {
+            return uint8(cx, &[]);
+        }
+        let js_str = match input.as_string() {
+            Some(s) => s,
+            None => input.to_string(cx)?,
         };
-        uint8(cx, text.into_bytes())
+        match js_str.as_str().variant() {
+            JsStrVariant::Latin1(latin1) => {
+                if latin1.is_ascii() {
+                    return uint8(cx, latin1);
+                }
+                let mut buf = vec![0u8; latin1.len() * 2];
+                let (_, written) = encode_latin1_into(latin1, &mut buf);
+                uint8(cx, &buf[..written])
+            }
+            JsStrVariant::Utf16(u16s) => {
+                let mut buf = vec![0u8; u16s.len() * 3];
+                let (_, written) = encode_utf16_into(u16s, &mut buf);
+                uint8(cx, &buf[..written])
+            }
+        }
     });
     encoder.set(js_string!("encode"), encode, false, context)?;
     let encode_into = function(context, "encodeInto", 2, |_, args, cx| {
-        let text = arg(args, 0).to_string(cx)?.to_std_string_lossy();
-        let target = arg(args, 1);
-        let target = target
+        let input = arg(args, 0);
+        let js_str = match input.as_string() {
+            Some(s) => s,
+            None => input.to_string(cx)?,
+        };
+        let target_val = arg(args, 1);
+        let target_obj = target_val
             .as_object()
-            .and_then(|o| JsUint8Array::from_object(o.clone()).ok())
             .ok_or_else(|| type_error("encodeInto: the destination is not a Uint8Array"))?;
-        let room = target.length(cx)?;
-        let mut written = 0usize;
-        let mut read = 0usize;
-        for c in text.chars() {
-            let mut piece = [0u8; 4];
-            let piece = c.encode_utf8(&mut piece).as_bytes();
-            if written + piece.len() > room {
-                break;
+        match target_obj.with_uint8_array_bytes_mut(|dst| encode_js_str_into(&js_str, dst)) {
+            Some(Some((read, written))) => alloc_encode_into_result(read, written, cx),
+            None => Err(type_error(
+                "encodeInto: the destination is not a Uint8Array",
+            )),
+            Some(None) => {
+                // SharedArrayBuffer-backed Uint8Array fallback.
+                let target = JsUint8Array::from_object(target_obj)
+                    .map_err(|_| type_error("encodeInto: the destination is not a Uint8Array"))?;
+                let room = target.byte_length(cx)?;
+                let mut tmp = vec![0u8; room];
+                let (read, written) = encode_js_str_into(&js_str, &mut tmp);
+                for (idx, &byte) in tmp[..written].iter().enumerate() {
+                    target.set(idx, byte, true, cx)?;
+                }
+                alloc_encode_into_result(read, written, cx)
             }
-            for byte in piece {
-                target.set(written, *byte, true, cx)?;
-                written += 1;
-            }
-            read += c.len_utf16();
         }
-        let proto = cx.intrinsics().constructors().object().prototype();
-        let out = JsObject::with_object_proto_in(proto, cx.heap_mut());
-        out.set(js_string!("read"), read, false, cx)?;
-        out.set(js_string!("written"), written, false, cx)?;
-        Ok(out.into())
     });
     encoder.set(js_string!("encodeInto"), encode_into, false, context)?;
     Ok(())
@@ -490,5 +968,14 @@ mod tests {
         assert_eq!(unbase64("-_8").unwrap(), [0xfb, 0xff]);
         assert_eq!(unbase64("aGVs bG8=\n").unwrap(), b"hello");
         assert!(unbase64("not*base64").is_none());
+    }
+
+    #[test]
+    fn hex_formats_all_byte_values() {
+        assert_eq!(hex(&[]), "");
+        assert_eq!(
+            hex(&[0x00, 0x09, 0x0a, 0x7f, 0x80, 0xfe, 0xff]),
+            "00090a7f80feff"
+        );
     }
 }

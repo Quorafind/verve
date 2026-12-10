@@ -135,3 +135,75 @@ fn the_return_value_of_a_beforeunload_event_is_text() {
         assert_eq!(page.eval("seen.join(' ')"), r#""" "false""#);
     });
 }
+
+#[test]
+fn fullscreen_updates_top_layer_pseudo_class_and_events() {
+    on_page(|| {
+        let mut page = Page::new(Options::default());
+        page.eval(
+            r#"
+            const style = document.createElement('style');
+            style.textContent = `
+              #box { width: 200px; height: 100px; position: relative; }
+              #box:fullscreen .label { color: rgb(255, 0, 0); }
+              #box:-webkit-full-screen { border-top-width: 3px; }
+            `;
+            document.head.appendChild(style);
+            const box = document.createElement('div');
+            box.id = 'box';
+            const label = document.createElement('span');
+            label.className = 'label';
+            box.appendChild(label);
+            document.body.appendChild(box);
+            window.events = [];
+            document.addEventListener('fullscreenchange', () => {
+              events.push('std:' + (document.fullscreenElement === box));
+            });
+            document.addEventListener('webkitfullscreenchange', () => {
+              events.push('wk:' + (document.webkitFullscreenElement === box));
+            });
+            "#,
+        );
+        let box_id = page.find("#box");
+        let label_id = page.find(".label");
+
+        assert!(!page.document.is_fullscreen());
+        assert_eq!(page.eval("document.fullscreenEnabled"), "true");
+        assert_eq!(page.eval("document.webkitFullscreenEnabled"), "true");
+
+        // 1. Standard requestFullscreen() -> Top Layer + :fullscreen UA/author rules + event.
+        page.eval("document.getElementById('box').requestFullscreen()");
+        assert!(page.document.is_fullscreen());
+        let snap = page.document.snapshot();
+        assert!(snap.dom.is_fullscreen(box_id));
+        assert!(snap.dom.is_in_top_layer(box_id));
+        assert_eq!(snap.styles.get(box_id, "position"), Some("fixed"));
+        assert_eq!(snap.styles.get(box_id, "width"), Some("100%"));
+        assert_eq!(snap.styles.get(box_id, "border-top-width"), Some("3px"));
+        assert_eq!(snap.styles.get(label_id, "color"), Some("rgb(255, 0, 0)"));
+        assert_eq!(page.eval("document.querySelector(':fullscreen').id"), "box");
+        assert_eq!(page.eval("document.webkitIsFullScreen"), "true");
+
+        // 2. document.exitFullscreen() clears Top Layer, :fullscreen, and fires event.
+        page.eval("document.exitFullscreen()");
+        assert!(!page.document.is_fullscreen());
+        let snap = page.document.snapshot();
+        assert!(!snap.dom.is_fullscreen(box_id));
+        assert!(!snap.dom.is_in_top_layer(box_id));
+        assert_eq!(snap.styles.get(box_id, "position"), Some("relative"));
+
+        // 3. WebKit prefixed API + host exit_fullscreen() (e.g. pressing Escape).
+        page.eval("document.getElementById('box').webkitRequestFullscreen()");
+        assert!(page.document.is_fullscreen());
+        assert_eq!(
+            page.eval("document.webkitCurrentFullScreenElement.id"),
+            "box"
+        );
+        assert!(page.document.exit_fullscreen(&mut page.runtime));
+        assert!(!page.document.is_fullscreen());
+        assert_eq!(
+            page.eval("events.join(' ')"),
+            "std:true std:false wk:true wk:false"
+        );
+    });
+}

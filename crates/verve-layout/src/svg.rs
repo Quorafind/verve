@@ -93,6 +93,10 @@ pub(crate) struct Written {
     in_defs: bool,
     /// Whether any `<use>` / gradient / pattern copied targets from outside this `<svg>` subtree.
     pub has_external_refs: bool,
+    /// Reference coordinate size (`viewBox` width/height, or content box size) for CSS `%` transforms.
+    view_size: [f32; 2],
+    /// Root document font size (px) for `rem` units inside SVG child CSS transforms.
+    root_font_size: f32,
 }
 
 /// Whether `node` is the outermost `<svg>` of a drawing: the element that is a box of its own.
@@ -118,6 +122,13 @@ pub(crate) fn key_of(text: &str) -> ImageKey {
 
 /// The `<svg>` at `root` as text, `width` by `height` CSS pixels.
 pub(crate) fn write(snapshot: &Snapshot, root: NodeId, size: [f32; 2]) -> Written {
+    let view_size = snapshot
+        .dom
+        .get(root)
+        .and_then(|node| node.attr("viewBox").or_else(|| node.attr("viewbox")))
+        .and_then(parse_view_box_size)
+        .unwrap_or(size);
+    let root_font_size = font_size_px(snapshot, snapshot.dom.html, 16.);
     let mut out = Written {
         text: String::new(),
         ids: HashMap::new(),
@@ -125,6 +136,8 @@ pub(crate) fn write(snapshot: &Snapshot, root: NodeId, size: [f32; 2]) -> Writte
         refs: Vec::new(),
         in_defs: false,
         has_external_refs: false,
+        view_size,
+        root_font_size,
     };
     // A `<use>` that points outside the drawing (an icon sprite in a hidden `<svg>`) draws what
     // it points at: the targets are copied in after the content, in a `<defs>`, and so are the
@@ -235,10 +248,20 @@ fn element(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut Wr
 }
 
 fn attributes(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut Written) {
+    let (css_xform, overrides_xform) = if size.is_none() {
+        svg_css_transform(snapshot, id, out)
+    } else {
+        (None, false)
+    };
+    let mut attr_xform: Option<String> = None;
     let mut has_id = false;
     for (key, value) in snapshot.dom.attributes(id) {
         let key_lower = key.to_ascii_lowercase();
         if key_lower == "style" || key_lower.starts_with("xmlns") || !writable_name(&key) {
+            continue;
+        }
+        if key_lower == "transform" && (css_xform.is_some() || overrides_xform) {
+            attr_xform = Some(value);
             continue;
         }
         if matches!(key_lower.as_str(), "href" | "xlink:href")
@@ -260,6 +283,14 @@ fn attributes(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut
         }
         pair(&key, &value, &mut out.text);
     }
+    if let Some(matrix) = css_xform {
+        match attr_xform.filter(|_| !overrides_xform) {
+            Some(attr) if !attr.trim().is_empty() => {
+                pair("transform", &format!("{matrix} {attr}"), &mut out.text);
+            }
+            _ => pair("transform", &matrix, &mut out.text),
+        }
+    }
     if !has_id && !out.in_defs {
         let synthetic = format!("__v{}", out.made);
         out.made += 1;
@@ -274,6 +305,63 @@ fn attributes(snapshot: &Snapshot, id: NodeId, size: Option<[f32; 2]>, out: &mut
     if !style.is_empty() {
         pair("style", &style, &mut out.text);
     }
+}
+
+fn parse_view_box_size(raw: &str) -> Option<[f32; 2]> {
+    let nums: Vec<f32> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if nums.len() == 4 && nums[2] > 0. && nums[3] > 0. && nums[2].is_finite() && nums[3].is_finite()
+    {
+        Some([nums[2], nums[3]])
+    } else {
+        None
+    }
+}
+
+fn font_size_px(snapshot: &Snapshot, id: NodeId, fallback: f32) -> f32 {
+    let Some(raw) = snapshot.style(id, "font-size") else {
+        return fallback;
+    };
+    let units = crate::value::Units::new(fallback, fallback, snapshot.viewport);
+    crate::value::pixels(raw, &units)
+        .filter(|px| px.is_finite() && *px > 0.)
+        .unwrap_or(fallback)
+}
+
+/// Resolves CSS `translate` / `rotate` / `scale` / `transform` + `transform-origin` on an inline
+/// SVG descendant into an SVG `matrix(a b c d e f)` string (`usvg` reads `transform` attributes,
+/// not CSS `transform` inside `style="..."`). Also reports whether CSS `transform` overrides any
+/// SVG presentation `transform` attribute.
+fn svg_css_transform(snapshot: &Snapshot, id: NodeId, out: &Written) -> (Option<String>, bool) {
+    let translate = snapshot.style(id, "translate");
+    let rotate = snapshot.style(id, "rotate");
+    let scale = snapshot.style(id, "scale");
+    let transform = snapshot.style(id, "transform");
+    let overrides_attr = transform.is_some();
+    if translate.is_none() && rotate.is_none() && scale.is_none() && transform.is_none() {
+        return (None, false);
+    }
+    let origin = snapshot.style(id, "transform-origin").or(Some("0 0"));
+    let font_size = font_size_px(snapshot, id, out.root_font_size);
+    let units = crate::value::Units::new(font_size, out.root_font_size, snapshot.viewport);
+    let Some(bt) =
+        crate::transform::parse_box_transform(translate, rotate, scale, transform, origin, &units)
+    else {
+        return (None, overrides_attr);
+    };
+    let aff = bt.resolve_affine(out.view_size[0], out.view_size[1]);
+    if aff.is_identity() {
+        return (None, overrides_attr);
+    }
+    let clean = |v: f32| if v.abs() < 1e-6 { 0.0 } else { v };
+    let [a, b, c, d, e, f] = aff.m.map(clean);
+    (
+        Some(format!("matrix({a} {b} {c} {d} {e} {f})")),
+        overrides_attr,
+    )
 }
 
 /// The computed style usvg needs: what CSS set on the element, and the inherited properties
@@ -340,11 +428,16 @@ fn escape(text: &str, out: &mut String) {
     }
 }
 
-/// The fonts SVG text is set in: the system's, loaded when the first drawing with text needs
-/// them.
+/// The fonts SVG text is set in: shares the process-wide system `fontdb::Database` from
+/// `verve-dom` when available so SVG and canvas do not scan and keep duplicate font databases.
 fn fonts() -> Arc<usvg::fontdb::Database> {
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     Arc::clone(FONTS.get_or_init(|| {
+        if let Some(shared) = verve_dom::canvas::shared_system_fontdb()
+            && let Ok(database) = shared.downcast::<usvg::fontdb::Database>()
+        {
+            return database;
+        }
         let mut database = usvg::fontdb::Database::new();
         database.load_system_fonts();
         Arc::new(database)
@@ -861,6 +954,19 @@ mod tests {
         assert_eq!(key_of(DOT), key_of(DOT));
         assert_ne!(key_of(DOT), key_of("<svg/>"));
         assert_eq!(key_of(DOT).0 & KIND_BITS, 0);
+    }
+
+    #[test]
+    fn svg_shares_process_system_fontdb_with_canvas() {
+        let svg_db = fonts();
+        let shared = verve_dom::canvas::shared_system_fontdb()
+            .expect("canvas feature is enabled in dev-dependencies")
+            .downcast::<usvg::fontdb::Database>()
+            .expect("same fontdb::Database type");
+        assert!(
+            Arc::ptr_eq(&svg_db, &shared),
+            "SVG text and canvas text must share one system fontdb::Database instance"
+        );
     }
 }
 

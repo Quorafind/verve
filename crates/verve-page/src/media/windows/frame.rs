@@ -136,18 +136,28 @@ fn map_bgra_opaque(
     let row_bytes = width as usize * 4;
     let pitch = mapped.RowPitch as usize;
     let mut out = if pitch >= row_bytes && !mapped.pData.is_null() {
-        let mut buf = vec![0u8; row_bytes * height as usize];
-        for y in 0..height as usize {
+        let total = row_bytes * height as usize;
+        let mut buf = vec![0u8; total];
+        if pitch == row_bytes {
             // SAFETY: D3D11 保证 `pData` 指向至少 `height * RowPitch` 字节可读内存。
-            let src = unsafe {
-                std::slice::from_raw_parts((mapped.pData as *const u8).add(y * pitch), row_bytes)
-            };
-            let dst = &mut buf[y * row_bytes..(y + 1) * row_bytes];
-            dst.copy_from_slice(src);
-            // Media Foundation 视频处理器经常将 BGRA alpha 通道置 0；强制置 255 避免整帧透明。
-            for pixel in dst.chunks_exact_mut(4) {
-                pixel[3] = 255;
+            let src = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total) };
+            buf.copy_from_slice(src);
+        } else {
+            for y in 0..height as usize {
+                // SAFETY: D3D11 保证 `pData` 指向至少 `height * RowPitch` 字节可读内存。
+                let src = unsafe {
+                    std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(y * pitch),
+                        row_bytes,
+                    )
+                };
+                buf[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
             }
+        }
+        // Media Foundation 视频处理器经常将 BGRA alpha 通道置 0；按 32-bit 字向量化强制置 255。
+        for chunk in buf.chunks_exact_mut(4) {
+            let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) | 0xFF00_0000;
+            chunk.copy_from_slice(&px.to_le_bytes());
         }
         Some(buf)
     } else {

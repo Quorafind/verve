@@ -231,10 +231,67 @@ impl BufferObject {
     }
 }
 
+/// Off-heap owned byte storage that automatically reports its length to `boa_heap`'s
+/// thread-local external memory pressure counter via RAII.
+#[derive(Debug)]
+pub(crate) struct TrackedBytes(AlignedVec<u8>);
+
+impl TrackedBytes {
+    fn new(vec: AlignedVec<u8>) -> Self {
+        boa_heap::record_external_alloc(vec.len());
+        Self(vec)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr()
+    }
+
+    fn resize(&mut self, new_len: usize, value: u8) {
+        let old_len = self.0.len();
+        self.0.resize(new_len, value);
+        if new_len > old_len {
+            boa_heap::record_external_alloc(new_len - old_len);
+        } else if old_len > new_len {
+            boa_heap::record_external_free(old_len - new_len);
+        }
+    }
+
+    fn into_inner(mut self) -> AlignedVec<u8> {
+        let len = self.0.len();
+        let vec = std::mem::replace(&mut self.0, AlignedVec::new(0));
+        boa_heap::record_external_free(len);
+        vec
+    }
+}
+
+impl Clone for TrackedBytes {
+    fn clone(&self) -> Self {
+        Self::new(self.0.clone())
+    }
+}
+
+impl Drop for TrackedBytes {
+    fn drop(&mut self) {
+        boa_heap::record_external_free(self.0.len());
+    }
+}
+
 /// Backing byte storage of an [`ArrayBuffer`].
 #[derive(Debug, Clone)]
 pub(crate) enum BufferData {
-    Owned(AlignedVec<u8>),
+    Owned(TrackedBytes),
     /// Externally owned memory managed by the host (e.g. Node-API external buffers).
     /// Lifetime and deallocation remain the host's responsibility; dropping does not free `ptr`.
     External {
@@ -283,7 +340,7 @@ impl BufferData {
 
     fn into_owned(self) -> AlignedVec<u8> {
         match self {
-            Self::Owned(vec) => vec,
+            Self::Owned(vec) => vec.into_inner(),
             Self::External { ptr, len } => {
                 if len == 0 {
                     AlignedVec::new(0)
@@ -326,7 +383,7 @@ impl Trace for ArrayBuffer {
 impl ArrayBuffer {
     pub(crate) fn from_data(data: AlignedVec<u8>, detach_key: JsValue) -> Self {
         Self {
-            data: Some(BufferData::Owned(data)),
+            data: Some(BufferData::Owned(TrackedBytes::new(data))),
             max_byte_len: None,
             init_detach_key: detach_key,
             owner: None,
@@ -395,7 +452,7 @@ impl ArrayBuffer {
         self.data.as_mut().map(BufferData::as_mut_slice)
     }
 
-    pub(crate) fn vec_mut(&mut self) -> Option<&mut AlignedVec<u8>> {
+    pub(crate) fn vec_mut(&mut self) -> Option<&mut TrackedBytes> {
         match self.data.as_mut()? {
             BufferData::Owned(vec) => Some(vec),
             BufferData::External { .. } => None,
@@ -996,7 +1053,7 @@ impl ArrayBuffer {
             &context.root_shape,
             prototype,
             ArrayBuffer {
-                data: Some(BufferData::Owned(bytes)),
+                data: Some(BufferData::Owned(TrackedBytes::new(bytes))),
                 max_byte_len: new_max_len,
                 init_detach_key: JsValue::undefined(),
                 owner: None,
@@ -1051,7 +1108,7 @@ impl ArrayBuffer {
             Self {
                 // 6. Set obj.[[ArrayBufferData]] to block.
                 // 7. Set obj.[[ArrayBufferByteLength]] to byteLength.
-                data: Some(BufferData::Owned(block)),
+                data: Some(BufferData::Owned(TrackedBytes::new(block))),
                 // 8. If allocatingResizableBuffer is true, then
                 //    c. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
                 max_byte_len,

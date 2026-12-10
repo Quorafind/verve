@@ -1609,11 +1609,8 @@ pub(crate) fn cell_map_delete_raw(cell: CellPtr, key: RawValue) -> Option<bool> 
     };
     // SAFETY: Verified non-empty `MapObjectCell`; pointer lives until finalization.
     let mut map = unsafe { &*ptr }.borrow_mut();
-    let removed = map.remove_raw(key);
-    if removed {
-        mark_dirty_cell(cell);
-    }
-    Some(removed)
+    // Removing an entry can never introduce a new old->young reference.
+    Some(map.remove_raw(key))
 }
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -1625,8 +1622,40 @@ pub(crate) fn cell_map_set_raw(cell: CellPtr, key: RawValue, val: RawValue) -> b
     }
     let mut map = map_cell_ensure_inner(cell).borrow_mut();
     map.insert_raw(key, val);
-    mark_dirty_cell(cell);
+    boa_heap::mark_dirty_edge(cell, key);
+    boa_heap::mark_dirty_edge(cell, val);
     true
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_set_add_raw(cell: CellPtr, val: RawValue) -> Option<bool> {
+    if cell_is_fixed_layout(cell) {
+        return None;
+    }
+    let rc = cell_native_ref(cell)
+        .data
+        .as_any_refcell()
+        .downcast_ref::<HeapRefCell<NativeSlot<crate::builtins::set::ordered_set::OrderedSet>>>()?;
+    let added = rc.borrow_mut().inner.add_raw(val);
+    boa_heap::mark_dirty_edge(cell, val);
+    Some(added)
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(crate) fn cell_set_delete_raw(cell: CellPtr, val: RawValue) -> Option<bool> {
+    if cell_is_fixed_layout(cell) {
+        return None;
+    }
+    let rc = cell_native_ref(cell)
+        .data
+        .as_any_refcell()
+        .downcast_ref::<HeapRefCell<NativeSlot<crate::builtins::set::ordered_set::OrderedSet>>>()?;
+    // Deleting can never introduce a new old->young pointer.
+    Some(rc.borrow_mut().inner.delete_raw(val))
 }
 
 #[inline]

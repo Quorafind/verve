@@ -67,13 +67,16 @@ pub(crate) enum Step {
         holders: Vec<usize>,
         restyles: Vec<usize>,
     },
+    /// Mutations are strictly enclosed inside an isolated container box (by index): rebuild only
+    /// that container's descendants and splice them into `BoxTree`.
+    Subtree(usize),
     /// Everything is made again.
     Full,
 }
 
 /// Memoized `is_rendered` lookup over `old` and `new` snapshots so `classify` does not re-walk
 /// ancestor chains for every changed or restyled node.
-struct Shown<'a> {
+pub(crate) struct Shown<'a> {
     old: &'a Snapshot,
     new: &'a Snapshot,
     old_seen: HashMap<NodeId, bool>,
@@ -81,7 +84,7 @@ struct Shown<'a> {
 }
 
 impl<'a> Shown<'a> {
-    fn new(old: &'a Snapshot, new: &'a Snapshot) -> Self {
+    pub(crate) fn new(old: &'a Snapshot, new: &'a Snapshot) -> Self {
         Self {
             old,
             new,
@@ -116,7 +119,7 @@ impl<'a> Shown<'a> {
         answer
     }
 
-    fn is_shown(&mut self, node: NodeId) -> bool {
+    pub(crate) fn is_shown(&mut self, node: NodeId) -> bool {
         Self::is_rendered(self.old, &mut self.old_seen, node)
             || Self::is_rendered(self.new, &mut self.new_seen, node)
     }
@@ -133,20 +136,33 @@ pub(crate) fn classify(
     if !same_inputs(old, new, changes, tree) {
         return Step::Full;
     }
+    if let Some(step) = classify_fast((old, new), tree, changes, measurer) {
+        return step;
+    }
+    crate::subtree::find_subtree_root((old, new), tree, changes).map_or(Step::Full, Step::Subtree)
+}
+
+fn classify_fast(
+    (old, new): (&Snapshot, &Snapshot),
+    tree: &BoxTree,
+    changes: &Changes,
+    measurer: &dyn TextMeasurer,
+) -> Option<Step> {
     let mut shown = Shown::new(old, new);
     // Generated boxes that changed: the looks of outside markers and of boxes `::before` and
     // `::after` made, and the content of the blocks that hold the inline ones.
-    let Some(generated) = generated_changes(old, new, tree, &mut shown) else {
-        return Step::Full;
-    };
+    let generated = generated_changes(old, new, tree, &mut shown)?;
     for &node in &changes.removed {
         if shown.is_shown(node) || reaches_a_drawing(old, new, node, &mut shown) {
-            return Step::Full;
+            return None;
         }
     }
     // The blocks that hold inline content that changed: text that came, went or was written
     // again, an inline element whose children or look changed.
     let mut holders: BTreeSet<usize> = BTreeSet::new();
+    // Outer `<svg>` roots whose inner SVG graphics changed attributes/children without affecting
+    // HTML layout or any externally referenced `#id`.
+    let mut svg_looks: Vec<usize> = Vec::new();
     // A changed node that is on show may be a new child, a new text, a new attribute. One whose
     // class or inline style changed only is in `changes.nodes` too, and its new look is in
     // `changes.restyled`. One that is not on show changes nothing that is, unless a drawing
@@ -154,75 +170,78 @@ pub(crate) fn classify(
     for &node in &changes.nodes {
         if !shown.is_shown(node) {
             if reaches_a_drawing(old, new, node, &mut shown) {
-                return Step::Full;
+                return None;
             }
             continue;
         }
         if same_but_style(old, new, node) || is_comment(old, node) || is_comment(new, node) {
             continue;
         }
-        let Some(anchors) = content_anchors(old, new, node) else {
-            return Step::Full;
-        };
+        if let Some(root) = svg_graphic_repaint_root((old, new), tree, node) {
+            svg_looks.push(root);
+            continue;
+        }
+        let anchors = content_anchors(old, new, node)?;
         for anchor in anchors {
-            match holder_of((old, new), tree, anchor) {
-                Some(holder) => holders.insert(holder),
-                None => return Step::Full,
-            };
+            holders.insert(holder_of((old, new), tree, anchor)?);
         }
     }
-    let Some(bars) = surface_changes(old, new, &mut |node| shown.is_shown(node)) else {
-        return Step::Full;
-    };
+    let bars = surface_changes(old, new, &mut |node| shown.is_shown(node))?;
     for &anchor in &generated.anchors {
-        match holder_of((old, new), tree, anchor) {
-            Some(holder) => holders.insert(holder),
-            None => return Step::Full,
-        };
+        holders.insert(holder_of((old, new), tree, anchor)?);
     }
     let same_root_font = root_font_size(old).to_bits() == root_font_size(new).to_bits();
-    let Some((mut looks, restyles)) = classify_restyled(
+    if !same_root_font {
+        return None;
+    }
+    let (mut looks, mut restyles) = classify_restyled(
         (old, new),
         tree,
         &changes.restyled,
         &mut shown,
         same_root_font,
         &mut holders,
-    ) else {
-        return Step::Full;
-    };
+    )?;
+    let img_changes = crate::incremental_images::classify_image_changes(
+        (old, new),
+        tree,
+        &mut shown,
+        same_root_font,
+        measurer,
+    )?;
+    looks.extend(img_changes.looks);
+    restyles.extend(img_changes.restyles);
+    looks.extend(svg_looks);
     looks.extend(generated.looks);
     // A media element whose built-in controls show another state (time, buffered, volume,
     // paused, muted) is painted again; its box stays where it is.
     for node in bars {
-        let Some(index) = tree.box_of(node) else {
-            return Step::Full;
-        };
-        looks.push(index);
+        looks.push(tree.box_of(node)?);
     }
     looks.sort_unstable();
     looks.dedup();
     if !holders.is_empty() || !restyles.is_empty() {
-        // When `hoist_floats` reordered Taffy children for an earlier layout, an incremental pass
-        // would not restore the original child order; plain float BFCs are re-dirtied by
-        // `BoxTree::compute_page` via `float_bfc_nodes`.
-        if tree.hoisted {
-            return Step::Full;
+        // When `hoist_floats` reordered Taffy children for an earlier layout, only isolated
+        // out-of-flow updates (`skip_float_dirty = true`) may patch in place without disturbing
+        // external hoisted float containers; other changes fall through to `Step::Subtree` / `Full`.
+        let hoisted = !tree.hoisted_parents.is_empty();
+        if hoisted && !indices_in_isolated_oof(tree, &restyles, &holders) {
+            return None;
         }
-        if restyles.is_empty() && looks.is_empty() {
-            return Step::Holders(holders.into_iter().collect());
+        if !hoisted && restyles.is_empty() && looks.is_empty() {
+            return Some(Step::Holders(holders.into_iter().collect()));
         }
         looks.retain(|idx| !holders.contains(idx) && !restyles.contains(idx));
-        return Step::Patch {
+        return Some(Step::Patch {
             looks,
             holders: holders.into_iter().collect(),
             restyles: restyles.into_iter().collect(),
-        };
+        });
     }
     if looks.is_empty() {
-        return Step::Skip;
+        return Some(Step::Skip);
     }
-    patches(new, tree, &looks, measurer).map_or(Step::Full, Step::Paint)
+    patches(new, tree, &looks, measurer).map(Step::Paint)
 }
 
 /// Classifies `restyled` nodes into paint-only `looks`, inline `holders`, and topology-preserving
@@ -293,7 +312,7 @@ fn classify_restyled(
 
 /// A comment is in the tree and never drawn: a change to one, or to where it is, changes the
 /// children of its parent, which is in the changes itself.
-fn is_comment(snapshot: &Snapshot, id: NodeId) -> bool {
+pub(crate) fn is_comment(snapshot: &Snapshot, id: NodeId) -> bool {
     snapshot
         .dom
         .get(id)
@@ -344,7 +363,7 @@ fn content_anchors(old: &Snapshot, new: &Snapshot, id: NodeId) -> Option<Vec<Nod
 }
 
 /// Whether the element or text `id` is what it was but for its children (and its text).
-fn same_but_children(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
+pub(crate) fn same_but_children(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
     let (Some(before), Some(after)) = (old.dom.get(id), new.dom.get(id)) else {
         return false;
     };
@@ -356,7 +375,7 @@ fn same_but_children(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
 
 /// Whether the node is an ordinary one for the flat tree: its flat children are its children (it
 /// is no shadow host and no slot).
-fn ordinary(snapshot: &Snapshot, id: NodeId) -> bool {
+pub(crate) fn ordinary(snapshot: &Snapshot, id: NodeId) -> bool {
     snapshot
         .dom
         .get(id)
@@ -379,7 +398,7 @@ fn holder_of((old, new): (&Snapshot, &Snapshot), tree: &BoxTree, id: NodeId) -> 
         }
         at = new.dom.parent(at).or_else(|| old.dom.parent(at))?;
     };
-    if !holder_candidate(tree, index) || inside_an_atom(tree, index) {
+    if !holder_candidate(tree, index) {
         return None;
     }
     // A `<select>` is as wide as its widest option, which is a text in the page.
@@ -398,7 +417,7 @@ fn holder_of((old, new): (&Snapshot, &Snapshot), tree: &BoxTree, id: NodeId) -> 
 }
 
 /// Whether an atomic inline is the box `index` or one of its ancestors.
-fn inside_an_atom(tree: &BoxTree, index: usize) -> bool {
+pub(crate) fn inside_an_atom(tree: &BoxTree, index: usize) -> bool {
     let mut at = Some(index);
     while let Some(up) = at {
         if tree.boxes[up].atomic {
@@ -409,13 +428,12 @@ fn inside_an_atom(tree: &BoxTree, index: usize) -> bool {
     false
 }
 
-/// Whether the box is a block that lays its own lines out and holds nothing but them and the
-/// atomic inlines in them: not an anonymous box, not an atomic inline, no other box inside, not a
-/// control.
+/// Whether the box is a block (or atomic inline-block) that lays its own lines out and holds
+/// nothing but them and the atomic inlines in them: not an anonymous box, no non-atomic box inside,
+/// not a control.
 fn holder_candidate(tree: &BoxTree, index: usize) -> bool {
     let node = &tree.boxes[index];
     !node.anonymous
-        && !node.atomic
         && tree
             .children(index)
             .iter()
@@ -433,7 +451,7 @@ pub(crate) struct Reread {
 
 /// Whether `index` is a non-table, non-root, non-atomic container box whose Taffy style can be
 /// updated in place without rebuilding `BoxTree`.
-fn restyle_candidate(tree: &BoxTree, index: usize) -> bool {
+pub(crate) fn restyle_candidate(tree: &BoxTree, index: usize) -> bool {
     let node = &tree.boxes[index];
     if node.anonymous
         || node.atomic
@@ -555,6 +573,10 @@ pub(crate) fn prepare_patch(
     } else {
         reread_inner(snapshot, tree, measurer, fonts, cache, holders, true)?
     };
+    if !tree.hoisted_parents.is_empty() && isolated_oof_ranges(tree, &restyles, &rereads).is_none()
+    {
+        return None;
+    }
     Some(PreparedPatch {
         looks,
         restyles,
@@ -562,19 +584,28 @@ pub(crate) fn prepare_patch(
     })
 }
 
-/// Applies a validated [`PreparedPatch`] in place on `tree`, returning the count of boxes dirtied
-/// in Taffy.
+/// Applies a validated [`PreparedPatch`] in place on `tree`, returning `(look_indices,
+/// dirty_count, isolated_oof)`. When `isolated_oof` is true, every relaid-out box lives inside an
+/// out-of-flow (`position: absolute | fixed`) ancestor that contains no floats, so external
+/// settled styles and unrelated `float_bfc_nodes` stay intact.
 pub(crate) fn install_patch(
     tree: &mut BoxTree,
     measurer: &Arc<dyn TextMeasurer>,
     patch: PreparedPatch,
-) -> (Vec<usize>, usize) {
+) -> (Vec<usize>, usize, bool) {
     let look_indices: Vec<usize> = patch.looks.iter().map(|(index, _)| *index).collect();
     for (index, props) in patch.looks {
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
+        tree.record_node_features(index);
     }
-    restore_settled_styles(tree);
+    let oof_ranges = isolated_oof_ranges(tree, &patch.restyles, &patch.rereads);
+    let isolated_oof = oof_ranges.is_some();
+    if let Some(ranges) = &oof_ranges {
+        restore_settled_styles_in_ranges(tree, ranges);
+    } else {
+        restore_settled_styles(tree);
+    }
     let mut dirty: HashSet<usize> = HashSet::new();
     for (index, props) in patch.restyles {
         let taffy = tree.boxes[index].taffy;
@@ -590,6 +621,8 @@ pub(crate) fn install_patch(
         }
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
+        tree.record_node_features(index);
+        tree.invalidate_enclosing_atom(index);
         mark_dirty_ancestors(tree, index, &mut dirty);
     }
     for Reread {
@@ -611,10 +644,114 @@ pub(crate) fn install_patch(
         }
         install_one_reread(tree, measurer, index, parts, props, &mut dirty);
     }
-    (look_indices, dirty.len())
+    (look_indices, dirty.len(), isolated_oof)
 }
 
-fn restore_settled_styles(tree: &mut BoxTree) {
+/// Whether every box index in `restyles` and `holders` currently lies inside an isolated
+/// out-of-flow (`position: absolute | fixed`) ancestor that contains no float BFC or hoisted float
+/// container.
+fn indices_in_isolated_oof(
+    tree: &BoxTree,
+    restyles: &BTreeSet<usize>,
+    holders: &BTreeSet<usize>,
+) -> bool {
+    restyles.iter().chain(holders.iter()).all(|&idx| {
+        enclosing_oof_root(tree, idx, None)
+            .and_then(|root| oof_subtree_span(tree, root))
+            .is_some()
+    })
+}
+
+/// Returns the DFS box index ranges of enclosing out-of-flow (`position: absolute | fixed`) roots
+/// if every box in `restyles` and `rereads` lies inside an out-of-flow ancestor that contains no
+/// float BFC nodes (so changes inside cannot affect any external in-flow layout or float BFC).
+fn isolated_oof_ranges(
+    tree: &BoxTree,
+    restyles: &[(usize, Rc<BoxProps>)],
+    rereads: &[Reread],
+) -> Option<Vec<(usize, usize)>> {
+    if restyles.is_empty() && rereads.is_empty() {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    for (idx, props) in restyles {
+        let root = enclosing_oof_root(tree, *idx, Some(props))?;
+        let range = oof_subtree_span(tree, root)?;
+        ranges.push(range);
+    }
+    for read in rereads {
+        let root = enclosing_oof_root(tree, read.index, Some(&read.props))?;
+        let range = oof_subtree_span(tree, root)?;
+        ranges.push(range);
+    }
+    Some(ranges)
+}
+
+fn enclosing_oof_root(
+    tree: &BoxTree,
+    index: usize,
+    next_props: Option<&BoxProps>,
+) -> Option<usize> {
+    let mut at = Some(index);
+    while let Some(cur) = at {
+        let node = &tree.boxes[cur];
+        let is_oof = if cur == index {
+            node.props.position.is_out_of_flow()
+                && next_props.is_none_or(|p| p.position.is_out_of_flow())
+        } else {
+            node.props.position.is_out_of_flow()
+        };
+        if is_oof {
+            return Some(cur);
+        }
+        at = node.parent();
+    }
+    None
+}
+
+fn oof_subtree_span(tree: &BoxTree, root: usize) -> Option<(usize, usize)> {
+    let mut end = root + 1;
+    while end < tree.boxes.len() {
+        let Some(fp) = tree.boxes[end].flat_parent() else {
+            break;
+        };
+        if fp < root || fp >= end {
+            break;
+        }
+        end += 1;
+    }
+    if tree
+        .float_bfc_nodes
+        .iter()
+        .chain(tree.hoisted_parents.iter())
+        .any(|&idx| idx >= root && idx < end)
+    {
+        return None;
+    }
+    Some((root, end))
+}
+
+fn restore_settled_styles_in_ranges(tree: &mut BoxTree, ranges: &[(usize, usize)]) {
+    for &(start, end) in ranges {
+        for node in &tree.boxes[start..end] {
+            let Some(original) = node.props.style.as_ref().filter(|_| node.settled()) else {
+                continue;
+            };
+            let materialized = tree
+                .taffy
+                .materialize_style_rc(original, node.props.calcs());
+            if tree
+                .taffy
+                .style(node.taffy)
+                .is_ok_and(|style| *style != *materialized)
+            {
+                let _ = tree.taffy.set_style_rc(node.taffy, materialized);
+            }
+        }
+    }
+}
+
+pub(crate) fn restore_settled_styles(tree: &mut BoxTree) {
     for node in &tree.boxes {
         let Some(original) = node.props.style.as_ref().filter(|_| node.settled()) else {
             continue;
@@ -664,7 +801,11 @@ fn install_one_reread(
     }
     tree.boxes[index].props = props;
     tree.boxes[index].shed_style();
+    tree.record_node_features(index);
     let _ = tree.taffy.set_node_context(taffy, Some(ifc));
+    // If this holder is an atomic inline (e.g. `inline-block`) or lives inside one, invalidate the
+    // enclosing atom's cached size so `size_atoms` remeasures it and dirties its outer line holder.
+    tree.invalidate_enclosing_atom(index);
     mark_dirty_ancestors(tree, index, dirty);
 }
 
@@ -680,6 +821,53 @@ pub(crate) fn reread(
     holders: &[usize],
 ) -> Option<Vec<Reread>> {
     reread_inner(snapshot, tree, measurer, fonts, cache, holders, false)
+}
+
+fn reread_props_compatible(
+    tree: &BoxTree,
+    index: usize,
+    props: &BoxProps,
+    allow_restyle: bool,
+) -> bool {
+    let node = &tree.boxes[index];
+    if !allow_restyle {
+        return node.props.same_but_looks(
+            props,
+            tree.style_of(index),
+            !tree.subtree_has_fixed(index),
+        );
+    }
+    if !node.props.same_structure(props)
+        || node.ghost().is_some()
+        || node.follows_ghost != [false; 2]
+        || Some(index) == tree.html
+        || Some(index) == tree.body
+        || matches!(
+            node.props.display,
+            Display::Table
+                | Display::TableHeaderGroup
+                | Display::TableRowGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableCaption
+                | Display::TableColumn
+        )
+    {
+        return false;
+    }
+    if matches!(node.props.position, Position::Absolute | Position::Fixed) {
+        let Some(old_style) = tree.style_of(index) else {
+            return false;
+        };
+        let Some(new_style) = props.style.as_deref() else {
+            return false;
+        };
+        if !same_auto_inset_axes(old_style, new_style) {
+            return false;
+        }
+    }
+    true
 }
 
 fn reread_inner(
@@ -708,34 +896,7 @@ fn reread_inner(
             node.node,
             (areas, flex, in_grid),
         );
-        if allow_restyle {
-            if !node.props.same_structure(&props)
-                || node.ghost().is_some()
-                || node.follows_ghost != [false; 2]
-                || Some(index) == tree.html
-                || Some(index) == tree.body
-                || matches!(
-                    node.props.display,
-                    Display::Table
-                        | Display::TableHeaderGroup
-                        | Display::TableRowGroup
-                        | Display::TableFooterGroup
-                        | Display::TableRow
-                        | Display::TableCell
-                        | Display::TableCaption
-                        | Display::TableColumn
-                )
-            {
-                return None;
-            }
-            if matches!(node.props.position, Position::Absolute | Position::Fixed) {
-                let old_style = tree.style_of(index)?;
-                let new_style = props.style.as_deref()?;
-                if !same_auto_inset_axes(old_style, new_style) {
-                    return None;
-                }
-            }
-        } else if !node.props.same_but_looks(&props, tree.style_of(index)) {
+        if !reread_props_compatible(tree, index, &props, allow_restyle) {
             return None;
         }
         // An atom with a percentage width, in a block that is only as wide as its content, settles
@@ -746,6 +907,17 @@ fn reread_inner(
         };
         if tree.children(index).iter().any(percent) && shrinks(tree, index, &props, flex) {
             return None;
+        }
+        if node.atomic
+            && tree.taffy.style(node.taffy).is_ok_and(has_percentages)
+            && let Some(parent) = node.parent()
+        {
+            let p_flex = tree.boxes[parent]
+                .flat_parent()
+                .is_some_and(|gp| tree.boxes[gp].props.display.is_flex_or_grid());
+            if shrinks(tree, parent, &tree.boxes[parent].props, p_flex) {
+                return None;
+            }
         }
         let atoms: Vec<_> = tree
             .children(index)
@@ -822,7 +994,7 @@ pub(crate) fn install(
 
 /// Whether the node is what it was but for its classes and inline style, which reach layout and
 /// painting only as the computed style they make.
-fn same_but_style(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
+pub(crate) fn same_but_style(old: &Snapshot, new: &Snapshot, id: NodeId) -> bool {
     let (Some(before), Some(after)) = (old.dom.get(id), new.dom.get(id)) else {
         return false;
     };
@@ -856,13 +1028,57 @@ fn same_plain_attrs(before: &Node, after: &Node) -> bool {
     plain_attrs(before.attrs()).eq(plain_attrs(after.attrs()))
 }
 
-/// The attributes but `class` and `style`: the DOM keeps the text of each of those two, as
-/// written, beside their parsed values, and both only reach layout as the computed style they
-/// make.
+/// The attributes that layout or painting reads directly outside CSS selector matching.
+/// `class`, `style`, `data-*`, `aria-*`, and non-visual metadata attributes only reach layout via
+/// computed styles (`changes.restyled`) and must not force a full relayout on their own.
 fn plain_attrs(attrs: &[(Arc<str>, Box<str>)]) -> impl Iterator<Item = &(Arc<str>, Box<str>)> {
-    attrs
-        .iter()
-        .filter(|(name, _)| !matches!(name.as_ref(), "class" | "style"))
+    attrs.iter().filter(|(name, _)| {
+        let name = name.as_ref();
+        !name.starts_with("data-")
+            && !name.starts_with("aria-")
+            && !matches!(
+                name,
+                "class"
+                    | "style"
+                    | "role"
+                    | "title"
+                    | "tabindex"
+                    | "draggable"
+                    | "spellcheck"
+                    | "rel"
+                    | "target"
+                    | "loading"
+                    | "decoding"
+                    | "fetchpriority"
+            )
+    })
+}
+
+/// When `id` is an inner SVG graphic node (not an outer `<svg>` box itself) whose attributes or
+/// un-identified children changed without affecting any `#id` target that another `<svg>` could
+/// reference via `<use>`/`url(#...)`, returns the enclosing `<svg>` root box index so only that
+/// drawing repaints with zero layout work.
+fn svg_graphic_repaint_root(
+    (old, new): (&Snapshot, &Snapshot),
+    tree: &BoxTree,
+    id: NodeId,
+) -> Option<usize> {
+    if !in_a_drawing(old, new, id) || tree.box_of(id).is_some() {
+        return None;
+    }
+    let root = drawing_root_of((old, new), tree, id)?;
+    let (before, after) = (old.dom.get(id), new.dom.get(id));
+    if before.and_then(|n| n.attr("id")).is_some() || after.and_then(|n| n.attr("id")).is_some() {
+        return None;
+    }
+    let children_changed = match (before, after) {
+        (Some(b), Some(a)) => b.children() != a.children(),
+        _ => true,
+    };
+    if children_changed && (holds_identified_svg(old, id) || holds_identified_svg(new, id)) {
+        return None;
+    }
+    Some(root)
 }
 
 /// Whether a node of an SVG namespace is `id` in either document.
@@ -926,7 +1142,12 @@ fn has_reachable_svg_ancestor(
 /// identified or visible SVG ancestor, an `id` that came or went, or a subtree carrying an
 /// identified SVG element put in or taken out, can reach visible drawings. Plain un-identified
 /// `<svg>` icons inside `display: none` subtrees cannot be referenced externally.
-fn reaches_a_drawing(old: &Snapshot, new: &Snapshot, id: NodeId, shown: &mut Shown<'_>) -> bool {
+pub(crate) fn reaches_a_drawing(
+    old: &Snapshot,
+    new: &Snapshot,
+    id: NodeId,
+    shown: &mut Shown<'_>,
+) -> bool {
     if has_reachable_svg_ancestor(old, id, &mut shown.old_seen)
         || has_reachable_svg_ancestor(new, id, &mut shown.new_seen)
     {
@@ -991,19 +1212,17 @@ fn same_focus(old: &Snapshot, new: &Snapshot, tree: &BoxTree) -> bool {
 /// Whether what the snapshots hold besides styles and nodes is what it was: the engine reads
 /// each of these while laying out or painting, and none of them is in `changes` by node. The
 /// maps are small and hold `Arc`s, so they are compared by what they hold, not by how many.
-fn same_inputs(old: &Snapshot, new: &Snapshot, changes: &Changes, tree: &BoxTree) -> bool {
-    !changes.restyled_all
-        && same_focus(old, new, tree)
+pub(crate) fn same_inputs(
+    old: &Snapshot,
+    new: &Snapshot,
+    _changes: &Changes,
+    tree: &BoxTree,
+) -> bool {
+    same_focus(old, new, tree)
+        && old.dom.top_layer() == new.dom.top_layer()
+        && ((old.scroll_animations.is_empty() && new.scroll_animations.is_empty())
+            || Arc::ptr_eq(&old.scroll_animations, &new.scroll_animations))
         && old.base_url == new.base_url
-        && old.images.len() == new.images.len()
-        && old.images.iter().all(|(url, before)| {
-            new.images.get(url).is_some_and(|after| {
-                Arc::ptr_eq(&before.bytes, &after.bytes)
-                    && before.mime == after.mime
-                    && before.natural == after.natural
-            })
-        })
-        && old.image_sources == new.image_sources
 }
 
 /// What the generated boxes that changed ask for.
@@ -1021,7 +1240,7 @@ struct Generated {
 /// Whether `verve-layout` builds or paints boxes from `part`. Non-generated pseudo-elements
 /// such as `::selection`, `::placeholder`, `::first-line`, `::first-letter`, `::backdrop`, and
 /// `::-webkit-scrollbar*` do not produce layout boxes here and must not force a full relayout.
-fn is_generated_part(part: PseudoElement) -> bool {
+pub(crate) fn is_generated_part(part: PseudoElement) -> bool {
     matches!(
         part,
         PseudoElement::Before
@@ -1113,16 +1332,9 @@ fn generated_changes(
 /// marker is no part of the lines, so its colour is read when it is painted) and what a box's
 /// repaint covers.
 fn paints_only(before: &verve_dom::css::Style, after: &verve_dom::css::Style) -> bool {
-    if std::ptr::eq(before, after) {
-        return true;
-    }
-    let (before, after) = (before.plain(), after.plain());
-    before
-        .iter()
-        .filter(|(name, value)| after.get(*name) != Some(*value))
-        .map(|(name, _)| name)
-        .chain(after.keys().filter(|name| !before.contains_key(*name)))
-        .all(|name| name.as_str() == "color" || Impact::of(name) <= Impact::Paint)
+    before.for_each_plain_diff(after, |name| {
+        name == "color" || Impact::of(name) <= Impact::Paint
+    })
 }
 
 /// What changed of the canvases and media surfaces on show: `None` when a canvas or a
@@ -1157,51 +1369,6 @@ fn surface_changes(
             _ => return None,
         }
     }
-    let media_sig = |snap: &Snapshot, node: NodeId| {
-        let video = snap
-            .media
-            .get(&node)
-            .filter(|m| m.ready_state >= 2 && m.width > 0 && m.height > 0)
-            .map(|m| (m.width, m.height));
-        let has_controls = snap
-            .dom
-            .get(node)
-            .is_some_and(|n| n.attr("controls").is_some());
-        let bar = has_controls.then(|| {
-            snap.media.get(&node).map(|m| {
-                let dur = m
-                    .duration
-                    .filter(|d| d.is_finite() && *d > 0.)
-                    .unwrap_or(0.);
-                let shown_time = m.pending_seek_time.unwrap_or(m.current_time);
-                let progress = if dur > 0. {
-                    ((shown_time / dur).clamp(0., 1.) * 500.).round() as u32
-                } else {
-                    0
-                };
-                let buffered = if dur > 0. {
-                    let end = m
-                        .buffered
-                        .iter()
-                        .map(|(_, e)| *e)
-                        .reduce(f64::max)
-                        .unwrap_or(0.);
-                    ((end / dur).clamp(0., 1.) * 200.).round() as u32
-                } else {
-                    0
-                };
-                (
-                    m.pending_paused.unwrap_or(m.paused),
-                    m.settings.muted,
-                    (m.settings.volume.clamp(0., 1.) * 100.).round() as u8,
-                    dur > 0.,
-                    progress,
-                    buffered,
-                )
-            })
-        });
-        (video, bar)
-    };
     let nodes: BTreeSet<NodeId> = old.media.keys().chain(new.media.keys()).copied().collect();
     for node in nodes {
         let (before, after) = (media_sig(old, node), media_sig(new, node));
@@ -1214,6 +1381,62 @@ fn surface_changes(
         repaints.push(node);
     }
     Some(repaints)
+}
+
+/// Signature of the parts of a media element's state that affect layout or painted controls:
+/// intrinsic video dimensions (`ready_state >= 2`) and built-in `controls` bar state.
+/// Plain `currentTime` ticks on a `<video>` without `controls` produce identical signatures.
+#[allow(clippy::type_complexity)]
+pub(crate) fn media_sig(
+    snap: &Snapshot,
+    node: NodeId,
+) -> (
+    Option<(u32, u32)>,
+    Option<Option<(bool, bool, u8, bool, u32, u32)>>,
+) {
+    let video = snap
+        .media
+        .get(&node)
+        .filter(|m| m.ready_state >= 2 && m.width > 0 && m.height > 0)
+        .map(|m| (m.width, m.height));
+    let has_controls = snap
+        .dom
+        .get(node)
+        .is_some_and(|n| n.attr("controls").is_some());
+    let bar = has_controls.then(|| {
+        snap.media.get(&node).map(|m| {
+            let dur = m
+                .duration
+                .filter(|d| d.is_finite() && *d > 0.)
+                .unwrap_or(0.);
+            let shown_time = m.pending_seek_time.unwrap_or(m.current_time);
+            let progress = if dur > 0. {
+                ((shown_time / dur).clamp(0., 1.) * 500.).round() as u32
+            } else {
+                0
+            };
+            let buffered = if dur > 0. {
+                let end = m
+                    .buffered
+                    .iter()
+                    .map(|(_, e)| *e)
+                    .reduce(f64::max)
+                    .unwrap_or(0.);
+                ((end / dur).clamp(0., 1.) * 200.).round() as u32
+            } else {
+                0
+            };
+            (
+                m.pending_paused.unwrap_or(m.paused),
+                m.settings.muted,
+                (m.settings.volume.clamp(0., 1.) * 100.).round() as u8,
+                dur > 0.,
+                progress,
+                buffered,
+            )
+        })
+    });
+    (video, bar)
 }
 
 /// The props the boxes `looks` have now, if each is its old props but for how it looks.
@@ -1233,7 +1456,12 @@ fn patches(
         let in_grid = container
             .is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
         let props = read_props(snapshot, measurer, root, node.node, (areas, flex, in_grid));
-        if !node.props.same_but_looks(&props, tree.style_of(index)) {
+        let allow_fixed_flip =
+            node.props.contains_fixed == props.contains_fixed || !tree.subtree_has_fixed(index);
+        if !node
+            .props
+            .same_but_looks(&props, tree.style_of(index), allow_fixed_flip)
+        {
             return None;
         }
         patched.push((index, Rc::new(props)));

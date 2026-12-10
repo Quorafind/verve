@@ -508,6 +508,16 @@ impl<V: MapValue> OrderedMap<V> {
 }
 
 impl OrderedMap<JsValue> {
+    /// Zero-copy raw entry lookup by dense index without materializing `StringCell`s.
+    #[inline]
+    #[must_use]
+    pub(crate) fn get_index_raw(&self, index: usize) -> Option<(RawValue, RawValue)> {
+        self.entries
+            .get(index)?
+            .as_ref()
+            .map(|(k, v)| (k.raw(), v.raw()))
+    }
+
     /// Zero-copy raw lookup without boxing `JsValue` or materializing `StringCell`s.
     #[inline]
     #[must_use]

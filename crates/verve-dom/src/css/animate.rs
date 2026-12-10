@@ -11,20 +11,26 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod declared;
+mod keyframes;
 mod scroll;
 
 use declared::{CssAnimation, animations, discrete_transition_value, transitions};
+pub(crate) use keyframes::Keyframes;
+use keyframes::value_of;
 pub use scroll::{ScrollAnimSpec, ScrollAxis, ScrollSource, ScrollTimeline};
 
 use super::cascade::{Computed, Style, starting_style_of};
 use super::easing::Easing;
-use super::interpolate::{can_interpolate, interpolate_property};
-use super::sheet::{Declaration, declarations};
-use super::shorthand::expansion;
+use super::interpolate::{can_interpolate_property, interpolate_property};
+use super::pseudo::{PseudoBox, PseudoElement};
 use super::styler::Styler;
-use super::syntax::{matching_brace, split_outside};
-use super::values::{initial_value, is_inherited, substitute};
 use crate::dom::{Dom, NodeId};
+
+pub(crate) type RestartInputs<'a> = (
+    &'a HashMap<NodeId, Option<Arc<Style>>>,
+    &'a HashMap<(NodeId, PseudoElement), PseudoBox>,
+    &'a Computed,
+);
 
 /// Which way the iterations of an animation run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,222 +187,6 @@ impl Timing {
     }
 }
 
-/// One keyframe: where it falls, what it sets, and how it moves on to the next.
-#[derive(Clone, Debug)]
-struct Frame {
-    offset: f32,
-    declarations: Vec<Declaration>,
-    easing: Option<Easing>,
-}
-
-/// A `@keyframes` rule: the values a property takes, by where the rule puts them.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Keyframes {
-    frames: Vec<Frame>,
-}
-
-impl Keyframes {
-    /// Reads the body of `@keyframes`: `0%, 50% { … }` into offsets and declarations.
-    pub(crate) fn parse(body: &str) -> Self {
-        let mut frames = Vec::new();
-        let mut rest = body;
-        while let Some(open) = rest.find('{') {
-            let close = matching_brace(rest, open).unwrap_or(rest.len() - 1);
-            let declarations = declarations(&rest[open + 1..close]);
-            let easing = declarations
-                .iter()
-                .rfind(|d| d.name == "animation-timing-function")
-                .map(|d| Easing::parse(&d.value));
-            let offsets: Vec<f32> = split_outside(rest[..open].trim(), ',')
-                .iter()
-                .filter_map(|s| offset(s.trim()))
-                .collect();
-            frames.extend(
-                offsets
-                    .into_iter()
-                    .map(|at| (at, declarations.clone(), easing.clone())),
-            );
-            rest = rest.get(close + 1..).unwrap_or("");
-        }
-        Self::from_frames(frames)
-    }
-
-    /// Frames a script gave — offset, what they set, and the easing they move on with — in the
-    /// order their offsets put them.
-    pub(crate) fn from_frames(frames: Vec<(f32, Vec<Declaration>, Option<Easing>)>) -> Self {
-        let mut frames: Vec<Frame> = frames
-            .into_iter()
-            .map(|(offset, declarations, easing)| Frame {
-                offset,
-                declarations: animatable(declarations),
-                easing,
-            })
-            .collect();
-        frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
-        Keyframes { frames }
-    }
-
-    /// The same keyframes with every `var()` in them read in the style of the element they run
-    /// on; a value that cannot be is left out, as an invalid declaration is.
-    pub(crate) fn in_context(self: &Arc<Self>, base: &Style, parent: Option<&Style>) -> Arc<Self> {
-        let varied = |d: &Declaration| d.value.contains("var(");
-        let keyword = |d: &Declaration| css_wide(&d.value).is_some();
-        if !self
-            .frames
-            .iter()
-            .flat_map(|f| &f.declarations)
-            .any(|d| varied(d) || keyword(d))
-        {
-            return self.clone();
-        }
-        let custom: HashMap<String, String> = base
-            .iter()
-            .filter(|(name, _)| name.starts_with("--"))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        let mut frames = self.frames.clone();
-        for frame in &mut frames {
-            for declaration in &mut frame.declarations {
-                if varied(declaration) {
-                    declaration.value =
-                        substitute(&declaration.value, &custom, 0).unwrap_or_default();
-                }
-                // `initial`, `inherit` and `unset` are the values they stand for on this
-                // element: the initial value, or the parent's.
-                if let Some(word) = css_wide(&declaration.value) {
-                    let name = declaration.name.as_str();
-                    let inherit = word == "inherit" || (word == "unset" && is_inherited(name));
-                    let from_parent = parent.filter(|_| inherit).and_then(|p| p.get(name));
-                    let resolved = from_parent
-                        .map(String::as_str)
-                        .or_else(|| initial_value(name, None));
-                    // A keyword no value stands for here is kept, and moves as a word does.
-                    if let Some(resolved) = resolved {
-                        declaration.value = resolved.to_owned();
-                    }
-                }
-            }
-            frame.declarations.retain(|d| !d.value.is_empty());
-        }
-        Arc::new(Keyframes { frames })
-    }
-
-    /// The values it gives at `t`, over the `base` style: a property no frame sets at an end
-    /// takes the base value there — or its initial value, when the element has none — as CSS
-    /// says. Between two frames the first one's easing moves it, `interval` when it has none.
-    pub(crate) fn style_at(&self, base: &Style, t: f32, interval: &Easing) -> Style {
-        let mut properties: Vec<&str> = Vec::new();
-        for declaration in self.frames.iter().flat_map(|f| &f.declarations) {
-            if !properties.contains(&declaration.name.as_str()) {
-                properties.push(&declaration.name);
-            }
-        }
-        let mut out = Style::new();
-        for property in properties {
-            let mut stops: Vec<(f32, &str, &Easing)> = self
-                .frames
-                .iter()
-                .filter_map(|frame| {
-                    let found = frame.declarations.iter().rfind(|d| d.name == property)?;
-                    let easing = frame.easing.as_ref().unwrap_or(interval);
-                    Some((frame.offset, found.value.as_str(), easing))
-                })
-                .collect();
-            // Under the frames there is the element's own value, held at both ends.
-            if let Some(under) = value_of(base, property) {
-                if stops.first().is_none_or(|(offset, ..)| *offset > 0.) {
-                    stops.insert(0, (0., under, interval));
-                }
-                if stops.last().is_none_or(|(offset, ..)| *offset < 1.) {
-                    stops.push((1., under, interval));
-                }
-            }
-            out.insert(property.to_owned(), sample(property, &stops, t));
-        }
-        out
-    }
-}
-
-/// The CSS-wide keyword `value` is, in lower case: `initial`, `inherit` or `unset`.
-fn css_wide(value: &str) -> Option<&'static str> {
-    let value = value.trim();
-    ["initial", "inherit", "unset"]
-        .into_iter()
-        .find(|word| value.eq_ignore_ascii_case(word))
-}
-
-/// `property` of `style`, or its initial value when the style says nothing of it: a style holds
-/// what the cascade set, and a property no rule mentions still has a value to move from or to.
-fn value_of<'a>(style: &'a Style, property: &str) -> Option<&'a str> {
-    style
-        .get(property)
-        .map(String::as_str)
-        .or_else(|| initial_value(property, None))
-}
-
-/// The declarations of a keyframe that animate: shorthands opened into the longhands that move,
-/// and not what is no property of the element's (`animation-timing-function` is the frame's
-/// easing).
-fn animatable(declarations: Vec<Declaration>) -> Vec<Declaration> {
-    let mut out = Vec::new();
-    for declaration in declarations {
-        if declaration.name.starts_with("animation") || declaration.name.starts_with("transition") {
-            continue;
-        }
-        let Some(expand) = expansion(&declaration.name) else {
-            out.push(declaration);
-            continue;
-        };
-        let mut opened = Style::new();
-        expand(&mut opened, &declaration.name, &declaration.value);
-        opened.remove(&declaration.name);
-        let mut named: Vec<_> = opened.into_iter().collect();
-        named.sort();
-        out.extend(named.into_iter().map(|(name, value)| Declaration {
-            name,
-            value,
-            important: false,
-        }));
-    }
-    out
-}
-
-fn offset(text: &str) -> Option<f32> {
-    match text {
-        "from" => Some(0.),
-        "to" => Some(1.),
-        _ => text
-            .strip_suffix('%')?
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .map(|p| p / 100.),
-    }
-}
-
-fn sample(property: &str, stops: &[(f32, &str, &Easing)], t: f32) -> String {
-    if t <= 0. {
-        return stops[0].1.to_owned();
-    }
-    for pair in stops.windows(2) {
-        let ((from_offset, from, easing), (to_offset, to, _)) = (pair[0], pair[1]);
-        if t <= to_offset {
-            let span = to_offset - from_offset;
-            let along = if span <= f32::EPSILON {
-                1.
-            } else {
-                easing.at((t - from_offset) / span)
-            };
-            // A custom property is a stream of tokens, which switches at the half.
-            if property.starts_with("--") {
-                return if along < 0.5 { from } else { to }.to_owned();
-            }
-            return interpolate_property(property, from, to, along);
-        }
-    }
-    stops.last().map_or_else(String::new, |s| s.1.to_owned())
-}
-
 /// What an animation drives.
 enum Drives {
     Transition {
@@ -422,6 +212,8 @@ enum Drives {
 pub(crate) struct Running {
     pub(crate) id: u32,
     pub(crate) node: NodeId,
+    /// `None` for the element itself, `Some(Before | After)` for a generated pseudo-element.
+    pub(crate) pseudo: Option<PseudoElement>,
     drives: Drives,
     pub(crate) timing: Timing,
     /// The time on the timeline `offset` was the animation's own; `None` while it waits for the
@@ -529,7 +321,7 @@ impl Running {
                 allow_discrete,
             } => {
                 let mut style = Style::new();
-                let value = if *allow_discrete && !can_interpolate(from, to) {
+                let value = if *allow_discrete && !can_interpolate_property(property, from, to) {
                     discrete_transition_value(property, from, to, progress)
                 } else if property.starts_with("--") {
                     if progress < 0.5 { from } else { to }.clone()
@@ -565,6 +357,7 @@ impl Running {
         Event {
             id: self.id,
             node: self.node,
+            pseudo: self.pseudo,
             kind,
             name: self.name().to_owned(),
             elapsed,
@@ -598,6 +391,8 @@ pub(crate) struct Event {
     /// The animation it is about, so its object can hear of it and its `finished` settle.
     pub(crate) id: u32,
     pub(crate) node: NodeId,
+    /// `Some(Before | After)` when this event originated from a pseudo-element animation.
+    pub(crate) pseudo: Option<PseudoElement>,
     pub(crate) kind: EventKind,
     /// `propertyName` for a transition, `animationName` for an animation.
     pub(crate) name: String,
@@ -735,7 +530,8 @@ impl AnimationStore {
         self.running
             .iter()
             .filter(|r| {
-                node.is_none_or(|node| r.node == node)
+                r.pseudo.is_none()
+                    && node.is_none_or(|node| r.node == node)
                     && (matches!(r.state, PlayState::Running | PlayState::Paused)
                         || r.values(self.now).is_some())
             })
@@ -755,11 +551,19 @@ impl AnimationStore {
         })
     }
 
-    fn push(&mut self, node: NodeId, drives: Drives, timing: Timing, base: Arc<Style>) -> u32 {
+    fn push(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        drives: Drives,
+        timing: Timing,
+        base: Arc<Style>,
+    ) -> u32 {
         self.next_id += 1;
         self.running.push(Running {
             id: self.next_id,
             node,
+            pseudo,
             drives,
             timing,
             start: None,
@@ -784,12 +588,12 @@ impl AnimationStore {
         timing: Timing,
     ) -> u32 {
         let keyframes = keyframes.in_context(&base, None);
-        self.push(node, Drives::Script { keyframes }, timing, base)
+        self.push(node, None, Drives::Script { keyframes }, timing, base)
     }
 
     fn start_transition(
         &mut self,
-        node: NodeId,
+        target: (NodeId, Option<PseudoElement>),
         property: &str,
         ends: (&str, &str),
         timing: Timing,
@@ -801,7 +605,7 @@ impl AnimationStore {
             to: ends.1.to_owned(),
             allow_discrete,
         };
-        self.push(node, drives, timing, Arc::default());
+        self.push(target.0, target.1, drives, timing, Arc::default());
     }
 
     /// Stops `id` where it is: what `cancel()` and a style that no longer asks for it do. A
@@ -1019,7 +823,12 @@ impl AnimationStore {
         now: f64,
         base: impl Fn(NodeId) -> Option<Arc<Style>>,
     ) -> HashMap<NodeId, Arc<Style>> {
-        let mut nodes: Vec<NodeId> = self.running.iter().map(|r| r.node).collect();
+        let mut nodes: Vec<NodeId> = self
+            .running
+            .iter()
+            .filter(|r| r.pseudo.is_none())
+            .map(|r| r.node)
+            .collect();
         nodes.sort_unstable();
         nodes.dedup();
         let mut out = HashMap::new();
@@ -1034,10 +843,55 @@ impl AnimationStore {
         out
     }
 
+    /// The style of every pseudo-element an animation drives at `now`, over what `base` gives it.
+    pub(crate) fn pseudo_styles(
+        &self,
+        now: f64,
+        base: impl Fn(NodeId, PseudoElement) -> Option<Arc<Style>>,
+    ) -> HashMap<(NodeId, PseudoElement), Arc<Style>> {
+        let mut targets: Vec<(NodeId, PseudoElement)> = self
+            .running
+            .iter()
+            .filter_map(|r| r.pseudo.map(|part| (r.node, part)))
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let mut out = HashMap::new();
+        for (node, part) in targets {
+            let Some(base) = base(node, part) else {
+                continue;
+            };
+            if let Some(animated) = self.animated_pseudo(node, part, now) {
+                let mut style = (*base).clone();
+                style.extend(animated);
+                out.insert((node, part), Arc::new(style));
+            }
+        }
+        out
+    }
+
     /// What the animations on `node` make of its properties at `now`, and only those; `None`
     /// when none of them applies anything.
     pub(crate) fn animated(&self, node: NodeId, now: f64) -> Option<Style> {
-        let mut running: Vec<&Running> = self.running.iter().filter(|r| r.node == node).collect();
+        self.animated_target((node, None), now)
+    }
+
+    /// What the animations on `(node, part)` make of its properties at `now`.
+    pub(crate) fn animated_pseudo(
+        &self,
+        node: NodeId,
+        part: PseudoElement,
+        now: f64,
+    ) -> Option<Style> {
+        self.animated_target((node, Some(part)), now)
+    }
+
+    fn animated_target(&self, target: (NodeId, Option<PseudoElement>), now: f64) -> Option<Style> {
+        let mut running: Vec<&Running> = self
+            .running
+            .iter()
+            .filter(|r| (r.node, r.pseudo) == target)
+            .collect();
         running.sort_by_key(|r| r.layer());
         let mut style: Option<Style> = None;
         for values in running.iter().filter_map(|r| r.values(now)) {
@@ -1047,46 +901,76 @@ impl AnimationStore {
     }
 
     /// Starts and stops the transitions and animations the cascade now asks for of `nodes`,
-    /// the ones it restyled, given what it said before. A property that changed value and is
-    /// covered by `transition-property` moves from where it was to where it is now — from the
-    /// value it shows, if a transition was under way — and an `animation-name` that is new
-    /// begins; one that is gone, or a node that no longer asks, cancels.
+    /// the ones it restyled, given what it said before. Covers both the elements themselves and
+    /// their `::before` / `::after` generated pseudo-elements.
     pub(crate) fn restart(
         &mut self,
         dom: &Dom,
         styler: &Styler,
-        (before, after): (&HashMap<NodeId, Option<Arc<Style>>>, &Computed),
+        (before, before_pseudo, after): RestartInputs<'_>,
         nodes: &[NodeId],
         parent: &dyn Fn(NodeId) -> Option<Arc<Style>>,
     ) {
-        for node in nodes {
+        for &node in nodes {
             self.examined += 1;
-            let Some(base) = after.cascaded(*node) else {
+            let Some(base) = after.cascaded(node) else {
                 continue;
             };
             self.restart_transitions(
                 dom,
                 styler,
-                *node,
+                (node, None),
                 &base,
-                before.get(node).and_then(Option::as_deref),
+                before.get(&node).and_then(Option::as_deref),
             );
-            self.restart_animations(styler, *node, &base, parent(*node).as_deref());
+            self.restart_animations(styler, (node, None), &base, parent(node).as_deref());
+            for part in [PseudoElement::Before, PseudoElement::After] {
+                self.restart_pseudo(dom, styler, node, part, &base, before_pseudo, after);
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restart_pseudo(
+        &mut self,
+        dom: &Dom,
+        styler: &Styler,
+        node: NodeId,
+        part: PseudoElement,
+        host_base: &Arc<Style>,
+        before_pseudo: &HashMap<(NodeId, PseudoElement), PseudoBox>,
+        after: &Computed,
+    ) {
+        let target = (node, Some(part));
+        let Some(pbase) = after.cascaded_pseudo(node, part) else {
+            let gone: Vec<u32> = self
+                .running
+                .iter()
+                .filter(|r| (r.node, r.pseudo) == target)
+                .map(|r| r.id)
+                .collect();
+            for id in gone {
+                self.cancel(id);
+            }
+            return;
+        };
+        let prev = before_pseudo.get(&(node, part)).map(|b| &*b.style);
+        self.restart_transitions(dom, styler, target, &pbase, prev);
+        self.restart_animations(styler, target, &pbase, Some(host_base));
     }
 
     fn restart_transitions(
         &mut self,
         dom: &Dom,
         styler: &Styler,
-        node: NodeId,
+        target: (NodeId, Option<PseudoElement>),
         base: &Style,
         previous: Option<&Style>,
     ) {
         let has_running = self
             .running
             .iter()
-            .any(|r| r.node == node && r.is_transition());
+            .any(|r| (r.node, r.pseudo) == target && r.is_transition());
         if !has_running && base.get("transition-duration").is_none() {
             return;
         }
@@ -1097,7 +981,7 @@ impl AnimationStore {
             let stale: Vec<u32> = self
                 .running
                 .iter()
-                .filter(|r| r.node == node && r.is_transition() && !covered(r.name()))
+                .filter(|r| (r.node, r.pseudo) == target && r.is_transition() && !covered(r.name()))
                 .map(|r| r.id)
                 .collect();
             for id in stale {
@@ -1109,8 +993,11 @@ impl AnimationStore {
         // A newly appearing element (first style or `display: none` -> visible) uses
         // `@starting-style` as its before-change style when any `@starting-style` rules exist.
         let starting_prev;
-        let previous = if styler.has_starting_style && needs_starting_style(previous, base) {
-            starting_prev = Some(starting_style_of(dom, styler, node));
+        let previous = if target.1.is_none()
+            && styler.has_starting_style
+            && needs_starting_style(previous, base)
+        {
+            starting_prev = Some(starting_style_of(dom, styler, target.0));
             starting_prev.as_ref()
         } else {
             previous
@@ -1124,14 +1011,11 @@ impl AnimationStore {
             .filter(|p| *p != "all")
             .collect();
         if wanted.iter().any(|(p, _, _)| p == "all") {
-            let prev_plain = previous.plain();
-            let base_plain = base.plain();
-            let changed = |p: &&String| prev_plain.get(*p) != base_plain.get(*p);
             properties.extend(
-                base_plain
-                    .keys()
-                    .chain(prev_plain.keys())
-                    .filter(changed)
+                base.plain_iter()
+                    .map(|(p, _)| p)
+                    .chain(previous.plain_iter().map(|(p, _)| p))
+                    .filter(|p| previous.get(*p) != base.get(*p))
                     .map(String::as_str),
             );
         }
@@ -1146,18 +1030,22 @@ impl AnimationStore {
             };
             let ends = (value_of(previous, property), value_of(base, property));
             if let (Some(from), Some(to)) = ends {
-                self.restart_transition(node, property, (from, to), timing, *allow_discrete);
+                self.restart_transition(target, property, (from, to), timing, *allow_discrete);
             }
         }
     }
 
-    /// The transition of `property` on `node`, its place in the store, where it is heading and
+    /// The transition of `property` on `target`, its place in the store, where it is heading and
     /// the value it shows now.
-    fn transition_of(&self, node: NodeId, property: &str) -> Option<(u32, String, Option<String>)> {
+    fn transition_of(
+        &self,
+        target: (NodeId, Option<PseudoElement>),
+        property: &str,
+    ) -> Option<(u32, String, Option<String>)> {
         self.running.iter().find_map(|r| match &r.drives {
             Drives::Transition {
                 property: p, to, ..
-            } if r.node == node && p == property => Some((
+            } if (r.node, r.pseudo) == target && p == property => Some((
                 r.id,
                 to.clone(),
                 r.values(self.now).and_then(|s| s.get(property).cloned()),
@@ -1168,13 +1056,13 @@ impl AnimationStore {
 
     fn restart_transition(
         &mut self,
-        node: NodeId,
+        target: (NodeId, Option<PseudoElement>),
         property: &str,
         (from, to): (&str, &str),
         timing: &Timing,
         allow_discrete: bool,
     ) {
-        let going = self.transition_of(node, property);
+        let going = self.transition_of(target, property);
         // A duration of nothing is no transition, and ends the one that was under way.
         if timing.duration <= 0. {
             if let Some((id, ..)) = going {
@@ -1191,22 +1079,30 @@ impl AnimationStore {
             }
             None => from.to_owned(),
         };
-        if can_interpolate(&from, to) || (allow_discrete && from.trim() != to.trim()) {
-            self.start_transition(node, property, (&from, to), timing.clone(), allow_discrete);
+        if can_interpolate_property(property, &from, to)
+            || (allow_discrete && from.trim() != to.trim())
+        {
+            self.start_transition(
+                target,
+                property,
+                (&from, to),
+                timing.clone(),
+                allow_discrete,
+            );
         }
     }
 
     fn restart_animations(
         &mut self,
         styler: &Styler,
-        node: NodeId,
+        target: (NodeId, Option<PseudoElement>),
         base: &Arc<Style>,
         parent: Option<&Style>,
     ) {
         let has_running = self
             .running
             .iter()
-            .any(|r| r.node == node && matches!(r.drives, Drives::Animation { .. }));
+            .any(|r| (r.node, r.pseudo) == target && matches!(r.drives, Drives::Animation { .. }));
         if !has_running
             && base
                 .get("animation-name")
@@ -1220,7 +1116,7 @@ impl AnimationStore {
                 .running
                 .iter()
                 .filter(|r| {
-                    r.node == node
+                    (r.node, r.pseudo) == target
                         && matches!(&r.drives, Drives::Animation { name, .. } if !wanted.iter().any(|w| w.name == *name))
                 })
                 .map(|r| r.id)
@@ -1238,7 +1134,7 @@ impl AnimationStore {
         } in wanted
         {
             let running = self.running.iter().find(|r| {
-                r.node == node
+                (r.node, r.pseudo) == target
                     && matches!(&r.drives, Drives::Animation { name: n, .. } if *n == name)
             });
             match running.map(|r| (r.id, r.state)) {
@@ -1262,7 +1158,7 @@ impl AnimationStore {
                         interval,
                         timeline,
                     };
-                    let id = self.push(node, drives, timing, base.clone());
+                    let id = self.push(target.0, target.1, drives, timing, base.clone());
                     if timeline.is_some()
                         && let Some(r) = self.find_mut(id)
                     {

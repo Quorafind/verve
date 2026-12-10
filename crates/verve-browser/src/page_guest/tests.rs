@@ -829,9 +829,107 @@ fn blocking_head_stylesheet_holds_fouc_and_applies_link_and_font_styles() {
 #[cfg(feature = "jit")]
 #[test]
 fn sandbox_runtime_clamps_per_tab_jit_budgets() {
-    let mut runtime = build_sandbox_runtime();
+    let mut runtime = build_sandbox_runtime(&crate::net::Partition::default());
     let opts = runtime.jit_options_mut();
     assert!(opts.max_live_code_bytes <= TAB_JIT_MAX_LIVE_BYTES);
     assert!(opts.max_total_code_bytes <= TAB_JIT_MAX_TOTAL_BYTES);
     assert!(opts.max_compiled_functions <= TAB_JIT_MAX_COMPILED_FUNCS);
+}
+
+#[test]
+fn consecutive_viewport_inputs_coalesce_to_single_resize() {
+    let mut guest = WebPageGuest::new(test_config((800., 600.)));
+    guest.load_url("about:blank");
+    guest
+        .eval_string("window.__resizes = []; window.addEventListener('resize', () => __resizes.push(innerWidth + 'x' + innerHeight)); 'ok'")
+        .expect("install resize listener");
+    guest.apply_input(PageInput::Viewport {
+        width: 1280.,
+        height: 820.,
+        scale: 1.,
+    });
+    guest.apply_input(PageInput::Viewport {
+        width: 1600.,
+        height: 900.,
+        scale: 1.,
+    });
+    guest.apply_input(PageInput::Viewport {
+        width: 1920.,
+        height: 1080.,
+        scale: 1.,
+    });
+    guest.tick();
+    let seen = guest
+        .eval_string("__resizes.join(',')")
+        .expect("read resizes");
+    assert_eq!(seen, "1920x1080");
+}
+
+#[test]
+fn browser_code_cache_dir_honors_env_and_platform_defaults() {
+    let abs = if cfg!(windows) {
+        PathBuf::from(r"C:\Users\alice\AppData\Local")
+    } else {
+        PathBuf::from("/home/alice/.cache")
+    };
+    let custom = if cfg!(windows) {
+        PathBuf::from(r"C:\custom\cache")
+    } else {
+        PathBuf::from("/tmp/custom-cache")
+    };
+
+    // Disable switches turn off disk code cache.
+    for off in ["0", "off", "FALSE", "no", "  "] {
+        assert_eq!(
+            browser_code_cache_dir_from(
+                Some(PathBuf::from(off)),
+                Some(abs.clone()),
+                Some(abs.clone()),
+                Some(abs.clone()),
+                cfg!(windows),
+                false,
+            ),
+            None
+        );
+    }
+
+    // Explicit absolute override wins (even in tests); relative paths are rejected.
+    assert_eq!(
+        browser_code_cache_dir_from(Some(custom.clone()), None, None, None, cfg!(windows), true,),
+        Some(custom)
+    );
+    assert_eq!(
+        browser_code_cache_dir_from(
+            Some(PathBuf::from("relative/cache")),
+            Some(abs.clone()),
+            None,
+            None,
+            cfg!(windows),
+            false,
+        ),
+        None
+    );
+
+    // Default stays off in unit tests unless overridden, and resolves under platform cache outside tests.
+    assert_eq!(
+        browser_code_cache_dir_from(
+            None,
+            Some(abs.clone()),
+            Some(abs.clone()),
+            Some(abs.clone()),
+            cfg!(windows),
+            true,
+        ),
+        None
+    );
+    let resolved = browser_code_cache_dir_from(
+        None,
+        Some(abs.clone()),
+        Some(abs.clone()),
+        Some(abs),
+        cfg!(windows),
+        false,
+    )
+    .expect("default browser code cache path");
+    assert!(resolved.ends_with("browser-code-cache"));
 }

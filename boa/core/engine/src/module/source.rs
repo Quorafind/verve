@@ -14,7 +14,7 @@ use boa_ast::{
     },
     operations::{
         ContainsSymbol, LexicallyScopedDeclaration, bound_names, contains,
-        lexically_scoped_declarations, var_scoped_declarations,
+        lexically_scoped_declarations, var_declared_names,
     },
     scope::BindingLocator,
 };
@@ -1722,32 +1722,24 @@ impl SourceTextModule {
 
         // 18. Let code be module.[[ECMAScriptCode]].
         // 19. Let varDeclarations be the VarScopedDeclarations of code.
-        let var_declarations = var_scoped_declarations(source);
         // 20. Let declaredVarNames be a new empty List.
-        let mut declared_var_names = Vec::new();
+        let mut declared_var_names = FxHashSet::default();
         // 21. For each element d of varDeclarations, do
-        for var in var_declarations {
-            // a. For each element dn of the BoundNames of d, do
-            for name in var.bound_names() {
-                let name = name.to_js_string(compiler.interner());
-
-                // i. If declaredVarNames does not contain dn, then
-                if !declared_var_names.contains(&name) {
-                    // 1. Perform ! env.CreateMutableBinding(dn, false).
-                    // 2. Perform ! env.InitializeBinding(dn, undefined).
-                    let binding = env
-                        .get_binding_reference(&name)
-                        .js_expect("binding must exist")?;
-                    let index = compiler.insert_binding(binding);
-                    compiler.emit_binding_access(
-                        BindingAccessOpcode::DefInitVar,
-                        &index,
-                        &CallFrame::undefined_register(),
-                    );
-
-                    // 3. Append dn to declaredVarNames.
-                    declared_var_names.push(name);
-                }
+        for sym in var_declared_names(source) {
+            // i. If declaredVarNames does not contain dn, then
+            if declared_var_names.insert(sym) {
+                let name = sym.to_js_string(compiler.interner());
+                // 1. Perform ! env.CreateMutableBinding(dn, false).
+                // 2. Perform ! env.InitializeBinding(dn, undefined).
+                let binding = env
+                    .get_binding_reference(&name)
+                    .js_expect("binding must exist")?;
+                let index = compiler.insert_binding(binding);
+                compiler.emit_binding_access(
+                    BindingAccessOpcode::DefInitVar,
+                    &index,
+                    &CallFrame::undefined_register(),
+                );
             }
         }
 

@@ -420,11 +420,7 @@ const DOCUMENT_METHODS: &[Method] = &[
     ("getElementById", 1, |this, args, cx| {
         let wanted = arg_text(args, 0, cx)?;
         let doc = document_of(this, cx);
-        let found = read_dom(cx, |dom| {
-            dom.descendants(doc)
-                .into_iter()
-                .find(|id| dom.get(*id).and_then(|n| n.attr("id")) == Some(wanted.as_str()))
-        });
+        let found = read_dom(cx, |dom| dom.element_by_id(doc, &wanted));
         Ok(wrap_opt(cx, found))
     }),
     ("getElementsByName", 1, |this, args, cx| {
@@ -540,25 +536,15 @@ const DOCUMENT_METHODS: &[Method] = &[
     }),
     ("getSelection", 0, |_, _, cx| super::range::selection(cx)),
     ("exitFullscreen", 0, |_, _, cx| {
-        let was = {
-            let state = shared(cx);
-            let mut state = state.borrow_mut();
-            let was = state.fullscreen.take();
-            if was.is_some() {
-                state.requests.push(crate::Request::Fullscreen(None));
-            }
-            was
-        };
-        if let Some(id) = was {
-            super::events::fire_at(
-                cx,
-                id,
-                "Event",
-                "fullscreenchange",
-                &[("bubbles", true.into())],
-                false,
-            )?;
-        }
+        exit_fullscreen(cx, Some(false))?;
+        native::settled(Ok(JsValue::undefined()), cx)
+    }),
+    ("webkitExitFullscreen", 0, |_, _, cx| {
+        exit_fullscreen(cx, Some(true))?;
+        native::settled(Ok(JsValue::undefined()), cx)
+    }),
+    ("webkitCancelFullScreen", 0, |_, _, cx| {
+        exit_fullscreen(cx, Some(true))?;
         native::settled(Ok(JsValue::undefined()), cx)
     }),
     // `document.write` while the page is open: what it is given read into the body.
@@ -1039,6 +1025,11 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     ),
     ("fullscreenEnabled", Some(|_, _, _| Ok(true.into())), None),
     (
+        "webkitFullscreenEnabled",
+        Some(|_, _, _| Ok(true.into())),
+        None,
+    ),
+    (
         "pictureInPictureEnabled",
         Some(|_, _, _| Ok(false.into())),
         None,
@@ -1046,9 +1037,35 @@ const DOCUMENT_ACCESSORS: &[Accessor] = &[
     (
         "fullscreenElement",
         Some(|_, _, cx| {
-            let id = shared(cx).borrow().fullscreen;
+            let id = read_dom(cx, |dom| dom.fullscreen());
             Ok(wrap_opt(cx, id))
         }),
+        None,
+    ),
+    (
+        "webkitFullscreenElement",
+        Some(|_, _, cx| {
+            let id = read_dom(cx, |dom| dom.fullscreen());
+            Ok(wrap_opt(cx, id))
+        }),
+        None,
+    ),
+    (
+        "webkitCurrentFullScreenElement",
+        Some(|_, _, cx| {
+            let id = read_dom(cx, |dom| dom.fullscreen());
+            Ok(wrap_opt(cx, id))
+        }),
+        None,
+    ),
+    (
+        "fullscreen",
+        Some(|_, _, cx| Ok(read_dom(cx, |dom| dom.fullscreen().is_some()).into())),
+        None,
+    ),
+    (
+        "webkitIsFullScreen",
+        Some(|_, _, cx| Ok(read_dom(cx, |dom| dom.fullscreen().is_some()).into())),
         None,
     ),
     (
@@ -1296,6 +1313,44 @@ const IMPLEMENTATION_METHODS: &[Method] = &[
     }),
     ("hasFeature", 0, |_, _, _| Ok(true.into())),
 ];
+
+/// Exits fullscreen mode if active, clearing Top Layer / `:fullscreen` state and firing
+/// `fullscreenchange` (or `webkitfullscreenchange` when entered via a prefixed call).
+pub(crate) fn exit_fullscreen(cx: &mut Context, prefixed: Option<bool>) -> JsResult<bool> {
+    let (was, event, doc) = {
+        let state = shared(cx);
+        let mut state = state.borrow_mut();
+        let use_prefixed = prefixed.unwrap_or(state.fullscreen_prefixed);
+        let was = state.dom.set_fullscreen(None);
+        state.fullscreen_prefixed = false;
+        if was.is_some() {
+            state.requests.push(crate::Request::Fullscreen(None));
+        }
+        let event = if use_prefixed {
+            "webkitfullscreenchange"
+        } else {
+            "fullscreenchange"
+        };
+        (was, event, state.dom.document)
+    };
+    let Some(id) = was else {
+        return Ok(false);
+    };
+    let target = if read_dom(cx, |dom| dom.is_connected(id)) {
+        id
+    } else {
+        doc
+    };
+    super::events::fire_at(
+        cx,
+        target,
+        "Event",
+        event,
+        &[("bubbles", true.into())],
+        false,
+    )?;
+    Ok(true)
+}
 
 pub fn install(context: &mut Context) -> JsResult<()> {
     install_documents(context)?;

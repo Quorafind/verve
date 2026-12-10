@@ -22,8 +22,9 @@ use crate::{
     symbol::JsSymbol,
     value::IntegerOrInfinity,
 };
+#[cfg(feature = "annex-b")]
 use boa_macros::utf16;
-use boa_string::{JsStr as BoaJsStr, JsStrVariant};
+use boa_string::JsStrVariant;
 
 use cow_utils::CowUtils;
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
@@ -457,6 +458,9 @@ impl String {
         }
 
         // 3. Return result.
+        if let [unit] = result[..] {
+            return Ok(JsString::from_code_unit(unit).into());
+        }
         Ok(js_string!(&result[..]).into())
     }
 
@@ -505,10 +509,10 @@ impl String {
         match position {
             // 4. Let size be the length of S.
             // 6. Return the substring of S from position to position + 1.
-            IntegerOrInfinity::Integer(i) if i >= 0 && i < string.len() as i64 => {
-                let i = i as usize;
-                Ok(js_string!(string.get_expect(i..=i)).into())
-            }
+            IntegerOrInfinity::Integer(i) if i >= 0 && i < string.len() as i64 => Ok(string
+                .code_unit_at(i as usize)
+                .map_or_else(JsString::default, JsString::from_code_unit)
+                .into()),
             // 5. If position < 0 or position ≥ size, return the empty String.
             _ => Ok(js_string!().into()),
         }
@@ -549,7 +553,9 @@ impl String {
         };
 
         // 8. Return the substring of S from k to k + 1.
-        Ok(js_string!(s.get_expect(k..=k)).into())
+        Ok(s.code_unit_at(k)
+            .map_or_else(JsString::default, JsString::from_code_unit)
+            .into())
     }
 
     /// `String.prototype.codePointAt( index )`
@@ -2018,7 +2024,8 @@ impl String {
             return Ok(Array::create_array_from_list([this_str.into()], context).into());
         }
 
-        // Fast path: Latin-1 haystack with 1-byte Latin-1 separator using SWAR byte scan.
+        // Fast path: Latin-1 haystack with 1-byte Latin-1 separator using SWAR byte scan + nursery
+        // `StringCell` direct fill into `ElementsCell` (zero per-piece `JsString` malloc/finalizer).
         if separator_length == 1
             && let (JsStrVariant::Latin1(hay), JsStrVariant::Latin1(sep)) = (
                 this_str.as_str().variant(),
@@ -2026,28 +2033,51 @@ impl String {
             )
         {
             let needle = sep[0];
-            let mut substrings = Vec::new();
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
             let mut start = 0usize;
             while let Some(rel) = find_byte(&hay[start..], needle) {
                 let pos = start + rel;
-                let piece = if pos - start <= 16 {
-                    JsString::from(BoaJsStr::latin1(&hay[start..pos]))
-                } else {
-                    this_str.slice(start, pos)
-                };
-                substrings.push(JsValue::from(piece));
-                if substrings.len() == lim {
-                    return Ok(Array::create_array_from_list(substrings, context).into());
+                ranges.push((start, pos));
+                if ranges.len() == lim {
+                    break;
                 }
                 start = pos + 1;
             }
-            let tail = if hay.len() - start <= 16 {
-                JsString::from(BoaJsStr::latin1(&hay[start..]))
-            } else {
-                this_str.slice(start, hay.len())
-            };
-            substrings.push(JsValue::from(tail));
-            return Ok(Array::create_array_from_list(substrings, context).into());
+            if ranges.len() < lim {
+                ranges.push((start, hay.len()));
+            }
+            if let Ok(count) = u32::try_from(ranges.len()) {
+                let elems = crate::object::elements::Elements::alloc_in(count, &mut context.heap);
+                let elem_root = crate::object::shape::v2::TempRoot::new(elems.cell_ptr());
+                for (i, &(s, e)) in ranges.iter().enumerate() {
+                    let tv = if e - s <= crate::object::string_cell::MAX_HEAP_STRING_BYTES {
+                        crate::object::string_cell::alloc_traced_latin1_in(
+                            &hay[s..e],
+                            &mut context.heap,
+                        )
+                    } else {
+                        crate::heap::TracedValue::from_string(this_str.slice(s, e))
+                    };
+                    #[allow(clippy::cast_possible_truncation)]
+                    crate::object::elements::Elements::from_cell(elem_root.cell_ptr())
+                        .set_raw(i as u32, tv);
+                }
+                let final_elems =
+                    crate::object::elements::Elements::from_cell(elem_root.cell_ptr());
+                return Ok(context
+                    .vm
+                    .realm()
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .create_array_in(
+                        count,
+                        Some(final_elems),
+                        boa_jit_abi::ElementsKind::PackedAny,
+                        &mut context.heap,
+                    )
+                    .into());
+            }
         }
 
         // 11. Let substrings be a new empty List.
@@ -2686,6 +2716,28 @@ pub(crate) fn get_substitution(
     replacement: &JsString,
     context: &mut Context,
 ) -> JsResult<JsString> {
+    enum SubstPiece<'a> {
+        Str(&'a JsString),
+        SourceRange(usize, usize),
+        Owned(JsString),
+        Inline([u16; 2], u8),
+    }
+
+    fn push_piece<'a>(
+        pieces: &mut Vec<SubstPiece<'a>>,
+        total_len: &mut usize,
+        piece: SubstPiece<'a>,
+        add_len: usize,
+    ) -> JsResult<()> {
+        let next = total_len
+            .checked_add(add_len)
+            .filter(|&n| n <= String::MAX_STRING_LENGTH)
+            .ok_or_else(|| JsNativeError::range().with_message("invalid string length"))?;
+        *total_len = next;
+        pieces.push(piece);
+        Ok(())
+    }
+
     let mut buf = [0; 2];
     // 1. Assert: Type(matched) is String.
 
@@ -2708,7 +2760,8 @@ pub(crate) fn get_substitution(
     //     from replacement to result while performing replacements as specified in Table 58.
     //     These $ replacements are done left-to-right, and, once such a replacement is performed,
     //     the new replacement text is not subject to further replacements.
-    let mut result = vec![];
+    let mut pieces: Vec<SubstPiece<'_>> = Vec::new();
+    let mut total_len: usize = 0;
     let mut chars = replacement.code_points().peekable();
 
     while let Some(first) = chars.next() {
@@ -2722,25 +2775,42 @@ pub(crate) fn get_substitution(
             match second {
                 // $$
                 Some(CodePoint::Unicode('$')) => {
-                    // $
-                    result.push('$' as u16);
+                    push_piece(
+                        &mut pieces,
+                        &mut total_len,
+                        SubstPiece::Inline(['$' as u16, 0], 1),
+                        1,
+                    )?;
                 }
                 // $&
                 Some(CodePoint::Unicode('&')) => {
-                    // matched
-                    result.extend(matched.iter());
+                    push_piece(
+                        &mut pieces,
+                        &mut total_len,
+                        SubstPiece::Str(matched),
+                        matched.len(),
+                    )?;
                 }
                 // $`
                 Some(CodePoint::Unicode('`')) => {
-                    // The replacement is the substring of str from 0 to position.
-                    result.extend(str.get_expect(..position).iter());
+                    push_piece(
+                        &mut pieces,
+                        &mut total_len,
+                        SubstPiece::SourceRange(0, position),
+                        position,
+                    )?;
                 }
                 // $'
                 Some(CodePoint::Unicode('\'')) => {
                     // If tailPos ≥ stringLength, the replacement is the empty String.
                     // Otherwise the replacement is the substring of str from tailPos.
                     if tail_pos < str_length {
-                        result.extend(str.get_expect(tail_pos..).iter());
+                        push_piece(
+                            &mut pieces,
+                            &mut total_len,
+                            SubstPiece::SourceRange(tail_pos, str_length),
+                            str_length - tail_pos,
+                        )?;
                     }
                 }
                 // $nn
@@ -2788,13 +2858,19 @@ pub(crate) fn get_substitution(
                         if let Some(capture) = captures.get(index - 1)
                             && let Some(s) = capture.as_string()
                         {
-                            result.extend(s.iter());
+                            let s_len = s.len();
+                            push_piece(&mut pieces, &mut total_len, SubstPiece::Owned(s), s_len)?;
                         }
 
                     // viii. Else,
                     } else {
                         // 1. Let refReplacement be ref.
-                        result.extend_from_slice(&['$' as u16, second as u16]);
+                        push_piece(
+                            &mut pieces,
+                            &mut total_len,
+                            SubstPiece::Inline(['$' as u16, second as u16], 2),
+                            2,
+                        )?;
                     }
                 }
                 // $<
@@ -2802,7 +2878,12 @@ pub(crate) fn get_substitution(
                     // 1. If namedCaptures is undefined, the replacement text is the String "$<".
                     // 2. Else,
                     if named_captures.is_undefined() {
-                        result.extend_from_slice(utf16!("$<"));
+                        push_piece(
+                            &mut pieces,
+                            &mut total_len,
+                            SubstPiece::Inline(['$' as u16, '<' as u16], 2),
+                            2,
+                        )?;
                     } else {
                         // a. Assert: Type(namedCaptures) is Object.
                         let named_captures = named_captures
@@ -2826,8 +2907,20 @@ pub(crate) fn get_substitution(
                         // c. If none is found, the replacement text is the String "$<".
                         #[allow(clippy::if_not_else)]
                         if !found {
-                            result.extend_from_slice(utf16!("$<"));
-                            result.extend_from_slice(&group_name);
+                            push_piece(
+                                &mut pieces,
+                                &mut total_len,
+                                SubstPiece::Inline(['$' as u16, '<' as u16], 2),
+                                2,
+                            )?;
+                            let tail = js_string!(&group_name[..]);
+                            let tail_len = tail.len();
+                            push_piece(
+                                &mut pieces,
+                                &mut total_len,
+                                SubstPiece::Owned(tail),
+                                tail_len,
+                            )?;
                         // d. Else,
                         } else {
                             // i. Let groupName be the enclosed substring.
@@ -2838,21 +2931,64 @@ pub(crate) fn get_substitution(
                             // iii. If capture is undefined, replace the text through > with the empty String.
                             // iv. Otherwise, replace the text through > with ? ToString(capture).
                             if !capture.is_undefined() {
-                                result.extend(capture.to_string(context)?.iter());
+                                let cap_str = capture.to_string(context)?;
+                                let cap_len = cap_str.len();
+                                push_piece(
+                                    &mut pieces,
+                                    &mut total_len,
+                                    SubstPiece::Owned(cap_str),
+                                    cap_len,
+                                )?;
                             }
                         }
                     }
                 }
                 // $?, ? is none of the above
                 _ => {
-                    result.push('$' as u16);
+                    push_piece(
+                        &mut pieces,
+                        &mut total_len,
+                        SubstPiece::Inline(['$' as u16, 0], 1),
+                        1,
+                    )?;
                     if let Some(second) = second {
-                        result.extend_from_slice(second.encode_utf16(&mut buf));
+                        let enc = second.encode_utf16(&mut buf);
+                        let mut arr = [0u16; 2];
+                        arr[..enc.len()].copy_from_slice(enc);
+                        push_piece(
+                            &mut pieces,
+                            &mut total_len,
+                            SubstPiece::Inline(arr, enc.len() as u8),
+                            enc.len(),
+                        )?;
                     }
                 }
             }
         } else {
-            result.extend_from_slice(first.encode_utf16(&mut buf));
+            let enc = first.encode_utf16(&mut buf);
+            let mut arr = [0u16; 2];
+            arr[..enc.len()].copy_from_slice(enc);
+            push_piece(
+                &mut pieces,
+                &mut total_len,
+                SubstPiece::Inline(arr, enc.len() as u8),
+                enc.len(),
+            )?;
+        }
+    }
+
+    let mut result: Vec<u16> = Vec::new();
+    result
+        .try_reserve_exact(total_len)
+        .map_err(|_| JsNativeError::range().with_message("invalid string length"))?;
+    for piece in pieces {
+        match piece {
+            SubstPiece::Str(s) => result.extend(s.iter()),
+            SubstPiece::SourceRange(start, end) => {
+                result.extend(str.get_expect(start..end).iter());
+            }
+            SubstPiece::Owned(s) => result.extend(s.iter()),
+            SubstPiece::Inline(arr, len) => result.extend_from_slice(&arr[..usize::from(len)]),
         }
     }
 

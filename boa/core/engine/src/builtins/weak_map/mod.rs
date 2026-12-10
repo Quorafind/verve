@@ -65,6 +65,43 @@ impl NativeWeakMap {
             false
         }
     }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn get_raw(&self, key: boa_heap::CellPtr, hash: u32) -> Option<boa_heap::RawValue> {
+        self.0.0.get_hashed(key, hash)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn contains_key_raw(&self, key: boa_heap::CellPtr, hash: u32) -> bool {
+        self.0.0.contains_key_hashed(key, hash)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn insert_raw(
+        &mut self,
+        key: boa_heap::CellPtr,
+        hash: u32,
+        value: boa_heap::RawValue,
+    ) {
+        let raw = TracedValue::clone_from_raw(value).into_raw_forget();
+        if let Some(prev) = self.0.0.insert_hashed(key, hash, raw) {
+            TracedValue::release_raw(prev);
+        }
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn remove_raw(&mut self, key: boa_heap::CellPtr, hash: u32) -> bool {
+        if let Some(prev) = self.0.0.remove_hashed(key, hash) {
+            TracedValue::release_raw(prev);
+            true
+        } else {
+            false
+        }
+    }
 }
 #[derive(Debug, Trace)]
 pub(crate) struct WeakMap;

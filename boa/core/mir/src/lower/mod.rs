@@ -20,7 +20,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use boa_jit_abi::{Status, jit_context_offsets};
+use boa_jit_abi::{HOLE_BITS, Status, jit_context_offsets};
 use cranelift_codegen::Context as ClifContext;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -34,7 +34,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
 use crate::index::{BlockId, FsId, HeapRef, ValueId};
-use crate::ir::{DeoptReason, Func, Repr, Terminator, TypeSet};
+use crate::ir::{DeoptReason, Func, IntrinsicOp, Op, Repr, Terminator, TypeSet};
 use crate::snapshot::{CompiledFunction, Dependency};
 use crate::verify::{DomTree, VerifyError, verify};
 
@@ -56,6 +56,10 @@ pub struct LowerOptions {
     pub verify_clif: bool,
     /// Cranelift backend optimization level.
     pub opt_level: OptLevel,
+    /// Emit compact inline Immix write barriers using constant `IMMIX_BLOCK_MASK` and a single
+    /// cold runtime-call block (enabled in live engine execution where `JitContext` always binds
+    /// a real Immix heap and runtime table).
+    pub inline_immix_wb: bool,
 }
 
 impl Default for LowerOptions {
@@ -64,6 +68,7 @@ impl Default for LowerOptions {
             verify_mir: cfg!(debug_assertions),
             verify_clif: cfg!(debug_assertions),
             opt_level: OptLevel::Speed,
+            inline_immix_wb: false,
         }
     }
 }
@@ -117,6 +122,9 @@ pub struct LowerOutput {
     pub compiled: CompiledFunction,
     /// Per-exit deoptimization buffer layouts indexed by [`DeoptLayout::deopt_id`].
     pub deopt_layouts: Vec<DeoptLayout>,
+    /// Optional 16-byte-aligned code offset and `uses_env` flag for the register-passed pure
+    /// read-only callback entry `extern "C" fn(jcx, a0, a1, a2_or_env) -> u64` (`HOLE_BITS` on deopt).
+    pub fast_reg_offset: Option<(u32, bool)>,
 }
 
 const _: () = {
@@ -137,15 +145,63 @@ pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOut
         verify(func).map_err(LowerError::VerifyFailed)?;
     }
     let isa = cached_isa(*options)?;
-    if let Some(fast_out) = fast_self::try_lower_and_compile(func, &*isa, *options)? {
+    if func.try_exc_pcs.is_empty()
+        && let Some(fast_out) = fast_self::try_lower_and_compile(func, &*isa, *options)?
+    {
         return Ok(fast_out);
     }
-    let (clif_func, meta) = lower_to_clif(func, &*isa)?;
-    let compile_with = |ctx: &mut ClifContext| -> Result<LowerOutput, LowerError> {
+    let (clif_func, meta) = lower_to_clif(func, &*isa, options.inline_immix_wb)?;
+    let (mut code, safepoints, mut meta) = compile_standard_clif(clif_func, meta, &*isa)?;
+    let mut fast_reg_offset = None;
+    if func.try_exc_pcs.is_empty()
+        && let Some(uses_env) = is_fast_reg_eligible(func)
+        && let Ok((fast_clif, next_consts, next_deps)) = lower_to_clif_fast_reg(
+            func,
+            &*isa,
+            uses_env,
+            meta.constants.clone(),
+            meta.dependencies.clone(),
+        )
+    {
+        let clif_ok =
+            !options.verify_clif || cranelift_codegen::verify_function(&fast_clif, &*isa).is_ok();
+        if clif_ok
+            && let Ok(fast_code) = compile_raw_clif(fast_clif, &*isa)
+            && let Ok(aligned_off) = u32::try_from((code.len() + 15) & !15)
+        {
+            code.resize(aligned_off as usize, 0xCC);
+            code.extend_from_slice(&fast_code);
+            meta.constants = next_consts;
+            meta.dependencies = next_deps;
+            fast_reg_offset = Some((aligned_off, uses_env));
+        }
+    }
+    Ok(LowerOutput {
+        compiled: CompiledFunction {
+            code,
+            deopt_table: meta.deopt_table,
+            safepoints,
+            handlers: Vec::new(),
+            constants: meta.constants,
+            dependencies: meta.dependencies,
+        },
+        deopt_layouts: meta.deopt_layouts,
+        fast_reg_offset,
+    })
+}
+
+type SafepointRecords = Vec<(u32, Box<[u32]>, Option<FsId>)>;
+
+fn compile_standard_clif(
+    clif_func: Function,
+    meta: LowerMeta,
+    isa: &dyn TargetIsa,
+) -> Result<(Vec<u8>, SafepointRecords, LowerMeta), LowerError> {
+    let compile_with = |ctx: &mut ClifContext| -> Result<(Vec<u8>, SafepointRecords), LowerError> {
         ctx.clear();
         ctx.func = clif_func;
         let compiled = ctx
-            .compile(&*isa, &mut ControlPlane::default())
+            .compile(isa, &mut ControlPlane::default())
             .map_err(|err| LowerError::Cranelift(format!("{:?}", err.inner)))?;
         if !compiled.buffer.relocs().is_empty() {
             return Err(LowerError::Cranelift(
@@ -165,17 +221,34 @@ pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOut
             .collect();
         let code = compiled.code_buffer().to_vec();
         ctx.clear();
-        Ok(LowerOutput {
-            compiled: CompiledFunction {
-                code,
-                deopt_table: meta.deopt_table,
-                safepoints,
-                handlers: Vec::new(),
-                constants: meta.constants,
-                dependencies: meta.dependencies,
-            },
-            deopt_layouts: meta.deopt_layouts,
-        })
+        Ok((code, safepoints))
+    };
+    let (code, safepoints) = CLIF_CTX_CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            compile_with(&mut guard)
+        } else {
+            let mut fallback = ClifContext::new();
+            compile_with(&mut fallback)
+        }
+    })?;
+    Ok((code, safepoints, meta))
+}
+
+fn compile_raw_clif(clif_func: Function, isa: &dyn TargetIsa) -> Result<Vec<u8>, LowerError> {
+    let compile_with = |ctx: &mut ClifContext| -> Result<Vec<u8>, LowerError> {
+        ctx.clear();
+        ctx.func = clif_func;
+        let compiled = ctx
+            .compile(isa, &mut ControlPlane::default())
+            .map_err(|err| LowerError::Cranelift(format!("{:?}", err.inner)))?;
+        if !compiled.buffer.relocs().is_empty() {
+            return Err(LowerError::Cranelift(
+                "fast_reg entry unexpectedly requires external relocations".to_owned(),
+            ));
+        }
+        let code = compiled.code_buffer().to_vec();
+        ctx.clear();
+        Ok(code)
     };
     CLIF_CTX_CACHE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -185,6 +258,50 @@ pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOut
             compile_with(&mut fallback)
         }
     })
+}
+
+/// Returns `Some(uses_env)` when `func` is a pure read-only leaf eligible for the register-passed
+/// callback entry `extern "C" fn(jcx, a0, a1, a2_or_env) -> u64` (`HOLE_BITS` on deopt).
+fn is_fast_reg_eligible(func: &Func) -> Option<bool> {
+    const ENV_PARAM_IDX: u16 = 14;
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    let mut uses_env = false;
+    let mut max_arg = 0u16;
+    for (_, inst) in func.insts.iter_enumerated() {
+        match &inst.op {
+            Op::Param(idx) => {
+                if *idx == ENV_PARAM_IDX {
+                    uses_env = true;
+                } else if *idx < 3 {
+                    max_arg = max_arg.max(*idx + 1);
+                } else {
+                    return None;
+                }
+            }
+            Op::LoadFrameReg(_)
+            | Op::StoreField(..)
+            | Op::StoreFieldRc(..)
+            | Op::StoreFieldChecked(..)
+            | Op::StoreHeaderShape(..)
+            | Op::StoreElement(..)
+            | Op::StoreTypedElement(..)
+            | Op::StoreTypedRaw(..)
+            | Op::Allocate(..)
+            | Op::AllocElements(..)
+            | Op::CallSelf(..)
+            | Op::CallJs(..)
+            | Op::CallNative(..)
+            | Op::CallRuntime(..)
+            | Op::Intrinsic(IntrinsicOp::SetArrayLength(..)) => return None,
+            _ => {}
+        }
+    }
+    if uses_env && max_arg > 2 {
+        return None;
+    }
+    Some(uses_env)
 }
 
 /// Lowers `func` to textual Cranelift IR (CLIF) without emitting machine code.
@@ -210,6 +327,20 @@ thread_local! {
         RefCell::new(FunctionBuilderContext::new());
 }
 
+/// Releases peak-sized Cranelift compiler scratch arenas retained in thread-local caches.
+pub fn clear_thread_caches() {
+    CLIF_CTX_CACHE.with(|cell| {
+        if let Ok(mut ctx) = cell.try_borrow_mut() {
+            *ctx = ClifContext::new();
+        }
+    });
+    BUILDER_CTX_CACHE.with(|cell| {
+        if let Ok(mut bctx) = cell.try_borrow_mut() {
+            *bctx = FunctionBuilderContext::new();
+        }
+    });
+}
+
 fn prepare_clif(
     func: &Func,
     options: LowerOptions,
@@ -218,7 +349,7 @@ fn prepare_clif(
         verify(func).map_err(LowerError::VerifyFailed)?;
     }
     let isa = cached_isa(options)?;
-    let (clif_func, meta) = lower_to_clif(func, &*isa)?;
+    let (clif_func, meta) = lower_to_clif(func, &*isa, options.inline_immix_wb)?;
     Ok((isa, clif_func, meta))
 }
 
@@ -298,11 +429,23 @@ pub(super) struct PendingDeopt {
     pub(super) call_ret: Option<Value>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum EntryMode {
+    Standard,
+    FastReg {
+        uses_env: bool,
+        reg_params: [Value; 3],
+        deopt_hole_bb: Option<Block>,
+    },
+}
+
 pub(super) struct Lowerer<'a, 'b> {
     pub(super) func: &'a Func,
     pub(super) b: FunctionBuilder<'b>,
     pub(super) call_conv: CallConv,
     pub(super) ptr_ty: Type,
+    pub(super) mode: EntryMode,
+    pub(super) inline_immix_wb: bool,
     pub(super) jcx: Value,
     pub(super) args_ptr: Value,
     pub(super) out_ret: Value,
@@ -316,7 +459,11 @@ pub(super) struct Lowerer<'a, 'b> {
     pub(super) meta: LowerMeta,
 }
 
-fn lower_to_clif(func: &Func, isa: &dyn TargetIsa) -> Result<(Function, LowerMeta), LowerError> {
+fn lower_to_clif(
+    func: &Func,
+    isa: &dyn TargetIsa,
+    inline_immix_wb: bool,
+) -> Result<(Function, LowerMeta), LowerError> {
     let (call_conv, ptr_ty) = (CallConv::triple_default(isa.triple()), isa.pointer_type());
     let mut sig = Signature::new(call_conv);
     sig.params.extend([AbiParam::new(ptr_ty); 3]);
@@ -337,6 +484,8 @@ fn lower_to_clif(func: &Func, isa: &dyn TargetIsa) -> Result<(Function, LowerMet
             b: builder,
             call_conv,
             ptr_ty,
+            mode: EntryMode::Standard,
+            inline_immix_wb,
             jcx,
             args_ptr,
             out_ret,
@@ -360,6 +509,79 @@ fn lower_to_clif(func: &Func, isa: &dyn TargetIsa) -> Result<(Function, LowerMet
         }
     })?;
     Ok((clif_func, meta))
+}
+
+fn lower_to_clif_fast_reg(
+    func: &Func,
+    isa: &dyn TargetIsa,
+    uses_env: bool,
+    shared_consts: Vec<HeapRef>,
+    shared_deps: Vec<Dependency>,
+) -> Result<(Function, Vec<HeapRef>, Vec<Dependency>), LowerError> {
+    let (call_conv, ptr_ty) = (CallConv::triple_default(isa.triple()), isa.pointer_type());
+    let mut sig = Signature::new(call_conv);
+    sig.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(I64),
+        AbiParam::new(I64),
+        AbiParam::new(I64),
+    ]);
+    sig.returns.push(AbiParam::new(I64));
+
+    let mut const_map = HashMap::with_capacity(shared_consts.len());
+    for (idx, &href) in shared_consts.iter().enumerate() {
+        const_map.insert(href, idx);
+    }
+    let init_meta = LowerMeta {
+        constants: shared_consts,
+        dependencies: shared_deps,
+        ..LowerMeta::default()
+    };
+
+    let mut clif_func = Function::with_name_signature(UserFuncName::default(), sig);
+    let build_with = |bctx: &mut FunctionBuilderContext| -> Result<LowerMeta, LowerError> {
+        let mut builder = FunctionBuilder::new(&mut clif_func, bctx);
+
+        let prologue = builder.create_block();
+        builder.append_block_params_for_function_params(prologue);
+        builder.switch_to_block(prologue);
+        let p = builder.block_params(prologue);
+        let (jcx, a0, a1, a2) = (p[0], p[1], p[2], p[3]);
+
+        let lowerer = Lowerer {
+            func,
+            b: builder,
+            call_conv,
+            ptr_ty,
+            mode: EntryMode::FastReg {
+                uses_env,
+                reg_params: [a0, a1, a2],
+                deopt_hole_bb: None,
+            },
+            inline_immix_wb: false,
+            jcx,
+            args_ptr: jcx,
+            out_ret: jcx,
+            blocks: vec![None; func.blocks.len()],
+            values: vec![None; func.values.len()],
+            const_map,
+            deopt_dedup: HashMap::new(),
+            pending_deopts: Vec::new(),
+            exception_block: None,
+            sigs: SigCache::default(),
+            meta: init_meta,
+        };
+        lowerer.run(isa)
+    };
+    let meta = BUILDER_CTX_CACHE.with(|cell| {
+        if let Ok(mut bctx) = cell.try_borrow_mut() {
+            build_with(&mut bctx)
+        } else {
+            let mut fallback = FunctionBuilderContext::new();
+            build_with(&mut fallback)
+        }
+    })?;
+    Ok((clif_func, meta.constants, meta.dependencies))
 }
 
 impl Lowerer<'_, '_> {
@@ -388,19 +610,67 @@ impl Lowerer<'_, '_> {
         let entry_clif = self.clif_block(entry_mir)?;
         self.b.ins().jump(entry_clif, &[]);
 
+        let mut rpo_pos = vec![usize::MAX; self.func.blocks.len()];
+        for (pos, &bid) in rpo.iter().enumerate() {
+            rpo_pos[bid.index()] = pos;
+        }
+        let mut is_loop_header = vec![false; self.func.blocks.len()];
+        for (pos, &bid) in rpo.iter().enumerate() {
+            let mut mark = |target: BlockId| {
+                if rpo_pos[target.index()] <= pos {
+                    is_loop_header[target.index()] = true;
+                }
+            };
+            match &self.func.blocks[bid].term {
+                Terminator::Jump { target, .. } => mark(*target),
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    mark(*then_target);
+                    mark(*else_target);
+                }
+                Terminator::Switch {
+                    cases,
+                    default_target,
+                    ..
+                } => {
+                    for (_, target, _) in cases {
+                        mark(*target);
+                    }
+                    mark(*default_target);
+                }
+                Terminator::Return(_) | Terminator::Deopt { .. } => {}
+            }
+        }
+
         for &bid in rpo {
             let bb = self.clif_block(bid)?;
             self.b.switch_to_block(bb);
+            if is_loop_header[bid.index()] {
+                self.emit_requests_poll();
+            }
             for &iid in &self.func.blocks[bid].insts {
                 self.lower_inst(iid)?;
             }
             self.lower_terminator(&self.func.blocks[bid].term)?;
         }
 
-        self.emit_pending_deopts()?;
-        if let Some(bb) = self.exception_block {
+        if let EntryMode::FastReg {
+            deopt_hole_bb: Some(bb),
+            ..
+        } = self.mode
+        {
             self.b.switch_to_block(bb);
-            self.ret_status(Status::Exception);
+            let hole = self.iconst64(HOLE_BITS);
+            self.b.ins().return_(&[hole]);
+        } else {
+            self.emit_pending_deopts()?;
+            if let Some(bb) = self.exception_block {
+                self.b.switch_to_block(bb);
+                self.ret_status(Status::Exception);
+            }
         }
         self.b.seal_all_blocks();
         self.b.finalize(isa.frontend_config());
@@ -436,8 +706,12 @@ impl Lowerer<'_, '_> {
             } => self.lower_switch(*discr, cases, *default_target, default_args)?,
             Terminator::Return(val) => {
                 let ret = self.clif_val(*val)?;
-                self.store_t(ret, self.out_ret, 0);
-                self.ret_status(Status::Ok);
+                if matches!(self.mode, EntryMode::FastReg { .. }) {
+                    self.b.ins().return_(&[ret]);
+                } else {
+                    self.store_t(ret, self.out_ret, 0);
+                    self.ret_status(Status::Ok);
+                }
             }
             Terminator::Deopt { fs, reason } => {
                 let deopt_bb = self.register_deopt(*fs, *reason)?;
@@ -488,7 +762,7 @@ impl Lowerer<'_, '_> {
     pub(super) fn bind_value(&mut self, vid: ValueId, cv: Value) {
         if self.func.values[vid].repr == Repr::Tagged {
             let ty = self.func.values[vid].ty;
-            if ty.is_empty() || ty.contains(TypeSet::OBJECT) {
+            if ty.is_empty() || ty.intersects(TypeSet::OBJECT | TypeSet::STRING) {
                 self.b.declare_value_needs_stack_map(cv);
             }
         }
@@ -564,6 +838,29 @@ impl Lowerer<'_, '_> {
             self.exception_block = Some(bb);
             bb
         }
+    }
+
+    pub(super) fn fast_reg_exit_block(&mut self) -> Block {
+        if let EntryMode::FastReg {
+            ref mut deopt_hole_bb,
+            ..
+        } = self.mode
+        {
+            if let Some(bb) = *deopt_hole_bb {
+                return bb;
+            }
+            let bb = self.b.create_block();
+            self.b.set_cold_block(bb);
+            if let EntryMode::FastReg {
+                ref mut deopt_hole_bb,
+                ..
+            } = self.mode
+            {
+                *deopt_hole_bb = Some(bb);
+            }
+            return bb;
+        }
+        self.exception_exit_block()
     }
 }
 

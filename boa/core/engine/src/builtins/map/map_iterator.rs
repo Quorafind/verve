@@ -188,4 +188,70 @@ impl MapIterator {
 
         Ok(None)
     }
+
+    /// Zero-`JsString`-materialization, zero-`GlobalSlot` raw step over a `MapIterator` cell.
+    #[inline]
+    pub(crate) fn advance_raw_cell(iter_cell: boa_heap::CellPtr) -> RawMapStep {
+        Self::advance_raw_cell_inner(iter_cell, false)
+    }
+
+    /// Like [`Self::advance_raw_cell`], but requires `PropertyNameKind::KeyAndValue` (`entries`)
+    /// and returns [`RawMapStep::NotApplicable`] without advancing the iterator otherwise.
+    #[inline]
+    pub(crate) fn advance_entry_raw_cell(iter_cell: boa_heap::CellPtr) -> RawMapStep {
+        Self::advance_raw_cell_inner(iter_cell, true)
+    }
+
+    #[inline]
+    fn advance_raw_cell_inner(iter_cell: boa_heap::CellPtr, require_entry: bool) -> RawMapStep {
+        let Some(mut map_iterator) = crate::object::cell::cell_try_downcast_mut::<Self>(iter_cell)
+        else {
+            return RawMapStep::NotApplicable;
+        };
+        let item_kind = map_iterator.iteration_kind;
+        if require_entry && !matches!(item_kind, PropertyNameKind::KeyAndValue) {
+            return RawMapStep::NotApplicable;
+        }
+        if let Some(obj) = map_iterator.iterated_map.take() {
+            let entry = {
+                let map_ref = obj.map.as_ref().expect("a taken lock is still held here");
+                let Some(entries) = crate::object::cell::cell_try_downcast_ref::<OrderedMap<JsValue>>(
+                    map_ref.cell_ptr(),
+                ) else {
+                    map_iterator.iterated_map = Some(obj);
+                    return RawMapStep::NotApplicable;
+                };
+                let len = entries.full_len();
+                loop {
+                    let element = entries.get_index_raw(map_iterator.next_index);
+                    map_iterator.next_index += 1;
+                    if element.is_some() || map_iterator.next_index >= len {
+                        break element;
+                    }
+                }
+            };
+            if let Some((key, value)) = entry {
+                let step = match item_kind {
+                    PropertyNameKind::Key => RawMapStep::Next(key, None),
+                    PropertyNameKind::Value => RawMapStep::Next(value, None),
+                    PropertyNameKind::KeyAndValue => RawMapStep::Next(key, Some(value)),
+                };
+                map_iterator.iterated_map = Some(obj);
+                return step;
+            }
+            obj.release();
+        }
+        RawMapStep::Done
+    }
+}
+
+/// Outcome of a zero-materialization raw advance on a [`MapIterator`] cell.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RawMapStep {
+    /// Yielded next raw item (`(first, second_opt)`).
+    Next(boa_heap::RawValue, Option<boa_heap::RawValue>),
+    /// Iterator exhausted normally.
+    Done,
+    /// Target cell was not a matching `MapIterator` (iterator state untouched).
+    NotApplicable,
 }

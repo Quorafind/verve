@@ -2,11 +2,10 @@ use boa_jit_abi::FeedbackIcState;
 use boa_string::StaticJsStrings;
 
 use crate::{
-    Context, JsObject, JsResult, JsValue,
+    Context, JsObject, JsResult, JsString, JsValue,
     builtins::typed_array::object::{
         typed_array_element_get_shortcut, typed_array_length_guard, typed_array_length_read,
     },
-    js_string,
     object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
     vm::{
@@ -102,20 +101,40 @@ fn get_by_name<const LENGTH: bool>(
     let result = base_obj.__get__(&key, receiver.clone(), prop_ctx)?;
 
     let prop_slot = *prop_ctx.slot();
-    if can_cache
-        && is_real_object
-        && prop_slot.is_cacheable()
-        && let Some(fb) = prop_ctx.vm.frame().feedback.get()
-    {
-        attach_get_named(
-            fb,
-            slot_idx,
-            IcKind::GetNamed,
-            &name,
-            &base_obj,
-            prop_slot,
-            prop_ctx,
-        );
+    if can_cache && let Some(fb) = prop_ctx.vm.frame().feedback.get() {
+        if is_real_object && prop_slot.is_cacheable() {
+            let attached = attach_get_named(
+                fb,
+                slot_idx,
+                IcKind::GetNamed,
+                &name,
+                &base_obj,
+                prop_slot,
+                prop_ctx,
+            );
+            // Re-fetch `fb` after `attach_get_named` (which may allocate and trigger moving GC).
+            // If this site already had Mono/Poly stubs and just missed on an uncacheable receiver
+            // (e.g. dictionary object, own accessor, unique prototype holder), degrade it to
+            // `Megamorphic` so T2 stops recompiling the same GuardShape and deopting in a loop.
+            if !attached && let Some(live_fb) = prop_ctx.vm.frame().feedback.get() {
+                let st = FeedbackVector::ic_state(live_fb, slot_idx);
+                if st != FeedbackIcState::Uninitialized && st != FeedbackIcState::Megamorphic {
+                    FeedbackVector::set_ic_head(
+                        live_fb,
+                        slot_idx,
+                        FeedbackIcState::Megamorphic,
+                        None,
+                    );
+                }
+            }
+        } else if !object.is_string() {
+            // Proxy, missing property (`undefined`), exotic receiver, or non-string primitive:
+            // mark `Megamorphic` so T2 emits a safepoint generic lookup instead of looping on
+            // `ShapeMismatch` or `NeedsFeedback`.
+            if FeedbackVector::ic_state(fb, slot_idx) != FeedbackIcState::Megamorphic {
+                FeedbackVector::set_ic_head(fb, slot_idx, FeedbackIcState::Megamorphic, None);
+            }
+        }
     }
 
     prop_ctx.vm.set_register(dst.into(), result);
@@ -136,7 +155,7 @@ fn get_by_value<const PUSH_KEY: bool>(
     let base = context.vm.get_register(object.into());
     let receiver_val = context.vm.get_register(receiver.into());
     let slot_idx = u32::from(fb_slot);
-    let can_cache = same_receiver(&base, &receiver_val);
+    let can_cache = u32::from(object) == u32::from(receiver) || same_receiver(&base, &receiver_val);
 
     if can_cache
         && let Some(_idx_i32) = key_value.as_i32().filter(|&i| i >= 0)
@@ -193,10 +212,11 @@ fn get_by_value<const PUSH_KEY: bool>(
                 context.vm.set_register(dst.into(), value);
                 return Ok(());
             } else if let Some(string) = base.as_string() {
-                let value = string
-                    .code_unit_at(index.get() as usize)
-                    .map_or_else(JsValue::undefined, |ch| js_string!([ch].as_slice()).into());
-                if can_cache
+                let code_unit = string.code_unit_at(index.get() as usize);
+                let value = code_unit
+                    .map_or_else(JsValue::undefined, |ch| JsString::from_code_unit(ch).into());
+                if code_unit.is_some()
+                    && can_cache
                     && key_value.as_i32().is_some_and(|i| i >= 0)
                     && let Some(fb) = context.vm.frame().feedback.get()
                 {
@@ -227,6 +247,15 @@ fn get_by_value<const PUSH_KEY: bool>(
         receiver_val,
         &mut InternalMethodPropertyContext::new(context),
     )?;
+
+    if can_cache
+        && (!object_ref.is_array() || !key_value.as_i32().is_some_and(|i| i >= 0))
+        && !base.is_string()
+        && let Some(fb) = context.vm.frame().feedback.get()
+        && FeedbackVector::ic_state(fb, slot_idx) == FeedbackIcState::Uninitialized
+    {
+        FeedbackVector::set_ic_head(fb, slot_idx, FeedbackIcState::Megamorphic, None);
+    }
 
     if PUSH_KEY {
         context.vm.set_register(key.into(), key_prop.into());

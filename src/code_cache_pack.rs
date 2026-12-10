@@ -8,11 +8,81 @@
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 
 use boa_engine::code_cache::CodeCacheBuffer;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+/// What an entry's tag covers besides its key: a domain of its own, so one kind of
+/// signed payload is never read as another.
+const TAG_DOMAIN: &[u8] = b"verve code cache entry v1";
+/// A lock file older than this is assumed left behind by a crashed process and removed.
+const STALE_LOCK: Duration = Duration::from_secs(30);
+/// Maximum time a writer waits for a peer process's pack lock before skipping the write.
+const LOCK_RETRY_BUDGET: Duration = Duration::from_millis(250);
+
+/// Computes the HMAC-SHA256 authenticator for one pack entry under `secret`.
+pub(super) fn entry_mac(secret: &[u8; 32], key: &Key, payload: &[u8]) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC takes a key of any size");
+    mac.update(TAG_DOMAIN);
+    mac.update(key);
+    mac.update(&(payload.len() as u64).to_le_bytes());
+    mac.update(payload);
+    mac
+}
+
+/// Lightweight cross-process lock file (`<pack>.lock`) serializing read-merge-rename updates.
+pub(super) struct PackLock {
+    path: PathBuf,
+}
+
+impl PackLock {
+    /// Acquires `<pack>.lock` via atomic `create_new`, clearing stale locks left by crashed
+    /// processes and retrying briefly under contention.
+    pub(super) fn acquire(pack: &Path) -> Option<Self> {
+        let mut lock = pack.as_os_str().to_owned();
+        lock.push(".lock");
+        let path = PathBuf::from(lock);
+        let start = Instant::now();
+        let mut delay = Duration::from_millis(5);
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Some(Self { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&path)
+                        && let Ok(modified) = meta.modified()
+                        && SystemTime::now()
+                            .duration_since(modified)
+                            .is_ok_and(|age| age >= STALE_LOCK)
+                    {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if start.elapsed() >= LOCK_RETRY_BUDGET {
+                        return None;
+                    }
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_millis(40));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for PackLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 /// Packs at or above this size are read through a read-only file mapping so cached bytecode stays
 /// in OS file-backed pages rather than private heap allocations.
@@ -130,29 +200,160 @@ impl PackWriter {
         self.entries.push((*key, payload.to_vec(), *tag));
     }
 
+    /// Adds an entry taking ownership of `payload` without copying it.
+    pub(super) fn put_owned(&mut self, key: Key, payload: Vec<u8>, tag: Tag) {
+        let size = INDEX_ENTRY + payload.len();
+        if self.size + size > MAX_PACK || !self.written.insert(key) {
+            return;
+        }
+        self.size += size;
+        self.entries.push((key, payload, tag));
+    }
+
     /// Whether an entry with `key` is in already.
     pub(super) fn has(&self, key: &Key) -> bool {
         self.written.contains(key)
     }
 
-    /// The pack's bytes: the header, the index, then the code of each entry.
-    pub(super) fn finish(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(MAGIC.len() + 4 + self.size);
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+    /// Writes the pack header, index and each entry's payload directly to `writer` without
+    /// assembling a second full-pack buffer in memory.
+    pub(super) fn write_to<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        let mut header = Vec::with_capacity(MAGIC.len() + 4 + self.entries.len() * INDEX_ENTRY);
+        header.extend_from_slice(MAGIC);
+        header.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         let mut offset = 0u64;
         for (key, payload, tag) in &self.entries {
-            bytes.extend_from_slice(key);
-            bytes.extend_from_slice(&offset.to_le_bytes());
-            bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(tag);
+            header.extend_from_slice(key);
+            header.extend_from_slice(&offset.to_le_bytes());
+            header.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            header.extend_from_slice(tag);
             offset += payload.len() as u64;
         }
+        writer.write_all(&header)?;
         for (_, payload, _) in &self.entries {
-            bytes.extend_from_slice(payload);
+            writer.write_all(payload)?;
         }
+        Ok(())
+    }
+
+    /// The pack's bytes: the header, the index, then the code of each entry.
+    #[cfg(test)]
+    pub(super) fn finish(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(MAGIC.len() + 4 + self.size);
+        self.write_to(&mut bytes).expect("in-memory write");
         bytes
     }
+}
+
+/// Handles to the previously opened pack snapshot, moved into a write job so already-verified
+/// `used` entries can be copied forward without recomputing their HMACs.
+pub(super) struct OpenedSnapshot {
+    pub(super) mmap: Option<Arc<PackMap>>,
+    pub(super) file: Option<fs::File>,
+    pub(super) code_start: u64,
+    pub(super) used_located: Vec<(Key, Located)>,
+}
+
+/// Self-contained pack write task executable either synchronously on exit or on a background
+/// thread once loading settles.
+pub(super) struct PackWriteJob {
+    pub(super) pack: PathBuf,
+    pub(super) secret: [u8; 32],
+    pub(super) pending: Vec<(Key, Vec<u8>, Tag)>,
+    pub(super) used: Vec<Key>,
+    pub(super) opened: OpenedSnapshot,
+}
+
+/// Merges `job.pending`, `job.used`, and authentic on-disk entries under [`PackLock`], then
+/// streams the updated pack to a temporary file and atomically replaces `job.pack`.
+pub(super) fn run_pack_write(mut job: PackWriteJob) -> bool {
+    let Some(_lock) = PackLock::acquire(&job.pack) else {
+        return false;
+    };
+    let disk = crate::code_cache::open_no_follow(&job.pack)
+        .and_then(|mut file| {
+            use std::io::Read as _;
+            let len = file.metadata()?.len();
+            if len > (MAX_PACK + 12) as u64 {
+                return Ok(Vec::new());
+            }
+            let mut bytes = Vec::with_capacity(len as usize);
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+        .unwrap_or_default();
+    let on_disk = parse_pack(&disk);
+    let authentic = |key: &Key, payload: &[u8], tag: &Tag| {
+        entry_mac(&job.secret, key, payload)
+            .verify_slice(tag)
+            .is_ok()
+    };
+
+    let mut out = PackWriter::default();
+    // Newest first (owned, zero-copy), then what this run read, then the rest as they were.
+    for (key, payload, tag) in job.pending.into_iter().rev() {
+        out.put_owned(key, payload, tag);
+    }
+    let opened_index: HashMap<Key, Located> = job.opened.used_located.into_iter().collect();
+    for key in &job.used {
+        if out.has(key) {
+            continue;
+        }
+        // Entries in `opened_index` were already authenticated by `CodeCache::load` from this
+        // immutable opened pack handle, so they do not need a second HMAC pass.
+        if let Some(&located) = opened_index.get(key)
+            && let Some(payload) = read_entry(
+                job.opened.mmap.as_ref(),
+                job.opened.file.as_mut(),
+                job.opened.code_start,
+                located,
+            )
+        {
+            out.put(key, payload.as_slice(), &located.tag);
+            continue;
+        }
+        if let Some((payload, tag)) = on_disk.entries.get(key)
+            && authentic(key, payload, tag)
+        {
+            out.put(key, payload, tag);
+        }
+    }
+    for key in &on_disk.order {
+        if let Some((payload, tag)) = on_disk.entries.get(key)
+            && !out.has(key)
+            && authentic(key, payload, tag)
+        {
+            out.put(key, payload, tag);
+        }
+    }
+    // Release the opened pack handles before replacing the file on disk (important on Windows).
+    job.opened.mmap = None;
+    job.opened.file = None;
+
+    write_pack_atomically(&job.pack, &out).is_ok()
+}
+
+/// Streams `out` to a temporary file beside `path` and atomically replaces `path`.
+fn write_pack_atomically(path: &Path, out: &PackWriter) -> io::Result<()> {
+    let mut nonce = [0u8; 8];
+    let _ = getrandom::fill(&mut nonce);
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        crate::encoding::hex(&nonce)
+    ));
+    let temp = PathBuf::from(temp);
+    let result = (|| {
+        let mut file = crate::code_cache::inheriting_file(&temp)?;
+        out.write_to(&mut file)?;
+        drop(file);
+        replace_pack(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Reads a pack's index from `file`: each entry's place, and where their code starts. `None`
@@ -330,6 +531,40 @@ mod tests {
         assert_eq!(parsed.entries[&key_b].0, b"updated-entry");
 
         drop(buf);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_lock_serializes_and_put_owned_streams_identically() {
+        let dir = std::env::temp_dir().join(format!("verve-pack-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pack_path = dir.join("locked.pack");
+        let lock_path = dir.join("locked.pack.lock");
+
+        let lock = PackLock::acquire(&pack_path).expect("initial lock should succeed");
+        assert!(lock_path.exists());
+        // Holding the lock in another thread prevents concurrent acquisition until released.
+        let p = pack_path.clone();
+        let waiter = std::thread::spawn(move || PackLock::acquire(&p).is_some());
+        std::thread::sleep(Duration::from_millis(30));
+        drop(lock);
+        assert!(!lock_path.exists());
+        assert!(waiter.join().unwrap(), "waiter should acquire after drop");
+        assert!(!lock_path.exists());
+
+        let k1: Key = [0x01; KEY_LEN];
+        let k2: Key = [0x02; KEY_LEN];
+        let t1: Tag = [0x10; TAG_LEN];
+        let t2: Tag = [0x20; TAG_LEN];
+        let mut owned = PackWriter::default();
+        owned.put_owned(k1, b"hello".to_vec(), t1);
+        owned.put_owned(k2, b"world!".to_vec(), t2);
+        let mut copied = PackWriter::default();
+        copied.put(&k1, b"hello", &t1);
+        copied.put(&k2, b"world!", &t2);
+        assert_eq!(owned.finish(), copied.finish());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

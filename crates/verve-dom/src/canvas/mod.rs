@@ -21,6 +21,10 @@ pub use self::effects::blur_pixels;
 mod element;
 #[cfg(feature = "canvas")]
 mod fonts;
+#[cfg(feature = "canvas")]
+pub use self::fonts::prewarm_system_font_database;
+#[cfg(not(feature = "canvas"))]
+pub fn prewarm_system_font_database() {}
 #[cfg(feature = "gpu")]
 pub(crate) mod gpu_store;
 mod image;
@@ -65,10 +69,25 @@ use crate::state::State;
 #[cfg(feature = "canvas")]
 pub(crate) use element::{CANVAS_ACCESSORS, CANVAS_METHODS};
 #[cfg(feature = "canvas")]
-pub use fonts::{FontFaceRule, FontStack, generic_families};
+pub use fonts::{FaceId, FontFaceRule, FontStack, generic_families, system_font_database};
+
+/// Returns the process-wide system `fontdb::Database` as a type-erased `Arc` when the `canvas`
+/// feature is enabled, allowing `verve-layout` SVG rendering to share the exact same font database
+/// without duplicating system font metadata across crates.
+pub fn shared_system_fontdb() -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+    #[cfg(feature = "canvas")]
+    {
+        Some(fonts::system_font_database())
+    }
+    #[cfg(not(feature = "canvas"))]
+    {
+        None
+    }
+}
 pub(crate) use image::ImageStore;
 pub use image::{
-    DecodeError, DecodedImage, ImageBytes, decode, image_size, is_ratio_only_svg, is_svg,
+    DecodeError, DecodedImage, ImageBytes, decode, decode_straight_rgba, image_size,
+    is_ratio_only_svg, is_svg,
 };
 pub(crate) use img::{IMAGE_ACCESSORS, IMAGE_METHODS, flush_events};
 #[cfg(feature = "canvas")]

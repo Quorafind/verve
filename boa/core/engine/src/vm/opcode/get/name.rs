@@ -101,7 +101,7 @@ impl GetNameGlobal {
             if prop_slot.is_cacheable()
                 && let Some(fb) = prop_ctx.vm.frame().feedback.get()
             {
-                attach_get_named(
+                let _ = attach_get_named(
                     fb,
                     slot_idx,
                     IcKind::GetGlobal,

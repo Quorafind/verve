@@ -3,7 +3,7 @@
 
 use boa_engine::{Context, JsObject, JsResult, JsValue};
 
-use super::{ResponseHead, drain, end_with, send, watch, with};
+use super::{ResponseHead, Source, end_with, send, watch, with};
 use crate::browser_net::NetError;
 use crate::native::{invoke, js_text};
 
@@ -91,11 +91,11 @@ pub(super) fn preflight_of(fetch: &JsObject, cx: &mut Context) -> Option<Vec<(St
 /// The preflight answered: the request goes now, or the policy refuses it.
 pub(super) fn preflighted(
     fetch: &JsObject,
-    message: &JsValue,
+    source: &Source,
     head: &ResponseHead,
     cx: &mut Context,
 ) -> JsResult<()> {
-    drain(message, cx)?;
+    source.drain(cx)?;
     let asked = with(fetch, |f| {
         let hop = &mut f.hop;
         hop.preflight = false;

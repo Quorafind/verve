@@ -217,13 +217,13 @@ fn redraw(
         .items
         .iter()
         .position(|item| matches!(item, PaintItem::Glyphs { node: n, .. } if *n == node))?;
-    let PaintItem::Glyphs {
+    let Some(PaintItem::Glyphs {
         origin,
         font,
         size,
         color,
         ..
-    } = &list.items[first]
+    }) = list.items.get(first)
     else {
         return None;
     };
@@ -389,12 +389,13 @@ mod tests {
         let mut draft = Draft::new("ab");
         draft.insert("c");
         let drawn = redraw(&list, (1, false), &draft, &HeadlessMeasurer).expect("a field to draw");
+        let drawn_items = drawn.items.to_vec();
         let [
             PaintItem::Glyphs { glyphs, color, .. },
             PaintItem::Control(ctrl),
-        ] = &drawn.items[..]
+        ] = &drawn_items[..]
         else {
-            panic!("{:?}", drawn.items);
+            panic!("{:?}", drawn_items);
         };
         // Three glyphs, in the field's own colour and not the placeholder's.
         assert_eq!((glyphs.len(), *color), (3, look.color));

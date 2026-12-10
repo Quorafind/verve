@@ -170,6 +170,11 @@ pub struct Context {
     /// for T2 constants so object-field stores bypass `TestNotRc` / `StoreFieldRc` / finalizers.
     perm_string_cache: rustc_hash::FxHashMap<JsString, boa_heap::RawValue>,
 
+    /// Lazily initialized 256-entry table of immortal `PermSpace` 1-byte Latin-1 `StringCell`s
+    /// (`HEAP_STRING_TAG`) shared between `StoreLiteral` and T1/T2 `str[i]` so single-character
+    /// comparisons (`c === 'M'`, `switch (c)`) hit single-instruction pointer equality.
+    perm_latin1_chars: Option<Box<[u64; 256]>>,
+
     /// Garbage-collected heap for this context. Declared last so every rooted/weak handle on
     /// `Context` (`vm`, `kept_alive`, `finalization_registries`, `job_executor`, `module_loader`,
     /// `data`, `private_elements`) drops before `heap` tears down its slabs and spaces.
@@ -229,14 +234,50 @@ impl Context {
         ContextBuilder::default()
     }
 
+    /// Returns the pointer to the 256-entry immortal Latin-1 char table if already allocated,
+    /// or `0` without allocating.
+    #[inline]
+    pub(crate) fn perm_latin1_chars_ptr_or_null(&self) -> usize {
+        self.perm_latin1_chars
+            .as_ref()
+            .map_or(0, |t| t.as_ptr() as usize)
+    }
+
+    /// Returns a stable pointer to the 256-entry table of immortal `PermSpace` 1-byte Latin-1
+    /// `StringCell` raw values (`HEAP_STRING_TAG`), allocating it on first use.
+    pub(crate) fn perm_latin1_char_table(&mut self) -> *const u64 {
+        if let Some(table) = &self.perm_latin1_chars {
+            return table.as_ptr();
+        }
+        let mut table = Box::new([0u64; 256]);
+        for (byte, slot) in table.iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let b = byte as u8;
+            let cell =
+                crate::object::string_cell::alloc_perm_latin1_string_cell_in(&[b], &mut self.heap);
+            *slot = cell
+                .to_heap_string_raw_value()
+                .map_or(0, boa_heap::RawValue::to_bits);
+        }
+        let ptr = table.as_ptr();
+        self.perm_latin1_chars = Some(table);
+        ptr
+    }
+
     /// Interns a short Latin-1 string literal as an immortal `PermSpace` `StringCell` (`HEAP_STRING_TAG`)
-    /// so T2 stores avoid external-RC refcount/finalizer overhead and write barriers.
+    /// so T1/T2 stores avoid external-RC refcount/finalizer overhead and write barriers.
     ///
     /// Allocates strictly in `PermSpace` (never triggers GC or relocates cells).
     pub(crate) fn intern_perm_latin1_string(&mut self, s: &JsString) -> Option<boa_heap::RawValue> {
         const MAX_PERM_INTERN_ENTRIES: usize = 4096;
         let js_str = s.as_str();
         let bytes = js_str.as_latin1()?;
+        if bytes.len() == 1 {
+            let table_ptr = self.perm_latin1_char_table();
+            // SAFETY: `table_ptr` points to 256 initialized `u64` raw values owned by `self`.
+            let bits = unsafe { *table_ptr.add(usize::from(bytes[0])) };
+            return (bits != 0).then(|| boa_heap::RawValue::from_bits(bits));
+        }
         if bytes.len() > crate::object::string_cell::MAX_HEAP_STRING_BYTES {
             return None;
         }
@@ -521,6 +562,13 @@ impl Context {
     #[must_use]
     pub fn intrinsics(&self) -> &Intrinsics {
         self.vm.frame().realm.intrinsics()
+    }
+
+    /// Returns `true` when the currently executing native function was invoked via `[[Construct]]`.
+    #[inline]
+    #[must_use]
+    pub const fn is_native_construct(&self) -> bool {
+        self.vm.native_constructing
     }
 
     /// Returns the currently active realm's global protector cells.
@@ -1529,6 +1577,7 @@ impl ContextBuilder {
             data: HostDefined::default(),
             private_elements: boa_heap::HeapWeakMap::new(),
             perm_string_cache: rustc_hash::FxHashMap::default(),
+            perm_latin1_chars: None,
             heap,
         };
 

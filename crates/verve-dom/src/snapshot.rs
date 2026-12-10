@@ -76,6 +76,47 @@ impl Snapshot {
         }))
     }
 
+    /// Drops heavy media payloads (`canvases`, `images`, `image_sources`, `scroll_animations`)
+    /// that UI-side views never read, preventing old canvas pixel buffers and raw image bytes from
+    /// staying alive across frames or channels.
+    pub fn without_media_payloads(self) -> Self {
+        if self.canvases.is_empty()
+            && self.images.is_empty()
+            && self.image_sources.is_empty()
+            && self.scroll_animations.is_empty()
+        {
+            return self;
+        }
+        match Arc::try_unwrap(self.0) {
+            Ok(mut data) => {
+                data.canvases.clear();
+                data.canvases.shrink_to_fit();
+                data.images.clear();
+                data.images.shrink_to_fit();
+                data.image_sources.clear();
+                data.image_sources.shrink_to_fit();
+                data.scroll_animations = Arc::new(Vec::new());
+                Snapshot(Arc::new(data))
+            }
+            Err(shared) => Snapshot(Arc::new(SnapshotData {
+                dom: shared.dom.clone(),
+                styles: shared.styles.clone(),
+                revision: shared.revision,
+                viewport: shared.viewport,
+                device_pixel_ratio: shared.device_pixel_ratio,
+                url: shared.url.clone(),
+                scroll_offsets: shared.scroll_offsets.clone(),
+                media: shared.media.clone(),
+                canvases: HashMap::new(),
+                images: HashMap::new(),
+                image_sources: HashMap::new(),
+                base_url: shared.base_url.clone(),
+                pseudo: shared.pseudo.clone(),
+                scroll_animations: Arc::new(Vec::new()),
+            })),
+        }
+    }
+
     /// A node's computed value of `property`.
     pub fn style(&self, node: NodeId, property: &str) -> Option<&str> {
         self.node_style(node)
@@ -126,5 +167,69 @@ impl Snapshot {
             at = self.dom.parent(id);
         }
         self.dom.is_connected(node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::{CanvasFrame, ImageBytes};
+
+    fn sample_snapshot() -> Snapshot {
+        let dom = Dom::new();
+        let node = dom.body;
+        Snapshot(Arc::new(SnapshotData {
+            dom,
+            styles: Computed::default(),
+            revision: 42,
+            viewport: (800., 600.),
+            device_pixel_ratio: 1.,
+            url: "https://example.test/".to_owned(),
+            scroll_offsets: HashMap::new(),
+            media: HashMap::new(),
+            canvases: [(
+                node,
+                CanvasFrame {
+                    width: 2,
+                    height: 2,
+                    generation: 1,
+                    pixels: Arc::from([255u8; 16]),
+                },
+            )]
+            .into(),
+            images: [(
+                "https://example.test/a.png".to_owned(),
+                ImageBytes {
+                    mime: Some("image/png".to_owned()),
+                    bytes: Arc::from(&b"png"[..]),
+                    natural: (2, 2),
+                },
+            )]
+            .into(),
+            image_sources: [(node, ("https://example.test/a.png".to_owned(), 1.))].into(),
+            base_url: "https://example.test/".to_owned(),
+            pseudo: Arc::new(HashMap::new()),
+            scroll_animations: Arc::new(Vec::new()),
+        }))
+    }
+
+    #[test]
+    fn without_media_payloads_strips_heavy_fields_for_unique_and_shared_snapshots() {
+        let unique = sample_snapshot().without_media_payloads();
+        assert_eq!(unique.revision, 42);
+        assert_eq!(unique.url, "https://example.test/");
+        assert!(unique.canvases.is_empty());
+        assert!(unique.images.is_empty());
+        assert!(unique.image_sources.is_empty());
+        assert!(unique.scroll_animations.is_empty());
+
+        let original = sample_snapshot();
+        let stripped = original.clone().without_media_payloads();
+        assert!(stripped.canvases.is_empty());
+        assert!(stripped.images.is_empty());
+        assert!(stripped.image_sources.is_empty());
+        assert!(stripped.scroll_animations.is_empty());
+        assert_eq!(original.canvases.len(), 1);
+        assert_eq!(original.images.len(), 1);
     }
 }

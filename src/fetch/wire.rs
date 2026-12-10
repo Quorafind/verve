@@ -11,6 +11,41 @@ use super::{
 };
 use crate::native::type_error;
 
+/// A `Request`'s `cache` mode, the `RequestCache` enum: how the request may use an HTTP cache.
+/// `fetch` carries it to the [`TransportRequest`](crate::transport::TransportRequest) of each
+/// hop and heeds it nowhere else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheMode {
+    /// `default`: the cache is used as HTTP's rules say, and revalidated when it is stale.
+    #[default]
+    Default,
+    /// `no-store`: the cache is neither read nor written.
+    NoStore,
+    /// `reload`: the cache is not read, and the response is stored.
+    Reload,
+    /// `no-cache`: a stored response is revalidated before it is used.
+    NoCache,
+    /// `force-cache`: a stored response is used, stale or not, and the network only when there
+    /// is none.
+    ForceCache,
+    /// `only-if-cached`: a stored response is used, and the network never is.
+    OnlyIfCached,
+}
+
+impl CacheMode {
+    /// The mode `name` spells; any other name, which a `Request` has refused already, is `default`.
+    fn of(name: &str) -> Self {
+        match name {
+            "no-store" => Self::NoStore,
+            "reload" => Self::Reload,
+            "no-cache" => Self::NoCache,
+            "force-cache" => Self::ForceCache,
+            "only-if-cached" => Self::OnlyIfCached,
+            _ => Self::Default,
+        }
+    }
+}
+
 /// A request as `fetch` sends it: `new Request(input, init)` made and taken apart, its body
 /// taken (the request is used up, as one handed to `fetch` is).
 pub(crate) struct Outgoing {
@@ -20,6 +55,7 @@ pub(crate) struct Outgoing {
     /// The `Request`'s `mode` and `credentials`, which only a page's request heeds.
     pub mode: String,
     pub credentials: String,
+    pub cache: CacheMode,
     pub headers: Vec<(String, String)>,
     /// How the headers' names were first given, which a page's request goes out with.
     pub spelled: Vec<String>,
@@ -57,9 +93,9 @@ pub(crate) fn outgoing(
         }
         let taken = std::mem::replace(body, Body::Empty);
         *used = !matches!(taken, Body::Empty);
-        Ok(match &taken {
+        Ok(match taken {
             Body::Empty => OutgoingBody::None,
-            Body::Bytes(bytes) => OutgoingBody::Bytes(bytes.clone()),
+            Body::Bytes(bytes) => OutgoingBody::Bytes(bytes.into_vec()),
             Body::Stream(stream) => OutgoingBody::Stream(stream.to_js_object()),
         })
     })
@@ -71,6 +107,7 @@ pub(crate) fn outgoing(
         redirect: r.fields.redirect.clone(),
         mode: r.fields.mode.clone(),
         credentials: r.fields.credentials.clone(),
+        cache: CacheMode::of(&r.fields.cache),
         headers: headers_list(&r.headers.to_js_object()),
         spelled: header_spellings(&r.headers.to_js_object()),
         referrer: r.fields.referrer.clone(),
@@ -109,7 +146,7 @@ pub(crate) fn fetched_response(fetched: Fetched, cx: &mut Context) -> JsResult<J
     let data = Response {
         body: match fetched.body {
             None => Body::Empty,
-            Some(FetchedBody::Bytes(bytes)) => Body::Bytes(bytes),
+            Some(FetchedBody::Bytes(bytes)) => Body::Bytes(bytes.into()),
             Some(FetchedBody::Stream(stream)) => Body::Stream(HeapObj::from(stream)),
         },
         used: false,

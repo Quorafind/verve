@@ -76,6 +76,21 @@ impl<R> Tokenizer<R> for StringLiteral {
     where
         R: ReadChar,
     {
+        let quote = match self.terminator {
+            StringTerminator::SingleQuote => b'\'',
+            StringTerminator::DoubleQuote => b'"',
+        };
+        if let Some(sym) = cursor
+            .take_ascii_string_slice(quote)
+            .map(|s| interner.get_or_intern(s))
+        {
+            return Ok(Token::new(
+                TokenKind::string_literal(sym, EscapeSequence::empty()),
+                Span::new(start_pos.position(), cursor.pos()),
+                LinearSpan::new(start_pos.linear_position(), cursor.linear_pos()),
+            ));
+        }
+
         let (lit, span, escape_sequence) = Self::take_string_characters(
             cursor,
             start_pos.position(),

@@ -31,7 +31,7 @@ mod class_list;
 use class_list::*;
 
 mod style;
-use style::{STYLE_METHODS, dataset_proxy};
+use style::{STYLE_ACCESSORS, STYLE_METHODS, dataset_proxy};
 pub use style::{declaration_proxy, style_proxy};
 
 mod form;
@@ -336,24 +336,8 @@ pub fn request_scroll(context: &mut Context, request: crate::ScrollRequest) {
     let moved = {
         let state = shared(context);
         let mut state = state.borrow_mut();
-        let moved = match &request {
-            crate::ScrollRequest::To { node, left, top } => {
-                let at = state.scroll_offsets.get(node).copied().unwrap_or([0., 0.]);
-                if left.is_none_or(|l| l == at[0]) && top.is_none_or(|t| t == at[1]) {
-                    return;
-                }
-                let to = [left.unwrap_or(at[0]).max(0.), top.unwrap_or(at[1]).max(0.)];
-                state.scroll_offsets.insert(*node, to);
-                Some(*node)
-            }
-            crate::ScrollRequest::By { node, left, top } => {
-                let at = state.scroll_offsets.get(node).copied().unwrap_or([0., 0.]);
-                state
-                    .scroll_offsets
-                    .insert(*node, [(at[0] + left).max(0.), (at[1] + top).max(0.)]);
-                Some(*node)
-            }
-            crate::ScrollRequest::Reveal { .. } => None,
+        let Some(moved) = apply_local_scroll(&mut state, &request) else {
+            return;
         };
         state.requests.push(crate::Request::Scroll(request));
         state.touch();
@@ -398,8 +382,47 @@ pub fn request_scroll(context: &mut Context, request: crate::ScrollRequest) {
     }
 }
 
-/// `scrollTo(x, y)`, `scrollTo({ left, top })`, and `scrollBy` the same way, for an element or
-/// (`node` the root) the window.
+/// Applies immediate scroll offset updates to `state`; returns `None` when a `To` request is a
+/// no-op, `Some(None)` when deferred to layout/glide, or `Some(Some(node))` when `scroll` fires.
+fn apply_local_scroll(
+    state: &mut crate::state::State,
+    request: &crate::ScrollRequest,
+) -> Option<Option<NodeId>> {
+    match request {
+        crate::ScrollRequest::To { node, left, top }
+        | crate::ScrollRequest::SmoothTo { node, left, top } => {
+            if matches!(request, crate::ScrollRequest::SmoothTo { .. })
+                && state.layout_hook.is_some()
+            {
+                return Some(None);
+            }
+            let at = state.scroll_offsets.get(node).copied().unwrap_or([0., 0.]);
+            if left.is_none_or(|l| l == at[0]) && top.is_none_or(|t| t == at[1]) {
+                return None;
+            }
+            let to = [left.unwrap_or(at[0]).max(0.), top.unwrap_or(at[1]).max(0.)];
+            state.scroll_offsets.insert(*node, to);
+            Some(Some(*node))
+        }
+        crate::ScrollRequest::By { node, left, top }
+        | crate::ScrollRequest::SmoothBy { node, left, top } => {
+            if matches!(request, crate::ScrollRequest::SmoothBy { .. })
+                && state.layout_hook.is_some()
+            {
+                return Some(None);
+            }
+            let at = state.scroll_offsets.get(node).copied().unwrap_or([0., 0.]);
+            state
+                .scroll_offsets
+                .insert(*node, [(at[0] + left).max(0.), (at[1] + top).max(0.)]);
+            Some(Some(*node))
+        }
+        crate::ScrollRequest::Reveal { .. } => Some(None),
+    }
+}
+
+/// `scrollTo(x, y)`, `scrollTo({ left, top, behavior })`, and `scrollBy` the same way, for an
+/// element or (`node` the root) the window.
 pub fn scroll_to(
     node: NodeId,
     args: &[JsValue],
@@ -414,25 +437,70 @@ pub fn scroll_to(
         let n = value.to_number(context)?;
         Ok(n.is_finite().then_some(n as f32))
     };
-    let (left, top) = if first.is_object() {
+    let (left, top, explicit_smooth) = if first.is_object() {
+        let behavior = get(&first, "behavior", context)?;
+        let smooth = if behavior.is_undefined() {
+            None
+        } else {
+            let name = native::text_of(&behavior, context)?;
+            match name.as_str() {
+                "smooth" => Some(true),
+                "instant" => Some(false),
+                "auto" => None,
+                other => {
+                    let method = if by { "scrollBy" } else { "scrollTo" };
+                    return Err(native::type_error(format!(
+                        "Failed to execute '{method}': The provided value '{other}' is not a valid enum value of type ScrollBehavior."
+                    )));
+                }
+            }
+        };
         (
             number(get(&first, "left", context)?, context)?,
             number(get(&first, "top", context)?, context)?,
+            smooth,
         )
     } else {
-        (number(first, context)?, number(arg(args, 1), context)?)
+        (
+            number(first, context)?,
+            number(arg(args, 1), context)?,
+            None,
+        )
     };
-    let request = if by {
-        crate::ScrollRequest::By {
+    let smooth = explicit_smooth.unwrap_or_else(|| scroll_behavior_smooth(context, node));
+    let request = match (by, smooth) {
+        (true, true) => crate::ScrollRequest::SmoothBy {
             node,
             left: left.unwrap_or(0.),
             top: top.unwrap_or(0.),
-        }
-    } else {
-        crate::ScrollRequest::To { node, left, top }
+        },
+        (true, false) => crate::ScrollRequest::By {
+            node,
+            left: left.unwrap_or(0.),
+            top: top.unwrap_or(0.),
+        },
+        (false, true) => crate::ScrollRequest::SmoothTo { node, left, top },
+        (false, false) => crate::ScrollRequest::To { node, left, top },
     };
     request_scroll(context, request);
     Ok(JsValue::undefined())
+}
+
+fn scroll_behavior_smooth(context: &Context, node: NodeId) -> bool {
+    if let Some(cascaded) = crate::animation::cached_cascade(context, node) {
+        return cascaded
+            .get("scroll-behavior")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("smooth"));
+    }
+    let state = shared(context);
+    let mut state = state.borrow_mut();
+    if !state.dom.is_connected(node) {
+        return false;
+    }
+    let styler = state.styler();
+    crate::css::style_of(&state.dom, &styler, node)
+        .get("scroll-behavior")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("smooth"))
 }
 
 // ─── Reflected attributes ───────────────────────────────────────────────────────────────────
@@ -525,7 +593,7 @@ const ELEMENT_ACCESSORS: &[Accessor] = &[
         "classList",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            class_list(cx, id)
+            super::live::same_object(this, "classList", cx, |cx| class_list(cx, id))
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
@@ -736,9 +804,9 @@ fn selector_list(
     args: &[JsValue],
     context: &mut Context,
     method: &str,
-) -> JsResult<crate::css::SelectorList> {
+) -> JsResult<std::sync::Arc<crate::css::SelectorList>> {
     let selector = arg_text(args, 0, context)?;
-    crate::css::SelectorList::parse(&selector).map_err(|error| {
+    crate::dom::parse_selector_cached(&selector).map_err(|error| {
         dom_error(
             context,
             &format!("Failed to execute '{method}' on 'Element': {}", error.0),
@@ -957,24 +1025,16 @@ const ELEMENT_METHODS: &[Method] = &[
     ("scrollBy", 2, |this, args, cx| {
         scroll_to(node_of(this)?, args, cx, true)
     }),
-    // The element is what `document.fullscreenElement` answers, and hears `fullscreenchange`;
-    // the window itself is the drawer's to make fullscreen, if it wants.
+    // The element is what `document.fullscreenElement` answers, enters the Top Layer with
+    // `:fullscreen` matching, and hears `fullscreenchange`; the host makes the window fullscreen.
     ("requestFullscreen", 1, |this, _, cx| {
-        let id = node_of(this)?;
-        {
-            let state = shared(cx);
-            let mut state = state.borrow_mut();
-            state.fullscreen = Some(id);
-            state.requests.push(crate::Request::Fullscreen(Some(id)));
-        }
-        super::events::fire(
-            cx,
-            &this.clone(),
-            "Event",
-            "fullscreenchange",
-            &[("bubbles", true.into())],
-        )?;
-        native::settled(Ok(JsValue::undefined()), cx)
+        request_fullscreen(this, cx, false)
+    }),
+    ("webkitRequestFullscreen", 1, |this, _, cx| {
+        request_fullscreen(this, cx, true)
+    }),
+    ("webkitRequestFullScreen", 1, |this, _, cx| {
+        request_fullscreen(this, cx, true)
     }),
     ("attachShadow", 1, |this, args, cx| {
         super::platform::attach_shadow(this, args, cx)
@@ -1003,7 +1063,7 @@ const STYLED_ACCESSORS: &[Accessor] = &[
         "style",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            style_proxy(cx, id)
+            super::live::same_object(this, "style", cx, |cx| style_proxy(cx, id))
         }),
         Some(|this, args, cx| {
             let id = node_of(this)?;
@@ -1016,7 +1076,7 @@ const STYLED_ACCESSORS: &[Accessor] = &[
         "dataset",
         Some(|this, _, cx| {
             let id = node_of(this)?;
-            dataset_proxy(cx, id)
+            super::live::same_object(this, "dataset", cx, |cx| dataset_proxy(cx, id))
         }),
         None,
     ),
@@ -1180,6 +1240,38 @@ const HTML_ELEMENT_METHODS: &[Method] = &[
     ("hidePopover", 0, |_, _, _| Ok(JsValue::undefined())),
     ("togglePopover", 0, |_, _, _| Ok(false.into())),
 ];
+
+fn request_fullscreen(this: &JsValue, cx: &mut Context, prefixed: bool) -> JsResult<JsValue> {
+    let id = node_of(this)?;
+    let connected = {
+        let state = shared(cx);
+        let mut state = state.borrow_mut();
+        if !state.dom.is_connected(id) {
+            false
+        } else {
+            state.dom.set_fullscreen(Some(id));
+            state.fullscreen_prefixed = prefixed;
+            state.requests.push(crate::Request::Fullscreen(Some(id)));
+            true
+        }
+    };
+    if !connected {
+        return native::settled(Err(native::type_error("Element is not connected")), cx);
+    }
+    let event = if prefixed {
+        "webkitfullscreenchange"
+    } else {
+        "fullscreenchange"
+    };
+    super::events::fire(
+        cx,
+        &this.clone(),
+        "Event",
+        event,
+        &[("bubbles", true.into())],
+    )?;
+    native::settled(Ok(JsValue::undefined()), cx)
+}
 
 /// A `[LegacyNullToEmptyString] DOMString` argument: null is the empty string, anything else
 /// (`undefined` too) its string.

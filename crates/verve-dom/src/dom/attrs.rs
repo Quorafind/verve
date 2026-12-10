@@ -202,6 +202,9 @@ impl Dom {
         } else {
             name
         };
+        if name == "style" && node.style_attr_dirty() {
+            return Some(written_style(node.style(), node.important()));
+        }
         node.attr(name).map(str::to_owned)
     }
 
@@ -224,9 +227,19 @@ impl Dom {
         let Some(node) = self.get(id) else {
             return Vec::new();
         };
+        let dirty_style = node.style_attr_dirty();
         node.attrs()
             .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .map(|(key, value)| {
+                if dirty_style && key.as_ref() == "style" {
+                    (
+                        key.to_string(),
+                        written_style(node.style(), node.important()),
+                    )
+                } else {
+                    (key.to_string(), value.to_string())
+                }
+            })
             .collect()
     }
 
@@ -246,7 +259,11 @@ impl Dom {
 
     /// Changes the classes with `f`, as one change to the `class` attribute.
     pub fn change_classes(&mut self, id: NodeId, f: impl FnOnce(&mut Vec<String>)) {
-        let old = self.get_attr(id, "class");
+        let old = if self.record_mutations {
+            self.get_attr(id, "class")
+        } else {
+            None
+        };
         let Some(node) = self.node_mut(id) else {
             return;
         };
@@ -273,10 +290,11 @@ impl Dom {
         if class.is_empty() {
             return;
         }
+        if self.get(id).is_some_and(|n| n.has_class(class)) {
+            return;
+        }
         self.change_classes(id, |classes| {
-            if !classes.iter().any(|c| c == class) {
-                classes.push(class.to_owned());
-            }
+            classes.push(class.to_owned());
         });
     }
 
@@ -299,7 +317,11 @@ impl Dom {
         value: &str,
         important: bool,
     ) {
-        let old = self.get_attr(id, "style");
+        let old = if self.record_mutations {
+            self.get_attr(id, "style")
+        } else {
+            None
+        };
         let Some(node) = self.node_mut(id) else {
             return;
         };
@@ -320,9 +342,8 @@ impl Dom {
             node.element_mut()
                 .set_style_prop(property, value, important);
         }
-        // A change through the CSSOM writes the attribute anew.
-        let written = written_style(node.style(), node.important());
-        node.element_mut().upsert_attr("style", &written);
+        // Defer serializing `style="..."` until an attribute read while keeping the attribute slot.
+        node.element_mut().mark_style_attr_dirty();
         if value.trim().eq_ignore_ascii_case("inherit") {
             self.inline_inherit = true;
         }
@@ -364,11 +385,18 @@ impl Dom {
         if !super::named_values::is_naming(name) || !self.get(id).is_some_and(|n| n.is_element()) {
             return;
         }
-        if let Some(old) = self.get(id).and_then(|n| n.attr(name)).map(str::to_owned) {
-            self.named_values.remove(&old);
+        let old = self.get(id).and_then(|n| n.attr(name)).map(str::to_owned);
+        if let Some(old) = &old {
+            self.named_values.remove(old);
+            if name == "id" {
+                self.id_index.remove(old, id);
+            }
         }
         if let Some(value) = value {
             self.named_values.add(value);
+            if name == "id" {
+                self.id_index.add(value, id);
+            }
         }
     }
 }

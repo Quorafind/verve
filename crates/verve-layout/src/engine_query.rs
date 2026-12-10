@@ -382,7 +382,7 @@ impl LayoutEngine {
             return Vec::new();
         };
         match request {
-            ScrollRequest::To { node, left, top } => {
+            ScrollRequest::To { node, left, top } | ScrollRequest::SmoothTo { node, left, top } => {
                 let current = self.scroll_offset(*node);
                 self.set_scroll(
                     *node,
@@ -390,7 +390,7 @@ impl LayoutEngine {
                     defer_paint,
                 );
             }
-            ScrollRequest::By { node, left, top } => {
+            ScrollRequest::By { node, left, top } | ScrollRequest::SmoothBy { node, left, top } => {
                 let current = self.scroll_offset(*node);
                 self.set_scroll(*node, [current[0] + left, current[1] + top], defer_paint);
             }
@@ -435,14 +435,18 @@ impl LayoutEngine {
         };
         let tree = &state.tree;
         let mut chain = Vec::new();
+        let mut root = target;
         let mut at = tree.boxes[target].parent();
         while let Some(index) = at {
+            root = index;
             if tree.boxes[index].props.is_scroll_container() && Some(index) != tree.html {
                 chain.push(tree.boxes[index].node);
             }
             at = tree.boxes[index].parent();
         }
-        chain.extend(tree.html.map(|html| tree.boxes[html].node));
+        if tree.boxes[root].props.position != crate::props::Position::Fixed {
+            chain.extend(tree.html.map(|html| tree.boxes[html].node));
+        }
         for container in chain {
             let Some(state) = &self.state else { return };
             let Some(index) = state.tree.box_of(container) else {
@@ -479,5 +483,88 @@ impl LayoutEngine {
             ];
             self.set_scroll(container, wanted, defer_paint);
         }
+    }
+
+    /// Returns `(current, clamped_target)` for `node` if it is a scroll container, without
+    /// mutating scroll state (used by smooth programmatic scrolling to aim [`crate::Glides`]).
+    pub fn clamped_scroll(&self, node: NodeId, wanted: [f32; 2]) -> Option<([f32; 2], [f32; 2])> {
+        let state = self.state.as_ref()?;
+        let index = state.tree.box_of(node)?;
+        if !place::scrolls(&state.tree, index) {
+            return None;
+        }
+        let here = state.offsets[index];
+        let (clamped, _, _) =
+            place::clamp_scroll_offset(&state.tree, &state.laid, &state.scrollers, index, wanted);
+        Some((here, clamped))
+    }
+
+    /// Computes each ancestor scroll container's `(container, current, clamped_target, css_smooth)`
+    /// needed to reveal `node` without mutating scroll state, so smooth `scrollIntoView` and
+    /// `scroll-behavior: smooth` containers can animate via [`crate::Glides`].
+    pub fn plan_reveal(
+        &self,
+        node: NodeId,
+        block: Align,
+        inline: Align,
+    ) -> Vec<(NodeId, [f32; 2], [f32; 2], bool)> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        let Some(target) = state.tree.box_of(node) else {
+            return Vec::new();
+        };
+        let tree = &state.tree;
+        let mut chain = Vec::new();
+        let mut root = target;
+        let mut at = tree.boxes[target].parent();
+        while let Some(index) = at {
+            root = index;
+            if tree.boxes[index].props.is_scroll_container() && Some(index) != tree.html {
+                chain.push(index);
+            }
+            at = tree.boxes[index].parent();
+        }
+        if tree.boxes[root].props.position != crate::props::Position::Fixed {
+            chain.extend(tree.html);
+        }
+        let placed = &state.located().placed;
+        let mut shown = placed.rect[target];
+        let mut out = Vec::new();
+        for index in chain {
+            let port = if Some(index) == tree.html {
+                Rect::new(0., 0., tree.viewport.0, tree.viewport.1)
+            } else {
+                padding_box(tree, &state.laid, placed.rect[index], index).0
+            };
+            let current = state.offsets[index];
+            let wanted = [
+                aligned(
+                    inline,
+                    shown.x - port.x,
+                    shown.width,
+                    port.width,
+                    current[0],
+                ),
+                aligned(
+                    block,
+                    shown.y - port.y,
+                    shown.height,
+                    port.height,
+                    current[1],
+                ),
+            ];
+            let (clamped, _, _) =
+                place::clamp_scroll_offset(tree, &state.laid, &state.scrollers, index, wanted);
+            let container = tree.boxes[index].node;
+            let css_smooth = state
+                .snapshot
+                .style(container, "scroll-behavior")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("smooth"));
+            shown.x -= clamped[0] - current[0];
+            shown.y -= clamped[1] - current[1];
+            out.push((container, current, clamped, css_smooth));
+        }
+        out
     }
 }

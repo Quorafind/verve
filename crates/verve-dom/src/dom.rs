@@ -21,6 +21,7 @@ mod copies;
 mod direction;
 mod edit;
 mod fields;
+mod id_index;
 mod ids;
 mod iframe;
 mod iterators;
@@ -29,6 +30,7 @@ mod mutation;
 mod named_values;
 mod names;
 mod node;
+mod query;
 mod ranges;
 mod reclaim;
 mod shadow;
@@ -48,6 +50,7 @@ pub(crate) use mutation::AttrChange;
 pub use mutation::Mutation;
 pub use names::{camel_name, css_name, parse_style};
 pub use node::{ControlState, ElementData, Instruction, Namespace, Node, NodeId, NodeKind};
+pub(crate) use query::parse_selector_cached;
 pub(crate) use ranges::{Contents, Ranges, utf16_len};
 pub use ranges::{Direction, RangeData, RangeError};
 use shadow::Shadows;
@@ -132,6 +135,8 @@ pub struct Dom {
     pub(crate) encodings: crate::charset::DocumentEncodings,
     /// How many elements have each `id` and `name`: see [`Dom::may_be_named`].
     named_values: named_values::NamedValues,
+    /// Arena-wide `id` attribute index for O(1) `getElementById` and `#id` selectors.
+    id_index: id_index::IdIndex,
     /// Trees in no tree: candidates for reclaiming.
     roots: HashSet<NodeId>,
     /// Nodes the host itself holds — the document, the places it puts things — never reclaimed.
@@ -174,6 +179,8 @@ pub struct Dom {
     target_fragment: Option<String>,
     /// Elements currently in the HTML Top Layer (e.g. `<dialog>` opened via `showModal()`).
     top_layer: Vec<NodeId>,
+    /// The element currently in fullscreen mode (`:fullscreen`), if any.
+    fullscreen: Option<NodeId>,
 }
 
 /// What changed since the arena was last asked.
@@ -227,6 +234,7 @@ impl Dom {
             attr_ids: attr_ids::AttrIds::default(),
             encodings: Default::default(),
             named_values: named_values::NamedValues::default(),
+            id_index: id_index::IdIndex::default(),
             relinked: Vec::new(),
             mutations: Vec::new(),
             record_mutations: false,
@@ -250,6 +258,7 @@ impl Dom {
             inline_inherit: false,
             target_fragment: None,
             top_layer: Vec::new(),
+            fullscreen: None,
         };
         let document = dom.create_document();
         dom.slots[split(document).0].connected = true;
@@ -288,12 +297,13 @@ impl Dom {
         self.live += 1;
         self.named_values.add_node(&node);
         self.revision = self.revision.wrapping_add(1);
-        let id = match self.free.pop() {
+        let (index, id) = match self.free.pop() {
             Some(index) => {
-                let slot = &mut self.slots[index as usize];
+                let idx = index as usize;
+                let slot = &mut self.slots[idx];
                 slot.node = Some(Arc::new(node));
                 slot.connected = false;
-                join(index as usize, slot.generation)
+                (idx, join(idx, slot.generation))
             }
             None => {
                 // 槽位编号不能侵入代数位；耗尽的槽位永不复用。
@@ -304,9 +314,12 @@ impl Dom {
                     connected: false,
                     node: Some(Arc::new(node)),
                 });
-                join(index, 0)
+                (index, join(index, 0))
             }
         };
+        if let Some(inserted) = self.slots[index].node.as_deref() {
+            self.id_index.add_node(id, inserted);
+        }
         self.roots.insert(id);
         self.mark_media(id);
         id
@@ -348,10 +361,7 @@ impl Dom {
     /// First element in the main document matching the current URL fragment, if any.
     pub fn target_element(&self) -> Option<NodeId> {
         let frag = self.target_fragment.as_deref()?;
-        self.descendants(self.document).into_iter().find(|&id| {
-            self.get(id)
-                .is_some_and(|n| n.is_element() && n.attr("id") == Some(frag))
-        })
+        self.element_by_id(self.document, frag)
     }
 
     /// Whether `id` is the document's `:target` element.
@@ -389,6 +399,36 @@ impl Dom {
     /// Elements currently in the Top Layer, bottom to top.
     pub fn top_layer(&self) -> &[NodeId] {
         &self.top_layer
+    }
+
+    /// The connected element currently in fullscreen mode, if any.
+    pub fn fullscreen(&self) -> Option<NodeId> {
+        self.fullscreen.filter(|&id| self.is_connected(id))
+    }
+
+    /// Whether `id` is currently the document's fullscreen element (`:fullscreen`).
+    pub fn is_fullscreen(&self, id: NodeId) -> bool {
+        self.fullscreen == Some(id) && self.is_connected(id)
+    }
+
+    /// Sets or clears the document's fullscreen element, keeping the Top Layer in sync and
+    /// marking affected nodes dirty for restyling. Returns the previous fullscreen element.
+    pub fn set_fullscreen(&mut self, next: Option<NodeId>) -> Option<NodeId> {
+        let next = next.filter(|&id| self.is_connected(id));
+        let prev = self.fullscreen;
+        if prev == next {
+            return prev;
+        }
+        self.fullscreen = next;
+        if let Some(old) = prev {
+            self.remove_top_layer(old);
+            self.mark(old);
+        }
+        if let Some(id) = next {
+            self.push_top_layer(id);
+            self.mark(id);
+        }
+        prev
     }
 
     /// Marks `id` changed.
@@ -437,6 +477,10 @@ impl Dom {
         nodes
     }
 
+    pub(crate) fn has_media_changes(&self) -> bool {
+        !self.media_changed.is_empty()
+    }
+
     /// What changed since the last time this was asked, and forgets it.
     pub fn take_changes(&mut self) -> Changes {
         if self.changed_set.capacity() > 256 {
@@ -476,9 +520,17 @@ impl Dom {
         std::mem::take(&mut self.moved)
     }
 
+    pub(crate) fn has_moved(&self) -> bool {
+        !self.moved.is_empty()
+    }
+
     /// The attribute changes since this was last asked, while [`Dom::watch_attrs`] is on.
     pub(crate) fn take_attr_changes(&mut self) -> Vec<AttrChange> {
         std::mem::take(&mut self.attr_log)
+    }
+
+    pub(crate) fn has_attr_changes(&self) -> bool {
+        !self.attr_log.is_empty()
     }
 
     pub(crate) fn take_relinked(&mut self) -> Vec<NodeId> {
@@ -799,7 +851,7 @@ impl Dom {
         self.hovered = path;
         for id in left.iter().chain(entered.iter()) {
             if self.exists(*id) {
-                self.mark(*id);
+                self.mark_subject(*id);
             }
         }
         (left, entered)
@@ -1020,6 +1072,12 @@ impl Dom {
         }
         if self.active.is_some_and(|active| self.contains(id, active)) {
             self.active = None;
+        }
+        if let Some(fs) = self.fullscreen
+            && self.contains(id, fs)
+        {
+            self.fullscreen = None;
+            self.remove_top_layer(fs);
         }
         self.roots.insert(id);
         self.relinked.push(id);
@@ -1262,20 +1320,11 @@ impl Dom {
     /// The first element under `root` the selector matches; `None` for one that does not parse
     /// as well as for one that matches nothing (see [`crate::css::SelectorList::parse`]).
     pub fn query(&self, root: NodeId, selector: &str) -> Option<NodeId> {
-        let selector = crate::css::SelectorList::parse(selector).ok()?;
-        let scope = self.scope_of(root);
-        selector
-            .select(self, self.descendants(root), Some(scope), true)
-            .into_iter()
-            .next()
+        self.query_checked(root, selector).ok().flatten()
     }
 
     pub fn query_all(&self, root: NodeId, selector: &str) -> Vec<NodeId> {
-        let Ok(selector) = crate::css::SelectorList::parse(selector) else {
-            return Vec::new();
-        };
-        let scope = self.scope_of(root);
-        selector.select(self, self.descendants(root), Some(scope), false)
+        self.query_all_checked(root, selector).unwrap_or_default()
     }
 
     /// Whether the node is drawn: in the document, and neither it nor anything it is in hidden

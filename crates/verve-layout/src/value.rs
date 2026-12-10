@@ -69,13 +69,15 @@ pub(crate) enum DimVal {
 pub(crate) fn length_percent_calc(text: &str, units: &Units) -> Option<DimVal> {
     let trimmed = text.trim();
     if let Some(amount) = length_calc(trimmed, units.font_size, units.root_font_size, &units.env) {
-        return Some(match (amount.px, amount.percent) {
-            (px, 0.) => DimVal::Px(px),
-            (0., percent) => DimVal::Percent(percent / 100.),
-            (px, percent) => DimVal::Calc(CalcExpr::Linear {
-                px,
-                share: percent / 100.,
-            }),
+        return Some(if !amount.has_percent {
+            DimVal::Px(amount.px)
+        } else if amount.px == 0. {
+            DimVal::Percent(amount.percent / 100.)
+        } else {
+            DimVal::Calc(CalcExpr::Linear {
+                px: amount.px,
+                share: amount.percent / 100.,
+            })
         });
     }
     let expr = parse_calc_expr(trimmed, units)?;
@@ -95,10 +97,12 @@ pub(crate) fn length_percent(text: &str, units: &Units) -> Option<Dim> {
         units.root_font_size,
         &units.env,
     )?;
-    match (amount.px, amount.percent) {
-        (px, 0.) => Some(Dim::Px(px)),
-        (0., percent) => Some(Dim::Percent(percent / 100.)),
-        _ => None,
+    if !amount.has_percent {
+        Some(Dim::Px(amount.px))
+    } else if amount.px == 0. {
+        Some(Dim::Percent(amount.percent / 100.))
+    } else {
+        None
     }
 }
 
@@ -126,6 +130,8 @@ mod tests {
         assert_eq!(length_percent("2rem", &units), Some(Dim::Px(32.)));
         assert_eq!(length_percent("10vw", &units), Some(Dim::Px(80.)));
         assert_eq!(length_percent("50%", &units), Some(Dim::Percent(0.5)));
+        assert_eq!(length_percent("0%", &units), Some(Dim::Percent(0.)));
+        assert_eq!(length_percent_calc("0%", &units), Some(DimVal::Percent(0.)));
         assert_eq!(length_percent("0", &units), Some(Dim::Px(0.)));
         assert_eq!(length_percent("auto", &units), None);
     }

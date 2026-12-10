@@ -4,9 +4,7 @@
 use boa_engine::{
     Context, JsError, JsObject, JsResult, JsString, JsValue, js_string,
     native_function::NativeFunctionPointer,
-    object::builtins::{
-        JsArray, JsArrayBuffer, JsDate, JsMap, JsPromise, JsRegExp, JsSet, JsUint8Array,
-    },
+    object::builtins::{JsArray, JsArrayBuffer, JsPromise, JsUint8Array},
     property::{Attribute, PropertyDescriptor},
 };
 
@@ -51,11 +49,11 @@ pub(crate) fn structured_clone(
     transfer: &JsValue,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let list = if transfer.is_undefined() {
-        Vec::new()
-    } else {
-        crate::dom_events::iterate_sequence(transfer, context)?
-    };
+    if transfer.is_undefined() {
+        let mut seen = crate::clone::direct::SeenMap::default();
+        return crate::clone::direct::clone_value_direct(value, &mut seen, context);
+    }
+    let list = crate::dom_events::iterate_sequence(transfer, context)?;
     let world = crate::world::current_world(context);
     structured_clone_transfer(value, &list, world, None, context).map(|(copy, _)| copy)
 }
@@ -133,19 +131,22 @@ pub(crate) fn structured_clone_transfer(
     }
 
     let mut new_ports = Vec::with_capacity(moved_ports.len());
-    let mut seen: Vec<(JsObject, JsObject)> = Vec::with_capacity(moved_ports.len());
+    let mut seen = crate::clone::direct::SeenMap::with_capacity_and_hasher(
+        moved_ports.len(),
+        Default::default(),
+    );
     for old_port in &moved_ports {
         let fresh = crate::messaging::make_port_in_world(target_world, context)?;
-        seen.push((old_port.clone(), fresh.clone()));
+        seen.insert(old_port.clone(), fresh.clone());
         new_ports.push(fresh);
     }
 
     let here = crate::world::current_world(context);
     let copy = if target_world == here {
-        clone_value(value, &mut seen, context)?
+        crate::clone::direct::clone_value_direct(value, &mut seen, context)?
     } else {
         match crate::world::in_world(context, target_world, |cx| {
-            clone_value(value, &mut seen, cx)
+            crate::clone::direct::clone_value_direct(value, &mut seen, cx)
         }) {
             Ok(copy) => copy,
             Err(err) => {
@@ -216,287 +217,26 @@ pub(crate) fn clone_text(context: &mut Context, value: &JsValue) -> String {
     format!("{shown} could not be cloned.")
 }
 
-/// `Object.prototype.toString.call(value)`: `[object Uint8Array]`, `[object Number]`.
-fn tag_of(value: &JsValue, context: &mut Context) -> JsResult<String> {
-    let to_string = context
-        .intrinsics()
-        .constructors()
-        .object()
-        .prototype()
-        .get(js_string!("toString"), context)?;
-    text_of(&crate::call(context, &to_string, value, &[])?, context)
-}
-
-/// The typed array class named `name`.
-fn typed_array_class(name: &str, context: &Context) -> Option<JsObject> {
-    let constructors = context.intrinsics().constructors();
-    let class = match name {
-        "Int8Array" => constructors.typed_int8_array(),
-        "Uint8Array" => constructors.typed_uint8_array(),
-        "Uint8ClampedArray" => constructors.typed_uint8clamped_array(),
-        "Int16Array" => constructors.typed_int16_array(),
-        "Uint16Array" => constructors.typed_uint16_array(),
-        "Int32Array" => constructors.typed_int32_array(),
-        "Uint32Array" => constructors.typed_uint32_array(),
-        "Float32Array" => constructors.typed_float32_array(),
-        "Float64Array" => constructors.typed_float64_array(),
-        "BigInt64Array" => constructors.typed_bigint64_array(),
-        "BigUint64Array" => constructors.typed_biguint64_array(),
-        _ => return None,
-    };
-    Some(class.constructor())
-}
-
-/// A deep copy, as `structuredClone` makes it: plain objects and arrays (sparse ones too),
-/// dates, regular expressions, maps, sets, the wrappers of booleans, numbers, strings and
-/// bigints, `ArrayBuffer`s, typed arrays of every kind and `DataView`s (views of one buffer
-/// staying views of one copy), errors of each kind with their message, stack and cause,
-/// `DOMException`s, blobs and files — cycles kept as cycles. Functions, symbols, promises, weak
-/// collections and the runtime's event targets and events cannot be cloned: a `DataCloneError`.
-fn clone_value(
+/// Clones a runtime `Blob` or `File` object into the current realm.
+pub(crate) fn clone_blob_object(
     value: &JsValue,
-    seen: &mut Vec<(JsObject, JsObject)>,
+    source: &JsObject,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let Some(source) = value.as_object() else {
-        if value.is_symbol() {
-            return Err(clone_error(context, value));
-        }
-        return Ok(value.clone());
-    };
-    if let Some((_, copy)) = seen
-        .iter()
-        .find(|(original, _)| JsObject::equals(original, &source))
-    {
-        return Ok(copy.clone().into());
-    }
-    if source.is_callable()
-        || crate::clone::refused(&source, context)
-        || crate::dom_events::is_platform_object(&source)
-    {
-        return Err(clone_error(context, value));
-    }
-    if let Ok(date) = JsDate::from_object(source.clone()) {
-        let copy = JsDate::new(context);
-        copy.set_time(date.get_time(context)?, context)?;
-        seen.push((source.clone(), copy.clone().into()));
-        return Ok(copy.into());
-    }
-    if let Ok(regexp) = JsRegExp::from_object(source.clone()) {
-        let pattern = JsString::from(regexp.source(context)?.as_str());
-        let flags = JsString::from(regexp.flags(context)?.as_str());
-        let copy = JsRegExp::new(pattern, flags, context)?;
-        seen.push((source.clone(), copy.clone().into()));
-        return Ok(copy.into());
-    }
-    if let Ok(buffer) = JsArrayBuffer::from_object(source.clone()) {
-        let Some(bytes) = buffer.to_vec() else {
-            return Err(clone_error_at(context, "ArrayBuffer is detached."));
-        };
-        let copy = JsUint8Array::from_iter(bytes, context)?.buffer(context)?;
-        let copy = copy.as_object().ok_or_else(|| type_error("not a buffer"))?;
-        seen.push((source.clone(), copy.clone()));
-        return Ok(copy.into());
-    }
-    let exception = source
-        .downcast_ref::<crate::dom_events::DomExceptionData>()
-        .map(|e| (e.message.clone(), e.name.clone()));
-    if let Some((message, name)) = exception {
-        let copy = crate::dom_events::dom_exception(context, &message, &name);
-        if let Some(copy) = copy.as_object() {
-            seen.push((source.clone(), copy.clone()));
-        }
-        return Ok(copy);
-    }
-    let tag = tag_of(value, context)?;
-    let kind = tag
-        .trim_start_matches("[object ")
-        .trim_end_matches(']')
-        .to_owned();
-    // A view: a typed array or a `DataView`, on a copy of its buffer.
-    let is_view = typed_array_class(&kind, context).is_some() || kind == "DataView";
-    if is_view && source.has_property(js_string!("buffer"), context)? {
-        let buffer = clone_value(&source.get(js_string!("buffer"), context)?, seen, context)?;
-        let offset = source.get(js_string!("byteOffset"), context)?;
-        let (class, length) = match typed_array_class(&kind, context) {
-            Some(class) => (class, source.get(js_string!("length"), context)?),
-            None => (
-                context
-                    .intrinsics()
-                    .constructors()
-                    .data_view()
-                    .constructor(),
-                source.get(js_string!("byteLength"), context)?,
-            ),
-        };
-        let copy = class.construct(&[buffer, offset, length], None, context)?;
-        seen.push((source.clone(), copy.clone()));
-        return Ok(copy.into());
-    }
-    match kind.as_str() {
-        "Symbol" => return Err(clone_error(context, value)),
-        // A wrapper: its primitive, wrapped again — if it really is one (a `toStringTag` can
-        // claim anything).
-        "Boolean" | "Number" | "String" | "BigInt" => {
-            let constructors = context.intrinsics().constructors();
-            let prototype = match kind.as_str() {
-                "Boolean" => constructors.boolean().prototype(),
-                "Number" => constructors.number().prototype(),
-                "String" => constructors.string().prototype(),
-                _ => constructors.bigint().prototype(),
-            };
-            let value_of = prototype.get(js_string!("valueOf"), context)?;
-            if let Ok(primitive) = crate::call(context, &value_of, value, &[]) {
-                let copy = primitive.to_object(context)?;
-                seen.push((source.clone(), copy.clone()));
-                return Ok(copy.into());
-            }
-        }
-        _ => {}
-    }
-    if let Ok(map) = JsMap::from_object(source.clone()) {
-        let copy = JsMap::new(context);
-        seen.push((source.clone(), copy.clone().into()));
-        let entries = crate::dom_events::iterate(&map.entries(context)?.into(), context)?;
-        for pair in entries {
-            let pair = pair.as_object().ok_or_else(|| type_error("a map entry"))?;
-            let key = clone_value(&pair.get(0, context)?, seen, context)?;
-            let item = clone_value(&pair.get(1, context)?, seen, context)?;
-            copy.set(key, item, context)?;
-        }
-        return Ok(copy.into());
-    }
-    if let Ok(set) = JsSet::from_object(source.clone()) {
-        let copy = JsSet::new(context);
-        seen.push((source.clone(), copy.clone().into()));
-        let values = crate::dom_events::iterate(&set.values(context)?.into(), context)?;
-        for item in values {
-            let item = clone_value(&item, seen, context)?;
-            copy.add(item, context)?;
-        }
-        return Ok(copy.into());
-    }
-    if source.is::<boa_engine::builtins::error::Error>() {
-        return clone_error_object(&source, seen, context);
-    }
-    // A blob, or a file: its bytes, type, and a file's name and date.
-    if source.has_own_property(js_string!("__bytes"), context)? {
-        let bytes = blob_bytes(value, context)?;
-        let kind = text_of(&source.get(js_string!("type"), context)?, context)?;
-        let is_file = source.has_own_property(js_string!("lastModified"), context)?;
-        let class = context.global_object().get(
-            JsString::from(if is_file { "File" } else { "Blob" }),
-            context,
-        )?;
-        let copy = made_by(&class, context)?;
-        dress_blob(&copy, bytes, &kind, context)?;
-        if is_file {
-            for key in ["name", "lastModified"] {
-                let item = source.get(JsString::from(key), context)?;
-                copy.set(JsString::from(key), item, false, context)?;
-            }
-        }
-        seen.push((source.clone(), copy.clone()));
-        return Ok(copy.into());
-    }
-    let copy = if source.is_array() {
-        JsArray::new(context)?.into()
-    } else {
-        object(context)
-    };
-    seen.push((source.clone(), copy.clone()));
-    if source.is_array() {
-        // Its length, so a sparse array stays as long, holes and all.
-        let length = source.get(js_string!("length"), context)?;
-        copy.set(js_string!("length"), length, false, context)?;
-    }
-    copy_own(&source, &copy, seen, context)?;
-    Ok(copy.into())
-}
-
-/// Copies `source`'s own enumerable string keys, as `Object.keys` lists them, onto `copy`.
-fn copy_own(
-    source: &JsObject,
-    copy: &JsObject,
-    seen: &mut Vec<(JsObject, JsObject)>,
-    context: &mut Context,
-) -> JsResult<()> {
-    let keys_fn = context
-        .intrinsics()
-        .constructors()
-        .object()
-        .constructor()
-        .get(js_string!("keys"), context)?;
-    let keys = crate::call(
+    let bytes = blob_bytes(value, context)?;
+    let kind = text_of(&source.get(js_string!("type"), context)?, context)?;
+    let is_file = source.has_own_property(js_string!("lastModified"), context)?;
+    let class = context.global_object().get(
+        JsString::from(if is_file { "File" } else { "Blob" }),
         context,
-        &keys_fn,
-        &JsValue::undefined(),
-        &[source.clone().into()],
     )?;
-    for key in crate::native::list_of(&keys, context)? {
-        let key = key.to_property_key(context)?;
-        let item = source.get(key.clone(), context)?;
-        let item = clone_value(&item, seen, context)?;
-        copy.set(key, item, false, context)?;
-    }
-    Ok(())
-}
-
-/// An error, of its own kind when that is one of JavaScript's: its message, its stack, its
-/// cause.
-fn clone_error_object(
-    source: &JsObject,
-    seen: &mut Vec<(JsObject, JsObject)>,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let name = source.get(js_string!("name"), context)?;
-    let name = if name.is_string() {
-        text_of(&name, context)?
-    } else {
-        String::new()
-    };
-    let constructors = context.intrinsics().constructors();
-    let class = match name.as_str() {
-        "EvalError" => constructors.eval_error(),
-        "RangeError" => constructors.range_error(),
-        "ReferenceError" => constructors.reference_error(),
-        "SyntaxError" => constructors.syntax_error(),
-        "TypeError" => constructors.type_error(),
-        "URIError" => constructors.uri_error(),
-        _ => constructors.error(),
-    }
-    .constructor();
-    let message = source.get(js_string!("message"), context)?;
-    let args = if message.is_undefined() {
-        Vec::new()
-    } else {
-        vec![js_text(&text_of(&message, context)?)]
-    };
-    let copy = class.construct(&args, None, context)?;
-    seen.push((source.clone(), copy.clone()));
-    let stack = source.get(js_string!("stack"), context)?;
-    if stack.is_string() {
-        copy.define_property_or_throw(
-            js_string!("stack"),
-            PropertyDescriptor::builder()
-                .value(stack)
-                .writable(true)
-                .enumerable(false)
-                .configurable(true),
-            context,
-        )?;
-    }
-    if source.has_own_property(js_string!("cause"), context)? {
-        let cause = clone_value(&source.get(js_string!("cause"), context)?, seen, context)?;
-        copy.define_property_or_throw(
-            js_string!("cause"),
-            PropertyDescriptor::builder()
-                .value(cause)
-                .writable(true)
-                .enumerable(false)
-                .configurable(true),
-            context,
-        )?;
+    let copy = made_by(&class, context)?;
+    dress_blob(&copy, bytes, &kind, context)?;
+    if is_file {
+        for key in ["name", "lastModified"] {
+            let item = source.get(JsString::from(key), context)?;
+            copy.set(JsString::from(key), item, false, context)?;
+        }
     }
     Ok(copy.into())
 }
@@ -758,6 +498,44 @@ pub fn install(context: &mut Context) -> JsResult<()> {
         .duration_since(web_time::UNIX_EPOCH)
         .map_or(0., |d| d.as_millis() as f64);
     performance.set(js_string!("timeOrigin"), origin, false, context)?;
+    // Legacy Navigation Timing (`performance.timing` / `performance.navigation`) still read by
+    // many production websites for telemetry and first-paint calculations.
+    let timing = object(context);
+    let origin_ms = origin.floor();
+    for name in [
+        "navigationStart",
+        "fetchStart",
+        "domainLookupStart",
+        "domainLookupEnd",
+        "connectStart",
+        "connectEnd",
+        "secureConnectionStart",
+        "requestStart",
+        "responseStart",
+        "responseEnd",
+        "domLoading",
+        "domInteractive",
+        "domContentLoadedEventStart",
+        "domContentLoadedEventEnd",
+        "domComplete",
+        "loadEventStart",
+        "loadEventEnd",
+    ] {
+        timing.set(JsString::from(name), origin_ms, false, context)?;
+    }
+    for name in [
+        "unloadEventStart",
+        "unloadEventEnd",
+        "redirectStart",
+        "redirectEnd",
+    ] {
+        timing.set(JsString::from(name), 0, false, context)?;
+    }
+    performance.set(js_string!("timing"), timing, false, context)?;
+    let navigation = object(context);
+    navigation.set(js_string!("type"), 0, false, context)?;
+    navigation.set(js_string!("redirectCount"), 0, false, context)?;
+    performance.set(js_string!("navigation"), navigation, false, context)?;
     // No timeline is kept, so recording an entry records nothing. That
     // includes Node's `markResourceTiming`, which undici's `fetch` calls as
     // every response body ends.

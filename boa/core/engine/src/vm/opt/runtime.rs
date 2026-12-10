@@ -11,7 +11,7 @@ use std::rc::Rc;
 use boa_heap::{CellPtr, RawValue, ValueTag, Visitor};
 use boa_jit_abi::{
     Bump, InstanceType, JitContext, MAX_T2_SELF_RECURSION, NULL_BITS, ObjectFlags, RuntimeFn,
-    Status, UNDEFINED_BITS,
+    Status, UNDEFINED_BITS, ZERO_REQUEST_FLAG,
 };
 use boa_masm::Assembler;
 use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
@@ -39,15 +39,17 @@ use crate::vm::source_info::SourceInfo;
 use crate::vm::{CompletionRecord, Lent};
 
 use super::code::OptCode;
-use super::deopt::{handle_t2_deopt, resume_deopted_direct_t2};
+use super::deopt::{handle_t2_deopt, handle_t2_try_exception, resume_deopted_direct_t2};
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{
     rt_t2_add_chain, rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice,
-    rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_get_sync_iter, rt_t2_iter_step,
-    rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set, rt_t2_new_map, rt_t2_new_set,
-    rt_t2_regexp_exec_bool, rt_t2_set_add, rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has,
-    rt_t2_set_keyed_generic, rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain,
-    rt_t2_string_append_owned, rt_t2_write_barrier,
+    rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_get_sync_iter, rt_t2_in, rt_t2_instance_of,
+    rt_t2_iter_step, rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set, rt_t2_new_map,
+    rt_t2_new_set, rt_t2_parse_float, rt_t2_reflect_get, rt_t2_regexp_exec_bool, rt_t2_set_add,
+    rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic,
+    rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain, rt_t2_string_append_owned,
+    rt_t2_string_char, rt_t2_string_cmp, rt_t2_to_number, rt_t2_typeof, rt_t2_weak_map_delete,
+    rt_t2_weak_map_get, rt_t2_weak_map_has, rt_t2_weak_map_set, rt_t2_write_barrier,
 };
 use super::native_call::{
     NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline,
@@ -56,10 +58,10 @@ use super::osr::OSR_BUF_LEN;
 use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 
 /// Maximum number of deoptimization buffer slots supported per exit point.
-pub(super) const MAX_DEOPT_SLOTS: usize = 384;
+pub(super) const MAX_DEOPT_SLOTS: usize = 512;
 /// Maximum nested T2 frames on the native stack (via `CallGeneric` / `host_call_depth`) before
 /// yielding to the flat VM loop, preventing OS stack overflow on 1 `MiB` Windows threads.
-const MAX_T2_NATIVE_DEPTH: usize = 48;
+pub(super) const MAX_T2_NATIVE_DEPTH: usize = 48;
 /// Maximum external RC leaves pinned per active T2 frame before soft-deoptimizing to drain them.
 const MAX_RC_PIN_POOL: usize = 16384;
 
@@ -130,6 +132,9 @@ pub(crate) struct T2Trampolines {
     pub(crate) new_set: *const u8,
     pub(crate) get_sync_iter: *const u8,
     pub(crate) iter_step: *const u8,
+    pub(crate) reflect_get: *const u8,
+    pub(crate) in_op: *const u8,
+    pub(crate) instance_of: *const u8,
 }
 
 impl T2Trampolines {
@@ -153,6 +158,9 @@ impl T2Trampolines {
             new_set: ptr::null(),
             get_sync_iter: ptr::null(),
             iter_step: ptr::null(),
+            reflect_get: ptr::null(),
+            in_op: ptr::null(),
+            instance_of: ptr::null(),
         }
     }
 }
@@ -245,6 +253,21 @@ impl T2SafepointTrampoline {
     /// Emits and maps the shared `IterStep` safepoint trampoline.
     pub(crate) fn new_iter_step(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
         Self::new_for_target(live, rt_t2_iter_step as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `ReflectGet` safepoint trampoline.
+    pub(crate) fn new_reflect_get(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_reflect_get as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `In` safepoint trampoline.
+    pub(crate) fn new_in(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_in as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `InstanceOf` safepoint trampoline.
+    pub(crate) fn new_instance_of(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_instance_of as *const () as usize as u64)
     }
 
     pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
@@ -373,7 +396,7 @@ pub(super) fn pin_rc_return(exec: &mut T2ExecCtx, context: &mut Context, traced:
 }
 
 #[inline]
-fn refresh_jit_bump(exec: &mut T2ExecCtx, heap: &boa_heap::Heap) {
+pub(super) fn refresh_jit_bump(exec: &mut T2ExecCtx, heap: &boa_heap::Heap) {
     let w = heap.jit_bump_window();
     exec.jcx.bump = w;
     exec.bump_start = w.cursor;
@@ -412,6 +435,29 @@ impl Drop for T2BumpRefreshGuard {
     }
 }
 
+/// Conservatively marks all live `Object` cells in the suspended T2 frame's `user_stack_maps`
+/// dirty when a slow-path TLAB allocation triggers GC. This preserves generational write-barrier
+/// soundness when `escape.rs` retains young-object sets across adjacent `Allocate`/`AllocElements`
+/// instructions on the fast path.
+#[cold]
+fn dirty_live_t2_objects_after_gc(opt_cell: CellPtr, ret_pc: usize, caller_sp: usize) {
+    // SAFETY: `opt_cell` is pinned for the duration of the active T2 execution frame.
+    let opt = unsafe { OptCode::from_cell(opt_cell) };
+    if let Some(rel) = ret_pc.checked_sub(opt.entry_ptr() as usize)
+        && let Ok(rel_u32) = u32::try_from(rel)
+        && let Ok(idx) = opt.safepoints.binary_search_by_key(&rel_u32, |(pc, _)| *pc)
+    {
+        for &slot_off in &opt.safepoints[idx].1 {
+            // SAFETY: Cranelift `user_stack_maps` guarantees `caller_sp + slot_off` holds a live
+            // 8-byte aligned `Repr::Tagged` value in the suspended T2 frame.
+            let bits = unsafe { *((caller_sp + slot_off as usize) as *const u64) };
+            if let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(bits)) {
+                boa_heap::mark_dirty_cell(cell);
+            }
+        }
+    }
+}
+
 extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_cap: u64) -> u64 {
     // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
@@ -425,6 +471,7 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_c
     let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
         return UNDEFINED_BITS;
     };
+    let gc_before = context.heap.stats().collections;
     // Sentinel `shape_bits == 0` allocates a dense `ElementsCell` of `bytes_or_cap` slots.
     if shape_bits == 0 {
         let _sp_guard = T2SafepointGuard::push(
@@ -443,10 +490,18 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_c
             let _ = context.collect_heap_auto();
         }
         let cap = u32::try_from(bytes_or_cap).unwrap_or(4);
-        return crate::object::elements::Elements::alloc_in(cap, &mut context.heap)
+        let out = crate::object::elements::Elements::alloc_in(cap, &mut context.heap)
             .cell_ptr()
             .to_raw_value()
             .map_or(UNDEFINED_BITS, RawValue::to_bits);
+        if context.heap.stats().collections != gc_before {
+            dirty_live_t2_objects_after_gc(
+                opt_cell,
+                exec.safepoint_ret_pc,
+                exec.safepoint_caller_sp,
+            );
+        }
+        return out;
     }
     let Some(shape_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(shape_bits))
     else {
@@ -479,9 +534,46 @@ extern "C" fn rt_t2_alloc_slow(jcx: *mut JitContext, shape_bits: u64, bytes_or_c
         }
         _ => alloc_ordinary_cell_in(live_shape, ObjectFlags::EMPTY, &mut context.heap),
     };
+    if context.heap.stats().collections != gc_before {
+        dirty_live_t2_objects_after_gc(opt_cell, exec.safepoint_ret_pc, exec.safepoint_caller_sp);
+    }
     obj_cell
         .to_raw_value()
         .map_or(UNDEFINED_BITS, RawValue::to_bits)
+}
+
+/// Returns a stable pointer to `Requests::flags` (`AtomicU8`), or [`ZERO_REQUEST_FLAG`] when no
+/// interrupt/sampling handle is attached to `context`.
+#[inline]
+pub(super) fn requests_flags_ptr(context: &Context) -> usize {
+    context.vm.requests.as_deref().map_or_else(
+        || ptr::from_ref(&ZERO_REQUEST_FLAG) as usize,
+        |r| r.flags.as_ptr() as usize,
+    )
+}
+
+/// Cold zero-GC runtime helper invoked from T2 loop headers and self-recursion sites when
+/// `*(jcx.requests_flags_ptr) != 0`.
+///
+/// Returns `0` when execution should continue (e.g. a profiler sample was taken) and `1` when an
+/// uncatchable host interrupt has been stored in `context.vm.pending_exception`.
+pub(super) extern "C" fn rt_t2_poll_requests(jcx: *mut JitContext) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    if exec.context.is_null() {
+        return 0;
+    }
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+    let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
+    match context.serve_requests() {
+        Ok(()) => 0,
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            1
+        }
+    }
 }
 
 extern "C" fn rt_t2_call_generic(
@@ -495,6 +587,19 @@ extern "C" fn rt_t2_call_generic(
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
     // SAFETY: `exec.context` points to the live active `Context`.
     let context = unsafe { &mut *exec.context };
+    if context
+        .vm
+        .requests
+        .as_deref()
+        .is_some_and(|r| r.flags.load(core::sync::atomic::Ordering::Relaxed) != 0)
+    {
+        let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
+        if let Err(err) = context.serve_requests() {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            return UNDEFINED_BITS;
+        }
+    }
     let argc = usize::try_from(argc_u64).unwrap_or(0);
 
     let args_slice: &[u64] = if argc == 0 || args_ptr.is_null() {
@@ -538,6 +643,11 @@ extern "C" fn rt_t2_call_generic(
         },
     );
     let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
+    if let Err(err) = context.check_interrupt() {
+        context.vm.pending_exception = Some(err);
+        exec.jcx.pending_exception = 1;
+        return UNDEFINED_BITS;
+    }
 
     // Fast path 2: direct `RegExp.prototype.exec(string)` avoiding `JsObject::call` and string clone.
     if let Some(res_bits) =
@@ -577,6 +687,10 @@ extern "C" fn rt_t2_call_generic(
         }
         callee_obj.call(&this_val, &js_args, context)
     };
+
+    // Refresh in case the callee attached the first interrupt/sample handle or Latin-1 char table.
+    exec.jcx.requests_flags_ptr = requests_flags_ptr(context);
+    exec.jcx.perm_latin1_chars = context.perm_latin1_chars_ptr_or_null();
 
     match call_res {
         Ok(val) => {
@@ -631,6 +745,11 @@ extern "C" fn rt_t2_construct_generic(
         },
     );
     let _native_shadow = NativeShadowSyncGuard::sync_from(exec, context, exec.native_sp_head);
+    if let Err(err) = context.check_interrupt() {
+        context.vm.pending_exception = Some(err);
+        exec.jcx.pending_exception = 1;
+        return UNDEFINED_BITS;
+    }
 
     let args_slice: &[u64] = if argc == 0 || args_ptr.is_null() {
         &[]
@@ -667,6 +786,10 @@ extern "C" fn rt_t2_construct_generic(
         }
         ctor_obj.construct(&js_args, None, context)
     };
+
+    // Refresh in case the constructor attached the first interrupt/sample handle or Latin-1 table.
+    exec.jcx.requests_flags_ptr = requests_flags_ptr(context);
+    exec.jcx.perm_latin1_chars = context.perm_latin1_chars_ptr_or_null();
 
     match ctor_res {
         Ok(obj) => obj
@@ -739,13 +862,13 @@ fn try_direct_regexp_exec(
     }
 }
 
-struct DirectShadowGuard {
+pub(super) struct DirectShadowGuard {
     context: *mut Context,
 }
 
 impl DirectShadowGuard {
     #[inline]
-    fn push(context: &mut Context, source_info: *const SourceInfo) -> Self {
+    pub(super) fn push(context: &mut Context, source_info: *const SourceInfo) -> Self {
         // SAFETY: `source_info` points to heap-boxed `OptCode::source_info`, which stays live and
         // unmoved until this guard pops before returning from `try_direct_t2_call`.
         let lent = unsafe { Lent::lend(&*source_info) };
@@ -764,10 +887,9 @@ impl Drop for DirectShadowGuard {
     }
 }
 
-fn compute_fast_call_limit(context: &Context, parent_fast_depth: usize) -> u32 {
+pub(super) fn compute_fast_call_limit(context: &Context, parent_fast_depth: usize) -> u32 {
     let opts = context.vm.jit_options;
     if opts.deopt_stress != DeoptStress::Off
-        || context.vm.requests.is_some()
         || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
     {
         return 0;
@@ -804,7 +926,6 @@ fn try_direct_t2_call(
     let parent_native_depth = parent_exec.fast_call_depth as usize;
     let opts = context.vm.jit_options;
     if opts.deopt_stress != DeoptStress::Off
-        || context.vm.requests.is_some()
         || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
         || context
             .vm
@@ -1005,6 +1126,8 @@ fn try_direct_t2_call(
             code_invalidated: inv_ptr,
             self_depth: init_self_depth,
             self_entry: entry_ptr as usize,
+            requests_flags_ptr: requests_flags_ptr(context),
+            perm_latin1_chars: context.perm_latin1_chars_ptr_or_null(),
             ..JitContext::default()
         },
         context: ptr::from_mut(context),
@@ -1092,7 +1215,15 @@ fn try_direct_t2_call(
     }
     if status == Status::Exception as u32 {
         context.vm.t2_rc_pin_pool.truncate(child_rc_base);
-        if has_for_of_handlers && !context.protectors().is_intact(ProtectorKind::ArrayIterator) {
+        let is_engine_err = context
+            .vm
+            .pending_exception
+            .as_ref()
+            .is_some_and(|e| e.as_engine().is_some());
+        if !is_engine_err
+            && has_for_of_handlers
+            && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
+        {
             close_invalidated_array_iter_on_throw(context);
         }
         if parent_had_bump {
@@ -1178,6 +1309,7 @@ fn try_direct_t2_call(
 pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeFn::COUNT] {
     let mut table = [ptr::null::<u8>(); RuntimeFn::COUNT];
     table[RuntimeFn::Deoptimize.index()] = rt_t2_deoptimize as *const u8;
+    table[RuntimeFn::TieringCheck.index()] = rt_t2_poll_requests as *const u8;
     table[RuntimeFn::WriteBarrier.index()] = rt_t2_write_barrier as *const u8;
     table[RuntimeFn::GetNamedGeneric.index()] = rt_t2_get_global_decl as *const u8;
     table[RuntimeFn::SetNamedGeneric.index()] = rt_t2_store_inobject_rc as *const u8;
@@ -1205,6 +1337,18 @@ pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeF
     table[RuntimeFn::SetDelete.index()] = rt_t2_set_delete as *const u8;
     table[RuntimeFn::GetSyncIter.index()] = tramps.get_sync_iter;
     table[RuntimeFn::IterStep.index()] = tramps.iter_step;
+    table[RuntimeFn::StringChar.index()] = rt_t2_string_char as *const u8;
+    table[RuntimeFn::StringCmp.index()] = rt_t2_string_cmp as *const u8;
+    table[RuntimeFn::ParseFloat.index()] = rt_t2_parse_float as *const u8;
+    table[RuntimeFn::ToNumber.index()] = rt_t2_to_number as *const u8;
+    table[RuntimeFn::WeakMapGet.index()] = rt_t2_weak_map_get as *const u8;
+    table[RuntimeFn::WeakMapSet.index()] = rt_t2_weak_map_set as *const u8;
+    table[RuntimeFn::WeakMapHas.index()] = rt_t2_weak_map_has as *const u8;
+    table[RuntimeFn::WeakMapDelete.index()] = rt_t2_weak_map_delete as *const u8;
+    table[RuntimeFn::ReflectGet.index()] = tramps.reflect_get;
+    table[RuntimeFn::TypeOf.index()] = rt_t2_typeof as *const u8;
+    table[RuntimeFn::In.index()] = tramps.in_op;
+    table[RuntimeFn::InstanceOf.index()] = tramps.instance_of;
     table
 }
 
@@ -1442,6 +1586,8 @@ fn invoke_opt_code(
             code_invalidated: launch.inv_ptr,
             self_depth: launch.init_self_depth,
             self_entry: if is_osr { 0 } else { launch.entry_ptr as usize },
+            requests_flags_ptr: requests_flags_ptr(context),
+            perm_latin1_chars: context.perm_latin1_chars_ptr_or_null(),
             ..JitContext::default()
         },
         context: ptr::from_mut(context),
@@ -1491,6 +1637,23 @@ fn invoke_opt_code(
             let deopt_slice = unsafe {
                 core::slice::from_raw_parts(deopt_buf.as_ptr().cast::<u64>(), MAX_DEOPT_SLOTS)
             };
+            if context.vm.pending_exception.is_some()
+                && let Some(exc_pc) = unsafe {
+                    OptCode::from_cell(opt_root.cell_ptr())
+                        .try_exc_pc_for_deopt(exec_ctx.last_deopt_id)
+                }
+            {
+                let flow = handle_t2_try_exception(
+                    context,
+                    opt_root,
+                    exec_ctx.last_deopt_id,
+                    deopt_slice,
+                    exc_pc,
+                    base_iter_len,
+                );
+                context.vm.t2_rc_pin_pool.truncate(rc_base);
+                return Some(flow);
+            }
             let pushed_inlined = handle_t2_deopt(
                 context,
                 opt_root,
@@ -1509,17 +1672,24 @@ fn invoke_opt_code(
         }
         _ => {
             context.vm.t2_rc_pin_pool.truncate(rc_base);
-            if exec_ctx.active_generic_iters > 0 {
-                close_active_generic_iters_on_throw(
-                    context,
-                    exec_ctx.active_generic_iters,
-                    base_iter_len,
-                );
-            }
-            if launch.has_for_of_handlers
-                && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
-            {
-                close_invalidated_array_iter_on_throw(context);
+            let is_engine_err = context
+                .vm
+                .pending_exception
+                .as_ref()
+                .is_some_and(|e| e.as_engine().is_some());
+            if !is_engine_err {
+                if exec_ctx.active_generic_iters > 0 {
+                    close_active_generic_iters_on_throw(
+                        context,
+                        exec_ctx.active_generic_iters,
+                        base_iter_len,
+                    );
+                }
+                if launch.has_for_of_handlers
+                    && !context.protectors().is_intact(ProtectorKind::ArrayIterator)
+                {
+                    close_invalidated_array_iter_on_throw(context);
+                }
             }
             Some(context.handle_throw())
         }

@@ -232,7 +232,7 @@ docs/                      User guides, compatibility matrix, JIT & architecture
 
 ---
 
-## Known Limitations (v0.2.0 / v39.2.0-verve.2 / browser v0.1.0)
+## Known Limitations (v0.2.0 / v39.2.0-verve.3 / browser v0.1.1)
 
 - **JIT v2 AArch64 codegen**: T1/T2 native code generation currently targets `x86_64`; `aarch64` builds run safely on the T0 interpreter until AArch64 codegen lands.
 - **Chromium-only features**: WebRTC, `printToPDF`, `desktopCapturer`, Chrome extensions, `<webview>`, Widevine/DRM, and Chrome DevTools Protocol remain out of scope (`WebGL 1/2` and `WebGPU` are enabled in `verve-browser` and opt-in via `verve-dom`'s `gpu` feature; use `VERVE_TRACE_STARTUP` and `VERVE_JS_PROFILE` for profiling, see [docs/electron/perf.md](docs/electron/perf.md)).

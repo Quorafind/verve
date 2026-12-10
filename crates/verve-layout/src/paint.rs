@@ -24,7 +24,7 @@ pub(crate) use text::{EditableCaret, Text};
 
 use crate::display_list::{
     Border, BorderImageItem, BoxItem, DisplayList, Fill, FilterItem, ObjectFit, PaintItem,
-    RasterSpec, TransformItem, VectorSpec,
+    RasterSpec, StickyItem, TransformItem, VectorSpec,
 };
 use crate::effects::{BlendMode, FilterOp};
 use crate::layout::Laid;
@@ -41,14 +41,22 @@ pub(crate) enum Effect {
     Clip(Rect, [f32; 4]),
     /// The content of a scroll frame, moved by the container's offset when replayed.
     Scroll(verve_dom::NodeId),
+    /// A dynamic sticky frame, moved by its sticky offset on replay.
+    Sticky(Box<StickyItem>),
     /// An opacity group, told apart by the stacking context that makes it.
     Opacity(f32, usize),
     /// A mask, told apart by the stacking context that makes it.
     Mask(Arc<MaskItem>, usize),
-    /// A non-translation 2D affine transform in its enclosing scroll frames' space.
-    Transform([f32; 6], Vec<verve_dom::NodeId>, usize),
-    /// A `filter` effect group in its enclosing scroll frames' space.
-    Filter(Rect, Vec<FilterOp>, Vec<verve_dom::NodeId>, usize),
+    /// A non-translation 2D affine transform in its enclosing scroll + sticky frames' space.
+    Transform([f32; 6], Vec<verve_dom::NodeId>, Option<StickyItem>, usize),
+    /// A `filter` effect group in its enclosing scroll + sticky frames' space.
+    Filter(
+        Rect,
+        Vec<FilterOp>,
+        Vec<verve_dom::NodeId>,
+        Option<StickyItem>,
+        usize,
+    ),
     /// A `mix-blend-mode` compositing group.
     Blend(BlendMode, usize),
 }
@@ -225,6 +233,11 @@ impl Painter<'_> {
         let node = self.tree.boxes[index].node;
         let (width, height) = self.tree.viewport;
         let snapshot = self.text.snapshot;
+        let fallback_color = if snapshot.dom.is_fullscreen(node) {
+            [0., 0., 0., 1.]
+        } else {
+            [0., 0., 0., 0.1]
+        };
         let (background, background_blend) = if let Some(pseudo) = snapshot
             .pseudo
             .get(&(node, verve_dom::css::PseudoElement::Backdrop))
@@ -243,12 +256,12 @@ impl Painter<'_> {
                 &mut self.rasters,
             );
             if fills.is_empty() {
-                (vec![Fill::Color([0., 0., 0., 0.1])], Vec::new())
+                (vec![Fill::Color(fallback_color)], Vec::new())
             } else {
                 (fills, blends)
             }
         } else {
-            (vec![Fill::Color([0., 0., 0., 0.1])], Vec::new())
+            (vec![Fill::Color(fallback_color)], Vec::new())
         };
         self.items.push(PaintItem::Box(Box::new(BoxItem {
             node,
@@ -292,16 +305,18 @@ impl Painter<'_> {
             self.groups.push(Effect::Mask(mask, index));
         }
         if let Some(matrix) = self.placed.transform[index] {
-            let scrolls = self.scrolls_of(index);
-            self.groups.push(Effect::Transform(matrix, scrolls, index));
+            let (scrolls, sticky) = self.scrolls_and_sticky_of(index);
+            self.groups
+                .push(Effect::Transform(matrix, scrolls, sticky, index));
         }
         let paint = &self.tree.boxes[index].props.paint;
         if !paint.filters().is_empty() {
-            let scrolls = self.scrolls_of(index);
+            let (scrolls, sticky) = self.scrolls_and_sticky_of(index);
             self.groups.push(Effect::Filter(
                 self.placed.paint_rect[index],
                 paint.filters().to_vec(),
                 scrolls,
+                sticky,
                 index,
             ));
         }
@@ -337,9 +352,23 @@ impl Painter<'_> {
             .into_iter()
             .filter_map(|entry| match entry {
                 Around::Scroll(node) => Some(node),
-                Around::Clip(..) => None,
+                Around::Clip(..) | Around::Sticky(_) => None,
             })
             .collect()
+    }
+
+    /// Enclosing scroll-frame nodes and optional dynamic sticky constraint of box `index`.
+    fn scrolls_and_sticky_of(&self, index: usize) -> (Vec<verve_dom::NodeId>, Option<StickyItem>) {
+        let mut scrolls = Vec::new();
+        let mut sticky = None;
+        for entry in around(self.tree, self.laid, self.placed, index) {
+            match entry {
+                Around::Scroll(node) => scrolls.push(node),
+                Around::Sticky(spec) => sticky = Some(*spec),
+                Around::Clip(..) => {}
+            }
+        }
+        (scrolls, sticky)
     }
 
     /// A geometric `clip-path` (`polygon()`, `circle()`, `ellipse()`, `path()`) turned into a
@@ -797,6 +826,7 @@ impl Painter<'_> {
         wanted.extend(around.iter().map(|entry| match entry {
             Around::Clip(rect, radii) => Effect::Clip(*rect, *radii),
             Around::Scroll(node) => Effect::Scroll(*node),
+            Around::Sticky(spec) => Effect::Sticky(spec.clone()),
         }));
         self.enter(&wanted);
     }
@@ -813,6 +843,7 @@ impl Painter<'_> {
             match self.open.pop() {
                 Some(Effect::Clip(..)) => self.items.push(PaintItem::PopClip),
                 Some(Effect::Scroll(_)) => self.items.push(PaintItem::PopScroll),
+                Some(Effect::Sticky(_)) => self.items.push(PaintItem::PopSticky),
                 Some(Effect::Opacity(..)) => self.items.push(PaintItem::PopOpacity),
                 Some(Effect::Mask(..)) => self.items.push(PaintItem::PopMask),
                 Some(Effect::Transform(..)) => self.items.push(PaintItem::PopTransform),
@@ -828,19 +859,25 @@ impl Painter<'_> {
                     radii: *radii,
                 },
                 Effect::Scroll(node) => PaintItem::PushScroll { node: *node },
-                Effect::Opacity(opacity, _) => PaintItem::PushOpacity(*opacity),
+                Effect::Sticky(spec) => PaintItem::PushSticky(spec.clone()),
+                Effect::Opacity(opacity, box_idx) => PaintItem::PushOpacity {
+                    node: self.tree.boxes[*box_idx].node,
+                    opacity: *opacity,
+                },
                 Effect::Mask(mask, _) => PaintItem::PushMask(Arc::clone(mask)),
-                Effect::Transform(matrix, scrolls, _) => {
+                Effect::Transform(matrix, scrolls, sticky, _) => {
                     PaintItem::PushTransform(Box::new(TransformItem {
                         matrix: *matrix,
                         scrolls: scrolls.clone(),
+                        sticky: sticky.clone(),
                     }))
                 }
-                Effect::Filter(bounds, filters, scrolls, _) => {
+                Effect::Filter(bounds, filters, scrolls, sticky, _) => {
                     PaintItem::PushFilter(Box::new(FilterItem {
                         bounds: *bounds,
                         filters: filters.clone(),
                         scrolls: scrolls.clone(),
+                        sticky: sticky.clone(),
                     }))
                 }
                 Effect::Blend(mode, _) => PaintItem::PushBlendMode(*mode),

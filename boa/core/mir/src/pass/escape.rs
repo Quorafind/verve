@@ -88,7 +88,8 @@ impl AllocCand {
             && o == self.obj
         {
             SraOp::LoadFixed(off, repr)
-        } else if let Op::StoreField(o, FieldKind::Fixed, off, val, _) = *op
+        } else if let Op::StoreField(o, FieldKind::Fixed, off, val, _)
+        | Op::StoreFieldChecked(o, off, val, _, false) = *op
             && o == self.obj
             && val != self.obj
         {
@@ -416,7 +417,9 @@ fn clone_fs_replacing_rec(
     for r in &mut cloned.registers {
         *r = replace_fs_val_rec(func, *r, target, repl, alloc_cache);
     }
-    func.frame_states.push(cloned)
+    let new_id = func.frame_states.push(cloned);
+    func.propagate_try_exc_pc(fs_id, new_id);
+    new_id
 }
 
 fn replace_fs_val_rec(
@@ -491,32 +494,81 @@ pub(crate) fn fs_mentions_val(func: &Func, root: FsId, target: ValueId) -> bool 
     false
 }
 
-fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
-    let mut simplified = 0usize;
+fn compute_young_in_sets(func: &Func, dom: &DomTree) -> Vec<Option<HashSet<ValueId>>> {
     let n = func.blocks.len();
-    let mut reach_preds = vec![0usize; n];
-    let mut single_pred = vec![None; n];
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for &bid in dom.rpo() {
-        func.blocks[bid].term.visit_edges(|dst, _| {
-            let idx = dst.index();
-            reach_preds[idx] += 1;
-            single_pred[idx] = Some(bid);
-        });
+        func.blocks[bid]
+            .term
+            .visit_edges(|dst, _| preds[dst.index()].push(bid));
     }
-    let mut exit_young: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
+
+    // Standard forward must-analysis (set intersection across all reachable predecessors):
+    // an allocation stays in `young` at block entry iff it is guaranteed young on EVERY incoming
+    // path (preserving young across non-GC diamonds like `if/else` in constructors while clearing
+    // whenever any predecessor calls a non-TLAB GC-capable helper or loops back).
+    let mut in_young: Vec<Option<HashSet<ValueId>>> = vec![None; n];
+    let mut out_young: Vec<Option<HashSet<ValueId>>> = vec![None; n];
+    for _ in 0..8 {
+        let mut changed = false;
+        for &bid in dom.rpo() {
+            let entry_set = if bid == func.entry || preds[bid.index()].is_empty() {
+                HashSet::new()
+            } else {
+                let mut acc: Option<HashSet<ValueId>> = None;
+                let mut any_unvisited = false;
+                for &p in &preds[bid.index()] {
+                    if let Some(ref po) = out_young[p.index()] {
+                        match &mut acc {
+                            None => acc = Some(po.clone()),
+                            Some(cur) => cur.retain(|v| po.contains(v)),
+                        }
+                    } else {
+                        any_unvisited = true;
+                    }
+                }
+                if any_unvisited {
+                    HashSet::new()
+                } else {
+                    acc.unwrap_or_default()
+                }
+            };
+            let mut young = entry_set.clone();
+            for &iid in &func.blocks[bid].insts {
+                let op = &func.insts[iid].op;
+                if matches!(op, Op::Allocate(_, _) | Op::AllocElements(_, _)) {
+                    // Retain previously allocated young objects across adjacent TLAB allocations;
+                    // `rt_t2_alloc_slow` conservatively marks all live safepoint objects dirty if
+                    // a slow-path TLAB refill actually triggers a GC cycle.
+                    young.extend(func.insts[iid].result);
+                } else if op.effects().can_gc {
+                    young.clear();
+                }
+            }
+            if in_young[bid.index()].as_ref() != Some(&entry_set)
+                || out_young[bid.index()].as_ref() != Some(&young)
+            {
+                in_young[bid.index()] = Some(entry_set);
+                out_young[bid.index()] = Some(young);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    in_young
+}
+
+fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
+    let mut in_young = compute_young_in_sets(func, dom);
+    let mut simplified = 0usize;
     for &bid in dom.rpo() {
-        let mut young: HashSet<ValueId> = if reach_preds[bid.index()] == 1
-            && let Some(pred) = single_pred[bid.index()]
-        {
-            exit_young[pred.index()].clone()
-        } else {
-            HashSet::new()
-        };
+        let mut young = in_young[bid.index()].take().unwrap_or_default();
         for &iid in &func.blocks[bid].insts {
             let can_gc = func.insts[iid].op.effects().can_gc;
             match func.insts[iid].op {
                 Op::Allocate(_, _) | Op::AllocElements(_, _) => {
-                    young.clear();
                     young.extend(func.insts[iid].result);
                 }
                 Op::StoreField(o, kind, off, val, true) => {
@@ -533,6 +585,23 @@ fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
                         matches!(kind, FieldKind::Fixed | FieldKind::Context) && young.contains(&o);
                     if non_young || young_ok {
                         func.insts[iid].op = Op::StoreField(o, kind, off, val, false);
+                        simplified += 1;
+                    }
+                }
+                Op::StoreFieldChecked(o, off, val, wb, check_val) if wb || check_val => {
+                    let ty = func.values[val].ty;
+                    let is_raw_const = matches!(
+                        func.values[val].def,
+                        Def::Inst(def_id) if matches!(func.insts[def_id].op, Op::Const(ConstVal::Raw(_)))
+                    );
+                    let non_young = is_raw_const
+                        || (!ty.is_empty()
+                            && !ty.contains(TypeSet::OBJECT)
+                            && !ty.contains(TypeSet::STRING));
+                    let new_wb = wb && !(non_young || young.contains(&o));
+                    let new_cv = check_val && !is_known_non_rc(func, val);
+                    if new_wb != wb || new_cv != check_val {
+                        func.insts[iid].op = Op::StoreFieldChecked(o, off, val, new_wb, new_cv);
                         simplified += 1;
                     }
                 }
@@ -555,13 +624,43 @@ fn eliminate_young_write_barriers(func: &mut Func, dom: &DomTree) -> usize {
                 _ => {}
             }
         }
-        exit_young[bid.index()] = young;
     }
     simplified
 }
 
 type KnownFieldMap = HashMap<FieldKey, (ValueId, AliasSet)>;
 type KnownTypedMap = HashMap<(ValueId, ValueId, TypedArrayKind), ValueId>;
+
+fn is_known_non_rc(func: &Func, v: ValueId) -> bool {
+    let ty = func.values[v].ty;
+    if !ty.is_empty() && !ty.intersects(TypeSet::STRING | TypeSet::SYMBOL | TypeSet::BIGINT) {
+        return true;
+    }
+    let Def::Inst(iid) = func.values[v].def else {
+        return false;
+    };
+    match func.insts[iid].op {
+        Op::Const(
+            ConstVal::Undefined
+            | ConstVal::Null
+            | ConstVal::Hole
+            | ConstVal::Bool(_)
+            | ConstVal::Int32(_)
+            | ConstVal::Float64(_)
+            | ConstVal::Word(_)
+            | ConstVal::Heap(_),
+        )
+        | Op::BoxInt32(_)
+        | Op::BoxFloat64(_)
+        | Op::Allocate(_, _)
+        | Op::AllocElements(_, _) => true,
+        Op::Const(ConstVal::Raw(raw)) => {
+            let top16 = (raw.to_bits() >> 48) as u16;
+            !(0x7FFD..=0x7FFF).contains(&top16)
+        }
+        _ => false,
+    }
+}
 
 fn forward_and_dse(func: &mut Func, dom: &DomTree) -> PassStats {
     let n = func.blocks.len();
@@ -575,26 +674,33 @@ fn forward_and_dse(func: &mut Func, dom: &DomTree) -> PassStats {
             .visit_edges(|dst, _| pred_count[dst.index()] += 1);
     }
     let (mut stats, mut repls) = (PassStats::default(), HashMap::new());
-    let mut stack: Vec<(BlockId, KnownFieldMap, KnownTypedMap)> =
-        vec![(func.entry, HashMap::new(), HashMap::new())];
-    while let Some((bid, mut known, mut known_typed)) = stack.pop() {
+    let mut stack: Vec<(BlockId, KnownFieldMap, KnownTypedMap, HashSet<ValueId>)> =
+        vec![(func.entry, HashMap::new(), HashMap::new(), HashSet::new())];
+    while let Some((bid, mut known, mut known_typed, mut fresh_non_rc)) = stack.pop() {
         if pred_count[bid.index()] != 1 && bid != func.entry {
             known.clear();
             known_typed.clear();
+            fresh_non_rc.clear();
         }
         forward_block(
             func,
             bid,
             &mut known,
             &mut known_typed,
+            &mut fresh_non_rc,
             &mut repls,
             &mut stats,
         );
         for &child in children[bid.index()].iter().rev() {
             if pred_count[child.index()] == 1 {
-                stack.push((child, known.clone(), known_typed.clone()));
+                stack.push((
+                    child,
+                    known.clone(),
+                    known_typed.clone(),
+                    fresh_non_rc.clone(),
+                ));
             } else {
-                stack.push((child, HashMap::new(), HashMap::new()));
+                stack.push((child, HashMap::new(), HashMap::new(), HashSet::new()));
             }
         }
     }
@@ -607,91 +713,240 @@ fn forward_and_dse(func: &mut Func, dom: &DomTree) -> PassStats {
     stats
 }
 
+struct ForwardCtx<'a> {
+    known: &'a mut KnownFieldMap,
+    known_typed: &'a mut KnownTypedMap,
+    pending: PendingStores,
+    fresh_non_rc: &'a mut HashSet<ValueId>,
+    repls: &'a mut HashMap<ValueId, ValueId>,
+    kept: Vec<Option<InstId>>,
+    stats: &'a mut PassStats,
+}
+
 fn forward_block(
     func: &mut Func,
     bid: BlockId,
     known: &mut KnownFieldMap,
     known_typed: &mut KnownTypedMap,
+    fresh_non_rc: &mut HashSet<ValueId>,
     repls: &mut HashMap<ValueId, ValueId>,
     stats: &mut PassStats,
 ) {
     let typed_alias = AliasSet::from_kinds(AliasKinds::TYPED_DATA);
     let old = func.blocks[bid].insts.clone();
-    let mut kept: Vec<Option<InstId>> = Vec::with_capacity(old.len());
-    let mut pending: HashMap<FieldKey, (usize, AliasSet)> = HashMap::new();
+    let mut fctx = ForwardCtx {
+        known,
+        known_typed,
+        pending: HashMap::new(),
+        fresh_non_rc,
+        repls,
+        kept: Vec::with_capacity(old.len()),
+        stats,
+    };
     for iid in old {
-        let inst = &func.insts[iid];
-        let eff = inst.op.effects();
-        if let Op::LoadField(obj, kind, off, repr) = inst.op {
-            let key = (resolve_root(obj, repls), kind, off);
-            if let Some(&(val, _)) = known.get(&key)
-                && func.values[val].repr == repr
-            {
-                if let Some(res) = inst.result {
-                    repls.insert(res, val);
-                }
-                stats.eliminated += 1;
-                continue;
+        let op = func.insts[iid].op.clone();
+        let res = func.insts[iid].result;
+        let eff = op.effects();
+        if matches!(op, Op::Allocate(_, _)) {
+            if let Some(r) = res {
+                fctx.fresh_non_rc.insert(r);
             }
-            pending.retain(|_, (_, wa)| !eff.reads.intersects(wa));
-            if let Some(res) = inst.result {
-                known.insert(key, (res, eff.reads));
+            if eff.can_deopt || eff.can_throw || eff.can_gc {
+                fctx.pending.clear();
             }
-            kept.push(Some(iid));
+            fctx.kept.push(Some(iid));
             continue;
         }
-        if let Op::LoadTypedRaw(ptr, idx, kind) = inst.op {
-            let tkey = (resolve_root(ptr, repls), resolve_root(idx, repls), kind);
-            if let Some(&val) = known_typed.get(&tkey)
-                && let Some(res) = inst.result
-                && func.values[val].repr == func.values[res].repr
-            {
-                repls.insert(res, val);
-                stats.eliminated += 1;
-                continue;
-            }
-            pending.retain(|_, (_, wa)| !eff.reads.intersects(wa));
-            if let Some(res) = inst.result {
-                known_typed.insert(tkey, res);
-            }
-            kept.push(Some(iid));
+        if try_forward_load(func, iid, &op, res, eff.reads, &mut fctx) {
             continue;
         }
         if eff.can_deopt || eff.can_throw || eff.can_gc {
-            pending.clear();
+            fctx.pending.clear();
         } else if !eff.reads.is_empty() {
-            pending.retain(|_, (_, wa)| !eff.reads.intersects(wa));
+            fctx.pending.retain(|_, (_, wa)| !eff.reads.intersects(wa));
         }
-        if let Op::StoreField(obj, kind, off, val, _) = inst.op {
-            let key = (resolve_root(obj, repls), kind, off);
-            if let Some((prev, _)) = pending.remove(&key) {
-                kept[prev] = None;
-                stats.eliminated += 1;
+        match op {
+            Op::StoreField(obj, kind, off, val, _) => {
+                forward_store_field(func, iid, (obj, kind, off, val), eff.writes, &mut fctx);
+                continue;
             }
-            known.retain(|_, (_, ka)| !eff.writes.intersects(ka));
-            known.insert(key, (resolve_root(val, repls), eff.writes));
-            pending.insert(key, (kept.len(), eff.writes));
-            kept.push(Some(iid));
-            continue;
+            Op::StoreFieldChecked(obj, off, val, wb, check_val) => {
+                forward_store_field_checked(
+                    func,
+                    iid,
+                    (obj, off, val, wb, check_val),
+                    eff.writes,
+                    &mut fctx,
+                );
+                continue;
+            }
+            Op::StoreTypedRaw(ptr, idx, val, kind) => {
+                fctx.known_typed.clear();
+                if matches!(kind, TypedArrayKind::Float64 | TypedArrayKind::Int32) {
+                    let tkey = (
+                        resolve_root(ptr, fctx.repls),
+                        resolve_root(idx, fctx.repls),
+                        kind,
+                    );
+                    fctx.known_typed.insert(tkey, resolve_root(val, fctx.repls));
+                }
+                fctx.known.retain(|_, (_, ka)| !eff.writes.intersects(ka));
+                fctx.kept.push(Some(iid));
+                continue;
+            }
+            _ => {}
         }
-        if let Op::StoreTypedRaw(ptr, idx, val, kind) = inst.op {
-            known_typed.clear();
-            // Only lossless-width kinds can forward the stored register directly to a load.
-            if matches!(kind, TypedArrayKind::Float64 | TypedArrayKind::Int32) {
-                let tkey = (resolve_root(ptr, repls), resolve_root(idx, repls), kind);
-                known_typed.insert(tkey, resolve_root(val, repls));
-            }
-            known.retain(|_, (_, ka)| !eff.writes.intersects(ka));
-            kept.push(Some(iid));
-            continue;
+        if !fctx.fresh_non_rc.is_empty() && !is_non_escaping_guard(&op) {
+            op.visit_operands(|v| {
+                let vr = resolve_root(v, fctx.repls);
+                fctx.fresh_non_rc.remove(&vr);
+            });
         }
         if !eff.writes.is_empty() {
-            known.retain(|_, (_, ka)| !eff.writes.intersects(ka));
+            fctx.known.retain(|_, (_, ka)| !eff.writes.intersects(ka));
             if eff.writes.intersects(&typed_alias) {
-                known_typed.clear();
+                fctx.known_typed.clear();
             }
         }
-        kept.push(Some(iid));
+        fctx.kept.push(Some(iid));
     }
-    func.blocks[bid].insts = kept.into_iter().flatten().collect();
+    func.blocks[bid].insts = fctx.kept.into_iter().flatten().collect();
+}
+
+type PendingStores = HashMap<FieldKey, (usize, AliasSet)>;
+
+const fn is_non_escaping_guard(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::GuardShape(_, _)
+            | Op::GuardObject(_)
+            | Op::GuardNotRc(_)
+            | Op::TestShape(_, _)
+            | Op::TestNotRc(_)
+            | Op::CmpTaggedIdentity(_, _)
+    )
+}
+
+fn try_forward_load(
+    func: &Func,
+    iid: InstId,
+    op: &Op,
+    res: Option<ValueId>,
+    reads: AliasSet,
+    fctx: &mut ForwardCtx<'_>,
+) -> bool {
+    match *op {
+        Op::LoadField(obj, kind, off, repr) => {
+            let key = (resolve_root(obj, fctx.repls), kind, off);
+            if let Some(&(val, _)) = fctx.known.get(&key)
+                && func.values[val].repr == repr
+            {
+                if let Some(r) = res {
+                    fctx.repls.insert(r, val);
+                }
+                fctx.stats.eliminated += 1;
+                return true;
+            }
+            fctx.pending.retain(|_, (_, wa)| !reads.intersects(wa));
+            if let Some(r) = res {
+                fctx.known.insert(key, (r, reads));
+            }
+            fctx.kept.push(Some(iid));
+            true
+        }
+        Op::LoadTypedRaw(ptr, idx, kind) => {
+            let tkey = (
+                resolve_root(ptr, fctx.repls),
+                resolve_root(idx, fctx.repls),
+                kind,
+            );
+            if let Some(&val) = fctx.known_typed.get(&tkey)
+                && let Some(r) = res
+                && func.values[val].repr == func.values[r].repr
+            {
+                fctx.repls.insert(r, val);
+                fctx.stats.eliminated += 1;
+                return true;
+            }
+            fctx.pending.retain(|_, (_, wa)| !reads.intersects(wa));
+            if let Some(r) = res {
+                fctx.known_typed.insert(tkey, r);
+            }
+            fctx.kept.push(Some(iid));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn forward_store_field(
+    func: &Func,
+    iid: InstId,
+    store: (ValueId, FieldKind, u32, ValueId),
+    writes: AliasSet,
+    fctx: &mut ForwardCtx<'_>,
+) {
+    let (obj, kind, off, val) = store;
+    let obj_r = resolve_root(obj, fctx.repls);
+    let val_r = resolve_root(val, fctx.repls);
+    if val_r != obj_r {
+        fctx.fresh_non_rc.remove(&val_r);
+    }
+    if kind == FieldKind::Fixed && !is_known_non_rc(func, val_r) {
+        fctx.fresh_non_rc.remove(&obj_r);
+    }
+    let key = (obj_r, kind, off);
+    if let Some((prev, _)) = fctx.pending.remove(&key) {
+        fctx.kept[prev] = None;
+        fctx.stats.eliminated += 1;
+    }
+    fctx.known.retain(|_, (_, ka)| !writes.intersects(ka));
+    fctx.known.insert(key, (val_r, writes));
+    fctx.pending.insert(key, (fctx.kept.len(), writes));
+    fctx.kept.push(Some(iid));
+}
+
+fn forward_store_field_checked(
+    func: &mut Func,
+    iid: InstId,
+    store: (ValueId, u32, ValueId, bool, bool),
+    writes: AliasSet,
+    fctx: &mut ForwardCtx<'_>,
+) {
+    let (obj, off, val, wb, check_val) = store;
+    let obj_r = resolve_root(obj, fctx.repls);
+    let val_r = resolve_root(val, fctx.repls);
+    if val_r != obj_r {
+        fctx.fresh_non_rc.remove(&val_r);
+    }
+    let key = (obj_r, FieldKind::Fixed, off);
+    let val_non_rc = !check_val || is_known_non_rc(func, val_r);
+    let old_non_rc = fctx
+        .known
+        .get(&key)
+        .is_some_and(|&(pv, _)| is_known_non_rc(func, pv))
+        || (fctx.fresh_non_rc.contains(&obj_r) && !fctx.known.contains_key(&key));
+    if val_non_rc && old_non_rc {
+        func.insts[iid].op = Op::StoreField(obj, FieldKind::Fixed, off, val, wb);
+        fctx.stats.simplified += 1;
+        if let Some((prev, _)) = fctx.pending.remove(&key) {
+            fctx.kept[prev] = None;
+            fctx.stats.eliminated += 1;
+        }
+        fctx.known.retain(|_, (_, ka)| !writes.intersects(ka));
+        fctx.known.insert(key, (val_r, writes));
+        fctx.pending.insert(key, (fctx.kept.len(), writes));
+        fctx.kept.push(Some(iid));
+        return;
+    }
+    if !val_non_rc {
+        fctx.fresh_non_rc.remove(&obj_r);
+    } else if check_val {
+        func.insts[iid].op = Op::StoreFieldChecked(obj, off, val, wb, false);
+        fctx.stats.simplified += 1;
+    }
+    fctx.pending.remove(&key);
+    fctx.known.retain(|_, (_, ka)| !writes.intersects(ka));
+    fctx.known.insert(key, (val_r, writes));
+    fctx.kept.push(Some(iid));
 }

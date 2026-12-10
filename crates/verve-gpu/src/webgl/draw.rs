@@ -1,17 +1,17 @@
 //! WebGL 1/2 deferred render pass batching, pipeline & bind-group caching, dynamic uniform
 //! pooling, and `readPixels`.
 
-use std::num::NonZeroU64;
+mod bind_groups;
+
 use std::sync::{Arc, mpsc};
 
 use crate::GpuError;
-use crate::glsl::{GlType, ProgramReflection, SamplerKind};
+use crate::glsl::{GlType, ProgramReflection};
 use crate::surface::align_row_bytes;
 
 use super::WebGlContext;
 use super::batch::{
-    Bg0Key, Bg1Key, MAX_BATCHED_DRAWS, PendingPass, RecordedDraw, RecordedDrawCmd,
-    replay_recorded_draws,
+    MAX_BATCHED_DRAWS, PendingPass, RecordedDraw, RecordedDrawCmd, replay_recorded_draws,
 };
 use super::constants as gl;
 use super::state::*;
@@ -51,15 +51,19 @@ impl WebGlContext {
         if pending.is_empty() {
             return;
         }
-        self.uniform_pool.upload_and_reset(&self.gpu.queue);
-        let mut encoder = self
-            .gpu
+        let Some(gpu) = self.ensure_gpu() else {
+            return;
+        };
+        if let Some(backend) = self.backend.as_mut() {
+            backend.uniform_pool.upload_and_reset(&gpu.queue);
+        }
+        let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("webgl-batch"),
             });
         self.encode_pending_pass(&mut encoder, &pending);
-        self.gpu.queue.submit(Some(encoder.finish()));
+        gpu.queue.submit(Some(encoder.finish()));
     }
 
     /// Coalesces any pending render pass and the default surface readback copy into a single
@@ -68,11 +72,15 @@ impl WebGlContext {
         &mut self,
     ) -> Result<Option<(u32, u32, Vec<u8>)>, GpuError> {
         let pending = self.pending.take().filter(|p| !p.is_empty());
-        if pending.is_some() {
-            self.uniform_pool.upload_and_reset(&self.gpu.queue);
+        let Some(gpu) = self.ensure_gpu() else {
+            return Err(GpuError::internal("GPU device unavailable"));
+        };
+        if pending.is_some()
+            && let Some(backend) = self.backend.as_mut()
+        {
+            backend.uniform_pool.upload_and_reset(&gpu.queue);
         }
-        let mut encoder = self
-            .gpu
+        let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("webgl-frame-readback"),
@@ -82,18 +90,16 @@ impl WebGlContext {
         }
         let ticket = self
             .surface
-            .encode_readback_copy(&self.gpu.device, &mut encoder)?;
+            .encode_readback_copy(&gpu.device, &mut encoder)?;
         if pending.is_none() && ticket.is_none() {
             return Ok(None);
         }
-        self.gpu.queue.submit(Some(encoder.finish()));
+        gpu.queue.submit(Some(encoder.finish()));
         let Some(ticket) = ticket else {
             return Ok(None);
         };
         let (w, h) = (ticket.width, ticket.height);
-        let pixels = self
-            .surface
-            .finish_readback(&self.gpu.device, ticket, false)?;
+        let pixels = self.surface.finish_readback(&gpu.device, ticket, false)?;
         self.surface.clear_dirty();
         Ok(Some((w, h, pixels)))
     }
@@ -165,6 +171,9 @@ impl WebGlContext {
         let clear_depth = (mask & gl::DEPTH_BUFFER_BIT) != 0;
         let clear_stencil = (mask & gl::STENCIL_BUFFER_BIT) != 0;
         if !clear_color && !clear_depth && !clear_stencil {
+            return;
+        }
+        if !self.ensure_backend() {
             return;
         }
         let target_fbo = self.state.draw_fbo;
@@ -301,14 +310,17 @@ impl WebGlContext {
     }
 
     fn draw_with_temp_indices(&mut self, mode: u32, indices: &[u32], instance_count: u32) {
+        let Some(gpu) = self.ensure_gpu() else {
+            return;
+        };
         let bytes: &[u8] = bytemuck::cast_slice(indices);
-        let buf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("webgl-temp-index"),
             size: (bytes.len() as u64).max(16),
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.gpu.queue.write_buffer(&buf, 0, bytes);
+        gpu.queue.write_buffer(&buf, 0, bytes);
         self.execute_draw(
             mode,
             DrawKind::TempIndexed {
@@ -328,6 +340,11 @@ impl WebGlContext {
             self.set_error(gl::INVALID_ENUM);
             return;
         };
+        let t_draw = super::gpu_trace_enabled().then(std::time::Instant::now);
+        let Some(gpu) = self.ensure_gpu() else {
+            return;
+        };
+        let gpu_ms = t_draw.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let target_fbo = self.state.draw_fbo;
         if self
             .pending
@@ -351,6 +368,11 @@ impl WebGlContext {
         else {
             return;
         };
+        let t_prog = t_draw.map(|_| std::time::Instant::now());
+        if !self.ensure_program_gpu(prog_id) {
+            return;
+        }
+        let prog_ms = t_prog.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
         // Stage this draw's uniform snapshot into the persistent dynamic uniform ring buffer.
         let uniform_offset = self.stage_draw_uniform(prog_id, binding_size, &meta);
@@ -376,9 +398,19 @@ impl WebGlContext {
             slot_keys,
             &meta,
         );
+        let t_pipe = t_draw.map(|_| std::time::Instant::now());
         let Some(pipeline) = self.get_or_create_pipeline(&key, &refl) else {
             return;
         };
+        if let Some(t0) = t_draw {
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if total_ms >= 5.0 {
+                let pipe_ms = t_pipe.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                eprintln!(
+                    "[gpu] execute_draw: total={total_ms:.1}ms ensure_gpu={gpu_ms:.1}ms program={prog_ms:.1}ms pipeline={pipe_ms:.1}ms"
+                );
+            }
+        }
 
         let Some(bg0) = self.get_or_create_bg0(prog_id, prog_gen, binding_size, &refl) else {
             return;
@@ -396,7 +428,7 @@ impl WebGlContext {
                 let Some(rec) = self.buffers.get_mut(&ebo_id) else {
                     return;
                 };
-                rec.sync_gpu(&self.gpu.device, &self.gpu.queue);
+                rec.sync_gpu(&gpu.device, &gpu.queue);
                 let Some(buffer) = rec.gpu_buffer.clone() else {
                     return;
                 };
@@ -450,7 +482,9 @@ impl WebGlContext {
         sys_hdr.copy_from_slice(bytemuck::cast_slice(&sys_hdr_f32));
 
         let fits = self.programs.get(&prog_id).and_then(|p| {
-            self.uniform_pool
+            self.backend
+                .as_mut()?
+                .uniform_pool
                 .try_alloc(&sys_hdr, &p.uniform_bytes, binding_size)
         });
         if let Some(offset) = fits {
@@ -458,17 +492,24 @@ impl WebGlContext {
         }
         // Pool filled up for this batch: flush pending draws, grow if needed, and retry.
         self.flush_pending();
+        let Some(gpu) = self.ensure_gpu() else {
+            return 0;
+        };
         if self
-            .uniform_pool
-            .ensure_capacity(&self.gpu.device, binding_size)
+            .backend
+            .as_mut()
+            .is_some_and(|b| b.uniform_pool.ensure_capacity(&gpu.device, binding_size))
         {
             self.bg0_cache.clear();
         }
         self.programs
             .get(&prog_id)
             .and_then(|p| {
-                self.uniform_pool
-                    .try_alloc(&sys_hdr, &p.uniform_bytes, binding_size)
+                self.backend.as_mut()?.uniform_pool.try_alloc(
+                    &sys_hdr,
+                    &p.uniform_bytes,
+                    binding_size,
+                )
             })
             .unwrap_or(0)
     }
@@ -520,6 +561,15 @@ impl WebGlContext {
         &mut self,
         refl: &ProgramReflection,
     ) -> (Vec<AttribSlotKey>, Vec<(wgpu::Buffer, u64)>) {
+        let Some(gpu) = self.ensure_gpu() else {
+            return (Vec::new(), Vec::new());
+        };
+        let generic_attrib_buf = self
+            .backend
+            .as_ref()
+            .expect("backend initialized")
+            .generic_attrib_buf
+            .clone();
         let vao_attribs = self
             .vaos
             .get(&self.state.current_vao)
@@ -546,7 +596,7 @@ impl WebGlContext {
                         gl_vertex_format(st.size, st.gl_type, st.normalized, st.integer)
                     && let Some(buf_rec) = self.buffers.get_mut(&st.buffer)
                 {
-                    buf_rec.sync_gpu(&self.gpu.device, &self.gpu.queue);
+                    buf_rec.sync_gpu(&gpu.device, &gpu.queue);
                     if let Some(gpu_buf) = buf_rec.gpu_buffer.clone() {
                         let stride = if st.stride == 0 {
                             u64::from(elem_bytes)
@@ -565,8 +615,8 @@ impl WebGlContext {
                 }
                 // Reuse the persistent generic attribute buffer for disabled/unbacked attributes.
                 if self.generic_attribs_dirty {
-                    self.gpu.queue.write_buffer(
-                        &self.generic_attrib_buf,
+                    gpu.queue.write_buffer(
+                        &generic_attrib_buf,
                         0,
                         bytemuck::cast_slice(&self.state.generic_attribs),
                     );
@@ -584,7 +634,7 @@ impl WebGlContext {
                     stride: 0,
                     step_mode: wgpu::VertexStepMode::Instance,
                 });
-                bindings.push((self.generic_attrib_buf.clone(), u64::from(loc) * 16));
+                bindings.push((generic_attrib_buf.clone(), u64::from(loc) * 16));
             }
         }
         (keys, bindings)
@@ -653,6 +703,9 @@ impl WebGlContext {
     ) -> Option<Arc<wgpu::RenderPipeline>> {
         if let Some(cached) = self.pipelines.get(key) {
             return Some(Arc::clone(cached));
+        }
+        if !self.ensure_program_gpu(key.program_id) {
+            return None;
         }
         let prog = self.programs.get(&key.program_id)?;
         let vs_mod = prog.vs_module.as_ref()?;
@@ -760,10 +813,8 @@ impl WebGlContext {
         } else {
             key.front_face
         };
-        let pipeline = self
-            .gpu
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = self.backend.as_ref()?.gpu.device.create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
                 label: Some("webgl-pipeline"),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
@@ -791,7 +842,8 @@ impl WebGlContext {
                 }),
                 multiview_mask: None,
                 cache: None,
-            });
+            },
+        );
         let arc = Arc::new(pipeline);
         if self.pipelines.len() > 256 {
             self.pipelines.clear();
@@ -800,259 +852,10 @@ impl WebGlContext {
         Some(arc)
     }
 
-    fn get_or_create_bg0(
-        &mut self,
-        prog_id: u32,
-        prog_gen: u64,
-        binding_size: u64,
-        refl: &ProgramReflection,
-    ) -> Option<Arc<wgpu::BindGroup>> {
-        let pool_gen = self.uniform_pool.generation;
-        let sampler_units = self.programs.get(&prog_id)?.sampler_units.clone();
-        let mut sampler_keys = Vec::with_capacity(refl.samplers.len());
-        for (idx, sinfo) in refl.samplers.iter().enumerate() {
-            let unit = sampler_units.get(idx).copied().unwrap_or(0) as usize;
-            sampler_keys.push(self.sampler_unit_key(unit, sinfo.kind));
-        }
-        let key = Bg0Key {
-            program_id: prog_id,
-            program_gen: prog_gen,
-            pool_gen,
-            samplers: sampler_keys,
-        };
-        if let Some(cached) = self.bg0_cache.get(&key) {
-            return Some(Arc::clone(cached));
-        }
-
-        let mut resolved_tex: Vec<(wgpu::TextureView, wgpu::Sampler)> =
-            Vec::with_capacity(refl.samplers.len());
-        for (idx, sinfo) in refl.samplers.iter().enumerate() {
-            let unit = sampler_units.get(idx).copied().unwrap_or(0) as usize;
-            resolved_tex.push(self.resolve_sampler_unit(unit, sinfo.kind));
-        }
-        let bgl0 = self.programs.get(&prog_id)?.bgl0.as_ref()?;
-        let mut entries = Vec::with_capacity(1 + refl.samplers.len() * 2);
-        entries.push(wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &self.uniform_pool.gpu_buffer,
-                offset: 0,
-                size: NonZeroU64::new(binding_size),
-            }),
-        });
-        for (sinfo, (view, sampler)) in refl.samplers.iter().zip(&resolved_tex) {
-            entries.push(wgpu::BindGroupEntry {
-                binding: sinfo.tex_binding,
-                resource: wgpu::BindingResource::TextureView(view),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: sinfo.smp_binding,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            });
-        }
-        let bg = Arc::new(
-            self.gpu
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("webgl-bg0"),
-                    layout: bgl0,
-                    entries: &entries,
-                }),
-        );
-        if self.bg0_cache.len() > 256 {
-            self.bg0_cache.clear();
-        }
-        self.bg0_cache.insert(key, Arc::clone(&bg));
-        Some(bg)
-    }
-
-    fn sampler_unit_key(&self, unit: usize, kind: SamplerKind) -> (u32, u64, u32, u64) {
-        let tex_id = if unit < MAX_TEXTURE_UNITS {
-            match kind {
-                SamplerKind::Cube
-                | SamplerKind::CubeShadow
-                | SamplerKind::ICube
-                | SamplerKind::UCube => self.state.tex_cube[unit],
-                SamplerKind::D3 | SamplerKind::I3D | SamplerKind::U3D => self.state.tex_3d[unit],
-                SamplerKind::D2Array | SamplerKind::I2DArray | SamplerKind::U2DArray => {
-                    self.state.tex_2d_array[unit]
-                }
-                _ => self.state.tex_2d[unit],
-            }
-        } else {
-            0
-        };
-        let (eff_tex, tex_gen) = if tex_id != 0
-            && let Some(t) = self.textures.get(&tex_id)
-            && t.view.is_some()
-        {
-            (tex_id, t.generation)
-        } else {
-            (0, 0)
-        };
-        let smp_id = if unit < MAX_TEXTURE_UNITS {
-            self.state.sampler_units[unit]
-        } else {
-            0
-        };
-        let (eff_smp, smp_gen) = if smp_id != 0
-            && let Some(s) = self.samplers.get(&smp_id)
-        {
-            (smp_id, s.generation)
-        } else {
-            (0, 0)
-        };
-        (eff_tex, tex_gen, eff_smp, smp_gen)
-    }
-
-    fn get_or_create_bg1(
-        &mut self,
-        prog_id: u32,
-        prog_gen: u64,
-        refl: &ProgramReflection,
-    ) -> Option<Arc<wgpu::BindGroup>> {
-        if refl.uniform_blocks.is_empty() {
-            return None;
-        }
-        let ubo_bindings = self.programs.get(&prog_id)?.ubo_bindings.clone();
-        let mut ubo_keys = Vec::with_capacity(refl.uniform_blocks.len());
-        let mut resolved_bufs: Vec<(wgpu::Buffer, u64, Option<NonZeroU64>)> =
-            Vec::with_capacity(refl.uniform_blocks.len());
-        for (idx, blk) in refl.uniform_blocks.iter().enumerate() {
-            let slot = ubo_bindings.get(idx).copied().unwrap_or(0) as usize;
-            let binding = self
-                .state
-                .ubo_bindings
-                .get(slot)
-                .copied()
-                .unwrap_or_default();
-            if binding.buffer != 0
-                && let Some(rec) = self.buffers.get_mut(&binding.buffer)
-            {
-                rec.sync_gpu(&self.gpu.device, &self.gpu.queue);
-                if let Some(buf) = rec.gpu_buffer.clone() {
-                    let sz = (binding.size > 0)
-                        .then(|| NonZeroU64::new(binding.size))
-                        .flatten();
-                    ubo_keys.push((binding.buffer, rec.generation, binding.offset, sz));
-                    resolved_bufs.push((buf, binding.offset, sz));
-                    continue;
-                }
-            }
-            ubo_keys.push((0, u64::from(blk.byte_size), 0, None));
-            let dummy = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("webgl-dummy-ubo"),
-                size: u64::from(blk.byte_size).max(16),
-                usage: wgpu::BufferUsages::UNIFORM,
-                mapped_at_creation: false,
-            });
-            resolved_bufs.push((dummy, 0, None));
-        }
-        let key = Bg1Key {
-            program_id: prog_id,
-            program_gen: prog_gen,
-            ubos: ubo_keys,
-        };
-        if let Some(cached) = self.bg1_cache.get(&key) {
-            return Some(Arc::clone(cached));
-        }
-        let bgl1 = self.programs.get(&prog_id)?.bgl1.as_ref()?;
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = refl
-            .uniform_blocks
-            .iter()
-            .zip(&resolved_bufs)
-            .map(|(blk, (buf, off, sz))| wgpu::BindGroupEntry {
-                binding: blk.binding,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: buf,
-                    offset: *off,
-                    size: *sz,
-                }),
-            })
-            .collect();
-        let bg = Arc::new(
-            self.gpu
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("webgl-bg1"),
-                    layout: bgl1,
-                    entries: &entries,
-                }),
-        );
-        if self.bg1_cache.len() > 256 {
-            self.bg1_cache.clear();
-        }
-        self.bg1_cache.insert(key, Arc::clone(&bg));
-        Some(bg)
-    }
-
-    fn resolve_sampler_unit(
-        &mut self,
-        unit: usize,
-        kind: SamplerKind,
-    ) -> (wgpu::TextureView, wgpu::Sampler) {
-        let tex_id = if unit < MAX_TEXTURE_UNITS {
-            match kind {
-                SamplerKind::Cube
-                | SamplerKind::CubeShadow
-                | SamplerKind::ICube
-                | SamplerKind::UCube => self.state.tex_cube[unit],
-                SamplerKind::D3 | SamplerKind::I3D | SamplerKind::U3D => self.state.tex_3d[unit],
-                SamplerKind::D2Array | SamplerKind::I2DArray | SamplerKind::U2DArray => {
-                    self.state.tex_2d_array[unit]
-                }
-                _ => self.state.tex_2d[unit],
-            }
-        } else {
-            0
-        };
-        let sampler_obj = if unit < MAX_TEXTURE_UNITS {
-            self.state.sampler_units[unit]
-        } else {
-            0
-        };
-        let device = self.gpu.device.clone();
-        let override_sampler = if sampler_obj != 0 {
-            self.samplers.get_mut(&sampler_obj).map(|s| {
-                if s.sampler.is_none() {
-                    s.sampler = Some(s.params.build_wgpu(&device, true));
-                }
-                s.sampler.as_ref().expect("sampler built").clone()
-            })
-        } else {
-            None
-        };
-        if tex_id != 0
-            && let Some(tex) = self.textures.get_mut(&tex_id)
-            && let Some(view) = tex.view.clone()
-        {
-            let smp = override_sampler.unwrap_or_else(|| tex.ensure_sampler(&device).clone());
-            return (view, smp);
-        }
-        // Return fallback 1×1 black texture matching the expected sampler view dimension.
-        let view = match kind {
-            SamplerKind::Cube | SamplerKind::ICube | SamplerKind::UCube => {
-                self.fallback_cube_view.clone()
-            }
-            SamplerKind::D3 | SamplerKind::I3D | SamplerKind::U3D => self.fallback_3d_view.clone(),
-            SamplerKind::D2Array | SamplerKind::I2DArray | SamplerKind::U2DArray => {
-                self.fallback_2d_array_view.clone()
-            }
-            SamplerKind::D2Shadow => self.fallback_depth_view.clone(),
-            _ => self.fallback_2d_view.clone(),
-        };
-        let smp = if kind.is_shadow() {
-            self.fallback_cmp_sampler.clone()
-        } else {
-            override_sampler.unwrap_or_else(|| self.fallback_sampler.clone())
-        };
-        (view, smp)
-    }
-
     fn resolve_target_meta(&mut self, fbo_id: u32) -> Option<TargetMeta> {
         if fbo_id == 0 {
-            let device = self.gpu.device.clone();
-            let _ = self.surface.ensure_texture(&device)?;
+            let gpu = self.ensure_gpu()?;
+            let _ = self.surface.ensure_texture(&gpu.device)?;
             let width = self.surface.width();
             let height = self.surface.height();
             let depth_format = if self.attrs.depth || self.attrs.stencil {
@@ -1124,8 +927,8 @@ impl WebGlContext {
 
     fn resolve_draw_targets_for(&mut self, fbo_id: u32) -> Option<ResolvedTargets> {
         if fbo_id == 0 {
-            let device = self.gpu.device.clone();
-            let color_tex = self.surface.ensure_texture(&device)?.clone();
+            let gpu = self.ensure_gpu()?;
+            let color_tex = self.surface.ensure_texture(&gpu.device)?.clone();
             let width = self.surface.width();
             let height = self.surface.height();
             let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1220,7 +1023,10 @@ impl WebGlContext {
         if self.default_depth.is_some() && self.default_depth_size == (width, height) {
             return;
         }
-        let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let Some(gpu) = self.ensure_gpu() else {
+            return;
+        };
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("webgl-default-depth"),
             size: wgpu::Extent3d {
                 width: width.max(1),
@@ -1246,9 +1052,11 @@ impl WebGlContext {
         }
         let (w, h) = (width as u32, height as u32);
         let mut out = vec![0u8; (w * h * 4) as usize];
+        let Some(gpu) = self.ensure_gpu() else {
+            return out;
+        };
         let (tex, tw, th, is_fbo) = if self.state.read_fbo == 0 {
-            let device = self.gpu.device.clone();
-            let Some(tex) = self.surface.ensure_texture(&device).cloned() else {
+            let Some(tex) = self.surface.ensure_texture(&gpu.device).cloned() else {
                 return out;
             };
             (tex, self.surface.width(), self.surface.height(), false)
@@ -1282,14 +1090,13 @@ impl WebGlContext {
         }
         let padded_row = align_row_bytes(tw * 4);
         let total = u64::from(padded_row) * u64::from(th);
-        let staging = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("webgl-readpixels"),
             size: total,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = self
-            .gpu
+        let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("webgl-readpixels-enc"),
@@ -1315,13 +1122,13 @@ impl WebGlContext {
                 depth_or_array_layers: 1,
             },
         );
-        self.gpu.queue.submit(Some(encoder.finish()));
+        gpu.queue.submit(Some(encoder.finish()));
         let slice = staging.slice(0..total);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         if rx.recv().ok().and_then(Result::ok).is_none() {
             return out;
         }

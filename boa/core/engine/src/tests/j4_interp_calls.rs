@@ -255,3 +255,67 @@ fn code_cache_v7_roundtrip_with_call_reg_construct_reg_and_jump_loop() {
     // fib(0..7) minus fib(4)=3 => (0+1+1+2+5+8+13) = 30
     assert_eq!(actual.as_i32(), Some(30));
 }
+
+#[test]
+fn call_reg_and_construct_reg_do_not_pin_temporary_args_across_gc() {
+    use crate::{NativeFunction, js_string, property::Attribute};
+
+    let ctx = &mut Context::default();
+    let gc_fn = NativeFunction::from_fn_ptr(|_, _, context| {
+        context.clear_kept_objects();
+        context.collect_heap();
+        Ok(JsValue::undefined())
+    });
+    ctx.register_global_property(
+        js_string!("gcNow"),
+        gc_fn.to_js_function(ctx.realm()),
+        Attribute::all(),
+    )
+    .expect("register gcNow");
+
+    let res = eval(
+        ctx,
+        indoc! {r"
+            function inspect(v) { return typeof v; }
+            function Box(v) { this.kind = typeof v; }
+
+            function testPlainArg() {
+                let obj = { tag: 1 };
+                const wr = new WeakRef(obj);
+                inspect(obj);
+                obj = null;
+                gcNow();
+                return wr.deref() === undefined;
+            }
+
+            function testReceiverAndArg() {
+                let obj = {
+                    tag: 2,
+                    ping(x) { return x.tag; },
+                };
+                const wr = new WeakRef(obj);
+                obj.ping(obj);
+                obj = null;
+                gcNow();
+                return wr.deref() === undefined;
+            }
+
+            function testConstructArg() {
+                let obj = { tag: 3 };
+                const wr = new WeakRef(obj);
+                new Box(obj);
+                obj = null;
+                gcNow();
+                return wr.deref() === undefined;
+            }
+
+            [testPlainArg(), testReceiverAndArg(), testConstructArg()].join(',')
+        "},
+    );
+    assert_eq!(
+        res.as_string()
+            .map(|s| s.to_std_string_escaped())
+            .as_deref(),
+        Some("true,true,true")
+    );
+}

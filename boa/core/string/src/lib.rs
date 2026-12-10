@@ -93,6 +93,19 @@ pub(crate) const fn is_trimmable_whitespace_latin1(c: u8) -> bool {
 
 /// Byte offset of [`JsString`]'s embedded `len: usize` field from the raw string pointer.
 pub const JS_STRING_LEN_OFFSET: usize = core::mem::offset_of!(JsStringVTable, len);
+/// Byte offset of [`JsString`]'s embedded `kind: u8` field from the raw string pointer.
+pub const JS_STRING_KIND_OFFSET: usize = core::mem::offset_of!(JsStringVTable, kind);
+/// Discriminant byte for inline Latin-1 [`SequenceString`].
+pub const JS_STRING_KIND_LATIN1_SEQ: u8 = JsStringKind::Latin1Sequence as u8;
+/// Byte offset of inline Latin-1 bytes inside [`SequenceString`].
+pub const JS_STRING_SEQ_DATA_OFFSET: usize = core::mem::offset_of!(SequenceString<Latin1>, data);
+
+const _: () = {
+    assert!(JS_STRING_LEN_OFFSET == 40);
+    assert!(JS_STRING_KIND_OFFSET == 48);
+    assert!(JS_STRING_KIND_LATIN1_SEQ == 0);
+    assert!(JS_STRING_SEQ_DATA_OFFSET == 64);
+};
 
 /// The length, in code units, from which [`JsString::concat_lazy`] builds a rope instead of
 /// copying: below it the copy costs about what the rope node's allocation does.
@@ -629,6 +642,18 @@ impl JsString {
         };
         // SAFETY: backing slice remains valid until `on_drop` fires.
         unsafe { ExternalString::create(JsStr::utf16(slice), on_drop) }
+    }
+
+    /// The one-code-unit string of `unit`: when it is Latin-1, as `str[i]`, `charAt` and
+    /// `String.fromCharCode` of one unit mostly are, a static string, with no lookup and no
+    /// allocation.
+    #[inline]
+    #[must_use]
+    pub fn from_code_unit(unit: u16) -> Self {
+        match u8::try_from(unit) {
+            Ok(byte) => StaticJsStrings::latin1_char(byte),
+            Err(_) => Self::from_slice_skip_interning(JsStr::utf16(&[unit])),
+        }
     }
 
     /// Create a [`JsString`] from an existing `JsString` and start, end

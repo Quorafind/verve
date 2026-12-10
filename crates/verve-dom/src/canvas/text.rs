@@ -9,7 +9,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, MetadataProvider};
 use tiny_skia::PathBuilder;
 
-use crate::canvas::fonts::FontStack;
+use crate::canvas::fonts::{FaceId, FontStack};
 use crate::css;
 use crate::css::ROOT_FONT_SIZE;
 
@@ -136,7 +136,7 @@ pub struct Glyph {
 
 /// One face's glyphs.
 pub struct Run {
-    pub face: fontdb::ID,
+    pub face: FaceId,
     pub size: f32,
     pub glyphs: Vec<Glyph>,
 }
@@ -205,12 +205,35 @@ fn segments<'a>(
     families: &[&str],
     style: &TextStyle,
     text: &'a str,
-) -> Vec<(fontdb::ID, &'a str)> {
-    let mut out: Vec<(fontdb::ID, &str)> = Vec::new();
+) -> Vec<(FaceId, &'a str)> {
+    let mut out: Vec<(FaceId, &str)> = Vec::new();
+    if text.is_empty() {
+        return out;
+    }
+    let (candidates, fallback) = fonts.candidate_faces(families, style.weight, style.italic);
+    // Deduplicate unique characters in the string so each candidate face parses its TTF `cmap`
+    // at most once per `fillText`/`measureText` call instead of once per character.
+    let mut pending_chars: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if !pending_chars.contains(&ch) {
+            pending_chars.push(ch);
+        }
+    }
+    for &face in &candidates {
+        if pending_chars.is_empty() {
+            break;
+        }
+        fonts.ensure_coverage_batch(face, &pending_chars);
+        pending_chars.retain(|&ch| !fonts.covers(face, ch));
+    }
     let mut start = 0;
-    let mut current: Option<fontdb::ID> = None;
+    let mut current: Option<FaceId> = None;
     for (at, ch) in text.char_indices() {
-        let face = fonts.resolve(families, style.weight, style.italic, ch);
+        let face = candidates
+            .iter()
+            .copied()
+            .find(|&f| fonts.covers(f, ch))
+            .or(fallback);
         match (face, current) {
             (Some(face), Some(current)) if face == current => {}
             (face, _) => {
@@ -235,7 +258,7 @@ fn segments<'a>(
 /// Shapes one face's segment, its glyphs placed from `origin` along the baseline.
 fn shape(
     fonts: &FontStack,
-    face: fontdb::ID,
+    face: FaceId,
     segment: &str,
     style: &TextStyle,
     origin: f32,
@@ -375,7 +398,7 @@ impl OutlinePen for BoundsPen {
 }
 
 /// The face's ascent and descent in pixels, from its own metrics.
-pub fn face_metrics(fonts: &FontStack, face: fontdb::ID, size: f32) -> Option<(f32, f32)> {
+pub fn face_metrics(fonts: &FontStack, face: FaceId, size: f32) -> Option<(f32, f32)> {
     fonts.with_face(face, |data, index| {
         let font = FontRef::from_index(data, index).ok()?;
         let metrics = font.metrics(Size::new(size), LocationRef::default());

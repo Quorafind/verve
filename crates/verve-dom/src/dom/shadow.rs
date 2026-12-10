@@ -472,6 +472,11 @@ impl Dom {
         std::mem::take(&mut self.slot_dirty)
     }
 
+    /// Non-destructive check for pending slot assignment updates.
+    pub(crate) fn is_slot_dirty(&self) -> bool {
+        self.slot_dirty
+    }
+
     fn slot_name(&self, slot: NodeId) -> &str {
         self.get(slot).and_then(|n| n.attr("name")).unwrap_or("")
     }

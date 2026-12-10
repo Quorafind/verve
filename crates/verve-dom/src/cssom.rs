@@ -12,7 +12,7 @@ mod parse;
 mod selector_text;
 mod write;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::dom::NodeId;
 
@@ -322,6 +322,8 @@ pub(crate) struct Cssom {
     element_sheets: HashMap<NodeId, Id>,
     /// The sheet each `@import` rule brought, once a script asked for it.
     import_sheets: HashMap<Id, Id>,
+    /// Rules removed via `deleteRule()` or `replaceSync()` awaiting GC of any live JS wrappers.
+    detached_rules: Vec<Id>,
     /// Counts the changes that the cascade sees.
     revision: u64,
     /// The namespace prefixes of the sheet being read, while it is read.
@@ -368,6 +370,16 @@ impl Cssom {
 
     pub(crate) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sheet_count(&self) -> usize {
+        self.sheets.len()
     }
 
     fn new_sheet(&mut self, owner: Owner, text: &str) -> Id {
@@ -538,8 +550,9 @@ impl Cssom {
             None => return,
         };
         for rule in old {
-            if let Some(rule) = self.rules.get_mut(&rule) {
-                rule.parent = Parent::None;
+            if let Some(entry) = self.rules.get_mut(&rule) {
+                entry.parent = Parent::None;
+                self.detached_rules.push(rule);
             }
         }
         self.sheet_changed(sheet);
@@ -743,6 +756,7 @@ impl Cssom {
         }
         if let Some(rule) = self.rules.get_mut(&id) {
             rule.parent = Parent::None;
+            self.detached_rules.push(id);
         }
         self.touch(container);
         Ok(())
@@ -750,6 +764,9 @@ impl Cssom {
 
     /// A rule never put in a list: gone with what it holds.
     fn forget(&mut self, id: Id) {
+        if let Some(import_sheet) = self.import_sheets.remove(&id) {
+            self.orphan_sheet(import_sheet);
+        }
         if let Some(rule) = self.rules.remove(&id)
             && let Some(children) = rule.body.rules()
         {
@@ -757,6 +774,84 @@ impl Cssom {
                 self.forget(*child);
             }
         }
+    }
+
+    /// Reclaims detached rules and unowned/unadopted sheets that no live JS wrapper references.
+    pub(crate) fn prune_dead(&mut self, alive: &HashSet<Id>, adopted: &HashSet<Id>) {
+        let mut remaining_rules = Vec::new();
+        for id in std::mem::take(&mut self.detached_rules) {
+            let Some(rule) = self.rules.get(&id) else {
+                continue;
+            };
+            if rule.parent != Parent::None {
+                continue;
+            }
+            if self.rule_subtree_alive(id, alive) {
+                remaining_rules.push(id);
+            } else {
+                self.forget(id);
+            }
+        }
+        self.detached_rules = remaining_rules;
+
+        // Reclaim orphaned element/import sheets and unadopted constructed sheets once neither the
+        // sheet nor any descendant rule has a live JS wrapper. Loop to handle nested `@import`
+        // sheets orphaned when their parent sheet is forgotten.
+        loop {
+            let dead_sheets: Vec<Id> = self
+                .sheets
+                .iter()
+                .filter(|(id, sheet)| {
+                    let unowned = match sheet.owner {
+                        Owner::None => true,
+                        Owner::Constructed => !adopted.contains(id),
+                        Owner::Element(_) | Owner::Import(_) => false,
+                    };
+                    unowned && !self.sheet_subtree_alive(**id, alive)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            if dead_sheets.is_empty() {
+                break;
+            }
+            for sheet_id in dead_sheets {
+                if let Some(sheet) = self.sheets.remove(&sheet_id) {
+                    for rule in sheet.rules {
+                        self.forget(rule);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rule_subtree_alive(&self, id: Id, alive: &HashSet<Id>) -> bool {
+        if alive.contains(&id) {
+            return true;
+        }
+        if let Some(&import_sheet) = self.import_sheets.get(&id)
+            && self.sheet_subtree_alive(import_sheet, alive)
+        {
+            return true;
+        }
+        let Some(rule) = self.rules.get(&id) else {
+            return false;
+        };
+        rule.body
+            .rules()
+            .is_some_and(|children| children.iter().any(|c| self.rule_subtree_alive(*c, alive)))
+    }
+
+    fn sheet_subtree_alive(&self, sheet_id: Id, alive: &HashSet<Id>) -> bool {
+        if alive.contains(&sheet_id) {
+            return true;
+        }
+        let Some(sheet) = self.sheets.get(&sheet_id) else {
+            return false;
+        };
+        sheet
+            .rules
+            .iter()
+            .any(|rule| self.rule_subtree_alive(*rule, alive))
     }
 
     /// `cssText` of a rule.

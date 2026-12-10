@@ -385,7 +385,10 @@ fn opacity_group_composites_overlapping_children_without_bleed() {
     // Two opaque red/blue squares overlapping under opacity 0.5 over transparent backdrop.
     // True group opacity composites the blue over red first (opaque blue), then scales once to ~128.
     let page = list(vec![
-        PaintItem::PushOpacity(0.5),
+        PaintItem::PushOpacity {
+            node: 1,
+            opacity: 0.5,
+        },
         simple_box(Rect::new(0., 0., 30., 30.), [1., 0., 0., 1.]),
         simple_box(Rect::new(10., 10., 30., 30.), [0., 0., 1., 1.]),
         PaintItem::PopOpacity,

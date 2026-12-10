@@ -32,6 +32,7 @@ impl Dom {
             }
             if let Some(node) = slot.node.take() {
                 self.named_values.remove_node(&node);
+                self.id_index.remove_node(at, &node);
                 self.encodings.forget(at);
                 match Arc::try_unwrap(node) {
                     Ok(mut node) => stack.extend(node.children_mut().take_vec()),
@@ -69,6 +70,10 @@ impl Dom {
         if self.active.is_some_and(|a| gone.contains(&a)) {
             self.active = None;
         }
+        if self.fullscreen.is_some_and(|f| gone.contains(&f)) {
+            self.fullscreen = None;
+        }
+        self.top_layer.retain(|n| !gone.contains(n));
         let mut was_changed = false;
         for id in &freed {
             was_changed |= self.changed_set.remove(id);

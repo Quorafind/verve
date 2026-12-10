@@ -82,6 +82,7 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
         | Op::CmpTaggedIdentity(a, b)
         | Op::StoreField(a, _, _, b, _)
         | Op::StoreFieldRc(a, _, b)
+        | Op::StoreFieldChecked(a, _, b, _, _)
         | Op::LoadElement(a, b)
         | Op::LoadTypedElement(a, b, _)
         | Op::LoadTypedRaw(a, b, _) => (*a, *b) = (map(*a), map(*b)),
@@ -113,8 +114,10 @@ pub(crate) fn rewrite_op_operands(op: &mut Op, map: &mut impl FnMut(ValueId) -> 
             | IntrinsicOp::MathTruncF64(v)
             | IntrinsicOp::MathClz32I32(v)
             | IntrinsicOp::ArrayLength(v)
-            | IntrinsicOp::StringLength(v) => *v = map(*v),
+            | IntrinsicOp::StringLength(v)
+            | IntrinsicOp::Latin1CharByte(v) => *v = map(*v),
             IntrinsicOp::StringConcat(a, b)
+            | IntrinsicOp::StringChar(a, b)
             | IntrinsicOp::MathImulI32(a, b)
             | IntrinsicOp::SetArrayLength(a, b)
             | IntrinsicOp::InitArrayHeader(a, b) => {
@@ -429,7 +432,9 @@ fn clone_fs_subst_rec<S: BuildHasher>(
     for r in &mut cloned.registers {
         *r = remap_fv_subst(func, *r, map, alloc_cache);
     }
-    func.frame_states.push(cloned)
+    let new_id = func.frame_states.push(cloned);
+    func.propagate_try_exc_pc(fs_id, new_id);
+    new_id
 }
 
 fn remap_fv_subst<S: BuildHasher>(

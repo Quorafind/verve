@@ -1,0 +1,307 @@
+//! Off-thread background T2 MIR optimization and Cranelift compilation (Moving-GC safe).
+//!
+//! Main-thread bytecode-to-MIR construction (`build_mir_from_bytecode` / `build_osr_mir_from_bytecode`)
+//! captures a pure-data [`boa_mir::Func`] (zero GC pointers) while keeping all live heap roots
+//! (`FeedbackVector`, `SharedFunctionInfo`, `CodeBlock`, constant pool cells, etc.) rooted inside
+//! [`Vm::bg_opt`] and traced by [`Vm::trace_heap_roots`].
+//!
+//! A lazily-started process-wide pool of worker threads runs `run_default_pipeline`,
+//! `fuse_string_add_chains`, and `lower_and_compile` completely off the page/script thread so T1
+//! keeps executing without Cranelift compilation stalls.
+
+#![cfg_attr(not(test), forbid(clippy::unwrap_used))]
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::Instant;
+
+use boa_heap::{CellPtr, RawValue, Trace, Visitor, cell_ptr_from_raw_value, raw_value_slot_ref};
+use boa_mir::lower::LowerOptions;
+use boa_string::JsString;
+
+use crate::Context;
+use crate::heap::HeapBox;
+use crate::vm::CodeBlock;
+
+use super::{CompiledMirData, optimize_and_lower_mir};
+
+/// Number of shared background T2 compiler worker threads (lazily spawned on first enqueue).
+const BG_WORKER_THREADS: usize = 2;
+
+/// Maximum concurrent in-flight background T2 jobs per VM to bound memory under bursty loads.
+const MAX_IN_FLIGHT_PER_VM: usize = 32;
+
+/// Returns whether background T2 compilation is enabled (`BOA_BG_JIT=0|off|false|no` disables it).
+#[inline]
+pub(crate) fn bg_jit_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("BOA_BG_JIT") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => true,
+    })
+}
+
+/// Pure-`Send` work item sent to the shared background T2 compiler pool (contains zero GC pointers).
+struct BgCompileRequest {
+    job_id: u64,
+    func: boa_mir::Func,
+    lower_opts: LowerOptions,
+    result_tx: mpsc::Sender<BgCompileResult>,
+    ready_count: Arc<AtomicUsize>,
+}
+
+/// Pure-`Send` compilation outcome sent back to the owning VM thread.
+pub(super) struct BgCompileResult {
+    pub(super) job_id: u64,
+    pub(super) compiled: Option<CompiledMirData>,
+    pub(super) bg_us: u128,
+}
+
+/// Main-thread metadata and GC-traced roots retained while a T2 job compiles off-thread.
+#[allow(clippy::struct_excessive_bools)]
+pub(super) struct PendingBgJob {
+    pub(super) job_id: u64,
+    pub(super) osr_pc: Option<u32>,
+    pub(super) fb_cell: Cell<RawValue>,
+    pub(super) sfi_cell: Cell<RawValue>,
+    pub(super) base_code_cell: Cell<RawValue>,
+    pub(super) global_cell: Cell<RawValue>,
+    pub(super) expected_fn: Cell<RawValue>,
+    pub(super) cb: HeapBox<CodeBlock>,
+    pub(super) const_cells: Box<[Cell<RawValue>]>,
+    pub(super) string_consts: Vec<JsString>,
+    pub(super) max_arg_count: u32,
+    pub(super) uses_this: bool,
+    pub(super) uses_env_chain: bool,
+    pub(super) is_pure_read_only: bool,
+    pub(super) has_for_of_handlers: bool,
+    pub(super) env_stack_idx: Option<u32>,
+    pub(super) global_env_len: Option<usize>,
+    pub(super) bc_len: usize,
+    pub(super) mir_insts: usize,
+    pub(super) build_us: u128,
+    pub(super) invocs: u32,
+    pub(super) ticks: u16,
+    pub(super) deopts: u16,
+}
+
+impl PendingBgJob {
+    #[inline]
+    pub(super) fn raw_or_null(cell: Option<CellPtr>) -> Cell<RawValue> {
+        let raw = cell
+            .and_then(CellPtr::to_raw_value)
+            .unwrap_or(RawValue::NULL);
+        Cell::new(raw)
+    }
+
+    #[inline]
+    pub(super) fn cell_of(slot: &Cell<RawValue>) -> Option<CellPtr> {
+        cell_ptr_from_raw_value(slot.get())
+    }
+}
+
+struct BgWorkerPool {
+    queue: Arc<(Mutex<VecDeque<BgCompileRequest>>, Condvar)>,
+}
+
+impl BgWorkerPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<BgWorkerPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let queue = Arc::new((
+                Mutex::new(VecDeque::<BgCompileRequest>::new()),
+                Condvar::new(),
+            ));
+            for idx in 0..BG_WORKER_THREADS {
+                let q = Arc::clone(&queue);
+                drop(
+                    std::thread::Builder::new()
+                        .name(format!("boa-t2-worker-{idx}"))
+                        .spawn(move || worker_loop(&q)),
+                );
+            }
+            BgWorkerPool { queue }
+        })
+    }
+
+    fn push(&self, req: BgCompileRequest, high_priority: bool) {
+        let (lock, cv) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if high_priority {
+            guard.push_front(req);
+        } else {
+            guard.push_back(req);
+        }
+        cv.notify_one();
+    }
+}
+
+fn worker_loop(queue: &(Mutex<VecDeque<BgCompileRequest>>, Condvar)) {
+    let (lock, cv) = queue;
+    loop {
+        let req = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(item) = guard.pop_front() {
+                    break item;
+                }
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let start = Instant::now();
+        let compiled = catch_unwind(AssertUnwindSafe(|| {
+            optimize_and_lower_mir(req.func, req.lower_opts)
+        }))
+        .ok()
+        .flatten();
+        let bg_us = start.elapsed().as_micros();
+        let res = BgCompileResult {
+            job_id: req.job_id,
+            compiled,
+            bg_us,
+        };
+        if req.result_tx.send(res).is_ok() {
+            req.ready_count.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// Per-VM state tracking in-flight background T2 compilations and their moving-GC roots.
+pub(crate) struct BgOptState {
+    next_job_id: u64,
+    in_flight: Vec<PendingBgJob>,
+    result_tx: mpsc::Sender<BgCompileResult>,
+    result_rx: mpsc::Receiver<BgCompileResult>,
+    ready_count: Arc<AtomicUsize>,
+}
+
+impl fmt::Debug for BgOptState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BgOptState")
+            .field("in_flight", &self.in_flight.len())
+            .field("ready_count", &self.ready_count.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl BgOptState {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        let (result_tx, result_rx) = mpsc::channel();
+        Self {
+            next_job_id: 1,
+            in_flight: Vec::new(),
+            result_tx,
+            result_rx,
+            ready_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_ready(&self) -> bool {
+        self.ready_count.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub(crate) fn can_enqueue(&self) -> bool {
+        self.in_flight.len() < MAX_IN_FLIGHT_PER_VM
+    }
+
+    #[inline]
+    pub(crate) fn next_id(&mut self) -> u64 {
+        let id = self.next_job_id;
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        id
+    }
+
+    pub(super) fn enqueue(
+        &mut self,
+        job: PendingBgJob,
+        func: boa_mir::Func,
+        lower_opts: LowerOptions,
+    ) {
+        let high_priority = job.osr_pc.is_some();
+        let req = BgCompileRequest {
+            job_id: job.job_id,
+            func,
+            lower_opts,
+            result_tx: self.result_tx.clone(),
+            ready_count: Arc::clone(&self.ready_count),
+        };
+        self.in_flight.push(job);
+        BgWorkerPool::global().push(req, high_priority);
+    }
+
+    /// Traces all exact heap roots owned by in-flight background compilation jobs so moving GC
+    /// updates every `Cell<RawValue>` and `HeapBox<CodeBlock>` in place.
+    pub(crate) fn trace_roots(&self, visitor: &mut Visitor) {
+        for job in &self.in_flight {
+            visitor.visit_raw_value_slot(raw_value_slot_ref(&job.fb_cell));
+            visitor.visit_raw_value_slot(raw_value_slot_ref(&job.sfi_cell));
+            visitor.visit_raw_value_slot(raw_value_slot_ref(&job.base_code_cell));
+            visitor.visit_raw_value_slot(raw_value_slot_ref(&job.global_cell));
+            visitor.visit_raw_value_slot(raw_value_slot_ref(&job.expected_fn));
+            for slot in &job.const_cells {
+                visitor.visit_raw_value_slot(raw_value_slot_ref(slot));
+            }
+            Trace::trace(&job.cb, visitor);
+        }
+    }
+
+    fn drain_ready(&mut self) -> Vec<(PendingBgJob, BgCompileResult)> {
+        let mut ready = Vec::new();
+        while let Ok(res) = self.result_rx.try_recv() {
+            let _ = self
+                .ready_count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    Some(n.saturating_sub(1))
+                });
+            if let Some(pos) = self.in_flight.iter().position(|j| j.job_id == res.job_id) {
+                let job = self.in_flight.swap_remove(pos);
+                ready.push((job, res));
+            }
+        }
+        ready
+    }
+}
+
+/// Drains and installs all completed background T2 compilations onto the active VM.
+///
+/// Fast path when nothing is ready is a single relaxed/acquire atomic load (< 1 ns).
+#[inline]
+pub(crate) fn poll_bg_compiles(context: &mut Context) {
+    if !context.vm.bg_opt.has_ready() {
+        return;
+    }
+    poll_bg_compiles_slow(context);
+}
+
+#[cold]
+#[inline(never)]
+fn poll_bg_compiles_slow(context: &mut Context) {
+    let completed = context.vm.bg_opt.drain_ready();
+    for (job, res) in completed {
+        super::install_bg_compiled(context, job, res);
+    }
+}
+
+/// Blocks until all in-flight background T2 jobs for `context` complete and installs them.
+#[cfg(test)]
+pub(crate) fn wait_bg_compiles_for_test(context: &mut Context) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while !context.vm.bg_opt.in_flight.is_empty() && Instant::now() < deadline {
+        if context.vm.bg_opt.has_ready() {
+            poll_bg_compiles_slow(context);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    poll_bg_compiles(context);
+}

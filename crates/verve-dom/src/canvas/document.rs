@@ -13,7 +13,7 @@ impl Document {
     /// Reads what the images this frame's changes name: an `<img>` whose `src` moved is a load,
     /// and images no element names any more are dropped.
     pub(crate) fn sync_images(&self) {
-        let (imgs, wanted) = {
+        let (mut imgs, wanted) = {
             let state = self.state.borrow();
             let view = self.view.borrow();
             let mut imgs = Vec::new();
@@ -24,8 +24,19 @@ impl Document {
                 let Some(node) = state.dom.get(id) else {
                     continue;
                 };
-                if node.tag() == Some("img") {
-                    imgs.push(id);
+                match node.tag() {
+                    Some("img") => imgs.push(id),
+                    Some("picture") => push_picture_imgs(&state.dom, id, &mut imgs),
+                    Some("source") => {
+                        if let Some(parent) = state
+                            .dom
+                            .parent(id)
+                            .filter(|p| state.dom.get(*p).and_then(|n| n.tag()) == Some("picture"))
+                        {
+                            push_picture_imgs(&state.dom, parent, &mut imgs);
+                        }
+                    }
+                    _ => {}
                 }
                 for property in [
                     "background-image",
@@ -56,6 +67,8 @@ impl Document {
         if imgs.is_empty() && wanted.is_empty() {
             return;
         }
+        imgs.sort_unstable();
+        imgs.dedup();
         let mut state = self.state.borrow_mut();
         for node in imgs {
             img::sync(&mut state, node);
@@ -88,6 +101,28 @@ impl Document {
         }
     }
 
+    /// Monotonic counter bumped whenever the document's stored image bytes change.
+    pub fn images_generation(&self) -> u64 {
+        self.state.borrow().images.generation()
+    }
+
+    /// Captures only the current image bytes, committed canvas frames, and viewport without
+    /// cloning the DOM tree or computed style tables.
+    pub fn media_state(
+        &self,
+    ) -> (
+        std::collections::HashMap<String, crate::canvas::ImageBytes>,
+        std::collections::HashMap<crate::NodeId, crate::canvas::CanvasFrame>,
+        (f32, f32),
+    ) {
+        let state = self.state.borrow();
+        (
+            state.images.snapshot(),
+            crate::canvas::snapshot_canvases(&state),
+            state.layout_key().1,
+        )
+    }
+
     /// An image's bytes, from the embedder's loader (the answer to a [`Request::Image`](crate::Request::Image)):
     /// what `<img>` reports from now on and what `drawImage` decodes. The elements naming
     /// `url` get `load`, or `error` when the bytes are no image, and their `decode()` promises
@@ -99,35 +134,61 @@ impl Document {
         mime: Option<&str>,
         bytes: Arc<[u8]>,
     ) {
+        let t0 = crate::img_trace::enabled().then(std::time::Instant::now);
+        let byte_len = bytes.len();
         let (waiting, failure) = {
             let mut state = self.state.borrow_mut();
-            if image_size(&bytes).is_none() {
-                state.images.mark_failed(url);
-                (
-                    img::settle(&mut state, url, Status::Broken),
-                    Some(UNDECODABLE),
-                )
-            } else {
-                let named = state
-                    .images
-                    .nodes
-                    .values()
-                    .any(|img| img.url.as_deref() == Some(url));
-                // A `url()` or `poster` asked for these bytes too, and is never asked again.
-                let keep = if named && !state.images.asked.contains(url) {
-                    Keep::WhileNamed
-                } else {
-                    Keep::Always
-                };
-                state
-                    .images
-                    .insert(url, mime.map(str::to_owned), bytes, keep);
-                #[cfg(feature = "canvas")]
-                if img::is_cross_origin(&state.url, url) {
-                    state.images.mark_tainted(url);
+            let Some(natural) = image_size(&bytes) else {
+                if let Some(t0) = t0 {
+                    crate::img_trace::log(
+                        "IMG_SET",
+                        format_args!(
+                            "ok=0 size_ms={:.2} kb={:.1} url={}",
+                            t0.elapsed().as_secs_f64() * 1000.0,
+                            byte_len as f64 / 1024.0,
+                            crate::img_trace::short_url(url),
+                        ),
+                    );
                 }
-                (img::settle(&mut state, url, Status::Loaded), None)
+                state.images.mark_failed(url);
+                let waiting = img::settle(&mut state, url, Status::Broken);
+                drop(state);
+                self.state.borrow_mut().touch();
+                img::deliver(runtime.context(), waiting, Some(UNDECODABLE));
+                return;
+            };
+            if let Some(t0) = t0 {
+                crate::img_trace::log(
+                    "IMG_SET",
+                    format_args!(
+                        "ok=1 size_ms={:.2} nat={}x{} kb={:.1} url={}",
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        natural.0,
+                        natural.1,
+                        byte_len as f64 / 1024.0,
+                        crate::img_trace::short_url(url),
+                    ),
+                );
             }
+            let named = state
+                .images
+                .nodes
+                .values()
+                .any(|img| img.url.as_deref() == Some(url));
+            // A `url()` or `poster` asked for these bytes too, and is never asked again.
+            let keep = if named && !state.images.asked.contains(url) {
+                Keep::WhileNamed
+            } else {
+                Keep::Always
+            };
+            state
+                .images
+                .insert_with_size(url, mime.map(str::to_owned), bytes, Some(natural), keep);
+            #[cfg(feature = "canvas")]
+            if img::is_cross_origin(&state.url, url) {
+                state.images.mark_tainted(url);
+            }
+            (img::settle(&mut state, url, Status::Loaded), None)
         };
         // The pictures a layout was made without are here now.
         self.state.borrow_mut().touch();
@@ -160,5 +221,13 @@ impl Document {
             .fonts
             .get_or_insert_with(crate::canvas::FontStack::system);
         fonts.add_web_font(family, descriptors, bytes);
+    }
+}
+
+fn push_picture_imgs(dom: &crate::dom::Dom, picture: crate::NodeId, out: &mut Vec<crate::NodeId>) {
+    for &child in dom.children(picture) {
+        if dom.get(child).and_then(|n| n.tag()) == Some("img") {
+            out.push(child);
+        }
     }
 }

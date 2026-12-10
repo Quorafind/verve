@@ -19,7 +19,7 @@ use crate::object::shape::v2::ShapeCell;
 use crate::object::slots::SlotArray;
 use crate::object::{cell_to_js_object, cell_vtable};
 use crate::vm::feedback::FeedbackVector;
-use crate::{Context, JsError, JsResult, JsValue, js_string};
+use crate::{Context, JsError, JsResult, JsString, JsValue};
 
 use super::megamorphic::MegamorphicKind;
 use super::ops::{CacheIrDecoder, CacheIrInstr, MAX_STUB_OPERANDS};
@@ -218,6 +218,18 @@ fn fast_run_get(
         FastStub::StringLength => receiver.as_string().map_or(StubOutcome::Miss, |s| {
             StubOutcome::Hit(JsValue::new(s.len() as u32))
         }),
+        FastStub::StringChar => {
+            let (Some(s), Some(idx)) = (
+                receiver.as_string(),
+                key.and_then(JsValue::as_i32)
+                    .and_then(|i| usize::try_from(i).ok()),
+            ) else {
+                return StubOutcome::Miss;
+            };
+            s.code_unit_at(idx).map_or(StubOutcome::Miss, |ch| {
+                StubOutcome::Hit(JsString::from_code_unit(ch).into())
+            })
+        }
         FastStub::DenseElementLoad => {
             let (Some(o), Some(idx)) = (
                 receiver.as_object().filter(|o| cell_is_array(o.cell_ptr())),
@@ -593,7 +605,7 @@ fn exec_load(
                     .and_then(|i| usize::try_from(i).ok())
             );
             let ch = or_miss!(s.code_unit_at(idx));
-            regs[dst as usize] = js_string!([ch].as_slice()).into();
+            regs[dst as usize] = JsString::from_code_unit(ch).into();
         }
         CacheIrInstr::LoadUndefined { dst } => regs[dst as usize] = JsValue::undefined(),
         CacheIrInstr::MegamorphicLoad {

@@ -88,14 +88,33 @@ impl std::error::Error for GpuError {}
 /// Shared uncaptured error queue attached to a logical `wgpu::Device`.
 pub type UncapturedErrors = Arc<Mutex<Vec<GpuErrorEvent>>>;
 
+/// Selects the single native GPU backend for the current platform so initializing `wgpu` does not
+/// eagerly load unrelated graphics drivers (e.g. Vulkan ICDs and WGL/OpenGL alongside DX12 on Windows).
+fn preferred_backends() -> wgpu::Backends {
+    if cfg!(target_os = "windows") {
+        wgpu::Backends::DX12
+    } else if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::PRIMARY
+    }
+}
+
 /// Process-wide `wgpu::Instance` shared across isolates to avoid redundant backend initialization.
 pub fn shared_instance() -> &'static wgpu::Instance {
     static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
     INSTANCE.get_or_init(|| {
-        wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+        let mut desc = wgpu::InstanceDescriptor {
+            backends: preferred_backends(),
+            flags: wgpu::InstanceFlags::empty().with_env(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
-        })
+        };
+        if cfg!(target_os = "windows") {
+            // Use the inbox FXC compiler (`d3dcompiler_47.dll`) rather than probing/loading
+            // `dxcompiler.dll` (`Dx12Compiler::Auto`), avoiding ~200 ms of cold DX12 startup.
+            desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        }
+        wgpu::Instance::new(desc)
     })
 }
 

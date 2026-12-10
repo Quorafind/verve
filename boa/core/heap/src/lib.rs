@@ -49,6 +49,7 @@ pub use boa_jit_abi::{
 pub use boa_macros::HeapTrace as Trace;
 pub use gc::{
     CellSpace, FinalizationToken, GcKind, Heap, Visitor, collection_epoch, collection_epoch_ptr,
+    record_external_alloc, record_external_free, thread_external_bytes,
 };
 pub use global::{Global, GlobalTable, GlobalValue};
 pub use handle::{Gc, HeapCell, NoGc, Value};
@@ -63,13 +64,16 @@ pub use raw::{
     RawWeakSlot, SizeRule, WeakSlot, WeakSlotRef, align_up, cell_header_payload_offset,
     cell_payload_prefix_ref, cell_prefix_ref, cell_ptr_from_raw_value, clone_raw_global,
     clone_raw_weak, drop_raw_global, drop_raw_weak, gc_cell_ptr_from_raw_value,
-    heap_string_ptr_from_raw_value, managed_payload_ref, mark_dirty_cell, raw_global_cell_ptr,
-    raw_global_equals, raw_global_from_cell, raw_global_value, raw_value_slot_ref,
-    raw_weak_cell_ptr, raw_weak_from_cell, register_cell_finalizer, set_heap_shape,
-    untyped_cell_type_id, weak_slot_ref,
+    heap_string_ptr_from_raw_value, managed_payload_ref, mark_dirty_cell, mark_dirty_edge,
+    raw_global_cell_ptr, raw_global_equals, raw_global_from_cell, raw_global_value,
+    raw_value_slot_ref, raw_weak_cell_ptr, raw_weak_from_cell, register_cell_finalizer,
+    set_heap_shape, untyped_cell_type_id, weak_slot_ref,
 };
 pub use scope::{Local, LocalValue, Scope};
-pub use stats::{DEFAULT_GC_THRESHOLD_BYTES, DEFAULT_MAX_POOLED_BLOCKS, HeapConfig, HeapStats};
+pub use stats::{
+    DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES, DEFAULT_GC_THRESHOLD_BYTES, DEFAULT_MAX_POOLED_BLOCKS,
+    HeapConfig, HeapStats,
+};
 pub use trace::{Trace, trace_cell};
 pub use verify::VerifyError;
 pub use weak_map::HeapWeakMap;

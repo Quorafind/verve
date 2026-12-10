@@ -202,6 +202,7 @@ impl Painter<'_> {
         wanted.extend(around.iter().map(|entry| match entry {
             Around::Clip(rect, radii) => Effect::Clip(*rect, *radii),
             Around::Scroll(node) => Effect::Scroll(*node),
+            Around::Sticky(spec) => Effect::Sticky(spec.clone()),
         }));
         wanted
     }

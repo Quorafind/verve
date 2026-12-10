@@ -1,12 +1,17 @@
 //! What a selector reads beside its own element: what comes after it among its siblings, and
 //! what its ancestors must have.
 
-use std::collections::HashMap;
-
 use super::{Combinator, Compound, MatchContext, MatchMemo, Pseudo, Selector};
 use crate::css::scope::Reach;
 use crate::css::styler::RuleKey;
 use crate::dom::{Dom, NodeId};
+use crate::fxhash::FxHashMap;
+
+/// Minimal subject constraint guaranteeing any element matched by a selector holds this id or class.
+pub(in crate::css) enum TargetedKey<'a> {
+    Id(&'a str),
+    Class(&'a str),
+}
 
 /// What a compound asks of the siblings after its element.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,6 +30,33 @@ impl Compound {
     #[inline]
     pub(in crate::css) fn classes(&self) -> &[String] {
         &self.classes
+    }
+
+    /// Whether evaluating this compound on an element itself can differ between two siblings with
+    /// identical tag, attributes, classes, inline style, and interactive/empty state.
+    fn is_sibling_sensitive(&self, check_nested_combinators: bool) -> bool {
+        self.reach != Reach::Own
+            || self.pseudo.iter().any(|pseudo| match pseudo {
+                Pseudo::Nth { .. }
+                | Pseudo::Has(_)
+                | Pseudo::Dir(_)
+                | Pseudo::Scope
+                | Pseudo::Host(_)
+                | Pseudo::HostContext(_)
+                | Pseudo::Slotted(_)
+                | Pseudo::Part(_) => true,
+                Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => {
+                    list.0.iter().any(|inner| {
+                        inner.is_sibling_sensitive()
+                            || (check_nested_combinators
+                                && inner.parts.iter().any(|(c, comb)| {
+                                    matches!(comb, Combinator::Next | Combinator::Subsequent)
+                                        || c.is_sibling_sensitive(true)
+                                }))
+                    })
+                }
+                _ => false,
+            })
     }
 
     fn reads_after(&self) -> Reads {
@@ -103,8 +135,12 @@ impl Selector {
             return out;
         }
         for pair in self.parts.windows(2) {
-            if !matches!(pair[0].1, Combinator::Child | Combinator::Descendant) {
-                break;
+            match pair[0].1 {
+                Combinator::Child | Combinator::Descendant => {}
+                // A sibling combinator stays under the same parent, so any ancestor combinator
+                // further to the left still constrains the subject's own ancestors.
+                Combinator::Next | Combinator::Subsequent => continue,
+                Combinator::None => break,
             }
             let ancestor = &pair[1].0;
             if let Some(tag) = &ancestor.tag {
@@ -123,9 +159,39 @@ impl Selector {
         self.parts.len()
     }
 
+    /// Whether this selector can match differently for two siblings under the same parent that
+    /// have identical tag, attributes, classes, inline style, and interactive/empty state.
+    pub(in crate::css) fn is_sibling_sensitive(&self) -> bool {
+        let Some((subject, combinator)) = self.parts.first() else {
+            return false;
+        };
+        matches!(combinator, Combinator::Next | Combinator::Subsequent)
+            || subject.is_sibling_sensitive(true)
+    }
+
+    /// Returns an id or class required on the subject compound when the selector stays strictly
+    /// within its own tree and targets no pseudo-element; `None` if broader matching is possible.
+    pub(in crate::css) fn targeted_subject_key(&self) -> Option<TargetedKey<'_>> {
+        let (subject, _) = self.parts.first()?;
+        if self
+            .parts
+            .iter()
+            .any(|(c, _)| c.element.is_some() || c.foreign || c.reach != Reach::Own)
+        {
+            return None;
+        }
+        if let Some(id) = &subject.id {
+            return Some(TargetedKey::Id(id));
+        }
+        subject
+            .classes
+            .first()
+            .map(|class| TargetedKey::Class(class))
+    }
+
     /// What the subject must be — an id, `:root`, the rarest class, a tag, an attribute — for
     /// an index of rules to file it under.
-    pub(in crate::css) fn key_with(&self, class_freq: &HashMap<&str, usize>) -> RuleKey {
+    pub(in crate::css) fn key_with(&self, class_freq: &FxHashMap<&str, usize>) -> RuleKey {
         let Some((subject, _)) = self.parts.first() else {
             return RuleKey::Any;
         };

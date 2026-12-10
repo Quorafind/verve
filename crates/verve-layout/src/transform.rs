@@ -197,10 +197,12 @@ const fn default_origin() -> [LengthCalc; 2] {
         LengthCalc {
             px: 0.,
             percent: 50.,
+            has_percent: true,
         },
         LengthCalc {
             px: 0.,
             percent: 50.,
+            has_percent: true,
         },
     ]
 }
@@ -235,22 +237,27 @@ pub(crate) fn parse_transform_origin(text: &str, units: &Units) -> [LengthCalc; 
             "left" if !vertical => Some(LengthCalc {
                 px: 0.,
                 percent: 0.,
+                has_percent: true,
             }),
             "right" if !vertical => Some(LengthCalc {
                 px: 0.,
                 percent: 100.,
+                has_percent: true,
             }),
             "top" if vertical => Some(LengthCalc {
                 px: 0.,
                 percent: 0.,
+                has_percent: true,
             }),
             "bottom" if vertical => Some(LengthCalc {
                 px: 0.,
                 percent: 100.,
+                has_percent: true,
             }),
             "center" => Some(LengthCalc {
                 px: 0.,
                 percent: 50.,
+                has_percent: true,
             }),
             _ => length_calc(tok, units.font_size, units.root_font_size, &units.env),
         }

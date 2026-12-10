@@ -147,6 +147,7 @@ impl TreeBuilder {
             classes: classes.into_boxed_slice(),
             style: style.into_boxed_slice(),
             important: important.into_boxed_slice(),
+            style_attr_dirty: false,
         };
         let data = (!data.is_empty()).then(|| self.interner.intern_element_data(data));
         let name = match tag.name.bytes().any(|b| b.is_ascii_uppercase()) {

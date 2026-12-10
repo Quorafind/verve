@@ -245,7 +245,7 @@ impl Config {
             .trim_end_matches('.')
             .to_ascii_lowercase();
         // A name the process pointed at this machine is reached directly, as `localhost` is.
-        if super::dns::mapped(&host).is_some_and(|address| address.is_loopback()) {
+        if super::dns::mapped_host(&host).is_some_and(|address| address.is_loopback()) {
             return true;
         }
         let ip = host.parse::<IpAddr>().ok();

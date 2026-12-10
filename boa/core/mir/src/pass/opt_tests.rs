@@ -5,9 +5,9 @@ use crate::pass::{
     IntRange, escape_and_forward, licm, range_analysis, run_default_pipeline_checked,
 };
 use crate::{
-    BitOp, BlockId, CallTarget, ConstVal, FieldKind, FrameState, FsValue, Func, FuncBuilder,
-    FunctionRef, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId, Repr, Terminator,
-    TypeSet, TypedArrayKind, ValueId, verify,
+    BitOp, BlockId, CallTarget, ConstVal, DeoptReason, FieldKind, FloatCmp, FrameState, FsValue,
+    Func, FuncBuilder, FunctionRef, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId,
+    Repr, Terminator, TypeSet, TypedArrayKind, ValueId, verify,
 };
 
 fn empty_fs(function: u32, bytecode_offset: u32) -> FrameState {
@@ -445,7 +445,7 @@ fn range_branch_narrowing_isolates_then_and_else_subtrees() {
     assert_eq!(
         count_ops_in(&func, then_bb, |op| matches!(
             op,
-            Op::AddI32(_, _, OnOverflow::Wrap)
+            Op::AddI32(_, _, OnOverflow::NoOverflow)
         )),
         1
     );
@@ -504,7 +504,10 @@ fn range_ushr_and_string_length_eliminate_overflow_and_bounds() {
         0
     );
     assert_eq!(
-        count_ops(&func, |op| matches!(op, Op::MulI32(_, _, OnOverflow::Wrap))),
+        count_ops(&func, |op| matches!(
+            op,
+            Op::MulI32(_, _, OnOverflow::NoOverflow)
+        )),
         1
     );
 }
@@ -935,10 +938,15 @@ fn licm_synthesizes_preheader_fs_hoists_typed_len_and_forwards_typed_raw() {
         )),
         0
     );
-    // Second LoadTypedRaw forwarded from StoreTypedRaw -> only 1 LoadTypedRaw remains.
+    // Second LoadTypedRaw forwarded from StoreTypedRaw -> only 1 LoadTypedRaw remains in the
+    // scalar tail body (and 4x unrolled main body adds 4 copies = 5 total across both bodies).
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(op, Op::LoadTypedRaw(_, _, _))),
+        1
+    );
     assert_eq!(
         count_ops(&func, |op| matches!(op, Op::LoadTypedRaw(_, _, _))),
-        1
+        5
     );
 }
 
@@ -1326,7 +1334,7 @@ fn o8_nested_sra_and_loop_phi_sra_eliminate_allocs_with_exact_virtual_objects() 
     b2.switch_to_block(exit);
     b2.terminate(Terminator::Deopt {
         fs: fs_hdr,
-        reason: crate::DeoptReason::Unreached,
+        reason: DeoptReason::Unreached,
     });
 
     let mut func2 = b2.finish();
@@ -1797,5 +1805,217 @@ fn o19_loop_sra_inner_merge_nullable_and_exit_materialization() {
         count_ops(&func, |op| matches!(op, Op::Allocate(_, _))),
         1,
         "exactly one lazy exit materialization allocation must remain outside the loop"
+    );
+}
+
+#[test]
+fn o23_loop_pred_scaled_affine_iv_bce() {
+    // Models `FluidSolver::setBnd`: `for (i = 1; i <= n; i++) x[i * row] = x[1 + i * row];`.
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    let header = b.create_block();
+    let body = b.create_block();
+    let exit = b.create_block();
+
+    b.switch_to_block(entry);
+    let p_ta = b.emit_val(Op::Param(0), None);
+    let p_n = b.emit_val(Op::Param(1), None);
+    let p_row = b.emit_val(Op::Param(2), None);
+    let fs0 = b.create_frame_state(FrameState {
+        args: vec![
+            FsValue::Value(p_ta),
+            FsValue::Value(p_n),
+            FsValue::Value(p_row),
+        ],
+        ..empty_fs(0, 0)
+    });
+    let ptr = b.emit_val(Op::LoadTypedData(p_ta, TypedArrayKind::Float64), Some(fs0));
+    let len = b.emit_val(Op::LoadTypedLength(p_ta), Some(fs0));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let row = b.emit_val(Op::UnboxInt32(p_row), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    jump(&mut b, header, vec![one]);
+
+    let iv = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cont = b.emit_val(Op::CmpI32(IntCmp::Le, iv, n), None);
+    branch(&mut b, cont, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    let fs_body = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(iv)],
+        ..empty_fs(0, 12)
+    });
+    let prod = b.emit_val(Op::MulI32(iv, row, OnOverflow::Deopt), Some(fs_body));
+    b.emit_void(Op::GuardBounds(prod, len), Some(fs_body));
+    let idx1 = b.emit_val(Op::AddI32(prod, one, OnOverflow::Deopt), Some(fs_body));
+    b.emit_void(Op::GuardBounds(idx1, len), Some(fs_body));
+    let val = b.emit_val(Op::LoadTypedRaw(ptr, idx1, TypedArrayKind::Float64), None);
+    b.emit_void(
+        Op::StoreTypedRaw(ptr, prod, val, TypedArrayKind::Float64),
+        None,
+    );
+    let next_iv = b.emit_val(Op::AddI32(iv, one, OnOverflow::Deopt), Some(fs_body));
+    jump(&mut b, header, vec![next_iv]);
+
+    b.switch_to_block(exit);
+    let undef = b.emit_val(Op::Const(ConstVal::Undefined), None);
+    b.terminate(Terminator::Return(undef));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("O23 scaled affine BCE must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(op, Op::GuardBounds(_, _))),
+        0,
+        "scaled `i * row` and `1 + i * row` GuardBounds must be hoisted out of loop body"
+    );
+    assert_eq!(
+        count_ops_in(&func, body, |op| matches!(
+            op,
+            Op::MulI32(_, _, OnOverflow::Deopt) | Op::AddI32(_, _, OnOverflow::Deopt)
+        )),
+        0,
+        "scaled `MulI32` and `AddI32` overflow checks inside body must downgrade to NoOverflow"
+    );
+}
+
+#[test]
+fn o23_range_float_clamp_trunc_to_i32() {
+    // Models `FluidSolver::advect` clamp:
+    // `if (x < 0.5) x = 0.5; else if (x > 48.5) x = 48.5; if (|x| < 2^63) { i0 = x | 0; i1 = i0 + 1; }`
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    let check_hi = b.create_block();
+    let merge = b.create_block();
+    let safe_bb = b.create_block();
+    let bail_bb = b.create_block();
+
+    b.switch_to_block(entry);
+    let p_x = b.emit_val(Op::Param(0), None);
+    let fs0 = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p_x)],
+        ..empty_fs(0, 0)
+    });
+    let x0 = b.emit_val(Op::UnboxFloat64(p_x), None);
+    let lo_c = b.emit_val(Op::Const(ConstVal::Float64(0.5_f64.to_bits())), None);
+    let hi_c = b.emit_val(Op::Const(ConstVal::Float64(48.5_f64.to_bits())), None);
+    let lt_lo = b.emit_val(Op::CmpF64(FloatCmp::Lt, x0, lo_c), None);
+    branch(&mut b, lt_lo, merge, vec![lo_c], check_hi, vec![]);
+
+    b.switch_to_block(check_hi);
+    let gt_hi = b.emit_val(Op::CmpF64(FloatCmp::Gt, x0, hi_c), None);
+    branch(&mut b, gt_hi, merge, vec![hi_c], merge, vec![x0]);
+
+    let x_clamped = b.add_block_param(merge, Repr::Float64, TypeSet::DOUBLE);
+    b.switch_to_block(merge);
+    let abs_x = b.emit_val(Op::Intrinsic(IntrinsicOp::MathAbsF64(x_clamped)), None);
+    let lim = b.emit_val(
+        Op::Const(ConstVal::Float64(9_223_372_036_854_775_808.0_f64.to_bits())),
+        None,
+    );
+    let ok = b.emit_val(Op::CmpF64(FloatCmp::Lt, abs_x, lim), None);
+    branch(&mut b, ok, safe_bb, vec![], bail_bb, vec![]);
+
+    b.switch_to_block(safe_bb);
+    let i0 = b.emit_val(Op::TruncateToInt32(x_clamped), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let i1 = b.emit_val(Op::AddI32(i0, one, OnOverflow::Deopt), Some(fs0));
+    let cap50 = b.emit_val(Op::Const(ConstVal::Int32(50)), None);
+    b.emit_void(Op::GuardBounds(i1, cap50), Some(fs0));
+    let res = b.emit_val(Op::BoxInt32(i1), None);
+    b.terminate(Terminator::Return(res));
+
+    b.switch_to_block(bail_bb);
+    b.terminate(Terminator::Deopt {
+        fs: fs0,
+        reason: DeoptReason::Overflow,
+    });
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("O23 float clamp range must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops_in(&func, safe_bb, |op| matches!(op, Op::GuardBounds(_, _))),
+        0,
+        "clamped `[0.5, 48.5]` -> `i1 in [1, 49] < 50` must eliminate GuardBounds"
+    );
+    assert_eq!(
+        count_ops_in(&func, safe_bb, |op| matches!(
+            op,
+            Op::AddI32(_, _, OnOverflow::Deopt)
+        )),
+        0,
+        "clamped `i0 + 1` must downgrade to NoOverflow"
+    );
+}
+
+#[test]
+fn o23_loop_unroll_4x_and_stencil_forward() {
+    // Models Gauss-Seidel stencil `x[idx] = x[idx - 1] + 1.0`: after 4x unrolling, iterations
+    // 1..3 must forward `x[(idx+k)-1]` directly from the previous iteration's `StoreTypedRaw`,
+    // leaving only 1 `LoadTypedRaw` in the 4x unrolled body instead of 4.
+    let mut b = FuncBuilder::new();
+    let entry = b.entry_block();
+    let header = b.create_block();
+    let body = b.create_block();
+    let exit = b.create_block();
+
+    b.switch_to_block(entry);
+    let p_ta = b.emit_val(Op::Param(0), None);
+    let p_n = b.emit_val(Op::Param(1), None);
+    let fs0 = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(p_ta), FsValue::Value(p_n)],
+        ..empty_fs(0, 0)
+    });
+    let ptr = b.emit_val(Op::LoadTypedData(p_ta, TypedArrayKind::Float64), Some(fs0));
+    let len = b.emit_val(Op::LoadTypedLength(p_ta), Some(fs0));
+    let n = b.emit_val(Op::UnboxInt32(p_n), None);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let one_f = b.emit_val(Op::Const(ConstVal::Float64(1.0_f64.to_bits())), None);
+    jump(&mut b, header, vec![one]);
+
+    let idx = b.add_block_param(header, Repr::Int32, TypeSet::INT32);
+    b.switch_to_block(header);
+    let cont = b.emit_val(Op::CmpI32(IntCmp::Lt, idx, n), None);
+    branch(&mut b, cont, body, vec![], exit, vec![]);
+
+    b.switch_to_block(body);
+    let fs_body = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(idx)],
+        ..empty_fs(0, 12)
+    });
+    let im1 = b.emit_val(Op::SubI32(idx, one, OnOverflow::Deopt), Some(fs_body));
+    b.emit_void(Op::GuardBounds(im1, len), Some(fs_body));
+    b.emit_void(Op::GuardBounds(idx, len), Some(fs_body));
+    let prev = b.emit_val(Op::LoadTypedRaw(ptr, im1, TypedArrayKind::Float64), None);
+    let next_v = b.emit_val(Op::AddF64(prev, one_f), None);
+    b.emit_void(
+        Op::StoreTypedRaw(ptr, idx, next_v, TypedArrayKind::Float64),
+        None,
+    );
+    let next_idx = b.emit_val(Op::AddI32(idx, one, OnOverflow::Deopt), Some(fs_body));
+    jump(&mut b, header, vec![next_idx]);
+
+    b.switch_to_block(exit);
+    let undef = b.emit_val(Op::Const(ConstVal::Undefined), None);
+    b.terminate(Terminator::Return(undef));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    run_default_pipeline_checked(&mut func).expect("O23 4x unroll stencil must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    // Scalar tail has 1 Load + 1 Store; 4x unrolled body has 4 Stores and ONLY 1 Load (3 forwarded!).
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::StoreTypedRaw(_, _, _, _))),
+        5,
+        "4x unrolled body (4 stores) + scalar tail (1 store) = 5 stores"
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::LoadTypedRaw(_, _, _))),
+        2,
+        "3 of 4 stencil loads inside the 4x unrolled body must be register-forwarded"
     );
 }

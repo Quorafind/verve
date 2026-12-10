@@ -426,7 +426,25 @@ async fn load_dyn_import(
     let mut stack = [MaybeUninit::<u8>::uninit(); 16];
     let mut heap = Vec::<MaybeUninit<u8>>::new();
     let completion = fut.init2(&mut stack, &mut heap).await;
+    finish_dynamic_import(
+        referrer,
+        request,
+        cap,
+        phase,
+        completion,
+        &mut context.borrow_mut(),
+    )
+}
 
+/// Completes a dynamic `import()` once the host has loaded (or failed to load) the target module.
+pub(crate) fn finish_dynamic_import(
+    referrer: Referrer,
+    request: ModuleRequest,
+    cap: PromiseCapability,
+    phase: u32,
+    completion: JsResult<crate::Module>,
+    context: &mut Context,
+) -> JsResult<()> {
     // `ContinueDynamicImport ( promiseCapability, moduleCompletion )`
     // https://tc39.es/ecma262/#sec-ContinueDynamicImport
 
@@ -437,9 +455,9 @@ async fn load_dyn_import(
         // 1. If moduleCompletion is an abrupt completion, then
         Err(err) => {
             // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « moduleCompletion.[[Value]] »).
-            let err = err.into_opaque(&mut context.borrow_mut())?;
+            let err = err.into_opaque(context)?;
             cap.reject()
-                .call(&JsValue::undefined(), &[err], &mut context.borrow_mut())
+                .call(&JsValue::undefined(), &[err], context)
                 .expect("default `reject` function cannot throw");
 
             // b. Return unused.
@@ -475,9 +493,9 @@ async fn load_dyn_import(
         let err = JsNativeError::syntax()
             .with_message("import.defer() and import.source() require the 'experimental' feature")
             .into();
-        let err = JsError::into_opaque(err, &mut context.borrow_mut())?;
+        let err = JsError::into_opaque(err, context)?;
         cap.reject()
-            .call(&JsValue::undefined(), &[err], &mut context.borrow_mut())
+            .call(&JsValue::undefined(), &[err], context)
             .expect("default `reject` function cannot throw");
         return Ok(());
     }
@@ -492,120 +510,106 @@ async fn load_dyn_import(
         let err = JsNativeError::syntax()
             .with_message("source phase import is not available for this module")
             .into();
-        let err = JsError::into_opaque(err, &mut context.borrow_mut())?;
+        let err = JsError::into_opaque(err, context)?;
         cap.reject()
-            .call(&JsValue::undefined(), &[err], &mut context.borrow_mut())
+            .call(&JsValue::undefined(), &[err], context)
             .expect("default `reject` function cannot throw");
         return Ok(());
     }
 
     // 2. Let module be moduleCompletion.[[Value]].
     // 3. Let loadPromise be module.LoadRequestedModules().
-    let load = module.load(&mut context.borrow_mut());
+    let load = module.load(context);
 
     let stored_cap = StoredPromiseCapability::from_capability(cap.clone());
 
     // 4. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures promiseCapability and performs the following steps when called:
     // 5. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
-    let on_rejected = {
-        let mut ctx = context.borrow_mut();
-        let ctx = &mut **ctx;
-        FunctionObjectBuilder::new(
-            ctx.vm.realm(),
-            NativeFunction::from_copy_closure_with_captures(
-                |_, args, cap, context| {
-                    //     a. Perform ! Call(promiseCapability.[[Reject]], undefined, « reason »).
-                    cap.reject()
-                        .call(&JsValue::undefined(), args, context)
-                        .expect("default `reject` function cannot throw");
+    let on_rejected = FunctionObjectBuilder::new(
+        context.vm.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_, args, cap, context| {
+                //     a. Perform ! Call(promiseCapability.[[Reject]], undefined, « reason »).
+                cap.reject()
+                    .call(&JsValue::undefined(), args, context)
+                    .expect("default `reject` function cannot throw");
 
-                    //     b. Return unused.
-                    Ok(JsValue::undefined())
-                },
-                stored_cap.clone(),
-            ),
-        )
-        .build_in(&mut ctx.heap)
-    };
+                //     b. Return unused.
+                Ok(JsValue::undefined())
+            },
+            stored_cap.clone(),
+        ),
+    )
+    .build_in(&mut context.heap);
 
     // 6. Let linkAndEvaluateClosure be a new Abstract Closure with no parameters that captures module, promiseCapability, and onRejected and performs the following steps when called:
     // 7. Let linkAndEvaluate be CreateBuiltinFunction(linkAndEvaluateClosure, 0, "", « »).
-    let link_evaluate = {
-        let mut ctx = context.borrow_mut();
-        let ctx = &mut **ctx;
-        FunctionObjectBuilder::new(
-            ctx.vm.realm(),
-            NativeFunction::from_copy_closure_with_captures(
-                |_, _, (module, cap, on_rejected), context| {
-                    // a. Let link be Completion(module.Link()).
-                    // b. If link is an abrupt completion, then
-                    if let Err(e) = module.link(context) {
-                        // i. Perform ! Call(promiseCapability.[[Reject]], undefined, « link.[[Value]] »).
-                        let e = e.into_opaque(context)?;
-                        cap.reject()
-                            .call(&JsValue::undefined(), &[e], context)
-                            .expect("default `reject` function cannot throw");
-                        // ii. Return unused.
-                        return Ok(JsValue::undefined());
-                    }
+    let link_evaluate = FunctionObjectBuilder::new(
+        context.vm.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_, _, (module, cap, on_rejected), context| {
+                // a. Let link be Completion(module.Link()).
+                // b. If link is an abrupt completion, then
+                if let Err(e) = module.link(context) {
+                    // i. Perform ! Call(promiseCapability.[[Reject]], undefined, « link.[[Value]] »).
+                    let e = e.into_opaque(context)?;
+                    cap.reject()
+                        .call(&JsValue::undefined(), &[e], context)
+                        .expect("default `reject` function cannot throw");
+                    // ii. Return unused.
+                    return Ok(JsValue::undefined());
+                }
 
-                    // c. Let evaluatePromise be module.Evaluate().
-                    let evaluate = module.evaluate(context)?;
+                // c. Let evaluatePromise be module.Evaluate().
+                let evaluate = module.evaluate(context)?;
 
-                    // d. Let fulfilledClosure be a new Abstract Closure with no parameters that captures module and promiseCapability and performs the following steps when called:
-                    // e. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
-                    let fulfill = FunctionObjectBuilder::new(
-                        context.vm.realm(),
-                        NativeFunction::from_copy_closure_with_captures(
-                            |_, _, (module, cap), context| {
-                                // i. Let namespace be GetModuleNamespace(module).
-                                let namespace = module.namespace(context);
+                // d. Let fulfilledClosure be a new Abstract Closure with no parameters that captures module and promiseCapability and performs the following steps when called:
+                // e. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
+                let fulfill = FunctionObjectBuilder::new(
+                    context.vm.realm(),
+                    NativeFunction::from_copy_closure_with_captures(
+                        |_, _, (module, cap), context| {
+                            // i. Let namespace be GetModuleNamespace(module).
+                            let namespace = module.namespace(context);
 
-                                // ii. Perform ! Call(promiseCapability.[[Resolve]], undefined, « namespace »).
-                                cap.resolve()
-                                    .call(&JsValue::undefined(), &[namespace.into()], context)
-                                    .expect("default `resolve` function cannot throw");
+                            // ii. Perform ! Call(promiseCapability.[[Resolve]], undefined, « namespace »).
+                            cap.resolve()
+                                .call(&JsValue::undefined(), &[namespace.into()], context)
+                                .expect("default `resolve` function cannot throw");
 
-                                // iii. Return unused.
-                                Ok(JsValue::undefined())
-                            },
-                            (module.clone(), cap.clone()),
-                        ),
-                    )
-                    .build_in(&mut context.heap);
+                            // iii. Return unused.
+                            Ok(JsValue::undefined())
+                        },
+                        (module.clone(), cap.clone()),
+                    ),
+                )
+                .build_in(&mut context.heap);
 
-                    // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
-                    Promise::perform_promise_then(
-                        &evaluate,
-                        Some(fulfill),
-                        Some(JsFunction::from_object_unchecked(
-                            on_rejected.to_js_object(),
-                        )),
-                        None,
-                        context,
-                    );
+                // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
+                Promise::perform_promise_then(
+                    &evaluate,
+                    Some(fulfill),
+                    Some(JsFunction::from_object_unchecked(
+                        on_rejected.to_js_object(),
+                    )),
+                    None,
+                    context,
+                );
 
-                    // g. Return unused.
-                    Ok(JsValue::undefined())
-                },
-                (
-                    module.clone(),
-                    stored_cap,
-                    HeapObj::from_js_object(on_rejected.clone().into()),
-                ),
+                // g. Return unused.
+                Ok(JsValue::undefined())
+            },
+            (
+                module.clone(),
+                stored_cap,
+                HeapObj::from_js_object(on_rejected.clone().into()),
             ),
-        )
-        .build_in(&mut ctx.heap)
-    };
+        ),
+    )
+    .build_in(&mut context.heap);
 
     // 8. Perform PerformPromiseThen(loadPromise, linkAndEvaluate, onRejected).
-    Promise::perform_promise_then(
-        &load,
-        Some(link_evaluate),
-        Some(on_rejected),
-        None,
-        &mut context.borrow_mut(),
-    );
+    Promise::perform_promise_then(&load, Some(link_evaluate), Some(on_rejected), None, context);
 
     // 9. Return unused.
     Ok(())
@@ -674,6 +678,12 @@ impl ImportCall {
         };
 
         // 8. Perform HostLoadImportedModule(referrer, specifierString, empty, promiseCapability).
+        let token = crate::module::DynamicImportToken::new(referrer, request, cap, phase);
+        let Some(token) = context.module_loader().start_dynamic_import(token, context) else {
+            context.vm.set_register(specifier_op.into(), promise.into());
+            return Ok(());
+        };
+        let (referrer, request, cap, phase) = token.into_parts();
         if let Err(error) = context
             .module_loader()
             .prepare_import(&referrer, &request, context)

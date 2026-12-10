@@ -93,6 +93,12 @@ pub(crate) struct BaselineEngine {
     #[cfg(target_arch = "x86_64")]
     t2_iter_step_trampoline: Option<T2SafepointTrampoline>,
     #[cfg(target_arch = "x86_64")]
+    t2_reflect_get_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_in_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
+    t2_instance_of_trampoline: Option<T2SafepointTrampoline>,
+    #[cfg(target_arch = "x86_64")]
     t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
     #[cfg(target_arch = "x86_64")]
     ic_stubs: IcStubCache,
@@ -151,6 +157,12 @@ impl BaselineEngine {
             #[cfg(target_arch = "x86_64")]
             t2_iter_step_trampoline: None,
             #[cfg(target_arch = "x86_64")]
+            t2_reflect_get_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_in_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
+            t2_instance_of_trampoline: None,
+            #[cfg(target_arch = "x86_64")]
             t2_runtime_table: None,
             #[cfg(target_arch = "x86_64")]
             ic_stubs: IcStubCache::new(),
@@ -182,11 +194,11 @@ impl BaselineEngine {
 
     /// Compiles (or reuses) shared native x86-64 machine code for a `CacheIR` stub pattern.
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn compile_ic_stub(&mut self, stub: &CacheIrStub) -> usize {
+    pub(crate) fn compile_ic_stub(&mut self, stub: &CacheIrStub, char_table_ptr: usize) -> usize {
         if self.unavailable.is_some() {
             return 0;
         }
-        self.ic_stubs.get_or_compile(stub)
+        self.ic_stubs.get_or_compile(stub, char_table_ptr)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -353,6 +365,24 @@ impl BaselineEngine {
                 T2SafepointTrampoline::new_iter_step,
                 unavail,
             ),
+            reflect_get: ensure(
+                &mut self.t2_reflect_get_trampoline,
+                live,
+                T2SafepointTrampoline::new_reflect_get,
+                unavail,
+            ),
+            in_op: ensure(
+                &mut self.t2_in_trampoline,
+                live,
+                T2SafepointTrampoline::new_in,
+                unavail,
+            ),
+            instance_of: ensure(
+                &mut self.t2_instance_of_trampoline,
+                live,
+                T2SafepointTrampoline::new_instance_of,
+                unavail,
+            ),
         }
     }
 
@@ -413,7 +443,7 @@ pub(crate) fn try_enter_t1_at_depth(
     let code_cell_ptr = ensure_frame_baseline_code(context, &opts)?;
     let code_root = TempRoot::new(code_cell_ptr);
     if context.vm.frame().pc > 0
-        && let Some(flow) = crate::vm::opt::try_enter_osr(context)
+        && let Some(flow) = crate::vm::opt::try_enter_osr(context, false)
     {
         return Some(flow);
     }
@@ -437,7 +467,7 @@ fn should_compile_frame(context: &Context, opts: &JitOptions) -> bool {
     };
     let ticks = u32::from(FeedbackVector::profiler_ticks(fb));
     let invocs = FeedbackVector::invocation_count(fb);
-    let score = invocs.saturating_add(ticks.saturating_mul(128));
+    let score = invocs.saturating_add(ticks.saturating_mul(256));
     score >= opts.threshold
 }
 
@@ -474,7 +504,21 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
     let start = Instant::now();
     // Re-read CodeBlock after potential GC during SFI allocation.
     let cb = context.vm.frame().code_block.clone();
-    let compiled = compiler::compile_baseline(&cb, opts.max_bytecode_len, &live, &mut context.heap);
+    let string_consts: Vec<Option<boa_jit_abi::RawValue>> = cb
+        .constants
+        .iter()
+        .map(|c| match c {
+            crate::vm::Constant::String(s) => context.intern_perm_latin1_string(s),
+            _ => None,
+        })
+        .collect();
+    let compiled = compiler::compile_baseline(
+        &cb,
+        &string_consts,
+        opts.max_bytecode_len,
+        &live,
+        &mut context.heap,
+    );
     let elapsed = start.elapsed();
 
     let live_sfi = sfi_root.cell_ptr();

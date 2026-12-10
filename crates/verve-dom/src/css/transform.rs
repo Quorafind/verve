@@ -116,7 +116,8 @@ mod tests {
             translate.arguments[0].length,
             Some(LengthCalc {
                 px: 10.,
-                percent: 0.
+                percent: 0.,
+                has_percent: false,
             })
         );
         assert_eq!(translate.arguments[0].number, None);
@@ -124,7 +125,8 @@ mod tests {
             translate.arguments[1].length,
             Some(LengthCalc {
                 px: 0.,
-                percent: 50.
+                percent: 50.,
+                has_percent: true,
             })
         );
         let matrix = list[1].as_ref().unwrap();

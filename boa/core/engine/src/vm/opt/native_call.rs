@@ -26,8 +26,8 @@ use crate::vm::Lent;
 use crate::vm::source_info::SourceInfo;
 
 use super::code::{
-    OPT_CELL_PAYLOAD_OFFSET, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_SLOPPY_THIS, OptCode,
-    OptFastHeader,
+    OPT_CELL_PAYLOAD_OFFSET, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN,
+    OPT_FAST_SLOPPY_THIS, OptCode, OptFastHeader,
 };
 use super::deopt::resume_deopted_direct_t2;
 use super::runtime::{
@@ -266,6 +266,10 @@ extern "C" fn rt_t2_native_call_deopt(
 
     let deopt_id = exec.last_deopt_id;
     let spill = core::mem::replace(&mut exec.rc_pin_spill, false);
+    // Clear any in-callee pending-exception flag; if the deopted callee's `try/catch` handles the
+    // exception and returns normally, the caller must not observe a stale flag. If it rethrows,
+    // the `Err(err)` arm below re-sets `pending_exception = 1`.
+    exec.jcx.pending_exception = 0;
 
     let Some(child_opt_cell) = CellPtr::from_addr(child_opt_addr) else {
         return UNDEFINED_BITS;
@@ -396,6 +400,7 @@ pub(super) fn emit_native_t2_call_trampoline(
     let jcx_pending_exc_off = jit_context_offsets::PENDING_EXCEPTION as i32;
     let jcx_self_depth_off = jit_context_offsets::SELF_DEPTH as i32;
     let jcx_self_entry_off = jit_context_offsets::SELF_ENTRY as i32;
+    let jcx_requests_flags_ptr_off = jit_context_offsets::REQUESTS_FLAGS_PTR as i32;
 
     let p = OPT_CELL_PAYLOAD_OFFSET as i32;
     let opt_entry_off = p + offset_of!(OptFastHeader, entry_ptr) as i32;
@@ -432,10 +437,14 @@ pub(super) fn emit_native_t2_call_trampoline(
     asm.lea(Gpr::Rax, Mem::disp(Gpr::Rsp, 8));
     asm.mov_mr(Mem::disp(jcx_reg, sf_sp_off), Gpr::Rax);
 
-    // 2. Unified depth / stress / interrupt / loop-limit / recursion-limit gate.
+    // 2. Unified depth / stress / loop-limit / recursion-limit gate + host request poll.
     asm.mov32_rm(Gpr::Rax, Mem::disp(jcx_reg, fast_depth_off));
     asm.cmp32_rm(Gpr::Rax, Mem::disp(jcx_reg, fast_limit_off));
     asm.jcc(Cond::Ae, l_fallback);
+    asm.mov_rm(Gpr::Rax, Mem::disp(jcx_reg, jcx_requests_flags_ptr_off));
+    asm.movzx_rm8(Gpr::Rax, Mem::base(Gpr::Rax));
+    asm.test32_rr(Gpr::Rax, Gpr::Rax);
+    asm.jcc(Cond::Ne, l_fallback);
 
     // 3. `callee_bits` must be `OBJECT_TAG` -> `r10 = callee_cell`, `r11 = POINTER_MASK`.
     asm.mov_rr(Gpr::R10, callee_reg);
@@ -527,6 +536,12 @@ pub(super) fn emit_native_t2_call_trampoline(
     asm.jmp(l_fast_enter);
 
     let _ = asm.bind(l_env_none);
+    let l_env_none_ok = asm.new_label();
+    asm.test32_ri(Gpr::Rax, OPT_FAST_PIN_FN);
+    asm.jcc(Cond::E, l_env_none_ok);
+    asm.cmp_rm(callee_reg, Mem::disp(Gpr::R10, opt_cached_fn_off));
+    asm.jcc(Cond::Ne, l_fallback);
+    let _ = asm.bind(l_env_none_ok);
     asm.mov_ri64(Gpr::R11, UNDEFINED_BITS);
 
     // 8. Fast enter: establish aligned trampoline frame, populate `args_buf` & `NativeT2Link`.

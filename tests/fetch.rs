@@ -456,3 +456,19 @@ fn request_follows_abort_signal_and_aborted_body_rejects_synchronously() {
         ]
     );
 }
+
+#[test]
+fn array_buffer_external_memory_pressure_triggers_full_gc() {
+    let mut rt = verve::Runtime::new();
+    let before = rt.heap_stats().full_collections;
+    // Allocate 48 MiB of short-lived ArrayBuffers (> 32 MiB external GC threshold).
+    rt.eval(
+        "for (let i = 0; i < 48; i++) { const b = new ArrayBuffer(1024 * 1024); new Uint8Array(b)[0] = i; }",
+    )
+    .expect("eval");
+    let after = rt.heap_stats().full_collections;
+    assert!(
+        after > before,
+        "external ArrayBuffer churn must trigger full GC automatically (before={before}, after={after})"
+    );
+}

@@ -958,14 +958,28 @@ impl JsStack {
         self.ensure_committed(new_len);
         // SAFETY: `this_reg`, `func_reg`, and `args_start..args_start+argc` lie in initialized
         // `[0..len)` and `[len..new_len)` is committed uninitialized writable memory.
+        // `this_reg`, `func_reg`, and `args_start..args_start+argc` are dedicated call temporaries
+        // deallocated immediately after `CallReg`; moving them out as `undefined` avoids redundant
+        // RC traffic and prevents dead temporaries (including methods carrying `[[HomeObject]]` or
+        // closures) from pinning large buffers or native-finalized objects across subsequent GCs.
         unsafe {
             let base = self.base.as_ptr();
             let dst = base.add(len);
-            dst.write((*base.add(rp + this_reg)).clone());
-            dst.add(1).write((*base.add(rp + func_reg)).clone());
+            let this_slot = base.add(rp + this_reg);
+            let this_val = if this_reg == func_reg {
+                (*this_slot).clone()
+            } else {
+                ptr::replace(this_slot, TracedValue::undefined())
+            };
+            dst.write(this_val);
+            dst.add(1).write(ptr::replace(
+                base.add(rp + func_reg),
+                TracedValue::undefined(),
+            ));
             let args_src = base.add(rp + args_start);
             for i in 0..argc {
-                dst.add(2 + i).write((*args_src.add(i)).clone());
+                dst.add(2 + i)
+                    .write(ptr::replace(args_src.add(i), TracedValue::undefined()));
             }
         }
         self.set_len(new_len);
@@ -987,15 +1001,18 @@ impl JsStack {
         self.ensure_committed(new_len);
         // SAFETY: `func_reg` and `args_start..args_start+argc` lie in initialized `[0..len)`
         // and `[len..new_len)` is committed uninitialized writable memory.
+        // `func_reg` and `args_start..args_start+argc` are dedicated temporaries deallocated right
+        // after `ConstructReg`; moving them out prevents dead temporaries from retaining GC roots.
         unsafe {
             let base = self.base.as_ptr();
             let dst = base.add(len);
-            let func_val = (*base.add(rp + func_reg)).clone();
+            let func_val = ptr::replace(base.add(rp + func_reg), TracedValue::undefined());
             dst.write(TracedValue::undefined());
             dst.add(1).write(func_val.clone());
             let args_src = base.add(rp + args_start);
             for i in 0..argc {
-                dst.add(2 + i).write((*args_src.add(i)).clone());
+                dst.add(2 + i)
+                    .write(ptr::replace(args_src.add(i), TracedValue::undefined()));
             }
             dst.add(2 + argc).write(func_val);
         }

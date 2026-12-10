@@ -21,6 +21,23 @@ use crate::trace;
 use crate::tree::{BoxTree, Builder};
 use crate::value::{Units, pixels};
 
+/// Whether `old` -> `new` only changes a box's `opacity` while staying strictly translucent
+/// (`< 1.0`), so existing `PaintItem::PushOpacity` items can be patched in place without rebuilding
+/// the display list.
+pub(crate) fn opacity_change_only(
+    old: &BoxProps,
+    new: &BoxProps,
+    old_snap: &Snapshot,
+    new_snap: &Snapshot,
+    node: NodeId,
+) -> bool {
+    old.opacity < 1.
+        && new.opacity < 1.
+        && old.picture().map(|p| p.kind) == new.picture().map(|p| p.kind)
+        && crate::impact::Impact::between(old_snap.styles.style(node), new_snap.styles.style(node))
+            == crate::impact::Impact::Composite
+}
+
 /// Whether `old` -> `new` only advances a same-size `<canvas>` generation key without changing
 /// any CSS paint/composite style on `node`.
 pub(crate) fn canvas_frame_only(
@@ -59,6 +76,13 @@ pub(crate) fn calm(old: &BoxProps, new: &BoxProps) -> bool {
     let clip_kept = !old.clips() || old.paint.same_corners(&new.paint);
     clip_kept
         && old.opacity == new.opacity
+        && old.z_index == new.z_index
+        && old.isolated == new.isolated
+        && old.contains_fixed == new.contains_fixed
+        && old.transform() == new.transform()
+        && old.paint.blend_mode == new.paint.blend_mode
+        && old.paint.filters() == new.paint.filters()
+        && old.paint.backdrop_filters() == new.paint.backdrop_filters()
         && old.paint.mask().is_none()
         && new.paint.mask().is_none()
         && old.paint.clip_path() == new.paint.clip_path()
@@ -80,19 +104,17 @@ pub(crate) fn list_for(
 ) -> (DisplayList, usize, usize) {
     let _span = trace::span("layout", "display_list");
     let paint::Painted {
-        mut items,
+        items,
         rasters,
         vectors,
         marks,
     } = paint::build(tree, laid, placed, text, drawings);
-    // The list is kept until the page paints again: what the vector's growth left over goes.
-    items.shrink_to_fit();
     let root = tree
         .html
         .filter(|html| placed.frame[*html])
         .map(|html| tree.boxes[html].node);
     let first = tree.html.map_or(0, |html| tree.boxes[html].node);
-    let (chunks, rebuilt, reused) = chunks::assemble(&items, &marks, first, before);
+    let (items, chunks, rebuilt, reused) = chunks::assemble(items, &marks, first, before);
     let scrolls = scroll_table(
         tree,
         scrollers
@@ -103,7 +125,7 @@ pub(crate) fn list_for(
     let sticky_scrolls = sticky_scrollers(tree, placed);
     let list = DisplayList {
         revision: 0,
-        items: items.into(),
+        items,
         rasters: rasters.into(),
         vectors: vectors.into(),
         root,
@@ -114,11 +136,13 @@ pub(crate) fn list_for(
     (list, rebuilt, reused)
 }
 
-/// Scroll-frame nodes that enclose at least one `position: sticky` box.
+/// Scroll-frame nodes that enclose at least one statically baked `position: sticky` box.
 fn sticky_scrollers(tree: &BoxTree, placed: &Placed) -> Vec<NodeId> {
     let mut out = Vec::new();
-    for node in &tree.boxes {
-        if node.props.position != crate::props::Position::Sticky {
+    for (index, node) in tree.boxes.iter().enumerate() {
+        if node.props.position != crate::props::Position::Sticky
+            || placed.dynamic_sticky[index].is_some()
+        {
             continue;
         }
         let mut at = node.parent();

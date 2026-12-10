@@ -747,3 +747,50 @@ fn replaced_elements_and_controls_with_display_inline_keep_their_box() {
         assert!(!has_fallback_text, "a video's fallback is not painted");
     });
 }
+
+#[test]
+fn percent_img_inside_auto_height_inline_flex_picture_keeps_aspect_ratio() {
+    on_page(|| {
+        let page = page(&format!(
+            r#"<div style="width:200px">
+                 <a id="a" style="display:block;width:100%;height:100%">
+                   <picture id="pic" style="display:inline-flex;width:100%;height:100%">
+                     <source srcset="{P40X20}">
+                     <img id="img" style="display:block;width:100%;height:100%" src="{P40X20}">
+                   </picture>
+                 </a>
+               </div>"#
+        ));
+        let img = page.rect("img");
+        let pic = page.rect("pic");
+        assert_eq!(
+            img[2..],
+            [200., 100.],
+            "2:1 image resolves height from width"
+        );
+        assert_eq!(
+            pic[2..],
+            [200., 100.],
+            "inline-flex picture hugs image height"
+        );
+    });
+}
+
+#[test]
+fn inline_flex_child_with_flex_1_zero_percent_and_overflow_hidden_does_not_collapse() {
+    on_page(|| {
+        let page = page(
+            r#"<div style="display:flex;width:240px">
+                 <a id="owner" style="display:inline-flex;align-items:center">
+                   <span id="author" style="flex:1 1 0%;display:-webkit-box;overflow:hidden;text-overflow:ellipsis;-webkit-line-clamp:1">AuthorName</span>
+                   <span id="date" style="margin-left:4px">Date</span>
+                 </a>
+               </div>"#,
+        );
+        let author = page.rect("author");
+        assert!(
+            author[2] >= 40.,
+            "0% flex-basis in indefinite inline-flex must fall back to content width, got {author:?}"
+        );
+    });
+}

@@ -22,13 +22,13 @@ const OTHER: &str = "cors.verve-test.invalid";
 /// `/set?<v>` sets `s=<v>`, both allowing the request's origin with credentials.
 fn serve() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback port");
-    let port = listener.local_addr().unwrap().port();
+    let port = listener.local_addr().expect("its address").port();
     let preflights = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let preflights = Arc::clone(&preflights);
             std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut reader = BufReader::new(stream.try_clone().expect("a second handle"));
                 let mut first = String::new();
                 reader.read_line(&mut first).unwrap_or_default();
                 let mut origin = "none".to_owned();
@@ -163,7 +163,8 @@ fn outcome(page: &mut Page, count: usize) -> Vec<String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let mut out: Vec<String> = serde_json::from_str(&page.eval("JSON.stringify(out)")).unwrap();
+    let mut out: Vec<String> =
+        serde_json::from_str(&page.eval("JSON.stringify(out)")).expect("a list of strings");
     out.sort();
     out
 }
@@ -326,7 +327,7 @@ struct Jar(Mutex<Vec<(String, String)>>);
 impl verve::browser_net::CookieJar for Jar {
     fn header(&self, url: &url::Url) -> String {
         let host = url.host_str().unwrap_or_default();
-        let jar = self.0.lock().unwrap();
+        let jar = self.0.lock().expect("the jar's lock");
         let pairs: Vec<&str> = jar
             .iter()
             .filter(|(h, _)| h == host)
@@ -339,7 +340,7 @@ impl verve::browser_net::CookieJar for Jar {
         let pair = line.split(';').next().unwrap_or_default().to_owned();
         self.0
             .lock()
-            .unwrap()
+            .expect("the jar's lock")
             .push((url.host_str().unwrap_or_default().to_owned(), pair));
     }
 }

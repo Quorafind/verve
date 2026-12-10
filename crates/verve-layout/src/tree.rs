@@ -79,8 +79,24 @@ impl BoxNode {
     }
 
     #[inline]
+    pub(crate) fn set_parent(&mut self, parent: Option<usize>) {
+        self.parent_raw = pack_index(parent);
+    }
+
+    #[inline]
     pub(crate) fn flat_parent(&self) -> Option<usize> {
         unpack_index(self.flat_parent_raw)
+    }
+
+    #[inline]
+    pub(crate) fn set_flat_parent(&mut self, parent: Option<usize>) {
+        self.flat_parent_raw = pack_index(parent);
+    }
+
+    #[inline]
+    pub(crate) fn set_children_range(&mut self, start: u32, len: u32) {
+        self.children_start = start;
+        self.children_len = len;
     }
 
     #[inline]
@@ -180,6 +196,52 @@ impl BoxTree {
     pub(crate) fn box_of(&self, node: NodeId) -> Option<usize> {
         self.by_node.get(&node).map(|&idx| idx as usize)
     }
+
+    /// Replaces the flat child index pool after an incremental subtree splice.
+    pub(crate) fn replace_child_pool(&mut self, pool: Vec<u32>) {
+        self.child_pool = pool;
+    }
+
+    /// Monotonically records any layout features introduced by updating box `index` in place.
+    pub(crate) fn record_node_features(&mut self, index: usize) {
+        let style = self.style_of(index).cloned();
+        let node = &self.boxes[index];
+        self.features.record_box(node, style.as_ref());
+        if node.props.float {
+            self.floats = true;
+        }
+    }
+
+    /// Whether any descendant box of `root` uses `position: fixed`.
+    pub(crate) fn subtree_has_fixed(&self, root: usize) -> bool {
+        let mut stack: Vec<usize> = self
+            .children(root)
+            .iter()
+            .map(|&child| child as usize)
+            .collect();
+        while let Some(index) = stack.pop() {
+            if self.boxes[index].props.position == Position::Fixed {
+                return true;
+            }
+            stack.extend(self.children(index).iter().map(|&child| child as usize));
+        }
+        false
+    }
+
+    /// Invalidates the nearest enclosing atomic inline box so `size_atoms` remeasures it.
+    pub(crate) fn invalidate_enclosing_atom(&mut self, index: usize) {
+        let mut at = Some(index);
+        while let Some(up) = at {
+            if self.boxes[up].atomic {
+                let _ = self.taffy.mark_dirty(self.boxes[up].taffy);
+                if let Some(pos) = self.atoms.iter().position(|a| a.box_index == up) {
+                    self.atom_sized[pos] = None;
+                }
+                break;
+            }
+            at = self.boxes[up].parent();
+        }
+    }
 }
 
 /// An atomic inline, for the sizing that takes place before the lines are laid out.
@@ -191,6 +253,83 @@ pub(crate) struct AtomRef {
     pub slot: usize,
     /// How deep in the tree: the deepest are sized first.
     pub depth: usize,
+}
+
+/// Compact feature flags collected during [`BoxTree`] construction so `layout::settle` can
+/// skip unused full-tree adjustment passes in O(1).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TreeFeatures(u16);
+
+impl TreeFeatures {
+    pub(crate) const SUBGRID: u16 = 1 << 0;
+    pub(crate) const MULTICOL: u16 = 1 << 1;
+    pub(crate) const PERCENT_PADDING: u16 = 1 << 2;
+    pub(crate) const INTRINSIC_WIDTH: u16 = 1 << 3;
+    pub(crate) const OUT_OF_FLOW: u16 = 1 << 4;
+    pub(crate) const ROW_FLEX_AUTO_W: u16 = 1 << 5;
+    pub(crate) const ANCHOR: u16 = 1 << 6;
+    pub(crate) const FOLLOW: u16 = 1 << 7;
+    pub(crate) const GHOSTS: u16 = 1 << 8;
+    pub(crate) const RELATIVE: u16 = 1 << 9;
+    pub(crate) const INTRINSIC_HEIGHT: u16 = 1 << 10;
+
+    #[inline]
+    pub(crate) fn has(self, flag: u16) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, flag: u16) {
+        self.0 |= flag;
+    }
+
+    #[inline]
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub(crate) fn record_box(&mut self, node: &BoxNode, style: Option<&taffy::Style>) {
+        let props = &node.props;
+        if props.subgrid != [false; 2] {
+            self.insert(Self::SUBGRID);
+        }
+        if props.multicol().is_some() {
+            self.insert(Self::MULTICOL);
+        }
+        if props.padding_percent != [None; 2] {
+            self.insert(Self::PERCENT_PADDING);
+        }
+        if props.intrinsic_width.is_some() {
+            self.insert(Self::INTRINSIC_WIDTH);
+        }
+        if props.intrinsic_height {
+            self.insert(Self::INTRINSIC_HEIGHT);
+        }
+        if props.position.is_out_of_flow() {
+            self.insert(Self::OUT_OF_FLOW);
+        } else if props.position == Position::Relative {
+            self.insert(Self::RELATIVE);
+        }
+        if props.anchor().is_some() {
+            self.insert(Self::ANCHOR);
+        }
+        if props.follow != Follow::Nothing {
+            self.insert(Self::FOLLOW);
+        }
+        if node.follows_ghost != [false; 2] {
+            self.insert(Self::GHOSTS);
+        }
+        if let Some(style) = style
+            && style.display == taffy::Display::Flex
+            && matches!(
+                style.flex_direction,
+                taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse
+            )
+            && style.size.width.is_auto()
+        {
+            self.insert(Self::ROW_FLEX_AUTO_W);
+        }
+    }
 }
 
 /// The boxes of a page, in an order where a parent always comes before its children.
@@ -225,8 +364,11 @@ pub(crate) struct BoxTree {
     /// Box indices belonging to any BFC that contains a float, dirtied before subsequent layouts
     /// instead of invalidating unrelated flex/grid/BFC subtrees.
     pub float_bfc_nodes: Vec<usize>,
-    /// Whether `hoist_floats` reordered any Taffy children in this tree.
-    pub hoisted: bool,
+    /// Whether `Step::Subtree` verified that no float BFC was touched so `compute_page` can skip
+    /// invalidating unrelated external `float_bfc_nodes`.
+    pub skip_float_dirty: bool,
+    /// Parent box indices whose Taffy children were reordered by `hoist_floats`.
+    pub hoisted_parents: Vec<usize>,
     /// Whether the tree was laid out once.
     pub laid_once: bool,
     /// For each atomic inline, the room (`avail`) it was last sized for, once it was: an atom
@@ -236,6 +378,8 @@ pub(crate) struct BoxTree {
     pub markers: HashMap<usize, Marker>,
     /// Box indices of elements currently in the HTML Top Layer, bottom to top.
     pub top_layer: Vec<usize>,
+    /// Bitflags summarizing layout features present anywhere in this tree.
+    pub features: TreeFeatures,
 }
 
 /// Where a table cell goes in the grid a table becomes.
@@ -288,7 +432,7 @@ pub(crate) struct Builder<'a> {
     pub containers: Vec<(usize, bool, bool)>,
     cell: Option<Cell>,
     /// Table cell / caption grid placements installed onto `LayoutTree` nodes during `finish`.
-    cell_placements: Vec<(usize, CellPlacement)>,
+    pub(crate) cell_placements: Vec<(usize, CellPlacement)>,
     pub unsupported: u32,
     pub measurer: Arc<dyn TextMeasurer>,
     pub fonts: &'a FontRegistry,
@@ -359,6 +503,33 @@ impl<'a> Builder<'a> {
             markers: Vec::new(),
             quote_depth: 0,
         }
+    }
+
+    /// A builder seeded with a single container stub at index `0` for rebuilding that
+    /// container's descendants in isolation (see `subtree.rs`).
+    pub(crate) fn for_subtree(
+        snapshot: &'a Snapshot,
+        measurer: &Arc<dyn TextMeasurer>,
+        fonts: &'a FontRegistry,
+        cache: &'a mut LayoutCache,
+        container_node: NodeId,
+        container_props: Rc<BoxProps>,
+    ) -> Self {
+        let positioned = container_props.position.is_positioned();
+        let contains_fixed = container_props.contains_fixed;
+        let mut builder = Self::scratch(snapshot, measurer, fonts, cache);
+        builder.boxes.push(BoxNode::new(
+            container_node,
+            container_props,
+            None,
+            None,
+            [false; 2],
+            false,
+            None,
+        ));
+        builder.box_children.push(Vec::new());
+        builder.containers.push((0, positioned, contains_fixed));
+        builder
     }
 
     /// Reads `BoxProps` for `node` using `self.cache` when the node's props depend purely on its
@@ -901,11 +1072,7 @@ impl Builder<'_> {
         // Room for every node at once (a box, a ghost for the ones that follow one, the root):
         // the tree's tables grow by doubling otherwise, which leaves up to half of each unused and
         // holds the old and the new table together while one grows.
-        let ghosts = self
-            .boxes
-            .iter()
-            .filter(|node| node.follows_ghost != [false; 2])
-            .count();
+        let (ghosts, floats, features) = scan_box_features(&self.boxes);
         let mut taffy: LayoutTree<Ifc> = {
             let _tag = verve::alloc_tag::scope(verve::alloc_tag::TAFFY);
             LayoutTree::with_capacity(self.boxes.len() + ghosts + 1)
@@ -946,7 +1113,6 @@ impl Builder<'_> {
         let child_pool = flatten_children(&mut self.boxes, &self.box_children);
         self.boxes.shrink_to_fit();
         let count = self.boxes.len();
-        let floats = self.boxes.iter().any(|node| node.props.float);
         let float_bfc_nodes = if floats {
             collect_float_bfc_nodes(&self.boxes, &self.box_children, html)
         } else {
@@ -977,11 +1143,13 @@ impl Builder<'_> {
             atom_at: vec![None; count],
             floats,
             float_bfc_nodes,
-            hoisted: false,
+            skip_float_dirty: false,
+            hoisted_parents: Vec::new(),
             laid_once: false,
             atom_sized: vec![None; atoms_count],
             markers: self.markers.into_iter().collect(),
             top_layer,
+            features,
         }
     }
 
@@ -1215,6 +1383,20 @@ fn occupy(taken: &mut HashSet<(u16, u16)>, from: (u16, u16), spans: (u16, u16)) 
             taken.insert((from.0 + r, from.1 + c));
         }
     }
+}
+
+fn scan_box_features(boxes: &[BoxNode]) -> (usize, bool, TreeFeatures) {
+    let mut ghosts = 0usize;
+    let mut floats = false;
+    let mut features = TreeFeatures::default();
+    for node in boxes {
+        if node.follows_ghost != [false; 2] {
+            ghosts += 1;
+        }
+        floats |= node.props.float;
+        features.record_box(node, node.props.style.as_deref());
+    }
+    (ghosts, floats, features)
 }
 
 fn flatten_children(boxes: &mut [BoxNode], box_children: &[Vec<usize>]) -> Vec<u32> {

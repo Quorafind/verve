@@ -24,8 +24,22 @@ use super::graph::{
 use super::snapshot::OptSnapshot;
 
 /// Stack buffer capacity (`u64` words) passed via `args_ptr` into OSR `T2EntryFn`:
-/// `64` registers + `1` accumulator + `1` `this` + `1` `env` + `14` arguments = `81 <= 96`.
-pub(crate) const OSR_BUF_LEN: usize = 96;
+/// `120` registers + `1` accumulator + `1` `this` + `1` `env` + `14` arguments = `137 <= 160`.
+pub(crate) const OSR_BUF_LEN: usize = 160;
+
+/// Returns `true` when `target_pc` is the back-edge target of at least one `JumpLoop` in `code`.
+pub(crate) fn is_loop_header(code: &CodeBlock, target_pc: u32) -> bool {
+    let bytes = &code.bytecode.bytes;
+    let mut pc = 0usize;
+    while pc < bytes.len() {
+        let (instr, next) = code.bytecode.next_instruction(pc);
+        if matches!(instr, Instruction::JumpLoop { address } if u32::from(address) == target_pc) {
+            return true;
+        }
+        pc = next;
+    }
+    false
+}
 
 /// Builds a verified OSR MIR [`boa_mir::Func`] entering at `loop_header_pc`.
 pub(crate) fn build_osr_mir_from_bytecode(
@@ -91,6 +105,13 @@ pub(crate) fn build_osr_mir_from_bytecode(
         code.register_count as usize,
         &ctx.snap,
         &ctx.live_in,
+    );
+    ctx.latin1_char_reg_in = super::graph::compute_latin1_char_regs(
+        &decoded,
+        &all_leaders,
+        code.register_count as usize,
+        &ctx.snap,
+        loop_header_pc,
     );
     emit_osr_blocks(
         &mut ctx,
@@ -164,7 +185,9 @@ fn outer_loop_is_pure(decoded: &[DecodedInst], target_pc: u32, backedge_pc: u32)
         if !is_supported_instr(&item.instr)
             || matches!(
                 item.instr,
-                Instruction::CallReg { .. } | Instruction::ConstructReg { .. }
+                Instruction::CallReg { .. }
+                    | Instruction::ConstructReg { .. }
+                    | Instruction::JumpTable { .. }
             )
         {
             return false;
@@ -191,6 +214,7 @@ fn collect_osr_region(
         for item in insts {
             let in_tail = item.pc > max_backedge_pc;
             if !is_supported_instr(&item.instr)
+                || matches!(item.instr, Instruction::JumpTable { .. })
                 || (in_tail
                     && matches!(
                         item.instr,
@@ -230,7 +254,12 @@ fn collect_osr_region(
                 terminated = true;
                 break;
             }
-            if matches!(item.instr, Instruction::Return) {
+            if matches!(
+                item.instr,
+                Instruction::Return
+                    | Instruction::Throw { .. }
+                    | Instruction::ThrowNewTypeError { .. }
+            ) {
                 terminated = true;
                 break;
             }
@@ -328,6 +357,7 @@ fn emit_osr_blocks(
         ctx.cur_block_is_header = leader_pc == loop_header_pc;
         ctx.state = ctx.block_params[&bb].clone();
         ctx.state_ty.fill(TypeSet::ANY_JS);
+        ctx.seed_block_latin1_chars(leader_pc);
         for slot in &mut ctx.reg_known_fns {
             *slot = None;
         }
@@ -349,6 +379,7 @@ fn emit_osr_blocks(
                         if !ctx.pc_to_block.contains_key(&u32::from(address))
                 );
             let force_tail_deopt = !is_supported_instr(&item.instr)
+                || matches!(item.instr, Instruction::JumpTable { .. })
                 || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
                 || unfollowed_tail_loop;
             if force_tail_deopt {

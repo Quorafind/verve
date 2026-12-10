@@ -11,47 +11,239 @@ use crate::css::{MediaQuery, Sheet};
 use crate::dom::NodeId;
 use crate::state::{SheetOwner, SheetRecord, State, shared};
 
-/// A `<link>` joined the document: a stylesheet is asked for, an icon is noted.
+/// Resolved loading intent of a `<link>` element.
+enum LinkIntent {
+    None,
+    Stylesheet { url: Url, blocking: bool },
+    PreloadStyle(Url),
+    ModulePreload(Url),
+}
+
+fn rel_tokens(state: &State, node: NodeId) -> Vec<String> {
+    state
+        .dom
+        .get_attr(node, "rel")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn link_url(state: &State, node: NodeId) -> Option<Url> {
+    let href = state.dom.get_attr(node, "href").unwrap_or_default();
+    let trimmed = href.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    state.parse_url_for(node, trimmed).ok()
+}
+
+/// Whether `node` is currently a connected, enabled `<link rel="stylesheet">` whose `media`
+/// query matches the document's environment and should participate in the cascade.
+fn link_is_active(state: &State, node: NodeId) -> bool {
+    if !state.dom.is_connected(node) || state.dom.get(node).and_then(|n| n.tag()) != Some("link") {
+        return false;
+    }
+    let tokens = rel_tokens(state, node);
+    if !tokens.iter().any(|t| t == "stylesheet") || tokens.iter().any(|t| t == "alternate") {
+        return false;
+    }
+    if state.dom.get_attr(node, "disabled").is_some() {
+        return false;
+    }
+    let media = state.dom.get_attr(node, "media").unwrap_or_default();
+    MediaQuery::new(&media).matches(&state.env)
+}
+
+fn classify_link(state: &State, node: NodeId) -> LinkIntent {
+    let tokens = rel_tokens(state, node);
+    let Some(url) = link_url(state, node) else {
+        return LinkIntent::None;
+    };
+    if tokens.iter().any(|t| t == "modulepreload") {
+        return LinkIntent::ModulePreload(url);
+    }
+    if tokens.iter().any(|t| t == "stylesheet") && !tokens.iter().any(|t| t == "alternate") {
+        let media = state.dom.get_attr(node, "media").unwrap_or_default();
+        let blocking = blocks(state, node)
+            && state.dom.get_attr(node, "disabled").is_none()
+            && MediaQuery::new(&media).matches(&state.env);
+        return LinkIntent::Stylesheet { url, blocking };
+    }
+    if tokens.iter().any(|t| t == "preload") {
+        let dest = state.dom.get_attr(node, "as").unwrap_or_default();
+        if dest.trim_ascii().eq_ignore_ascii_case("style") {
+            return LinkIntent::PreloadStyle(url);
+        }
+    }
+    LinkIntent::None
+}
+
+/// A `<link>` joined the document: a stylesheet, style preload, or modulepreload is asked for,
+/// and any icon is noted.
 pub(super) fn discover(context: &mut Context, node: NodeId) {
     let wanted = {
         let state = shared(context);
         let mut state = state.borrow_mut();
-        let rel = state
-            .dom
-            .get_attr(node, "rel")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let tokens: Vec<&str> = rel.split_whitespace().collect();
-        let href = state.dom.get_attr(node, "href").unwrap_or_default();
-        let url = state.parse_url_for(node, href.trim_ascii()).ok();
-        let url = url.filter(|_| !href.trim_ascii().is_empty());
-        let media = state.dom.get_attr(node, "media").unwrap_or_default();
-        let sheet = tokens.contains(&"stylesheet")
-            && !tokens.contains(&"alternate")
-            && state.dom.get_attr(node, "disabled").is_none()
-            && MediaQuery::new(&media).matches(&state.env);
+        let tokens = rel_tokens(&state, node);
         if tokens.iter().any(|t| t.ends_with("icon"))
-            && let Some(url) = &url
+            && let Some(url) = link_url(&state, node)
         {
             state.load.icons.push(url.to_string());
         }
-        let blocking = blocks(&state, node);
-        match url {
-            Some(url) if sheet && state.load.linked.insert(node) => {
-                state.load.blocking_sheets += usize::from(blocking);
-                Some((url, blocking))
+        match classify_link(&state, node) {
+            LinkIntent::ModulePreload(url) => {
+                let key = format!("modulepreload:{url}");
+                if state.load.linked.get(&node).map(String::as_str) != Some(key.as_str()) {
+                    state.load.linked.insert(node, key);
+                    state.load.module_preloads.push((node, url));
+                }
+                None
             }
-            _ => None,
+            LinkIntent::Stylesheet { url, blocking } => {
+                let key = url.to_string();
+                if state.load.linked.get(&node).map(String::as_str) == Some(key.as_str()) {
+                    sync_link_sheet(&mut state, node, false);
+                    None
+                } else {
+                    state.load.linked.insert(node, key.clone());
+                    state.load.blocking_sheets += usize::from(blocking);
+                    Some((url, blocking, true, key))
+                }
+            }
+            LinkIntent::PreloadStyle(url) => {
+                let key = url.to_string();
+                if state.load.linked.get(&node).map(String::as_str) == Some(key.as_str()) {
+                    None
+                } else {
+                    state.load.linked.insert(node, key.clone());
+                    Some((url, false, false, key))
+                }
+            }
+            LinkIntent::None => None,
         }
     };
-    if let Some((url, blocking)) = wanted {
+    if let Some((url, blocking, blocks_load, key)) = wanted {
         net::start(
             context,
             url,
             Destination::Style,
-            Wait::Sheet(node, blocking),
+            Wait::Sheet {
+                node,
+                blocking,
+                blocks_load,
+                url: key,
+            },
         );
     }
+}
+
+/// Handles mutations of `<link>` attributes (`href`, `rel`, `media`, `disabled`, `as`) after the
+/// element is connected, supporting async CSS patterns such as
+/// `media="print" onload="this.media='all'"`, `rel="preload" as="style" onload="this.rel='stylesheet'"`,
+/// dynamic `link.disabled` toggles, and late-assigned `link.href`.
+pub(super) fn attribute_changed(context: &mut Context, node: NodeId, name: &str) {
+    let should_discover = {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        if !state.load.active
+            || !state.dom.is_connected(node)
+            || state.dom.get(node).and_then(|n| n.tag()) != Some("link")
+        {
+            return;
+        }
+        match name {
+            "media" | "disabled" => {
+                sync_link_sheet(&mut state, node, false);
+                false
+            }
+            "href" | "rel" | "as" => {
+                let current_key = match classify_link(&state, node) {
+                    LinkIntent::Stylesheet { ref url, .. } | LinkIntent::PreloadStyle(ref url) => {
+                        Some(url.to_string())
+                    }
+                    LinkIntent::ModulePreload(ref url) => Some(format!("modulepreload:{url}")),
+                    LinkIntent::None => None,
+                };
+                let prev = state.load.linked.get(&node).cloned();
+                if name == "href" && prev != current_key {
+                    clear_link_cached(&mut state, node);
+                    state.load.linked.remove(&node);
+                }
+                if prev.is_some() && prev == current_key {
+                    // Same URL already fetched or in flight (e.g. `preload` -> `stylesheet`):
+                    // activate or deactivate cached sheet without issuing a second request.
+                    sync_link_sheet(&mut state, node, false);
+                    false
+                } else {
+                    if current_key.is_none() {
+                        sync_link_sheet(&mut state, node, false);
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+            _ => false,
+        }
+    };
+    if should_discover {
+        discover(context, node);
+    }
+}
+
+/// Removes a `<link>` element's cached source text and active cascade sheets (used when `href`
+/// switches to a different resource).
+fn clear_link_cached(state: &mut State, node: NodeId) {
+    state.link_sources.remove(&node);
+    state.cssom.release_element(node);
+    remove_link_sheets(state, node);
+}
+
+/// Removes `SheetOwner::Link(node)` and its `@import` sheets from the cascade, flagging
+/// `sheets_changed()` if any removed sheet affected styles.
+fn remove_link_sheets(state: &mut State, node: NodeId) {
+    let mut removed = false;
+    state.sheets.retain(|r| {
+        let drop_it = matches!(
+            r.owner,
+            SheetOwner::Link(id) | SheetOwner::Import(id, _) if id == node
+        );
+        if drop_it {
+            removed = true;
+        }
+        !drop_it
+    });
+    let prefix = format!("import:{node}:");
+    state.load.requested.retain(|k| !k.starts_with(&prefix));
+    if removed {
+        state.sheets_changed();
+    }
+}
+
+/// Synchronizes a `<link>` element's participation in `state.sheets` from its cached
+/// `link_sources` according to its current `rel`, `disabled`, and `media` attributes.
+fn sync_link_sheet(state: &mut State, node: NodeId, blocking_imports: bool) {
+    if !link_is_active(state, node) {
+        remove_link_sheets(state, node);
+        return;
+    }
+    let Some((text, url)) = state.link_sources.get(&node).cloned() else {
+        return;
+    };
+    let owner = SheetOwner::Link(node);
+    if state.sheets.iter().any(|r| r.owner == owner) {
+        return;
+    }
+    let tree = state.dom.root_of(node);
+    let sheet = Sheet::parse(&text).with_base(url.clone());
+    state.cssom.release_element(node);
+    state.sheets.push(SheetRecord { owner, sheet, tree });
+    // Where its element is in the page, not when it came.
+    state.order_sheets();
+    state.sheets_changed();
+    request_imports(state, node, &[], &text, &url, blocking_imports);
 }
 
 /// A `<style>` joined the document, or its text changed: the sheets it `@import`s are asked
@@ -83,32 +275,33 @@ fn release(state: &mut State, blocking: bool) {
     }
 }
 
-/// A stylesheet has come, or has not.
-pub(super) fn fetched(doc: &Document, node: NodeId, blocking: bool, result: LoadResult) {
+/// A stylesheet (or `<link rel="preload" as="style">`) has come, or has not.
+pub(super) fn fetched(
+    doc: &Document,
+    node: NodeId,
+    blocking: bool,
+    requested_url: &str,
+    result: LoadResult,
+) {
     let ok = result.body.is_ok() && result.status < 400;
-    {
+    let stale = {
         let mut state = doc.state.borrow_mut();
         release(&mut state, blocking);
-        if let Ok(bytes) = &result.body
+        let stale = state.load.linked.get(&node).map(String::as_str) != Some(requested_url);
+        if !stale
+            && let Ok(bytes) = &result.body
             && ok
             && state.dom.is_connected(node)
         {
             let environment = state.dom.encoding_of(node);
             let text = read_style_sheet(bytes, result.mime.as_deref(), environment);
-            let tree = state.dom.root_of(node);
-            let sheet = Sheet::parse(&text).with_base(result.url.clone());
-            let owner = SheetOwner::Link(node);
-            state.sheets.retain(|r| r.owner != owner);
-            state.cssom.release_element(node);
-            state
-                .link_sources
-                .insert(node, (text.clone(), result.url.clone()));
-            state.sheets.push(SheetRecord { owner, sheet, tree });
-            // Where its element is in the page, not when it came.
-            state.order_sheets();
-            state.sheets_changed();
-            request_imports(&mut state, node, &[], &text, &result.url, blocking);
+            state.link_sources.insert(node, (text, result.url.clone()));
+            sync_link_sheet(&mut state, node, blocking);
         }
+        stale
+    };
+    if stale {
+        return;
     }
     let kind = if ok { "load" } else { "error" };
     // The event is heard once what the sheet imports is in.

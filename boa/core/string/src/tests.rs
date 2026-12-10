@@ -54,6 +54,22 @@ fn refcount() {
 }
 
 #[test]
+fn one_code_unit_strings_are_static_up_to_latin1() {
+    for (unit, text, is_static) in [
+        (0x41, "A", true),
+        (0xFF, "\u{FF}", true),
+        (0x100, "\u{100}", false),
+        (0x4E2D, "中", false),
+    ] {
+        let s = JsString::from_code_unit(unit);
+        assert_eq!(s, JsString::from(text), "{unit:#x}");
+        assert_eq!(s.is_static(), is_static, "{unit:#x}");
+    }
+    // A lone surrogate stays itself.
+    assert_eq!(JsString::from_code_unit(0xD83D).to_vec(), vec![0xD83D]);
+}
+
+#[test]
 fn static_refcount() {
     let x = StaticJsStrings::EMPTY_STRING;
     assert_eq!(x.refcount(), None);

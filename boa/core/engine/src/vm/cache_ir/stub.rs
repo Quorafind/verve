@@ -260,6 +260,7 @@ pub(crate) enum FastStub {
     },
     ArrayLength,
     StringLength,
+    StringChar,
     DenseElementLoad,
     DenseElementStore,
     TypedElementLoad,
@@ -593,6 +594,19 @@ fn detect_fast_stub(kind: IcKind, ops: &[u8], fields: &[StubFieldEntry]) -> Fast
                 I::ReturnUnit {},
             ],
         ) => FastStub::TypedElementStore,
+        (
+            IcKind::GetKeyed,
+            [
+                I::GuardIsString { src: 0, dst: 2 },
+                I::GuardIsInt32 { src: 1, dst: 3 },
+                I::LoadStringChar {
+                    str_id: 2,
+                    index: 3,
+                    dst: 4,
+                },
+                I::ReturnValue { val: 4 },
+            ],
+        ) => FastStub::StringChar,
         _ => FastStub::None,
     }
 }

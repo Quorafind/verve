@@ -46,7 +46,7 @@ impl JumpLoop {
             return Err(crate::error::RuntimeLimitError::LoopIteration.into());
         }
         frame.loop_iteration_count = prev.wrapping_add(1);
-        let back_dist = frame.pc.saturating_sub(target).max(1) as i32;
+        let back_dist = frame.pc.saturating_sub(target).clamp(1, 256) as i32;
         frame.pc = target;
 
         if let Some(fb) = frame.feedback.get() {

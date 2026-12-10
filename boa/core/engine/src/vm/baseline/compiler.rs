@@ -21,7 +21,7 @@ use crate::vm::CodeBlock;
 use crate::vm::opcode::{Instruction, RegisterOperand};
 
 use super::code_cell::{CodeCell, CodeKind};
-use super::emit_ops::{ArithOp, BitOp, CmpOp};
+use super::emit_ops::{ArithOp, BitOp, CmpOp, NullishJumpKind};
 use super::runtime::{
     rt_call_reg_fast, rt_exec_opcode, rt_move_slot, rt_return, rt_store_non_rc_slot,
 };
@@ -82,6 +82,7 @@ struct SlowOpcode {
 /// Compiles `code` in a single pass into an executable [`CodeCell`] allocated on `heap`.
 pub(crate) fn compile_baseline(
     code: &CodeBlock,
+    string_consts: &[Option<RawValue>],
     max_bytecode_len: usize,
     live: &Rc<LiveCode>,
     heap: &mut Heap,
@@ -93,7 +94,7 @@ pub(crate) fn compile_baseline(
     }
 
     let has_feedback = !code.feedback_metadata.is_empty();
-    let mut compiler = BaselineCompiler::new(bytes.len(), has_feedback);
+    let mut compiler = BaselineCompiler::new(bytes.len(), has_feedback, string_consts);
     compiler.scan_targets(bytes);
     compiler.emit_prologue();
     compiler.emit_body(bytes)?;
@@ -106,9 +107,10 @@ pub(crate) fn compile_baseline(
     Ok(HeapBox::new_in(cell, heap))
 }
 
-pub(crate) struct BaselineCompiler {
+pub(crate) struct BaselineCompiler<'a> {
     pub(crate) masm: X64MacroAssembler,
     pub(crate) has_feedback: bool,
+    string_consts: &'a [Option<RawValue>],
     labels: FxHashMap<u32, Label>,
     pc_map: Vec<(u32, u32)>,
     slow_paths: Vec<SlowOpcode>,
@@ -117,13 +119,14 @@ pub(crate) struct BaselineCompiler {
 
 type CompiledBody = (Vec<u8>, Box<[(u32, u32)]>);
 
-impl BaselineCompiler {
-    fn new(bytecode_len: usize, has_feedback: bool) -> Self {
+impl<'a> BaselineCompiler<'a> {
+    fn new(bytecode_len: usize, has_feedback: bool, string_consts: &'a [Option<RawValue>]) -> Self {
         let mut masm = X64MacroAssembler::new();
         let epilogue = masm.new_label();
         Self {
             masm,
             has_feedback,
+            string_consts,
             labels: FxHashMap::default(),
             pc_map: Vec::with_capacity(bytecode_len / 3 + 4),
             slow_paths: Vec::new(),
@@ -166,6 +169,11 @@ impl BaselineCompiler {
                 | Instruction::JumpIfFalse { address, .. }
                 | Instruction::JumpIfNotUndefined { address, .. }
                 | Instruction::JumpIfNullOrUndefined { address, .. }
+                | Instruction::JumpIfNotEqual { address, .. }
+                | Instruction::LogicalAnd { address, .. }
+                | Instruction::LogicalOr { address, .. }
+                | Instruction::Coalesce { address, .. }
+                | Instruction::Case { address, .. }
                 | Instruction::JumpIfNotLessThan { address, .. }
                 | Instruction::JumpIfNotLessThanOrEqual { address, .. }
                 | Instruction::JumpIfNotGreaterThan { address, .. }
@@ -243,6 +251,18 @@ impl BaselineCompiler {
             }
             Instruction::StoreDouble { dst, value } => {
                 self.emit_store_imm64(dst, RawValue::from_f64(value).to_bits());
+            }
+            Instruction::StoreLiteral { dst, index } => {
+                if let Some(raw) = self
+                    .string_consts
+                    .get(usize::from(index))
+                    .copied()
+                    .flatten()
+                {
+                    self.emit_store_imm64(dst, raw.to_bits());
+                } else {
+                    self.emit_rt_exec_opcode(pc, next_pc);
+                }
             }
             Instruction::Add {
                 dst,
@@ -390,17 +410,32 @@ impl BaselineCompiler {
                 self.masm.jump(target);
             }
             Instruction::JumpLoop { address } => self.emit_jump_loop(address, pc, next_pc),
-            Instruction::JumpIfTrue { address, value } => {
+            Instruction::JumpIfTrue { address, value }
+            | Instruction::LogicalOr { address, value } => {
                 self.emit_jump_if_truthy(true, address, value, pc, next_pc);
             }
-            Instruction::JumpIfFalse { address, value } => {
+            Instruction::JumpIfFalse { address, value }
+            | Instruction::LogicalAnd { address, value } => {
                 self.emit_jump_if_truthy(false, address, value, pc, next_pc);
             }
             Instruction::JumpIfNotUndefined { address, value } => {
-                self.emit_jump_if_nullish(true, address, value);
+                self.emit_jump_if_nullish(NullishJumpKind::NotUndefined, address, value);
             }
             Instruction::JumpIfNullOrUndefined { address, value } => {
-                self.emit_jump_if_nullish(false, address, value);
+                self.emit_jump_if_nullish(NullishJumpKind::NullOrUndefined, address, value);
+            }
+            Instruction::Coalesce { address, value } => {
+                self.emit_jump_if_nullish(NullishJumpKind::NotNullOrUndefined, address, value);
+            }
+            Instruction::Case {
+                address,
+                value,
+                condition,
+            } => {
+                self.emit_case(address, value, condition, pc, next_pc);
+            }
+            Instruction::JumpIfNotEqual { address, lhs, rhs } => {
+                self.emit_jump_if_not_equal(address, lhs, rhs, pc, next_pc);
             }
             Instruction::JumpIfNotLessThan {
                 address,

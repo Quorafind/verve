@@ -26,6 +26,31 @@ pub enum Impact {
     Layout,
 }
 
+/// Properties that affect neither layout nor painting (timing/control hints read elsewhere or
+/// handled by the animation engine before styles reach layout).
+const NONE: &[&str] = &[
+    "transition",
+    "transition-property",
+    "transition-duration",
+    "transition-timing-function",
+    "transition-delay",
+    "transition-behavior",
+    "animation",
+    "animation-name",
+    "animation-duration",
+    "animation-timing-function",
+    "animation-delay",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
+    "animation-play-state",
+    "touch-action",
+    "scroll-behavior",
+    "overscroll-behavior",
+    "overscroll-behavior-x",
+    "overscroll-behavior-y",
+];
+
 /// The properties that change only what a box draws, or how the pointer treats it.
 ///
 /// A shorthand's own key is in the style beside its longhands (`background: #eee` makes
@@ -73,12 +98,27 @@ const PAINT: &[&str] = &[
     "outline-offset",
     "cursor",
     "pointer-events",
+    "transform",
+    "-webkit-transform",
+    "translate",
+    "rotate",
+    "scale",
+    "transform-origin",
+    "-webkit-transform-origin",
+    "filter",
+    "-webkit-filter",
+    "backdrop-filter",
+    "-webkit-backdrop-filter",
+    "mix-blend-mode",
+    "isolation",
+    "will-change",
+    "z-index",
 ];
 
 impl Impact {
     /// What a change of `property` costs.
     pub fn of(property: &str) -> Impact {
-        if property.starts_with("--") {
+        if property.starts_with("--") || NONE.contains(&property) {
             Impact::None
         } else if property == "opacity" {
             Impact::Composite
@@ -105,24 +145,11 @@ impl Impact {
         if std::ptr::eq(before, after) {
             return Impact::None;
         }
-        let (before, after) = (before.plain(), after.plain());
         let mut worst = Impact::None;
-        for (name, value) in before {
-            if after.get(name) != Some(value) {
-                worst = worst.max(Impact::of(name));
-                if worst == Impact::Layout {
-                    return Impact::Layout;
-                }
-            }
-        }
-        for name in after.keys() {
-            if !before.contains_key(name) {
-                worst = worst.max(Impact::of(name));
-                if worst == Impact::Layout {
-                    return Impact::Layout;
-                }
-            }
-        }
+        before.for_each_plain_diff(after, |name| {
+            worst = worst.max(Impact::of(name));
+            worst != Impact::Layout
+        });
         worst
     }
 }

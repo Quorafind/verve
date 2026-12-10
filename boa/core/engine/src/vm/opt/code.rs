@@ -22,6 +22,8 @@ pub(crate) const OPT_FAST_OK: u32 = 1 << 0;
 pub(crate) const OPT_FAST_NEEDS_ENV: u32 = 1 << 1;
 /// `OptFastHeader::flags` bit 2: callee uses `this` in sloppy mode (requires `OBJECT_TAG` receiver).
 pub(crate) const OPT_FAST_SLOPPY_THIS: u32 = 1 << 2;
+/// `OptFastHeader::flags` bit 3: callee is pinned to a specific function identity (`cached_env_fn`).
+pub(crate) const OPT_FAST_PIN_FN: u32 = 1 << 3;
 
 /// Fixed 64-byte `#[repr(C)]` hot header placed at offset `0` of [`OptCode`] (cell offset `+8`
 /// inside `ManagedCell<OptCode>`) so the native T2-to-T2 call trampoline reads every dispatch
@@ -90,7 +92,13 @@ pub(crate) struct OptCode {
     /// Heap-boxed source info at a stable address for zero-alloc `ShadowStack` entries in direct T2 calls.
     pub(crate) source_info: Box<SourceInfo>,
     pub(crate) stress_hits: Cell<u32>,
+    /// Optional 16-byte-aligned register-passed pure read-only entry inside `region` (`0` = none).
+    pub(crate) fast_reg_entry: usize,
+    /// True when `fast_reg_entry`'s 4th register carries `env_bits` instead of `a2`.
+    pub(crate) fast_reg_uses_env: bool,
     pub(crate) dependencies: Box<[Dependency]>,
+    /// Mapping `(fs_id_raw, outer_try_pc)` for deopt sites inside an enclosing `try` handler.
+    pub(crate) try_exc_pcs: Box<[(u32, u32)]>,
 }
 
 /// Byte offset of `OptCode` payload inside `ManagedCell<OptCode>` (`#[repr(C)] { CellHeader, T }`).
@@ -159,6 +167,19 @@ impl OptCode {
     #[must_use]
     pub(crate) fn next_osr_cell(&self) -> Option<CellPtr> {
         self.next_osr.get()
+    }
+
+    /// Returns the enclosing outer-frame `try` bytecode PC for `deopt_id`, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn try_exc_pc_for_deopt(&self, deopt_id: u32) -> Option<u32> {
+        if self.try_exc_pcs.is_empty() {
+            return None;
+        }
+        let fs_raw = self.deopt_layouts.get(deopt_id as usize)?.fs.raw();
+        self.try_exc_pcs
+            .iter()
+            .find_map(|&(id, pc)| (id == fs_raw).then_some(pc))
     }
 
     /// Borrows a live `ManagedCell<OptCode>` payload reference.

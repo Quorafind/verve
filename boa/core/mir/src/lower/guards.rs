@@ -3,11 +3,12 @@
 use boa_jit_abi::{
     ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAG_DETACHED, ARRAY_BUFFER_FLAG_RESIZABLE,
     ARRAY_BUFFER_FLAGS_OFFSET, ARRAY_FLAGS_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET,
-    HEAP_SHAPE_BIT, HEAP_STRING_TAG, HOLE_BITS, InstanceType, NULL_BITS, OBJECT_ELEMENTS_OFFSET,
-    OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags, SHAPE_ELEMENTS_KIND_OFFSET,
-    SHAPE_INSTANCE_TYPE_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG, TAG_MASK,
-    TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET,
-    TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET, UNDEFINED_BITS, jit_context_offsets,
+    HEAP_SHAPE_BIT, HEAP_STRING_TAG, HOLE_BITS, InstanceType, JS_STRING_LEN_OFFSET, NULL_BITS,
+    OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags,
+    SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG,
+    TAG_MASK, TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET,
+    TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET,
+    UNDEFINED_BITS, jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
@@ -156,52 +157,71 @@ impl Lowerer<'_, '_> {
         Ok(self.b.block_params(done_bb)[0])
     }
 
-    pub(super) fn lower_test_dense_store(
+    /// Branchless single-block dense store compatibility test specialized by static `val` type.
+    fn compute_dense_store_ok(
         &mut self,
         obj: ValueId,
         elems: ValueId,
         val: ValueId,
+        check_len_writable: bool,
     ) -> ValRes {
         let (ov, ev, vv) = (
             self.clif_val(obj)?,
             self.clif_val(elems)?,
             self.clif_val(val)?,
         );
-        let (chk_kind, non_tagged, chk_num, chk_i32, false_bb, done_bb) = (
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-            self.cold_block(),
-            self.b.create_block(),
-        );
-        self.b.append_block_param(done_bb, I8);
         let (optr, eptr) = (self.untag_pointer(ov), self.untag_pointer(ev));
         let oflags = self.load_t(I32, optr, jcx_offset(OBJECT_FLAGS_OFFSET));
-        let aflags = self.load_t(I32, optr, jcx_offset(ARRAY_FLAGS_OFFSET));
         let eflags = self.load_t(I32, eptr, jcx_offset(ELEMENTS_FLAGS_OFFSET));
         let bad_o = self.b.ins().band_imm_s(oflags, FORBIDDEN_STORE_FLAGS);
         let bad_e = self.b.ins().band_imm_s(eflags, 1);
         let bad_any = self.b.ins().bor(bad_o, bad_e);
-        let flags_ok = self.b.ins().icmp_imm_s(IntCC::Equal, bad_any, 0);
-        let len_writable = self.b.ins().band_imm_s(aflags, 1);
-        let len_ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, len_writable, 0);
+        let mut ok = self.b.ins().icmp_imm_s(IntCC::Equal, bad_any, 0);
+        if check_len_writable {
+            let aflags = self.load_t(I32, optr, jcx_offset(ARRAY_FLAGS_OFFSET));
+            let len_writable = self.b.ins().band_imm_s(aflags, 1);
+            let len_ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, len_writable, 0);
+            ok = self.b.ins().band(ok, len_ok);
+        }
+        let val_ty = self.func.values[val].ty;
+        if val_ty == crate::ir::TypeSet::INT32 {
+            // `Int32` fits in every dense `ElementsKind` (`1..=6`) and is never an RC leaf.
+            return Ok(ok);
+        }
+        let raw_hdr = self.load_t(I64, optr, 0);
+        let shape = self.b.ins().band_imm_s(raw_hdr, -8);
+        let ek_raw = self.load_t(I8, shape, jcx_offset(SHAPE_ELEMENTS_KIND_OFFSET));
+        let ek = self.b.ins().uextend(I32, ek_raw);
+        let k = self.b.ins().iadd_imm_s(ek, -1);
+        if val_ty == crate::ir::TypeSet::DOUBLE {
+            let accepts_num = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, k, 2);
+            return Ok(self.b.ins().band(ok, accepts_num));
+        }
+        if !val_ty.is_empty()
+            && !val_ty.intersects(
+                crate::ir::TypeSet::INT32
+                    | crate::ir::TypeSet::DOUBLE
+                    | crate::ir::TypeSet::STRING
+                    | crate::ir::TypeSet::SYMBOL
+                    | crate::ir::TypeSet::BIGINT,
+            )
+        {
+            // Known non-number, non-RC value (`Object`/`Bool`/`Null`/`Undefined`): needs `PackedAny`/`HoleyAny`.
+            let is_tagged = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, k, 4);
+            return Ok(self.b.ins().band(ok, is_tagged));
+        }
         let top16 = self.b.ins().ushr_imm_s(vv, 48);
         let rc_diff = self.b.ins().iadd_imm_s(top16, -0x7FFD);
         let not_rc = self
             .b
             .ins()
             .icmp_imm_s(IntCC::UnsignedGreaterThan, rc_diff, 2);
-        let pre1 = self.b.ins().band(flags_ok, len_ok);
-        let pre_ok = self.b.ins().band(pre1, not_rc);
-        self.b.ins().brif(pre_ok, chk_kind, &[], false_bb, &[]);
-
-        self.b.switch_to_block(chk_kind);
-        let raw_hdr = self.load_t(I64, optr, 0);
-        let shape = self.b.ins().band_imm_s(raw_hdr, -8);
-        let ek_raw = self.load_t(I8, shape, jcx_offset(SHAPE_ELEMENTS_KIND_OFFSET));
-        let ek = self.b.ins().uextend(I32, ek_raw);
-        let k = self.b.ins().iadd_imm_s(ek, -1);
         let is_tagged = self
             .b
             .ins()
@@ -210,30 +230,22 @@ impl Lowerer<'_, '_> {
             .b
             .ins()
             .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, k, 2);
-        let true_bb = self.b.create_block();
-        self.b.ins().brif(is_tagged, true_bb, &[], non_tagged, &[]);
-
-        self.b.switch_to_block(true_bb);
-        let one = self.b.ins().iconst(I8, 1);
-        self.b.ins().jump(done_bb, &[BlockArg::Value(one)]);
-
-        self.b.switch_to_block(non_tagged);
-        self.b.ins().brif(is_double, chk_num, &[], chk_i32, &[]);
-
-        self.b.switch_to_block(chk_num);
         let is_num = self.is_number_top16(top16);
-        self.b.ins().jump(done_bb, &[BlockArg::Value(is_num)]);
-
-        self.b.switch_to_block(chk_i32);
         let is_i32 = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FF9);
-        self.b.ins().jump(done_bb, &[BlockArg::Value(is_i32)]);
+        let double_ok = self.b.ins().band(is_double, is_num);
+        let kind_ok1 = self.b.ins().bor(is_tagged, double_ok);
+        let kind_ok = self.b.ins().bor(kind_ok1, is_i32);
+        let ok1 = self.b.ins().band(ok, not_rc);
+        Ok(self.b.ins().band(ok1, kind_ok))
+    }
 
-        self.b.switch_to_block(false_bb);
-        let zero = self.b.ins().iconst(I8, 0);
-        self.b.ins().jump(done_bb, &[BlockArg::Value(zero)]);
-
-        self.b.switch_to_block(done_bb);
-        Ok(self.b.block_params(done_bb)[0])
+    pub(super) fn lower_test_dense_store(
+        &mut self,
+        obj: ValueId,
+        elems: ValueId,
+        val: ValueId,
+    ) -> ValRes {
+        self.compute_dense_store_ok(obj, elems, val, true)
     }
 
     pub(super) fn lower_guard_dense_array(&mut self, obj: ValueId, fs: FsId) -> OptVal {
@@ -271,62 +283,8 @@ impl Lowerer<'_, '_> {
         val: ValueId,
         fs: FsId,
     ) -> OptVal {
-        let (ov, ev, vv) = (
-            self.clif_val(obj)?,
-            self.clif_val(elems)?,
-            self.clif_val(val)?,
-        );
-        let deopt_bb = self.register_deopt(fs, DeoptReason::GuardFail)?;
-        let (chk_kind, chk_num, chk_i32, cont_bb) = (
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-            self.b.create_block(),
-        );
-        let (optr, eptr) = (self.untag_pointer(ov), self.untag_pointer(ev));
-        let oflags = self.load_t(I32, optr, jcx_offset(OBJECT_FLAGS_OFFSET));
-        let eflags = self.load_t(I32, eptr, jcx_offset(ELEMENTS_FLAGS_OFFSET));
-        let bad_o = self.b.ins().band_imm_s(oflags, FORBIDDEN_STORE_FLAGS);
-        let bad_e = self.b.ins().band_imm_s(eflags, 1);
-        let bad_any = self.b.ins().bor(bad_o, bad_e);
-        let flags_ok = self.b.ins().icmp_imm_s(IntCC::Equal, bad_any, 0);
-        let top16 = self.b.ins().ushr_imm_s(vv, 48);
-        let rc_diff = self.b.ins().iadd_imm_s(top16, -0x7FFD);
-        let not_rc = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThan, rc_diff, 2);
-        let pre_ok = self.b.ins().band(flags_ok, not_rc);
-        self.b.ins().brif(pre_ok, chk_kind, &[], deopt_bb, &[]);
-
-        self.b.switch_to_block(chk_kind);
-        let raw_hdr = self.load_t(I64, optr, 0);
-        let shape = self.b.ins().band_imm_s(raw_hdr, -8);
-        let ek_raw = self.load_t(I8, shape, jcx_offset(SHAPE_ELEMENTS_KIND_OFFSET));
-        let ek = self.b.ins().uextend(I32, ek_raw);
-        let k = self.b.ins().iadd_imm_s(ek, -1);
-        let is_tagged = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, k, 4);
-        let is_double = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, k, 2);
-        let non_tagged = self.b.create_block();
-        self.b.ins().brif(is_tagged, cont_bb, &[], non_tagged, &[]);
-
-        self.b.switch_to_block(non_tagged);
-        self.b.ins().brif(is_double, chk_num, &[], chk_i32, &[]);
-
-        self.b.switch_to_block(chk_num);
-        let is_num = self.is_number_top16(top16);
-        self.b.ins().brif(is_num, cont_bb, &[], deopt_bb, &[]);
-
-        self.b.switch_to_block(chk_i32);
-        let is_i32 = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FF9);
-        self.b.ins().brif(is_i32, cont_bb, &[], deopt_bb, &[]);
-        self.b.switch_to_block(cont_bb);
+        let ok = self.compute_dense_store_ok(obj, elems, val, false)?;
+        self.emit_guard_check(ok, fs, DeoptReason::GuardFail)?;
         Ok(None)
     }
 
@@ -591,13 +549,21 @@ impl Lowerer<'_, '_> {
         self.b.ins().jump(done_bb, &[BlockArg::Value(hs_nz)]);
 
         self.b.switch_to_block(chk_ext_rc);
-        // Reject String (0x7FFD) and BigInt (0x7FFF); all remaining top16 values are IEEE-754 f64.
-        let rc_diff = self.b.ins().iadd_imm_s(top16, -0x7FFD);
-        let is_float = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThan, rc_diff, 2);
-        self.b.ins().brif(is_float, chk_float, &[], deopt_bb, &[]);
+        // Handle external String (`0x7FFD`) inline by testing `JsStringVTable::len != 0`.
+        let is_str = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FFD);
+        let (do_str, chk_bigint) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(is_str, do_str, &[], chk_bigint, &[]);
+
+        self.b.switch_to_block(do_str);
+        let str_ptr = self.untag_pointer(v);
+        let str_len = self.load_t(I64, str_ptr, jcx_offset(JS_STRING_LEN_OFFSET));
+        let str_nz = self.b.ins().icmp_imm_s(IntCC::NotEqual, str_len, 0);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(str_nz)]);
+
+        self.b.switch_to_block(chk_bigint);
+        // Reject BigInt (`0x7FFF`); all remaining top16 values are IEEE-754 f64.
+        let is_bigint = self.b.ins().icmp_imm_s(IntCC::Equal, top16, 0x7FFF);
+        self.b.ins().brif(is_bigint, deopt_bb, &[], chk_float, &[]);
 
         self.b.switch_to_block(chk_float);
         let f = self.b.ins().bitcast(F64, MemFlagsData::new(), v);
@@ -665,7 +631,8 @@ impl Lowerer<'_, '_> {
         let (owner, stored) = (self.clif_val(obj)?, self.clif_val(val)?);
         let base = self.field_base(owner, kind);
         let (addr, imm) = self.offset_addr(base, offset);
-        self.store_wb(owner, stored, addr, imm, barrier);
+        let val_known_gc = self.func.values[val].ty == crate::ir::TypeSet::OBJECT;
+        self.store_wb(owner, stored, addr, imm, barrier, val_known_gc);
         Ok(None)
     }
     pub(super) fn lower_load_element(&mut self, obj: ValueId, idx: ValueId) -> ValRes {
@@ -684,13 +651,29 @@ impl Lowerer<'_, '_> {
             self.clif_val(val)?,
             self.element_addr(obj, idx, 3)?,
         );
-        self.store_wb(owner, stored, addr, ELEMENTS_DATA_I32, barrier);
+        let val_known_gc = self.func.values[val].ty == crate::ir::TypeSet::OBJECT;
+        self.store_wb(
+            owner,
+            stored,
+            addr,
+            ELEMENTS_DATA_I32,
+            barrier,
+            val_known_gc,
+        );
         Ok(None)
     }
-    fn store_wb(&mut self, owner: Value, val: Value, addr: Value, imm: i32, wb: bool) {
+    fn store_wb(
+        &mut self,
+        owner: Value,
+        val: Value,
+        addr: Value,
+        imm: i32,
+        wb: bool,
+        val_known_gc: bool,
+    ) {
         self.store_t(val, addr, imm);
         if wb {
-            self.emit_write_barrier(owner, val);
+            self.emit_write_barrier(owner, val, val_known_gc);
         }
     }
     pub(super) fn lower_load_typed_element(
@@ -865,7 +848,7 @@ impl Lowerer<'_, '_> {
         let heap_bit = self.iconst64(HEAP_SHAPE_BIT as u64);
         let header_word = self.b.ins().bor(shape_addr, heap_bit);
         self.store_t(header_word, ptr, 0);
-        self.emit_write_barrier(ov, shape_raw);
+        self.emit_write_barrier(ov, shape_raw, true);
         Ok(None)
     }
 
@@ -898,14 +881,14 @@ impl Lowerer<'_, '_> {
     ) -> Result<(Value, i32), LowerError> {
         if !tagged_base && let Def::Inst(iid) = self.func.values[idx].def {
             let fold = match self.func.insts[iid].op {
-                Op::AddI32(lhs, rhs, crate::OnOverflow::Deopt) => {
+                Op::AddI32(lhs, rhs, crate::OnOverflow::Deopt | crate::OnOverflow::NoOverflow) => {
                     if let Some(k) = self.const_i32(rhs) {
                         Some((lhs, i64::from(k)))
                     } else {
                         self.const_i32(lhs).map(|k| (rhs, i64::from(k)))
                     }
                 }
-                Op::SubI32(lhs, rhs, crate::OnOverflow::Deopt) => {
+                Op::SubI32(lhs, rhs, crate::OnOverflow::Deopt | crate::OnOverflow::NoOverflow) => {
                     self.const_i32(rhs).map(|k| (lhs, -i64::from(k)))
                 }
                 _ => None,

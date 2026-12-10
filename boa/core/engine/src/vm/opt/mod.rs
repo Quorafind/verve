@@ -4,6 +4,8 @@
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
 #[cfg(target_arch = "x86_64")]
+pub(crate) mod bg;
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod code;
 #[cfg(target_arch = "x86_64")]
 mod deopt;
@@ -59,27 +61,51 @@ use {
     std::time::Instant,
 };
 
-/// Minimum function invocations before compiling T2 in default `TierMode::Tiered`.
+/// Minimum function invocations before compiling T2 in default `TierMode::Default`.
 #[cfg(target_arch = "x86_64")]
-const T2_INVOCATION_THRESHOLD: u32 = 20;
-/// Minimum loop/return profiler ticks before compiling T2 in default `TierMode::Tiered`.
+const T2_INVOCATION_THRESHOLD: u32 = 48;
+/// Minimum loop/return profiler ticks before compiling T2 in default `TierMode::Default`.
 #[cfg(target_arch = "x86_64")]
-const T2_TICK_THRESHOLD: u16 = 8;
+const T2_TICK_THRESHOLD: u16 = 16;
 /// Minimum profiler ticks before triggering T2 OSR at a hot loop header.
 #[cfg(target_arch = "x86_64")]
-const T2_OSR_TICK_THRESHOLD: u16 = 4;
+const T2_OSR_TICK_THRESHOLD: u16 = 12;
 /// Maximum T2 compilation attempts per SFI before permanently sticking to T1.
 #[cfg(target_arch = "x86_64")]
-const MAX_OPT_ATTEMPTS: u16 = 16;
+const MAX_OPT_ATTEMPTS: u16 = 12;
 /// Maximum concurrent OSR loop entries cached per function before refusing additional OSR compiles.
 #[cfg(target_arch = "x86_64")]
 const MAX_OSR_ENTRIES: usize = 4;
 /// Extra invocations/ticks allowed for `NeedsFeedback` warmup before bailing out on permanently
 /// un-cacheable IC sites (e.g. unique-shape builtin prototypes).
 #[cfg(target_arch = "x86_64")]
-const MAX_NEEDS_FB_INVOCATIONS: u32 = T2_INVOCATION_THRESHOLD + 64;
+const MAX_NEEDS_FB_INVOCATIONS: u32 = T2_INVOCATION_THRESHOLD + 96;
 #[cfg(target_arch = "x86_64")]
 const MAX_NEEDS_FB_OSR_TICKS: u16 = T2_OSR_TICK_THRESHOLD + 16;
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn opt_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("BOA_OPT_TRACE").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn format_cb_loc(cb: &CodeBlock) -> String {
+    let name = cb.name().to_std_string_escaped();
+    let name = if name.is_empty() {
+        "<anon>".to_owned()
+    } else {
+        name
+    };
+    let path = cb.path().to_string();
+    let short_path = path.rsplit('/').next().unwrap_or(&path);
+    match cb.source_info.map().find(0) {
+        Some(pos) => format!("{name} ({short_path}:{pos})"),
+        None => format!("{name} ({short_path})"),
+    }
+}
 
 /// Attempts to execute the active top JS frame in compiled T2 optimized machine code.
 ///
@@ -104,7 +130,6 @@ pub(crate) fn try_enter_t2(
     if !opts.enabled
         || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
         || context.vm.baseline.is_unavailable()
-        || context.vm.requests.is_some()
         || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
     {
         return None;
@@ -117,6 +142,14 @@ pub(crate) fn try_enter_t2(
     {
         return None;
     }
+
+    let base_code_cell = if context.vm.bg_opt.has_ready() {
+        let base_root = TempRoot::new(base_code_cell);
+        bg::poll_bg_compiles(context);
+        base_root.cell_ptr()
+    } else {
+        base_code_cell
+    };
 
     let frame = context.vm.frame();
     if frame.pc != 0 || frame.construct() {
@@ -135,10 +168,15 @@ pub(crate) fn try_enter_t2(
     }
 
     let flags = FeedbackVector::flags(fb_cell);
-    if (flags & (feedback_flags::T2_FAILED | feedback_flags::NO_SPECULATION)) != 0 {
+    if (flags
+        & (feedback_flags::T2_QUEUED | feedback_flags::T2_FAILED | feedback_flags::NO_SPECULATION))
+        != 0
+    {
         return None;
     }
-    if !should_compile_t2(fb_cell, opts.tier) {
+    let sfi_opt = frame.code_block.sfi.get();
+    let bc_len = frame.code_block.bytecode.bytes.len();
+    if !should_compile_t2(fb_cell, sfi_opt, bc_len, opts.tier) {
         return None;
     }
 
@@ -149,18 +187,27 @@ pub(crate) fn try_enter_t2(
 
 /// Attempts to enter compiled T2 OSR machine code at the active frame's current loop header PC.
 #[cfg(not(target_arch = "x86_64"))]
-pub(crate) fn try_enter_osr(_context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
+pub(crate) fn try_enter_osr(
+    _context: &mut Context,
+    _from_backedge: bool,
+) -> Option<ControlFlow<CompletionRecord>> {
     None
 }
 
 /// Attempts to enter compiled T2 OSR machine code at the active frame's current loop header PC.
+///
+/// When `from_backedge` is `false` (e.g. re-entering T1 after a call return), only already-compiled
+/// OSR entries matching `frame.pc` are entered in `TierMode::Default`, avoiding spurious compile
+/// attempts and false `OSR_FAILED` bailouts on non-loop-header PCs.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn try_enter_osr(context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
+pub(crate) fn try_enter_osr(
+    context: &mut Context,
+    from_backedge: bool,
+) -> Option<ControlFlow<CompletionRecord>> {
     let opts = context.vm.jit_options;
     if !opts.enabled
         || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
         || context.vm.baseline.is_unavailable()
-        || context.vm.requests.is_some()
         || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
     {
         return None;
@@ -173,6 +220,8 @@ pub(crate) fn try_enter_osr(context: &mut Context) -> Option<ControlFlow<Complet
     {
         return None;
     }
+
+    bg::poll_bg_compiles(context);
 
     let frame = context.vm.frame();
     let loop_pc = frame.pc;
@@ -221,13 +270,36 @@ pub(crate) fn try_enter_osr(context: &mut Context) -> Option<ControlFlow<Complet
     }
 
     let flags = FeedbackVector::flags(fb_cell);
-    if (flags & (feedback_flags::OSR_FAILED | feedback_flags::NO_SPECULATION)) != 0 {
-        return None;
-    }
-    if opts.tier != TierMode::T2Eager
-        && FeedbackVector::profiler_ticks(fb_cell) < T2_OSR_TICK_THRESHOLD
+    if (flags
+        & (feedback_flags::OSR_QUEUED
+            | feedback_flags::OSR_FAILED
+            | feedback_flags::NO_SPECULATION))
+        != 0
     {
         return None;
+    }
+    if !from_backedge {
+        if opts.tier != TierMode::T2Eager {
+            return None;
+        }
+        if !osr::is_loop_header(&context.vm.frame().code_block, loop_pc) {
+            return None;
+        }
+    }
+    if opts.tier != TierMode::T2Eager {
+        let cb = &context.vm.frame().code_block;
+        let deopts = cb
+            .sfi
+            .get()
+            .map_or(0, |s| SharedFunctionInfo::from_cell(s).deopt_count());
+        let size_scale: u16 = if cb.bytecode.bytes.len() > 2048 { 2 } else { 1 };
+        let backoff = 1u16 << deopts.min(3);
+        let required_ticks = T2_OSR_TICK_THRESHOLD
+            .saturating_mul(size_scale)
+            .saturating_mul(backoff);
+        if FeedbackVector::profiler_ticks(fb_cell) < required_ticks {
+            return None;
+        }
     }
 
     let opt_cell = compile_and_install_osr(context, fb_cell, loop_pc)?;
@@ -246,21 +318,50 @@ fn sync_osr_head(context: &Context, fb_cell: CellPtr, new_head: Option<CellPtr>)
 }
 
 #[cfg(target_arch = "x86_64")]
-fn should_compile_t2(fb_cell: CellPtr, tier: TierMode) -> bool {
+fn should_compile_t2(
+    fb_cell: CellPtr,
+    sfi_opt: Option<CellPtr>,
+    bc_len: usize,
+    tier: TierMode,
+) -> bool {
     if tier == TierMode::T2Eager {
         return true;
     }
     let invocs = FeedbackVector::invocation_count(fb_cell);
-    if invocs >= T2_INVOCATION_THRESHOLD {
+    let retry_after = FeedbackVector::t2_retry_after_invoc(fb_cell);
+    if retry_after > 0 && invocs < retry_after {
+        return false;
+    }
+    let deopts = sfi_opt.map_or(0, |s| SharedFunctionInfo::from_cell(s).deopt_count());
+    let size_scale_u16: u16 = if bc_len > 2048 {
+        4
+    } else if bc_len > 1024 {
+        2
+    } else {
+        1
+    };
+    let backoff_shift = deopts.saturating_sub(1).min(3);
+    let backoff_u16 = (1u16 << backoff_shift).saturating_mul(size_scale_u16);
+    let backoff_u32 = u32::from(backoff_u16);
+    if invocs >= T2_INVOCATION_THRESHOLD.saturating_mul(backoff_u32) {
         return true;
     }
     let ticks = FeedbackVector::profiler_ticks(fb_cell);
-    if ticks >= T2_TICK_THRESHOLD {
-        return FeedbackVector::osr_code(fb_cell).is_none() || invocs >= 3;
+    if ticks >= T2_TICK_THRESHOLD.saturating_mul(backoff_u16) {
+        let enough_invocs = if deopts == 0 {
+            FeedbackVector::osr_code(fb_cell).is_none() || invocs >= 3
+        } else {
+            invocs >= 8u32.saturating_mul(backoff_u32)
+        };
+        return enough_invocs;
     }
     // Upgrade repeatedly-called loop-hot functions to whole-function T2 instead of repeatedly
-    // entering OSR and deoptimizing at outer loop tails containing calls.
-    ticks >= T2_OSR_TICK_THRESHOLD && invocs >= 3
+    // entering OSR and deoptimizing at outer loop tails containing calls — but only before any
+    // deopt/OSR bailout so unstable loops do not enter a rapid whole-function recompile loop.
+    deopts == 0
+        && (FeedbackVector::flags(fb_cell) & feedback_flags::OSR_FAILED) == 0
+        && ticks >= T2_OSR_TICK_THRESHOLD.saturating_mul(size_scale_u16)
+        && invocs >= 4u32.saturating_mul(u32::from(size_scale_u16))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -286,12 +387,13 @@ fn compile_and_install_t2(
     let cb = context.vm.frame().code_block.clone();
     let invocs = FeedbackVector::invocation_count(fb_root.cell_ptr());
     let ticks = FeedbackVector::profiler_ticks(fb_root.cell_ptr());
+    let deopts = SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).deopt_count();
     let warm_for_cold_deopt = if context.vm.jit_options.tier == TierMode::T2Eager {
         invocs >= 8 || ticks >= T2_OSR_TICK_THRESHOLD
     } else {
-        invocs >= T2_INVOCATION_THRESHOLD + 4 || ticks >= T2_OSR_TICK_THRESHOLD + 2
+        invocs >= T2_INVOCATION_THRESHOLD || ticks >= T2_OSR_TICK_THRESHOLD
     };
-    let mut built = match graph::build_mir_from_bytecode(
+    let built = match graph::build_mir_from_bytecode(
         context,
         &cb,
         Some(fb_root.cell_ptr()),
@@ -299,23 +401,135 @@ fn compile_and_install_t2(
     ) {
         Ok(b) => b,
         Err(graph::BuildFailure::NeedsFeedback) => {
+            if opt_trace_enabled() {
+                eprintln!(
+                    "[t2] kind=fn status=needs_fb bc={} total_us={} invocs={} ticks={} deopts={} fn={}",
+                    cb.bytecode.bytes.len(),
+                    start.elapsed().as_micros(),
+                    invocs,
+                    ticks,
+                    deopts,
+                    format_cb_loc(&cb)
+                );
+            }
             if invocs >= MAX_NEEDS_FB_INVOCATIONS {
                 FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+            } else if context.vm.jit_options.tier != TierMode::T2Eager {
+                FeedbackVector::set_t2_retry_after_invoc(
+                    fb_root.cell_ptr(),
+                    invocs.saturating_add(8),
+                );
             }
             return None;
         }
         Err(graph::BuildFailure::Unsupported) => {
+            if opt_trace_enabled() {
+                eprintln!(
+                    "[t2] kind=fn status=unsupported bc={} total_us={} invocs={} ticks={} deopts={} fn={}",
+                    cb.bytecode.bytes.len(),
+                    start.elapsed().as_micros(),
+                    invocs,
+                    ticks,
+                    deopts,
+                    format_cb_loc(&cb)
+                );
+            }
             FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
             return None;
         }
     };
+    let build_us = start.elapsed().as_micros();
+    let mir_insts = built.func.insts.len();
 
     if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
         return None;
     }
 
-    let Some((opt, const_cells)) = lower_mir_to_opt_code(&mut built, &cb, context, None) else {
+    let use_bg = context.vm.jit_options.tier == TierMode::Default && bg::bg_jit_enabled();
+    if use_bg {
+        if !context.vm.bg_opt.can_enqueue() {
+            return None;
+        }
+        let global_cell = context.vm.frame().realm.global_object().cell_ptr();
+        let const_cells: Box<[Cell<RawValue>]> = built
+            .consts
+            .into_cells()
+            .into_iter()
+            .map(|c| bg::PendingBgJob::raw_or_null(Some(c)))
+            .collect();
+        let job_id = context.vm.bg_opt.next_id();
+        let job = bg::PendingBgJob {
+            job_id,
+            osr_pc: None,
+            fb_cell: bg::PendingBgJob::raw_or_null(Some(fb_root.cell_ptr())),
+            sfi_cell: bg::PendingBgJob::raw_or_null(Some(sfi_root.cell_ptr())),
+            base_code_cell: bg::PendingBgJob::raw_or_null(Some(base_root.cell_ptr())),
+            global_cell: bg::PendingBgJob::raw_or_null(Some(global_cell)),
+            expected_fn: bg::PendingBgJob::raw_or_null(built.expected_fn),
+            cb,
+            const_cells,
+            string_consts: built.string_consts,
+            max_arg_count: built.max_arg_count,
+            uses_this: built.uses_this,
+            uses_env_chain: built.uses_env_chain,
+            is_pure_read_only: built.is_pure_read_only,
+            has_for_of_handlers: built.has_for_of_handlers,
+            env_stack_idx: built.env_stack_idx,
+            global_env_len: built.global_env_len,
+            bc_len: context.vm.frame().code_block.bytecode.bytes.len(),
+            mir_insts,
+            build_us,
+            invocs,
+            ticks,
+            deopts,
+        };
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_QUEUED);
+        context
+            .vm
+            .bg_opt
+            .enqueue(job, built.func, default_lower_opts());
+        return None;
+    }
+
+    let Some(compiled) = optimize_and_lower_mir(built.func, default_lower_opts()) else {
+        if opt_trace_enabled() {
+            eprintln!(
+                "[t2] kind=fn status=lower_fail bc={} mir={} build_us={} total_us={} invocs={} ticks={} deopts={} fn={}",
+                cb.bytecode.bytes.len(),
+                mir_insts,
+                build_us,
+                start.elapsed().as_micros(),
+                invocs,
+                ticks,
+                deopts,
+                format_cb_loc(&cb)
+            );
+        }
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+        return None;
+    };
+    let pipe_us = compiled.pipe_us;
+    let lower_us = compiled.lower_us;
+    let meta = FinalizeMeta {
+        max_arg_count: built.max_arg_count,
+        uses_this: built.uses_this,
+        uses_env_chain: built.uses_env_chain,
+        is_pure_read_only: built.is_pure_read_only,
+        has_for_of_handlers: built.has_for_of_handlers,
+        env_stack_idx: built.env_stack_idx,
+        global_env_len: built.global_env_len,
+        expected_fn_present: built.expected_fn.is_some(),
+        string_consts: built.string_consts,
+    };
+    let Some((opt, const_cells, code_b, fast_reg)) = finalize_opt_code(
+        compiled,
+        |href| built.consts.resolve(href),
+        &cb,
+        meta,
+        context,
+        None,
+    ) else {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
         return None;
     };
@@ -328,10 +542,29 @@ fn compile_and_install_t2(
         built.expected_fn,
         &mut context.heap,
     );
+    FeedbackVector::set_t2_retry_after_invoc(fb_root.cell_ptr(), 0);
     FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
     CodeCell::set_opt_code(base_root.cell_ptr(), Some(opt_ptr));
     SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
-    context.vm.baseline.record_compiled(start.elapsed());
+    let elapsed = start.elapsed();
+    if opt_trace_enabled() {
+        eprintln!(
+            "[t2] kind=fn status=ok bc={} mir={} build_us={} pipe_us={} lower_us={} total_us={} code_b={} fast_reg={} invocs={} ticks={} deopts={} fn={}",
+            cb.bytecode.bytes.len(),
+            mir_insts,
+            build_us,
+            pipe_us,
+            lower_us,
+            elapsed.as_micros(),
+            code_b,
+            u8::from(fast_reg),
+            invocs,
+            ticks,
+            deopts,
+            format_cb_loc(&cb)
+        );
+    }
+    context.vm.baseline.record_compiled(elapsed);
     Some(opt_ptr)
 }
 
@@ -353,9 +586,12 @@ fn compile_and_install_osr(
 
     let start = Instant::now();
     let cb = context.vm.frame().code_block.clone();
-    let warm_for_cold_deopt = context.vm.jit_options.tier != TierMode::T2Eager
-        && FeedbackVector::profiler_ticks(fb_root.cell_ptr()) >= T2_OSR_TICK_THRESHOLD + 2;
-    let mut built = match osr::build_osr_mir_from_bytecode(
+    let invocs = FeedbackVector::invocation_count(fb_root.cell_ptr());
+    let ticks = FeedbackVector::profiler_ticks(fb_root.cell_ptr());
+    let deopts = SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).deopt_count();
+    let warm_for_cold_deopt =
+        context.vm.jit_options.tier != TierMode::T2Eager && ticks >= T2_OSR_TICK_THRESHOLD + 2;
+    let built = match osr::build_osr_mir_from_bytecode(
         context,
         &cb,
         Some(fb_root.cell_ptr()),
@@ -364,12 +600,36 @@ fn compile_and_install_osr(
     ) {
         Ok(b) => b,
         Err(graph::BuildFailure::NeedsFeedback) => {
+            if opt_trace_enabled() {
+                eprintln!(
+                    "[t2] kind=osr status=needs_fb bc={} pc={} total_us={} invocs={} ticks={} deopts={} fn={}",
+                    cb.bytecode.bytes.len(),
+                    loop_pc,
+                    start.elapsed().as_micros(),
+                    invocs,
+                    ticks,
+                    deopts,
+                    format_cb_loc(&cb)
+                );
+            }
             if FeedbackVector::profiler_ticks(fb_root.cell_ptr()) >= MAX_NEEDS_FB_OSR_TICKS {
                 FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
             }
             return None;
         }
         Err(graph::BuildFailure::Unsupported) => {
+            if opt_trace_enabled() {
+                eprintln!(
+                    "[t2] kind=osr status=unsupported bc={} pc={} total_us={} invocs={} ticks={} deopts={} fn={}",
+                    cb.bytecode.bytes.len(),
+                    loop_pc,
+                    start.elapsed().as_micros(),
+                    invocs,
+                    ticks,
+                    deopts,
+                    format_cb_loc(&cb)
+                );
+            }
             // Another inner loop in this function may still be OSR-eligible; bail out of OSR
             // after a few attempts without exhausting whole-function T2's `MAX_OPT_ATTEMPTS`.
             if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) >= 4 {
@@ -378,14 +638,100 @@ fn compile_and_install_osr(
             return None;
         }
     };
+    let build_us = start.elapsed().as_micros();
+    let mir_insts = built.func.insts.len();
 
     if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
         return None;
     }
 
-    let Some((opt, const_cells)) = lower_mir_to_opt_code(&mut built, &cb, context, Some(loop_pc))
-    else {
+    let use_bg = context.vm.jit_options.tier == TierMode::Default && bg::bg_jit_enabled();
+    if use_bg {
+        if !context.vm.bg_opt.can_enqueue() {
+            return None;
+        }
+        let global_cell = context.vm.frame().realm.global_object().cell_ptr();
+        let const_cells: Box<[Cell<RawValue>]> = built
+            .consts
+            .into_cells()
+            .into_iter()
+            .map(|c| bg::PendingBgJob::raw_or_null(Some(c)))
+            .collect();
+        let job_id = context.vm.bg_opt.next_id();
+        let bc_len = cb.bytecode.bytes.len();
+        let job = bg::PendingBgJob {
+            job_id,
+            osr_pc: Some(loop_pc),
+            fb_cell: bg::PendingBgJob::raw_or_null(Some(fb_root.cell_ptr())),
+            sfi_cell: bg::PendingBgJob::raw_or_null(Some(sfi_root.cell_ptr())),
+            base_code_cell: Cell::new(RawValue::NULL),
+            global_cell: bg::PendingBgJob::raw_or_null(Some(global_cell)),
+            expected_fn: bg::PendingBgJob::raw_or_null(built.expected_fn),
+            cb,
+            const_cells,
+            string_consts: built.string_consts,
+            max_arg_count: built.max_arg_count,
+            uses_this: built.uses_this,
+            uses_env_chain: built.uses_env_chain,
+            is_pure_read_only: built.is_pure_read_only,
+            has_for_of_handlers: built.has_for_of_handlers,
+            env_stack_idx: built.env_stack_idx,
+            global_env_len: built.global_env_len,
+            bc_len,
+            mir_insts,
+            build_us,
+            invocs,
+            ticks,
+            deopts,
+        };
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_QUEUED);
+        context
+            .vm
+            .bg_opt
+            .enqueue(job, built.func, default_lower_opts());
+        return None;
+    }
+
+    let Some(compiled) = optimize_and_lower_mir(built.func, default_lower_opts()) else {
+        if opt_trace_enabled() {
+            eprintln!(
+                "[t2] kind=osr status=lower_fail bc={} pc={} mir={} build_us={} total_us={} invocs={} ticks={} deopts={} fn={}",
+                cb.bytecode.bytes.len(),
+                loop_pc,
+                mir_insts,
+                build_us,
+                start.elapsed().as_micros(),
+                invocs,
+                ticks,
+                deopts,
+                format_cb_loc(&cb)
+            );
+        }
+        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        return None;
+    };
+    let pipe_us = compiled.pipe_us;
+    let lower_us = compiled.lower_us;
+    let meta = FinalizeMeta {
+        max_arg_count: built.max_arg_count,
+        uses_this: built.uses_this,
+        uses_env_chain: built.uses_env_chain,
+        is_pure_read_only: built.is_pure_read_only,
+        has_for_of_handlers: built.has_for_of_handlers,
+        env_stack_idx: built.env_stack_idx,
+        global_env_len: built.global_env_len,
+        expected_fn_present: built.expected_fn.is_some(),
+        string_consts: built.string_consts,
+    };
+    let Some((opt, const_cells, code_b, fast_reg)) = finalize_opt_code(
+        compiled,
+        |href| built.consts.resolve(href),
+        &cb,
+        meta,
+        context,
+        Some(loop_pc),
+    ) else {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
         return None;
     };
@@ -431,7 +777,26 @@ fn compile_and_install_osr(
     {
         CodeCell::set_osr_code(base_code, Some(opt_ptr));
     }
-    context.vm.baseline.record_compiled(start.elapsed());
+    let elapsed = start.elapsed();
+    if opt_trace_enabled() {
+        eprintln!(
+            "[t2] kind=osr status=ok bc={} pc={} mir={} build_us={} pipe_us={} lower_us={} total_us={} code_b={} fast_reg={} invocs={} ticks={} deopts={} fn={}",
+            cb.bytecode.bytes.len(),
+            loop_pc,
+            mir_insts,
+            build_us,
+            pipe_us,
+            lower_us,
+            elapsed.as_micros(),
+            code_b,
+            u8::from(fast_reg),
+            invocs,
+            ticks,
+            deopts,
+            format_cb_loc(&cb)
+        );
+    }
+    context.vm.baseline.record_compiled(elapsed);
     Some(opt_ptr)
 }
 
@@ -460,19 +825,26 @@ fn ensure_packed_array_shapes(context: &mut Context) {
 #[cfg(target_arch = "x86_64")]
 fn ensure_frame_stack_const_validities(context: &mut Context) {
     let mut fn_envs = Vec::new();
+    let mut mod_envs = Vec::new();
     {
         let envs = &context.vm.frame().environments;
         for idx in 0..envs.len() {
             if let Some(decl) = envs.get(idx).and_then(|e| e.as_declarative())
                 && !decl.poisoned()
-                && decl.kind().as_function().is_some()
             {
-                fn_envs.push(decl.clone());
+                if decl.kind().as_function().is_some() {
+                    fn_envs.push(decl.clone());
+                } else if decl.kind().as_module().is_some() {
+                    mod_envs.push(decl.clone());
+                }
             }
         }
     }
     for decl in fn_envs {
         DeclarativeEnvironment::ensure_function_const_validities(&decl, &mut context.heap);
+    }
+    for decl in mod_envs {
+        DeclarativeEnvironment::ensure_module_const_validities(&decl, &mut context.heap);
     }
 }
 
@@ -500,6 +872,11 @@ fn alloc_opt_code_in_heap(
             && let Some(raw) = fn_root.cell_ptr().to_raw_value()
         {
             opt_ref.expected_fn.set(raw);
+            if (opt_ref.fast.flags & code::OPT_FAST_PIN_FN) != 0
+                && (opt_ref.fast.flags & code::OPT_FAST_NEEDS_ENV) == 0
+            {
+                opt_ref.fast.cached_env_fn.set(raw);
+            }
         }
         for (slot, root) in opt_ref.const_pool.iter().zip(&const_roots) {
             if let Some(raw) = root.cell_ptr().to_raw_value() {
@@ -512,20 +889,66 @@ fn alloc_opt_code_in_heap(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn lower_mir_to_opt_code(
-    built: &mut graph::BuiltMir,
-    cb: &CodeBlock,
-    context: &Context,
-    osr_pc: Option<u32>,
-) -> Option<(OptCode, Vec<CellPtr>)> {
-    run_default_pipeline(&mut built.func).ok()?;
-    fuse_string_add_chains(&mut built.func);
-    let lower_opts = LowerOptions {
+#[inline]
+const fn default_lower_opts() -> LowerOptions {
+    LowerOptions {
         verify_mir: cfg!(debug_assertions),
         verify_clif: cfg!(debug_assertions),
         opt_level: OptLevel::Speed,
-    };
-    let output = lower_and_compile(&built.func, &lower_opts).ok()?;
+        inline_immix_wb: true,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::struct_excessive_bools)]
+pub(super) struct MirEffectSummary {
+    has_obj_alloc: bool,
+    has_str_concat: bool,
+    has_call_js: bool,
+    has_other_side_effect: bool,
+    may_gc: bool,
+}
+
+/// Pure-`Send` result of off-thread MIR optimization + Cranelift lowering.
+#[cfg(target_arch = "x86_64")]
+pub(super) struct CompiledMirData {
+    output: boa_mir::lower::LowerOutput,
+    allocations: Vec<boa_mir::VirtualObject>,
+    frame_states: Vec<boa_mir::FrameState>,
+    try_exc_pcs: Vec<(u32, u32)>,
+    effects: MirEffectSummary,
+    pipe_us: u128,
+    lower_us: u128,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::struct_excessive_bools)]
+struct FinalizeMeta {
+    max_arg_count: u32,
+    uses_this: bool,
+    uses_env_chain: bool,
+    is_pure_read_only: bool,
+    has_for_of_handlers: bool,
+    env_stack_idx: Option<u32>,
+    global_env_len: Option<usize>,
+    expected_fn_present: bool,
+    string_consts: Vec<boa_string::JsString>,
+}
+
+/// Runs the MIR optimization pipeline and Cranelift lowering on a pure-`Send` [`boa_mir::Func`].
+#[cfg(target_arch = "x86_64")]
+pub(super) fn optimize_and_lower_mir(
+    mut func: boa_mir::Func,
+    lower_opts: LowerOptions,
+) -> Option<CompiledMirData> {
+    let pipe_start = Instant::now();
+    run_default_pipeline(&mut func).ok()?;
+    fuse_string_add_chains(&mut func);
+    let pipe_us = pipe_start.elapsed().as_micros();
+
+    let lower_start = Instant::now();
+    let output = lower_and_compile(&func, &lower_opts).ok()?;
+    let lower_us = lower_start.elapsed().as_micros();
     if output
         .deopt_layouts
         .iter()
@@ -533,6 +956,310 @@ fn lower_mir_to_opt_code(
     {
         return None;
     }
+
+    let mut has_obj_alloc = false;
+    let mut has_str_concat = false;
+    let mut has_call_js = false;
+    let mut has_other_side_effect = false;
+    let mut may_gc = false;
+    for (_, inst) in func.insts.iter_enumerated() {
+        match &inst.op {
+            boa_mir::Op::Allocate(_, _) | boa_mir::Op::AllocElements(_, _) => {
+                has_obj_alloc = true;
+                may_gc = true;
+            }
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::AddGeneric
+                | boa_jit_abi::RuntimeFn::ConcatSlice
+                | boa_jit_abi::RuntimeFn::AddChain,
+                _,
+            ) => {
+                has_str_concat = true;
+                may_gc = true;
+            }
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::StringAppendOwned
+                | boa_jit_abi::RuntimeFn::StringAppendChain,
+                _,
+            ) => {
+                has_str_concat = true;
+                has_other_side_effect = true;
+                may_gc = true;
+            }
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::WriteBarrier
+                | boa_jit_abi::RuntimeFn::Deoptimize
+                | boa_jit_abi::RuntimeFn::StrictEq
+                | boa_jit_abi::RuntimeFn::StringChar
+                | boa_jit_abi::RuntimeFn::StringCmp
+                | boa_jit_abi::RuntimeFn::ParseFloat
+                | boa_jit_abi::RuntimeFn::ToNumber
+                | boa_jit_abi::RuntimeFn::TypeOf,
+                _,
+            ) => {}
+            boa_mir::Op::CallRuntime(
+                boa_jit_abi::RuntimeFn::MapGet
+                | boa_jit_abi::RuntimeFn::MapHas
+                | boa_jit_abi::RuntimeFn::MapDelete
+                | boa_jit_abi::RuntimeFn::SetHas
+                | boa_jit_abi::RuntimeFn::SetDelete
+                | boa_jit_abi::RuntimeFn::WeakMapGet
+                | boa_jit_abi::RuntimeFn::WeakMapHas
+                | boa_jit_abi::RuntimeFn::WeakMapDelete,
+                _,
+            )
+            | boa_mir::Op::StoreField(_, _, _, _, _)
+            | boa_mir::Op::StoreFieldRc(_, _, _)
+            | boa_mir::Op::StoreFieldChecked(_, _, _, _, _)
+            | boa_mir::Op::StoreHeaderShape(_, _)
+            | boa_mir::Op::StoreElement(_, _, _, _)
+            | boa_mir::Op::StoreTypedElement(_, _, _, _)
+            | boa_mir::Op::StoreTypedRaw(_, _, _, _) => has_other_side_effect = true,
+            boa_mir::Op::CallJs(_, _, _) => {
+                has_call_js = true;
+                has_other_side_effect = true;
+                may_gc = true;
+            }
+            boa_mir::Op::CallRuntime(_, _) | boa_mir::Op::CallNative(_, _, _) => {
+                has_other_side_effect = true;
+                may_gc = true;
+            }
+            _ => {}
+        }
+    }
+
+    let allocations = func
+        .allocations
+        .iter_enumerated()
+        .map(|(_, vobj)| vobj.clone())
+        .collect();
+    let frame_states = func
+        .frame_states
+        .iter_enumerated()
+        .map(|(_, fs)| fs.clone())
+        .collect();
+    let try_exc_pcs = func
+        .try_exc_pcs
+        .iter()
+        .map(|&(fs, pc)| (fs.raw(), pc))
+        .collect();
+    Some(CompiledMirData {
+        output,
+        allocations,
+        frame_states,
+        try_exc_pcs,
+        effects: MirEffectSummary {
+            has_obj_alloc,
+            has_str_concat,
+            has_call_js,
+            has_other_side_effect,
+            may_gc,
+        },
+        pipe_us,
+        lower_us,
+    })
+}
+
+/// Installs one completed background T2/OSR compilation on the main VM thread (Moving-GC safe).
+#[cfg(target_arch = "x86_64")]
+fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::BgCompileResult) {
+    let install_start = Instant::now();
+    let Some(fb_cell) = bg::PendingBgJob::cell_of(&job.fb_cell) else {
+        return;
+    };
+    let Some(sfi_cell) = bg::PendingBgJob::cell_of(&job.sfi_cell) else {
+        return;
+    };
+    let Some(global_cell) = bg::PendingBgJob::cell_of(&job.global_cell) else {
+        return;
+    };
+    let expected_fn = bg::PendingBgJob::cell_of(&job.expected_fn);
+    let base_code_cell = bg::PendingBgJob::cell_of(&job.base_code_cell);
+
+    let queued_bit = if job.osr_pc.is_some() {
+        feedback_flags::OSR_QUEUED
+    } else {
+        feedback_flags::T2_QUEUED
+    };
+    FeedbackVector::clear_flags(fb_cell, queued_bit);
+
+    let flags = FeedbackVector::flags(fb_cell);
+    let bail_mask = if job.osr_pc.is_some() {
+        feedback_flags::OSR_FAILED | feedback_flags::NO_SPECULATION
+    } else {
+        feedback_flags::T2_FAILED | feedback_flags::NO_SPECULATION
+    };
+    if (flags & bail_mask) != 0 {
+        return;
+    }
+
+    let Some(compiled) = res.compiled else {
+        let fail_bit = if job.osr_pc.is_some() {
+            feedback_flags::OSR_FAILED
+        } else {
+            feedback_flags::T2_FAILED
+        };
+        FeedbackVector::or_flags(fb_cell, fail_bit);
+        if opt_trace_enabled() {
+            eprintln!(
+                "[t2] kind={} status=lower_fail bg_us={} bc={} mir={} build_us={} invocs={} ticks={} deopts={} fn={}",
+                if job.osr_pc.is_some() { "osr" } else { "fn" },
+                res.bg_us,
+                job.bc_len,
+                job.mir_insts,
+                job.build_us,
+                job.invocs,
+                job.ticks,
+                job.deopts,
+                format_cb_loc(&job.cb)
+            );
+        }
+        return;
+    };
+
+    let pipe_us = compiled.pipe_us;
+    let lower_us = compiled.lower_us;
+    let raw_consts = &job.const_cells;
+    let meta = FinalizeMeta {
+        max_arg_count: job.max_arg_count,
+        uses_this: job.uses_this,
+        uses_env_chain: job.uses_env_chain,
+        is_pure_read_only: job.is_pure_read_only,
+        has_for_of_handlers: job.has_for_of_handlers,
+        env_stack_idx: job.env_stack_idx,
+        global_env_len: job.global_env_len,
+        expected_fn_present: expected_fn.is_some(),
+        string_consts: job.string_consts,
+    };
+    let Some((opt, const_cells, code_b, fast_reg)) = finalize_opt_code(
+        compiled,
+        |href| {
+            raw_consts
+                .get(href.index())
+                .and_then(bg::PendingBgJob::cell_of)
+        },
+        &job.cb,
+        meta,
+        context,
+        job.osr_pc,
+    ) else {
+        let fail_bit = if job.osr_pc.is_some() {
+            feedback_flags::OSR_FAILED
+        } else {
+            feedback_flags::T2_FAILED
+        };
+        FeedbackVector::or_flags(fb_cell, fail_bit);
+        return;
+    };
+
+    // Root live VM cells across `alloc_opt_code_in_heap` (which may trigger moving GC).
+    let fb_root = TempRoot::new(fb_cell);
+    let sfi_root = TempRoot::new(sfi_cell);
+    let base_root = base_code_cell.map(TempRoot::new);
+
+    if let Some(loop_pc) = job.osr_pc {
+        let mut old_head = FeedbackVector::osr_code(fb_root.cell_ptr());
+        let mut skip = 0usize;
+        while let Some(h) = old_head {
+            if skip >= MAX_OSR_ENTRIES * 2 {
+                old_head = None;
+                break;
+            }
+            skip += 1;
+            // SAFETY: `h` is reachable from live `FeedbackVector::osr_code`.
+            let (valid, pc, next) = unsafe {
+                let o = OptCode::from_cell(h);
+                (!o.is_invalidated(), o.osr_pc, o.next_osr_cell())
+            };
+            if valid {
+                if pc == Some(loop_pc) {
+                    // Already installed for this loop PC.
+                    return;
+                }
+                break;
+            }
+            old_head = next;
+        }
+        let old_head_root = old_head.map(TempRoot::new);
+        let opt_ptr = alloc_opt_code_in_heap(
+            opt,
+            const_cells,
+            global_cell,
+            expected_fn,
+            &mut context.heap,
+        );
+        if let Some(prev) = old_head_root {
+            // SAFETY: `opt_ptr` is newly allocated and live; `prev` is rooted across allocation.
+            unsafe { OptCode::from_cell(opt_ptr) }
+                .next_osr
+                .set(prev.cell_ptr());
+            boa_heap::mark_dirty_cell(opt_ptr);
+        }
+        FeedbackVector::set_osr_code(fb_root.cell_ptr(), Some(opt_ptr));
+        if let Some(base_code) =
+            SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).baseline_code_cell()
+        {
+            CodeCell::set_osr_code(base_code, Some(opt_ptr));
+        }
+    } else {
+        let opt_ptr = alloc_opt_code_in_heap(
+            opt,
+            const_cells,
+            global_cell,
+            expected_fn,
+            &mut context.heap,
+        );
+        FeedbackVector::set_t2_retry_after_invoc(fb_root.cell_ptr(), 0);
+        FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
+        let live_base = base_root
+            .as_ref()
+            .map(TempRoot::cell_ptr)
+            .or_else(|| SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).baseline_code_cell());
+        if let Some(base_code) = live_base {
+            CodeCell::set_opt_code(base_code, Some(opt_ptr));
+        }
+        SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
+    }
+
+    let install_elapsed = install_start.elapsed();
+    let main_us = job.build_us.saturating_add(install_elapsed.as_micros());
+    if opt_trace_enabled() {
+        eprintln!(
+            "[t2] kind={} status=ok bg=1 bc={} mir={} build_us={} pipe_us={} lower_us={} bg_us={} install_us={} total_us={} code_b={} fast_reg={} invocs={} ticks={} deopts={} fn={}",
+            if job.osr_pc.is_some() { "osr" } else { "fn" },
+            job.bc_len,
+            job.mir_insts,
+            job.build_us,
+            pipe_us,
+            lower_us,
+            res.bg_us,
+            install_elapsed.as_micros(),
+            main_us,
+            code_b,
+            u8::from(fast_reg),
+            job.invocs,
+            job.ticks,
+            job.deopts,
+            format_cb_loc(&job.cb)
+        );
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let main_dur = std::time::Duration::from_micros(main_us as u64);
+    context.vm.baseline.record_compiled(main_dur);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn finalize_opt_code(
+    compiled: CompiledMirData,
+    resolve_const: impl Fn(boa_mir::HeapRef) -> Option<CellPtr>,
+    cb: &CodeBlock,
+    meta: FinalizeMeta,
+    context: &Context,
+    osr_pc: Option<u32>,
+) -> Option<(OptCode, Vec<CellPtr>, usize, bool)> {
+    let output = compiled.output;
+    let code_b = output.compiled.code.len();
+    let has_fast_reg = output.fast_reg_offset.is_some();
     let live = Rc::clone(context.vm.baseline.live_code());
     let region = ExecRegion::new(&output.compiled.code, &live, None).ok()?;
 
@@ -540,7 +1267,7 @@ fn lower_mir_to_opt_code(
     let mut href_to_pool: rustc_hash::FxHashMap<boa_mir::HeapRef, boa_mir::HeapRef> =
         rustc_hash::FxHashMap::default();
     for (idx, &href) in output.compiled.constants.iter().enumerate() {
-        const_cells.push(built.consts.resolve(href)?);
+        const_cells.push(resolve_const(href)?);
         let pool_ref = boa_mir::HeapRef::new(u32::try_from(idx).ok()?);
         href_to_pool.entry(href).or_insert(pool_ref);
     }
@@ -548,15 +1275,14 @@ fn lower_mir_to_opt_code(
         if let Some(&mapped) = href_to_pool.get(&href) {
             return Some(mapped);
         }
-        let cell = built.consts.resolve(href)?;
+        let cell = resolve_const(href)?;
         let pool_ref = boa_mir::HeapRef::new(u32::try_from(const_cells.len()).ok()?);
         const_cells.push(cell);
         href_to_pool.insert(href, pool_ref);
         Some(pool_ref)
     };
-    let mut allocations_vec = Vec::with_capacity(built.func.allocations.len());
-    for (_, vobj) in built.func.allocations.iter_enumerated() {
-        let mut cloned = vobj.clone();
+    let mut allocations_vec = Vec::with_capacity(compiled.allocations.len());
+    for mut cloned in compiled.allocations {
         cloned.shape = remap_href(cloned.shape)?;
         if let Some(boa_mir::FsValue::Const(boa_mir::ConstVal::Heap(ref mut h))) = cloned.existing {
             *h = remap_href(*h)?;
@@ -568,9 +1294,8 @@ fn lower_mir_to_opt_code(
         }
         allocations_vec.push(cloned);
     }
-    let mut frame_states_vec = Vec::with_capacity(built.func.frame_states.len());
-    for (_, fs) in built.func.frame_states.iter_enumerated() {
-        let mut cloned = fs.clone();
+    let mut frame_states_vec = Vec::with_capacity(compiled.frame_states.len());
+    for mut cloned in compiled.frame_states {
         if cloned.outer.is_some() {
             let mapped = remap_href(boa_mir::HeapRef::new(cloned.function.raw()))?;
             cloned.function = boa_mir::FunctionRef::new(mapped.raw());
@@ -601,83 +1326,29 @@ fn lower_mir_to_opt_code(
         .collect();
     safepoints.sort_unstable_by_key(|(pc, _)| *pc);
     let is_strict = cb.strict();
-    let mut has_obj_alloc = false;
-    let mut has_str_concat = false;
-    let mut has_call_js = false;
-    let mut has_other_side_effect = false;
-    let mut may_gc = false;
-    for (_, inst) in built.func.insts.iter_enumerated() {
-        match &inst.op {
-            boa_mir::Op::Allocate(_, _) | boa_mir::Op::AllocElements(_, _) => {
-                has_obj_alloc = true;
-                may_gc = true;
-            }
-            boa_mir::Op::CallRuntime(
-                boa_jit_abi::RuntimeFn::AddGeneric
-                | boa_jit_abi::RuntimeFn::ConcatSlice
-                | boa_jit_abi::RuntimeFn::AddChain,
-                _,
-            ) => {
-                has_str_concat = true;
-                may_gc = true;
-            }
-            boa_mir::Op::CallRuntime(
-                boa_jit_abi::RuntimeFn::StringAppendOwned
-                | boa_jit_abi::RuntimeFn::StringAppendChain,
-                _,
-            ) => {
-                has_str_concat = true;
-                has_other_side_effect = true;
-                may_gc = true;
-            }
-            boa_mir::Op::CallRuntime(
-                boa_jit_abi::RuntimeFn::WriteBarrier
-                | boa_jit_abi::RuntimeFn::Deoptimize
-                | boa_jit_abi::RuntimeFn::StrictEq,
-                _,
-            ) => {}
-            boa_mir::Op::CallRuntime(
-                boa_jit_abi::RuntimeFn::MapGet
-                | boa_jit_abi::RuntimeFn::MapHas
-                | boa_jit_abi::RuntimeFn::MapDelete
-                | boa_jit_abi::RuntimeFn::SetHas
-                | boa_jit_abi::RuntimeFn::SetDelete,
-                _,
-            )
-            | boa_mir::Op::StoreField(_, _, _, _, _)
-            | boa_mir::Op::StoreFieldRc(_, _, _)
-            | boa_mir::Op::StoreHeaderShape(_, _)
-            | boa_mir::Op::StoreElement(_, _, _, _)
-            | boa_mir::Op::StoreTypedElement(_, _, _, _)
-            | boa_mir::Op::StoreTypedRaw(_, _, _, _) => has_other_side_effect = true,
-            boa_mir::Op::CallJs(_, _, _) => {
-                has_call_js = true;
-                has_other_side_effect = true;
-                may_gc = true;
-            }
-            boa_mir::Op::CallRuntime(_, _) | boa_mir::Op::CallNative(_, _, _) => {
-                has_other_side_effect = true;
-                may_gc = true;
-            }
-            _ => {}
-        }
-    }
+    let MirEffectSummary {
+        has_obj_alloc,
+        has_str_concat,
+        has_call_js,
+        has_other_side_effect,
+        may_gc,
+    } = compiled.effects;
     // Include `has_call_js` so callers entering a native T2-to-T2 call tree refresh the TLAB
     // bump window once and share it across all nested native callees with zero per-call sync.
     let has_alloc = has_obj_alloc || has_str_concat || has_call_js;
     let is_pure_read_only =
-        built.is_pure_read_only && !has_obj_alloc && !has_str_concat && !has_other_side_effect;
+        meta.is_pure_read_only && !has_obj_alloc && !has_str_concat && !has_other_side_effect;
     let is_pure_alloc_string =
-        built.is_pure_read_only && has_str_concat && !has_obj_alloc && !has_other_side_effect;
+        meta.is_pure_read_only && has_str_concat && !has_obj_alloc && !has_other_side_effect;
     let direct_call_ok = osr_pc.is_none()
-        && !built.has_for_of_handlers
+        && !meta.has_for_of_handlers
         && cb.is_ordinary()
         && !cb.is_class_constructor()
         && !cb.is_derived_constructor()
         && !cb.in_class_field_initializer()
         && !cb.has_binding_identifier()
-        && (!cb.has_function_scope() || !built.uses_env_chain)
-        && !(built.uses_this && cb.this_mode == crate::builtins::function::ThisMode::Lexical);
+        && (!cb.has_function_scope() || meta.env_stack_idx.is_none())
+        && !(meta.uses_this && cb.this_mode == crate::builtins::function::ThisMode::Lexical);
     let mut dep_protector_mask = 0u16;
     let mut unknown_protector = false;
     for &dep in &output.compiled.dependencies {
@@ -692,6 +1363,10 @@ fn lower_mir_to_opt_code(
     let invalidated = Box::new(Cell::new(0u8));
     let source_info = Box::new(cb.source_info.clone());
     let entry_ptr = region.as_ptr() as usize;
+    let (fast_reg_entry, fast_reg_uses_env) = match output.fast_reg_offset {
+        Some((off, uses_env)) => (entry_ptr + off as usize, uses_env),
+        None => (0, false),
+    };
     let const_pool_ptr = if const_pool.is_empty() {
         0
     } else {
@@ -700,21 +1375,20 @@ fn lower_mir_to_opt_code(
     let inv_ptr = core::ptr::from_ref(invalidated.as_ref()) as usize;
     let source_info_ptr = core::ptr::from_ref(source_info.as_ref()) as usize;
     let mut fast_flags = 0u32;
-    if direct_call_ok
-        && built.expected_fn.is_none()
-        && built.global_env_len.is_none()
-        && !unknown_protector
-    {
+    if direct_call_ok && meta.global_env_len.is_none() && !unknown_protector {
         fast_flags |= code::OPT_FAST_OK;
     }
-    if built.env_stack_idx.is_some() || built.uses_env_chain {
+    if meta.env_stack_idx.is_some() || meta.uses_env_chain {
         fast_flags |= code::OPT_FAST_NEEDS_ENV;
     }
-    if built.uses_this && !is_strict {
+    if meta.uses_this && !is_strict {
         fast_flags |= code::OPT_FAST_SLOPPY_THIS;
     }
+    if meta.expected_fn_present {
+        fast_flags |= code::OPT_FAST_PIN_FN;
+    }
     #[allow(clippy::cast_possible_truncation)]
-    let clamped_max_args = built.max_arg_count.min(graph::MAX_T2_ARGS) as u16;
+    let clamped_max_args = meta.max_arg_count.min(graph::MAX_T2_ARGS) as u16;
     let fast = code::OptFastHeader {
         entry_ptr,
         const_pool_ptr,
@@ -732,33 +1406,38 @@ fn lower_mir_to_opt_code(
             fast,
             region,
             const_pool,
-            string_consts: built.string_consts.drain(..).collect(),
+            string_consts: meta.string_consts.into_boxed_slice(),
             expected_fn: Cell::new(RawValue::NULL),
             deopt_layouts: output.deopt_layouts.into_boxed_slice(),
             frame_states,
             allocations,
             safepoints: safepoints.into_boxed_slice(),
             register_count: cb.register_count,
-            max_arg_count: built.max_arg_count,
-            uses_this: built.uses_this,
-            uses_env_chain: built.uses_env_chain,
+            max_arg_count: meta.max_arg_count,
+            uses_this: meta.uses_this,
+            uses_env_chain: meta.uses_env_chain,
             is_pure_read_only,
             is_pure_alloc_string,
             is_strict,
             direct_call_ok,
             has_alloc,
             may_gc,
-            has_for_of_handlers: built.has_for_of_handlers,
-            env_stack_idx: built.env_stack_idx,
-            global_env_len: built.global_env_len,
+            has_for_of_handlers: meta.has_for_of_handlers,
+            env_stack_idx: meta.env_stack_idx,
+            global_env_len: meta.global_env_len,
             osr_pc,
             next_osr: HeapOptCell::none(),
             invalidated,
             source_info,
             stress_hits: Cell::new(0),
+            fast_reg_entry,
+            fast_reg_uses_env,
             dependencies: output.compiled.dependencies.into_boxed_slice(),
+            try_exc_pcs: compiled.try_exc_pcs.into_boxed_slice(),
         },
         const_cells,
+        code_b,
+        has_fast_reg,
     ))
 }
 
@@ -939,6 +1618,8 @@ pub(crate) fn debug_optimized_mir_with_self(
     fb_cell: Option<CellPtr>,
     self_fn: Option<CellPtr>,
 ) -> Result<boa_mir::Func, String> {
+    let global_env = context.vm.frame().realm.environment().clone();
+    DeclarativeEnvironment::ensure_global_const_validities(&global_env, &mut context.heap);
     let mut built = graph::build_mir_from_bytecode_with_self(context, cb, fb_cell, true, self_fn)
         .map_err(|r| {
         format!(
@@ -982,6 +1663,7 @@ pub(crate) fn diagnose_code_block(
         verify_mir: true,
         verify_clif: true,
         opt_level: OptLevel::Speed,
+        inline_immix_wb: true,
     };
     let output =
         lower_and_compile(&built.func, &lower_opts).map_err(|e| format!("lower error: {e:?}"))?;

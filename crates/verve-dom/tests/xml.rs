@@ -222,7 +222,14 @@ fn a_frame_loads_xml_with_the_xml_parser_and_runs_its_scripts() {
         page.eval("globalThis.log = [];");
         page.document
             .navigate_initial(&mut page.runtime, "http://page/a.html");
-        page.settle();
+        // A pump stops once the page can be shown: the frames load on the next ones.
+        for _ in 0..50 {
+            page.document.pump_loads(&mut page.runtime);
+            page.settle();
+            if !page.document.is_loading() {
+                break;
+            }
+        }
         assert_eq!(
             page.eval(
                 "const win = document.getElementById('win').contentDocument;

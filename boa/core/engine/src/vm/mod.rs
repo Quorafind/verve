@@ -115,6 +115,9 @@ pub struct Vm {
     /// see [`Context::caller_realm`](crate::Context::caller_realm).
     pub(crate) caller_realm: Option<Realm>,
 
+    /// Whether the currently executing native function was invoked via `[[Construct]]` (`new`).
+    pub(crate) native_constructing: bool,
+
     /// Number of nested host calls that re-enter the VM via `Context::run()`.
     ///
     /// This is incremented by high-level host entry points such as
@@ -169,6 +172,10 @@ pub struct Vm {
     /// Reusable external-RC pin stack for active T2 frames (avoids per-call `Vec` allocation).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) t2_rc_pin_pool: Vec<crate::heap::TracedValue>,
+
+    /// Per-VM background T2 compiler queue and moving-GC roots for in-flight jobs.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) bg_opt: opt::bg::BgOptState,
 
     /// Reusable `boa_regex` R2 JIT backtracking stack (avoids per-call TLS `RefCell` borrow).
     pub(crate) regex_bt_stack: Vec<u64>,
@@ -291,6 +298,7 @@ impl Vm {
             sampler: None,
             native_active_function: None,
             caller_realm: None,
+            native_constructing: false,
             host_call_depth: 0,
             construct_prototype_slot: None,
             megamorphic_cache: cache_ir::MegamorphicCache::new(),
@@ -312,6 +320,8 @@ impl Vm {
             active_t2_execs: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             t2_rc_pin_pool: Vec::new(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            bg_opt: opt::bg::BgOptState::new(),
             regex_bt_stack: Vec::new(),
             #[cfg(feature = "trace")]
             trace: false,
