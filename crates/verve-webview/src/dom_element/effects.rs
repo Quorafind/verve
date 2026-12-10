@@ -302,8 +302,49 @@ impl DomElement {
             return;
         }
         if self.try_paint_rounded_clip_gpu(bounds, radii, group, list, origin, window) {
+            crate::img_diag::with_mut(|d| d.rc_gpu_n += 1);
             return;
         }
+        // Live `<video>` containers with complex overlay controls (transforms/sub-clips) must
+        // stay on the GPU video texture path instead of baking every 30-60fps video frame in CPU
+        // software rasterization.
+        if group.iter().any(|c| matches!(c.shape, Shape::Video { .. })) {
+            let mut transform_depth = 0usize;
+            let adjusted: Vec<Command> = group
+                .iter()
+                .filter_map(|cmd| {
+                    match cmd.shape {
+                        Shape::TransformBegin(_) => transform_depth += 1,
+                        Shape::TransformEnd => transform_depth = transform_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    if transform_depth == 0
+                        && matches!(
+                            cmd.shape,
+                            Shape::Video { .. } | Shape::Picture { .. } | Shape::Fill { .. }
+                        )
+                    {
+                        super::fast_path::apply_rounded_clip_shape(&cmd.shape, bounds, radii).map(
+                            |shape| Command {
+                                clip: cmd.clip,
+                                shape,
+                            },
+                        )
+                    } else {
+                        Some(cmd.clone())
+                    }
+                })
+                .collect();
+            let outer = Some(ContentMask {
+                bounds: in_window(origin, bounds),
+            });
+            window.with_content_mask(outer, |window| {
+                self.paint_commands(&adjusted, list, origin, viewport, window, cx);
+            });
+            crate::img_diag::with_mut(|d| d.rc_gpu_n += 1);
+            return;
+        }
+        let t_rc = crate::img_diag::enabled().then(std::time::Instant::now);
         let scale = window.scale_factor();
         let has_glyphs = self.state.borrow_mut().pictures.glyphs_available();
         let baked = self.state.borrow_mut().pictures.rounded_clipped(
@@ -315,6 +356,18 @@ impl DomElement {
         );
         if let Some(baked) = baked {
             paint_baked(baked, scale, origin, window);
+        }
+        if let Some(t) = t_rc {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            crate::img_diag::with_mut(|d| {
+                d.rc_cpu_n += 1;
+                d.rc_cpu_ms += ms;
+                if d.rc_sample.is_none() {
+                    d.rc_sample = Some(super::fast_path::describe_rounded_clip_fallback(
+                        bounds, radii, group,
+                    ));
+                }
+            });
         }
         if !has_glyphs {
             let mask = Some(ContentMask {

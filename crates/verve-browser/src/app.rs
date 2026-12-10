@@ -197,8 +197,9 @@ impl BrowserWindow {
                 if is_active && self.dom_fullscreen {
                     self.sync_fullscreen(false, window, cx);
                 }
+                // Keep the previous page painted until the new document's first frame arrives,
+                // avoiding an immediate white flash on in-page navigations.
                 self.tabs[idx].view.update(cx, |v, cx| {
-                    v.release_surface(window);
                     if v.note_document(generation) {
                         cx.notify();
                     }
@@ -408,7 +409,10 @@ impl BrowserWindow {
             tab.in_flight_frame = None;
         }
         tab.view.update(cx, |dom, cx| {
+            let trace_on = verve_dom::img_trace::enabled();
+            let t0 = trace_on.then(Instant::now);
             let mut redraw = false;
+            let has_upd = page_view.update.is_some();
             if let Some(update) = page_view.update {
                 if dom.set_page(
                     update.snapshot,
@@ -420,12 +424,18 @@ impl BrowserWindow {
             } else if dom.ack_frame(page_view.applied, &page_view.gliding) {
                 redraw = true;
             }
+            let t1 = trace_on.then(Instant::now);
+            let mut list_shown = false;
             if let Some(list) = page_view.display_list
                 && dom.show(list) != Shown::Unchanged
             {
+                list_shown = true;
                 redraw = true;
             }
-            if dom.show_images(page_view.images) {
+            let t2 = trace_on.then(Instant::now);
+            let imgs_n = page_view.images.len();
+            let imgs_chg = dom.show_images(page_view.images);
+            if imgs_chg {
                 redraw = true;
             }
             if dom.show_videos(page_view.videos) {
@@ -435,6 +445,24 @@ impl BrowserWindow {
                 && dom.open_popup(select)
             {
                 redraw = true;
+            }
+            if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2)
+                && (has_upd || list_shown || imgs_chg)
+            {
+                verve_dom::img_trace::log(
+                    "VIEW",
+                    format_args!(
+                        "page_ms={:.2} list_ms={:.2} imgs_ms={:.2} upd={} list={} imgs_chg={} imgs_n={} redraw={}",
+                        (t1 - t0).as_secs_f64() * 1000.0,
+                        (t2 - t1).as_secs_f64() * 1000.0,
+                        t2.elapsed().as_secs_f64() * 1000.0,
+                        u8::from(has_upd),
+                        u8::from(list_shown),
+                        u8::from(imgs_chg),
+                        imgs_n,
+                        u8::from(redraw),
+                    ),
+                );
             }
             if redraw {
                 cx.notify();
@@ -945,11 +973,7 @@ impl BrowserWindow {
         let chrome_h = if self.dom_fullscreen {
             0.
         } else {
-            let loading = self
-                .tabs
-                .get(self.active)
-                .is_some_and(|t| t.session.borrow().is_loading());
-            CHROME_BASE_HEIGHT + if loading { 2. } else { 1. }
+            CHROME_BASE_HEIGHT + 2.
         };
         let h = (f32::from(bounds.height) - chrome_h).max(0.);
         (w, h)

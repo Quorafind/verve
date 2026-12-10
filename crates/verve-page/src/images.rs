@@ -6,13 +6,14 @@
 //! lot as an [`ImageTable`]. An address the list stops naming, or the document no longer holds,
 //! leaves the table. The decoder wakes the page when it has finished a picture.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use verve_dom::canvas::{CanvasFrame, ImageBytes, decode, is_svg, unpremultiply};
+use verve_dom::canvas::{CanvasFrame, ImageBytes, decode_straight_rgba, is_svg};
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
     DisplayList, Fill, ImageFrames, ImageKey, ImageTable, PaintItem, PaintItems, canvas_key,
@@ -27,15 +28,75 @@ use crate::frames::{animated, frame_at};
 const MOST_PIXELS: u64 = 64 << 20;
 
 /// How long the list is still before the pictures far from the window are let go of.
-const RELEASE_AFTER: Duration = Duration::from_secs(1);
+const RELEASE_AFTER: Duration = Duration::from_secs(8);
 
 /// How many bytes of decoded pixels are kept for pictures the display list does not name now
 /// (hidden, or swapped by a `:hover`), so that showing them again is not blank. The least
 /// recently named go first.
-const IDLE_BUDGET: usize = 12 << 20;
+const IDLE_BUDGET: usize = 24 << 20;
 
 /// Hard upper bound on all currently decoded bitmap pixels in one page, evicted LRU when exceeded.
 const ACTIVE_BUDGET: usize = 64 << 20;
+
+/// Upper bound on parallel decode workers per tab (bounded so multi-tab windows avoid thread bloat).
+const MAX_DECODE_WORKERS: usize = 4;
+
+struct QueueState {
+    jobs: VecDeque<Job>,
+    closed: bool,
+}
+
+struct DecodePool {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+impl DecodePool {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                jobs: VecDeque::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: Job) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return false;
+        }
+        guard.jobs.push_back(job);
+        drop(guard);
+        self.ready.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<Job> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(job) = guard.jobs.pop_front() {
+                return Some(job);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = true;
+        guard.jobs.clear();
+        drop(guard);
+        self.ready.notify_all();
+    }
+}
 
 struct Job {
     key: ImageKey,
@@ -47,6 +108,7 @@ struct Job {
     natural: (u32, u32),
     /// Maximum target device-pixel box (`(0, 0)` keeps full natural resolution).
     max_draw: (u32, u32),
+    enqueued_at: Option<Instant>,
 }
 
 struct Done {
@@ -66,9 +128,11 @@ struct Known {
 
 /// Decodes a page's pictures off the page's thread and keeps the table of what came back.
 pub struct PageImages {
-    jobs: Option<Sender<Job>>,
+    pool: Option<Arc<DecodePool>>,
     done: Option<Receiver<Done>>,
     waker: Option<verve::Waker>,
+    /// Coalesces bursts of concurrent worker completions into a single isolate wakeup until drained.
+    woken: Arc<AtomicBool>,
     known: HashMap<usize, Known>,
     /// The keys the display list names near the viewport.
     named: HashSet<ImageKey>,
@@ -114,12 +178,21 @@ impl Default for PageImages {
     }
 }
 
+impl Drop for PageImages {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.close();
+        }
+    }
+}
+
 impl PageImages {
     pub fn new() -> Self {
         Self {
-            jobs: None,
+            pool: None,
             done: None,
             waker: None,
+            woken: Arc::new(AtomicBool::new(false)),
             known: HashMap::new(),
             named: HashSet::new(),
             named_sizes: HashMap::new(),
@@ -245,6 +318,7 @@ impl PageImages {
                     bytes: Arc::clone(&image.bytes),
                     natural: image.natural,
                     max_draw: target_draw,
+                    enqueued_at: verve_dom::img_trace::enabled().then(Instant::now),
                 };
                 if self.send(job) {
                     self.sent.insert(key, version);
@@ -360,7 +434,7 @@ impl PageImages {
             .filter(|key| self.listed.contains(key) && !self.named.contains(key))
             .copied()
             .collect();
-        for key in far {
+        for key in far.iter().copied() {
             self.decoded.remove(&key);
             self.sent.remove(&key);
             self.idle.remove(&key);
@@ -373,10 +447,20 @@ impl PageImages {
             .filter(|key| self.listed.contains(key) && !self.named.contains(key))
             .copied()
             .collect();
-        for key in far_vectors {
+        for key in far_vectors.iter().copied() {
             self.vectors.remove(&key);
             self.sent.remove(&key);
             self.changed = true;
+        }
+        if !far.is_empty() || !far_vectors.is_empty() {
+            verve_dom::img_trace::log(
+                "EVICT",
+                format_args!(
+                    "reason=far bitmaps={} vectors={}",
+                    far.len(),
+                    far_vectors.len()
+                ),
+            );
         }
     }
 
@@ -397,6 +481,7 @@ impl PageImages {
             .filter_map(|key| self.decoded.get(key))
             .map(|frames| frames_bytes(frames))
             .sum();
+        let mut evicted = 0usize;
         while held > IDLE_BUDGET {
             let Some((&oldest, _)) = self.idle.iter().min_by_key(|(_, since)| **since) else {
                 return;
@@ -406,13 +491,24 @@ impl PageImages {
             self.touched.remove(&oldest);
             if let Some(frames) = self.decoded.remove(&oldest) {
                 held = held.saturating_sub(frames_bytes(&frames));
+                evicted += 1;
             }
+        }
+        if evicted > 0 {
+            verve_dom::img_trace::log(
+                "EVICT",
+                format_args!(
+                    "reason=idle count={evicted} held_mb={:.1}",
+                    held as f64 / (1024.0 * 1024.0)
+                ),
+            );
         }
     }
 
     /// Enforces [`ACTIVE_BUDGET`] across all decoded bitmaps, evicting least-recently-named first.
     fn trim_active(&mut self) {
         let mut held: usize = self.decoded.values().map(|f| frames_bytes(f)).sum();
+        let mut evicted = 0usize;
         while held > ACTIVE_BUDGET && self.decoded.len() > 1 {
             let victim = self
                 .decoded
@@ -432,33 +528,54 @@ impl PageImages {
             if let Some(frames) = self.decoded.remove(&victim) {
                 held = held.saturating_sub(frames_bytes(&frames));
                 self.changed = true;
+                evicted += 1;
             }
+        }
+        if evicted > 0 {
+            verve_dom::img_trace::log(
+                "EVICT",
+                format_args!(
+                    "reason=active count={evicted} held_mb={:.1}",
+                    held as f64 / (1024.0 * 1024.0)
+                ),
+            );
         }
     }
 
-    /// Hands `job` to the decoder; answers whether it went.
+    /// Drains newly decoded images from worker threads and runs viewport release / cache trimming
+    /// without requiring a full DOM or image-map snapshot from the document.
+    pub fn poll_decoded(&mut self) {
+        self.receive();
+        let before = self.decoded.len() + self.vectors.len();
+        self.release_far();
+        self.trim_idle();
+        self.trim_active();
+        self.changed |= self.decoded.len() + self.vectors.len() != before;
+    }
+
+    /// Hands `job` to the decoder pool; answers whether it went.
     fn send(&mut self, job: Job) -> bool {
-        if self.jobs.is_none() && !self.start() {
+        if self.pool.is_none() && !self.start() {
             return false;
         }
         let key = job.key;
-        let sent = self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok());
+        let sent = self.pool.as_ref().is_some_and(|pool| pool.push(job));
         if sent {
             self.inflight.insert(key);
         }
         sent
     }
 
-    /// Forgets the decoding thread and the pictures it had yet to answer, which are asked again.
+    /// Forgets the decoding pool and the pictures it had yet to answer, which are asked again.
     fn lose_thread(&mut self) {
         for key in self.inflight.drain() {
             self.sent.remove(&key);
         }
-        self.jobs = None;
+        if let Some(pool) = self.pool.take() {
+            pool.close();
+        }
         self.done = None;
+        self.woken.store(false, Ordering::Release);
     }
 
     /// Drops all decoded image pixels, vector/canvas surfaces, and stops the idle decoder thread
@@ -486,16 +603,22 @@ impl PageImages {
         self.changed = true;
     }
 
-    /// Starts the decoding thread; answers whether there is one.
+    /// Starts the parallel decoding pool; answers whether at least one worker started.
     fn start(&mut self) -> bool {
-        let (jobs, queue) = channel::<Job>();
+        let pool = Arc::new(DecodePool::new());
         let (finished, done) = channel::<Done>();
-        let waker = self.waker.clone();
-        let started = std::thread::Builder::new()
-            .name("verve-image-decoder".into())
-            .spawn(move || {
-                while let Ok(mut job) = queue.recv() {
-                    loop {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get().clamp(2, MAX_DECODE_WORKERS));
+        let mut spawned = 0usize;
+        for index in 0..workers {
+            let pool = Arc::clone(&pool);
+            let finished = finished.clone();
+            let waker = self.waker.clone();
+            let woken = Arc::clone(&self.woken);
+            let started = std::thread::Builder::new()
+                .name(format!("verve-image-decoder-{index}"))
+                .spawn(move || {
+                    while let Some(job) = pool.pop() {
                         // A decoder that panics on a picture is that picture's loss, not the page's.
                         let frames = catch_unwind(AssertUnwindSafe(|| still(&job))).unwrap_or(None);
                         let answer = Done {
@@ -506,28 +629,31 @@ impl PageImages {
                         if finished.send(answer).is_err() {
                             return;
                         }
-                        if let Some(wake) = &waker {
+                        if let Some(wake) = &waker
+                            && !woken.swap(true, Ordering::AcqRel)
+                        {
                             wake();
                         }
-                        match queue.try_recv() {
-                            Ok(next) => job = next,
-                            Err(TryRecvError::Empty) => {
-                                crate::allocator::purge();
-                                break;
-                            }
-                            Err(TryRecvError::Disconnected) => return,
-                        }
                     }
-                }
-            });
-        if started.is_ok() {
-            self.jobs = Some(jobs);
-            self.done = Some(done);
+                });
+            if started.is_ok() {
+                spawned += 1;
+            }
         }
-        started.is_ok()
+        if spawned > 0 {
+            self.pool = Some(pool);
+            self.done = Some(done);
+            true
+        } else {
+            pool.close();
+            false
+        }
     }
 
     fn receive(&mut self) {
+        // Clear the coalescing flag before draining so any completion arriving concurrently
+        // after our last `try_recv()` is guaranteed to trigger a fresh wakeup.
+        self.woken.store(false, Ordering::Release);
         loop {
             let Some(done) = &self.done else { return };
             match done.try_recv() {
@@ -536,8 +662,8 @@ impl PageImages {
                     self.take(finished);
                 }
                 Err(TryRecvError::Empty) => return,
-                // The thread is gone with jobs unanswered: they are asked again, by a new
-                // thread, so the page is not waited on for ever.
+                // The pool is gone with jobs unanswered: they are asked again, by a new
+                // pool, so the page is not waited on for ever.
                 Err(TryRecvError::Disconnected) => {
                     self.lose_thread();
                     return;
@@ -853,6 +979,10 @@ fn picture_of(fill: &Fill) -> Option<ImageKey> {
     }
 }
 
+/// Minimum source pixel count (`512x512` = 1 MiB BGRA) before CPU downsampling runs; smaller
+/// thumbnails and avatars skip CPU `Triangle` resize (~40% decode savings) and let the GPU filter.
+const MIN_DOWNSAMPLE_PIXELS: u64 = 512 * 512;
+
 /// Computes an aspect-preserving target size when an image is significantly larger (>2x pixels)
 /// than its rendered target box (preserving coverage for `object-fit: cover`), or `None` when
 /// keeping native resolution.
@@ -862,13 +992,16 @@ fn downsample_target(natural: (u32, u32), max_draw: (u32, u32)) -> Option<(u32, 
     if nw == 0 || nh == 0 || mw == 0 || mh == 0 {
         return None;
     }
+    let src_px = u64::from(nw) * u64::from(nh);
+    if src_px <= MIN_DOWNSAMPLE_PIXELS {
+        return None;
+    }
     let scale = (mw as f32 / nw as f32).max(mh as f32 / nh as f32);
     if scale >= 0.7 {
         return None;
     }
     let tw = ((nw as f32) * scale).round().clamp(1., nw as f32) as u32;
     let th = ((nh as f32) * scale).round().clamp(1., nh as f32) as u32;
-    let src_px = u64::from(nw) * u64::from(nh);
     let dst_px = u64::from(tw) * u64::from(th);
     (dst_px * 2 <= src_px).then_some((tw, th))
 }
@@ -878,19 +1011,39 @@ fn still(job: &Job) -> Option<ImageFrames> {
     if u64::from(job.natural.0) * u64::from(job.natural.1) > MOST_PIXELS {
         return None;
     }
+    let trace_on = verve_dom::img_trace::enabled();
+    let t_start = trace_on.then(Instant::now);
+    let wait_ms = job
+        .enqueued_at
+        .map_or(0.0, |q| q.elapsed().as_secs_f64() * 1000.0);
     if let Some(frames) = animated(&job.bytes) {
+        if let Some(t) = t_start {
+            verve_dom::img_trace::log(
+                "DECODE",
+                format_args!(
+                    "anim=1 wait_ms={wait_ms:.1} total_ms={:.1} frames={} out={}x{} kb={:.1}",
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    frames.frames.len(),
+                    frames.width,
+                    frames.height,
+                    job.bytes.len() as f64 / 1024.0,
+                ),
+            );
+        }
         return Some(frames);
     }
-    let image = decode(&job.bytes, job.mime.as_deref()).ok()?;
-    let mut pixels = image.pixels.to_vec();
-    unpremultiply(&mut pixels);
-    let (mut width, mut height) = (image.width, image.height);
+    let t_dec = trace_on.then(Instant::now);
+    let (mut width, mut height, mut pixels) =
+        decode_straight_rgba(&job.bytes, job.mime.as_deref()).ok()?;
+    let dec_ms = t_dec.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     let expected = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
     if pixels.len() != expected {
         return None;
     }
+    let nat = (width, height);
+    let t_res = trace_on.then(Instant::now);
     if let Some((tw, th)) = downsample_target((width, height), job.max_draw) {
         let buf = image::RgbaImage::from_raw(width, height, pixels)?;
         let resized = image::imageops::resize(&buf, tw, th, image::imageops::FilterType::Triangle);
@@ -898,8 +1051,28 @@ fn still(job: &Job) -> Option<ImageFrames> {
         height = th;
         pixels = resized.into_raw();
     }
+    let res_ms = t_res.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let t_swap = trace_on.then(Instant::now);
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
+    }
+    if let Some(t) = t_start {
+        let swap_ms = t_swap.map_or(0.0, |ts| ts.elapsed().as_secs_f64() * 1000.0);
+        verve_dom::img_trace::log(
+            "DECODE",
+            format_args!(
+                "anim=0 wait_ms={wait_ms:.1} dec_ms={dec_ms:.1} resize_ms={res_ms:.1} swap_ms={swap_ms:.1} total_ms={:.1} nat={}x{} max={}x{} out={}x{} kb={:.1} mime={}",
+                t.elapsed().as_secs_f64() * 1000.0,
+                nat.0,
+                nat.1,
+                job.max_draw.0,
+                job.max_draw.1,
+                width,
+                height,
+                job.bytes.len() as f64 / 1024.0,
+                job.mime.as_deref().unwrap_or("-"),
+            ),
+        );
     }
     Some(ImageFrames {
         width,
@@ -1177,6 +1350,9 @@ mod tests {
         // `object-fit: cover` protection: use the larger axis scale so neither axis blurs.
         assert_eq!(downsample_target((2000, 200), (1000, 180)), None);
         assert_eq!(downsample_target((300, 200), (260, 180)), None);
+        // Medium/small cover thumbnails (<= 512x512) skip CPU resize and let GPU sample directly.
+        assert_eq!(downsample_target((336, 190), (178, 100)), None);
+        assert_eq!(downsample_target((96, 96), (64, 64)), None);
         assert_eq!(downsample_target((1200, 800), (0, 0)), None);
     }
 
@@ -1219,5 +1395,38 @@ mod tests {
                 .is_none()
         );
         assert!(!images.release_due());
+    }
+
+    #[test]
+    fn poll_decoded_drains_parallel_batch_without_resyncing_document_snapshot() {
+        let mut images = PageImages::new();
+        let mut page = HashMap::new();
+        let mut urls = Vec::new();
+        for i in 0..16 {
+            let url = format!("http://h/pic-{i}.png");
+            page.insert(
+                url.clone(),
+                ImageBytes {
+                    mime: Some("image/png".into()),
+                    bytes: Arc::from(RED),
+                    natural: (1, 1),
+                },
+            );
+            urls.push(url);
+        }
+        let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let list = list_naming(&url_refs);
+        images.sync(&page, &HashMap::new(), (Some(&list), (0., 0.)));
+        for _ in 0..500 {
+            if images.pending() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            images.poll_decoded();
+        }
+        assert_eq!(images.pending(), 0);
+        let (table, changed) = images.table();
+        assert!(changed);
+        assert_eq!(table.len(), 16);
     }
 }

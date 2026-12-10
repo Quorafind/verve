@@ -8,7 +8,9 @@ use std::rc::Rc;
 
 use boa_engine::{
     Context, JsError, JsObject, JsResult, JsString, JsValue, Module, js_string,
-    module::{ModuleLoader, ModuleRequest, Referrer, SyntheticModuleInitializer},
+    module::{
+        DynamicImportToken, ModuleLoader, ModuleRequest, Referrer, SyntheticModuleInitializer,
+    },
     object::builtins::{JsFunction, JsPromise},
     property::PropertyKey,
     script::Script,
@@ -41,6 +43,11 @@ fn module_error(context: &mut Context, message: &str, code: &str) -> JsError {
 /// The `TypeError` a browser throws for a module it cannot find, with Node's code on it.
 fn coded_type_error(context: &mut Context, message: &str) -> JsError {
     crate::events::coded_type_error(context, message, "ERR_MODULE_NOT_FOUND")
+}
+
+/// Public crate helper for rejecting an asynchronous dynamic `import()` fetch failure.
+pub(crate) fn dynamic_import_error(context: &mut Context, message: &str) -> JsError {
+    coded_type_error(context, message)
 }
 
 /// The property that marks the error of a module that could not be parsed: the fetch of a
@@ -148,6 +155,12 @@ pub(crate) struct Loader {
     cjs_wrappers: RefCell<HashMap<PathBuf, (u64, Script)>>,
     /// Where the host's own addresses (`app://`, `https://`) get their source, when it set one.
     source_hook: RefCell<Option<crate::ModuleSource>>,
+    /// Async host fetcher for hosted dynamic `import()` targets missing from `source_hook`.
+    dynamic_fetcher: RefCell<Option<crate::DynamicModuleFetcher>>,
+    /// Monotonic identifier for pending asynchronous dynamic `import()` requests.
+    next_dyn_id: Cell<u64>,
+    /// Pending asynchronous dynamic `import()` completion handles with their originating world.
+    pending_dyn: RefCell<HashMap<u64, (DynamicImportToken, crate::WorldId)>>,
     /// The page's import map, when it set one.
     import_map: RefCell<Option<Rc<crate::ImportMap>>>,
     /// Whether every `import` resolves the web's way, whoever asks (a page without Node).
@@ -217,6 +230,65 @@ impl Loader {
 
     pub(crate) fn set_source_hook(&self, hook: Option<crate::ModuleSource>) {
         *self.source_hook.borrow_mut() = hook;
+    }
+
+    pub(crate) fn set_dynamic_fetcher(&self, fetcher: Option<crate::DynamicModuleFetcher>) {
+        *self.dynamic_fetcher.borrow_mut() = fetcher;
+    }
+
+    pub(crate) fn take_pending_dynamic(
+        &self,
+        id: u64,
+    ) -> Option<(DynamicImportToken, crate::WorldId)> {
+        self.pending_dyn.borrow_mut().remove(&id)
+    }
+
+    pub(crate) fn load_dynamic_target(
+        &self,
+        referrer: &Referrer,
+        request: &ModuleRequest,
+        context: &mut Context,
+    ) -> JsResult<Module> {
+        self.request(referrer, request, context)
+    }
+
+    /// Resolves a dynamic `import()` target when it points to a hosted URL not yet instantiated
+    /// in `self.modules` / `self.sources`. Returns `None` for cached/local/unresolvable targets
+    /// so Boa's synchronous path handles them with existing semantics and error messages.
+    fn resolve_hosted_dynamic(
+        &self,
+        referrer: &Referrer,
+        request: &ModuleRequest,
+        context: &mut Context,
+    ) -> Option<Url> {
+        if !self.web() && crate::module_hooks::resolving(context) {
+            return None;
+        }
+        let mut specifier = request.specifier().to_std_string_escaped();
+        let parent_url = self.parent(self.path_of(referrer), true, context).ok()?;
+        let map = if crate::world::current_world(context) == crate::MAIN_WORLD {
+            self.import_map.borrow().clone()
+        } else {
+            None
+        };
+        if let Some(map) = map
+            && let Some(mapped) = map.resolve(&specifier, &parent_url).ok()?
+        {
+            specifier = mapped.to_string();
+        }
+        let url = crate::url_like(&specifier, &parent_url)?;
+        if !self.is_hosted(&url) {
+            return None;
+        }
+        if self
+            .modules
+            .borrow()
+            .contains_key(&in_world(context, url.as_str()))
+            || self.sources.borrow().contains_key(url.as_str())
+        {
+            return None;
+        }
+        Some(url)
     }
 
     pub(crate) fn set_web_only(&self, on: bool) {
@@ -404,6 +476,14 @@ impl Loader {
             return self.web_target(&specifier, found, context);
         }
         match (target, hooked) {
+            (Some(url), _)
+                if self
+                    .modules
+                    .borrow()
+                    .contains_key(&in_world(context, url.as_str())) =>
+            {
+                Ok(Web::Url(url))
+            }
             (Some(url), Some(hook)) if hook(&url).is_some() => Ok(Web::Url(url)),
             (Some(url), _) if web => Err(coded_type_error(
                 context,
@@ -1094,6 +1174,39 @@ impl Loader {
 }
 
 impl ModuleLoader for Loader {
+    fn start_dynamic_import(
+        self: Rc<Self>,
+        token: DynamicImportToken,
+        context: &mut Context,
+    ) -> Option<DynamicImportToken> {
+        let Some(fetcher) = self.dynamic_fetcher.borrow().clone() else {
+            return Some(token);
+        };
+        if let Err(err) = crate::vm::guard_import(token.referrer(), token.request(), context) {
+            let _ = token.finish(Err(err), context);
+            return None;
+        }
+        let _rules = match self.enter_rules(token.referrer(), context) {
+            Ok(rules) => rules,
+            Err(err) => {
+                let _ = token.finish(Err(err), context);
+                return None;
+            }
+        };
+        let Some(url) = self.resolve_hosted_dynamic(token.referrer(), token.request(), context)
+        else {
+            return Some(token);
+        };
+        let id = self.next_dyn_id.get().wrapping_add(1);
+        self.next_dyn_id.set(id);
+        if !fetcher(url, id) {
+            return Some(token);
+        }
+        let world = crate::world::current_world(context);
+        self.pending_dyn.borrow_mut().insert(id, (token, world));
+        None
+    }
+
     fn prepare_import(
         self: Rc<Self>,
         referrer: &Referrer,

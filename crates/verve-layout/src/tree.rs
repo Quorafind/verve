@@ -211,6 +211,37 @@ impl BoxTree {
             self.floats = true;
         }
     }
+
+    /// Whether any descendant box of `root` uses `position: fixed`.
+    pub(crate) fn subtree_has_fixed(&self, root: usize) -> bool {
+        let mut stack: Vec<usize> = self
+            .children(root)
+            .iter()
+            .map(|&child| child as usize)
+            .collect();
+        while let Some(index) = stack.pop() {
+            if self.boxes[index].props.position == Position::Fixed {
+                return true;
+            }
+            stack.extend(self.children(index).iter().map(|&child| child as usize));
+        }
+        false
+    }
+
+    /// Invalidates the nearest enclosing atomic inline box so `size_atoms` remeasures it.
+    pub(crate) fn invalidate_enclosing_atom(&mut self, index: usize) {
+        let mut at = Some(index);
+        while let Some(up) = at {
+            if self.boxes[up].atomic {
+                let _ = self.taffy.mark_dirty(self.boxes[up].taffy);
+                if let Some(pos) = self.atoms.iter().position(|a| a.box_index == up) {
+                    self.atom_sized[pos] = None;
+                }
+                break;
+            }
+            at = self.boxes[up].parent();
+        }
+    }
 }
 
 /// An atomic inline, for the sizing that takes place before the lines are laid out.

@@ -26,10 +26,14 @@ use crate::history::{History, fallback_title};
 use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
 
 /// Standard desktop browser User-Agent sent to web servers.
-pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.0";
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
 
 /// Hidden tabs throttle script timers (`setTimeout`/`setInterval`) to 1 Hz.
 const HIDDEN_BEAT: Duration = Duration::from_secs(1);
+
+/// Soft time budget for foreground `run_due` timers per isolate turn so heavy JS timer bursts
+/// yield promptly to image loading, parallel decoding, and frame publishing.
+const FOREGROUND_TIMER_BUDGET: Duration = Duration::from_millis(12);
 
 /// Quiet tabs run a one-shot GC + detached-DOM sweep + allocator purge after this delay.
 const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
@@ -45,8 +49,8 @@ const HIBERNATE_DELAY: Duration = Duration::from_secs(6);
 
 /// Maximum duration to hold back paint while render-blocking `<head>` stylesheets load (or the
 /// document is still being read: `Document::holds_paint`), preventing FOUC while guaranteeing
-/// progress if a stylesheet server hangs.
-const BLOCKING_SHEET_TIMEOUT: Duration = Duration::from_secs(5);
+/// prompt progress when a third-party stylesheet server stalls.
+const BLOCKING_SHEET_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
 const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
@@ -159,6 +163,7 @@ pub struct WebPageGuest {
     said_fullscreen: bool,
     needs_publish: bool,
     has_published_snapshot: bool,
+    synced_images_gen: u64,
     ack_pending: bool,
     pending_pointer_move: Option<PageInput>,
     pending_viewport: Option<(f32, f32)>,
@@ -250,6 +255,7 @@ impl WebPageGuest {
             said_fullscreen: false,
             needs_publish: config.visible,
             has_published_snapshot: false,
+            synced_images_gen: u64::MAX,
             ack_pending: false,
             pending_pointer_move: None,
             pending_viewport: None,
@@ -617,6 +623,7 @@ impl WebPageGuest {
             self.layout.hibernate(&self.document);
             if !self.hibernated {
                 self.images.purge_hidden();
+                self.synced_images_gen = u64::MAX;
                 self.document.release_transient_caches(&mut self.runtime);
                 self.hibernated = true;
             }
@@ -640,6 +647,27 @@ impl WebPageGuest {
             verve_page::allocator::purge();
             self.last_sweep = Instant::now();
         }
+    }
+
+    fn holds_paint_budget(&mut self) -> bool {
+        if self.stopped {
+            self.blocking_since = None;
+            return false;
+        }
+        if self.document.awaiting_commit() {
+            self.needs_publish = true;
+            return true;
+        }
+        if self.document.holds_paint() {
+            let since = *self.blocking_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < BLOCKING_SHEET_TIMEOUT {
+                self.needs_publish = true;
+                return true;
+            }
+        } else {
+            self.blocking_since = None;
+        }
+        false
     }
 
     fn collect_load_events(&mut self) {
@@ -750,6 +778,45 @@ impl WebPageGuest {
         self.layout
             .reveal(&mut self.runtime, &self.document, scrolls);
     }
+
+    fn sync_publish_update(
+        &mut self,
+        doc_changed: bool,
+        list: Option<&verve_layout::DisplayList>,
+    ) -> (Option<verve_dom::Update>, f64, f64) {
+        let trace_on = verve_dom::img_trace::enabled();
+        if doc_changed {
+            let t0 = trace_on.then(Instant::now);
+            let mut update = self.document.update();
+            let upd_ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            self.has_published_snapshot = true;
+            self.synced_images_gen = self.document.images_generation();
+            let t1 = trace_on.then(Instant::now);
+            self.images.sync(
+                &update.snapshot.images,
+                &update.snapshot.canvases,
+                (list, update.snapshot.viewport),
+            );
+            let sync_ms = t1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            update.snapshot = update.snapshot.without_media_payloads();
+            return (Some(update), upd_ms, sync_ms);
+        }
+        let t1 = trace_on.then(Instant::now);
+        self.sync_images_incremental();
+        let sync_ms = t1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        (None, 0.0, sync_ms)
+    }
+
+    fn sync_images_incremental(&mut self) {
+        let images_gen = self.document.images_generation();
+        if images_gen != self.synced_images_gen {
+            let (images, canvases, viewport) = self.document.media_state();
+            self.synced_images_gen = images_gen;
+            self.images.sync(&images, &canvases, (None, viewport));
+        } else if self.images.pending() > 0 || self.images.release_due() {
+            self.images.poll_decoded();
+        }
+    }
 }
 
 impl Guest for WebPageGuest {
@@ -764,7 +831,8 @@ impl Guest for WebPageGuest {
             self.runtime.run_workers();
             self.runtime.run_microtasks();
         } else {
-            self.runtime.run_due();
+            self.runtime
+                .run_due_until(Some(Instant::now() + FOREGROUND_TIMER_BUDGET));
             self.runtime.run_workers();
             self.runtime.run_microtasks();
             self.timers_ran = Instant::now();
@@ -792,7 +860,11 @@ impl Guest for WebPageGuest {
             .runtime
             .next_due_held(until)
             .map(|t| Duration::from_secs_f64(((t - self.runtime.now()) / 1000.).max(0.)));
-        let loading_poll = (self.document.pending_loads() > 0).then_some(Duration::from_millis(5));
+        let loading_poll = if self.document.needs_resume() {
+            Some(Duration::ZERO)
+        } else {
+            (self.document.pending_loads() > 0).then_some(Duration::from_millis(5))
+        };
         let decoding =
             (self.images.pending() > 0 && !self.images.wakes()).then_some(Duration::from_millis(5));
         let frame = self.images.next_frame(Instant::now());
@@ -809,6 +881,7 @@ impl Guest for WebPageGuest {
         let blocking_release = self
             .blocking_since
             .and_then(|since| BLOCKING_SHEET_TIMEOUT.checked_sub(since.elapsed()));
+        let arriving_release = self.document.holds_paint_remaining();
         due.into_iter()
             .chain(loading_poll)
             .chain(decoding)
@@ -819,6 +892,7 @@ impl Guest for WebPageGuest {
             .chain(active_sweep)
             .chain(hibernate)
             .chain(blocking_release)
+            .chain(arriving_release)
             .min()
     }
 
@@ -837,42 +911,38 @@ impl Guest for WebPageGuest {
             self.said_wants_frame = false;
             return None;
         }
-        if !self.stopped && self.document.holds_paint() {
-            let since = *self.blocking_since.get_or_insert_with(Instant::now);
-            if since.elapsed() < BLOCKING_SHEET_TIMEOUT {
-                self.needs_publish = true;
-                return None;
-            }
-        } else {
-            self.blocking_since = None;
+        if self.holds_paint_budget() {
+            self.sync_images_incremental();
+            return None;
         }
         let forced = std::mem::take(&mut self.needs_publish) || !self.has_published_snapshot;
         let ack = std::mem::take(&mut self.ack_pending);
+        let t_lay = verve_dom::img_trace::enabled().then(Instant::now);
         self.document.commit_canvases();
         self.document.ensure_layout();
+        self.document.route_load_requests(&mut self.runtime);
+        let lay_ms = t_lay.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         self.layout.follow_focus(&mut self.runtime, &self.document);
         self.layout
             .show_selection(&mut self.runtime, &self.document);
         let (list, new_list) = self.layout.list();
-        let doc_changed = forced
-            || new_list
-            || self.images.pending() > 0
-            || self.images.release_due()
-            || self.document.has_pending_update();
-        let update = doc_changed.then(|| {
-            let mut update = self.document.update();
-            self.has_published_snapshot = true;
-            self.images.sync(
-                &update.snapshot.images,
-                &update.snapshot.canvases,
-                (new_list.then_some(&*list), update.snapshot.viewport),
-            );
-            update.snapshot = update.snapshot.without_media_payloads();
-            update
-        });
+        let doc_changed = forced || new_list || self.document.has_pending_update();
+        let (update, upd_ms, sync_ms) =
+            self.sync_publish_update(doc_changed, new_list.then_some(&*list));
         self.document.wake_frames(&mut self.runtime);
         let changed = update.as_ref().is_some_and(|u| !u.changes.is_empty());
         let (images, new_images) = self.images.table();
+        if verve_dom::img_trace::enabled() && (doc_changed || new_images || lay_ms >= 1.0) {
+            verve_dom::img_trace::log(
+                "PUBLISH",
+                format_args!(
+                    "lay_ms={lay_ms:.1} upd_ms={upd_ms:.1} img_sync_ms={sync_ms:.1} doc_chg={doc_changed:?} new_list={new_list:?} new_imgs={new_images:?} pend_dec={} dec_n={} rev={}",
+                    self.images.pending(),
+                    images.len(),
+                    list.revision,
+                ),
+            );
+        }
         let (list, moved) = self.images.animate(&list, Instant::now());
         let latest_videos = self.media.snapshot_frames();
         let new_videos = !self.published_videos.same_seqs(&latest_videos);
@@ -970,13 +1040,8 @@ fn build_sandbox_runtime(partition: &crate::net::Partition) -> Runtime {
     runtime
 }
 
-/// Resolves the browser's persistent JS bytecode cache directory, honoring `VERVE_CODE_CACHE`.
-///
-/// - `VERVE_CODE_CACHE=0|off|false|no` disables the disk cache.
-/// - `VERVE_CODE_CACHE=<absolute path>` uses that directory.
-/// - Otherwise uses the platform user cache folder (`%LOCALAPPDATA%\Verve\browser-code-cache` on
-///   Windows; `$XDG_CACHE_HOME/verve/browser-code-cache` or `$HOME/.cache/verve/browser-code-cache`
-///   on Unix). Unit tests stay off disk unless `VERVE_CODE_CACHE` is set explicitly.
+/// Resolves the persistent JS bytecode cache directory (`VERVE_CODE_CACHE=0|off|false|no`
+/// disables it; an absolute path overrides it; unit tests stay off disk unless overridden).
 fn browser_code_cache_dir() -> Option<PathBuf> {
     browser_code_cache_dir_from(
         std::env::var_os("VERVE_CODE_CACHE").map(PathBuf::from),
@@ -997,18 +1062,15 @@ fn browser_code_cache_dir_from(
     in_test: bool,
 ) -> Option<PathBuf> {
     if let Some(val) = override_env {
-        if let Some(s) = val.to_str() {
-            let trimmed = s.trim();
-            if trimmed.is_empty()
-                || matches!(
-                    trimmed.to_ascii_lowercase().as_str(),
-                    "0" | "off" | "false" | "no"
-                )
-            {
-                return None;
-            }
-        }
-        return val.is_absolute().then_some(val);
+        let disabled = val.to_str().is_some_and(|s| {
+            let t = s.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("0")
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+        });
+        return (!disabled && val.is_absolute()).then_some(val);
     }
     if in_test {
         return None;
@@ -1017,10 +1079,9 @@ fn browser_code_cache_dir_from(
     let base = if windows {
         abs(local_app_data)?.join("Verve")
     } else {
-        match abs(xdg_cache_home) {
-            Some(cache) => cache.join("verve"),
-            None => abs(home)?.join(".cache/verve"),
-        }
+        abs(xdg_cache_home)
+            .map(|c| c.join("verve"))
+            .or_else(|| abs(home).map(|h| h.join(".cache/verve")))?
     };
     Some(base.join("browser-code-cache"))
 }

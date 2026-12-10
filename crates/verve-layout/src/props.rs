@@ -330,26 +330,20 @@ impl BoxExtras {
     }
 }
 
-/// Whether two replaced-element pictures keep identical layout geometry (allowing a `<canvas>` to
-/// swap its generation key in place through `Step::Paint` without rebuilding `BoxTree`).
+/// Whether two replaced-element pictures keep identical layout geometry.
+///
+/// Both `BoxProps::same_but_looks` and `BoxProps::same_structure` already compare `style`,
+/// `follow`, `intrinsic`, and `baseline` explicitly; `BoxExtras::picture` itself only directs
+/// painting, so `None <-> Some(Picture)` and URL/key swaps stay incremental as long as neither
+/// side switches between a live `<video>` surface and a static picture.
 fn same_picture_layout(a: Option<&Replaced>, b: Option<&Replaced>) -> bool {
     if a == b {
         return true;
     }
-    let (Some(a), Some(b)) = (a, b) else {
-        return false;
+    let is_video = |r: Option<&Replaced>| {
+        r.is_some_and(|p| matches!(p.kind, crate::replaced::ReplacedKind::Video))
     };
-    let (crate::replaced::ReplacedKind::Picture(ka), crate::replaced::ReplacedKind::Picture(kb)) =
-        (a.kind, b.kind)
-    else {
-        return false;
-    };
-    let slot = crate::images::canvas_slot(ka);
-    slot.is_some()
-        && slot == crate::images::canvas_slot(kb)
-        && a.natural == b.natural
-        && a.fit == b.fit
-        && a.position == b.position
+    !is_video(a) && !is_video(b)
 }
 
 /// Everything layout and painting read of one node.
@@ -697,7 +691,7 @@ impl BoxProps {
             intrinsic_height,
             centre,
             unsupported: _,
-            follow,
+            follow: _,
             intrinsic,
             baseline,
             top_layer,
@@ -715,7 +709,6 @@ impl BoxProps {
             && *padding_percent == other.padding_percent
             && *intrinsic_height == other.intrinsic_height
             && *centre == other.centre
-            && *follow == other.follow
             && *intrinsic == other.intrinsic
             && *baseline == other.baseline
             && *top_layer == other.top_layer

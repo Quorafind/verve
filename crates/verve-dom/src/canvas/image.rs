@@ -44,10 +44,12 @@ pub fn is_svg(bytes: &[u8]) -> bool {
     svg_size(bytes).is_some()
 }
 
-/// The pixels of `bytes`: premultiplied RGBA8, row-major, the first frame of an animation, turned
-/// as an EXIF orientation asks (`image-orientation: from-image`). `mime` is the type the loader
-/// saw: it settles the format only when the bytes do not name it.
-pub fn decode(bytes: &[u8], mime: Option<&str>) -> Result<DecodedImage, DecodeError> {
+/// Decodes `bytes` into straight-alpha RGBA8 pixels (row-major, first frame of an animation,
+/// EXIF orientation applied) without premultiplying alpha or wrapping in `Arc`.
+pub fn decode_straight_rgba(
+    bytes: &[u8],
+    mime: Option<&str>,
+) -> Result<(u32, u32, Vec<u8>), DecodeError> {
     if svg_size(bytes).is_some() {
         return Err(DecodeError::Unsupported("SVG"));
     }
@@ -70,7 +72,14 @@ pub fn decode(bytes: &[u8], mime: Option<&str>) -> Result<DecodedImage, DecodeEr
     if width == 0 || height == 0 {
         return Err(DecodeError::Broken("the image has no pixels".into()));
     }
-    let mut pixels = image.into_raw();
+    Ok((width, height, image.into_raw()))
+}
+
+/// The pixels of `bytes`: premultiplied RGBA8, row-major, the first frame of an animation, turned
+/// as an EXIF orientation asks (`image-orientation: from-image`). `mime` is the type the loader
+/// saw: it settles the format only when the bytes do not name it.
+pub fn decode(bytes: &[u8], mime: Option<&str>) -> Result<DecodedImage, DecodeError> {
+    let (width, height, mut pixels) = decode_straight_rgba(bytes, mime)?;
     premultiply(&mut pixels);
     Ok(DecodedImage {
         width,
@@ -314,21 +323,36 @@ pub struct ImageStore {
     /// `<img>` that only its loader knows of (`new Image()` given a `src` and an `onload`)
     /// must not be collected, with its listeners, before it hears how the load went.
     pub kept: HashMap<NodeId, boa_engine::JsObject>,
+    /// Monotonic counter bumped whenever `entries` changes, so embedders can skip cloning the
+    /// image table when no image bytes arrived or were evicted.
+    generation: u64,
 }
 
 impl ImageStore {
-    /// An image's bytes arrived: what `<img>` reads from now on, and what `drawImage` decodes.
-    pub fn insert(&mut self, url: &str, mime: Option<String>, bytes: Arc<[u8]>, keep: Keep) {
+    /// Current mutation generation of the stored image byte entries.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// An image's bytes arrived, reusing a header size already parsed by the caller.
+    pub fn insert_with_size(
+        &mut self,
+        url: &str,
+        mime: Option<String>,
+        bytes: Arc<[u8]>,
+        natural: Option<(u32, u32)>,
+        keep: Keep,
+    ) {
         if keep == Keep::WhileNamed {
             self.element_urls.insert(url.to_owned());
         }
-        let natural = image_size(&bytes);
         let entry = Entry {
             mime,
             bytes,
             natural,
         };
         self.entries.insert(url.to_owned(), entry);
+        self.generation = self.generation.wrapping_add(1);
         self.forget_decoded(url);
     }
 
@@ -340,7 +364,9 @@ impl ImageStore {
 
     /// Forgets the image at `url`.
     pub fn remove(&mut self, url: &str) {
-        self.entries.remove(url);
+        if self.entries.remove(url).is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.element_urls.remove(url);
         #[cfg(feature = "canvas")]
         self.tainted.remove(url);

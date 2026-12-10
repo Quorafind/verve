@@ -86,7 +86,8 @@ pub fn shared_system_fontdb() -> Option<Arc<dyn std::any::Any + Send + Sync>> {
 }
 pub(crate) use image::ImageStore;
 pub use image::{
-    DecodeError, DecodedImage, ImageBytes, decode, image_size, is_ratio_only_svg, is_svg,
+    DecodeError, DecodedImage, ImageBytes, decode, decode_straight_rgba, image_size,
+    is_ratio_only_svg, is_svg,
 };
 pub(crate) use img::{IMAGE_ACCESSORS, IMAGE_METHODS, flush_events};
 #[cfg(feature = "canvas")]

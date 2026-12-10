@@ -25,6 +25,7 @@ pub mod gpu_warm;
 mod hit_tests;
 pub mod hooks;
 mod ime;
+pub(crate) mod img_diag;
 mod input;
 pub mod keymap;
 mod link;

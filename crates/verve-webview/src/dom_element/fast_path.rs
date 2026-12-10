@@ -121,12 +121,18 @@ impl DomElement {
         origin: gpui::Point<Pixels>,
         window: &mut Window,
     ) -> bool {
-        if group.is_empty() || !group.iter().all(|c| is_simple_opacity_shape(&c.shape)) {
+        if group.is_empty() {
             return false;
         }
-        let has_video = group.iter().any(|c| matches!(c.shape, Shape::Video { .. }));
+        let Some(flat) = flatten_rounded_clip_group(group) else {
+            return false;
+        };
+        if flat.is_empty() {
+            return true;
+        }
+        let has_video = flat.iter().any(|c| matches!(c.shape, Shape::Video { .. }));
         if !has_video
-            && !group
+            && !flat
                 .iter()
                 .all(|c| command_fits_rounded_gpu(&c.shape, bounds, radii))
         {
@@ -136,11 +142,13 @@ impl DomElement {
             bounds: in_window(origin, bounds),
         });
         window.with_content_mask(outer, |window| {
-            let adjusted: Vec<Command> = group
+            let adjusted: Vec<Command> = flat
                 .iter()
-                .map(|cmd| Command {
-                    clip: cmd.clip,
-                    shape: apply_rounded_clip_shape(&cmd.shape, bounds, radii),
+                .filter_map(|cmd| {
+                    apply_rounded_clip_shape(&cmd.shape, bounds, radii).map(|shape| Command {
+                        clip: cmd.clip,
+                        shape,
+                    })
                 })
                 .collect();
             let mut at = 0;
@@ -149,6 +157,173 @@ impl DomElement {
             }
         });
         true
+    }
+}
+
+/// Flattens a `RoundedClipBegin` body into simple GPU-paintable primitives by discarding
+/// invisible `OpacityBegin(<= 0.001)` hover/overlay layers, unwrapping `OpacityBegin(>= 0.999)`
+/// shells, folding GPU-safe single or pairwise-disjoint opacity groups, and applying pure 2D
+/// translations or axis-aligned positive scales on simple shapes.
+pub(super) fn flatten_rounded_clip_group(group: &[Command]) -> Option<Vec<Command>> {
+    let mut out = Vec::with_capacity(group.len());
+    let mut at = 0;
+    while at < group.len() {
+        match &group[at].shape {
+            Shape::OpacityBegin(alpha) => {
+                let len = crate::masked::opacity_group_len(&group[at..]);
+                let inner = &group[at + 1..at + len];
+                at += len + 1;
+                if *alpha <= 0.001 {
+                    continue;
+                }
+                if *alpha >= 0.999 {
+                    let sub = flatten_rounded_clip_group(inner)?;
+                    out.extend(sub);
+                    continue;
+                }
+                let sub = flatten_rounded_clip_group(inner)?;
+                if sub.is_empty() {
+                    continue;
+                }
+                if sub.len() > 32 || (sub.len() > 1 && !commands_pairwise_disjoint(&sub)) {
+                    return None;
+                }
+                for cmd in sub {
+                    out.push(Command {
+                        clip: cmd.clip,
+                        shape: scale_shape_alpha(&cmd.shape, *alpha),
+                    });
+                }
+            }
+            Shape::TransformBegin(matrix) => {
+                let len = crate::masked::transform_group_len(&group[at..]);
+                let inner = &group[at + 1..at + len];
+                at += len + 1;
+                let sub = flatten_rounded_clip_group(inner)?;
+                if sub.is_empty() {
+                    continue;
+                }
+                if let Some([tx, ty]) = crate::effects_bake::pure_translation(*matrix) {
+                    for cmd in sub {
+                        out.push(Command {
+                            clip: cmd.clip,
+                            shape: translate_shape(&cmd.shape, tx, ty)?,
+                        });
+                    }
+                    continue;
+                }
+                let [sx, b, c, sy, tx, ty] = *matrix;
+                if b.abs() >= 1e-4 || c.abs() >= 1e-4 || sx < 0. || sy < 0. {
+                    return None;
+                }
+                if sx <= 1e-4 || sy <= 1e-4 {
+                    continue;
+                }
+                for cmd in sub {
+                    out.push(Command {
+                        clip: cmd.clip,
+                        shape: scale_translate_shape(&cmd.shape, (sx, sy), (tx, ty))?,
+                    });
+                }
+            }
+            shape if is_simple_opacity_shape(shape) => {
+                out.push(group[at].clone());
+                at += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn translate_rect(r: Rect, tx: f32, ty: f32) -> Rect {
+    Rect::new(r.x + tx, r.y + ty, r.width, r.height)
+}
+
+fn translate_shape(shape: &Shape, tx: f32, ty: f32) -> Option<Shape> {
+    let mut out = shape.clone();
+    match &mut out {
+        Shape::Fill { bounds, .. }
+        | Shape::Border { bounds, .. }
+        | Shape::Decoration { bounds, .. }
+        | Shape::Caret { bounds, .. } => *bounds = translate_rect(*bounds, tx, ty),
+        Shape::Picture {
+            bounds, visible, ..
+        }
+        | Shape::Video {
+            bounds, visible, ..
+        } => {
+            *bounds = translate_rect(*bounds, tx, ty);
+            *visible = translate_rect(*visible, tx, ty);
+        }
+        Shape::Glyphs { origin, bounds, .. } => {
+            origin[0] += tx;
+            origin[1] += ty;
+            *bounds = translate_rect(*bounds, tx, ty);
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn scale_translate_rect(r: Rect, (sx, sy): (f32, f32), (tx, ty): (f32, f32)) -> Rect {
+    Rect::new(r.x * sx + tx, r.y * sy + ty, r.width * sx, r.height * sy)
+}
+
+fn scale_translate_shape(
+    shape: &Shape,
+    (sx, sy): (f32, f32),
+    (tx, ty): (f32, f32),
+) -> Option<Shape> {
+    let uniform = (sx - sy).abs() <= 1e-3;
+    let map_radii = |radii: [f32; 4]| -> Option<[f32; 4]> {
+        if radii == [0.; 4] {
+            Some([0.; 4])
+        } else if uniform {
+            Some(radii.map(|r| r * sx))
+        } else {
+            None
+        }
+    };
+    match shape {
+        Shape::Fill {
+            bounds,
+            radii,
+            paint: Paint::Solid(color),
+        } => Some(Shape::Fill {
+            bounds: scale_translate_rect(*bounds, (sx, sy), (tx, ty)),
+            radii: map_radii(*radii)?,
+            paint: Paint::Solid(*color),
+        }),
+        Shape::Picture {
+            bounds,
+            visible,
+            radii,
+            image,
+            frame,
+            alpha,
+        } => Some(Shape::Picture {
+            bounds: scale_translate_rect(*bounds, (sx, sy), (tx, ty)),
+            visible: scale_translate_rect(*visible, (sx, sy), (tx, ty)),
+            radii: map_radii(*radii)?,
+            image: *image,
+            frame: *frame,
+            alpha: *alpha,
+        }),
+        Shape::Video {
+            bounds,
+            visible,
+            radii,
+            node,
+            alpha,
+        } => Some(Shape::Video {
+            bounds: scale_translate_rect(*bounds, (sx, sy), (tx, ty)),
+            visible: scale_translate_rect(*visible, (sx, sy), (tx, ty)),
+            radii: map_radii(*radii)?,
+            node: *node,
+            alpha: *alpha,
+        }),
+        _ => None,
     }
 }
 
@@ -276,9 +451,10 @@ fn rect_inside_rounded_rect(inner: Rect, outer: Rect, radii: [f32; 4]) -> bool {
         && point_in_rounded_rect(x0, y1, outer, radii)
 }
 
-/// When `inner` sits flush against one full edge of `outer` (e.g. a bottom gradient caption bar
-/// inside a rounded video card) and is tall/wide enough to contain those two corners without
-/// touching the opposite corners, returns the corner radii it must inherit on the GPU.
+/// When `inner` sits flush against one full edge (e.g. a bottom gradient caption bar) or a single
+/// corner of `outer` (e.g. an offset overlay clipped to the bottom-right corner) and is wide/tall
+/// enough to contain the touched corner(s) without intersecting any other corner arc, returns the
+/// corner radii it must inherit on the GPU.
 pub(super) fn edge_strip_radii(inner: Rect, outer: Rect, radii: [f32; 4]) -> Option<[f32; 4]> {
     const EPS: f32 = 0.75;
     let (ix0, iy0, ix1, iy1) = (
@@ -316,31 +492,89 @@ pub(super) fn edge_strip_radii(inner: Rect, outer: Rect, radii: [f32; 4]) -> Opt
     if flush_t && flush_b && flush_r && ix0 >= ox0 + left_r - 0.5 && inner.width >= right_r - 0.5 {
         return Some([0., radii[1], radii[2], 0.]);
     }
+    // Single-corner flush rectangles: touch exactly one corner arc and stay clear of the other three.
+    if flush_l
+        && flush_t
+        && ix1 <= ox1 - right_r + 0.5
+        && iy1 <= oy1 - bot_r + 0.5
+        && inner.width >= radii[0] - 0.5
+        && inner.height >= radii[0] - 0.5
+    {
+        return Some([radii[0], 0., 0., 0.]);
+    }
+    if flush_r
+        && flush_t
+        && ix0 >= ox0 + left_r - 0.5
+        && iy1 <= oy1 - bot_r + 0.5
+        && inner.width >= radii[1] - 0.5
+        && inner.height >= radii[1] - 0.5
+    {
+        return Some([0., radii[1], 0., 0.]);
+    }
+    if flush_r
+        && flush_b
+        && ix0 >= ox0 + left_r - 0.5
+        && iy0 >= oy0 + top_r - 0.5
+        && inner.width >= radii[2] - 0.5
+        && inner.height >= radii[2] - 0.5
+    {
+        return Some([0., 0., radii[2], 0.]);
+    }
+    if flush_l
+        && flush_b
+        && ix1 <= ox1 - right_r + 0.5
+        && iy0 >= oy0 + top_r - 0.5
+        && inner.width >= radii[3] - 0.5
+        && inner.height >= radii[3] - 0.5
+    {
+        return Some([0., 0., 0., radii[3]]);
+    }
     None
+}
+
+fn rect_fits_rounded_gpu(rect: Rect, outer: Rect, radii: [f32; 4]) -> bool {
+    rect_matches(rect, outer)
+        || rect_inside_rounded_rect(rect, outer, radii)
+        || edge_strip_radii(rect, outer, radii).is_some()
+}
+
+fn non_empty_intersection(a: Rect, b: Rect) -> Option<Rect> {
+    a.intersection(&b).filter(|r| r.width > 0. && r.height > 0.)
 }
 
 pub(super) fn command_fits_rounded_gpu(shape: &Shape, outer: Rect, radii: [f32; 4]) -> bool {
     match shape {
-        Shape::Fill { bounds, .. } => {
-            rect_matches(*bounds, outer)
-                || rect_inside_rounded_rect(*bounds, outer, radii)
-                || edge_strip_radii(*bounds, outer, radii).is_some()
+        Shape::Fill {
+            bounds,
+            radii: r,
+            paint,
+        } => {
+            if matches!(paint, Paint::Solid(_)) && *r == [0.; 4] {
+                non_empty_intersection(*bounds, outer)
+                    .is_none_or(|clipped| rect_fits_rounded_gpu(clipped, outer, radii))
+            } else {
+                rect_fits_rounded_gpu(*bounds, outer, radii)
+            }
         }
         Shape::Picture { visible, .. } | Shape::Video { visible, .. } => {
-            rect_matches(*visible, outer)
-                || rect_inside_rounded_rect(*visible, outer, radii)
-                || edge_strip_radii(*visible, outer, radii).is_some()
+            non_empty_intersection(*visible, outer)
+                .is_none_or(|clipped| rect_fits_rounded_gpu(clipped, outer, radii))
         }
         Shape::Border { bounds, .. } => {
             rect_matches(*bounds, outer) || rect_inside_rounded_rect(*bounds, outer, radii)
         }
-        other => other
-            .effect_bounds()
-            .is_some_and(|b| rect_inside_rounded_rect(b, outer, radii)),
+        other => other.effect_bounds().is_some_and(|b| {
+            non_empty_intersection(b, outer)
+                .is_none_or(|clipped| rect_inside_rounded_rect(clipped, outer, radii))
+        }),
     }
 }
 
-fn apply_rounded_clip_shape(shape: &Shape, outer: Rect, radii: [f32; 4]) -> Shape {
+pub(super) fn apply_rounded_clip_shape(
+    shape: &Shape,
+    outer: Rect,
+    radii: [f32; 4],
+) -> Option<Shape> {
     let inherited = |rect: Rect| -> Option<[f32; 4]> {
         if rect_matches(rect, outer) {
             Some(radii)
@@ -354,11 +588,20 @@ fn apply_rounded_clip_shape(shape: &Shape, outer: Rect, radii: [f32; 4]) -> Shap
             bounds,
             radii: r,
             paint,
-        } if inherited(*bounds).is_some() => Shape::Fill {
-            bounds: *bounds,
-            radii: merge(*r, inherited(*bounds).unwrap_or([0.; 4])),
-            paint: paint.clone(),
-        },
+        } => {
+            let can_clip = matches!(paint, Paint::Solid(_)) && *r == [0.; 4];
+            let target = if can_clip {
+                non_empty_intersection(*bounds, outer)?
+            } else {
+                *bounds
+            };
+            let next_radii = inherited(target).map_or(*r, |extra| merge(*r, extra));
+            Some(Shape::Fill {
+                bounds: target,
+                radii: next_radii,
+                paint: paint.clone(),
+            })
+        }
         Shape::Picture {
             bounds,
             visible,
@@ -366,40 +609,98 @@ fn apply_rounded_clip_shape(shape: &Shape, outer: Rect, radii: [f32; 4]) -> Shap
             image,
             frame,
             alpha,
-        } if inherited(*visible).is_some() => Shape::Picture {
-            bounds: *bounds,
-            visible: *visible,
-            radii: merge(*r, inherited(*visible).unwrap_or([0.; 4])),
-            image: *image,
-            frame: *frame,
-            alpha: *alpha,
-        },
+        } => {
+            let clipped_visible = non_empty_intersection(*visible, outer)?;
+            let next_radii = inherited(clipped_visible).map_or(*r, |extra| merge(*r, extra));
+            Some(Shape::Picture {
+                bounds: *bounds,
+                visible: clipped_visible,
+                radii: next_radii,
+                image: *image,
+                frame: *frame,
+                alpha: *alpha,
+            })
+        }
         Shape::Video {
             bounds,
             visible,
             radii: r,
             node,
             alpha,
-        } if inherited(*visible).is_some() => Shape::Video {
-            bounds: *bounds,
-            visible: *visible,
-            radii: merge(*r, inherited(*visible).unwrap_or([0.; 4])),
-            node: *node,
-            alpha: *alpha,
-        },
+        } => {
+            let clipped_visible = non_empty_intersection(*visible, outer)?;
+            let next_radii = inherited(clipped_visible).map_or(*r, |extra| merge(*r, extra));
+            Some(Shape::Video {
+                bounds: *bounds,
+                visible: clipped_visible,
+                radii: next_radii,
+                node: *node,
+                alpha: *alpha,
+            })
+        }
         Shape::Border {
             bounds,
             radii: r,
             widths,
             color,
             dashed,
-        } if rect_matches(*bounds, outer) => Shape::Border {
+        } if rect_matches(*bounds, outer) => Some(Shape::Border {
             bounds: *bounds,
             radii: merge(*r, radii),
             widths: *widths,
             color: *color,
             dashed: *dashed,
-        },
-        other => other.clone(),
+        }),
+        other => Some(other.clone()),
     }
+}
+
+/// Concise reason why a `RoundedClipBegin` group fell back from the GPU fast path to CPU baking.
+pub(super) fn describe_rounded_clip_fallback(
+    outer: Rect,
+    radii: [f32; 4],
+    group: &[Command],
+) -> String {
+    let Some(flat) = flatten_rounded_clip_group(group) else {
+        let first_bad = group
+            .iter()
+            .find(|c| !is_simple_opacity_shape(&c.shape))
+            .map(|c| match &c.shape {
+                Shape::OpacityBegin(a) => format!("OpacityBegin({a:.2})"),
+                Shape::RoundedClipBegin { .. } => "NestedRoundedClip".to_owned(),
+                Shape::TransformBegin(_) => "Transform".to_owned(),
+                Shape::FilterBegin { .. } => "Filter".to_owned(),
+                Shape::MaskBegin(_) => "Mask".to_owned(),
+                Shape::BlendBegin(_) => "Blend".to_owned(),
+                Shape::BackdropFilter { .. } => "BackdropFilter".to_owned(),
+                Shape::Shadow { .. } => "Shadow".to_owned(),
+                Shape::StyledBorder { .. } => "StyledBorder".to_owned(),
+                Shape::EllipticalFill { .. } => "EllipticalFill".to_owned(),
+                other => format!("{other:?}").chars().take(24).collect(),
+            })
+            .unwrap_or_else(|| "flatten".to_owned());
+        return format!(
+            "unflat({first_bad},len={},box={}x{})",
+            group.len(),
+            outer.width as i32,
+            outer.height as i32
+        );
+    };
+    if let Some(bad) = flat
+        .iter()
+        .find(|c| !command_fits_rounded_gpu(&c.shape, outer, radii))
+    {
+        let b = bad.shape.effect_bounds().unwrap_or(outer);
+        return format!(
+            "unfit(box={}x{},child={}x{}@{:.0},{:.0},r={:.0})",
+            outer.width as i32,
+            outer.height as i32,
+            b.width as i32,
+            b.height as i32,
+            b.x - outer.x,
+            b.y - outer.y,
+            radii[0].max(radii[1]).max(radii[2]).max(radii[3]),
+        );
+    }
+    format!("other(len={})", group.len())
 }

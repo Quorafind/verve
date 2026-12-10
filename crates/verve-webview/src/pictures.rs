@@ -186,13 +186,17 @@ impl Pictures {
         scale: f32,
         text_system: Option<&Arc<TextSystem>>,
     ) -> Option<Baked> {
+        use std::hash::Hash;
         let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
         let margin = filter_margin(filters);
         let expanded = expand_rect(bounds, margin);
         let view_pad = expand_rect(viewport, margin);
         let mut hasher = self.effect_hasher(list, scale, 2, group, shift);
         hash_rect_shifted(&mut hasher, bounds, shift, scale);
-        hash_viewport_if_clipped(&mut hasher, view_pad, expanded, shift, scale);
+        match effects_bake::bake_clip_box(expanded, view_pad, scale) {
+            Some(clip_vp) => hash_viewport_if_clipped(&mut hasher, clip_vp, expanded, shift, scale),
+            None => false.hash(&mut hasher),
+        }
         hash_filters(&mut hasher, filters);
         let key = hasher.finish();
         self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
@@ -234,7 +238,12 @@ impl Pictures {
             .hash(&mut hasher);
         if let Some(raw) = raw {
             let transformed = effects_bake::transform_rect(raw, matrix);
-            hash_viewport_if_clipped(&mut hasher, viewport, transformed, shift, scale);
+            match effects_bake::bake_clip_box(transformed, viewport, scale) {
+                Some(clip_vp) => {
+                    hash_viewport_if_clipped(&mut hasher, clip_vp, transformed, shift, scale);
+                }
+                None => false.hash(&mut hasher),
+            }
         } else {
             hash_rect_shifted(&mut hasher, viewport, shift, scale);
         }
@@ -389,7 +398,10 @@ impl Pictures {
         let mut hasher = self.effect_hasher(list, scale, 8, group, shift);
         hash_rect_shifted(&mut hasher, bounds, shift, scale);
         radii.map(f32::to_bits).hash(&mut hasher);
-        hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+        match effects_bake::bake_clip_box(bounds, viewport, scale) {
+            Some(clip_vp) => hash_viewport_if_clipped(&mut hasher, clip_vp, bounds, shift, scale),
+            None => false.hash(&mut hasher),
+        }
         let key = hasher.finish();
         self.bake_cached_shifted(key, dev_shift, |table, videos, glyphs| {
             let ctx = glyphs.is_available().then_some(GlyphCtx {
@@ -419,7 +431,12 @@ impl Pictures {
         let mut hasher = self.effect_hasher(list, scale, 9, group, shift);
         alpha.to_bits().hash(&mut hasher);
         if let Some(bounds) = full {
-            hash_viewport_if_clipped(&mut hasher, viewport, bounds, shift, scale);
+            match effects_bake::bake_clip_box(bounds, viewport, scale) {
+                Some(clip_vp) => {
+                    hash_viewport_if_clipped(&mut hasher, clip_vp, bounds, shift, scale);
+                }
+                None => false.hash(&mut hasher),
+            }
         } else {
             hash_rect_shifted(&mut hasher, viewport, shift, scale);
         }
@@ -526,7 +543,10 @@ impl Pictures {
         offset.map(f32::to_bits).hash(&mut hasher);
         (blur.to_bits(), spread.to_bits()).hash(&mut hasher);
         color.map(f32::to_bits).hash(&mut hasher);
-        hash_viewport_if_clipped(&mut hasher, viewport, shape, shift, scale);
+        match effects_bake::bake_clip_box(shape, viewport, scale) {
+            Some(clip_vp) => hash_viewport_if_clipped(&mut hasher, clip_vp, shape, shift, scale),
+            None => false.hash(&mut hasher),
+        }
         let key = hasher.finish();
         self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
             effects_bake::bake_shadow_cutout(
@@ -571,7 +591,10 @@ impl Pictures {
         let table = &self.table;
         let videos = &self.videos;
         let glyphs = &mut self.glyphs;
+        let mut hit = true;
+        let t_miss = crate::img_diag::enabled().then(std::time::Instant::now);
         let made = self.by_mask.entry(key).or_insert_with(|| {
+            hit = false;
             let baked = make(table, videos, glyphs)
                 .and_then(pixmap_to_baked)
                 .map(|mut b| {
@@ -585,6 +608,17 @@ impl Pictures {
                 idle: 0,
             }
         });
+        if let Some(t) = t_miss {
+            if hit {
+                crate::img_diag::with_mut(|d| d.bake_hit_n += 1);
+            } else {
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                crate::img_diag::with_mut(|d| {
+                    d.bake_miss_n += 1;
+                    d.bake_miss_ms += ms;
+                });
+            }
+        }
         made.drawn = true;
         made.idle = 0;
         made.baked.as_ref().map(|b| Baked {
@@ -755,7 +789,15 @@ impl Pictures {
         let entry = match self.by_page.entry(key) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
+                let t0 = crate::img_diag::enabled().then(std::time::Instant::now);
                 let plain = Arc::new(page_picture(&frames, frame_idx)?);
+                if let Some(t) = t0 {
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    crate::img_diag::with_mut(|d| {
+                        d.img_new_n += 1;
+                        d.img_new_ms += ms;
+                    });
+                }
                 slot.insert(PagePicture {
                     frames,
                     frame: frame_idx,
@@ -814,7 +856,7 @@ impl Pictures {
             })
             .collect();
         mask_entries.sort_by_key(|(_, idle, _)| *idle);
-        let (mut held_idle_masks, mut held_all_masks) = (0usize, 0usize);
+        let (mut held_idle_masks, mut held_all_masks, mut evicted) = (0usize, 0usize, 0usize);
         for (key, idle, bytes) in mask_entries {
             held_all_masks += bytes;
             let over_idle = if idle > 0 {
@@ -828,7 +870,11 @@ impl Pictures {
                 && let Some(baked) = entry.baked
             {
                 retired.push(baked.image);
+                evicted += 1;
             }
+        }
+        if evicted > 0 {
+            crate::img_diag::with_mut(|d| d.evict_mask_n += evicted);
         }
     }
 
@@ -860,13 +906,18 @@ impl Pictures {
             .collect();
         idle.sort_by_key(|(_, idle, _)| *idle);
         let mut held = 0;
+        let mut evicted = 0usize;
         for (key, _, bytes) in idle {
             held += bytes;
             if held > IDLE_BYTES
                 && let Some(mut entry) = self.by_page.remove(&key)
             {
                 entry.picture.give_up(&mut self.retired);
+                evicted += 1;
             }
+        }
+        if evicted > 0 {
+            crate::img_diag::with_mut(|d| d.evict_page_n += evicted);
         }
     }
 

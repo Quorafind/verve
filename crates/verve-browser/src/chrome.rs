@@ -203,13 +203,10 @@ pub fn nav_button<V: 'static>(
     btn.child(label).into_any_element()
 }
 
-/// Renders the thin loading progress accent line at the bottom of the toolbar.
+/// Renders the fixed-height loading progress accent line at the bottom of the toolbar.
 pub fn render_loading_bar(loading: bool) -> impl IntoElement {
     let color = if loading { 0x0025_63eb } else { 0x00e2_e8f0 };
-    div()
-        .h(px(if loading { 2. } else { 1. }))
-        .w_full()
-        .bg(rgb(color))
+    div().h(px(2.)).w_full().bg(rgb(color))
 }
 
 /// Renders the bottom-left hovered link URL status pill over the viewport.

@@ -18,6 +18,27 @@ use crate::masked::{
 use crate::plan::{Command, Paint, Shape, TextClipPlan};
 use crate::screenshot::{self, GlyphCtx, Painter, apply_filters, filter_group_len, filter_margin};
 
+/// Maximum device-pixel single side and area for baking a self-contained offscreen effect intact
+/// (without intersecting the window viewport) so scrolling across a viewport edge hits cache every
+/// frame while GPU window clipping trims offscreen pixels.
+const UNCLIPPED_BAKE_MAX_SIDE: f32 = 2048.;
+const UNCLIPPED_BAKE_MAX_PIXELS: f64 = 2_000_000.;
+
+/// Returns `None` when `full` fits inside the unclipped bake budget (cache stays viewport-agnostic
+/// across scroll), or `Some(viewport)` when the box is oversized and must stay viewport-clipped.
+pub(crate) fn bake_clip_box(full: Rect, viewport: Rect, scale: f32) -> Option<Rect> {
+    let w = full.width.max(0.) * scale;
+    let h = full.height.max(0.) * scale;
+    if w <= UNCLIPPED_BAKE_MAX_SIDE
+        && h <= UNCLIPPED_BAKE_MAX_SIDE
+        && f64::from(w) * f64::from(h) <= UNCLIPPED_BAKE_MAX_PIXELS
+    {
+        None
+    } else {
+        Some(viewport)
+    }
+}
+
 /// Returns `Some([tx, ty])` when `m` is a pure 2D translation (identity linear part).
 pub(crate) fn pure_translation([a, b, c, d, e, f]: [f32; 6]) -> Option<[f32; 2]> {
     const EPS: f32 = 1e-4;
@@ -170,7 +191,10 @@ pub(crate) fn bake_filter(
         viewport.width + 2. * margin,
         viewport.height + 2. * margin,
     );
-    let clipped = expanded.intersection(&view_pad)?;
+    let clipped = match bake_clip_box(expanded, view_pad, scale) {
+        Some(vp) => expanded.intersection(&vp)?,
+        None => expanded,
+    };
     let (x, y, width, height) = device_rect(clipped, scale)?;
     let mut painter =
         Painter::over_with_glyphs(Pixmap::new(width, height)?, list, images, videos, glyph_ctx);
@@ -199,7 +223,10 @@ pub(crate) fn bake_transform(
 ) -> Option<Baked> {
     let raw = commands_bounds(group)?;
     let transformed = transform_rect(raw, matrix);
-    let clipped = transformed.intersection(&viewport)?;
+    let clipped = match bake_clip_box(transformed, viewport, scale) {
+        Some(vp) => transformed.intersection(&vp)?,
+        None => transformed,
+    };
     let (x, y, width, height) = device_rect(clipped, scale)?;
     let mut wrapped = Vec::with_capacity(group.len() + 2);
     wrapped.push(Command {
@@ -425,7 +452,10 @@ pub(crate) fn bake_rounded_clip(
     scale: f32,
     glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
-    let clipped = bounds.intersection(&viewport)?;
+    let clipped = match bake_clip_box(bounds, viewport, scale) {
+        Some(vp) => bounds.intersection(&vp)?,
+        None => bounds,
+    };
     let (ox, oy, ow, oh) = device_rect(clipped, scale)?;
     let mut painter =
         Painter::over_with_glyphs(Pixmap::new(ow, oh)?, list, images, videos, glyph_ctx);
@@ -476,7 +506,10 @@ pub(crate) fn bake_opacity_group(
     glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
     let raw = commands_bounds(group)?;
-    let clipped = raw.intersection(&viewport)?;
+    let clipped = match bake_clip_box(raw, viewport, scale) {
+        Some(vp) => raw.intersection(&vp)?,
+        None => raw,
+    };
     let (x, y, width, height) = device_rect(clipped, scale)?;
     let mut painter =
         Painter::over_with_glyphs(Pixmap::new(width, height)?, list, images, videos, glyph_ctx);
@@ -584,7 +617,10 @@ pub(crate) fn bake_shadow_cutout(
         bounds.width + 2. * (spread + reach),
         bounds.height + 2. * (spread + reach),
     );
-    let clipped = shape.intersection(&viewport)?;
+    let clipped = match bake_clip_box(shape, viewport, scale) {
+        Some(vp) => shape.intersection(&vp)?,
+        None => shape,
+    };
     let (x, y, width, height) = device_rect(clipped, scale)?;
     let cmd = [Command {
         clip: None,
