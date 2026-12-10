@@ -647,12 +647,14 @@ where
                     // It is a Syntax Error if any element of the LexicallyDeclaredNames of
                     // ClassStaticBlockStatementList also occurs in the VarDeclaredNames of
                     // ClassStaticBlockStatementList.
-                    for name in var_declared_names(&statement_list) {
-                        if lexical_names.contains(&name) {
-                            return Err(Error::general(
-                                "lexical name declared in var names",
-                                position,
-                            ));
+                    if !lexical_names.is_empty() {
+                        for name in var_declared_names(&statement_list) {
+                            if lexical_names.contains(&name) {
+                                return Err(Error::general(
+                                    "lexical name declared in var names",
+                                    position,
+                                ));
+                            }
                         }
                     }
 

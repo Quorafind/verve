@@ -268,28 +268,36 @@ impl BoxExtras {
     }
 
     fn same_but_looks(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                let BoxExtras {
-                    transform,
-                    sticky,
-                    calcs,
-                    grid_areas,
-                    picture,
-                    anchor,
-                    multicol,
-                } = a;
-                *transform == b.transform
-                    && *sticky == b.sticky
-                    && *calcs == b.calcs
-                    && *grid_areas == b.grid_areas
-                    && same_picture_layout(picture.as_ref(), b.picture.as_ref())
-                    && *anchor == b.anchor
-                    && *multicol == b.multicol
-            }
-            (Some(x), None) | (None, Some(x)) => x.is_empty(),
-        }
+        let sticky_a = a.map_or([None; 4], |e| e.sticky);
+        let sticky_b = b.map_or([None; 4], |e| e.sticky);
+        let calcs_a = a.and_then(|e| e.calcs.as_ref());
+        let calcs_b = b.and_then(|e| e.calcs.as_ref());
+        let areas_a = a.map(|e| &e.grid_areas).filter(|g| !g.is_empty());
+        let areas_b = b.map(|e| &e.grid_areas).filter(|g| !g.is_empty());
+        let picture_a = a.and_then(|e| e.picture.as_ref());
+        let picture_b = b.and_then(|e| e.picture.as_ref());
+        let anchor_a = a.and_then(|e| e.anchor.as_ref());
+        let anchor_b = b.and_then(|e| e.anchor.as_ref());
+        let multicol_a = a.and_then(|e| e.multicol);
+        let multicol_b = b.and_then(|e| e.multicol);
+        // Destructure to keep every `BoxExtras` field explicitly accounted for (`transform` is
+        // applied in `place()` / `paint()` and never changes Taffy layout geometry).
+        if let Some(BoxExtras {
+            transform: _,
+            sticky: _,
+            calcs: _,
+            grid_areas: _,
+            picture: _,
+            anchor: _,
+            multicol: _,
+        }) = a
+        {}
+        sticky_a == sticky_b
+            && calcs_a == calcs_b
+            && areas_a == areas_b
+            && same_picture_layout(picture_a, picture_b)
+            && anchor_a == anchor_b
+            && multicol_a == multicol_b
     }
 
     fn same_structure(a: Option<&BoxExtras>, b: Option<&BoxExtras>) -> bool {
@@ -322,26 +330,20 @@ impl BoxExtras {
     }
 }
 
-/// Whether two replaced-element pictures keep identical layout geometry (allowing a `<canvas>` to
-/// swap its generation key in place through `Step::Paint` without rebuilding `BoxTree`).
+/// Whether two replaced-element pictures keep identical layout geometry.
+///
+/// Both `BoxProps::same_but_looks` and `BoxProps::same_structure` already compare `style`,
+/// `follow`, `intrinsic`, and `baseline` explicitly; `BoxExtras::picture` itself only directs
+/// painting, so `None <-> Some(Picture)` and URL/key swaps stay incremental as long as neither
+/// side switches between a live `<video>` surface and a static picture.
 fn same_picture_layout(a: Option<&Replaced>, b: Option<&Replaced>) -> bool {
     if a == b {
         return true;
     }
-    let (Some(a), Some(b)) = (a, b) else {
-        return false;
+    let is_video = |r: Option<&Replaced>| {
+        r.is_some_and(|p| matches!(p.kind, crate::replaced::ReplacedKind::Video))
     };
-    let (crate::replaced::ReplacedKind::Picture(ka), crate::replaced::ReplacedKind::Picture(kb)) =
-        (a.kind, b.kind)
-    else {
-        return false;
-    };
-    let slot = crate::images::canvas_slot(ka);
-    slot.is_some()
-        && slot == crate::images::canvas_slot(kb)
-        && a.natural == b.natural
-        && a.fit == b.fit
-        && a.position == b.position
+    !is_video(a) && !is_video(b)
 }
 
 /// Everything layout and painting read of one node.
@@ -373,6 +375,8 @@ pub(crate) struct BoxProps {
     pub padding_percent: [Option<VerticalPadding>; 2],
     /// CSS Sizing Level 3 intrinsic width keyword (`min-content`, `max-content`, `fit-content`).
     pub intrinsic_width: Option<IntrinsicSize>,
+    /// CSS Sizing Level 3 intrinsic height keyword (`min-content`, `max-content`, `fit-content`).
+    pub intrinsic_height: bool,
     /// The height of the one line a field shows when the field centres it in its box (an input,
     /// a drop-down, a push button), which layout does where it reads the padding.
     pub centre: Option<f32>,
@@ -478,6 +482,7 @@ impl BoxProps {
             draws_itself: false,
             padding_percent: [None; 2],
             intrinsic_width: None,
+            intrinsic_height: false,
             centre: None,
             unsupported: 0,
             follow: Follow::Nothing,
@@ -609,23 +614,25 @@ impl BoxProps {
         &self,
         other: &BoxProps,
         taffy_style: Option<&taffy::Style>,
+        allow_contains_fixed_flip: bool,
     ) -> bool {
         let BoxProps {
             display,
             position,
             float,
-            z_index,
+            z_index: _,
             order,
             opacity: _,
             overflow,
             style: _,
             paint: _,
             input: _,
-            isolated,
+            isolated: _,
             contains_fixed,
             draws_itself,
             padding_percent,
             intrinsic_width,
+            intrinsic_height,
             centre,
             unsupported,
             follow,
@@ -638,19 +645,19 @@ impl BoxProps {
         *display == other.display
             && *position == other.position
             && *float == other.float
-            && *z_index == other.z_index
             && *order == other.order
             && *overflow == other.overflow
             && *intrinsic_width == other.intrinsic_width
+            && *intrinsic_height == other.intrinsic_height
             && self
                 .style
                 .as_deref()
                 .or(taffy_style)
                 .is_some_and(|style| Some(style) == other.style.as_deref())
-            && *isolated == other.isolated
-            && *contains_fixed == other.contains_fixed
+            && (allow_contains_fixed_flip || *contains_fixed == other.contains_fixed)
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
+            && *intrinsic_height == other.intrinsic_height
             && *centre == other.centre
             && *unsupported == other.unsupported
             && *follow == other.follow
@@ -681,9 +688,10 @@ impl BoxProps {
             draws_itself,
             padding_percent,
             intrinsic_width: _,
+            intrinsic_height,
             centre,
             unsupported: _,
-            follow,
+            follow: _,
             intrinsic,
             baseline,
             top_layer,
@@ -699,8 +707,8 @@ impl BoxProps {
             && *contains_fixed == other.contains_fixed
             && *draws_itself == other.draws_itself
             && *padding_percent == other.padding_percent
+            && *intrinsic_height == other.intrinsic_height
             && *centre == other.centre
-            && *follow == other.follow
             && *intrinsic == other.intrinsic
             && *baseline == other.baseline
             && *top_layer == other.top_layer
@@ -800,6 +808,7 @@ struct Reader<'a> {
     padding_percent: [Option<VerticalPadding>; 2],
     calcs: Vec<CalcExpr>,
     intrinsic_width: Option<IntrinsicSize>,
+    intrinsic_height: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -815,6 +824,7 @@ impl<'a> Reader<'a> {
             padding_percent: [None; 2],
             calcs: Vec::new(),
             intrinsic_width: None,
+            intrinsic_height: false,
         };
         if let Some(size) = reader
             .text("font-size")
@@ -997,6 +1007,7 @@ pub(crate) fn read(context: &ReadContext, node: NodeId) -> BoxProps {
         draws_itself: false,
         padding_percent: reader.padding_percent,
         intrinsic_width: reader.intrinsic_width,
+        intrinsic_height: reader.intrinsic_height,
         centre: crate::controls::centred_line(snapshot, node),
         unsupported: reader.unsupported,
         style: Some(Rc::new(style)),

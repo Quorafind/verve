@@ -7,7 +7,7 @@ use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MemFlagsData, SigRef, 
 use crate::index::{AllocId, FsId, ValueId};
 use crate::ir::{DeoptReason, FsValue, Func, Repr};
 
-use super::{DeoptLayout, LowerError, Lowerer, PendingDeopt, ValRes, jcx_offset};
+use super::{DeoptLayout, EntryMode, LowerError, Lowerer, PendingDeopt, ValRes, jcx_offset};
 
 impl Lowerer<'_, '_> {
     pub(super) fn register_deopt(
@@ -24,6 +24,25 @@ impl Lowerer<'_, '_> {
         reason: DeoptReason,
         call_ret: Option<Value>,
     ) -> Result<Block, LowerError> {
+        if let EntryMode::FastReg {
+            ref mut deopt_hole_bb,
+            ..
+        } = self.mode
+        {
+            if let Some(bb) = *deopt_hole_bb {
+                return Ok(bb);
+            }
+            let bb = self.b.create_block();
+            self.b.set_cold_block(bb);
+            if let EntryMode::FastReg {
+                ref mut deopt_hole_bb,
+                ..
+            } = self.mode
+            {
+                *deopt_hole_bb = Some(bb);
+            }
+            return Ok(bb);
+        }
         if call_ret.is_none()
             && let Some(&existing) = self.deopt_dedup.get(&(fs, reason))
         {
@@ -77,11 +96,13 @@ impl Lowerer<'_, '_> {
         let id_arg = self.b.ins().iconst(I32, i64::from(exit.deopt_id));
         if !exit.live_values.is_empty() || exit.call_ret.is_some() {
             let buf = self.load_jcx_ptr(jit_context_offsets::DEOPT_BUF);
-            let spill_bb = self.cold_block();
-            self.b
-                .ins()
-                .brif(buf, spill_bb, &[], tail_bb, &[BlockArg::Value(id_arg)]);
-            self.b.switch_to_block(spill_bb);
+            if !self.inline_immix_wb {
+                let spill_bb = self.cold_block();
+                self.b
+                    .ins()
+                    .brif(buf, spill_bb, &[], tail_bb, &[BlockArg::Value(id_arg)]);
+                self.b.switch_to_block(spill_bb);
+            }
             for (slot, &vid) in exit.live_values.iter().enumerate() {
                 let encoded = self.encode_deopt_value(vid)?;
                 let off = slot

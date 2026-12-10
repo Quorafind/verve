@@ -1401,3 +1401,21 @@ fn randomized_generational_oracle_3000_steps() {
     }
     assert!(seen.values().all(|&c| c == 1));
 }
+
+#[test]
+fn external_memory_pressure_triggers_full_gc_and_resets_threshold() {
+    let mut heap = Heap::new();
+    assert!(!heap.should_collect_full());
+
+    crate::record_external_alloc(crate::DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES - 1);
+    assert!(!heap.should_collect_full());
+
+    crate::record_external_alloc(1);
+    assert!(heap.should_collect_full());
+    assert!(heap.should_collect());
+    assert_eq!(heap.collect_recommended(&[]), GcKind::Full);
+    assert!(!heap.should_collect_full());
+
+    crate::record_external_free(crate::DEFAULT_EXTERNAL_GC_THRESHOLD_BYTES);
+    assert!(!heap.should_collect_full());
+}

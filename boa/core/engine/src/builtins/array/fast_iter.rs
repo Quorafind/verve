@@ -18,7 +18,7 @@ use super::fast::array_species_is_default;
 use super::{Array, compare_array_elements, stable_sort_by};
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-use crate::vm::opt::direct::js_value_to_raw_fast;
+use crate::vm::opt::direct::{T2FastRegFn, js_value_to_raw_fast};
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 use crate::vm::opt::{DirectT2Batch, DirectT2Callback};
 
@@ -196,7 +196,7 @@ enum RawOrJsOut {
     PrimitiveRaws(Vec<RawValue>, ElementsKind),
     /// Pre-allocated GC-rooted `ElementsCell` storing zero-finalizer `HeapString` and primitive
     /// outputs directly without intermediate `Vec<JsValue>` or `JsString` copies.
-    HeapElements(crate::object::shape::v2::TempRoot, u32, u32),
+    HeapElements(crate::object::shape::v2::TempRoot, u32, u32, ElementsKind),
     Values(Vec<JsValue>),
 }
 
@@ -207,7 +207,7 @@ impl RawOrJsOut {
     }
 
     fn is_heap_elements(&self) -> bool {
-        matches!(self, Self::HeapElements(_, _, _))
+        matches!(self, Self::HeapElements(_, _, _, _))
     }
 
     fn ensure_heap_elements(&mut self, total_len: usize, context: &mut Context) {
@@ -217,27 +217,29 @@ impl RawOrJsOut {
         let cap = u32::try_from(total_len).expect("dense array length fits in u32");
         let elems = Elements::alloc_in(cap, &mut context.heap);
         let root = crate::object::shape::v2::TempRoot::new(elems.cell_ptr());
-        let prev = core::mem::replace(self, Self::HeapElements(root, 0, cap));
-        let Self::HeapElements(ref r, ref mut written, _) = *self else {
+        let prev = core::mem::replace(self, Self::HeapElements(root, 0, cap, ElementsKind::Empty));
+        let Self::HeapElements(ref r, ref mut written, _, ref mut kind) = *self else {
             unreachable!()
         };
         let target = Elements::from_cell(r.cell_ptr());
         match prev {
-            Self::PrimitiveRaws(raws, _) => {
+            Self::PrimitiveRaws(raws, prev_kind) => {
+                *kind = prev_kind;
                 for (i, raw) in raws.into_iter().enumerate() {
                     #[allow(clippy::cast_possible_truncation)]
-                    target.set_raw(i as u32, TracedValue::from_non_rc_bits(raw.to_bits()));
+                    target.set_raw_primitive_fast(i as u32, raw);
                     *written += 1;
                 }
             }
             Self::Values(vals) => {
+                *kind = ElementsKind::PackedAny;
                 for (i, val) in vals.into_iter().enumerate() {
                     #[allow(clippy::cast_possible_truncation)]
                     target.set_raw(i as u32, TracedValue::from_js_value(val));
                     *written += 1;
                 }
             }
-            Self::HeapElements(_, _, _) => unreachable!(),
+            Self::HeapElements(_, _, _, _) => unreachable!(),
         }
     }
 
@@ -248,17 +250,22 @@ impl RawOrJsOut {
                 *kind = join_primitive_raw_kind(*kind, raw);
                 raws.push(raw);
             }
-            Self::HeapElements(root, written, cap) if is_non_rc_raw(raw) && *written < *cap => {
-                Elements::from_cell(root.cell_ptr())
-                    .set_raw(*written, TracedValue::from_non_rc_bits(raw.to_bits()));
+            Self::HeapElements(root, written, cap, kind) if *written < *cap => {
+                if is_unmanaged_primitive(raw) {
+                    *kind = join_primitive_raw_kind(*kind, raw);
+                    Elements::from_cell(root.cell_ptr()).set_raw_primitive_fast(*written, raw);
+                } else if is_non_rc_raw(raw) {
+                    *kind = ElementsKind::PackedAny;
+                    Elements::from_cell(root.cell_ptr())
+                        .set_raw(*written, TracedValue::from_non_rc_bits(raw.to_bits()));
+                } else {
+                    *kind = ElementsKind::PackedAny;
+                    Elements::from_cell(root.cell_ptr())
+                        .set_raw(*written, TracedValue::clone_from_raw(raw));
+                }
                 *written += 1;
             }
-            Self::HeapElements(root, written, cap) if *written < *cap => {
-                Elements::from_cell(root.cell_ptr())
-                    .set_raw(*written, TracedValue::clone_from_raw(raw));
-                *written += 1;
-            }
-            Self::PrimitiveRaws(_, _) | Self::HeapElements(_, _, _) => {
+            Self::PrimitiveRaws(_, _) | Self::HeapElements(_, _, _, _) => {
                 let js = TracedValue::clone_from_raw(raw).to_js_value();
                 self.promote_to_values().push(js);
             }
@@ -281,12 +288,20 @@ impl RawOrJsOut {
                 }
                 self.promote_to_values().push(val);
             }
-            Self::HeapElements(root, written, cap) if *written < *cap => {
-                Elements::from_cell(root.cell_ptr())
-                    .set_raw(*written, TracedValue::from_js_value(val));
+            Self::HeapElements(root, written, cap, kind) if *written < *cap => {
+                if let Some(raw) = js_value_to_raw_fast(&val)
+                    && is_unmanaged_primitive(raw)
+                {
+                    *kind = join_primitive_raw_kind(*kind, raw);
+                    Elements::from_cell(root.cell_ptr()).set_raw_primitive_fast(*written, raw);
+                } else {
+                    *kind = ElementsKind::PackedAny;
+                    Elements::from_cell(root.cell_ptr())
+                        .set_raw(*written, TracedValue::from_js_value(val));
+                }
                 *written += 1;
             }
-            Self::HeapElements(_, _, _) => {
+            Self::HeapElements(_, _, _, _) => {
                 self.promote_to_values().push(val);
             }
             Self::Values(vals) => vals.push(val),
@@ -300,7 +315,7 @@ impl RawOrJsOut {
                 .iter()
                 .map(|&r| TracedValue::clone_from_raw(r).to_js_value())
                 .collect(),
-            Self::HeapElements(root, written, _) => {
+            Self::HeapElements(root, written, _, _) => {
                 let elems = Elements::from_cell(root.cell_ptr());
                 (0..*written)
                     .map(|i| elems.get_js_value(i).unwrap_or_default())
@@ -311,7 +326,7 @@ impl RawOrJsOut {
         *self = Self::Values(vals);
         match self {
             Self::Values(vals) => vals,
-            Self::PrimitiveRaws(_, _) | Self::HeapElements(_, _, _) => unreachable!(),
+            Self::PrimitiveRaws(_, _) | Self::HeapElements(_, _, _, _) => unreachable!(),
         }
     }
 
@@ -321,7 +336,7 @@ impl RawOrJsOut {
                 .into_iter()
                 .map(|r| TracedValue::clone_from_raw(r).to_js_value())
                 .collect(),
-            Self::HeapElements(root, written, _) => {
+            Self::HeapElements(root, written, _, _) => {
                 let elems = Elements::from_cell(root.cell_ptr());
                 (0..written)
                     .map(|i| elems.get_js_value(i).unwrap_or_default())
@@ -345,15 +360,20 @@ impl RawOrJsOut {
                     .create_array_in(len, elems, kind, &mut context.heap)
                     .into()
             }
-            Self::HeapElements(root, written, _) => {
+            Self::HeapElements(root, written, _, kind) => {
                 let elems = Some(Elements::from_cell(root.cell_ptr()));
+                let final_kind = if written == 0 {
+                    ElementsKind::Empty
+                } else {
+                    kind
+                };
                 context
                     .vm
                     .realm()
                     .intrinsics()
                     .templates()
                     .array()
-                    .create_array_in(written, elems, ElementsKind::PackedAny, &mut context.heap)
+                    .create_array_in(written, elems, final_kind, &mut context.heap)
                     .into()
             }
             Self::Values(vals) => Array::create_array_from_list(vals, context).into(),
@@ -380,50 +400,85 @@ impl Array {
         }
         let kind_before = guard.properties().elements_kind();
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        if is_numeric_elements_kind(kind_before)
-            && let Some(mut raw_items) = copy_dense_present_raws(guard.properties(), dense_len)
-        {
-            drop(guard);
+        if is_numeric_elements_kind(kind_before) {
             let mut fast = FastCallback::new(comparefn);
-            let mut batch: Option<DirectT2Batch> = None;
-            let mut batch_epoch = u64::MAX;
-            stable_sort_by(&mut raw_items, |&x, &y| {
-                let cur_epoch = context.heap.stats().collections;
-                if batch.is_none() || batch_epoch != cur_epoch {
-                    batch = fast.begin_batch(context);
-                    batch_epoch = cur_epoch;
-                }
-                if let Some(b) = batch.as_mut() {
-                    if let Some(raw) = b.call_2(x, y)
-                        && let Some(ord) = raw_cmp_ordering(raw)
-                    {
-                        return Ok(ord);
+            // Zero-copy in-place fast path when receiver is a non-COW numeric array (packed or
+            // full holey without holes/undefined) and comparator has a `fast_reg` T2 entry.
+            let can_sort_in_place = obj.extensible()
+                && obj.array_length_writable()
+                && guard
+                    .properties()
+                    .dense_elements()
+                    .is_some_and(|e| !e.is_cow() && (e.capacity() as usize) >= dense_len);
+            if can_sort_in_place {
+                let elems = guard
+                    .properties()
+                    .dense_elements()
+                    .expect("verified dense elements");
+                let all_numeric = !kind_before.is_holey()
+                    || (0..dense_len).all(|i| {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let r = elems.get_raw(i as u32);
+                        matches!(r.tag(), ValueTag::Int32 | ValueTag::Float64)
+                    });
+                drop(guard);
+                if all_numeric
+                    && let Some(mut batch) = fast.begin_batch(context)
+                    && let Some((func, jcx_ptr, env_bits)) = batch.fast_reg_2_parts()
+                {
+                    // SAFETY: `elems` is a live non-COW numeric `ElementsCell` with
+                    // `capacity >= dense_len` and every slot in `0..dense_len` verified Int32/Float64;
+                    // `func` is pure read-only (zero GC, zero mutation).
+                    let slice = unsafe { elems.as_primitive_raws_mut(dense_len) };
+                    let in_place_res = try_stable_sort_raw_fast_reg(slice, func, jcx_ptr, env_bits);
+                    drop(batch);
+                    match in_place_res {
+                        Ok(()) => return Ok(Some(obj.clone().into())),
+                        Err(fallback_items) => {
+                            fast.note_deopt();
+                            let mut raw_items = fallback_items;
+                            sort_raw_items_general(&mut raw_items, &mut fast, comparefn, context)?;
+                            if raw_items.len() == dense_len
+                                && write_back_dense_raws_same_kind(
+                                    obj,
+                                    kind_before,
+                                    &raw_items,
+                                    context,
+                                )
+                            {
+                                return Ok(Some(obj.clone().into()));
+                            }
+                            return finish_raw_sort_writeback(obj, dense_len, raw_items, context);
+                        }
                     }
-                    batch = None;
-                    fast.note_deopt();
                 }
-                let x_js = TracedValue::clone_from_raw(x).to_js_value();
-                let y_js = TracedValue::clone_from_raw(y).to_js_value();
-                compare_array_elements(&x_js, &y_js, Some(comparefn), context)
-            })?;
-            if raw_items.len() == dense_len
-                && write_back_dense_raws_same_kind(obj, kind_before, &raw_items, context)
-            {
-                return Ok(Some(obj.clone().into()));
+                // Comparator not yet T2-compiled or array contains holes/undefined: copy present elements once.
+                let Some((guard2, _)) = Self::plain_dense_or_holey_array(obj, context) else {
+                    return Ok(None);
+                };
+                if let Some(mut raw_items) = copy_dense_present_raws(guard2.properties(), dense_len)
+                {
+                    drop(guard2);
+                    sort_raw_items_general(&mut raw_items, &mut fast, comparefn, context)?;
+                    if raw_items.len() == dense_len
+                        && write_back_dense_raws_same_kind(obj, kind_before, &raw_items, context)
+                    {
+                        return Ok(Some(obj.clone().into()));
+                    }
+                    return finish_raw_sort_writeback(obj, dense_len, raw_items, context);
+                }
+                return Ok(None);
             }
-            let item_count = raw_items.len();
-            for (j, raw) in raw_items.into_iter().enumerate() {
-                obj.set(
-                    j,
-                    TracedValue::clone_from_raw(raw).to_js_value(),
-                    true,
-                    context,
-                )?;
+            if let Some(mut raw_items) = copy_dense_present_raws(guard.properties(), dense_len) {
+                drop(guard);
+                sort_raw_items_general(&mut raw_items, &mut fast, comparefn, context)?;
+                if raw_items.len() == dense_len
+                    && write_back_dense_raws_same_kind(obj, kind_before, &raw_items, context)
+                {
+                    return Ok(Some(obj.clone().into()));
+                }
+                return finish_raw_sort_writeback(obj, dense_len, raw_items, context);
             }
-            for j in item_count..dense_len {
-                obj.delete_property_or_throw(j, context)?;
-            }
-            return Ok(Some(obj.clone().into()));
         }
 
         let Some(mut items) = copy_dense_present_to_vec(guard.properties(), dense_len) else {
@@ -482,7 +537,13 @@ impl Array {
 
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
-            let mut out = RawOrJsOut::with_capacity(dense_len);
+            let mut out = if dense_len >= 1024 {
+                let mut o_buf = RawOrJsOut::with_capacity(0);
+                o_buf.ensure_heap_elements(dense_len, context);
+                o_buf
+            } else {
+                RawOrJsOut::with_capacity(dense_len)
+            };
             let mut fast = FastCallback::new(callback);
             let mut k = 0u64;
             while k < len {
@@ -495,24 +556,71 @@ impl Array {
                         continue;
                     }
                     let mut hit_hole = false;
-                    while k < limit {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let raw = elems.get_raw(k as u32);
-                        if raw.is_hole() {
-                            hit_hole = true;
-                            break;
-                        }
-                        if !is_non_rc_raw(raw) {
-                            break;
-                        }
-                        let Some(mapped) = batch.call_3(raw, u64_to_raw(k), arr_raw) else {
-                            if !batch.is_tlab_exhausted() {
-                                fast.note_deopt();
-                            }
-                            break;
+                    if !batch.is_alloc_string()
+                        && let Some((func, jcx_ptr, env_bits, uses_env)) = batch.fast_reg_3_parts()
+                        && let RawOrJsOut::HeapElements(
+                            ref root,
+                            ref mut written,
+                            cap,
+                            ref mut kind,
+                        ) = out
+                        && (*written as usize) + (limit - k) as usize <= cap as usize
+                    {
+                        let out_elems = Elements::from_cell(root.cell_ptr());
+                        let third = if uses_env {
+                            env_bits
+                        } else {
+                            arr_raw.to_bits()
                         };
-                        out.push_raw(mapped);
-                        k += 1;
+                        while k < limit {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let raw = elems.get_raw(k as u32);
+                            if raw.is_hole() {
+                                hit_hole = true;
+                                break;
+                            }
+                            if !is_non_rc_raw(raw) {
+                                break;
+                            }
+                            // SAFETY: `func` is a verified pure read-only `T2FastRegFn` leaf entry.
+                            let bits = unsafe {
+                                func(jcx_ptr, raw.to_bits(), u64_to_raw(k).to_bits(), third)
+                            };
+                            if bits == boa_jit_abi::HOLE_BITS {
+                                fast.note_deopt();
+                                break;
+                            }
+                            let mapped = RawValue::from_bits(bits);
+                            if !is_unmanaged_primitive(mapped) {
+                                out.push_raw(mapped);
+                                k += 1;
+                                break;
+                            }
+                            *kind = join_primitive_raw_kind(*kind, mapped);
+                            out_elems.set_raw_primitive_fast(*written, mapped);
+                            *written += 1;
+                            k += 1;
+                        }
+                    } else {
+                        while k < limit {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let raw = elems.get_raw(k as u32);
+                            if raw.is_hole() {
+                                hit_hole = true;
+                                break;
+                            }
+                            if !is_non_rc_raw(raw) {
+                                break;
+                            }
+                            let Some(mapped) = batch.call_3(raw, u64_to_raw(k), arr_raw) else {
+                                if !batch.is_tlab_exhausted() {
+                                    fast.note_deopt();
+                                }
+                                break;
+                            };
+                            out.push_raw(mapped);
+                            k += 1;
+                        }
                     }
                     drop(batch);
                     if hit_hole {
@@ -591,7 +699,7 @@ impl Array {
 
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
-            let mut out = RawOrJsOut::with_capacity((dense_len / 4).clamp(16, 4096));
+            let mut out = RawOrJsOut::with_capacity((dense_len / 4).clamp(16, 262_144));
             let mut fast = FastCallback::new(callback);
             let mut k = 0u64;
             while k < len {
@@ -599,29 +707,69 @@ impl Array {
                     && let Some(mut batch) = fast.begin_batch(context)
                 {
                     let mut hit_hole = false;
-                    while k < limit {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let raw = elems.get_raw(k as u32);
-                        if raw.is_hole() {
-                            hit_hole = true;
-                            break;
-                        }
-                        if !is_non_rc_raw(raw) {
-                            break;
-                        }
-                        let Some(res) = batch.call_3(raw, u64_to_raw(k), arr_raw) else {
-                            fast.note_deopt();
-                            break;
-                        };
-                        let selected = if let Some(b) = raw_to_boolean_fast(res) {
-                            b
+                    if let Some((func, jcx_ptr, env_bits, uses_env)) = batch.fast_reg_3_parts()
+                        && let RawOrJsOut::PrimitiveRaws(ref mut raws, ref mut kind) = out
+                    {
+                        let third = if uses_env {
+                            env_bits
                         } else {
-                            TracedValue::clone_from_raw(res).to_js_value().to_boolean()
+                            arr_raw.to_bits()
                         };
-                        if selected {
-                            out.push_raw(raw);
+                        while k < limit {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let raw = elems.get_raw(k as u32);
+                            if raw.is_hole() {
+                                hit_hole = true;
+                                break;
+                            }
+                            if !is_unmanaged_primitive(raw) {
+                                break;
+                            }
+                            // SAFETY: `func` is a verified pure read-only `T2FastRegFn` leaf entry.
+                            let bits = unsafe {
+                                func(jcx_ptr, raw.to_bits(), u64_to_raw(k).to_bits(), third)
+                            };
+                            if bits == boa_jit_abi::HOLE_BITS {
+                                fast.note_deopt();
+                                break;
+                            }
+                            let res = RawValue::from_bits(bits);
+                            let selected = if let Some(b) = raw_to_boolean_fast(res) {
+                                b
+                            } else {
+                                TracedValue::clone_from_raw(res).to_js_value().to_boolean()
+                            };
+                            if selected {
+                                *kind = join_primitive_raw_kind(*kind, raw);
+                                raws.push(raw);
+                            }
+                            k += 1;
                         }
-                        k += 1;
+                    } else {
+                        while k < limit {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let raw = elems.get_raw(k as u32);
+                            if raw.is_hole() {
+                                hit_hole = true;
+                                break;
+                            }
+                            if !is_non_rc_raw(raw) {
+                                break;
+                            }
+                            let Some(res) = batch.call_3(raw, u64_to_raw(k), arr_raw) else {
+                                fast.note_deopt();
+                                break;
+                            };
+                            let selected = if let Some(b) = raw_to_boolean_fast(res) {
+                                b
+                            } else {
+                                TracedValue::clone_from_raw(res).to_js_value().to_boolean()
+                            };
+                            if selected {
+                                out.push_raw(raw);
+                            }
+                            k += 1;
+                        }
                     }
                     if hit_hole {
                         return finish_filter_slow(
@@ -732,23 +880,52 @@ impl Array {
                     && let Some(mut batch) = fast.begin_batch(context)
                 {
                     let mut advanced = false;
-                    while k < limit {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let elem_raw = elems.get_raw(k as u32);
-                        if !is_non_rc_raw(elem_raw) {
-                            break;
+                    if let Some((func, jcx_ptr, env_bits, uses_env)) = batch.fast_reg_3_parts() {
+                        while k < limit {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let elem_raw = elems.get_raw(k as u32);
+                            if !is_non_rc_raw(elem_raw) {
+                                break;
+                            }
+                            let third = if uses_env {
+                                env_bits
+                            } else {
+                                u64_to_raw(k).to_bits()
+                            };
+                            // SAFETY: `func` is a verified pure read-only `T2FastRegFn` leaf entry.
+                            let bits = unsafe {
+                                func(jcx_ptr, acc_raw.to_bits(), elem_raw.to_bits(), third)
+                            };
+                            if bits == boa_jit_abi::HOLE_BITS {
+                                fast.note_deopt();
+                                break;
+                            }
+                            acc_raw = RawValue::from_bits(bits);
+                            advanced = true;
+                            k += 1;
+                            if !is_non_rc_raw(acc_raw) {
+                                break;
+                            }
                         }
-                        let Some(next_acc) =
-                            batch.call_4(acc_raw, elem_raw, u64_to_raw(k), arr_raw)
-                        else {
-                            fast.note_deopt();
-                            break;
-                        };
-                        acc_raw = next_acc;
-                        advanced = true;
-                        k += 1;
-                        if !is_non_rc_raw(acc_raw) {
-                            break;
+                    } else {
+                        while k < limit {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let elem_raw = elems.get_raw(k as u32);
+                            if !is_non_rc_raw(elem_raw) {
+                                break;
+                            }
+                            let Some(next_acc) =
+                                batch.call_4(acc_raw, elem_raw, u64_to_raw(k), arr_raw)
+                            else {
+                                fast.note_deopt();
+                                break;
+                            };
+                            acc_raw = next_acc;
+                            advanced = true;
+                            k += 1;
+                            if !is_non_rc_raw(acc_raw) {
+                                break;
+                            }
                         }
                     }
                     if advanced {
@@ -800,6 +977,370 @@ impl Array {
             Ok(Some(acc))
         }
     }
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn cmp_fast_reg_gt(
+    func: T2FastRegFn,
+    jcx: *mut boa_jit_abi::JitContext,
+    env_bits: u64,
+    a: RawValue,
+    b: RawValue,
+) -> Option<bool> {
+    // SAFETY: `func` is a verified pure read-only `T2FastRegFn` leaf entry.
+    let bits = unsafe { func(jcx, a.to_bits(), b.to_bits(), env_bits) };
+    if (bits >> 48) == (boa_jit_abi::INT32_TAG >> 48) {
+        #[allow(clippy::cast_possible_truncation)]
+        return Some((bits as i32) > 0);
+    }
+    if bits == boa_jit_abi::HOLE_BITS {
+        return None;
+    }
+    raw_cmp_ordering(RawValue::from_bits(bits)).map(|ord| ord == Ordering::Greater)
+}
+
+/// Zero-copy, zero-`Vec::push`, pointer-based stable bottom-up merge sort directly over `items`
+/// using a pure read-only register-passed `T2FastRegFn` comparator.
+///
+/// On comparator deoptimization (`HOLE_BITS` or non-numeric result), returns `Err(perm)` holding
+/// an intact permutation of all original elements so the caller can finish stably via JS fallback.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+fn try_stable_sort_raw_fast_reg(
+    items: &mut [RawValue],
+    func: T2FastRegFn,
+    jcx: *mut boa_jit_abi::JitContext,
+    env_bits: u64,
+) -> Result<(), Vec<RawValue>> {
+    const RUN: usize = 32;
+    let len = items.len();
+    if len < 2 {
+        return Ok(());
+    }
+
+    // 1. Sort each `RUN`-element block with shift-based insertion sort (zero extra swaps).
+    let mut start = 0usize;
+    while start < len {
+        let end = (start + RUN).min(len);
+        for i in (start + 1)..end {
+            let key = items[i];
+            let Some(gt0) = cmp_fast_reg_gt(func, jcx, env_bits, items[i - 1], key) else {
+                return Err(items.to_vec());
+            };
+            if !gt0 {
+                continue;
+            }
+            items[i] = items[i - 1];
+            let mut j = i - 1;
+            while j > start {
+                let Some(gt) = cmp_fast_reg_gt(func, jcx, env_bits, items[j - 1], key) else {
+                    items[j] = key;
+                    return Err(items.to_vec());
+                };
+                if !gt {
+                    break;
+                }
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = key;
+        }
+        start = end;
+    }
+
+    if len <= RUN {
+        return Ok(());
+    }
+
+    // 2. Ping-pong bottom-up pointer merge with a single pre-allocated scratch buffer.
+    merge_runs_raw_fast_reg(items, RUN, func, jcx, env_bits)
+}
+
+/// Bottom-up pointer merge over `items` whose blocks of size `init_width` are already sorted.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+fn merge_runs_raw_fast_reg(
+    items: &mut [RawValue],
+    init_width: usize,
+    func: T2FastRegFn,
+    jcx: *mut boa_jit_abi::JitContext,
+    env_bits: u64,
+) -> Result<(), Vec<RawValue>> {
+    let len = items.len();
+    let mut scratch = vec![RawValue::UNDEFINED; len];
+    let mut in_scratch = false;
+    let mut width = init_width;
+    while width < len {
+        let (src, dst): (&[RawValue], &mut [RawValue]) = if in_scratch {
+            (&scratch, items)
+        } else {
+            (items, &mut scratch)
+        };
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        let mut lo = 0usize;
+        while lo < len {
+            let mid = (lo + width).min(len);
+            let hi = (lo + width * 2).min(len);
+            if mid == hi {
+                // SAFETY: Non-overlapping slices within `0..len`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src_ptr.add(lo), dst_ptr.add(lo), hi - lo);
+                }
+                break;
+            }
+            // SAFETY: `mid - 1 < mid < len`.
+            let (left_last, right_first) = unsafe { (*src_ptr.add(mid - 1), *src_ptr.add(mid)) };
+            let Some(need_merge) = cmp_fast_reg_gt(func, jcx, env_bits, left_last, right_first)
+            else {
+                return Err(if in_scratch { scratch } else { items.to_vec() });
+            };
+            if !need_merge {
+                // SAFETY: Non-overlapping slices within `0..len`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src_ptr.add(lo), dst_ptr.add(lo), hi - lo);
+                }
+                lo = hi;
+                continue;
+            }
+            let mut l = lo;
+            let mut r = mid;
+            let mut out = lo;
+            // SAFETY: `lo <= l < mid`, `mid <= r < hi <= len`, `out == lo + (l-lo) + (r-mid) < hi`.
+            unsafe {
+                let mut lv = *src_ptr.add(l);
+                let mut rv = *src_ptr.add(r);
+                loop {
+                    let Some(take_right) = cmp_fast_reg_gt(func, jcx, env_bits, lv, rv) else {
+                        return Err(if in_scratch { scratch } else { items.to_vec() });
+                    };
+                    if take_right {
+                        dst_ptr.add(out).write(rv);
+                        out += 1;
+                        r += 1;
+                        if r == hi {
+                            core::ptr::copy_nonoverlapping(
+                                src_ptr.add(l),
+                                dst_ptr.add(out),
+                                mid - l,
+                            );
+                            break;
+                        }
+                        rv = *src_ptr.add(r);
+                    } else {
+                        dst_ptr.add(out).write(lv);
+                        out += 1;
+                        l += 1;
+                        if l == mid {
+                            core::ptr::copy_nonoverlapping(
+                                src_ptr.add(r),
+                                dst_ptr.add(out),
+                                hi - r,
+                            );
+                            break;
+                        }
+                        lv = *src_ptr.add(l);
+                    }
+                }
+            }
+            lo = hi;
+        }
+        in_scratch = !in_scratch;
+        width *= 2;
+    }
+
+    if in_scratch {
+        items.copy_from_slice(&scratch);
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn cmp_raw_general_gt(
+    x: RawValue,
+    y: RawValue,
+    batch: &mut Option<DirectT2Batch>,
+    slow_calls: &mut u32,
+    fast: &mut FastCallback,
+    comparefn: &JsObject,
+    context: &mut Context,
+) -> JsResult<bool> {
+    if let Some(b) = batch.as_mut() {
+        if let Some(raw) = b.call_2(x, y)
+            && let Some(ord) = raw_cmp_ordering(raw)
+        {
+            return Ok(ord == Ordering::Greater);
+        }
+        *batch = None;
+        fast.note_deopt();
+    }
+    let x_js = TracedValue::clone_from_raw(x).to_js_value();
+    let y_js = TracedValue::clone_from_raw(y).to_js_value();
+    let ord = compare_array_elements(&x_js, &y_js, Some(comparefn), context)?;
+    *slow_calls = slow_calls.wrapping_add(1);
+    if *slow_calls == 1 || slow_calls.trailing_zeros() >= 5 {
+        *batch = fast.begin_batch(context);
+    }
+    Ok(ord == Ordering::Greater)
+}
+
+/// Fallible pointer-based stable merge sort over `RawValue`s supporting mid-sort T2 warmup and
+/// transparent deoptimization back to `compare_array_elements`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+fn sort_raw_items_general(
+    raw_items: &mut [RawValue],
+    fast: &mut FastCallback,
+    comparefn: &JsObject,
+    context: &mut Context,
+) -> JsResult<()> {
+    const RUN: usize = 32;
+    let len = raw_items.len();
+    if len < 2 {
+        return Ok(());
+    }
+    let mut batch: Option<DirectT2Batch> = fast.begin_batch(context);
+    let mut slow_calls = 0u32;
+
+    let mut start = 0usize;
+    while start < len {
+        let end = (start + RUN).min(len);
+        for i in (start + 1)..end {
+            let key = raw_items[i];
+            if !cmp_raw_general_gt(
+                raw_items[i - 1],
+                key,
+                &mut batch,
+                &mut slow_calls,
+                fast,
+                comparefn,
+                context,
+            )? {
+                continue;
+            }
+            raw_items[i] = raw_items[i - 1];
+            let mut j = i - 1;
+            while j > start
+                && cmp_raw_general_gt(
+                    raw_items[j - 1],
+                    key,
+                    &mut batch,
+                    &mut slow_calls,
+                    fast,
+                    comparefn,
+                    context,
+                )?
+            {
+                raw_items[j] = raw_items[j - 1];
+                j -= 1;
+            }
+            raw_items[j] = key;
+        }
+        start = end;
+    }
+
+    if len <= RUN {
+        return Ok(());
+    }
+
+    // If insertion sort warmed the comparator into a `fast_reg` T2 entry, finish the entire
+    // merge phase with the zero-branch pointer loop (90%+ of comparisons on large arrays).
+    if let Some(b) = batch.as_mut()
+        && let Some((func, jcx_ptr, env_bits)) = b.fast_reg_2_parts()
+    {
+        match merge_runs_raw_fast_reg(raw_items, RUN, func, jcx_ptr, env_bits) {
+            Ok(()) => return Ok(()),
+            Err(perm) => {
+                raw_items.copy_from_slice(&perm);
+                drop(batch);
+                fast.note_deopt();
+                return sort_raw_items_general(raw_items, fast, comparefn, context);
+            }
+        }
+    }
+
+    let mut scratch = vec![RawValue::UNDEFINED; len];
+    let mut in_scratch = false;
+    let mut width = RUN;
+    while width < len {
+        let (src, dst): (&[RawValue], &mut [RawValue]) = if in_scratch {
+            (&scratch, raw_items)
+        } else {
+            (raw_items, &mut scratch)
+        };
+        let mut lo = 0usize;
+        while lo < len {
+            let mid = (lo + width).min(len);
+            let hi = (lo + width * 2).min(len);
+            if mid == hi
+                || !cmp_raw_general_gt(
+                    src[mid - 1],
+                    src[mid],
+                    &mut batch,
+                    &mut slow_calls,
+                    fast,
+                    comparefn,
+                    context,
+                )?
+            {
+                dst[lo..hi].copy_from_slice(&src[lo..hi]);
+                lo = hi;
+                continue;
+            }
+            let (mut l, mut r, mut out) = (lo, mid, lo);
+            while l < mid && r < hi {
+                if cmp_raw_general_gt(
+                    src[l],
+                    src[r],
+                    &mut batch,
+                    &mut slow_calls,
+                    fast,
+                    comparefn,
+                    context,
+                )? {
+                    dst[out] = src[r];
+                    r += 1;
+                } else {
+                    dst[out] = src[l];
+                    l += 1;
+                }
+                out += 1;
+            }
+            if l < mid {
+                dst[out..out + (mid - l)].copy_from_slice(&src[l..mid]);
+            } else if r < hi {
+                dst[out..out + (hi - r)].copy_from_slice(&src[r..hi]);
+            }
+            lo = hi;
+        }
+        in_scratch = !in_scratch;
+        width *= 2;
+    }
+    if in_scratch {
+        raw_items.copy_from_slice(&scratch);
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+fn finish_raw_sort_writeback(
+    obj: &JsObject,
+    dense_len: usize,
+    raw_items: Vec<RawValue>,
+    context: &mut Context,
+) -> JsResult<Option<JsValue>> {
+    let item_count = raw_items.len();
+    for (j, raw) in raw_items.into_iter().enumerate() {
+        obj.set(
+            j,
+            TracedValue::clone_from_raw(raw).to_js_value(),
+            true,
+            context,
+        )?;
+    }
+    for j in item_count..dense_len {
+        obj.delete_property_or_throw(j, context)?;
+    }
+    Ok(Some(obj.clone().into()))
 }
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]

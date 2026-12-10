@@ -45,7 +45,7 @@ enum IcSiteArgs {
     },
 }
 
-impl BaselineCompiler {
+impl BaselineCompiler<'_> {
     /// Emits an inline IC dispatch for `GetPropertyByName` or `GetLengthProperty`.
     pub(crate) fn emit_ic_get_named(
         &mut self,

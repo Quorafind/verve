@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 
 use boa_parser::Source;
 
+use crate::builtins::promise::PromiseCapability;
 use crate::heap::HeapRefCell;
 use crate::script::Script;
 use crate::{
@@ -140,12 +141,85 @@ impl From<ActiveRunnable> for Referrer {
     }
 }
 
+/// Opaque completion handle for a host-managed asynchronous dynamic `import()`.
+///
+/// Returned back unchanged from [`ModuleLoader::start_dynamic_import`] when the host declines
+/// to handle the import asynchronously (falling back to Boa's default synchronous job path),
+/// or kept by the host until network loading finishes and settled via [`DynamicImportToken::finish`].
+#[derive(Debug)]
+pub struct DynamicImportToken {
+    referrer: Referrer,
+    request: ModuleRequest,
+    cap: PromiseCapability,
+    phase: u32,
+}
+
+impl DynamicImportToken {
+    pub(crate) const fn new(
+        referrer: Referrer,
+        request: ModuleRequest,
+        cap: PromiseCapability,
+        phase: u32,
+    ) -> Self {
+        Self {
+            referrer,
+            request,
+            cap,
+            phase,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (Referrer, ModuleRequest, PromiseCapability, u32) {
+        (self.referrer, self.request, self.cap, self.phase)
+    }
+
+    /// The importing module, script, or realm.
+    #[must_use]
+    pub const fn referrer(&self) -> &Referrer {
+        &self.referrer
+    }
+
+    /// The requested module specifier and import attributes.
+    #[must_use]
+    pub const fn request(&self) -> &ModuleRequest {
+        &self.request
+    }
+
+    /// Settles the dynamic `import()` promise with the loaded module or error completion.
+    pub fn finish(self, completion: JsResult<Module>, context: &mut Context) -> JsResult<()> {
+        crate::vm::opcode::finish_dynamic_import(
+            self.referrer,
+            self.request,
+            self.cap,
+            self.phase,
+            completion,
+            context,
+        )
+    }
+}
+
 /// Module loading related host hooks.
 ///
 /// This trait allows to customize the behaviour of the engine on module load requests and
 /// `import.meta` requests.
 #[dynify]
 pub trait ModuleLoader: Any {
+    /// Optional host hook for asynchronous dynamic `import()` resolution (such as browser
+    /// network fetches). Return `None` if the host took ownership of settling `token` (either
+    /// immediately or later via [`DynamicImportToken::finish`]), or `Some(token)` to fall back
+    /// to Boa's default `prepare_import` + `NativeAsyncJob` path.
+    #[allow(
+        unused_variables,
+        reason = "hosts without async dynamic import keep the default"
+    )]
+    fn start_dynamic_import(
+        self: Rc<Self>,
+        token: DynamicImportToken,
+        context: &mut Context,
+    ) -> Option<DynamicImportToken> {
+        Some(token)
+    }
+
     /// Captures host-owned sources before a dynamic import yields to the job queue.
     ///
     /// A blob URL may be revoked immediately after `import()` returns its promise.

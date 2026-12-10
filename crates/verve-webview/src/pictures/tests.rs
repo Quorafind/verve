@@ -56,22 +56,22 @@ fn table_of(color: u8) -> Arc<ImageTable> {
 #[test]
 fn a_page_picture_is_made_once_remade_when_replaced_and_given_up_when_not_drawn() {
     let mut pictures = Pictures::default();
-    assert!(pictures.image(ImageKey(3), 1.).is_none());
+    assert!(pictures.image(ImageKey(3), 0, 1.).is_none());
     pictures.set_table(table_of(1));
-    let first = pictures.image(ImageKey(3), 1.).expect("a picture");
-    let again = pictures.image(ImageKey(3), 1.).expect("a picture");
+    let first = pictures.image(ImageKey(3), 0, 1.).expect("a picture");
+    let again = pictures.image(ImageKey(3), 0, 1.).expect("a picture");
     assert!(Arc::ptr_eq(&first, &again));
     assert_eq!(first.frame_count(), 1);
     // The table replaced the picture: the old one is given up, the new one is made.
     pictures.set_table(table_of(2));
-    let next = pictures.image(ImageKey(3), 1.).expect("a picture");
+    let next = pictures.image(ImageKey(3), 0, 1.).expect("a picture");
     assert!(!Arc::ptr_eq(&first, &next));
     assert_eq!(pictures.take_retired().len(), 1);
     pictures.end_frame();
     // Drawn once more within the grace period it is the same picture.
     assert!(Arc::ptr_eq(
         &next,
-        &pictures.image(ImageKey(3), 1.).unwrap()
+        &pictures.image(ImageKey(3), 0, 1.).unwrap()
     ));
     // Not drawn for a long while, it is kept while the table holds it and what is not drawn
     // fits the budget,
@@ -100,9 +100,9 @@ fn a_page_picture_is_made_once_remade_when_replaced_and_given_up_when_not_drawn(
     pictures.set_table(Arc::new(ImageTable::new(
         [(ImageKey(4), big(4)), (ImageKey(5), big(5))].into(),
     )));
-    pictures.image(ImageKey(4), 1.).expect("a picture");
+    pictures.image(ImageKey(4), 0, 1.).expect("a picture");
     pictures.end_frame();
-    pictures.image(ImageKey(5), 1.).expect("a picture");
+    pictures.image(ImageKey(5), 0, 1.).expect("a picture");
     pictures.end_frame();
     pictures.end_frame();
     assert!(
@@ -144,9 +144,9 @@ fn a_newer_generation_of_a_canvas_gives_up_the_older_at_once() {
     );
     let table = |key, color| Arc::new(ImageTable::new([(key, Arc::new(surface(color)))].into()));
     pictures.set_table(table(first, 1));
-    let old = pictures.image(first, 1.).expect("a surface");
+    let old = pictures.image(first, 0, 1.).expect("a surface");
     pictures.set_table(table(next, 2));
-    let new = pictures.image(next, 1.).expect("a surface");
+    let new = pictures.image(next, 0, 1.).expect("a surface");
     assert!(!Arc::ptr_eq(&old, &new));
     // Not after a grace period of 300 frames: when the newer one is first drawn.
     assert_eq!(pictures.take_retired().len(), 1);
@@ -161,12 +161,18 @@ fn a_drawing_is_rasterised_for_the_size_asked_and_again_for_another() {
         &br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2" fill="red"/></svg>"#[..],
     );
     let spec = [VectorSpec { key, source }];
-    let small = pictures.page(key, 1., &spec, [8., 4.]).expect("a picture");
+    let small = pictures
+        .page(key, 0, 1., &spec, [8., 4.])
+        .expect("a picture");
     assert_eq!(small.size(0).width.0, 8);
-    let again = pictures.page(key, 1., &spec, [8., 4.]).expect("a picture");
+    let again = pictures
+        .page(key, 0, 1., &spec, [8., 4.])
+        .expect("a picture");
     assert!(Arc::ptr_eq(&small, &again));
     // Drawn at the size it is shown at, not stretched from the first.
-    let large = pictures.page(key, 1., &spec, [16., 8.]).expect("a picture");
+    let large = pictures
+        .page(key, 0, 1., &spec, [16., 8.])
+        .expect("a picture");
     assert_eq!((large.size(0).width.0, large.size(0).height.0), (16, 8));
     // Red and opaque, as BGRA.
     assert_eq!(&large.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
@@ -382,4 +388,210 @@ fn effect_cache_invalidates_when_content_or_referenced_image_changes() {
         .rounded_clipped(&list, (bounds, [6.; 4], &pic), viewport, 1., None)
         .expect("image v2");
     assert!(!Arc::ptr_eq(&p1.image, &p2.image));
+}
+
+#[test]
+fn idle_effect_bakes_retire_after_grace_frames() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let viewport = Rect::new(0., 0., 200., 200.);
+    let bounds = Rect::new(10., 10., 20., 20.);
+    let fill = vec![Command {
+        clip: None,
+        shape: Shape::Fill {
+            bounds,
+            radii: [0.; 4],
+            paint: Paint::Solid([0.2, 0.5, 0.9, 1.]),
+        },
+    }];
+    let _ = pictures
+        .rounded_clipped(&list, (bounds, [4.; 4], &fill), viewport, 1., None)
+        .expect("bake");
+    assert_eq!(pictures.by_mask.len(), 1);
+    // Drawn on frame 0; kept through `MASK_IDLE_FRAMES` idle frames, then retired on the next.
+    for _ in 0..=MASK_IDLE_FRAMES {
+        pictures.end_frame();
+    }
+    assert_eq!(pictures.by_mask.len(), 1);
+    pictures.end_frame();
+    assert!(pictures.by_mask.is_empty());
+    assert_eq!(pictures.take_retired().len(), 1);
+}
+
+#[test]
+fn effect_cache_survives_fractional_smooth_scroll() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let viewport = Rect::new(0., 0., 400., 400.);
+    let make = |y: f32| {
+        let bounds = Rect::new(40., y, 80., 50.);
+        let fill = vec![Command {
+            clip: None,
+            shape: Shape::Fill {
+                bounds,
+                radii: [0.; 4],
+                paint: Paint::Solid([0.1, 0.6, 0.9, 1.]),
+            },
+        }];
+        (bounds, fill)
+    };
+    let (b1, f1) = make(200.0);
+    let first = pictures
+        .rounded_clipped(&list, (b1, [8.; 4], &f1), viewport, 1., None)
+        .expect("first rounded bake");
+    let (b2, f2) = make(157.37);
+    let scrolled = pictures
+        .rounded_clipped(&list, (b2, [8.; 4], &f2), viewport, 1., None)
+        .expect("fractional scrolled bake");
+    assert_eq!(pictures.by_mask.len(), 1);
+    assert!(Arc::ptr_eq(&first.image, &scrolled.image));
+    assert_eq!(scrolled.x, first.x);
+    assert_eq!(scrolled.y, first.y - 43);
+}
+
+#[test]
+fn transformed_effect_cache_survives_scroll_translation() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let viewport = Rect::new(0., 0., 500., 500.);
+    // 1.1x scale around the box center `(100, y + 25)`.
+    let make = |y: f32| {
+        let bounds = Rect::new(60., y, 80., 50.);
+        let (cx, cy) = (bounds.x + 40., bounds.y + 25.);
+        let s = 1.1_f32;
+        let matrix = [s, 0., 0., s, cx * (1. - s), cy * (1. - s)];
+        let group = vec![Command {
+            clip: None,
+            shape: Shape::Fill {
+                bounds,
+                radii: [4.; 4],
+                paint: Paint::Solid([0.9, 0.3, 0.2, 1.]),
+            },
+        }];
+        (matrix, group)
+    };
+    let (m1, g1) = make(220.0);
+    let first = pictures
+        .transformed(&list, (m1, &g1), viewport, 1., None)
+        .expect("first transformed bake");
+    let (m2, g2) = make(135.4);
+    let scrolled = pictures
+        .transformed(&list, (m2, &g2), viewport, 1., None)
+        .expect("scrolled transformed bake");
+    assert_eq!(pictures.by_mask.len(), 1);
+    assert!(Arc::ptr_eq(&first.image, &scrolled.image));
+    assert_eq!(scrolled.x, first.x);
+    assert_eq!(scrolled.y, first.y - 85);
+}
+
+#[test]
+fn animated_page_image_uploads_only_current_frame_and_retires_previous_on_advance() {
+    let mut pictures = Pictures::default();
+    let frame = |b: u8| {
+        (
+            Arc::from(vec![b, 0, 0, 255]),
+            std::time::Duration::from_millis(100),
+        )
+    };
+    let frames = ImageFrames {
+        width: 1,
+        height: 1,
+        frames: vec![frame(10), frame(20), frame(30)],
+        loops: 0,
+    };
+    pictures.set_table(Arc::new(ImageTable::new(
+        [(ImageKey(99), Arc::new(frames))].into(),
+    )));
+
+    let f0 = pictures.image(ImageKey(99), 0, 1.).expect("frame 0");
+    assert_eq!(
+        f0.frame_count(),
+        1,
+        "must upload only a single active frame"
+    );
+    assert_eq!(&bytes(&f0)[..4], &[10, 0, 0, 255]);
+    assert!(pictures.take_retired().is_empty());
+
+    // Asking for the same frame reuses the cached GPU image.
+    let f0_again = pictures.image(ImageKey(99), 0, 1.).expect("frame 0 cached");
+    assert!(Arc::ptr_eq(&f0, &f0_again));
+    assert!(pictures.take_retired().is_empty());
+
+    // Advancing to frame 1 retires frame 0 immediately and uploads only frame 1.
+    let f1 = pictures.image(ImageKey(99), 1, 1.).expect("frame 1");
+    assert_eq!(f1.frame_count(), 1);
+    assert!(!Arc::ptr_eq(&f0, &f1));
+    assert_eq!(&bytes(&f1)[..4], &[20, 0, 0, 255]);
+    assert_eq!(pictures.take_retired().len(), 1);
+
+    // Out-of-bounds frame indices clamp to the last frame cleanly.
+    let f2 = pictures
+        .image(ImageKey(99), 99, 1.)
+        .expect("clamped last frame");
+    assert_eq!(f2.frame_count(), 1);
+    assert_eq!(&bytes(&f2)[..4], &[30, 0, 0, 255]);
+    assert_eq!(pictures.take_retired().len(), 1);
+}
+
+#[test]
+fn modest_offscreen_bakes_stay_cached_while_scrolling_across_viewport_edges() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let viewport = Rect::new(0., 0., 800., 600.);
+    let make_card = |y: f32| {
+        let bounds = Rect::new(40., y, 141., 80.);
+        let group = vec![Command {
+            clip: None,
+            shape: Shape::Fill {
+                bounds,
+                radii: [0.; 4],
+                paint: Paint::Solid([0.3, 0.5, 0.7, 1.]),
+            },
+        }];
+        (bounds, group)
+    };
+
+    // Fully inside viewport -> partially clipped past top edge -> even further past top edge:
+    // all three frames must reuse the exact same cached RenderImage with zero rebakes.
+    let (b0, g0) = make_card(20.);
+    let inside = pictures
+        .rounded_clipped(&list, (b0, [6.; 4], &g0), viewport, 1., None)
+        .expect("inside");
+    let (b1, g1) = make_card(-15.);
+    let edge1 = pictures
+        .rounded_clipped(&list, (b1, [6.; 4], &g1), viewport, 1., None)
+        .expect("edge1");
+    let (b2, g2) = make_card(-45.);
+    let edge2 = pictures
+        .rounded_clipped(&list, (b2, [6.; 4], &g2), viewport, 1., None)
+        .expect("edge2");
+    assert_eq!(pictures.by_mask.len(), 1);
+    assert!(Arc::ptr_eq(&inside.image, &edge1.image));
+    assert!(Arc::ptr_eq(&inside.image, &edge2.image));
+    assert_eq!(edge1.y, inside.y - 35);
+    assert_eq!(edge2.y, inside.y - 65);
+
+    // Same invariance for rounded shadow_cutout scrolling across viewport edge.
+    let s0 = pictures
+        .shadow_cutout(
+            &list,
+            Rect::new(20., 10., 400., 200.),
+            [8.; 4],
+            ([0., 4.], 8., 0., [0., 0., 0., 0.2]),
+            viewport,
+            1.,
+        )
+        .expect("shadow inside");
+    let s1 = pictures
+        .shadow_cutout(
+            &list,
+            Rect::new(20., -50., 400., 200.),
+            [8.; 4],
+            ([0., 4.], 8., 0., [0., 0., 0., 0.2]),
+            viewport,
+            1.,
+        )
+        .expect("shadow edge");
+    assert!(Arc::ptr_eq(&s0.image, &s1.image));
+    assert_eq!(s1.y, s0.y - 60);
 }

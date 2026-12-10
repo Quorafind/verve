@@ -24,9 +24,11 @@ pub mod fonts;
 mod geometry;
 mod gradient;
 mod grid;
+mod hit_test;
 mod images;
 mod impact;
 mod incremental;
+mod incremental_images;
 mod inline;
 mod layout;
 mod layout_tree;
@@ -34,6 +36,7 @@ mod marker;
 mod mask;
 mod measure;
 mod paint;
+mod paint_items;
 mod paint_style;
 mod place;
 mod props;
@@ -42,6 +45,7 @@ mod replaced;
 mod shadow;
 mod shaping;
 mod smooth;
+mod subtree;
 mod svg;
 pub mod trace;
 mod transform;
@@ -53,9 +57,9 @@ pub use controls::{
 };
 pub use display_list::{
     AppRegionKind, Border, BorderImageItem, BorderLine, BoxItem, Chunk, ChunkId, ControlItem,
-    Cursor, DecorationKind, DisplayList, Fill, FilterItem, ImageKey, ObjectFit, PaintItem, Placed,
-    PlacedMask, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba, Shadow, TransformItem,
-    VectorSpec,
+    Cursor, DecorationKind, DisplayList, Fill, FilterItem, ImageKey, ObjectFit, PaintItem,
+    PaintItems, Placed, PlacedMask, RasterSpec, ResolvedHitbox, ResolvedScroller, Rgba, Shadow,
+    TransformItem, VectorSpec,
 };
 pub use edit::Edits;
 pub use effects::{BlendMode, BorderImageRepeat, ClipPathShape, FilterOp};

@@ -8,6 +8,7 @@ pub mod gvn;
 pub mod licm;
 pub mod loop_pred;
 mod loop_sra;
+pub mod loop_unroll;
 mod merge_sra;
 pub mod range;
 pub mod repr;
@@ -24,6 +25,7 @@ pub use escape::escape_and_forward;
 pub use gvn::gvn;
 pub use licm::licm;
 pub use loop_pred::loop_predication;
+pub use loop_unroll::loop_unroll;
 pub use range::{IntRange, range_analysis};
 pub use repr::propagate_types_and_simplify_boxes;
 pub use rewrite::replace_uses;
@@ -139,7 +141,7 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
     // escape analysis so non-escaping loop-local allocations qualify for scalar replacement (SRA).
     let dce_pre = dce(func);
     check(func)?;
-    let escape_stats = escape_and_forward(func);
+    let mut escape_stats = escape_and_forward(func);
     check(func)?;
     if escape_stats.is_changed() {
         let repr2 = propagate_types_and_simplify_boxes(func);
@@ -149,6 +151,17 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
         let licm2 = licm(func);
         licm_stats.simplified += licm2.simplified;
         licm_stats.eliminated += licm2.eliminated;
+        check(func)?;
+    }
+    let unroll_stats = loop_unroll(func);
+    range_stats.simplified += unroll_stats.simplified;
+    check(func)?;
+    if unroll_stats.is_changed() {
+        // Forward store->load stencil chains across unrolled iterations (e.g. Gauss-Seidel `x[idx]`
+        // -> `x[(idx+1)-1]` in `FluidSolver::linSolve`) and CSE shared index offsets.
+        let fwd2 = escape_and_forward(func);
+        escape_stats.simplified += fwd2.simplified;
+        escape_stats.eliminated += fwd2.eliminated;
         check(func)?;
     }
     let const_fold_2 = const_fold(func);

@@ -1,0 +1,40 @@
+[package]
+name = "verve-net"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Verve's network service: one pool of HTTP/1.1 and HTTP/2 connections for every tab, frame and worker of a process, with late binding, proxies and TLS."
+publish = false
+
+# The service runs on threads of its own and owns every connection a page's requests use. It has
+# no dependency on a realm: a request goes in with a `Sink` to answer through, and `pull` and
+# `cancel` come from any thread. `docs/http.md` is the plan.
+
+[dependencies]
+# The response parser, the one `verve`'s `http` module reads with.
+verve-http1 = { path = "../verve-http1" }
+# The multi-threaded runtime (two workers) the connections run on.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+# TLS over tokio's sockets, on rustls with `ring` as the kernel's rustls has it.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+# The roots the kernel trusts: Mozilla's bundled ones, and the system's.
+webpki-roots = "1.0"
+rustls-native-certs = "0.8"
+# A request's address.
+url = "2.5"
+# HTTP/2, for a connection whose TLS handshake chose `h2`: the streams, their flow control and
+# HPACK. `http` holds the heads it takes and gives, `bytes` the pieces of a body.
+h2 = "0.4"
+http = "1"
+bytes = "1"
+# The HTTP cache: the dates of its heads, and the names of its files on disk.
+httpdate = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+# TLS tests sign a certificate for their server as they run: the repository keeps no private key.
+rcgen = "0.14"
+
+[lints]
+workspace = true

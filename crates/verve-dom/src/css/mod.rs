@@ -74,6 +74,7 @@ mod reach;
 mod scope;
 mod selector;
 mod serialize;
+mod sharing;
 mod sheet;
 mod shorthand;
 mod style;
@@ -96,7 +97,7 @@ pub use color::{color, color_with};
 pub(crate) use color_value::checked as checked_color;
 pub(crate) use easing::Easing;
 pub(crate) use grammar::checked as checked_grammar;
-pub(crate) use logical::computed as logical_computed;
+pub(crate) use logical::computed_with as logical_computed;
 pub use media::{Environment, MediaQuery};
 pub use memory::StyleMemory;
 pub use pseudo::{ContentItem, PseudoBox, PseudoElement, ScrollbarPart};
@@ -104,8 +105,8 @@ pub use selector::{MatchContext, Selector, SelectorError, SelectorList};
 pub(crate) use serialize::{
     box_sides, computed as computed_text, sides_text, specified as specified_text,
 };
-pub(crate) use sheet::valid_float_value;
 pub use sheet::{Declaration, FontFaceRule, Sheet, declarations, split_rules};
+pub(crate) use sheet::{SheetTargets, valid_float_value};
 pub use styler::Styler;
 pub(crate) use syntax::family_names;
 pub use syntax::{
@@ -114,7 +115,8 @@ pub use syntax::{
 };
 pub use transform::{TransformArgument, TransformFunction, parse_angle_rad, transform_list};
 pub(crate) use values::{
-    ROOT_FONT_SIZE, computed_lengths, font_longhands, font_size_px, value_or_initial,
+    ROOT_FONT_SIZE, computed_length_value, font_longhands, font_size_px, unprefix_property,
+    value_or_initial,
 };
 pub use values::{USER_AGENT_SHEET, initial_value, is_inherited};
 
@@ -214,6 +216,17 @@ mod tests {
         assert!(!MediaQuery::new("(500px < width < 600px)").matches(&env));
         assert!(!MediaQuery::new("(100px < width < 400px)").matches(&env));
         assert!(!MediaQuery::new("(400px < width > 600px)").matches(&env));
+        // Minified compound queries without spaces around `and`/`or`/`not`, plus invalid lengths.
+        let wide = Environment {
+            width: 1280.,
+            ..Environment::default()
+        };
+        assert!(MediaQuery::new("(min-width:1100px)and(max-width:1366.9px)").matches(&wide));
+        assert!(!MediaQuery::new("(min-width:1701px)and(max-width:2199.9px)").matches(&wide));
+        assert!(MediaQuery::new("(max-width:600px)or(min-width:1000px)").matches(&wide));
+        assert!(MediaQuery::new("not(min-width:1700px)").matches(&wide));
+        assert!(!MediaQuery::new("(min-width: bogus)").matches(&wide));
+        assert!(!MediaQuery::new("(min-width: 0%)").matches(&wide));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use super::shorthand::{expansion, pending};
 use super::syntax::{decimal, split_outside};
 
 /// The properties a child takes from its parent unless something says otherwise.
+#[cfg(test)]
 const INHERITED: &[&str] = &[
     "color",
     "font",
@@ -77,9 +78,80 @@ const INHERITED: &[&str] = &[
     "marker-end",
 ];
 
+/// Whether `property` is a non-custom CSS inherited property (O(1) dispatch).
+#[inline]
+pub(crate) fn is_plain_inherited(property: &str) -> bool {
+    matches!(
+        property,
+        "color"
+            | "font"
+            | "font-family"
+            | "font-size"
+            | "font-style"
+            | "font-variant"
+            | "font-weight"
+            | "font-stretch"
+            | "font-feature-settings"
+            | "font-variation-settings"
+            | "line-height"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-align"
+            | "text-indent"
+            | "text-transform"
+            | "text-shadow"
+            | "text-rendering"
+            | "white-space"
+            | "word-break"
+            | "word-wrap"
+            | "overflow-wrap"
+            | "hyphens"
+            | "tab-size"
+            | "direction"
+            | "writing-mode"
+            | "visibility"
+            | "cursor"
+            | "caret-color"
+            | "list-style"
+            | "list-style-type"
+            | "list-style-position"
+            | "list-style-image"
+            | "quotes"
+            | "pointer-events"
+            | "border-collapse"
+            | "border-spacing"
+            | "empty-cells"
+            | "caption-side"
+            | "color-scheme"
+            | "-webkit-font-smoothing"
+            | "-moz-osx-font-smoothing"
+            | "user-select"
+            | "-webkit-user-select"
+            | "fill"
+            | "fill-opacity"
+            | "fill-rule"
+            | "stroke"
+            | "stroke-width"
+            | "stroke-opacity"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "stroke-miterlimit"
+            | "stroke-dasharray"
+            | "stroke-dashoffset"
+            | "clip-rule"
+            | "paint-order"
+            | "shape-rendering"
+            | "text-anchor"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+    )
+}
+
 /// Whether `property` is inherited.
+#[inline]
 pub fn is_inherited(property: &str) -> bool {
-    property.starts_with("--") || INHERITED.contains(&property)
+    property.starts_with("--") || is_plain_inherited(property)
 }
 
 /// What the `font` shorthand sets.
@@ -206,96 +278,105 @@ const INHERITED_LENGTHS: [&str; 4] = [
 /// `line-height` that is a percentage) to pixels, against the element's own font size, so that
 /// what inherits them inherits the pixels. A unitless `line-height` stays a number, which is
 /// inherited as one.
-pub(super) fn absolutize_inherited_lengths(style: &mut Style, font_size: f32, root: f32) {
+pub(super) fn absolutize_inherited_lengths(
+    style: &mut Style,
+    inherited: &Style,
+    font_size: f32,
+    root: f32,
+) {
+    if style.shares_inherited_with(inherited) {
+        return;
+    }
     for property in INHERITED_LENGTHS {
-        let Some(value) = style.get_mut(property) else {
-            continue;
-        };
-        let text = value.trim();
-        if text.contains('(') {
-            continue;
-        }
-        let computed = if is_relative_length(text) {
-            absolute_length(text, font_size, root)
-        } else if property == "line-height" {
-            text.strip_suffix('%')
-                .and_then(|percent| percent.trim().parse::<f32>().ok())
-                .map(|percent| format_px(percent / 100. * font_size))
-        } else {
-            None
+        let computed = {
+            let Some(value) = style.get(property) else {
+                continue;
+            };
+            let text = value.trim();
+            if text.contains('(') {
+                continue;
+            }
+            if is_relative_length(text) {
+                absolute_length(text, font_size, root)
+            } else if property == "line-height" {
+                text.strip_suffix('%')
+                    .and_then(|percent| percent.trim().parse::<f32>().ok())
+                    .map(|percent| format_px(percent / 100. * font_size))
+            } else {
+                None
+            }
         };
         if let Some(computed) = computed {
-            *value = computed;
+            style.insert(property.to_owned(), computed);
         }
     }
 }
 
-/// What a script reads from `getComputedStyle`: a length written in `em`, `rem`, `pt`… is the
-/// pixels it comes to, in every value of `style` that is words and lengths (`1em`, `0 2em`,
-/// `1.5em solid`, `1em 2em, 3em 4em`; a function, a string or a custom property is left as it
-/// is), a unitless `line-height` is the pixels it makes, and the size in a `font` shorthand is
-/// the font size. `root` is the root element's font size, asked for only when a `rem` is there.
-pub(crate) fn computed_lengths(style: &mut Style, root: impl FnOnce() -> f32) {
-    let font_size = style
-        .get("font-size")
-        .and_then(|size| length(size, ROOT_FONT_SIZE))
-        .unwrap_or(ROOT_FONT_SIZE);
-    let mut root = Some(root);
-    let mut root_size = None;
-    for (name, value) in style.plain_iter_mut() {
-        if name.starts_with("--") || name == "font-size" || value.contains(['(', '"', '\'']) {
-            continue;
+/// Resolves one property's lengths into pixels as `getComputedStyle` returns them (`1em`, `0 2em`,
+/// `1.5em solid`, unitless `line-height`, `font` shorthand size, bare `0` on length properties).
+/// Returns [`std::borrow::Cow::Borrowed`] with zero allocations when `value` needs no rewriting.
+pub(crate) fn computed_length_value<'a>(
+    name: &str,
+    value: &'a str,
+    font_size: f32,
+    root: impl FnOnce() -> f32,
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+
+    if name.starts_with("--") || name == "font-size" || value.contains(['(', '"', '\'']) {
+        return Cow::Borrowed(value);
+    }
+    if name == "line-height" {
+        if let Ok(number) = value.trim().parse::<f32>() {
+            return Cow::Owned(format_px(number * font_size));
         }
-        if name == "line-height" {
-            if let Ok(number) = value.trim().parse::<f32>() {
-                *value = format_px(number * font_size);
-            }
-        } else if name == "font" {
-            // The size is written against the parent's font size, and is the element's by now.
-            let size = font_longhands(value)
-                .and_then(|longhands| longhands.into_iter().find(|(name, _)| *name == "font-size"));
-            if let Some((_, written)) = size {
-                *value = value.replacen(&written, &format_px(font_size), 1);
-            }
-            continue;
-        }
-        // A length written as a bare `0` reads as `0px` (`border-top-width: 0`, `margin: 0 1em`);
-        // a `0` that is a number (`z-index`, `opacity`, `flex-grow`) stays as it is.
-        let zero = |word: &str| word.trim_end_matches(',') == "0";
-        if takes_lengths(name) && value.split_whitespace().any(zero) {
-            let words: Vec<String> = value
-                .split_whitespace()
-                .map(|word| {
-                    if zero(word) {
-                        format!("0px{}", &word[1..])
-                    } else {
-                        word.to_owned()
-                    }
-                })
-                .collect();
-            *value = words.join(" ");
-        }
-        // A word may end in the comma of a list: the unit is what is before it.
-        let relative = |word: &str| is_relative_length(word.trim_end_matches(','));
-        if !value.split_whitespace().any(relative) {
-            continue;
-        }
+    } else if name == "font" {
+        // The size is written against the parent's font size, and is the element's by now.
+        let size = font_longhands(value)
+            .and_then(|longhands| longhands.into_iter().find(|(n, _)| *n == "font-size"));
+        return match size {
+            Some((_, written)) => Cow::Owned(value.replacen(&written, &format_px(font_size), 1)),
+            None => Cow::Borrowed(value),
+        };
+    }
+    let zero = |word: &str| word.trim_end_matches(',') == "0";
+    let mut current: Cow<'a, str> = if takes_lengths(name) && value.split_whitespace().any(zero) {
         let words: Vec<String> = value
             .split_whitespace()
             .map(|word| {
-                if !relative(word) {
-                    return word.to_owned();
+                if zero(word) {
+                    format!("0px{}", &word[1..])
+                } else {
+                    word.to_owned()
                 }
-                let bare = word.trim_end_matches(',');
-                let root = *root_size.get_or_insert_with(|| root.take().map_or(font_size, |f| f()));
-                absolute_length(bare, font_size, root).map_or_else(
-                    || word.to_owned(),
-                    |px| format!("{px}{}", &word[bare.len()..]),
-                )
             })
             .collect();
-        *value = words.join(" ");
+        Cow::Owned(words.join(" "))
+    } else {
+        Cow::Borrowed(value)
+    };
+    let relative = |word: &str| is_relative_length(word.trim_end_matches(','));
+    if !current.split_whitespace().any(relative) {
+        return current;
     }
+    let mut root = Some(root);
+    let mut root_size = None;
+    let words: Vec<String> = current
+        .split_whitespace()
+        .map(|word| {
+            if !relative(word) {
+                return word.to_owned();
+            }
+            let bare = word.trim_end_matches(',');
+            let root = *root_size.get_or_insert_with(|| root.take().map_or(font_size, |f| f()));
+            absolute_length(bare, font_size, root).map_or_else(
+                || word.to_owned(),
+                |px| format!("{px}{}", &word[bare.len()..]),
+            )
+        })
+        .collect();
+    current = Cow::Owned(words.join(" "));
+    current
 }
 
 pub(super) fn format_px(px: f32) -> String {
@@ -362,17 +443,32 @@ pub(super) fn css_keyword(value: &str) -> Option<CssKeyword> {
     }
 }
 
+/// Strips legacy `-webkit-` prefixes for properties that alias directly to their unprefixed
+/// standard counterparts in Chromium/WebKit.
+pub(crate) fn unprefix_property(key: &str) -> &str {
+    key.strip_prefix("-webkit-")
+        .filter(|rest| {
+            rest.starts_with("mask")
+                || rest.starts_with("transition")
+                || rest.starts_with("animation")
+                || rest.starts_with("transform")
+                || matches!(
+                    *rest,
+                    "background-clip"
+                        | "backdrop-filter"
+                        | "clip-path"
+                        | "filter"
+                        | "perspective"
+                        | "backface-visibility"
+                )
+        })
+        .unwrap_or(key)
+}
+
 /// Writes a declaration, opening up the shorthands this engine reads as their longhands, and
 /// the keywords every property takes.
 pub(super) fn set_declared(style: &mut Style, key: &str, value: &str, inherited: &Style) {
-    // `-webkit-mask-*` names the same properties as `mask-*` (Chromium shares their computed values).
-    let key = key
-        .strip_prefix("-webkit-")
-        .filter(|rest| {
-            rest.starts_with("mask")
-                || matches!(*rest, "background-clip" | "backdrop-filter" | "clip-path")
-        })
-        .unwrap_or(key);
+    let key = unprefix_property(key);
     // A longhand declared after a shorthand with a `var()` in it is not for that shorthand to
     // set again when the `var()` is read.
     if style.contains_key(super::shorthand::VARIED) {
@@ -736,8 +832,14 @@ pub fn initial_value(property: &str, tag: Option<&str>) -> Option<&'static str> 
         "direction" => "ltr",
         "transform" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter"
         | "box-shadow" | "text-shadow" | "max-width" | "max-height" | "border-style"
-        | "max-inline-size" | "max-block-size" => "none",
+        | "max-inline-size" | "max-block-size" | "clip-path" | "perspective" | "stroke" => "none",
         "min-width" | "min-height" | "min-inline-size" | "min-block-size" => "auto",
+        "background-position-x" | "background-position-y" => "0%",
+        "object-position" | "transform-origin" => "50% 50%",
+        "fill" => "rgb(0, 0, 0)",
+        "stroke-width" => "1px",
+        "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => "1",
+        "outline-offset" | "stroke-dashoffset" => "0px",
         _ if property.starts_with("border-") && property.ends_with("-style") => "none",
         _ if property.starts_with("border-") && property.ends_with("-radius") => "0px",
         "margin-top"
@@ -814,10 +916,11 @@ pub const USER_AGENT_SHEET: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, blockquote, section, article,
 aside, header, footer, nav, main, form, fieldset, figure, figcaption, address, details, summary,
 hr, legend, menu, dir, dialog, search, hgroup, center, optgroup { display: block }
-head, script, style, template, title, meta, link, base, noscript, datalist, param, area, rp { display: none }
+head, script, style, template, title, meta, link, base, noscript, datalist, param, area, rp, source, track { display: none }
 [hidden] { display: none }
 dialog:not([open]) { display: none }
 dialog:modal { position: fixed; inset: 0; margin: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }
+:fullscreen { position: fixed !important; top: 0 !important; right: 0 !important; bottom: 0 !important; left: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; margin: 0 !important; transform: none !important; z-index: 2147483647 !important }
 li { display: list-item }
 table { display: table; border-collapse: separate; border-spacing: 2px; text-align: initial }
 caption { display: table-caption; text-align: center }
@@ -892,3 +995,28 @@ input:disabled, textarea:disabled, select:disabled { color: rgb(84, 84, 84); cur
 input:disabled, textarea:disabled { background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3) }
 button:disabled { color: rgba(16, 16, 16, 0.3); cursor: default }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_predicate_matches_table() {
+        for prop in INHERITED {
+            assert!(is_plain_inherited(prop), "missing inherited prop: {prop}");
+            assert!(is_inherited(prop));
+        }
+        assert!(is_inherited("--custom-var"));
+        assert!(!is_plain_inherited("--custom-var"));
+        for prop in [
+            "display",
+            "margin-top",
+            "width",
+            "background-color",
+            "opacity",
+        ] {
+            assert!(!is_plain_inherited(prop));
+            assert!(!is_inherited(prop));
+        }
+    }
+}

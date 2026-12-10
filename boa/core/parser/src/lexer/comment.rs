@@ -28,11 +28,13 @@ impl<R> Tokenizer<R> for SingleLineComment {
         R: ReadChar,
     {
         // Skip either to the end of the line or to the end of the input
-        while let Some(ch) = cursor.peek_char()? {
-            let tried_ch = char::try_from(ch);
-            match tried_ch {
-                Ok(c) if c == '\r' || c == '\n' || c == '\u{2028}' || c == '\u{2029}' => break,
-                _ => {}
+        loop {
+            cursor.skip_ascii_line_comment();
+            let Some(ch) = cursor.peek_char()? else {
+                break;
+            };
+            if matches!(ch, 0x000D | 0x000A | 0x2028 | 0x2029) {
+                break;
             }
             cursor.next_char().expect("Comment character vanished");
         }
@@ -67,10 +69,13 @@ impl<R> Tokenizer<R> for MultiLineComment {
         R: ReadChar,
     {
         let mut new_line = false;
-        while let Some(ch) = cursor.next_char()? {
-            let tried_ch = char::try_from(ch);
-            match tried_ch {
-                Ok(c) if c == '*' && cursor.next_if(0x2F /* / */)? => {
+        loop {
+            cursor.skip_ascii_block_comment_chunk();
+            let Some(ch) = cursor.next_char()? else {
+                break;
+            };
+            match ch {
+                0x002A /* * */ if cursor.next_if(0x2F /* / */)? => {
                     return Ok(Token::new_by_position_group(
                         if new_line {
                             TokenKind::LineTerminator
@@ -81,7 +86,7 @@ impl<R> Tokenizer<R> for MultiLineComment {
                         cursor.pos_group(),
                     ));
                 }
-                Ok(c) if c == '\r' || c == '\n' || c == '\u{2028}' || c == '\u{2029}' => {
+                0x000D | 0x000A | 0x2028 | 0x2029 => {
                     new_line = true;
                 }
                 _ => {}

@@ -28,13 +28,14 @@ pub fn map_host(domain: &str, address: IpAddr) {
     hosts.push((domain, address));
 }
 
-/// The address [`map_host`] gave `host`, or a domain it is under.
-pub(crate) fn mapped(host: &str) -> Option<IpAddr> {
+/// The address [`map_host`] gave `name`, or a domain it is under: what a network service that
+/// opens its own connections asks before the system resolver.
+pub fn mapped_host(name: &str) -> Option<IpAddr> {
     let hosts = HOSTS.read().unwrap_or_else(PoisonError::into_inner);
     if hosts.is_empty() {
         return None;
     }
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = name.trim_end_matches('.').to_ascii_lowercase();
     let under = |domain: &str| {
         host.strip_suffix(domain)
             .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
@@ -48,7 +49,7 @@ pub(crate) fn mapped(host: &str) -> Option<IpAddr> {
 /// The answer for a name [`map_host`] gave an address, without asking the system: `None` for
 /// any other name, and for the record queries, which go to the name servers.
 fn mapped_answer(query: &Query) -> Option<Result<Answer, String>> {
-    let address = mapped(&query.host)?;
+    let address = mapped_host(&query.host)?;
     let family = if address.is_ipv4() { 4 } else { 6 };
     let fits = query.family == 0 || query.family == family;
     if let Some(port) = query.kind.strip_prefix("connect:") {

@@ -1,5 +1,8 @@
 use super::iter::{CodePointsIter, Windows};
-use crate::{CodePoint, Iter, display::JsStrDisplayLossy, is_trimmable_whitespace};
+use crate::{
+    CodePoint, Iter, display::JsStrDisplayLossy, is_trimmable_whitespace,
+    is_trimmable_whitespace_latin1,
+};
 use std::{
     hash::{Hash, Hasher},
     slice::SliceIndex,
@@ -322,6 +325,31 @@ impl<'a> JsStr<'a> {
     /// Abstract operation `StringToNumber ( str )`
     ///
     /// More information:
+    /// Returns a zero-allocation subslice with leading ECMAScript whitespace removed.
+    #[inline]
+    #[must_use]
+    pub fn trim_start(&self) -> Self {
+        match self.variant() {
+            JsStrVariant::Latin1(v) => {
+                let start = v
+                    .iter()
+                    .position(|c| !is_trimmable_whitespace_latin1(*c))
+                    .unwrap_or(v.len());
+                Self::latin1(&v[start..])
+            }
+            JsStrVariant::Utf16(v) => {
+                let start = v
+                    .iter()
+                    .copied()
+                    .position(|r| {
+                        !char::from_u32(u32::from(r)).is_some_and(is_trimmable_whitespace)
+                    })
+                    .unwrap_or(v.len());
+                Self::utf16(&v[start..])
+            }
+        }
+    }
+
     /// - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-stringtonumber
@@ -437,6 +465,48 @@ impl<'a> JsStr<'a> {
     pub fn display_lossy(&self) -> JsStrDisplayLossy<'a> {
         JsStrDisplayLossy::from(*self)
     }
+    /// Computes a deterministic, non-zero 31-bit content hash identical across Latin-1 and UTF-16
+    /// representations of the same code-unit sequence (4 code units per multiply-mix step).
+    #[inline]
+    #[must_use]
+    pub fn fast_hash31(&self) -> u32 {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.len() as u64;
+        match self.variant() {
+            JsStrVariant::Latin1(mut s) => {
+                while s.len() >= 4 {
+                    let w = u64::from(s[0])
+                        | (u64::from(s[1]) << 16)
+                        | (u64::from(s[2]) << 32)
+                        | (u64::from(s[3]) << 48);
+                    h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+                    s = &s[4..];
+                }
+                for &b in s {
+                    h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+                }
+            }
+            JsStrVariant::Utf16(mut s) => {
+                while s.len() >= 4 {
+                    let w = u64::from(s[0])
+                        | (u64::from(s[1]) << 16)
+                        | (u64::from(s[2]) << 32)
+                        | (u64::from(s[3]) << 48);
+                    h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+                    s = &s[4..];
+                }
+                for &u in s {
+                    h = (h.rotate_left(5) ^ u64::from(u)).wrapping_mul(K);
+                }
+            }
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        #[allow(clippy::cast_possible_truncation)]
+        let h31 = (h as u32) & 0x7FFF_FFFF;
+        if h31 == 0 { 1 } else { h31 }
+    }
 }
 
 /// The first index where `needle` occurs in `haystack`, the code-unit comparison of
@@ -454,22 +524,8 @@ fn search_slice<T: PartialEq>(haystack: &[T], needle: &[T]) -> Option<usize> {
 impl Hash for JsStr<'_> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // NOTE: The hash function has been inlined to ensure that a hash of latin1 and U16
-        // encoded strings remains the same if they have the same characters
-        match self.variant() {
-            JsStrVariant::Latin1(s) => {
-                state.write_usize(s.len());
-                for elem in s {
-                    state.write_u16(u16::from(*elem));
-                }
-            }
-            JsStrVariant::Utf16(s) => {
-                state.write_usize(s.len());
-                for elem in s {
-                    state.write_u16(*elem);
-                }
-            }
-        }
+        state.write_usize(self.len());
+        state.write_u32(self.fast_hash31());
     }
 }
 

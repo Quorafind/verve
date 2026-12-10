@@ -39,8 +39,10 @@ pub mod dom;
 mod drag;
 mod editing;
 pub mod field;
+pub(crate) mod fxhash;
 pub mod html;
 mod ime;
+pub mod img_trace;
 mod inner_text;
 mod input;
 mod install;
@@ -131,6 +133,8 @@ pub struct Document {
     view: Rc<RefCell<View>>,
 }
 
+type CachedSnapshot = ((u64, (f32, f32)), Snapshot);
+
 /// What the drawer has been told so far.
 #[derive(Default)]
 pub(crate) struct View {
@@ -142,6 +146,9 @@ pub(crate) struct View {
     restyled_all: bool,
     /// What a layout took from the next update ([`Document::set_layout_provider`]).
     carried: Changes,
+    /// Snapshot captured by the most recent layout pass, reused by the immediately following
+    /// [`Document::update`] when no further mutations occurred.
+    cached_snapshot: Option<CachedSnapshot>,
     /// The element a button went down on, for the click its release makes.
     pressed: Option<NodeId>,
     /// The element the pointer was last over.
@@ -252,6 +259,27 @@ impl Document {
         self.computed().hover_sensitive(node)
     }
 
+    /// Whether an element in the document is currently in fullscreen mode.
+    pub fn is_fullscreen(&self) -> bool {
+        self.state.borrow().dom.fullscreen().is_some()
+    }
+
+    /// Exits fullscreen mode on behalf of the host (e.g. when the user presses `Escape`),
+    /// firing `fullscreenchange` / `webkitfullscreenchange` and running microtasks.
+    pub fn exit_fullscreen(&self, runtime: &mut verve::Runtime) -> bool {
+        let exited = match bind::document::exit_fullscreen(runtime.context(), None) {
+            Ok(exited) => exited,
+            Err(error) => {
+                verve::report(runtime.context(), &error);
+                false
+            }
+        };
+        if exited {
+            runtime.run_microtasks();
+        }
+        exited
+    }
+
     /// Adds (or replaces) a stylesheet of the embedder's, by name: after the user agent's and
     /// before the page's.
     pub fn set_stylesheet(&self, name: &str, css: &str) {
@@ -328,6 +356,7 @@ impl Document {
             state.rects.clear();
             state.rects.extend(rects);
             state.editing.caret = None;
+            state.observer_layout_gen = state.observer_layout_gen.wrapping_add(1);
         }
         self.deliver_layout(runtime);
     }
@@ -342,6 +371,7 @@ impl Document {
             let mut state = self.state.borrow_mut();
             state.rects.extend(rects);
             state.editing.caret = None;
+            state.observer_layout_gen = state.observer_layout_gen.wrapping_add(1);
         }
         self.deliver_layout(runtime);
     }
@@ -376,6 +406,9 @@ impl Document {
                     state.scroll_offsets.insert(node, offset);
                     moved.push(node);
                 }
+            }
+            if !moved.is_empty() {
+                state.observer_layout_gen = state.observer_layout_gen.wrapping_add(1);
             }
             moved
         };
@@ -438,6 +471,12 @@ impl Document {
     pub fn sweep(&self, runtime: &mut verve::Runtime) -> usize {
         runtime.run_microtasks();
         runtime.collect_garbage();
+        {
+            let mut state = self.state.borrow_mut();
+            state.mse.prune_dead();
+            state.images.clear_decoded();
+            state.load.clear_idle_module_sources();
+        }
         let roots = self.state.borrow().dom.detached_roots();
         let alive = self.state.borrow().reachable(&roots);
         let mut freed_all = Vec::new();
@@ -449,32 +488,38 @@ impl Document {
             freed_all.extend(freed);
         }
         animation::swept(runtime.context(), &freed_all);
-        if freed_all.is_empty() {
-            return 0;
-        }
-        let gone: HashSet<NodeId> = freed_all.iter().copied().collect();
-        for id in &freed_all {
-            if let Err(error) = media::forget(runtime.context(), *id) {
-                verve::report(runtime.context(), &error);
+        self.view.borrow_mut().cached_snapshot = None;
+        if !freed_all.is_empty() {
+            let gone: HashSet<NodeId> = freed_all.iter().copied().collect();
+            for id in &freed_all {
+                if let Err(error) = media::forget(runtime.context(), *id) {
+                    verve::report(runtime.context(), &error);
+                }
             }
+            runtime.run_microtasks();
+            self.state.borrow_mut().forget_nodes(&freed_all, &gone);
+            let mut view = self.view.borrow_mut();
+            view.computed.forget(&freed_all);
+            view.select.lists.forget(&gone);
+            view.changed.retain(|id| !gone.contains(id));
+            view.restyled.retain(|id| !gone.contains(id));
+            view.partitions.retain(|id| !gone.contains(id));
+            let carried = &mut view.carried;
+            for nodes in [
+                &mut carried.nodes,
+                &mut carried.restyled,
+                &mut carried.partitions,
+            ] {
+                nodes.retain(|id| !gone.contains(id));
+            }
+            view.removed.extend(freed_all.iter().copied());
         }
-        runtime.run_microtasks();
-        self.state.borrow_mut().forget_nodes(&freed_all, &gone);
-        let mut view = self.view.borrow_mut();
-        view.computed.forget(&freed_all);
-        view.select.lists.forget(&gone);
-        view.changed.retain(|id| !gone.contains(id));
-        view.restyled.retain(|id| !gone.contains(id));
-        view.partitions.retain(|id| !gone.contains(id));
-        let carried = &mut view.carried;
-        for nodes in [
-            &mut carried.nodes,
-            &mut carried.restyled,
-            &mut carried.partitions,
-        ] {
-            nodes.retain(|id| !gone.contains(id));
+        {
+            let mut state = self.state.borrow_mut();
+            state.prune_dead_cssom();
+            #[cfg(feature = "canvas")]
+            state.canvas.prune_dead();
         }
-        view.removed.extend(freed_all.iter().copied());
         freed_all.len()
     }
 
@@ -487,6 +532,7 @@ impl Document {
             state.images.clear_decoded();
             state.load.clear_idle_module_sources();
         }
+        self.view.borrow_mut().cached_snapshot = None;
         let _ = self.sweep(runtime);
     }
 }
@@ -497,10 +543,153 @@ pub mod host;
 
 #[cfg(test)]
 mod tests {
+    fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(f)
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
+
     #[test]
     fn a_snapshot_crosses_threads() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<super::Snapshot>();
         send_sync::<super::Changes>();
+    }
+
+    #[test]
+    fn sweep_reclaims_detached_cssom_rules_and_unadopted_sheets() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval(
+                    r#"
+                    (() => {
+                        const style = document.createElement('style');
+                        style.textContent = '.a { color: red; } .b { color: blue; }';
+                        document.head.appendChild(style);
+                        const sheet = style.sheet;
+                        globalThis.keptRule = sheet.cssRules[0];
+                        sheet.deleteRule(0); // kept alive by globalThis.keptRule
+                        sheet.deleteRule(0); // unreachable after GC
+                        const tempSheet = new CSSStyleSheet();
+                        tempSheet.replaceSync('.c { width: 10px; } .d { height: 20px; }');
+                    })();
+                    "#,
+                )
+                .expect("setup cssom");
+
+            doc.sweep(&mut runtime);
+            let kept_val = runtime
+                .eval("globalThis.keptRule.cssText")
+                .expect("kept rule alive");
+            let kept_text = verve::print(&kept_val);
+            assert!(
+                kept_text.contains("color: red"),
+                "detached rule held by JS must remain readable: {kept_text}"
+            );
+            assert_eq!(
+                doc.state.borrow().cssom.rule_count(),
+                1,
+                "only keptRule should remain"
+            );
+            assert_eq!(
+                doc.state.borrow().cssom.sheet_count(),
+                1,
+                "unadopted temporary constructed sheet should be reclaimed"
+            );
+
+            runtime
+                .eval("globalThis.keptRule = null;")
+                .expect("drop keptRule");
+            doc.sweep(&mut runtime);
+            assert_eq!(
+                doc.state.borrow().cssom.rule_count(),
+                0,
+                "detached rule must be reclaimed once JS releases its wrapper"
+            );
+            assert!(
+                doc.state.borrow().cssom_objects.is_empty(),
+                "dead weak CSSOM wrappers must be pruned"
+            );
+        });
+    }
+
+    #[cfg(feature = "canvas")]
+    #[test]
+    fn sweep_reclaims_offscreen_and_transient_canvas_objects_while_preserving_bound_paints() {
+        on_big_stack(|| {
+            let mut runtime = verve::Runtime::new();
+            let doc = crate::install(&mut runtime, crate::Options::default()).expect("install dom");
+            runtime
+                .eval(
+                    r#"
+                    const domCanvas = document.createElement('canvas');
+                    domCanvas.width = 4;
+                    domCanvas.height = 4;
+                    document.body.appendChild(domCanvas);
+                    const domCtx = domCanvas.getContext('2d');
+                    // Bind a gradient to the live DOM canvas, then drop the JS variable.
+                    {
+                        const bound = domCtx.createLinearGradient(0, 0, 4, 0);
+                        bound.addColorStop(0, '#ff0000');
+                        bound.addColorStop(1, '#ff0000');
+                        domCtx.fillStyle = bound;
+                        // Create an unbound gradient, pattern, Path2D, and OffscreenCanvas + bitmap.
+                        const unusedGrad = domCtx.createLinearGradient(0, 0, 2, 0);
+                        unusedGrad.addColorStop(0, '#00ff00');
+                        const off = new OffscreenCanvas(8, 8);
+                        const offCtx = off.getContext('2d');
+                        offCtx.fillStyle = '#0000ff';
+                        offCtx.fillRect(0, 0, 8, 8);
+                        domCtx.createPattern(off, 'repeat');
+                        const bmp = off.transferToImageBitmap();
+                        void bmp.width;
+                        new Path2D('M 0 0 L 4 4');
+                    }
+                    globalThis.domCtx = domCtx;
+                    "#,
+                )
+                .expect("setup canvas");
+
+            assert!(doc.state.borrow().canvas.canvases.len() >= 2);
+            assert_eq!(doc.state.borrow().canvas.gradients.len(), 2);
+            assert_eq!(doc.state.borrow().canvas.patterns.len(), 1);
+            assert_eq!(doc.state.borrow().canvas.paths.len(), 1);
+            assert_eq!(doc.state.borrow().canvas.bitmaps.len(), 1);
+
+            doc.sweep(&mut runtime);
+
+            {
+                let state = doc.state.borrow();
+                assert_eq!(
+                    state.canvas.canvases.len(),
+                    1,
+                    "unreachable OffscreenCanvas must be reclaimed while DOM canvas stays"
+                );
+                assert_eq!(
+                    state.canvas.gradients.len(),
+                    1,
+                    "gradient bound to live canvas fillStyle must survive, unused gradient reclaimed"
+                );
+                assert_eq!(state.canvas.patterns.len(), 0);
+                assert_eq!(state.canvas.paths.len(), 0);
+                assert_eq!(state.canvas.bitmaps.len(), 0);
+            }
+
+            // Drawing with the surviving bound gradient must still paint red pixels.
+            let red = runtime
+                .eval(
+                    r#"
+                    globalThis.domCtx.fillRect(0, 0, 4, 4);
+                    globalThis.domCtx.getImageData(0, 0, 1, 1).data[0]
+                    "#,
+                )
+                .expect("fill with bound gradient");
+            assert_eq!(verve::print(&red), "255");
+        });
     }
 }

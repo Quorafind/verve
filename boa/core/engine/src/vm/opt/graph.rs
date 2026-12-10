@@ -26,9 +26,9 @@ use super::for_of::{ForOfPlan, analyze_for_of_handlers};
 use super::snapshot::{ENV_PARAM_IDX, HeapConstPool, OptSnapshot, THIS_PARAM_IDX};
 
 /// Maximum virtual register count compiled by T2 to keep SSA block-parameter overhead tiny.
-pub(super) const MAX_T2_REGISTERS: u32 = 64;
+pub(super) const MAX_T2_REGISTERS: u32 = 120;
 /// Maximum bytecode length compiled by T2.
-pub(super) const MAX_T2_BYTECODE_LEN: usize = 4096;
+pub(super) const MAX_T2_BYTECODE_LEN: usize = 16384;
 /// Maximum formal argument index copied into the stack argument buffer for T2 calls (`0..14`).
 pub(crate) const MAX_T2_ARGS: u32 = 14;
 
@@ -170,6 +170,7 @@ pub(super) struct ScannedT2 {
     pub(super) max_arg_count: u32,
     pub(super) pure_for_self_call: bool,
     pub(super) for_of: ForOfPlan,
+    pub(super) try_handler_ranges: Vec<(u32, u32)>,
 }
 
 /// Attempts to build a verified MIR [`Func`] from `code` and optional live `fb_cell`.
@@ -196,13 +197,20 @@ pub(crate) fn build_mir_from_bytecode_with_self(
     {
         return Err(BuildFailure::Unsupported);
     }
+    if !code.handlers.is_empty()
+        && (code.is_generator() || code.is_async() || code.is_async_generator())
+    {
+        return Err(BuildFailure::Unsupported);
+    }
 
     let scanned = scan_for_t2(bytes, &code.handlers).ok_or(BuildFailure::Unsupported)?;
     let has_for_of_handlers = !scanned.for_of.loops.is_empty();
-    let live_in = compute_reg_liveness(
+    let has_try_handlers = !scanned.try_handler_ranges.is_empty();
+    let live_in = compute_reg_liveness_with_for_of(
         &scanned.decoded,
         &scanned.all_leaders,
         code.register_count as usize,
+        &scanned.for_of,
     );
     let snap = OptSnapshot::capture_with_depth_and_env(
         context,
@@ -227,7 +235,11 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         &scanned.reachable,
         live_in,
         scanned.for_of,
+        scanned.try_handler_ranges,
     );
+    if has_try_handlers {
+        ctx.is_pure_read_only = false;
+    }
     ctx.caller_has_loop = has_loop;
     ctx.outer_bytecode_len = bytes.len();
     if bytes.len() <= super::inline::MEDIUM_CALLER_BYTECODE_LEN {
@@ -239,6 +251,13 @@ pub(crate) fn build_mir_from_bytecode_with_self(
         code.register_count as usize,
         &ctx.snap,
         &ctx.live_in,
+    );
+    ctx.latin1_char_reg_in = compute_latin1_char_regs(
+        &scanned.decoded,
+        &scanned.all_leaders,
+        code.register_count as usize,
+        &ctx.snap,
+        0,
     );
     ctx.emit_blocks_in(&scanned.decoded, &scanned.all_leaders, &scanned.reachable)?;
     Ok(BuiltMir {
@@ -272,7 +291,8 @@ pub(super) fn scan_ctor_bytecode(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<
         let (instr, next_pc) = bc.next_instruction(pc);
         let pc_u32 = u32::try_from(pc).ok()?;
         let next_u32 = u32::try_from(next_pc).ok()?;
-        let ctor_ok = is_supported_instr(&instr)
+        let ctor_ok = (is_supported_instr(&instr)
+            && !matches!(instr, Instruction::JumpTable { .. }))
             || matches!(
                 instr,
                 Instruction::SuperCall { .. }
@@ -294,7 +314,11 @@ pub(super) fn scan_ctor_bytecode(bytes: &[u8]) -> Option<(Vec<DecodedInst>, Vec<
             if next_pc < bytes.len() {
                 leader_set.insert(next_u32);
             }
-        } else if matches!(instr, Instruction::Return) && next_pc < bytes.len() {
+        } else if matches!(
+            instr,
+            Instruction::Return | Instruction::Throw { .. } | Instruction::ThrowNewTypeError { .. }
+        ) && next_pc < bytes.len()
+        {
             leader_set.insert(next_u32);
         }
         decoded.push(DecodedInst {
@@ -332,7 +356,18 @@ pub(super) fn scan_for_t2(
             if next_pc < bytes.len() {
                 leader_set.insert(next_u32);
             }
-        } else if matches!(instr, Instruction::Return) && next_pc < bytes.len() {
+        } else if let Instruction::JumpTable { ref addresses, .. } = instr {
+            for &addr in addresses {
+                leader_set.insert(u32::from(addr));
+            }
+            if next_pc < bytes.len() {
+                leader_set.insert(next_u32);
+            }
+        } else if matches!(
+            instr,
+            Instruction::Return | Instruction::Throw { .. } | Instruction::ThrowNewTypeError { .. }
+        ) && next_pc < bytes.len()
+        {
             leader_set.insert(next_u32);
         }
         decoded.push(DecodedInst {
@@ -342,10 +377,39 @@ pub(super) fn scan_for_t2(
         });
         pc = next_pc;
     }
-    let for_of = analyze_for_of_handlers(&decoded, handlers)?;
+    let has_iter_ops = decoded.iter().any(|d| {
+        matches!(
+            d.instr,
+            Instruction::GetIterator { .. }
+                | Instruction::GetAsyncIterator { .. }
+                | Instruction::IteratorNext
+                | Instruction::IteratorReturn { .. }
+                | Instruction::IteratorPop { .. }
+                | Instruction::CreateForInIterator { .. }
+        )
+    });
+    let (for_of, try_handler_ranges) =
+        if let Some(plan) = analyze_for_of_handlers(&decoded, handlers) {
+            (plan, Vec::new())
+        } else if !has_iter_ops
+            && handlers.len() <= 8
+            && handlers.iter().all(|h| h.environment_count == 0)
+        {
+            let ranges = handlers
+                .iter()
+                .map(|h| (u32::from(h.start), u32::from(h.end)))
+                .collect();
+            (ForOfPlan::default(), ranges)
+        } else {
+            return None;
+        };
     for spec in &for_of.loops {
         leader_set.insert(spec.loop_pc);
-        leader_set.insert(spec.iter_val_pc);
+        if let Some(entry) = spec.entry {
+            leader_set.insert(entry.after_if_pc);
+        } else {
+            leader_set.insert(spec.iter_val_pc);
+        }
         if (spec.after_exit_pc as usize) < bytes.len() {
             leader_set.insert(spec.after_exit_pc);
         }
@@ -358,7 +422,7 @@ pub(super) fn scan_for_t2(
     reachable.insert(0u32);
     queue.push_back(0u32);
     let mut max_args = 0u32;
-    let mut pure_for_self_call = for_of.loops.is_empty();
+    let mut pure_for_self_call = for_of.loops.is_empty() && try_handler_ranges.is_empty();
 
     while let Some(lpc) = queue.pop_front() {
         let pos = all_leaders.binary_search(&lpc).unwrap_or(0);
@@ -369,8 +433,9 @@ pub(super) fn scan_for_t2(
         for item in &decoded[start..end] {
             if let Some(&loop_id) = for_of.by_loop_pc.get(&item.pc) {
                 let spec = for_of.loops[loop_id];
-                if reachable.insert(spec.iter_val_pc) {
-                    queue.push_back(spec.iter_val_pc);
+                let body_target = spec.entry.map_or(spec.iter_val_pc, |e| e.after_if_pc);
+                if reachable.insert(body_target) {
+                    queue.push_back(body_target);
                 }
                 if (spec.after_exit_pc as usize) < bytes.len()
                     && reachable.insert(spec.after_exit_pc)
@@ -390,7 +455,8 @@ pub(super) fn scan_for_t2(
             }
             if matches!(
                 item.instr,
-                Instruction::SetPropertyByName { .. }
+                Instruction::SetName { .. }
+                    | Instruction::SetPropertyByName { .. }
                     | Instruction::SetPropertyByValue { .. }
                     | Instruction::This { .. }
                     | Instruction::StoreEmptyObject { .. }
@@ -410,6 +476,21 @@ pub(super) fn scan_for_t2(
                 }
                 max_args = max_args.max(idx + 1);
             }
+            if let Instruction::JumpTable { ref addresses, .. } = item.instr {
+                for &addr in addresses {
+                    let target = u32::from(addr);
+                    if reachable.insert(target) {
+                        queue.push_back(target);
+                    }
+                }
+                if let Some(nl) = next_leader
+                    && reachable.insert(nl)
+                {
+                    queue.push_back(nl);
+                }
+                terminated = true;
+                break;
+            }
             if let Some(target) = branch_target(&item.instr) {
                 if reachable.insert(target) {
                     queue.push_back(target);
@@ -425,7 +506,12 @@ pub(super) fn scan_for_t2(
                 terminated = true;
                 break;
             }
-            if matches!(item.instr, Instruction::Return) {
+            if matches!(
+                item.instr,
+                Instruction::Return
+                    | Instruction::Throw { .. }
+                    | Instruction::ThrowNewTypeError { .. }
+            ) {
                 terminated = true;
                 break;
             }
@@ -446,6 +532,7 @@ pub(super) fn scan_for_t2(
         max_arg_count: max_args,
         pure_for_self_call,
         for_of,
+        try_handler_ranges,
     })
 }
 
@@ -469,6 +556,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::StoreFloat { .. }
                 | Instruction::StoreDouble { .. }
                 | Instruction::StoreLiteral { .. }
+                | Instruction::StoreRegexp { .. }
                 | Instruction::GetArgument { .. }
                 | Instruction::This { .. }
                 | Instruction::GetFunctionObject { .. }
@@ -476,6 +564,7 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::IsObject { .. }
                 | Instruction::GetPrototype { .. }
                 | Instruction::GetName { .. }
+                | Instruction::SetName { .. }
                 | Instruction::GetNameGlobal { .. }
                 | Instruction::GetPropertyByName { .. }
                 | Instruction::GetPropertyByNameWithThis { .. }
@@ -499,11 +588,16 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::Pop
                 | Instruction::CheckReturn
                 | Instruction::Return
+                | Instruction::Throw { .. }
+                | Instruction::ThrowNewTypeError { .. }
                 | Instruction::Inc { .. }
                 | Instruction::Dec { .. }
                 | Instruction::Neg { .. }
                 | Instruction::BitNot { .. }
                 | Instruction::LogicalNot { .. }
+                | Instruction::TypeOf { .. }
+                | Instruction::In { .. }
+                | Instruction::InstanceOf { .. }
                 | Instruction::Jump { .. }
                 | Instruction::JumpLoop { .. }
                 | Instruction::JumpIfTrue { .. }
@@ -511,6 +605,8 @@ pub(super) const fn is_supported_instr(instr: &Instruction) -> bool {
                 | Instruction::JumpIfNotUndefined { .. }
                 | Instruction::JumpIfNullOrUndefined { .. }
                 | Instruction::JumpIfNotEqual { .. }
+                | Instruction::JumpTable { .. }
+                | Instruction::Case { .. }
                 | Instruction::LogicalAnd { .. }
                 | Instruction::LogicalOr { .. }
                 | Instruction::Coalesce { .. }
@@ -527,6 +623,7 @@ pub(super) fn branch_target(instr: &Instruction) -> Option<u32> {
         | Instruction::JumpIfNotUndefined { address, .. }
         | Instruction::JumpIfNullOrUndefined { address, .. }
         | Instruction::JumpIfNotEqual { address, .. }
+        | Instruction::Case { address, .. }
         | Instruction::LogicalAnd { address, .. }
         | Instruction::LogicalOr { address, .. }
         | Instruction::Coalesce { address, .. }
@@ -546,6 +643,15 @@ pub(super) fn compute_reg_liveness(
     all_leaders: &[u32],
     reg_count: usize,
 ) -> FxHashMap<u32, u128> {
+    compute_reg_liveness_with_for_of(decoded, all_leaders, reg_count, &ForOfPlan::default())
+}
+
+fn compute_reg_liveness_with_for_of(
+    decoded: &[DecodedInst],
+    all_leaders: &[u32],
+    reg_count: usize,
+    for_of: &ForOfPlan,
+) -> FxHashMap<u32, u128> {
     let slot_count = reg_count + 1;
     let all_live: u128 = if slot_count >= 128 {
         u128::MAX
@@ -558,9 +664,9 @@ pub(super) fn compute_reg_liveness(
         leader_idx.insert(lpc, i);
     }
 
-    // Precompute per-block instruction ranges, (gen, kill) summaries, and successor indices.
+    // Precompute per-block instruction ranges, (gen, kill) summaries, and `(succ, edge_kill)` edges.
     let mut block_ranges = Vec::with_capacity(n_blocks);
-    let mut block_succs: Vec<Vec<usize>> = Vec::with_capacity(n_blocks);
+    let mut block_succs: Vec<Vec<(usize, u128)>> = Vec::with_capacity(n_blocks);
     let mut block_gen = vec![0u128; n_blocks];
     let mut block_kill = vec![0u128; n_blocks];
 
@@ -570,12 +676,35 @@ pub(super) fn compute_reg_liveness(
         let end = next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
         block_ranges.push((start, end));
 
-        let mut succs = Vec::new();
+        let mut succs: Vec<(usize, u128)> = Vec::new();
         let mut use_mask = 0u128;
         let mut kill = 0u128;
         let mut terminated = false;
         let mut truncated = false;
         for item in &decoded[start..end] {
+            if let Some(&loop_id) = for_of.by_loop_pc.get(&item.pc) {
+                let spec = for_of.loops[loop_id];
+                let (body_target, body_edge_kill) = match spec.entry {
+                    Some(e) => (
+                        e.after_if_pc,
+                        reg_bit(e.key_local, reg_count) | reg_bit(e.val_local, reg_count),
+                    ),
+                    None => (spec.iter_val_pc, reg_bit(spec.val_reg, reg_count)),
+                };
+                if let Some(&ti) = leader_idx.get(&body_target) {
+                    succs.push((ti, body_edge_kill));
+                } else {
+                    use_mask |= all_live & !kill;
+                }
+                if let Some(&ei) = leader_idx.get(&spec.after_exit_pc) {
+                    succs.push((ei, 0));
+                } else {
+                    let acc = 1u128 << reg_count;
+                    use_mask |= acc & !kill;
+                }
+                terminated = true;
+                break;
+            }
             if !is_liveness_transparent(&item.instr) {
                 // Cold truncation to `Deopt(Unreached)` conservatively preserves all slots.
                 use_mask |= all_live & !kill;
@@ -586,9 +715,29 @@ pub(super) fn compute_reg_liveness(
             let (r, w) = instr_reg_rw(&item.instr, reg_count, all_live);
             use_mask |= r & !kill;
             kill |= w;
+            if let Instruction::JumpTable { ref addresses, .. } = item.instr {
+                for &addr in addresses {
+                    let target = u32::from(addr);
+                    if let Some(&ti) = leader_idx.get(&target) {
+                        succs.push((ti, 0));
+                    } else {
+                        use_mask |= all_live & !kill;
+                    }
+                }
+                if let Some(nl) = next_leader
+                    && let Some(&ni) = leader_idx.get(&nl)
+                {
+                    succs.push((ni, 0));
+                } else {
+                    let acc = 1u128 << reg_count;
+                    use_mask |= acc & !kill;
+                }
+                terminated = true;
+                break;
+            }
             if let Some(target) = branch_target(&item.instr) {
                 if let Some(&ti) = leader_idx.get(&target) {
-                    succs.push(ti);
+                    succs.push((ti, 0));
                 } else {
                     use_mask |= all_live & !kill;
                 }
@@ -598,12 +747,17 @@ pub(super) fn compute_reg_liveness(
                 ) && let Some(nl) = next_leader
                     && let Some(&ni) = leader_idx.get(&nl)
                 {
-                    succs.push(ni);
+                    succs.push((ni, 0));
                 }
                 terminated = true;
                 break;
             }
-            if matches!(item.instr, Instruction::Return | Instruction::Throw { .. }) {
+            if matches!(
+                item.instr,
+                Instruction::Return
+                    | Instruction::Throw { .. }
+                    | Instruction::ThrowNewTypeError { .. }
+            ) {
                 terminated = true;
                 break;
             }
@@ -612,7 +766,7 @@ pub(super) fn compute_reg_liveness(
             if let Some(nl) = next_leader
                 && let Some(&ni) = leader_idx.get(&nl)
             {
-                succs.push(ni);
+                succs.push((ni, 0));
             } else {
                 // Implicit function exit reads accumulator.
                 let acc = 1u128 << reg_count;
@@ -630,8 +784,8 @@ pub(super) fn compute_reg_liveness(
         let mut changed = false;
         for bi in (0..n_blocks).rev() {
             let mut out = 0u128;
-            for &si in &block_succs[bi] {
-                out |= block_live_in[si];
+            for &(si, edge_kill) in &block_succs[bi] {
+                out |= block_live_in[si] & !edge_kill;
             }
             let new_in = block_gen[bi] | (out & !block_kill[bi]);
             if new_in != block_live_in[bi] || out != block_live_out[bi] {
@@ -650,7 +804,14 @@ pub(super) fn compute_reg_liveness(
         let (start, end) = block_ranges[bi];
         let mut eff_end = end;
         let mut live = block_live_out[bi];
+        let mut for_of_done_pc = None;
         for (offset, item) in decoded[start..end].iter().enumerate() {
+            if let Some(&loop_id) = for_of.by_loop_pc.get(&item.pc) {
+                let spec = for_of.loops[loop_id];
+                for_of_done_pc = Some(spec.done_pc);
+                eff_end = start + offset + 1;
+                break;
+            }
             if !is_liveness_transparent(&item.instr) {
                 live_in.insert(item.pc, all_live);
                 live = all_live;
@@ -658,11 +819,20 @@ pub(super) fn compute_reg_liveness(
                 break;
             }
             if branch_target(&item.instr).is_some()
-                || matches!(item.instr, Instruction::Return | Instruction::Throw { .. })
+                || matches!(
+                    item.instr,
+                    Instruction::Return
+                        | Instruction::Throw { .. }
+                        | Instruction::ThrowNewTypeError { .. }
+                        | Instruction::JumpTable { .. }
+                )
             {
                 eff_end = start + offset + 1;
                 break;
             }
+        }
+        if let Some(dpc) = for_of_done_pc {
+            live_in.insert(dpc, live);
         }
         for item in decoded[start..eff_end].iter().rev() {
             let (r, w) = instr_reg_rw(&item.instr, reg_count, all_live);
@@ -1003,6 +1173,7 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::StoreFloat { dst, .. }
         | Instruction::StoreDouble { dst, .. }
         | Instruction::StoreLiteral { dst, .. }
+        | Instruction::StoreRegexp { dst, .. }
         | Instruction::GetArgument { dst, .. }
         | Instruction::This { dst }
         | Instruction::GetFunctionObject {
@@ -1017,6 +1188,8 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::PopIntoRegister { dst }
         | Instruction::IteratorDone { dst }
         | Instruction::IteratorValue { dst } => (0, rb(dst)),
+        Instruction::IteratorEntry { key, value, fast } => (0, rb(key) | rb(value) | rb(fast)),
+        Instruction::IteratorReturn { value, called } => (0, rb(value) | rb(called)),
         Instruction::PushValueToArray { value, array } => (rb(value) | rb(array), 0),
         Instruction::SetAccumulator { src } => (rb(src), acc),
         Instruction::SetRegisterFromAccumulator { dst } => (acc, rb(dst)),
@@ -1030,7 +1203,8 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::Jump { .. }
         | Instruction::JumpLoop { .. }
         | Instruction::IteratorNext
-        | Instruction::DefVar { .. } => (0, 0),
+        | Instruction::DefVar { .. }
+        | Instruction::ThrowNewTypeError { .. } => (0, 0),
         Instruction::CheckReturn | Instruction::Return => (acc, 0),
         Instruction::GetPropertyByName { dst, value, .. }
         | Instruction::GetLengthProperty { dst, value, .. } => (rb(value), rb(dst)),
@@ -1103,9 +1277,13 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         Instruction::Neg { value }
         | Instruction::BitNot { value }
         | Instruction::LogicalNot { value }
+        | Instruction::TypeOf { value }
         | Instruction::GetHomeObject { function: value }
         | Instruction::IsObject { value }
         | Instruction::GetPrototype { object: value } => (rb(value), rb(value)),
+        Instruction::In { dst, lhs, rhs } | Instruction::InstanceOf { dst, lhs, rhs } => {
+            (rb(lhs) | rb(rhs), rb(dst))
+        }
         Instruction::JumpIfTrue { value, .. }
         | Instruction::JumpIfFalse { value, .. }
         | Instruction::JumpIfNotUndefined { value, .. }
@@ -1114,6 +1292,10 @@ fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128,
         | Instruction::LogicalOr { value, .. }
         | Instruction::Coalesce { value, .. } => (rb(value), 0),
         Instruction::JumpIfNotEqual { lhs, rhs, .. } => (rb(lhs) | rb(rhs), 0),
+        Instruction::JumpTable { index, .. } => (rb(RegisterOperand::from(index)), 0),
+        Instruction::Case {
+            value, condition, ..
+        } => (rb(value) | rb(condition), 0),
         Instruction::ConcatToString { dst, ref values } => {
             let mut reads = 0u128;
             for &v in values {
@@ -1134,6 +1316,13 @@ const fn is_liveness_transparent(instr: &Instruction) -> bool {
                 | Instruction::PutLexicalValue { .. }
                 | Instruction::DefVar { .. }
                 | Instruction::Throw { .. }
+                | Instruction::ThrowNewTypeError { .. }
+                | Instruction::GetIterator { .. }
+                | Instruction::IteratorNext
+                | Instruction::IteratorDone { .. }
+                | Instruction::IteratorValue { .. }
+                | Instruction::IteratorEntry { .. }
+                | Instruction::IteratorReturn { .. }
         )
 }
 
@@ -1247,8 +1436,18 @@ pub(super) struct GraphCtx {
     /// SSA `ValueId`s known to hold immortal `PermSpace` `StringCell`s (`HEAP_STRING_TAG`):
     /// neither external RC leaves nor young GC pointers (skip `TestNotRc`, `StoreFieldRc`, and WB).
     pub(super) perm_str_vals: FxHashSet<ValueId>,
+    /// SSA `ValueId`s proven to hold a canonical 1-byte Latin-1 immortal `StringCell` (`Some(byte)`
+    /// for single-byte literals, `None` for runtime `StringChar` results / merged block params).
+    pub(super) latin1_char_vals: FxHashMap<ValueId, Option<u8>>,
+    /// Per-block-leader entry bitmask of virtual registers proven to hold a canonical 1-byte
+    /// Latin-1 immortal `StringCell` along all paths from entry (outer function / OSR only).
+    pub(super) latin1_char_reg_in: FxHashMap<u32, u128>,
     /// Verified synchronous array `for-of` loop lowering plan for the outer function.
     pub(super) for_of: ForOfPlan,
+    /// Enclosing outer-frame `try/catch/finally` handler ranges `[start, end)` (empty when none).
+    pub(super) try_handler_ranges: Vec<(u32, u32)>,
+    /// Current outer-frame bytecode PC (kept steady while lowering inlined callees).
+    pub(super) cur_outer_pc: u32,
 }
 
 impl GraphCtx {
@@ -1263,12 +1462,19 @@ impl GraphCtx {
         leaders: &[u32],
         live_in: FxHashMap<u32, u128>,
         for_of: ForOfPlan,
+        try_handler_ranges: Vec<(u32, u32)>,
     ) -> Self {
         let mut b = FuncBuilder::new();
         let entry_block = b.entry_block();
         let mut pc_to_block = FxHashMap::default();
         let mut block_params = FxHashMap::default();
-        let slot_count = reg_count + 1 + for_of.extra_slots();
+        let has_try_vstack = !try_handler_ranges.is_empty() && for_of.loops.is_empty();
+        let extra_slots = if has_try_vstack {
+            2
+        } else {
+            for_of.extra_slots()
+        };
+        let slot_count = reg_count + 1 + extra_slots;
 
         for &pc in leaders {
             let bb = b.create_block();
@@ -1289,7 +1495,10 @@ impl GraphCtx {
         let env_param = b.emit_val(Op::Param(ENV_PARAM_IDX), None);
         let this_param = b.emit_val(Op::Param(THIS_PARAM_IDX), None);
         let undef = b.emit_val(Op::Const(ConstVal::Undefined), None);
-        let init_state = vec![undef; slot_count];
+        let mut init_state = vec![undef; slot_count];
+        if has_try_vstack {
+            init_state[reg_count + 1] = b.emit_val(Op::Const(ConstVal::Raw(RawValue::FALSE)), None);
+        }
         let pc0_bb = pc_to_block[&0];
         b.terminate(Terminator::Jump {
             target: pc0_bb,
@@ -1343,7 +1552,11 @@ impl GraphCtx {
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
             perm_str_vals: FxHashSet::default(),
+            latin1_char_vals: FxHashMap::default(),
+            latin1_char_reg_in: FxHashMap::default(),
             for_of,
+            try_handler_ranges,
+            cur_outer_pc: 0,
         }
     }
 
@@ -1411,7 +1624,11 @@ impl GraphCtx {
             live_in,
             owned_str_append_pcs: FxHashSet::default(),
             perm_str_vals: FxHashSet::default(),
+            latin1_char_vals: FxHashMap::default(),
+            latin1_char_reg_in: FxHashMap::default(),
             for_of: ForOfPlan::default(),
+            try_handler_ranges: Vec::new(),
+            cur_outer_pc: 0,
         }
     }
 
@@ -1434,10 +1651,45 @@ impl GraphCtx {
         self.reg_known_fns[idx] = None;
     }
 
+    #[inline]
+    fn has_try_vstack(&self) -> bool {
+        self.inline_frame.is_none()
+            && !self.try_handler_ranges.is_empty()
+            && self.for_of.loops.is_empty()
+    }
+
+    /// Moves a single pending `PushFromRegister` value (emitted by `try { return expr; } finally`)
+    /// into the cross-block `(flag, value)` SSA slots so it survives `Jump`/`JumpTable` into `finally`.
+    fn flush_try_vstack(&mut self) -> Result<(), BuildFailure> {
+        if self.vstack.is_empty() {
+            return Ok(());
+        }
+        if self.has_try_vstack() && self.vstack.len() == 1 {
+            let (v, ty) = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
+            let flag_slot = self.reg_count + 1;
+            let val_slot = self.reg_count + 2;
+            let t_val = self.c_val(ConstVal::Raw(RawValue::TRUE));
+            self.state[flag_slot] = t_val;
+            self.state_ty[flag_slot] = TypeSet::BOOL;
+            self.state[val_slot] = v;
+            self.state_ty[val_slot] = ty;
+            return Ok(());
+        }
+        Err(BuildFailure::Unsupported)
+    }
+
+    #[inline]
+    fn cur_outer_in_try(&self) -> bool {
+        self.try_handler_ranges
+            .iter()
+            .any(|&(s, e)| self.cur_outer_pc >= s && self.cur_outer_pc < e)
+    }
+
     pub(super) fn frame_state(&mut self, pc: u32) -> Option<FsId> {
         if !self.vstack.is_empty() {
             return None;
         }
+        let in_try = self.cur_outer_in_try();
         let (function, outer, this, args, context) = match self.inline_frame.as_ref() {
             None => (
                 FunctionRef::new(0),
@@ -1464,9 +1716,14 @@ impl GraphCtx {
                 },
             ),
         };
-        let live_mask = self.live_in.get(&pc).copied().unwrap_or(u128::MAX);
+        let live_mask = if self.inline_frame.is_none() && in_try {
+            u128::MAX
+        } else {
+            self.live_in.get(&pc).copied().unwrap_or(u128::MAX)
+        };
         let base_slots = self.reg_count + 1;
         let has_iters = self.inline_frame.is_none() && !self.for_of.loops.is_empty();
+        let has_try_vstack = self.has_try_vstack();
         let registers = self
             .state
             .iter()
@@ -1478,6 +1735,8 @@ impl GraphCtx {
                     } else {
                         FsValue::OptimizedOut
                     }
+                } else if has_try_vstack {
+                    FsValue::Value(v)
                 } else if has_iters && self.for_of.is_active_at((i - base_slots) / 2, pc) {
                     FsValue::Value(v)
                 } else {
@@ -1485,7 +1744,7 @@ impl GraphCtx {
                 }
             })
             .collect();
-        Some(self.b.create_frame_state(FrameState {
+        let fs_id = self.b.create_frame_state(FrameState {
             function,
             bytecode_offset: pc,
             outer,
@@ -1494,7 +1753,11 @@ impl GraphCtx {
             registers,
             context,
             after_call: None,
-        }))
+        });
+        if in_try {
+            self.b.record_try_exc_pc(fs_id, self.cur_outer_pc);
+        }
+        Some(fs_id)
     }
 
     pub(super) fn after_call_frame_state(
@@ -1505,6 +1768,7 @@ impl GraphCtx {
         if !self.vstack.is_empty() {
             return None;
         }
+        let in_try = self.cur_outer_in_try();
         let (function, outer, this, args, context) = match self.inline_frame.as_ref() {
             None => (
                 FunctionRef::new(0),
@@ -1533,20 +1797,31 @@ impl GraphCtx {
         };
         let dst_idx = usize::from(dst);
         let dst_reg = u16::try_from(u32::from(dst)).ok()?;
-        let live_mask = self.live_in.get(&next_pc).copied().unwrap_or(u128::MAX);
+        let preserve_outer_try = self.inline_frame.is_none() && in_try;
+        let live_mask = if preserve_outer_try {
+            u128::MAX
+        } else {
+            self.live_in.get(&next_pc).copied().unwrap_or(u128::MAX)
+        };
         let base_slots = self.reg_count + 1;
         let has_iters = self.inline_frame.is_none() && !self.for_of.loops.is_empty();
+        let has_try_vstack = self.has_try_vstack();
         let registers = self
             .state
             .iter()
             .enumerate()
             .map(|(i, &v)| {
                 if i < base_slots {
-                    if i != dst_idx && i < 128 && ((live_mask >> i) & 1) != 0 {
+                    if (i != dst_idx || preserve_outer_try)
+                        && i < 128
+                        && ((live_mask >> i) & 1) != 0
+                    {
                         FsValue::Value(v)
                     } else {
                         FsValue::OptimizedOut
                     }
+                } else if has_try_vstack {
+                    FsValue::Value(v)
                 } else if i != dst_idx
                     && has_iters
                     && self.for_of.is_active_at((i - base_slots) / 2, next_pc)
@@ -1557,7 +1832,7 @@ impl GraphCtx {
                 }
             })
             .collect();
-        Some(self.b.create_frame_state(FrameState {
+        let fs_id = self.b.create_frame_state(FrameState {
             function,
             bytecode_offset: next_pc,
             outer,
@@ -1566,7 +1841,11 @@ impl GraphCtx {
             registers,
             context,
             after_call: Some(Reg::new(dst_reg)),
-        }))
+        });
+        if in_try {
+            self.b.record_try_exc_pc(fs_id, self.cur_outer_pc);
+        }
+        Some(fs_id)
     }
 
     #[inline]
@@ -1604,6 +1883,7 @@ impl GraphCtx {
             self.cur_block_is_header = leader_pc == 0;
             self.state = self.block_params[&bb].clone();
             self.state_ty.fill(TypeSet::ANY_JS);
+            self.seed_block_latin1_chars(leader_pc);
             for slot in &mut self.reg_known_fns {
                 *slot = None;
             }
@@ -1618,6 +1898,9 @@ impl GraphCtx {
             for (idx, item) in block_slice.iter().enumerate() {
                 if item.pc >= next_pc_bound || terminated {
                     break;
+                }
+                if self.inline_frame.is_none() {
+                    self.cur_outer_pc = item.pc;
                 }
                 let ctor_special = self.inline_is_ctor
                     && matches!(
@@ -1650,6 +1933,9 @@ impl GraphCtx {
                     self.emit_instr(&item.instr, item.pc, item.next_pc, &block_slice[idx + 1..])?;
             }
 
+            if !terminated {
+                self.flush_try_vstack()?;
+            }
             if !self.vstack.is_empty() || self.pending_poly_method.is_some() {
                 return Err(BuildFailure::Unsupported);
             }
@@ -1742,6 +2028,11 @@ impl GraphCtx {
             Instruction::StoreFloat { dst, value } => self.emit_const_f64(dst, f64::from(value)),
             Instruction::StoreDouble { dst, value } => self.emit_const_f64(dst, value),
             Instruction::StoreLiteral { dst, index } => self.emit_store_literal(dst, index)?,
+            Instruction::StoreRegexp {
+                dst,
+                pattern_index,
+                flags_index,
+            } => self.emit_store_regexp(dst, pattern_index, flags_index, next_pc)?,
             Instruction::ConcatToString { dst, ref values } => {
                 if values.len() > 64 {
                     return Err(BuildFailure::Unsupported);
@@ -1780,6 +2071,61 @@ impl GraphCtx {
             Instruction::IsObject { value } => {
                 return self.emit_is_object(value, pc);
             }
+            Instruction::TypeOf { value } => {
+                let ty = self.state_ty[usize::from(value)];
+                let folded =
+                    if ty == TypeSet::INT32 || ty == TypeSet::DOUBLE || ty == TypeSet::NUMBER {
+                        Some(crate::js_string!("number"))
+                    } else if ty == TypeSet::STRING {
+                        Some(crate::js_string!("string"))
+                    } else if ty == TypeSet::BOOL {
+                        Some(crate::js_string!("boolean"))
+                    } else if ty == TypeSet::UNDEFINED {
+                        Some(crate::js_string!("undefined"))
+                    } else if ty == TypeSet::NULL {
+                        Some(crate::js_string!("object"))
+                    } else if ty == TypeSet::SYMBOL {
+                        Some(crate::js_string!("symbol"))
+                    } else if ty == TypeSet::BIGINT {
+                        Some(crate::js_string!("bigint"))
+                    } else {
+                        None
+                    };
+                let res = if let Some(s) = folded {
+                    let raw = crate::value::inner::pack_string_leaf(s.clone());
+                    self.string_consts.push(s);
+                    self.c_val(ConstVal::Raw(raw))
+                } else {
+                    let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                    let v = self.reg_val(value);
+                    self.b
+                        .emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![v]), Some(fs))
+                };
+                self.set_reg(value, res, TypeSet::STRING);
+            }
+            Instruction::In { dst, lhs, rhs } => {
+                self.is_pure_read_only = false;
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+                let res = self
+                    .b
+                    .emit_val(Op::CallRuntime(RuntimeFn::In, vec![lv, rv]), Some(after_fs));
+                self.set_reg(dst, res, TypeSet::BOOL);
+            }
+            Instruction::InstanceOf { dst, lhs, rhs } => {
+                self.is_pure_read_only = false;
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+                let res = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::InstanceOf, vec![lv, rv]),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, res, TypeSet::BOOL);
+            }
             Instruction::GetPrototype { object } => {
                 if self.inline_is_ctor {
                     self.emit_inlined_ctor_get_super_proto(object)?;
@@ -1801,7 +2147,22 @@ impl GraphCtx {
                 self.vstack.push((self.state[s], self.state_ty[s]));
             }
             Instruction::PopIntoRegister { dst } => {
-                let (v, ty) = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
+                let (v, ty) = if let Some(pair) = self.vstack.pop() {
+                    pair
+                } else if self.has_try_vstack() {
+                    let flag_slot = self.reg_count + 1;
+                    let val_slot = self.reg_count + 2;
+                    let pair = (self.state[val_slot], self.state_ty[val_slot]);
+                    let f_val = self.c_val(ConstVal::Raw(RawValue::FALSE));
+                    let undef = self.c_val(ConstVal::Undefined);
+                    self.state[flag_slot] = f_val;
+                    self.state_ty[flag_slot] = TypeSet::BOOL;
+                    self.state[val_slot] = undef;
+                    self.state_ty[val_slot] = TypeSet::UNDEFINED;
+                    pair
+                } else {
+                    return Err(BuildFailure::Unsupported);
+                };
                 self.set_reg(dst, v, ty);
             }
             Instruction::SuperCall { argument_count } => {
@@ -1816,7 +2177,20 @@ impl GraphCtx {
                 }
             }
             Instruction::Pop => {
-                let _ = self.vstack.pop().ok_or(BuildFailure::Unsupported)?;
+                if self.vstack.pop().is_none() {
+                    if self.has_try_vstack() {
+                        let flag_slot = self.reg_count + 1;
+                        let val_slot = self.reg_count + 2;
+                        let f_val = self.c_val(ConstVal::Raw(RawValue::FALSE));
+                        let undef = self.c_val(ConstVal::Undefined);
+                        self.state[flag_slot] = f_val;
+                        self.state_ty[flag_slot] = TypeSet::BOOL;
+                        self.state[val_slot] = undef;
+                        self.state_ty[val_slot] = TypeSet::UNDEFINED;
+                    } else {
+                        return Err(BuildFailure::Unsupported);
+                    }
+                }
             }
             Instruction::CheckReturn => {}
             Instruction::Return => {
@@ -1826,10 +2200,16 @@ impl GraphCtx {
                 self.terminate_return();
                 return Ok(true);
             }
+            Instruction::Throw { .. } | Instruction::ThrowNewTypeError { .. } => {
+                let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
+                self.b.terminate(Terminator::Deopt {
+                    fs,
+                    reason: DeoptReason::GuardFail,
+                });
+                return Ok(true);
+            }
             Instruction::Jump { address } | Instruction::JumpLoop { address } => {
-                if !self.vstack.is_empty() {
-                    return Err(BuildFailure::Unsupported);
-                }
+                self.flush_try_vstack()?;
                 let target = *self
                     .pc_to_block
                     .get(&u32::from(address))
@@ -1838,6 +2218,44 @@ impl GraphCtx {
                     target,
                     args: self.state.clone(),
                 });
+                return Ok(true);
+            }
+            Instruction::JumpTable {
+                index,
+                ref addresses,
+            } => {
+                self.flush_try_vstack()?;
+                let idx_usize = index as usize;
+                if idx_usize >= self.reg_count {
+                    return Err(BuildFailure::Unsupported);
+                }
+                let idx_val = self.state[idx_usize];
+                for (i, &addr) in addresses.iter().enumerate() {
+                    let target = *self
+                        .pc_to_block
+                        .get(&u32::from(addr))
+                        .ok_or(BuildFailure::Unsupported)?;
+                    let i_i32 = i32::try_from(i).map_err(|_| BuildFailure::Unsupported)?;
+                    let k_raw = self.c_val(ConstVal::Raw(RawValue::from_i32(i_i32)));
+                    let matched = self.b.emit_val(Op::CmpTaggedIdentity(idx_val, k_raw), None);
+                    let next_bb = self.b.create_block();
+                    self.b.terminate(Terminator::Branch {
+                        cond: matched,
+                        then_target: target,
+                        then_args: self.state.clone(),
+                        else_target: next_bb,
+                        else_args: Vec::new(),
+                    });
+                    self.b.switch_to_block(next_bb);
+                }
+                if let Some(&fallthrough) = self.pc_to_block.get(&next_pc) {
+                    self.b.terminate(Terminator::Jump {
+                        target: fallthrough,
+                        args: self.state.clone(),
+                    });
+                } else {
+                    self.terminate_return();
+                }
                 return Ok(true);
             }
             _ => return self.emit_mem_or_compute(instr, pc, next_pc, block_tail),
@@ -1855,6 +2273,10 @@ impl GraphCtx {
         match *instr {
             Instruction::GetName { dst, binding_index } => {
                 self.emit_get_name(dst, binding_index, pc)?;
+                Ok(false)
+            }
+            Instruction::SetName { src, binding_index } => {
+                self.emit_set_name(src, binding_index, pc)?;
                 Ok(false)
             }
             Instruction::GetNameGlobal {
@@ -1876,7 +2298,7 @@ impl GraphCtx {
                 ic_index,
                 slot,
                 ..
-            } => self.emit_get_named(dst, value, ic_index, slot, pc, block_tail),
+            } => self.emit_get_named(dst, value, ic_index, slot, pc, next_pc, block_tail),
             Instruction::GetPropertyByNameWithThis {
                 dst,
                 value,
@@ -1902,7 +2324,7 @@ impl GraphCtx {
                 receiver,
                 object,
                 slot,
-            } => self.emit_get_keyed(dst, key, receiver, object, slot, pc),
+            } => self.emit_get_keyed(dst, key, receiver, object, slot, pc, next_pc),
             Instruction::SetPropertyByValue {
                 value,
                 key,
@@ -1971,6 +2393,13 @@ impl GraphCtx {
             }
             Instruction::JumpIfNotEqual { address, lhs, rhs } => self
                 .emit_jump_not_eq(address, lhs, rhs, pc, next_pc)
+                .ok_or(BuildFailure::Unsupported),
+            Instruction::Case {
+                address,
+                value,
+                condition,
+            } => self
+                .emit_case(address, value, condition, pc, next_pc)
                 .ok_or(BuildFailure::Unsupported),
             _ => self
                 .emit_arith_or_bit(instr, pc, next_pc)
@@ -2190,9 +2619,10 @@ impl GraphCtx {
             let abs_f = self
                 .b
                 .emit_val(Op::Intrinsic(IntrinsicOp::MathAbsF64(f)), None);
-            // `2^52`: strictly inside exact `i64` truncation (`TruncateToInt32`) range; NaN / Inf /
-            // huge floats compare false and deoptimize to T1/T0 for full ECMA-262 `ToInt32`.
-            let limit = self.c_f64(4_503_599_627_370_496.0);
+            // `2^63`: every finite `f64` with `|f| < 2^63` has `|trunc(f)| <= 2^63 - 1024 <= i64::MAX`,
+            // so `TruncateToInt32(f)` (`fcvt_to_sint(I64) as i32`) is 100% bit-exact with ECMA-262
+            // `ToInt32(f)`. NaN / Inf / `|f| >= 2^63` compare false and deoptimize to T1/T0.
+            let limit = self.c_f64(9_223_372_036_854_775_808.0);
             let in_range = self
                 .b
                 .emit_val(Op::CmpF64(FloatCmp::Lt, abs_f, limit), None);
@@ -2322,6 +2752,59 @@ impl GraphCtx {
         Some(())
     }
 
+    pub(super) fn seed_block_latin1_chars(&mut self, leader_pc: u32) {
+        if self.inline_frame.is_some() {
+            return;
+        }
+        let Some(&mask) = self.latin1_char_reg_in.get(&leader_pc) else {
+            return;
+        };
+        if mask == 0 {
+            return;
+        }
+        let limit = (self.reg_count + 1).min(128);
+        let mut bits = mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if idx < limit {
+                let val = self.state[idx];
+                self.state_ty[idx] = TypeSet::STRING;
+                self.perm_str_vals.insert(val);
+                self.latin1_char_vals.entry(val).or_insert(None);
+            }
+        }
+    }
+
+    fn latin1_char_byte_val(&mut self, reg: RegisterOperand) -> Option<ValueId> {
+        let v = self.reg_val(reg);
+        let opt_byte = *self.latin1_char_vals.get(&v)?;
+        Some(match opt_byte {
+            Some(b) => self.c_i32(i32::from(b)),
+            None => self
+                .b
+                .emit_val(Op::Intrinsic(IntrinsicOp::Latin1CharByte(v)), None),
+        })
+    }
+
+    fn emit_case(
+        &mut self,
+        address: Address,
+        value: RegisterOperand,
+        condition: RegisterOperand,
+        pc: u32,
+        next_pc: u32,
+    ) -> Option<bool> {
+        if !self.vstack.is_empty() {
+            return None;
+        }
+        let cond = self.emit_strict_eq_bool_inner(value, condition, None, pc)?;
+        let jump_bb = *self.pc_to_block.get(&u32::from(address))?;
+        let fall_bb = *self.pc_to_block.get(&next_pc)?;
+        self.branch_state(cond, jump_bb, fall_bb);
+        Some(true)
+    }
+
     fn emit_cmp_bool(
         &mut self,
         op: RelCmp,
@@ -2332,9 +2815,40 @@ impl GraphCtx {
     ) -> Option<ValueId> {
         let fs = self.frame_state(pc)?;
         let bits = self.slot_bits(slot);
+        let (l_ty, r_ty) = (
+            self.state_ty[usize::from(lhs)],
+            self.state_ty[usize::from(rhs)],
+        );
+        let has_str = l_ty == TypeSet::STRING
+            || r_ty == TypeSet::STRING
+            || (bits & compare_bits::STRING) != 0;
+        if has_str {
+            if self.latin1_char_vals.contains_key(&self.reg_val(lhs))
+                && self.latin1_char_vals.contains_key(&self.reg_val(rhs))
+                && let (Some(a), Some(b)) = (
+                    self.latin1_char_byte_val(lhs),
+                    self.latin1_char_byte_val(rhs),
+                )
+            {
+                return Some(self.b.emit_val(Op::CmpI32(op.to_int(), a, b), None));
+            }
+            let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+            self.b.emit_void(Op::GuardString(lv), Some(fs));
+            self.b.emit_void(Op::GuardString(rv), Some(fs));
+            let cmp_raw = self.b.emit_val(
+                Op::CallRuntime(RuntimeFn::StringCmp, vec![lv, rv]),
+                Some(fs),
+            );
+            let cmp_i32 = self.b.emit_val(Op::UnboxInt32(cmp_raw), None);
+            let zero = self.c_i32(0);
+            return Some(
+                self.b
+                    .emit_val(Op::CmpI32(op.to_int(), cmp_i32, zero), None),
+            );
+        }
         let use_float = (bits & compare_bits::NUMBER) != 0
-            || self.state_ty[usize::from(lhs)] == TypeSet::DOUBLE
-            || self.state_ty[usize::from(rhs)] == TypeSet::DOUBLE;
+            || l_ty == TypeSet::DOUBLE
+            || r_ty == TypeSet::DOUBLE;
         if use_float {
             let (a, b) = (self.guard_unbox_f64(lhs, fs), self.guard_unbox_f64(rhs, fs));
             return Some(self.b.emit_val(Op::CmpF64(op.to_float(), a, b), None));
@@ -2373,16 +2887,38 @@ impl GraphCtx {
         slot: IndexOperand,
         pc: u32,
     ) -> Option<ValueId> {
+        self.emit_strict_eq_bool_inner(lhs, rhs, Some(slot), pc)
+    }
+
+    fn emit_strict_eq_bool_inner(
+        &mut self,
+        lhs: RegisterOperand,
+        rhs: RegisterOperand,
+        slot: Option<IndexOperand>,
+        pc: u32,
+    ) -> Option<ValueId> {
         let (l_ty, r_ty) = (
             self.state_ty[usize::from(lhs)],
             self.state_ty[usize::from(rhs)],
         );
         let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+        if self.latin1_char_vals.contains_key(&lv)
+            && self.latin1_char_vals.contains_key(&rv)
+            && let (Some(a), Some(b)) = (
+                self.latin1_char_byte_val(lhs),
+                self.latin1_char_byte_val(rhs),
+            )
+        {
+            return Some(self.b.emit_val(Op::CmpI32(IntCmp::Eq, a, b), None));
+        }
+        if self.perm_str_vals.contains(&lv) && self.perm_str_vals.contains(&rv) {
+            return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
+        }
         if is_identity_safe_ty(l_ty) || is_identity_safe_ty(r_ty) {
             return Some(self.b.emit_val(Op::CmpTaggedIdentity(lv, rv), None));
         }
         let fs = self.frame_state(pc)?;
-        let bits = self.slot_bits(slot);
+        let bits = slot.map_or(0, |s| self.slot_bits(s));
         let has_id_only = (bits
             & (compare_bits::RECEIVER | compare_bits::NULLISH | compare_bits::OTHER))
             != 0
@@ -2437,7 +2973,31 @@ impl GraphCtx {
                 .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
             return Some(self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None));
         }
-        self.emit_cmp_bool(RelCmp::StrictEq, lhs, rhs, slot, pc)
+        let has_non_num = (bits
+            & (compare_bits::SYMBOL
+                | compare_bits::RECEIVER
+                | compare_bits::NULLISH
+                | compare_bits::OTHER))
+            != 0;
+        if let Some(slot) = slot
+            && !has_non_num
+            && (bits & (compare_bits::INT32 | compare_bits::NUMBER)) != 0
+        {
+            return self.emit_cmp_bool(RelCmp::StrictEq, lhs, rhs, slot, pc);
+        }
+        if !has_non_num && (l_ty == TypeSet::DOUBLE || r_ty == TypeSet::DOUBLE) {
+            let (a, b) = (self.guard_unbox_f64(lhs, fs), self.guard_unbox_f64(rhs, fs));
+            return Some(self.b.emit_val(Op::CmpF64(FloatCmp::Eq, a, b), None));
+        }
+        if !has_non_num && (l_ty == TypeSet::INT32 || r_ty == TypeSet::INT32) {
+            let (a, b) = (self.guard_unbox_i32(lhs, fs), self.guard_unbox_i32(rhs, fs));
+            return Some(self.b.emit_val(Op::CmpI32(IntCmp::Eq, a, b), None));
+        }
+        let t_raw = self.c_val(ConstVal::Raw(RawValue::TRUE));
+        let raw_eq = self
+            .b
+            .emit_val(Op::CallRuntime(RuntimeFn::StrictEq, vec![lv, rv]), Some(fs));
+        Some(self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None))
     }
 
     fn emit_abstract_eq_bool(
@@ -2643,7 +3203,7 @@ impl GraphCtx {
         self.b.emit_val(Op::ToBool(v), Some(fs))
     }
 
-    fn box_bool_inverted(&mut self, cond: ValueId, invert: bool) -> ValueId {
+    pub(super) fn box_bool_inverted(&mut self, cond: ValueId, invert: bool) -> ValueId {
         let (t_bb, f_bb, merge) = (
             self.b.create_block(),
             self.b.create_block(),
@@ -2695,4 +3255,178 @@ const fn is_identity_safe_ty(ty: TypeSet) -> bool {
         ty,
         TypeSet::NULL | TypeSet::UNDEFINED | TypeSet::BOOL | TypeSet::OBJECT
     )
+}
+
+/// Forward must-dataflow analysis identifying virtual registers (and accumulator) proven to hold a
+/// canonical 1-byte Latin-1 immortal `StringCell` (`HEAP_STRING_TAG`) at each basic-block entry
+/// along all reachable paths from `entry_pc`.
+pub(super) fn compute_latin1_char_regs(
+    decoded: &[DecodedInst],
+    all_leaders: &[u32],
+    reg_count: usize,
+    snap: &OptSnapshot,
+    entry_pc: u32,
+) -> FxHashMap<u32, u128> {
+    let mut out_map = FxHashMap::default();
+    let Ok(entry_bi) = all_leaders.binary_search(&entry_pc) else {
+        return out_map;
+    };
+    let n_blocks = all_leaders.len();
+    let slot_count = reg_count + 1;
+    let all_bits: u128 = if slot_count >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << slot_count) - 1
+    };
+    let acc_bit: u128 = if reg_count < 128 {
+        1u128 << reg_count
+    } else {
+        0
+    };
+    let rb = |r: RegisterOperand| -> u128 {
+        let i = usize::from(r);
+        if i < reg_count && i < 128 {
+            1u128 << i
+        } else {
+            0
+        }
+    };
+    let mut leader_idx: FxHashMap<u32, usize> = FxHashMap::default();
+    for (i, &lpc) in all_leaders.iter().enumerate() {
+        leader_idx.insert(lpc, i);
+    }
+
+    let mut in_mask: Vec<Option<u128>> = vec![None; n_blocks];
+    let mut worklist = VecDeque::new();
+    in_mask[entry_bi] = Some(0u128);
+    worklist.push_back(entry_bi);
+
+    while let Some(bi) = worklist.pop_front() {
+        let mut mask = in_mask[bi].unwrap_or(0);
+        let lpc = all_leaders[bi];
+        let next_leader = all_leaders.get(bi + 1).copied();
+        let start = decoded.partition_point(|d| d.pc < lpc);
+        let end = next_leader.map_or(decoded.len(), |nl| decoded.partition_point(|d| d.pc < nl));
+        let mut terminated = false;
+        let mut succs = [None; 2];
+        let mut n_succs = 0usize;
+
+        for item in &decoded[start..end] {
+            if !is_supported_instr(&item.instr) {
+                terminated = true;
+                break;
+            }
+            match item.instr {
+                Instruction::StoreLiteral { dst, index } => {
+                    let is_1b = snap
+                        .string_literal_bytes
+                        .get(usize::from(index))
+                        .copied()
+                        .flatten()
+                        .is_some();
+                    let bit = rb(dst);
+                    if is_1b {
+                        mask |= bit;
+                    } else {
+                        mask &= !bit;
+                    }
+                }
+                Instruction::GetPropertyByValue { dst, slot, .. }
+                | Instruction::GetPropertyByValuePush { dst, slot, .. } => {
+                    let is_sc = matches!(
+                        snap.ic_entries.get(usize::from(slot)),
+                        Some(super::snapshot::IcPlan::Mono(
+                            super::snapshot::MonoIc::StringChar
+                        ))
+                    );
+                    let bit = rb(dst);
+                    if is_sc {
+                        mask |= bit;
+                    } else {
+                        mask &= !bit;
+                    }
+                }
+                Instruction::Move { dst, src } => {
+                    let (db, sb) = (rb(dst), rb(src));
+                    if sb != 0 && (mask & sb) != 0 {
+                        mask |= db;
+                    } else {
+                        mask &= !db;
+                    }
+                }
+                Instruction::SetAccumulator { src } => {
+                    let sb = rb(src);
+                    if sb != 0 && (mask & sb) != 0 {
+                        mask |= acc_bit;
+                    } else {
+                        mask &= !acc_bit;
+                    }
+                }
+                Instruction::SetRegisterFromAccumulator { dst } => {
+                    let db = rb(dst);
+                    if acc_bit != 0 && (mask & acc_bit) != 0 {
+                        mask |= db;
+                    } else {
+                        mask &= !db;
+                    }
+                }
+                _ => {
+                    let (_, w) = instr_reg_rw(&item.instr, reg_count, all_bits);
+                    mask &= !w;
+                }
+            }
+            if let Some(target) = branch_target(&item.instr) {
+                if let Some(&ti) = leader_idx.get(&target) {
+                    succs[n_succs] = Some(ti);
+                    n_succs += 1;
+                }
+                if !matches!(
+                    item.instr,
+                    Instruction::Jump { .. } | Instruction::JumpLoop { .. }
+                ) && let Some(nl) = next_leader
+                    && let Some(&ni) = leader_idx.get(&nl)
+                {
+                    succs[n_succs] = Some(ni);
+                    n_succs += 1;
+                }
+                terminated = true;
+                break;
+            }
+            if matches!(
+                item.instr,
+                Instruction::Return
+                    | Instruction::Throw { .. }
+                    | Instruction::ThrowNewTypeError { .. }
+            ) {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated
+            && let Some(nl) = next_leader
+            && let Some(&ni) = leader_idx.get(&nl)
+        {
+            succs[n_succs] = Some(ni);
+            n_succs += 1;
+        }
+        for si in succs[..n_succs].iter().flatten().copied() {
+            let merged = match in_mask[si] {
+                None => mask,
+                Some(prev) => prev & mask,
+            };
+            if in_mask[si] != Some(merged) {
+                in_mask[si] = Some(merged);
+                worklist.push_back(si);
+            }
+        }
+    }
+
+    for (bi, &lpc) in all_leaders.iter().enumerate() {
+        if let Some(m) = in_mask[bi]
+            && m != 0
+        {
+            out_map.insert(lpc, m);
+        }
+    }
+    out_map
 }

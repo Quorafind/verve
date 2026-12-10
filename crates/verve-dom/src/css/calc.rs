@@ -22,6 +22,8 @@ pub struct LengthCalc {
     pub px: f32,
     /// The part that is a percentage of the basis, `50.` for `50%`.
     pub percent: f32,
+    /// Whether this value carried a percentage component (so `0%` remains distinct from `0px`).
+    pub has_percent: bool,
 }
 
 /// Font, line-height, and query-container metrics used to resolve relative units
@@ -54,7 +56,7 @@ impl Metrics {
 /// not a length here.
 pub fn length(text: &str, font_size: f32) -> Option<f32> {
     let length = length_calc(text, font_size, ROOT_FONT_SIZE, &Environment::default())?;
-    (length.percent == 0.).then_some(length.px)
+    (!length.has_percent).then_some(length.px)
 }
 
 /// A length as `px + percent%`, computed from `text`: `12px`, `1.5em`, `calc(100% - 2rem)`.
@@ -79,6 +81,7 @@ pub(super) fn length_calc_with_metrics(
         Amount::Number(number) => Some(LengthCalc {
             px: number,
             percent: 0.,
+            has_percent: false,
         }),
         Amount::Angle(_) | Amount::Time(_) => None,
     }
@@ -117,14 +120,18 @@ pub(super) fn math_text_with_vars(
         return None;
     }
     Some(match value(text, metrics, env, vars)? {
-        Amount::Length(LengthCalc { px, percent }) => {
+        Amount::Length(LengthCalc {
+            px,
+            percent,
+            has_percent,
+        }) => {
             // Chrome writes an infinite length as its largest, `3.35544e+07px`, and `NaN` as 0.
             let px = if px.is_nan() {
                 0.
             } else {
                 px.clamp(-MAX_LENGTH, MAX_LENGTH)
             };
-            if percent == 0. {
+            if !has_percent {
                 format!("{}px", decimal(px))
             } else if px == 0. {
                 format!("{}%", decimal(percent))
@@ -193,6 +200,7 @@ impl Amount {
             (Amount::Length(a), Amount::Length(b)) => Amount::Length(LengthCalc {
                 px: a.px + b.px,
                 percent: a.percent + b.percent,
+                has_percent: a.has_percent || b.has_percent,
             }),
             (Amount::Number(a), Amount::Number(b)) => Amount::Number(a + b),
             (Amount::Angle(a), Amount::Angle(b)) => Amount::Angle(a + b),
@@ -208,6 +216,7 @@ impl Amount {
             Amount::Length(a) => Amount::Length(LengthCalc {
                 px: times(a.px),
                 percent: times(a.percent),
+                has_percent: a.has_percent,
             }),
             // One value, no parts: `calc(0 / 0)` is `NaN`, as the standard has it.
             Amount::Number(a) => Amount::Number(a * by),
@@ -220,7 +229,7 @@ impl Amount {
     /// rest need to compare two of them.
     fn plain(self) -> Option<f32> {
         match self {
-            Amount::Length(a) if a.percent == 0. => Some(a.px),
+            Amount::Length(a) if !a.has_percent => Some(a.px),
             Amount::Number(a) | Amount::Angle(a) | Amount::Time(a) => Some(a),
             Amount::Length(_) => None,
         }
@@ -237,6 +246,7 @@ impl Amount {
             Amount::Length(_) => Amount::Length(LengthCalc {
                 px: value,
                 percent: 0.,
+                has_percent: false,
             }),
             Amount::Angle(_) => Amount::Angle(value),
             Amount::Time(_) => Amount::Time(value),
@@ -457,6 +467,7 @@ impl Reader<'_> {
             Unit::Percent => Amount::Length(LengthCalc {
                 px: 0.,
                 percent: number,
+                has_percent: true,
             }),
             Unit::Length { basis, scale } => {
                 let basis = match basis {
@@ -489,6 +500,7 @@ impl Reader<'_> {
                 Amount::Length(LengthCalc {
                     px: number * scale * basis,
                     percent: 0.,
+                    has_percent: false,
                 })
             }
             Unit::Angle(degrees) => Amount::Angle(number * degrees),

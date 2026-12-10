@@ -27,7 +27,7 @@ pub(crate) struct FunctionEnvironment {
 
     // Safety: Nothing in `Scope` needs tracing.
     #[boa_heap(ignore)]
-    scope: Scope,
+    scope: RefCell<Scope>,
 }
 
 impl FunctionEnvironment {
@@ -46,7 +46,7 @@ impl FunctionEnvironment {
             mutated: RefCell::new(Vec::new()),
             slot_validities: HeapRefCell::new(Vec::new()),
             slots: Box::new(slots),
-            scope,
+            scope: RefCell::new(scope),
         }
     }
 
@@ -166,6 +166,16 @@ impl FunctionEnvironment {
         }
     }
 
+    /// Returns `true` when `index` has already been overwritten (so no T2 `StackConst` folds it).
+    #[inline]
+    pub(crate) fn is_slot_mutated(&self, index: u32) -> bool {
+        self.mutated
+            .borrow()
+            .get(index as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Zero-GC snapshot of an initialized, never-overwritten function environment slot.
     pub(crate) fn const_slot_snapshot(&self, index: u32) -> Option<(RawValue, CellPtr)> {
         if self.bindings.is_poisoned() {
@@ -200,8 +210,22 @@ impl FunctionEnvironment {
     }
 
     /// Gets the compile time environment of this function environment.
-    pub(crate) const fn compile(&self) -> &Scope {
-        &self.scope
+    pub(crate) fn compile(&self) -> Scope {
+        self.scope.borrow().clone()
+    }
+
+    /// Ensures this runtime function environment owns a private `Scope` before non-strict direct
+    /// `eval` mutates it with dynamically introduced `var`/function bindings, preventing sibling
+    /// invocations of the same function from seeing out-of-bounds or foreign bindings.
+    pub(crate) fn fork_scope_if_shared(&self) -> Option<(Scope, Scope)> {
+        let mut slot = self.scope.borrow_mut();
+        if !slot.is_shared() {
+            return None;
+        }
+        let old = slot.clone();
+        let forked = old.clone_shallow();
+        *slot = forked.clone();
+        Some((old, forked))
     }
 
     /// Gets the binding value from the environment by its index.

@@ -218,7 +218,7 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResu
                     }
                 }
             }
-            x.body = Some(body.bytes);
+            x.body = Some(verve::ExternalBytes::from_vec(body.bytes));
         });
     }
     let (upload, synchronous) = with(&data, |x| (x.upload.to_js_value(), x.synchronous));
@@ -264,18 +264,31 @@ fn under_way(data: &JsObject) -> bool {
     })
 }
 
-/// Keeps the request among its document's requests under way, for `window.stop()`; those done
-/// since the last are let go.
-fn keep_under_way(xhr: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<()> {
+/// Releases any completed or aborted requests from `State.xhrs` so the last finished XHR does not
+/// remain strongly rooted until the next request starts.
+fn prune_finished(cx: &mut Context) -> JsResult<()> {
     let held = std::mem::take(&mut crate::state::shared(cx).borrow_mut().xhrs);
-    let mut kept = Vec::with_capacity(held.len() + 1);
+    if held.is_empty() {
+        return Ok(());
+    }
+    let mut kept = Vec::with_capacity(held.len());
     for (document, other) in held {
         if under_way(&data_of(&other, cx)?) {
             kept.push((document, other));
         }
     }
-    kept.push((with(data, |x| x.document), xhr.clone()));
     crate::state::shared(cx).borrow_mut().xhrs.extend(kept);
+    Ok(())
+}
+
+/// Keeps the request among its document's requests under way, for `window.stop()`; those done
+/// since the last are let go.
+fn keep_under_way(xhr: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<()> {
+    prune_finished(cx)?;
+    crate::state::shared(cx)
+        .borrow_mut()
+        .xhrs
+        .push((with(data, |x| x.document), xhr.clone()));
     Ok(())
 }
 
@@ -355,7 +368,7 @@ fn start(this: &JsValue, data: &JsObject, cx: &mut Context) -> JsResult<()> {
             x.method.clone(),
             x.url.clone().expect("an opened request has its URL"),
             x.headers.clone(),
-            x.body.clone(),
+            x.body.as_ref().map(|b| b.as_slice().to_vec()),
             x.credentials,
             // Chromium forces the preflight only for a request with a body to upload.
             x.upload_listener && x.body.is_some(),
@@ -680,7 +693,9 @@ fn end_of_body(xhr: &JsValue, data: &JsObject, generation: u32, cx: &mut Context
     with(data, |x| {
         x.state = State::Done;
         x.send_invoked = false;
+        x.body = None;
     });
+    prune_finished(cx)?;
     ready_state_change(xhr, cx)?;
     // As Chromium: a listener that opened or aborted the request again takes `load` away.
     if !current(data, generation) || with(data, |x| x.state != State::Done) {
@@ -714,10 +729,13 @@ fn request_error(xhr: &JsValue, data: &JsObject, event: &str, cx: &mut Context) 
     let (synchronous, url) = with(data, |x| {
         x.state = State::Done;
         x.send_invoked = false;
+        x.body = None;
+        x.received.clear();
         x.response = Response::network_error();
         let url = x.url.as_ref().map(url::Url::to_string).unwrap_or_default();
         (x.synchronous, url)
     });
+    prune_finished(cx)?;
     if synchronous {
         let name = match event {
             "abort" => "AbortError",

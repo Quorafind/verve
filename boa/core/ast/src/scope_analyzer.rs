@@ -9,7 +9,10 @@ use crate::operations::annex_b_function_declarations_names;
 use crate::{
     Declaration, Module, Script, StatementListItem, ToJsString,
     declaration::{Binding, ExportDeclaration, LexicalDeclaration, VariableList},
-    expression::{Identifier, literal::ObjectMethodDefinition},
+    expression::{
+        Identifier, NewTarget, SuperCall, access::SuperPropertyAccess,
+        literal::ObjectMethodDefinition,
+    },
     function::{
         ArrowFunction, AsyncArrowFunction, AsyncFunctionDeclaration, AsyncFunctionExpression,
         AsyncGeneratorDeclaration, AsyncGeneratorExpression, ClassDeclaration, ClassElement,
@@ -17,9 +20,9 @@ use crate::{
         FunctionExpression, GeneratorDeclaration, GeneratorExpression,
     },
     operations::{
-        ContainsSymbol, LexicallyScopedDeclaration, VarScopedDeclaration, bound_names, contains,
-        lexically_declared_names, lexically_scoped_declarations, var_declared_names,
-        var_scoped_declarations,
+        ContainsSymbol, LexicallyScopedDeclaration, VarScopedDeclarationRef, bound_names, contains,
+        has_top_level_function_named, lexically_declared_names, lexically_scoped_declarations,
+        var_declared_names, var_scoped_declarations_ref,
     },
     property::PropertyName,
     scope::{FunctionScopes, IdentifierReference, Scope},
@@ -27,11 +30,98 @@ use crate::{
         Block, Catch, ForInLoop, ForLoop, ForOfLoop, Switch, With,
         iteration::{ForLoopInitializer, IterableLoopInitializer},
     },
-    visitor::{NodeRef, NodeRefMut, VisitorMut},
+    visitor::{NodeRef, NodeRefMut, VisitWith, VisitorMut},
 };
 use boa_interner::{Interner, Sym};
-use rustc_hash::FxHashMap;
+use boa_string::JsString;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::ControlFlow;
+
+#[inline]
+fn cached_js_string(
+    sym: Sym,
+    interner: &Interner,
+    cache: &mut FxHashMap<Sym, JsString>,
+) -> JsString {
+    cache
+        .entry(sym)
+        .or_insert_with(|| sym.to_js_string(interner))
+        .clone()
+}
+
+/// Performs on-demand scope analysis for a single function whose body was lazily pre-parsed and
+/// has just been materialized into a full AST on first call.
+///
+/// `parent_scope` must be the already-analyzed, finalized lexical scope enclosing this function
+/// (or its `name_scope` for a named function expression).
+///
+/// # Errors
+/// Returns an error if scope analysis fails.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn analyze_lazy_function_scope(
+    body: &mut FunctionBody,
+    parameters: &mut FormalParameterList,
+    parent_scope: &Scope,
+    strict: bool,
+    arrow: bool,
+    in_eval: bool,
+    in_with: bool,
+    force_function_scope: bool,
+    interner: &Interner,
+) -> Result<FunctionScopes, &'static str> {
+    let mut scopes = FunctionScopes::default();
+    let mut collector = BindingCollectorVisitor {
+        strict,
+        eval: false,
+        in_arrow: arrow,
+        scope: parent_scope.clone(),
+        interner,
+        sym_cache: FxHashMap::default(),
+    };
+    if let ControlFlow::Break(reason) = collector.visit_function_like(
+        body,
+        parameters,
+        &mut scopes,
+        None,
+        &mut None,
+        strict,
+        arrow,
+    ) {
+        return Err(reason);
+    }
+
+    let contains_direct_eval = contains(parameters, ContainsSymbol::DirectEval)
+        || contains(body, ContainsSymbol::DirectEval);
+    let mut escape = BindingEscapeAnalyzer {
+        scope: parent_scope.clone(),
+        direct_eval: in_eval,
+        with: in_with,
+        interner,
+    };
+    if let ControlFlow::Break(reason) = escape.visit_function_like(
+        parameters,
+        body,
+        &mut scopes,
+        None,
+        contains_direct_eval,
+        arrow,
+    ) {
+        return Err(reason);
+    }
+
+    let mut indexer = ScopeIndexVisitor {
+        index: parent_scope.scope_index(),
+    };
+    let _ = indexer.visit_function_like(
+        body,
+        parameters,
+        &mut scopes,
+        &mut None,
+        arrow,
+        force_function_scope,
+    );
+    Ok(scopes)
+}
 
 /// Collect bindings and fill the scopes with them.
 ///
@@ -53,6 +143,7 @@ where
         in_arrow: false,
         scope: scope.clone(),
         interner,
+        sym_cache: FxHashMap::default(),
     };
     match visitor.visit(node) {
         ControlFlow::Continue(()) => Ok(()),
@@ -97,9 +188,29 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
     type BreakTy = &'static str;
 
     fn visit_identifier_mut(&mut self, node: &'ast mut Identifier) -> ControlFlow<Self::BreakTy> {
-        let name = node.to_js_string(self.interner);
         self.scope
-            .access_binding(&name, self.direct_eval || self.with);
+            .access_binding_sym(node.sym(), self.direct_eval || self.with, self.interner);
+        ControlFlow::Continue(())
+    }
+
+    fn visit_super_property_access_mut(
+        &mut self,
+        node: &'ast mut SuperPropertyAccess,
+    ) -> ControlFlow<Self::BreakTy> {
+        self.scope
+            .mark_super_or_new_target_in_enclosing_function_scope();
+        node.visit_with_mut(self)
+    }
+
+    fn visit_super_call_mut(&mut self, node: &'ast mut SuperCall) -> ControlFlow<Self::BreakTy> {
+        self.scope
+            .mark_super_or_new_target_in_enclosing_function_scope();
+        node.visit_with_mut(self)
+    }
+
+    fn visit_new_target_mut(&mut self, _node: &'ast mut NewTarget) -> ControlFlow<Self::BreakTy> {
+        self.scope
+            .mark_super_or_new_target_in_enclosing_function_scope();
         ControlFlow::Continue(())
     }
 
@@ -274,7 +385,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -286,7 +399,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -298,7 +413,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -310,7 +427,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -322,7 +441,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_mut(),
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -334,7 +455,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_mut(),
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -346,7 +469,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_mut(),
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -358,7 +483,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_mut(),
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -370,7 +497,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            true,
         )
     }
 
@@ -382,7 +511,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            true,
         )
     }
 
@@ -449,7 +580,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
                     &mut node.parameters,
                     &mut node.body,
                     &mut node.scopes,
+                    None,
                     node.contains_direct_eval,
+                    false,
                 )
             }
             ClassElement::FieldDefinition(field) | ClassElement::StaticFieldDefinition(field) => {
@@ -476,7 +609,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
                     &mut FormalParameterList::default(),
                     &mut node.body,
                     &mut node.scopes,
+                    None,
                     contains_direct_eval,
+                    false,
                 )
             }
         }
@@ -491,7 +626,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
             node.contains_direct_eval,
+            false,
         )
     }
 
@@ -529,8 +666,12 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             ExportDeclaration::DefaultClassDeclaration(c) => self.visit_class_declaration_mut(c),
             ExportDeclaration::DefaultAssignmentExpression(expr) => {
                 let name = Sym::DEFAULT_EXPORT.to_js_string(self.interner);
-                drop(self.scope.create_mutable_binding(name.clone(), false));
-                self.scope.access_binding(&name, true);
+                drop(
+                    self.scope
+                        .create_mutable_binding_with_sym(Sym::DEFAULT_EXPORT, name, false),
+                );
+                self.scope
+                    .access_binding_sym(Sym::DEFAULT_EXPORT, true, self.interner);
                 self.visit_expression_mut(expr)
             }
         }
@@ -553,8 +694,32 @@ impl BindingEscapeAnalyzer<'_> {
         parameters: &mut FormalParameterList,
         body: &mut FunctionBody,
         scopes: &mut FunctionScopes,
+        name_scope: Option<&mut Scope>,
         contains_direct_eval: bool,
+        arrow: bool,
     ) -> ControlFlow<&'static str> {
+        if let Some(lazy) = body.lazy() {
+            if let Some(name_scope) = name_scope {
+                if self.direct_eval || contains_direct_eval {
+                    name_scope.escape_all_bindings();
+                }
+                std::mem::swap(&mut self.scope, name_scope);
+                for &sym in &lazy.referenced_idents {
+                    self.scope.access_binding_sym(sym, true, self.interner);
+                }
+                std::mem::swap(&mut self.scope, name_scope);
+                name_scope.reorder_binding_indices();
+            } else {
+                for &sym in &lazy.referenced_idents {
+                    self.scope.access_binding_sym(sym, true, self.interner);
+                }
+            }
+            if arrow && (lazy.contains_super || lazy.contains_new_target) {
+                self.scope
+                    .mark_super_or_new_target_in_enclosing_function_scope();
+            }
+            return ControlFlow::Continue(());
+        }
         let direct_eval_old = self.direct_eval;
         self.direct_eval = contains_direct_eval || self.direct_eval;
         if self.direct_eval {
@@ -573,7 +738,7 @@ impl BindingEscapeAnalyzer<'_> {
             for name in parameter_names {
                 scopes
                     .parameter_scope()
-                    .access_binding(&name.to_js_string(self.interner), true);
+                    .access_binding_sym(name, true, self.interner);
             }
         }
         scopes.reorder_binding_indices();
@@ -588,6 +753,7 @@ struct BindingCollectorVisitor<'interner> {
     scope: Scope,
     in_arrow: bool,
     interner: &'interner Interner,
+    sym_cache: FxHashMap<Sym, JsString>,
 }
 
 impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
@@ -789,8 +955,9 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         node: &'ast mut ClassDeclaration,
     ) -> ControlFlow<Self::BreakTy> {
         let mut name_scope = Scope::new(self.scope.clone(), false);
-        let name = node.name().to_js_string(self.interner);
-        name_scope.create_immutable_binding(name, true);
+        let sym = node.name().sym();
+        let name = cached_js_string(sym, self.interner, &mut self.sym_cache);
+        name_scope.create_immutable_binding_with_sym(sym, name, true);
         std::mem::swap(&mut self.scope, &mut name_scope);
         if let Some(super_ref) = &mut node.super_ref {
             self.visit_expression_mut(super_ref)?;
@@ -815,8 +982,9 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
             && node.name_scope.is_some()
         {
             let mut scope = Scope::new(self.scope.clone(), false);
-            let name = name.to_js_string(self.interner);
-            scope.create_immutable_binding(name, true);
+            let sym = name.sym();
+            let name = cached_js_string(sym, self.interner, &mut self.sym_cache);
+            scope.create_immutable_binding_with_sym(sym, name, true);
             node.name_scope = Some(scope.clone());
             std::mem::swap(&mut self.scope, &mut scope);
             name_scope = Some(scope);
@@ -918,7 +1086,12 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     }
 
     fn visit_block_mut(&mut self, node: &'ast mut Block) -> ControlFlow<Self::BreakTy> {
-        let mut scope = block_declaration_instantiation(node, self.scope.clone(), self.interner);
+        let mut scope = block_declaration_instantiation(
+            node,
+            self.scope.clone(),
+            self.interner,
+            &mut self.sym_cache,
+        );
         if let Some(scope) = &mut scope {
             std::mem::swap(&mut self.scope, scope);
         }
@@ -932,7 +1105,12 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
 
     fn visit_switch_mut(&mut self, node: &'ast mut Switch) -> ControlFlow<Self::BreakTy> {
         self.visit_expression_mut(&mut node.val)?;
-        let mut scope = block_declaration_instantiation(node, self.scope.clone(), self.interner);
+        let mut scope = block_declaration_instantiation(
+            node,
+            self.scope.clone(),
+            self.interner,
+            &mut self.sym_cache,
+        );
         if let Some(scope) = &mut scope {
             std::mem::swap(&mut self.scope, scope);
         }
@@ -961,13 +1139,14 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         if let Some(binding) = node.parameter() {
             match binding {
                 Binding::Identifier(ident) => {
-                    let ident = ident.to_js_string(self.interner);
-                    drop(scope.create_mutable_binding(ident.clone(), false));
+                    let sym = ident.sym();
+                    let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                    drop(scope.create_mutable_binding_with_sym(sym, ident, false));
                 }
                 Binding::Pattern(pattern) => {
-                    for ident in bound_names(pattern) {
-                        let ident = ident.to_js_string(self.interner);
-                        drop(scope.create_mutable_binding(ident, false));
+                    for sym in bound_names(pattern) {
+                        let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                        drop(scope.create_mutable_binding_with_sym(sym, ident, false));
                     }
                 }
             }
@@ -988,14 +1167,14 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                 let mut scope = Scope::new(self.scope.clone(), false);
                 let names = bound_names(&decl.declaration);
                 if decl.declaration.is_const() {
-                    for name in &names {
-                        let name = name.to_js_string(self.interner);
-                        scope.create_immutable_binding(name, true);
+                    for &sym in &names {
+                        let name = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                        scope.create_immutable_binding_with_sym(sym, name, true);
                     }
                 } else {
-                    for name in &names {
-                        let name = name.to_js_string(self.interner);
-                        drop(scope.create_mutable_binding(name, false));
+                    for &sym in &names {
+                        let name = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                        drop(scope.create_mutable_binding_with_sym(sym, name, false));
                     }
                 }
                 decl.scope = scope.clone();
@@ -1030,9 +1209,9 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
             self.visit_expression_mut(&mut node.target)?;
         } else {
             let mut scope = Scope::new(self.scope.clone(), false);
-            for name in &initializer_bound_names {
-                let name = name.to_js_string(self.interner);
-                drop(scope.create_mutable_binding(name, false));
+            for &sym in &initializer_bound_names {
+                let name = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                drop(scope.create_mutable_binding_with_sym(sym, name, false));
             }
             std::mem::swap(&mut self.scope, &mut scope);
             self.visit_expression_mut(&mut node.target)?;
@@ -1044,13 +1223,14 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                 let scope = Scope::new(self.scope.clone(), false);
                 match declaration {
                     Binding::Identifier(ident) => {
-                        let ident = ident.to_js_string(self.interner);
-                        drop(scope.create_mutable_binding(ident.clone(), false));
+                        let sym = ident.sym();
+                        let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                        drop(scope.create_mutable_binding_with_sym(sym, ident, false));
                     }
                     Binding::Pattern(pattern) => {
-                        for ident in bound_names(pattern) {
-                            let ident = ident.to_js_string(self.interner);
-                            drop(scope.create_mutable_binding(ident, false));
+                        for sym in bound_names(pattern) {
+                            let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                            drop(scope.create_mutable_binding_with_sym(sym, ident, false));
                         }
                     }
                 }
@@ -1060,13 +1240,14 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                 let scope = Scope::new(self.scope.clone(), false);
                 match declaration {
                     Binding::Identifier(ident) => {
-                        let ident = ident.to_js_string(self.interner);
-                        scope.create_immutable_binding(ident.clone(), true);
+                        let sym = ident.sym();
+                        let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                        scope.create_immutable_binding_with_sym(sym, ident, true);
                     }
                     Binding::Pattern(pattern) => {
-                        for ident in bound_names(pattern) {
-                            let ident = ident.to_js_string(self.interner);
-                            scope.create_immutable_binding(ident, true);
+                        for sym in bound_names(pattern) {
+                            let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                            scope.create_immutable_binding_with_sym(sym, ident, true);
                         }
                     }
                 }
@@ -1097,9 +1278,9 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
             self.visit_expression_mut(&mut node.iterable)?;
         } else {
             let mut scope = Scope::new(self.scope.clone(), false);
-            for name in &initializer_bound_names {
-                let name = name.to_js_string(self.interner);
-                drop(scope.create_mutable_binding(name, false));
+            for &sym in &initializer_bound_names {
+                let name = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                drop(scope.create_mutable_binding_with_sym(sym, name, false));
             }
             std::mem::swap(&mut self.scope, &mut scope);
             self.visit_expression_mut(&mut node.iterable)?;
@@ -1111,13 +1292,14 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                 let scope = Scope::new(self.scope.clone(), false);
                 match declaration {
                     Binding::Identifier(ident) => {
-                        let ident = ident.to_js_string(self.interner);
-                        drop(scope.create_mutable_binding(ident.clone(), false));
+                        let sym = ident.sym();
+                        let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                        drop(scope.create_mutable_binding_with_sym(sym, ident, false));
                     }
                     Binding::Pattern(pattern) => {
-                        for ident in bound_names(pattern) {
-                            let ident = ident.to_js_string(self.interner);
-                            drop(scope.create_mutable_binding(ident, false));
+                        for sym in bound_names(pattern) {
+                            let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                            drop(scope.create_mutable_binding_with_sym(sym, ident, false));
                         }
                     }
                 }
@@ -1127,13 +1309,14 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                 let scope = Scope::new(self.scope.clone(), false);
                 match declaration {
                     Binding::Identifier(ident) => {
-                        let ident = ident.to_js_string(self.interner);
-                        scope.create_immutable_binding(ident.clone(), true);
+                        let sym = ident.sym();
+                        let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                        scope.create_immutable_binding_with_sym(sym, ident, true);
                     }
                     Binding::Pattern(pattern) => {
-                        for ident in bound_names(pattern) {
-                            let ident = ident.to_js_string(self.interner);
-                            scope.create_immutable_binding(ident, true);
+                        for sym in bound_names(pattern) {
+                            let ident = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                            scope.create_immutable_binding_with_sym(sym, ident, true);
                         }
                     }
                 }
@@ -1156,7 +1339,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
 
     fn visit_module_mut(&mut self, node: &'ast mut Module) -> ControlFlow<Self::BreakTy> {
         let mut scope = Scope::new(self.scope.clone(), true);
-        module_instantiation(node, &scope, self.interner);
+        module_instantiation(node, &scope, self.interner, &mut self.sym_cache);
         std::mem::swap(&mut self.scope, &mut scope);
         self.visit_module_item_list_mut(&mut node.items)?;
         std::mem::swap(&mut self.scope, &mut scope);
@@ -1168,7 +1351,12 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         if self.eval {
             self.visit_statement_list_mut(node.statements_mut())?;
         } else {
-            match global_declaration_instantiation(node, &self.scope, self.interner) {
+            match global_declaration_instantiation(
+                node,
+                &self.scope,
+                self.interner,
+                &mut self.sym_cache,
+            ) {
                 Ok(()) => {
                     self.visit_statement_list_mut(node.statements_mut())?;
                 }
@@ -1192,13 +1380,27 @@ impl BindingCollectorVisitor<'_> {
         arrow: bool,
     ) -> ControlFlow<&'static str> {
         let strict = self.strict || strict;
+        if let Some(lazy) = body.lazy() {
+            if arrow && lazy.contains_this {
+                self.scope.escape_this_in_enclosing_function_scope();
+            }
+            if let Some(name) = name {
+                let scope = Scope::new(self.scope.clone(), false);
+                let sym = name.sym();
+                let name = cached_js_string(sym, self.interner, &mut self.sym_cache);
+                scope.create_immutable_binding_with_sym(sym, name, strict);
+                *name_scope = Some(scope);
+            }
+            return ControlFlow::Continue(());
+        }
         let old_in_arrow = self.in_arrow;
         self.in_arrow = arrow;
 
         let function_scope = if let Some(name) = name {
             let scope = Scope::new(self.scope.clone(), false);
-            let name = name.to_js_string(self.interner);
-            scope.create_immutable_binding(name, strict);
+            let sym = name.sym();
+            let name = cached_js_string(sym, self.interner, &mut self.sym_cache);
+            scope.create_immutable_binding_with_sym(sym, name, strict);
             *name_scope = Some(scope.clone());
             Scope::new(scope, true)
         } else {
@@ -1215,6 +1417,7 @@ impl BindingCollectorVisitor<'_> {
             strict,
             function_scope.clone(),
             self.interner,
+            &mut self.sym_cache,
         );
 
         let mut params_scope = function_scopes.parameter_scope();
@@ -1709,16 +1912,18 @@ impl ScopeIndexVisitor {
             scope.set_index(self.index);
         }
 
+        if body.is_lazy() {
+            self.index = index;
+            return ControlFlow::Continue(());
+        }
+
         if force_function_scope || !scopes.function_scope().all_bindings_local() {
             scopes.requires_function_scope = true;
             self.index += 1;
         } else if !arrow {
             assert!(scopes.function_scope().is_function());
             scopes.requires_function_scope = scopes.function_scope().escaped_this()
-                || contains(parameters, ContainsSymbol::Super)
-                || contains(body, ContainsSymbol::Super)
-                || contains(parameters, ContainsSymbol::NewTarget)
-                || contains(body, ContainsSymbol::NewTarget);
+                || scopes.function_scope().has_super_or_new_target();
             self.index += u32::from(scopes.requires_function_scope);
         }
 
@@ -1762,32 +1967,35 @@ fn global_declaration_instantiation(
     script: &Script,
     env: &Scope,
     interner: &Interner,
+    sym_cache: &mut FxHashMap<Sym, JsString>,
 ) -> Result<(), &'static str> {
-    // 1. Let lexNames be the LexicallyDeclaredNames of script.
-    let lex_names = lexically_declared_names(script);
+    if env.num_bindings() > 0 {
+        // 1. Let lexNames be the LexicallyDeclaredNames of script.
+        let lex_names = lexically_declared_names(script);
 
-    // 2. Let varNames be the VarDeclaredNames of script.
-    let var_names = var_declared_names(script);
+        // 2. Let varNames be the VarDeclaredNames of script.
+        let var_names = var_declared_names(script);
 
-    // 3. For each element name of lexNames, do
-    for name in lex_names {
-        let name = name.to_js_string(interner);
+        // 3. For each element name of lexNames, do
+        for name in lex_names {
+            let name = cached_js_string(name, interner, sym_cache);
 
-        // Note: Our implementation differs from the spec here.
-        // a. If env.HasVarDeclaration(name) is true, throw a SyntaxError exception.
-        // b. If env.HasLexicalDeclaration(name) is true, throw a SyntaxError exception.
-        if env.has_binding(&name) {
-            return Err("duplicate lexical declaration");
+            // Note: Our implementation differs from the spec here.
+            // a. If env.HasVarDeclaration(name) is true, throw a SyntaxError exception.
+            // b. If env.HasLexicalDeclaration(name) is true, throw a SyntaxError exception.
+            if env.has_binding(&name) {
+                return Err("duplicate lexical declaration");
+            }
         }
-    }
 
-    // 4. For each element name of varNames, do
-    for name in var_names {
-        let name = name.to_js_string(interner);
+        // 4. For each element name of varNames, do
+        for name in var_names {
+            let name = cached_js_string(name, interner, sym_cache);
 
-        // a. If env.HasLexicalDeclaration(name) is true, throw a SyntaxError exception.
-        if env.has_lex_binding(&name) {
-            return Err("duplicate lexical declaration");
+            // a. If env.HasLexicalDeclaration(name) is true, throw a SyntaxError exception.
+            if env.has_lex_binding(&name) {
+                return Err("duplicate lexical declaration");
+            }
         }
     }
 
@@ -1804,21 +2012,21 @@ fn global_declaration_instantiation(
         if let StatementListItem::Declaration(declaration) = statement {
             match declaration.as_ref() {
                 Declaration::ClassDeclaration(class) => {
-                    for name in bound_names(class.as_ref()) {
-                        let name = name.to_js_string(interner);
-                        drop(env.create_mutable_binding(name, false));
+                    for sym in bound_names(class.as_ref()) {
+                        let name = cached_js_string(sym, interner, sym_cache);
+                        drop(env.create_mutable_binding_with_sym(sym, name, false));
                     }
                 }
                 Declaration::Lexical(LexicalDeclaration::Let(declaration)) => {
-                    for name in bound_names(declaration) {
-                        let name = name.to_js_string(interner);
-                        drop(env.create_mutable_binding(name, false));
+                    for sym in bound_names(declaration) {
+                        let name = cached_js_string(sym, interner, sym_cache);
+                        drop(env.create_mutable_binding_with_sym(sym, name, false));
                     }
                 }
                 Declaration::Lexical(LexicalDeclaration::Const(declaration)) => {
-                    for name in bound_names(declaration) {
-                        let name = name.to_js_string(interner);
-                        env.create_immutable_binding(name, true);
+                    for sym in bound_names(declaration) {
+                        let name = cached_js_string(sym, interner, sym_cache);
+                        env.create_immutable_binding_with_sym(sym, name, true);
                     }
                 }
                 _ => {}
@@ -1839,14 +2047,18 @@ fn block_declaration_instantiation<'a, N>(
     block: &'a N,
     scope: Scope,
     interner: &Interner,
+    sym_cache: &mut FxHashMap<Sym, JsString>,
 ) -> Option<Scope>
 where
     &'a N: Into<NodeRef<'a>>,
 {
-    let scope = Scope::new(scope, false);
-
     // 1. Let declarations be the LexicallyScopedDeclarations of code.
     let declarations = lexically_scoped_declarations(block);
+    if declarations.is_empty() {
+        return None;
+    }
+
+    let scope = Scope::new(scope, false);
 
     // 2. Let privateEnv be the running execution context's PrivateEnvironment.
     // Note: Private environments are currently handled differently.
@@ -1856,27 +2068,29 @@ where
         // i. If IsConstantDeclaration of d is true, then
         if let LexicallyScopedDeclaration::LexicalDeclaration(LexicalDeclaration::Const(d)) = d {
             // a. For each element dn of the BoundNames of d, do
-            for dn in bound_names::<'_, VariableList>(d) {
+            for sym in bound_names::<'_, VariableList>(d) {
                 // 1. Perform ! env.CreateImmutableBinding(dn, true).
-                let dn = dn.to_js_string(interner);
-                scope.create_immutable_binding(dn, true);
+                let dn = cached_js_string(sym, interner, sym_cache);
+                scope.create_immutable_binding_with_sym(sym, dn, true);
             }
         }
         // ii. Else,
         else {
             // a. For each element dn of the BoundNames of d, do
-            for dn in d.bound_names() {
-                let dn = dn.to_js_string(interner);
-
+            for sym in d.bound_names() {
                 #[cfg(not(feature = "annex-b"))]
-                // 1. Perform ! env.CreateMutableBinding(dn, false). NOTE: This step is replaced in section B.3.2.6.
-                drop(scope.create_mutable_binding(dn, false));
+                {
+                    let dn = cached_js_string(sym, interner, sym_cache);
+                    // 1. Perform ! env.CreateMutableBinding(dn, false). NOTE: This step is replaced in section B.3.2.6.
+                    drop(scope.create_mutable_binding_with_sym(sym, dn, false));
+                }
 
                 #[cfg(feature = "annex-b")]
                 // 1. If ! env.HasBinding(dn) is false, then
-                if !scope.has_binding(&dn) {
+                if !scope.has_binding_sym(sym).unwrap_or(false) {
+                    let dn = cached_js_string(sym, interner, sym_cache);
                     // a. Perform  ! env.CreateMutableBinding(dn, false).
-                    drop(scope.create_mutable_binding(dn, false));
+                    drop(scope.create_mutable_binding_with_sym(sym, dn, false));
                 }
             }
         }
@@ -1902,6 +2116,7 @@ fn function_declaration_instantiation(
     strict: bool,
     function_scope: Scope,
     interner: &Interner,
+    sym_cache: &mut FxHashMap<Sym, JsString>,
 ) -> FunctionScopes {
     let mut scopes = FunctionScopes {
         function_scope,
@@ -1929,39 +2144,8 @@ fn function_declaration_instantiation(
     // 9. Let varNames be the VarDeclaredNames of code.
     let var_names = var_declared_names(body);
 
-    // 10. Let varDeclarations be the VarScopedDeclarations of code.
-    let var_declarations = var_scoped_declarations(body);
-
     // 11. Let lexicalNames be the LexicallyDeclaredNames of code.
     let lexical_names = lexically_declared_names(body);
-
-    // 12. Let functionNames be a new empty List.
-    let mut function_names = Vec::new();
-
-    // 13. Let functionsToInitialize be a new empty List.
-    // let mut functions_to_initialize = Vec::new();
-
-    // 14. For each element d of varDeclarations, in reverse List order, do
-    for declaration in var_declarations.iter().rev() {
-        // a. If d is neither a VariableDeclaration nor a ForBinding nor a BindingIdentifier, then
-        // a.i. Assert: d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration.
-        // a.ii. Let fn be the sole element of the BoundNames of d.
-        let name = match declaration {
-            VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::VariableDeclaration(_) => continue,
-        };
-
-        // a.iii. If functionNames does not contain fn, then
-        if !function_names.contains(&name.sym()) {
-            // 1. Insert fn as the first element of functionNames.
-            function_names.push(name.sym());
-        }
-    }
-
-    function_names.reverse();
 
     // 15. Let argumentsObjectNeeded be true.
     let mut arguments_object_needed = true;
@@ -1979,7 +2163,9 @@ fn function_declaration_instantiation(
     // 18. Else if hasParameterExpressions is false, then
     else if !has_parameter_expressions {
         //a. If functionNames contains "arguments" or lexicalNames contains "arguments", then
-        if function_names.contains(&arguments) || lexical_names.contains(&arguments) {
+        if has_top_level_function_named(body.statements(), arguments)
+            || lexical_names.contains(&arguments)
+        {
             // i. Set argumentsObjectNeeded to false.
             arguments_object_needed = false;
         }
@@ -2010,36 +2196,35 @@ fn function_declaration_instantiation(
     // NOTE(HalidOdat): Has been moved up, so "arguments" gets registered as
     //     the first binding in the environment with index 0.
     if arguments_object_needed {
-        let arguments = arguments.to_js_string(interner);
+        let arguments_str = cached_js_string(arguments, interner, sym_cache);
 
         // c. If strict is true, then
         if strict {
             // i. Perform ! env.CreateImmutableBinding("arguments", false).
             // ii. NOTE: In strict mode code early errors prevent attempting to assign
             //           to this binding, so its mutability is not observable.
-            env.create_immutable_binding(arguments.clone(), false);
+            env.create_immutable_binding_with_sym(arguments, arguments_str, false);
         }
         // d. Else,
         else {
             // i. Perform ! env.CreateMutableBinding("arguments", false).
-            drop(env.create_mutable_binding(arguments.clone(), false));
+            drop(env.create_mutable_binding_with_sym(arguments, arguments_str, false));
         }
     }
 
     // 21. For each String paramName of parameterNames, do
-    for param_name in &parameter_names {
-        let param_name = param_name.to_js_string(interner);
-
+    for &param_sym in &parameter_names {
         // a. Let alreadyDeclared be ! env.HasBinding(paramName).
-        let already_declared = env.has_binding(&param_name);
+        let already_declared = env.has_binding_sym(param_sym).unwrap_or(false);
 
         // b. NOTE: Early errors ensure that duplicate parameter names can only occur in non-strict
         //    functions that do not have parameter default values or rest parameters.
 
         // c. If alreadyDeclared is false, then
         if !already_declared {
+            let param_name = cached_js_string(param_sym, interner, sym_cache);
             // i. Perform ! env.CreateMutableBinding(paramName, false).
-            drop(env.create_mutable_binding(param_name.clone(), false));
+            drop(env.create_mutable_binding_with_sym(param_sym, param_name, false));
 
             // Note: In this case the function contains a mapped arguments object.
             // Because we do not track (yet) if the mapped arguments object escapes the function,
@@ -2066,7 +2251,6 @@ fn function_declaration_instantiation(
 
     // 23. Else,
     //     a. Let parameterBindings be parameterNames.
-    let parameter_bindings = parameter_names.clone();
 
     // 27. If hasParameterExpressions is false, then
     // 28. Else,
@@ -2082,19 +2266,16 @@ fn function_declaration_instantiation(
         // c. Set the VariableEnvironment of calleeContext to varEnv.
 
         // d. Let instantiatedVarNames be a new empty List.
-        let mut instantiated_var_names = Vec::new();
+        let mut instantiated_var_names = FxHashSet::default();
 
         // e. For each element n of varNames, do
         for n in var_names {
             // i. If instantiatedVarNames does not contain n, then
-            if !instantiated_var_names.contains(&n) {
-                // 1. Append n to instantiatedVarNames.
-                instantiated_var_names.push(n);
-
-                let n_string = n.to_js_string(interner);
+            if instantiated_var_names.insert(n) {
+                let n_string = cached_js_string(n, interner, sym_cache);
 
                 // 2. Perform ! varEnv.CreateMutableBinding(n, false).
-                drop(var_env.create_mutable_binding(n_string, false));
+                drop(var_env.create_mutable_binding_with_sym(n, n_string, false));
             }
         }
 
@@ -2102,20 +2283,17 @@ fn function_declaration_instantiation(
     } else {
         // a. NOTE: Only a single Environment Record is needed for the parameters and top-level vars.
         // b. Let instantiatedVarNames be a copy of the List parameterBindings.
-        let mut instantiated_var_names = parameter_bindings;
+        let mut instantiated_var_names: FxHashSet<Sym> = parameter_names.iter().copied().collect();
 
         // c. For each element n of varNames, do
         for n in var_names {
             // i. If instantiatedVarNames does not contain n, then
-            if !instantiated_var_names.contains(&n) {
-                // 1. Append n to instantiatedVarNames.
-                instantiated_var_names.push(n);
-
-                let n = n.to_js_string(interner);
+            if instantiated_var_names.insert(n) {
+                let n_string = cached_js_string(n, interner, sym_cache);
 
                 // 2. Perform ! env.CreateMutableBinding(n, false).
                 // 3. Perform ! env.InitializeBinding(n, undefined).
-                drop(env.create_mutable_binding(n, true));
+                drop(env.create_mutable_binding_with_sym(n, n_string, true));
             }
         }
 
@@ -2127,27 +2305,29 @@ fn function_declaration_instantiation(
     // 29. If strict is false, then
     #[cfg(feature = "annex-b")]
     if !strict {
-        // a. For each FunctionDeclaration f that is directly contained in the StatementList
-        //    of a Block, CaseClause, or DefaultClause, do
-        for f in annex_b_function_declarations_names(body) {
-            // i. Let F be StringValue of the BindingIdentifier of f.
-            // ii. If replacing the FunctionDeclaration f with a VariableStatement that has F
-            //     as a BindingIdentifier would not produce any Early Errors
-            //     for func and parameterNames does not contain F, then
-            if !lexical_names.contains(&f) && !parameter_names.contains(&f) {
-                // 1. NOTE: A var binding for F is only instantiated here if it is neither a
-                //    VarDeclaredName, the name of a formal parameter, or another FunctionDeclaration.
+        let annex_b = annex_b_function_declarations_names(body);
+        if !annex_b.is_empty() {
+            let lexical_set: FxHashSet<Sym> = lexical_names.iter().copied().collect();
+            let param_set: FxHashSet<Sym> = parameter_names.iter().copied().collect();
+            // a. For each FunctionDeclaration f that is directly contained in the StatementList
+            //    of a Block, CaseClause, or DefaultClause, do
+            for f in annex_b {
+                // i. Let F be StringValue of the BindingIdentifier of f.
+                // ii. If replacing the FunctionDeclaration f with a VariableStatement that has F
+                //     as a BindingIdentifier would not produce any Early Errors
+                //     for func and parameterNames does not contain F, then
+                if !lexical_set.contains(&f) && !param_set.contains(&f) {
+                    // 1. NOTE: A var binding for F is only instantiated here if it is neither a
+                    //    VarDeclaredName, the name of a formal parameter, or another FunctionDeclaration.
 
-                // 2. If initializedBindings does not contain F and F is not "arguments", then
-                if !instantiated_var_names.contains(&f) && f != arguments {
-                    let f_string = f.to_js_string(interner);
+                    // 2. If initializedBindings does not contain F and F is not "arguments", then
+                    if f != arguments && instantiated_var_names.insert(f) {
+                        let f_string = cached_js_string(f, interner, sym_cache);
 
-                    // a. Perform ! varEnv.CreateMutableBinding(F, false).
-                    // b. Perform ! varEnv.InitializeBinding(F, undefined).
-                    drop(var_env.create_mutable_binding(f_string, false));
-
-                    // c. Append F to instantiatedVarNames.
-                    instantiated_var_names.push(f);
+                        // a. Perform ! varEnv.CreateMutableBinding(F, false).
+                        // b. Perform ! varEnv.InitializeBinding(F, undefined).
+                        drop(var_env.create_mutable_binding_with_sym(f, f_string, false));
+                    }
                 }
             }
         }
@@ -2184,21 +2364,21 @@ fn function_declaration_instantiation(
         if let StatementListItem::Declaration(declaration) = statement {
             match declaration.as_ref() {
                 Declaration::ClassDeclaration(class) => {
-                    for name in bound_names(class.as_ref()) {
-                        let name = name.to_js_string(interner);
-                        drop(lex_env.create_mutable_binding(name, false));
+                    for sym in bound_names(class.as_ref()) {
+                        let name = cached_js_string(sym, interner, sym_cache);
+                        drop(lex_env.create_mutable_binding_with_sym(sym, name, false));
                     }
                 }
                 Declaration::Lexical(LexicalDeclaration::Let(declaration)) => {
-                    for name in bound_names(declaration) {
-                        let name = name.to_js_string(interner);
-                        drop(lex_env.create_mutable_binding(name, false));
+                    for sym in bound_names(declaration) {
+                        let name = cached_js_string(sym, interner, sym_cache);
+                        drop(lex_env.create_mutable_binding_with_sym(sym, name, false));
                     }
                 }
                 Declaration::Lexical(LexicalDeclaration::Const(declaration)) => {
-                    for name in bound_names(declaration) {
-                        let name = name.to_js_string(interner);
-                        lex_env.create_immutable_binding(name, true);
+                    for sym in bound_names(declaration) {
+                        let name = cached_js_string(sym, interner, sym_cache);
+                        lex_env.create_immutable_binding_with_sym(sym, name, true);
                     }
                 }
                 _ => {}
@@ -2222,20 +2402,22 @@ fn function_declaration_instantiation(
 /// Abstract operation [`InitializeEnvironment ( )`][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-source-text-module-record-initialize-environment
-fn module_instantiation(module: &Module, env: &Scope, interner: &Interner) {
+fn module_instantiation(
+    module: &Module,
+    env: &Scope,
+    interner: &Interner,
+    sym_cache: &mut FxHashMap<Sym, JsString>,
+) {
     for entry in module.items().import_entries() {
-        let local_name = entry.local_name().to_js_string(interner);
-        env.create_immutable_binding(local_name, true);
+        let sym = entry.local_name().sym();
+        let local_name = cached_js_string(sym, interner, sym_cache);
+        env.create_immutable_binding_with_sym(sym, local_name, true);
     }
-    let var_declarations = var_scoped_declarations(module);
-    let mut declared_var_names = Vec::new();
-    for var in var_declarations {
-        for name in var.bound_names() {
-            let name = name.to_js_string(interner);
-            if !declared_var_names.contains(&name) {
-                drop(env.create_mutable_binding(name.clone(), false));
-                declared_var_names.push(name);
-            }
+    let mut declared_var_names = FxHashSet::default();
+    for sym in var_declared_names(module) {
+        if declared_var_names.insert(sym) {
+            let name = cached_js_string(sym, interner, sym_cache);
+            drop(env.create_mutable_binding_with_sym(sym, name, false));
         }
     }
 
@@ -2243,55 +2425,59 @@ fn module_instantiation(module: &Module, env: &Scope, interner: &Interner) {
     for declaration in lex_declarations {
         match declaration {
             LexicallyScopedDeclaration::FunctionDeclaration(f) => {
-                let name = bound_names(f)[0].to_js_string(interner);
-                drop(env.create_mutable_binding(name, false));
+                let sym = bound_names(f)[0];
+                let name = cached_js_string(sym, interner, sym_cache);
+                drop(env.create_mutable_binding_with_sym(sym, name, false));
             }
             LexicallyScopedDeclaration::GeneratorDeclaration(g) => {
-                let name = bound_names(g)[0].to_js_string(interner);
-                drop(env.create_mutable_binding(name, false));
+                let sym = bound_names(g)[0];
+                let name = cached_js_string(sym, interner, sym_cache);
+                drop(env.create_mutable_binding_with_sym(sym, name, false));
             }
             LexicallyScopedDeclaration::AsyncFunctionDeclaration(af) => {
-                let name = bound_names(af)[0].to_js_string(interner);
-                drop(env.create_mutable_binding(name, false));
+                let sym = bound_names(af)[0];
+                let name = cached_js_string(sym, interner, sym_cache);
+                drop(env.create_mutable_binding_with_sym(sym, name, false));
             }
             LexicallyScopedDeclaration::AsyncGeneratorDeclaration(ag) => {
-                let name = bound_names(ag)[0].to_js_string(interner);
-                drop(env.create_mutable_binding(name, false));
+                let sym = bound_names(ag)[0];
+                let name = cached_js_string(sym, interner, sym_cache);
+                drop(env.create_mutable_binding_with_sym(sym, name, false));
             }
             LexicallyScopedDeclaration::ClassDeclaration(class) => {
-                for name in bound_names(class) {
-                    let name = name.to_js_string(interner);
-                    drop(env.create_mutable_binding(name, false));
+                for sym in bound_names(class) {
+                    let name = cached_js_string(sym, interner, sym_cache);
+                    drop(env.create_mutable_binding_with_sym(sym, name, false));
                 }
             }
             LexicallyScopedDeclaration::LexicalDeclaration(LexicalDeclaration::Const(c)) => {
-                for name in bound_names(c) {
-                    let name = name.to_js_string(interner);
-                    env.create_immutable_binding(name, true);
+                for sym in bound_names(c) {
+                    let name = cached_js_string(sym, interner, sym_cache);
+                    env.create_immutable_binding_with_sym(sym, name, true);
                 }
             }
             LexicallyScopedDeclaration::LexicalDeclaration(LexicalDeclaration::Let(l)) => {
-                for name in bound_names(l) {
-                    let name = name.to_js_string(interner);
-                    drop(env.create_mutable_binding(name, false));
+                for sym in bound_names(l) {
+                    let name = cached_js_string(sym, interner, sym_cache);
+                    drop(env.create_mutable_binding_with_sym(sym, name, false));
                 }
             }
             LexicallyScopedDeclaration::LexicalDeclaration(LexicalDeclaration::Using(u)) => {
-                for name in bound_names(u) {
-                    let name = name.to_js_string(interner);
-                    drop(env.create_mutable_binding(name, false));
+                for sym in bound_names(u) {
+                    let name = cached_js_string(sym, interner, sym_cache);
+                    drop(env.create_mutable_binding_with_sym(sym, name, false));
                 }
             }
             LexicallyScopedDeclaration::LexicalDeclaration(LexicalDeclaration::AwaitUsing(au)) => {
-                for name in bound_names(au) {
-                    let name = name.to_js_string(interner);
-                    drop(env.create_mutable_binding(name, false));
+                for sym in bound_names(au) {
+                    let name = cached_js_string(sym, interner, sym_cache);
+                    drop(env.create_mutable_binding_with_sym(sym, name, false));
                 }
             }
             LexicallyScopedDeclaration::AssignmentExpression(expr) => {
-                for name in bound_names(expr) {
-                    let name = name.to_js_string(interner);
-                    drop(env.create_mutable_binding(name, false));
+                for sym in bound_names(expr) {
+                    let name = cached_js_string(sym, interner, sym_cache);
+                    drop(env.create_mutable_binding_with_sym(sym, name, false));
                 }
             }
         }
@@ -2334,7 +2520,7 @@ pub(crate) fn eval_declaration_instantiation_scope(
     let mut result = EvalDeclarationBindings::default();
 
     // 2. Let varDeclarations be the VarScopedDeclarations of body.
-    let var_declarations = var_scoped_declarations(body);
+    let var_declarations = var_scoped_declarations_ref(body);
 
     // 3. If strict is false, then
     if !strict {
@@ -2408,29 +2594,27 @@ pub(crate) fn eval_declaration_instantiation_scope(
     let mut functions_to_initialize = Vec::new();
 
     // 9. Let declaredFunctionNames be a new empty List.
-    let mut declared_function_names = Vec::new();
+    let mut declared_function_names = FxHashSet::default();
 
     // 10. For each element d of varDeclarations, in reverse List order, do
-    for declaration in var_declarations.iter().rev() {
+    for &declaration in var_declarations.iter().rev() {
         // a. If d is not either a VariableDeclaration, a ForBinding, or a BindingIdentifier, then
         // a.i. Assert: d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration.
         // a.ii. NOTE: If there are multiple function declarations for the same name, the last declaration is used.
         // a.iii. Let fn be the sole element of the BoundNames of d.
-        let name = match &declaration {
-            VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::VariableDeclaration(_) => continue,
+        let name = match declaration {
+            VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::VariableDeclaration(_) => continue,
         };
         // a.iv. If declaredFunctionNames does not contain fn, then
-        if !declared_function_names.contains(&name.sym()) {
+        if declared_function_names.insert(name.sym()) {
             // 1. If varEnv is a Global Environment Record, then
             // 2. Append fn to declaredFunctionNames.
-            declared_function_names.push(name.sym());
-
             // 3. Insert d as the first element of functionsToInitialize.
-            functions_to_initialize.push(declaration.clone());
+            functions_to_initialize.push(declaration);
         }
     }
 
@@ -2443,14 +2627,14 @@ pub(crate) fn eval_declaration_instantiation_scope(
         // NOTE: This diviates from the specification, we split the first part of defining the annex-b names
         //       in `eval_declaration_instantiation_context`, because it depends on the context.
         if !var_env.is_global() {
-            for name in annex_b_function_names {
+            for &name in annex_b_function_names {
                 let f = name.to_js_string(interner);
                 // i. Let bindingExists be ! varEnv.HasBinding(F).
                 // ii. If bindingExists is false, then
                 if !var_env.has_binding(&f) {
                     // i. Perform ! varEnv.CreateMutableBinding(F, true).
                     // ii. Perform ! varEnv.InitializeBinding(F, undefined).
-                    let binding = var_env.create_mutable_binding(f, true);
+                    let binding = var_env.create_mutable_binding_with_sym(name, f, true);
                     result
                         .new_annex_b_function_names
                         .push(IdentifierReference::new(
@@ -2465,21 +2649,22 @@ pub(crate) fn eval_declaration_instantiation_scope(
 
     // 12. Let declaredVarNames be a new empty List.
     let mut declared_var_names = Vec::new();
+    let mut declared_var_names_set = FxHashSet::default();
 
     // 13. For each element d of varDeclarations, do
     for declaration in var_declarations {
         // a. If d is either a VariableDeclaration, a ForBinding, or a BindingIdentifier, then
-        let VarScopedDeclaration::VariableDeclaration(declaration) = declaration else {
+        let VarScopedDeclarationRef::VariableDeclaration(declaration) = declaration else {
             continue;
         };
 
         // a.i. For each String vn of the BoundNames of d, do
-        for name in bound_names(&declaration) {
+        for name in bound_names(declaration) {
             // 1. If declaredFunctionNames does not contain vn, then
             if !declared_function_names.contains(&name) {
                 // a. If varEnv is a Global Environment Record, then
                 // b. If declaredVarNames does not contain vn, then
-                if !declared_var_names.contains(&name) {
+                if declared_var_names_set.insert(name) {
                     // i. Append vn to declaredVarNames.
                     declared_var_names.push(name);
                 }
@@ -2502,21 +2687,21 @@ pub(crate) fn eval_declaration_instantiation_scope(
         if let StatementListItem::Declaration(declaration) = statement {
             match declaration.as_ref() {
                 Declaration::ClassDeclaration(class) => {
-                    for name in bound_names(class.as_ref()) {
-                        let name = name.to_js_string(interner);
-                        drop(lex_env.create_mutable_binding(name, false));
+                    for sym in bound_names(class.as_ref()) {
+                        let name = sym.to_js_string(interner);
+                        drop(lex_env.create_mutable_binding_with_sym(sym, name, false));
                     }
                 }
                 Declaration::Lexical(LexicalDeclaration::Let(declaration)) => {
-                    for name in bound_names(declaration) {
-                        let name = name.to_js_string(interner);
-                        drop(lex_env.create_mutable_binding(name, false));
+                    for sym in bound_names(declaration) {
+                        let name = sym.to_js_string(interner);
+                        drop(lex_env.create_mutable_binding_with_sym(sym, name, false));
                     }
                 }
                 Declaration::Lexical(LexicalDeclaration::Const(declaration)) => {
-                    for name in bound_names(declaration) {
-                        let name = name.to_js_string(interner);
-                        lex_env.create_immutable_binding(name, true);
+                    for sym in bound_names(declaration) {
+                        let name = sym.to_js_string(interner);
+                        lex_env.create_immutable_binding_with_sym(sym, name, true);
                     }
                 }
                 _ => {}
@@ -2527,12 +2712,12 @@ pub(crate) fn eval_declaration_instantiation_scope(
     // 17. For each Parse Node f of functionsToInitialize, do
     for function in functions_to_initialize {
         // a. Let fn be the sole element of the BoundNames of f.
-        let name = match &function {
-            VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::VariableDeclaration(_) => {
+        let name = match function {
+            VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::VariableDeclaration(_) => {
                 continue;
             }
         };
@@ -2559,7 +2744,7 @@ pub(crate) fn eval_declaration_instantiation_scope(
                 // 1. NOTE: The following invocation cannot return an abrupt completion because of the validation preceding step 14.
                 // 2. Perform ! varEnv.CreateMutableBinding(fn, true).
                 // 3. Perform ! varEnv.InitializeBinding(fn, fo).
-                let binding = var_env.create_mutable_binding(n, !strict);
+                let binding = var_env.create_mutable_binding_with_sym(name.sym(), n, !strict);
                 result.new_function_names.insert(
                     name,
                     IdentifierReference::new(binding, !var_env.is_function(), true),
@@ -2569,11 +2754,11 @@ pub(crate) fn eval_declaration_instantiation_scope(
     }
 
     // 18. For each String vn of declaredVarNames, do
-    for name in declared_var_names {
+    for sym in declared_var_names {
         // a. If varEnv is a Global Environment Record, then
         // b. Else,
         if !var_env.is_global() {
-            let name = name.to_js_string(interner);
+            let name = sym.to_js_string(interner);
 
             // i. Let bindingExists be ! varEnv.HasBinding(vn).
             let binding_exists = var_env.has_binding(&name);
@@ -2583,7 +2768,7 @@ pub(crate) fn eval_declaration_instantiation_scope(
                 // 1. NOTE: The following invocation cannot return an abrupt completion because of the validation preceding step 14.
                 // 2. Perform ! varEnv.CreateMutableBinding(vn, true).
                 // 3. Perform ! varEnv.InitializeBinding(vn, undefined).
-                drop(var_env.create_mutable_binding(name.clone(), true));
+                drop(var_env.create_mutable_binding_with_sym(sym, name.clone(), true));
             }
 
             let binding = var_env

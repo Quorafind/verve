@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use verve_dom::{NodeId, Rect};
 
+use crate::display_list::StickyItem;
 use crate::layout::{Laid, counted_boxes, extent_of};
 use crate::props::{Clip, Position};
 use crate::transform::Affine2D;
@@ -37,6 +38,11 @@ pub(crate) struct Placed {
     /// How far each sticky box is pushed from where its place in the flow puts it (`[0, 0]` for
     /// the others).
     pub sticky: Vec<[f32; 2]>,
+    /// Dynamic sticky constraint for boxes whose sticky shift is evaluated on replay via
+    /// [`crate::display_list::PaintItem::PushSticky`] rather than baked into `paint_rect`.
+    pub dynamic_sticky: Vec<Option<StickyItem>>,
+    /// Whether any sticky box fell back to static baking into `paint_rect`.
+    pub has_static_sticky: bool,
 }
 
 impl Placed {
@@ -243,20 +249,60 @@ pub(crate) fn place(
         offset,
         content,
         sticky: Vec::with_capacity(count),
+        dynamic_sticky: Vec::with_capacity(count),
+        has_static_sticky: false,
     };
+    // Dynamic sticky boxes cannot yet wrap `MaskItem` (whose scroll chain is separate); mark any
+    // subtree containing a mask or clip-path shape in a single O(N) bottom-up pass.
+    let mut subtree_has_mask = vec![false; count];
+    for i in (0..count).rev() {
+        let paint = &tree.boxes[i].props.paint;
+        if paint.mask().is_some() || paint.clip_shape().is_some() {
+            subtree_has_mask[i] = true;
+        }
+        if subtree_has_mask[i]
+            && let Some(parent) = tree.boxes[i].parent()
+        {
+            subtree_has_mask[parent] = true;
+        }
+    }
     let mut inside: Vec<[f32; 2]> = Vec::with_capacity(count);
     let mut screen: Vec<[f32; 2]> = Vec::with_capacity(count);
     let mut world: Vec<Affine2D> = Vec::with_capacity(count);
+    let mut dynamic_shift: Vec<[f32; 2]> = Vec::with_capacity(count);
+    let mut in_dynamic_sticky: Vec<bool> = Vec::with_capacity(count);
+    let mut non_trans_ancestor: Vec<bool> = Vec::with_capacity(count);
     for (index, node) in tree.boxes.iter().enumerate() {
         let (natural, rel_offset) = natural_origin(tree, laid, &placed, &screen, index);
         let mut at = natural;
         let size = laid.size[index];
+        let parent_dyn_shift = node.parent().map_or([0.; 2], |p| dynamic_shift[p]);
+        let parent_in_dyn = node.parent().is_some_and(|p| in_dynamic_sticky[p]);
+        let parent_non_trans = node.parent().is_some_and(|p| non_trans_ancestor[p]);
         let mut shift = [0.; 2];
+        let mut my_dyn_spec = None;
         if node.props.position == Position::Sticky {
             shift = sticky_shift(tree, laid, &placed, &screen, index, natural);
             at = [at[0] + shift[0], at[1] + shift[1]];
+            if !parent_in_dyn && !parent_non_trans && !subtree_has_mask[index] {
+                my_dyn_spec = try_dynamic_sticky(tree, laid, &placed, &screen, index, natural);
+            }
+            if my_dyn_spec.is_none() {
+                placed.has_static_sticky = true;
+            }
         }
+        let my_dyn_shift = if my_dyn_spec.is_some() {
+            [
+                parent_dyn_shift[0] + shift[0],
+                parent_dyn_shift[1] + shift[1],
+            ]
+        } else {
+            parent_dyn_shift
+        };
+        dynamic_shift.push(my_dyn_shift);
+        in_dynamic_sticky.push(parent_in_dyn || my_dyn_spec.is_some());
         placed.sticky.push(shift);
+        placed.dynamic_sticky.push(my_dyn_spec);
         let parent_world = node.parent().map_or(Affine2D::IDENTITY, |p| world[p]);
         let pre_world =
             parent_world * Affine2D::translate(rel_offset[0] + shift[0], rel_offset[1] + shift[1]);
@@ -269,11 +315,16 @@ pub(crate) fn place(
         world.push(box_world);
         let within = frames_within(tree, &placed, &inside, index);
         inside.push(within);
-        if local_affine.is_pure_translation() {
+        let pure_trans = local_affine.is_pure_translation();
+        non_trans_ancestor.push(parent_non_trans || !pure_trans);
+        if pure_trans {
             at = [at[0] + local_affine.m[4], at[1] + local_affine.m[5]];
             placed.transform.push(None);
         } else {
-            let paint_origin = [at[0] + within[0], at[1] + within[1]];
+            let paint_origin = [
+                at[0] + within[0] - my_dyn_shift[0],
+                at[1] + within[1] - my_dyn_shift[1],
+            ];
             placed.transform.push(Some(
                 local_affine.around(paint_origin[0], paint_origin[1]).m,
             ));
@@ -286,8 +337,8 @@ pub(crate) fn place(
         };
         placed.rect.push(visual_rect);
         placed.paint_rect.push(Rect::new(
-            at[0] + within[0],
-            at[1] + within[1],
+            at[0] + within[0] - my_dyn_shift[0],
+            at[1] + within[1] - my_dyn_shift[1],
             size[0],
             size[1],
         ));
@@ -320,14 +371,13 @@ fn scroll_state(
     }
 }
 
-/// One scroll container: how far it is scrolled (the wanted offset clamped), how far it can
-/// scroll, and how big its content is.
-fn scroll_of(
+/// Clamps a wanted scroll offset `[x, y]` for box `index` to its valid scrollable range.
+pub(crate) fn clamp_scroll_offset(
     tree: &BoxTree,
     laid: &Laid,
     scrollers: &Scrollers,
-    wanted: &HashMap<NodeId, [f32; 2]>,
     index: usize,
+    wants: [f32; 2],
 ) -> ([f32; 2], [f32; 2], [f32; 2]) {
     let node = &tree.boxes[index];
     let is_page = Some(index) == tree.html;
@@ -337,7 +387,6 @@ fn scroll_of(
         (laid.scroll_size(index), laid.client(index))
     };
     let most = [(size[0] - client[0]).max(0.), (size[1] - client[1]).max(0.)];
-    let wants = wanted.get(&node.node).copied().unwrap_or([0.; 2]);
     let axes_scroll = if is_page {
         [true; 2]
     } else {
@@ -354,6 +403,22 @@ fn scroll_of(
         }
     };
     ([clamp(0), clamp(1)], most, size)
+}
+
+/// One scroll container: how far it is scrolled (the wanted offset clamped), how far it can
+/// scroll, and how big its content is.
+fn scroll_of(
+    tree: &BoxTree,
+    laid: &Laid,
+    scrollers: &Scrollers,
+    wanted: &HashMap<NodeId, [f32; 2]>,
+    index: usize,
+) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let wants = wanted
+        .get(&tree.boxes[index].node)
+        .copied()
+        .unwrap_or([0.; 2]);
+    clamp_scroll_offset(tree, laid, scrollers, index, wants)
 }
 
 /// Per box: how far it is scrolled, how far it can scroll, and how big its content is.
@@ -470,6 +535,75 @@ fn sticky_shift(
     ]
 }
 
+/// Builds a replay-evaluated [`StickyItem`] when `index` sticks solely against the root page
+/// scroll frame (`tree.html`) with no intervening scroll containers or nested sticky ancestors.
+fn try_dynamic_sticky(
+    tree: &BoxTree,
+    laid: &Laid,
+    placed: &Placed,
+    screen: &[[f32; 2]],
+    index: usize,
+    natural: [f32; 2],
+) -> Option<StickyItem> {
+    let html = tree.html?;
+    if !placed.frame[html] {
+        return None;
+    }
+    let parent = tree.boxes[index].parent()?;
+    let mut cur = Some(parent);
+    let mut reached_html = false;
+    while let Some(anc) = cur {
+        if anc == html {
+            reached_html = true;
+            break;
+        }
+        if tree.boxes[anc].props.is_scroll_container()
+            || tree.boxes[anc].props.position == Position::Sticky
+        {
+            return None;
+        }
+        cur = tree.boxes[anc].parent();
+    }
+    if !reached_html {
+        return None;
+    }
+    let port = Rect::new(0., 0., tree.viewport.0, tree.viewport.1);
+    let sticky = tree.boxes[index].props.sticky();
+    let resolve = |dim: Option<crate::value::Dim>, basis: f32| match dim? {
+        crate::value::Dim::Px(px) => Some(px),
+        crate::value::Dim::Percent(share) => Some(share * basis),
+        crate::value::Dim::Auto => None,
+    };
+    let insets = [
+        resolve(sticky[0], port.height),
+        resolve(sticky[1], port.width),
+        resolve(sticky[2], port.height),
+        resolve(sticky[3], port.width),
+    ];
+    let [bt, br, bb, bl] = laid.border[parent];
+    let [pt, pr, pb, pl] = laid.padding[parent];
+    let outer = laid.size[parent];
+    let start = [screen[parent][0] + bl + pl, screen[parent][1] + bt + pt];
+    let span = [outer[0] - bl - br - pl - pr, outer[1] - bt - bb - pt - pb];
+    let size = laid.size[index];
+    let html_scroll = placed.offset[html];
+    let lim_x = [start[0], start[0] + span[0].max(0.)];
+    let lim_y = [start[1], start[1] + span[1].max(0.)];
+    Some(StickyItem {
+        scroller: tree.boxes[html].node,
+        natural: [natural[0] + html_scroll[0], natural[1] + html_scroll[1]],
+        size,
+        insets,
+        port: [port.x, port.y, port.x + port.width, port.y + port.height],
+        clamp: [
+            lim_x[0] - natural[0],
+            lim_x[1] - size[0] - natural[0],
+            lim_y[0] - natural[1],
+            lim_y[1] - size[1] - natural[1],
+        ],
+    })
+}
+
 /// One axis of [`sticky_shift`]: the box at `at` of length `len`, with the insets from the start
 /// and end of the scrollport, kept inside the parent's `limits`.
 fn stick(at: f32, len: f32, insets: [Option<f32>; 2], port: [f32; 2], limits: [f32; 2]) -> f32 {
@@ -518,6 +652,7 @@ fn scrollport(tree: &BoxTree, laid: &Laid, screen: &[[f32; 2]], from: Option<usi
 pub(crate) enum Around {
     Clip(Rect, [f32; 4]),
     Scroll(NodeId),
+    Sticky(Box<StickyItem>),
 }
 
 /// What box `index` is painted inside. The page is a frame without a clip.
@@ -527,9 +662,14 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
         let (rect, radii) = clip.clip_rect(placed.paint_rect[index]);
         list.push(Around::Clip(rect, radii));
     }
+    if let Some(spec) = &placed.dynamic_sticky[index] {
+        list.push(Around::Sticky(Box::new(spec.clone())));
+    }
+    let mut root = index;
     let mut at = tree.boxes[index].parent();
     let mut reached_page = false;
     while let Some(ancestor) = at {
+        root = ancestor;
         let node = &tree.boxes[ancestor];
         if Some(ancestor) == tree.html {
             reached_page = true;
@@ -547,10 +687,12 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
             let (rect, radii) = clip.clip_rect(placed.paint_rect[ancestor]);
             list.push(Around::Clip(rect, radii));
         }
+        if let Some(spec) = &placed.dynamic_sticky[ancestor] {
+            list.push(Around::Sticky(Box::new(spec.clone())));
+        }
         at = node.parent();
     }
-    let fixed_to_viewport =
-        tree.boxes[index].props.position == Position::Fixed && tree.boxes[index].parent().is_none();
+    let fixed_to_viewport = tree.boxes[root].props.position == Position::Fixed;
     if !reached_page
         && Some(index) != tree.html
         && !fixed_to_viewport
@@ -562,15 +704,15 @@ pub(crate) fn around(tree: &BoxTree, laid: &Laid, placed: &Placed, index: usize)
     list
 }
 
-/// The clips that are in the same frame as the box: those after the last scroll.
+/// The clips that are in the same frame as the box: those after the last scroll or dynamic sticky.
 pub(crate) fn clips_in_frame(around: &[Around]) -> impl Iterator<Item = (Rect, [f32; 4])> + '_ {
     let from = around
         .iter()
-        .rposition(|entry| matches!(entry, Around::Scroll(_)))
+        .rposition(|entry| matches!(entry, Around::Scroll(_) | Around::Sticky(_)))
         .map_or(0, |at| at + 1);
     around[from..].iter().filter_map(|entry| match entry {
         Around::Clip(rect, radii) => Some((*rect, *radii)),
-        Around::Scroll(_) => None,
+        Around::Scroll(_) | Around::Sticky(_) => None,
     })
 }
 

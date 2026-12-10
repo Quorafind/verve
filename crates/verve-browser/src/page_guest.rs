@@ -6,6 +6,7 @@
 //! page is reclaimed immediately.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,8 @@ use verve_dom::{AutoplayPolicy, Document, FrameClock, LoadEvent, Options as DomO
 use verve_layout::TextMeasurer;
 use verve_page::{
     DragInput, MediaBackend, MediaFetchBroker, PageImages, PageInput, PageLayout, PageView,
-    VideoFrameTable, default_media_backend, dispatch_person_input, live_node, pump_media,
-    split_scrolls,
+    PointerKind, VideoFrameTable, default_media_backend, dispatch_person_input, live_node,
+    pump_media, split_scrolls,
 };
 
 use crate::cookies::BrowserCookies;
@@ -25,21 +26,31 @@ use crate::history::{History, fallback_title};
 use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
 
 /// Standard desktop browser User-Agent sent to web servers.
-pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.0";
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
 
 /// Hidden tabs throttle script timers (`setTimeout`/`setInterval`) to 1 Hz.
 const HIDDEN_BEAT: Duration = Duration::from_secs(1);
 
+/// Soft time budget for foreground `run_due` timers per isolate turn so heavy JS timer bursts
+/// yield promptly to image loading, parallel decoding, and frame publishing.
+const FOREGROUND_TIMER_BUDGET: Duration = Duration::from_millis(12);
+
 /// Quiet tabs run a one-shot GC + detached-DOM sweep + allocator purge after this delay.
 const IDLE_SWEEP_DELAY: Duration = Duration::from_secs(2);
+
+/// Active pages with ongoing animations, `rAF`, or media playback still run a periodic GC +
+/// detached-DOM sweep at this cadence so transient buffers and detached nodes never accumulate
+/// unboundedly without introducing frequent frame hitches.
+const ACTIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Hidden background tabs hibernate (release layout tree, decoded images, and transient caches)
 /// once idle in the background for this duration.
 const HIBERNATE_DELAY: Duration = Duration::from_secs(6);
 
-/// Maximum duration to hold back first paint while render-blocking `<head>` stylesheets load,
-/// preventing FOUC while guaranteeing progress if a stylesheet server hangs.
-const BLOCKING_SHEET_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum duration to hold back paint while render-blocking `<head>` stylesheets load (or the
+/// document is still being read: `Document::holds_paint`), preventing FOUC while guaranteeing
+/// prompt progress when a third-party stylesheet server stalls.
+const BLOCKING_SHEET_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
 const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
@@ -105,6 +116,8 @@ pub enum TabEvent {
     /// The page has work a person would miss if its tab were discarded (media playing), or no
     /// longer has.
     KeepAlive(bool),
+    /// The page entered (`true`) or exited (`false`) DOM fullscreen mode.
+    FullscreenChanged(bool),
 }
 
 /// High-level actions emitted by [`TabSession::poll`] for the browser UI.
@@ -118,6 +131,8 @@ pub enum TabAction {
     OpenTab(String),
     /// Page wrote text to the clipboard.
     WriteClipboard(String),
+    /// Active page entered (`true`) or exited (`false`) DOM fullscreen mode.
+    FullscreenChanged(bool),
 }
 
 /// One sandboxed web page running inside a dedicated Verve isolate thread.
@@ -132,9 +147,12 @@ pub struct WebPageGuest {
     published_videos: Arc<VideoFrameTable>,
     drop_effect: Option<verve_dom::DropEffect>,
     url: String,
+    /// The site of the top-level document, which the page's requests carry for the HTTP cache.
+    partition: crate::net::Partition,
     said_wants_frame: bool,
     timers_ran: Instant,
     last_activity: Instant,
+    last_sweep: Instant,
     idle_swept: bool,
     hidden_since: Option<Instant>,
     hibernated: bool,
@@ -142,10 +160,17 @@ pub struct WebPageGuest {
     layout_uses: u64,
     layout_used_at: Instant,
     said_keep_alive: bool,
+    said_fullscreen: bool,
     needs_publish: bool,
+    has_published_snapshot: bool,
+    synced_images_gen: u64,
+    ack_pending: bool,
+    pending_pointer_move: Option<PageInput>,
+    pending_viewport: Option<(f32, f32)>,
     blocking_since: Option<Instant>,
     pending_events: Vec<TabEvent>,
     stopped: bool,
+    trace_dumped: bool,
 }
 
 impl WebPageGuest {
@@ -156,7 +181,18 @@ impl WebPageGuest {
 
     /// Constructs a web page guest wired to a specific [`MediaBackend`] (e.g. OS decoder or mock).
     pub fn new_with_media(config: PageConfig, mut media: Box<dyn MediaBackend>) -> Self {
-        let mut runtime = build_sandbox_runtime();
+        if verve::timing::enabled() {
+            verve::timing::reset();
+        }
+        let partition = crate::net::Partition::default();
+        let mut runtime = build_sandbox_runtime(&partition);
+        // `VERVE_JS_PROFILE=<dir>` samples each page's JavaScript, as Electron renderers do;
+        // every page gets its own role so two pages of the process never share a file.
+        if verve::js_profile::Settings::from_env().is_some() {
+            static PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let page = PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            runtime.start_js_profile_from_env(&format!("page{page}"));
+        }
         // The page's requests carry the jar's cookies, as `document.cookie` reads them.
         runtime.set_cookie_jar(Some(Arc::new(config.cookies.clone())));
         let document = verve_dom::install(
@@ -190,6 +226,7 @@ impl WebPageGuest {
             config.remote_fonts,
         );
         let mut images = PageImages::new();
+        images.set_scale(config.scale);
         if !config.visible {
             images.set_hidden(true, Instant::now());
         }
@@ -204,19 +241,28 @@ impl WebPageGuest {
             published_videos: Arc::new(VideoFrameTable::default()),
             drop_effect: None,
             url: String::new(),
+            partition,
             said_wants_frame: false,
             timers_ran: Instant::now(),
             last_activity: Instant::now(),
+            last_sweep: Instant::now(),
             idle_swept: false,
             hidden_since: (!config.visible).then(Instant::now),
             hibernated: false,
             layout_uses: 0,
             layout_used_at: Instant::now(),
             said_keep_alive: false,
+            said_fullscreen: false,
             needs_publish: config.visible,
+            has_published_snapshot: false,
+            synced_images_gen: u64::MAX,
+            ack_pending: false,
+            pending_pointer_move: None,
+            pending_viewport: None,
             blocking_since: None,
             pending_events: Vec::new(),
             stopped: false,
+            trace_dumped: false,
         }
     }
 
@@ -254,6 +300,7 @@ impl WebPageGuest {
             self.show_error_page(url, -301, "ERR_DISALLOWED_URL_SCHEME");
             return;
         }
+        self.partition.set(url);
         self.document.navigate_initial(&mut self.runtime, url);
         self.collect_load_events();
     }
@@ -261,6 +308,7 @@ impl WebPageGuest {
     /// Evaluates a snippet inside the page (primarily for headless tests and diagnostics).
     pub fn eval_string(&mut self, script: &str) -> Result<String, String> {
         self.note_activity();
+        self.flush_viewport();
         let value = self.runtime.eval(script).map_err(|err| err.to_string())?;
         let text = verve::native::text_of(&value, self.runtime.context())
             .map_err(|err| err.to_string())?;
@@ -291,15 +339,104 @@ impl WebPageGuest {
         out
     }
 
+    /// Flushes persistent code-cache entries and prints `[trace]` diagnostics when enabled.
+    pub fn flush_and_trace(&mut self) {
+        self.runtime.flush_code_cache();
+        if verve::timing::enabled() && !self.trace_dumped {
+            self.trace_dumped = true;
+            let acc = verve::timing::snapshot();
+            let mut parts = Vec::new();
+            for (i, name) in verve::timing::NAMES.iter().enumerate() {
+                if acc.us[i] > 0 || acc.n[i] > 0 {
+                    parts.push(format!(
+                        "{name}={:.1}ms({})",
+                        acc.us[i] as f64 / 1000.0,
+                        acc.n[i]
+                    ));
+                }
+            }
+            let mut counts = Vec::new();
+            for (i, name) in verve::timing::COUNTERS.iter().enumerate() {
+                if acc.counts[i] > 0 {
+                    counts.push(format!("{name}={}", acc.counts[i]));
+                }
+            }
+            let heap = self.runtime.context().heap().stats();
+            let cc = self.runtime.code_cache_stats();
+            eprintln!(
+                "[trace] wall={:.1}ms host_calls={} gc={} (minor={} full={} alloc={}MB live={}MB moved={})",
+                acc.wall_us as f64 / 1000.0,
+                acc.host_calls,
+                acc.gc,
+                heap.minor_collections,
+                heap.full_collections,
+                heap.allocated_bytes / (1024 * 1024),
+                heap.live_bytes / (1024 * 1024),
+                heap.moved_objects,
+            );
+            eprintln!("[trace] accounts: {}", parts.join(" "));
+            eprintln!("[trace] counters: {}", counts.join(" "));
+            // The runtime has JIT statistics only when it is built with the JIT.
+            #[cfg(feature = "jit")]
+            {
+                let jit = self.runtime.jit_stats();
+                eprintln!(
+                    "[trace] jit: compiled={} rejected={} entries={} compile_ms={:.1} code_kb={} live_kb={}",
+                    jit.compiled,
+                    jit.rejected,
+                    jit.entries,
+                    jit.compile_time.as_secs_f64() * 1000.0,
+                    jit.code_bytes / 1024,
+                    jit.live_code_bytes / 1024,
+                );
+            }
+            if let Some(cc) = cc {
+                eprintln!("[trace] code_cache: {cc:?}");
+            }
+            let mut forced = acc.forced;
+            forced.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+            for (cause, [n, us]) in forced.into_iter().take(12) {
+                eprintln!(
+                    "[trace] forced: {:.1}ms ({n}x) <- {cause}",
+                    us as f64 / 1000.0
+                );
+            }
+        }
+    }
+
     /// Applies one shell input message to this page.
     pub fn apply_input(&mut self, input: PageInput) {
         if !matches!(input, PageInput::Visibility(false)) {
             self.note_activity();
         }
-        match input {
-            PageInput::Viewport { width, height, .. } => {
-                self.document.set_viewport(&mut self.runtime, width, height);
+        // Coalesce consecutive pointer moves and viewport resizes within one isolate turn so
+        // high-rate mice or rapid fullscreen/resize transitions never run redundant reflows.
+        if matches!(
+            input,
+            PageInput::Pointer {
+                kind: PointerKind::Move,
+                ..
             }
+        ) {
+            self.pending_pointer_move = Some(input);
+            return;
+        }
+        if let PageInput::Viewport {
+            width,
+            height,
+            scale,
+        } = input
+        {
+            self.images.set_scale(scale);
+            self.pending_viewport = Some((width, height));
+            self.ack_pending = true;
+            return;
+        }
+        self.flush_viewport();
+        self.flush_pointer_move();
+        self.ack_pending = true;
+        match input {
+            PageInput::Viewport { .. } => {}
             PageInput::ColorScheme { dark } => {
                 self.document.set_color_scheme(&mut self.runtime, dark);
             }
@@ -332,6 +469,18 @@ impl WebPageGuest {
                     .settle_clipboard(&mut self.runtime, call, &data);
             }
             other => self.handle_person_input(other),
+        }
+    }
+
+    fn flush_viewport(&mut self) {
+        if let Some((width, height)) = self.pending_viewport.take() {
+            self.document.set_viewport(&mut self.runtime, width, height);
+        }
+    }
+
+    fn flush_pointer_move(&mut self) {
+        if let Some(input) = self.pending_pointer_move.take() {
+            self.handle_person_input(input);
         }
     }
 
@@ -462,27 +611,63 @@ impl WebPageGuest {
             .then(|| hidden.max(HIBERNATE_DELAY.saturating_sub(self.layout_used_at.elapsed())))
     }
 
+    fn periodic_sweep_due(&self) -> Option<Duration> {
+        if self.document.is_loading() || self.can_idle_sweep() || self.idle_swept {
+            return None;
+        }
+        Some(ACTIVE_SWEEP_INTERVAL.saturating_sub(self.last_sweep.elapsed()))
+    }
+
     fn maybe_idle_sweep(&mut self) {
         if self.hibernate_due().is_some_and(|due| due.is_zero()) {
             self.layout.hibernate(&self.document);
             if !self.hibernated {
                 self.images.purge_hidden();
+                self.synced_images_gen = u64::MAX;
                 self.document.release_transient_caches(&mut self.runtime);
                 self.hibernated = true;
             }
             verve_page::allocator::purge();
+            self.last_sweep = Instant::now();
             self.idle_swept = true;
             return;
         }
-        if !self.can_idle_sweep() {
+        if self.can_idle_sweep() {
+            if !self.document.is_hidden() && self.last_activity.elapsed() < IDLE_SWEEP_DELAY {
+                return;
+            }
+            self.document.sweep(&mut self.runtime);
+            verve_page::allocator::purge();
+            self.last_sweep = Instant::now();
+            self.idle_swept = true;
             return;
         }
-        if !self.document.is_hidden() && self.last_activity.elapsed() < IDLE_SWEEP_DELAY {
-            return;
+        if !self.document.is_loading() && self.last_sweep.elapsed() >= ACTIVE_SWEEP_INTERVAL {
+            self.document.sweep(&mut self.runtime);
+            verve_page::allocator::purge();
+            self.last_sweep = Instant::now();
         }
-        self.document.sweep(&mut self.runtime);
-        verve_page::allocator::purge();
-        self.idle_swept = true;
+    }
+
+    fn holds_paint_budget(&mut self) -> bool {
+        if self.stopped {
+            self.blocking_since = None;
+            return false;
+        }
+        if self.document.awaiting_commit() {
+            self.needs_publish = true;
+            return true;
+        }
+        if self.document.holds_paint() {
+            let since = *self.blocking_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < BLOCKING_SHEET_TIMEOUT {
+                self.needs_publish = true;
+                return true;
+            }
+        } else {
+            self.blocking_since = None;
+        }
+        false
     }
 
     fn collect_load_events(&mut self) {
@@ -491,6 +676,7 @@ impl WebPageGuest {
             match event {
                 LoadEvent::Started => self.pending_events.push(TabEvent::LoadStarted),
                 LoadEvent::Committed(url) => {
+                    self.partition.set(&url);
                     self.url.clone_from(&url);
                     self.pending_events.push(TabEvent::Committed { url });
                 }
@@ -541,7 +727,13 @@ impl WebPageGuest {
         );
         if activity {
             self.document.pump_loads(&mut self.runtime);
-            self.media_next_due = self.media.tick(Instant::now());
+            self.media_next_due = Some(
+                self.media
+                    .tick(Instant::now())
+                    .map_or(Duration::from_millis(2), |d| {
+                        d.min(Duration::from_millis(2))
+                    }),
+            );
         }
         let keep_alive = self.document.media_audible();
         if keep_alive != self.said_keep_alive {
@@ -570,11 +762,60 @@ impl WebPageGuest {
                 Request::Title(title) => {
                     self.pending_events.push(TabEvent::TitleChanged(title));
                 }
+                Request::Fullscreen(_) => {
+                    self.needs_publish = true;
+                }
                 _ => {}
             }
         }
+        let fullscreen = self.document.is_fullscreen();
+        if fullscreen != self.said_fullscreen {
+            self.said_fullscreen = fullscreen;
+            self.needs_publish = true;
+            self.pending_events
+                .push(TabEvent::FullscreenChanged(fullscreen));
+        }
         self.layout
             .reveal(&mut self.runtime, &self.document, scrolls);
+    }
+
+    fn sync_publish_update(
+        &mut self,
+        doc_changed: bool,
+        list: Option<&verve_layout::DisplayList>,
+    ) -> (Option<verve_dom::Update>, f64, f64) {
+        let trace_on = verve_dom::img_trace::enabled();
+        if doc_changed {
+            let t0 = trace_on.then(Instant::now);
+            let mut update = self.document.update();
+            let upd_ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            self.has_published_snapshot = true;
+            self.synced_images_gen = self.document.images_generation();
+            let t1 = trace_on.then(Instant::now);
+            self.images.sync(
+                &update.snapshot.images,
+                &update.snapshot.canvases,
+                (list, update.snapshot.viewport),
+            );
+            let sync_ms = t1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            update.snapshot = update.snapshot.without_media_payloads();
+            return (Some(update), upd_ms, sync_ms);
+        }
+        let t1 = trace_on.then(Instant::now);
+        self.sync_images_incremental();
+        let sync_ms = t1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        (None, 0.0, sync_ms)
+    }
+
+    fn sync_images_incremental(&mut self) {
+        let images_gen = self.document.images_generation();
+        if images_gen != self.synced_images_gen {
+            let (images, canvases, viewport) = self.document.media_state();
+            self.synced_images_gen = images_gen;
+            self.images.sync(&images, &canvases, (None, viewport));
+        } else if self.images.pending() > 0 || self.images.release_due() {
+            self.images.poll_decoded();
+        }
     }
 }
 
@@ -583,12 +824,15 @@ impl Guest for WebPageGuest {
     type Event = TabEvent;
 
     fn tick(&mut self) {
+        self.flush_viewport();
+        self.flush_pointer_move();
         if self.document.is_hidden() && self.timers_ran.elapsed() < HIDDEN_BEAT {
             self.runtime.run_due_free();
             self.runtime.run_workers();
             self.runtime.run_microtasks();
         } else {
-            self.runtime.run_due();
+            self.runtime
+                .run_due_until(Some(Instant::now() + FOREGROUND_TIMER_BUDGET));
             self.runtime.run_workers();
             self.runtime.run_microtasks();
             self.timers_ran = Instant::now();
@@ -616,7 +860,11 @@ impl Guest for WebPageGuest {
             .runtime
             .next_due_held(until)
             .map(|t| Duration::from_secs_f64(((t - self.runtime.now()) / 1000.).max(0.)));
-        let loading_poll = (self.document.pending_loads() > 0).then_some(Duration::from_millis(5));
+        let loading_poll = if self.document.needs_resume() {
+            Some(Duration::ZERO)
+        } else {
+            (self.document.pending_loads() > 0).then_some(Duration::from_millis(5))
+        };
         let decoding =
             (self.images.pending() > 0 && !self.images.wakes()).then_some(Duration::from_millis(5));
         let frame = self.images.next_frame(Instant::now());
@@ -628,10 +876,12 @@ impl Guest for WebPageGuest {
                 IDLE_SWEEP_DELAY.saturating_sub(self.last_activity.elapsed())
             }
         });
+        let active_sweep = self.periodic_sweep_due();
         let hibernate = self.hibernate_due();
         let blocking_release = self
             .blocking_since
             .and_then(|since| BLOCKING_SHEET_TIMEOUT.checked_sub(since.elapsed()));
+        let arriving_release = self.document.holds_paint_remaining();
         due.into_iter()
             .chain(loading_poll)
             .chain(decoding)
@@ -639,13 +889,14 @@ impl Guest for WebPageGuest {
             .chain(self.media_next_due)
             .chain(release)
             .chain(idle_sweep)
+            .chain(active_sweep)
             .chain(hibernate)
             .chain(blocking_release)
+            .chain(arriving_release)
             .min()
     }
 
     fn drain(&mut self, out: &mut Outbox<TabEvent>) {
-        self.serve_media();
         self.collect_load_events();
         self.collect_requests();
         for event in self.pending_events.drain(..) {
@@ -653,36 +904,45 @@ impl Guest for WebPageGuest {
         }
     }
 
-    fn publish(&mut self, applied: u64, ran: bool) -> Option<PageView> {
+    fn publish(&mut self, applied: u64, _ran: bool) -> Option<PageView> {
+        self.flush_viewport();
+        self.flush_pointer_move();
         if self.document.is_hidden() {
             self.said_wants_frame = false;
             return None;
         }
-        if !self.stopped && self.document.has_blocking_sheets() {
-            let since = *self.blocking_since.get_or_insert_with(Instant::now);
-            if since.elapsed() < BLOCKING_SHEET_TIMEOUT {
-                self.needs_publish = true;
-                return None;
-            }
-        } else {
-            self.blocking_since = None;
+        if self.holds_paint_budget() {
+            self.sync_images_incremental();
+            return None;
         }
-        let forced = std::mem::take(&mut self.needs_publish);
+        let forced = std::mem::take(&mut self.needs_publish) || !self.has_published_snapshot;
+        let ack = std::mem::take(&mut self.ack_pending);
+        let t_lay = verve_dom::img_trace::enabled().then(Instant::now);
         self.document.commit_canvases();
         self.document.ensure_layout();
+        self.document.route_load_requests(&mut self.runtime);
+        let lay_ms = t_lay.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         self.layout.follow_focus(&mut self.runtime, &self.document);
         self.layout
             .show_selection(&mut self.runtime, &self.document);
-        let update = self.document.update();
-        self.document.wake_frames(&mut self.runtime);
-        let changed = !update.changes.is_empty();
         let (list, new_list) = self.layout.list();
-        self.images.sync(
-            &update.snapshot.images,
-            &update.snapshot.canvases,
-            (new_list.then_some(&*list), update.snapshot.viewport),
-        );
+        let doc_changed = forced || new_list || self.document.has_pending_update();
+        let (update, upd_ms, sync_ms) =
+            self.sync_publish_update(doc_changed, new_list.then_some(&*list));
+        self.document.wake_frames(&mut self.runtime);
+        let changed = update.as_ref().is_some_and(|u| !u.changes.is_empty());
         let (images, new_images) = self.images.table();
+        if verve_dom::img_trace::enabled() && (doc_changed || new_images || lay_ms >= 1.0) {
+            verve_dom::img_trace::log(
+                "PUBLISH",
+                format_args!(
+                    "lay_ms={lay_ms:.1} upd_ms={upd_ms:.1} img_sync_ms={sync_ms:.1} doc_chg={doc_changed:?} new_list={new_list:?} new_imgs={new_images:?} pend_dec={} dec_n={} rev={}",
+                    self.images.pending(),
+                    images.len(),
+                    list.revision,
+                ),
+            );
+        }
         let (list, moved) = self.images.animate(&list, Instant::now());
         let latest_videos = self.media.snapshot_frames();
         let new_videos = !self.published_videos.same_seqs(&latest_videos);
@@ -693,26 +953,31 @@ impl Guest for WebPageGuest {
         let gliding = self.layout.gliding();
         let wants_frame = self.document.wants_frame() || !gliding.is_empty();
         let flipped = std::mem::replace(&mut self.said_wants_frame, wants_frame) != wants_frame;
+        let list_changed = forced || new_list || moved;
         let wanted = forced
-            || ran
+            || ack
             || changed
-            || new_list
+            || list_changed
             || new_images
             || new_videos
-            || moved
             || open_select.is_some()
             || flipped;
+        let ime_rect = update
+            .is_some()
+            .then(|| {
+                self.document
+                    .focused()
+                    .and_then(|field| list.caret_of(field))
+                    .or_else(|| self.document.caret_rect())
+            })
+            .flatten();
         wanted.then(|| PageView {
             applied,
-            update: Some(update),
+            update,
             wants_frame,
             gliding,
             cursor: None,
-            ime_rect: self
-                .document
-                .focused()
-                .and_then(|field| list.caret_of(field))
-                .or_else(|| self.document.caret_rect()),
+            ime_rect,
             drop_effect: self.drop_effect,
             display_list: Some(list),
             images,
@@ -726,15 +991,18 @@ impl Guest for WebPageGuest {
     }
 
     fn shutdown(&mut self) {
-        self.runtime.flush_code_cache();
+        self.flush_and_trace();
     }
 }
 
 /// Builds a strictly sandboxed browser [`Runtime`]: outbound network allowed (to its workers
 /// too), zero filesystem access, web-standard ESM resolution, and all Node globals removed from
 /// the global object.
-fn build_sandbox_runtime() -> Runtime {
+fn build_sandbox_runtime(partition: &crate::net::Partition) -> Runtime {
     let mut runtime = Runtime::new();
+    // Discard unconsumed page `console.*` lines so noisy sites/players cannot grow `Shared.console`
+    // without bound inside `verve-browser`.
+    runtime.set_console_sink(Some(Box::new(|_, _, _| {})));
     #[cfg(feature = "jit")]
     {
         let opts = runtime.jit_options_mut();
@@ -758,13 +1026,64 @@ fn build_sandbox_runtime() -> Runtime {
     if let Some(proxy) = crate::proxy::detect() {
         runtime.set_proxy_env(Some(proxy));
     }
+    // Every tab's requests, its frames' and its workers' too, go over the process's connections.
+    runtime.set_transport(crate::net::transport(partition));
     runtime.set_web_modules(true);
     let context = runtime.context();
     let global = context.global_object();
     for name in verve::NODE_GLOBALS {
         let _ = global.delete_property_or_throw(JsString::from(name), context);
     }
+    if let Some(dir) = browser_code_cache_dir() {
+        let _ = runtime.set_code_cache_dir_with_user_secret(&dir);
+    }
     runtime
+}
+
+/// Resolves the persistent JS bytecode cache directory (`VERVE_CODE_CACHE=0|off|false|no`
+/// disables it; an absolute path overrides it; unit tests stay off disk unless overridden).
+fn browser_code_cache_dir() -> Option<PathBuf> {
+    browser_code_cache_dir_from(
+        std::env::var_os("VERVE_CODE_CACHE").map(PathBuf::from),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        cfg!(windows),
+        cfg!(test),
+    )
+}
+
+fn browser_code_cache_dir_from(
+    override_env: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    xdg_cache_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    windows: bool,
+    in_test: bool,
+) -> Option<PathBuf> {
+    if let Some(val) = override_env {
+        let disabled = val.to_str().is_some_and(|s| {
+            let t = s.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("0")
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+        });
+        return (!disabled && val.is_absolute()).then_some(val);
+    }
+    if in_test {
+        return None;
+    }
+    let abs = |p: Option<PathBuf>| p.filter(|path| path.is_absolute());
+    let base = if windows {
+        abs(local_app_data)?.join("Verve")
+    } else {
+        abs(xdg_cache_home)
+            .map(|c| c.join("verve"))
+            .or_else(|| abs(home).map(|h| h.join(".cache/verve")))?
+    };
+    Some(base.join("browser-code-cache"))
 }
 
 /// Owns one browser tab's navigation history and live [`Isolate<WebPageGuest>`].
@@ -993,6 +1312,17 @@ impl TabSession {
         isolate.send(move |guest, _| guest.apply_input(input))
     }
 
+    /// Exits DOM fullscreen mode in the active isolate if one is open (e.g. on `Escape`).
+    pub fn exit_fullscreen(&self) {
+        if let Some(isolate) = &self.isolate {
+            let _ = isolate.send(|guest, _| {
+                if guest.document.exit_fullscreen(&mut guest.runtime) {
+                    guest.needs_publish = true;
+                }
+            });
+        }
+    }
+
     /// Sends an evaluation closure to the active isolate (used in tests and CLI verification).
     pub fn eval_blocking(&self, script: String, timeout: Duration) -> Result<String, String> {
         let isolate = self
@@ -1023,6 +1353,16 @@ impl TabSession {
         });
         rx.recv_timeout(timeout)
             .map_err(|_| "guest job timed out".to_owned())
+    }
+
+    /// Flushes persistent caches and prints startup trace summaries when enabled.
+    pub fn flush_and_trace_blocking(&self, timeout: Duration) {
+        let _ = self.with_guest_blocking(
+            |guest| {
+                guest.flush_and_trace();
+            },
+            timeout,
+        );
     }
 
     /// Drains the newest view and any queued page events from the active isolate.
@@ -1084,6 +1424,9 @@ impl TabSession {
                 }
                 TabEvent::ZoomDelta { .. } => {}
                 TabEvent::KeepAlive(on) => self.keep_alive = on,
+                TabEvent::FullscreenChanged(on) => {
+                    actions.push(TabAction::FullscreenChanged(on));
+                }
             }
         }
         if let Some((url, replace)) = pending_nav {

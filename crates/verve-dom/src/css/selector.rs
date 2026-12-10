@@ -1,10 +1,10 @@
 //! Selectors: what a rule's prelude says, and which elements match it.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use super::pseudo::PseudoElement;
 use super::scope::{Aside, Reach};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 mod form_state;
 mod parse;
@@ -13,6 +13,7 @@ mod visit;
 use crate::dom::{Dom, Namespace, Node, NodeId, NodeKind};
 use form_state::{indeterminate, is_default};
 pub(super) use parse::Parser;
+pub(super) use reads::TargetedKey;
 pub(super) use visit::Visit;
 
 /// A comma-separated list of selectors: what `querySelector` and a rule's prelude are.
@@ -106,7 +107,9 @@ pub(super) enum Pseudo {
     Indeterminate,
     /// `:open`: a `<details>` or `<dialog>` open.
     Open,
-    /// What is never so here: `:visited`, `:fullscreen`…
+    /// `:fullscreen`: the element currently in fullscreen mode.
+    Fullscreen,
+    /// What is never so here: `:visited`…
     Never,
     Nth {
         a: i32,
@@ -148,9 +151,9 @@ pub struct MatchContext {
 #[derive(Default)]
 pub(super) struct MatchMemo {
     // Lives for one query: it is not reused after the nodes, the styles or the scope change.
-    states: HashMap<(usize, NodeId, usize, u8), bool>,
-    relative: HashMap<(usize, NodeId), bool>,
-    nth: HashMap<(usize, NodeId, String), HashMap<NodeId, i32>>,
+    states: FxHashMap<(usize, NodeId, usize, u8), bool>,
+    relative: FxHashMap<(usize, NodeId), bool>,
+    nth: FxHashMap<(usize, NodeId, String), FxHashMap<NodeId, i32>>,
 }
 
 #[derive(Default)]
@@ -349,7 +352,7 @@ impl Selector {
                     _ => pending.extend(dom.children(at).iter().copied()),
                 }
             }
-            let mut seen = HashSet::new();
+            let mut seen = FxHashSet::default();
             frontier = Vec::new();
             while let Some(at) = pending.pop() {
                 if !seen.insert(at) {
@@ -616,6 +619,7 @@ impl Pseudo {
             },
             Pseudo::Target => dom.is_target(id),
             Pseudo::Modal => dom.is_in_top_layer(id),
+            Pseudo::Fullscreen => dom.is_fullscreen(id),
             Pseudo::Link => matches!(tag, "a" | "area") && node.attr("href").is_some(),
             Pseudo::Defined => true,
             Pseudo::Never => false,

@@ -184,6 +184,9 @@ pub(crate) fn current(state: &State, node: NodeId) -> Option<(String, f32)> {
             }
             let sizes = attr("sizes").unwrap_or_default();
             if let Some(chosen) = choose(None, &srcset, &sizes, env) {
+                if is_unsupported_image_url(&chosen.0) {
+                    continue;
+                }
                 return Some(chosen);
             }
         }
@@ -192,6 +195,11 @@ pub(crate) fn current(state: &State, node: NodeId) -> Option<(String, f32)> {
     let sizes = dom.get_attr(node, "sizes").unwrap_or_default();
     let src = dom.get_attr(node, "src");
     choose(src.as_deref(), &srcset, &sizes, env)
+}
+
+fn is_unsupported_image_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.to_ascii_lowercase().ends_with(".avif")
 }
 
 /// The raw address in one layer of a CSS image list: `url("a.png")` or `image-set(...)` gives

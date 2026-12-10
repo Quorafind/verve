@@ -293,14 +293,14 @@ impl BgPicture {
         } else {
             (clip.y, clip.height)
         };
-        let x = replaced::run(
+        let mut x = replaced::run(
             self.repeat[0],
             tile[0],
             (origin.x, origin.width),
             self.position[0],
             cover_x,
         );
-        let y = replaced::run(
+        let mut y = replaced::run(
             self.repeat[1],
             tile[1],
             (origin.y, origin.height),
@@ -309,6 +309,10 @@ impl BgPicture {
         );
         if x.count == 0 || y.count == 0 {
             return None;
+        }
+        if !self.ratio_only {
+            collapse_unit_strip(&mut x, self.natural[0]);
+            collapse_unit_strip(&mut y, self.natural[1]);
         }
         // A layer cut into more tiles than this shows the first of them only.
         let across = x.count.min(MOST_TILES);
@@ -322,6 +326,17 @@ impl BgPicture {
             frame: 0,
             fixed: self.fixed,
         })
+    }
+}
+
+/// A 1-texel-wide (or -tall) bitmap repeated seamlessly along that axis is pixel-identical to a
+/// single stretched quad, avoiding hundreds of per-pixel image draw calls per frame.
+fn collapse_unit_strip(run: &mut replaced::Run, natural: f32) {
+    if natural <= 1. && run.count > 1 && (run.step - run.size).abs() <= 0.01 {
+        let span = run.size * run.count as f32;
+        run.size = span;
+        run.step = span;
+        run.count = 1;
     }
 }
 
@@ -373,5 +388,40 @@ mod tests {
         };
         assert_eq!(tile, Rect::new(40., 20., 20., 10.));
         assert_eq!(count, [1, 1]);
+    }
+
+    #[test]
+    fn a_1px_seamless_repeating_strip_collapses_into_one_stretched_tile() {
+        let auto = Size::Lengths(crate::value::Dim::Auto, crate::value::Dim::Auto);
+        let mut strip = layer(auto, [Repeat::Tile, Repeat::Single], [Pos::START; 2]);
+        strip.natural = [1., 198.];
+        let Some(Fill::Picture { tile, count, .. }) =
+            strip.fill([960., 198.], [0.; 4], [0.; 4], (960., 198.))
+        else {
+            panic!("a picture");
+        };
+        assert_eq!(count, [1, 1]);
+        assert_eq!(tile, Rect::new(0., 0., 960., 198.));
+
+        // Spaced repetition has gaps between tiles and must stay uncollapsed.
+        let sized = Size::Lengths(crate::value::Dim::Px(6.), crate::value::Dim::Auto);
+        let mut spaced = layer(sized, [Repeat::Space, Repeat::Single], [Pos::START; 2]);
+        spaced.natural = [1., 10.];
+        let Some(Fill::Picture { count, .. }) =
+            spaced.fill([20., 10.], [0.; 4], [0.; 4], (20., 10.))
+        else {
+            panic!("spaced picture");
+        };
+        assert_eq!(count, [3, 1]);
+
+        // Multi-texel patterns (>= 2px) must never collapse into a stretch.
+        let mut pattern = layer(auto, [Repeat::Tile, Repeat::Single], [Pos::START; 2]);
+        pattern.natural = [2., 10.];
+        let Some(Fill::Picture { count, .. }) =
+            pattern.fill([20., 10.], [0.; 4], [0.; 4], (20., 10.))
+        else {
+            panic!("pattern picture");
+        };
+        assert_eq!(count, [10, 1]);
     }
 }

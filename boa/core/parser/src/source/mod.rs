@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-pub use utf8::UTF8Input;
+pub use utf8::{UTF8Input, UTF8SliceInput};
 pub use utf16::UTF16Input;
 
 mod utf16;
@@ -22,7 +22,7 @@ pub struct Source<'path, R> {
     pub(crate) path: Option<&'path Path>,
 }
 
-impl<'bytes> Source<'static, UTF8Input<&'bytes [u8]>> {
+impl<'bytes> Source<'static, UTF8SliceInput<'bytes>> {
     /// Creates a new `Source` from any type equivalent to a slice of bytes e.g. [`&str`][str],
     /// <code>[Vec]<[u8]></code>, <code>[Box]<[\[u8\]][slice]></code> or a plain slice
     /// <code>[&\[u8\]][slice]</code>.
@@ -38,7 +38,7 @@ impl<'bytes> Source<'static, UTF8Input<&'bytes [u8]>> {
     /// [slice]: std::slice
     pub fn from_bytes<T: AsRef<[u8]> + ?Sized>(source: &'bytes T) -> Self {
         Self {
-            reader: UTF8Input::new(source.as_ref()),
+            reader: UTF8SliceInput::new(source.as_ref()),
             path: None,
         }
     }
@@ -143,6 +143,37 @@ pub trait ReadChar {
     ///
     /// Returns an error if the next input in the input is not a valid unicode code point.
     fn next_char(&mut self) -> io::Result<Option<u32>>;
+
+    /// Returns the remaining validated UTF-8 byte slice when backed directly by an in-memory UTF-8
+    /// slice, enabling fast contiguous ASCII scanning in the lexer.
+    #[inline]
+    fn remaining_utf8_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Advances the underlying byte slice cursor by `n` bytes (only called after inspecting
+    /// [`Self::remaining_utf8_bytes`]).
+    #[inline]
+    fn advance_utf8_bytes(&mut self, _n: usize) {}
+
+    /// Returns the full validated UTF-8 source text when backed by an in-memory UTF-8 slice.
+    #[inline]
+    fn full_utf8_str(&self) -> Option<&str> {
+        None
+    }
+
+    /// Returns the current byte offset within [`Self::full_utf8_str`].
+    #[inline]
+    fn utf8_byte_offset(&self) -> usize {
+        0
+    }
+
+    /// Seeks directly to a validated UTF-8 byte boundary inside [`Self::full_utf8_str`].
+    /// Returns `true` if supported and updated.
+    #[inline]
+    fn seek_utf8_byte_offset(&mut self, _offset: usize) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

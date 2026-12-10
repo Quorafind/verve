@@ -190,7 +190,7 @@ impl BoxTree {
     fn compute_page(&mut self) {
         // What a layout from scratch would place, float by float, is not what a cache hit gives
         // (see `BoxTree::floats`): dirty only the boxes participating in BFCs that hold floats.
-        if self.laid_once && !self.float_bfc_nodes.is_empty() {
+        if self.laid_once && !self.skip_float_dirty && !self.float_bfc_nodes.is_empty() {
             for &index in &self.float_bfc_nodes {
                 let _ = self.taffy.mark_dirty(self.boxes[index].taffy);
             }
@@ -527,14 +527,37 @@ impl BoxTree {
         (layout.size.width - border.left - border.right - padding.left - padding.right).max(0.)
     }
 
+    /// Whether `index` has a definite height independent of its own content (CSS 2.1 §10.5).
+    /// A percentage height whose containing block chain terminates in an `auto` height is
+    /// indefinite and must not feed the block's own line height back into an atomic inline child.
+    fn has_definite_height(&self, index: usize) -> bool {
+        let mut cur = Some(index);
+        while let Some(at) = cur {
+            let Ok(style) = self.taffy.style(self.boxes[at].taffy) else {
+                return false;
+            };
+            let raw = style.size.height.into_raw();
+            if raw.tag() == CompactLength::LENGTH_TAG {
+                return true;
+            }
+            if raw.tag() == CompactLength::PERCENT_TAG || raw.is_calc() {
+                cur = self.boxes[at].parent();
+                continue;
+            }
+            if style.position == taffy::Position::Absolute
+                && !style.inset.top.is_auto()
+                && !style.inset.bottom.is_auto()
+            {
+                return true;
+            }
+            return false;
+        }
+        true
+    }
+
     /// The definite content height of `index`, if its style gives it a definite height.
     fn definite_content_height(&self, index: usize) -> Option<f32> {
-        let style = self.taffy.style(self.boxes[index].taffy).ok()?;
-        let has_definite_h = !style.size.height.is_auto()
-            || (style.position == taffy::Position::Absolute
-                && !style.inset.top.is_auto()
-                && !style.inset.bottom.is_auto());
-        if !has_definite_h {
+        if !self.has_definite_height(index) {
             return None;
         }
         let layout = self.taffy.layout(self.boxes[index].taffy).ok()?;

@@ -200,3 +200,50 @@ fn eval_created_bindings_can_be_deleted_5333() {
         ),
     ]);
 }
+
+#[test]
+fn direct_eval_in_sibling_closures_does_not_corrupt_shared_scope() {
+    // Regression test for SpiderMonkey regress-554955-{1,2,3}: two sibling closures created
+    // from the same outer function must not share a mutated function Scope when direct `eval`
+    // dynamically adds `var` bindings in one of them.
+    run_test_actions([
+        TestAction::assert_eq(
+            indoc! {r#"
+                (function() {
+                    function f(s) {
+                        eval(s);
+                        return function(a) {
+                            eval(a);
+                            return b;
+                        };
+                    }
+                    var b = 1;
+                    var g1 = f("");
+                    var g2 = f("var b = 2;");
+                    var r1 = g1("");
+                    var r2 = g2("");
+                    return String(r1) + ":" + String(r2);
+                }())
+            "#},
+            js_str!("1:2"),
+        ),
+        TestAction::assert_eq(
+            indoc! {r#"
+                (function() {
+                    function f(s) {
+                        eval(s);
+                        return function(a) {
+                            eval(a);
+                            return b;
+                        };
+                    }
+                    var b = 1;
+                    var g1 = f("");
+                    var g2 = f("var b = 2;");
+                    return String(g2("")) + ":" + String(g1("var c = 3;"));
+                }())
+            "#},
+            js_str!("2:1"),
+        ),
+    ]);
+}

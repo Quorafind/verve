@@ -301,6 +301,25 @@ impl Context {
         Ok(())
     }
 
+    /// Serves a pending `SAMPLE` request for a direct T2 callback without consuming `INTERRUPT`.
+    ///
+    /// Returns `true` when `INTERRUPT` is set so the direct callback exits cleanly to the
+    /// standard JS call path where `check_interrupt` throws `RuntimeLimitError::Interrupted`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn serve_direct_requests(&mut self) -> bool {
+        let Some(requests) = self.vm.requests.as_deref() else {
+            return false;
+        };
+        let flags = requests.flags.load(Ordering::Relaxed);
+        if flags & SAMPLE != 0 {
+            requests.flags.fetch_and(!SAMPLE, Ordering::Relaxed);
+            self.take_sample();
+        }
+        (flags & INTERRUPT) != 0
+    }
+
     /// A native function is returning: a sample asked for while it ran is taken now, with the
     /// native still on the stack. An interrupt waits for the next safe point.
     #[inline]

@@ -99,6 +99,8 @@ impl Vm {
         if !self.active_t2_execs.is_empty() {
             crate::vm::opt::native_call::trace_active_t2_execs(&self.active_t2_execs, visitor);
         }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        self.bg_opt.trace_roots(visitor);
     }
 }
 
@@ -172,6 +174,8 @@ impl Context {
     /// `RawGlobalSlot`, `Vm`, and `Context` roots, relocating movable root slots in place, and
     /// routing any newly dead `FinalizationRegistry` targets into pending cleanups.
     pub fn collect_heap(&mut self) {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        crate::vm::opt::bg::poll_bg_compiles(self);
         // Clear off-heap weak caches before GC so no `WeakSlot` dangles.
         self.vm.construct_prototype_slot = None;
         self.vm.megamorphic_cache.clear();
@@ -183,9 +187,12 @@ impl Context {
         self.process_pending_finalizations();
     }
 
-    /// Runs garbage collection on [`Context::heap`].
+    /// Runs garbage collection on [`Context::heap`] and trims idle allocator/compiler caches.
     pub fn collect_gc(&mut self) {
         self.collect_heap();
+        self.heap.trim_free_pools(16);
+        #[cfg(feature = "jit")]
+        boa_mir::lower::clear_thread_caches();
     }
 
     /// Verifies structural integrity of [`Context::heap`] against all active roots.

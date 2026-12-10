@@ -65,8 +65,9 @@ pub(crate) fn transitions(style: &Style) -> Vec<(String, Timing, bool)> {
         };
         let allow_discrete =
             at(&behaviors, index).is_some_and(|b| b.trim().eq_ignore_ascii_case("allow-discrete"));
+        let canonical = crate::css::unprefix_property(property);
         out.extend(
-            longhands(property)
+            longhands(canonical)
                 .into_iter()
                 .map(|name| (name, timing.clone(), allow_discrete)),
         );

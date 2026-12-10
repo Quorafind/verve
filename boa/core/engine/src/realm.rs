@@ -237,6 +237,8 @@ impl Realm {
 
         if bindings.len() < binding_number as usize {
             bindings.resize(binding_number as usize, None);
+            drop(bindings);
+            env.invalidate_bindings_len_validity();
         }
     }
 

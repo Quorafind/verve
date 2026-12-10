@@ -364,6 +364,7 @@ fn t2_inlines_monomorphic_getters_setters_and_helpers_with_exact_deopt() {
     let w_t2 = warm
         .eval(Source::from_bytes(warm_script))
         .expect("warm t2 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut warm);
     let mut warm_t0 = Context::default();
     warm_t0.jit_options_mut().apply_tier(TierMode::T0);
     let w_t0 = warm_t0
@@ -479,6 +480,7 @@ fn t2_osr_enters_hot_top_level_and_function_loops_with_exact_deopt() {
     let r_def = def
         .eval(Source::from_bytes(pure_script))
         .expect("hotOnce default");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     let r_t0 = t0
         .eval(Source::from_bytes(pure_script))
         .expect("hotOnce t0");
@@ -616,6 +618,7 @@ fn t1_div_mod_and_closure_self_rec_and_holey_array_compile_to_t2() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("default eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Assert both `divModLoop` (contains `/` and `%`) and `wrappedFib` (closure self-recursion)
@@ -681,6 +684,7 @@ fn t1_div_mod_and_closure_self_rec_and_holey_array_compile_to_t2() {
     let n_got = ndef
         .eval(Source::from_bytes(nested_script))
         .expect("default nested osr");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut ndef);
     assert_eq!(n_got, n_expected);
     let lf = ndef
         .global_object()
@@ -765,6 +769,7 @@ fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def o1 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     let pf = def
@@ -1210,6 +1215,7 @@ fn o3_nursery_alloc_sra_ctor_inline_and_deopt_materialization() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def o3 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Verify `sraDot`, `buildChain`, and `makeLit` compiled to T2 without bailing out.
@@ -1259,6 +1265,7 @@ fn o3_nursery_alloc_sra_ctor_inline_and_deopt_materialization() {
         def.eval(Source::from_bytes(sra_bench_script))
             .expect("sra warmup"),
     );
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     let hf = def
         .global_object()
         .get(crate::JsString::from("__o3_hotSra"), &mut def)
@@ -1421,6 +1428,7 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def o4 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Verify `typedLoop`, `tokenizeLoop`, and sequential-loop `seqOsrTyped` compiled to T2/OSR.
@@ -1587,6 +1595,7 @@ fn o4_navierstokes_multi_loop_osr_and_float_bitop_t2() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def ns eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     for name in [
@@ -2016,6 +2025,7 @@ fn o7_arrays_strings_rc_stores_push_pop_for_of_and_regex_bool_t2() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def o7 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     for name in ["__o7_buildAndDrain", "__o7_fillHoley", "__o7_countTokens"] {
@@ -2207,6 +2217,7 @@ fn o8_loop_sra_nested_sra_identity_deopt_and_moving_gc() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def o8 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     for name in [
@@ -2410,6 +2421,7 @@ fn o9_deopt_contagion_ushr_array_length_osr_wb_and_stack_const() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def o9 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     for (name, want_osr) in [
@@ -2613,6 +2625,7 @@ fn o11_super_method_ctor_empty_array_and_match_all_stepper() {
     def.jit_options_mut().apply_tier(TierMode::Default);
     def.jit_options_mut().threshold = 10;
     let got_def = def.eval(Source::from_bytes(script)).expect("def o11 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Hard check: `Sub.prototype.baseStep`, `Sub.prototype.grand`, `driveSuper`, and
@@ -2794,6 +2807,7 @@ fn t2_o12_array_init_regexp_leaf_and_store_field_rc() {
     def.jit_options_mut().apply_tier(TierMode::Default);
     def.jit_options_mut().threshold = 10;
     let got_def = def.eval(Source::from_bytes(script)).expect("def o12 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     for name in ["__o12_tokenize", "__o12_runO12Opt"] {
@@ -2933,6 +2947,7 @@ fn t2_o13_string_cell_owned_rope_template_direct_batch_and_moving_gc() {
     def.jit_options_mut().apply_tier(TierMode::Default);
     def.jit_options_mut().threshold = 10;
     let got_def = def.eval(Source::from_bytes(script)).expect("def o13 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Hard check: template callback compiled to T2 with `is_pure_alloc_string == true`.
@@ -3130,6 +3145,7 @@ fn t2_o14_for_of_array_map_set_thin_helpers_and_moving_gc() {
     def.jit_options_mut().apply_tier(TierMode::Default);
     def.jit_options_mut().threshold = 10;
     let got_def = def.eval(Source::from_bytes(script)).expect("def o14 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Hard check: `diff` (containing two `for-of` loops with exception handlers) compiled to T2!
@@ -3567,6 +3583,7 @@ fn o16_perm_strings_fused_add_chains_and_pre_eval_object_literals() {
             matches!(
                 make_mir.insts[iid].op,
                 boa_mir::Op::StoreFieldRc(..)
+                    | boa_mir::Op::StoreFieldChecked(..)
                     | boa_mir::Op::TestNotRc(..)
                     | boa_mir::Op::StoreField(_, _, _, _, true)
             )
@@ -4256,4 +4273,1912 @@ fn o19_deep_ctor_inline_and_loop_exit_nullable_sra() {
         .eval(Source::from_bytes(script))
         .expect("stress o19 eval");
     assert_eq!(got_stress, expected);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn t2_o20_fast_call_no_overflow_checked_store_and_poly_group() {
+    use crate::vm::TierMode;
+
+    let script = r#"
+        globalThis.gFactor = 7;
+
+        class Base {
+            constructor(a, b) {
+                this.a = a;
+                this.b = b;
+                this.tag = 0;
+            }
+            // Shared medium-sized inherited method (>48 bytes) across multiple subclasses.
+            compute(x, y) {
+                let s = this.a * x + this.b * y + gFactor;
+                if (s > 100) {
+                    s = s - 17;
+                } else {
+                    s = s + 13;
+                }
+                this.tag = (s & 1023);
+                return s + this.tag;
+            }
+            superStep(k) {
+                return this.a + k * gFactor;
+            }
+        }
+        class Sub1 extends Base {
+            constructor(a, b, c) {
+                super(a, b);
+                this.c = c;
+            }
+            superStep(k) {
+                return super.superStep(k) + this.c;
+            }
+        }
+        class Sub2 extends Base {
+            constructor(a, b, d) {
+                super(a, b);
+                this.d = d;
+            }
+        }
+        class Sub3 extends Base {
+            constructor(a, b, e) {
+                super(a, b);
+                this.e = e;
+            }
+        }
+
+        // O20-4: polymorphic method call with OwnFixedLoad field argument + shared-body grouping.
+        function __o20_poly_caller(list, argHolder) {
+            let acc = 0;
+            for (let i = 0; i < list.length; i++) {
+                acc += list[i].compute(argHolder.x, argHolder.y);
+            }
+            return acc;
+        }
+
+        // O20-1: super.method() + global dict load (`gFactor`) must stay OPT_FAST_OK.
+        function __o20_super_caller(s1) {
+            let acc = 0;
+            for (let i = 0; i < 16; i++) {
+                acc += s1.superStep(i);
+            }
+            return acc;
+        }
+
+        // O20-2: NoOverflow displacement folding vs explicit `(x + k) | 0` wrap semantics.
+        function __o20_stencil(arr, n) {
+            let sum = 0;
+            for (let i = 1; i < n - 1; i++) {
+                arr[i] = 0.25 * (arr[i - 1] + arr[i + 1]) + 0.5 * arr[i];
+                sum += arr[i];
+            }
+            return sum;
+        }
+        function __o20_wrap_edge(arr, idx) {
+            const wrapped = (idx + (-1)) | 0;
+            return wrapped < 0 ? wrapped : arr[wrapped];
+        }
+
+        // O20-3: StoreFieldChecked degrades to pure StoreField for scalars & handles external RC strings.
+        function __o20_store_scalar(o, n) {
+            for (let i = 0; i < n; i++) {
+                o.a = i;
+                o.b = i + 1;
+            }
+            return o.a + o.b;
+        }
+        function __o20_store_rc(o, s1, s2, n) {
+            for (let i = 0; i < n; i++) {
+                o.tag = (i & 1) === 0 ? s1 : s2;
+            }
+            return o.tag.length;
+        }
+
+        const list = [
+            new Base(1, 2),
+            new Sub1(2, 3, 4),
+            new Sub2(3, 4, 5),
+            new Sub3(4, 5, 6),
+        ];
+        const holder = { x: 3, y: 5 };
+        const s1 = new Sub1(10, 20, 30);
+        const buf = new Float64Array(32);
+        for (let i = 0; i < buf.length; i++) buf[i] = i * 0.5;
+        const longA = "a".repeat(120);
+        const longB = "b".repeat(140);
+
+        let total = 0;
+        for (let r = 0; r < 60; r++) {
+            total += __o20_poly_caller(list, holder);
+            total += __o20_super_caller(s1);
+            total += Math.round(__o20_stencil(buf, 32) * 100);
+            total += __o20_store_scalar(list[0], 10);
+            total += __o20_store_rc(list[1], longA, longB, 8);
+        }
+        const wrapCheck = __o20_wrap_edge(buf, -2147483648);
+        globalThis.__o20_poly_caller = __o20_poly_caller;
+        globalThis.__o20_super_caller = __o20_super_caller;
+        globalThis.__o20_store_scalar = __o20_store_scalar;
+        globalThis.__o20_sub1_step = Sub1.prototype.superStep;
+        globalThis.__o20_base_compute = Base.prototype.compute;
+        globalThis.__o20_s1 = s1;
+        String(total) + ":" + String(wrapCheck);
+    "#;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o20 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o20 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    // O20-1: verify `Sub1.prototype.superStep` (uses `super` + global `gFactor`) has `OPT_FAST_OK`.
+    for fn_name in ["__o20_sub1_step", "__o20_base_compute"] {
+        let fobj = def
+            .global_object()
+            .get(crate::JsString::from(fn_name), &mut def)
+            .expect(fn_name)
+            .as_object()
+            .expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        let opt_cell = crate::vm::feedback::FeedbackVector::optimized_code(fb).expect("opt_code");
+        // SAFETY: `opt_cell` is a live `OptCode` cell rooted by `fb`.
+        let flags = unsafe {
+            crate::vm::opt::code::OptCode::from_cell(opt_cell)
+                .fast
+                .flags
+        };
+        assert_ne!(
+            flags & crate::vm::opt::code::OPT_FAST_OK,
+            0,
+            "{fn_name} must unlock OPT_FAST_OK (flags={flags:#x})"
+        );
+    }
+
+    // O20-1 soundness: adding a new global lexical binding resizes `GlobalEnvironment::bindings`
+    // and invalidates `bindings_len_validity`, so subsequent calls must deopt & observe shadowing.
+    let shadow_script = r#"
+        let gFactor = 100;
+        __o20_super_caller(__o20_s1);
+    "#;
+    let expected_shadow = interp
+        .eval(Source::from_bytes(shadow_script))
+        .expect("t0 o20 shadow");
+    let got_shadow = def
+        .eval(Source::from_bytes(shadow_script))
+        .expect("default o20 shadow");
+    assert_eq!(got_shadow, expected_shadow);
+
+    // O20-3: `__o20_store_scalar` stores only Int32 values into fields previously written with Int32,
+    // so after warming `escape.rs` / `StoreFieldChecked` leaves zero `TestNotRc`/`StoreFieldRc`.
+    let scalar_fobj = def
+        .global_object()
+        .get(crate::JsString::from("__o20_store_scalar"), &mut def)
+        .expect("scalar fn")
+        .as_object()
+        .expect("fn obj");
+    let (cb, _, _) =
+        crate::object::cell::cell_function_inline_info(scalar_fobj.cell_ptr()).expect("cb");
+    let fb = crate::object::cell::cell_function_feedback_cell(scalar_fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+    let scalar_mir = crate::vm::opt::debug_optimized_mir_with_self(
+        &mut def,
+        &cb,
+        fb,
+        Some(scalar_fobj.cell_ptr()),
+    )
+    .expect("mir");
+    let legacy_diamonds = scalar_mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(_, b)| b.insts.iter())
+        .filter(|&&iid| {
+            matches!(
+                scalar_mir.insts[iid].op,
+                boa_mir::Op::TestNotRc(..) | boa_mir::Op::StoreFieldRc(..)
+            )
+        })
+        .count();
+    assert_eq!(
+        legacy_diamonds, 0,
+        "__o20_store_scalar must not emit legacy TestNotRc/StoreFieldRc diamond CFG"
+    );
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o20 eval");
+    assert_eq!(got_eager, expected);
+    let got_eager_shadow = eager
+        .eval(Source::from_bytes(shadow_script))
+        .expect("eager moving-gc o20 shadow");
+    assert_eq!(got_eager_shadow, expected_shadow);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o20 eval");
+    assert_eq!(got_stress, expected);
+    let got_stress_shadow = stress
+        .eval(Source::from_bytes(shadow_script))
+        .expect("stress o20 shadow");
+    assert_eq!(got_stress_shadow, expected_shadow);
+}
+
+#[test]
+fn t2_o21_fast_reg_sort_closure_regex_split_join_hash_and_map_entry_for_of() {
+    let script = r##"
+        // 1. O21-A: FastReg comparator + zero-copy in-place stable merge sort (incl. mid-sort deopt).
+        function testSort() {
+            const arr = new Array(1500);
+            let s = 12345;
+            for (let i = 0; i < arr.length; i++) {
+                s = (s * 1103515245 + 12345) & 0x7fffffff;
+                arr[i] = (s % 401) - 200;
+            }
+            const cmp = (a, b) => a - b;
+            arr.sort(cmp);
+            let acc = 0;
+            for (let i = 1; i < arr.length; i++) {
+                if (arr[i] < arr[i - 1]) return -999;
+                acc += arr[i] * ((i & 7) + 1);
+            }
+            // Mid-sort deopt when comparator flips to floating/side-effecting mode.
+            let flips = 0;
+            const deoptArr = [9, 3, 7, 1, 8, 2, 6, 4, 5, 0, 12, 11, 10, -5, -1, 15, 14, 13, 19, 18,
+                              17, 16, 25, 24, 23, 22, 21, 20, 31, 30, 29, 28, 27, 26, 35, 34, 33, 32];
+            deoptArr.sort((a, b) => {
+                flips++;
+                if (flips === 40) return (a - b) + 0.5 - 0.5;
+                return a - b;
+            });
+            for (let i = 1; i < deoptArr.length; i++) {
+                if (deoptArr[i] < deoptArr[i - 1]) return -888;
+            }
+            globalThis.__o21_sort_cmp = cmp;
+            return acc + deoptArr[0] + deoptArr[deoptArr.length - 1];
+        }
+
+        // 2. O21-A: FastReg map/filter/reduce chain with >= 1024 direct ElementsCell allocation
+        // and dynamic Int32 -> Float64 / Object kind transitions.
+        function testClosure(scale) {
+            const data = new Array(1200);
+            for (let i = 0; i < data.length; i++) data[i] = i;
+            const mapFn = (v) => v * scale + 1;
+            const fltFn = (v) => (v & 3) === 0;
+            const redFn = (acc, v) => acc + v;
+            const res = data.map(mapFn).filter(fltFn).reduce(redFn, 0);
+            const mixed = data.map((v) => (v === 1050 ? v + 0.5 : v));
+            const objs = data.map((v) => (v === 1100 ? { n: v } : v));
+            globalThis.__o21_map_fn = mapFn;
+            return res + Math.round(mixed[1050] * 10) + objs[1100].n;
+        }
+
+        // 3. O21-B: RegExp literal replace (Latin-1 incl. non-ASCII 0xE9, global + single + zero-width),
+        // dead-value matchAll & live-value matchAll.
+        function testRegex() {
+            const hay = "caf\u00e9 123 foo 4567 bar 89 baz 01234";
+            const r1 = hay.replace(/\d+/g, "D");
+            const r2 = hay.replace(/\d+/, "X");
+            const r3 = "abc".replace(/\d+/g, "Z");
+            const r4 = "ab".replace(/(?:)/g, "|");
+            const re = /[a-z]+/g;
+            let deadCnt = 0;
+            for (const _ of "alpha beta gamma delta epsilon".matchAll(re)) {
+                deadCnt++;
+            }
+            let liveLen = 0;
+            for (const m of "alpha beta gamma delta".matchAll(/[a-z]+/g)) {
+                liveLen += m[0].length;
+            }
+            return r1 + "#" + r2 + "#" + r3 + "#" + r4 + "#" + deadCnt + "#" + liveLen;
+        }
+
+        // 4. O21-B: Single-byte Latin-1 split into nursery StringCells + Latin-1 join builder.
+        function testSplitJoin() {
+            const parts = [];
+            for (let i = 0; i < 600; i++) parts.push("caf\u00e9_" + i);
+            const s = parts.join("a");
+            const split = s.split("a");
+            const rejoined = split.join("-");
+            const edge = "a,,b,".split(",").join("|");
+            const longSeg = "x".repeat(300) + "," + "y".repeat(300);
+            const longSplit = longSeg.split(",");
+            return split.length + ":" + rejoined.length + ":" + edge + ":" + longSplit[0].length + ":" + longSplit[1].length;
+        }
+
+        // 5. O21-C: StringCell 31-bit hash parity with JsString, Map/Set raw ops, and T2 `for (const [k, v] of m)`.
+        function __o21_map_sum_val(m) {
+            let sum = 0;
+            for (const [k, v] of m) {
+                sum += v;
+            }
+            return sum;
+        }
+        function __o21_map_sum_key(m) {
+            let len = 0;
+            for (const [k, v] of m) {
+                len += k.length;
+            }
+            return len;
+        }
+        function testMapSet() {
+            const m = new Map();
+            const s = new Set();
+            for (let i = 0; i < 400; i++) {
+                const k = "k" + i;
+                m.set(k, i);
+                s.add(k);
+                s.add(i);
+            }
+            // Verify lookup parity between freshly constructed nursery StringCells and literal/sliced JsStrings.
+            const longKey = "long_prefix_".repeat(30) + "end";
+            m.set(longKey, 777);
+            s.add(longKey);
+            const utf16Key = "key_\u4e2d\u6587";
+            m.set(utf16Key, 888);
+            for (let i = 0; i < 400; i += 2) {
+                m.delete("k" + i);
+                s.delete(i);
+            }
+            let sumV = 0;
+            let sumK = 0;
+            for (let r = 0; r < 60; r++) {
+                sumV += __o21_map_sum_val(m);
+                sumK += __o21_map_sum_key(m);
+            }
+            // Non-Map iterable falling back cleanly via ITER_STEP_DEOPT_BITS -> loop_pc.
+            const pairs = [[1, 10], [2, 20], [3, 30]];
+            const nonMapSum = __o21_map_sum_val(pairs);
+            let badThrew = 0;
+            try {
+                __o21_map_sum_val([123]);
+            } catch (e) {
+                if (e instanceof TypeError) badThrew = 1;
+            }
+            // Re-warm on `Map` after intentional non-Map deopt so T2 re-installs cleanly.
+            for (let r = 0; r < 30; r++) {
+                sumV += __o21_map_sum_val(m);
+            }
+            globalThis.__o21_map_sum_val = __o21_map_sum_val;
+            globalThis.__o21_map_ref = m;
+            return (
+                sumV
+                + ":" + sumK
+                + ":" + nonMapSum
+                + ":" + badThrew
+                + ":" + m.get("k1")
+                + ":" + m.get(longKey)
+                + ":" + m.get(utf16Key)
+                + ":" + s.has(longKey)
+                + ":" + s.size
+            );
+        }
+
+        let rSort = 0;
+        let rCls = 0;
+        let rReg = "";
+        let rSj = "";
+        for (let i = 0; i < 40; i++) {
+            rSort = testSort();
+            rCls = testClosure(3);
+            rReg = testRegex();
+            rSj = testSplitJoin();
+        }
+        const rMs = testMapSet();
+        rSort + "|" + rCls + "|" + rReg + "|" + rSj + "|" + rMs;
+    "##;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o21 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o21 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    // Verify `fast_reg_entry` compiled for comparator and closure callback, and `__o21_map_sum_val` compiled to T2.
+    for fn_name in ["__o21_sort_cmp", "__o21_map_fn"] {
+        let fobj = def
+            .global_object()
+            .get(crate::JsString::from(fn_name), &mut def)
+            .expect(fn_name)
+            .as_object()
+            .expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        let opt_cell =
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).unwrap_or_else(|| {
+                panic!(
+                    "{fn_name} missing opt_code (flags={:#x}, inv={})",
+                    crate::vm::feedback::FeedbackVector::flags(fb),
+                    crate::vm::feedback::FeedbackVector::invocation_count(fb),
+                )
+            });
+        // SAFETY: `opt_cell` is a live `OptCode` cell rooted by `fb`.
+        let has_fast_reg =
+            unsafe { crate::vm::opt::code::OptCode::from_cell(opt_cell).fast_reg_entry != 0 };
+        assert!(has_fast_reg, "{fn_name} must compile a FastReg entry");
+    }
+    {
+        let fobj = def
+            .global_object()
+            .get(crate::JsString::from("__o21_map_sum_val"), &mut def)
+            .expect("map_sum_val")
+            .as_object()
+            .expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        if crate::vm::feedback::FeedbackVector::optimized_code(fb).is_none() {
+            let (cb, _, _) =
+                crate::object::cell::cell_function_inline_info(fobj.cell_ptr()).expect("cb");
+            panic!(
+                "__o21_map_sum_val must compile to T2 OptCode (flags={:#x}, inv={})\n{}",
+                crate::vm::feedback::FeedbackVector::flags(fb),
+                crate::vm::feedback::FeedbackVector::invocation_count(fb),
+                &*cb,
+            );
+        }
+    }
+
+    // Protector invalidation soundness: patching `Array.prototype[Symbol.iterator]` must deopt
+    // `__o21_map_sum_val` and observe custom destructuring on Map entry arrays!
+    let proto_script = r#"
+        let calls = 0;
+        const orig = Array.prototype[Symbol.iterator];
+        Array.prototype[Symbol.iterator] = function() {
+            calls++;
+            return orig.call(this);
+        };
+        const m2 = new Map([["a", 10], ["b", 20]]);
+        const s = __o21_map_sum_val(m2);
+        Array.prototype[Symbol.iterator] = orig;
+        s + ":" + calls;
+    "#;
+    let expected_proto = interp
+        .eval(Source::from_bytes(proto_script))
+        .expect("t0 o21 proto");
+    let got_proto = def
+        .eval(Source::from_bytes(proto_script))
+        .expect("default o21 proto");
+    assert_eq!(got_proto, expected_proto);
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o21 eval");
+    assert_eq!(got_eager, expected);
+    let got_eager_proto = eager
+        .eval(Source::from_bytes(proto_script))
+        .expect("eager moving-gc o21 proto");
+    assert_eq!(got_eager_proto, expected_proto);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o21 eval");
+    assert_eq!(got_stress, expected);
+    let got_stress_proto = stress
+        .eval(Source::from_bytes(proto_script))
+        .expect("stress o21 proto");
+    assert_eq!(got_stress_proto, expected_proto);
+}
+
+#[test]
+fn t2_o22_thin_wb_cross_tlab_young_branchless_push_and_direct_concat() {
+    let script = r##"
+        // 1. Cross-TLAB young-set retention + non-GC diamond intersection: `parent` allocated
+        // before `child` and a non-GC `if/else` branch, then `parent.child = child` omits its
+        // write barrier on the fast path while `dirty_live_t2_objects_after_gc` protects GC.
+        function __o22_build_pair(i) {
+            const tag = "k" + i;
+            const parent = { id: i, child: null, sibling: null, label: "" };
+            const child = { val: i * 2, tag };
+            const sibling = { val: i * 3, tag };
+            if ((i & 1) === 0) {
+                parent.id = i + 1;
+            } else {
+                parent.id = i + 2;
+            }
+            parent.child = child;
+            parent.sibling = sibling;
+            parent.label = "node-" + i + "-" + child.tag + "-end";
+            return parent;
+        }
+
+        // 2. Old->old edge filtering (`mark_dirty_edge`) + compact Immix WB under heavy churn.
+        function makeNode(k) {
+            return { k, left: null, right: null };
+        }
+        function rotateTree(root, rounds) {
+            let cur = root;
+            for (let r = 0; r < rounds; r++) {
+                const l = cur.left;
+                if (l !== null) {
+                    cur.left = l.right;
+                    l.right = cur;
+                    cur = l;
+                }
+                const rr = cur.right;
+                if (rr !== null) {
+                    cur.right = rr.left;
+                    rr.left = cur;
+                    cur = rr;
+                }
+            }
+            return cur;
+        }
+
+        // 3. Branchless `TestDenseStore`/`GuardDenseStore` across Int32/Float64/Object/StringCell/LongString.
+        function pushMixed(n) {
+            const ints = [];
+            const objs = [];
+            const strs = [];
+            const longStr = "L".repeat(300);
+            for (let i = 0; i < n; i++) {
+                ints.push(i);
+                objs.push({ v: i, s: "k" + i });
+                strs.push((i & 15) === 0 ? longStr : ("p" + i + "_" + (i & 7)));
+            }
+            // Also widen PackedInt32 -> PackedNumber -> PackedAny cleanly via slow path.
+            ints.push(1.5);
+            ints.push("tail");
+            let s = 0;
+            for (const o of objs) {
+                s += o.v + o.s.length;
+            }
+            return ints.length + objs.length + strs.length + s + strs[0].length + strs[1].length;
+        }
+
+        // 4. Nursery `StringCell` kept live across repeated allocations (tests String stack_map!).
+        function stringAcrossAlloc(n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const liveStr = "live_" + i;
+                const liveChain = "c_" + i + "_" + (i * 3);
+                const trash = { a: { b: i }, c: [i, i + 1, i + 2, i + 3] };
+                acc += liveStr.length + liveChain.length + trash.a.b + trash.c[2];
+            }
+            return acc;
+        }
+
+        // Build a long-lived tree first, then churn allocations so nodes promote to old-gen,
+        // then rotate old->old edges and also link young nodes into old nodes.
+        let root = makeNode(0);
+        let tail = root;
+        for (let i = 1; i < 64; i++) {
+            const n = makeNode(i);
+            if ((i & 1) === 0) {
+                tail.left = n;
+            } else {
+                tail.right = n;
+            }
+            tail = n;
+        }
+
+        let checksum = 0;
+        const keep = [];
+        for (let i = 0; i < 600; i++) {
+            const p = __o22_build_pair(i);
+            checksum += p.id + p.child.val + p.sibling.val + p.label.length;
+            if ((i & 7) === 0) keep.push(p);
+        }
+        root = rotateTree(root, 400);
+        // Old-to-young link after promotion must survive subsequent allocations/GC.
+        root.left = makeNode(9999);
+        for (let r = 0; r < 12; r++) {
+            checksum += pushMixed(120);
+            checksum += stringAcrossAlloc(150);
+        }
+        let keepCheck = 0;
+        for (const p of keep) {
+            keepCheck += p.child.val + p.sibling.val + p.label.length;
+        }
+        globalThis.__o22_build_pair = __o22_build_pair;
+        checksum + ":" + keepCheck + ":" + root.k + ":" + root.left.k;
+    "##;
+
+    let mut interp = Context::default();
+    interp.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = interp
+        .eval(Source::from_bytes(script))
+        .expect("t0 o22 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o22 eval");
+    assert_eq!(got_def, expected);
+
+    // Verify O22-2: `__o22_build_pair` eliminates write barriers on `parent.child = child` and
+    // `parent.arr = arr` even though `child` and `arr` are allocated AFTER `parent`.
+    let pair_fobj = def
+        .global_object()
+        .get(crate::JsString::from("__o22_build_pair"), &mut def)
+        .expect("pair fn")
+        .as_object()
+        .expect("fn obj");
+    let (cb, _, _) =
+        crate::object::cell::cell_function_inline_info(pair_fobj.cell_ptr()).expect("cb");
+    let fb = crate::object::cell::cell_function_feedback_cell(pair_fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector());
+    let mir = crate::vm::opt::debug_optimized_mir_with_self(
+        &mut def,
+        &cb,
+        fb,
+        Some(pair_fobj.cell_ptr()),
+    )
+    .expect("mir");
+    // Only `parent.label = ...` (after `CallRuntime(AddChain)`) may retain a write barrier;
+    // `parent.child = child` and `parent.arr = arr` (separated only by `Allocate`/`AllocElements`)
+    // must have `wb == false`!
+    let wb_stores: Vec<String> = mir
+        .blocks
+        .iter_enumerated()
+        .flat_map(|(bid, b)| b.insts.iter().map(move |&iid| (bid, iid)))
+        .filter(|&(_, iid)| {
+            matches!(
+                mir.insts[iid].op,
+                boa_mir::Op::StoreField(_, _, _, _, true)
+                    | boa_mir::Op::StoreFieldChecked(_, _, _, true, _)
+            )
+        })
+        .map(|(bid, iid)| format!("{bid:?}:{iid:?}: {:?}", mir.insts[iid].op))
+        .collect();
+    assert!(
+        wb_stores.len() <= 1,
+        "expected <= 1 write-barriered store in __o22_build_pair (only post-AddChain label), found {}:\n{}",
+        wb_stores.len(),
+        wb_stores.join("\n"),
+    );
+
+    // Moving-GC strict (`move_all` + `verify`) + `T2Eager` stress test!
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o22 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o22 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn t2_o23_lcg_toint32_holey_sort_has_rc_store_regexp_unroll_and_scaled_bce() {
+    let script = r#"
+        // 1. LCG `|f| < 2^63` bit-op range + exact ECMA-262 ToInt32 boundary (`2^63 + 2048`, NaN, Inf).
+        function lcgFill(n) {
+            const a = new Array(n);
+            let x = 12345;
+            for (let i = 0; i < a.length; i++) {
+                x = (x * 1103515245 + 12345) & 0x7fffffff;
+                a[i] = x;
+            }
+            return a;
+        }
+        function bitBoundary(v) {
+            return v & 0x7fffffff;
+        }
+        let lcgSum = 0;
+        for (let r = 0; r < 6; r++) {
+            const arr = lcgFill(256);
+            arr.sort((p, q) => p - q);
+            lcgSum = (lcgSum + arr[0] + arr[127] + arr[255]) | 0;
+        }
+        let bbAcc = 0;
+        for (let i = 0; i < 30; i++) {
+            bbAcc = (bbAcc + bitBoundary(12345.9 * 1103515245)) | 0;
+        }
+        // `2^63 + 2048` has low 32 bits == 2048 (must deopt cleanly and NOT saturate).
+        const bigBoundary = bitBoundary(9223372036854775808.0 + 2048.0);
+        const negBigBoundary = bitBoundary(-(9223372036854775808.0 + 2048.0));
+        const nanBoundary = bitBoundary(NaN);
+        const infBoundary = bitBoundary(Infinity);
+
+        // 2. Holey arrays with real holes + `undefined` must sort per ECMA-262 spec.
+        const holey = new Array(6);
+        holey[0] = 30;
+        holey[2] = undefined;
+        holey[4] = 10;
+        holey[5] = 20;
+        holey.sort((p, q) => p - q);
+        const holeyCheck =
+            holey[0] === 10 &&
+            holey[1] === 20 &&
+            holey[2] === 30 &&
+            holey[3] === undefined &&
+            !(4 in holey) &&
+            !(5 in holey);
+
+        // 3. Hoisted `fast_reg` map/filter/reduce over pre-sized `new Array(N)` + HAS_RC store/push.
+        function mapFilterReduce(n) {
+            const vals = new Array(n);
+            for (let i = 0; i < vals.length; i++) vals[i] = i;
+            const scale = 3;
+            return vals
+                .map((v) => v * scale + 1)
+                .filter((v) => (v & 3) === 0)
+                .reduce((acc, v) => acc + v, 0);
+        }
+        let mfrSum = 0;
+        for (let r = 0; r < 4; r++) mfrSum += mapFilterReduce(1200);
+
+        function rcOverwriteAndPush() {
+            const arr = [];
+            for (let i = 0; i < 64; i++) arr.push("str_" + i + "_long_external_payload");
+            for (let i = 0; i < 32; i++) arr[i] = i * 2;
+            arr.push("tail");
+            return arr[0] + arr[31] + arr[64].length;
+        }
+        let rcSum = 0;
+        for (let r = 0; r < 25; r++) rcSum += rcOverwriteAndPush();
+
+        // 4. `StoreRegexp` inside T2-compiled function with dead-value `matchAll` loop.
+        function countRegexMatches(s) {
+            let c = 0;
+            for (const m of s.matchAll(/(\w+)@(\w+)\.com/g)) c++;
+            c += s.replace(/\d{4}-\d\d-\d+/g, "D").length;
+            return c;
+        }
+        let reText = "";
+        for (let i = 0; i < 40; i++) reText += "u" + i + "@ex.com 2026-12-07\n";
+        let reSum = 0;
+        for (let r = 0; r < 25; r++) reSum += countRegexMatches(reText);
+
+        // 5. Scaled affine BCE (`setBnd`), float clamp (`advect`), and 4x unrolled stencil (`linSolve`)
+        // across tail lengths `0..=17` plus negative-stride & NaN deopt safety.
+        function setBndLike(x, n, row) {
+            for (let i = 1; i <= n; i++) {
+                x[i * row] = x[1 + i * row];
+                x[n + 1 + i * row] = x[n + i * row];
+            }
+            return x[row] + x[n + 1 + n * row];
+        }
+        function stencilRun(n) {
+            const x = new Float64Array(n + 2);
+            const x0 = new Float64Array(n + 2);
+            for (let i = 0; i < n + 2; i++) {
+                x[i] = i * 0.25;
+                x0[i] = i * 0.5;
+            }
+            let acc = 0.0;
+            for (let i = 1; i <= n; i++) {
+                x[i] = (x0[i] + 0.5 * (x[i - 1] + x[i + 1])) * 0.5;
+                acc += x[i];
+            }
+            return acc;
+        }
+        function clampLookup(arr, x, limit) {
+            if (x < 0.5) x = 0.5;
+            else if (x > limit) x = limit;
+            const i0 = x | 0;
+            return arr[i0] + arr[i0 + 1];
+        }
+        let numSum = 0;
+        const grid = new Float64Array(64);
+        for (let i = 0; i < 64; i++) grid[i] = i + 1;
+        for (let r = 0; r < 25; r++) {
+            numSum += setBndLike(grid, 6, 8);
+            numSum += clampLookup(grid, r * 0.7 - 2.0, 50.5);
+        }
+        // NaN clamp & negative stride edge cases must still match interpreter exactly.
+        const nanClamp = clampLookup(grid, NaN, 50.5);
+        const negStrideArr = new Float64Array(16);
+        negStrideArr[0] = 7;
+        const negStrideOut = setBndLike(negStrideArr, 0, -4);
+        let tailSum = 0;
+        for (let len = 0; len <= 17; len++) {
+            for (let r = 0; r < 4; r++) tailSum += stencilRun(len);
+        }
+
+        [
+            lcgSum,
+            bbAcc,
+            bigBoundary,
+            negBigBoundary,
+            nanBoundary,
+            infBoundary,
+            holeyCheck ? 1 : 0,
+            mfrSum,
+            rcSum,
+            reSum,
+            Math.round(numSum * 100),
+            Math.round(nanClamp * 100),
+            Math.round(negStrideOut * 100),
+            Math.round(tailSum * 1000),
+        ].join(",");
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o23 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default o23 eval");
+    assert_eq!(got_def, expected);
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager moving-gc o23 eval");
+    assert_eq!(got_eager, expected);
+
+    let mut stress = Context::default();
+    stress.jit_options_mut().apply_tier(TierMode::Default);
+    stress.jit_options_mut().deopt_stress = crate::vm::DeoptStress::First;
+    let got_stress = stress
+        .eval(Source::from_bytes(script))
+        .expect("stress o23 eval");
+    assert_eq!(got_stress, expected);
+}
+
+#[test]
+fn o24_real_svg_pathdata_parser_osr_and_builtins() {
+    let script = r#"
+        const Ce = {
+            CLOSE_PATH: 1, MOVE_TO: 2, HORIZ_LINE_TO: 4, VERT_LINE_TO: 8,
+            LINE_TO: 16, CURVE_TO: 32, SMOOTH_CURVE_TO: 64, QUAD_TO: 128,
+            SMOOTH_QUAD_TO: 256, ARC: 512,
+        };
+        const AP = {};
+        AP[1] = 0; AP[2] = 2; AP[4] = 1; AP[8] = 1; AP[16] = 2;
+        AP[32] = 6; AP[64] = 4; AP[128] = 4; AP[256] = 2; AP[512] = 7;
+
+        const mP = function(e) { return e === " " || e === "\t" || e === "\r" || e === "\n"; };
+        const Xv = function(e) { return 48 <= e.charCodeAt(0) && e.charCodeAt(0) <= 57; };
+
+        function Parser() {
+            this.curNumber = "";
+            this.curCommandType = -1;
+            this.curCommandRelative = false;
+            this.canParseCommandOrComma = true;
+            this.curNumberHasExp = false;
+            this.curNumberHasExpDigits = false;
+            this.curNumberHasDecimal = false;
+            this.curArgs = [];
+        }
+        Parser.prototype.parse = function(n) {
+            for (var r = this, i = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : [], a = function(d) {
+                i.push(d), r.curArgs.length = 0, r.canParseCommandOrComma = !0;
+            }, o = 0; o < n.length; o++) {
+                var s = n[o],
+                    c = !(this.curCommandType !== Ce.ARC || this.curArgs.length !== 3 && this.curArgs.length !== 4 || this.curNumber.length !== 1 || this.curNumber !== "0" && this.curNumber !== "1"),
+                    l = Xv(s) && (this.curNumber === "0" && s === "0" || c);
+                if (!Xv(s) || l)
+                    if (s !== "e" && s !== "E")
+                        if (s !== "-" && s !== "+" || !this.curNumberHasExp || this.curNumberHasExpDigits)
+                            if (s !== "." || this.curNumberHasExp || this.curNumberHasDecimal || c) {
+                                if (this.curNumber && this.curCommandType !== -1) {
+                                    var u = Number(this.curNumber);
+                                    if (isNaN(u)) throw new SyntaxError("Invalid number ending at " + o);
+                                    if (this.curCommandType === Ce.ARC) {
+                                        if (this.curArgs.length === 0 || this.curArgs.length === 1) {
+                                            if (0 > u) throw new SyntaxError("Expected positive");
+                                        } else if ((this.curArgs.length === 3 || this.curArgs.length === 4) && this.curNumber !== "0" && this.curNumber !== "1") {
+                                            throw new SyntaxError("Expected flag");
+                                        }
+                                    }
+                                    this.curArgs.push(u), this.curArgs.length === AP[this.curCommandType] && (
+                                        Ce.HORIZ_LINE_TO === this.curCommandType ? a({ type: Ce.HORIZ_LINE_TO, relative: this.curCommandRelative, x: u }) :
+                                        Ce.VERT_LINE_TO === this.curCommandType ? a({ type: Ce.VERT_LINE_TO, relative: this.curCommandRelative, y: u }) :
+                                        this.curCommandType === Ce.MOVE_TO || this.curCommandType === Ce.LINE_TO || this.curCommandType === Ce.SMOOTH_QUAD_TO ? (
+                                            a({ type: this.curCommandType, relative: this.curCommandRelative, x: this.curArgs[0], y: this.curArgs[1] }),
+                                            Ce.MOVE_TO === this.curCommandType && (this.curCommandType = Ce.LINE_TO)
+                                        ) :
+                                        this.curCommandType === Ce.CURVE_TO ? a({ type: Ce.CURVE_TO, relative: this.curCommandRelative, x1: this.curArgs[0], y1: this.curArgs[1], x2: this.curArgs[2], y2: this.curArgs[3], x: this.curArgs[4], y: this.curArgs[5] }) :
+                                        this.curCommandType === Ce.SMOOTH_CURVE_TO ? a({ type: Ce.SMOOTH_CURVE_TO, relative: this.curCommandRelative, x2: this.curArgs[0], y2: this.curArgs[1], x: this.curArgs[2], y: this.curArgs[3] }) :
+                                        this.curCommandType === Ce.QUAD_TO ? a({ type: Ce.QUAD_TO, relative: this.curCommandRelative, x1: this.curArgs[0], y1: this.curArgs[1], x: this.curArgs[2], y: this.curArgs[3] }) :
+                                        this.curCommandType === Ce.ARC && a({ type: Ce.ARC, relative: this.curCommandRelative, rX: this.curArgs[0], rY: this.curArgs[1], xRot: this.curArgs[2], lArcFlag: this.curArgs[3], sweepFlag: this.curArgs[4], x: this.curArgs[5], y: this.curArgs[6] })
+                                    ), this.curNumber = "", this.curNumberHasExpDigits = !1, this.curNumberHasExp = !1, this.curNumberHasDecimal = !1, this.canParseCommandOrComma = !0;
+                                }
+                                if (!mP(s))
+                                    if (s === "," && this.canParseCommandOrComma) this.canParseCommandOrComma = !1;
+                                    else if (s !== "+" && s !== "-" && s !== ".")
+                                        if (l) this.curNumber = s, this.curNumberHasDecimal = !1;
+                                        else {
+                                            if (this.curArgs.length !== 0) throw new SyntaxError("Unterminated");
+                                            if (!this.canParseCommandOrComma) throw new SyntaxError("Unexpected");
+                                            if (this.canParseCommandOrComma = !1, s !== "z" && s !== "Z")
+                                                if (s === "h" || s === "H") this.curCommandType = Ce.HORIZ_LINE_TO, this.curCommandRelative = s === "h";
+                                                else if (s === "v" || s === "V") this.curCommandType = Ce.VERT_LINE_TO, this.curCommandRelative = s === "v";
+                                                else if (s === "m" || s === "M") this.curCommandType = Ce.MOVE_TO, this.curCommandRelative = s === "m";
+                                                else if (s === "l" || s === "L") this.curCommandType = Ce.LINE_TO, this.curCommandRelative = s === "l";
+                                                else if (s === "c" || s === "C") this.curCommandType = Ce.CURVE_TO, this.curCommandRelative = s === "c";
+                                                else if (s === "s" || s === "S") this.curCommandType = Ce.SMOOTH_CURVE_TO, this.curCommandRelative = s === "s";
+                                                else if (s === "q" || s === "Q") this.curCommandType = Ce.QUAD_TO, this.curCommandRelative = s === "q";
+                                                else if (s === "t" || s === "T") this.curCommandType = Ce.SMOOTH_QUAD_TO, this.curCommandRelative = s === "t";
+                                                else {
+                                                    if (s !== "a" && s !== "A") throw new SyntaxError("Unexpected char");
+                                                    this.curCommandType = Ce.ARC, this.curCommandRelative = s === "a";
+                                                }
+                                            else i.push({ type: Ce.CLOSE_PATH }), this.canParseCommandOrComma = !0, this.curCommandType = -1;
+                                        }
+                                    else this.curNumber = s, this.curNumberHasDecimal = s === ".";
+                            } else this.curNumber += s, this.curNumberHasDecimal = !0;
+                        else this.curNumber += s;
+                    else this.curNumber += s, this.curNumberHasExp = !0;
+                else this.curNumber += s, this.curNumberHasExpDigits = this.curNumberHasExp;
+            }
+            return i;
+        };
+        globalThis.__o24_parse = Parser.prototype.parse;
+
+        const d = "M12.5 3.25C15.1 3.25 18.75 6.4 18.75 10.5S15.2 17.8 11.4 17.8L4.2 17.8Q2.1 14.5 3.5 10.2T9.8 4.1H14.5V9.2A3 3 0 0 1 17 12Z ".repeat(10);
+        let total = 0;
+        let lastSum = 0;
+        for (let k = 0; k < 5; k++) {
+            const cmds = new Parser().parse(d);
+            total += cmds.length;
+            lastSum = cmds.reduce((acc, c) => acc + c.type + (c.x || 0) + (c.y || 0), 0);
+        }
+
+        // Number(x), isNaN(x), dictionary keyed access, and megamorphic named get/set checks.
+        function numAndNan(xs) {
+            let acc = 0;
+            for (let i = 0; i < xs.length; i++) {
+                const v = Number(xs[i]);
+                if (!isNaN(v)) acc += v;
+            }
+            return acc;
+        }
+        const mix = ["1.5", "-0", "42", "bad", " 3.25 ", "", null, true, false, undefined, 7];
+        let nn = 0;
+        for (let r = 0; r < 50; r++) nn += numAndNan(mix);
+
+        function megaReadWrite(objs, dict, keys) {
+            let sum = 0;
+            for (let i = 0; i < objs.length; i++) {
+                const o = objs[i];
+                const k = keys[i % keys.length];
+                o.v = (o.v || 0) + (dict[k] || 0);
+                sum += o.v;
+            }
+            return sum;
+        }
+        const megaObjs = [
+            { a: 1, v: 1 },
+            { b: 1, v: 2 },
+            { c: 1, v: 3 },
+            { d: 1, v: 4 },
+            { e: 1, v: 5 },
+            { f: 1, v: 6 },
+        ];
+        const strDict = { alpha: 3, beta: 5, gamma: 7 };
+        const dictKeys = ["alpha", "beta", "gamma"];
+        let megaSum = 0;
+        for (let r = 0; r < 60; r++) megaSum += megaReadWrite(megaObjs, strDict, dictKeys);
+        globalThis.__o24_mega = megaReadWrite;
+        globalThis.__o24_num = numAndNan;
+
+        // Cold throw inside compiled T2 function still throws properly when triggered.
+        let threwMsg = "";
+        try {
+            new Parser().parse("M12.5!");
+        } catch (e) {
+            threwMsg = e.name;
+        }
+
+        [
+            total,
+            Math.round(lastSum * 100),
+            Math.round(nn * 100),
+            Object.is(Number("-0"), -0),
+            megaSum,
+            threwMsg,
+        ].join("|");
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o24 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o24 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    let f = def
+        .global_object()
+        .get(crate::JsString::from("__o24_parse"), &mut def)
+        .expect("__o24_parse");
+    let fobj = f.as_object().expect("fn obj");
+    let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("fn fb");
+    let flags = crate::vm::feedback::FeedbackVector::flags(fb);
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(fb).is_some(),
+        "real SVGPathDataParser.parse must compile and stay in OSR T2 (flags={flags:#x})"
+    );
+    assert_eq!(
+        flags
+            & (boa_jit_abi::feedback_flags::OSR_FAILED
+                | boa_jit_abi::feedback_flags::NO_SPECULATION),
+        0,
+        "real SVGPathDataParser.parse must not bail out (flags={flags:#x})"
+    );
+
+    for name in ["__o24_mega", "__o24_num"] {
+        let mf = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let mobj = mf.as_object().expect("fn obj");
+        let mfb = crate::object::cell::cell_function_feedback_cell(mobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(mfb).is_some(),
+            "{name} must compile to T2 despite megamorphic/dictionary/Number/isNaN ops"
+        );
+    }
+
+    // Strict Moving-GC verification across all newly added safepoint-backed fallbacks & ToBool(STRING_TAG).
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    {
+        let mut heap_opts = gc_ctx.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_gc = gc_ctx
+        .eval(Source::from_bytes(script))
+        .expect("moving-gc o24 eval");
+    assert_eq!(got_gc, expected);
+}
+
+#[test]
+fn o25_es_module_t2_and_svg_parser_osr() {
+    let module_src = r#"
+        var Ce = {
+            CLOSE_PATH: 1, MOVE_TO: 2, HORIZ_LINE_TO: 4, VERT_LINE_TO: 8,
+            LINE_TO: 16, CURVE_TO: 32, SMOOTH_CURVE_TO: 64, QUAD_TO: 128,
+            SMOOTH_QUAD_TO: 256, ARC: 512,
+        };
+        var AP = {};
+        AP[1] = 0; AP[2] = 2; AP[4] = 1; AP[8] = 1; AP[16] = 2;
+        AP[32] = 6; AP[64] = 4; AP[128] = 4; AP[256] = 2; AP[512] = 7;
+        var mP = function(e) { return e === " " || e === "\t" || e === "\r" || e === "\n"; };
+        var Xv = function(e) { return 48 <= e.charCodeAt(0) && e.charCodeAt(0) <= 57; };
+
+        let modBias = 1;
+        function readModBindings(x) {
+            return x + modBias + AP[2];
+        }
+        function Parser() {
+            this.curNumber = "";
+            this.curCommandType = -1;
+            this.curCommandRelative = false;
+            this.canParseCommandOrComma = true;
+            this.curNumberHasExp = false;
+            this.curNumberHasExpDigits = false;
+            this.curNumberHasDecimal = false;
+            this.curArgs = [];
+        }
+        Parser.prototype.parse = function(n) {
+            for (var r = this, i = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : [], a = function(d) {
+                i.push(d), r.curArgs.length = 0, r.canParseCommandOrComma = !0;
+            }, o = 0; o < n.length; o++) {
+                var s = n[o],
+                    c = !(this.curCommandType !== Ce.ARC || this.curArgs.length !== 3 && this.curArgs.length !== 4 || this.curNumber.length !== 1 || this.curNumber !== "0" && this.curNumber !== "1"),
+                    l = Xv(s) && (this.curNumber === "0" && s === "0" || c);
+                if (!Xv(s) || l)
+                    if (s !== "e" && s !== "E")
+                        if (s !== "-" && s !== "+" || !this.curNumberHasExp || this.curNumberHasExpDigits)
+                            if (s !== "." || this.curNumberHasExp || this.curNumberHasDecimal || c) {
+                                if (this.curNumber && this.curCommandType !== -1) {
+                                    var u = Number(this.curNumber);
+                                    if (isNaN(u)) throw new SyntaxError("Invalid number ending at ".concat(o));
+                                    if (this.curCommandType === Ce.ARC) {
+                                        if (this.curArgs.length === 0 || this.curArgs.length === 1) {
+                                            if (0 > u) throw new SyntaxError("Expected positive");
+                                        } else if ((this.curArgs.length === 3 || this.curArgs.length === 4) && this.curNumber !== "0" && this.curNumber !== "1") {
+                                            throw new SyntaxError("Expected flag");
+                                        }
+                                    }
+                                    this.curArgs.push(u), this.curArgs.length === AP[this.curCommandType] && (
+                                        Ce.HORIZ_LINE_TO === this.curCommandType ? a({ type: Ce.HORIZ_LINE_TO, relative: this.curCommandRelative, x: u }) :
+                                        Ce.VERT_LINE_TO === this.curCommandType ? a({ type: Ce.VERT_LINE_TO, relative: this.curCommandRelative, y: u }) :
+                                        this.curCommandType === Ce.MOVE_TO || this.curCommandType === Ce.LINE_TO || this.curCommandType === Ce.SMOOTH_QUAD_TO ? (
+                                            a({ type: this.curCommandType, relative: this.curCommandRelative, x: this.curArgs[0], y: this.curArgs[1] }),
+                                            Ce.MOVE_TO === this.curCommandType && (this.curCommandType = Ce.LINE_TO)
+                                        ) :
+                                        this.curCommandType === Ce.CURVE_TO ? a({ type: Ce.CURVE_TO, relative: this.curCommandRelative, x1: this.curArgs[0], y1: this.curArgs[1], x2: this.curArgs[2], y2: this.curArgs[3], x: this.curArgs[4], y: this.curArgs[5] }) :
+                                        this.curCommandType === Ce.SMOOTH_CURVE_TO ? a({ type: Ce.SMOOTH_CURVE_TO, relative: this.curCommandRelative, x2: this.curArgs[0], y2: this.curArgs[1], x: this.curArgs[2], y: this.curArgs[3] }) :
+                                        this.curCommandType === Ce.QUAD_TO ? a({ type: Ce.QUAD_TO, relative: this.curCommandRelative, x1: this.curArgs[0], y1: this.curArgs[1], x: this.curArgs[2], y: this.curArgs[3] }) :
+                                        this.curCommandType === Ce.ARC && a({ type: Ce.ARC, relative: this.curCommandRelative, rX: this.curArgs[0], rY: this.curArgs[1], xRot: this.curArgs[2], lArcFlag: this.curArgs[3], sweepFlag: this.curArgs[4], x: this.curArgs[5], y: this.curArgs[6] })
+                                    ), this.curNumber = "", this.curNumberHasExpDigits = !1, this.curNumberHasExp = !1, this.curNumberHasDecimal = !1, this.canParseCommandOrComma = !0;
+                                }
+                                if (!mP(s))
+                                    if (s === "," && this.canParseCommandOrComma) this.canParseCommandOrComma = !1;
+                                    else if (s !== "+" && s !== "-" && s !== ".")
+                                        if (l) this.curNumber = s, this.curNumberHasDecimal = !1;
+                                        else {
+                                            if (this.curArgs.length !== 0) throw new SyntaxError("Unterminated");
+                                            if (!this.canParseCommandOrComma) throw new SyntaxError("Unexpected");
+                                            if (this.canParseCommandOrComma = !1, s !== "z" && s !== "Z")
+                                                if (s === "h" || s === "H") this.curCommandType = Ce.HORIZ_LINE_TO, this.curCommandRelative = s === "h";
+                                                else if (s === "v" || s === "V") this.curCommandType = Ce.VERT_LINE_TO, this.curCommandRelative = s === "v";
+                                                else if (s === "m" || s === "M") this.curCommandType = Ce.MOVE_TO, this.curCommandRelative = s === "m";
+                                                else if (s === "l" || s === "L") this.curCommandType = Ce.LINE_TO, this.curCommandRelative = s === "l";
+                                                else if (s === "c" || s === "C") this.curCommandType = Ce.CURVE_TO, this.curCommandRelative = s === "c";
+                                                else if (s === "s" || s === "S") this.curCommandType = Ce.SMOOTH_CURVE_TO, this.curCommandRelative = s === "s";
+                                                else if (s === "q" || s === "Q") this.curCommandType = Ce.QUAD_TO, this.curCommandRelative = s === "q";
+                                                else if (s === "t" || s === "T") this.curCommandType = Ce.SMOOTH_QUAD_TO, this.curCommandRelative = s === "t";
+                                                else {
+                                                    if (s !== "a" && s !== "A") throw new SyntaxError("Unexpected char");
+                                                    this.curCommandType = Ce.ARC, this.curCommandRelative = s === "a";
+                                                }
+                                            else i.push({ type: Ce.CLOSE_PATH }), this.canParseCommandOrComma = !0, this.curCommandType = -1;
+                                        }
+                                    else this.curNumber = s, this.curNumberHasDecimal = s === ".";
+                            } else this.curNumber += s, this.curNumberHasDecimal = !0;
+                        else this.curNumber += s;
+                    else this.curNumber += s, this.curNumberHasExp = !0;
+                else this.curNumber += s, this.curNumberHasExpDigits = this.curNumberHasExp;
+            }
+            return i;
+        };
+
+        const d = "M12.5 3.25C15.1 3.25 18.75 6.4 18.75 10.5S15.2 17.8 11.4 17.8L4.2 17.8Q2.1 14.5 3.5 10.2T9.8 4.1H14.5V9.2A3 3 0 0 1 17 12Z ".repeat(10);
+        let total = 0;
+        for (let k = 0; k < 5; k++) total += new Parser().parse(d).length;
+
+        let b1 = 0;
+        for (let k = 0; k < 50; k++) b1 += readModBindings(k);
+        modBias = 10;
+        let b2 = 0;
+        for (let k = 0; k < 60; k++) b2 += readModBindings(k);
+
+        globalThis.__o25_parse = Parser.prototype.parse;
+        globalThis.__o25_read = readModBindings;
+        globalThis.__o25_out = `${total}|${b1}|${b2}`;
+    "#;
+
+    let run_mod = |tier: TierMode, moving_gc: bool| -> (Context, JsValue) {
+        let mut ctx = Context::default();
+        ctx.jit_options_mut().apply_tier(tier);
+        if moving_gc {
+            let mut heap_opts = ctx.heap_options_mut();
+            heap_opts.move_all = true;
+            heap_opts.verify = true;
+        }
+        let m = crate::Module::parse(Source::from_bytes(module_src), None, &mut ctx)
+            .expect("parse esm");
+        let p = m.load_link_evaluate(&mut ctx);
+        ctx.run_jobs().expect("run jobs");
+        assert!(
+            p.state().as_fulfilled().is_some(),
+            "module eval failed: {:?}",
+            p.state()
+        );
+        let out = ctx
+            .global_object()
+            .get(crate::JsString::from("__o25_out"), &mut ctx)
+            .expect("__o25_out");
+        (ctx, out)
+    };
+
+    let (_, expected) = run_mod(TierMode::T0, false);
+    let (mut def, got_def) = run_mod(TierMode::Default, false);
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    let f = def
+        .global_object()
+        .get(crate::JsString::from("__o25_parse"), &mut def)
+        .expect("__o25_parse");
+    let fobj = f.as_object().expect("fn obj");
+    let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("fn fb");
+    let flags = crate::vm::feedback::FeedbackVector::flags(fb);
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(fb).is_some(),
+        "ES module SVGPathDataParser.parse must compile and stay in OSR T2 (flags={flags:#x})"
+    );
+
+    let rf = def
+        .global_object()
+        .get(crate::JsString::from("__o25_read"), &mut def)
+        .expect("__o25_read");
+    let robj = rf.as_object().expect("read fn obj");
+    let rfb = crate::object::cell::cell_function_feedback_cell(robj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("read fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::optimized_code(rfb).is_some(),
+        "ES module function reading mutable + immutable module bindings must compile to T2"
+    );
+
+    let (_, got_gc) = run_mod(TierMode::Default, true);
+    assert_eq!(got_gc, expected);
+}
+
+#[test]
+fn o26_uncacheable_proxy_and_accessor_ic_no_deopt_loop() {
+    let script = r#"
+        function readVal(obj) {
+            const a = obj.value;
+            const b = obj.extra;
+            return (a === undefined ? 0 : a) + (b === undefined ? 0 : b);
+        }
+        function writeVal(obj, v) {
+            obj.value = v;
+            return obj.value;
+        }
+        const plain = { value: 10, extra: 1 };
+        const missing = { value: 20 };
+        const dictObj = { tmp: 1, value: 25, extra: 2 };
+        delete dictObj.tmp;
+        const getterObj = {};
+        let gBacking = 30;
+        Object.defineProperty(getterObj, "value", {
+            get() { return gBacking; },
+            set(x) { gBacking = x; },
+            configurable: true,
+        });
+        Object.defineProperty(getterObj, "extra", {
+            get() { return 3; },
+            configurable: true,
+        });
+        const target = { value: 40, extra: 4 };
+        const proxyObj = new Proxy(target, {
+            get(t, k) { return t[k]; },
+            set(t, k, v) { t[k] = v; return true; },
+        });
+        const objs = [plain, missing, dictObj, getterObj, proxyObj];
+
+        // First warm mono IC on plain object, then mix Proxy/accessor/dictionary/missing receivers.
+        let sum = 0;
+        for (let i = 0; i < 40; i++) {
+            sum += readVal(plain);
+            sum += writeVal(plain, (i % 7) + 1);
+        }
+        for (let i = 0; i < 600; i++) {
+            const o = objs[i % 5];
+            sum += readVal(o);
+            sum += writeVal(o, (i % 11) + 1);
+        }
+        globalThis.__o26_read = readVal;
+        globalThis.__o26_write = writeVal;
+        sum
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o26");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got = def.eval(Source::from_bytes(script)).expect("def o26");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    // Run another batch after background install so T2 executes and must not deopt-loop.
+    let got2 = def
+        .eval(Source::from_bytes(
+            "let s2 = 0; for (let i = 0; i < 200; i++) { const o = objs[i % 5]; s2 += readVal(o) + writeVal(o, i & 7); } s2",
+        ))
+        .expect("def o26 post");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    let exp2 = t0
+        .eval(Source::from_bytes(
+            "let s2 = 0; for (let i = 0; i < 200; i++) { const o = objs[i % 5]; s2 += readVal(o) + writeVal(o, i & 7); } s2",
+        ))
+        .expect("t0 o26 post");
+    assert_eq!(got, expected);
+    assert_eq!(got2, exp2);
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+
+    for name in ["__o26_read", "__o26_write"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        let flags = crate::vm::feedback::FeedbackVector::flags(fb);
+        assert_eq!(
+            flags & boa_jit_abi::feedback_flags::NO_SPECULATION,
+            0,
+            "{name} must not bail out to NO_SPECULATION on Proxy/accessor/missing IC (flags={flags:#x})"
+        );
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must remain compiled in T2 (flags={flags:#x})"
+        );
+    }
+}
+
+#[test]
+fn o27_bg_t2_compilation_moving_gc_safe() {
+    let script = r#"
+        function hotAdd(a, b) {
+            let s = 0;
+            for (let i = 0; i < 40; i++) {
+                s = (s + a + b + i) | 0;
+            }
+            return s;
+        }
+        function hotOsr(n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc = (acc + ((i * 3) ^ (i >> 1))) | 0;
+            }
+            return acc;
+        }
+        let total = 0;
+        for (let k = 0; k < 250; k++) {
+            total = (total + hotAdd(k & 7, k & 3)) | 0;
+        }
+        total = (total + hotOsr(80000)) | 0;
+        globalThis.__o27_add = hotAdd;
+        globalThis.__o27_osr = hotOsr;
+        total
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o27");
+
+    let mut ctx = Context::default();
+    ctx.jit_options_mut().apply_tier(TierMode::Default);
+    {
+        let mut heap_opts = ctx.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got = ctx.eval(Source::from_bytes(script)).expect("bg gc o27");
+    // Force full moving GC while background jobs may still be in-flight, then wait & install.
+    let _ = ctx.collect_heap();
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut ctx);
+    let _ = ctx.collect_heap();
+    assert_eq!(got, expected);
+
+    // Re-execute installed T2 & OSR code after moving GC.
+    let post = ctx
+        .eval(Source::from_bytes("((hotAdd(3, 5) + hotOsr(40000)) | 0)"))
+        .expect("bg gc post");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut ctx);
+    let exp_post = t0
+        .eval(Source::from_bytes("((hotAdd(3, 5) + hotOsr(40000)) | 0)"))
+        .expect("t0 post");
+    assert_eq!(post, exp_post);
+
+    for (name, check_osr) in [("__o27_add", false), ("__o27_osr", true)] {
+        let f = ctx
+            .global_object()
+            .get(crate::JsString::from(name), &mut ctx)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        if check_osr {
+            assert!(
+                crate::vm::feedback::FeedbackVector::osr_code(fb).is_some(),
+                "{name} must install live OSR OptCode via background compiler"
+            );
+        } else {
+            assert!(
+                crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+                "{name} must install live T2 OptCode via background compiler"
+            );
+        }
+    }
+}
+
+#[test]
+fn o28_t2_try_catch_finally_and_weakmap_reflect_proxy() {
+    let script = r#"
+        // 1. Vue 3 `ReactiveEffect.run()`-shaped `try { return this.fn(); } finally { ... }`
+        let activeEffect = null;
+        let finallyCount = 0;
+        function Effect(fn) {
+            this.fn = fn;
+            this.active = true;
+        }
+        Effect.prototype.run = function () {
+            if (!this.active) return this.fn();
+            const prev = activeEffect;
+            try {
+                activeEffect = this;
+                return this.fn();
+            } finally {
+                activeEffect = prev;
+                finallyCount++;
+            }
+        };
+
+        // 2. `try / catch` swallowing exceptions from both dynamic `CallJs` and inlined callees,
+        // preserving pre-call local variable value when `x = mayThrow()` throws.
+        function inlineBoom(flag, v) {
+            if (flag) throw new Error("boom:" + v);
+            return v * 2;
+        }
+        function tryCatchHelper(cb, flag, v) {
+            let kept = 77;
+            try {
+                kept = cb(flag, v);
+                return kept + 1;
+            } catch (e) {
+                return kept + (e.message === "boom:" + v ? 1000 : -9999);
+            }
+        }
+        function altBoom(flag, v) {
+            if (flag) throw new Error("boom:" + v);
+            return v * 3;
+        }
+        function callerOfTryCatch(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                // Alternate between two callees so `cb` stays a dynamic call; every 17th iteration
+                // throws inside callee and is caught; caller must NOT see a stale `pending_exception`
+                // flag across native T2-to-T2 call, and `tryCatchHelper` must stay in T2!
+                const cb = (i & 1) === 0 ? inlineBoom : altBoom;
+                sum += tryCatchHelper(cb, (i % 17) === 16, i);
+            }
+            return sum;
+        }
+
+        // 3. Vue-style Proxy.get + Reflect.get + WeakMap/Map tracking with zero ShapeMismatch bail.
+        const targetMap = new WeakMap();
+        function track(target, key) {
+            let depsMap = targetMap.get(target);
+            if (!depsMap) {
+                targetMap.set(target, (depsMap = new Map()));
+            }
+            let dep = depsMap.get(key);
+            if (!dep) {
+                depsMap.set(key, (dep = 1));
+            } else {
+                depsMap.set(key, dep + 1);
+            }
+            return dep;
+        }
+        function makeReactive(raw) {
+            return new Proxy(raw, {
+                get(t, k, r) {
+                    const res = Reflect.get(t, k, r);
+                    track(t, k);
+                    return res;
+                },
+            });
+        }
+
+        const state = makeReactive({ a: 3, b: 5, c: 7 });
+        const eff = new Effect(function () {
+            return state.a + state.b + state.c;
+        });
+        let effSum = 0;
+        for (let i = 0; i < 120; i++) {
+            effSum += eff.run();
+        }
+
+        // Throw through `Effect.prototype.run`'s `try/finally` after T2 compilation:
+        // `finally` MUST restore `activeEffect` and increment `finallyCount`!
+        let thrownCaught = 0;
+        const badEff = new Effect(function () {
+            if (activeEffect !== badEff) throw new Error("bad active");
+            throw new Error("expected");
+        });
+        for (let i = 0; i < 5; i++) {
+            try {
+                badEff.run();
+            } catch (e) {
+                if (e.message === "expected" && activeEffect === null) thrownCaught++;
+            }
+        }
+        // Must remain valid and runnable in T2 after throwing!
+        effSum += eff.run();
+
+        const tcSum = callerOfTryCatch(120);
+        const wmHas = targetMap.has(state) ? 1 : 0;
+        const rawObj = { x: 1 };
+        targetMap.set(rawObj, 42);
+        const wmOps =
+            (targetMap.has(rawObj) ? 1 : 0) +
+            (targetMap.get(rawObj) === 42 ? 2 : 0) +
+            (targetMap.delete(rawObj) ? 4 : 0) +
+            (!targetMap.has(rawObj) ? 8 : 0);
+
+        globalThis.__o28_run = Effect.prototype.run;
+        globalThis.__o28_tc = tryCatchHelper;
+        globalThis.__o28_track = track;
+        [effSum, finallyCount, thrownCaught, tcSum, wmHas, wmOps, activeEffect === null ? 1 : 0].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o28");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o28");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    // Run once more after background compilation completes to exercise installed T2 code
+    // without mutating `global_env_len` (which legitimately invalidates global-decl T2 code).
+    let post_src = r#"
+        (function () {
+            let r = 0;
+            for (let i = 0; i < 20; i++) {
+                const cb = (i & 1) === 0 ? inlineBoom : altBoom;
+                r += eff.run() + tryCatchHelper(cb, (i & 3) === 0, i);
+            }
+            let threw = 0;
+            try { badEff.run(); } catch (e) { if (e.message === "expected" && activeEffect === null) threw = 1; }
+            // Also verify Vue-style IIFE module closure (`FunctionEnvironment`) `try/finally` with
+            // mutable Object `activeEffect` compiles and stays in T2.
+            const mod = (function () {
+                let cur = null;
+                let fin = 0;
+                function runEff(fn) {
+                    const prev = cur;
+                    try {
+                        cur = fn;
+                        return fn();
+                    } finally {
+                        cur = prev;
+                        fin++;
+                    }
+                }
+                let s = 0;
+                const f = function () { return cur === f ? 3 : -100; };
+                for (let i = 0; i < 80; i++) s += runEff(f);
+                return { s, fin, runEff };
+            })();
+            globalThis.__o28_mod_run = mod.runEff;
+            return r + threw * 10000 + mod.s + mod.fin;
+        })()
+    "#;
+    let exp_post = t0.eval(Source::from_bytes(post_src)).expect("t0 o28 post");
+    let got_post = def
+        .eval(Source::from_bytes(post_src))
+        .expect("def o28 post");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_post, exp_post);
+
+    // Verify all four hot functions compiled to T2 and remained valid (not invalidated by try throws).
+    for name in ["__o28_run", "__o28_tc", "__o28_track", "__o28_mod_run"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must install and retain live T2 OptCode (flags={:#x}, diag={:?})",
+            crate::vm::feedback::FeedbackVector::flags(fb),
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+                .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)))
+        );
+    }
+
+    // Also validate under `T2Eager` + Moving-GC (`move_all = true, verify = true`).
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager.eval(Source::from_bytes(script)).expect("eager o28");
+    assert_eq!(got_eager, expected);
+    let got_eager_post = eager
+        .eval(Source::from_bytes(post_src))
+        .expect("eager o28 post");
+    assert_eq!(got_eager_post, exp_post);
+}
+
+#[test]
+fn o29_t2_typeof_in_instanceof_and_for_each_batch() {
+    let script = r#"
+        // 1. Babel `G6` + `ft` (`typeof` + `in` + keyed property assignment).
+        function G6(e) {
+            return typeof e === "symbol" ? e : e + "";
+        }
+        function ft(e, t, n) {
+            return (t = G6(t)) in e
+                ? Object.defineProperty(e, t, { value: n, enumerable: true, configurable: true, writable: true })
+                : (e[t] = n), e;
+        }
+        function checkTypes(v) {
+            return typeof v + ":" + typeof 1 + ":" + typeof "s" + ":" + typeof true + ":" + typeof null + ":" + typeof undefined;
+        }
+        class Base {}
+        class Sub extends Base {}
+        function checkInst(x, C) {
+            return x instanceof C;
+        }
+
+        globalThis.__o29_G6 = G6;
+        globalThis.__o29_ft = ft;
+        globalThis.__o29_inst = checkInst;
+        globalThis.__o29_checkIn = checkIn;
+        globalThis.__o29_inner = null;
+
+        let ftSum = 0;
+        const sym = Symbol("k");
+        // Warm `G6` directly first so it compiles standalone even when `BOA_BG_JIT=0` lets `ft`
+        // inline `G6` synchronously on invocation 48.
+        for (let i = 0; i < 80; i++) {
+            G6(i & 1 ? "k" : sym);
+        }
+        for (let i = 0; i < 120; i++) {
+            const obj = {};
+            ft(obj, "a", i);
+            ft(obj, "b", i + 1);
+            ft(obj, "a", i * 2);
+            ft(obj, sym, 7);
+            ftSum += obj.a + obj.b + obj[sym] + ("toString" in obj ? 1 : 0) + ("missing" in obj ? 100 : 0);
+        }
+        let typeHits = 0;
+        const sampleVals = [1, 1.5, "x", true, null, undefined, {}, () => 1, sym, 1n];
+        for (let i = 0; i < 80; i++) {
+            const s = checkTypes(sampleVals[i % sampleVals.length]);
+            if (s.endsWith(":number:string:boolean:object:undefined")) typeHits++;
+        }
+        const sub = new Sub();
+        const customCtor = { [Symbol.hasInstance](v) { return v && v.tag === 9; } };
+        let instHits = 0;
+        for (let i = 0; i < 80; i++) {
+            if (checkInst(sub, Base)) instHits++;
+            if (checkInst(sub, Sub)) instHits++;
+            if (!checkInst({}, Base)) instHits++;
+            if (checkInst({ tag: 9 }, customCtor)) instHits++;
+        }
+        // Proxy `has` trap must still fire through `in`.
+        let hasTrapCalls = 0;
+        const pObj = new Proxy({ a: 1 }, {
+            has(t, k) { hasTrapCalls++; return k === "magic" || k in t; }
+        });
+        function checkIn(k, o) { return k in o; }
+        let pHits = 0;
+        for (let i = 0; i < 70; i++) {
+            if (checkIn("magic", pObj)) pHits++;
+            if (!checkIn("nope", pObj)) pHits++;
+        }
+
+        // 2. Stateful nested `Array.prototype.forEach` batch T2 execution + mutation/hole/throw fallback.
+        const cmdsA = [];
+        const cmdsB = [];
+        for (let i = 0; i < 30; i++) {
+            cmdsA.push({ x: i, y: i + 1, z: i + 2 });
+            cmdsB.push({ x: i * 2, y: i * 2 + 1, z: i * 2 + 2 });
+        }
+        const keys = ["x", "y", "z"];
+        let feTotal = 0;
+        let innerCbRef = null;
+        for (let r = 0; r < 10; r++) {
+            const out = [];
+            cmdsA.forEach(function (E, O) {
+                const S = cmdsB[O];
+                const cur = {};
+                const inner = function (L) {
+                    if (E[L] !== undefined && S[L] !== undefined) {
+                        cur[L] = (S[L] - E[L]) * 0.5;
+                    }
+                };
+                innerCbRef = inner;
+                keys.forEach(inner);
+                out.push(cur);
+            });
+            for (let j = 0; j < out.length; j++) feTotal += out[j].x + out[j].y + out[j].z;
+        }
+
+        // Mutation creating a hole mid-`forEach` + exception propagation.
+        const mutArr = [10, 20, 30, 40];
+        let mutSum = 0;
+        const mutCb = function (v, idx, arr) {
+            mutSum += v + idx;
+            if (idx === 1) delete arr[2];
+        };
+        for (let i = 0; i < 60; i++) {
+            const a = [1, 2, 3, 4];
+            a.forEach(mutCb);
+        }
+        mutArr.forEach(mutCb);
+
+        let feErr = 0;
+        const throwCb = function (v) {
+            if (v === 3) throw new Error("fe-stop");
+            mutSum += v;
+        };
+        for (let i = 0; i < 60; i++) {
+            [1, 2].forEach(throwCb);
+        }
+        try {
+            [1, 2, 3, 4].forEach(throwCb);
+        } catch (e) {
+            if (e.message === "fe-stop") feErr = 1;
+        }
+
+        globalThis.__o29_inner = innerCbRef;
+        [ftSum, typeHits, instHits, hasTrapCalls, pHits, feTotal, mutSum, feErr].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o29");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o29");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    // Re-run once after bg T2 compilation completes to exercise installed T2 code & forEach batch.
+    let post_src = r#"
+        (function () {
+            let s = 0;
+            for (let i = 0; i < 20; i++) {
+                const o = {};
+                ft(o, "k", i);
+                s += o.k + (checkInst(sub, Base) ? 1 : 0);
+            }
+            // Invoke standalone targets via `.call` so outer sync OSR (`BOA_BG_JIT=0`)
+            // cannot swallow all invocations via inlining before T1->T2 tier-up.
+            for (let i = 0; i < 300; i++) {
+                checkInst.call(null, sub, Base);
+                checkIn.call(null, "magic", pObj);
+            }
+            const arr = [1, 2, 3, 4];
+            let acc = 0;
+            arr.forEach(mutCb);
+            cmdsA.forEach(function (E, O) {
+                const S = cmdsB[O];
+                const cur = {};
+                keys.forEach(function (L) { cur[L] = S[L] - E[L]; });
+                acc += cur.x + cur.y + cur.z;
+            });
+            return s + acc + mutSum;
+        })()
+    "#;
+    let exp_post = t0.eval(Source::from_bytes(post_src)).expect("t0 o29 post");
+    let got_post = def
+        .eval(Source::from_bytes(post_src))
+        .expect("def o29 post");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_post, exp_post);
+
+    for name in [
+        "__o29_G6",
+        "__o29_ft",
+        "__o29_inst",
+        "__o29_checkIn",
+        "__o29_inner",
+    ] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must install live T2 OptCode (flags={:#x}, diag={:?})",
+            crate::vm::feedback::FeedbackVector::flags(fb),
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+                .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)))
+        );
+    }
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager.eval(Source::from_bytes(script)).expect("eager o29");
+    assert_eq!(got_eager, expected);
+    let got_eager_post = eager
+        .eval(Source::from_bytes(post_src))
+        .expect("eager o29 post");
+    assert_eq!(got_eager_post, exp_post);
+}
+
+#[test]
+fn o30_t2_nested_for_of_break_does_not_corrupt_iterators() {
+    let script = r#"
+        const map = { 1: "tok-a", 2: "tok-b", 3: "tok-c" };
+        const style = (e) => {
+            let t = null;
+            for (let n of e) {
+                for (let x of n.set) {
+                    let c = map[x.id];
+                    if (c) {
+                        t = t ? t + " " + c : c;
+                        break;
+                    }
+                }
+            }
+            return t;
+        };
+        const miss = [{ set: [{ id: 9 }, { id: 8 }] }, { set: [{ id: 7 }] }];
+        const hit = [{ set: [{ id: 9 }, { id: 1 }, { id: 2 }] }, { set: [{ id: 3 }, { id: 1 }] }];
+        let out = "";
+        for (let i = 0; i < 80; i++) {
+            out = String(style(miss));
+        }
+        out += "|" + String(style(hit)) + "|" + String(style(hit));
+        out
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o30");
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager.eval(Source::from_bytes(script)).expect("eager o30");
+    assert_eq!(got_eager, expected);
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o30");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
 }

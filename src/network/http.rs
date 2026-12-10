@@ -13,8 +13,7 @@ use boa_engine::{
 };
 use boa_heap::Trace;
 use std::cell::RefCell;
-mod parser;
-use parser::{Action, Mode, Parser};
+use verve_http1::{Action, Mode, Parser};
 #[derive(Trace, JsData)]
 struct Data {
     #[boa_heap(ignore)]

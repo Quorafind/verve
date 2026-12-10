@@ -754,7 +754,7 @@ fn clip_path_paints_incrementally_and_canvas_frame_uses_in_place_fast_path() {
             let dom = document.dom();
             dom.query(dom.document, "#c").unwrap()
         };
-        let canvas_image_key = |items: &[PaintItem]| {
+        let canvas_image_key = |items: &verve_layout::PaintItems| {
             items.iter().find_map(|item| match item {
                 PaintItem::Image { node, image, .. } if *node == canvas_id => Some(*image),
                 _ => None,
@@ -915,8 +915,15 @@ fn sticky_scrolls_tracks_enclosing_scroller_and_overflow_clip_does_not_trap_stic
         let list = engine.display_list();
         let root = list.root.expect("page scrolls");
         assert!(
-            list.sticky_scrolls.contains(&root),
-            "root scroller must be flagged in sticky_scrolls: {:?}",
+            list.items.iter().any(|item| matches!(
+                item,
+                verve_layout::PaintItem::PushSticky(s) if s.scroller == root
+            )),
+            "sticky inside overflow-x:clip must attach dynamically to root scroller"
+        );
+        assert!(
+            !list.sticky_scrolls.contains(&root),
+            "dynamic root sticky must not block predictive root scrolling: {:?}",
             list.sticky_scrolls
         );
         let pin_id = {
@@ -936,6 +943,28 @@ fn sticky_scrolls_tracks_enclosing_scroller_and_overflow_clip_does_not_trap_stic
         );
         let list2 = engine.ensure_display_list();
         assert_eq!(list2.scrolls.get(&root), Some(&[0., 500.]));
-        assert!(list2.sticky_scrolls.contains(&root));
+        assert!(!list2.sticky_scrolls.contains(&root));
+
+        // A sticky element inside a nested scroll container stays static and flags its scroller.
+        let nested_html = r#"
+          <style>
+            body { margin: 0; }
+            #box { height: 200px; overflow-y: auto; }
+            #inner { height: 1000px; }
+            #pin { position: sticky; top: 0; height: 40px; background: rgb(30, 60, 120); }
+          </style>
+          <div id="box"><div id="inner"><div id="pin"></div></div></div>
+        "#;
+        let (_rt2, doc2, mut eng2) = setup(nested_html);
+        let u = doc2.update();
+        eng2.update(&u.snapshot, &u.changes);
+        let box_id = {
+            let dom = doc2.dom();
+            dom.query(dom.document, "#box").unwrap()
+        };
+        assert!(
+            eng2.display_list().sticky_scrolls.contains(&box_id),
+            "nested-scroller static sticky must still flag its enclosing scroller"
+        );
     });
 }

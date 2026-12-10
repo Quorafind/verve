@@ -92,7 +92,7 @@ impl PseudoElement {
     /// Whether `node`, styled `style`, can have this part. A page that styles a part
     /// of every element (`::selection`, a bare `::placeholder`) is not given a box for each
     /// element the part means nothing to.
-    pub(super) fn is_part_of(self, node: &Node, style: &Style) -> bool {
+    pub(super) fn is_part_of(self, node: &Node, style: &Style, in_top_layer: bool) -> bool {
         let tag = node.tag();
         let scrolls = |axis: &str| {
             style
@@ -105,7 +105,9 @@ impl PseudoElement {
                     || style.get("display").is_some_and(|d| d == "list-item")
             }
             Self::Placeholder => matches!(tag, Some("input" | "textarea")),
-            Self::Backdrop => tag == Some("dialog") || node.attr("popover").is_some(),
+            Self::Backdrop => {
+                in_top_layer || tag == Some("dialog") || node.attr("popover").is_some()
+            }
             Self::WebkitScrollbar(_) => {
                 matches!(tag, Some("html" | "body" | "textarea"))
                     || scrolls("overflow-x")

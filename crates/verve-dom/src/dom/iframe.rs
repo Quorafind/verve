@@ -166,8 +166,16 @@ impl Dom {
         std::mem::take(&mut self.iframes.discarded)
     }
 
+    pub(crate) fn has_discarded_frames(&self) -> bool {
+        !self.iframes.discarded.is_empty()
+    }
+
     pub(crate) fn take_iframe_navigations(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.iframes.navigations)
+    }
+
+    pub(crate) fn has_iframe_navigations(&self) -> bool {
+        !self.iframes.navigations.is_empty()
     }
 
     /// Puts in `iframe` a new same-origin document read from `markup` (its `srcdoc`, or a

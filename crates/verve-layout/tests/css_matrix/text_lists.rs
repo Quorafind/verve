@@ -170,7 +170,7 @@ fn probe_dashed_decoration() -> Result<(), String> {
         r#"#t { font-size: 16px; text-decoration: underline dashed red; }"#,
         r#"<div id="t">Hello</div>"#,
     );
-    if *solid.list().items == *dashed.list().items {
+    if solid.list().items == dashed.list().items {
         Err("text-decoration-style: dashed 与 solid 产出完全一致".into())
     } else {
         Ok(())

@@ -213,6 +213,39 @@ fn an_image_has_its_size_when_it_loads_and_load_waits_for_it() {
 }
 
 #[test]
+fn an_elements_load_stops_at_the_document_and_never_reaches_the_window() {
+    // web-vitals' `whenReady`: a capturing window `load` listener that adds itself again while
+    // the page is not complete. Had an image's `load` reached the window, each image would have
+    // doubled the listeners.
+    let html = r#"<!doctype html><html><head><script>
+window.__log = [];
+function whenReady() {
+  if (document.readyState !== 'complete') addEventListener('load', whenReady, true);
+  __log.push('window:' + document.readyState);
+}
+whenReady();
+__log.length = 0;
+document.addEventListener('load', e => __log.push('document:' + e.target.nodeName), true);
+</script></head><body><img src="dot.png"><img src="dot.png?2"><img src="dot.png?3"></body></html>"#;
+    let mut page = page(&[("capture.html", html)]);
+    page.document
+        .navigate_initial(&mut page.runtime, "app://page/capture.html");
+    page.finish_loading();
+    page.settle_for(10.);
+    let log = page.log();
+    assert_eq!(
+        log.iter().filter(|l| *l == "document:IMG").count(),
+        3,
+        "a capturing document listener hears each image: {log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|l| l.starts_with("window:")).count(),
+        1,
+        "the window hears its own load alone: {log:?}"
+    );
+}
+
+#[test]
 fn a_module_graph_loads_through_an_import_map() {
     assert_eq!(
         logged("modules.html"),
@@ -558,6 +591,32 @@ fn defer_scripts_keep_their_order_when_they_arrive_out_of_order() {
     let (mut page, held) = held_page(&files, html);
     settle_reversed(&mut page, &held);
     assert_eq!(page.log(), ["a", "b", "c"]);
+}
+
+#[test]
+fn the_page_is_shown_before_the_scripts_that_waited_for_its_sheet_run() {
+    let files = [
+        ("s.css", "p { color: rgb(1, 2, 3) }"),
+        ("a.js", "(window.__log ||= []).push('a')"),
+        ("b.js", "(window.__log ||= []).push('b')"),
+    ];
+    let html = "<link rel=stylesheet href=s.css><script defer src=a.js></script>
+        <script defer src=b.js></script><p>text";
+    let (mut page, held) = held_page(&files, html);
+    let _ = page.document.take_load_events();
+    // The scripts and the sheet all come at once, as from the cache.
+    assert_eq!(held.release_reversed(), 3);
+    page.document.pump_loads(&mut page.runtime);
+    assert!(
+        page.document
+            .take_load_events()
+            .contains(&LoadEvent::FirstPaintable)
+    );
+    // The embedder shows the page before the scripts run, and is told there is more to do.
+    assert_eq!(page.eval("String(window.__log)"), "undefined");
+    assert!(page.document.pending_loads() > 0);
+    page.finish_loading();
+    assert_eq!(page.log(), ["a", "b"]);
 }
 
 #[test]
@@ -969,10 +1028,14 @@ fn a_page_that_breaks_the_responses_cannot_stall_its_own_scripts() {
         document,
         clock: Rc::new(std::cell::Cell::new(0.)),
     };
+    // `y.js` is written dynamically after `Response.prototype.arrayBuffer` is broken so the
+    // speculative preload scanner cannot fetch it beforehand while `arrayBuffer` is still intact.
     let html = format!(
         "{LOG}<script src=\"https://example.test/x.js\"></script>\
-         <script>Response.prototype.arrayBuffer = function () {{ throw new Error('broken'); }}</script>\
-         <script src=\"https://example.test/y.js\" onerror=\"__log.push('error')\"></script>\
+         <script>\
+           Response.prototype.arrayBuffer = function () {{ throw new Error('broken'); }};\
+           document.write('<scr' + 'ipt src=\"https://example.test/y.js\" onerror=\"__log.push(\\'error\\')\"></scr' + 'ipt>');\
+         </script>\
          <script>__log.push('after')</script>"
     );
     page.document
@@ -1251,4 +1314,136 @@ fn an_empty_script_the_parser_made_runs_when_it_is_given_text() {
     );
     let mut page = loaded(&[], &html);
     assert_eq!(page.log(), ["load", "none"]);
+}
+
+#[test]
+fn route_load_requests_dispatches_newly_synced_images_without_extra_pump() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'></svg>";
+    let (mut page, held) = held_page(&[("cover.svg", svg)], "<div id=d></div>");
+    page.finish_loading();
+    page.eval(
+        "var img = document.createElement('img'); img.setAttribute('src', 'cover.svg'); \
+         document.getElementById('d').appendChild(img);",
+    );
+    // `update()` triggers `sync_images()`, queuing `Request::Image`.
+    page.document.update();
+    assert!(page.document.route_load_requests(&mut page.runtime));
+    assert!(
+        held.release_reversed() >= 1,
+        "route_load_requests should dispatch newly synced image requests immediately"
+    );
+    page.finish_loading();
+    assert!(
+        page.document
+            .update()
+            .snapshot
+            .images
+            .contains_key("app://page/cover.svg")
+    );
+}
+
+#[test]
+fn pump_loads_yields_to_publish_when_images_arrive_alongside_ready_scripts() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'></svg>";
+    let html = format!("{LOG}<img src='cover.svg'><script async src='later.js'></script>");
+    let (mut page, held) = held_page(
+        &[("cover.svg", svg), ("later.js", "__log.push('ran')")],
+        &html,
+    );
+    // First sync discovers `<img src='cover.svg'>` and queues both requests.
+    page.document.update();
+    page.document.pump_loads(&mut page.runtime);
+    // Release both the image and async script together before one pump turn.
+    assert!(held.release_reversed() >= 2);
+    let before = page.document.images_generation();
+    page.document.pump_loads(&mut page.runtime);
+    assert!(page.document.images_generation() > before);
+    assert!(
+        page.document.needs_resume(),
+        "pump_loads should yield once fresh images land while scripts are ready"
+    );
+    assert!(
+        page.log().is_empty(),
+        "ready script should wait for next turn after image-arrival yield"
+    );
+    page.finish_loading();
+    assert_eq!(page.log(), ["ran"]);
+}
+
+#[test]
+fn preload_scanner_fetches_subsequent_css_and_scripts_in_parallel_without_duplicates() {
+    let html = format!(
+        "{LOG}<head><script src='first.js'></script>\
+         <link rel='stylesheet' href='late.css'>\
+         <script src='second.js'></script></head><body><p id='t'>hi</p></body>"
+    );
+    let (mut page, held) = held_page(
+        &[
+            ("first.js", "__log.push('1')"),
+            ("late.css", "#t { color: rgb(1, 2, 3); }"),
+            ("second.js", "__log.push('2')"),
+        ],
+        &html,
+    );
+    // While `first.js` is still in flight, both `late.css` and `second.js` must already be queued.
+    let queued: Vec<String> = held
+        .queue
+        .borrow()
+        .iter()
+        .map(|(r, _)| r.url.path().trim_start_matches('/').to_owned())
+        .collect();
+    assert_eq!(queued, ["first.js", "late.css", "second.js"]);
+    // Answer `second.js` first (exercises `PreloadEntry::Done` reuse), then `late.css`, then `first.js`.
+    assert_eq!(held.release("second.js"), 1);
+    page.document.pump_loads(&mut page.runtime);
+    assert_eq!(held.release("late.css"), 1);
+    assert_eq!(held.release("first.js"), 1);
+    page.finish_loading();
+    assert!(
+        held.queue.borrow().is_empty(),
+        "preloaded CSS and scripts must not be fetched a second time"
+    );
+    assert_eq!(page.log(), ["1", "2"]);
+    assert_eq!(
+        page.eval("getComputedStyle(document.getElementById('t')).color"),
+        "rgb(1, 2, 3)"
+    );
+    assert!(!page.document.is_loading());
+}
+
+#[test]
+fn body_footer_blocking_script_does_not_hold_paint_once_body_has_content() {
+    let html = "<head></head><body><h1>Ready</h1><script src='footer.js'></script></body>";
+    let (mut page, held) = held_page(&[("footer.js", "window.__done = 1;")], html);
+    // `footer.js` is still in flight, but `<body>` already has content and no blocking stylesheets
+    // remain, so `holds_paint()` must allow immediate first paint instead of waiting 1s.
+    assert!(!page.document.has_blocking_sheets());
+    assert!(!page.document.holds_paint());
+    assert_eq!(held.release("footer.js"), 1);
+    page.finish_loading();
+    assert_eq!(page.eval("String(window.__done)"), "1");
+}
+
+#[test]
+fn awaiting_commit_holds_initial_blank_paint_until_document_arrives() {
+    let held = Held {
+        files: Rc::new(HashMap::from([(
+            "page.html".to_owned(),
+            "<!doctype html><body><p>Hello</p></body>".to_owned(),
+        )])),
+        ..Held::default()
+    };
+    let mut page = Page::new(Options {
+        loader: Some(Box::new(held.clone())),
+        ..Options::default()
+    });
+    page.document
+        .navigate_initial(&mut page.runtime, "app://page/page.html");
+    assert!(
+        page.document.awaiting_commit(),
+        "initial navigation must report awaiting_commit before the response arrives"
+    );
+    assert_eq!(held.release("page.html"), 1);
+    page.finish_loading();
+    assert!(!page.document.awaiting_commit());
 }

@@ -36,6 +36,7 @@ pub use guard::forbidden_request_header;
 mod wire;
 use guard::Guard;
 
+pub use wire::CacheMode;
 pub(crate) use wire::{
     Fetched, FetchedBody, Outgoing, OutgoingBody, fetched_response, outgoing, read_stream,
 };
@@ -580,7 +581,7 @@ fn content_type(headers: &JsObject) -> String {
 #[derive(Trace, Clone)]
 enum Body {
     Empty,
-    Bytes(Vec<u8>),
+    Bytes(crate::ExternalBytes),
     Stream(HeapObj),
 }
 
@@ -608,7 +609,9 @@ fn extract_body(value: &JsValue, context: &mut Context) -> JsResult<(Body, Optio
     }
     if value.is_string() {
         return Ok((
-            Body::Bytes(text_of(value, context)?.into_bytes()),
+            Body::Bytes(crate::ExternalBytes::from_vec(
+                text_of(value, context)?.into_bytes(),
+            )),
             Some("text/plain;charset=UTF-8".into()),
         ));
     }
@@ -622,27 +625,32 @@ fn extract_body(value: &JsValue, context: &mut Context) -> JsResult<(Body, Optio
     if is_blob(value, context) {
         let bytes = crate::web::blob_bytes(value, context)?;
         let kind = text_of(&get(value, "type", context)?, context)?;
-        return Ok((Body::Bytes(bytes), (!kind.is_empty()).then_some(kind)));
+        return Ok((
+            Body::Bytes(crate::ExternalBytes::from_vec(bytes)),
+            (!kind.is_empty()).then_some(kind),
+        ));
     }
     if let Some(form) = value.as_object().filter(|o| o.is::<FormData>()) {
         let (bytes, boundary) = multipart(&form, context)?;
         return Ok((
-            Body::Bytes(bytes),
+            Body::Bytes(crate::ExternalBytes::from_vec(bytes)),
             Some(format!("multipart/form-data; boundary={boundary}")),
         ));
     }
     if is_instance_of_global(value, "URLSearchParams", context)? {
         let text = text_of(value, context)?;
         return Ok((
-            Body::Bytes(text.into_bytes()),
+            Body::Bytes(crate::ExternalBytes::from_vec(text.into_bytes())),
             Some("application/x-www-form-urlencoded;charset=UTF-8".into()),
         ));
     }
     if let Some(bytes) = crate::encoding::bytes_of(value, context)? {
-        return Ok((Body::Bytes(bytes), None));
+        return Ok((Body::Bytes(crate::ExternalBytes::from_vec(bytes)), None));
     }
     Ok((
-        Body::Bytes(text_of(value, context)?.into_bytes()),
+        Body::Bytes(crate::ExternalBytes::from_vec(
+            text_of(value, context)?.into_bytes(),
+        )),
         Some("text/plain;charset=UTF-8".into()),
     ))
 }
@@ -656,7 +664,7 @@ pub fn xhr_body(value: &JsValue, context: &mut Context) -> JsResult<(Vec<u8>, Op
         return Ok((text.into_bytes(), Some("text/plain;charset=UTF-8".into())));
     }
     match extract_body(value, context)? {
-        (Body::Bytes(bytes), kind) => Ok((bytes, kind)),
+        (Body::Bytes(bytes), kind) => Ok((bytes.into_vec(), kind)),
         (_, kind) => Ok((Vec::new(), kind)),
     }
 }
@@ -695,15 +703,22 @@ fn headers_object(target: &JsObject) -> JsObject {
 /// none.
 fn body_stream(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let target = bodied(this)?;
-    let body = with_body(&target, |body, _| body.clone()).expect("a body");
-    match &body {
-        Body::Empty => Ok(JsValue::null()),
-        Body::Stream(stream) => Ok(stream.to_js_object().into()),
-        Body::Bytes(bytes) => {
-            let chunks = (!bytes.is_empty())
-                .then(|| bytes.clone())
-                .into_iter()
-                .collect();
+    enum Taken {
+        Empty,
+        Stream(HeapObj),
+        Bytes(Vec<u8>),
+    }
+    let taken = with_body(&target, |body, _| match body {
+        Body::Empty => Taken::Empty,
+        Body::Stream(stream) => Taken::Stream(stream.clone()),
+        Body::Bytes(bytes) => Taken::Bytes(bytes.take_vec()),
+    })
+    .expect("a body");
+    match taken {
+        Taken::Empty => Ok(JsValue::null()),
+        Taken::Stream(stream) => Ok(stream.to_js_object().into()),
+        Taken::Bytes(bytes) => {
+            let chunks = (!bytes.is_empty()).then_some(bytes).into_iter().collect();
             let stream = crate::streams::readable_of_chunks(context, chunks)?;
             with_body(&target, |body, _| {
                 *body = Body::Stream(HeapObj::from(stream.clone()))
@@ -730,13 +745,22 @@ fn consume(context: &mut Context, target: &JsObject) -> JsResult<JsValue> {
         if *used || disturbed {
             return Err(());
         }
-        if !matches!(body, Body::Empty) {
-            *used = true;
+        match body {
+            Body::Empty => Ok(Body::Empty),
+            Body::Bytes(bytes) => {
+                *used = true;
+                // Move out the underlying buffer instead of cloning so consumed responses do not
+                // retain a duplicate copy of large payloads until GC.
+                Ok(Body::Bytes(std::mem::take(bytes)))
+            }
+            Body::Stream(stream) => {
+                *used = true;
+                Ok(Body::Stream(stream.clone()))
+            }
         }
-        Ok(body.clone())
     })
     .expect("a body");
-    match &taken {
+    match taken {
         Err(()) => {
             let reason = type_error_value("Body is unusable: Body has already been read", context);
             crate::native::settled(Err(JsError::from_opaque(reason)), context)
@@ -746,7 +770,7 @@ fn consume(context: &mut Context, target: &JsObject) -> JsResult<JsValue> {
             crate::native::settled(Ok(bytes), context)
         }
         Ok(Body::Bytes(bytes)) => {
-            let bytes = u8array(bytes.clone(), context)?;
+            let bytes = u8array(bytes.into_vec(), context)?;
             crate::native::settled(Ok(bytes), context)
         }
         Ok(Body::Stream(stream)) => read_all(context, &stream.to_js_object()),
@@ -757,8 +781,7 @@ fn consume(context: &mut Context, target: &JsObject) -> JsResult<JsValue> {
 #[derive(Trace, JsData)]
 struct Collect {
     reader: HeapObj,
-    #[boa_heap(ignore)]
-    bytes: Vec<u8>,
+    bytes: crate::ExternalBytes,
     resolvers: HeapResolvers,
 }
 
@@ -769,7 +792,7 @@ fn read_all(context: &mut Context, stream: &JsObject) -> JsResult<JsValue> {
         None,
         Collect {
             reader: HeapObj::from(reader),
-            bytes: Vec::new(),
+            bytes: crate::ExternalBytes::new(),
             resolvers: HeapResolvers::from_resolvers(resolvers),
         },
         context.heap_mut(),
@@ -795,9 +818,11 @@ fn collect_step(context: &mut Context, collect: &JsObject) -> JsResult<()> {
                 (c.reader.to_js_object(), c.resolvers.clone())
             };
             if get(&result, "done", cx)?.to_boolean() {
-                let bytes = std::mem::take(
-                    &mut collect.downcast_mut::<Collect>().expect("a collect").bytes,
-                );
+                let bytes = collect
+                    .downcast_mut::<Collect>()
+                    .expect("a collect")
+                    .bytes
+                    .take_vec();
                 crate::streams::release_reader(cx, &reader);
                 let bytes = u8array(bytes, cx)?;
                 let _ = resolvers.resolve(bytes, cx);
@@ -814,6 +839,11 @@ fn collect_step(context: &mut Context, collect: &JsObject) -> JsResult<()> {
                     collect_step(cx, collect)?;
                 }
                 None => {
+                    collect
+                        .downcast_mut::<Collect>()
+                        .expect("a collect")
+                        .bytes
+                        .clear();
                     let reason = type_error_value("A body stream's chunk is not a Uint8Array", cx);
                     crate::streams::release_reader(cx, &reader);
                     let _ = resolvers.reject(reason, cx);
@@ -822,10 +852,11 @@ fn collect_step(context: &mut Context, collect: &JsObject) -> JsResult<()> {
             Ok(JsValue::undefined())
         },
         |collect, reason, cx| {
-            let resolvers = collect
-                .downcast_ref::<Collect>()
-                .map(|c| c.resolvers.clone())
-                .expect("a collect");
+            let resolvers = {
+                let mut c = collect.downcast_mut::<Collect>().expect("a collect");
+                c.bytes.clear();
+                c.resolvers.clone()
+            };
             let _ = resolvers.reject(reason, cx);
             Ok(JsValue::undefined())
         },
@@ -1296,14 +1327,14 @@ fn clone_body(context: &mut Context, target: &JsObject) -> JsResult<Body> {
     if used || matches!(&body, Body::Stream(s) if is_disturbed_or_locked(&s.to_js_object())) {
         return Err(type_error("Cannot clone a body that was already read"));
     }
-    Ok(match &body {
+    Ok(match body {
         Body::Stream(stream) => {
             let (mine, theirs) =
                 crate::streams::tee_with_clone(context, &stream.to_js_object(), true)?;
             with_body(target, |body, _| *body = Body::Stream(HeapObj::from(mine)));
             Body::Stream(HeapObj::from(theirs))
         }
-        _ => body.clone(),
+        other => other,
     })
 }
 

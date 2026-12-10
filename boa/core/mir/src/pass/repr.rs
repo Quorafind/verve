@@ -96,6 +96,7 @@ const fn classify_repr_op(op: &Op) -> ReprOp {
         | Op::LoadField(_, _, _, _)
         | Op::StoreField(_, _, _, _, _)
         | Op::StoreFieldRc(_, _, _)
+        | Op::StoreFieldChecked(_, _, _, _, _)
         | Op::LoadElement(_, _)
         | Op::StoreElement(_, _, _, _)
         | Op::LoadTypedElement(_, _, _)
@@ -282,59 +283,50 @@ fn classify_inst(
             }
             BoxAction::Keep
         }
-        ReprOp::Other => match func.insts[iid].op {
-            Op::TestNotRc(val) => {
-                let rv = r(val);
-                let ty = eff_ty(rv, base, refined);
-                if !ty.is_empty()
-                    && !ty.intersects(TypeSet::STRING | TypeSet::SYMBOL | TypeSet::BIGINT)
-                {
-                    BoxAction::RewriteOp(Op::Const(ConstVal::Bool(true)))
-                } else {
-                    BoxAction::Keep
-                }
+        ReprOp::Other => classify_other_op(func, iid, base, refined, repls),
+    }
+}
+
+fn classify_other_op(
+    func: &Func,
+    iid: InstId,
+    base: &[TypeSet],
+    refined: &HashMap<ValueId, TypeSet>,
+    repls: &HashMap<ValueId, ValueId>,
+) -> BoxAction {
+    let r = |v| resolve_root(v, repls);
+    let needs_wb = |rv| {
+        let ty = eff_ty(rv, base, refined);
+        let is_raw_const = matches!(def_op(func, rv), Some(Op::Const(ConstVal::Raw(_))));
+        !(is_raw_const
+            || (!ty.is_empty() && !ty.contains(TypeSet::OBJECT) && !ty.contains(TypeSet::STRING)))
+    };
+    let may_be_rc = |rv| {
+        let ty = eff_ty(rv, base, refined);
+        ty.is_empty() || ty.intersects(TypeSet::STRING | TypeSet::SYMBOL | TypeSet::BIGINT)
+    };
+    match func.insts[iid].op {
+        Op::TestNotRc(val) if !may_be_rc(r(val)) => {
+            BoxAction::RewriteOp(Op::Const(ConstVal::Bool(true)))
+        }
+        Op::GuardNotRc(val) if !may_be_rc(r(val)) => BoxAction::EliminateGuard,
+        Op::StoreField(o, k, off, val, true) if !needs_wb(r(val)) => {
+            BoxAction::RewriteOp(Op::StoreField(o, k, off, val, false))
+        }
+        Op::StoreFieldChecked(o, off, val, wb, check_val) if wb || check_val => {
+            let rv = r(val);
+            let new_wb = wb && needs_wb(rv);
+            let new_cv = check_val && may_be_rc(rv);
+            if new_wb != wb || new_cv != check_val {
+                BoxAction::RewriteOp(Op::StoreFieldChecked(o, off, val, new_wb, new_cv))
+            } else {
+                BoxAction::Keep
             }
-            Op::GuardNotRc(val) => {
-                let rv = r(val);
-                let ty = eff_ty(rv, base, refined);
-                if !ty.is_empty()
-                    && !ty.intersects(TypeSet::STRING | TypeSet::SYMBOL | TypeSet::BIGINT)
-                {
-                    BoxAction::EliminateGuard
-                } else {
-                    BoxAction::Keep
-                }
-            }
-            Op::StoreField(o, k, off, val, true) => {
-                let rv = r(val);
-                let ty = eff_ty(rv, base, refined);
-                let is_raw_const = matches!(def_op(func, rv), Some(Op::Const(ConstVal::Raw(_))));
-                if is_raw_const
-                    || (!ty.is_empty()
-                        && !ty.contains(TypeSet::OBJECT)
-                        && !ty.contains(TypeSet::STRING))
-                {
-                    BoxAction::RewriteOp(Op::StoreField(o, k, off, val, false))
-                } else {
-                    BoxAction::Keep
-                }
-            }
-            Op::StoreElement(o, idx, val, true) => {
-                let rv = r(val);
-                let ty = eff_ty(rv, base, refined);
-                let is_raw_const = matches!(def_op(func, rv), Some(Op::Const(ConstVal::Raw(_))));
-                if is_raw_const
-                    || (!ty.is_empty()
-                        && !ty.contains(TypeSet::OBJECT)
-                        && !ty.contains(TypeSet::STRING))
-                {
-                    BoxAction::RewriteOp(Op::StoreElement(o, idx, val, false))
-                } else {
-                    BoxAction::Keep
-                }
-            }
-            _ => BoxAction::Keep,
-        },
+        }
+        Op::StoreElement(o, idx, val, true) if !needs_wb(r(val)) => {
+            BoxAction::RewriteOp(Op::StoreElement(o, idx, val, false))
+        }
+        _ => BoxAction::Keep,
     }
 }
 

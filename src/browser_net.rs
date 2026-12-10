@@ -17,7 +17,7 @@
 //! Nothing here waits. A [`Responder`] or [`Decider`] may be used from any thread, at any time
 //! after it was handed over, even inside the call that handed it; what it says is queued for the
 //! realm and heard on the host's next beat ([`crate::Runtime::run_due`]), which the realm's waker
-//! asks for.
+//! asks for. The answers of a [`crate::transport::Transport`] go through the same inbox.
 
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex};
 use boa_engine::Context;
 
 use crate::WakeSlot;
+use crate::network::fetch::flight::{self, Flight};
+use crate::transport::Transport;
 
 mod custom;
 pub(crate) mod gate;
@@ -343,6 +345,12 @@ pub(crate) enum Inbound {
     Chunk(Vec<u8>),
     End,
     Fail(NetError),
+    /// A [`crate::transport::TransportReply`]'s failure: the Node `code` and the message of the
+    /// error that becomes the fetch's `cause`.
+    Broke {
+        code: String,
+        message: String,
+    },
     /// A [`Decision`]; `None` when the [`Decider`] was dropped, which lets the request pass as it was.
     Request(Option<Decision>),
     Response(Option<ResponseDecision>),
@@ -355,7 +363,7 @@ pub(crate) struct Inbox {
 }
 
 impl Inbox {
-    fn push(&self, ticket: u64, what: Inbound) {
+    pub(crate) fn push(&self, ticket: u64, what: Inbound) {
         if let Ok(mut queue) = self.queue.lock() {
             queue.push_back((ticket, what));
         }
@@ -519,17 +527,22 @@ pub(crate) struct State {
     inbox: Option<Arc<Inbox>>,
     waiting: HashMap<u64, Waiting>,
     pub custom: HashMap<u64, custom::Custom>,
+    /// What carries the realm's HTTP hops in place of its own sockets
+    /// ([`crate::Runtime::set_transport`]).
+    pub transport: Option<Arc<dyn Transport>>,
+    /// The hops out on it, by the id they were sent with.
+    pub flights: HashMap<u64, Flight>,
 }
 
 impl State {
     /// How many requests wait on the host.
     pub fn pending(&self) -> usize {
-        self.waiting.len() + self.custom.len()
+        self.waiting.len() + self.custom.len() + self.flights.len()
     }
 }
 
 /// The realm's mailbox, made the first time it is asked for.
-fn inbox(cx: &Context) -> Arc<Inbox> {
+pub(crate) fn inbox(cx: &Context) -> Arc<Inbox> {
     let shared = crate::shared(cx);
     let mut state = shared.browser.borrow_mut();
     let wake = &shared.wake;
@@ -700,7 +713,10 @@ fn hear(ticket: u64, what: Inbound, cx: &mut Context) {
                 then(decision, cx);
             }
         }
-        reply => custom::heard(ticket, reply, cx),
+        reply => match flight::of(ticket, cx) {
+            Some(flight) => flight.heard(reply, cx),
+            None => custom::heard(ticket, reply, cx),
+        },
     }
     // A job that fails reports itself; there is nothing for this beat to do about it.
     let _ = cx.run_jobs();

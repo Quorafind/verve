@@ -13,12 +13,18 @@ use boa_jit_abi::{
     ARRAY_LENGTH_OFFSET, ELEMENTS_CAPACITY_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET,
     HOLE_BITS, INOBJECT_SLOTS_OFFSET, INT32_TAG, InstanceType, NULL_BITS, OBJECT_ELEMENTS_OFFSET,
     OBJECT_FLAGS_OFFSET, OBJECT_SHAPE_OFFSET, OBJECT_SLOTS_OFFSET, ObjectFlags,
-    SLOT_ARRAY_CAPACITY_OFFSET, SLOT_ARRAY_DATA_OFFSET, SLOT_ARRAY_USED_OFFSET, UNDEFINED_BITS,
+    SLOT_ARRAY_CAPACITY_OFFSET, SLOT_ARRAY_DATA_OFFSET, SLOT_ARRAY_USED_OFFSET,
+    STRING_CELL_DATA_OFFSET, STRING_CELL_FLAG_UTF16, STRING_CELL_FLAGS_OFFSET,
+    STRING_CELL_LEN_OFFSET, STRING_TAG, UNDEFINED_BITS,
 };
 use boa_masm::Label;
 use boa_masm::exec::{ExecRegion, LiveCode};
 use boa_masm::macro_asm::{MacroAssembler, X64MacroAssembler, X64Regs};
 use boa_masm::x64::{Cond, Gpr, Mem, Scale};
+use boa_string::{
+    JS_STRING_KIND_LATIN1_SEQ, JS_STRING_KIND_OFFSET, JS_STRING_LEN_OFFSET,
+    JS_STRING_SEQ_DATA_OFFSET,
+};
 use rustc_hash::FxHashMap;
 
 use crate::object::prototype::VALIDITY_CELL_VALID_OFFSET;
@@ -41,6 +47,7 @@ const REGS_BASE_OFFSET: i32 = 40;
 
 const OBJ_TAG_HI: i32 = 0x7FFC;
 const HEAP_STRING_TAG_HI: i32 = 0x7FF7;
+const STRING_TAG_HI: i32 = (STRING_TAG >> 48) as i32;
 const INT32_TAG_HI: i32 = 0x7FF9;
 const NON_NUMBER_TAG_BASE: i32 = 0x7FFA;
 const NON_NUMBER_TAG_SPAN: i32 = 5;
@@ -78,7 +85,7 @@ impl IcStubCache {
     }
 
     /// Returns a shared compiled native entry pointer for `stub`, or `0` if unsupported.
-    pub(crate) fn get_or_compile(&mut self, stub: &CacheIrStub) -> usize {
+    pub(crate) fn get_or_compile(&mut self, stub: &CacheIrStub, char_table_ptr: usize) -> usize {
         let key = (stub.kind as u8, stub.ops.clone());
         if let Some(region) = self.entries.get(&key) {
             return region.as_ptr() as usize;
@@ -86,7 +93,7 @@ impl IcStubCache {
         if self.entries.len() >= MAX_CACHED_STUBS {
             return 0;
         }
-        let Some(bytes) = compile_stub_bytes(stub) else {
+        let Some(bytes) = compile_stub_bytes(stub, char_table_ptr) else {
             return 0;
         };
         let Ok(region) = ExecRegion::new(&bytes, &self.live, None) else {
@@ -98,15 +105,15 @@ impl IcStubCache {
     }
 }
 
-fn compile_stub_bytes(stub: &CacheIrStub) -> Option<Vec<u8>> {
-    if let Some(fast_bytes) = try_compile_leaf_fast_stub(stub) {
+fn compile_stub_bytes(stub: &CacheIrStub, char_table_ptr: usize) -> Option<Vec<u8>> {
+    if let Some(fast_bytes) = try_compile_leaf_fast_stub(stub, char_table_ptr) {
         return Some(fast_bytes);
     }
     compile_generic_stub(stub)
 }
 
 /// Emits zero-stack-frame pure-register leaf stubs for the hottest read-only `CacheIR` patterns.
-fn try_compile_leaf_fast_stub(stub: &CacheIrStub) -> Option<Vec<u8>> {
+fn try_compile_leaf_fast_stub(stub: &CacheIrStub, char_table_ptr: usize) -> Option<Vec<u8>> {
     let mut dec = CacheIrDecoder::new(&stub.ops);
     let mut instrs = [CacheIrInstr::ReturnUndefined {}; 8];
     let mut len = 0usize;
@@ -150,6 +157,8 @@ fn try_compile_leaf_fast_stub(stub: &CacheIrStub) -> Option<Vec<u8>> {
             );
         }
         FastStub::ArrayLength => return emit_leaf_array_length(),
+        FastStub::StringLength => return emit_leaf_string_length(),
+        FastStub::StringChar => return emit_leaf_string_char(char_table_ptr),
         FastStub::DenseElementLoad => return emit_leaf_dense_load(),
         _ => {}
     }
@@ -310,6 +319,130 @@ fn emit_leaf_array_length() -> Option<Vec<u8>> {
     asm.jcc(Cond::S, miss);
     asm.mov_ri64(Gpr::R10, INT32_TAG);
     asm.or_rr(Gpr::Rax, Gpr::R10);
+    asm.ret();
+
+    masm.bind(miss).ok()?;
+    masm.load_imm64(Gpr::Rax, HOLE_BITS);
+    masm.asm_mut().ret();
+    masm.finish().ok()
+}
+
+fn emit_leaf_string_length() -> Option<Vec<u8>> {
+    let mut masm = X64MacroAssembler::new();
+    let miss = masm.new_label();
+    let ext_str = masm.new_label();
+
+    let asm = masm.asm_mut();
+    asm.mov_rr(Gpr::Rax, Gpr::Rcx);
+    asm.shr_imm(Gpr::Rax, 48);
+    asm.cmp32_ri(Gpr::Rax, HEAP_STRING_TAG_HI);
+    asm.jcc(Cond::Ne, ext_str);
+
+    // Nursery/Perm `StringCell` (`HEAP_STRING_TAG`): `u32` len at `+8`.
+    asm.shl_imm(Gpr::Rcx, 16);
+    asm.shr_imm(Gpr::Rcx, 16);
+    asm.mov32_rm(Gpr::Rax, Mem::disp(Gpr::Rcx, STRING_CELL_LEN_OFFSET as i32));
+    asm.test32_rr(Gpr::Rax, Gpr::Rax);
+    asm.jcc(Cond::S, miss);
+    asm.mov_ri64(Gpr::R10, INT32_TAG);
+    asm.or_rr(Gpr::Rax, Gpr::R10);
+    asm.ret();
+
+    // External `JsString` (`STRING_TAG`): `usize` len at `+40`.
+    masm.bind(ext_str).ok()?;
+    let asm = masm.asm_mut();
+    asm.cmp32_ri(Gpr::Rax, STRING_TAG_HI);
+    asm.jcc(Cond::Ne, miss);
+    asm.shl_imm(Gpr::Rcx, 16);
+    asm.shr_imm(Gpr::Rcx, 16);
+    asm.mov_rm(Gpr::Rax, Mem::disp(Gpr::Rcx, JS_STRING_LEN_OFFSET as i32));
+    asm.mov_ri64(Gpr::R10, i32::MAX as u64);
+    asm.cmp_rr(Gpr::Rax, Gpr::R10);
+    asm.jcc(Cond::A, miss);
+    asm.mov_ri64(Gpr::R10, INT32_TAG);
+    asm.or_rr(Gpr::Rax, Gpr::R10);
+    asm.ret();
+
+    masm.bind(miss).ok()?;
+    masm.load_imm64(Gpr::Rax, HOLE_BITS);
+    masm.asm_mut().ret();
+    masm.finish().ok()
+}
+
+fn emit_leaf_string_char(char_table_ptr: usize) -> Option<Vec<u8>> {
+    if char_table_ptr == 0 {
+        return None;
+    }
+    let mut masm = X64MacroAssembler::new();
+    let miss = masm.new_label();
+    let ext_str = masm.new_label();
+    let lookup = masm.new_label();
+
+    let asm = masm.asm_mut();
+    // GuardIsInt32 (>= 0) on RDX; zero-extend low 32 bits of RDX to 64-bit index.
+    asm.mov_rr(Gpr::Rax, Gpr::Rdx);
+    asm.shr_imm(Gpr::Rax, 48);
+    asm.cmp32_ri(Gpr::Rax, INT32_TAG_HI);
+    asm.jcc(Cond::Ne, miss);
+    asm.mov32_rr(Gpr::Rdx, Gpr::Rdx);
+    asm.test32_rr(Gpr::Rdx, Gpr::Rdx);
+    asm.jcc(Cond::S, miss);
+
+    // Dispatch receiver on `HEAP_STRING_TAG` vs `STRING_TAG`.
+    asm.mov_rr(Gpr::Rax, Gpr::Rcx);
+    asm.shr_imm(Gpr::Rax, 48);
+    asm.cmp32_ri(Gpr::Rax, HEAP_STRING_TAG_HI);
+    asm.jcc(Cond::Ne, ext_str);
+
+    // Latin-1 `StringCell` (`HEAP_STRING_TAG`).
+    asm.shl_imm(Gpr::Rcx, 16);
+    asm.shr_imm(Gpr::Rcx, 16);
+    asm.mov32_rm(
+        Gpr::R10,
+        Mem::disp(Gpr::Rcx, STRING_CELL_FLAGS_OFFSET as i32),
+    );
+    asm.test32_ri(Gpr::R10, STRING_CELL_FLAG_UTF16);
+    asm.jcc(Cond::Ne, miss);
+    asm.cmp32_rm(Gpr::Rdx, Mem::disp(Gpr::Rcx, STRING_CELL_LEN_OFFSET as i32));
+    asm.jcc(Cond::Ae, miss);
+    asm.movzx_rm8(
+        Gpr::Rax,
+        Mem::indexed(
+            Gpr::Rcx,
+            Gpr::Rdx,
+            Scale::X1,
+            STRING_CELL_DATA_OFFSET as i32,
+        ),
+    );
+    asm.jmp(lookup);
+
+    // Inline Latin-1 `SequenceString` (`STRING_TAG` with `kind == Latin1Sequence`).
+    masm.bind(ext_str).ok()?;
+    let asm = masm.asm_mut();
+    asm.cmp32_ri(Gpr::Rax, STRING_TAG_HI);
+    asm.jcc(Cond::Ne, miss);
+    asm.shl_imm(Gpr::Rcx, 16);
+    asm.shr_imm(Gpr::Rcx, 16);
+    asm.movzx_rm8(Gpr::R10, Mem::disp(Gpr::Rcx, JS_STRING_KIND_OFFSET as i32));
+    asm.cmp32_ri(Gpr::R10, i32::from(JS_STRING_KIND_LATIN1_SEQ));
+    asm.jcc(Cond::Ne, miss);
+    asm.cmp_rm(Gpr::Rdx, Mem::disp(Gpr::Rcx, JS_STRING_LEN_OFFSET as i32));
+    asm.jcc(Cond::Ae, miss);
+    asm.movzx_rm8(
+        Gpr::Rax,
+        Mem::indexed(
+            Gpr::Rcx,
+            Gpr::Rdx,
+            Scale::X1,
+            JS_STRING_SEQ_DATA_OFFSET as i32,
+        ),
+    );
+
+    // Return immortal `PermSpace` 1-byte Latin-1 `StringCell` (`HEAP_STRING_TAG`) from table.
+    masm.bind(lookup).ok()?;
+    let asm = masm.asm_mut();
+    asm.mov_ri64(Gpr::R10, char_table_ptr as u64);
+    asm.mov_rm(Gpr::Rax, Mem::indexed(Gpr::R10, Gpr::Rax, Scale::X8, 0));
     asm.ret();
 
     masm.bind(miss).ok()?;

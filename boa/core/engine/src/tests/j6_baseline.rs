@@ -106,7 +106,9 @@ fn t1_hot_loop_triggers_osr_and_collects_dead_code_cells_on_gc() {
     );
     assert!(before.live_functions >= 1);
 
-    // Run full moving GC after the IIFE closure is unreachable; CodeCell finalizer must unmap pages.
+    // Drain any in-flight background T2 compile holding roots to the short-lived IIFE's CodeCell,
+    // then run full moving GC; CodeCell finalizer must unmap its executable pages.
+    crate::vm::opt::bg::wait_bg_compiles_for_test(ctx);
     ctx.collect_heap();
     let after = ctx.jit_stats();
     assert!(

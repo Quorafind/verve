@@ -1,14 +1,15 @@
 //! WebGL texture, sampler, framebuffer, renderbuffer, and state-toggle operations.
 
-use super::WebGlContext;
 use super::constants as gl;
 use super::state::*;
 use super::texture;
+use super::{WebGlContext, prewarm_shared_webgl_device};
 
 impl WebGlContext {
     // ─── Textures & Samplers ────────────────────────────────────────────────────────────────
 
     pub fn create_texture(&mut self) -> u32 {
+        prewarm_shared_webgl_device();
         let id = self.alloc_id();
         self.textures.insert(id, GlTexture::new());
         id
@@ -120,6 +121,9 @@ impl WebGlContext {
         let premul = self.state.unpack_premultiply_alpha;
         let align = self.state.unpack_alignment;
 
+        let Some(gpu) = self.ensure_gpu() else {
+            return;
+        };
         let Some(rec) = self.textures.get_mut(&id) else {
             return;
         };
@@ -140,7 +144,7 @@ impl WebGlContext {
                         | wgpu::TextureUsages::COPY_DST
                         | wgpu::TextureUsages::COPY_SRC
                 };
-                let wtex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                let wtex = gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("webgl-tex2d"),
                     size: wgpu::Extent3d {
                         width,
@@ -186,7 +190,7 @@ impl WebGlContext {
             if level == 0 && !is_cube && info.wgpu_format == wgpu::TextureFormat::Rgba8Unorm {
                 rec.level0_rgba8 = Some(unpacked.clone());
             }
-            self.gpu.queue.write_texture(
+            gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: wtex,
                     mip_level: level,
@@ -238,6 +242,9 @@ impl WebGlContext {
         } else {
             0
         };
+        let Some(gpu) = self.ensure_gpu() else {
+            return;
+        };
         let Some(rec) = self.textures.get(&id) else {
             return;
         };
@@ -255,7 +262,7 @@ impl WebGlContext {
         let unpacked = texture::unpack_pixels(
             pixels, width, height, format, pixel_type, info, flip_y, premul, align,
         );
-        self.gpu.queue.write_texture(
+        gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: wtex,
                 mip_level: level,
@@ -291,6 +298,9 @@ impl WebGlContext {
     ) {
         let id = self.bound_texture_for(target);
         self.flush_pending_if_draws();
+        let Some(gpu) = self.ensure_gpu() else {
+            return;
+        };
         let Some(rec) = self.textures.get_mut(&id) else {
             return;
         };
@@ -311,7 +321,7 @@ impl WebGlContext {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC
         };
-        let wtex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let wtex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("webgl-texstorage2d"),
             size: wgpu::Extent3d {
                 width,
@@ -349,6 +359,9 @@ impl WebGlContext {
     pub fn generate_mipmap(&mut self, target: u32) {
         let id = self.bound_texture_for(target);
         self.flush_pending_if_draws();
+        let Some(gpu) = self.ensure_gpu() else {
+            return;
+        };
         let Some(rec) = self.textures.get_mut(&id) else {
             return;
         };
@@ -363,7 +376,7 @@ impl WebGlContext {
         if mips <= 1 {
             return;
         }
-        let wtex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let wtex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("webgl-tex2d-mips"),
             size: wgpu::Extent3d {
                 width: w,
@@ -384,7 +397,7 @@ impl WebGlContext {
         let mut cur_h = h;
         let mut cur_pixels = base_pixels;
         for level in 0..mips {
-            self.gpu.queue.write_texture(
+            gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &wtex,
                     mip_level: level,
@@ -597,6 +610,9 @@ impl WebGlContext {
 
     pub fn renderbuffer_storage(&mut self, internal_format: u32, width: u32, height: u32) {
         self.flush_pending();
+        let Some(gpu) = self.ensure_gpu() else {
+            return;
+        };
         let id = self.state.bound_rbo;
         let Some(rbo) = self.rbos.get_mut(&id) else {
             return;
@@ -607,7 +623,7 @@ impl WebGlContext {
         rbo.width = width;
         rbo.height = height;
         if width > 0 && height > 0 {
-            let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("webgl-rbo"),
                 size: wgpu::Extent3d {
                     width,

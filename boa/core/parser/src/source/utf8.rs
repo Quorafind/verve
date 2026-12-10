@@ -57,6 +57,107 @@ impl<R: Read> ReadChar for UTF8Input<R> {
     }
 }
 
+/// Zero-copy UTF-8 input backed directly by an in-memory byte slice.
+///
+/// Validates UTF-8 once up front so the lexer can scan ASCII runs directly on `&[u8]` without
+/// `std::io::Bytes` per-byte overhead or eager UTF-16 `SourceText` materialization.
+#[derive(Debug)]
+pub struct UTF8SliceInput<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    full_utf8: Option<&'a str>,
+}
+
+impl<'a> UTF8SliceInput<'a> {
+    /// Creates a new `UTF8SliceInput` from a byte slice.
+    #[inline]
+    #[must_use]
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            full_utf8: std::str::from_utf8(bytes).ok(),
+        }
+    }
+
+    /// Creates a new `UTF8SliceInput` from a validated UTF-8 `&str` without re-validating UTF-8.
+    #[inline]
+    #[must_use]
+    pub const fn from_utf8_str(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+            full_utf8: Some(s),
+        }
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> Option<u8> {
+        let &b = self.bytes.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+}
+
+impl ReadChar for UTF8SliceInput<'_> {
+    #[inline]
+    fn next_char(&mut self) -> io::Result<Option<u32>> {
+        let Some(x) = self.next_byte() else {
+            return Ok(None);
+        };
+        if x < 128 {
+            return Ok(Some(u32::from(x)));
+        }
+
+        let init = utf8_first_byte(x, 2);
+        let y = self.next_byte().unwrap_or(0);
+        let mut ch = utf8_acc_cont_byte(init, y);
+        if x >= 0xE0 {
+            let z = self.next_byte().unwrap_or(0);
+            let y_z = utf8_acc_cont_byte(u32::from(y & CONT_MASK), z);
+            ch = (init << 12) | y_z;
+            if x >= 0xF0 {
+                let w = self.next_byte().unwrap_or(0);
+                ch = ((init & 7) << 18) | utf8_acc_cont_byte(y_z, w);
+            }
+        }
+        Ok(Some(ch))
+    }
+
+    #[inline]
+    fn remaining_utf8_bytes(&self) -> Option<&[u8]> {
+        self.full_utf8.is_some().then(|| &self.bytes[self.pos..])
+    }
+
+    #[inline]
+    fn advance_utf8_bytes(&mut self, n: usize) {
+        self.pos += n;
+    }
+
+    #[inline]
+    fn full_utf8_str(&self) -> Option<&str> {
+        self.full_utf8
+    }
+
+    #[inline]
+    fn utf8_byte_offset(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    fn seek_utf8_byte_offset(&mut self, offset: usize) -> bool {
+        if let Some(full) = self.full_utf8
+            && offset <= full.len()
+            && full.is_char_boundary(offset)
+        {
+            self.pos = offset;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Mask of the value bits of a continuation byte.
 const CONT_MASK: u8 = 0b0011_1111;
 

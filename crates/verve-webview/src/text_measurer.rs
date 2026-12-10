@@ -12,9 +12,10 @@
 //! public, call it from `TextMeasurer::finish_layout` instead of replacing the system.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gpui::{
@@ -30,7 +31,7 @@ use crate::font_name;
 /// How many bytes of text and glyphs the shaping system shapes before it is replaced.
 const SHAPED_BUDGET: usize = 4 << 20;
 /// How many bytes of text and glyphs the kept runs hold before the cache starts over.
-const RUNS_BUDGET: usize = 32 << 20;
+const RUNS_BUDGET: usize = 8 << 20;
 /// How many font sizes are kept measured before the cache starts over.
 const KEPT_METRICS: usize = 8192;
 
@@ -68,6 +69,8 @@ pub struct GpuiMeasurer {
 /// What the pages share.
 struct Core {
     system: Arc<TextSystem>,
+    /// Bumped whenever fonts are added to the system, checked lock-free on `resolve` hits.
+    generation: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -210,19 +213,10 @@ struct ResolvedFont {
     fallbacks_id: Option<FontId>,
 }
 
-impl ResolvedFont {
-    /// Whether GPUI shaped a run in this font's primary face, with or without its fallbacks.
-    fn is_own(&self, id: FontId) -> bool {
-        id == self.primary_id || Some(id) == self.fallbacks_id
-    }
-}
-
 struct Inner {
     shaper: WindowTextSystem,
     /// How many bytes `shaper` has shaped since it was made.
     shaped_bytes: usize,
-    /// Bumped whenever fonts are added to the system, which can change what a name resolves to.
-    generation: u64,
     /// Whether the system has a family of the name (lower case), in whatever language the name
     /// is; negative entries are forgotten when a font is added.
     installed: HashMap<String, bool>,
@@ -242,9 +236,13 @@ struct Inner {
     primary_variants: HashMap<FontId, u32>,
     fonts: HashMap<FontKey, ResolvedFont>,
     metrics: HashMap<(FontKey, u32), FontMetrics>,
+    metrics_order: VecDeque<(FontKey, u32)>,
     /// The shaped runs, by font and size, then by text.
     runs: HashMap<(FontKey, u32), HashMap<String, Arc<ShapedRun>>>,
+    run_order: VecDeque<((FontKey, u32), String, usize)>,
     run_bytes: usize,
+    /// Fallback `FontId`s already reported to `glyph_raster` for offscreen rasterization.
+    recorded_fallbacks: HashSet<FontId>,
 }
 
 /// About what a shaped run costs to keep.
@@ -306,10 +304,10 @@ impl GpuiMeasurer {
         let shaper = WindowTextSystem::new(Arc::clone(&system));
         let core = Core {
             system,
+            generation: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 shaper,
                 shaped_bytes: 0,
-                generation: 0,
                 installed: HashMap::new(),
                 added_names: HashSet::new(),
                 missing_font: None,
@@ -320,8 +318,11 @@ impl GpuiMeasurer {
                 primary_variants: HashMap::new(),
                 fonts: HashMap::new(),
                 metrics: HashMap::new(),
+                metrics_order: VecDeque::new(),
                 runs: HashMap::new(),
+                run_order: VecDeque::new(),
                 run_bytes: 0,
+                recorded_fallbacks: HashSet::new(),
             }),
         };
         Self::over(Arc::new(core))
@@ -455,7 +456,7 @@ impl GpuiMeasurer {
         let own = format!("verve-face-{hash:016x}");
         let (family, alone) = match font_name::renamed(bytes, &own) {
             Some(renamed) => {
-                Self::add_fonts(system, inner, renamed)?;
+                Self::add_fonts(system, &self.core.generation, inner, renamed)?;
                 let family = if inner.is_installed_in_gpui(system, &own) {
                     own
                 } else {
@@ -474,7 +475,7 @@ impl GpuiMeasurer {
                 if names.is_empty() {
                     return None;
                 }
-                Self::add_fonts(system, inner, bytes.to_vec())?;
+                Self::add_fonts(system, &self.core.generation, inner, bytes.to_vec())?;
                 let found = names
                     .into_iter()
                     .find(|name| inner.is_installed_in_gpui(system, name))?;
@@ -493,15 +494,21 @@ impl GpuiMeasurer {
     }
 
     /// Hands `bytes` to the system, and forgets what may resolve otherwise now.
-    fn add_fonts(system: &TextSystem, inner: &mut Inner, bytes: Vec<u8>) -> Option<()> {
+    fn add_fonts(
+        system: &TextSystem,
+        generation: &AtomicU64,
+        inner: &mut Inner,
+        bytes: Vec<u8>,
+    ) -> Option<()> {
         system.add_fonts(vec![Cow::Owned(bytes)]).ok()?;
         // Names that did not resolve may now, and what resolved to a fallback may not.
         // Already-installed system families remain installed; only drop negative probes.
-        inner.generation += 1;
+        generation.fetch_add(1, Ordering::Release);
         inner.installed.retain(|_, &mut known| known);
         inner.missing_font = None;
         inner.resolved.clear();
         inner.metrics.clear();
+        inner.metrics_order.clear();
         Some(())
     }
 
@@ -516,7 +523,9 @@ impl GpuiMeasurer {
             return true;
         }
         let names = font_name::family_names(bytes);
-        if names.is_empty() || Self::add_fonts(system, &mut inner, bytes.to_vec()).is_none() {
+        if names.is_empty()
+            || Self::add_fonts(system, &self.core.generation, &mut inner, bytes.to_vec()).is_none()
+        {
             return false;
         }
         let Some(own) = names
@@ -544,6 +553,30 @@ fn hash_of(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Picks up to 4 distinct non-whitespace `(char, glyph_id)` samples from a shaped fallback run.
+fn collect_fallback_samples(text: &str, glyphs: &[gpui::ShapedGlyph]) -> Vec<(char, u16)> {
+    let mut samples = Vec::new();
+    for g in glyphs {
+        let Ok(gid) = u16::try_from(g.id.0) else {
+            continue;
+        };
+        if gid == 0 {
+            continue;
+        }
+        let Some(ch) = text.get(g.index..).and_then(|s| s.chars().next()) else {
+            continue;
+        };
+        if ch.is_whitespace() || samples.iter().any(|&(seen, _)| seen == ch) {
+            continue;
+        }
+        samples.push((ch, gid));
+        if samples.len() >= 4 {
+            break;
+        }
+    }
+    samples
 }
 
 fn line_gap_em(family: &str) -> f32 {
@@ -725,16 +758,23 @@ impl TextMeasurer for GpuiMeasurer {
 
     fn resolve(&self, families: &[String], request: FontRequest) -> FontKey {
         crate::hooks::mark_text_trace(crate::hooks::TextTrace::FirstResolve);
-        let mut page = self.page();
-        let mut inner = self.lock();
-        if page.generation != inner.generation {
-            page.resolved.clear();
-            page.generation = inner.generation;
-        }
         let lookup = ResolveLookup {
             families,
             request: request.bits(),
         };
+        let mut page = self.page();
+        let generation = self.core.generation.load(Ordering::Acquire);
+        if page.generation == generation
+            && let Some(key) = page.resolved.get(&lookup as &dyn ResolveKeyRef)
+        {
+            return *key;
+        }
+        let mut inner = self.lock();
+        let generation = self.core.generation.load(Ordering::Acquire);
+        if page.generation != generation {
+            page.resolved.clear();
+            page.generation = generation;
+        }
         if let Some(key) = page.resolved.get(&lookup as &dyn ResolveKeyRef) {
             return *key;
         }
@@ -813,9 +853,18 @@ impl TextMeasurer for GpuiMeasurer {
             cap_height: f32::from(system.cap_height(id, px(size))),
         };
         if inner.metrics.len() >= KEPT_METRICS {
-            inner.metrics.clear();
+            let target = KEPT_METRICS / 4 * 3;
+            while inner.metrics.len() > target {
+                let Some(old) = inner.metrics_order.pop_front() else {
+                    inner.metrics.clear();
+                    break;
+                };
+                inner.metrics.remove(&old);
+            }
         }
-        inner.metrics.insert(at, metrics);
+        if inner.metrics.insert(at, metrics).is_none() {
+            inner.metrics_order.push_back(at);
+        }
         crate::hooks::mark_text_trace(crate::hooks::TextTrace::MetricsDone);
         metrics
     }
@@ -828,16 +877,48 @@ impl TextMeasurer for GpuiMeasurer {
         }
         crate::hooks::mark_text_trace(crate::hooks::TextTrace::ShapeStart);
         let layout = shape_line(&mut inner, &self.core.system, text, font, size);
-        let resolved = inner.fonts.get(&font);
+        let (own_ids, fallback_meta) = inner
+            .fonts
+            .get(&font)
+            .map(|r| {
+                (
+                    Some((r.primary_id, r.fallbacks_id)),
+                    Some((r.base.weight.0, r.base.style, r.fallbacks.clone())),
+                )
+            })
+            .unwrap_or((None, None));
         let glyphs: Vec<PlacedGlyph> = layout
             .runs
             .iter()
             .flat_map(|shaped| {
                 // A run in the page's own face is drawn with the key it resolved to; only a
                 // fallback face gets a key of its own.
-                let drawn = if resolved.is_some_and(|resolved| resolved.is_own(shaped.font_id)) {
+                let is_own = own_ids.is_some_and(|(primary, with_fb)| {
+                    shaped.font_id == primary || Some(shaped.font_id) == with_fb
+                });
+                let drawn = if is_own {
                     font
                 } else {
+                    if !inner.recorded_fallbacks.contains(&shaped.font_id) {
+                        let samples = collect_fallback_samples(text, &shaped.glyphs);
+                        if !samples.is_empty() {
+                            inner.recorded_fallbacks.insert(shaped.font_id);
+                            let (weight, style, fallbacks) = fallback_meta.clone().unwrap_or((
+                                400.,
+                                FontStyle::Normal,
+                                Vec::new(),
+                            ));
+                            crate::glyph_raster::register_fallback_hint(
+                                shaped.font_id,
+                                crate::glyph_raster::FallbackFontHint {
+                                    weight,
+                                    style,
+                                    fallbacks,
+                                    samples,
+                                },
+                            );
+                        }
+                    }
                     FontKey(shaped.font_id.0 as u64)
                 };
                 shaped.glyphs.iter().map(move |glyph| PlacedGlyph {
@@ -859,15 +940,39 @@ impl TextMeasurer for GpuiMeasurer {
         });
         inner.shaped_bytes += cost;
         if inner.run_bytes + cost >= RUNS_BUDGET {
-            inner.runs.clear();
-            inner.run_bytes = 0;
+            let target = (RUNS_BUDGET / 4 * 3).saturating_sub(cost);
+            while inner.run_bytes > target {
+                let Some((old_at, old_text, old_cost)) = inner.run_order.pop_front() else {
+                    inner.runs.clear();
+                    inner.run_bytes = 0;
+                    break;
+                };
+                let removed = if let Some(bucket) = inner.runs.get_mut(&old_at)
+                    && bucket.remove(&old_text).is_some()
+                {
+                    Some(bucket.is_empty())
+                } else {
+                    None
+                };
+                if let Some(empty) = removed {
+                    inner.run_bytes = inner.run_bytes.saturating_sub(old_cost);
+                    if empty {
+                        inner.runs.remove(&old_at);
+                    }
+                }
+            }
         }
-        inner.run_bytes += cost;
-        inner
+        let owned_text = text.to_owned();
+        if inner
             .runs
             .entry(at)
             .or_default()
-            .insert(text.to_owned(), Arc::clone(&shaped));
+            .insert(owned_text.clone(), Arc::clone(&shaped))
+            .is_none()
+        {
+            inner.run_bytes += cost;
+            inner.run_order.push_back((at, owned_text, cost));
+        }
         crate::hooks::mark_text_trace(crate::hooks::TextTrace::FirstShaped);
         shaped
     }

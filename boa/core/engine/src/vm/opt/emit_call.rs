@@ -9,8 +9,8 @@ use boa_jit_abi::{
     ObjectFlags, RuntimeFn, call_state,
 };
 use boa_mir::{
-    BitOp, CallTarget, ConstVal, FieldKind, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId, Repr,
-    Terminator, TypeSet, ValueId,
+    BitOp, CallTarget, ConstVal, FieldKind, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op,
+    ProtectorId, Repr, Terminator, TypeSet, ValueId,
 };
 use rustc_hash::FxHashMap;
 
@@ -69,7 +69,17 @@ impl GraphCtx {
             .copied()
             .unwrap_or((call_state::UNINITIALIZED, None));
         if cstate == call_state::UNINITIALIZED {
-            return self.emit_cold_unreached_or_needs_fb(pc);
+            if self.can_soft_deopt_cold() {
+                return self.emit_cold_unreached_or_needs_fb(pc);
+            }
+            if !(self.snap.invocation_count >= 64
+                && !self.in_osr_tail
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })))
+            {
+                return Err(BuildFailure::NeedsFeedback);
+            }
+            // Mature hot function whose entry/header call site never populated call feedback:
+            // fall through to safepoint `CallJs` instead of stalling in `NeedsFeedback` forever.
         }
 
         if cstate == call_state::MONOMORPHIC_FN
@@ -147,6 +157,120 @@ impl GraphCtx {
                     next_pc,
                 )?
             {
+                return Ok(false);
+            }
+
+            // Fast path 1f: zero-GC `parseFloat(x)` for strings/numbers (deopts on non-string/number).
+            if argc == 1
+                && self.snap.parse_float_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let arg0 = self.state[start];
+                let ret = self
+                    .b
+                    .emit_val(Op::CallRuntime(RuntimeFn::ParseFloat, vec![arg0]), Some(fs));
+                self.b.emit_void(Op::GuardNotHole(ret), Some(fs));
+                self.set_reg(dst, ret, TypeSet::NUMBER);
+                return Ok(false);
+            }
+
+            // Fast path 1h: zero-GC `Number(x)` for primitives/strings (deopts on objects/symbols/bigints).
+            if argc <= 1
+                && self.snap.number_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                if argc == 0 {
+                    let zero = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
+                    self.set_reg(dst, zero, TypeSet::INT32);
+                } else {
+                    let arg0 = self.state[start];
+                    let ret = self
+                        .b
+                        .emit_val(Op::CallRuntime(RuntimeFn::ToNumber, vec![arg0]), Some(fs));
+                    self.b.emit_void(Op::GuardNotHole(ret), Some(fs));
+                    self.set_reg(dst, ret, TypeSet::NUMBER);
+                }
+                return Ok(false);
+            }
+
+            // Fast path 1j: safepoint-backed `Reflect.get(target, key[, receiver])`.
+            if (2..=3).contains(&argc)
+                && self.snap.reflect_get_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                self.is_pure_read_only = false;
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let target_v = self.state[start];
+                let key_v = self.state[start + 1];
+                let recv_v = if argc == 3 {
+                    self.state[start + 2]
+                } else {
+                    target_v
+                };
+                let ret = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::ReflectGet, vec![target_v, key_v, recv_v]),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, ret, TypeSet::ANY_JS);
+                return Ok(false);
+            }
+
+            // Fast path 1i: inline global `isNaN(x)` for numeric operands (`x !== x`).
+            if argc == 1
+                && self.snap.is_nan_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                if self.state_ty[start] == TypeSet::INT32 {
+                    let fval = self.c_val(ConstVal::Raw(RawValue::FALSE));
+                    self.set_reg(dst, fval, TypeSet::BOOL);
+                } else {
+                    let arg0 = self.state[start];
+                    let f = self.guard_unbox_f64_val(arg0, fs);
+                    let is_nan = self.b.emit_val(Op::CmpF64(FloatCmp::Ne, f, f), None);
+                    let boxed = self.box_bool_inverted(is_nan, false);
+                    self.set_reg(dst, boxed, TypeSet::BOOL);
+                }
+                return Ok(false);
+            }
+
+            // Fast path 1g: inline `String.prototype.charCodeAt(i)` for in-bounds Latin-1 code units.
+            if argc == 1
+                && self.snap.string_char_code_at_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let str_val = self.reg_val(this_reg);
+                self.b.emit_void(Op::GuardString(str_val), Some(fs));
+                let idx_val = self.state[start];
+                let idx = self.guard_unbox_i32_val(idx_val, fs);
+                let len = self
+                    .b
+                    .emit_val(Op::Intrinsic(IntrinsicOp::StringLength(str_val)), None);
+                self.b.emit_void(Op::GuardBounds(idx, len), Some(fs));
+                let ch = self.b.emit_val(
+                    Op::Intrinsic(IntrinsicOp::StringChar(str_val, idx)),
+                    Some(fs),
+                );
+                let byte = self
+                    .b
+                    .emit_val(Op::Intrinsic(IntrinsicOp::Latin1CharByte(ch)), None);
+                self.box_set_i32(dst, byte);
                 return Ok(false);
             }
 
@@ -272,17 +396,15 @@ impl GraphCtx {
         Ok(false)
     }
 
-    pub(super) fn emit_store_literal(
-        &mut self,
-        dst: RegisterOperand,
-        index: IndexOperand,
-    ) -> Result<(), BuildFailure> {
+    fn emit_string_const_val(&mut self, index: IndexOperand) -> Result<ValueId, BuildFailure> {
         let idx = usize::from(index);
         if let Some(perm_raw) = self.snap.string_literal_raws.get(idx).copied().flatten() {
             let v = self.c_val(ConstVal::Raw(perm_raw));
             self.perm_str_vals.insert(v);
-            self.set_reg(dst, v, TypeSet::STRING);
-            return Ok(());
+            if let Some(b) = self.snap.string_literal_bytes.get(idx).copied().flatten() {
+                self.latin1_char_vals.insert(v, Some(b));
+            }
+            return Ok(v);
         }
         let Some(s) = self
             .snap
@@ -297,8 +419,38 @@ impl GraphCtx {
         let raw = tv.raw();
         drop(tv);
         self.string_consts.push(s);
-        let v = self.c_val(ConstVal::Raw(raw));
+        Ok(self.c_val(ConstVal::Raw(raw)))
+    }
+
+    pub(super) fn emit_store_literal(
+        &mut self,
+        dst: RegisterOperand,
+        index: IndexOperand,
+    ) -> Result<(), BuildFailure> {
+        let v = self.emit_string_const_val(index)?;
         self.set_reg(dst, v, TypeSet::STRING);
+        Ok(())
+    }
+
+    pub(super) fn emit_store_regexp(
+        &mut self,
+        dst: RegisterOperand,
+        pattern_index: IndexOperand,
+        flags_index: IndexOperand,
+        next_pc: u32,
+    ) -> Result<(), BuildFailure> {
+        self.is_pure_read_only = false;
+        let pat = self.emit_string_const_val(pattern_index)?;
+        let flg = self.emit_string_const_val(flags_index)?;
+        let mode = self.c_val(ConstVal::Raw(RawValue::from_i32(2)));
+        let after_fs = self
+            .after_call_frame_state(next_pc, dst)
+            .ok_or(BuildFailure::Unsupported)?;
+        let re = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::GetKeyedGeneric, vec![pat, flg, mode]),
+            Some(after_fs),
+        );
+        self.set_reg(dst, re, TypeSet::OBJECT);
         Ok(())
     }
 
@@ -702,7 +854,8 @@ impl GraphCtx {
         let arr = self.reg_val(this_reg);
         let val = self.state[arg_idx];
         let val_ty = self.state_ty[arg_idx];
-        let val_wb = val_ty.contains(TypeSet::OBJECT);
+        let val_wb = !self.perm_str_vals.contains(&val)
+            && val_ty.intersects(TypeSet::OBJECT | TypeSet::STRING);
         let proto_ref = self.consts.intern(self.snap.array_proto);
 
         let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
@@ -1041,7 +1194,17 @@ impl GraphCtx {
             .copied()
             .unwrap_or((call_state::UNINITIALIZED, None));
         if cstate == call_state::UNINITIALIZED {
-            return self.emit_cold_unreached_or_needs_fb(pc);
+            if self.can_soft_deopt_cold() {
+                return self.emit_cold_unreached_or_needs_fb(pc);
+            }
+            if !(self.snap.invocation_count >= 64
+                && !self.in_osr_tail
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })))
+            {
+                return Err(BuildFailure::NeedsFeedback);
+            }
+            // Mature hot function whose entry/header call site never populated call feedback:
+            // fall through to safepoint `CallJs` instead of stalling in `NeedsFeedback` forever.
         }
         let argc = usize::from(argument_count);
         let start = usize::from(args_start);
@@ -1169,6 +1332,14 @@ impl GraphCtx {
             (RuntimeFn::SetHas, false, TypeSet::BOOL)
         } else if self.snap.set_delete_fn == Some(target_cell) {
             (RuntimeFn::SetDelete, false, TypeSet::BOOL)
+        } else if self.snap.weak_map_get_fn == Some(target_cell) {
+            (RuntimeFn::WeakMapGet, false, TypeSet::ANY_JS)
+        } else if self.snap.weak_map_set_fn == Some(target_cell) {
+            (RuntimeFn::WeakMapSet, true, TypeSet::OBJECT)
+        } else if self.snap.weak_map_has_fn == Some(target_cell) {
+            (RuntimeFn::WeakMapHas, false, TypeSet::BOOL)
+        } else if self.snap.weak_map_delete_fn == Some(target_cell) {
+            (RuntimeFn::WeakMapDelete, false, TypeSet::BOOL)
         } else {
             return Ok(false);
         };

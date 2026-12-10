@@ -170,7 +170,9 @@ pub(super) fn response(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsRes
             }
         }
         ResponseType::Blob => {
-            let (bytes, mime) = with(&data, |x| (x.received.clone(), final_mime(x).serialize()));
+            let (bytes, mime) = with(&data, |x| {
+                (x.received.take_vec(), final_mime(x).serialize())
+            });
             let array = JsUint8Array::from_iter(bytes, cx)?;
             let parts = native::array(cx, vec![array.into()]);
             let blob = native::construct_global(cx, "Blob", &[parts])?;
@@ -196,7 +198,12 @@ pub(super) fn response(this: &JsValue, _: &[JsValue], cx: &mut Context) -> JsRes
         }
         ResponseType::Empty | ResponseType::Text => unreachable!("answered above"),
     };
-    with(&data, |x| x.object = HeapVal::from_js_value(made.clone()));
+    with(&data, |x| {
+        x.object = HeapVal::from_js_value(made.clone());
+        // The response object is now cached for all subsequent `.response` reads (and `responseType`
+        // cannot change once DONE), so release the raw byte buffer immediately.
+        x.received.clear();
+    });
     Ok(made)
 }
 

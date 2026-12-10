@@ -407,3 +407,147 @@ fn live_seekable_range_and_remove_change_type() {
         |c| matches!(c.kind, Command::MseRemoveRange { start, end, .. } if start == 0. && end == 2.)
     ));
 }
+
+fn setup_playing_mse(page: &mut Page) -> (MediaCommand, u32, u32) {
+    page.eval(
+        r#"
+        v.muted = true;
+        for (const ev of ['waiting', 'canplay', 'playing']) {
+            v.addEventListener(ev, () => log.push(ev + ':' + v.readyState));
+        }
+        globalThis.ms = new MediaSource();
+        v.srcObject = ms;
+        "#,
+    );
+    let (load_cmd, source_id) = find_load_mse(&page.document.take_media_commands());
+    page.eval(
+        r#"
+        globalThis.sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+        sb.appendBuffer(new Uint8Array([1, 2, 3]));
+        "#,
+    );
+    let cmds = page.document.take_media_commands();
+    let (buffer_id, req1) = cmds
+        .iter()
+        .find_map(|c| match c.kind {
+            Command::MseAppendBuffer { buffer_id, .. } => Some((buffer_id, c.request_id)),
+            _ => None,
+        })
+        .expect("append1");
+    for upd in [
+        Update::MseBufferUpdated {
+            source_id,
+            buffer_id,
+            request_id: req1,
+            buffered: vec![(0.0, 5.0)],
+            timestamp_offset: None,
+            active: true,
+            duration: Some(30.0),
+        },
+        Update::Metadata {
+            duration: 30.0,
+            width: 640,
+            height: 360,
+            seekable: true,
+        },
+        Update::FrameReady,
+    ] {
+        page.document
+            .media_update(&mut page.runtime, load_cmd.node, load_cmd.generation, upd)
+            .expect("init update");
+    }
+    page.eval("v.play().catch(() => {});");
+    let play_req = page
+        .document
+        .take_media_commands()
+        .into_iter()
+        .find(|c| matches!(c.kind, Command::Play))
+        .expect("play")
+        .request_id;
+    page.document
+        .media_update(
+            &mut page.runtime,
+            load_cmd.node,
+            load_cmd.generation,
+            Update::Playing {
+                request_id: play_req,
+            },
+        )
+        .expect("playing");
+    page.eval("log.length = 0;");
+    (load_cmd, source_id, buffer_id)
+}
+
+#[test]
+fn mse_ready_state_drops_to_waiting_on_underrun_and_recovers_on_append() {
+    let mut page = mse_page();
+    let (load_cmd, source_id, buffer_id) = setup_playing_mse(&mut page);
+
+    // 播放到已缓冲终点 5.0s：应降级为 HAVE_CURRENT_DATA(2) 并派发 waiting。
+    page.document
+        .media_update(
+            &mut page.runtime,
+            load_cmd.node,
+            load_cmd.generation,
+            Update::Time { current_time: 5.0 },
+        )
+        .expect("time underrun");
+    assert_eq!(page.eval("String(v.readyState)"), "2");
+    assert_eq!(page.eval("log.join(',')"), "waiting:2");
+
+    // 追加后续缓冲至 10.0s：应升回 HAVE_FUTURE_DATA(3) 并依次派发 canplay、playing。
+    page.eval("log.length = 0; sb.appendBuffer(new Uint8Array([4, 5, 6]));");
+    let req2 = page
+        .document
+        .take_media_commands()
+        .into_iter()
+        .find(|c| matches!(c.kind, Command::MseAppendBuffer { .. }))
+        .expect("append2")
+        .request_id;
+    page.document
+        .media_update(
+            &mut page.runtime,
+            load_cmd.node,
+            load_cmd.generation,
+            Update::MseBufferUpdated {
+                source_id,
+                buffer_id,
+                request_id: req2,
+                buffered: vec![(0.0, 10.0)],
+                timestamp_offset: None,
+                active: true,
+                duration: Some(30.0),
+            },
+        )
+        .expect("buf2");
+    assert_eq!(page.eval("String(v.readyState)"), "3");
+    assert_eq!(page.eval("log.join(',')"), "canplay:3,playing:3");
+}
+
+#[test]
+fn mse_detached_source_and_buffers_reclaim_after_gc_and_sweep() {
+    let mut page = mse_page();
+    page.eval(
+        "var ms = new MediaSource();\
+         var url = URL.createObjectURL(ms);\
+         v.src = url;",
+    );
+    page.runtime.run_microtasks();
+    page.eval(
+        "var sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.42E01E\"');\
+         var wrMs = new WeakRef(ms);\
+         var wrSb = new WeakRef(sb);\
+         v.removeAttribute('src');\
+         v.load();\
+         URL.revokeObjectURL(url);\
+         ms = null;\
+         sb = null;",
+    );
+    page.runtime.run_microtasks();
+    page.document.sweep(&mut page.runtime);
+    assert_eq!(
+        page.eval("String(wrMs.deref() === undefined && wrSb.deref() === undefined)"),
+        "true",
+        "detached MediaSource and SourceBuffer must not be retained by host strong refs"
+    );
+}

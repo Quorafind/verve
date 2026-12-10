@@ -6,16 +6,18 @@
 //! lot as an [`ImageTable`]. An address the list stops naming, or the document no longer holds,
 //! leaves the table. The decoder wakes the page when it has finished a picture.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use verve_dom::canvas::{CanvasFrame, ImageBytes, decode, is_svg, unpremultiply};
+use verve_dom::canvas::{CanvasFrame, ImageBytes, decode_straight_rgba, is_svg};
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    DisplayList, Fill, ImageFrames, ImageKey, ImageTable, PaintItem, canvas_key, key_for_url,
+    DisplayList, Fill, ImageFrames, ImageKey, ImageTable, PaintItem, PaintItems, canvas_key,
+    key_for_url,
 };
 
 use crate::MemoryFields;
@@ -26,12 +28,75 @@ use crate::frames::{animated, frame_at};
 const MOST_PIXELS: u64 = 64 << 20;
 
 /// How long the list is still before the pictures far from the window are let go of.
-const RELEASE_AFTER: Duration = Duration::from_secs(1);
+const RELEASE_AFTER: Duration = Duration::from_secs(8);
 
 /// How many bytes of decoded pixels are kept for pictures the display list does not name now
 /// (hidden, or swapped by a `:hover`), so that showing them again is not blank. The least
 /// recently named go first.
 const IDLE_BUDGET: usize = 24 << 20;
+
+/// Hard upper bound on all currently decoded bitmap pixels in one page, evicted LRU when exceeded.
+const ACTIVE_BUDGET: usize = 64 << 20;
+
+/// Upper bound on parallel decode workers per tab (bounded so multi-tab windows avoid thread bloat).
+const MAX_DECODE_WORKERS: usize = 4;
+
+struct QueueState {
+    jobs: VecDeque<Job>,
+    closed: bool,
+}
+
+struct DecodePool {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+impl DecodePool {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                jobs: VecDeque::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: Job) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return false;
+        }
+        guard.jobs.push_back(job);
+        drop(guard);
+        self.ready.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<Job> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(job) = guard.jobs.pop_front() {
+                return Some(job);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = true;
+        guard.jobs.clear();
+        drop(guard);
+        self.ready.notify_all();
+    }
+}
 
 struct Job {
     key: ImageKey,
@@ -41,6 +106,9 @@ struct Job {
     bytes: Arc<[u8]>,
     /// The size the header gave, checked before any pixel is decoded.
     natural: (u32, u32),
+    /// Maximum target device-pixel box (`(0, 0)` keeps full natural resolution).
+    max_draw: (u32, u32),
+    enqueued_at: Option<Instant>,
 }
 
 struct Done {
@@ -60,12 +128,18 @@ struct Known {
 
 /// Decodes a page's pictures off the page's thread and keeps the table of what came back.
 pub struct PageImages {
-    jobs: Option<Sender<Job>>,
+    pool: Option<Arc<DecodePool>>,
     done: Option<Receiver<Done>>,
     waker: Option<verve::Waker>,
+    /// Coalesces bursts of concurrent worker completions into a single isolate wakeup until drained.
+    woken: Arc<AtomicBool>,
     known: HashMap<usize, Known>,
-    /// The keys the display list names.
+    /// The keys the display list names near the viewport.
     named: HashSet<ImageKey>,
+    /// Largest target CSS-pixel draw size observed per near-viewport key (`(0, 0)` = unscaled).
+    named_sizes: HashMap<ImageKey, (u32, u32)>,
+    /// Window device scale factor used when downsampling oversized bitmaps on decode.
+    scale: f32,
     /// The bytes each key was handed to the decoder for, decoded or not.
     sent: HashMap<ImageKey, usize>,
     inflight: HashSet<ImageKey>,
@@ -86,11 +160,13 @@ pub struct PageImages {
     /// When the list last changed: the pictures it draws far from the window are let go of once it
     /// has been still for [`RELEASE_AFTER`].
     list_changed: Instant,
-    /// Whether the items the last list was made of draw a picture: the same items (a scroll
-    /// changes a list and not its items) are looked at once.
-    pictured: Option<(Arc<Vec<PaintItem>>, bool)>,
+    /// Cached full-list image keys for the last `PaintItems` allocation: a scroll changes a
+    /// `DisplayList` without changing its items, so full-page image scanning happens once per paint.
+    listed_cache: Option<(PaintItems, HashSet<ImageKey>)>,
     /// When (by `clock`) each decoded key stopped being named.
     idle: HashMap<ImageKey, u64>,
+    /// Last `clock` each decoded key was actively named (for `ACTIVE_BUDGET` LRU eviction).
+    touched: HashMap<ImageKey, u64>,
     clock: u64,
     published: Arc<ImageTable>,
     changed: bool,
@@ -102,14 +178,25 @@ impl Default for PageImages {
     }
 }
 
+impl Drop for PageImages {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.close();
+        }
+    }
+}
+
 impl PageImages {
     pub fn new() -> Self {
         Self {
-            jobs: None,
+            pool: None,
             done: None,
             waker: None,
+            woken: Arc::new(AtomicBool::new(false)),
             known: HashMap::new(),
             named: HashSet::new(),
+            named_sizes: HashMap::new(),
+            scale: 1.,
             sent: HashMap::new(),
             inflight: HashSet::new(),
             decoded: HashMap::new(),
@@ -120,8 +207,9 @@ impl PageImages {
             hidden: None,
             listed: HashSet::new(),
             list_changed: Instant::now(),
-            pictured: None,
+            listed_cache: None,
             idle: HashMap::new(),
+            touched: HashMap::new(),
             clock: 0,
             published: Arc::new(ImageTable::default()),
             changed: false,
@@ -133,6 +221,25 @@ impl PageImages {
         self.waker = Some(waker);
         // A thread started before the waker was known cannot use it: the next job starts another.
         self.lose_thread();
+    }
+
+    /// Sets the window's device pixel ratio used to size downsampled bitmap decodes.
+    pub fn set_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0. {
+            self.scale = scale.clamp(1., 3.);
+        }
+    }
+
+    /// Whether far-from-viewport decoded pictures or vectors are currently due to be released.
+    pub fn release_due(&self) -> bool {
+        self.list_changed.elapsed() >= RELEASE_AFTER && self.has_far_entries()
+    }
+
+    fn has_far_entries(&self) -> bool {
+        self.decoded
+            .keys()
+            .chain(self.vectors.keys())
+            .any(|key| self.listed.contains(key) && !self.named.contains(key))
     }
 
     /// Whether the decoder wakes the page itself, so that it need not be asked to come back.
@@ -150,13 +257,23 @@ impl PageImages {
         (list, viewport): (Option<&DisplayList>, (f32, f32)),
     ) {
         if let Some(list) = list {
-            // Which pictures are near the window depends on the scroll, but a list with none is
-            // not walked for each scroll of a page of thousands of rows.
-            if self.draws_pictures(list) {
-                self.named = names_in(list, viewport);
-                self.listed = names_in(list, (0., 0.));
+            // Full-list image keys depend only on `list.items`, not on scroll offsets, so scroll
+            // frames reuse `listed_cache` in O(1) and only scan chunks near the viewport.
+            self.refresh_listed_cache(list);
+            let has_pictures = self
+                .listed_cache
+                .as_ref()
+                .is_some_and(|(_, keys)| !keys.is_empty());
+            if has_pictures {
+                let (named, sizes) = names_and_sizes_in(list, viewport);
+                self.named = named;
+                self.named_sizes = sizes;
+                if let Some((_, keys)) = &self.listed_cache {
+                    self.listed.clone_from(keys);
+                }
             } else {
                 self.named.clear();
+                self.named_sizes.clear();
                 self.listed.clear();
             }
             self.list_changed = Instant::now();
@@ -182,21 +299,26 @@ impl PageImages {
             });
             let key = known.key;
             keys.insert(key);
-            if self.named.contains(&key)
-                && self.sent.get(&key) != Some(&version)
-                && is_svg(&image.bytes)
-            {
+            let target_draw = self.target_draw_size(key);
+            let needs_upgrade = !self.inflight.contains(&key)
+                && self.decoded.get(&key).is_some_and(|frames| {
+                    needs_resolution_upgrade(frames, image.natural, target_draw)
+                });
+            let not_sent = self.sent.get(&key) != Some(&version);
+            if self.named.contains(&key) && not_sent && is_svg(&image.bytes) {
                 // A drawing is rasterised by the shell, at the size it draws it.
                 self.vectors.insert(key, Arc::clone(&image.bytes));
                 self.sent.insert(key, version);
                 self.changed = true;
-            } else if self.named.contains(&key) && self.sent.get(&key) != Some(&version) {
+            } else if self.named.contains(&key) && (not_sent || needs_upgrade) {
                 let job = Job {
                     key,
                     version,
                     mime: image.mime.clone(),
                     bytes: Arc::clone(&image.bytes),
                     natural: image.natural,
+                    max_draw: target_draw,
+                    enqueued_at: verve_dom::img_trace::enabled().then(Instant::now),
                 };
                 if self.send(job) {
                     self.sent.insert(key, version);
@@ -219,37 +341,65 @@ impl PageImages {
         for key in self.decoded.keys() {
             if self.named.contains(key) {
                 self.idle.remove(key);
+                self.touched.insert(*key, self.clock);
             } else {
                 self.idle.entry(*key).or_insert(self.clock);
             }
         }
         self.idle.retain(|key, _| self.decoded.contains_key(key));
+        self.touched.retain(|key, _| self.decoded.contains_key(key));
         self.release_far();
         self.trim_idle();
+        self.trim_active();
         self.changed |= self.decoded.len() + self.vectors.len() != before;
     }
 
-    /// Whether the items of `list` draw a picture, looked at once for the same items.
-    fn draws_pictures(&mut self, list: &DisplayList) -> bool {
-        if let Some((items, any)) = &self.pictured
-            && Arc::ptr_eq(items, &list.items)
-        {
-            return *any;
+    fn target_draw_size(&self, key: ImageKey) -> (u32, u32) {
+        let Some(&(css_w, css_h)) = self.named_sizes.get(&key) else {
+            return (0, 0);
+        };
+        if css_w == 0 || css_h == 0 {
+            return (0, 0);
         }
-        let any = list.items.iter().any(|item| match item {
-            PaintItem::Image { .. } => true,
-            PaintItem::Box(item) => item
-                .background
-                .iter()
-                .any(|fill| picture_of(fill).is_some()),
-            PaintItem::PushMask(mask) => mask
-                .layers
-                .iter()
-                .any(|layer| layer.fills.iter().any(|fill| picture_of(fill).is_some())),
-            _ => false,
-        });
-        self.pictured = Some((Arc::clone(&list.items), any));
-        any
+        let mult = self.scale * 1.25;
+        let w = ((css_w as f32) * mult).ceil().max(64.) as u32;
+        let h = ((css_h as f32) * mult).ceil().max(64.) as u32;
+        (w, h)
+    }
+
+    fn refresh_listed_cache(&mut self, list: &DisplayList) {
+        if let Some((items, _)) = &self.listed_cache
+            && items.ptr_eq(&list.items)
+        {
+            return;
+        }
+        let mut keys = HashSet::new();
+        for item in list.items.iter() {
+            match item {
+                PaintItem::Image { image, .. } => {
+                    keys.insert(*image);
+                }
+                PaintItem::Box(item) => {
+                    keys.extend(item.background.iter().filter_map(picture_of));
+                }
+                PaintItem::PushMask(mask) => {
+                    for layer in &mask.layers {
+                        keys.extend(layer.fills.iter().filter_map(picture_of));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.listed_cache = Some((list.items.clone(), keys));
+    }
+
+    /// Whether the items of `list` draw a picture, looked at once for the same items.
+    #[cfg(test)]
+    fn draws_pictures(&mut self, list: &DisplayList) -> bool {
+        self.refresh_listed_cache(list);
+        self.listed_cache
+            .as_ref()
+            .is_some_and(|(_, keys)| !keys.is_empty())
     }
 
     /// Gives the table the pixels of the canvases the list names, at the generation it names, and
@@ -284,21 +434,39 @@ impl PageImages {
             .filter(|key| self.listed.contains(key) && !self.named.contains(key))
             .copied()
             .collect();
-        for key in far {
+        for key in far.iter().copied() {
             self.decoded.remove(&key);
             self.sent.remove(&key);
             self.idle.remove(&key);
+            self.touched.remove(&key);
             self.changed = true;
+        }
+        let far_vectors: Vec<ImageKey> = self
+            .vectors
+            .keys()
+            .filter(|key| self.listed.contains(key) && !self.named.contains(key))
+            .copied()
+            .collect();
+        for key in far_vectors.iter().copied() {
+            self.vectors.remove(&key);
+            self.sent.remove(&key);
+            self.changed = true;
+        }
+        if !far.is_empty() || !far_vectors.is_empty() {
+            verve_dom::img_trace::log(
+                "EVICT",
+                format_args!(
+                    "reason=far bitmaps={} vectors={}",
+                    far.len(),
+                    far_vectors.len()
+                ),
+            );
         }
     }
 
     /// How long until the far pictures are let go of, if there are any to be.
     pub fn next_release(&self) -> Option<Duration> {
-        let any = self
-            .decoded
-            .keys()
-            .any(|key| self.listed.contains(key) && !self.named.contains(key));
-        any.then(|| {
+        self.has_far_entries().then(|| {
             RELEASE_AFTER
                 .saturating_sub(self.list_changed.elapsed())
                 .max(Duration::from_millis(1))
@@ -307,50 +475,107 @@ impl PageImages {
 
     /// Drops the pixels of the longest unnamed pictures until the unnamed ones fit the budget.
     fn trim_idle(&mut self) {
-        let size = |frames: &ImageFrames| -> usize {
-            frames.frames.iter().map(|(bytes, _)| bytes.len()).sum()
-        };
         let mut held: usize = self
             .idle
             .keys()
             .filter_map(|key| self.decoded.get(key))
-            .map(|frames| size(frames))
+            .map(|frames| frames_bytes(frames))
             .sum();
+        let mut evicted = 0usize;
         while held > IDLE_BUDGET {
             let Some((&oldest, _)) = self.idle.iter().min_by_key(|(_, since)| **since) else {
                 return;
             };
             self.idle.remove(&oldest);
             self.sent.remove(&oldest);
+            self.touched.remove(&oldest);
             if let Some(frames) = self.decoded.remove(&oldest) {
-                held = held.saturating_sub(size(&frames));
+                held = held.saturating_sub(frames_bytes(&frames));
+                evicted += 1;
             }
+        }
+        if evicted > 0 {
+            verve_dom::img_trace::log(
+                "EVICT",
+                format_args!(
+                    "reason=idle count={evicted} held_mb={:.1}",
+                    held as f64 / (1024.0 * 1024.0)
+                ),
+            );
         }
     }
 
-    /// Hands `job` to the decoder; answers whether it went.
+    /// Enforces [`ACTIVE_BUDGET`] across all decoded bitmaps, evicting least-recently-named first.
+    fn trim_active(&mut self) {
+        let mut held: usize = self.decoded.values().map(|f| frames_bytes(f)).sum();
+        let mut evicted = 0usize;
+        while held > ACTIVE_BUDGET && self.decoded.len() > 1 {
+            let victim = self
+                .decoded
+                .keys()
+                .min_by_key(|key| {
+                    let is_named = u8::from(self.named.contains(key));
+                    let stamp = self.touched.get(key).copied().unwrap_or(0);
+                    (is_named, stamp)
+                })
+                .copied();
+            let Some(victim) = victim else {
+                return;
+            };
+            self.idle.remove(&victim);
+            self.touched.remove(&victim);
+            self.sent.remove(&victim);
+            if let Some(frames) = self.decoded.remove(&victim) {
+                held = held.saturating_sub(frames_bytes(&frames));
+                self.changed = true;
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            verve_dom::img_trace::log(
+                "EVICT",
+                format_args!(
+                    "reason=active count={evicted} held_mb={:.1}",
+                    held as f64 / (1024.0 * 1024.0)
+                ),
+            );
+        }
+    }
+
+    /// Drains newly decoded images from worker threads and runs viewport release / cache trimming
+    /// without requiring a full DOM or image-map snapshot from the document.
+    pub fn poll_decoded(&mut self) {
+        self.receive();
+        let before = self.decoded.len() + self.vectors.len();
+        self.release_far();
+        self.trim_idle();
+        self.trim_active();
+        self.changed |= self.decoded.len() + self.vectors.len() != before;
+    }
+
+    /// Hands `job` to the decoder pool; answers whether it went.
     fn send(&mut self, job: Job) -> bool {
-        if self.jobs.is_none() && !self.start() {
+        if self.pool.is_none() && !self.start() {
             return false;
         }
         let key = job.key;
-        let sent = self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok());
+        let sent = self.pool.as_ref().is_some_and(|pool| pool.push(job));
         if sent {
             self.inflight.insert(key);
         }
         sent
     }
 
-    /// Forgets the decoding thread and the pictures it had yet to answer, which are asked again.
+    /// Forgets the decoding pool and the pictures it had yet to answer, which are asked again.
     fn lose_thread(&mut self) {
         for key in self.inflight.drain() {
             self.sent.remove(&key);
         }
-        self.jobs = None;
+        if let Some(pool) = self.pool.take() {
+            pool.close();
+        }
         self.done = None;
+        self.woken.store(false, Ordering::Release);
     }
 
     /// Drops all decoded image pixels, vector/canvas surfaces, and stops the idle decoder thread
@@ -360,6 +585,7 @@ impl PageImages {
         self.known.clear();
         self.known.shrink_to_fit();
         self.named.clear();
+        self.named_sizes.clear();
         self.sent.clear();
         self.decoded.clear();
         self.decoded.shrink_to_fit();
@@ -370,44 +596,64 @@ impl PageImages {
         self.clocks.clear();
         self.patched = None;
         self.listed.clear();
-        self.pictured = None;
+        self.listed_cache = None;
         self.idle.clear();
+        self.touched.clear();
         self.published = Arc::new(ImageTable::default());
         self.changed = true;
     }
 
-    /// Starts the decoding thread; answers whether there is one.
+    /// Starts the parallel decoding pool; answers whether at least one worker started.
     fn start(&mut self) -> bool {
-        let (jobs, queue) = channel::<Job>();
+        let pool = Arc::new(DecodePool::new());
         let (finished, done) = channel::<Done>();
-        let waker = self.waker.clone();
-        let started = std::thread::Builder::new()
-            .name("verve-image-decoder".into())
-            .spawn(move || {
-                for job in queue {
-                    // A decoder that panics on a picture is that picture's loss, not the page's.
-                    let frames = catch_unwind(AssertUnwindSafe(|| still(&job))).unwrap_or(None);
-                    let answer = Done {
-                        key: job.key,
-                        version: job.version,
-                        frames,
-                    };
-                    if finished.send(answer).is_err() {
-                        return;
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get().clamp(2, MAX_DECODE_WORKERS));
+        let mut spawned = 0usize;
+        for index in 0..workers {
+            let pool = Arc::clone(&pool);
+            let finished = finished.clone();
+            let waker = self.waker.clone();
+            let woken = Arc::clone(&self.woken);
+            let started = std::thread::Builder::new()
+                .name(format!("verve-image-decoder-{index}"))
+                .spawn(move || {
+                    while let Some(job) = pool.pop() {
+                        // A decoder that panics on a picture is that picture's loss, not the page's.
+                        let frames = catch_unwind(AssertUnwindSafe(|| still(&job))).unwrap_or(None);
+                        let answer = Done {
+                            key: job.key,
+                            version: job.version,
+                            frames,
+                        };
+                        if finished.send(answer).is_err() {
+                            return;
+                        }
+                        if let Some(wake) = &waker
+                            && !woken.swap(true, Ordering::AcqRel)
+                        {
+                            wake();
+                        }
                     }
-                    if let Some(wake) = &waker {
-                        wake();
-                    }
-                }
-            });
-        if started.is_ok() {
-            self.jobs = Some(jobs);
-            self.done = Some(done);
+                });
+            if started.is_ok() {
+                spawned += 1;
+            }
         }
-        started.is_ok()
+        if spawned > 0 {
+            self.pool = Some(pool);
+            self.done = Some(done);
+            true
+        } else {
+            pool.close();
+            false
+        }
     }
 
     fn receive(&mut self) {
+        // Clear the coalescing flag before draining so any completion arriving concurrently
+        // after our last `try_recv()` is guaranteed to trigger a fresh wakeup.
+        self.woken.store(false, Ordering::Release);
         loop {
             let Some(done) = &self.done else { return };
             match done.try_recv() {
@@ -416,8 +662,8 @@ impl PageImages {
                     self.take(finished);
                 }
                 Err(TryRecvError::Empty) => return,
-                // The thread is gone with jobs unanswered: they are asked again, by a new
-                // thread, so the page is not waited on for ever.
+                // The pool is gone with jobs unanswered: they are asked again, by a new
+                // pool, so the page is not waited on for ever.
                 Err(TryRecvError::Disconnected) => {
                     self.lose_thread();
                     return;
@@ -433,7 +679,9 @@ impl PageImages {
         }
         if let Some(frames) = finished.frames {
             self.decoded.insert(finished.key, Arc::new(frames));
+            self.touched.insert(finished.key, self.clock);
             self.changed = true;
+            self.trim_active();
         }
     }
 
@@ -579,47 +827,124 @@ fn surface(frame: &CanvasFrame) -> ImageFrames {
     }
 }
 
-/// The keys of the pictures `list` draws within a viewport of `viewport` of the window.
-fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
+fn frames_bytes(frames: &ImageFrames) -> usize {
+    frames.frames.iter().map(|(bytes, _)| bytes.len()).sum()
+}
+
+fn needs_resolution_upgrade(frames: &ImageFrames, natural: (u32, u32), target: (u32, u32)) -> bool {
+    if frames.frames.len() > 1 || target.0 == 0 || target.1 == 0 {
+        return false;
+    }
+    let want_w = target.0.min(natural.0);
+    let want_h = target.1.min(natural.1);
+    (want_w > frames.width && want_w * 2 > frames.width * 3)
+        || (want_h > frames.height && want_h * 2 > frames.height * 3)
+}
+
+fn track_image_size(
+    named: &mut HashSet<ImageKey>,
+    sizes: &mut HashMap<ImageKey, (u32, u32)>,
+    key: ImageKey,
+    draw: (u32, u32),
+) {
+    named.insert(key);
+    sizes
+        .entry(key)
+        .and_modify(|cur| {
+            if cur.0 == 0 || draw.0 == 0 {
+                *cur = (0, 0);
+            } else {
+                cur.0 = cur.0.max(draw.0);
+                cur.1 = cur.1.max(draw.1);
+            }
+        })
+        .or_insert(draw);
+}
+
+fn placed_rect(bounds: Rect, shift: [f32; 2], transform: Option<[f32; 6]>) -> Rect {
+    let at = Rect::new(
+        bounds.x - shift[0],
+        bounds.y - shift[1],
+        bounds.width,
+        bounds.height,
+    );
+    transform.map_or(at, |m| map_rect(at, m))
+}
+
+/// The keys of the pictures `list` draws near the window, along with each key's largest target
+/// CSS-pixel draw size (`(0, 0)` when viewport culling is disabled or size is unconstrained).
+fn names_and_sizes_in(
+    list: &DisplayList,
+    viewport: (f32, f32),
+) -> (HashSet<ImageKey>, HashMap<ImageKey, (u32, u32)>) {
     let mut named = HashSet::new();
-    let near = (viewport.0 > 0. && viewport.1 > 0.)
-        .then(|| Rect::new(-viewport.0, -viewport.1, viewport.0 * 3., viewport.1 * 3.));
-    for placed in list.placed(&|_| None) {
-        let (bounds, keys): (Rect, Vec<ImageKey>) = match placed.item {
-            PaintItem::Image { image, bounds, .. } => (*bounds, vec![*image]),
-            PaintItem::Box(item) => (
-                item.bounds,
-                item.background.iter().filter_map(picture_of).collect(),
-            ),
-            _ => continue,
-        };
-        let mut at = Rect::new(
-            bounds.x - placed.shift[0],
-            bounds.y - placed.shift[1],
-            bounds.width,
-            bounds.height,
-        );
-        if let Some(m) = placed.transform {
-            at = map_rect(at, m);
-        }
-        if near.is_none_or(|near| near.intersection(&at).is_some()) {
-            named.extend(keys);
+    let mut sizes: HashMap<ImageKey, (u32, u32)> = HashMap::new();
+    let near = (viewport.0 > 0. && viewport.1 > 0.).then(|| {
+        Rect::new(
+            -viewport.0 * 0.25,
+            -viewport.1 * 0.5,
+            viewport.0 * 1.5,
+            viewport.1 * 2.,
+        )
+    });
+    let (placed_items, masks) = list.placed_masked(&|_| None, near);
+    for placed in placed_items {
+        match placed.item {
+            PaintItem::Image { image, bounds, .. } => {
+                let at = placed_rect(*bounds, placed.shift, placed.transform);
+                if near.is_none_or(|near| near.intersection(&at).is_some()) {
+                    let draw = near.map_or((0, 0), |_| {
+                        (
+                            at.width.ceil().max(1.) as u32,
+                            at.height.ceil().max(1.) as u32,
+                        )
+                    });
+                    track_image_size(&mut named, &mut sizes, *image, draw);
+                }
+            }
+            PaintItem::Box(item) => {
+                let at = placed_rect(item.bounds, placed.shift, placed.transform);
+                if near.is_some_and(|near| near.intersection(&at).is_none()) {
+                    continue;
+                }
+                for fill in &item.background {
+                    if let Fill::Picture {
+                        image, area, tile, ..
+                    } = fill
+                    {
+                        let draw = near.map_or((0, 0), |_| {
+                            (
+                                tile.width.max(area.width).ceil().max(1.) as u32,
+                                tile.height.max(area.height).ceil().max(1.) as u32,
+                            )
+                        });
+                        track_image_size(&mut named, &mut sizes, *image, draw);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    for mask in list.placed_masked(&|_| None, None).1 {
-        let (item, shift) = (mask.item, mask.shift);
-        let at = Rect::new(
-            item.bounds.x - shift[0],
-            item.bounds.y - shift[1],
-            item.bounds.width,
-            item.bounds.height,
-        );
+    for mask in masks {
+        let at = placed_rect(mask.item.bounds, mask.shift, None);
         if near.is_none_or(|near| near.intersection(&at).is_some()) {
-            let fills = item.layers.iter().flat_map(|layer| &layer.fills);
-            named.extend(fills.filter_map(picture_of));
+            for key in mask
+                .item
+                .layers
+                .iter()
+                .flat_map(|layer| &layer.fills)
+                .filter_map(picture_of)
+            {
+                track_image_size(&mut named, &mut sizes, key, (0, 0));
+            }
         }
     }
-    named
+    (named, sizes)
+}
+
+#[cfg(test)]
+fn names_in(list: &DisplayList, viewport: (f32, f32)) -> HashSet<ImageKey> {
+    names_and_sizes_in(list, viewport).0
 }
 
 fn map_rect(r: Rect, m: [f32; 6]) -> Rect {
@@ -654,23 +979,104 @@ fn picture_of(fill: &Fill) -> Option<ImageKey> {
     }
 }
 
+/// Minimum source pixel count (`512x512` = 1 MiB BGRA) before CPU downsampling runs; smaller
+/// thumbnails and avatars skip CPU `Triangle` resize (~40% decode savings) and let the GPU filter.
+const MIN_DOWNSAMPLE_PIXELS: u64 = 512 * 512;
+
+/// Computes an aspect-preserving target size when an image is significantly larger (>2x pixels)
+/// than its rendered target box (preserving coverage for `object-fit: cover`), or `None` when
+/// keeping native resolution.
+fn downsample_target(natural: (u32, u32), max_draw: (u32, u32)) -> Option<(u32, u32)> {
+    let (nw, nh) = natural;
+    let (mw, mh) = max_draw;
+    if nw == 0 || nh == 0 || mw == 0 || mh == 0 {
+        return None;
+    }
+    let src_px = u64::from(nw) * u64::from(nh);
+    if src_px <= MIN_DOWNSAMPLE_PIXELS {
+        return None;
+    }
+    let scale = (mw as f32 / nw as f32).max(mh as f32 / nh as f32);
+    if scale >= 0.7 {
+        return None;
+    }
+    let tw = ((nw as f32) * scale).round().clamp(1., nw as f32) as u32;
+    let th = ((nh as f32) * scale).round().clamp(1., nh as f32) as u32;
+    let dst_px = u64::from(tw) * u64::from(th);
+    (dst_px * 2 <= src_px).then_some((tw, th))
+}
+
 /// The picture of `job` as the shell draws it: straight-alpha BGRA.
 fn still(job: &Job) -> Option<ImageFrames> {
     if u64::from(job.natural.0) * u64::from(job.natural.1) > MOST_PIXELS {
         return None;
     }
+    let trace_on = verve_dom::img_trace::enabled();
+    let t_start = trace_on.then(Instant::now);
+    let wait_ms = job
+        .enqueued_at
+        .map_or(0.0, |q| q.elapsed().as_secs_f64() * 1000.0);
     if let Some(frames) = animated(&job.bytes) {
+        if let Some(t) = t_start {
+            verve_dom::img_trace::log(
+                "DECODE",
+                format_args!(
+                    "anim=1 wait_ms={wait_ms:.1} total_ms={:.1} frames={} out={}x{} kb={:.1}",
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    frames.frames.len(),
+                    frames.width,
+                    frames.height,
+                    job.bytes.len() as f64 / 1024.0,
+                ),
+            );
+        }
         return Some(frames);
     }
-    let image = decode(&job.bytes, job.mime.as_deref()).ok()?;
-    let mut pixels = image.pixels.to_vec();
-    unpremultiply(&mut pixels);
+    let t_dec = trace_on.then(Instant::now);
+    let (mut width, mut height, mut pixels) =
+        decode_straight_rgba(&job.bytes, job.mime.as_deref()).ok()?;
+    let dec_ms = t_dec.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if pixels.len() != expected {
+        return None;
+    }
+    let nat = (width, height);
+    let t_res = trace_on.then(Instant::now);
+    if let Some((tw, th)) = downsample_target((width, height), job.max_draw) {
+        let buf = image::RgbaImage::from_raw(width, height, pixels)?;
+        let resized = image::imageops::resize(&buf, tw, th, image::imageops::FilterType::Triangle);
+        width = tw;
+        height = th;
+        pixels = resized.into_raw();
+    }
+    let res_ms = t_res.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let t_swap = trace_on.then(Instant::now);
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
+    if let Some(t) = t_start {
+        let swap_ms = t_swap.map_or(0.0, |ts| ts.elapsed().as_secs_f64() * 1000.0);
+        verve_dom::img_trace::log(
+            "DECODE",
+            format_args!(
+                "anim=0 wait_ms={wait_ms:.1} dec_ms={dec_ms:.1} resize_ms={res_ms:.1} swap_ms={swap_ms:.1} total_ms={:.1} nat={}x{} max={}x{} out={}x{} kb={:.1} mime={}",
+                t.elapsed().as_secs_f64() * 1000.0,
+                nat.0,
+                nat.1,
+                job.max_draw.0,
+                job.max_draw.1,
+                width,
+                height,
+                job.bytes.len() as f64 / 1024.0,
+                job.mime.as_deref().unwrap_or("-"),
+            ),
+        );
+    }
     Some(ImageFrames {
-        width: image.width,
-        height: image.height,
+        width,
+        height,
         frames: vec![(Arc::from(pixels), Duration::ZERO)],
         loops: 1,
     })
@@ -841,9 +1247,11 @@ mod tests {
     #[test]
     fn only_the_pictures_within_a_viewport_of_the_window_are_named() {
         let mut list = list_naming(&["http://h/near.png", "http://h/far.png"]);
-        if let PaintItem::Image { bounds, .. } = &mut std::sync::Arc::make_mut(&mut list.items)[1] {
-            *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
-        }
+        list.items.mutate_at(1, |item| {
+            if let PaintItem::Image { bounds, .. } = item {
+                *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
+            }
+        });
         let named = names_in(&list, (100., 100.));
         assert!(named.contains(&key_for_url("http://h/near.png")));
         assert!(!named.contains(&key_for_url("http://h/far.png")));
@@ -921,9 +1329,11 @@ mod tests {
         let mut list = list_naming(&["http://h/far.png"]);
         settle(&mut images, &page, &list);
         assert_eq!(images.table().0.len(), 1);
-        if let PaintItem::Image { bounds, .. } = &mut std::sync::Arc::make_mut(&mut list.items)[0] {
-            *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
-        }
+        list.items.mutate_at(0, |item| {
+            if let PaintItem::Image { bounds, .. } = item {
+                *bounds = verve_dom::Rect::new(0., 10_000., 1., 1.);
+            }
+        });
         images.sync(&page, &HashMap::new(), (Some(&list), (100., 100.)));
         assert_eq!(images.table().0.len(), 1);
         assert!(images.next_release().is_some());
@@ -932,5 +1342,91 @@ mod tests {
         let (table, changed) = images.table();
         assert!(changed && table.is_empty());
         assert!(images.next_release().is_none());
+    }
+
+    #[test]
+    fn downsample_target_scales_oversized_bitmaps_and_keeps_small_ones() {
+        assert_eq!(downsample_target((1200, 800), (300, 200)), Some((300, 200)));
+        // `object-fit: cover` protection: use the larger axis scale so neither axis blurs.
+        assert_eq!(downsample_target((2000, 200), (1000, 180)), None);
+        assert_eq!(downsample_target((300, 200), (260, 180)), None);
+        // Medium/small cover thumbnails (<= 512x512) skip CPU resize and let GPU sample directly.
+        assert_eq!(downsample_target((336, 190), (178, 100)), None);
+        assert_eq!(downsample_target((96, 96), (64, 64)), None);
+        assert_eq!(downsample_target((1200, 800), (0, 0)), None);
+    }
+
+    #[test]
+    fn release_due_fires_after_delay_and_drops_far_vectors() {
+        let mut images = PageImages::new();
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'></svg>";
+        let page = HashMap::from([(
+            "http://h/icon.svg".to_owned(),
+            ImageBytes {
+                mime: Some("image/svg+xml".into()),
+                bytes: Arc::from(&svg[..]),
+                natural: (10, 10),
+            },
+        )]);
+        let mut list = list_naming(&["http://h/icon.svg"]);
+        images.sync(&page, &HashMap::new(), (Some(&list), (100., 100.)));
+        assert!(
+            images
+                .table()
+                .0
+                .vector(key_for_url("http://h/icon.svg"))
+                .is_some()
+        );
+        list.items.mutate_at(0, |item| {
+            if let PaintItem::Image { bounds, .. } = item {
+                *bounds = verve_dom::Rect::new(0., 10_000., 10., 10.);
+            }
+        });
+        images.sync(&page, &HashMap::new(), (Some(&list), (100., 100.)));
+        assert!(!images.release_due());
+        images.list_changed = Instant::now() - RELEASE_AFTER;
+        assert!(images.release_due());
+        images.sync(&page, &HashMap::new(), (None, (100., 100.)));
+        assert!(
+            images
+                .table()
+                .0
+                .vector(key_for_url("http://h/icon.svg"))
+                .is_none()
+        );
+        assert!(!images.release_due());
+    }
+
+    #[test]
+    fn poll_decoded_drains_parallel_batch_without_resyncing_document_snapshot() {
+        let mut images = PageImages::new();
+        let mut page = HashMap::new();
+        let mut urls = Vec::new();
+        for i in 0..16 {
+            let url = format!("http://h/pic-{i}.png");
+            page.insert(
+                url.clone(),
+                ImageBytes {
+                    mime: Some("image/png".into()),
+                    bytes: Arc::from(RED),
+                    natural: (1, 1),
+                },
+            );
+            urls.push(url);
+        }
+        let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let list = list_naming(&url_refs);
+        images.sync(&page, &HashMap::new(), (Some(&list), (0., 0.)));
+        for _ in 0..500 {
+            if images.pending() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            images.poll_decoded();
+        }
+        assert_eq!(images.pending(), 0);
+        let (table, changed) = images.table();
+        assert!(changed);
+        assert_eq!(table.len(), 16);
     }
 }

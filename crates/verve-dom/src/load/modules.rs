@@ -20,9 +20,33 @@ fn is_local(url: &Url) -> bool {
     matches!(url.scheme(), "file" | "data" | "blob")
 }
 
+/// Who is waiting for a module dependency graph to finish fetching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Waiter {
+    /// A `<script type="module">` element waiting for its graph before execution.
+    Script(NodeId),
+    /// A runtime dynamic `import(expr)` call identified by the kernel's token id.
+    Dynamic(u64),
+    /// A `<link rel="modulepreload">` warming the module graph without blocking `load`.
+    Preload(NodeId),
+}
+
+impl Waiter {
+    fn node(self) -> Option<NodeId> {
+        match self {
+            Self::Script(node) | Self::Preload(node) => Some(node),
+            Self::Dynamic(_) => None,
+        }
+    }
+
+    fn blocks_load(self) -> bool {
+        matches!(self, Self::Script(_))
+    }
+}
+
 /// Where a module of a graph is.
 pub(crate) enum Mod {
-    /// Asked for; the scripts waiting for it are in `Load::waiters`.
+    /// Asked for; the waiters for it are in `Load::waiters`.
     Fetching,
     /// Here, and the addresses it imports.
     Done(Vec<Edge>),
@@ -56,17 +80,83 @@ pub(super) fn begin(context: &mut Context, node: NodeId) {
         }],
         None => edges_of(&text, &own, &map),
     };
+    let waiter = Waiter::Script(node);
     shared(context)
         .borrow_mut()
         .load
         .pending
-        .entry(node)
+        .entry(waiter)
         .or_default();
     let mut seen = HashSet::new();
     for edge in wanted {
-        need(context, node, &edge, true, &mut seen);
+        need(context, waiter, &edge, true, &mut seen);
     }
-    ready_if_done(context, node);
+    ready_if_done(context, waiter);
+}
+
+/// Whether `root` and every transitive static dependency it imports are already cached in
+/// `state.load.modules` (so a dynamic `import()` can resolve synchronously without network I/O).
+pub(super) fn graph_ready(state: &crate::state::State, root: &Url) -> bool {
+    let cache = state.load.modules.borrow();
+    let mut visited = HashSet::new();
+    let mut stack = vec![root.clone()];
+    while let Some(url) = stack.pop() {
+        if is_local(&url) {
+            continue;
+        }
+        let key = url.to_string();
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        let Some(Mod::Done(edges)) = state.load.mods.get(&key) else {
+            return false;
+        };
+        if !cache.contains_key(&key) {
+            return false;
+        }
+        for edge in edges {
+            if !edge.dynamic {
+                stack.push(edge.url.clone());
+            }
+        }
+    }
+    true
+}
+
+/// Starts fetching the module graph for a dynamic `import(expr)` target `url`.
+pub(super) fn begin_dynamic(context: &mut Context, url: Url, id: u64) {
+    let waiter = Waiter::Dynamic(id);
+    {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        state.load.dyn_urls.insert(id, url.to_string());
+        state.load.pending.entry(waiter).or_default();
+    }
+    let edge = Edge {
+        url,
+        dynamic: false,
+    };
+    let mut seen = HashSet::new();
+    need(context, waiter, &edge, true, &mut seen);
+    ready_if_done(context, waiter);
+}
+
+/// Starts non-blocking graph preload for `<link rel="modulepreload" href="...">`.
+pub(super) fn preload(context: &mut Context, node: NodeId, url: Url) {
+    let waiter = Waiter::Preload(node);
+    shared(context)
+        .borrow_mut()
+        .load
+        .pending
+        .entry(waiter)
+        .or_default();
+    let edge = Edge {
+        url,
+        dynamic: false,
+    };
+    let mut seen = HashSet::new();
+    need(context, waiter, &edge, false, &mut seen);
+    ready_if_done(context, waiter);
 }
 
 /// The addresses a module's source imports, from the module at `own`.
@@ -82,11 +172,11 @@ fn edges_of(source: &str, own: &Url, map: &Option<ImportMap>) -> Vec<Edge> {
         .collect()
 }
 
-/// `node`'s graph needs the module at `edge` (and what it imports): it is asked for if nobody
+/// `waiter`'s graph needs the module at `edge` (and what it imports): it is asked for if nobody
 /// has, and waited for if somebody has. `fatal` is whether the graph fails without it.
 fn need(
     context: &mut Context,
-    node: NodeId,
+    waiter: Waiter,
     edge: &Edge,
     fatal: bool,
     seen: &mut HashSet<(String, bool)>,
@@ -100,61 +190,75 @@ fn need(
     let known = {
         let state = shared(context);
         let mut state = state.borrow_mut();
-        match state.load.mods.get(&key) {
-            None => {
-                state.load.mods.insert(key.clone(), Mod::Fetching);
-                state
-                    .load
-                    .waiters
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(node, fatal);
-                state
-                    .load
-                    .pending
-                    .entry(node)
-                    .or_default()
-                    .insert(key.clone());
-                None
-            }
-            Some(Mod::Fetching) => {
-                let waiting = state.load.waiters.entry(key.clone()).or_default();
-                *waiting.entry(node).or_insert(false) |= fatal;
-                state
-                    .load
-                    .pending
-                    .entry(node)
-                    .or_default()
-                    .insert(key.clone());
-                Some(Vec::new())
-            }
-            Some(Mod::Done(edges)) => Some(edges.clone()),
-            Some(Mod::Failed) => {
-                if fatal {
-                    state.load.failed_graphs.insert(node);
+        let cached_source = state.load.modules.borrow().contains_key(&key);
+        let mod_state = state.load.mods.get(&key);
+        let needs_fetch = match mod_state {
+            None => true,
+            Some(Mod::Done(_)) if !cached_source => true,
+            // Retry failed URLs on a fresh dynamic import / preload rather than poisoning forever.
+            Some(Mod::Failed) if !matches!(waiter, Waiter::Script(_)) => true,
+            _ => false,
+        };
+        if needs_fetch {
+            state.load.mods.insert(key.clone(), Mod::Fetching);
+            state
+                .load
+                .waiters
+                .entry(key.clone())
+                .or_default()
+                .insert(waiter, fatal);
+            state
+                .load
+                .pending
+                .entry(waiter)
+                .or_default()
+                .insert(key.clone());
+            None
+        } else {
+            match state.load.mods.get(&key) {
+                Some(Mod::Fetching) => {
+                    let waiting = state.load.waiters.entry(key.clone()).or_default();
+                    *waiting.entry(waiter).or_insert(false) |= fatal;
+                    state
+                        .load
+                        .pending
+                        .entry(waiter)
+                        .or_default()
+                        .insert(key.clone());
+                    Some(Vec::new())
                 }
-                Some(Vec::new())
+                Some(Mod::Done(edges)) => Some(edges.clone()),
+                Some(Mod::Failed) => {
+                    if fatal {
+                        state.load.failed_graphs.insert(waiter);
+                    }
+                    Some(Vec::new())
+                }
+                None => Some(Vec::new()),
             }
         }
     };
     match known {
         None => {
             let wait = Wait::Module {
-                script: node,
+                script: waiter.node(),
                 url: key,
+                blocks_load: waiter.blocks_load(),
             };
             // A module script is always fetched `cors`: the server must allow another origin.
-            let attribute = shared(context).borrow().dom.get_attr(node, "crossorigin");
+            let attribute = waiter
+                .node()
+                .and_then(|node| shared(context).borrow().dom.get_attr(node, "crossorigin"));
             let cors = match super::CorsMode::of_attribute(attribute.as_deref()) {
                 super::CorsMode::NoCors => super::CorsMode::Cors { credentials: false },
                 cors => cors,
             };
             let to = (url.clone(), Destination::Module);
-            net::start_as(context, to, Vec::new(), (cors, Some(node)), wait);
+            net::start_as(context, to, Vec::new(), (cors, waiter.node()), wait);
         }
         Some(edges) => {
             for edge in edges {
-                need(context, node, &edge, fatal, seen);
+                need(context, waiter, &edge, fatal, seen);
             }
         }
     }
@@ -168,36 +272,60 @@ fn set_status(context: &mut Context, node: NodeId, status: Status) {
     }
 }
 
-/// The script's graph is in, or has failed, when nothing is left for it to wait for.
-fn ready_if_done(context: &mut Context, node: NodeId) {
+/// The waiter's graph is in, or has failed, when nothing is left for it to wait for.
+fn ready_if_done(context: &mut Context, waiter: Waiter) {
     let (waiting, failed) = {
         let state = shared(context);
         let state = state.borrow();
-        let waiting = state.load.pending.get(&node).is_some_and(|p| !p.is_empty());
-        (waiting, state.load.failed_graphs.contains(&node))
+        let waiting = state
+            .load
+            .pending
+            .get(&waiter)
+            .is_some_and(|p| !p.is_empty());
+        (waiting, state.load.failed_graphs.contains(&waiter))
     };
-    if !waiting {
-        set_status(
-            context,
-            node,
-            if failed {
-                Status::Failed
+    if waiting {
+        return;
+    }
+    match waiter {
+        Waiter::Script(node) => {
+            set_status(
+                context,
+                node,
+                if failed {
+                    Status::Failed
+                } else {
+                    Status::Ready
+                },
+            );
+        }
+        Waiter::Dynamic(id) => {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            state.load.pending.remove(&waiter);
+            state.load.failed_graphs.remove(&waiter);
+            let url = state.load.dyn_urls.remove(&id).unwrap_or_default();
+            let outcome = if failed {
+                Err(format!(
+                    "Failed to fetch dynamically imported module: {url}"
+                ))
             } else {
-                Status::Ready
-            },
-        );
+                Ok(())
+            };
+            state.load.dyn_ready.push((id, outcome));
+        }
+        Waiter::Preload(_) => {
+            let state = shared(context);
+            let mut state = state.borrow_mut();
+            state.load.pending.remove(&waiter);
+            state.load.failed_graphs.remove(&waiter);
+        }
     }
 }
 
-/// A module of a graph has come: every script waiting for it goes on to what it imports, and is
-/// ready when nothing is left.
-pub(super) fn fetched(
-    doc: &Document,
-    runtime: &mut verve::Runtime,
-    _: NodeId,
-    url: &str,
-    result: LoadResult,
-) {
+/// A module of a graph has come: every waiter for it goes on to what it imports, and settles when
+/// nothing is left.
+pub(super) fn fetched(doc: &Document, runtime: &mut verve::Runtime, url: &str, result: LoadResult) {
     let map = doc.state.borrow().load.import_map.clone();
     let mut edges = Vec::new();
     let mut ok = false;
@@ -219,7 +347,7 @@ pub(super) fn fetched(
         ok = true;
     }
     let context = runtime.context();
-    let waiters: Vec<(NodeId, bool)> = {
+    let waiters: Vec<(Waiter, bool)> = {
         let mut state = doc.state.borrow_mut();
         let found = if ok {
             Mod::Done(edges.clone())
@@ -228,24 +356,24 @@ pub(super) fn fetched(
         };
         state.load.mods.insert(url.to_owned(), found);
         let waiters = state.load.waiters.remove(url).unwrap_or_default();
-        for (node, fatal) in &waiters {
-            if let Some(pending) = state.load.pending.get_mut(node) {
+        for (waiter, fatal) in &waiters {
+            if let Some(pending) = state.load.pending.get_mut(waiter) {
                 pending.remove(url);
             }
             if !ok && *fatal {
-                state.load.failed_graphs.insert(*node);
+                state.load.failed_graphs.insert(*waiter);
             }
         }
         waiters.into_iter().collect()
     };
-    for (node, fatal) in &waiters {
+    for (waiter, fatal) in &waiters {
         let mut seen = HashSet::from([(url.to_owned(), *fatal)]);
         for edge in &edges {
-            need(context, *node, edge, *fatal, &mut seen);
+            need(context, *waiter, edge, *fatal, &mut seen);
         }
     }
-    for (node, _) in waiters {
-        ready_if_done(context, node);
+    for (waiter, _) in waiters {
+        ready_if_done(context, waiter);
     }
 }
 

@@ -2,7 +2,9 @@
 //!
 //! Scopes are used to track the bindings of identifiers in the AST.
 
+use crate::ToJsString;
 use bitflags::bitflags;
+use boa_interner::{Interner, Sym};
 use boa_string::JsString;
 use rustc_hash::FxHashMap;
 use std::{
@@ -10,6 +12,17 @@ use std::{
     fmt::Debug,
     rc::Rc,
 };
+
+/// Transient analysis-only field that does not participate in [`Scope`] equality.
+#[derive(Debug, Default)]
+struct Transient<T>(T);
+
+impl<T> PartialEq for Transient<T> {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,11 +119,17 @@ pub(crate) struct Inner {
     // Where each binding is in `bindings`, by name: a scope can hold thousands of bindings (the
     // top level of a bundle) and every identifier is looked up in it.
     positions: RefCell<FxHashMap<JsString, u32>>,
+    // Transient Sym -> binding position index populated during scope analysis on freshly-created
+    // non-global scopes so escape analysis avoids millions of `to_js_string` allocations.
+    sym_positions: Transient<RefCell<Option<FxHashMap<Sym, u32>>>>,
     function: bool,
     // An arrow function's: it has no `this` of its own (patched in Su, see VENDORED.md).
     arrow: Cell<bool>,
     // Has the `this` been accessed/escaped outside the function environment boundary.
     this_escaped: Cell<bool>,
+    // Transient flag recording whether this non-arrow function (or a nested arrow function)
+    // contains `super` or `new.target`, avoiding 4 full-subtree `contains` walks in `ScopeIndexVisitor`.
+    has_super_or_new_target: Transient<Cell<bool>>,
 
     context: Rc<ScopeContext>,
 }
@@ -126,9 +145,11 @@ impl Scope {
                 index: Cell::default(),
                 bindings: RefCell::default(),
                 positions: RefCell::default(),
+                sym_positions: Transient(RefCell::new(None)),
                 function: true,
                 arrow: Cell::new(false),
                 this_escaped: Cell::new(false),
+                has_super_or_new_target: Transient(Cell::new(false)),
                 context: Rc::default(),
             }),
         }
@@ -143,11 +164,44 @@ impl Scope {
                 index: Cell::new(parent.inner.index.get() + 1),
                 bindings: RefCell::default(),
                 positions: RefCell::default(),
+                sym_positions: Transient(RefCell::new(Some(FxHashMap::default()))),
                 function,
                 arrow: Cell::new(false),
                 this_escaped: Cell::new(false),
+                has_super_or_new_target: Transient(Cell::new(false)),
                 context: parent.inner.context.clone(),
                 outer: Some(parent),
+            }),
+        }
+    }
+
+    /// Returns `true` if this scope shares its inner binding table with other `Scope` handles.
+    #[inline]
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        Rc::strong_count(&self.inner) > 1
+    }
+
+    /// Creates an independent shallow copy of this scope's own binding table while keeping the
+    /// same outer chain, scope index, and unique id. Used for copy-on-write isolation when a
+    /// non-strict direct `eval` adds bindings to one invocation of a function environment.
+    #[must_use]
+    pub fn clone_shallow(&self) -> Self {
+        Self {
+            inner: Rc::new(Inner {
+                unique_id: self.inner.unique_id,
+                outer: self.inner.outer.clone(),
+                index: Cell::new(self.inner.index.get()),
+                bindings: RefCell::new(self.inner.bindings.borrow().clone()),
+                positions: RefCell::new(self.inner.positions.borrow().clone()),
+                sym_positions: Transient(RefCell::new(self.inner.sym_positions.0.borrow().clone())),
+                function: self.inner.function,
+                arrow: Cell::new(self.inner.arrow.get()),
+                this_escaped: Cell::new(self.inner.this_escaped.get()),
+                has_super_or_new_target: Transient(Cell::new(
+                    self.inner.has_super_or_new_target.0.get(),
+                )),
+                context: self.inner.context.clone(),
             }),
         }
     }
@@ -159,13 +213,24 @@ impl Scope {
     }
 
     /// Adds a binding to this scope; it must not have one with its name.
-    fn push_binding(&self, binding: Binding) {
+    fn push_binding(&self, sym: Option<Sym>, binding: Binding) {
         let mut bindings = self.inner.bindings.borrow_mut();
         #[allow(clippy::cast_possible_truncation)]
+        let pos = bindings.len() as u32;
         self.inner
             .positions
             .borrow_mut()
-            .insert(binding.name.clone(), bindings.len() as u32);
+            .insert(binding.name.clone(), pos);
+        let mut sym_positions = self.inner.sym_positions.0.borrow_mut();
+        match (sym, &mut *sym_positions) {
+            (Some(sym), Some(sym_map)) => {
+                sym_map.insert(sym, pos);
+            }
+            (None, some @ Some(_)) => {
+                *some = None;
+            }
+            _ => {}
+        }
         bindings.push(binding);
     }
 
@@ -246,7 +311,7 @@ impl Scope {
             .count() as u32
     }
 
-    /// Adjust the binding indices to exclude local bindings.
+    /// Adjust the binding indices to exclude local bindings and drop transient `Sym` index memory.
     pub(crate) fn reorder_binding_indices(&self) {
         let mut bindings = self.inner.bindings.borrow_mut();
         let mut index = 0;
@@ -258,6 +323,7 @@ impl Scope {
             binding.index = index;
             index += 1;
         }
+        *self.inner.sym_positions.0.borrow_mut() = None;
     }
 
     /// Returns the index of this scope.
@@ -357,10 +423,79 @@ impl Scope {
         }
     }
 
+    /// Zero-allocation fast path for [`Self::access_binding`] during scope escape analysis using
+    /// interned integer [`Sym`] keys. Falls back to `JsString` lookup only if traversal enters a
+    /// pre-existing non-global scope (e.g. direct `eval` inside an already-analyzed outer scope).
+    pub(crate) fn access_binding_sym(&self, sym: Sym, eval_or_with: bool, interner: &Interner) {
+        let mut crossed_function_border = false;
+        let mut current = self;
+        loop {
+            if current.is_global() {
+                // Global bindings are created with `ESCAPES = true` and `ACCESSED` is only read
+                // for local `arguments` bindings.
+                return;
+            }
+            let lookup = {
+                let guard = current.inner.sym_positions.0.borrow();
+                guard.as_ref().map(|map| map.get(&sym).copied())
+            };
+            match lookup {
+                Some(Some(position)) => {
+                    let binding = &mut current.inner.bindings.borrow_mut()[position as usize];
+                    binding.flags.insert(BindingFlags::ACCESSED);
+                    if crossed_function_border || eval_or_with {
+                        binding.flags.insert(BindingFlags::ESCAPES);
+                    }
+                    return;
+                }
+                Some(None) => {}
+                None => {
+                    let name = sym.to_js_string(interner);
+                    current.access_binding(&name, eval_or_with || crossed_function_border);
+                    return;
+                }
+            }
+            if let Some(outer) = &current.inner.outer {
+                if current.inner.function {
+                    crossed_function_border = true;
+                }
+                current = outer;
+            } else {
+                return;
+            }
+        }
+    }
+
     /// Marks this function scope as an arrow function's: one whose `this` is its
     /// enclosing function's.
     pub(crate) fn mark_arrow(&self) {
         self.inner.arrow.set(true);
+    }
+
+    /// Returns whether this non-arrow function scope (or any nested arrow function) contains
+    /// `super` or `new.target`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_super_or_new_target(&self) -> bool {
+        self.inner.has_super_or_new_target.0.get()
+    }
+
+    /// Marks the nearest enclosing non-arrow function scope (starting from `self`) as containing
+    /// `super` or `new.target`, matching ECMAScript `Contains(Super | NewTarget)` boundaries.
+    #[inline]
+    pub(crate) fn mark_super_or_new_target_in_enclosing_function_scope(&self) {
+        let mut current = self;
+        loop {
+            if current.is_function() && !current.inner.arrow.get() {
+                current.inner.has_super_or_new_target.0.set(true);
+                return;
+            }
+            if let Some(outer) = &current.inner.outer {
+                current = outer;
+            } else {
+                return;
+            }
+        }
     }
 
     /// Escape enclosing function environment's `this`.
@@ -391,11 +526,44 @@ impl Scope {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn create_mutable_binding(&self, name: JsString, function_scope: bool) -> BindingLocator {
-        if let Some(binding) = self.binding(&name) {
+        self.create_mutable_binding_inner(None, name, function_scope)
+    }
+
+    /// Creates a mutable binding while recording its interned `Sym` in the transient analysis index.
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn create_mutable_binding_with_sym(
+        &self,
+        sym: Sym,
+        name: JsString,
+        function_scope: bool,
+    ) -> BindingLocator {
+        self.create_mutable_binding_inner(Some(sym), name, function_scope)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn create_mutable_binding_inner(
+        &self,
+        sym: Option<Sym>,
+        name: JsString,
+        function_scope: bool,
+    ) -> BindingLocator {
+        let existing_pos = if let Some(sym) = sym {
+            let guard = self.inner.sym_positions.0.borrow();
+            if let Some(sym_map) = guard.as_ref() {
+                sym_map.get(&sym).copied()
+            } else {
+                drop(guard);
+                self.inner.positions.borrow().get(&name).copied()
+            }
+        } else {
+            self.inner.positions.borrow().get(&name).copied()
+        };
+        if let Some(position) = existing_pos {
+            let index = self.inner.bindings.borrow()[position as usize].index;
             return BindingLocator::declarative(
                 name,
                 self.inner.index.get(),
-                binding.index,
+                index,
                 self.inner.unique_id,
             );
         }
@@ -403,11 +571,14 @@ impl Scope {
         let mut flags = BindingFlags::MUTABLE;
         flags.set(BindingFlags::LEX, !function_scope);
         flags.set(BindingFlags::ESCAPES, self.is_global());
-        self.push_binding(Binding {
-            name: name.clone(),
-            index: binding_index,
-            flags,
-        });
+        self.push_binding(
+            sym,
+            Binding {
+                name: name.clone(),
+                index: binding_index,
+                flags,
+            },
+        );
         BindingLocator::declarative(
             name,
             self.inner.index.get(),
@@ -416,21 +587,38 @@ impl Scope {
         )
     }
 
-    /// Crate an immutable binding.
+    /// Creates an immutable binding while recording its interned `Sym` in the transient analysis index.
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn create_immutable_binding(&self, name: JsString, strict: bool) {
-        if self.has_binding(&name) {
+    pub(crate) fn create_immutable_binding_with_sym(&self, sym: Sym, name: JsString, strict: bool) {
+        let already_exists = self
+            .has_binding_sym(sym)
+            .unwrap_or_else(|| self.has_binding(&name));
+        if already_exists {
             return;
         }
         let binding_index = self.num_bindings();
         let mut flags = BindingFlags::LEX;
         flags.set(BindingFlags::STRICT, strict);
         flags.set(BindingFlags::ESCAPES, self.is_global());
-        self.push_binding(Binding {
-            name,
-            index: binding_index,
-            flags,
-        });
+        self.push_binding(
+            Some(sym),
+            Binding {
+                name,
+                index: binding_index,
+                flags,
+            },
+        );
+    }
+
+    /// Checks if this scope already has a binding for `sym` using the transient `Sym` index when available.
+    #[inline]
+    pub(crate) fn has_binding_sym(&self, sym: Sym) -> Option<bool> {
+        self.inner
+            .sym_positions
+            .0
+            .borrow()
+            .as_ref()
+            .map(|map| map.contains_key(&sym))
     }
 
     /// Return the binding locator for a mutable binding.
@@ -696,9 +884,11 @@ impl Scope {
                 index: Cell::new(parts.index),
                 bindings: RefCell::new(bindings),
                 positions: RefCell::new(positions),
+                sym_positions: Transient(RefCell::new(None)),
                 function: parts.function,
                 arrow: Cell::new(parts.arrow),
                 this_escaped: Cell::new(parts.this_escaped),
+                has_super_or_new_target: Transient(Cell::new(false)),
                 context: outer.inner.context.clone(),
                 outer: Some(outer),
             }),

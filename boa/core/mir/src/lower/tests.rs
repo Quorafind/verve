@@ -61,6 +61,7 @@ fn invalid_mir_is_rejected_before_lowering() {
         verify_mir: true,
         verify_clif: true,
         opt_level: OptLevel::None,
+        inline_immix_wb: false,
     };
     let err = lower_and_compile(&func, &opts).expect_err("invalid MIR must fail verification");
     assert!(matches!(err, LowerError::VerifyFailed(errs) if !errs.is_empty()));

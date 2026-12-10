@@ -50,7 +50,9 @@ fn init_allocator() {
     unsafe {
         mi_option_set_default(MI_OPTION_EAGER_COMMIT, 0);
         mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 0);
+        // Brief purge delay prevents per-frame offscreen Pixmap / video buffer churn from
+        // triggering constant OS decommit + page faults while still returning idle memory quickly.
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
         mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
     }
     verve_page::allocator::register_purge(purge);
@@ -146,6 +148,7 @@ fn disable_jit_for_process() {
 }
 
 fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duration) -> ExitCode {
+    verve_dom::canvas::prewarm_system_font_database();
     let start = Instant::now();
     let mut tab = TabSession::new(TabInit {
         id: 1,
@@ -199,6 +202,8 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
         items,
         sandbox
     );
+    tab.flush_and_trace_blocking(Duration::from_secs(2));
+    verve::js_profile::flush();
 
     if let (Some(path), Some(list)) = (screenshot, latest_list)
         && let Err(err) = verve_webview::screenshot::write_with_videos(
@@ -223,6 +228,7 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
 
 fn run_gui(initial_urls: Vec<String>) -> ExitCode {
     verve_webview::prewarm_gpu();
+    verve_dom::canvas::prewarm_system_font_database();
     let urls = if initial_urls.is_empty() {
         vec![START_URL.to_owned()]
     } else {
@@ -243,6 +249,7 @@ fn run_gui(initial_urls: Vec<String>) -> ExitCode {
             }),
             focus: true,
             show: true,
+            inactive_frame_interval: None,
             ..WindowOptions::default()
         };
         let Ok(handle) = cx.open_window(options, |window, cx| {
@@ -296,6 +303,9 @@ fn attach_parent_console() {}
 
 fn main() -> ExitCode {
     init_allocator();
+    if std::env::var_os("VERVE_TRACE_STARTUP").is_some_and(|v| !v.is_empty() && v != "0") {
+        verve::timing::enable(|_| {});
+    }
     match parse_args() {
         Mode::Version => {
             attach_parent_console();

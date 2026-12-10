@@ -1251,15 +1251,22 @@ impl<'a> Painter<'a> {
         color: Rgba,
         mask: Option<&Mask>,
     ) {
-        let reach = blur.max(0.).ceil() as i32 + 1;
+        if color[3] <= 0. {
+            return;
+        }
+        // Three box-blur passes approximate Gaussian `sigma = blur / 2` with `3 * sigma = 1.5 * blur` reach.
+        let reach = (blur.max(0.) * 1.5).ceil() as i32 + 2;
         let shape = Rect::new(
             bounds.x + offset[0] - spread,
             bounds.y + offset[1] - spread,
             bounds.width + 2. * spread,
             bounds.height + 2. * spread,
         );
+        if shape.width <= 0. || shape.height <= 0. {
+            return;
+        }
         let orig_radii = radii;
-        let shadow_radii = radii.map(|radius| (radius + spread).max(0.));
+        let shadow_radii = outer_shadow_radii(radii, spread, [shape.width, shape.height]);
         let left = shape.x.floor() as i32 - reach;
         let top = shape.y.floor() as i32 - reach;
         let width = (shape.width.ceil() as i32 + 2 * reach + 1).max(1) as u32;
@@ -1314,6 +1321,36 @@ impl<'a> Painter<'a> {
             mask,
         );
     }
+}
+
+/// CSS Backgrounds 3 §7.1.1: outer shadow corner radii grow by `spread` only for non-zero corners,
+/// shrink smoothly for negative `spread`, and clamp to `shadow_size` to avoid corner overlap.
+pub(crate) fn outer_shadow_radii(radii: [f32; 4], spread: f32, shadow_size: [f32; 2]) -> [f32; 4] {
+    let mut out = radii.map(|r| {
+        let r = r.max(0.);
+        if r == 0. {
+            0.
+        } else if spread >= 0. || r >= -spread {
+            r + spread
+        } else {
+            let ratio = r / -spread;
+            (r + spread * (1. + (ratio - 1.).powi(3))).max(0.)
+        }
+    });
+    let [w, h] = shadow_size;
+    let scale = [
+        w / (out[0] + out[1]),
+        h / (out[1] + out[2]),
+        w / (out[2] + out[3]),
+        h / (out[3] + out[0]),
+    ]
+    .into_iter()
+    .filter(|ratio| ratio.is_finite())
+    .fold(1_f32, f32::min);
+    if scale < 1. {
+        out = out.map(|r| r * scale);
+    }
+    out
 }
 
 #[cfg(test)]

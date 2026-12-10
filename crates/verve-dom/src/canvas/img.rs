@@ -128,11 +128,22 @@ pub(crate) fn start_load(state: &mut State, url: &str, keep: Keep) -> Status {
         .filter(|parsed| parsed.scheme() == "data")
         .map(|parsed| verve::encoding::data_url(&parsed));
     match data {
-        Some(Ok((mime, bytes))) if image_size(&bytes).is_some() => {
-            state.images.insert(url, Some(mime), Arc::from(bytes), keep);
-            Status::Loaded
+        Some(Ok((mime, bytes))) => {
+            if let Some(natural) = image_size(&bytes) {
+                state.images.insert_with_size(
+                    url,
+                    Some(mime),
+                    Arc::from(bytes),
+                    Some(natural),
+                    keep,
+                );
+                Status::Loaded
+            } else {
+                state.images.mark_failed(url);
+                Status::Broken
+            }
         }
-        Some(_) => {
+        Some(Err(_)) => {
             state.images.mark_failed(url);
             Status::Broken
         }

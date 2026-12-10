@@ -17,7 +17,9 @@ use verve::native::{
 };
 
 use super::node::{node_list, read_dom, wrap, wrap_opt};
-use super::{Kind, Method, WebIdlClass, handle_instance, handle_of, node_of, set, webidl_class};
+use super::{
+    Accessor, Kind, Method, WebIdlClass, handle_instance, handle_of, node_of, set, webidl_class,
+};
 use crate::Rect;
 use crate::dom::{Mutation, NodeId};
 use crate::state::{MutationOptions, ObservedTarget, ObserverRecord, Watch, shared};
@@ -203,7 +205,9 @@ const OBSERVER_METHODS: &[Method] = &[
                 node,
                 // A box with no size is not heard about at first.
                 last: Some([0.; 4]),
+                resize_seen: false,
                 intersecting: None,
+                threshold_band: None,
                 options,
             });
         });
@@ -575,51 +579,82 @@ fn size_object(context: &mut Context, width: f32, height: f32) -> JsResult<JsVal
     Ok(size.into())
 }
 
-/// Every resize and intersection observer with something to say hears it. Answers whether any
-/// did.
+/// Every resize and intersection observer with something to say hears it. Samples all observers
+/// against a single shared layout pass first, then dispatches their callbacks so one observer's
+/// DOM mutations cannot force repeated synchronous layouts for subsequent observers.
 pub fn deliver_layout(context: &mut Context) -> JsResult<bool> {
-    let observers: Vec<(u32, Watch)> = shared(context)
-        .borrow()
-        .observers
-        .iter()
-        .filter(|o| o.watch != Watch::Mutation && !o.targets.is_empty())
-        .map(|o| (o.id, o.watch))
-        .collect();
+    let pending_doc = crate::Document::at(context).is_some_and(|d| d.has_pending_update());
+    let (observers, skip) = {
+        let state = shared(context);
+        let state = state.borrow();
+        let mut list = Vec::new();
+        let mut has_unseen_target = false;
+        for o in &state.observers {
+            if o.watch == Watch::Mutation || o.targets.is_empty() {
+                continue;
+            }
+            if !has_unseen_target {
+                has_unseen_target = match o.watch {
+                    Watch::Resize => o.targets.iter().any(|t| !t.resize_seen),
+                    Watch::Intersection => o.targets.iter().any(|t| t.intersecting.is_none()),
+                    Watch::Mutation => false,
+                };
+            }
+            list.push((o.id, o.watch, o.world));
+        }
+        let key = (state.layout_key(), state.observer_layout_gen);
+        let unchanged = state.layout_hook.is_some()
+            && !state.rects_stale
+            && !pending_doc
+            && !has_unseen_target
+            && state.observer_delivered == Some(key);
+        (list, unchanged)
+    };
+    if observers.is_empty() || skip {
+        return Ok(false);
+    }
+    // Phase 1: sample all resize and intersection entries against one coherent layout snapshot.
+    let mut ready: Vec<(u32, u32, Vec<JsValue>)> = Vec::new();
+    for (id, watch, world) in observers {
+        let entries = verve::in_world(context, world, |cx| match watch {
+            Watch::Resize => resize_entries(cx, id),
+            _ => intersection_entries(cx, id),
+        })?;
+        if !entries.is_empty() {
+            ready.push((id, world, entries));
+        }
+    }
+    {
+        let state = shared(context);
+        let mut state = state.borrow_mut();
+        let key = (state.layout_key(), state.observer_layout_gen);
+        state.observer_delivered = Some(key);
+    }
+    // Phase 2: deliver callbacks after sampling completes to avoid inter-observer layout thrash.
     let mut told = false;
-    for (id, watch) in observers {
-        let world = with_record(id, context, |o| o.world).unwrap_or(verve::MAIN_WORLD);
-        told |= verve::in_world(context, world, |cx| deliver_layout_to(id, watch, cx))?;
+    for (id, world, entries) in ready {
+        told |= verve::in_world(context, world, |cx| deliver_entries(id, entries, cx))?;
     }
     Ok(told)
 }
 
-/// [`deliver_layout`] to one observer, in the world it belongs to.
-fn deliver_layout_to(id: u32, watch: Watch, context: &mut Context) -> JsResult<bool> {
-    let mut told = false;
-    {
-        let entries = match watch {
-            Watch::Resize => resize_entries(context, id)?,
-            _ => intersection_entries(context, id)?,
-        };
-        if entries.is_empty() {
-            return Ok(false);
-        }
-        let found = with_record(id, context, |o| o.object.upgrade()).flatten();
-        if let Some(object) = found {
-            let callback = object.get(js_string!("__callback"), context)?;
-            told = true;
-            let list = native::array(context, entries);
-            if let Err(error) = verve::call(
-                context,
-                &callback,
-                &object.clone().into(),
-                &[list, object.into()],
-            ) {
-                verve::report(context, &error);
-            }
-        }
+/// Invokes one observer's callback with pre-sampled `entries`.
+fn deliver_entries(id: u32, entries: Vec<JsValue>, context: &mut Context) -> JsResult<bool> {
+    let found = with_record(id, context, |o| o.object.upgrade()).flatten();
+    let Some(object) = found else {
+        return Ok(false);
+    };
+    let callback = object.get(js_string!("__callback"), context)?;
+    let list = native::array(context, entries);
+    if let Err(error) = verve::call(
+        context,
+        &callback,
+        &object.clone().into(),
+        &[list, object.into()],
+    ) {
+        verve::report(context, &error);
     }
-    Ok(told)
+    Ok(true)
 }
 
 fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
@@ -634,11 +669,17 @@ fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
         }
         let now = super::element::painted_size(context, node);
         if last.is_some_and(|l| l[2] == now.width && l[3] == now.height) {
+            with_record(id, context, |o| {
+                if let Some(t) = o.targets.iter_mut().find(|t| t.node == node) {
+                    t.resize_seen = true;
+                }
+            });
             continue;
         }
         with_record(id, context, |o| {
             if let Some(t) = o.targets.iter_mut().find(|t| t.node == node) {
                 t.last = Some([now.x, now.y, now.width, now.height]);
+                t.resize_seen = true;
             }
         });
         let entry = native::object(context);
@@ -671,19 +712,65 @@ fn resize_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
 }
 
 fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>> {
-    let (targets, object): (Vec<(NodeId, Option<bool>)>, Option<JsObject>) =
+    let (targets, object): (Vec<(NodeId, Option<usize>)>, Option<JsObject>) =
         with_record(id, context, |o| {
             (
-                o.targets.iter().map(|t| (t.node, t.intersecting)).collect(),
+                o.targets
+                    .iter()
+                    .map(|t| (t.node, t.threshold_band))
+                    .collect(),
                 o.object.upgrade(),
             )
         })
         .unwrap_or_default();
-    let root = match &object {
-        Some(object) => super::node_id(&object.get(js_string!("root"), context)?),
+    let (bounds, thresholds) = intersection_config(context, object.as_ref())?;
+    let mut out = Vec::new();
+    for (node, last_band) in targets {
+        if !read_dom(context, |dom| dom.exists(node)) {
+            continue;
+        }
+        let rect = super::element::painted(context, node);
+        let connected = read_dom(context, |dom| dom.is_connected(node));
+        let overlap = rect.intersection(&bounds);
+        let intersecting = connected && overlap.is_some();
+        let area = rect.width * rect.height;
+        let shown = overlap.unwrap_or_default();
+        let ratio = if !intersecting {
+            0.
+        } else if area > 0. {
+            (shown.width * shown.height / area).min(1.)
+        } else {
+            1.
+        };
+        let band = intersection_band(intersecting, ratio, &thresholds);
+        if last_band == Some(band) {
+            continue;
+        }
+        with_record(id, context, |o| {
+            if let Some(t) = o.targets.iter_mut().find(|t| t.node == node) {
+                t.intersecting = Some(intersecting);
+                t.threshold_band = Some(band);
+            }
+        });
+        out.push(make_intersection_entry(
+            context,
+            node,
+            (intersecting, ratio),
+            (rect, shown, bounds),
+        )?);
+    }
+    Ok(out)
+}
+
+fn intersection_config(
+    context: &mut Context,
+    object: Option<&JsObject>,
+) -> JsResult<(Rect, Vec<f32>)> {
+    let root = match object {
+        Some(obj) => super::node_id(&obj.get(js_string!("root"), context)?),
         None => None,
     };
-    let bounds = match root {
+    let raw_bounds = match root {
         Some(root) => super::element::painted(context, root),
         None => {
             let env = shared(context).borrow().env.clone();
@@ -695,50 +782,185 @@ fn intersection_entries(context: &mut Context, id: u32) -> JsResult<Vec<JsValue>
             }
         }
     };
-    let mut out = Vec::new();
-    for (node, last) in targets {
-        if !read_dom(context, |dom| dom.exists(node)) {
-            continue;
-        }
-        let rect = super::element::painted(context, node);
-        let connected = read_dom(context, |dom| dom.is_connected(node));
-        let overlap = rect.intersection(&bounds);
-        let intersecting = connected && overlap.is_some();
-        if last == Some(intersecting) {
-            continue;
-        }
-        with_record(id, context, |o| {
-            if let Some(t) = o.targets.iter_mut().find(|t| t.node == node) {
-                t.intersecting = Some(intersecting);
-            }
-        });
-        let area = rect.width * rect.height;
-        let shown = overlap.unwrap_or_default();
-        let ratio = if !intersecting {
-            0.
-        } else if area > 0. {
-            (shown.width * shown.height / area).min(1.)
-        } else {
-            1.
-        };
-        let entry = native::object(context);
-        let prototype = crate::state::class_prototype(context, "IntersectionObserverEntry");
-        entry.set_prototype_in(Some(prototype), context.heap_mut());
-        let target = wrap(context, node);
-        set(&entry, "target", target, context)?;
-        set(&entry, "isIntersecting", intersecting, context)?;
-        set(&entry, "isVisible", intersecting, context)?;
-        set(&entry, "intersectionRatio", f64::from(ratio), context)?;
-        let bounding = rect_object(context, rect)?;
-        set(&entry, "boundingClientRect", bounding, context)?;
-        let intersection = rect_object(context, shown)?;
-        set(&entry, "intersectionRect", intersection, context)?;
-        let root_bounds = rect_object(context, bounds)?;
-        set(&entry, "rootBounds", root_bounds, context)?;
-        set(&entry, "time", verve::now(context), context)?;
-        out.push(entry.into());
+    let margin_text = match object {
+        Some(obj) => text_of(&obj.get(js_string!("rootMargin"), context)?, context)?,
+        None => String::new(),
+    };
+    let bounds = apply_root_margin(raw_bounds, &margin_text);
+    let thresholds = match object {
+        Some(obj) => read_thresholds(&obj.get(js_string!("thresholds"), context)?, context)?,
+        None => vec![0.],
+    };
+    Ok((bounds, thresholds))
+}
+
+fn apply_root_margin(bounds: Rect, margin: &str) -> Rect {
+    let tokens: Vec<&str> = margin.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 4 {
+        return bounds;
     }
+    let parse_edge = |tok: &str, axis_len: f32| -> Option<f32> {
+        if let Some(pct) = tok.strip_suffix('%') {
+            pct.parse::<f32>().ok().map(|p| p * axis_len / 100.)
+        } else if let Some(px) = tok.strip_suffix("px") {
+            px.parse::<f32>().ok()
+        } else if tok == "0" {
+            Some(0.)
+        } else {
+            None
+        }
+    };
+    let (t_tok, r_tok, b_tok, l_tok) = match tokens.as_slice() {
+        [a] => (*a, *a, *a, *a),
+        [v, h] => (*v, *h, *v, *h),
+        [t, h, b] => (*t, *h, *b, *h),
+        [t, r, b, l] => (*t, *r, *b, *l),
+        _ => return bounds,
+    };
+    let (Some(top), Some(right), Some(bottom), Some(left)) = (
+        parse_edge(t_tok, bounds.height),
+        parse_edge(r_tok, bounds.width),
+        parse_edge(b_tok, bounds.height),
+        parse_edge(l_tok, bounds.width),
+    ) else {
+        return bounds;
+    };
+    Rect {
+        x: bounds.x - left,
+        y: bounds.y - top,
+        width: (bounds.width + left + right).max(0.),
+        height: (bounds.height + top + bottom).max(0.),
+    }
+}
+
+fn read_thresholds(value: &JsValue, context: &mut Context) -> JsResult<Vec<f32>> {
+    let mut out = Vec::new();
+    for item in list_of(value, context)? {
+        if let Ok(n) = item.to_number(context)
+            && n.is_finite()
+        {
+            out.push((n as f32).clamp(0., 1.));
+        }
+    }
+    if out.is_empty() {
+        out.push(0.);
+    }
+    out.sort_by(f32::total_cmp);
+    out.dedup();
     Ok(out)
+}
+
+fn intersection_band(intersecting: bool, ratio: f32, thresholds: &[f32]) -> usize {
+    if !intersecting {
+        return 0;
+    }
+    let crossed = thresholds
+        .iter()
+        .filter(|&&th| if th == 0. { true } else { ratio >= th })
+        .count();
+    1 + crossed
+}
+
+fn io_entry_field(this: &JsValue, slot: JsString, context: &mut Context) -> JsResult<JsValue> {
+    let Some(obj) = this.as_object() else {
+        return Err(type_error("Illegal invocation"));
+    };
+    if !obj.has_own_property(js_string!("__io_target"), context)? {
+        return Err(type_error("Illegal invocation"));
+    }
+    obj.get(slot, context)
+}
+
+const INTERSECTION_ENTRY_ACCESSORS: &[Accessor] = &[
+    (
+        "time",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_time"), cx)),
+        None,
+    ),
+    (
+        "rootBounds",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_rootBounds"), cx)),
+        None,
+    ),
+    (
+        "boundingClientRect",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_boundingClientRect"), cx)),
+        None,
+    ),
+    (
+        "intersectionRect",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_intersectionRect"), cx)),
+        None,
+    ),
+    (
+        "isIntersecting",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_isIntersecting"), cx)),
+        None,
+    ),
+    (
+        "isVisible",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_isVisible"), cx)),
+        None,
+    ),
+    (
+        "intersectionRatio",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_intersectionRatio"), cx)),
+        None,
+    ),
+    (
+        "target",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_target"), cx)),
+        None,
+    ),
+];
+
+fn make_intersection_entry(
+    context: &mut Context,
+    node: NodeId,
+    (intersecting, ratio): (bool, f32),
+    (rect, shown, bounds): (Rect, Rect, Rect),
+) -> JsResult<JsValue> {
+    let entry = native::object(context);
+    let prototype = crate::state::class_prototype(context, "IntersectionObserverEntry");
+    entry.set_prototype_in(Some(prototype), context.heap_mut());
+    let target = wrap(context, node);
+    hidden(&entry, js_string!("__io_target"), target, context)?;
+    hidden(
+        &entry,
+        js_string!("__io_isIntersecting"),
+        intersecting,
+        context,
+    )?;
+    hidden(&entry, js_string!("__io_isVisible"), intersecting, context)?;
+    hidden(
+        &entry,
+        js_string!("__io_intersectionRatio"),
+        f64::from(ratio),
+        context,
+    )?;
+    let bounding = rect_object(context, rect)?;
+    hidden(
+        &entry,
+        js_string!("__io_boundingClientRect"),
+        bounding,
+        context,
+    )?;
+    let intersection = rect_object(context, shown)?;
+    hidden(
+        &entry,
+        js_string!("__io_intersectionRect"),
+        intersection,
+        context,
+    )?;
+    let root_bounds = rect_object(context, bounds)?;
+    hidden(&entry, js_string!("__io_rootBounds"), root_bounds, context)?;
+    hidden(
+        &entry,
+        js_string!("__io_time"),
+        verve::now(context),
+        context,
+    )?;
+    Ok(entry.into())
 }
 
 /// Whether any observer of the layout is watching anything.
@@ -788,7 +1010,6 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     for name in [
         "MutationRecord",
         "ResizeObserverEntry",
-        "IntersectionObserverEntry",
         "ResizeObserverSize",
     ] {
         webidl_class(
@@ -805,6 +1026,19 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             },
         )?;
     }
+    webidl_class(
+        context,
+        WebIdlClass {
+            name: "IntersectionObserverEntry",
+            length: 0,
+            construct: illegal_constructor,
+            parent: None,
+            methods: &[],
+            accessors: INTERSECTION_ENTRY_ACCESSORS,
+            statics: &[],
+            global: true,
+        },
+    )?;
     let _ = JsString::from("");
     Ok(())
 }

@@ -1,8 +1,11 @@
 //! Lowering of scalar MIR operations: constants, conversions, arithmetic, comparisons, and intrinsics.
 
 use boa_jit_abi::{
-    CANONICAL_NAN, HEAP_STRING_TAG, HOLE_BITS, INT32_TAG, NULL_BITS, OBJECT_TAG, POINTER_MASK,
-    RuntimeFn, STRING_CELL_LEN_OFFSET, TAG_MASK, UNDEFINED_BITS,
+    CANONICAL_NAN, HEAP_STRING_TAG, HOLE_BITS, INT32_TAG, JS_STRING_KIND_LATIN1_SEQ,
+    JS_STRING_KIND_OFFSET, JS_STRING_LEN_OFFSET, JS_STRING_SEQ_DATA_OFFSET, NULL_BITS, OBJECT_TAG,
+    POINTER_MASK, RuntimeFn, STRING_CELL_DATA_OFFSET, STRING_CELL_FLAG_UTF16,
+    STRING_CELL_FLAGS_OFFSET, STRING_CELL_LEN_OFFSET, TAG_MASK, UNDEFINED_BITS,
+    jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
@@ -14,7 +17,7 @@ use crate::ir::{
     BitOp, ConstVal, DeoptReason, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op, TypeSet,
 };
 
-use super::{LowerError, Lowerer, ValRes, jcx_offset};
+use super::{EntryMode, LowerError, Lowerer, ValRes, jcx_offset};
 
 /// Byte offset of `ArrayObject::length` (`u32`) after the 4-word `ObjectHeader`.
 const ARRAY_LENGTH_OFFSET: i32 = 32;
@@ -23,7 +26,7 @@ const ARRAY_FLAGS_OFFSET: i32 = 36;
 /// Writable-length bit stored in `ArrayObject::array_flags`.
 const ARRAY_LENGTH_WRITABLE: i64 = 1;
 /// Byte offset of `JsStringVTable::len` (`usize`) from a raw `JsString` pointer (5 fn ptrs = 40).
-const STRING_LENGTH_OFFSET: i32 = 40;
+const STRING_LENGTH_OFFSET: i32 = JS_STRING_LEN_OFFSET as i32;
 
 #[derive(Clone, Copy)]
 enum I32Bin {
@@ -54,7 +57,20 @@ impl Lowerer<'_, '_> {
         let fs = inst.fs;
         let out = match &inst.op {
             Op::Const(c) => Some(self.lower_const(*c)?),
-            Op::Param(i) => Some(self.load_t(I64, self.args_ptr, i32::from(*i) * 8)),
+            Op::Param(i) => Some(match self.mode {
+                EntryMode::Standard => self.load_t(I64, self.args_ptr, i32::from(*i) * 8),
+                EntryMode::FastReg {
+                    uses_env,
+                    reg_params,
+                    ..
+                } => match *i {
+                    0 => reg_params[0],
+                    1 => reg_params[1],
+                    2 if !uses_env => reg_params[2],
+                    14 if uses_env => reg_params[2],
+                    _ => return Err(LowerError::UnsupportedOp("FastReg Param out of range")),
+                },
+            }),
             Op::LoadFrameReg(r) => Some(self.load_t(I64, self.args_ptr, i32::from(r.raw()) * 8)),
             Op::GuardShape(o, s) => self.lower_guard_shape(*o, *s, req_fs(fs)?)?,
             Op::TestShape(o, s) => Some(self.lower_test_shape(*o, *s)?),
@@ -99,6 +115,9 @@ impl Lowerer<'_, '_> {
             Op::LoadField(o, k, off, r) => Some(self.lower_load_field(*o, *k, *off, *r)?),
             Op::StoreField(o, k, off, v, wb) => self.lower_store_field(*o, *k, *off, *v, *wb)?,
             Op::StoreFieldRc(o, off, v) => self.lower_store_field_rc(*o, *off, *v)?,
+            Op::StoreFieldChecked(o, off, v, wb, cv) => {
+                self.lower_store_field_checked(*o, *off, *v, *wb, *cv)?
+            }
             Op::LoadElement(o, i) => Some(self.lower_load_element(*o, *i)?),
             Op::StoreElement(o, i, v, wb) => self.lower_store_element(*o, *i, *v, *wb)?,
             Op::LoadTypedElement(o, i, k) => Some(self.lower_load_typed_element(*o, *i, *k, true)?),
@@ -196,7 +215,7 @@ impl Lowerer<'_, '_> {
     ) -> ValRes {
         let (x, y) = (self.clif_val(a)?, self.clif_val(b)?);
         match overflow {
-            OnOverflow::Wrap => Ok(match kind {
+            OnOverflow::Wrap | OnOverflow::NoOverflow => Ok(match kind {
                 I32Bin::Add => self.b.ins().iadd(x, y),
                 I32Bin::Sub => self.b.ins().isub(x, y),
                 I32Bin::Mul => self.b.ins().imul(x, y),
@@ -251,7 +270,7 @@ impl Lowerer<'_, '_> {
                 self.emit_guard_check(safe, req_fs(fs)?, DeoptReason::DivisionByZero)?;
                 Ok(self.emit_sdiv_or_srem(is_rem, x, y))
             }
-            OnOverflow::Wrap => {
+            OnOverflow::Wrap | OnOverflow::NoOverflow => {
                 let (div_bb, trap_bb, done_bb) = (
                     self.b.create_block(),
                     self.cold_block(),
@@ -418,7 +437,125 @@ impl Lowerer<'_, '_> {
             IntrinsicOp::StringConcat(a, b) => {
                 self.lower_call_runtime(RuntimeFn::AddGeneric, &[a, b], req_fs(fs)?)
             }
+            IntrinsicOp::Latin1CharByte(s) => {
+                let ptr = self.untag_pointer(self.clif_val(s)?);
+                let byte = self.load_t(I8, ptr, jcx_offset(STRING_CELL_DATA_OFFSET));
+                Ok(self.b.ins().uextend(I32, byte))
+            }
+            IntrinsicOp::StringChar(s, idx) => self.lower_string_char(s, idx, req_fs(fs)?),
         }
+    }
+
+    fn lower_string_char(&mut self, s: ValueId, idx: ValueId, fs: FsId) -> ValRes {
+        let raw = self.clif_val(s)?;
+        let idx32 = self.clif_val(idx)?;
+        let idx64 = self.b.ins().uextend(I64, idx32);
+        let ptr = self.untag_pointer(raw);
+        let deopt_bb = self.register_deopt(fs, DeoptReason::GuardFail)?;
+
+        let table = self.load_jcx_ptr(jit_context_offsets::PERM_LATIN1_CHARS);
+        let (
+            fast_check_bb,
+            hs_bb,
+            hs_fast_bb,
+            ext_bb,
+            ext_fast_bb,
+            lookup_bb,
+            slow_bb,
+            slow_load_bb,
+            slow_call_bb,
+            done_bb,
+        ) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.cold_block(),
+            self.cold_block(),
+            self.cold_block(),
+            self.b.create_block(),
+        );
+        self.b.append_block_param(lookup_bb, I8);
+        self.b.append_block_param(done_bb, I64);
+        self.br_nz(table, fast_check_bb, slow_bb);
+
+        self.b.switch_to_block(fast_check_bb);
+        let top16 = self.b.ins().ushr_imm_s(raw, 48);
+        #[allow(clippy::cast_possible_truncation)]
+        let hs_hi = i64::from((HEAP_STRING_TAG >> 48) as u16);
+        let is_hs = self.b.ins().icmp_imm_s(IntCC::Equal, top16, hs_hi);
+        self.b.ins().brif(is_hs, hs_bb, &[], ext_bb, &[]);
+
+        self.b.switch_to_block(hs_bb);
+        let flags = self.load_t(I32, ptr, jcx_offset(STRING_CELL_FLAGS_OFFSET));
+        let is_utf16 = self
+            .b
+            .ins()
+            .band_imm_s(flags, i64::from(STRING_CELL_FLAG_UTF16));
+        self.br_nz(is_utf16, slow_bb, hs_fast_bb);
+
+        self.b.switch_to_block(hs_fast_bb);
+        let hs_addr = self.b.ins().iadd(ptr, idx64);
+        let hs_byte = self.load_t(I8, hs_addr, jcx_offset(STRING_CELL_DATA_OFFSET));
+        self.b.ins().jump(lookup_bb, &[BlockArg::Value(hs_byte)]);
+
+        self.b.switch_to_block(ext_bb);
+        let kind = self.load_t(I8, ptr, jcx_offset(JS_STRING_KIND_OFFSET));
+        let is_latin1_seq =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, kind, i64::from(JS_STRING_KIND_LATIN1_SEQ));
+        self.b
+            .ins()
+            .brif(is_latin1_seq, ext_fast_bb, &[], slow_bb, &[]);
+
+        self.b.switch_to_block(ext_fast_bb);
+        let ext_addr = self.b.ins().iadd(ptr, idx64);
+        let ext_byte = self.load_t(I8, ext_addr, jcx_offset(JS_STRING_SEQ_DATA_OFFSET));
+        self.b.ins().jump(lookup_bb, &[BlockArg::Value(ext_byte)]);
+
+        self.b.switch_to_block(lookup_bb);
+        let byte = self.b.block_params(lookup_bb)[0];
+        let b64 = self.b.ins().uextend(I64, byte);
+        let byte_off = self.b.ins().ishl_imm_s(b64, 3);
+        let entry_ptr = self.b.ins().iadd(table, byte_off);
+        let ch_bits = self.load_t(I64, entry_ptr, 0);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(ch_bits)]);
+
+        self.b.switch_to_block(slow_bb);
+        let rt_table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        self.br_nz(rt_table, slow_load_bb, deopt_bb);
+
+        self.b.switch_to_block(slow_load_bb);
+        let fn_ptr = self.load_t(
+            self.ptr_ty,
+            rt_table,
+            jcx_offset(RuntimeFn::StringChar.table_byte_offset()),
+        );
+        self.br_nz(fn_ptr, slow_call_bb, deopt_bb);
+
+        self.b.switch_to_block(slow_call_bb);
+        let sig = self.runtime_call_sig(2);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, fn_ptr, &[self.jcx, raw, idx64]);
+        self.meta.call_frame_states.push(None);
+        let slow_res = self.b.inst_results(call)[0];
+        let hole = self.iconst64(HOLE_BITS);
+        let is_hole = self.b.ins().icmp(IntCC::Equal, slow_res, hole);
+        self.b.ins().brif(
+            is_hole,
+            deopt_bb,
+            &[],
+            done_bb,
+            &[BlockArg::Value(slow_res)],
+        );
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
     }
     pub(super) fn untag_pointer(&mut self, tagged: Value) -> Value {
         let mask = self.iconst64(POINTER_MASK);

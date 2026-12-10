@@ -320,46 +320,36 @@ pub(crate) fn parse_float(
     // 1. Let inputString be ? ToString(string).
     let input_string = string.to_string(context)?;
 
-    // 2. Let trimmedString be ! TrimString(inputString, start).
-    let trimmed_string = input_string.trim_start();
+    Ok(JsValue::new(parse_float_js_str(input_string.as_str())))
+}
 
-    // 3. Let trimmed be StringToCodePoints(trimmedString).
-    // 4. Let trimmedPrefix be the longest prefix of trimmed that satisfies the syntax of a StrDecimalLiteral, which might be trimmed itself. If there is no such prefix, return NaN.
-    // 5. Let parsedNumber be ParseText(trimmedPrefix, StrDecimalLiteral).
-    // 6. Assert: parsedNumber is a Parse Node.
-    // 7. Return the StringNumericValue of parsedNumber.
-    let (positive, prefix) = match trimmed_string
-        .code_unit_at(0)
-        .and_then(|c| char::from_u32(u32::from(c)))
-    {
-        Some('+') => (
-            true,
-            trimmed_string
-                .get(1..)
-                .unwrap_or(StaticJsStrings::EMPTY_STRING),
-        ),
-        Some('-') => (
-            false,
-            trimmed_string
-                .get(1..)
-                .unwrap_or(StaticJsStrings::EMPTY_STRING),
-        ),
-        _ => (true, trimmed_string.clone()),
+/// Zero-allocation ECMAScript `parseFloat` core operating directly on a [`JsStr`].
+pub(crate) fn parse_float_js_str(input: JsStr<'_>) -> f64 {
+    // 2. Let trimmedString be ! TrimString(inputString, start).
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return f64::NAN;
+    }
+
+    // 3-7. Parse prefix as StrDecimalLiteral.
+    let (positive, prefix) = match trimmed.get_expect(0) {
+        0x2B => (true, trimmed.get(1..).unwrap_or(JsStr::EMPTY)),
+        0x2D => (false, trimmed.get(1..).unwrap_or(JsStr::EMPTY)),
+        _ => (true, trimmed),
     };
 
     if prefix.starts_with(js_str!("Infinity")) {
-        if positive {
-            return Ok(JsValue::positive_infinity());
-        }
-        return Ok(JsValue::negative_infinity());
-    } else if let Some('I' | 'i') = prefix
-        .code_unit_at(0)
-        .and_then(|c| char::from_u32(u32::from(c)))
-    {
-        return Ok(JsValue::nan());
+        return if positive {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    if matches!(prefix.get(0), Some(0x49 | 0x69)) {
+        return f64::NAN;
     }
 
-    let value = match trimmed_string.variant() {
+    let value = match trimmed.variant() {
         JsStrVariant::Latin1(s) => fast_float2::parse_partial::<f64, _>(s),
         JsStrVariant::Utf16(s) => {
             // TODO: Explore adding direct UTF-16 parsing support to fast_float2.
@@ -368,16 +358,7 @@ pub(crate) fn parse_float(
         }
     };
 
-    Ok(value.map_or_else(
-        |_| JsValue::nan(),
-        |(f, len)| {
-            if len > 0 {
-                JsValue::new(f)
-            } else {
-                JsValue::nan()
-            }
-        },
-    ))
+    value.map_or(f64::NAN, |(f, len)| if len > 0 { f } else { f64::NAN })
 }
 
 pub(crate) struct ParseFloat;

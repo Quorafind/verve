@@ -7,11 +7,13 @@ use std::ptr::{self, NonNull};
 
 use boa_heap::{CellPtr, RawValue, ValueTag, align_up};
 use boa_jit_abi::{
-    Bump, CELL_ALIGN, HOLE_BITS, JitContext, NULL_BITS, ObjectFlags, STRING_CELL_DATA_OFFSET,
-    UNDEFINED_BITS,
+    Bump, CELL_ALIGN, HOLE_BITS, JitContext, NULL_BITS, OTHER_TAG, ObjectFlags,
+    STRING_CELL_DATA_OFFSET, UNDEFINED_BITS,
 };
 use boa_string::{JsStr, JsStrVariant, JsString, StaticJsStrings};
 
+use crate::builtins::iterable::{Stepper, entry_destructuring_is_unobservable};
+use crate::builtins::map::map_iterator::{MapIterator, RawMapStep};
 use crate::builtins::map::ordered_map::OrderedMap;
 use crate::builtins::number::format_i32_bytes;
 use crate::builtins::set::ordered_set::OrderedSet;
@@ -19,15 +21,17 @@ use crate::builtins::{Array, RegExp};
 use crate::error::JsNativeError;
 use crate::heap::TracedValue;
 use crate::object::cell::{
-    alloc_map_cell_in, alloc_native_cell_in, cell_downcast_mut, cell_downcast_ref, cell_is_array,
-    cell_map_delete_raw, cell_map_get_raw, cell_map_has_raw, cell_map_set_raw, cell_set_inobject,
+    alloc_map_cell_in, alloc_native_cell_in, cell_downcast_ref, cell_is_array, cell_map_delete_raw,
+    cell_map_get_raw, cell_map_has_raw, cell_map_set_raw, cell_set_add_raw, cell_set_delete_raw,
+    cell_set_inobject,
 };
 use crate::object::internal_methods::ORDINARY_INTERNAL_METHODS;
 use crate::object::protectors::ProtectorKind;
 use crate::object::shape::v2::ShapeCell;
 use crate::object::string_cell::{
     MAX_HEAP_STRING_BYTES, alloc_latin1_string_cell_in, raw_string_len, raw_strings_equal,
-    raw_to_js_string, try_bump_alloc_latin1_string_cell, with_raw_js_str,
+    raw_to_js_string, string_cell_as_latin1, try_bump_alloc_latin1_string_cell,
+    try_bump_write_latin1_string_cell_direct, with_raw_js_str,
 };
 use crate::object::{ErasedObjectData, cell_to_js_object};
 use crate::value::JsValue;
@@ -54,34 +58,83 @@ pub(super) extern "C" fn rt_t2_write_barrier(
         return;
     }
     if let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(owner_bits)) {
-        boa_heap::mark_dirty_cell(cell);
+        boa_heap::mark_dirty_edge(cell, val);
     }
 }
 
-pub(super) extern "C" fn rt_t2_get_global_decl(jcx: *mut JitContext, idx_bits: u64) -> u64 {
+/// Zero-GC helper reading a declarative global (`env_bits == UNDEFINED_BITS`) or ES module
+/// (`env_bits` pointing to a `HeapBox<DeclarativeEnvironment>` cell) binding slot.
+pub(super) extern "C" fn rt_t2_get_global_decl(
+    jcx: *mut JitContext,
+    env_bits: u64,
+    idx_bits: u64,
+) -> u64 {
     // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx`; read-only access never triggers GC.
-    let context = unsafe { &*(*jcx.cast::<T2ExecCtx>()).context };
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
     let Some(idx_i32) = RawValue::from_bits(idx_bits).as_i32() else {
         return HOLE_BITS;
     };
     let Ok(idx) = u32::try_from(idx_i32) else {
         return HOLE_BITS;
     };
-    let env = context.vm.frame().realm.environment();
-    if env.poisoned() {
+    let val_opt = if env_bits == UNDEFINED_BITS {
+        let env = context.vm.frame().realm.environment();
+        if env.poisoned() {
+            return HOLE_BITS;
+        }
+        env.get(idx)
+    } else {
+        let Some(env_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(env_bits))
+        else {
+            return HOLE_BITS;
+        };
+        let decl =
+            crate::object::managed_box_ref::<crate::environments::DeclarativeEnvironment>(env_cell);
+        if decl.poisoned() {
+            return HOLE_BITS;
+        }
+        decl.get(idx)
+    };
+    let Some(v) = val_opt else {
         return HOLE_BITS;
+    };
+    let traced = TracedValue::from_js_value(v);
+    let bits = traced.to_bits();
+    if is_external_rc_bits(bits) {
+        pin_rc_return(exec, context, traced);
     }
-    env.get(idx)
-        .map_or(HOLE_BITS, |v| TracedValue::from_js_value(v).to_bits())
+    bits
 }
 
-/// Zero-GC helper writing a possibly refcounted [`RawValue`] into an object's fixed in-object slot.
+/// Zero-GC helper writing a possibly refcounted [`RawValue`] into an object's fixed in-object slot,
+/// or (`obj_bits == UNDEFINED_BITS`) into an initialized mutable `GlobalDeclarative` slot.
 pub(super) extern "C" fn rt_t2_store_inobject_rc(
-    _jcx: *mut JitContext,
+    jcx: *mut JitContext,
     obj_bits: u64,
     slot_idx_bits: u64,
     val_bits: u64,
 ) -> u64 {
+    if obj_bits == UNDEFINED_BITS {
+        let Some(slot_i32) = RawValue::from_bits(slot_idx_bits).as_i32() else {
+            return HOLE_BITS;
+        };
+        let Ok(slot_idx) = u32::try_from(slot_i32) else {
+            return HOLE_BITS;
+        };
+        // SAFETY: `jcx` points to offset `0` of live `T2ExecCtx`; `DeclarativeEnvironment::set` never GCs.
+        let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+        // SAFETY: `exec.context` points to the live active `Context`.
+        let context = unsafe { &mut *exec.context };
+        let env = context.vm.frame().realm.environment().clone();
+        if env.poisoned() || env.get(slot_idx).is_none() {
+            return HOLE_BITS;
+        }
+        let val = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
+        crate::environments::DeclarativeEnvironment::set(&env, slot_idx, val);
+        return UNDEFINED_BITS;
+    }
     if let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(obj_bits))
         && let Some(slot_i32) = RawValue::from_bits(slot_idx_bits).as_i32()
         && let Ok(slot_idx) = usize::try_from(slot_i32)
@@ -254,6 +307,77 @@ fn primitive_to_ascii<'a>(
     }
 }
 
+/// Ultra-fast zero-safepoint path for `HeapString(Latin1) + HeapString(Latin1)`
+/// (e.g. `curNumber += c` in character-by-character parsers).
+#[inline]
+fn try_bump_heap_latin1_plus_heap_latin1(
+    bump: &mut Bump,
+    lhs_raw: RawValue,
+    rhs_raw: RawValue,
+) -> Option<u64> {
+    if lhs_raw.tag() != ValueTag::HeapString || rhs_raw.tag() != ValueTag::HeapString {
+        return None;
+    }
+    let lhs_cell = boa_heap::heap_string_ptr_from_raw_value(lhs_raw)?;
+    let rhs_cell = boa_heap::heap_string_ptr_from_raw_value(rhs_raw)?;
+    // SAFETY: No GC runs before TLAB bump completes; both cells are live `StringCell`s.
+    let (lb, rb) = unsafe {
+        (
+            string_cell_as_latin1(lhs_cell)?,
+            string_cell_as_latin1(rhs_cell)?,
+        )
+    };
+    if lb.is_empty() {
+        return Some(rhs_raw.to_bits());
+    }
+    if rb.is_empty() {
+        return Some(lhs_raw.to_bits());
+    }
+    let total = lb.len() + rb.len();
+    if total > MAX_HEAP_STRING_BYTES {
+        return None;
+    }
+    try_bump_alloc_latin1_string_cell(bump, total, |dst| {
+        // SAFETY: `dst.len() == lb.len() + rb.len()`.
+        unsafe {
+            ptr::copy_nonoverlapping(lb.as_ptr(), dst.as_mut_ptr(), lb.len());
+            ptr::copy_nonoverlapping(rb.as_ptr(), dst.as_mut_ptr().add(lb.len()), rb.len());
+        }
+    })
+    .map(RawValue::to_bits)
+}
+
+/// Ultra-fast zero-safepoint path for `HeapString(Latin1) + Int32` (e.g. `'k' + i`, `'ab' + i`):
+/// skips `ryu_js::Buffer` setup, double tag decoding, and closure indirection.
+#[inline]
+fn try_bump_heap_latin1_plus_i32(
+    bump: &mut Bump,
+    lhs_raw: RawValue,
+    rhs_raw: RawValue,
+) -> Option<u64> {
+    if lhs_raw.tag() != ValueTag::HeapString {
+        return None;
+    }
+    let n = rhs_raw.as_i32()?;
+    let lhs_cell = boa_heap::heap_string_ptr_from_raw_value(lhs_raw)?;
+    // SAFETY: No GC runs before TLAB bump completes; `lhs_cell` is a live `StringCell`.
+    let lb = unsafe { string_cell_as_latin1(lhs_cell) }?;
+    let mut ibuf = [0u8; 12];
+    let rb = format_i32_bytes(n, &mut ibuf);
+    let total = lb.len() + rb.len();
+    if total > MAX_HEAP_STRING_BYTES {
+        return None;
+    }
+    try_bump_alloc_latin1_string_cell(bump, total, |dst| {
+        // SAFETY: `dst.len() == lb.len() + rb.len()`.
+        unsafe {
+            ptr::copy_nonoverlapping(lb.as_ptr(), dst.as_mut_ptr(), lb.len());
+            ptr::copy_nonoverlapping(rb.as_ptr(), dst.as_mut_ptr().add(lb.len()), rb.len());
+        }
+    })
+    .map(RawValue::to_bits)
+}
+
 /// Pure TLAB-only bump helper for `DirectT2Batch` binary `+` (`String + primitive` / `String + String`).
 /// Returns `UNDEFINED_BITS` and sets `jcx.code_invalidated = 1` on TLAB exhaustion or non-fast types
 /// so `DirectT2Batch` safely deopts and falls back to `JsObject::call`.
@@ -266,6 +390,13 @@ pub(super) extern "C" fn rt_direct_add_generic(
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
     let lhs_raw = RawValue::from_bits(lhs_bits);
     let rhs_raw = RawValue::from_bits(rhs_bits);
+    if let Some(bits) = try_bump_heap_latin1_plus_heap_latin1(&mut exec.jcx.bump, lhs_raw, rhs_raw)
+    {
+        return bits;
+    }
+    if let Some(bits) = try_bump_heap_latin1_plus_i32(&mut exec.jcx.bump, lhs_raw, rhs_raw) {
+        return bits;
+    }
     let mut ibuf = [0u8; 12];
     let mut rbuf = ryu_js::Buffer::new();
     let res = if lhs_raw.is_any_string() && rhs_raw.is_any_string() {
@@ -412,6 +543,13 @@ pub(super) extern "C" fn rt_t2_add_generic(
 
     let lhs_raw = RawValue::from_bits(lhs_bits);
     let rhs_raw = RawValue::from_bits(rhs_bits);
+    if let Some(bits) = try_bump_heap_latin1_plus_heap_latin1(&mut exec.jcx.bump, lhs_raw, rhs_raw)
+    {
+        return bits;
+    }
+    if let Some(bits) = try_bump_heap_latin1_plus_i32(&mut exec.jcx.bump, lhs_raw, rhs_raw) {
+        return bits;
+    }
     let mut ibuf = [0u8; 12];
     let mut rbuf = ryu_js::Buffer::new();
 
@@ -600,17 +738,30 @@ fn concat_slice_impl(
     // SAFETY: Caller packed `count` valid `u64` raw values onto its stack slot.
     let raws = unsafe { core::slice::from_raw_parts(raws_ptr, count) };
 
-    let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
-    let (fast_len, all_prim_or_str) = pack_latin1_parts(raws, &mut stack_buf);
+    // Fast path: pack Latin-1 parts directly into the active JIT nursery TLAB with zero
+    // intermediate stack buffer copy when >= 272 bytes remain in the bump window.
+    let mut all_prim_or_str = true;
+    if let Some(raw) = try_bump_write_latin1_string_cell_direct(&mut exec.jcx.bump, |dst| {
+        let (written, prim_ok) = pack_latin1_parts(raws, dst);
+        all_prim_or_str = prim_ok;
+        written
+    }) {
+        return raw.to_bits();
+    }
 
-    if let Some(written) = fast_len {
-        // SAFETY: `pack_latin1_parts` initialized `stack_buf[..written]`.
-        let slice =
-            unsafe { core::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), written) };
-        if let Some(bits) = finish_latin1_heap_string(exec, context, written, |dst| {
-            dst.copy_from_slice(slice);
-        }) {
-            return bits;
+    if all_prim_or_str {
+        let mut stack_buf = [MaybeUninit::<u8>::uninit(); MAX_HEAP_STRING_BYTES];
+        let (fast_len, prim_ok) = pack_latin1_parts(raws, &mut stack_buf);
+        all_prim_or_str = prim_ok;
+        if let Some(written) = fast_len {
+            // SAFETY: `pack_latin1_parts` initialized `stack_buf[..written]`.
+            let slice =
+                unsafe { core::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), written) };
+            if let Some(bits) = finish_latin1_heap_string(exec, context, written, |dst| {
+                dst.copy_from_slice(slice);
+            }) {
+                return bits;
+            }
         }
     }
 
@@ -994,6 +1145,173 @@ pub(super) extern "C" fn rt_t2_string_append_chain(
     rt_t2_string_append_owned(jcx, lhs_bits, rhs_bits)
 }
 
+/// Zero-GC, zero-`RefCell` lookup of an own named data property on a plain ordinary object.
+#[inline]
+fn fast_ordinary_get_own_data_raw(
+    obj_cell: CellPtr,
+    pkey: &crate::property::PropertyKey,
+) -> Option<RawValue> {
+    if !matches!(pkey, crate::property::PropertyKey::String(_))
+        || !crate::object::cell::cell_is_ordinary(obj_cell)
+    {
+        return None;
+    }
+    let shape = crate::object::cell::cell_shape(obj_cell);
+    if shape.is_dictionary() {
+        return None;
+    }
+    let details = shape.lookup(pkey)?;
+    if details.attributes.is_accessor_descriptor() {
+        return None;
+    }
+    let raw = match details.location {
+        crate::object::shape::v2::SlotLocation::InObject(idx) => {
+            crate::object::cell::cell_get_inobject_raw(obj_cell, idx as usize)?
+        }
+        crate::object::shape::v2::SlotLocation::OutOfObject(idx) => {
+            let slots = crate::object::slots::SlotArray::from_raw_value(
+                crate::object::cell::cell_header(obj_cell).slots_raw(),
+            )?;
+            if idx >= slots.capacity() {
+                return None;
+            }
+            slots.get_raw(idx)
+        }
+    };
+    (!raw.is_hole()).then_some(raw)
+}
+
+/// Zero-GC, zero-`RefCell` keyed write (`obj[str_key] = val`) on a plain extensible ordinary object:
+/// handles both overwriting an existing writable own data slot and adding a new property along an
+/// already-cached `ShapeCell` transition into an available in-object or dynamic slot.
+#[inline]
+fn fast_ordinary_set_keyed_raw(
+    obj_cell: CellPtr,
+    key_raw: RawValue,
+    val_raw: RawValue,
+    context: &crate::Context,
+) -> bool {
+    if !matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString)
+        || !crate::object::cell::cell_is_ordinary(obj_cell)
+    {
+        return false;
+    }
+    let hdr = crate::object::cell::cell_header(obj_cell);
+    let flags = hdr.flags.get();
+    let blocked = ObjectFlags::NOT_EXTENSIBLE
+        | ObjectFlags::SEALED
+        | ObjectFlags::FROZEN
+        | ObjectFlags::IS_PROTOTYPE
+        | ObjectFlags::WATCHED;
+    if !(flags & blocked).is_empty() {
+        return false;
+    }
+    let shape = crate::object::cell::cell_shape(obj_cell);
+    if shape.is_dictionary() {
+        return false;
+    }
+    let Some(key_str) = TracedValue::clone_from_raw(key_raw)
+        .into_js_value()
+        .as_string()
+    else {
+        return false;
+    };
+    let pkey = crate::property::PropertyKey::from(key_str);
+    if !matches!(pkey, crate::property::PropertyKey::String(_)) {
+        return false;
+    }
+
+    // Case A: overwrite existing writable own data property in place.
+    if let Some(details) = shape.lookup(&pkey) {
+        if details.attributes.is_accessor_descriptor()
+            || !details
+                .attributes
+                .contains(crate::object::shape::slot::SlotAttributes::WRITABLE)
+        {
+            return false;
+        }
+        match details.location {
+            crate::object::shape::v2::SlotLocation::InObject(idx) => {
+                if (idx as usize) >= usize::from(shape.inobject_capacity.get()) {
+                    return false;
+                }
+                cell_set_inobject(obj_cell, idx as usize, TracedValue::clone_from_raw(val_raw));
+                return true;
+            }
+            crate::object::shape::v2::SlotLocation::OutOfObject(idx) => {
+                let Some(slots) = crate::object::slots::SlotArray::from_raw_value(hdr.slots_raw())
+                else {
+                    return false;
+                };
+                if idx >= slots.capacity() {
+                    return false;
+                }
+                let tv = TracedValue::clone_from_raw(val_raw);
+                if tv.needs_rc_finalizer() {
+                    boa_heap::register_cell_finalizer(slots.cell_ptr());
+                }
+                slots.set(idx, tv);
+                return true;
+            }
+        }
+    }
+
+    // Case B: add a new enumerable/writable/configurable property via a cached shape transition.
+    let obj_proto = context
+        .intrinsics()
+        .constructors()
+        .object()
+        .prototype()
+        .cell_ptr();
+    if shape.prototype_ptr() != Some(obj_proto) {
+        return false;
+    }
+    let proto_shape = crate::object::cell::cell_shape(obj_proto);
+    if proto_shape.prototype_ptr().is_some() || proto_shape.lookup_slot(&pkey).is_some() {
+        return false;
+    }
+    let attrs = crate::object::shape::slot::SlotAttributes::WRITABLE
+        | crate::object::shape::slot::SlotAttributes::ENUMERABLE
+        | crate::object::shape::slot::SlotAttributes::CONFIGURABLE;
+    let Some(next_shape_cell) = shape.lookup_add_property_transition(pkey.clone(), attrs) else {
+        return false;
+    };
+    // SAFETY: `next_shape_cell` is a live `ShapeCell` reachable from `shape`'s transition table.
+    let next_shape = unsafe { ShapeCell::from_cell(next_shape_cell) };
+    if next_shape.is_dictionary() {
+        return false;
+    }
+    let Some(details) = next_shape.lookup(&pkey) else {
+        return false;
+    };
+    match details.location {
+        crate::object::shape::v2::SlotLocation::InObject(idx) => {
+            if (idx as usize) >= usize::from(next_shape.inobject_capacity.get()) {
+                return false;
+            }
+            hdr.set_shape(obj_cell, next_shape_cell);
+            cell_set_inobject(obj_cell, idx as usize, TracedValue::clone_from_raw(val_raw));
+            true
+        }
+        crate::object::shape::v2::SlotLocation::OutOfObject(idx) => {
+            let Some(slots) = crate::object::slots::SlotArray::from_raw_value(hdr.slots_raw())
+            else {
+                return false;
+            };
+            if idx >= slots.capacity() {
+                return false;
+            }
+            hdr.set_shape(obj_cell, next_shape_cell);
+            let tv = TracedValue::clone_from_raw(val_raw);
+            if tv.needs_rc_finalizer() {
+                boa_heap::register_cell_finalizer(slots.cell_ptr());
+            }
+            slots.set(idx, tv);
+            true
+        }
+    }
+}
+
 /// Safepoint-protected slow path for `Array.prototype.push(v)` (`mode = 0`) and
 /// `PushValueToArray` (`mode = 1`, `CreateDataPropertyOrThrow` semantics).
 pub(super) extern "C" fn rt_t2_array_push_slow(
@@ -1006,6 +1324,56 @@ pub(super) extern "C" fn rt_t2_array_push_slow(
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
     // SAFETY: `exec.context` points to the live active `Context`.
     let context = unsafe { &mut *exec.context };
+
+    let mode = RawValue::from_bits(mode_bits).as_i32().unwrap_or(0);
+    if mode == 3 {
+        // Zero-GC fast path for generic keyed property read `obj[key]` on ordinary objects with
+        // string or non-negative int32 keys (avoids TLAB bump sync and safepoint push).
+        let key_raw = RawValue::from_bits(val_bits);
+        if let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(arr_bits))
+            && crate::object::cell::cell_is_ordinary(obj_cell)
+        {
+            let fast_key = if let Some(idx_i32) = key_raw.as_i32()
+                && let Ok(idx) = u32::try_from(idx_i32)
+            {
+                Some(crate::property::PropertyKey::from(idx))
+            } else if matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString) {
+                TracedValue::clone_from_raw(key_raw)
+                    .into_js_value()
+                    .as_string()
+                    .map(crate::property::PropertyKey::from)
+            } else {
+                None
+            };
+            if let Some(pkey) = fast_key {
+                if let Some(raw) = fast_ordinary_get_own_data_raw(obj_cell, &pkey) {
+                    let bits = raw.to_bits();
+                    if is_external_rc_bits(bits) {
+                        pin_rc_return(exec, context, TracedValue::clone_from_raw(raw));
+                    }
+                    return bits;
+                }
+                let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
+                if ptr::eq(obj.vtable(), &ORDINARY_INTERNAL_METHODS) {
+                    let fast_val = {
+                        let guard = obj.borrow();
+                        guard
+                            .properties()
+                            .get(&pkey)
+                            .and_then(|desc| desc.value().cloned())
+                    };
+                    if let Some(val) = fast_val {
+                        let traced = TracedValue::from_js_value(val);
+                        let bits = traced.to_bits();
+                        if is_external_rc_bits(bits) {
+                            pin_rc_return(exec, context, traced);
+                        }
+                        return bits;
+                    }
+                }
+            }
+        }
+    }
 
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
@@ -1030,11 +1398,65 @@ pub(super) extern "C" fn rt_t2_array_push_slow(
             argc: 0,
         },
     );
+    if mode == 3 {
+        // Generic keyed property read `obj[key]` slow path (missing property, prototype chain,
+        // getters, proxies, or non-string/int32 keys).
+        let key_raw = RawValue::from_bits(val_bits);
+        let obj_val = TracedValue::clone_from_raw(RawValue::from_bits(arr_bits)).into_js_value();
+        let key_val = TracedValue::clone_from_raw(key_raw).into_js_value();
+        if context.heap.should_collect() {
+            let _ = context.collect_heap_auto();
+        }
+        let res = (|| -> crate::JsResult<JsValue> {
+            let key = key_val.to_property_key(context)?;
+            let obj = obj_val.to_object(context)?;
+            obj.get(key, context)
+        })();
+        return match res {
+            Ok(val) => {
+                let traced = TracedValue::from_js_value(val);
+                let bits = traced.to_bits();
+                if is_external_rc_bits(bits) {
+                    pin_rc_return(exec, context, traced);
+                }
+                bits
+            }
+            Err(err) => {
+                context.vm.pending_exception = Some(err);
+                exec.jcx.pending_exception = 1;
+                UNDEFINED_BITS
+            }
+        };
+    }
+    if mode == 2 {
+        // `StoreRegexp` literal construction: extract immutable `JsString` handles before any GC.
+        let pat_js = TracedValue::clone_from_raw(RawValue::from_bits(arr_bits)).into_js_value();
+        let flg_js = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
+        if context.heap.should_collect() {
+            let _ = context.collect_heap_auto();
+        }
+        let (Some(pat), Some(flg)) = (pat_js.as_string(), flg_js.as_string()) else {
+            return UNDEFINED_BITS;
+        };
+        return match crate::object::JsRegExp::new(pat.clone(), flg.clone(), context) {
+            Ok(re) => {
+                let obj: crate::JsObject = re.into();
+                obj.cell_ptr()
+                    .to_raw_value()
+                    .map_or(UNDEFINED_BITS, RawValue::to_bits)
+            }
+            Err(err) => {
+                context.vm.pending_exception = Some(err);
+                exec.jcx.pending_exception = 1;
+                UNDEFINED_BITS
+            }
+        };
+    }
     if context.heap.should_collect() {
         let _ = context.collect_heap_auto();
     }
 
-    let is_literal_push = RawValue::from_bits(mode_bits).as_i32() == Some(1);
+    let is_literal_push = mode == 1;
     let val = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
     if is_literal_push {
         if let Some(arr_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(arr_bits)) {
@@ -1110,6 +1532,18 @@ pub(super) extern "C" fn rt_t2_set_keyed_generic(
     // SAFETY: `exec.context` points to the live active `Context`.
     let context = unsafe { &mut *exec.context };
 
+    // Zero-GC fast path for ordinary object named property store / cached shape transition.
+    if let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(obj_bits))
+        && fast_ordinary_set_keyed_raw(
+            obj_cell,
+            RawValue::from_bits(key_bits),
+            RawValue::from_bits(val_bits),
+            context,
+        )
+    {
+        return UNDEFINED_BITS;
+    }
+
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
         sync_jit_bump(exec, &mut context.heap);
@@ -1179,6 +1613,22 @@ pub(super) extern "C" fn rt_t2_set_keyed_generic(
             return UNDEFINED_BITS;
         }
         if let Err(err) = obj.set(idx, val, is_strict, context) {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+        }
+        return UNDEFINED_BITS;
+    }
+
+    if let Some(obj_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(obj_bits))
+        && matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString)
+        && let Some(key_str) = TracedValue::clone_from_raw(key_raw)
+            .into_js_value()
+            .as_string()
+    {
+        let obj = cell_to_js_object::<ErasedObjectData>(obj_cell);
+        let val = TracedValue::clone_from_raw(RawValue::from_bits(val_bits)).into_js_value();
+        let pkey = crate::property::PropertyKey::from(key_str);
+        if let Err(err) = obj.set(pkey, val, is_strict, context) {
             context.vm.pending_exception = Some(err);
             exec.jcx.pending_exception = 1;
         }
@@ -1674,6 +2124,285 @@ pub(super) extern "C" fn rt_t2_map_delete(
     }
 }
 
+/// Zero-copy `WeakMap.prototype.get(key)` helper (never triggers GC).
+pub(super) extern "C" fn rt_t2_weak_map_get(
+    jcx: *mut JitContext,
+    map_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
+        return set_collection_type_error(
+            exec,
+            context,
+            "WeakMap.prototype.get: expected 'this' to be a WeakMap object",
+        );
+    };
+    let Some(map) = crate::object::cell::cell_try_downcast_ref::<
+        crate::builtins::weak_map::NativeWeakMap,
+    >(cell) else {
+        return set_collection_type_error(
+            exec,
+            context,
+            "WeakMap.prototype.get: expected 'this' to be a WeakMap object",
+        );
+    };
+    let Some(key_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(key_bits)) else {
+        return UNDEFINED_BITS;
+    };
+    let hash = crate::object::cell::cell_header(key_cell).identity_hash();
+    let Some(val) = map.get_raw(key_cell, hash) else {
+        return UNDEFINED_BITS;
+    };
+    let bits = val.to_bits();
+    if is_external_rc_bits(bits) {
+        pin_rc_return(exec, context, TracedValue::clone_from_raw(val));
+    }
+    bits
+}
+
+/// Zero-copy `WeakMap.prototype.set(key, val)` helper (never triggers GC; `cell_downcast_mut`
+/// marks the owner dirty for the generational write barrier).
+pub(super) extern "C" fn rt_t2_weak_map_set(
+    jcx: *mut JitContext,
+    map_bits: u64,
+    key_bits: u64,
+    val_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
+        return set_collection_type_error(
+            exec,
+            context,
+            "WeakMap.prototype.set: expected 'this' to be a WeakMap object",
+        );
+    };
+    let Some(mut map) = crate::object::cell::cell_try_downcast_mut::<
+        crate::builtins::weak_map::NativeWeakMap,
+    >(cell) else {
+        return set_collection_type_error(
+            exec,
+            context,
+            "WeakMap.prototype.set: expected 'this' to be a WeakMap object",
+        );
+    };
+    let Some(key_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(key_bits)) else {
+        return set_collection_type_error(
+            exec,
+            context,
+            "WeakMap.prototype.set: expected 'key' to be an object",
+        );
+    };
+    let hash = crate::object::cell::cell_header(key_cell).identity_hash();
+    map.insert_raw(key_cell, hash, RawValue::from_bits(val_bits));
+    map_bits
+}
+
+/// Zero-copy `WeakMap.prototype.has(key)` helper (never triggers GC).
+pub(super) extern "C" fn rt_t2_weak_map_has(
+    jcx: *mut JitContext,
+    map_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
+        return set_collection_type_error(
+            exec,
+            context,
+            "WeakMap.prototype.has: expected 'this' to be a WeakMap object",
+        );
+    };
+    let Some(map) = crate::object::cell::cell_try_downcast_ref::<
+        crate::builtins::weak_map::NativeWeakMap,
+    >(cell) else {
+        return set_collection_type_error(
+            exec,
+            context,
+            "WeakMap.prototype.has: expected 'this' to be a WeakMap object",
+        );
+    };
+    let Some(key_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(key_bits)) else {
+        return RawValue::FALSE.to_bits();
+    };
+    let hash = crate::object::cell::cell_header(key_cell).identity_hash();
+    if map.contains_key_raw(key_cell, hash) {
+        RawValue::TRUE.to_bits()
+    } else {
+        RawValue::FALSE.to_bits()
+    }
+}
+
+/// Zero-copy `WeakMap.prototype.delete(key)` helper (never triggers GC).
+pub(super) extern "C" fn rt_t2_weak_map_delete(
+    jcx: *mut JitContext,
+    map_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let Some(cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(map_bits)) else {
+        return set_collection_type_error(
+            exec,
+            context,
+            "WeakMap.prototype.delete: expected 'this' to be a WeakMap object",
+        );
+    };
+    let Some(mut map) = crate::object::cell::cell_try_downcast_mut::<
+        crate::builtins::weak_map::NativeWeakMap,
+    >(cell) else {
+        return set_collection_type_error(
+            exec,
+            context,
+            "WeakMap.prototype.delete: expected 'this' to be a WeakMap object",
+        );
+    };
+    let Some(key_cell) = boa_heap::cell_ptr_from_raw_value(RawValue::from_bits(key_bits)) else {
+        return RawValue::FALSE.to_bits();
+    };
+    let hash = crate::object::cell::cell_header(key_cell).identity_hash();
+    if map.remove_raw(key_cell, hash) {
+        RawValue::TRUE.to_bits()
+    } else {
+        RawValue::FALSE.to_bits()
+    }
+}
+
+/// Safepoint-backed `Reflect.get(target, key, receiver)` fast path.
+///
+/// Fast-paths own data properties on ordinary objects (the dominant case inside Vue 3 Proxy
+/// `get` traps) without constructing a `JsValue` argument slice or `InternalMethodPropertyContext`.
+pub(super) extern "C" fn rt_t2_reflect_get(
+    jcx: *mut JitContext,
+    target_bits: u64,
+    key_bits: u64,
+    receiver_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let target_raw = RawValue::from_bits(target_bits);
+    let key_raw = RawValue::from_bits(key_bits);
+
+    // Fast path: own data property on an ordinary object with string or non-negative int32 key.
+    if let Some(target_cell) = boa_heap::cell_ptr_from_raw_value(target_raw)
+        && crate::object::cell::cell_is_ordinary(target_cell)
+    {
+        let obj = cell_to_js_object::<ErasedObjectData>(target_cell);
+        if ptr::eq(obj.vtable(), &ORDINARY_INTERNAL_METHODS) {
+            let fast_key = if let Some(idx_i32) = key_raw.as_i32()
+                && let Ok(idx) = u32::try_from(idx_i32)
+            {
+                Some(crate::property::PropertyKey::from(idx))
+            } else if matches!(key_raw.tag(), ValueTag::String | ValueTag::HeapString) {
+                TracedValue::clone_from_raw(key_raw)
+                    .into_js_value()
+                    .as_string()
+                    .map(crate::property::PropertyKey::from)
+            } else {
+                None
+            };
+            if let Some(pkey) = fast_key {
+                if let Some(raw) = fast_ordinary_get_own_data_raw(target_cell, &pkey) {
+                    let bits = raw.to_bits();
+                    if is_external_rc_bits(bits) {
+                        pin_rc_return(exec, context, TracedValue::clone_from_raw(raw));
+                    }
+                    return bits;
+                }
+                let fast_val = {
+                    let guard = obj.borrow();
+                    guard
+                        .properties()
+                        .get(&pkey)
+                        .and_then(|desc| desc.value().cloned())
+                };
+                if let Some(val) = fast_val {
+                    let traced = TracedValue::from_js_value(val);
+                    let bits = traced.to_bits();
+                    if is_external_rc_bits(bits) {
+                        pin_rc_return(exec, context, traced);
+                    }
+                    return bits;
+                }
+            }
+        }
+    }
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: target_bits,
+            this_bits: receiver_bits,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+
+    let target_val = TracedValue::clone_from_raw(target_raw).into_js_value();
+    let key_val = TracedValue::clone_from_raw(key_raw).into_js_value();
+    let receiver_val =
+        TracedValue::clone_from_raw(RawValue::from_bits(receiver_bits)).into_js_value();
+    if context.heap.should_collect() {
+        let _ = context.collect_heap_auto();
+    }
+    let res = (|| -> crate::JsResult<JsValue> {
+        let target = target_val
+            .as_object()
+            .ok_or_else(|| JsNativeError::typ().with_message("target must be an object"))?;
+        let key = key_val.to_property_key(context)?;
+        target.__get__(
+            &key,
+            receiver_val,
+            &mut crate::object::internal_methods::InternalMethodPropertyContext::new(context),
+        )
+    })();
+    match res {
+        Ok(val) => {
+            let traced = TracedValue::from_js_value(val);
+            let bits = traced.to_bits();
+            if is_external_rc_bits(bits) {
+                pin_rc_return(exec, context, traced);
+            }
+            bits
+        }
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            UNDEFINED_BITS
+        }
+    }
+}
+
 /// Zero-copy `Set.prototype.add(val)` helper (never triggers GC).
 pub(super) extern "C" fn rt_t2_set_add(jcx: *mut JitContext, set_bits: u64, val_bits: u64) -> u64 {
     // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
@@ -1688,14 +2417,13 @@ pub(super) extern "C" fn rt_t2_set_add(jcx: *mut JitContext, set_bits: u64, val_
             "method `Set.prototype.add` called on incompatible receiver",
         );
     };
-    let Some(mut set) = cell_downcast_mut::<OrderedSet>(cell) else {
+    let Some(_) = cell_set_add_raw(cell, RawValue::from_bits(val_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Set.prototype.add` called on incompatible receiver",
         );
     };
-    let _ = set.add_raw(RawValue::from_bits(val_bits));
     set_bits
 }
 
@@ -1745,14 +2473,14 @@ pub(super) extern "C" fn rt_t2_set_delete(
             "method `Set.prototype.delete` called on incompatible receiver",
         );
     };
-    let Some(mut set) = cell_downcast_mut::<OrderedSet>(cell) else {
+    let Some(removed) = cell_set_delete_raw(cell, RawValue::from_bits(val_bits)) else {
         return set_collection_type_error(
             exec,
             context,
             "method `Set.prototype.delete` called on incompatible receiver",
         );
     };
-    if set.delete_raw(RawValue::from_bits(val_bits)) {
+    if removed {
         RawValue::TRUE.to_bits()
     } else {
         RawValue::FALSE.to_bits()
@@ -1814,17 +2542,177 @@ pub(super) extern "C" fn rt_t2_get_sync_iter(jcx: *mut JitContext, src_bits: u64
     RawValue::from_i32(neg_id).to_bits()
 }
 
+/// `RuntimeFn::IterStep` mode: normal value step.
+pub(super) const ITER_STEP_MODE_NORMAL: i32 = 0;
+/// `RuntimeFn::IterStep` mode: yielded value register is dead (skip allocating match arrays).
+pub(super) const ITER_STEP_MODE_DISCARD: i32 = 1;
+/// `RuntimeFn::IterStep` mode: `for (const [k, v] of expr)` with dead `k`, returning `v`.
+pub(super) const ITER_STEP_MODE_ENTRY_VALUE: i32 = 2;
+/// `RuntimeFn::IterStep` mode: `for (const [k, v] of expr)` with dead `v`, returning `k`.
+pub(super) const ITER_STEP_MODE_ENTRY_KEY: i32 = 3;
+/// Internal sentinel returned by `rt_t2_iter_step` (never escapes to JS) instructing T2 to
+/// deoptimize back to `IteratorNext` without advancing the iterator.
+pub(super) const ITER_STEP_DEOPT_BITS: u64 = OTHER_TAG | 3;
+
+#[inline]
+fn pop_generic_iter_slot(exec: &mut T2ExecCtx, context: &mut crate::Context, slot: usize) {
+    let iters = &mut context.vm.frame_mut().iterators;
+    if slot + 1 == iters.len() {
+        drop(iters.pop());
+    } else if slot < iters.len() {
+        drop(iters.remove(slot));
+    }
+    exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+}
+
 /// Safepoint-protected synchronous `IteratorStep + IteratorValue` for non-array `for-of` loops.
 ///
-/// Uses the zero-result-object `RegExp::try_fast_iterator_step_cell` path for `matchAll` and
-/// falls back to full `IteratorRecord::step` + `value` for any other built-in or user iterator.
-/// Returns `HOLE_BITS` when exhausted (popping the iterator unless code invalidation triggers a
-/// deopt to `IteratorDone`), or the next yielded value otherwise.
-pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u64) -> u64 {
+/// Uses zero-GC fast paths for `MapIterator` raw stepping and dead-value `RegExpStringIterator`
+/// stepping before entering the safepoint/bump-sync wrapper for general iterators.
+/// Returns `HOLE_BITS` when exhausted, `ITER_STEP_DEOPT_BITS` to deopt safely at `IteratorNext`
+/// (entry-mode fallback), or the next yielded raw value otherwise.
+pub(super) extern "C" fn rt_t2_iter_step(
+    jcx: *mut JitContext,
+    neg_slot_bits: u64,
+    mode_bits: u64,
+) -> u64 {
     // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
     let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
     // SAFETY: `exec.context` points to the live active `Context`.
     let context = unsafe { &mut *exec.context };
+
+    let slot = RawValue::from_bits(neg_slot_bits)
+        .as_i32()
+        .filter(|&n| n < 0)
+        .and_then(|n| usize::try_from(-i64::from(n) - 1).ok());
+    let Some(slot) = slot else {
+        return HOLE_BITS;
+    };
+    let mode = RawValue::from_bits(mode_bits)
+        .as_i32()
+        .unwrap_or(ITER_STEP_MODE_NORMAL);
+
+    // Zero-GC fast paths (no heap allocation, no JS execution, no safepoint/bump-sync overhead).
+    if let Some((stepper, iter_cell)) = context
+        .vm
+        .frame()
+        .iterators
+        .get(slot)
+        .and_then(|r| r.stepper().map(|s| (s, r.iterator_cell_ptr())))
+    {
+        if mode == ITER_STEP_MODE_ENTRY_VALUE || mode == ITER_STEP_MODE_ENTRY_KEY {
+            if matches!(stepper, Stepper::Map) && entry_destructuring_is_unobservable(context) {
+                match MapIterator::advance_entry_raw_cell(iter_cell) {
+                    RawMapStep::Next(k_raw, Some(v_raw)) => {
+                        if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                            rec_mut.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
+                        }
+                        let out = if mode == ITER_STEP_MODE_ENTRY_KEY {
+                            k_raw
+                        } else {
+                            v_raw
+                        };
+                        let bits = out.to_bits();
+                        if is_external_rc_bits(bits) {
+                            pin_rc_return(exec, context, TracedValue::clone_from_raw(out));
+                        }
+                        return bits;
+                    }
+                    RawMapStep::Done => {
+                        pop_generic_iter_slot(exec, context, slot);
+                        return HOLE_BITS;
+                    }
+                    RawMapStep::Next(_, None) | RawMapStep::NotApplicable => {}
+                }
+            }
+            return ITER_STEP_DEOPT_BITS;
+        }
+
+        if mode == ITER_STEP_MODE_DISCARD {
+            if matches!(stepper, Stepper::RegExpString) {
+                match RegExp::try_fast_iterator_step_discard_cell(iter_cell, context) {
+                    crate::builtins::regexp::FastIterStep::Next(_) => {
+                        if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                            rec_mut.finish_unboxed_raw_step(Some((RawValue::UNDEFINED, None)));
+                        }
+                        return UNDEFINED_BITS;
+                    }
+                    crate::builtins::regexp::FastIterStep::Done => {
+                        pop_generic_iter_slot(exec, context, slot);
+                        return HOLE_BITS;
+                    }
+                    crate::builtins::regexp::FastIterStep::Fallback => {}
+                }
+            } else if matches!(stepper, Stepper::Map) {
+                match MapIterator::advance_raw_cell(iter_cell) {
+                    RawMapStep::Next(first, second) => {
+                        if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                            rec_mut.finish_unboxed_raw_step(Some((first, second)));
+                        }
+                        return UNDEFINED_BITS;
+                    }
+                    RawMapStep::Done => {
+                        pop_generic_iter_slot(exec, context, slot);
+                        return HOLE_BITS;
+                    }
+                    RawMapStep::NotApplicable => {}
+                }
+            }
+        } else if matches!(stepper, Stepper::Map) {
+            match MapIterator::advance_raw_cell(iter_cell) {
+                RawMapStep::Next(val_raw, None) => {
+                    if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                        rec_mut.finish_unboxed_raw_step(Some((val_raw, None)));
+                    }
+                    let bits = val_raw.to_bits();
+                    if is_external_rc_bits(bits) {
+                        pin_rc_return(exec, context, TracedValue::clone_from_raw(val_raw));
+                    }
+                    return bits;
+                }
+                RawMapStep::Done => {
+                    pop_generic_iter_slot(exec, context, slot);
+                    return HOLE_BITS;
+                }
+                RawMapStep::Next(k_raw, Some(v_raw)) => {
+                    // `Map` entry yielded as an Array (`for (const e of m)`): record raw step and
+                    // materialize the 2-element Array below under safepoint protection.
+                    if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
+                        rec_mut.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
+                    }
+                    let had_bump = exec.bump_start != 0;
+                    let _bump_guard = if had_bump {
+                        sync_jit_bump(exec, &mut context.heap);
+                        Some(T2BumpRefreshGuard::new(exec))
+                    } else {
+                        None
+                    };
+                    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+                        return HOLE_BITS;
+                    };
+                    let _sp_guard = T2SafepointGuard::push(
+                        context,
+                        ActiveT2Safepoint {
+                            opt_cell,
+                            ret_pc: exec.safepoint_ret_pc,
+                            caller_sp: exec.safepoint_caller_sp,
+                            callee_bits: k_raw.to_bits(),
+                            this_bits: v_raw.to_bits(),
+                            args_ptr: ptr::null(),
+                            argc: 0,
+                        },
+                    );
+                    let k = TracedValue::clone_from_raw(k_raw).into_js_value();
+                    let v = TracedValue::clone_from_raw(v_raw).into_js_value();
+                    let arr = Array::create_array_from_list([k, v], context);
+                    return TracedValue::from_js_value(arr.into()).to_bits();
+                }
+                RawMapStep::NotApplicable => {}
+            }
+        }
+    } else if mode == ITER_STEP_MODE_ENTRY_VALUE || mode == ITER_STEP_MODE_ENTRY_KEY {
+        return ITER_STEP_DEOPT_BITS;
+    }
 
     let had_bump = exec.bump_start != 0;
     let _bump_guard = if had_bump {
@@ -1849,13 +2737,6 @@ pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u6
         },
     );
 
-    let slot = RawValue::from_bits(neg_slot_bits)
-        .as_i32()
-        .filter(|&n| n < 0)
-        .and_then(|n| usize::try_from(-i64::from(n) - 1).ok());
-    let Some(slot) = slot else {
-        return HOLE_BITS;
-    };
     let iter_len = context.vm.frame().iterators.len();
     if slot >= iter_len {
         return HOLE_BITS;
@@ -1864,10 +2745,7 @@ pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u6
     // Ultra-fast path: `RegExpStringIterator` (e.g. `str.matchAll(re)`) under intact `RegExpExec`
     // protector — zero `{value, done}` object, zero `JsObject` root wrapper, direct match cell.
     if let Some(rec) = context.vm.frame().iterators.get(slot)
-        && matches!(
-            rec.stepper(),
-            Some(crate::builtins::iterable::Stepper::RegExpString)
-        )
+        && matches!(rec.stepper(), Some(Stepper::RegExpString))
     {
         let iter_cell = rec.iterator_cell_ptr();
         match RegExp::try_fast_iterator_step_cell(iter_cell, context) {
@@ -1880,12 +2758,7 @@ pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u6
                     .map_or(UNDEFINED_BITS, RawValue::to_bits);
             }
             crate::builtins::regexp::FastIterStep::Done => {
-                if slot + 1 == context.vm.frame().iterators.len() {
-                    drop(context.vm.frame_mut().iterators.pop());
-                } else {
-                    drop(context.vm.frame_mut().iterators.remove(slot));
-                }
-                exec.active_generic_iters = exec.active_generic_iters.saturating_sub(1);
+                pop_generic_iter_slot(exec, context, slot);
                 return HOLE_BITS;
             }
             crate::builtins::regexp::FastIterStep::Fallback => {}
@@ -1951,5 +2824,349 @@ pub(super) extern "C" fn rt_t2_iter_step(jcx: *mut JitContext, neg_slot_bits: u6
                 bits
             }
         },
+    }
+}
+
+/// Zero-GC fallback for `IntrinsicOp::StringChar(str, idx)` handling `Static`, `Slice`, `Rope`,
+/// and UTF-16 strings whose code unit at `idx` fits in Latin-1 (`<= 0xFF`).
+///
+/// Returns the canonical immortal 1-byte Latin-1 `StringCell` (`HEAP_STRING_TAG`) or `HOLE_BITS`
+/// when `idx` is out of bounds or the code unit is non-Latin-1 (`> 0xFF`), signaling cold deopt.
+pub(super) extern "C" fn rt_t2_string_char(jcx: *mut JitContext, str_bits: u64, idx: u64) -> u64 {
+    let raw = RawValue::from_bits(str_bits);
+    if !raw.is_any_string() {
+        return HOLE_BITS;
+    }
+    let Ok(i) = usize::try_from(idx) else {
+        return HOLE_BITS;
+    };
+    // SAFETY: No GC runs during read-only inspection of the live string argument.
+    let byte_opt = unsafe {
+        with_raw_js_str(raw, |s| match s.variant() {
+            JsStrVariant::Latin1(b) => b.get(i).copied(),
+            JsStrVariant::Utf16(u) => u.get(i).copied().and_then(|cu| u8::try_from(cu).ok()),
+        })
+        .flatten()
+    };
+    let Some(byte) = byte_opt else {
+        return HOLE_BITS;
+    };
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    let table_ptr = if exec.jcx.perm_latin1_chars != 0 {
+        exec.jcx.perm_latin1_chars as *const u64
+    } else if !exec.context.is_null() {
+        // SAFETY: `exec.context` points to the live active `Context`; `PermSpace` alloc never GCs.
+        let context = unsafe { &mut *exec.context };
+        let ptr = context.perm_latin1_char_table();
+        exec.jcx.perm_latin1_chars = ptr as usize;
+        ptr
+    } else {
+        return HOLE_BITS;
+    };
+    // SAFETY: `table_ptr` points to 256 initialized `u64` raw values owned by `Context`.
+    let bits = unsafe { *table_ptr.add(usize::from(byte)) };
+    if bits != 0 { bits } else { HOLE_BITS }
+}
+
+/// Zero-GC lexicographic UTF-16 code-unit comparison for two guarded strings.
+/// Returns NaN-boxed `Int32(-1 | 0 | 1)`.
+pub(super) extern "C" fn rt_t2_string_cmp(
+    _jcx: *mut JitContext,
+    lhs_bits: u64,
+    rhs_bits: u64,
+) -> u64 {
+    if lhs_bits == rhs_bits {
+        return RawValue::from_i32(0).to_bits();
+    }
+    let lhs = RawValue::from_bits(lhs_bits);
+    let rhs = RawValue::from_bits(rhs_bits);
+    // SAFETY: No GC runs while comparing two live string operands.
+    let ord = unsafe {
+        with_raw_js_str(lhs, |ls| with_raw_js_str(rhs, |rs| ls.cmp(&rs)))
+            .flatten()
+            .unwrap_or(core::cmp::Ordering::Equal)
+    };
+    let code = match ord {
+        core::cmp::Ordering::Less => -1i32,
+        core::cmp::Ordering::Equal => 0i32,
+        core::cmp::Ordering::Greater => 1i32,
+    };
+    RawValue::from_i32(code).to_bits()
+}
+
+/// Zero-GC `parseFloat(arg)` fast path for string and numeric operands.
+/// Returns NaN-boxed `Int32`/`Float64`, or `HOLE_BITS` for non-string/non-numeric arguments so
+/// the caller deoptimizes to full `ToString(arg)` coercion.
+pub(super) extern "C" fn rt_t2_parse_float(_jcx: *mut JitContext, arg_bits: u64) -> u64 {
+    let raw = RawValue::from_bits(arg_bits);
+    match raw.tag() {
+        ValueTag::Int32 => arg_bits,
+        ValueTag::Float64 => {
+            if let Some(f) = raw.as_f64()
+                && f == 0.0
+                && f.is_sign_negative()
+            {
+                return RawValue::from_i32(0).to_bits();
+            }
+            arg_bits
+        }
+        ValueTag::HeapString | ValueTag::String => {
+            // SAFETY: No GC runs while parsing bytes directly out of the live string operand.
+            let f = unsafe {
+                with_raw_js_str(raw, crate::builtins::number::parse_float_js_str)
+                    .unwrap_or(f64::NAN)
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let as_i32 = f as i32;
+            if f.is_finite() && f64::from(as_i32) == f && !(f == 0.0 && f.is_sign_negative()) {
+                RawValue::from_i32(as_i32).to_bits()
+            } else {
+                RawValue::from_f64(f).to_bits()
+            }
+        }
+        _ => HOLE_BITS,
+    }
+}
+
+/// Zero-GC `Number(arg)` fast path for primitives and strings.
+/// Returns NaN-boxed `Int32`/`Float64`, or `HOLE_BITS` for objects/symbols/bigints so the caller
+/// deoptimizes to full `ToNumeric` / `ToPrimitive` coercion.
+pub(super) extern "C" fn rt_t2_to_number(_jcx: *mut JitContext, arg_bits: u64) -> u64 {
+    let raw = RawValue::from_bits(arg_bits);
+    match raw.tag() {
+        ValueTag::Int32 | ValueTag::Float64 => arg_bits,
+        ValueTag::Bool => RawValue::from_i32(i32::from(raw.as_bool() == Some(true))).to_bits(),
+        ValueTag::Null => RawValue::from_i32(0).to_bits(),
+        ValueTag::Undefined => RawValue::from_f64(f64::NAN).to_bits(),
+        ValueTag::HeapString | ValueTag::String => {
+            // SAFETY: No GC runs while parsing bytes directly out of the live string operand.
+            let f = unsafe { with_raw_js_str(raw, |s| s.to_number()).unwrap_or(f64::NAN) };
+            #[allow(clippy::cast_possible_truncation)]
+            let as_i32 = f as i32;
+            if f.is_finite() && f64::from(as_i32) == f && !(f == 0.0 && f.is_sign_negative()) {
+                RawValue::from_i32(as_i32).to_bits()
+            } else {
+                RawValue::from_f64(f).to_bits()
+            }
+        }
+        _ => HOLE_BITS,
+    }
+}
+
+/// Zero-GC JS `typeof` helper returning a static canonical `JsString` (`STRING_TAG`).
+/// Never allocates, never triggers GC, and never throws.
+pub(super) extern "C" fn rt_t2_typeof(_jcx: *mut JitContext, val_bits: u64) -> u64 {
+    let raw = RawValue::from_bits(val_bits);
+    let s = match raw.tag() {
+        ValueTag::Int32 | ValueTag::Float64 => crate::js_string!("number"),
+        ValueTag::String | ValueTag::HeapString => crate::js_string!("string"),
+        ValueTag::Bool => crate::js_string!("boolean"),
+        ValueTag::Symbol => crate::js_string!("symbol"),
+        ValueTag::Null => crate::js_string!("object"),
+        ValueTag::Undefined | ValueTag::Hole => crate::js_string!("undefined"),
+        ValueTag::BigInt => crate::js_string!("bigint"),
+        ValueTag::Object => {
+            if let Some(cell) = boa_heap::cell_ptr_from_raw_value(raw) {
+                let obj = cell_to_js_object::<ErasedObjectData>(cell);
+                #[cfg(feature = "annex-b")]
+                if obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>() {
+                    return crate::value::inner::pack_string_leaf(crate::js_string!("undefined"))
+                        .to_bits();
+                }
+                if obj.is_callable() {
+                    crate::js_string!("function")
+                } else {
+                    crate::js_string!("object")
+                }
+            } else {
+                crate::js_string!("object")
+            }
+        }
+    };
+    crate::value::inner::pack_string_leaf(s).to_bits()
+}
+
+/// Safepoint-protected JS `lhs in rhs` operator with a zero-GC prototype-chain fast path for
+/// ordinary objects and string/int32 keys.
+pub(super) extern "C" fn rt_t2_in(jcx: *mut JitContext, lhs_bits: u64, rhs_bits: u64) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let lhs_raw = RawValue::from_bits(lhs_bits);
+    let rhs_raw = RawValue::from_bits(rhs_bits);
+
+    // Zero-GC fast path: ordinary object prototype chain + string or non-negative int32 key.
+    if let Some(rhs_cell) = boa_heap::cell_ptr_from_raw_value(rhs_raw) {
+        let fast_key = if let Some(idx_i32) = lhs_raw.as_i32()
+            && let Ok(idx) = u32::try_from(idx_i32)
+        {
+            Some(crate::property::PropertyKey::from(idx))
+        } else if matches!(lhs_raw.tag(), ValueTag::String | ValueTag::HeapString) {
+            TracedValue::clone_from_raw(lhs_raw)
+                .into_js_value()
+                .as_string()
+                .map(crate::property::PropertyKey::from)
+        } else {
+            None
+        };
+        if let Some(pkey) = fast_key {
+            if matches!(pkey, crate::property::PropertyKey::String(_)) {
+                let mut cur = Some(rhs_cell);
+                let mut hops = 0u32;
+                let mut resolved = None;
+                while let Some(cell) = cur {
+                    if hops >= 16 || !crate::object::cell::cell_is_ordinary(cell) {
+                        break;
+                    }
+                    let shape = crate::object::cell::cell_shape(cell);
+                    if shape.lookup_slot(&pkey).is_some() {
+                        resolved = Some(true);
+                        break;
+                    }
+                    cur = shape.prototype_ptr();
+                    if cur.is_none() {
+                        resolved = Some(false);
+                        break;
+                    }
+                    hops += 1;
+                }
+                if let Some(hit) = resolved {
+                    return if hit {
+                        RawValue::TRUE.to_bits()
+                    } else {
+                        RawValue::FALSE.to_bits()
+                    };
+                }
+            }
+            let mut cur = Some(cell_to_js_object::<ErasedObjectData>(rhs_cell));
+            let mut hops = 0u32;
+            let mut resolved = None;
+            while let Some(obj) = cur {
+                if hops >= 16 || !ptr::eq(obj.vtable(), &ORDINARY_INTERNAL_METHODS) {
+                    break;
+                }
+                let found = obj.borrow().properties().contains_key(&pkey);
+                if found {
+                    resolved = Some(true);
+                    break;
+                }
+                cur = obj.prototype();
+                if cur.is_none() {
+                    resolved = Some(false);
+                    break;
+                }
+                hops += 1;
+            }
+            if let Some(hit) = resolved {
+                return if hit {
+                    RawValue::TRUE.to_bits()
+                } else {
+                    RawValue::FALSE.to_bits()
+                };
+            }
+        }
+    }
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: lhs_bits,
+            this_bits: rhs_bits,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+
+    let lhs_val = TracedValue::clone_from_raw(lhs_raw).into_js_value();
+    let rhs_val = TracedValue::clone_from_raw(rhs_raw).into_js_value();
+    if context.heap.should_collect() {
+        let _ = context.collect_heap_auto();
+    }
+    let res = (|| -> crate::JsResult<bool> {
+        let Some(rhs_obj) = rhs_val.as_object() else {
+            return Err(JsNativeError::typ()
+                .with_message(format!(
+                    "right-hand side of 'in' should be an object, got `{}`",
+                    rhs_val.type_of()
+                ))
+                .into());
+        };
+        let key = lhs_val.to_property_key(context)?;
+        rhs_obj.has_property(key, context)
+    })();
+    match res {
+        Ok(true) => RawValue::TRUE.to_bits(),
+        Ok(false) => RawValue::FALSE.to_bits(),
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            UNDEFINED_BITS
+        }
+    }
+}
+
+/// Safepoint-protected JS `lhs instanceof rhs` operator.
+pub(super) extern "C" fn rt_t2_instance_of(
+    jcx: *mut JitContext,
+    lhs_bits: u64,
+    rhs_bits: u64,
+) -> u64 {
+    // SAFETY: `jcx` points to offset `0` of live stack-allocated `T2ExecCtx`.
+    let exec = unsafe { &mut *jcx.cast::<T2ExecCtx>() };
+    // SAFETY: `exec.context` points to the live active `Context`.
+    let context = unsafe { &mut *exec.context };
+
+    let had_bump = exec.bump_start != 0;
+    let _bump_guard = if had_bump {
+        sync_jit_bump(exec, &mut context.heap);
+        Some(T2BumpRefreshGuard::new(exec))
+    } else {
+        None
+    };
+    let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) else {
+        return UNDEFINED_BITS;
+    };
+    let _sp_guard = T2SafepointGuard::push(
+        context,
+        ActiveT2Safepoint {
+            opt_cell,
+            ret_pc: exec.safepoint_ret_pc,
+            caller_sp: exec.safepoint_caller_sp,
+            callee_bits: lhs_bits,
+            this_bits: rhs_bits,
+            args_ptr: ptr::null(),
+            argc: 0,
+        },
+    );
+
+    let lhs_val = TracedValue::clone_from_raw(RawValue::from_bits(lhs_bits)).into_js_value();
+    let rhs_val = TracedValue::clone_from_raw(RawValue::from_bits(rhs_bits)).into_js_value();
+    if context.heap.should_collect() {
+        let _ = context.collect_heap_auto();
+    }
+    match lhs_val.instance_of(&rhs_val, context) {
+        Ok(true) => RawValue::TRUE.to_bits(),
+        Ok(false) => RawValue::FALSE.to_bits(),
+        Err(err) => {
+            context.vm.pending_exception = Some(err);
+            exec.jcx.pending_exception = 1;
+            UNDEFINED_BITS
+        }
     }
 }

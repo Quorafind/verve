@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Browser release version without leading 'browser-v' (e.g. 0.1.0)"
+        description: "Browser release version without leading 'browser-v' (e.g. 0.1.1)"
         required: true
-        default: "0.1.0"
+        default: "0.1.1"
 
 permissions:
   contents: read
@@ -172,9 +172,10 @@ jobs:
           Standalone pure-Rust multi-tab web browser built directly on \`verve\` (JIT v2), \`verve-dom\`, \`verve-layout\`, \`verve-page\`, \`verve-gpu\` (WebGL 1/2 & WebGPU), and GPUI — zero Chromium, zero Electron dependencies.
 
           ### Highlights
-          - Zero-trust per-tab isolate sandbox (zero Node globals, zero filesystem access, clamped per-tab JIT memory budgets, \`--jitless\` switch)
-          - Multi-tab browsing with background tab throttling, hibernation/discard, system proxy detection, HTML5 media/MSE, WebGL 1/2 & WebGPU
-          - Full WHATWG Fetch/CORS/Cookies, XMLHttpRequest, XML documents, Workers, Global \`Origin\`, and standard Web Messaging (\`MessagePort\` transfer & cross-frame/Worker \`BroadcastChannel\`)
+          - Shared HTTP/2 network service (\`verve-net\`) with partitioned HTTP caching, streaming HTML parsing, speculative HTML Preload Scanner, async \`<link>\` stylesheets, and dynamic \`import()\`
+          - Parallel multi-threaded image decoding (\`opt-level = 3\` codecs), GPU fast paths for rounded cover cards, live \`<video>\` PIP, and outer drop-shadows, plus viewport-decoupled offscreen caching
+          - Zero-flash navigation, responsive first paint (200 ms arriving / 1.5 s blocking-sheet ceiling), and persistent disk JS bytecode cache with background T2 JIT v2
+          - Zero-trust per-tab isolate sandbox (zero Node globals, zero filesystem access, clamped per-tab JIT memory budgets, \`--jitless\` switch), HTML5 media/MSE, and WebGL 1/2 & WebGPU
           - Built-in headless verification and software screenshot mode (\`verve-browser --check <url> --screenshot out.png\`)
 
           ### Included Assets
