@@ -97,6 +97,8 @@ pub(crate) struct OptCode {
     /// True when `fast_reg_entry`'s 4th register carries `env_bits` instead of `a2`.
     pub(crate) fast_reg_uses_env: bool,
     pub(crate) dependencies: Box<[Dependency]>,
+    /// Mapping `(fs_id_raw, outer_try_pc)` for deopt sites inside an enclosing `try` handler.
+    pub(crate) try_exc_pcs: Box<[(u32, u32)]>,
 }
 
 /// Byte offset of `OptCode` payload inside `ManagedCell<OptCode>` (`#[repr(C)] { CellHeader, T }`).
@@ -165,6 +167,19 @@ impl OptCode {
     #[must_use]
     pub(crate) fn next_osr_cell(&self) -> Option<CellPtr> {
         self.next_osr.get()
+    }
+
+    /// Returns the enclosing outer-frame `try` bytecode PC for `deopt_id`, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn try_exc_pc_for_deopt(&self, deopt_id: u32) -> Option<u32> {
+        if self.try_exc_pcs.is_empty() {
+            return None;
+        }
+        let fs_raw = self.deopt_layouts.get(deopt_id as usize)?.fs.raw();
+        self.try_exc_pcs
+            .iter()
+            .find_map(|&(id, pc)| (id == fs_raw).then_some(pc))
     }
 
     /// Borrows a live `ManagedCell<OptCode>` payload reference.

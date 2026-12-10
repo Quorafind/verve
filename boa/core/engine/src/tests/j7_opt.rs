@@ -684,6 +684,7 @@ fn t1_div_mod_and_closure_self_rec_and_holey_array_compile_to_t2() {
     let n_got = ndef
         .eval(Source::from_bytes(nested_script))
         .expect("default nested osr");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut ndef);
     assert_eq!(n_got, n_expected);
     let lf = ndef
         .global_object()
@@ -768,6 +769,7 @@ fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def o1 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     let pf = def
@@ -1263,6 +1265,7 @@ fn o3_nursery_alloc_sra_ctor_inline_and_deopt_materialization() {
         def.eval(Source::from_bytes(sra_bench_script))
             .expect("sra warmup"),
     );
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     let hf = def
         .global_object()
         .get(crate::JsString::from("__o3_hotSra"), &mut def)
@@ -1425,6 +1428,7 @@ fn o4_typed_loop_hoisting_string_len_and_regexp_exec_fast_path() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def o4 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Verify `typedLoop`, `tokenizeLoop`, and sequential-loop `seqOsrTyped` compiled to T2/OSR.
@@ -2021,6 +2025,7 @@ fn o7_arrays_strings_rc_stores_push_pop_for_of_and_regex_bool_t2() {
     let mut def = Context::default();
     def.jit_options_mut().apply_tier(TierMode::Default);
     let got_def = def.eval(Source::from_bytes(script)).expect("def o7 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     for name in ["__o7_buildAndDrain", "__o7_fillHoley", "__o7_countTokens"] {
@@ -2942,6 +2947,7 @@ fn t2_o13_string_cell_owned_rope_template_direct_batch_and_moving_gc() {
     def.jit_options_mut().apply_tier(TierMode::Default);
     def.jit_options_mut().threshold = 10;
     let got_def = def.eval(Source::from_bytes(script)).expect("def o13 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Hard check: template callback compiled to T2 with `is_pure_alloc_string == true`.
@@ -3139,6 +3145,7 @@ fn t2_o14_for_of_array_map_set_thin_helpers_and_moving_gc() {
     def.jit_options_mut().apply_tier(TierMode::Default);
     def.jit_options_mut().threshold = 10;
     let got_def = def.eval(Source::from_bytes(script)).expect("def o14 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Hard check: `diff` (containing two `for-of` loops with exception handlers) compiled to T2!
@@ -4689,6 +4696,7 @@ fn t2_o21_fast_reg_sort_closure_regex_split_join_hash_and_map_entry_for_of() {
     let got_def = def
         .eval(Source::from_bytes(script))
         .expect("default o21 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 
     // Verify `fast_reg_entry` compiled for comparator and closure callback, and `__o21_map_sum_val` compiled to T2.
@@ -5613,6 +5621,7 @@ fn o26_uncacheable_proxy_and_accessor_ic_no_deopt_loop() {
         .expect("t0 o26 post");
     assert_eq!(got, expected);
     assert_eq!(got2, exp2);
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
 
     for name in ["__o26_read", "__o26_write"] {
         let f = def
@@ -5712,4 +5721,464 @@ fn o27_bg_t2_compilation_moving_gc_safe() {
             );
         }
     }
+}
+
+#[test]
+fn o28_t2_try_catch_finally_and_weakmap_reflect_proxy() {
+    let script = r#"
+        // 1. Vue 3 `ReactiveEffect.run()`-shaped `try { return this.fn(); } finally { ... }`
+        let activeEffect = null;
+        let finallyCount = 0;
+        function Effect(fn) {
+            this.fn = fn;
+            this.active = true;
+        }
+        Effect.prototype.run = function () {
+            if (!this.active) return this.fn();
+            const prev = activeEffect;
+            try {
+                activeEffect = this;
+                return this.fn();
+            } finally {
+                activeEffect = prev;
+                finallyCount++;
+            }
+        };
+
+        // 2. `try / catch` swallowing exceptions from both dynamic `CallJs` and inlined callees,
+        // preserving pre-call local variable value when `x = mayThrow()` throws.
+        function inlineBoom(flag, v) {
+            if (flag) throw new Error("boom:" + v);
+            return v * 2;
+        }
+        function tryCatchHelper(cb, flag, v) {
+            let kept = 77;
+            try {
+                kept = cb(flag, v);
+                return kept + 1;
+            } catch (e) {
+                return kept + (e.message === "boom:" + v ? 1000 : -9999);
+            }
+        }
+        function altBoom(flag, v) {
+            if (flag) throw new Error("boom:" + v);
+            return v * 3;
+        }
+        function callerOfTryCatch(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                // Alternate between two callees so `cb` stays a dynamic call; every 17th iteration
+                // throws inside callee and is caught; caller must NOT see a stale `pending_exception`
+                // flag across native T2-to-T2 call, and `tryCatchHelper` must stay in T2!
+                const cb = (i & 1) === 0 ? inlineBoom : altBoom;
+                sum += tryCatchHelper(cb, (i % 17) === 16, i);
+            }
+            return sum;
+        }
+
+        // 3. Vue-style Proxy.get + Reflect.get + WeakMap/Map tracking with zero ShapeMismatch bail.
+        const targetMap = new WeakMap();
+        function track(target, key) {
+            let depsMap = targetMap.get(target);
+            if (!depsMap) {
+                targetMap.set(target, (depsMap = new Map()));
+            }
+            let dep = depsMap.get(key);
+            if (!dep) {
+                depsMap.set(key, (dep = 1));
+            } else {
+                depsMap.set(key, dep + 1);
+            }
+            return dep;
+        }
+        function makeReactive(raw) {
+            return new Proxy(raw, {
+                get(t, k, r) {
+                    const res = Reflect.get(t, k, r);
+                    track(t, k);
+                    return res;
+                },
+            });
+        }
+
+        const state = makeReactive({ a: 3, b: 5, c: 7 });
+        const eff = new Effect(function () {
+            return state.a + state.b + state.c;
+        });
+        let effSum = 0;
+        for (let i = 0; i < 120; i++) {
+            effSum += eff.run();
+        }
+
+        // Throw through `Effect.prototype.run`'s `try/finally` after T2 compilation:
+        // `finally` MUST restore `activeEffect` and increment `finallyCount`!
+        let thrownCaught = 0;
+        const badEff = new Effect(function () {
+            if (activeEffect !== badEff) throw new Error("bad active");
+            throw new Error("expected");
+        });
+        for (let i = 0; i < 5; i++) {
+            try {
+                badEff.run();
+            } catch (e) {
+                if (e.message === "expected" && activeEffect === null) thrownCaught++;
+            }
+        }
+        // Must remain valid and runnable in T2 after throwing!
+        effSum += eff.run();
+
+        const tcSum = callerOfTryCatch(120);
+        const wmHas = targetMap.has(state) ? 1 : 0;
+        const rawObj = { x: 1 };
+        targetMap.set(rawObj, 42);
+        const wmOps =
+            (targetMap.has(rawObj) ? 1 : 0) +
+            (targetMap.get(rawObj) === 42 ? 2 : 0) +
+            (targetMap.delete(rawObj) ? 4 : 0) +
+            (!targetMap.has(rawObj) ? 8 : 0);
+
+        globalThis.__o28_run = Effect.prototype.run;
+        globalThis.__o28_tc = tryCatchHelper;
+        globalThis.__o28_track = track;
+        [effSum, finallyCount, thrownCaught, tcSum, wmHas, wmOps, activeEffect === null ? 1 : 0].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o28");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o28");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    // Run once more after background compilation completes to exercise installed T2 code
+    // without mutating `global_env_len` (which legitimately invalidates global-decl T2 code).
+    let post_src = r#"
+        (function () {
+            let r = 0;
+            for (let i = 0; i < 20; i++) {
+                const cb = (i & 1) === 0 ? inlineBoom : altBoom;
+                r += eff.run() + tryCatchHelper(cb, (i & 3) === 0, i);
+            }
+            let threw = 0;
+            try { badEff.run(); } catch (e) { if (e.message === "expected" && activeEffect === null) threw = 1; }
+            // Also verify Vue-style IIFE module closure (`FunctionEnvironment`) `try/finally` with
+            // mutable Object `activeEffect` compiles and stays in T2.
+            const mod = (function () {
+                let cur = null;
+                let fin = 0;
+                function runEff(fn) {
+                    const prev = cur;
+                    try {
+                        cur = fn;
+                        return fn();
+                    } finally {
+                        cur = prev;
+                        fin++;
+                    }
+                }
+                let s = 0;
+                const f = function () { return cur === f ? 3 : -100; };
+                for (let i = 0; i < 80; i++) s += runEff(f);
+                return { s, fin, runEff };
+            })();
+            globalThis.__o28_mod_run = mod.runEff;
+            return r + threw * 10000 + mod.s + mod.fin;
+        })()
+    "#;
+    let exp_post = t0.eval(Source::from_bytes(post_src)).expect("t0 o28 post");
+    let got_post = def
+        .eval(Source::from_bytes(post_src))
+        .expect("def o28 post");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_post, exp_post);
+
+    // Verify all four hot functions compiled to T2 and remained valid (not invalidated by try throws).
+    for name in ["__o28_run", "__o28_tc", "__o28_track", "__o28_mod_run"] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must install and retain live T2 OptCode (flags={:#x}, diag={:?})",
+            crate::vm::feedback::FeedbackVector::flags(fb),
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+                .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)))
+        );
+    }
+
+    // Also validate under `T2Eager` + Moving-GC (`move_all = true, verify = true`).
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager.eval(Source::from_bytes(script)).expect("eager o28");
+    assert_eq!(got_eager, expected);
+    let got_eager_post = eager
+        .eval(Source::from_bytes(post_src))
+        .expect("eager o28 post");
+    assert_eq!(got_eager_post, exp_post);
+}
+
+#[test]
+fn o29_t2_typeof_in_instanceof_and_for_each_batch() {
+    let script = r#"
+        // 1. Babel `G6` + `ft` (`typeof` + `in` + keyed property assignment).
+        function G6(e) {
+            return typeof e === "symbol" ? e : e + "";
+        }
+        function ft(e, t, n) {
+            return (t = G6(t)) in e
+                ? Object.defineProperty(e, t, { value: n, enumerable: true, configurable: true, writable: true })
+                : (e[t] = n), e;
+        }
+        function checkTypes(v) {
+            return typeof v + ":" + typeof 1 + ":" + typeof "s" + ":" + typeof true + ":" + typeof null + ":" + typeof undefined;
+        }
+        class Base {}
+        class Sub extends Base {}
+        function checkInst(x, C) {
+            return x instanceof C;
+        }
+
+        globalThis.__o29_G6 = G6;
+        globalThis.__o29_ft = ft;
+        globalThis.__o29_inst = checkInst;
+        globalThis.__o29_checkIn = checkIn;
+        globalThis.__o29_inner = null;
+
+        let ftSum = 0;
+        const sym = Symbol("k");
+        // Warm `G6` directly first so it compiles standalone even when `BOA_BG_JIT=0` lets `ft`
+        // inline `G6` synchronously on invocation 48.
+        for (let i = 0; i < 80; i++) {
+            G6(i & 1 ? "k" : sym);
+        }
+        for (let i = 0; i < 120; i++) {
+            const obj = {};
+            ft(obj, "a", i);
+            ft(obj, "b", i + 1);
+            ft(obj, "a", i * 2);
+            ft(obj, sym, 7);
+            ftSum += obj.a + obj.b + obj[sym] + ("toString" in obj ? 1 : 0) + ("missing" in obj ? 100 : 0);
+        }
+        let typeHits = 0;
+        const sampleVals = [1, 1.5, "x", true, null, undefined, {}, () => 1, sym, 1n];
+        for (let i = 0; i < 80; i++) {
+            const s = checkTypes(sampleVals[i % sampleVals.length]);
+            if (s.endsWith(":number:string:boolean:object:undefined")) typeHits++;
+        }
+        const sub = new Sub();
+        const customCtor = { [Symbol.hasInstance](v) { return v && v.tag === 9; } };
+        let instHits = 0;
+        for (let i = 0; i < 80; i++) {
+            if (checkInst(sub, Base)) instHits++;
+            if (checkInst(sub, Sub)) instHits++;
+            if (!checkInst({}, Base)) instHits++;
+            if (checkInst({ tag: 9 }, customCtor)) instHits++;
+        }
+        // Proxy `has` trap must still fire through `in`.
+        let hasTrapCalls = 0;
+        const pObj = new Proxy({ a: 1 }, {
+            has(t, k) { hasTrapCalls++; return k === "magic" || k in t; }
+        });
+        function checkIn(k, o) { return k in o; }
+        let pHits = 0;
+        for (let i = 0; i < 70; i++) {
+            if (checkIn("magic", pObj)) pHits++;
+            if (!checkIn("nope", pObj)) pHits++;
+        }
+
+        // 2. Stateful nested `Array.prototype.forEach` batch T2 execution + mutation/hole/throw fallback.
+        const cmdsA = [];
+        const cmdsB = [];
+        for (let i = 0; i < 30; i++) {
+            cmdsA.push({ x: i, y: i + 1, z: i + 2 });
+            cmdsB.push({ x: i * 2, y: i * 2 + 1, z: i * 2 + 2 });
+        }
+        const keys = ["x", "y", "z"];
+        let feTotal = 0;
+        let innerCbRef = null;
+        for (let r = 0; r < 10; r++) {
+            const out = [];
+            cmdsA.forEach(function (E, O) {
+                const S = cmdsB[O];
+                const cur = {};
+                const inner = function (L) {
+                    if (E[L] !== undefined && S[L] !== undefined) {
+                        cur[L] = (S[L] - E[L]) * 0.5;
+                    }
+                };
+                innerCbRef = inner;
+                keys.forEach(inner);
+                out.push(cur);
+            });
+            for (let j = 0; j < out.length; j++) feTotal += out[j].x + out[j].y + out[j].z;
+        }
+
+        // Mutation creating a hole mid-`forEach` + exception propagation.
+        const mutArr = [10, 20, 30, 40];
+        let mutSum = 0;
+        const mutCb = function (v, idx, arr) {
+            mutSum += v + idx;
+            if (idx === 1) delete arr[2];
+        };
+        for (let i = 0; i < 60; i++) {
+            const a = [1, 2, 3, 4];
+            a.forEach(mutCb);
+        }
+        mutArr.forEach(mutCb);
+
+        let feErr = 0;
+        const throwCb = function (v) {
+            if (v === 3) throw new Error("fe-stop");
+            mutSum += v;
+        };
+        for (let i = 0; i < 60; i++) {
+            [1, 2].forEach(throwCb);
+        }
+        try {
+            [1, 2, 3, 4].forEach(throwCb);
+        } catch (e) {
+            if (e.message === "fe-stop") feErr = 1;
+        }
+
+        globalThis.__o29_inner = innerCbRef;
+        [ftSum, typeHits, instHits, hasTrapCalls, pHits, feTotal, mutSum, feErr].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o29");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o29");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    // Re-run once after bg T2 compilation completes to exercise installed T2 code & forEach batch.
+    let post_src = r#"
+        (function () {
+            let s = 0;
+            for (let i = 0; i < 20; i++) {
+                const o = {};
+                ft(o, "k", i);
+                s += o.k + (checkInst(sub, Base) ? 1 : 0);
+            }
+            // Invoke standalone targets via `.call` so outer sync OSR (`BOA_BG_JIT=0`)
+            // cannot swallow all invocations via inlining before T1->T2 tier-up.
+            for (let i = 0; i < 300; i++) {
+                checkInst.call(null, sub, Base);
+                checkIn.call(null, "magic", pObj);
+            }
+            const arr = [1, 2, 3, 4];
+            let acc = 0;
+            arr.forEach(mutCb);
+            cmdsA.forEach(function (E, O) {
+                const S = cmdsB[O];
+                const cur = {};
+                keys.forEach(function (L) { cur[L] = S[L] - E[L]; });
+                acc += cur.x + cur.y + cur.z;
+            });
+            return s + acc + mutSum;
+        })()
+    "#;
+    let exp_post = t0.eval(Source::from_bytes(post_src)).expect("t0 o29 post");
+    let got_post = def
+        .eval(Source::from_bytes(post_src))
+        .expect("def o29 post");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_post, exp_post);
+
+    for name in [
+        "__o29_G6",
+        "__o29_ft",
+        "__o29_inst",
+        "__o29_checkIn",
+        "__o29_inner",
+    ] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must install live T2 OptCode (flags={:#x}, diag={:?})",
+            crate::vm::feedback::FeedbackVector::flags(fb),
+            crate::object::cell::cell_function_inline_info(fobj.cell_ptr())
+                .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(fb)))
+        );
+    }
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    {
+        let mut heap_opts = eager.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_eager = eager.eval(Source::from_bytes(script)).expect("eager o29");
+    assert_eq!(got_eager, expected);
+    let got_eager_post = eager
+        .eval(Source::from_bytes(post_src))
+        .expect("eager o29 post");
+    assert_eq!(got_eager_post, exp_post);
+}
+
+#[test]
+fn o30_t2_nested_for_of_break_does_not_corrupt_iterators() {
+    let script = r#"
+        const map = { 1: "tok-a", 2: "tok-b", 3: "tok-c" };
+        const style = (e) => {
+            let t = null;
+            for (let n of e) {
+                for (let x of n.set) {
+                    let c = map[x.id];
+                    if (c) {
+                        t = t ? t + " " + c : c;
+                        break;
+                    }
+                }
+            }
+            return t;
+        };
+        const miss = [{ set: [{ id: 9 }, { id: 8 }] }, { set: [{ id: 7 }] }];
+        const hit = [{ set: [{ id: 9 }, { id: 1 }, { id: 2 }] }, { set: [{ id: 3 }, { id: 1 }] }];
+        let out = "";
+        for (let i = 0; i < 80; i++) {
+            out = String(style(miss));
+        }
+        out += "|" + String(style(hit)) + "|" + String(style(hit));
+        out
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o30");
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager.eval(Source::from_bytes(script)).expect("eager o30");
+    assert_eq!(got_eager, expected);
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o30");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
 }

@@ -14,7 +14,9 @@ use crate::JsValue;
 use crate::builtins::map::ordered_map::OrderedMap;
 use crate::builtins::set::ordered_set::OrderedSet;
 use crate::builtins::typed_array::{TypedArray, TypedArrayKind};
-use crate::builtins::{Array, Map, RegExp, Set};
+use crate::builtins::weak_map::{NativeWeakMap, WeakMap};
+use crate::builtins::weak_set::NativeWeakSet;
+use crate::builtins::{Array, Map, Reflect, RegExp, Set};
 use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use crate::object::cell::{
     cell_function_home_object_ptr, cell_get_inobject_raw, cell_header, cell_is_function,
@@ -160,6 +162,7 @@ pub(crate) enum BindingMeta {
         slot_idx: u32,
         is_lexical: bool,
         can_store: bool,
+        mutated_ctx: Option<CellPtr>,
     },
     StackConst {
         env_idx: u32,
@@ -226,6 +229,7 @@ pub(crate) type AllocShape = (CellPtr, u16);
 /// Compile-time snapshot of live feedback, realm objects, and binding metadata (zero GC).
 pub(crate) struct OptSnapshot {
     pub(crate) deopt_count: u16,
+    pub(crate) invocation_count: u32,
     pub(crate) fb_bits: Vec<u8>,
     pub(crate) ic_entries: Vec<IcPlan>,
     /// Unambiguous monomorphic named-load IC per `ic_index`, reused by unvisited cold sites.
@@ -235,7 +239,7 @@ pub(crate) struct OptSnapshot {
     pub(crate) call_entries: Vec<(u8, Option<CellPtr>)>,
     pub(crate) global_object: CellPtr,
     pub(crate) global_dict_slots: Vec<Option<DictSlot>>,
-    pub(crate) math_dict_slots: Vec<Option<DictSlot>>,
+    pub(crate) builtin_dict_slots: Vec<Vec<DictSlot>>,
     pub(crate) proto_dict_slots: Vec<Vec<ProtoDictEntry>>,
     pub(crate) array_shapes: Vec<CellPtr>,
     pub(crate) array_proto: CellPtr,
@@ -263,6 +267,11 @@ pub(crate) struct OptSnapshot {
     pub(crate) set_add_fn: Option<CellPtr>,
     pub(crate) set_has_fn: Option<CellPtr>,
     pub(crate) set_delete_fn: Option<CellPtr>,
+    pub(crate) weak_map_get_fn: Option<CellPtr>,
+    pub(crate) weak_map_set_fn: Option<CellPtr>,
+    pub(crate) weak_map_has_fn: Option<CellPtr>,
+    pub(crate) weak_map_delete_fn: Option<CellPtr>,
+    pub(crate) reflect_get_fn: Option<CellPtr>,
     pub(crate) bindings: Vec<BindingMeta>,
     pub(crate) string_literals: Vec<Option<JsString>>,
     /// Immortal `PermSpace` `StringCell` (`HEAP_STRING_TAG`) equivalents for short Latin-1 literals.
@@ -314,6 +323,7 @@ impl OptSnapshot {
         let mut fb_bits = Vec::new();
         let mut ic_entries = Vec::new();
         let mut call_entries = Vec::new();
+        let invocation_count = fb_cell.map_or(0, FeedbackVector::invocation_count);
         if let Some(fb) = fb_cell {
             let slots = FeedbackVector::slots(fb);
             fb_bits.reserve(slots.len());
@@ -352,8 +362,7 @@ impl OptSnapshot {
         let global_object = context.global_object().cell_ptr();
         let (global_dict_slots, global_env_len, global_env_validity) =
             snapshot_global_dict_slots(context, code, global_object);
-        let math_cell = context.intrinsics().objects().math().cell_ptr();
-        let math_dict_slots = snapshot_dict_slots(code, math_cell);
+        let builtin_dict_slots = snapshot_builtin_obj_dict_slots(context, code);
         let proto_dict_slots = snapshot_builtin_proto_dict_slots(context, code);
         let array_base_shape = context.intrinsics().templates().array().shape().cell_ptr();
         let array_proto = context
@@ -434,6 +443,14 @@ impl OptSnapshot {
         let set_add_fn = snapshot_builtin_method(&set_proto_obj, "add", Set::add);
         let set_has_fn = snapshot_builtin_method(&set_proto_obj, "has", Set::has);
         let set_delete_fn = snapshot_builtin_method(&set_proto_obj, "delete", Set::delete);
+        let weak_map_proto_obj = context.intrinsics().constructors().weak_map().prototype();
+        let weak_map_get_fn = snapshot_builtin_method(&weak_map_proto_obj, "get", WeakMap::get);
+        let weak_map_set_fn = snapshot_builtin_method(&weak_map_proto_obj, "set", WeakMap::set);
+        let weak_map_has_fn = snapshot_builtin_method(&weak_map_proto_obj, "has", WeakMap::has);
+        let weak_map_delete_fn =
+            snapshot_builtin_method(&weak_map_proto_obj, "delete", WeakMap::delete);
+        let reflect_obj = context.intrinsics().objects().reflect();
+        let reflect_get_fn = snapshot_builtin_method(&reflect_obj, "get", Reflect::get);
         let map_ctor_fn = Some(map_ctor.constructor().cell_ptr());
         let set_ctor_fn = Some(set_ctor.constructor().cell_ptr());
         let math_fns = snapshot_math_fns(context);
@@ -460,6 +477,7 @@ impl OptSnapshot {
         });
         Self {
             deopt_count,
+            invocation_count,
             fb_bits,
             ic_entries,
             fallback_named_get_ic,
@@ -467,7 +485,7 @@ impl OptSnapshot {
             call_entries,
             global_object,
             global_dict_slots,
-            math_dict_slots,
+            builtin_dict_slots,
             proto_dict_slots,
             array_shapes,
             array_proto,
@@ -495,6 +513,11 @@ impl OptSnapshot {
             set_add_fn,
             set_has_fn,
             set_delete_fn,
+            weak_map_get_fn,
+            weak_map_set_fn,
+            weak_map_has_fn,
+            weak_map_delete_fn,
+            reflect_get_fn,
             bindings,
             string_literals,
             string_literal_raws,
@@ -707,12 +730,21 @@ fn snapshot_bindings(
                         && !d.is_deleted_binding(slot_idx)
                         && (is_lexical || d.is_function())
                 });
+                let mutated_ctx = if can_store && !is_lexical {
+                    target_decl
+                        .and_then(|d| d.kind().as_function())
+                        .filter(|f| f.is_slot_mutated(slot_idx))
+                        .map(|f| f.context_cell())
+                } else {
+                    None
+                };
                 BindingMeta::StackDeclarative {
                     env_idx: resolved_env_idx,
                     parent_hops,
                     slot_idx,
                     is_lexical,
                     can_store,
+                    mutated_ctx,
                 }
             }
             BindingLocatorScope::GlobalObject => BindingMeta::Other,
@@ -1145,13 +1177,39 @@ fn snapshot_proto_dict_slots(
         .collect()
 }
 
+/// Snapshots dictionary-mode data properties on hot global namespace/constructor builtins
+/// (`Math`, `Reflect`, `Object`) so calls like `Math.floor`, `Reflect.get`, `Object.keys` hit
+/// fast dictionary loads instead of colliding with `Map.prototype.get` or stalling on `NeedsFeedback`.
+fn snapshot_builtin_obj_dict_slots(context: &Context, code: &CodeBlock) -> Vec<Vec<DictSlot>> {
+    let objs = [
+        context.intrinsics().objects().math().cell_ptr(),
+        context.intrinsics().objects().reflect().cell_ptr(),
+        context
+            .intrinsics()
+            .constructors()
+            .object()
+            .constructor()
+            .cell_ptr(),
+    ];
+    let mut merged: Vec<Vec<DictSlot>> = vec![Vec::new(); code.ic.len()];
+    for obj in objs {
+        for (idx, dslot_opt) in snapshot_dict_slots(code, obj).into_iter().enumerate() {
+            if let Some(dslot) = dslot_opt {
+                merged[idx].push(dslot);
+            }
+        }
+    }
+    merged
+}
+
 /// Snapshots dictionary-mode data properties inherited from builtin prototypes (`RegExp`, `Map`,
-/// `Set`, and materialized concrete `TypedArray` subclasses via `%TypedArray%.prototype`).
+/// `Set`, `WeakMap`, `WeakSet`, and materialized concrete `TypedArray` subclasses via
+/// `%TypedArray%.prototype`).
 fn snapshot_builtin_proto_dict_slots(
     context: &Context,
     code: &CodeBlock,
 ) -> Vec<Vec<ProtoDictEntry>> {
-    let mut pairs: Vec<(CellPtr, CellPtr)> = Vec::with_capacity(3);
+    let mut pairs: Vec<(CellPtr, CellPtr)> = Vec::with_capacity(5);
     let rx_shape = context.intrinsics().templates().regexp().shape().cell_ptr();
     let rx_proto = context
         .intrinsics()
@@ -1190,6 +1248,34 @@ fn snapshot_builtin_proto_dict_slots(
         unsafe { ShapeCell::from_cell(set_base) }.lookup_prototype_transition(Some(set_proto))
     {
         pairs.push((set_shape, set_proto));
+    }
+
+    let weak_map_proto = context
+        .intrinsics()
+        .constructors()
+        .weak_map()
+        .prototype()
+        .cell_ptr();
+    let weak_map_base = context.root_shape.for_type::<NativeWeakMap>().cell_ptr();
+    // SAFETY: `weak_map_base` is a live root `ShapeCell` under no-GC.
+    if let Some(weak_map_shape) = unsafe { ShapeCell::from_cell(weak_map_base) }
+        .lookup_prototype_transition(Some(weak_map_proto))
+    {
+        pairs.push((weak_map_shape, weak_map_proto));
+    }
+
+    let weak_set_proto = context
+        .intrinsics()
+        .constructors()
+        .weak_set()
+        .prototype()
+        .cell_ptr();
+    let weak_set_base = context.root_shape.for_type::<NativeWeakSet>().cell_ptr();
+    // SAFETY: `weak_set_base` is a live root `ShapeCell` under no-GC.
+    if let Some(weak_set_shape) = unsafe { ShapeCell::from_cell(weak_set_base) }
+        .lookup_prototype_transition(Some(weak_set_proto))
+    {
+        pairs.push((weak_set_shape, weak_set_proto));
     }
 
     let mut merged: Vec<Vec<ProtoDictEntry>> = vec![Vec::new(); code.ic.len()];

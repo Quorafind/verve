@@ -174,6 +174,8 @@ impl Context {
     /// `RawGlobalSlot`, `Vm`, and `Context` roots, relocating movable root slots in place, and
     /// routing any newly dead `FinalizationRegistry` targets into pending cleanups.
     pub fn collect_heap(&mut self) {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        crate::vm::opt::bg::poll_bg_compiles(self);
         // Clear off-heap weak caches before GC so no `WeakSlot` dangles.
         self.vm.construct_prototype_slot = None;
         self.vm.megamorphic_cache.clear();

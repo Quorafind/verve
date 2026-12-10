@@ -21,13 +21,16 @@ use crate::vm::feedback::{FeedbackCell, FeedbackVector};
 use crate::vm::options::{DeoptStress, TierMode};
 
 use super::code::OptCode;
+use super::deopt::resume_deopted_direct_t2;
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{rt_direct_add_generic, rt_direct_concat_slice};
+use super::native_call::T2ActiveExecGuard;
 use super::runtime::{
-    MAX_DEOPT_SLOTS, T2EntryFn, T2ExecCtx, T2Trampolines, build_runtime_table, dependencies_intact,
-    requests_flags_ptr,
+    DirectShadowGuard, MAX_DEOPT_SLOTS, MAX_T2_NATIVE_DEPTH, T2EntryFn, T2ExecCtx, T2Trampolines,
+    build_runtime_table, compute_fast_call_limit, dependencies_intact, is_external_rc_bits,
+    refresh_jit_bump, requests_flags_ptr, sync_jit_bump,
 };
-use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX};
+use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 
 /// Register-passed C ABI entry for pure read-only leaf T2 callbacks (`HOLE_BITS` on deopt).
 pub(crate) type T2FastRegFn = unsafe extern "C" fn(*mut JitContext, u64, u64, u64) -> u64;
@@ -662,4 +665,395 @@ fn invoke_direct(
         func(&raw mut exec_ctx.jcx, args_buf.as_ptr(), &raw mut out_ret)
     };
     (status == Status::Ok as u32).then(|| RawValue::from_bits(out_ret))
+}
+
+#[inline]
+fn js_value_fresh_bits(val: &JsValue) -> u64 {
+    if let Some(obj) = val.as_object() {
+        return obj
+            .cell_ptr()
+            .to_raw_value()
+            .map_or(boa_jit_abi::UNDEFINED_BITS, RawValue::to_bits);
+    }
+    crate::heap::TracedValue::from_js_value(val.clone()).to_bits()
+}
+
+#[derive(Clone, Copy)]
+struct StatefulT2Meta {
+    opt_cell: CellPtr,
+    entry_ptr: *const u8,
+    const_pool_ptr: usize,
+    inv_ptr: usize,
+    env_bits: u64,
+    max_args: usize,
+    has_alloc: bool,
+    may_gc: bool,
+    source_info_ptr: *const crate::vm::source_info::SourceInfo,
+}
+
+fn resolve_stateful_t2_meta(
+    callback: &JsObject,
+    this_is_object: bool,
+    context: &Context,
+) -> Option<StatefulT2Meta> {
+    let callee_cell = callback.cell_ptr();
+    if !cell_is_function(callee_cell) {
+        return None;
+    }
+    let fb_cell = cell_function_feedback_cell(callee_cell)?;
+    let fb = FeedbackCell::from_cell(fb_cell).vector()?;
+    let opt_cell = FeedbackVector::optimized_code(fb)?;
+    // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`; read-only checks never GC.
+    let (
+        entry_ptr,
+        const_pool_ptr,
+        inv_ptr,
+        max_args,
+        uses_this,
+        is_strict,
+        has_alloc,
+        may_gc,
+        env_idx,
+        uses_env_chain,
+        global_env_len,
+        realm_global_raw,
+        cached_env_fn_raw,
+        cached_env_ctx_raw,
+        source_info_ptr,
+    ) = unsafe {
+        let opt = OptCode::from_cell(opt_cell);
+        if !opt.direct_call_ok
+            || opt.osr_pc.is_some()
+            || opt.is_invalidated()
+            || opt.has_for_of_handlers
+        {
+            return None;
+        }
+        if let Some(exp_fn) = boa_heap::cell_ptr_from_raw_value(opt.expected_fn.get())
+            && exp_fn != callee_cell
+        {
+            return None;
+        }
+        let dep_mask = opt.fast.dep_protector_mask;
+        if dep_mask != 0 && (context.protectors().intact_mask() & dep_mask) != dep_mask {
+            opt.invalidate();
+            return None;
+        }
+        if !opt.dependencies.is_empty() && !dependencies_intact(context, &opt.dependencies) {
+            opt.invalidate();
+            return None;
+        }
+        (
+            opt.entry_ptr(),
+            opt.const_pool_ptr(),
+            opt.invalidated_ptr(),
+            opt.max_arg_count as usize,
+            opt.uses_this,
+            opt.is_strict,
+            opt.has_alloc,
+            opt.may_gc,
+            opt.env_stack_idx,
+            opt.uses_env_chain,
+            opt.global_env_len,
+            opt.fast.realm_global.get(),
+            opt.fast.cached_env_fn.get(),
+            opt.fast.cached_env_ctx.get(),
+            ptr::from_ref(opt.source_info.as_ref()),
+        )
+    };
+    if uses_this && !is_strict && !this_is_object {
+        return None;
+    }
+    let cur_global = context.vm.frame().realm.global_object().cell_ptr();
+    let env_bits = if env_idx.is_none() && !uses_env_chain && global_env_len.is_none() {
+        if realm_global_raw.as_pointer_addr() != Some(cur_global.addr()) {
+            return None;
+        }
+        boa_jit_abi::UNDEFINED_BITS
+    } else if global_env_len.is_none()
+        && realm_global_raw.as_pointer_addr() == Some(cur_global.addr())
+        && cached_env_fn_raw.as_pointer_addr() == Some(callee_cell.addr())
+        && !context.vm.frame().realm.environment().poisoned()
+    {
+        cached_env_ctx_raw.to_bits()
+    } else {
+        let (fn_global, env_clean, bits) = cell_function_direct_info(callee_cell, env_idx)?;
+        if fn_global != cur_global || !env_clean {
+            return None;
+        }
+        if let Some(expected_len) = global_env_len {
+            let env = context.vm.frame().realm.environment();
+            if env
+                .kind()
+                .as_global()
+                .is_none_or(|g| g.bindings().borrow().len() != expected_len)
+            {
+                return None;
+            }
+        }
+        bits
+    };
+    Some(StatefulT2Meta {
+        opt_cell,
+        entry_ptr,
+        const_pool_ptr,
+        inv_ptr,
+        env_bits,
+        max_args,
+        has_alloc,
+        may_gc,
+        source_info_ptr,
+    })
+}
+
+/// Zero-CallFrame batch T2 execution for `Array.prototype.forEach` on plain dense arrays.
+///
+/// Supports arbitrary stateful/allocating/side-effecting T2 callbacks (property writes, nested
+/// calls, GC, exceptions, and exact deopt fallback). Returns the number of elements `0..=len`
+/// completed so `Array::for_each` seamlessly resumes from `k` in the spec loop on any fallback.
+pub(crate) fn try_for_each_dense_t2(
+    o: &JsObject,
+    len: u64,
+    callback: &JsObject,
+    this_arg: &JsValue,
+    context: &mut Context,
+) -> crate::JsResult<u64> {
+    let opts = context.vm.jit_options;
+    if !opts.enabled
+        || matches!(opts.tier, TierMode::T0 | TierMode::T1Eager)
+        || opts.deopt_stress != DeoptStress::Off
+        || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+        || context.vm.active_t2_safepoints.len() >= MAX_T2_NATIVE_DEPTH
+        || context.vm.host_call_depth >= MAX_T2_NATIVE_DEPTH
+    {
+        return Ok(0);
+    }
+    let avail = context
+        .runtime_limits()
+        .recursion_limit()
+        .saturating_sub(context.vm.frames.len());
+    if avail <= usize::from(super::inline::MAX_TOTAL_INLINE_DEPTH) {
+        return Ok(0);
+    }
+    if context.vm.bg_opt.has_ready() {
+        super::bg::poll_bg_compiles(context);
+    }
+    let this_is_object = this_arg.is_object();
+    let Some(mut meta) = resolve_stateful_t2_meta(callback, this_is_object, context) else {
+        return Ok(0);
+    };
+    let table_ptr = context.vm.baseline.ensure_t2_runtime_table_ptr();
+    let init_self_depth =
+        MAX_T2_SELF_RECURSION.saturating_sub(u32::try_from(avail).unwrap_or(MAX_T2_SELF_RECURSION));
+    let cur_global_raw = context
+        .vm
+        .frame()
+        .realm
+        .global_object()
+        .cell_ptr()
+        .to_raw_value()
+        .unwrap_or(RawValue::UNDEFINED);
+    let prot_mask_ptr = context.protectors().intact_mask_ptr();
+    let env_poison_ptr = context
+        .vm
+        .frame()
+        .realm
+        .environment()
+        .global_poisoned_flag_ptr()
+        .unwrap_or(ptr::null());
+    let fast_call_limit = compute_fast_call_limit(context, 0);
+    let rc_base = context.vm.t2_rc_pin_pool.len();
+
+    let mut deopt_buf = [0u64; MAX_DEOPT_SLOTS];
+    let mut args_buf = [boa_jit_abi::UNDEFINED_BITS; ARGS_BUF_LEN];
+    let mut o_bits = o
+        .cell_ptr()
+        .to_raw_value()
+        .map_or(boa_jit_abi::UNDEFINED_BITS, RawValue::to_bits);
+    let mut this_bits = js_value_fresh_bits(this_arg);
+    args_buf[usize::from(THIS_PARAM_IDX)] = this_bits;
+    args_buf[usize::from(ENV_PARAM_IDX)] = meta.env_bits;
+    if meta.max_args > 2 {
+        args_buf[2] = o_bits;
+    }
+
+    let mut exec_ctx = T2ExecCtx {
+        jcx: JitContext {
+            side_table_base: 1,
+            block_mask: boa_jit_abi::IMMIX_BLOCK_MASK,
+            runtime_table: table_ptr,
+            deopt_buf: deopt_buf.as_mut_ptr() as usize,
+            const_pool: meta.const_pool_ptr,
+            code_invalidated: meta.inv_ptr,
+            self_depth: init_self_depth,
+            self_entry: meta.entry_ptr as usize,
+            requests_flags_ptr: requests_flags_ptr(context),
+            perm_latin1_chars: context.perm_latin1_chars_ptr_or_null(),
+            ..JitContext::default()
+        },
+        context: ptr::from_mut(context),
+        opt_cell: meta.opt_cell.addr(),
+        bump_start: 0,
+        safepoint_ret_pc: 0,
+        safepoint_caller_sp: 0,
+        last_deopt_id: u32::MAX,
+        rc_pin_spill: false,
+        rc_pin_base: rc_base,
+        active_generic_iters: 0,
+        native_sp_head: ptr::null(),
+        shadow_synced_head: ptr::null(),
+        cur_global_bits: Cell::new(cur_global_raw),
+        protectors_mask_ptr: prot_mask_ptr,
+        global_env_poisoned_ptr: env_poison_ptr,
+        fast_call_depth: 0,
+        fast_call_limit,
+    };
+    if meta.has_alloc {
+        refresh_jit_bump(&mut exec_ctx, &context.heap);
+    }
+
+    let shadow_guard = DirectShadowGuard::push(context, meta.source_info_ptr);
+    let exec_guard = T2ActiveExecGuard::push(context, &raw const exec_ctx);
+    let mut gc_epoch = context.heap.stats().collections;
+    let mut completed = 0u64;
+    let mut exit_err: Option<crate::JsError> = None;
+    let mut deopt_info: Option<(u64, u64, u64, u64, u32, bool)> = None;
+
+    for k in 0..len {
+        let cur_gc = context.heap.stats().collections;
+        if cur_gc != gc_epoch {
+            gc_epoch = cur_gc;
+            let Some(refreshed) = resolve_stateful_t2_meta(callback, this_is_object, context)
+            else {
+                break;
+            };
+            if refreshed.opt_cell != meta.opt_cell {
+                break;
+            }
+            meta = refreshed;
+            exec_ctx.jcx.const_pool = meta.const_pool_ptr;
+            exec_ctx.jcx.code_invalidated = meta.inv_ptr;
+            exec_ctx.jcx.self_entry = meta.entry_ptr as usize;
+            o_bits = o
+                .cell_ptr()
+                .to_raw_value()
+                .map_or(boa_jit_abi::UNDEFINED_BITS, RawValue::to_bits);
+            this_bits = js_value_fresh_bits(this_arg);
+            args_buf[usize::from(THIS_PARAM_IDX)] = this_bits;
+            args_buf[usize::from(ENV_PARAM_IDX)] = meta.env_bits;
+            if meta.max_args > 2 {
+                args_buf[2] = o_bits;
+            }
+        }
+        // SAFETY: `meta.inv_ptr` points to live `OptCode::invalidated`.
+        if unsafe { *(meta.inv_ptr as *const u8) != 0 } {
+            break;
+        }
+        let Some(elem_raw) = crate::builtins::Array::dense_raw_element_at(o, k) else {
+            break;
+        };
+        let elem_bits = elem_raw.to_bits();
+        let k_bits = if let Ok(i) = i32::try_from(k) {
+            RawValue::from_i32(i).to_bits()
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            RawValue::from_f64(k as f64).to_bits()
+        };
+        // Root GC-managed elements across allocations/GC and pin external RC leaves across mutation.
+        let _pinned_rc = is_external_rc_bits(elem_bits)
+            .then(|| crate::heap::TracedValue::clone_from_raw(elem_raw));
+        let elem_root = if meta.has_alloc || meta.may_gc {
+            boa_heap::cell_ptr_from_raw_value(elem_raw).map(crate::object::shape::v2::TempRoot::new)
+        } else {
+            None
+        };
+        args_buf[0] = elem_bits;
+        args_buf[1] = k_bits;
+        if meta.max_args > 2 {
+            args_buf[2] = o_bits;
+        }
+        if meta.has_alloc && exec_ctx.bump_start == 0 {
+            refresh_jit_bump(&mut exec_ctx, &context.heap);
+        }
+
+        let mut out_ret = boa_jit_abi::UNDEFINED_BITS;
+        // SAFETY: `meta.entry_ptr` points to verified T2 code; `exec_ctx` is registered in
+        // `active_t2_execs` pinning `opt_cell` & `const_pool`, and `args_buf`/`out_ret` live here.
+        let status = unsafe {
+            let func: T2EntryFn = core::mem::transmute(meta.entry_ptr);
+            func(&raw mut exec_ctx.jcx, args_buf.as_ptr(), &raw mut out_ret)
+        };
+        if context.vm.t2_rc_pin_pool.len() != rc_base {
+            context.vm.t2_rc_pin_pool.truncate(rc_base);
+        }
+
+        if status == Status::Ok as u32 {
+            completed = k + 1;
+            continue;
+        }
+        if status == Status::Exception as u32 {
+            exit_err = context.vm.pending_exception.take();
+            break;
+        }
+        // `Status::Deopt`: refresh potentially relocated `elem`, `o`, and `this` before resuming.
+        let fresh_elem_bits = elem_root
+            .as_ref()
+            .and_then(|r| {
+                let raw = r.cell_ptr().to_raw_value()?;
+                Some(if elem_raw.tag() == boa_heap::ValueTag::HeapString {
+                    RawValue::from_bits(
+                        boa_jit_abi::HEAP_STRING_TAG | (raw.to_bits() & boa_jit_abi::POINTER_MASK),
+                    )
+                    .to_bits()
+                } else {
+                    raw.to_bits()
+                })
+            })
+            .unwrap_or(elem_bits);
+        let fresh_o_bits = o
+            .cell_ptr()
+            .to_raw_value()
+            .map_or(o_bits, RawValue::to_bits);
+        let fresh_this_bits = js_value_fresh_bits(this_arg);
+        deopt_info = Some((
+            k,
+            fresh_elem_bits,
+            k_bits,
+            fresh_o_bits,
+            exec_ctx.last_deopt_id,
+            exec_ctx.rc_pin_spill,
+        ));
+        this_bits = fresh_this_bits;
+        break;
+    }
+
+    drop(exec_guard);
+    drop(shadow_guard);
+    if meta.has_alloc || exec_ctx.bump_start != 0 {
+        sync_jit_bump(&mut exec_ctx, &mut context.heap);
+    }
+
+    if let Some(err) = exit_err {
+        return Err(err);
+    }
+    if let Some((k, elem_b, k_b, o_b, deopt_id, spill)) = deopt_info {
+        let live_opt = cell_function_feedback_cell(callback.cell_ptr())
+            .and_then(|fc| FeedbackCell::from_cell(fc).vector())
+            .and_then(FeedbackVector::optimized_code)
+            .unwrap_or(meta.opt_cell);
+        let opt_root = crate::object::shape::v2::TempRoot::new(live_opt);
+        let call_args = [elem_b, k_b, o_b];
+        drop(resume_deopted_direct_t2(
+            context,
+            callback.cell_ptr(),
+            this_bits,
+            &call_args,
+            &opt_root,
+            deopt_id,
+            &deopt_buf,
+            spill,
+        )?);
+        return Ok(k + 1);
+    }
+    Ok(completed)
 }

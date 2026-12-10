@@ -145,13 +145,16 @@ pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOut
         verify(func).map_err(LowerError::VerifyFailed)?;
     }
     let isa = cached_isa(*options)?;
-    if let Some(fast_out) = fast_self::try_lower_and_compile(func, &*isa, *options)? {
+    if func.try_exc_pcs.is_empty()
+        && let Some(fast_out) = fast_self::try_lower_and_compile(func, &*isa, *options)?
+    {
         return Ok(fast_out);
     }
     let (clif_func, meta) = lower_to_clif(func, &*isa, options.inline_immix_wb)?;
     let (mut code, safepoints, mut meta) = compile_standard_clif(clif_func, meta, &*isa)?;
     let mut fast_reg_offset = None;
-    if let Some(uses_env) = is_fast_reg_eligible(func)
+    if func.try_exc_pcs.is_empty()
+        && let Some(uses_env) = is_fast_reg_eligible(func)
         && let Ok((fast_clif, next_consts, next_deps)) = lower_to_clif_fast_reg(
             func,
             &*isa,

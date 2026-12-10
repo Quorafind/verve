@@ -69,7 +69,17 @@ impl GraphCtx {
             .copied()
             .unwrap_or((call_state::UNINITIALIZED, None));
         if cstate == call_state::UNINITIALIZED {
-            return self.emit_cold_unreached_or_needs_fb(pc);
+            if self.can_soft_deopt_cold() {
+                return self.emit_cold_unreached_or_needs_fb(pc);
+            }
+            if !(self.snap.invocation_count >= 64
+                && !self.in_osr_tail
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })))
+            {
+                return Err(BuildFailure::NeedsFeedback);
+            }
+            // Mature hot function whose entry/header call site never populated call feedback:
+            // fall through to safepoint `CallJs` instead of stalling in `NeedsFeedback` forever.
         }
 
         if cstate == call_state::MONOMORPHIC_FN
@@ -186,6 +196,33 @@ impl GraphCtx {
                     self.b.emit_void(Op::GuardNotHole(ret), Some(fs));
                     self.set_reg(dst, ret, TypeSet::NUMBER);
                 }
+                return Ok(false);
+            }
+
+            // Fast path 1j: safepoint-backed `Reflect.get(target, key[, receiver])`.
+            if (2..=3).contains(&argc)
+                && self.snap.reflect_get_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                self.is_pure_read_only = false;
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let target_v = self.state[start];
+                let key_v = self.state[start + 1];
+                let recv_v = if argc == 3 {
+                    self.state[start + 2]
+                } else {
+                    target_v
+                };
+                let ret = self.b.emit_val(
+                    Op::CallRuntime(RuntimeFn::ReflectGet, vec![target_v, key_v, recv_v]),
+                    Some(after_fs),
+                );
+                self.set_reg(dst, ret, TypeSet::ANY_JS);
                 return Ok(false);
             }
 
@@ -1157,7 +1194,17 @@ impl GraphCtx {
             .copied()
             .unwrap_or((call_state::UNINITIALIZED, None));
         if cstate == call_state::UNINITIALIZED {
-            return self.emit_cold_unreached_or_needs_fb(pc);
+            if self.can_soft_deopt_cold() {
+                return self.emit_cold_unreached_or_needs_fb(pc);
+            }
+            if !(self.snap.invocation_count >= 64
+                && !self.in_osr_tail
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. })))
+            {
+                return Err(BuildFailure::NeedsFeedback);
+            }
+            // Mature hot function whose entry/header call site never populated call feedback:
+            // fall through to safepoint `CallJs` instead of stalling in `NeedsFeedback` forever.
         }
         let argc = usize::from(argument_count);
         let start = usize::from(args_start);
@@ -1285,6 +1332,14 @@ impl GraphCtx {
             (RuntimeFn::SetHas, false, TypeSet::BOOL)
         } else if self.snap.set_delete_fn == Some(target_cell) {
             (RuntimeFn::SetDelete, false, TypeSet::BOOL)
+        } else if self.snap.weak_map_get_fn == Some(target_cell) {
+            (RuntimeFn::WeakMapGet, false, TypeSet::ANY_JS)
+        } else if self.snap.weak_map_set_fn == Some(target_cell) {
+            (RuntimeFn::WeakMapSet, true, TypeSet::OBJECT)
+        } else if self.snap.weak_map_has_fn == Some(target_cell) {
+            (RuntimeFn::WeakMapHas, false, TypeSet::BOOL)
+        } else if self.snap.weak_map_delete_fn == Some(target_cell) {
+            (RuntimeFn::WeakMapDelete, false, TypeSet::BOOL)
         } else {
             return Ok(false);
         };

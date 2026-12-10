@@ -17,7 +17,9 @@ use verve::native::{
 };
 
 use super::node::{node_list, read_dom, wrap, wrap_opt};
-use super::{Kind, Method, WebIdlClass, handle_instance, handle_of, node_of, set, webidl_class};
+use super::{
+    Accessor, Kind, Method, WebIdlClass, handle_instance, handle_of, node_of, set, webidl_class,
+};
 use crate::Rect;
 use crate::dom::{Mutation, NodeId};
 use crate::state::{MutationOptions, ObservedTarget, ObserverRecord, Watch, shared};
@@ -859,6 +861,59 @@ fn intersection_band(intersecting: bool, ratio: f32, thresholds: &[f32]) -> usiz
     1 + crossed
 }
 
+fn io_entry_field(this: &JsValue, slot: JsString, context: &mut Context) -> JsResult<JsValue> {
+    let Some(obj) = this.as_object() else {
+        return Err(type_error("Illegal invocation"));
+    };
+    if !obj.has_own_property(js_string!("__io_target"), context)? {
+        return Err(type_error("Illegal invocation"));
+    }
+    obj.get(slot, context)
+}
+
+const INTERSECTION_ENTRY_ACCESSORS: &[Accessor] = &[
+    (
+        "time",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_time"), cx)),
+        None,
+    ),
+    (
+        "rootBounds",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_rootBounds"), cx)),
+        None,
+    ),
+    (
+        "boundingClientRect",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_boundingClientRect"), cx)),
+        None,
+    ),
+    (
+        "intersectionRect",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_intersectionRect"), cx)),
+        None,
+    ),
+    (
+        "isIntersecting",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_isIntersecting"), cx)),
+        None,
+    ),
+    (
+        "isVisible",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_isVisible"), cx)),
+        None,
+    ),
+    (
+        "intersectionRatio",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_intersectionRatio"), cx)),
+        None,
+    ),
+    (
+        "target",
+        Some(|this, _, cx| io_entry_field(this, js_string!("__io_target"), cx)),
+        None,
+    ),
+];
+
 fn make_intersection_entry(
     context: &mut Context,
     node: NodeId,
@@ -869,17 +924,42 @@ fn make_intersection_entry(
     let prototype = crate::state::class_prototype(context, "IntersectionObserverEntry");
     entry.set_prototype_in(Some(prototype), context.heap_mut());
     let target = wrap(context, node);
-    set(&entry, "target", target, context)?;
-    set(&entry, "isIntersecting", intersecting, context)?;
-    set(&entry, "isVisible", intersecting, context)?;
-    set(&entry, "intersectionRatio", f64::from(ratio), context)?;
+    hidden(&entry, js_string!("__io_target"), target, context)?;
+    hidden(
+        &entry,
+        js_string!("__io_isIntersecting"),
+        intersecting,
+        context,
+    )?;
+    hidden(&entry, js_string!("__io_isVisible"), intersecting, context)?;
+    hidden(
+        &entry,
+        js_string!("__io_intersectionRatio"),
+        f64::from(ratio),
+        context,
+    )?;
     let bounding = rect_object(context, rect)?;
-    set(&entry, "boundingClientRect", bounding, context)?;
+    hidden(
+        &entry,
+        js_string!("__io_boundingClientRect"),
+        bounding,
+        context,
+    )?;
     let intersection = rect_object(context, shown)?;
-    set(&entry, "intersectionRect", intersection, context)?;
+    hidden(
+        &entry,
+        js_string!("__io_intersectionRect"),
+        intersection,
+        context,
+    )?;
     let root_bounds = rect_object(context, bounds)?;
-    set(&entry, "rootBounds", root_bounds, context)?;
-    set(&entry, "time", verve::now(context), context)?;
+    hidden(&entry, js_string!("__io_rootBounds"), root_bounds, context)?;
+    hidden(
+        &entry,
+        js_string!("__io_time"),
+        verve::now(context),
+        context,
+    )?;
     Ok(entry.into())
 }
 
@@ -930,7 +1010,6 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     for name in [
         "MutationRecord",
         "ResizeObserverEntry",
-        "IntersectionObserverEntry",
         "ResizeObserverSize",
     ] {
         webidl_class(
@@ -947,6 +1026,19 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             },
         )?;
     }
+    webidl_class(
+        context,
+        WebIdlClass {
+            name: "IntersectionObserverEntry",
+            length: 0,
+            construct: illegal_constructor,
+            parent: None,
+            methods: &[],
+            accessors: INTERSECTION_ENTRY_ACCESSORS,
+            statics: &[],
+            global: true,
+        },
+    )?;
     let _ = JsString::from("");
     Ok(())
 }

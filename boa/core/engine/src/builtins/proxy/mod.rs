@@ -26,7 +26,8 @@ use crate::{
         JsData, JsFunction, JsObject, JsPrototype,
         internal_methods::{
             CallValue, InternalMethodPropertyContext, InternalObjectMethods,
-            ORDINARY_INTERNAL_METHODS_BASE, is_compatible_property_descriptor,
+            ORDINARY_INTERNAL_METHODS, ORDINARY_INTERNAL_METHODS_BASE,
+            is_compatible_property_descriptor,
         },
         shape::slot::SlotAttributes,
     },
@@ -839,6 +840,22 @@ pub(crate) fn proxy_exotic_get(
         &[target.clone().into(), key.clone().into(), receiver],
         context,
     )?;
+
+    // Fast path for ordinary targets: invariant checks (steps 8-9) only apply when `target`
+    // has a non-configurable own property `P`. Avoid cloning `PropertyDescriptor` and its value
+    // on every configurable/missing Vue reactive read.
+    if std::ptr::eq(target.vtable(), &ORDINARY_INTERNAL_METHODS) {
+        let needs_invariant_check = {
+            let borrow = target.borrow();
+            borrow
+                .properties()
+                .get(key)
+                .is_some_and(|d| d.configurable() == Some(false))
+        };
+        if !needs_invariant_check {
+            return Ok(trap_result);
+        }
+    }
 
     // 8. Let targetDesc be ? target.[[GetOwnProperty]](P).
     let target_desc = target.__get_own_property__(key, context)?;

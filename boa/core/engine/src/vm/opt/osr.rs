@@ -185,7 +185,9 @@ fn outer_loop_is_pure(decoded: &[DecodedInst], target_pc: u32, backedge_pc: u32)
         if !is_supported_instr(&item.instr)
             || matches!(
                 item.instr,
-                Instruction::CallReg { .. } | Instruction::ConstructReg { .. }
+                Instruction::CallReg { .. }
+                    | Instruction::ConstructReg { .. }
+                    | Instruction::JumpTable { .. }
             )
         {
             return false;
@@ -212,6 +214,7 @@ fn collect_osr_region(
         for item in insts {
             let in_tail = item.pc > max_backedge_pc;
             if !is_supported_instr(&item.instr)
+                || matches!(item.instr, Instruction::JumpTable { .. })
                 || (in_tail
                     && matches!(
                         item.instr,
@@ -376,6 +379,7 @@ fn emit_osr_blocks(
                         if !ctx.pc_to_block.contains_key(&u32::from(address))
                 );
             let force_tail_deopt = !is_supported_instr(&item.instr)
+                || matches!(item.instr, Instruction::JumpTable { .. })
                 || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
                 || unfollowed_tail_loop;
             if force_tail_deopt {

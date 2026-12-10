@@ -39,16 +39,17 @@ use crate::vm::source_info::SourceInfo;
 use crate::vm::{CompletionRecord, Lent};
 
 use super::code::OptCode;
-use super::deopt::{handle_t2_deopt, resume_deopted_direct_t2};
+use super::deopt::{handle_t2_deopt, handle_t2_try_exception, resume_deopted_direct_t2};
 use super::graph::MAX_T2_ARGS;
 use super::helpers::{
     rt_t2_add_chain, rt_t2_add_generic, rt_t2_array_push_slow, rt_t2_concat_slice,
-    rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_get_sync_iter, rt_t2_iter_step,
-    rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set, rt_t2_new_map, rt_t2_new_set,
-    rt_t2_parse_float, rt_t2_regexp_exec_bool, rt_t2_set_add, rt_t2_set_array_length,
-    rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic, rt_t2_store_inobject_rc,
-    rt_t2_strict_eq, rt_t2_string_append_chain, rt_t2_string_append_owned, rt_t2_string_char,
-    rt_t2_string_cmp, rt_t2_to_number, rt_t2_write_barrier,
+    rt_t2_deoptimize, rt_t2_get_global_decl, rt_t2_get_sync_iter, rt_t2_in, rt_t2_instance_of,
+    rt_t2_iter_step, rt_t2_map_delete, rt_t2_map_get, rt_t2_map_has, rt_t2_map_set, rt_t2_new_map,
+    rt_t2_new_set, rt_t2_parse_float, rt_t2_reflect_get, rt_t2_regexp_exec_bool, rt_t2_set_add,
+    rt_t2_set_array_length, rt_t2_set_delete, rt_t2_set_has, rt_t2_set_keyed_generic,
+    rt_t2_store_inobject_rc, rt_t2_strict_eq, rt_t2_string_append_chain, rt_t2_string_append_owned,
+    rt_t2_string_char, rt_t2_string_cmp, rt_t2_to_number, rt_t2_typeof, rt_t2_weak_map_delete,
+    rt_t2_weak_map_get, rt_t2_weak_map_has, rt_t2_weak_map_set, rt_t2_write_barrier,
 };
 use super::native_call::{
     NativeShadowSyncGuard, NativeT2Link, T2ActiveExecGuard, emit_native_t2_call_trampoline,
@@ -60,7 +61,7 @@ use super::snapshot::{ARGS_BUF_LEN, ENV_PARAM_IDX, THIS_PARAM_IDX};
 pub(super) const MAX_DEOPT_SLOTS: usize = 512;
 /// Maximum nested T2 frames on the native stack (via `CallGeneric` / `host_call_depth`) before
 /// yielding to the flat VM loop, preventing OS stack overflow on 1 `MiB` Windows threads.
-const MAX_T2_NATIVE_DEPTH: usize = 48;
+pub(super) const MAX_T2_NATIVE_DEPTH: usize = 48;
 /// Maximum external RC leaves pinned per active T2 frame before soft-deoptimizing to drain them.
 const MAX_RC_PIN_POOL: usize = 16384;
 
@@ -131,6 +132,9 @@ pub(crate) struct T2Trampolines {
     pub(crate) new_set: *const u8,
     pub(crate) get_sync_iter: *const u8,
     pub(crate) iter_step: *const u8,
+    pub(crate) reflect_get: *const u8,
+    pub(crate) in_op: *const u8,
+    pub(crate) instance_of: *const u8,
 }
 
 impl T2Trampolines {
@@ -154,6 +158,9 @@ impl T2Trampolines {
             new_set: ptr::null(),
             get_sync_iter: ptr::null(),
             iter_step: ptr::null(),
+            reflect_get: ptr::null(),
+            in_op: ptr::null(),
+            instance_of: ptr::null(),
         }
     }
 }
@@ -246,6 +253,21 @@ impl T2SafepointTrampoline {
     /// Emits and maps the shared `IterStep` safepoint trampoline.
     pub(crate) fn new_iter_step(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
         Self::new_for_target(live, rt_t2_iter_step as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `ReflectGet` safepoint trampoline.
+    pub(crate) fn new_reflect_get(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_reflect_get as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `In` safepoint trampoline.
+    pub(crate) fn new_in(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_in as *const () as usize as u64)
+    }
+
+    /// Emits and maps the shared `InstanceOf` safepoint trampoline.
+    pub(crate) fn new_instance_of(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
+        Self::new_for_target(live, rt_t2_instance_of as *const () as usize as u64)
     }
 
     pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
@@ -374,7 +396,7 @@ pub(super) fn pin_rc_return(exec: &mut T2ExecCtx, context: &mut Context, traced:
 }
 
 #[inline]
-fn refresh_jit_bump(exec: &mut T2ExecCtx, heap: &boa_heap::Heap) {
+pub(super) fn refresh_jit_bump(exec: &mut T2ExecCtx, heap: &boa_heap::Heap) {
     let w = heap.jit_bump_window();
     exec.jcx.bump = w;
     exec.bump_start = w.cursor;
@@ -840,13 +862,13 @@ fn try_direct_regexp_exec(
     }
 }
 
-struct DirectShadowGuard {
+pub(super) struct DirectShadowGuard {
     context: *mut Context,
 }
 
 impl DirectShadowGuard {
     #[inline]
-    fn push(context: &mut Context, source_info: *const SourceInfo) -> Self {
+    pub(super) fn push(context: &mut Context, source_info: *const SourceInfo) -> Self {
         // SAFETY: `source_info` points to heap-boxed `OptCode::source_info`, which stays live and
         // unmoved until this guard pops before returning from `try_direct_t2_call`.
         let lent = unsafe { Lent::lend(&*source_info) };
@@ -865,7 +887,7 @@ impl Drop for DirectShadowGuard {
     }
 }
 
-fn compute_fast_call_limit(context: &Context, parent_fast_depth: usize) -> u32 {
+pub(super) fn compute_fast_call_limit(context: &Context, parent_fast_depth: usize) -> u32 {
     let opts = context.vm.jit_options;
     if opts.deopt_stress != DeoptStress::Off
         || context.vm.runtime_limits.loop_iteration_limit() != u64::MAX
@@ -1319,6 +1341,14 @@ pub(crate) fn build_runtime_table(tramps: T2Trampolines) -> [*const u8; RuntimeF
     table[RuntimeFn::StringCmp.index()] = rt_t2_string_cmp as *const u8;
     table[RuntimeFn::ParseFloat.index()] = rt_t2_parse_float as *const u8;
     table[RuntimeFn::ToNumber.index()] = rt_t2_to_number as *const u8;
+    table[RuntimeFn::WeakMapGet.index()] = rt_t2_weak_map_get as *const u8;
+    table[RuntimeFn::WeakMapSet.index()] = rt_t2_weak_map_set as *const u8;
+    table[RuntimeFn::WeakMapHas.index()] = rt_t2_weak_map_has as *const u8;
+    table[RuntimeFn::WeakMapDelete.index()] = rt_t2_weak_map_delete as *const u8;
+    table[RuntimeFn::ReflectGet.index()] = tramps.reflect_get;
+    table[RuntimeFn::TypeOf.index()] = rt_t2_typeof as *const u8;
+    table[RuntimeFn::In.index()] = tramps.in_op;
+    table[RuntimeFn::InstanceOf.index()] = tramps.instance_of;
     table
 }
 
@@ -1607,6 +1637,23 @@ fn invoke_opt_code(
             let deopt_slice = unsafe {
                 core::slice::from_raw_parts(deopt_buf.as_ptr().cast::<u64>(), MAX_DEOPT_SLOTS)
             };
+            if context.vm.pending_exception.is_some()
+                && let Some(exc_pc) = unsafe {
+                    OptCode::from_cell(opt_root.cell_ptr())
+                        .try_exc_pc_for_deopt(exec_ctx.last_deopt_id)
+                }
+            {
+                let flow = handle_t2_try_exception(
+                    context,
+                    opt_root,
+                    exec_ctx.last_deopt_id,
+                    deopt_slice,
+                    exc_pc,
+                    base_iter_len,
+                );
+                context.vm.t2_rc_pin_pool.truncate(rc_base);
+                return Some(flow);
+            }
             let pushed_inlined = handle_t2_deopt(
                 context,
                 opt_root,

@@ -432,7 +432,9 @@ fn clone_fs_subst_rec<S: BuildHasher>(
     for r in &mut cloned.registers {
         *r = remap_fv_subst(func, *r, map, alloc_cache);
     }
-    func.frame_states.push(cloned)
+    let new_id = func.frame_states.push(cloned);
+    func.propagate_try_exc_pc(fs_id, new_id);
+    new_id
 }
 
 fn remap_fv_subst<S: BuildHasher>(

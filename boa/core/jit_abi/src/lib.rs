@@ -1172,11 +1172,27 @@ pub enum RuntimeFn {
     ParseFloat = 33,
     /// Zero-GC `Number(val)` fast path for primitives/strings (`HOLE_BITS` on objects/symbols/bigints).
     ToNumber = 34,
+    /// Zero-copy `WeakMap.prototype.get(key)` helper (never triggers GC).
+    WeakMapGet = 35,
+    /// Zero-copy `WeakMap.prototype.set(key, val)` helper (never triggers GC).
+    WeakMapSet = 36,
+    /// Zero-copy `WeakMap.prototype.has(key)` helper (never triggers GC).
+    WeakMapHas = 37,
+    /// Single-probe `WeakMap.prototype.delete(key)` helper (never triggers GC).
+    WeakMapDelete = 38,
+    /// Safepoint-backed `Reflect.get(target, key, receiver)` fast path.
+    ReflectGet = 39,
+    /// Zero-GC JS `typeof` operator returning a static canonical `JsString` raw value.
+    TypeOf = 40,
+    /// Safepoint-backed JS `lhs in rhs` operator with zero-GC ordinary-object fast path.
+    In = 41,
+    /// Safepoint-backed JS `lhs instanceof rhs` operator.
+    InstanceOf = 42,
 }
 
 impl RuntimeFn {
     /// Total number of runtime helper entries in the dispatch table.
-    pub const COUNT: usize = 35;
+    pub const COUNT: usize = 43;
 
     /// Returns the zero-based table slot index for this helper.
     #[must_use]

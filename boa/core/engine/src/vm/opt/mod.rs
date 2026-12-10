@@ -391,7 +391,7 @@ fn compile_and_install_t2(
     let warm_for_cold_deopt = if context.vm.jit_options.tier == TierMode::T2Eager {
         invocs >= 8 || ticks >= T2_OSR_TICK_THRESHOLD
     } else {
-        invocs >= T2_INVOCATION_THRESHOLD + 4 || ticks >= T2_OSR_TICK_THRESHOLD
+        invocs >= T2_INVOCATION_THRESHOLD || ticks >= T2_OSR_TICK_THRESHOLD
     };
     let built = match graph::build_mir_from_bytecode(
         context,
@@ -915,6 +915,7 @@ pub(super) struct CompiledMirData {
     output: boa_mir::lower::LowerOutput,
     allocations: Vec<boa_mir::VirtualObject>,
     frame_states: Vec<boa_mir::FrameState>,
+    try_exc_pcs: Vec<(u32, u32)>,
     effects: MirEffectSummary,
     pipe_us: u128,
     lower_us: u128,
@@ -992,7 +993,8 @@ pub(super) fn optimize_and_lower_mir(
                 | boa_jit_abi::RuntimeFn::StringChar
                 | boa_jit_abi::RuntimeFn::StringCmp
                 | boa_jit_abi::RuntimeFn::ParseFloat
-                | boa_jit_abi::RuntimeFn::ToNumber,
+                | boa_jit_abi::RuntimeFn::ToNumber
+                | boa_jit_abi::RuntimeFn::TypeOf,
                 _,
             ) => {}
             boa_mir::Op::CallRuntime(
@@ -1000,7 +1002,10 @@ pub(super) fn optimize_and_lower_mir(
                 | boa_jit_abi::RuntimeFn::MapHas
                 | boa_jit_abi::RuntimeFn::MapDelete
                 | boa_jit_abi::RuntimeFn::SetHas
-                | boa_jit_abi::RuntimeFn::SetDelete,
+                | boa_jit_abi::RuntimeFn::SetDelete
+                | boa_jit_abi::RuntimeFn::WeakMapGet
+                | boa_jit_abi::RuntimeFn::WeakMapHas
+                | boa_jit_abi::RuntimeFn::WeakMapDelete,
                 _,
             )
             | boa_mir::Op::StoreField(_, _, _, _, _)
@@ -1033,10 +1038,16 @@ pub(super) fn optimize_and_lower_mir(
         .iter_enumerated()
         .map(|(_, fs)| fs.clone())
         .collect();
+    let try_exc_pcs = func
+        .try_exc_pcs
+        .iter()
+        .map(|&(fs, pc)| (fs.raw(), pc))
+        .collect();
     Some(CompiledMirData {
         output,
         allocations,
         frame_states,
+        try_exc_pcs,
         effects: MirEffectSummary {
             has_obj_alloc,
             has_str_concat,
@@ -1422,6 +1433,7 @@ fn finalize_opt_code(
             fast_reg_entry,
             fast_reg_uses_env,
             dependencies: output.compiled.dependencies.into_boxed_slice(),
+            try_exc_pcs: compiled.try_exc_pcs.into_boxed_slice(),
         },
         const_cells,
         code_b,

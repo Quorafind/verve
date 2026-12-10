@@ -1093,8 +1093,16 @@ impl Array {
         })?;
         let this_arg = args.get_or_undefined(1);
         // 4. Let k be 0.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let start_k = if is_dense_array && len > 0 {
+            crate::vm::opt::direct::try_for_each_dense_t2(&o, len, &callback, this_arg, context)?
+        } else {
+            0
+        };
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        let start_k = 0u64;
         // 5. Repeat, while k < len,
-        for k in 0..len {
+        for k in start_k..len {
             // a. Let Pk be ! ToString(𝔽(k)).
             // b. Let kPresent be ? HasProperty(O, Pk).
             // c. If kPresent is true, then
