@@ -430,6 +430,7 @@ const REFLECTED: &[(&str, ReflectedList)] = &[
             ("rel", "rel", Text),
             ("as", "as", Keyword(&DESTINATION)),
             ("media", "media", Text),
+            ("disabled", "disabled", Flag),
             ("integrity", "integrity", Text),
             ("hreflang", "hreflang", Text),
             ("type", "type", Text),

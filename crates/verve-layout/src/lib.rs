@@ -28,6 +28,7 @@ mod hit_test;
 mod images;
 mod impact;
 mod incremental;
+mod incremental_images;
 mod inline;
 mod layout;
 mod layout_tree;

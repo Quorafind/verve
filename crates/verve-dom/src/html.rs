@@ -170,6 +170,8 @@ pub struct StreamParser {
     eof: bool,
     /// The last chunk fed ended with a CR: a LF starting the next is part of its newline.
     after_cr: bool,
+    /// Byte offset past `self.inserted` already scanned by the speculative preload scanner.
+    preload_cursor: usize,
 }
 
 /// `markup` with its newlines normalized, as HTML's input stream preprocessing does: each CR LF
@@ -192,6 +194,7 @@ impl StreamParser {
             tail: 0,
             eof: false,
             after_cr: false,
+            preload_cursor: 0,
         }
     }
 
@@ -217,12 +220,27 @@ impl StreamParser {
         !self.text.is_empty() || self.eof
     }
 
+    /// Returns the newly arrived network markup past `inserted` not yet scanned for speculative
+    /// subresource preloads, together with whether EOF has been reached.
+    pub fn unscanned_tail(&self) -> (&str, bool) {
+        let start = (self.inserted + self.preload_cursor).min(self.text.len());
+        (&self.text[start..], self.eof)
+    }
+
+    /// Advances the speculative preload scan cursor by `bytes` within the network markup tail.
+    pub fn advance_preload(&mut self, bytes: usize) {
+        let max = self.text.len().saturating_sub(self.inserted);
+        self.preload_cursor = (self.preload_cursor + bytes).min(max);
+    }
+
     /// Reads on to the next `<script>`, or as far as the markup given goes.
     pub fn step(&mut self, dom: &mut Dom) -> Step {
         let _tag = verve::alloc_tag::scope(verve::alloc_tag::PARSE);
         let (used, script) = self.parser.scan(dom, &self.text, self.eof);
+        let net_used = used.saturating_sub(self.inserted);
         self.text.drain(..used);
         self.inserted = self.inserted.saturating_sub(used);
+        self.preload_cursor = self.preload_cursor.saturating_sub(net_used);
         self.tail = self.tail.min(self.inserted);
         match script {
             Some(script) => Step::Script(script),
@@ -270,6 +288,11 @@ impl StreamParser {
 /// Character references read: `&amp;`, `&#39;`, `&#x1F600;`, the named ones.
 pub fn decode(text: &str) -> String {
     decode_references(text, false)
+}
+
+/// Character references decoded using HTML attribute-value rules.
+pub(crate) fn decode_attr(text: &str) -> String {
+    decode_references(text, true)
 }
 
 /// The character references of `text` read, in text (`attribute` false) or in an attribute's

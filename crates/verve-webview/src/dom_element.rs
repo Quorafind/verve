@@ -143,6 +143,7 @@ impl Element for DomElement {
         window: &mut Window,
         _: &mut App,
     ) -> Vec<(Hitbox, CursorStyle)> {
+        let t_pre = crate::img_diag::enabled().then(Instant::now);
         let mut state = self.state.borrow_mut();
         if let Some(stats) = state.stats.as_mut() {
             stats.begin();
@@ -158,9 +159,11 @@ impl Element for DomElement {
         if state.step_glides(std::time::Instant::now()) {
             window.request_animation_frame();
         }
+        let t_plan = t_pre.map(|_| Instant::now());
         let Some(plan) = state.plan() else {
             return Vec::new();
         };
+        let plan_ms = t_plan.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         // Every hitbox of the page is one of the frame, so the topmost box under the pointer says
         // the cursor; an `auto` one is worked out from the page (a link is a hand).
         // A run of text goes in where it was painted, so a box painted after it covers it.
@@ -189,10 +192,19 @@ impl Element for DomElement {
                 }
             }
         }
-        stack
+        let out: Vec<(Hitbox, CursorStyle)> = stack
             .into_iter()
             .map(|(hitbox, shown)| (hitbox, cursor::style(shown)))
-            .collect()
+            .collect();
+        if let Some(t) = t_pre {
+            crate::img_diag::reset_prepaint(
+                t.elapsed().as_secs_f64() * 1000.0,
+                plan_ms,
+                out.len(),
+                plan.commands.len(),
+            );
+        }
+        out
     }
 
     fn paint(
@@ -205,6 +217,7 @@ impl Element for DomElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let t_paint = crate::img_diag::enabled().then(Instant::now);
         for (hitbox, style) in hitboxes.iter() {
             window.set_cursor_style(*style, hitbox);
         }
@@ -226,12 +239,20 @@ impl Element for DomElement {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 self.paint_commands(&plan.commands, &list, bounds.origin, viewport, window, cx);
             });
+            let t_end = t_paint.map(|_| Instant::now());
             self.state.borrow_mut().pictures.end_frame();
+            if let Some(t) = t_end {
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                crate::img_diag::with_mut(|d| d.end_frame_ms = ms);
+            }
             self.blink(&plan, window, cx);
         }
         self.listen(bounds, window, cx);
         drop(span);
         self.note_frame();
+        if let Some(t) = t_paint {
+            crate::img_diag::flush_frame(t.elapsed().as_secs_f64() * 1000.0);
+        }
         if let Some(stats) = self.state.borrow_mut().stats.as_mut() {
             stats.end();
             // Stats want frames one after the other, not only when the page changes.
@@ -297,9 +318,18 @@ impl DomElement {
     /// Gives the pictures that no list asks for any more back to GPUI's atlas.
     fn give_back_pictures(&self, window: &mut Window) {
         let retired = self.state.borrow_mut().pictures.take_retired();
+        let count = retired.len();
+        let t0 = (count > 0 && crate::img_diag::enabled()).then(Instant::now);
         for picture in retired {
             // An error is a picture GPUI never had.
             let _ = window.drop_image(picture);
+        }
+        if let Some(t) = t0 {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            crate::img_diag::with_mut(|d| {
+                d.drop_img_n += count;
+                d.drop_img_ms += ms;
+            });
         }
     }
 
@@ -548,6 +578,19 @@ impl DomElement {
             return;
         }
         if !inset && cutout {
+            if radii == [0.; 4] {
+                let strips = shadow_cutout_strips(bounds, offset, blur, spread);
+                let at = in_window(origin, bounds);
+                for strip in strips.into_iter().flatten() {
+                    let mask = Some(ContentMask {
+                        bounds: in_window(origin, strip),
+                    });
+                    window.with_content_mask(mask, |window| {
+                        paint_shadow_shape(at, radii, (offset, blur, spread, color, false), window);
+                    });
+                }
+                return;
+            }
             let scale = window.scale_factor();
             let view = window.viewport_size();
             let viewport = Rect::new(
@@ -827,6 +870,7 @@ impl DomElement {
         else {
             return;
         };
+        let t0 = crate::img_diag::enabled().then(Instant::now);
         // An error is a picture GPUI could not take; the page shows without it.
         let _ = window.paint_image(
             in_window(origin, visible),
@@ -836,6 +880,13 @@ impl DomElement {
             0,
             false,
         );
+        if let Some(t) = t0 {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            crate::img_diag::with_mut(|d| {
+                d.img_draw_n += 1;
+                d.gpui_paint_img_ms += ms;
+            });
+        }
     }
 
     /// A live video frame from [`Pictures::video`], stretched over `bounds` and clipped to `visible`.
@@ -893,6 +944,42 @@ fn shape_seen(shape: &Shape) -> Option<Option<Rect>> {
         } => Some(visible.intersection(bounds)),
         _ => None,
     }
+}
+
+/// Splits the outer shadow reach outside a square-cornered box `bounds` into at most 4
+/// pairwise-disjoint strips (top, bottom, left, right) so GPUI can render cutout drop shadows
+/// directly on the GPU with zero CPU pixmap baking or blur.
+pub(super) fn shadow_cutout_strips(
+    bounds: Rect,
+    offset: [f32; 2],
+    blur: f32,
+    spread: f32,
+) -> [Option<Rect>; 4] {
+    let reach = (blur.max(0.) * 1.5).ceil() + 2.;
+    let sx0 = bounds.x + offset[0] - spread - reach;
+    let sy0 = bounds.y + offset[1] - spread - reach;
+    let sw = bounds.width + 2. * (spread + reach);
+    let sh = bounds.height + 2. * (spread + reach);
+    if sw <= 0. || sh <= 0. {
+        return [None; 4];
+    }
+    let sx1 = sx0 + sw;
+    let sy1 = sy0 + sh;
+    let bx0 = bounds.x;
+    let by0 = bounds.y;
+    let bx1 = bounds.x + bounds.width;
+    let by1 = bounds.y + bounds.height;
+    let strip = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let (w, h) = (x1 - x0, y1 - y0);
+        (w > 0. && h > 0.).then_some(Rect::new(x0, y0, w, h))
+    };
+    let top = strip(sx0, sy0, sx1, sy1.min(by0));
+    let bottom = strip(sx0, sy0.max(by1), sx1, sy1);
+    let mid_y0 = sy0.max(by0);
+    let mid_y1 = sy1.min(by1);
+    let left = strip(sx0, mid_y0, sx1.min(bx0), mid_y1);
+    let right = strip(sx0.max(bx1), mid_y0, sx1, mid_y1);
+    [top, bottom, left, right]
 }
 
 /// Draws one box shadow, inside the box or behind it.

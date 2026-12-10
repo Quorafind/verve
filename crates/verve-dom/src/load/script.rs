@@ -30,15 +30,29 @@ struct Prepared {
     defer: bool,
 }
 
+/// Whether a classic `<script>` element's `type`/`language`/`for`/`event` attributes select
+/// executable JavaScript (shared with the speculative HTML preload scanner).
+pub(super) fn is_classic_js(
+    kind: Option<&str>,
+    language: Option<&str>,
+    target: Option<&str>,
+    event: Option<&str>,
+) -> bool {
+    let resolved = script_type(kind, language);
+    JAVASCRIPT_TYPES
+        .iter()
+        .any(|known| resolved.eq_ignore_ascii_case(known))
+        && for_window_onload(target, event)
+}
+
 /// The kind of script `type` (or the old `language`) names, as HTML's "prepare the script
 /// element" reads them; `None` for those that are data blocks, and for classic `nomodule` ones,
 /// since modules are supported.
 fn kind_of(state: &State, node: NodeId) -> Option<Kind> {
     let classic = state.dom.get_attr(node, "nomodule").is_none();
-    let kind = script_type(
-        state.dom.get_attr(node, "type").as_deref(),
-        state.dom.get_attr(node, "language").as_deref(),
-    );
+    let kind_attr = state.dom.get_attr(node, "type");
+    let lang_attr = state.dom.get_attr(node, "language");
+    let kind = script_type(kind_attr.as_deref(), lang_attr.as_deref());
     if JAVASCRIPT_TYPES
         .iter()
         .any(|known| kind.eq_ignore_ascii_case(known))

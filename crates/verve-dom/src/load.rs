@@ -26,6 +26,7 @@ mod frames;
 mod handlers;
 mod modules;
 mod net;
+mod preload;
 mod script;
 mod sheets;
 
@@ -40,7 +41,13 @@ pub(crate) use frames::shown as frame_shown;
 pub(crate) fn is_xml_mime(mime: Option<&str>) -> bool {
     frames::Kind::of(mime) == frames::Kind::Xml
 }
-pub(crate) use handlers::attribute;
+/// Attribute mutation hook for event handler attributes (`on*`) and `<link>` loading attributes.
+pub(crate) fn attribute(context: &mut boa_engine::Context, node: crate::dom::NodeId, name: &str) {
+    handlers::attribute(context, node, name);
+    if matches!(name, "href" | "rel" | "media" | "disabled" | "as") {
+        sheets::attribute_changed(context, node, name);
+    }
+}
 pub(crate) use net::{
     allows_fetch, claims, fetch_now, fetch_response, forwards, is_network, navigable,
 };
@@ -94,7 +101,7 @@ pub struct LoadRequest {
 }
 
 /// How a load may cross origins: the Fetch standard's request mode for it (`docs/cors.md`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CorsMode {
     /// Read whole, whatever its origin: a document, or an element without `crossorigin`.
     #[default]
@@ -118,7 +125,7 @@ impl CorsMode {
 }
 
 /// What a fetched thing is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
     Document,
     /// A frame's document (Fetch's `iframe`).
@@ -134,7 +141,7 @@ pub enum Destination {
 }
 
 /// What a [`Loader`] answers.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LoadResult {
     /// `200` for what was read from a file.
     pub status: u16,
@@ -210,9 +217,13 @@ impl Ready {
 
 type Inbox = Rc<RefCell<Vec<(u64, LoadResult)>>>;
 
-/// How long the window's document may hold its paint back while it is still being read
-/// ([`Document::holds_paint`]).
-const ARRIVING_HOLD: Duration = Duration::from_secs(1);
+/// Short coalescing window to hold paint back while the initial HTML stream is still arriving
+/// or a `<head>` blocking script precedes `<body>` ([`Document::holds_paint`]).
+const ARRIVING_HOLD: Duration = Duration::from_millis(200);
+
+/// Soft time budget for one [`Document::pump_loads`] turn so long script bursts yield to layout,
+/// image decoding, and frame publishing between tasks.
+const PUMP_BUDGET: Duration = Duration::from_millis(12);
 
 /// The pieces of the window's document as the realm's `fetch` reads them, by the token of its
 /// load: the page is read as they come.
@@ -260,11 +271,17 @@ pub(crate) enum Wait {
     Frame(crate::dom::NodeId, u64),
     Script(crate::dom::NodeId),
     Module {
-        script: crate::dom::NodeId,
+        script: Option<crate::dom::NodeId>,
+        url: String,
+        blocks_load: bool,
+    },
+    /// A `<link>`'s stylesheet or style preload fetch.
+    Sheet {
+        node: crate::dom::NodeId,
+        blocking: bool,
+        blocks_load: bool,
         url: String,
     },
-    /// A `<link>`'s sheet, and whether scripts and the first paint wait for it.
-    Sheet(crate::dom::NodeId, bool),
     /// A sheet a `<link>`'s sheet `@import`s.
     Import(crate::dom::NodeId, Vec<usize>, bool),
     Image(String),
@@ -275,12 +292,18 @@ pub(crate) enum Wait {
     Worker(verve::WorkerScriptKind, verve::WorkerScript),
     /// A host-initiated fetch (such as media byte-range loading) answered through a Rust callback.
     Callback(Box<dyn FnOnce(LoadResult)>),
+    /// A speculative HTML preload fetch shared with the real `<link>` / `<script>` consumer.
+    Preload(preload::PreloadKey),
 }
 
 impl Wait {
     /// Whether `load` waits for it.
     fn holds_load(&self) -> bool {
-        !matches!(self, Wait::Fetch(..) | Wait::Worker(..) | Wait::Callback(_))
+        match self {
+            Wait::Fetch(..) | Wait::Worker(..) | Wait::Callback(_) | Wait::Preload(_) => false,
+            Wait::Module { blocks_load, .. } | Wait::Sheet { blocks_load, .. } => *blocks_load,
+            _ => true,
+        }
     }
 
     /// The element it is for, when it is for one.
@@ -288,9 +311,9 @@ impl Wait {
         match self {
             Wait::Frame(node, _)
             | Wait::Script(node)
-            | Wait::Sheet(node, _)
-            | Wait::Import(node, ..)
-            | Wait::Module { script: node, .. } => Some(*node),
+            | Wait::Sheet { node, .. }
+            | Wait::Import(node, ..) => Some(*node),
+            Wait::Module { script, .. } => *script,
             _ => None,
         }
     }
@@ -408,13 +431,15 @@ impl Load {
         self.handled.retain(|(node, _)| !gone.contains(node));
         self.forced.retain(|node| !gone.contains(node));
         self.ordered.retain(|node| !gone.contains(node));
-        self.linked.retain(|node| !gone.contains(node));
+        self.linked.retain(|node, _| !gone.contains(node));
         self.import_ranks
             .retain(|(node, _), _| !gone.contains(node));
         self.imports_coming.retain(|node, _| !gone.contains(node));
         self.link_events.retain(|node, _| !gone.contains(node));
-        self.pending.retain(|node, _| !gone.contains(node));
-        self.failed_graphs.retain(|node| !gone.contains(node));
+        self.pending
+            .retain(|waiter, _| !matches!(waiter, modules::Waiter::Script(node) | modules::Waiter::Preload(node) if gone.contains(node)));
+        self.failed_graphs
+            .retain(|waiter| !matches!(waiter, modules::Waiter::Script(node) | modules::Waiter::Preload(node) if gone.contains(node)));
         self.frame_parses.retain(|doc, _| !gone.contains(doc));
         self.frames.forget(gone);
         self.numbers.forget(gone);
@@ -470,8 +495,10 @@ pub(crate) struct Load {
     imports_coming: HashMap<crate::dom::NodeId, usize>,
     /// The `<link>`s whose own sheet is in and whose event waits for the imports: which event.
     link_events: HashMap<crate::dom::NodeId, &'static str>,
-    /// The `<link>`s already asked for.
-    linked: HashSet<crate::dom::NodeId>,
+    /// The `<link>`s already asked for, mapped to the request key (resolved URL / kind) so
+    /// switching `rel="preload"` -> `rel="stylesheet"` or toggling `media`/`disabled` reuses the
+    /// same fetch without duplicate requests while changing `href` starts a fresh load.
+    linked: HashMap<crate::dom::NodeId, String>,
     /// Dynamic scripts that asked to run in order (`script.async = false`).
     pub ordered: HashSet<crate::dom::NodeId>,
     /// Stylesheets still coming that scripts wait for.
@@ -489,13 +516,25 @@ pub(crate) struct Load {
     pub(crate) workers: Vec<(Url, verve::WorkerScriptKind, verve::WorkerScript)>,
     /// The modules asked for, so one that several graphs import is fetched once.
     mods: HashMap<String, modules::Mod>,
-    /// The module scripts waiting for each module still coming.
+    /// The module scripts, dynamic imports, or preloads waiting for each module still coming.
     /// Each with whether the module is one its graph cannot do without: a literal `import()` is
     /// only fetched ahead, and fails when it runs, where the page can catch it.
-    waiters: HashMap<String, HashMap<crate::dom::NodeId, bool>>,
-    /// The modules each module script's graph still waits for.
-    pending: HashMap<crate::dom::NodeId, HashSet<String>>,
-    failed_graphs: HashSet<crate::dom::NodeId>,
+    waiters: HashMap<String, HashMap<modules::Waiter, bool>>,
+    /// The modules each waiter's graph still waits for.
+    pending: HashMap<modules::Waiter, HashSet<String>>,
+    failed_graphs: HashSet<modules::Waiter>,
+    /// Dynamic `import(expr)` requests queued by the runtime to fetch on the next `pump_loads`.
+    dyn_imports: Vec<(Url, u64)>,
+    /// Original URL requested by each in-flight dynamic `import(expr)` id (for error messages).
+    dyn_urls: HashMap<u64, String>,
+    /// Completed dynamic `import(expr)` graphs ready to settle in the runtime.
+    dyn_ready: Vec<(u64, Result<(), String>)>,
+    /// `<link rel="modulepreload">` entries queued for non-blocking graph warmup.
+    module_preloads: Vec<(crate::dom::NodeId, Url)>,
+    /// Speculative HTML preloads keyed by `(url, destination, cors)`.
+    pub(super) preloads: HashMap<preload::PreloadKey, preload::PreloadEntry>,
+    /// Incremental lookahead scanner over unread network HTML bytes.
+    preload_scanner: preload::Scanner,
     pub(crate) frames: frames::Frames,
     /// The number of each frame, as [`LoadEvent::Frame`] says them.
     pub(crate) numbers: FrameNumbers,
@@ -517,19 +556,26 @@ pub(crate) struct Load {
     pub phase: Phase,
     painted: bool,
     /// The last [`Document::pump_loads`] stopped so the page could be shown, with more to do.
-    resume: bool,
+    pub(super) resume: bool,
     /// When the window's document committed.
     committed_at: Option<Instant>,
 }
 
 impl Load {
     /// Drops cached ES module source strings once initial load has completed and no module graph
-    /// is still loading.
-    pub(crate) fn clear_idle_module_sources(&self) {
-        if self.ready == Ready::Complete && self.pending.is_empty() && self.waiters.is_empty() {
+    /// or dynamic import is still loading.
+    pub(crate) fn clear_idle_module_sources(&mut self) {
+        if self.ready == Ready::Complete
+            && self.pending.is_empty()
+            && self.waiters.is_empty()
+            && self.dyn_imports.is_empty()
+            && self.dyn_ready.is_empty()
+            && self.module_preloads.is_empty()
+        {
             let mut mods = self.modules.borrow_mut();
             mods.clear();
             mods.shrink_to_fit();
+            self.mods.clear();
         }
     }
 }
@@ -607,6 +653,10 @@ impl Document {
     pub fn pending_loads(&self) -> usize {
         let state = self.state.borrow();
         state.load.waiting.len()
+            + state.load.wanted.len()
+            + state.load.dyn_imports.len()
+            + state.load.dyn_ready.len()
+            + state.load.module_preloads.len()
             + state.requests.iter().filter(|r| is_load_request(r)).count()
             + usize::from(state.load.resume)
     }
@@ -616,22 +666,56 @@ impl Document {
         self.state.borrow().load.blocking_sheets > 0
     }
 
-    /// Whether the page is not to be shown yet. A render-blocking sheet is still fetching
-    /// ([`Document::has_blocking_sheets`]), or, for up to a second after the window's document
-    /// committed, it is still being read: more of it is still arriving, or its parser waits for
-    /// a script. A page shown as it grows is laid out again for each part read after it was
-    /// shown; one read within that time is laid out once, whole.
+    /// Whether an initial document navigation request is still in flight prior to commit.
+    pub fn awaiting_commit(&self) -> bool {
+        let state = self.state.borrow();
+        state.load.active
+            && state.load.committed_at.is_none()
+            && state
+                .load
+                .waiting
+                .values()
+                .any(|w| matches!(w, Wait::Document))
+    }
+
+    /// Whether the page should briefly hold back its first paint: while render-blocking `<head>`
+    /// stylesheets fetch, or within [`ARRIVING_HOLD`] while the HTML stream is still arriving or a
+    /// `<head>` blocking script runs before `<body>` has any content. Once `<body>` has content
+    /// and blocking sheets are done, footer `<script>` tags never hold back first paint.
     pub fn holds_paint(&self) -> bool {
         let state = self.state.borrow();
         let load = &state.load;
+        if load.blocking_sheets > 0 {
+            return true;
+        }
+        let Some(at) = load.committed_at else {
+            return false;
+        };
+        if at.elapsed() >= ARRIVING_HOLD {
+            return false;
+        }
         let main = state.dom.document;
-        let reading = load.streaming.is_some()
-            || (load.parser.is_some()
-                && (load.scripts.iter()).any(|s| s.flow == Flow::Blocking && s.home == main));
-        let recent = load
-            .committed_at
-            .is_some_and(|at| at.elapsed() < ARRIVING_HOLD);
-        load.blocking_sheets > 0 || (reading && recent)
+        let empty_body = state.dom.children(state.dom.body).is_empty();
+        let blocking_script = load.parser.is_some()
+            && (load.scripts.iter()).any(|s| s.flow == Flow::Blocking && s.home == main);
+        load.streaming.is_some() || (empty_body && blocking_script)
+    }
+
+    /// Remaining duration before the [`ARRIVING_HOLD`] paint coalescing window expires, when
+    /// [`Document::holds_paint`] is currently held by that window (for waking the isolate on time).
+    pub fn holds_paint_remaining(&self) -> Option<Duration> {
+        let state = self.state.borrow();
+        let load = &state.load;
+        if load.blocking_sheets > 0 {
+            return None;
+        }
+        let at = load.committed_at?;
+        let remaining = ARRIVING_HOLD.checked_sub(at.elapsed())?;
+        let main = state.dom.document;
+        let empty_body = state.dom.children(state.dom.body).is_empty();
+        let blocking_script = load.parser.is_some()
+            && (load.scripts.iter()).any(|s| s.flow == Flow::Blocking && s.home == main);
+        (load.streaming.is_some() || (empty_body && blocking_script)).then_some(remaining)
     }
 
     /// Whether the page still has something coming that [`Document::pump_loads`] has to take.
@@ -642,6 +726,9 @@ impl Document {
                 || !state.load.frame_parses.is_empty()
                 || !state.load.waiting.is_empty()
                 || !state.load.workers.is_empty()
+                || !state.load.dyn_imports.is_empty()
+                || !state.load.dyn_ready.is_empty()
+                || !state.load.module_preloads.is_empty()
                 || state.requests.iter().any(is_load_request))
     }
 
@@ -666,6 +753,18 @@ impl Document {
         let cache = Rc::clone(&self.state.borrow().load.modules);
         runtime.set_module_source(Some(Rc::new(move |url: &Url| {
             cache.borrow().get(url.as_str()).cloned()
+        })));
+        let dyn_state = Rc::downgrade(&self.state);
+        runtime.set_dynamic_module_fetcher(Some(Rc::new(move |url: Url, id: u64| {
+            let Some(state) = dyn_state.upgrade() else {
+                return false;
+            };
+            let mut state = state.borrow_mut();
+            if modules::graph_ready(&state, &url) {
+                return false;
+            }
+            state.load.dyn_imports.push((url, id));
+            true
         })));
     }
 
@@ -718,6 +817,21 @@ impl Document {
         );
     }
 
+    /// Whether the last [`Document::pump_loads`] yielded mid-burst and wants another turn at once.
+    pub fn needs_resume(&self) -> bool {
+        self.state.borrow().load.resume
+    }
+
+    /// Dispatches any newly queued image/font load requests (e.g. discovered during layout's
+    /// `sync_images`) immediately without waiting for the next isolate tick.
+    pub fn route_load_requests(&self, runtime: &mut verve::Runtime) -> bool {
+        let pending = {
+            let state = self.state.borrow();
+            state.load.active && state.requests.iter().any(is_load_request)
+        };
+        pending && self.route_requests(runtime)
+    }
+
     /// Takes what has arrived and moves the page on as far as it can go. Answers whether
     /// anything happened. The embedder calls it on its beat, and while [`Document::is_loading`].
     pub fn pump_loads(&self, runtime: &mut verve::Runtime) -> bool {
@@ -735,33 +849,61 @@ impl Document {
             return self.deliver(runtime);
         }
         self.state.borrow_mut().load.resume = false;
+        let started = Instant::now();
         let mut did = false;
+        let mut delivered_images = false;
         loop {
             runtime.run_microtasks();
             let was = self.shown();
+            let imgs_before = self.images_generation();
             let mut moved = self.route_requests(runtime);
             moved |= self.deliver(runtime);
+            delivered_images |= self.images_generation() != imgs_before;
+            moved |= self.flush_dynamic_imports(runtime);
+            // Once the page is paintable and fresh image bytes just landed, yield before running
+            // another ready script so `publish()` hands them to the decode pool immediately.
+            if delivered_images && was.0 && self.has_ready_script() {
+                self.state.borrow_mut().load.resume = true;
+                return true;
+            }
             moved |= self.advance(runtime);
             if !moved {
                 return did;
             }
             did = true;
-            // HTML renders between tasks. Once the page can first be shown, and once all of
-            // it has been read, the embedder renders it before the scripts waiting for it run:
-            // they run when it next calls.
+            // HTML renders between tasks. Once the page can first be shown, once all of it has
+            // been read, or once this turn exceeds `PUMP_BUDGET`, yield so rendering and image
+            // decoding proceed before more scripts run.
             let now = self.shown();
-            if now.0 && now != was {
+            if (now.0 && now != was) || started.elapsed() >= PUMP_BUDGET {
                 self.state.borrow_mut().load.resume = true;
                 return true;
             }
         }
     }
 
-    /// The images and fonts the page asked the embedder for are fetched through the loader.
+    /// The images, fonts, worker scripts, dynamic module imports, and preloads the page asked for
+    /// are fetched through the loader.
     fn route_requests(&self, runtime: &mut verve::Runtime) -> bool {
-        let wanted = std::mem::take(&mut self.state.borrow_mut().load.wanted);
-        let scripts = std::mem::take(&mut self.state.borrow_mut().load.workers);
-        let mut did = !wanted.is_empty() || !scripts.is_empty();
+        let (wanted, scripts, dyn_imports, preloads) = {
+            let mut state = self.state.borrow_mut();
+            (
+                std::mem::take(&mut state.load.wanted),
+                std::mem::take(&mut state.load.workers),
+                std::mem::take(&mut state.load.dyn_imports),
+                std::mem::take(&mut state.load.module_preloads),
+            )
+        };
+        let mut did = !wanted.is_empty()
+            || !scripts.is_empty()
+            || !dyn_imports.is_empty()
+            || !preloads.is_empty();
+        for (url, id) in dyn_imports {
+            modules::begin_dynamic(runtime.context(), url, id);
+        }
+        for (node, url) in preloads {
+            modules::preload(runtime.context(), node, url);
+        }
         for (url, kind, script) in scripts {
             net::start(
                 runtime.context(),
@@ -788,6 +930,7 @@ impl Document {
                 Request::Image(url) => match Url::parse(&url) {
                     Ok(parsed) => {
                         let (cors, client) = self.image_cors(&url);
+                        crate::img_trace::net_img_start(&url);
                         net::start_as(
                             runtime.context(),
                             (parsed, Destination::Image),
@@ -868,6 +1011,18 @@ impl Document {
         did
     }
 
+    /// Settles dynamic `import(expr)` promises whose module graphs finished fetching (or failed).
+    fn flush_dynamic_imports(&self, runtime: &mut verve::Runtime) -> bool {
+        let ready = std::mem::take(&mut self.state.borrow_mut().load.dyn_ready);
+        if ready.is_empty() {
+            return false;
+        }
+        for (id, outcome) in ready {
+            runtime.finish_dynamic_import(id, outcome);
+        }
+        true
+    }
+
     fn arrived(&self, runtime: &mut verve::Runtime, wait: Wait, result: LoadResult) {
         match wait {
             Wait::Document => self.document_arrived(result),
@@ -875,16 +1030,30 @@ impl Document {
                 frames::fetched(runtime.context(), iframe, navigation, result)
             }
             Wait::Script(node) => script::fetched(self, node, result),
-            Wait::Module { script, url } => modules::fetched(self, runtime, script, &url, result),
-            Wait::Sheet(node, blocking) => sheets::fetched(self, node, blocking, result),
+            Wait::Module { url, .. } => modules::fetched(self, runtime, &url, result),
+            Wait::Sheet {
+                node,
+                blocking,
+                url,
+                ..
+            } => sheets::fetched(self, node, blocking, &url, result),
             Wait::Import(node, rank, blocking) => {
                 sheets::imported(self, (node, rank, blocking), result)
             }
             Wait::Image(url) => match result.body {
                 Ok(bytes) if result.status < 400 => {
+                    crate::img_trace::net_img_done(
+                        &url,
+                        result.status,
+                        bytes.len(),
+                        result.mime.as_deref(),
+                    );
                     self.set_image_bytes(runtime, &url, result.mime.as_deref(), bytes.into())
                 }
-                _ => self.fail_image(runtime, &url),
+                _ => {
+                    crate::img_trace::net_img_done(&url, result.status, 0, result.mime.as_deref());
+                    self.fail_image(runtime, &url)
+                }
             },
             Wait::Font(face) => match result.body {
                 Ok(bytes) if result.status < 400 => self.settle_font_bytes(runtime, face, bytes),
@@ -893,6 +1062,7 @@ impl Document {
             Wait::Fetch(resolve, reject) => net::answer(runtime, resolve, reject, result),
             Wait::Worker(kind, script) => script(worker_script(&self.state, kind, result)),
             Wait::Callback(done) => done(result),
+            Wait::Preload(key) => preload::arrived(self, runtime, key, result),
         }
     }
 
@@ -1086,59 +1256,39 @@ impl Document {
         did
     }
 
+    /// Whether any fetched script is ready to execute on the next step.
+    fn has_ready_script(&self) -> bool {
+        let state = self.state.borrow();
+        ready_script_index(&state.load, state.dom.document).is_some()
+    }
+
     /// The next script that may run now, taken out of the list. Each document's scripts go in
     /// their own order, after its own parse: the window's, or a frame's (whose scripts do not
     /// wait for sheets).
     fn next_script(&self) -> Option<Script> {
         let mut state = self.state.borrow_mut();
-        let state = &mut *state;
         let main = state.dom.document;
-        let load = &mut state.load;
-        // The documents with a deferred, and an ordered, script still coming.
-        let (mut deferred_waits, mut ordered_waits) = (Vec::new(), Vec::new());
-        let mut found = None;
-        for (at, script) in load.scripts.iter().enumerate() {
-            let here = script.status != Status::Fetching;
-            let (parsed, sheets) = if script.home == main {
-                (load.phase >= Phase::Read, load.blocking_sheets)
-            } else {
-                let parse = load.frame_parses.get(&script.home);
-                (parse.is_none_or(frame_parse::FrameParse::is_read), 0)
-            };
-            let deferred_wait = deferred_waits.contains(&script.home);
-            let ordered_wait = ordered_waits.contains(&script.home);
-            let may = match script.flow {
-                Flow::Async => here,
-                Flow::Blocking => here && sheets == 0,
-                Flow::Defer => parsed && sheets == 0 && here && !deferred_wait,
-                Flow::Ordered => here && !ordered_wait,
-            };
-            if !here && script.flow == Flow::Defer {
-                deferred_waits.push(script.home);
-            }
-            if !here && script.flow == Flow::Ordered {
-                ordered_waits.push(script.home);
-            }
-            if may {
-                found = Some(at);
-                break;
-            }
-        }
-        found.map(|at| load.scripts.remove(at))
+        let at = ready_script_index(&state.load, main)?;
+        Some(state.load.scripts.remove(at))
     }
 
     /// Steps the parser until it needs something, hands it each script it stops at.
     fn parse(&self, runtime: &mut verve::Runtime) -> bool {
         let mut did = false;
         loop {
-            let ready = {
+            let (has_parser, blocked) = {
                 let state = self.state.borrow();
                 let main = state.dom.document;
-                state.load.parser.is_some()
-                    && !(state.load.scripts.iter())
-                        .any(|s| s.flow == Flow::Blocking && s.home == main)
+                (
+                    state.load.parser.is_some(),
+                    (state.load.scripts.iter()).any(|s| s.flow == Flow::Blocking && s.home == main),
+                )
             };
-            if !ready {
+            if !has_parser {
+                return did;
+            }
+            if blocked {
+                preload::scan_ahead(self, runtime);
                 return did;
             }
             let Some(mut parser) = self.state.borrow_mut().load.parser.take() else {
@@ -1240,11 +1390,19 @@ impl Document {
                 && load.scripts.is_empty()
                 && load.frame_parses.is_empty()
                 && !load.waiting.values().any(Wait::holds_load)
+                && !load
+                    .preloads
+                    .values()
+                    .any(preload::PreloadEntry::holds_load)
         };
         if !done {
             return false;
         }
-        self.state.borrow_mut().load.ready = Ready::Complete;
+        {
+            let mut state = self.state.borrow_mut();
+            state.load.ready = Ready::Complete;
+            state.load.preloads.clear();
+        }
         let context = runtime.context();
         script::fire_on_document(context, "readystatechange", false);
         script::fire_on_window(context, "load");
@@ -1252,6 +1410,36 @@ impl Document {
         self.state.borrow_mut().load.events.push(LoadEvent::Loaded);
         true
     }
+}
+
+/// Index of the first script eligible to run now in `load.scripts`.
+fn ready_script_index(load: &Load, main: crate::dom::NodeId) -> Option<usize> {
+    let (mut deferred_waits, mut ordered_waits) = (Vec::new(), Vec::new());
+    for (at, script) in load.scripts.iter().enumerate() {
+        let here = script.status != Status::Fetching;
+        let (parsed, sheets) = if script.home == main {
+            (load.phase >= Phase::Read, load.blocking_sheets)
+        } else {
+            let parse = load.frame_parses.get(&script.home);
+            (parse.is_none_or(frame_parse::FrameParse::is_read), 0)
+        };
+        let may = match script.flow {
+            Flow::Async => here,
+            Flow::Blocking => here && sheets == 0,
+            Flow::Defer => parsed && sheets == 0 && here && !deferred_waits.contains(&script.home),
+            Flow::Ordered => here && !ordered_waits.contains(&script.home),
+        };
+        if may {
+            return Some(at);
+        }
+        if !here && script.flow == Flow::Defer {
+            deferred_waits.push(script.home);
+        }
+        if !here && script.flow == Flow::Ordered {
+            ordered_waits.push(script.home);
+        }
+    }
+    None
 }
 
 /// What `decoder` reads `bytes` as; `last` at the end of its input.

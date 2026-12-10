@@ -103,6 +103,35 @@ pub(crate) fn start_as(
         let state = shared(context);
         let mut state = state.borrow_mut();
         let load = &mut state.load;
+        if headers.is_empty()
+            && matches!(destination, Destination::Script | Destination::Style)
+            && !matches!(wait, Wait::Preload(_))
+        {
+            let key = super::preload::PreloadKey {
+                url: url.to_string(),
+                destination,
+                cors,
+            };
+            match load.preloads.get_mut(&key) {
+                Some(super::preload::PreloadEntry::Fetching(waiters)) => {
+                    waiters.push(wait);
+                    return;
+                }
+                Some(super::preload::PreloadEntry::Done(_)) => {
+                    if let Some(super::preload::PreloadEntry::Done(result)) =
+                        load.preloads.remove(&key)
+                    {
+                        let token = load.next;
+                        load.next += 1;
+                        load.waiting.insert(token, wait);
+                        load.inbox.borrow_mut().push((token, result));
+                        load.resume = true;
+                        return;
+                    }
+                }
+                None => {}
+            }
+        }
         let token = load.next;
         load.next += 1;
         load.waiting.insert(token, wait);

@@ -532,3 +532,66 @@ fn animated_page_image_uploads_only_current_frame_and_retires_previous_on_advanc
     assert_eq!(&bytes(&f2)[..4], &[30, 0, 0, 255]);
     assert_eq!(pictures.take_retired().len(), 1);
 }
+
+#[test]
+fn modest_offscreen_bakes_stay_cached_while_scrolling_across_viewport_edges() {
+    let mut pictures = Pictures::default();
+    let list = DisplayList::default();
+    let viewport = Rect::new(0., 0., 800., 600.);
+    let make_card = |y: f32| {
+        let bounds = Rect::new(40., y, 141., 80.);
+        let group = vec![Command {
+            clip: None,
+            shape: Shape::Fill {
+                bounds,
+                radii: [0.; 4],
+                paint: Paint::Solid([0.3, 0.5, 0.7, 1.]),
+            },
+        }];
+        (bounds, group)
+    };
+
+    // Fully inside viewport -> partially clipped past top edge -> even further past top edge:
+    // all three frames must reuse the exact same cached RenderImage with zero rebakes.
+    let (b0, g0) = make_card(20.);
+    let inside = pictures
+        .rounded_clipped(&list, (b0, [6.; 4], &g0), viewport, 1., None)
+        .expect("inside");
+    let (b1, g1) = make_card(-15.);
+    let edge1 = pictures
+        .rounded_clipped(&list, (b1, [6.; 4], &g1), viewport, 1., None)
+        .expect("edge1");
+    let (b2, g2) = make_card(-45.);
+    let edge2 = pictures
+        .rounded_clipped(&list, (b2, [6.; 4], &g2), viewport, 1., None)
+        .expect("edge2");
+    assert_eq!(pictures.by_mask.len(), 1);
+    assert!(Arc::ptr_eq(&inside.image, &edge1.image));
+    assert!(Arc::ptr_eq(&inside.image, &edge2.image));
+    assert_eq!(edge1.y, inside.y - 35);
+    assert_eq!(edge2.y, inside.y - 65);
+
+    // Same invariance for rounded shadow_cutout scrolling across viewport edge.
+    let s0 = pictures
+        .shadow_cutout(
+            &list,
+            Rect::new(20., 10., 400., 200.),
+            [8.; 4],
+            ([0., 4.], 8., 0., [0., 0., 0., 0.2]),
+            viewport,
+            1.,
+        )
+        .expect("shadow inside");
+    let s1 = pictures
+        .shadow_cutout(
+            &list,
+            Rect::new(20., -50., 400., 200.),
+            [8.; 4],
+            ([0., 4.], 8., 0., [0., 0., 0., 0.2]),
+            viewport,
+            1.,
+        )
+        .expect("shadow edge");
+    assert!(Arc::ptr_eq(&s0.image, &s1.image));
+    assert_eq!(s1.y, s0.y - 60);
+}

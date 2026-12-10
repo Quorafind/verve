@@ -58,6 +58,12 @@ pub type ConsoleSink = Box<dyn Fn(Level, &str, Option<&SourcePos>)>;
 /// [`Runtime::set_module_source`].
 pub type ModuleSource = Rc<dyn Fn(&url::Url) -> Option<Rc<str>>>;
 
+/// Starts an asynchronous host fetch for a dynamically imported module URL (`import(expr)`).
+/// Returns `true` when the host took ownership of fetching the module graph (and will later call
+/// [`Runtime::finish_dynamic_import`] with `id`), or `false` when the full dependency graph is
+/// already available synchronously in [`ModuleSource`].
+pub type DynamicModuleFetcher = Rc<dyn Fn(url::Url, u64) -> bool>;
+
 /// What a worker script fetch is for: `SameOrigin` for a worker's entry script or an ES module
 /// dependency (must stay on the page's origin after redirects); `Classic` for `importScripts()`
 /// (fetched `no-cors`: cross-origin addresses and redirects are allowed).
@@ -211,6 +217,34 @@ impl Runtime {
     /// has nothing for is `ERR_MODULE_NOT_FOUND`. `None` takes the hook away.
     pub fn set_module_source(&mut self, source: Option<ModuleSource>) {
         shared(&self.context).esm.set_source_hook(source);
+    }
+
+    /// Registers an asynchronous host fetcher for dynamic `import()` targets whose URL is hosted
+    /// (`http:`, `https:`, custom app schemes) and not yet present in [`ModuleSource`]. `None`
+    /// disables asynchronous dynamic imports (falling back to synchronous rejection).
+    pub fn set_dynamic_module_fetcher(&mut self, fetcher: Option<DynamicModuleFetcher>) {
+        shared(&self.context).esm.set_dynamic_fetcher(fetcher);
+    }
+
+    /// Settles a pending asynchronous dynamic `import()` started by [`DynamicModuleFetcher`].
+    /// `Ok(())` loads, links, and evaluates the module from the updated [`ModuleSource`] cache;
+    /// `Err(message)` rejects the returned promise with a browser-style `TypeError`.
+    pub fn finish_dynamic_import(&mut self, id: u64, outcome: Result<(), String>) {
+        let esm = shared(&self.context).esm.clone();
+        let Some((token, world)) = esm.take_pending_dynamic(id) else {
+            return;
+        };
+        let prev = self.enter_world(world);
+        let completion = match outcome {
+            Ok(()) => esm.load_dynamic_target(token.referrer(), token.request(), &mut self.context),
+            Err(message) => Err(crate::esm::dynamic_import_error(
+                &mut self.context,
+                &message,
+            )),
+        };
+        let _ = token.finish(completion, &mut self.context);
+        self.run_microtasks();
+        let _ = self.enter_world(prev);
     }
 
     /// Lets `new Worker(url)` take its script from the host's own addresses. The address is

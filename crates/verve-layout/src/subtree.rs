@@ -91,6 +91,7 @@ fn global_subtree_preconditions(
     changes: &Changes,
 ) -> bool {
     same_inputs(old, new, changes, tree)
+        && crate::incremental_images::same_images(old, new)
         && !tree.features.has(TreeFeatures::ANCHOR)
         && !tree.features.has(TreeFeatures::SUBGRID)
         && old.dom.top_layer() == new.dom.top_layer()

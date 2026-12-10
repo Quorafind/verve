@@ -194,7 +194,7 @@ fn classify_fast(
     if !same_root_font {
         return None;
     }
-    let (mut looks, restyles) = classify_restyled(
+    let (mut looks, mut restyles) = classify_restyled(
         (old, new),
         tree,
         &changes.restyled,
@@ -202,6 +202,15 @@ fn classify_fast(
         same_root_font,
         &mut holders,
     )?;
+    let img_changes = crate::incremental_images::classify_image_changes(
+        (old, new),
+        tree,
+        &mut shown,
+        same_root_font,
+        measurer,
+    )?;
+    looks.extend(img_changes.looks);
+    restyles.extend(img_changes.restyles);
     looks.extend(svg_looks);
     looks.extend(generated.looks);
     // A media element whose built-in controls show another state (time, buffered, volume,
@@ -442,7 +451,7 @@ pub(crate) struct Reread {
 
 /// Whether `index` is a non-table, non-root, non-atomic container box whose Taffy style can be
 /// updated in place without rebuilding `BoxTree`.
-fn restyle_candidate(tree: &BoxTree, index: usize) -> bool {
+pub(crate) fn restyle_candidate(tree: &BoxTree, index: usize) -> bool {
     let node = &tree.boxes[index];
     if node.anonymous
         || node.atomic
@@ -613,6 +622,7 @@ pub(crate) fn install_patch(
         tree.boxes[index].props = props;
         tree.boxes[index].shed_style();
         tree.record_node_features(index);
+        tree.invalidate_enclosing_atom(index);
         mark_dirty_ancestors(tree, index, &mut dirty);
     }
     for Reread {
@@ -795,17 +805,7 @@ fn install_one_reread(
     let _ = tree.taffy.set_node_context(taffy, Some(ifc));
     // If this holder is an atomic inline (e.g. `inline-block`) or lives inside one, invalidate the
     // enclosing atom's cached size so `size_atoms` remeasures it and dirties its outer line holder.
-    let mut at = Some(index);
-    while let Some(up) = at {
-        if tree.boxes[up].atomic {
-            let _ = tree.taffy.mark_dirty(tree.boxes[up].taffy);
-            if let Some(pos) = tree.atoms.iter().position(|a| a.box_index == up) {
-                tree.atom_sized[pos] = None;
-            }
-            break;
-        }
-        at = tree.boxes[up].parent();
-    }
+    tree.invalidate_enclosing_atom(index);
     mark_dirty_ancestors(tree, index, dirty);
 }
 
@@ -834,7 +834,7 @@ fn reread_props_compatible(
         return node.props.same_but_looks(
             props,
             tree.style_of(index),
-            !subtree_has_fixed(tree, index),
+            !tree.subtree_has_fixed(index),
         );
     }
     if !node.props.same_structure(props)
@@ -1223,15 +1223,6 @@ pub(crate) fn same_inputs(
         && ((old.scroll_animations.is_empty() && new.scroll_animations.is_empty())
             || Arc::ptr_eq(&old.scroll_animations, &new.scroll_animations))
         && old.base_url == new.base_url
-        && old.images.len() == new.images.len()
-        && old.images.iter().all(|(url, before)| {
-            new.images.get(url).is_some_and(|after| {
-                Arc::ptr_eq(&before.bytes, &after.bytes)
-                    && before.mime == after.mime
-                    && before.natural == after.natural
-            })
-        })
-        && old.image_sources == new.image_sources
 }
 
 /// What the generated boxes that changed ask for.
@@ -1466,7 +1457,7 @@ fn patches(
             .is_some_and(|props| matches!(props.display, Display::Grid | Display::InlineGrid));
         let props = read_props(snapshot, measurer, root, node.node, (areas, flex, in_grid));
         let allow_fixed_flip =
-            node.props.contains_fixed == props.contains_fixed || !subtree_has_fixed(tree, index);
+            node.props.contains_fixed == props.contains_fixed || !tree.subtree_has_fixed(index);
         if !node
             .props
             .same_but_looks(&props, tree.style_of(index), allow_fixed_flip)
@@ -1476,22 +1467,4 @@ fn patches(
         patched.push((index, Rc::new(props)));
     }
     Some(patched)
-}
-
-/// Whether any descendant box of `root` in `tree` uses `position: fixed`. When false, flipping
-/// `contains_fixed` (e.g. starting a CSS `transform` / `filter` animation) cannot reparent any
-/// fixed-position box, so `BoxTree` and Taffy layout remain identical.
-fn subtree_has_fixed(tree: &BoxTree, root: usize) -> bool {
-    let mut stack: Vec<usize> = tree
-        .children(root)
-        .iter()
-        .map(|&child| child as usize)
-        .collect();
-    while let Some(index) = stack.pop() {
-        if tree.boxes[index].props.position == Position::Fixed {
-            return true;
-        }
-        stack.extend(tree.children(index).iter().map(|&child| child as usize));
-    }
-    false
 }

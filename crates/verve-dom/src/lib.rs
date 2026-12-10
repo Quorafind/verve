@@ -42,6 +42,7 @@ pub mod field;
 pub(crate) mod fxhash;
 pub mod html;
 mod ime;
+pub mod img_trace;
 mod inner_text;
 mod input;
 mod install;

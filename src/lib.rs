@@ -129,8 +129,9 @@ pub fn code_cache_user_secret() -> std::io::Result<[u8; 32]> {
     code_cache::user_secret().map(|(secret, _)| secret)
 }
 pub use embed::{
-    ConsoleSink, FetchedWorkerScript, ModuleSource, NODE_GLOBALS, SourcePos, WorkerHost,
-    WorkerScript, WorkerScriptKind, WorkerSetup, WorkerSource, inspect_value, set_world_modules,
+    ConsoleSink, DynamicModuleFetcher, FetchedWorkerScript, ModuleSource, NODE_GLOBALS, SourcePos,
+    WorkerHost, WorkerScript, WorkerScriptKind, WorkerSetup, WorkerSource, inspect_value,
+    set_world_modules,
 };
 pub use esm::{ImportBase, ModuleRules, is_parse_failure};
 pub use import_map::{ImportMap, is_relative, url_like};
