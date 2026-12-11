@@ -309,7 +309,7 @@ impl<'a> Walk<'a> {
         };
         let inline = inline_declarations(node);
         let hints = hints::presentational(self.dom, id, node);
-        let (mut matched, mut part_pool) =
+        let (mut matched, part_pool) =
             self.match_element_rules(id, !matches!(wanted, Parts::No), include_starting);
         let has_revert = (self.styler.revert
             && matched.element.iter().any(|(_, d)| says_revert(d)))
@@ -331,13 +331,13 @@ impl<'a> Walk<'a> {
         );
         let size_container = self.record_container_state(id, &style);
         let in_top_layer = self.dom.is_in_top_layer(id);
+        self.part_pool = part_pool;
         let parts = {
             let _time = profile::time(Phase::Parts);
             self.wanted_parts(
                 node,
                 in_top_layer,
                 &mut matched.parts,
-                &mut part_pool,
                 wanted,
                 &style,
                 container,
@@ -345,7 +345,6 @@ impl<'a> Walk<'a> {
         };
         let pointer = matched.pointer;
         self.matched = matched;
-        self.part_pool = part_pool;
         if let Some(pending) = pending_sibling
             && !size_container
         {
@@ -447,7 +446,6 @@ impl<'a> Walk<'a> {
         node: &Node,
         in_top_layer: bool,
         matched: &mut Vec<(PseudoElement, Vec<(Rank, &'a Declaration)>)>,
-        part_pool: &mut Vec<Vec<(Rank, &'a Declaration)>>,
         wanted: Parts,
         style: &Arc<Style>,
         container: (Option<f32>, Option<f32>),
@@ -473,7 +471,7 @@ impl<'a> Walk<'a> {
                 ));
             }
             declarations.clear();
-            part_pool.push(declarations);
+            self.part_pool.push(declarations);
         }
         if let Parts::Only(only) = wanted
             && parts.is_empty()

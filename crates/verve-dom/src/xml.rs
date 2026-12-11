@@ -91,10 +91,10 @@ fn collect_scripts(dom: &mut Dom, doc: NodeId, scripting: bool) -> Vec<NodeId> {
                 scripts.push(id);
             }
         }
-        if !(scripting && is_template) {
-            if let Some(node) = dom.get(id) {
-                stack.extend(node.children().iter().copied().rev());
-            }
+        if !(scripting && is_template)
+            && let Some(node) = dom.get(id)
+        {
+            stack.extend(node.children().iter().copied().rev());
         }
     }
     scripts

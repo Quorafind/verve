@@ -63,7 +63,7 @@ fn rounded_clip_gpu_accepts_full_bleed_and_edge_strips_and_rejects_partial_corne
 }
 
 #[test]
-fn rounded_clip_gpu_clips_overflowing_covers_and_flattens_transforms() {
+fn rounded_clip_gpu_clips_overflowing_covers() {
     use super::fast_path::apply_rounded_clip_shape;
 
     // Bilibili 141x80 cover card with offset overlay (`@0,10` and `@10,10`) and 767x99 banner
@@ -120,7 +120,10 @@ fn rounded_clip_gpu_clips_overflowing_covers_and_flattens_transforms() {
         alpha: 1.,
     };
     assert!(command_fits_rounded_gpu(&right_img, banner, [5.; 4]));
+}
 
+#[test]
+fn rounded_clip_gpu_flattens_axis_aligned_transforms() {
     // Pure translation and axis-aligned scaleX progress bars flatten cleanly; rotations reject.
     let progress = vec![
         Command {

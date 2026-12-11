@@ -1015,7 +1015,7 @@ fn fixed_header_descendants_stay_in_viewport_when_page_scrolls() {
         });
         let glyph_y = glyph_y.expect("fixed header child text must be placed");
         assert!(
-            glyph_y >= 0. && glyph_y < 64.,
+            (0. ..64.).contains(&glyph_y),
             "fixed header text must stay inside viewport after scrollY=500, got y={glyph_y}"
         );
         let hit = list

@@ -434,11 +434,11 @@ impl PageImages {
             .filter(|key| self.listed.contains(key) && !self.named.contains(key))
             .copied()
             .collect();
-        for key in far.iter().copied() {
-            self.decoded.remove(&key);
-            self.sent.remove(&key);
-            self.idle.remove(&key);
-            self.touched.remove(&key);
+        for key in &far {
+            self.decoded.remove(key);
+            self.sent.remove(key);
+            self.idle.remove(key);
+            self.touched.remove(key);
             self.changed = true;
         }
         let far_vectors: Vec<ImageKey> = self
@@ -447,9 +447,9 @@ impl PageImages {
             .filter(|key| self.listed.contains(key) && !self.named.contains(key))
             .copied()
             .collect();
-        for key in far_vectors.iter().copied() {
-            self.vectors.remove(&key);
-            self.sent.remove(&key);
+        for key in &far_vectors {
+            self.vectors.remove(key);
+            self.sent.remove(key);
             self.changed = true;
         }
         if !far.is_empty() || !far_vectors.is_empty() {

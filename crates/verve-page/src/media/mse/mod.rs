@@ -43,7 +43,7 @@ pub enum SamplePull {
     Sample {
         sample: EncodedSample,
         /// 若本帧触发 ABR 格式变更，附带对应代数的新配置。
-        new_config: Option<TrackConfig>,
+        new_config: Option<Box<TrackConfig>>,
     },
     /// 缓冲暂空但尚未 `endOfStream`，调用方应挂起并等待回调唤醒。
     WaitForData,
@@ -419,7 +419,10 @@ impl MseSession {
             return SamplePull::EndOfStream;
         };
         match track.pull_next() {
-            Some((sample, new_config)) => SamplePull::Sample { sample, new_config },
+            Some((sample, new_config)) => SamplePull::Sample {
+                sample,
+                new_config: new_config.map(Box::new),
+            },
             None if ended || shutdown => SamplePull::EndOfStream,
             None => SamplePull::WaitForData,
         }
