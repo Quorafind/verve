@@ -42,8 +42,7 @@ impl Referrer {
             .filter(|(name, _)| name == "referrer-policy")
             .flat_map(|(_, value)| value.split(','))
             .map(|token| token.trim_matches([' ', '\t']).to_ascii_lowercase())
-            .filter(|token| POLICIES.contains(&token.as_str()))
-            .last();
+            .rfind(|token| POLICIES.contains(&token.as_str()));
         if let Some(policy) = named {
             self.policy = policy;
         }

@@ -75,6 +75,8 @@ pub struct FaceId {
     id: ID,
 }
 
+type CachedFaceBytes = Option<(Arc<[u8]>, u32)>;
+
 /// The system's fonts, scanned once for the whole process, and the faces the page added.
 pub struct FontStack {
     db: Arc<Database>,
@@ -90,7 +92,7 @@ pub struct FontStack {
     /// Per-document cache of `(weight, italic) -> fallback SansSerif / first system face`.
     fallback_cache: RefCell<HashMap<(u16, bool), Option<ID>>>,
     /// Per-document cache of system font binaries (`(bytes, face_index)`), bounded by [`MAX_CACHED_FACES`].
-    face_bytes: RefCell<HashMap<ID, Option<(Arc<[u8]>, u32)>>>,
+    face_bytes: RefCell<HashMap<ID, CachedFaceBytes>>,
     /// Per-document cache of `(FaceId, char) -> covered`, bounded by [`MAX_CACHED_COVERAGE`].
     coverage_cache: RefCell<HashMap<(FaceId, char), bool>>,
 }

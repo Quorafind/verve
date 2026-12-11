@@ -209,7 +209,7 @@ fn send(
                     || shared(context).borrow().schemes.origin_of(&request.url) != origin)
             {
                 let allowed = loader.cors_schemes();
-                if !allowed.iter().any(|s| *s == scheme) {
+                if !allowed.contains(&scheme) {
                     let reason = verve::browser_net::cross_scheme_refusal(&allowed);
                     let what = asker(request.destination);
                     let said = format!(

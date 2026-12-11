@@ -863,7 +863,7 @@ impl StreamCore {
                     return;
                 }
                 SamplePull::Sample { sample, new_config } => {
-                    self.deliver_sample(&sample, new_config.as_ref(), discontinuity);
+                    self.deliver_sample(&sample, new_config.as_deref(), discontinuity);
                 }
             }
         }

@@ -10,11 +10,13 @@ use boa_engine::Context;
 
 use crate::origin::OriginValue;
 
+type BlobEntry = (Vec<u8>, String, Option<OriginValue>);
+
 /// Thread-safe `blob:` URL store shared between a realm and the workers it spawns, so a blob URL
 /// created on the page or in a worker can be read via `importScripts`, `fetch`, or `new Worker`.
 #[derive(Clone, Default)]
 pub(crate) struct BlobStore {
-    inner: Arc<Mutex<HashMap<String, (Vec<u8>, String, Option<OriginValue>)>>>,
+    inner: Arc<Mutex<HashMap<String, BlobEntry>>>,
 }
 
 impl BlobStore {

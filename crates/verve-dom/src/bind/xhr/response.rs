@@ -26,7 +26,7 @@ fn combined(headers: &[(String, String)]) -> Vec<(String, String)> {
             None => list.push((name, value.clone())),
         }
     }
-    list.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
+    list.sort_by_key(|(a, _)| a.to_ascii_uppercase());
     list
 }
 
