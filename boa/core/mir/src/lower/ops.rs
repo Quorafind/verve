@@ -52,7 +52,7 @@ enum ConvKind {
 }
 
 impl Lowerer<'_, '_> {
-    pub(super) fn lower_inst(&mut self, iid: InstId) -> Result<(), LowerError> {
+    pub(super) fn lower_inst(&mut self, iid: InstId, tail: &[InstId]) -> Result<(), LowerError> {
         let inst = &self.func.insts[iid];
         let fs = inst.fs;
         let out = match &inst.op {
@@ -130,7 +130,12 @@ impl Lowerer<'_, '_> {
             Op::StoreTypedRaw(p, i, v, k) => {
                 self.lower_store_typed_element(*p, *i, *v, *k, false)?
             }
-            Op::Allocate(s, w) => Some(self.lower_allocate(*s, *w)?),
+            Op::Allocate(s, w) => {
+                let skip_mask = inst.result.map_or(0, |obj| {
+                    super::guards::compute_skip_init_mask(self.func, obj, *w, tail)
+                });
+                Some(self.lower_allocate(*s, *w, skip_mask)?)
+            }
             Op::AllocElements(sw, cap) => Some(self.lower_alloc_elements(*sw, *cap)?),
             Op::StoreHeaderShape(o, s) => self.lower_store_header_shape(*o, *s)?,
             Op::CallSelf(a) => Some(self.lower_call_self(a, req_fs(fs)?)?),

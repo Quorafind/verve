@@ -2019,3 +2019,140 @@ fn o23_loop_unroll_4x_and_stencil_forward() {
         "3 of 4 stencil loads inside the 4x unrolled body must be register-forwarded"
     );
 }
+
+#[test]
+fn o27_sra_eliminates_alloc_across_diamond_field_mutation() {
+    // `let o = { x: a, y: b }; if (cond) { o.x = c; } return o.x + o.y;`
+    let mut b = FuncBuilder::new();
+    let cond_raw = b.emit_val(Op::Param(0), None);
+    let a = b.emit_val(Op::Param(1), None);
+    let b_val = b.emit_val(Op::Param(2), None);
+    let c = b.emit_val(Op::Param(3), None);
+    let fs0 = b.create_frame_state(empty_fs(0, 0));
+    let cond = b.emit_val(Op::ToBool(cond_raw), Some(fs0));
+    let obj = b.emit_val(Op::Allocate(HeapRef::new(0), 6), Some(fs0));
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 32, a, false), None);
+    b.emit_void(
+        Op::StoreField(obj, FieldKind::Fixed, 40, b_val, false),
+        None,
+    );
+
+    let then_bb = b.create_block();
+    let else_bb = b.create_block();
+    let merge_bb = b.create_block();
+    branch(&mut b, cond, then_bb, vec![], else_bb, vec![]);
+
+    b.switch_to_block(then_bb);
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 32, c, false), None);
+    jump(&mut b, merge_bb, vec![]);
+
+    b.switch_to_block(else_bb);
+    jump(&mut b, merge_bb, vec![]);
+
+    b.switch_to_block(merge_bb);
+    let fs_merge = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(obj)],
+        ..empty_fs(0, 42)
+    });
+    b.emit_void(Op::GuardShape(obj, HeapRef::new(0)), Some(fs_merge));
+    let x = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 32, Repr::Tagged), None);
+    let y = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 40, Repr::Tagged), None);
+    let xi = b.emit_val(Op::UnboxInt32(x), None);
+    let yi = b.emit_val(Op::UnboxInt32(y), None);
+    let sum = b.emit_val(Op::AddI32(xi, yi, OnOverflow::Deopt), Some(fs_merge));
+    let boxed = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(boxed));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    let stats = escape_and_forward(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert!(stats.eliminated > 0, "expected SRA to eliminate allocation");
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::Allocate(_, _))),
+        0,
+        "diamond field mutation must not block scalar replacement"
+    );
+    // Only the mutated field `x` needs a phi at `merge_bb`; untouched field `y` forwards directly.
+    assert_eq!(
+        func.blocks[merge_bb].params.len(),
+        1,
+        "expected exactly 1 field phi on merge_bb for mutated field x"
+    );
+    // VirtualObject in `fs_merge` must reference the new phi for `x` and `b_val` for `y`.
+    assert_eq!(func.allocations.len(), 1);
+    let vobj = &func.allocations[crate::index::AllocId::new(0)];
+    assert_eq!(vobj.field_offsets, vec![32, 40]);
+    assert_eq!(
+        vobj.fields,
+        vec![
+            FsValue::Value(func.blocks[merge_bb].params[0]),
+            FsValue::Value(b_val)
+        ]
+    );
+}
+
+#[test]
+fn o27_sra_handles_conditional_uninitialized_field_and_chained_diamonds() {
+    // `let o = { x: a }; if (c1) { o.y = b; } if (c2) { o.x = c; } return o.y;`
+    let mut b = FuncBuilder::new();
+    let p0 = b.emit_val(Op::Param(0), None);
+    let p1 = b.emit_val(Op::Param(1), None);
+    let fs0 = b.create_frame_state(empty_fs(0, 0));
+    let c1 = b.emit_val(Op::ToBool(p0), Some(fs0));
+    let c2 = b.emit_val(Op::ToBool(p1), Some(fs0));
+    let a = b.emit_val(Op::Param(2), None);
+    let b_val = b.emit_val(Op::Param(3), None);
+    let c_val = b.emit_val(Op::Param(4), None);
+
+    let obj = b.emit_val(Op::Allocate(HeapRef::new(0), 6), Some(fs0));
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 32, a, false), None);
+
+    let t1 = b.create_block();
+    let m1 = b.create_block();
+    let t2 = b.create_block();
+    let m2 = b.create_block();
+    branch(&mut b, c1, t1, vec![], m1, vec![]);
+
+    b.switch_to_block(t1);
+    b.emit_void(
+        Op::StoreField(obj, FieldKind::Fixed, 40, b_val, false),
+        None,
+    );
+    jump(&mut b, m1, vec![]);
+
+    b.switch_to_block(m1);
+    branch(&mut b, c2, t2, vec![], m2, vec![]);
+
+    b.switch_to_block(t2);
+    b.emit_void(
+        Op::StoreField(obj, FieldKind::Fixed, 32, c_val, false),
+        None,
+    );
+    jump(&mut b, m2, vec![]);
+
+    b.switch_to_block(m2);
+    let fs_deopt = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(obj)],
+        ..empty_fs(0, 77)
+    });
+    let y = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 40, Repr::Tagged), None);
+    let x = b.emit_val(Op::LoadField(obj, FieldKind::Fixed, 32, Repr::Tagged), None);
+    let _ = b.emit_val(Op::CmpTaggedIdentity(x, y), None);
+    b.terminate(Terminator::Deopt {
+        fs: fs_deopt,
+        reason: DeoptReason::GuardFail,
+    });
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    let _ = escape_and_forward(&mut func);
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::Allocate(_, _))),
+        0,
+        "chained diamonds with conditionally-initialized field must scalar-replace cleanly"
+    );
+    assert_eq!(func.blocks[m1].params.len(), 1);
+    assert_eq!(func.blocks[m2].params.len(), 1);
+}

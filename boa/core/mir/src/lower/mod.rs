@@ -169,7 +169,7 @@ pub fn lower_and_compile(func: &Func, options: &LowerOptions) -> Result<LowerOut
             && let Ok(fast_code) = compile_raw_clif(fast_clif, &*isa)
             && let Ok(aligned_off) = u32::try_from((code.len() + 15) & !15)
         {
-            code.resize(aligned_off as usize, 0xCC);
+            pad_trap_to(&mut code, aligned_off as usize);
             code.extend_from_slice(&fast_code);
             meta.constants = next_consts;
             meta.dependencies = next_deps;
@@ -260,11 +260,28 @@ fn compile_raw_clif(clif_func: Function, isa: &dyn TargetIsa) -> Result<Vec<u8>,
     })
 }
 
+/// Pads `code` up to `aligned_off` with architecture-native trap instructions (`INT3` on x86-64,
+/// 4-byte `BRK #0` on `AArch64`).
+pub(super) fn pad_trap_to(code: &mut Vec<u8>, aligned_off: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        const A64_BRK_0: [u8; 4] = 0xD420_0000_u32.to_le_bytes();
+        while code.len() + 4 <= aligned_off {
+            code.extend_from_slice(&A64_BRK_0);
+        }
+        code.resize(aligned_off, 0);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        code.resize(aligned_off, 0xCC);
+    }
+}
+
 /// Returns `Some(uses_env)` when `func` is a pure read-only leaf eligible for the register-passed
 /// callback entry `extern "C" fn(jcx, a0, a1, a2_or_env) -> u64` (`HOLE_BITS` on deopt).
 fn is_fast_reg_eligible(func: &Func) -> Option<bool> {
     const ENV_PARAM_IDX: u16 = 14;
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return None;
     }
     let mut uses_env = false;
@@ -651,8 +668,9 @@ impl Lowerer<'_, '_> {
             if is_loop_header[bid.index()] {
                 self.emit_requests_poll();
             }
-            for &iid in &self.func.blocks[bid].insts {
-                self.lower_inst(iid)?;
+            let insts = &self.func.blocks[bid].insts;
+            for (idx, &iid) in insts.iter().enumerate() {
+                self.lower_inst(iid, &insts[idx + 1..])?;
             }
             self.lower_terminator(&self.func.blocks[bid].term)?;
         }

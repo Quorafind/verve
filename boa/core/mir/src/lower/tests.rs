@@ -236,3 +236,51 @@ fn memory_typed_arrays_calls_and_intrinsics_compile_cleanly() {
     let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile succeeds");
     assert!(!out.compiled.code.is_empty());
 }
+
+#[test]
+fn o26_allocate_skips_redundant_undefined_init_before_safepoint() {
+    // Cranelift formats 64-bit hex constants with `_` group separators.
+    let undef_lit = "0x7ffb_0000_0000_0001";
+    assert_eq!(boa_jit_abi::UNDEFINED_BITS, 0x7ffb_0000_0000_0001);
+
+    // Case 1: all 3 inline slots (offsets 32, 40, 48) are immediately overwritten before any
+    // safepoint -> zero `UNDEFINED_BITS` stores on the TLAB fast path.
+    let mut b = FuncBuilder::new();
+    let p0 = b.emit_val(Op::Param(0), None);
+    let p1 = b.emit_val(Op::Param(1), None);
+    let p2 = b.emit_val(Op::Param(2), None);
+    let fs = b.create_frame_state(empty_fs(0));
+    let obj = b.emit_val(Op::Allocate(HeapRef::new(0), 7), Some(fs));
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 32, p0, false), None);
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 40, p1, false), None);
+    b.emit_void(Op::StoreField(obj, FieldKind::Fixed, 48, p2, false), None);
+    b.terminate(Terminator::Return(obj));
+    let clif_all_init =
+        lower_to_clif_text(&b.finish(), &LowerOptions::default()).expect("valid CLIF");
+    assert!(
+        !clif_all_init.contains(&undef_lit),
+        "all 3 inline slots overwritten before safepoint should emit no UNDEFINED_BITS init:\n{clif_all_init}"
+    );
+
+    // Case 2: a safepoint (`GuardInt32`) sits between slot 0 (off 32) and slot 1 (off 40) ->
+    // slot 0 skips init, slot 1 MUST still be initialized with `UNDEFINED_BITS`.
+    let mut b2 = FuncBuilder::new();
+    let p0 = b2.emit_val(Op::Param(0), None);
+    let p1 = b2.emit_val(Op::Param(1), None);
+    let fs = b2.create_frame_state(empty_fs(0));
+    let obj = b2.emit_val(Op::Allocate(HeapRef::new(0), 6), Some(fs));
+    b2.emit_void(Op::StoreField(obj, FieldKind::Fixed, 32, p0, false), None);
+    b2.emit_void(Op::GuardInt32(p1), Some(fs));
+    b2.emit_void(Op::StoreField(obj, FieldKind::Fixed, 40, p1, false), None);
+    b2.terminate(Terminator::Return(obj));
+    let clif_partial =
+        lower_to_clif_text(&b2.finish(), &LowerOptions::default()).expect("valid CLIF");
+    assert!(
+        clif_partial.contains(&undef_lit),
+        "slot written after a safepoint must retain UNDEFINED_BITS init:\n{clif_partial}"
+    );
+    assert!(
+        clif_partial.contains("+40"),
+        "expected UNDEFINED_BITS store to slot at +40:\n{clif_partial}"
+    );
+}

@@ -17,7 +17,9 @@ cranelift-frontend = { version = "~0.135.7", default-features = false, features 
 cranelift-native = { version = "~0.135.7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-# Executable page mapping for end-to-end execution tests of lowered MIR functions.
+# Cross-platform W^X executable pages (`MAP_JIT` + icache flush) and AArch64 test trampoline.
+boa_masm.workspace = true
+# Retained for existing `lower/tests.rs` dev-dependency check.
 region = "3.0.2"
 
 [lints]

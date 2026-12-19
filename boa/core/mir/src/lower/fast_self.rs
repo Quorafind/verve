@@ -36,7 +36,7 @@ use crate::verify::DomTree;
 use super::deopt::collect_live_values;
 use super::{
     BUILDER_CTX_CACHE, CLIF_CTX_CACHE, LowerError, LowerMeta, LowerOptions, LowerOutput, Lowerer,
-    SigCache, jcx_offset, repr_to_clif,
+    SigCache, jcx_offset, pad_trap_to, repr_to_clif,
 };
 
 /// Maximum `Int32` parameter count supported by the register-passed fast self-recursion ABI.
@@ -47,10 +47,8 @@ const ENV_PARAM_IDX: u16 = 14;
 const DEOPT_SENTINEL: i64 = 1_i64 << 32;
 /// Return sentinel indicating an engine interrupt exception from `fast_self` (upper 32 bits == 2).
 const EXC_SENTINEL: i64 = 2_i64 << 32;
-/// `x86-64` `INT3` trap byte used to pad the 16-byte gap between wrapper and inner function.
-const X64_INT3_PAD: u8 = 0xCC;
 
-type CompiledPart = (Vec<u8>, Vec<(u32, i64)>);
+type CompiledPart = (Vec<u8>, Vec<(u32, i64, Reloc)>);
 
 struct FastSelfPlan {
     rpo: Vec<BlockId>,
@@ -77,7 +75,7 @@ pub(super) fn try_lower_and_compile(
     isa: &dyn TargetIsa,
     options: LowerOptions,
 ) -> Result<Option<LowerOutput>, LowerError> {
-    if !cfg!(target_arch = "x86_64") || isa.pointer_type() != I64 {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) || isa.pointer_type() != I64 {
         return Ok(None);
     }
     let Some(plan) = analyze(func) else {
@@ -105,11 +103,11 @@ pub(super) fn try_lower_and_compile(
     let inner_offset = (wrap_code.len() + 15) & !15;
     let mut code = Vec::with_capacity(inner_offset + inner_code.len());
     code.extend_from_slice(&wrap_code);
-    code.resize(inner_offset, X64_INT3_PAD);
+    pad_trap_to(&mut code, inner_offset);
     code.extend_from_slice(&inner_code);
 
-    if !patch_pc_rel4(&mut code, 0, &wrap_relocs, inner_offset)
-        || !patch_pc_rel4(&mut code, inner_offset, &inner_relocs, inner_offset)
+    if !patch_call_relocs(&mut code, 0, &wrap_relocs, inner_offset)
+        || !patch_call_relocs(&mut code, inner_offset, &inner_relocs, inner_offset)
     {
         return Ok(None);
     }
@@ -140,11 +138,15 @@ fn compile_part(
             .map_err(|err| LowerError::Cranelift(format!("{:?}", err.inner)))?;
         let mut relocs = Vec::with_capacity(compiled.buffer.relocs().len());
         for reloc in compiled.buffer.relocs() {
-            if reloc.kind != Reloc::X86CallPCRel4 {
-                ctx.clear();
-                return Ok(None);
+            match reloc.kind {
+                Reloc::X86CallPCRel4 | Reloc::Arm64Call => {
+                    relocs.push((reloc.offset, reloc.addend, reloc.kind));
+                }
+                _ => {
+                    ctx.clear();
+                    return Ok(None);
+                }
             }
-            relocs.push((reloc.offset, reloc.addend));
         }
         let code = compiled.code_buffer().to_vec();
         ctx.clear();
@@ -160,16 +162,16 @@ fn compile_part(
     })
 }
 
-fn patch_pc_rel4(
+fn patch_call_relocs(
     code: &mut [u8],
     part_base: usize,
-    relocs: &[(u32, i64)],
+    relocs: &[(u32, i64, Reloc)],
     target_offset: usize,
 ) -> bool {
     let Ok(target_i64) = i64::try_from(target_offset) else {
         return false;
     };
-    for &(rel_off, addend) in relocs {
+    for &(rel_off, addend, kind) in relocs {
         let patch_pos = part_base + rel_off as usize;
         let Some(end) = patch_pos.checked_add(4) else {
             return false;
@@ -181,10 +183,32 @@ fn patch_pc_rel4(
             return false;
         }
         let disp64 = target_i64.wrapping_sub(patch_i64).wrapping_add(addend);
-        let Ok(disp32) = i32::try_from(disp64) else {
-            return false;
-        };
-        code[patch_pos..end].copy_from_slice(&disp32.to_le_bytes());
+        match kind {
+            Reloc::X86CallPCRel4 => {
+                let Ok(disp32) = i32::try_from(disp64) else {
+                    return false;
+                };
+                code[patch_pos..end].copy_from_slice(&disp32.to_le_bytes());
+            }
+            Reloc::Arm64Call => {
+                if (disp64 & 3) != 0 {
+                    return false;
+                }
+                let imm26 = disp64 >> 2;
+                let min = -(1_i64 << 25);
+                let max = (1_i64 << 25) - 1;
+                if imm26 < min || imm26 > max {
+                    return false;
+                }
+                let mut raw = [0_u8; 4];
+                raw.copy_from_slice(&code[patch_pos..end]);
+                let insn = u32::from_le_bytes(raw);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let patched = (insn & 0xFC00_0000) | ((imm26 as u32) & 0x03FF_FFFF);
+                code[patch_pos..end].copy_from_slice(&patched.to_le_bytes());
+            }
+            _ => return false,
+        }
     }
     true
 }
@@ -1344,7 +1368,7 @@ fn build_wrapper_clif(
                     && needed_vals.contains(&res)
                     && matches!(func.insts[iid].op, Op::Param(_) | Op::Const(_))
                 {
-                    lowerer.lower_inst(iid)?;
+                    lowerer.lower_inst(iid, &[])?;
                 }
             }
         }
@@ -1467,7 +1491,7 @@ fn emit_wrapper_invariants(
                         && needed_vals.contains(&res)
                         && lowerer.values[res.index()].is_none()
                     {
-                        lowerer.lower_inst(iid)?;
+                        lowerer.lower_inst(iid, &[])?;
                     }
                 }
                 Op::GuardValidity(h) if emitted_validity.insert(*h) => {
@@ -1507,4 +1531,56 @@ fn emit_wrapper_invariants(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use boa_masm as _;
+
+    use super::{Reloc, patch_call_relocs};
+
+    #[test]
+    fn patch_arm64_call_forward_backward_and_errors() {
+        let mut code = Vec::new();
+        // 0x00: `BL #0` (wrapper -> inner at 0x10, +4 insns)
+        code.extend_from_slice(&0x9400_0000_u32.to_le_bytes());
+        code.extend_from_slice(&0xD503_201F_u32.to_le_bytes());
+        code.extend_from_slice(&0xD420_0000_u32.to_le_bytes());
+        code.extend_from_slice(&0xD420_0000_u32.to_le_bytes());
+        // 0x10: inner entry; 0x14: recursive `BL #0` (-1 insn back to 0x10)
+        code.extend_from_slice(&0xD503_201F_u32.to_le_bytes());
+        code.extend_from_slice(&0x9400_0000_u32.to_le_bytes());
+
+        assert!(patch_call_relocs(
+            &mut code,
+            0,
+            &[(0, 0, Reloc::Arm64Call)],
+            0x10
+        ));
+        assert!(patch_call_relocs(
+            &mut code,
+            0x10,
+            &[(4, 0, Reloc::Arm64Call)],
+            0x10
+        ));
+
+        let fwd = u32::from_le_bytes(code[0..4].try_into().unwrap());
+        let bwd = u32::from_le_bytes(code[0x14..0x18].try_into().unwrap());
+        assert_eq!(fwd, 0x9400_0004);
+        assert_eq!(bwd, 0x97FF_FFFF);
+
+        // Misaligned target and out-of-range (±128 MiB) addend must be rejected cleanly.
+        assert!(!patch_call_relocs(
+            &mut code,
+            0,
+            &[(0, 0, Reloc::Arm64Call)],
+            0x12
+        ));
+        assert!(!patch_call_relocs(
+            &mut code,
+            0,
+            &[(0, 1_i64 << 28, Reloc::Arm64Call)],
+            0x10
+        ));
+    }
 }

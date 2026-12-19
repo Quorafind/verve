@@ -1,17 +1,20 @@
 //! End-to-end host execution tests for `boa_mir::lower` compiled machine code.
 //!
-//! Maps `CompiledFunction::code` into executable pages via `region` and invokes the
+//! Maps `CompiledFunction::code` into executable pages via [`boa_masm::exec::ExecRegion`]
+//! (handling W^X, macOS `MAP_JIT`, and non-x86-64 icache coherence) and invokes the
 //! compiled C-ABI entry points against a real `JitContext` and runtime dispatch table.
 
 #![allow(clippy::unwrap_used, unused_crate_dependencies)]
 
 use std::cell::Cell;
 use std::ptr;
+use std::rc::Rc;
 
 use boa_jit_abi::{
     Bump, CANONICAL_NAN, InstanceType, JitContext, RawValue, RuntimeFn, SHAPE_INSTANCE_TYPE_OFFSET,
     Status,
 };
+use boa_masm::exec::{ExecRegion, LiveCode};
 use boa_mir::lower::{LowerOptions, LowerOutput, lower_and_compile};
 use boa_mir::pass::run_default_pipeline_checked;
 use boa_mir::{
@@ -23,38 +26,26 @@ use boa_mir::{
 type JitEntryFn = extern "C" fn(*mut JitContext, *const u64, *mut u64) -> u32;
 
 struct ExecCode {
-    _alloc: region::Allocation,
-    ptr: *const u8,
+    region: ExecRegion,
 }
 
 impl ExecCode {
     fn from_bytes(code: &[u8]) -> Self {
         assert!(!code.is_empty(), "compiled machine code must not be empty");
-        let mut alloc =
-            region::alloc(code.len(), region::Protection::READ_WRITE).expect("allocate RW pages");
-        let dst = alloc.as_mut_ptr::<u8>();
-        // SAFETY: `alloc` is newly allocated, writable, and at least `code.len()` bytes long.
-        unsafe { ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len()) };
-        // SAFETY: `alloc` exclusively owns this page range and no code is executing in it yet.
-        unsafe {
-            region::protect(
-                dst.cast_const(),
-                alloc.len(),
-                region::Protection::READ_EXECUTE,
-            )
-        }
-        .expect("protect RX pages");
-        Self {
-            ptr: dst.cast_const(),
-            _alloc: alloc,
-        }
+        let live = Rc::new(LiveCode::unlimited());
+        let region = ExecRegion::new(code, &live, None).expect("map executable code region");
+        Self { region }
+    }
+
+    fn ptr(&self) -> *const u8 {
+        self.region.as_ptr()
     }
 
     fn call(&self, jcx: &mut JitContext, args: &[u64]) -> (u32, u64) {
         let mut out_ret = 0u64;
-        // SAFETY: `self.ptr` points to executable machine code compiled by `boa_mir::lower`
+        // SAFETY: `self.ptr()` points to executable machine code compiled by `boa_mir::lower`
         // with signature `extern "C" fn(*mut JitContext, *const u64, *mut u64) -> u32`.
-        let entry: JitEntryFn = unsafe { std::mem::transmute(self.ptr) };
+        let entry: JitEntryFn = unsafe { std::mem::transmute(self.ptr()) };
         let status = entry(
             ptr::from_mut(jcx),
             args.as_ptr(),
@@ -982,7 +973,7 @@ fn exec_call_self_fib_and_guard_not_rc() {
     let table = make_runtime_table();
     let mut jcx = JitContext {
         runtime_table: table.as_ptr() as usize,
-        self_entry: exec.ptr as usize,
+        self_entry: exec.ptr() as usize,
         ..JitContext::default()
     };
 
@@ -1233,6 +1224,24 @@ fn build_test_safepoint_trampoline() -> ExecCode {
     ExecCode::from_bytes(&code)
 }
 
+#[cfg(target_arch = "aarch64")]
+fn build_test_safepoint_trampoline() -> ExecCode {
+    use boa_masm::Assembler;
+    use boa_masm::aarch64::{AArch64, Gpr, Mem};
+
+    let off_pc = i32::try_from(core::mem::offset_of!(SafepointTestExec, ret_pc)).unwrap();
+    let off_sp = i32::try_from(core::mem::offset_of!(SafepointTestExec, caller_sp)).unwrap();
+    let target = rt_call_generic_safepoint_test as *const () as usize as u64;
+
+    let mut asm = Assembler::<AArch64>::with_capacity(32);
+    asm.str(Gpr::X30, Mem::disp(Gpr::X0, off_pc));
+    asm.mov_rr(Gpr::X16, Gpr::Sp);
+    asm.str(Gpr::X16, Mem::disp(Gpr::X0, off_sp));
+    asm.mov_imm64(Gpr::X16, target);
+    asm.br(Gpr::X16);
+    ExecCode::from_bytes(&asm.finish().unwrap())
+}
+
 #[test]
 fn exec_generic_call_fixed_abi_after_call_deopt_and_safepoint_stackmap() {
     reset_tls();
@@ -1271,15 +1280,15 @@ fn exec_generic_call_fixed_abi_after_call_deopt_and_safepoint_stackmap() {
 
     let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile call_js");
     let exec = ExecCode::from_bytes(&out.compiled.code);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let tramp = build_test_safepoint_trampoline();
 
     let mut table = make_runtime_table();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        table[RuntimeFn::CallGeneric.index()] = tramp.ptr;
+        table[RuntimeFn::CallGeneric.index()] = tramp.ptr();
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         table[RuntimeFn::CallGeneric.index()] = rt_call_generic_safepoint_test as *const u8;
     }
@@ -1300,7 +1309,7 @@ fn exec_generic_call_fixed_abi_after_call_deopt_and_safepoint_stackmap() {
         },
         ret_pc: 0,
         caller_sp: 0,
-        code_base: exec.ptr as usize,
+        code_base: exec.ptr() as usize,
         expected_a: a_bits,
         expected_b: b_bits,
         safepoints_ptr: out.compiled.safepoints.as_ptr(),
@@ -1313,7 +1322,7 @@ fn exec_generic_call_fixed_abi_after_call_deopt_and_safepoint_stackmap() {
     let (st, ret) = exec.call(&mut te.jcx, &[a_bits, b_bits, callee_bits, recv_bits]);
     assert_eq!(st, Status::Ok as u32);
     assert_eq!(RawValue::from_bits(ret).as_i32(), Some(3123));
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         assert!(te.found_a, "stackmap must report live Tagged p0");
         assert!(te.found_b, "stackmap must report live Tagged p1");
@@ -1498,4 +1507,105 @@ fn exec_fast_self_recursion_fib_closure_guard_overflow_and_depth_limit() {
     let (st_ov, _) = exec2.call(&mut jcx, &arg_ov);
     assert_eq!(st_ov, Status::Deopt as u32);
     assert_eq!(deopt_buf[0], arg_ov[0]);
+}
+
+#[test]
+fn exec_o25_inline_short_latin1_concat_fast_paths() {
+    reset_tls();
+    let mut b = FuncBuilder::new();
+    let p0 = b.emit_val(Op::Param(0), None);
+    let p1 = b.emit_val(Op::Param(1), None);
+    let fs = b.create_frame_state(FrameState {
+        registers: vec![FsValue::Value(p0), FsValue::Value(p1)],
+        ..empty_fs(0)
+    });
+    let res = b.emit_val(
+        Op::CallRuntime(RuntimeFn::AddGeneric, vec![p0, p1]),
+        Some(fs),
+    );
+    b.terminate(Terminator::Return(res));
+
+    let out = lower_and_compile(&b.finish(), &LowerOptions::default()).expect("compile o25");
+    let exec = ExecCode::from_bytes(&out.compiled.code);
+
+    // Helper to build an 8-byte-aligned synthetic Latin-1 StringCell on the stack.
+    let fake_shape_addr = 0x0000_0000_0012_3450u64;
+    let make_cell = |bytes: &[u8], flags: u32, hdr_low_bits: u64| -> [u64; 4] {
+        let mut cell = [0u64; 4];
+        cell[0] = fake_shape_addr | hdr_low_bits;
+        cell[1] = u64::from(bytes.len() as u32) | (u64::from(flags) << 32);
+        let mut dst = [0u8; 16];
+        dst[..bytes.len()].copy_from_slice(bytes);
+        cell[2] = u64::from_le_bytes(dst[0..8].try_into().unwrap());
+        cell[3] = u64::from_le_bytes(dst[8..16].try_into().unwrap());
+        cell
+    };
+
+    let read_cell = |raw_bits: u64| -> (u64, u32, Vec<u8>) {
+        let rv = RawValue::from_bits(raw_bits);
+        assert_eq!(rv.tag(), boa_jit_abi::ValueTag::HeapString);
+        let ptr = (raw_bits & boa_jit_abi::POINTER_MASK) as *const u8;
+        // SAFETY: `ptr` points inside `tlab` owned by this test.
+        unsafe {
+            let hdr = ptr.cast::<u64>().read();
+            let len = ptr.add(8).cast::<u32>().read();
+            let flags = ptr.add(12).cast::<u32>().read();
+            let data = core::slice::from_raw_parts(ptr.add(16), len as usize).to_vec();
+            (hdr, flags, data)
+        }
+    };
+
+    let mut tlab = vec![0u64; 512];
+    let table = make_runtime_table();
+    let mut jcx = JitContext {
+        bump: Bump {
+            cursor: tlab.as_mut_ptr() as usize,
+            limit: tlab.as_mut_ptr() as usize + tlab.len() * 8,
+        },
+        runtime_table: table.as_ptr() as usize,
+        ..JitContext::default()
+    };
+
+    // 1. HeapString(Latin1, 1..=8) + Int32(0..=999_999), including PermSpace PREFIX_SLAB_BIT stripping.
+    let prefix_k = make_cell(b"k", 0, 0x2);
+    let prefix_k_raw = RawValue::from_heap_string_addr(prefix_k.as_ptr() as usize).unwrap();
+    for n in [0i32, 7, 10, 42, 99, 100, 999, 1000, 12_345, 999_999] {
+        let cursor_before = jcx.bump.cursor;
+        let (st, ret) = exec.call(
+            &mut jcx,
+            &[prefix_k_raw.to_bits(), RawValue::from_i32(n).to_bits()],
+        );
+        assert_eq!(st, Status::Ok as u32);
+        let (hdr, flags, data) = read_cell(ret);
+        let expected = format!("k{n}");
+        assert_eq!(hdr, fake_shape_addr, "PermSpace flag bits must be stripped");
+        assert_eq!(flags, 0);
+        assert_eq!(data, expected.as_bytes());
+        let expected_step = (16 + expected.len() + 7) & !7;
+        assert_eq!(jcx.bump.cursor - cursor_before, expected_step);
+    }
+
+    // 2. HeapString(Latin1, 1..=8) + HeapString(Latin1, 1..=8) across every (l, r) length pair.
+    let alpha = b"abcdefgh";
+    let digits = b"12345678";
+    for l in 1..=8 {
+        let lhs = make_cell(&alpha[..l], 0, 0x2);
+        let lhs_raw = RawValue::from_heap_string_addr(lhs.as_ptr() as usize).unwrap();
+        for r in 1..=8 {
+            let rhs = make_cell(&digits[..r], 0, 0);
+            let rhs_raw = RawValue::from_heap_string_addr(rhs.as_ptr() as usize).unwrap();
+            let cursor_before = jcx.bump.cursor;
+            let (st, ret) = exec.call(&mut jcx, &[lhs_raw.to_bits(), rhs_raw.to_bits()]);
+            assert_eq!(st, Status::Ok as u32);
+            let (hdr, flags, data) = read_cell(ret);
+            let mut expected = Vec::with_capacity(l + r);
+            expected.extend_from_slice(&alpha[..l]);
+            expected.extend_from_slice(&digits[..r]);
+            assert_eq!(hdr, fake_shape_addr);
+            assert_eq!(flags, 0);
+            assert_eq!(data, expected, "mismatch for l={l}, r={r}");
+            let expected_step = (16 + l + r + 7) & !7;
+            assert_eq!(jcx.bump.cursor - cursor_before, expected_step);
+        }
+    }
 }

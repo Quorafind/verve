@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::effects::{AliasKinds, AliasSet};
 use crate::index::{AllocId, BlockId, FsId, HeapRef, Idx, InstId, ValueId};
 use crate::ir::{
-    ConstVal, Def, FieldKind, FsValue, Func, Op, Repr, Terminator, TypeSet, TypedArrayKind,
-    VirtualObject,
+    ConstVal, Def, FieldKind, FsValue, Func, Inst, Op, Repr, Terminator, TypeSet, TypedArrayKind,
+    ValueData, VirtualObject,
 };
 use crate::pass::PassStats;
 use crate::pass::dce::dce;
@@ -17,7 +17,25 @@ use crate::pass::rewrite::{compact_func, replace_uses, resolve_root};
 use crate::verify::DomTree;
 
 type FieldKey = (ValueId, FieldKind, u32);
-type FsPatch = (Result<InstId, BlockId>, FsId, Vec<FsValue>);
+type FsPatch = (Result<InstId, BlockId>, FsId, Vec<PlanVal>);
+
+/// Maximum blocks in an acyclic multi-block SRA region for a single allocation.
+const MAX_SRA_REGION_BLOCKS: usize = 64;
+/// Maximum field phis inserted for a single allocation across acyclic control-flow merges.
+const MAX_SRA_FIELD_PHIS: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanVal {
+    Existing(FsValue),
+    Phi(usize),
+}
+
+struct FieldPhiSpec {
+    blk: BlockId,
+    repr: Repr,
+    ty: TypeSet,
+    incoming: BTreeMap<BlockId, PlanVal>,
+}
 
 #[derive(Clone, Copy)]
 struct AllocCand {
@@ -38,16 +56,17 @@ enum SraOp {
 
 struct EscapeInfo {
     uses: HashSet<BlockId>,
-    tree: HashSet<BlockId>,
+    region: HashSet<BlockId>,
     stores_local: bool,
     offsets: Vec<u32>,
 }
 
 struct SraPlan {
     remove: HashSet<InstId>,
-    repls: HashMap<ValueId, ValueId>,
+    repls: HashMap<ValueId, PlanVal>,
     rewrites: Vec<(InstId, Op)>,
     patches: Vec<FsPatch>,
+    phis: Vec<FieldPhiSpec>,
 }
 
 /// Performs iterative escape analysis with scalar replacement (including nested virtual objects
@@ -116,7 +135,13 @@ impl AllocCand {
         }
     }
 
-    fn analyze(self, func: &Func, dom: &DomTree, in_edges: &[usize]) -> Option<EscapeInfo> {
+    fn analyze(
+        self,
+        func: &Func,
+        dom: &DomTree,
+        preds: &[Vec<BlockId>],
+        rpo_pos: &[Option<usize>],
+    ) -> Option<EscapeInfo> {
         let (mut uses, mut stores, mut offsets) = (
             HashSet::from([self.alloc_blk]),
             HashSet::new(),
@@ -164,23 +189,45 @@ impl AllocCand {
             }
         }
         let stores_local = stores.iter().all(|&b| b == self.alloc_blk);
-        let mut tree = HashSet::new();
+        let mut region = HashSet::new();
         if !stores_local {
-            tree.insert(self.alloc_blk);
-            for &bid in &uses {
-                let mut cur = bid;
-                while cur != self.alloc_blk {
-                    if in_edges[cur.index()] != 1 {
+            // Collect the minimal acyclic CFG subgraph from `alloc_blk` covering every use and
+            // store. Requiring every incoming edge `p -> cur` inside the region to satisfy
+            // `rpo_pos[p] < rpo_pos[cur]` guarantees both acyclicity and topological RPO order.
+            region.insert(self.alloc_blk);
+            let mut work: Vec<BlockId> = uses
+                .iter()
+                .copied()
+                .filter(|&b| b != self.alloc_blk)
+                .collect();
+            for &b in &work {
+                region.insert(b);
+            }
+            while let Some(cur) = work.pop() {
+                let cur_pos = rpo_pos[cur.index()]?;
+                let cur_preds = &preds[cur.index()];
+                if cur_preds.is_empty() {
+                    return None;
+                }
+                for &p in cur_preds {
+                    let p_pos = rpo_pos[p.index()]?;
+                    if p_pos >= cur_pos || !dom.dominates(self.alloc_blk, p) {
                         return None;
                     }
-                    tree.insert(cur);
-                    cur = dom.idom(cur)?;
+                    if region.insert(p) {
+                        if region.len() > MAX_SRA_REGION_BLOCKS {
+                            return None;
+                        }
+                        if p != self.alloc_blk {
+                            work.push(p);
+                        }
+                    }
                 }
             }
         }
         Some(EscapeInfo {
             uses,
-            tree,
+            region,
             stores_local,
             offsets: offsets.into_iter().collect(),
         })
@@ -189,7 +236,8 @@ impl AllocCand {
     fn plan_sra(
         self,
         func: &Func,
-        children: &[Vec<BlockId>],
+        dom: &DomTree,
+        preds: &[Vec<BlockId>],
         info: &EscapeInfo,
     ) -> Option<SraPlan> {
         let mut plan = SraPlan {
@@ -197,8 +245,9 @@ impl AllocCand {
             repls: HashMap::new(),
             rewrites: Vec::new(),
             patches: Vec::new(),
+            phis: Vec::new(),
         };
-        let mut slots = BTreeMap::new();
+        let mut slots: BTreeMap<u32, PlanVal> = BTreeMap::new();
         self.sim_block(
             func,
             self.alloc_blk,
@@ -207,30 +256,30 @@ impl AllocCand {
             &mut slots,
             &mut plan,
         )?;
-        let mut stack: Vec<(BlockId, BTreeMap<u32, FsValue>)> = if info.stores_local {
-            info.uses
-                .iter()
-                .copied()
-                .filter(|&b| b != self.alloc_blk)
-                .map(|b| (b, slots.clone()))
-                .collect()
-        } else {
-            children[self.alloc_blk.index()]
-                .iter()
-                .rev()
-                .filter(|b| info.tree.contains(b))
-                .map(|&c| (c, slots.clone()))
-                .collect()
-        };
-        while let Some((bid, mut cur)) = stack.pop() {
-            self.sim_block(func, bid, false, &info.offsets, &mut cur, &mut plan)?;
-            if !info.stores_local {
-                for &c in children[bid.index()].iter().rev() {
-                    if info.tree.contains(&c) {
-                        stack.push((c, cur.clone()));
-                    }
+        if info.stores_local {
+            for &bid in dom.rpo() {
+                if bid != self.alloc_blk && info.uses.contains(&bid) {
+                    let mut cur = slots.clone();
+                    self.sim_block(func, bid, false, &info.offsets, &mut cur, &mut plan)?;
                 }
             }
+            return Some(plan);
+        }
+
+        let mut out_slots: HashMap<BlockId, BTreeMap<u32, PlanVal>> =
+            HashMap::from([(self.alloc_blk, slots)]);
+        for &bid in dom.rpo() {
+            if bid == self.alloc_blk || !info.region.contains(&bid) {
+                continue;
+            }
+            let cur_preds = &preds[bid.index()];
+            let mut cur_slots = if cur_preds.len() == 1 {
+                out_slots.get(&cur_preds[0])?.clone()
+            } else {
+                merge_pred_slots(func, bid, cur_preds, &info.offsets, &out_slots, &mut plan)?
+            };
+            self.sim_block(func, bid, false, &info.offsets, &mut cur_slots, &mut plan)?;
+            out_slots.insert(bid, cur_slots);
         }
         Some(plan)
     }
@@ -241,15 +290,19 @@ impl AllocCand {
         bid: BlockId,
         after_alloc: bool,
         offsets: &[u32],
-        slots: &mut BTreeMap<u32, FsValue>,
+        slots: &mut BTreeMap<u32, PlanVal>,
         plan: &mut SraPlan,
     ) -> Option<()> {
         let mut push_fs =
-            |site: Result<InstId, BlockId>, fs_id: FsId, s: &BTreeMap<u32, FsValue>| {
+            |site: Result<InstId, BlockId>, fs_id: FsId, s: &BTreeMap<u32, PlanVal>| {
                 if fs_mentions_val(func, fs_id, self.obj) {
                     let fields = offsets
                         .iter()
-                        .map(|o| s.get(o).copied().unwrap_or(FsValue::Undefined))
+                        .map(|o| {
+                            s.get(o)
+                                .copied()
+                                .unwrap_or(PlanVal::Existing(FsValue::Undefined))
+                        })
                         .collect();
                     plan.patches.push((site, fs_id, fields));
                 }
@@ -267,18 +320,22 @@ impl AllocCand {
             let inst = &func.insts[iid];
             match self.classify(&inst.op) {
                 SraOp::StoreFixed(off, val) => {
-                    slots.insert(off, FsValue::Value(resolve_root(val, &plan.repls)));
+                    let pv = resolve_plan_val(val, &plan.repls);
+                    slots.insert(off, pv);
                     plan.remove.insert(iid);
                 }
                 SraOp::LoadFixed(off, repr) => {
-                    let Some(&FsValue::Value(v)) = slots.get(&off) else {
-                        return None;
+                    let &pv = slots.get(&off)?;
+                    let pv_repr = match pv {
+                        PlanVal::Existing(FsValue::Value(v)) => func.values[v].repr,
+                        PlanVal::Phi(phi_idx) => plan.phis[phi_idx].repr,
+                        PlanVal::Existing(_) => return None,
                     };
-                    if func.values[v].repr != repr {
+                    if pv_repr != repr {
                         return None;
                     }
                     if let Some(res) = inst.result {
-                        plan.repls.insert(res, v);
+                        plan.repls.insert(res, pv);
                     }
                     plan.remove.insert(iid);
                 }
@@ -303,21 +360,128 @@ impl AllocCand {
     }
 }
 
+fn resolve_plan_val(mut v: ValueId, repls: &HashMap<ValueId, PlanVal>) -> PlanVal {
+    for _ in 0..repls.len().min(64) {
+        match repls.get(&v) {
+            Some(&PlanVal::Existing(FsValue::Value(next))) if next != v => v = next,
+            Some(&other) => return other,
+            None => break,
+        }
+    }
+    PlanVal::Existing(FsValue::Value(v))
+}
+
+fn merge_pred_slots(
+    func: &Func,
+    bid: BlockId,
+    cur_preds: &[BlockId],
+    offsets: &[u32],
+    out_slots: &HashMap<BlockId, BTreeMap<u32, PlanVal>>,
+    plan: &mut SraPlan,
+) -> Option<BTreeMap<u32, PlanVal>> {
+    let mut merged = BTreeMap::new();
+    let mut added_for_blk = 0usize;
+    for &off in offsets {
+        let mut incoming: BTreeMap<BlockId, PlanVal> = BTreeMap::new();
+        let mut first_val: Option<PlanVal> = None;
+        let mut all_same = true;
+        for &pred in cur_preds {
+            let pv = out_slots
+                .get(&pred)?
+                .get(&off)
+                .copied()
+                .unwrap_or(PlanVal::Existing(FsValue::Undefined));
+            if let Some(first) = first_val {
+                if pv != first {
+                    all_same = false;
+                }
+            } else {
+                first_val = Some(pv);
+            }
+            incoming.insert(pred, pv);
+        }
+        let first = first_val?;
+        if all_same {
+            if !matches!(first, PlanVal::Existing(FsValue::Undefined)) {
+                merged.insert(off, first);
+            }
+            continue;
+        }
+        if plan.phis.len() >= MAX_SRA_FIELD_PHIS
+            || func.blocks[bid].params.len() + added_for_blk >= usize::from(u16::MAX)
+        {
+            return None;
+        }
+        let mut repr_opt: Option<Repr> = None;
+        let mut ty = TypeSet::empty();
+        let mut has_undef = false;
+        for &pv in incoming.values() {
+            match pv {
+                PlanVal::Existing(FsValue::Value(v)) => {
+                    let vd = func.values[v];
+                    if let Some(r) = repr_opt {
+                        if r != vd.repr {
+                            return None;
+                        }
+                    } else {
+                        repr_opt = Some(vd.repr);
+                    }
+                    ty = ty.union(vd.ty);
+                }
+                PlanVal::Phi(phi_idx) => {
+                    let spec = &plan.phis[phi_idx];
+                    if let Some(r) = repr_opt {
+                        if r != spec.repr {
+                            return None;
+                        }
+                    } else {
+                        repr_opt = Some(spec.repr);
+                    }
+                    ty = ty.union(spec.ty);
+                }
+                PlanVal::Existing(FsValue::Undefined) => {
+                    has_undef = true;
+                    ty = ty.union(TypeSet::UNDEFINED);
+                }
+                PlanVal::Existing(_) => return None,
+            }
+        }
+        let repr = repr_opt?;
+        if has_undef && repr != Repr::Tagged {
+            return None;
+        }
+        if ty.is_empty() {
+            ty = TypeSet::ANY_JS;
+        }
+        let phi_idx = plan.phis.len();
+        plan.phis.push(FieldPhiSpec {
+            blk: bid,
+            repr,
+            ty,
+            incoming,
+        });
+        added_for_blk += 1;
+        merged.insert(off, PlanVal::Phi(phi_idx));
+    }
+    Some(merged)
+}
+
 fn run_scalar_replacement(func: &mut Func) -> PassStats {
     let (mut stats, dom, n) = (
         PassStats::default(),
         DomTree::compute(func),
         func.blocks.len(),
     );
-    let (mut children, mut in_edges, mut cands) =
-        (vec![Vec::new(); n], vec![0usize; n], Vec::new());
+    let mut rpo_pos = vec![None; n];
+    for (idx, &bid) in dom.rpo().iter().enumerate() {
+        rpo_pos[bid.index()] = Some(idx);
+    }
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    for (bid, blk) in func.blocks.iter_enumerated() {
+        blk.term.visit_edges(|dst, _| preds[dst.index()].push(bid));
+    }
+    let mut cands = Vec::new();
     for &bid in dom.rpo() {
-        if let Some(p) = dom.idom(bid) {
-            children[p.index()].push(bid);
-        }
-        func.blocks[bid]
-            .term
-            .visit_edges(|dst, _| in_edges[dst.index()] += 1);
         for &iid in &func.blocks[bid].insts {
             if let Op::Allocate(shape, words) = func.insts[iid].op
                 && let Some(obj) = func.insts[iid].result
@@ -333,8 +497,8 @@ fn run_scalar_replacement(func: &mut Func) -> PassStats {
         }
     }
     for cand in cands {
-        if let Some(info) = cand.analyze(func, &dom, &in_edges)
-            && let Some(plan) = cand.plan_sra(func, &children, &info)
+        if let Some(info) = cand.analyze(func, &dom, &preds, &rpo_pos)
+            && let Some(plan) = cand.plan_sra(func, &dom, &preds, &info)
         {
             commit_sra(func, cand, &info.offsets, plan, &mut stats);
         }
@@ -345,6 +509,35 @@ fn run_scalar_replacement(func: &mut Func) -> PassStats {
     stats
 }
 
+fn ensure_entry_undefined(func: &mut Func, cached: &mut Option<ValueId>) -> ValueId {
+    if let Some(v) = *cached {
+        return v;
+    }
+    let entry = func.entry;
+    for &iid in &func.blocks[entry].insts {
+        if matches!(func.insts[iid].op, Op::Const(ConstVal::Undefined))
+            && let Some(v) = func.insts[iid].result
+        {
+            *cached = Some(v);
+            return v;
+        }
+    }
+    let val = func.values.push(ValueData {
+        repr: Repr::Tagged,
+        ty: TypeSet::UNDEFINED,
+        def: Def::Inst(InstId::from_index(func.insts.len())),
+    });
+    let iid = func.insts.push(Inst {
+        op: Op::Const(ConstVal::Undefined),
+        result: Some(val),
+        fs: None,
+    });
+    func.values[val].def = Def::Inst(iid);
+    func.blocks[entry].insts.insert(0, iid);
+    *cached = Some(val);
+    val
+}
+
 fn commit_sra(
     func: &mut Func,
     cand: AllocCand,
@@ -352,7 +545,80 @@ fn commit_sra(
     plan: SraPlan,
     stats: &mut PassStats,
 ) {
-    for (site, orig_fs, fields) in plan.patches {
+    let mut undef_cache: Option<ValueId> = None;
+    let mut phi_vals: Vec<ValueId> = Vec::with_capacity(plan.phis.len());
+    for spec in &plan.phis {
+        let p_idx = u16::try_from(func.blocks[spec.blk].params.len())
+            .expect("field phi param count checked during planning");
+        let val = func.values.push(ValueData {
+            repr: spec.repr,
+            ty: spec.ty,
+            def: Def::Param(spec.blk, p_idx),
+        });
+        func.blocks[spec.blk].params.push(val);
+        phi_vals.push(val);
+    }
+    // Append incoming values onto every predecessor edge targeting each new field phi block.
+    for spec in &plan.phis {
+        for (&pred, &pv) in &spec.incoming {
+            let arg_val = match pv {
+                PlanVal::Existing(FsValue::Value(v)) => v,
+                PlanVal::Phi(idx) => phi_vals[idx],
+                PlanVal::Existing(FsValue::Undefined) => {
+                    ensure_entry_undefined(func, &mut undef_cache)
+                }
+                PlanVal::Existing(_) => unreachable!("validated during planning"),
+            };
+            let target_blk = spec.blk;
+            match &mut func.blocks[pred].term {
+                Terminator::Jump { target, args } => {
+                    if *target == target_blk {
+                        args.push(arg_val);
+                    }
+                }
+                Terminator::Branch {
+                    then_target,
+                    then_args,
+                    else_target,
+                    else_args,
+                    ..
+                } => {
+                    if *then_target == target_blk {
+                        then_args.push(arg_val);
+                    }
+                    if *else_target == target_blk {
+                        else_args.push(arg_val);
+                    }
+                }
+                Terminator::Switch {
+                    cases,
+                    default_target,
+                    default_args,
+                    ..
+                } => {
+                    for (_, target, args) in cases {
+                        if *target == target_blk {
+                            args.push(arg_val);
+                        }
+                    }
+                    if *default_target == target_blk {
+                        default_args.push(arg_val);
+                    }
+                }
+                Terminator::Return(_) | Terminator::Deopt { .. } => {}
+            }
+        }
+        stats.simplified += 1;
+    }
+
+    for (site, orig_fs, plan_fields) in plan.patches {
+        let fields = plan_fields
+            .into_iter()
+            .map(|pv| match pv {
+                PlanVal::Existing(fv) => fv,
+                PlanVal::Phi(idx) => FsValue::Value(phi_vals[idx]),
+            })
+            .collect();
         let aid = func.allocations.push(VirtualObject {
             shape: cand.shape,
             words: cand.words,
@@ -375,7 +641,16 @@ fn commit_sra(
         func.insts[iid].op = op;
         stats.simplified += 1;
     }
-    replace_uses(func, &plan.repls);
+    let repls: HashMap<ValueId, ValueId> = plan
+        .repls
+        .into_iter()
+        .filter_map(|(k, pv)| match pv {
+            PlanVal::Existing(FsValue::Value(v)) => Some((k, v)),
+            PlanVal::Phi(idx) => Some((k, phi_vals[idx])),
+            PlanVal::Existing(_) => None,
+        })
+        .collect();
+    replace_uses(func, &repls);
     for b_idx in 0..func.blocks.len() {
         let blk = &mut func.blocks[BlockId::from_index(b_idx)];
         let before = blk.insts.len();

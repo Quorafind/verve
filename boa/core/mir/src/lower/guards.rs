@@ -729,8 +729,66 @@ impl Lowerer<'_, '_> {
         self.store_t(to_store, addr, disp);
         Ok(None)
     }
+}
 
-    pub(super) fn lower_allocate(&mut self, shape: HeapRef, words: u16) -> ValRes {
+/// Scans the remaining instructions of the same basic block after `Op::Allocate(s, words)` and
+/// returns a bitmask of inline property slots (`bit k` = word `4 + k`, byte offset `32 + k * 8`)
+/// that are unconditionally overwritten by `Op::StoreField(obj, FieldKind::Fixed, off, val, _)`
+/// before any safepoint (`can_gc` / `can_throw` / `can_deopt`) or any other read/escape of `obj`.
+///
+/// Skipping `UNDEFINED_BITS` pre-initialization for those slots on the TLAB fast path is sound
+/// because neither GC nor deoptimization nor JS can observe `obj` before the stores complete.
+pub(super) fn compute_skip_init_mask(
+    func: &crate::Func,
+    obj: ValueId,
+    words: u16,
+    tail: &[crate::InstId],
+) -> u64 {
+    if words <= 4 {
+        return 0;
+    }
+    let mut mask = 0u64;
+    for &iid in tail {
+        let op = &func.insts[iid].op;
+        if let Op::StoreField(target, FieldKind::Fixed, off, val, _) = *op
+            && target == obj
+            && val != obj
+        {
+            if off >= 32 && off.is_multiple_of(8) {
+                let w = off / 8;
+                if w < u32::from(words) {
+                    let bit = w - 4;
+                    if bit < 64 {
+                        mask |= 1u64 << bit;
+                    }
+                }
+            }
+            continue;
+        }
+        let eff = op.effects();
+        if eff.can_gc || eff.can_throw || eff.can_deopt {
+            break;
+        }
+        let mut touches_obj = false;
+        op.visit_operands(|v| {
+            if v == obj {
+                touches_obj = true;
+            }
+        });
+        if touches_obj {
+            break;
+        }
+    }
+    mask
+}
+
+impl Lowerer<'_, '_> {
+    pub(super) fn lower_allocate(
+        &mut self,
+        shape: HeapRef,
+        words: u16,
+        skip_init_mask: u64,
+    ) -> ValRes {
         let bytes = i64::from(words.max(1)) * 8;
         let cursor = self.load_jcx_ptr(jit_context_offsets::CURSOR);
         let limit = self.load_jcx_ptr(jit_context_offsets::LIMIT);
@@ -772,9 +830,14 @@ impl Lowerer<'_, '_> {
             self.store_t(zero, cursor, jcx_offset(OBJECT_HASH_OFFSET));
         }
         if words > 4 {
-            let undef = self.iconst64(UNDEFINED_BITS);
+            let mut undef = None;
             for w in 4..words {
-                self.store_t(undef, cursor, i32::from(w) * 8);
+                let bit = usize::from(w - 4);
+                if bit < 64 && (skip_init_mask & (1u64 << bit)) != 0 {
+                    continue;
+                }
+                let u = *undef.get_or_insert_with(|| self.iconst64(UNDEFINED_BITS));
+                self.store_t(u, cursor, i32::from(w) * 8);
             }
         }
         let tag = self.iconst64(OBJECT_TAG);
