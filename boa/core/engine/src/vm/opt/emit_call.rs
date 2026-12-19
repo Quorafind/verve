@@ -9,8 +9,8 @@ use boa_jit_abi::{
     ObjectFlags, RuntimeFn, call_state,
 };
 use boa_mir::{
-    BitOp, CallTarget, ConstVal, FieldKind, FloatCmp, IntCmp, IntrinsicOp, OnOverflow, Op,
-    ProtectorId, Repr, Terminator, TypeSet, ValueId,
+    BitOp, CallTarget, ConstVal, FieldKind, FloatCmp, IntCmp, IntrinsicOp, ObjKindTest, OnOverflow,
+    Op, ProtectorId, Repr, Terminator, TypeSet, ValueId,
 };
 use rustc_hash::FxHashMap;
 
@@ -196,6 +196,72 @@ impl GraphCtx {
                     self.b.emit_void(Op::GuardNotHole(ret), Some(fs));
                     self.set_reg(dst, ret, TypeSet::NUMBER);
                 }
+                return Ok(false);
+            }
+
+            // Fast path 1k: inline `Array.isArray(x)` via `TestObjKind(IsArray)`, delegating
+            // `Proxy`/`Host`/`Boxed` objects to a cold `CallJs` so revoked Proxies throw `TypeError`.
+            if self.snap.array_is_array_fn == Some(target_cell)
+                && !matches!(self.inline_frame, Some(InlineFrame::Ctor { .. }))
+            {
+                let callee = self.reg_val(func);
+                let fref = self.consts.intern(target_cell);
+                self.b.emit_void(Op::GuardFunction(callee, fref), Some(fs));
+                if argc == 0 {
+                    let fval = self.c_val(ConstVal::Raw(RawValue::FALSE));
+                    self.set_reg(dst, fval, TypeSet::BOOL);
+                    return Ok(false);
+                }
+                self.is_pure_read_only = false;
+                let arg0 = self.state[start];
+                let kind = self.b.emit_val(
+                    Op::Intrinsic(IntrinsicOp::TestObjKind(arg0, ObjKindTest::IsArray)),
+                    None,
+                );
+                let two = self.c_i32(2);
+                let is_slow = self.b.emit_val(Op::CmpI32(IntCmp::Eq, kind, two), None);
+                let (fast_bb, slow_bb, merge_bb) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                let out = self
+                    .b
+                    .add_block_param(merge_bb, Repr::Tagged, TypeSet::BOOL);
+                self.b.terminate(Terminator::Branch {
+                    cond: is_slow,
+                    then_target: slow_bb,
+                    then_args: Vec::new(),
+                    else_target: fast_bb,
+                    else_args: Vec::new(),
+                });
+
+                self.b.switch_to_block(fast_bb);
+                let one = self.c_i32(1);
+                let is_arr = self.b.emit_val(Op::CmpI32(IntCmp::Eq, kind, one), None);
+                let boxed = self.box_bool_inverted(is_arr, false);
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![boxed],
+                });
+
+                self.b.switch_to_block(slow_bb);
+                let after_fs = self
+                    .after_call_frame_state(next_pc, dst)
+                    .ok_or(BuildFailure::Unsupported)?;
+                let this_val = self.reg_val(this_reg);
+                let call_args = self.state[start..start + argc].to_vec();
+                let slow_ret = self.b.emit_val(
+                    Op::CallJs(CallTarget::Dynamic(callee), this_val, call_args),
+                    Some(after_fs),
+                );
+                self.b.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![slow_ret],
+                });
+
+                self.b.switch_to_block(merge_bb);
+                self.set_reg(dst, out, TypeSet::BOOL);
                 return Ok(false);
             }
 
@@ -404,6 +470,9 @@ impl GraphCtx {
             if let Some(b) = self.snap.string_literal_bytes.get(idx).copied().flatten() {
                 self.latin1_char_vals.insert(v, Some(b));
             }
+            if let Some(Some(s)) = self.snap.string_literals.get(idx) {
+                self.const_str_vals.insert(v, s.clone());
+            }
             return Ok(v);
         }
         let Some(s) = self
@@ -418,8 +487,10 @@ impl GraphCtx {
         let tv = TracedValue::from_js_value(s.clone().into());
         let raw = tv.raw();
         drop(tv);
-        self.string_consts.push(s);
-        Ok(self.c_val(ConstVal::Raw(raw)))
+        self.string_consts.push(s.clone());
+        let v = self.c_val(ConstVal::Raw(raw));
+        self.const_str_vals.insert(v, s);
+        Ok(v)
     }
 
     pub(super) fn emit_store_literal(

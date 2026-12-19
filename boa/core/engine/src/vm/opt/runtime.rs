@@ -110,6 +110,9 @@ pub(crate) struct T2ExecCtx {
     pub(super) fast_call_depth: u32,
     /// Upper bound on `fast_call_depth` (`0` when stress/interrupt/limit checks force fallback).
     pub(super) fast_call_limit: u32,
+    /// Scratch slot passing the `value` half of a `[key, value]` `MapIterator` entry between
+    /// `ITER_STEP_MODE_ENTRY_BOTH` and the immediately following `ITER_STEP_MODE_TAKE_VAL`.
+    pub(super) iter_entry_val: core::cell::Cell<RawValue>,
 }
 
 const T2_SF_PC_OFFSET: i32 = offset_of!(T2ExecCtx, safepoint_ret_pc) as i32;
@@ -1169,6 +1172,7 @@ fn try_direct_t2_call(
         global_env_poisoned_ptr: env_poison_ptr,
         fast_call_depth: 0,
         fast_call_limit: child_fast_limit,
+        iter_entry_val: core::cell::Cell::new(RawValue::UNDEFINED),
     };
 
     // Relay live TLAB bump window directly from caller to callee to avoid double sync/refresh on
@@ -1629,6 +1633,7 @@ fn invoke_opt_code(
         global_env_poisoned_ptr: env_poison_ptr,
         fast_call_depth: 0,
         fast_call_limit,
+        iter_entry_val: core::cell::Cell::new(RawValue::UNDEFINED),
     };
     if launch.has_alloc {
         refresh_jit_bump(&mut exec_ctx, &context.heap);

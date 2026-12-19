@@ -69,7 +69,7 @@ const LARGE_CALLER_BYTECODE_LEN: usize = 1200;
 const DEOPT_SLOT_HEADROOM: usize = 64;
 /// Minimum MIR instruction ceiling for non-leaf inlining in compact callers (scaled up for
 /// larger callers like `raytrace::trace` up to `MAX_INLINE_MIR_INSTS_CAP`).
-const MIN_INLINE_MIR_INSTS: usize = 520;
+const MIN_INLINE_MIR_INSTS: usize = 720;
 const MAX_INLINE_MIR_INSTS_CAP: usize = 1200;
 /// Extra MIR instruction headroom granted to loop-free small helpers (`<= SMALL_LEAF_MAX_LEN`,
 /// e.g. `Vec3` arithmetic methods) so scalar replacement (SRA) still eliminates temporary objects.

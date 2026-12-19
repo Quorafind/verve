@@ -2241,3 +2241,85 @@ fn gvn_folds_nested_test_shape_and_prunes_dead_poly_arm() {
         "dead polymorphic arms must be pruned by const_fold + dce"
     );
 }
+
+#[test]
+fn o31_typeof_fusion_dce_eliminates_unused_runtime_typeof_and_lowers() {
+    use crate::ir::{JsTypeTag, ObjKindTest};
+    use crate::lower::{LowerOptions, lower_to_clif_text};
+    use boa_jit_abi::RuntimeFn;
+
+    let mut b = FuncBuilder::new();
+    let p0 = b.emit_val(Op::Param(0), None);
+    // Unused `CallRuntime(RuntimeFn::TypeOf)` left behind after `typeof x === "string"` fusion.
+    let _dead_typeof = b.emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![p0]), None);
+    let is_str = b.emit_val(
+        Op::Intrinsic(IntrinsicOp::TestTypeTag(p0, JsTypeTag::String)),
+        None,
+    );
+    let is_num = b.emit_val(
+        Op::Intrinsic(IntrinsicOp::TestTypeTag(p0, JsTypeTag::Number)),
+        None,
+    );
+    let obj_kind = b.emit_val(
+        Op::Intrinsic(IntrinsicOp::TestObjKind(p0, ObjKindTest::TypeOfObject)),
+        None,
+    );
+    let arr_kind = b.emit_val(
+        Op::Intrinsic(IntrinsicOp::TestObjKind(p0, ObjKindTest::IsArray)),
+        None,
+    );
+    let bb_str = b.create_block();
+    let bb_other = b.create_block();
+    let bb_num = b.create_block();
+    let bb_obj = b.create_block();
+    branch(&mut b, is_str, bb_str, vec![], bb_other, vec![]);
+
+    b.switch_to_block(bb_str);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(1)), None);
+    let one_box = b.emit_val(Op::BoxInt32(one), None);
+    b.terminate(Terminator::Return(one_box));
+
+    b.switch_to_block(bb_other);
+    branch(&mut b, is_num, bb_num, vec![], bb_obj, vec![]);
+
+    b.switch_to_block(bb_num);
+    let two = b.emit_val(Op::Const(ConstVal::Int32(2)), None);
+    let two_box = b.emit_val(Op::BoxInt32(two), None);
+    b.terminate(Terminator::Return(two_box));
+
+    b.switch_to_block(bb_obj);
+    let sum = b.emit_val(Op::AddI32(obj_kind, arr_kind, OnOverflow::Wrap), None);
+    let sum_box = b.emit_val(Op::BoxInt32(sum), None);
+    b.terminate(Terminator::Return(sum_box));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops(&func, |op| matches!(
+            op,
+            Op::CallRuntime(RuntimeFn::TypeOf, _)
+        )),
+        1
+    );
+
+    run_default_pipeline_checked(&mut func).expect("pipeline must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(
+        count_ops(&func, |op| matches!(
+            op,
+            Op::CallRuntime(RuntimeFn::TypeOf, _)
+        )),
+        0,
+        "unused CallRuntime(TypeOf) must be eliminated by DCE after typeof fusion"
+    );
+
+    let clif = lower_to_clif_text(
+        &func,
+        &LowerOptions {
+            verify_clif: true,
+            ..LowerOptions::default()
+        },
+    )
+    .expect("TestTypeTag and TestObjKind must lower to valid verified CLIF");
+    assert!(!clif.is_empty());
+}

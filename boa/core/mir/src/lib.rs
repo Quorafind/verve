@@ -21,8 +21,8 @@ pub use index::{
 };
 pub use ir::{
     BitOp, Block, CallTarget, ConstVal, Def, DeoptReason, FieldKind, FloatCmp, FrameState, FsValue,
-    Func, Inst, IntCmp, IntrinsicOp, OnOverflow, Op, OpSignature, OperandRepr, Repr, Terminator,
-    TypeSet, TypedArrayKind, ValueData, VirtualObject,
+    Func, Inst, IntCmp, IntrinsicOp, JsTypeTag, ObjKindTest, OnOverflow, Op, OpSignature,
+    OperandRepr, Repr, Terminator, TypeSet, TypedArrayKind, ValueData, VirtualObject,
 };
 pub use pass::{
     IntRange, PassStats, PipelineStats, const_fold, dce, escape_and_forward, gvn, licm,

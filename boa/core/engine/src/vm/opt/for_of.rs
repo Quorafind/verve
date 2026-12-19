@@ -22,8 +22,9 @@ use crate::vm::opcode::{Instruction, RegisterOperand};
 
 use super::graph::{BuildFailure, DecodedInst, GraphCtx, branch_target};
 use super::helpers::{
-    ITER_STEP_DEOPT_BITS, ITER_STEP_MODE_DISCARD, ITER_STEP_MODE_ENTRY_KEY,
-    ITER_STEP_MODE_ENTRY_VALUE, ITER_STEP_MODE_NORMAL,
+    ITER_STEP_DEOPT_BITS, ITER_STEP_MODE_DISCARD, ITER_STEP_MODE_ENTRY_BOTH,
+    ITER_STEP_MODE_ENTRY_KEY, ITER_STEP_MODE_ENTRY_VALUE, ITER_STEP_MODE_NORMAL,
+    ITER_STEP_MODE_TAKE_VAL,
 };
 use super::snapshot::u32_off;
 
@@ -687,13 +688,13 @@ impl GraphCtx {
         let v_idx = usize::from(entry.val_local);
         let key_live = k_idx >= 128 || ((live_at_body >> k_idx) & 1) != 0;
         let val_live = v_idx >= 128 || ((live_at_body >> v_idx) & 1) != 0;
-        if key_live && val_live {
-            return Err(BuildFailure::Unsupported);
-        }
-        let (step_mode, target_idx, dead_idx) = if key_live {
-            (ITER_STEP_MODE_ENTRY_KEY, k_idx, v_idx)
+        let both_live = key_live && val_live;
+        let step_mode = if both_live {
+            ITER_STEP_MODE_ENTRY_BOTH
+        } else if key_live {
+            ITER_STEP_MODE_ENTRY_KEY
         } else {
-            (ITER_STEP_MODE_ENTRY_VALUE, v_idx, k_idx)
+            ITER_STEP_MODE_ENTRY_VALUE
         };
         let body_bb = *self
             .pc_to_block
@@ -766,9 +767,26 @@ impl GraphCtx {
 
         self.b.switch_to_block(body_jump_bb);
         let mut body_state = self.state.clone();
-        let undef_dead = self.c_val(ConstVal::Undefined);
-        body_state[target_idx] = gen_val;
-        body_state[dead_idx] = undef_dead;
+        if both_live {
+            let take_mode = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_i32(
+                ITER_STEP_MODE_TAKE_VAL,
+            )));
+            let val_v = self.b.emit_val(
+                Op::CallRuntime(RuntimeFn::IterStep, vec![idx_tagged, take_mode]),
+                Some(done_fs),
+            );
+            body_state[k_idx] = gen_val;
+            body_state[v_idx] = val_v;
+        } else {
+            let undef_dead = self.c_val(ConstVal::Undefined);
+            let (target_idx, dead_idx) = if key_live {
+                (k_idx, v_idx)
+            } else {
+                (v_idx, k_idx)
+            };
+            body_state[target_idx] = gen_val;
+            body_state[dead_idx] = undef_dead;
+        }
         self.b.terminate(Terminator::Jump {
             target: body_bb,
             args: body_state,

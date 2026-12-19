@@ -223,6 +223,7 @@ pub(crate) fn trace_active_t2_execs(active: &[*const T2ExecCtx], visitor: &mut V
         // SAFETY: `exec_ptr` is registered by `T2ActiveExecGuard` and lives on an active frame.
         let exec = unsafe { &*exec_ptr };
         visitor.visit_raw_value_slot(raw_value_slot_ref(&exec.cur_global_bits));
+        visitor.visit_raw_value_slot(raw_value_slot_ref(&exec.iter_entry_val));
         if let Some(opt_cell) = CellPtr::from_addr(exec.opt_cell) {
             visitor.visit_cell(opt_cell);
             trace_opt_const_pool(opt_cell, visitor);

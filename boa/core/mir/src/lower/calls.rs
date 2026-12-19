@@ -132,6 +132,22 @@ impl Lowerer<'_, '_> {
         Ok(self.b.ins().stack_load(self.ptr_ty, I64, ret_slot, 0))
     }
 
+    /// Emits a read-only, GC-free, non-throwing runtime call (e.g. `TypeOf` / `StrictEq`) with
+    /// no safepoint frame-state registration, exception check, or invalidation check.
+    pub(super) fn lower_pure_runtime_call(&mut self, rt_fn: RuntimeFn, args: &[ValueId]) -> ValRes {
+        let mut call_args = Vec::with_capacity(args.len() + 1);
+        call_args.push(self.jcx);
+        for &a in args {
+            call_args.push(self.clif_val(a)?);
+        }
+        let table = self.load_jcx_ptr(jit_context_offsets::RUNTIME_TABLE);
+        let fn_ptr = self.load_t(self.ptr_ty, table, jcx_offset(rt_fn.table_byte_offset()));
+        let sig_ref = self.runtime_call_sig(args.len());
+        let call = self.b.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+        self.meta.call_frame_states.push(None);
+        Ok(self.b.inst_results(call)[0])
+    }
+
     pub(super) fn lower_call_runtime(
         &mut self,
         rt_fn: RuntimeFn,

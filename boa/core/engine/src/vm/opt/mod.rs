@@ -178,7 +178,8 @@ pub(crate) fn try_enter_t2(
     }
     let sfi_opt = frame.code_block.sfi.get();
     let bc_len = frame.code_block.bytecode.bytes.len();
-    if !should_compile_t2(fb_cell, sfi_opt, bc_len, opts.tier) {
+    let has_osr_rejected = frame.code_block.has_osr_rejected();
+    if !should_compile_t2(fb_cell, sfi_opt, bc_len, has_osr_rejected, opts.tier) {
         return None;
     }
 
@@ -272,12 +273,39 @@ pub(crate) fn try_enter_osr(
     }
 
     let flags = FeedbackVector::flags(fb_cell);
+    if context.vm.frame().code_block.is_osr_rejected(loop_pc) {
+        // Once an OSR-rejected hot loop has accumulated plenty of backedges (so surrounding
+        // outer loops and trailing code have warmed their feedback), pre-enqueue background
+        // whole-function T2 so the very next invocation enters optimized code without cold deopts.
+        let use_bg = opts.tier == TierMode::Default
+            && !opts.t2_sync
+            && opts.background
+            && bg::bg_jit_enabled();
+        if from_backedge
+            && use_bg
+            && FeedbackVector::profiler_ticks(fb_cell) >= 2048
+            && FeedbackVector::optimized_code(fb_cell).is_none()
+            && (flags
+                & (feedback_flags::T2_QUEUED
+                    | feedback_flags::T2_FAILED
+                    | feedback_flags::NO_SPECULATION))
+                == 0
+        {
+            let sfi_opt = context.vm.frame().code_block.sfi.get();
+            let deopts = sfi_opt.map_or(0, |s| SharedFunctionInfo::from_cell(s).deopt_count());
+            if deopts == 0 {
+                let base_code =
+                    sfi_opt.and_then(|s| SharedFunctionInfo::from_cell(s).baseline_code_cell());
+                let _ = compile_and_install_t2(context, fb_cell, base_code);
+            }
+        }
+        return None;
+    }
     if (flags
         & (feedback_flags::OSR_QUEUED
             | feedback_flags::OSR_FAILED
             | feedback_flags::NO_SPECULATION))
         != 0
-        || context.vm.frame().code_block.is_osr_rejected(loop_pc)
     {
         return None;
     }
@@ -325,6 +353,7 @@ fn should_compile_t2(
     fb_cell: CellPtr,
     sfi_opt: Option<CellPtr>,
     bc_len: usize,
+    has_osr_rejected: bool,
     tier: TierMode,
 ) -> bool {
     if tier == TierMode::T2Eager {
@@ -352,7 +381,7 @@ fn should_compile_t2(
     let ticks = FeedbackVector::profiler_ticks(fb_cell);
     if ticks >= T2_TICK_THRESHOLD.saturating_mul(backoff_u16) {
         let enough_invocs = if deopts == 0 {
-            FeedbackVector::osr_code(fb_cell).is_none() || invocs >= 3
+            FeedbackVector::osr_code(fb_cell).is_none() || has_osr_rejected || invocs >= 3
         } else {
             invocs >= 8u32.saturating_mul(backoff_u32)
         };
@@ -418,9 +447,10 @@ fn compile_and_install_t2(
             if invocs >= MAX_NEEDS_FB_INVOCATIONS {
                 FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
             } else if context.vm.jit_options.tier != TierMode::T2Eager {
+                let step = if context.vm.frame().pc == 0 { 8 } else { 1 };
                 FeedbackVector::set_t2_retry_after_invoc(
                     fb_root.cell_ptr(),
-                    invocs.saturating_add(8),
+                    invocs.saturating_add(step),
                 );
             }
             return None;

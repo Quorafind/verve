@@ -817,3 +817,183 @@ fn o30_t2_nested_for_of_break_does_not_corrupt_iterators() {
     crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
     assert_eq!(got_def, expected);
 }
+
+#[test]
+fn o31_map_for_of_entry_both_live_and_deopt_fallback() {
+    let script = r#"
+        function diffMaps(prev, next, extra) {
+            let sum = 0;
+            let keys = 0;
+            for (const [k, item] of prev) {
+                const cur = next.get(k);
+                if (cur === undefined) {
+                    sum -= item.v;
+                } else if (cur.v !== item.v) {
+                    sum += cur.v - item.v;
+                }
+                keys += typeof k === 'string' ? k.length : (typeof k === 'symbol' ? 3 : 1);
+            }
+            // Nested [k, v] map loops exercise non-reentrant scratch slot handoff + GC pressure.
+            for (const [k1, v1] of extra) {
+                for (const [k2, v2] of extra) {
+                    sum += (k1.length + k2.length) * (v1 + v2);
+                }
+            }
+            return sum + keys;
+        }
+
+        function sumEntries(src) {
+            let acc = 0;
+            for (const [k, v] of src) {
+                acc += (typeof k === 'string' ? k.length : k) * 10 + v;
+            }
+            return acc;
+        }
+
+        const sym = Symbol('s');
+        const prev = new Map();
+        const next = new Map();
+        for (let i = 0; i < 60; i++) {
+            const k = i === 5 ? sym : ('key_' + i + '_long_string_to_hit_rc_pin');
+            prev.set(k, { v: i, pad: 'p' + i });
+            if (i % 3 !== 0) {
+                next.set(k, { v: i % 2 === 0 ? i + 7 : i, pad: 'q' + i });
+            }
+        }
+        const extra = new Map([['aa', 2], ['bbb', 5], ['c', 1]]);
+
+        let out = 0;
+        for (let r = 0; r < 6; r++) {
+            out += diffMaps(prev, next, extra);
+        }
+
+        // Warm on Map, then pass an Array of pairs + custom iterable to trigger entry-step deopt.
+        const m = new Map([['a', 1], ['bb', 2], ['ccc', 3]]);
+        for (let i = 0; i < 12; i++) {
+            out += sumEntries(m);
+        }
+        out += sumEntries([[1, 4], [2, 5], ['dd', 6]]);
+        const custom = {
+            [Symbol.iterator]() {
+                let i = 0;
+                const rows = [['x', 9], ['yy', 8]];
+                return {
+                    next() {
+                        return i < rows.length ? { value: rows[i++], done: false } : { value: undefined, done: true };
+                    }
+                };
+            }
+        };
+        out += sumEntries(custom);
+        out
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o31 map");
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager o31 map");
+    assert_eq!(got_eager, expected);
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o31 map");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+}
+
+#[test]
+fn o31_typeof_fusion_and_array_is_array_fast_paths() {
+    let script = r#"
+        function classify(x) {
+            let mask = 0;
+            if (typeof x === 'number') mask |= 1;
+            if ('string' === typeof x) mask |= 2;
+            if (typeof x === 'boolean') mask |= 4;
+            if (typeof x === 'undefined') mask |= 8;
+            if (typeof x === 'symbol') mask |= 16;
+            if (typeof x === 'bigint') mask |= 32;
+            if (typeof x === 'object') mask |= 64;
+            if (typeof x === 'function') mask |= 128;
+            if (typeof x !== 'string') mask |= 256;
+            if (typeof x == 'object') mask |= 512;
+            if (typeof x != 'number') mask |= 1024;
+            if (typeof x === 'not_a_type') mask |= 2048;
+            switch (typeof x) {
+                case 'number': mask |= 4096; break;
+                case 'object': mask |= 8192; break;
+                case 'function': mask |= 16384; break;
+                default: mask |= 32768; break;
+            }
+            return mask;
+        }
+
+        function checkArr(x) {
+            const a = Array.isArray(x) ? 1 : 0;
+            const b = Array.isArray() ? 2 : 0;
+            const c = Array.isArray(x, 123) ? 4 : 0;
+            return a | b | c;
+        }
+
+        function plainFn() {}
+        const boundFn = plainFn.bind(null);
+        const proxyArr = new Proxy([1, 2], {});
+        const proxyObj = new Proxy({ a: 1 }, {});
+        const proxyFn = new Proxy(plainFn, {});
+        const samples = [
+            0, 42, 3.5, NaN,
+            '', 'abc', 'a'.repeat(40) + 'b'.repeat(40),
+            true, false,
+            undefined, null,
+            Symbol('x'), 123n,
+            {}, [1, 2], new Map(), new Uint8Array(4), new Date(0), /ab/,
+            plainFn, boundFn, Math.abs, Array.isArray,
+            proxyArr, proxyObj, proxyFn,
+        ];
+
+        let acc = '';
+        for (let iter = 0; iter < 12; iter++) {
+            let sum = 0;
+            for (let i = 0; i < samples.length; i++) {
+                sum += classify(samples[i]) * (i + 1);
+                sum += checkArr(samples[i]) * (i + 3);
+            }
+            if (iter === 11) acc += String(sum);
+        }
+
+        // Revoked Proxy MUST still throw TypeError on Array.isArray.
+        const rev = Proxy.revocable([1, 2, 3], {});
+        const beforeRevoke = checkArr(rev.proxy);
+        rev.revoke();
+        let threw = 0;
+        try {
+            checkArr(rev.proxy);
+        } catch (e) {
+            if (e instanceof TypeError) threw = 1;
+        }
+        acc + '|' + beforeRevoke + '|' + threw
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o31 typeof");
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager o31 typeof");
+    assert_eq!(got_eager, expected);
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("def o31 typeof");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+}

@@ -252,6 +252,7 @@ pub(crate) struct OptSnapshot {
     pub(crate) math_fns: Vec<(MathIntrinsic, CellPtr)>,
     pub(crate) array_push_fn: Option<CellPtr>,
     pub(crate) array_pop_fn: Option<CellPtr>,
+    pub(crate) array_is_array_fn: Option<CellPtr>,
     pub(crate) regexp_exec_fn: Option<CellPtr>,
     pub(crate) parse_float_fn: Option<CellPtr>,
     pub(crate) number_fn: Option<CellPtr>,
@@ -408,6 +409,7 @@ impl OptSnapshot {
             snapshot_array_shapes(array_base_shape, array_proto, code);
         let (string_literals, string_literal_raws, string_literal_bytes) =
             snapshot_string_literals(context, code);
+        let array_ctor_obj = context.intrinsics().constructors().array().constructor();
         let array_proto_obj = context.intrinsics().constructors().array().prototype();
         let string_proto_obj = context.intrinsics().constructors().string().prototype();
         let regexp_proto_obj = context.intrinsics().constructors().regexp().prototype();
@@ -417,6 +419,8 @@ impl OptSnapshot {
         let set_proto_obj = set_ctor.prototype();
         let array_push_fn = snapshot_builtin_method(&array_proto_obj, "push", Array::push);
         let array_pop_fn = snapshot_builtin_method(&array_proto_obj, "pop", Array::pop);
+        let array_is_array_fn =
+            snapshot_builtin_method(&array_ctor_obj, "isArray", Array::is_array);
         let regexp_exec_fn = snapshot_builtin_method(&regexp_proto_obj, "exec", RegExp::exec);
         let parse_float_fn = Some(
             crate::object::JsObject::from(context.intrinsics().objects().parse_float()).cell_ptr(),
@@ -498,6 +502,7 @@ impl OptSnapshot {
             math_fns,
             array_push_fn,
             array_pop_fn,
+            array_is_array_fn,
             regexp_exec_fn,
             parse_float_fn,
             number_fn,
@@ -1181,15 +1186,13 @@ fn snapshot_proto_dict_slots(
 /// (`Math`, `Reflect`, `Object`) so calls like `Math.floor`, `Reflect.get`, `Object.keys` hit
 /// fast dictionary loads instead of colliding with `Map.prototype.get` or stalling on `NeedsFeedback`.
 fn snapshot_builtin_obj_dict_slots(context: &Context, code: &CodeBlock) -> Vec<Vec<DictSlot>> {
+    let ctors = context.intrinsics().constructors();
     let objs = [
         context.intrinsics().objects().math().cell_ptr(),
         context.intrinsics().objects().reflect().cell_ptr(),
-        context
-            .intrinsics()
-            .constructors()
-            .object()
-            .constructor()
-            .cell_ptr(),
+        ctors.object().constructor().cell_ptr(),
+        ctors.array().constructor().cell_ptr(),
+        ctors.number().constructor().cell_ptr(),
     ];
     let mut merged: Vec<Vec<DictSlot>> = vec![Vec::new(); code.ic.len()];
     for obj in objs {

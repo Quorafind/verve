@@ -2550,9 +2550,23 @@ pub(super) const ITER_STEP_MODE_DISCARD: i32 = 1;
 pub(super) const ITER_STEP_MODE_ENTRY_VALUE: i32 = 2;
 /// `RuntimeFn::IterStep` mode: `for (const [k, v] of expr)` with dead `v`, returning `k`.
 pub(super) const ITER_STEP_MODE_ENTRY_KEY: i32 = 3;
+/// `RuntimeFn::IterStep` mode: `for (const [k, v] of expr)` with both `k` and `v` live,
+/// returning `k` and stashing `v` into `T2ExecCtx::iter_entry_val`.
+pub(super) const ITER_STEP_MODE_ENTRY_BOTH: i32 = 4;
+/// `RuntimeFn::IterStep` mode: reads and clears `T2ExecCtx::iter_entry_val` right after
+/// `ITER_STEP_MODE_ENTRY_BOTH`.
+pub(super) const ITER_STEP_MODE_TAKE_VAL: i32 = 5;
 /// Internal sentinel returned by `rt_t2_iter_step` (never escapes to JS) instructing T2 to
 /// deoptimize back to `IteratorNext` without advancing the iterator.
 pub(super) const ITER_STEP_DEOPT_BITS: u64 = OTHER_TAG | 3;
+
+#[inline]
+const fn is_entry_step_mode(mode: i32) -> bool {
+    matches!(
+        mode,
+        ITER_STEP_MODE_ENTRY_VALUE | ITER_STEP_MODE_ENTRY_KEY | ITER_STEP_MODE_ENTRY_BOTH
+    )
+}
 
 #[inline]
 fn pop_generic_iter_slot(exec: &mut T2ExecCtx, context: &mut crate::Context, slot: usize) {
@@ -2581,6 +2595,18 @@ pub(super) extern "C" fn rt_t2_iter_step(
     // SAFETY: `exec.context` points to the live active `Context`.
     let context = unsafe { &mut *exec.context };
 
+    let mode = RawValue::from_bits(mode_bits)
+        .as_i32()
+        .unwrap_or(ITER_STEP_MODE_NORMAL);
+    if mode == ITER_STEP_MODE_TAKE_VAL {
+        let val_raw = exec.iter_entry_val.replace(RawValue::UNDEFINED);
+        let bits = val_raw.to_bits();
+        if is_external_rc_bits(bits) {
+            pin_rc_return(exec, context, TracedValue::clone_from_raw(val_raw));
+        }
+        return bits;
+    }
+
     let slot = RawValue::from_bits(neg_slot_bits)
         .as_i32()
         .filter(|&n| n < 0)
@@ -2588,9 +2614,6 @@ pub(super) extern "C" fn rt_t2_iter_step(
     let Some(slot) = slot else {
         return HOLE_BITS;
     };
-    let mode = RawValue::from_bits(mode_bits)
-        .as_i32()
-        .unwrap_or(ITER_STEP_MODE_NORMAL);
 
     // Zero-GC fast paths (no heap allocation, no JS execution, no safepoint/bump-sync overhead).
     if let Some((stepper, iter_cell)) = context
@@ -2600,17 +2623,20 @@ pub(super) extern "C" fn rt_t2_iter_step(
         .get(slot)
         .and_then(|r| r.stepper().map(|s| (s, r.iterator_cell_ptr())))
     {
-        if mode == ITER_STEP_MODE_ENTRY_VALUE || mode == ITER_STEP_MODE_ENTRY_KEY {
+        if is_entry_step_mode(mode) {
             if matches!(stepper, Stepper::Map) && entry_destructuring_is_unobservable(context) {
                 match MapIterator::advance_entry_raw_cell(iter_cell) {
                     RawMapStep::Next(k_raw, Some(v_raw)) => {
                         if let Some(rec_mut) = context.vm.frame_mut().iterators.get_mut(slot) {
                             rec_mut.finish_unboxed_raw_step(Some((k_raw, Some(v_raw))));
                         }
-                        let out = if mode == ITER_STEP_MODE_ENTRY_KEY {
-                            k_raw
-                        } else {
+                        if mode == ITER_STEP_MODE_ENTRY_BOTH {
+                            exec.iter_entry_val.set(v_raw);
+                        }
+                        let out = if mode == ITER_STEP_MODE_ENTRY_VALUE {
                             v_raw
+                        } else {
+                            k_raw
                         };
                         let bits = out.to_bits();
                         if is_external_rc_bits(bits) {
@@ -2710,7 +2736,7 @@ pub(super) extern "C" fn rt_t2_iter_step(
                 RawMapStep::NotApplicable => {}
             }
         }
-    } else if mode == ITER_STEP_MODE_ENTRY_VALUE || mode == ITER_STEP_MODE_ENTRY_KEY {
+    } else if is_entry_step_mode(mode) {
         return ITER_STEP_DEOPT_BITS;
     }
 

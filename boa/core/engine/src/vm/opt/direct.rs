@@ -414,6 +414,7 @@ impl DirectT2Callback {
             global_env_poisoned_ptr: ptr::null(),
             fast_call_depth: 0,
             fast_call_limit: 0,
+            iter_entry_val: Cell::new(RawValue::UNDEFINED),
         };
         Some(DirectT2Batch {
             entry_ptr: target.entry_ptr,
@@ -655,6 +656,7 @@ fn invoke_direct(
         global_env_poisoned_ptr: ptr::null(),
         fast_call_depth: 0,
         fast_call_limit: 0,
+        iter_entry_val: Cell::new(RawValue::UNDEFINED),
     };
 
     let mut out_ret = RawValue::UNDEFINED.to_bits();
@@ -907,6 +909,7 @@ pub(crate) fn try_for_each_dense_t2(
         global_env_poisoned_ptr: env_poison_ptr,
         fast_call_depth: 0,
         fast_call_limit,
+        iter_entry_val: Cell::new(RawValue::UNDEFINED),
     };
     if meta.has_alloc {
         refresh_jit_bump(&mut exec_ctx, &context.heap);

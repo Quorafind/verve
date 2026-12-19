@@ -12,8 +12,8 @@ use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{RuntimeFn, compare_bits, type_bits};
 use boa_mir::{
     BitOp, BlockId, ConstVal, DeoptReason, FloatCmp, FrameState, FsId, FsValue, Func, FuncBuilder,
-    FunctionRef, HeapRef, IntCmp, IntrinsicOp, OnOverflow, Op, Reg, Repr, Terminator, TypeSet,
-    ValueId,
+    FunctionRef, HeapRef, IntCmp, IntrinsicOp, JsTypeTag, ObjKindTest, OnOverflow, Op, Reg, Repr,
+    Terminator, TypeSet, ValueId,
 };
 use boa_string::JsString;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1444,6 +1444,10 @@ pub(super) struct GraphCtx {
     /// Per-block-leader entry bitmask of virtual registers proven to hold a canonical 1-byte
     /// Latin-1 immortal `StringCell` along all paths from entry (outer function / OSR only).
     pub(super) latin1_char_reg_in: FxHashMap<u32, u128>,
+    /// Maps dynamic `CallRuntime(RuntimeFn::TypeOf, [v])` results back to `v` for `typeof v === <lit>` fusion.
+    pub(super) typeof_src_vals: FxHashMap<ValueId, ValueId>,
+    /// Maps compile-time string-literal SSA values to their `JsString` content for `typeof` fusion.
+    pub(super) const_str_vals: FxHashMap<ValueId, JsString>,
     /// Verified synchronous array `for-of` loop lowering plan for the outer function.
     pub(super) for_of: ForOfPlan,
     /// Enclosing outer-frame `try/catch/finally` handler ranges `[start, end)` (empty when none).
@@ -1557,6 +1561,8 @@ impl GraphCtx {
             perm_str_vals: FxHashSet::default(),
             latin1_char_vals: FxHashMap::default(),
             latin1_char_reg_in: FxHashMap::default(),
+            typeof_src_vals: FxHashMap::default(),
+            const_str_vals: FxHashMap::default(),
             for_of,
             try_handler_ranges,
             cur_outer_pc: 0,
@@ -1630,6 +1636,8 @@ impl GraphCtx {
             perm_str_vals: FxHashSet::default(),
             latin1_char_vals: FxHashMap::default(),
             latin1_char_reg_in: FxHashMap::default(),
+            typeof_src_vals: FxHashMap::default(),
+            const_str_vals: FxHashMap::default(),
             for_of: ForOfPlan::default(),
             try_handler_ranges: Vec::new(),
             cur_outer_pc: 0,
@@ -2097,13 +2105,17 @@ impl GraphCtx {
                     };
                 let res = if let Some(s) = folded {
                     let raw = crate::value::inner::pack_string_leaf(s.clone());
-                    self.string_consts.push(s);
-                    self.c_val(ConstVal::Raw(raw))
+                    self.string_consts.push(s.clone());
+                    let v = self.c_val(ConstVal::Raw(raw));
+                    self.const_str_vals.insert(v, s);
+                    v
                 } else {
-                    let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
                     let v = self.reg_val(value);
-                    self.b
-                        .emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![v]), Some(fs))
+                    let res = self
+                        .b
+                        .emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![v]), None);
+                    self.typeof_src_vals.insert(res, v);
+                    res
                 };
                 self.set_reg(value, res, TypeSet::STRING);
             }
@@ -2436,7 +2448,9 @@ impl GraphCtx {
             });
             return Some(true);
         }
-        let cond = if is_identity_safe_ty(l_ty) || is_identity_safe_ty(r_ty) {
+        let cond = if let Some(fused) = self.try_emit_typeof_cmp(lhs, rhs) {
+            fused
+        } else if is_identity_safe_ty(l_ty) || is_identity_safe_ty(r_ty) {
             let (a, b) = (self.reg_val(lhs), self.reg_val(rhs));
             self.b.emit_val(Op::CmpTaggedIdentity(a, b), None)
         } else if l_ty == TypeSet::DOUBLE || r_ty == TypeSet::DOUBLE {
@@ -2894,6 +2908,116 @@ impl GraphCtx {
         self.emit_strict_eq_bool_inner(lhs, rhs, Some(slot), pc)
     }
 
+    /// Fuses `typeof x ===/!==/==/!= "<type>"` into branchless `TestTypeTag` or `TestObjKind`
+    /// with a cold runtime fallback for `Proxy`/`Host`/`Boxed` objects so the unused
+    /// `CallRuntime(RuntimeFn::TypeOf)` on the hot path is eliminated by MIR DCE.
+    fn try_emit_typeof_cmp(
+        &mut self,
+        lhs: RegisterOperand,
+        rhs: RegisterOperand,
+    ) -> Option<ValueId> {
+        let (lv, rv) = (self.reg_val(lhs), self.reg_val(rhs));
+        let (orig_v, lit_val, lit_str) = if let Some(&src) = self.typeof_src_vals.get(&lv)
+            && let Some(s) = self.const_str_vals.get(&rv).cloned()
+        {
+            (src, rv, s)
+        } else if let Some(&src) = self.typeof_src_vals.get(&rv)
+            && let Some(s) = self.const_str_vals.get(&lv).cloned()
+        {
+            (src, lv, s)
+        } else {
+            return None;
+        };
+        let tag = match lit_str.as_str().as_latin1() {
+            Some(b"number") => Some(JsTypeTag::Number),
+            Some(b"string") => Some(JsTypeTag::String),
+            Some(b"boolean") => Some(JsTypeTag::Boolean),
+            Some(b"symbol") => Some(JsTypeTag::Symbol),
+            Some(b"bigint") => Some(JsTypeTag::BigInt),
+            #[cfg(not(feature = "annex-b"))]
+            Some(b"undefined") => Some(JsTypeTag::Undefined),
+            #[cfg(feature = "annex-b")]
+            Some(b"undefined") => {
+                return Some(self.emit_typeof_obj_kind_bool(
+                    orig_v,
+                    lit_val,
+                    ObjKindTest::TypeOfUndefined,
+                ));
+            }
+            Some(b"object") => {
+                return Some(self.emit_typeof_obj_kind_bool(
+                    orig_v,
+                    lit_val,
+                    ObjKindTest::TypeOfObject,
+                ));
+            }
+            Some(b"function") => {
+                return Some(self.emit_typeof_obj_kind_bool(
+                    orig_v,
+                    lit_val,
+                    ObjKindTest::TypeOfFunction,
+                ));
+            }
+            _ => return Some(self.c_val(ConstVal::Bool(false))),
+        };
+        tag.map(|t| {
+            self.b
+                .emit_val(Op::Intrinsic(IntrinsicOp::TestTypeTag(orig_v, t)), None)
+        })
+    }
+
+    fn emit_typeof_obj_kind_bool(
+        &mut self,
+        orig_v: ValueId,
+        lit_val: ValueId,
+        kind: ObjKindTest,
+    ) -> ValueId {
+        let k = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::TestObjKind(orig_v, kind)), None);
+        let two = self.c_i32(2);
+        let is_slow = self.b.emit_val(Op::CmpI32(IntCmp::Eq, k, two), None);
+        let (fast_bb, slow_bb, merge_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let out = self.b.add_block_param(merge_bb, Repr::Bool, TypeSet::BOOL);
+        self.b.terminate(Terminator::Branch {
+            cond: is_slow,
+            then_target: slow_bb,
+            then_args: Vec::new(),
+            else_target: fast_bb,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(fast_bb);
+        let one = self.c_i32(1);
+        let fast_res = self.b.emit_val(Op::CmpI32(IntCmp::Eq, k, one), None);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![fast_res],
+        });
+
+        self.b.switch_to_block(slow_bb);
+        let slow_ty = self
+            .b
+            .emit_val(Op::CallRuntime(RuntimeFn::TypeOf, vec![orig_v]), None);
+        let raw_eq = self.b.emit_val(
+            Op::CallRuntime(RuntimeFn::StrictEq, vec![slow_ty, lit_val]),
+            None,
+        );
+        let t_raw = self.c_val(ConstVal::Raw(RawValue::TRUE));
+        let slow_res = self.b.emit_val(Op::CmpTaggedIdentity(raw_eq, t_raw), None);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![slow_res],
+        });
+
+        self.b.switch_to_block(merge_bb);
+        out
+    }
+
     fn emit_strict_eq_bool_inner(
         &mut self,
         lhs: RegisterOperand,
@@ -2901,6 +3025,9 @@ impl GraphCtx {
         slot: Option<IndexOperand>,
         pc: u32,
     ) -> Option<ValueId> {
+        if let Some(fused) = self.try_emit_typeof_cmp(lhs, rhs) {
+            return Some(fused);
+        }
         let (l_ty, r_ty) = (
             self.state_ty[usize::from(lhs)],
             self.state_ty[usize::from(rhs)],
@@ -3011,6 +3138,9 @@ impl GraphCtx {
         slot: IndexOperand,
         pc: u32,
     ) -> Option<ValueId> {
+        if let Some(fused) = self.try_emit_typeof_cmp(lhs, rhs) {
+            return Some(fused);
+        }
         let (l_ty, r_ty) = (
             self.state_ty[usize::from(lhs)],
             self.state_ty[usize::from(rhs)],

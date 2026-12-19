@@ -471,6 +471,15 @@ impl CodeBlock {
         loop_pc != 0 && self.osr_rejected_pcs.get().contains(&loop_pc)
     }
 
+    /// Returns `true` if any loop in this `CodeBlock` was rejected by T2 OSR, signaling that
+    /// whole-function T2 compilation should not wait behind another loop's installed OSR entry.
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_osr_rejected(&self) -> bool {
+        self.osr_rejected_pcs.get().iter().any(|&pc| pc != 0)
+    }
+
     /// Records `loop_pc` as permanently rejected by T2 OSR; returns `true` when all slots are
     /// full and the caller should fall back to setting function-wide `OSR_FAILED`.
     #[cfg(feature = "jit")]

@@ -140,7 +140,13 @@ impl Lowerer<'_, '_> {
             Op::StoreHeaderShape(o, s) => self.lower_store_header_shape(*o, *s)?,
             Op::CallSelf(a) => Some(self.lower_call_self(a, req_fs(fs)?)?),
             Op::CallJs(t, r, a) => Some(self.lower_call_js(*t, *r, a, req_fs(fs)?)?),
-            Op::CallRuntime(f, a) => Some(self.lower_call_runtime(*f, a, req_fs(fs)?)?),
+            Op::CallRuntime(f, a) => {
+                Some(if matches!(f, RuntimeFn::TypeOf | RuntimeFn::StrictEq) {
+                    self.lower_pure_runtime_call(*f, a)?
+                } else {
+                    self.lower_call_runtime(*f, a, req_fs(fs)?)?
+                })
+            }
             Op::CallNative(b, r, a) => Some(self.lower_call_native(*b, *r, a, req_fs(fs)?)?),
             Op::Intrinsic(op) => Some(self.lower_intrinsic(*op, fs)?),
         };
@@ -448,6 +454,8 @@ impl Lowerer<'_, '_> {
                 Ok(self.b.ins().uextend(I32, byte))
             }
             IntrinsicOp::StringChar(s, idx) => self.lower_string_char(s, idx, req_fs(fs)?),
+            IntrinsicOp::TestTypeTag(v, tag) => self.lower_test_type_tag(v, tag),
+            IntrinsicOp::TestObjKind(v, kind) => self.lower_test_obj_kind(v, kind),
         }
     }
 

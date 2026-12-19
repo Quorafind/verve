@@ -2,13 +2,13 @@
 
 use boa_jit_abi::{
     ARRAY_BUFFER_DATA_OFFSET, ARRAY_BUFFER_FLAG_DETACHED, ARRAY_BUFFER_FLAG_RESIZABLE,
-    ARRAY_BUFFER_FLAGS_OFFSET, ARRAY_FLAGS_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_FLAGS_OFFSET,
-    HEAP_SHAPE_BIT, HEAP_STRING_TAG, HOLE_BITS, InstanceType, JS_STRING_LEN_OFFSET, NULL_BITS,
-    OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET, OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags,
-    SHAPE_ELEMENTS_KIND_OFFSET, SHAPE_INSTANCE_TYPE_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG,
-    TAG_MASK, TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET,
-    TYPED_ARRAY_BYTE_OFFSET_OFFSET, TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET,
-    UNDEFINED_BITS, jit_context_offsets,
+    ARRAY_BUFFER_FLAGS_OFFSET, ARRAY_FLAGS_OFFSET, BIGINT_TAG, BOOLEAN_TAG, ELEMENTS_DATA_OFFSET,
+    ELEMENTS_FLAGS_OFFSET, HEAP_SHAPE_BIT, HEAP_STRING_TAG, HOLE_BITS, InstanceType,
+    JS_STRING_LEN_OFFSET, NULL_BITS, OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET,
+    OBJECT_HASH_OFFSET, OBJECT_TAG, ObjectFlags, SHAPE_ELEMENTS_KIND_OFFSET,
+    SHAPE_INSTANCE_TYPE_OFFSET, STRING_CELL_LEN_OFFSET, STRING_TAG, SYMBOL_TAG, TAG_MASK,
+    TYPED_ARRAY_ARRAY_LENGTH_OFFSET, TYPED_ARRAY_BUFFER_OFFSET, TYPED_ARRAY_BYTE_OFFSET_OFFSET,
+    TYPED_ARRAY_FLAGS_OFFSET, TYPED_ARRAY_KIND_OFFSET, UNDEFINED_BITS, jit_context_offsets,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
@@ -16,7 +16,10 @@ use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Type, Value};
 
 use crate::index::{FsId, HeapRef, ProtectorId, ValueId};
-use crate::ir::{ConstVal, Def, DeoptReason, FieldKind, IntrinsicOp, Op, Repr, TypedArrayKind};
+use crate::ir::{
+    ConstVal, Def, DeoptReason, FieldKind, IntrinsicOp, JsTypeTag, ObjKindTest, Op, Repr,
+    TypedArrayKind,
+};
 use crate::snapshot::Dependency;
 
 use super::{LowerError, Lowerer, OptVal, ValRes, jcx_offset, repr_to_clif};
@@ -113,6 +116,118 @@ impl Lowerer<'_, '_> {
         let ok = self.lower_test_not_rc(val)?;
         self.emit_guard_check(ok, fs, DeoptReason::TypeMismatch)?;
         Ok(None)
+    }
+
+    /// Branchless NaN-box tag predicate returning `I8` (`0` or `1`).
+    pub(super) fn lower_test_type_tag(&mut self, val: ValueId, tag: JsTypeTag) -> ValRes {
+        let v = self.clif_val(val)?;
+        if matches!(tag, JsTypeTag::Undefined) {
+            let undef = self.iconst64(UNDEFINED_BITS);
+            return Ok(self.b.ins().icmp(IntCC::Equal, v, undef));
+        }
+        let top16 = self.b.ins().ushr_imm_s(v, 48);
+        #[allow(clippy::cast_possible_truncation)]
+        let hi = |t: u64| i64::from((t >> 48) as u16);
+        Ok(match tag {
+            JsTypeTag::Number => self.is_number_top16(top16),
+            JsTypeTag::String => {
+                let is_ext = self.b.ins().icmp_imm_s(IntCC::Equal, top16, hi(STRING_TAG));
+                let is_heap = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, top16, hi(HEAP_STRING_TAG));
+                self.b.ins().bor(is_ext, is_heap)
+            }
+            JsTypeTag::Boolean => self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, top16, hi(BOOLEAN_TAG)),
+            JsTypeTag::Symbol => self.b.ins().icmp_imm_s(IntCC::Equal, top16, hi(SYMBOL_TAG)),
+            JsTypeTag::BigInt => self.b.ins().icmp_imm_s(IntCC::Equal, top16, hi(BIGINT_TAG)),
+            JsTypeTag::Undefined => unreachable!(),
+        })
+    }
+
+    /// Tests a value's object `InstanceType`, returning `I32`: `0` (false), `1` (true), or
+    /// `2` (encountered `Proxy`/`Host`/`Boxed` object requiring runtime fallback).
+    pub(super) fn lower_test_obj_kind(&mut self, val: ValueId, kind: ObjKindTest) -> ValRes {
+        let v = self.clif_val(val)?;
+        let (chk_shape, non_obj_bb, done_bb) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.append_block_param(done_bb, I32);
+        let is_obj = self.is_object_tag(v);
+        self.b.ins().brif(is_obj, chk_shape, &[], non_obj_bb, &[]);
+
+        self.b.switch_to_block(chk_shape);
+        let ptr = self.untag_pointer(v);
+        let raw_hdr = self.load_t(I64, ptr, 0);
+        let shape = self.b.ins().band_imm_s(raw_hdr, -8);
+        let itype = self.load_t(I8, shape, jcx_offset(SHAPE_INSTANCE_TYPE_OFFSET));
+        let is_slow = self.b.ins().icmp_imm_s(
+            IntCC::UnsignedGreaterThanOrEqual,
+            itype,
+            i64::from(InstanceType::Proxy as u8),
+        );
+        let zero = self.b.ins().iconst(I32, 0);
+        let one = self.b.ins().iconst(I32, 1);
+        let two = self.b.ins().iconst(I32, 2);
+        let fast = match kind {
+            ObjKindTest::TypeOfObject | ObjKindTest::TypeOfFunction => {
+                let is_fn = self.b.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    itype,
+                    i64::from(InstanceType::Function as u8),
+                );
+                let is_bound = self.b.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    itype,
+                    i64::from(InstanceType::BoundFunction as u8),
+                );
+                let callable = self.b.ins().bor(is_fn, is_bound);
+                if matches!(kind, ObjKindTest::TypeOfFunction) {
+                    self.b.ins().select(callable, one, zero)
+                } else {
+                    self.b.ins().select(callable, zero, one)
+                }
+            }
+            ObjKindTest::TypeOfUndefined => zero,
+            ObjKindTest::IsArray => {
+                let is_arr = self.b.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    itype,
+                    i64::from(InstanceType::Array as u8),
+                );
+                self.b.ins().select(is_arr, one, zero)
+            }
+        };
+        let obj_res = self.b.ins().select(is_slow, two, fast);
+        self.b.ins().jump(done_bb, &[BlockArg::Value(obj_res)]);
+
+        self.b.switch_to_block(non_obj_bb);
+        let non_obj_res = match kind {
+            ObjKindTest::TypeOfObject => {
+                let null_c = self.iconst64(NULL_BITS);
+                let is_null = self.b.ins().icmp(IntCC::Equal, v, null_c);
+                let z = self.b.ins().iconst(I32, 0);
+                let o = self.b.ins().iconst(I32, 1);
+                self.b.ins().select(is_null, o, z)
+            }
+            ObjKindTest::TypeOfUndefined => {
+                let undef_c = self.iconst64(UNDEFINED_BITS);
+                let is_undef = self.b.ins().icmp(IntCC::Equal, v, undef_c);
+                let z = self.b.ins().iconst(I32, 0);
+                let o = self.b.ins().iconst(I32, 1);
+                self.b.ins().select(is_undef, o, z)
+            }
+            ObjKindTest::TypeOfFunction | ObjKindTest::IsArray => self.b.ins().iconst(I32, 0),
+        };
+        self.b.ins().jump(done_bb, &[BlockArg::Value(non_obj_res)]);
+
+        self.b.switch_to_block(done_bb);
+        Ok(self.b.block_params(done_bb)[0])
     }
 
     pub(super) fn lower_test_dense_array(&mut self, obj: ValueId, proto_ref: HeapRef) -> ValRes {
