@@ -66,19 +66,19 @@ impl NativeWeakMap {
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline]
     pub(crate) fn get_raw(&self, key: boa_heap::CellPtr, hash: u32) -> Option<boa_heap::RawValue> {
         self.0.0.get_hashed(key, hash)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline]
     pub(crate) fn contains_key_raw(&self, key: boa_heap::CellPtr, hash: u32) -> bool {
         self.0.0.contains_key_hashed(key, hash)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline]
     pub(crate) fn insert_raw(
         &mut self,
@@ -92,7 +92,7 @@ impl NativeWeakMap {
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline]
     pub(crate) fn remove_raw(&mut self, key: boa_heap::CellPtr, hash: u32) -> bool {
         if let Some(prev) = self.0.0.remove_hashed(key, hash) {

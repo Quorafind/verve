@@ -468,7 +468,7 @@ fn jit_options_with_lazily_compiled_functions() {
                 .to_std_string_escaped(),
         );
         assert_eq!(crate::vm::jit_unavailable(), None);
-        if cfg!(target_arch = "x86_64") {
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             let stats = context.jit_stats();
             assert!(stats.compiled > 0, "lazy: {lazy}, stats: {stats:?}");
             assert!(stats.entries > 0, "lazy: {lazy}, stats: {stats:?}");

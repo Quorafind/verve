@@ -106,12 +106,13 @@ pub(super) fn resume_deopted_direct_t2(
             if let Some(base_code) = SharedFunctionInfo::from_cell(sfi).baseline_code_cell() {
                 CodeCell::set_opt_code(base_code, None);
             }
+            // SAFETY: `opt_root` roots the live `OptCode`.
+            let reason = unsafe {
+                OptCode::from_cell(opt_root.cell_ptr()).deopt_layouts[deopt_id as usize].reason
+            };
+            context.vm.baseline.record_deopt(reason);
             let deopts = SharedFunctionInfo::increment_deopt_count(sfi);
             if super::opt_trace_enabled() {
-                // SAFETY: `opt_root` roots the live `OptCode`.
-                let reason = unsafe {
-                    OptCode::from_cell(opt_root.cell_ptr()).deopt_layouts[deopt_id as usize].reason
-                };
                 let pc = materialized_chain.first().map_or(0, |f| f.pc);
                 eprintln!(
                     "[deopt] kind=direct reason={reason:?} pc={pc} deopts={deopts} fn={}",
@@ -219,6 +220,7 @@ pub(super) fn handle_t2_deopt(
     if !(rc_pin_spill || (is_osr && reason == DeoptReason::Unreached))
         && let Some(fb) = context.vm.frame().feedback.get()
     {
+        context.vm.baseline.record_deopt(reason);
         let sfi_opt = context.vm.frame().code_block.sfi.get();
         let base_code =
             sfi_opt.and_then(|sfi| SharedFunctionInfo::from_cell(sfi).baseline_code_cell());

@@ -5,7 +5,9 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "aarch64", test))]
+mod aarch64;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod code_cell;
 #[cfg(target_arch = "x86_64")]
 mod compiler;
@@ -15,98 +17,129 @@ mod emit_ic;
 mod emit_ops;
 #[cfg(target_arch = "x86_64")]
 mod ic_stubs;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod runtime;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod trampoline;
 
 use std::ops::ControlFlow;
 use std::rc::Rc;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::time::Instant;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use boa_jit_abi::TierState;
 use boa_masm::exec::{CodeLimits, LiveCode};
 
 use crate::Context;
+use crate::vm::jit_compat::DEOPT_REASON_COUNT;
 use crate::vm::options::TierMode;
 use crate::vm::{CompletionRecord, JitOptions, JitStats, JitUnavailable};
 
-#[cfg(target_arch = "x86_64")]
-use crate::object::shape::v2::TempRoot;
-#[cfg(target_arch = "x86_64")]
-use crate::vm::CodeBlock;
-#[cfg(target_arch = "x86_64")]
-use crate::vm::cache_ir::CacheIrStub;
-#[cfg(target_arch = "x86_64")]
-use crate::vm::feedback::FeedbackVector;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::vm::opt::runtime::{T2SafepointTrampoline, T2Trampolines, build_runtime_table};
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use {
+    crate::object::shape::v2::TempRoot,
+    crate::vm::CodeBlock,
+    crate::vm::cache_ir::CacheIrStub,
+    crate::vm::feedback::FeedbackVector,
+    crate::vm::sfi::SharedFunctionInfo,
+    boa_heap::CellPtr,
+    code_cell::CodeCell,
+    trampoline::{T1Exit, T1RuntimeCtx, T1Trampoline},
+};
+
+#[cfg(target_arch = "aarch64")]
+use aarch64::{IcStubCache, compile_baseline};
 #[cfg(target_arch = "x86_64")]
-use crate::vm::sfi::SharedFunctionInfo;
-#[cfg(target_arch = "x86_64")]
-use boa_heap::CellPtr;
-#[cfg(target_arch = "x86_64")]
-use code_cell::CodeCell;
+use compiler::compile_baseline;
 #[cfg(target_arch = "x86_64")]
 use ic_stubs::IcStubCache;
-#[cfg(target_arch = "x86_64")]
-use trampoline::{T1Exit, T1RuntimeCtx, T1Trampoline};
 
 /// Per-`Vm` state for the T1 baseline JIT compiler and executable-memory accounting.
 #[derive(Debug)]
 pub(crate) struct BaselineEngine {
     live: Rc<LiveCode>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     trampoline_live: Rc<LiveCode>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     trampoline: Option<T1Trampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_call_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_alloc_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_construct_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_add_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_array_push_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_set_keyed_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_regexp_bool_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_set_array_length_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_concat_slice_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_add_chain_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_string_append_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_string_append_chain_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_new_map_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_new_set_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_get_sync_iter_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_iter_step_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_reflect_get_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_in_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_instance_of_trampoline: Option<T2SafepointTrampoline>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     t2_runtime_table: Option<Box<[*const u8; boa_jit_abi::RuntimeFn::COUNT]>>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     ic_stubs: IcStubCache,
     compiled: u64,
     rejected: u64,
     entries: u64,
+    t1_compiled: u64,
+    t1_entries: u64,
+    t2_compiled: u64,
+    t2_osr_compiled: u64,
+    t2_entries: u64,
+    t2_osr_entries: u64,
+    t2_rejected: u64,
+    deopts: u64,
+    deopts_by_reason: [u64; DEOPT_REASON_COUNT],
     compile_time: std::time::Duration,
     unavailable: Option<JitUnavailable>,
+}
+
+fn jit_stats_on_drop_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        ["BOA_T2_STATS", "BOA_JIT_STATS"].iter().any(|var| {
+            std::env::var_os(var).is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+        })
+    })
+}
+
+impl Drop for BaselineEngine {
+    fn drop(&mut self) {
+        if jit_stats_on_drop_enabled() && (self.compiled > 0 || self.entries > 0 || self.deopts > 0)
+        {
+            eprintln!("{}", self.stats().format_summary());
+        }
+    }
 }
 
 impl BaselineEngine {
@@ -120,57 +153,66 @@ impl BaselineEngine {
         let live = Rc::new(LiveCode::new(limits));
         Self {
             live,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             trampoline_live: Rc::new(LiveCode::unlimited()),
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_call_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_alloc_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_construct_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_add_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_array_push_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_set_keyed_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_regexp_bool_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_set_array_length_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_concat_slice_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_add_chain_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_string_append_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_string_append_chain_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_new_map_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_new_set_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_get_sync_iter_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_iter_step_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_reflect_get_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_in_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_instance_of_trampoline: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             t2_runtime_table: None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             ic_stubs: IcStubCache::new(),
             compiled: 0,
             rejected: 0,
             entries: 0,
+            t1_compiled: 0,
+            t1_entries: 0,
+            t2_compiled: 0,
+            t2_osr_compiled: 0,
+            t2_entries: 0,
+            t2_osr_entries: 0,
+            t2_rejected: 0,
+            deopts: 0,
+            deopts_by_reason: [0; DEOPT_REASON_COUNT],
             compile_time: std::time::Duration::ZERO,
-            unavailable: if cfg!(target_arch = "x86_64") {
+            unavailable: if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
                 None
             } else {
                 Some(JitUnavailable::NoExecutableMemory)
@@ -185,6 +227,15 @@ impl BaselineEngine {
             compiled: self.compiled,
             rejected: self.rejected,
             entries: self.entries,
+            t1_compiled: self.t1_compiled,
+            t1_entries: self.t1_entries,
+            t2_compiled: self.t2_compiled,
+            t2_osr_compiled: self.t2_osr_compiled,
+            t2_entries: self.t2_entries,
+            t2_osr_entries: self.t2_osr_entries,
+            t2_rejected: self.t2_rejected,
+            deopts: self.deopts,
+            deopts_by_reason: self.deopts_by_reason,
             code_bytes: self.live.total_bytes(),
             live_code_bytes: self.live.live_bytes(),
             live_functions: self.live.regions(),
@@ -192,8 +243,8 @@ impl BaselineEngine {
         }
     }
 
-    /// Compiles (or reuses) shared native x86-64 machine code for a `CacheIR` stub pattern.
-    #[cfg(target_arch = "x86_64")]
+    /// Compiles (or reuses) shared native machine code for a `CacheIR` stub pattern.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) fn compile_ic_stub(&mut self, stub: &CacheIrStub, char_table_ptr: usize) -> usize {
         if self.unavailable.is_some() {
             return 0;
@@ -201,35 +252,60 @@ impl BaselineEngine {
         self.ic_stubs.get_or_compile(stub, char_table_ptr)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
     #[must_use]
     pub(crate) const fn is_unavailable(&self) -> bool {
         self.unavailable.is_some()
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
     #[must_use]
     pub(crate) const fn live_code(&self) -> &Rc<LiveCode> {
         &self.live
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
-    pub(crate) fn record_entry(&mut self) {
+    pub(crate) fn record_t2_entry(&mut self, is_osr: bool) {
         self.entries += 1;
+        if is_osr {
+            self.t2_osr_entries += 1;
+        } else {
+            self.t2_entries += 1;
+        }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
-    pub(crate) fn record_compiled(&mut self, elapsed: std::time::Duration) {
+    pub(crate) fn record_t2_compiled(&mut self, elapsed: std::time::Duration, is_osr: bool) {
         self.compiled += 1;
+        if is_osr {
+            self.t2_osr_compiled += 1;
+        } else {
+            self.t2_compiled += 1;
+        }
         self.compile_time += elapsed;
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline]
+    pub(crate) fn record_t2_rejected(&mut self) {
+        self.rejected += 1;
+        self.t2_rejected += 1;
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline]
+    pub(crate) fn record_deopt(&mut self, reason: boa_mir::DeoptReason) {
+        self.deopts += 1;
+        let idx = crate::vm::jit_compat::deopt_reason_index(reason);
+        self.deopts_by_reason[idx] += 1;
+    }
+
     /// Returns a stable cached pointer to the T2 `RuntimeFn` dispatch table.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
     pub(crate) fn ensure_t2_runtime_table_ptr(&mut self) -> usize {
         if let Some(table) = &self.t2_runtime_table {
@@ -243,7 +319,7 @@ impl BaselineEngine {
     }
 
     /// Ensures all shared T2 safepoint trampolines are compiled and returns their pointers.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) fn ensure_t2_trampolines(&mut self) -> T2Trampolines {
         if self.unavailable.is_some() {
             return T2Trampolines::null();
@@ -387,7 +463,7 @@ impl BaselineEngine {
     }
 
     /// Ensures the single shared entry/exit trampoline is compiled.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn ensure_trampoline(&mut self) -> Option<&T1Trampoline> {
         if self.unavailable.is_some() {
             return None;
@@ -403,26 +479,26 @@ impl BaselineEngine {
     }
 }
 
-/// Checks whether the active top JS frame should run in T1 (compiling it if hot or eager) and
-/// executes it in native x86-64 machine code until it returns, yields, or throws out of the frame.
+/// Checks whether the active top JS frame should run in native JIT code (T1/T2/OSR) and
+/// executes it until it returns, yields, or throws out of the frame.
 ///
 /// Returns `None` when the frame should remain in T0.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn try_enter_t1(_context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
     None
 }
 
 /// Checks whether the active top JS frame should run in T1 (compiling it if hot or eager) and
-/// executes it in native x86-64 machine code until it returns, yields, or throws out of the frame.
+/// executes it in native machine code until it returns, yields, or throws out of the frame.
 ///
 /// Returns `None` when the frame should remain in T0.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn try_enter_t1(context: &mut Context) -> Option<ControlFlow<CompletionRecord>> {
     try_enter_t1_at_depth(context, 0)
 }
 
 /// Attempts to enter T1 for the active top frame at the given native inline call depth.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn try_enter_t1_at_depth(
     context: &mut Context,
     native_depth: u32,
@@ -436,7 +512,7 @@ pub(crate) fn try_enter_t1_at_depth(
         return None;
     }
     #[cfg(feature = "fuzz")]
-    {
+    if context.instructions_remaining != usize::MAX {
         return None;
     }
 
@@ -447,7 +523,7 @@ pub(crate) fn try_enter_t1_at_depth(
     {
         return Some(flow);
     }
-    if let Some(flow) = crate::vm::opt::try_enter_t2(context, code_root.cell_ptr()) {
+    if let Some(flow) = crate::vm::opt::try_enter_t2(context, Some(code_root.cell_ptr())) {
         return Some(flow);
     }
     Some(execute_t1_frame(
@@ -457,7 +533,7 @@ pub(crate) fn try_enter_t1_at_depth(
     ))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn should_compile_frame(context: &Context, opts: &JitOptions) -> bool {
     if opts.threshold == 0 || matches!(opts.tier, TierMode::T1Eager | TierMode::T2Eager) {
         return true;
@@ -471,7 +547,7 @@ fn should_compile_frame(context: &Context, opts: &JitOptions) -> bool {
     score >= opts.threshold
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Option<CellPtr> {
     let cb_cell = context.vm.frame().code_block.cell_ptr();
     let existing_sfi = context.vm.frame().code_block.sfi.get();
@@ -512,7 +588,7 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
             _ => None,
         })
         .collect();
-    let compiled = compiler::compile_baseline(
+    let compiled = compile_baseline(
         &cb,
         &string_consts,
         opts.max_bytecode_len,
@@ -526,6 +602,7 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
         let code_ptr = boxed.cell_ptr();
         SharedFunctionInfo::set_baseline_code(live_sfi, code_ptr);
         context.vm.baseline.compiled += 1;
+        context.vm.baseline.t1_compiled += 1;
         context.vm.baseline.compile_time += elapsed;
         Some(code_ptr)
     } else {
@@ -535,7 +612,7 @@ fn ensure_frame_baseline_code(context: &mut Context, opts: &JitOptions) -> Optio
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn execute_t1_frame(
     context: &mut Context,
     code_cell_ptr: CellPtr,
@@ -544,6 +621,7 @@ fn execute_t1_frame(
     let code_root = TempRoot::new(code_cell_ptr);
     let frame_depth = context.vm.frames.len();
     context.vm.baseline.entries += 1;
+    context.vm.baseline.t1_entries += 1;
 
     loop {
         let frame = context.vm.frame();

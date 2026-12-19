@@ -11,7 +11,6 @@ use core::cell::{Cell, RefCell};
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::collections::HashMap;
 
 use boa_heap::{
     CELL_ALIGN, CellHeader, CellKind, CellPtr, CellRef, CellShape, Heap, HeapCell, RawGlobalSlot,
@@ -118,11 +117,11 @@ pub(crate) struct DescriptorEntry {
     pub(crate) details: PropertyDetails,
 }
 
-/// Prefix-shared property descriptor table (`<= 8` linear scan, `> 8` lazy hash index).
+/// Prefix-shared property descriptor table (`<= 8` linear scan, `> 8` deterministic lazy hash index).
 #[derive(Debug, Default)]
 pub(crate) struct DescriptorArrayData {
     entries: RefCell<Vec<DescriptorEntry>>,
-    index: RefCell<Option<HashMap<PropertyKey, u32>>>,
+    index: RefCell<Option<FxHashMap<PropertyKey, u32>>>,
 }
 
 impl Trace for DescriptorArrayData {
@@ -522,10 +521,16 @@ pub(crate) struct ShapeCell {
 }
 
 /// Byte offset of `ShapeCell::instance_type` (`u8`) readable directly by JIT IC guards.
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) const SHAPE_INSTANCE_TYPE_OFFSET: usize = offset_of!(ShapeCell, instance_type);
 /// Byte offset of `ShapeCell::elements_kind` (`u8`) readable directly by JIT IC guards.
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) const SHAPE_ELEMENTS_KIND_OFFSET: usize = offset_of!(ShapeCell, elements_kind);
 
 const _: () = {
@@ -1124,7 +1129,7 @@ impl ShapeCell {
         borrow_transitions(cell_ptr_from_raw_value(self.transitions.get())?).lookup_property(key)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[must_use]
     pub(crate) fn lookup_add_property_transition(
         &self,

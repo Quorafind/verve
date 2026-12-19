@@ -494,7 +494,7 @@ impl BuiltInCallable<'_, '_> {
             .intrinsics()
             .templates()
             .native_function()
-            .create_in(
+            .create_native_function_in(
                 NativeFunctionObject {
                     f: NativeFunction::from_fn_ptr(self.function),
                     name: self.name.clone(),
@@ -502,7 +502,8 @@ impl BuiltInCallable<'_, '_> {
                     call_with_this: false,
                     realm: Some(self.realm.clone()),
                 },
-                vec![JsValue::new(self.length), JsValue::new(self.name)],
+                self.length,
+                self.name,
                 self.heap,
             );
 

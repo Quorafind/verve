@@ -848,7 +848,7 @@ pub(crate) fn cell_function_set_home_object(cell: CellPtr, obj: &JsObject) {
 
 /// Returns `(resolved_code, realm_global_cell, env_clean)` for an ordinary JS function cell
 /// without allocating or triggering GC.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_function_inline_info(
@@ -873,7 +873,7 @@ pub(crate) fn cell_function_inline_info(
 
 /// Returns `(resolved_code, realm_global_cell, env_clean, is_derived)` for an ordinary/class
 /// constructor without class fields or private methods, without allocating or triggering GC.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_function_ctor_info(
@@ -911,7 +911,7 @@ pub(crate) fn cell_function_ctor_info(
 
 /// Returns `(ctor_shape, super_ctor_cell)` for a derived class constructor whose `[[Prototype]]`
 /// directly points to another JS function object, without allocating or triggering GC.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_ctor_super_ptr(cell: CellPtr) -> Option<(CellPtr, CellPtr)> {
@@ -927,7 +927,7 @@ pub(crate) fn cell_ctor_super_ptr(cell: CellPtr) -> Option<(CellPtr, CellPtr)> {
 
 /// Returns `(realm_global_cell, env_clean, env_ctx_bits)` for a direct pure-T2 callback call
 /// without allocating or triggering GC.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_function_direct_info(
@@ -1568,7 +1568,7 @@ thread_local! {
         Box::leak(Box::new(core::array::from_fn(|_| HeapRefCell::new(OrderedMap::new()))));
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 pub(crate) fn cell_map_get_raw(cell: CellPtr, key: RawValue) -> Result<Option<RawValue>, ()> {
     if !cell_is_map(cell) {
@@ -1582,7 +1582,7 @@ pub(crate) fn cell_map_get_raw(cell: CellPtr, key: RawValue) -> Result<Option<Ra
     Ok(map.get_raw(key))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_map_has_raw(cell: CellPtr, key: RawValue) -> Option<bool> {
@@ -1597,7 +1597,7 @@ pub(crate) fn cell_map_has_raw(cell: CellPtr, key: RawValue) -> Option<bool> {
     Some(map.contains_raw(key))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_map_delete_raw(cell: CellPtr, key: RawValue) -> Option<bool> {
@@ -1613,7 +1613,7 @@ pub(crate) fn cell_map_delete_raw(cell: CellPtr, key: RawValue) -> Option<bool> 
     Some(map.remove_raw(key))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_map_set_raw(cell: CellPtr, key: RawValue, val: RawValue) -> bool {
@@ -1627,7 +1627,7 @@ pub(crate) fn cell_map_set_raw(cell: CellPtr, key: RawValue, val: RawValue) -> b
     true
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_set_add_raw(cell: CellPtr, val: RawValue) -> Option<bool> {
@@ -1643,7 +1643,7 @@ pub(crate) fn cell_set_add_raw(cell: CellPtr, val: RawValue) -> Option<bool> {
     Some(added)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 #[must_use]
 pub(crate) fn cell_set_delete_raw(cell: CellPtr, val: RawValue) -> Option<bool> {

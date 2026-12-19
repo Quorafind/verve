@@ -63,7 +63,8 @@ pub(crate) mod sampling;
 pub(crate) mod shadow_stack;
 #[cfg(feature = "jit")]
 pub use jit_compat::{
-    JitOptions, JitStats, JitUnavailable, jit_unavailable, object_layout_checked,
+    DEOPT_REASON_COUNT, DEOPT_REASON_NAMES, JitOptions, JitStats, JitUnavailable, jit_unavailable,
+    object_layout_checked,
 };
 #[cfg(feature = "flowgraph")]
 pub mod flowgraph;
@@ -162,19 +163,19 @@ pub struct Vm {
     pub(crate) jit_check_pending: Cell<bool>,
 
     /// Active T2 safepoint records pushed around GC-capable `CallGeneric` transitions.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) active_t2_safepoints: Vec<opt::runtime::ActiveT2Safepoint>,
 
     /// Active outermost `T2ExecCtx` pointers carrying stack-linked `NativeT2Link` safepoint chains.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) active_t2_execs: Vec<*const opt::runtime::T2ExecCtx>,
 
     /// Reusable external-RC pin stack for active T2 frames (avoids per-call `Vec` allocation).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) t2_rc_pin_pool: Vec<crate::heap::TracedValue>,
 
     /// Per-VM background T2 compiler queue and moving-GC roots for in-flight jobs.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) bg_opt: opt::bg::BgOptState,
 
     /// Reusable `boa_regex` R2 JIT backtracking stack (avoids per-call TLS `RefCell` borrow).
@@ -314,13 +315,13 @@ impl Vm {
             baseline,
             #[cfg(feature = "jit")]
             jit_check_pending: Cell::new(false),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
             active_t2_safepoints: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
             active_t2_execs: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
             t2_rc_pin_pool: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
             bg_opt: opt::bg::BgOptState::new(),
             regex_bt_stack: Vec::new(),
             #[cfg(feature = "trace")]

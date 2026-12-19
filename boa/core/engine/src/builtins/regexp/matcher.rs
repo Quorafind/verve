@@ -651,43 +651,59 @@ fn replace_literal_latin1_jit(
     jit: &JitRegex,
     bt_buf: &mut Vec<u64>,
 ) -> Option<(JsString, usize)> {
-    let first = jit
-        .find_range_latin1_with_bt(hay, start, DEFAULT_MAX_STEPS, bt_buf)
-        .ok()?;
-    let Some((f_start, f_end)) = first else {
-        return Some((input.clone(), 0));
-    };
-    let mut out = Latin1JsStringBuilder::with_capacity(hay.len());
-    out.extend_from_slice(&hay[..f_start]);
-    out.extend_from_slice(repl);
-    let mut next_source = f_end;
     if !global {
-        if next_source < hay.len() {
-            out.extend_from_slice(&hay[next_source..]);
+        let first = jit
+            .find_range_latin1_with_bt(hay, start, DEFAULT_MAX_STEPS, bt_buf)
+            .ok()?;
+        let Some((f_start, f_end)) = first else {
+            return Some((input.clone(), 0));
+        };
+        let mut out = Latin1JsStringBuilder::with_capacity(hay.len());
+        out.extend_from_slice(&hay[..f_start]);
+        out.extend_from_slice(repl);
+        if f_end < hay.len() {
+            out.extend_from_slice(&hay[f_end..]);
         }
         // SAFETY: Both `hay` and `repl` are validated Latin-1 slices.
-        return Some((unsafe { out.build_as_latin1() }, next_source));
+        return Some((unsafe { out.build_as_latin1() }, f_end));
     }
-    let mut pos = if f_start == next_source {
-        next_source + 1
-    } else {
-        next_source
-    };
-    while pos <= hay.len() {
-        let found = jit
-            .find_range_latin1_with_bt(hay, pos, DEFAULT_MAX_STEPS, bt_buf)
-            .ok()?;
-        let Some((m_start, m_end)) = found else {
+
+    let mut batch = [(0usize, 0usize); 64];
+    let (first_n, mut done) = jit
+        .find_ranges_latin1_batch(hay, start, DEFAULT_MAX_STEPS, bt_buf, &mut batch)
+        .ok()?;
+    if first_n == 0 {
+        return Some((input.clone(), 0));
+    }
+    let mut out = Latin1JsStringBuilder::with_capacity(hay.len());
+    let mut next_source = 0usize;
+    let mut n = first_n;
+    loop {
+        for &(m_start, m_end) in &batch[..n] {
+            out.extend_from_slice(&hay[next_source..m_start]);
+            out.extend_from_slice(repl);
+            next_source = m_end;
+        }
+        if done {
             break;
-        };
-        out.extend_from_slice(&hay[next_source..m_start]);
-        out.extend_from_slice(repl);
-        next_source = m_end;
-        pos = if m_start == next_source {
-            next_source + 1
+        }
+        let (last_start, last_end) = batch[n - 1];
+        let pos = if last_start == last_end {
+            last_end + 1
         } else {
-            next_source
+            last_end
         };
+        if pos > hay.len() {
+            break;
+        }
+        let (next_n, next_done) = jit
+            .find_ranges_latin1_batch(hay, pos, DEFAULT_MAX_STEPS, bt_buf, &mut batch)
+            .ok()?;
+        if next_n == 0 {
+            break;
+        }
+        n = next_n;
+        done = next_done;
     }
     if next_source < hay.len() {
         out.extend_from_slice(&hay[next_source..]);

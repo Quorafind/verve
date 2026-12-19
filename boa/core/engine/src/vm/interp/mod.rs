@@ -127,7 +127,9 @@ impl Context {
                     EngineError::NoInstructionsRemain.into(),
                 ));
             }
-            self.instructions_remaining -= 1;
+            if self.instructions_remaining != usize::MAX {
+                self.instructions_remaining -= 1;
+            }
         }
 
         #[cfg(feature = "trace")]

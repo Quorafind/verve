@@ -140,3 +140,32 @@ fn an_interrupt_asked_with_a_sample_still_stops_the_script() {
     assert!(in_spin >= 1, "{snapshot:?}");
     assert!(in_spin + 1 >= snapshot.samples, "{snapshot:?}");
 }
+
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn samples_tag_active_execution_tier() {
+    use crate::vm::options::TierMode;
+
+    for (tier, expected_suffix) in [(TierMode::T0, " [T0]"), (TierMode::T1Eager, " [T1]")] {
+        let mut context = context_with_ask();
+        context.jit_options_mut().apply_tier(tier);
+        let profile = context.start_js_profile();
+        context
+            .eval(Source::from_bytes(
+                "function probe() { ask(); return 1 } probe()",
+            ))
+            .expect("script runs");
+        let snapshot = profile.snapshot();
+        let all = stacks(&snapshot);
+        assert_eq!(all.len(), 1, "{all:?}");
+        let labels = &all[0].0;
+        let probe = labels
+            .iter()
+            .find(|l| l.starts_with("probe ("))
+            .expect("probe frame sampled");
+        assert!(
+            probe.ends_with(expected_suffix),
+            "tier={tier:?} expected suffix {expected_suffix:?}, got {probe:?}"
+        );
+    }
+}

@@ -5,6 +5,7 @@ use boa_jit_abi::{ElementsKind, ObjectFlags};
 
 use crate::builtins::{Array, OrdinaryObject, function::OrdinaryFunction};
 use crate::heap::TracedValue;
+use crate::native_function::NativeFunctionObject;
 use crate::object::cell::{
     AccessorPair, alloc_array_cell_in, alloc_array_cell_with_backing_in, alloc_function_cell_in,
     alloc_native_cell_in, alloc_ordinary_cell_in, cell_header, cell_set_inobject,
@@ -13,7 +14,7 @@ use crate::object::elements::Elements;
 use crate::object::shape::v2::{PropertyKind, ShapeCell, TempRoot, borrow_descriptors};
 use crate::object::shape::{HeapShape, Shape};
 use crate::object::slots::SlotArray;
-use crate::object::{JsObject, NativeObject, cell_to_js_object};
+use crate::object::{JsData, JsObject, NativeObject, cell_to_js_object};
 use crate::{JsString, JsValue};
 
 /// Pre-built object template holding a shared [`ShapeCell`] bound to ordinary, array, or native
@@ -132,6 +133,44 @@ impl ObjectTemplate {
                 cell_set_inobject(obj_cell, idx, val.to_traced());
             }
         }
+        cell_to_js_object(obj_cell)
+    }
+
+    /// Fast zero-`Vec` constructor specialized for built-in [`NativeFunctionObject`] methods
+    /// sharing the `(length, name)` template shape, bypassing `pack_template_values` and
+    /// descriptor scanning during `Realm::initialize` (S-1b).
+    #[must_use]
+    pub(crate) fn create_native_function_in(
+        &self,
+        data: NativeFunctionObject,
+        length: usize,
+        name: JsString,
+        heap: &mut Heap,
+    ) -> JsObject {
+        debug_assert!(!self.shape.is_ordinary_kind());
+        debug_assert!(!self.shape.is_array_kind());
+        debug_assert!(!self.shape.is_function_kind());
+        let shape_root = TempRoot::new(self.shape.cell_ptr());
+        let slots = SlotArray::alloc_in(2, heap);
+        slots.set(0, TracedValue::from_js_value(JsValue::new(length)));
+        slots.set(1, TracedValue::from_js_value(JsValue::new(name)));
+        let slots_root = TempRoot::new(slots.cell_ptr());
+
+        let vtable = data.internal_methods();
+        let obj_cell = alloc_native_cell_in(
+            shape_root.cell_ptr(),
+            ObjectFlags::EMPTY,
+            vtable,
+            data,
+            heap,
+        );
+        cell_header(obj_cell).set_slots(
+            obj_cell,
+            slots_root
+                .cell_ptr()
+                .to_raw_value()
+                .expect("SlotArray fits in RawValue"),
+        );
         cell_to_js_object(obj_cell)
     }
 

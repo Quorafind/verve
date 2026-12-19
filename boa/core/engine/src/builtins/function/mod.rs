@@ -1410,7 +1410,7 @@ pub(crate) fn enter_ordinary_function(
 
 /// Pushes an already-initialized constructor frame during T2 deoptimization, marking it with
 /// `CONSTRUCT | THIS_VALUE_CACHED` and binding `this_obj` into any derived function scope.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn enter_inlined_construct_frame(
     context: &mut Context,
     function_object: &JsObject,

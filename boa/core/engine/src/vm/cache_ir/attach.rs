@@ -41,7 +41,7 @@ fn attach_compiled_stub(
     stub: CacheIrStub,
     context: &mut Context,
 ) -> FeedbackIcState {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     if context.vm.jit_options.enabled {
         let char_table = matches!(stub.fast, super::stub::FastStub::StringChar)
             .then(|| context.perm_latin1_char_table() as usize)

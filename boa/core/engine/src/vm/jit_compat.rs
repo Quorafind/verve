@@ -14,6 +14,42 @@ use crate::{
     vm::options::{self, DeoptStress, TierMode},
 };
 
+/// Number of diagnostic [`boa_mir::DeoptReason`] buckets tracked in [`JitStats::deopts_by_reason`].
+pub const DEOPT_REASON_COUNT: usize = 10;
+
+/// Human-readable names for each bucket in [`JitStats::deopts_by_reason`].
+pub const DEOPT_REASON_NAMES: [&str; DEOPT_REASON_COUNT] = [
+    "GuardFail",
+    "ShapeMismatch",
+    "TypeMismatch",
+    "BoundsCheck",
+    "HoleCheck",
+    "Overflow",
+    "DivisionByZero",
+    "Invalidated",
+    "OsrMismatch",
+    "Unreached",
+];
+
+/// Maps a [`boa_mir::DeoptReason`] to its fixed index in [`JitStats::deopts_by_reason`].
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+#[must_use]
+pub(crate) const fn deopt_reason_index(reason: boa_mir::DeoptReason) -> usize {
+    match reason {
+        boa_mir::DeoptReason::GuardFail => 0,
+        boa_mir::DeoptReason::ShapeMismatch => 1,
+        boa_mir::DeoptReason::TypeMismatch => 2,
+        boa_mir::DeoptReason::BoundsCheck => 3,
+        boa_mir::DeoptReason::HoleCheck => 4,
+        boa_mir::DeoptReason::Overflow => 5,
+        boa_mir::DeoptReason::DivisionByZero => 6,
+        boa_mir::DeoptReason::Invalidated => 7,
+        boa_mir::DeoptReason::OsrMismatch => 8,
+        boa_mir::DeoptReason::Unreached => 9,
+    }
+}
+
 /// How the JIT behaves. Set it with [`Context::jit_options_mut`].
 #[allow(
     clippy::struct_excessive_bools,
@@ -158,12 +194,30 @@ impl JitOptions {
 /// What the JIT has done in a context, from [`Context::jit_stats`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct JitStats {
-    /// Functions compiled.
+    /// Total functions compiled across T1 and T2 (including OSR).
     pub compiled: u64,
     /// Functions found hot that could not be compiled; they stay interpreted.
     pub rejected: u64,
-    /// Times compiled code was entered.
+    /// Total times compiled code (T1 + T2 + OSR) was entered.
     pub entries: u64,
+    /// Functions compiled by the T1 baseline JIT.
+    pub t1_compiled: u64,
+    /// Times T1 baseline machine code was entered.
+    pub t1_entries: u64,
+    /// Whole functions compiled by the T2 optimizing JIT.
+    pub t2_compiled: u64,
+    /// Loops compiled by the T2 OSR optimizing JIT.
+    pub t2_osr_compiled: u64,
+    /// Times whole-function T2 machine code was entered.
+    pub t2_entries: u64,
+    /// Times T2 OSR machine code was entered.
+    pub t2_osr_entries: u64,
+    /// Functions/loops rejected or failed during T2 compilation.
+    pub t2_rejected: u64,
+    /// Total T2 deoptimizations recorded in this context.
+    pub deopts: u64,
+    /// T2 deoptimizations bucketed by [`DEOPT_REASON_NAMES`].
+    pub deopts_by_reason: [u64; DEOPT_REASON_COUNT],
     /// Bytes of machine code compiled in the context's lifetime, rounded up to pages.
     pub code_bytes: usize,
     /// Bytes of machine code mapped now, rounded up to pages.
@@ -172,6 +226,47 @@ pub struct JitStats {
     pub live_functions: usize,
     /// Time spent compiling.
     pub compile_time: Duration,
+}
+
+impl JitStats {
+    /// Formats a single-line structured summary suitable for `BOA_T2_STATS=1` diagnostics.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = format!(
+            "[jit-stats] compiled={} (t1={} t2={} osr={}) rejected={} (t2={}) entries={} (t1={} t2={} osr={}) deopts={} code_bytes={} live_bytes={} live_fns={} compile_ms={:.2}",
+            self.compiled,
+            self.t1_compiled,
+            self.t2_compiled,
+            self.t2_osr_compiled,
+            self.rejected,
+            self.t2_rejected,
+            self.entries,
+            self.t1_entries,
+            self.t2_entries,
+            self.t2_osr_entries,
+            self.deopts,
+            self.code_bytes,
+            self.live_code_bytes,
+            self.live_functions,
+            self.compile_time.as_secs_f64() * 1_000.0,
+        );
+        if self.deopts > 0 {
+            out.push_str(" reasons={");
+            let mut first = true;
+            for (name, &count) in DEOPT_REASON_NAMES.iter().zip(&self.deopts_by_reason) {
+                if count > 0 {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    let _ = write!(out, "{name}:{count}");
+                }
+            }
+            out.push('}');
+        }
+        out
+    }
 }
 
 /// Why the JIT is off for the whole process, whatever the options say.
@@ -192,10 +287,13 @@ pub fn jit_unavailable() -> Option<JitUnavailable> {
 }
 
 /// Whether compiled inline property and element object layouts are statically verified on this
-/// target (enabled by JIT v2 T1 native `CacheIR` stubs on x86-64).
+/// target (enabled by JIT v2 T1 native `CacheIR` stubs on x86-64 and `AArch64`).
 #[must_use]
 pub fn object_layout_checked() -> bool {
-    cfg!(all(feature = "jit", target_arch = "x86_64"))
+    cfg!(all(
+        feature = "jit",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
 }
 
 impl Context {
@@ -314,7 +412,7 @@ mod option_tests {
                 JitOptions::from_lookup(|key| (key == "BOA_TIER").then(|| tier.to_string()));
             let value = context.eval(Source::from_bytes(source)).expect("evaluates");
             assert_eq!(value.as_number(), Some(42.0));
-            if tier == "t0" || !cfg!(target_arch = "x86_64") {
+            if tier == "t0" || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
                 assert_eq!(context.jit_stats(), JitStats::default());
             } else {
                 let stats = context.jit_stats();
@@ -326,7 +424,44 @@ mod option_tests {
         assert_eq!(jit_unavailable(), None);
         assert_eq!(
             object_layout_checked(),
-            cfg!(all(feature = "jit", target_arch = "x86_64"))
+            cfg!(all(
+                feature = "jit",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))
         );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn t2_stats_track_tiers_and_deopt_reasons() {
+        let mut context = Context::default();
+        *context.jit_options_mut() = JitOptions::from_lookup(|key| match key {
+            "BOA_TIER" => Some("t2-eager".to_string()),
+            "BOA_T2_SYNC" => Some("1".to_string()),
+            _ => None,
+        });
+        let value = context
+            .eval(Source::from_bytes(
+                "function readX(o) { return o.x; }
+                 let sum = 0;
+                 for (let i = 0; i < 64; i++) sum += readX({ x: i });
+                 sum += readX({ y: 1, x: 10 });
+                 sum",
+            ))
+            .expect("evaluates");
+        assert_eq!(value.as_number(), Some(2026.0));
+        let stats = context.jit_stats();
+        assert!(stats.t1_compiled > 0, "expected T1 compiles: {stats:?}");
+        assert!(stats.t2_compiled > 0, "expected T2 compiles: {stats:?}");
+        assert!(stats.t2_entries > 0, "expected T2 entries: {stats:?}");
+        assert!(stats.deopts > 0, "expected shape deopt: {stats:?}");
+        assert_eq!(
+            stats.deopts_by_reason.iter().sum::<u64>(),
+            stats.deopts,
+            "reason buckets must sum to total deopts: {stats:?}"
+        );
+        let summary = stats.format_summary();
+        assert!(summary.contains("[jit-stats]"), "{summary}");
+        assert!(summary.contains("reasons={"), "{summary}");
     }
 }

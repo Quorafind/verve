@@ -52,6 +52,7 @@ mod hooks;
 #[cfg(feature = "intl")]
 pub(crate) mod icu;
 pub mod intrinsics;
+pub mod snapshot;
 
 thread_local! {
     static CANNOT_BLOCK_COUNTER: Cell<u64> = const { Cell::new(0) };
@@ -232,6 +233,15 @@ impl Context {
     #[must_use]
     pub fn builder() -> ContextBuilder {
         ContextBuilder::default()
+    }
+
+    /// Captures a deterministic, ASLR-independent [`snapshot::RealmSnapshot`] and canonical
+    /// [`snapshot::BuiltinFnTable`] of this context's reachable Realm object graph (S-1b).
+    #[must_use]
+    pub fn capture_realm_snapshot(
+        &mut self,
+    ) -> (snapshot::RealmSnapshot, snapshot::BuiltinFnTable) {
+        snapshot::RealmSnapshot::capture(self)
     }
 
     /// Returns the pointer to the 256-entry immortal Latin-1 char table if already allocated,
@@ -1293,7 +1303,6 @@ impl Context {
 ///
 /// This builder allows custom initialization of the [`Interner`] within
 /// the context.
-#[derive(Default)]
 pub struct ContextBuilder {
     interner: Option<Interner>,
     host_hooks: Option<Rc<dyn HostHooks>>,
@@ -1308,6 +1317,26 @@ pub struct ContextBuilder {
     timezone_provider: Option<Box<dyn TimeZoneProvider>>,
     #[cfg(feature = "fuzz")]
     instructions_remaining: usize,
+}
+
+impl Default for ContextBuilder {
+    fn default() -> Self {
+        Self {
+            interner: None,
+            host_hooks: None,
+            clock: None,
+            job_executor: None,
+            module_loader: None,
+            heap_options: None,
+            can_block: false,
+            #[cfg(feature = "intl")]
+            icu: None,
+            #[cfg(feature = "temporal")]
+            timezone_provider: None,
+            #[cfg(feature = "fuzz")]
+            instructions_remaining: usize::MAX,
+        }
+    }
 }
 
 impl std::fmt::Debug for ContextBuilder {

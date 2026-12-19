@@ -33,6 +33,7 @@ use boa_string::JsString;
 use rustc_hash::FxHashMap;
 
 use super::{
+    CallFrame,
     shadow_stack::ShadowEntry,
     source_info::{SourceInfo, SourcePath},
 };
@@ -144,25 +145,65 @@ impl JsProfile {
     }
 }
 
+/// Execution tier tag attached to sampled JavaScript bytecode frames.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FrameTier {
+    /// Interpreter (T0) or JIT disabled.
+    T0,
+    /// Baseline template JIT (T1).
+    T1,
+    /// Optimizing SSA JIT / OSR (T2).
+    T2,
+}
+
+impl FrameTier {
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::T0 => " [T0]",
+            Self::T1 => " [T1]",
+            Self::T2 => " [T2]",
+        }
+    }
+}
+
 /// The context's own side of a profile: the label of each piece of code it has sampled, made
-/// once.
+/// once per `(SourceInfo, FrameTier)` pair.
 #[derive(Debug, Default)]
 pub(crate) struct Sampler {
     profile: JsProfile,
-    /// By the address of a code block's source info, which the entry keeps alive so that the
-    /// address is never another's.
-    code: FxHashMap<usize, (u32, SourceInfo)>,
+    /// By `(address of SourceInfo, tier)`, keeping `SourceInfo` alive so the address is unique.
+    code: FxHashMap<(usize, FrameTier), (u32, SourceInfo)>,
     natives: FxHashMap<Option<JsString>, u32>,
     stack: Vec<u32>,
 }
 
 impl Sampler {
-    /// Counts the stack `entries` (the shadow stack, outermost first) `weight` times.
-    fn take(&mut self, entries: &[ShadowEntry], weight: u64) {
+    /// Counts the stack `entries` (the shadow stack, outermost first) `weight` times, tagging
+    /// each bytecode frame with the tier of its corresponding [`CallFrame`].
+    fn take(
+        &mut self,
+        entries: &[ShadowEntry],
+        frames: &[CallFrame],
+        jit_enabled: bool,
+        weight: u64,
+    ) {
         self.stack.clear();
+        // `frames[0]` is the dummy sentinel frame; real JS frames align 1:1 with `ShadowEntry::Bytecode`.
+        let mut frame_cursor = 1usize;
         for entry in entries {
             let id = match entry {
-                ShadowEntry::Bytecode { source_info, .. } => self.code_label(source_info),
+                ShadowEntry::Bytecode { source_info, .. } => {
+                    let tier = if let Some(frame) = frames.get(frame_cursor)
+                        && frame.code_block.source_info.address() == source_info.address()
+                    {
+                        frame_cursor += 1;
+                        frame_tier(frame, jit_enabled)
+                    } else {
+                        FrameTier::T0
+                    };
+                    self.code_label(source_info, tier)
+                }
                 ShadowEntry::Native { function_name, .. } => {
                     self.native_label(function_name.as_ref())
                 }
@@ -176,12 +217,12 @@ impl Sampler {
         }
     }
 
-    fn code_label(&mut self, info: &SourceInfo) -> u32 {
-        let key = info.address();
+    fn code_label(&mut self, info: &SourceInfo, tier: FrameTier) -> u32 {
+        let key = (info.address(), tier);
         if let Some((id, _)) = self.code.get(&key) {
             return *id;
         }
-        let id = self.profile.intern(code_label(info));
+        let id = self.profile.intern(code_label(info, tier));
         self.code.insert(key, (id, info.clone()));
         id
     }
@@ -203,9 +244,35 @@ impl Sampler {
     }
 }
 
-/// A function's label: its name, the file of its script and where its code starts, as
-/// `hot (app.js:1:5230)`. The column is kept: a minified script is one line.
-fn code_label(info: &SourceInfo) -> Box<str> {
+fn frame_tier(frame: &CallFrame, jit_enabled: bool) -> FrameTier {
+    if !jit_enabled {
+        return FrameTier::T0;
+    }
+    #[cfg(feature = "jit")]
+    {
+        if let Some(fb) = frame.feedback.get()
+            && (super::feedback::FeedbackVector::optimized_code(fb).is_some()
+                || (frame.pc > 0 && super::feedback::FeedbackVector::osr_code(fb).is_some()))
+        {
+            return FrameTier::T2;
+        }
+        if let Some(sfi_cell) = frame.code_block.sfi.get() {
+            let sfi = super::sfi::SharedFunctionInfo::from_cell(sfi_cell);
+            return match sfi.tier() {
+                boa_jit_abi::TierState::Optimized => FrameTier::T2,
+                boa_jit_abi::TierState::Baseline => FrameTier::T1,
+                _ if sfi.baseline_code_cell().is_some() => FrameTier::T1,
+                _ => FrameTier::T0,
+            };
+        }
+    }
+    let _ = frame;
+    FrameTier::T0
+}
+
+/// A function's label: its name, the file of its script, where its code starts, and its active
+/// execution tier, as `hot (app.js:1:5230) [T2]`. The column is kept: a minified script is one line.
+fn code_label(info: &SourceInfo, tier: FrameTier) -> Box<str> {
     let name = info.function_name();
     // A script's own code is `<main>` to the engine: anonymous, as in a stack trace.
     let mut label = if name.is_empty() || name == &crate::js_string!("<main>") {
@@ -224,6 +291,7 @@ fn code_label(info: &SourceInfo) -> Box<str> {
         let _ = write!(label, ":{}:{}", at.line_number(), at.column_number());
     }
     label.push(')');
+    label.push_str(tier.suffix());
     clean(label)
 }
 
@@ -305,7 +373,7 @@ impl Context {
     ///
     /// Returns `true` when `INTERRUPT` is set so the direct callback exits cleanly to the
     /// standard JS call path where `check_interrupt` throws `RuntimeLimitError::Interrupted`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[cold]
     #[inline(never)]
     pub(crate) fn serve_direct_requests(&mut self) -> bool {
@@ -374,8 +442,12 @@ impl Context {
         if weight == 0 {
             return;
         }
+        #[cfg(feature = "jit")]
+        let jit_enabled = vm.jit_options.enabled;
+        #[cfg(not(feature = "jit"))]
+        let jit_enabled = false;
         if let Some(sampler) = vm.sampler.as_deref_mut() {
-            sampler.take(vm.shadow_stack.entries(), weight);
+            sampler.take(vm.shadow_stack.entries(), &vm.frames, jit_enabled, weight);
         }
     }
 }

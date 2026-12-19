@@ -81,13 +81,22 @@ pub(crate) struct StubFieldEntry {
 }
 
 /// Byte stride between adjacent [`StubFieldEntry`] records in `CacheIrStub::fields`.
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) const STUB_FIELD_STRIDE: usize = size_of::<StubFieldEntry>();
 /// Byte offset of [`WeakSlot`] (`Option<CellPtr>`, 8B) inside [`StubFieldEntry`].
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) const STUB_FIELD_WEAK_OFFSET: usize = offset_of!(StubFieldEntry, weak);
 /// Byte offset of `scalar` (`u64`) inside [`StubFieldEntry`].
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) const STUB_FIELD_SCALAR_OFFSET: usize = offset_of!(StubFieldEntry, scalar);
 
 const _: () = {
@@ -291,15 +300,24 @@ pub(crate) struct CacheIrStub {
 }
 
 /// Byte offset from `ManagedCell<CacheIrStub>` start to `CacheIrStub::jit_entry` (`usize`).
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) const STUB_JIT_ENTRY_OFFSET: usize =
     boa_heap::cell_header_payload_offset::<CacheIrStub>() + offset_of!(CacheIrStub, jit_entry);
 /// Byte offset from `ManagedCell<CacheIrStub>` start to `CacheIrStub::next` (`RawValue`).
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) const STUB_NEXT_OFFSET: usize =
     boa_heap::cell_header_payload_offset::<CacheIrStub>() + offset_of!(CacheIrStub, next);
 /// Byte offset from `ManagedCell<CacheIrStub>` start to `CacheIrStub::fields_ptr` (`*const`).
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) const STUB_FIELDS_PTR_OFFSET: usize =
     boa_heap::cell_header_payload_offset::<CacheIrStub>() + offset_of!(CacheIrStub, fields_ptr);
 

@@ -29,7 +29,10 @@ pub(crate) struct ValidityCell {
 }
 
 /// Byte offset of `ValidityCell::valid` (`u8`) readable directly by JIT IC guards.
-#[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) const VALIDITY_CELL_VALID_OFFSET: usize = offset_of!(ValidityCell, valid);
 
 const _: () = {

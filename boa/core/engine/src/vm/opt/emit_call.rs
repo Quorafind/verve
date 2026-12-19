@@ -458,6 +458,7 @@ impl GraphCtx {
         &mut self,
         dst: RegisterOperand,
         pc: u32,
+        block_tail: &[DecodedInst],
     ) -> Result<(), BuildFailure> {
         let shape = self
             .snap
@@ -471,6 +472,30 @@ impl GraphCtx {
         let _ = self
             .b
             .emit_val(Op::Intrinsic(IntrinsicOp::InitArrayHeader(arr, zero)), None);
+        // Pre-estimate initial backing capacity from consecutive intra-block `PushValueToArray`
+        // instructions initializing this array literal (`[a, b, c, d, e, ...]`), avoiding mid-literal
+        // slow-path reallocations while capping inline TLAB zero-init at 32 slots.
+        let mut literal_pushes = 0u16;
+        let dst_bit = super::graph::reg_bit(dst, self.reg_count);
+        for next in block_tail {
+            match next.instr {
+                Instruction::PushValueToArray { array, .. }
+                    if u32::from(array) == u32::from(dst) =>
+                {
+                    literal_pushes = literal_pushes.saturating_add(1);
+                }
+                _ => {
+                    let (_, writes) = super::graph::instr_reg_rw(&next.instr, self.reg_count, 0);
+                    if (writes & dst_bit) != 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if literal_pushes > 4 {
+            let cap = literal_pushes.next_power_of_two().min(32);
+            self.array_init_cap.insert(arr, cap);
+        }
         self.set_reg(dst, arr, TypeSet::OBJECT);
         Ok(())
     }
@@ -527,7 +552,7 @@ impl GraphCtx {
         }
     }
 
-    /// Emits an inline TLAB `ElementsCell` allocation (`cap = 4`) + first element store for an
+    /// Emits an inline TLAB `ElementsCell` allocation (`cap = init_cap`) + first element store for an
     /// empty array (`len == 0 && elements == NULL`). When `target_shape` is `Some`, checks
     /// `TestShape(arr, expected_shape)` and updates `arr`'s header shape to `target_shape`; when
     /// `None`, checks `TestShape(arr, expected_shape)` without mutating the header shape.
@@ -539,6 +564,7 @@ impl GraphCtx {
         val_wb: bool,
         expected_shape: CellPtr,
         target_shape: Option<CellPtr>,
+        init_cap: u16,
         fs: boa_mir::FsId,
         slow_bb: boa_mir::BlockId,
         done_bb: boa_mir::BlockId,
@@ -658,7 +684,9 @@ impl GraphCtx {
 
         self.b.switch_to_block(alloc_bb);
         let sw = self.c_val(ConstVal::Word(elements_shape_word()));
-        let new_elems = self.b.emit_val(Op::AllocElements(sw, 4), Some(fs));
+        let new_elems = self
+            .b
+            .emit_val(Op::AllocElements(sw, init_cap.clamp(4, 32)), Some(fs));
         // Store `val` into fresh `new_elems[0]` BEFORE attaching `new_elems` / updating `arr`'s
         // shape & length so `arr` stays intact if the slow-path allocation triggers GC.
         self.b
@@ -796,12 +824,14 @@ impl GraphCtx {
             self.snap.empty_array_shape,
             self.target_packed_array_shape(val_ty),
         ) {
+            let init_cap = self.array_init_cap.get(&arr).copied().unwrap_or(4);
             self.emit_empty_array_tlab_push(
                 arr,
                 val,
                 val_wb,
                 empty_shape,
                 Some(target_shape),
+                init_cap,
                 pre_fs,
                 slow_bb,
                 merge_bb,
@@ -900,12 +930,18 @@ impl GraphCtx {
         self.b.switch_to_block(try_reused_empty);
         if let Some(packed_any) = self.snap.packed_array_shapes[2] {
             let boxed_one = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
+            let init_cap = self
+                .array_init_cap
+                .get(&arr)
+                .copied()
+                .unwrap_or(if self.caller_has_loop { 8 } else { 4 });
             self.emit_empty_array_tlab_push(
                 arr,
                 val,
                 val_wb,
                 packed_any,
                 None,
+                init_cap,
                 fs,
                 slow_bb,
                 merge_bb,
@@ -925,12 +961,18 @@ impl GraphCtx {
             self.target_packed_array_shape(val_ty),
         ) {
             let boxed_one = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
+            let init_cap = self
+                .array_init_cap
+                .get(&arr)
+                .copied()
+                .unwrap_or(if self.caller_has_loop { 8 } else { 4 });
             self.emit_empty_array_tlab_push(
                 arr,
                 val,
                 val_wb,
                 empty_shape,
                 Some(target_shape),
+                init_cap,
                 fs,
                 slow_bb,
                 merge_bb,

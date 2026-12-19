@@ -17,46 +17,46 @@ use boa_jit_abi::ElementsKind;
 use super::fast::array_species_is_default;
 use super::{Array, compare_array_elements, stable_sort_by};
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::vm::opt::direct::{T2FastRegFn, js_value_to_raw_fast};
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::vm::opt::{DirectT2Batch, DirectT2Callback};
 
 /// Platform-neutral wrapper over [`DirectT2Callback`] (zero-cost no-op without x86-64 JIT).
 pub(super) struct FastCallback {
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     inner: DirectT2Callback,
 }
 
 impl FastCallback {
     #[inline]
     pub(super) fn new(callback: &JsObject) -> Self {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             Self {
                 inner: DirectT2Callback::new(callback.clone()),
             }
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         {
             let _ = callback;
             Self {}
         }
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline]
     fn begin_batch(&mut self, context: &mut Context) -> Option<DirectT2Batch> {
         self.inner.begin_batch(context)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline]
     fn begin_batch_with_alloc(&mut self, context: &mut Context) -> Option<DirectT2Batch> {
         self.inner.begin_batch_with_alloc(context)
     }
 
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline]
     fn note_deopt(&mut self) {
         self.inner.note_deopt();
@@ -64,24 +64,24 @@ impl FastCallback {
 
     #[inline]
     #[cfg_attr(
-        not(all(feature = "jit", target_arch = "x86_64")),
+        not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))),
         allow(clippy::unused_self)
     )]
     fn call_2_bits(&mut self, a: &JsValue, b: &JsValue, context: &mut Context) -> Option<RawValue> {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let ra = js_value_to_raw_fast(a)?;
             let rb = js_value_to_raw_fast(b)?;
             self.inner.try_call_raw_bits(&[ra, rb], context)
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         {
             let _ = (a, b, context);
             None
         }
     }
 
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     #[inline]
     #[allow(clippy::unused_self)]
     fn call_3(
@@ -95,7 +95,7 @@ impl FastCallback {
         None
     }
 
-    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     #[inline]
     #[allow(clippy::unused_self)]
     fn call_4(
@@ -111,7 +111,7 @@ impl FastCallback {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 fn u64_to_raw(k: u64) -> RawValue {
     if let Ok(i) = i32::try_from(k) {
@@ -141,7 +141,7 @@ const fn is_unmanaged_primitive(raw: RawValue) -> bool {
     )
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 const fn is_non_rc_raw(raw: RawValue) -> bool {
     !matches!(
@@ -150,7 +150,7 @@ const fn is_non_rc_raw(raw: RawValue) -> bool {
     )
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 fn raw_to_boolean_fast(raw: RawValue) -> Option<bool> {
     match raw.tag() {
@@ -191,7 +191,7 @@ const fn is_numeric_elements_kind(kind: ElementsKind) -> bool {
     )
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 enum RawOrJsOut {
     PrimitiveRaws(Vec<RawValue>, ElementsKind),
     /// Pre-allocated GC-rooted `ElementsCell` storing zero-finalizer `HeapString` and primitive
@@ -200,7 +200,7 @@ enum RawOrJsOut {
     Values(Vec<JsValue>),
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl RawOrJsOut {
     fn with_capacity(cap: usize) -> Self {
         Self::PrimitiveRaws(Vec::with_capacity(cap), ElementsKind::Empty)
@@ -399,7 +399,7 @@ impl Array {
             return Ok(None);
         }
         let kind_before = guard.properties().elements_kind();
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         if is_numeric_elements_kind(kind_before) {
             let mut fast = FastCallback::new(comparefn);
             // Zero-copy in-place fast path when receiver is a non-COW numeric array (packed or
@@ -535,7 +535,7 @@ impl Array {
         }
         drop(guard);
 
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let mut out = if dense_len >= 1024 {
                 let mut o_buf = RawOrJsOut::with_capacity(0);
@@ -659,7 +659,7 @@ impl Array {
             Ok(Some(out.into_array(context)))
         }
 
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         {
             let mut out = Vec::with_capacity(dense_len);
             let mut fast = FastCallback::new(callback);
@@ -697,7 +697,7 @@ impl Array {
         }
         drop(guard);
 
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let mut out = RawOrJsOut::with_capacity((dense_len / 4).clamp(16, 262_144));
             let mut fast = FastCallback::new(callback);
@@ -814,7 +814,7 @@ impl Array {
             Ok(Some(out.into_array(context)))
         }
 
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         {
             let mut out = Vec::new();
             let mut fast = FastCallback::new(callback);
@@ -870,7 +870,7 @@ impl Array {
             (first, 1u64)
         };
 
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let mut fast = FastCallback::new(callback);
             let mut k = start_k;
@@ -953,7 +953,7 @@ impl Array {
             Ok(Some(acc))
         }
 
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         {
             let mut fast = FastCallback::new(callback);
             for k in start_k..len {
@@ -979,7 +979,7 @@ impl Array {
     }
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 fn cmp_fast_reg_gt(
     func: T2FastRegFn,
@@ -1005,7 +1005,7 @@ fn cmp_fast_reg_gt(
 ///
 /// On comparator deoptimization (`HOLE_BITS` or non-numeric result), returns `Err(perm)` holding
 /// an intact permutation of all original elements so the caller can finish stably via JS fallback.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn try_stable_sort_raw_fast_reg(
     items: &mut [RawValue],
     func: T2FastRegFn,
@@ -1057,7 +1057,7 @@ fn try_stable_sort_raw_fast_reg(
 }
 
 /// Bottom-up pointer merge over `items` whose blocks of size `init_width` are already sorted.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn merge_runs_raw_fast_reg(
     items: &mut [RawValue],
     init_width: usize,
@@ -1154,7 +1154,7 @@ fn merge_runs_raw_fast_reg(
     Ok(())
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 fn cmp_raw_general_gt(
     x: RawValue,
@@ -1186,7 +1186,7 @@ fn cmp_raw_general_gt(
 
 /// Fallible pointer-based stable merge sort over `RawValue`s supporting mid-sort T2 warmup and
 /// transparent deoptimization back to `compare_array_elements`.
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn sort_raw_items_general(
     raw_items: &mut [RawValue],
     fast: &mut FastCallback,
@@ -1321,7 +1321,7 @@ fn sort_raw_items_general(
     Ok(())
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn finish_raw_sort_writeback(
     obj: &JsObject,
     dense_len: usize,
@@ -1343,7 +1343,7 @@ fn finish_raw_sort_writeback(
     Ok(Some(obj.clone().into()))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 fn dense_elems_for_batch(
     o: &JsObject,
@@ -1357,7 +1357,7 @@ fn dense_elems_for_batch(
     Some((elems, arr_raw, limit))
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn copy_dense_present_raws(
     props: crate::object::PropertiesView<'_>,
     len: usize,
@@ -1381,7 +1381,7 @@ fn copy_dense_present_raws(
     Some(out)
 }
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn write_back_dense_raws_same_kind(
     obj: &JsObject,
     kind_before: ElementsKind,

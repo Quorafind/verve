@@ -88,18 +88,18 @@ impl Vm {
         }
         self.stack.trace_roots(visitor);
         self.return_value.trace(visitor);
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         if !self.active_t2_safepoints.is_empty() {
             crate::vm::opt::runtime::trace_active_t2_safepoints(
                 &self.active_t2_safepoints,
                 visitor,
             );
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         if !self.active_t2_execs.is_empty() {
             crate::vm::opt::native_call::trace_active_t2_execs(&self.active_t2_execs, visitor);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         self.bg_opt.trace_roots(visitor);
     }
 }
@@ -174,7 +174,7 @@ impl Context {
     /// `RawGlobalSlot`, `Vm`, and `Context` roots, relocating movable root slots in place, and
     /// routing any newly dead `FinalizationRegistry` targets into pending cleanups.
     pub fn collect_heap(&mut self) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
         crate::vm::opt::bg::poll_bg_compiles(self);
         // Clear off-heap weak caches before GC so no `WeakSlot` dangles.
         self.vm.construct_prototype_slot = None;

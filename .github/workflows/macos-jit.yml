@@ -1,19 +1,76 @@
-name: macOS JIT
+name: JIT & macOS
 
-# The JIT's macOS path (MAP_JIT pages, per-thread write protection on Apple silicon) cannot be
-# exercised anywhere else: this runs it on both architectures, signed as an embedder ships it,
-# and runs the JIT's differential tests on aarch64.
+# Exercises:
+#   1. True x86_64 JIT v2 gates (boa_masm, boa_mir, boa_regex, T1 j6_baseline, T2 j7_opt, and
+#      verve's JIT integration suite), with explicit non-zero test count guards so cfg gates
+#      can never silently pass with 0 tests.
+#   2. macOS-specific MAP_JIT pages and per-thread write protection (aarch64 + x86_64 Rosetta).
+#   3. Cross-platform DOM and code-cache permission regressions.
 
 on:
   push:
     branches: [main]
+    paths:
+      - 'boa/**'
+      - 'src/code_cache*'
+      - 'src/fs*'
+      - 'tests/jit.rs'
+      - 'tests/fs.rs'
+      - 'crates/verve-dom/**'
+      - 'ci/macos/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/macos-jit.yml'
   pull_request:
+    paths:
+      - 'boa/**'
+      - 'src/code_cache*'
+      - 'src/fs*'
+      - 'tests/jit.rs'
+      - 'tests/fs.rs'
+      - 'crates/verve-dom/**'
+      - 'ci/macos/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/macos-jit.yml'
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  jit-x86_64:
+    name: JIT v2 (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - name: Boa JIT compiler crates (boa_masm, boa_mir, boa_regex)
+        working-directory: boa
+        run: |
+          cargo test --locked --release -p boa_masm
+          cargo test --locked --release -p boa_mir
+          cargo test --locked --release -p boa_regex
+      - name: Boa JIT v2 T1 baseline & T2 optimizing compiler (non-zero guard)
+        working-directory: boa
+        run: |
+          t1_count=$(cargo test --locked --release -p boa_engine --features jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
+          echo "j6_baseline matched ${t1_count} tests"
+          test "${t1_count}" -gt 0 || { echo "ERROR: j6_baseline matched 0 tests"; exit 1; }
+          cargo test --locked --release -p boa_engine --features jit --lib tests::j6_baseline::
+
+          t2_count=$(cargo test --locked --release -p boa_engine --features jit --lib tests::j7_opt:: -- --list | grep -c ': test$')
+          echo "j7_opt matched ${t2_count} tests"
+          test "${t2_count}" -gt 0 || { echo "ERROR: j7_opt matched 0 tests"; exit 1; }
+          cargo test --locked --release -p boa_engine --features jit --lib tests::j7_opt::
+      - name: Verve JIT integration tests (forced and defaults)
+        run: |
+          jit_count=$(cargo test --locked --release --features jit --test jit -- --list | grep -c ': test$')
+          echo "verve --test jit matched ${jit_count} tests"
+          test "${jit_count}" -gt 0 || { echo "ERROR: verve --test jit matched 0 tests"; exit 1; }
+          VERVE_JIT_THRESHOLD=0 cargo test --locked --release --features jit --test jit
+          cargo test --locked --release --features jit --test jit
+
   dom:
     name: DOM (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -23,7 +80,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95
       - name: DOM, React and security regressions
         run: cargo test --locked -p verve-dom --no-fail-fast
 
@@ -36,7 +93,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95
       - name: Cache permissions and worker inheritance
         run: cargo test --locked --lib code_cache::tests -- --test-threads=1
 
@@ -49,7 +106,7 @@ jobs:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95
         with:
           targets: ${{ matrix.target }}
       - name: Install Rosetta
@@ -64,19 +121,14 @@ jobs:
         run: cargo test --release -p boa_masm --lib exec --target ${{ matrix.target }}
 
   tests:
-    name: JIT tests (aarch64)
+    name: macOS aarch64 runtime & JIT
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95
       - name: POSIX directory descriptors and atomic storage writes
         run: cargo test --release --test fs
-      - name: Verve's JIT tests, forced and at defaults
+      - name: Verve's JIT tests on aarch64 (j6_baseline/j7_opt are x86_64-gated and run in jit-x86_64)
         run: |
           VERVE_JIT_THRESHOLD=0 cargo test --release --features jit --test jit
           cargo test --release --features jit --test jit
-      - name: Boa's JIT v2 tests (baseline + optimizing compiler)
-        working-directory: boa
-        run: |
-          cargo test --release -p boa_engine --features jit --lib tests::j6_baseline
-          cargo test --release -p boa_engine --features jit --lib tests::j7_opt

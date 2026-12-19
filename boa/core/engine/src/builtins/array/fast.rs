@@ -246,7 +246,7 @@ impl Array {
 
     /// Zero-clone raw element read for T2 `Array.prototype.forEach` batch execution.
     /// Returns `None` if `o` is no longer a dense array, `index` is out of bounds, or the slot is a hole.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline]
     pub(crate) fn dense_raw_element_at(o: &JsObject, index: u64) -> Option<boa_heap::RawValue> {
         if !o.is_array() {

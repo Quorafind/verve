@@ -4,7 +4,7 @@
 //! - OSR transition from T0 into T1 on hot loops under default threshold
 //! - `CodeCell` moving-GC relocation and executable-memory reclamation via finalizer drop
 
-#![cfg(all(feature = "jit", target_arch = "x86_64"))]
+#![cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use boa_parser::Source;
 

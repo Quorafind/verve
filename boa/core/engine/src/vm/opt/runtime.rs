@@ -14,7 +14,10 @@ use boa_jit_abi::{
     Status, UNDEFINED_BITS, ZERO_REQUEST_FLAG,
 };
 use boa_masm::Assembler;
+#[cfg(target_arch = "aarch64")]
+use boa_masm::aarch64::{AArch64, Gpr, Mem};
 use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
+#[cfg(target_arch = "x86_64")]
 use boa_masm::x64::{Gpr, Mem, X64};
 use boa_mir::Dependency;
 use boa_string::JsString;
@@ -111,7 +114,11 @@ pub(crate) struct T2ExecCtx {
 
 const T2_SF_PC_OFFSET: i32 = offset_of!(T2ExecCtx, safepoint_ret_pc) as i32;
 const T2_SF_SP_OFFSET: i32 = offset_of!(T2ExecCtx, safepoint_caller_sp) as i32;
-const _: () = assert!(offset_of!(T2ExecCtx, jcx) == 0);
+const _: () = {
+    assert!(offset_of!(T2ExecCtx, jcx) == 0);
+    assert!(T2_SF_PC_OFFSET >= 0 && T2_SF_PC_OFFSET % 8 == 0 && T2_SF_PC_OFFSET < 32760);
+    assert!(T2_SF_SP_OFFSET >= 0 && T2_SF_SP_OFFSET % 8 == 0 && T2_SF_SP_OFFSET < 32760);
+};
 
 /// Bundle of shared T2 safepoint trampoline entry pointers for `build_runtime_table`.
 #[derive(Debug, Clone, Copy)]
@@ -165,15 +172,15 @@ impl T2Trampolines {
     }
 }
 
-/// Shared ~28-byte x86-64 safepoint trampoline capturing `[rsp]` (`ret_pc`) and `rsp + 8`
-/// (`caller_sp`) into [`T2ExecCtx`] without altering stack alignment or argument registers.
+/// Shared native safepoint trampoline capturing the caller's return PC and stack pointer into
+/// [`T2ExecCtx`] without altering stack alignment or argument registers.
 #[derive(Debug)]
 pub(crate) struct T2SafepointTrampoline {
     region: ExecRegion,
 }
 
 impl T2SafepointTrampoline {
-    /// Emits and maps the shared native T2-to-T2 `CallGeneric` dispatch + safepoint trampoline.
+    /// Emits and maps the shared `CallGeneric` dispatch + safepoint trampoline.
     pub(crate) fn new_call_generic(live: &Rc<LiveCode>) -> Result<Self, ExecError> {
         let region =
             emit_native_t2_call_trampoline(live, rt_t2_call_generic as *const () as usize as u64)?;
@@ -271,21 +278,37 @@ impl T2SafepointTrampoline {
     }
 
     pub(crate) fn new_for_target(live: &Rc<LiveCode>, target_addr: u64) -> Result<Self, ExecError> {
-        let mut asm = Assembler::<X64>::with_capacity(48);
-        let jcx_reg = if cfg!(windows) { Gpr::Rcx } else { Gpr::Rdi };
-        // mov rax, [rsp] ; mov [jcx + T2_SF_PC_OFFSET], rax
-        asm.mov_rm(Gpr::Rax, Mem::base(Gpr::Rsp));
-        asm.mov_mr(Mem::disp(jcx_reg, T2_SF_PC_OFFSET), Gpr::Rax);
-        // mov rax, rsp ; add rax, 8 ; mov [jcx + T2_SF_SP_OFFSET], rax
-        asm.mov_rr(Gpr::Rax, Gpr::Rsp);
-        asm.add_ri(Gpr::Rax, 8);
-        asm.mov_mr(Mem::disp(jcx_reg, T2_SF_SP_OFFSET), Gpr::Rax);
-        // mov rax, target_addr ; jmp rax
-        asm.mov_ri64(Gpr::Rax, target_addr);
-        asm.jmp_r(Gpr::Rax);
-        let bytes = asm
-            .finish()
-            .map_err(|_| ExecError::MapFailed("T2 safepoint trampoline assembly failed".into()))?;
+        #[cfg(target_arch = "x86_64")]
+        let bytes = {
+            let mut asm = Assembler::<X64>::with_capacity(48);
+            let jcx_reg = if cfg!(windows) { Gpr::Rcx } else { Gpr::Rdi };
+            // mov rax, [rsp] ; mov [jcx + T2_SF_PC_OFFSET], rax
+            asm.mov_rm(Gpr::Rax, Mem::base(Gpr::Rsp));
+            asm.mov_mr(Mem::disp(jcx_reg, T2_SF_PC_OFFSET), Gpr::Rax);
+            // mov rax, rsp ; add rax, 8 ; mov [jcx + T2_SF_SP_OFFSET], rax
+            asm.mov_rr(Gpr::Rax, Gpr::Rsp);
+            asm.add_ri(Gpr::Rax, 8);
+            asm.mov_mr(Mem::disp(jcx_reg, T2_SF_SP_OFFSET), Gpr::Rax);
+            // mov rax, target_addr ; jmp rax
+            asm.mov_ri64(Gpr::Rax, target_addr);
+            asm.jmp_r(Gpr::Rax);
+            asm.finish().map_err(|_| {
+                ExecError::MapFailed("T2 safepoint trampoline assembly failed".into())
+            })?
+        };
+        #[cfg(target_arch = "aarch64")]
+        let bytes = {
+            let mut asm = Assembler::<AArch64>::with_capacity(32);
+            // AAPCS64 entry: x0 = jcx, x30 (LR) = unsigned ret_pc, sp = caller_sp (no +8).
+            asm.str(Gpr::X30, Mem::disp(Gpr::X0, T2_SF_PC_OFFSET));
+            asm.mov_rr(Gpr::X16, Gpr::Sp);
+            asm.str(Gpr::X16, Mem::disp(Gpr::X0, T2_SF_SP_OFFSET));
+            asm.mov_imm64(Gpr::X16, target_addr);
+            asm.br(Gpr::X16);
+            asm.finish().map_err(|_| {
+                ExecError::MapFailed("T2 safepoint trampoline assembly failed".into())
+            })?
+        };
         let region = ExecRegion::new(&bytes, live, None)?;
         Ok(Self { region })
     }

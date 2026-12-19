@@ -792,10 +792,10 @@ fn dual_backend_routing_and_lazy_r2_jit() {
         assert!(!matcher.has_jit(), "JIT must not trigger on 1st hit");
 
         drop(matcher.find_next(&subject, 0, sticky, false, false));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         assert!(
             matcher.has_jit(),
-            "expected lazy R2 x86-64 JIT on 2nd hit for /{pat}/"
+            "expected lazy R2 JIT on 2nd hit for /{pat}/"
         );
     }
 

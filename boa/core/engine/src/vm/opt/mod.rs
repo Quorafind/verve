@@ -3,36 +3,36 @@
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod bg;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod code;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod deopt;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod direct;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod emit_call;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod emit_mem;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod for_of;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod graph;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod helpers;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod inline;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod native_call;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod osr;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod runtime;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod snapshot;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) use direct::{DirectT2Batch, DirectT2Callback};
 
 use std::ops::ControlFlow;
@@ -40,13 +40,15 @@ use std::ops::ControlFlow;
 use crate::Context;
 use crate::vm::CompletionRecord;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::vm::baseline::code_cell::CodeCell;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use {
     crate::environments::DeclarativeEnvironment,
     crate::heap::{HeapBox, HeapOptCell},
     crate::object::shape::v2::TempRoot,
     crate::vm::CodeBlock,
-    crate::vm::baseline::code_cell::CodeCell,
     crate::vm::feedback::FeedbackVector,
     crate::vm::options::TierMode,
     crate::vm::sfi::SharedFunctionInfo,
@@ -62,28 +64,28 @@ use {
 };
 
 /// Minimum function invocations before compiling T2 in default `TierMode::Default`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const T2_INVOCATION_THRESHOLD: u32 = 48;
 /// Minimum loop/return profiler ticks before compiling T2 in default `TierMode::Default`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const T2_TICK_THRESHOLD: u16 = 16;
 /// Minimum profiler ticks before triggering T2 OSR at a hot loop header.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const T2_OSR_TICK_THRESHOLD: u16 = 12;
 /// Maximum T2 compilation attempts per SFI before permanently sticking to T1.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MAX_OPT_ATTEMPTS: u16 = 12;
 /// Maximum concurrent OSR loop entries cached per function before refusing additional OSR compiles.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MAX_OSR_ENTRIES: usize = 4;
 /// Extra invocations/ticks allowed for `NeedsFeedback` warmup before bailing out on permanently
 /// un-cacheable IC sites (e.g. unique-shape builtin prototypes).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MAX_NEEDS_FB_INVOCATIONS: u32 = T2_INVOCATION_THRESHOLD + 96;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MAX_NEEDS_FB_OSR_TICKS: u16 = T2_OSR_TICK_THRESHOLD + 16;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn opt_trace_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -91,7 +93,7 @@ pub(super) fn opt_trace_enabled() -> bool {
     })
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn format_cb_loc(cb: &CodeBlock) -> String {
     let name = cb.name().to_std_string_escaped();
     let name = if name.is_empty() {
@@ -110,10 +112,10 @@ pub(super) fn format_cb_loc(cb: &CodeBlock) -> String {
 /// Attempts to execute the active top JS frame in compiled T2 optimized machine code.
 ///
 /// Returns `None` when the frame should continue in T1/T0 (including after a T2 deoptimization).
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn try_enter_t2(
     _context: &mut Context,
-    _base_code_cell: boa_heap::CellPtr,
+    _base_code_cell: Option<boa_heap::CellPtr>,
 ) -> Option<ControlFlow<CompletionRecord>> {
     None
 }
@@ -121,10 +123,10 @@ pub(crate) fn try_enter_t2(
 /// Attempts to execute the active top JS frame in compiled T2 optimized machine code.
 ///
 /// Returns `None` when the frame should continue in T1/T0 (including after a T2 deoptimization).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn try_enter_t2(
     context: &mut Context,
-    base_code_cell: CellPtr,
+    base_code_cell: Option<CellPtr>,
 ) -> Option<ControlFlow<CompletionRecord>> {
     let opts = context.vm.jit_options;
     if !opts.enabled
@@ -139,14 +141,14 @@ pub(crate) fn try_enter_t2(
         return None;
     }
     #[cfg(feature = "fuzz")]
-    {
+    if context.instructions_remaining != usize::MAX {
         return None;
     }
 
     let base_code_cell = if context.vm.bg_opt.has_ready() {
-        let base_root = TempRoot::new(base_code_cell);
+        let base_root = base_code_cell.map(TempRoot::new);
         bg::poll_bg_compiles(context);
-        base_root.cell_ptr()
+        base_root.as_ref().map(TempRoot::cell_ptr)
     } else {
         base_code_cell
     };
@@ -161,7 +163,7 @@ pub(crate) fn try_enter_t2(
         // SAFETY: `opt_cell` is live in `FeedbackVector::optimized_code`.
         let valid = !unsafe { OptCode::from_cell(opt_cell) }.is_invalidated();
         if valid {
-            context.vm.baseline.record_entry();
+            context.vm.baseline.record_t2_entry(false);
             return runtime::execute_opt_frame(context, opt_cell);
         }
         FeedbackVector::set_optimized_code(fb_cell, None);
@@ -181,12 +183,12 @@ pub(crate) fn try_enter_t2(
     }
 
     let opt_cell = compile_and_install_t2(context, fb_cell, base_code_cell)?;
-    context.vm.baseline.record_entry();
+    context.vm.baseline.record_t2_entry(false);
     runtime::execute_opt_frame(context, opt_cell)
 }
 
 /// Attempts to enter compiled T2 OSR machine code at the active frame's current loop header PC.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn try_enter_osr(
     _context: &mut Context,
     _from_backedge: bool,
@@ -199,7 +201,7 @@ pub(crate) fn try_enter_osr(
 /// When `from_backedge` is `false` (e.g. re-entering T1 after a call return), only already-compiled
 /// OSR entries matching `frame.pc` are entered in `TierMode::Default`, avoiding spurious compile
 /// attempts and false `OSR_FAILED` bailouts on non-loop-header PCs.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn try_enter_osr(
     context: &mut Context,
     from_backedge: bool,
@@ -217,7 +219,7 @@ pub(crate) fn try_enter_osr(
         return None;
     }
     #[cfg(feature = "fuzz")]
-    {
+    if context.instructions_remaining != usize::MAX {
         return None;
     }
 
@@ -252,7 +254,7 @@ pub(crate) fn try_enter_osr(
                 if head_pruned {
                     sync_osr_head(context, fb_cell, new_head);
                 }
-                context.vm.baseline.record_entry();
+                context.vm.baseline.record_t2_entry(true);
                 return runtime::execute_osr_frame(context, opt_cell);
             }
             valid_entries += 1;
@@ -303,11 +305,11 @@ pub(crate) fn try_enter_osr(
     }
 
     let opt_cell = compile_and_install_osr(context, fb_cell, loop_pc)?;
-    context.vm.baseline.record_entry();
+    context.vm.baseline.record_t2_entry(true);
     runtime::execute_osr_frame(context, opt_cell)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn sync_osr_head(context: &Context, fb_cell: CellPtr, new_head: Option<CellPtr>) {
     FeedbackVector::set_osr_code(fb_cell, new_head);
     if let Some(sfi) = context.vm.frame().code_block.sfi.get()
@@ -317,7 +319,7 @@ fn sync_osr_head(context: &Context, fb_cell: CellPtr, new_head: Option<CellPtr>)
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn should_compile_t2(
     fb_cell: CellPtr,
     sfi_opt: Option<CellPtr>,
@@ -364,15 +366,15 @@ fn should_compile_t2(
         && invocs >= 4u32.saturating_mul(u32::from(size_scale_u16))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn compile_and_install_t2(
     context: &mut Context,
     fb_cell: CellPtr,
-    base_code_cell: CellPtr,
+    base_code_cell: Option<CellPtr>,
 ) -> Option<CellPtr> {
     let cb_cell = context.vm.frame().code_block.cell_ptr();
     let fb_root = TempRoot::new(fb_cell);
-    let base_root = TempRoot::new(base_code_cell);
+    let base_root = base_code_cell.map(TempRoot::new);
 
     // Ensure SFI and global declarative const validities exist before capturing raw `CellPtr`s
     // into `built.consts` (zero GC afterward).
@@ -435,6 +437,7 @@ fn compile_and_install_t2(
                 );
             }
             FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+            context.vm.baseline.record_t2_rejected();
             return None;
         }
     };
@@ -443,10 +446,14 @@ fn compile_and_install_t2(
 
     if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+        context.vm.baseline.record_t2_rejected();
         return None;
     }
 
-    let use_bg = context.vm.jit_options.tier == TierMode::Default && bg::bg_jit_enabled();
+    let use_bg = context.vm.jit_options.tier == TierMode::Default
+        && !context.vm.jit_options.t2_sync
+        && context.vm.jit_options.background
+        && bg::bg_jit_enabled();
     if use_bg {
         if !context.vm.bg_opt.can_enqueue() {
             return None;
@@ -464,7 +471,9 @@ fn compile_and_install_t2(
             osr_pc: None,
             fb_cell: bg::PendingBgJob::raw_or_null(Some(fb_root.cell_ptr())),
             sfi_cell: bg::PendingBgJob::raw_or_null(Some(sfi_root.cell_ptr())),
-            base_code_cell: bg::PendingBgJob::raw_or_null(Some(base_root.cell_ptr())),
+            base_code_cell: bg::PendingBgJob::raw_or_null(
+                base_root.as_ref().map(TempRoot::cell_ptr),
+            ),
             global_cell: bg::PendingBgJob::raw_or_null(Some(global_cell)),
             expected_fn: bg::PendingBgJob::raw_or_null(built.expected_fn),
             cb,
@@ -507,6 +516,7 @@ fn compile_and_install_t2(
             );
         }
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+        context.vm.baseline.record_t2_rejected();
         return None;
     };
     let pipe_us = compiled.pipe_us;
@@ -531,6 +541,7 @@ fn compile_and_install_t2(
         None,
     ) else {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
+        context.vm.baseline.record_t2_rejected();
         return None;
     };
 
@@ -542,9 +553,13 @@ fn compile_and_install_t2(
         built.expected_fn,
         &mut context.heap,
     );
+    let opt_root = TempRoot::new(opt_ptr);
+    let live_opt = opt_root.cell_ptr();
     FeedbackVector::set_t2_retry_after_invoc(fb_root.cell_ptr(), 0);
-    FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
-    CodeCell::set_opt_code(base_root.cell_ptr(), Some(opt_ptr));
+    FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(live_opt));
+    if let Some(base) = base_root.as_ref() {
+        CodeCell::set_opt_code(base.cell_ptr(), Some(live_opt));
+    }
     SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
     let elapsed = start.elapsed();
     if opt_trace_enabled() {
@@ -564,11 +579,11 @@ fn compile_and_install_t2(
             format_cb_loc(&cb)
         );
     }
-    context.vm.baseline.record_compiled(elapsed);
-    Some(opt_ptr)
+    context.vm.baseline.record_t2_compiled(elapsed, false);
+    Some(live_opt)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn compile_and_install_osr(
     context: &mut Context,
     fb_cell: CellPtr,
@@ -646,7 +661,10 @@ fn compile_and_install_osr(
         return None;
     }
 
-    let use_bg = context.vm.jit_options.tier == TierMode::Default && bg::bg_jit_enabled();
+    let use_bg = context.vm.jit_options.tier == TierMode::Default
+        && !context.vm.jit_options.t2_sync
+        && context.vm.jit_options.background
+        && bg::bg_jit_enabled();
     if use_bg {
         if !context.vm.bg_opt.can_enqueue() {
             return None;
@@ -709,6 +727,7 @@ fn compile_and_install_osr(
             );
         }
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        context.vm.baseline.record_t2_rejected();
         return None;
     };
     let pipe_us = compiled.pipe_us;
@@ -733,6 +752,7 @@ fn compile_and_install_osr(
         Some(loop_pc),
     ) else {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        context.vm.baseline.record_t2_rejected();
         return None;
     };
 
@@ -765,17 +785,19 @@ fn compile_and_install_osr(
         built.expected_fn,
         &mut context.heap,
     );
+    let opt_root = TempRoot::new(opt_ptr);
     if let Some(prev) = old_head_root {
-        // SAFETY: `opt_ptr` is newly allocated and live; `prev` is rooted across allocation.
-        unsafe { OptCode::from_cell(opt_ptr) }
+        // SAFETY: `opt_root` roots the newly allocated `OptCode`; `prev` is rooted across allocation.
+        unsafe { OptCode::from_cell(opt_root.cell_ptr()) }
             .next_osr
             .set(prev.cell_ptr());
-        boa_heap::mark_dirty_cell(opt_ptr);
+        boa_heap::mark_dirty_cell(opt_root.cell_ptr());
     }
-    FeedbackVector::set_osr_code(fb_root.cell_ptr(), Some(opt_ptr));
-    if let Some(base_code) = SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).baseline_code_cell()
+    let live_opt = opt_root.cell_ptr();
+    FeedbackVector::set_osr_code(fb_root.cell_ptr(), Some(live_opt));
+    if let Some(base_cell) = SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).baseline_code_cell()
     {
-        CodeCell::set_osr_code(base_code, Some(opt_ptr));
+        CodeCell::set_osr_code(base_cell, Some(live_opt));
     }
     let elapsed = start.elapsed();
     if opt_trace_enabled() {
@@ -796,11 +818,11 @@ fn compile_and_install_osr(
             format_cb_loc(&cb)
         );
     }
-    context.vm.baseline.record_compiled(elapsed);
-    Some(opt_ptr)
+    context.vm.baseline.record_t2_compiled(elapsed, true);
+    Some(live_opt)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn ensure_packed_array_shapes(context: &mut Context) {
     use crate::object::shape::v2::ShapeCell;
     use boa_jit_abi::ElementsKind;
@@ -822,7 +844,7 @@ fn ensure_packed_array_shapes(context: &mut Context) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn ensure_frame_stack_const_validities(context: &mut Context) {
     let mut fn_envs = Vec::new();
     let mut mod_envs = Vec::new();
@@ -848,7 +870,7 @@ fn ensure_frame_stack_const_validities(context: &mut Context) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn alloc_opt_code_in_heap(
     opt: OptCode,
     const_cells: Vec<CellPtr>,
@@ -888,7 +910,7 @@ fn alloc_opt_code_in_heap(
     opt_ptr
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 const fn default_lower_opts() -> LowerOptions {
     LowerOptions {
@@ -899,7 +921,7 @@ const fn default_lower_opts() -> LowerOptions {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct MirEffectSummary {
     has_obj_alloc: bool,
@@ -910,7 +932,7 @@ pub(super) struct MirEffectSummary {
 }
 
 /// Pure-`Send` result of off-thread MIR optimization + Cranelift lowering.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) struct CompiledMirData {
     output: boa_mir::lower::LowerOutput,
     allocations: Vec<boa_mir::VirtualObject>,
@@ -921,7 +943,7 @@ pub(super) struct CompiledMirData {
     lower_us: u128,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[allow(clippy::struct_excessive_bools)]
 struct FinalizeMeta {
     max_arg_count: u32,
@@ -936,7 +958,7 @@ struct FinalizeMeta {
 }
 
 /// Runs the MIR optimization pipeline and Cranelift lowering on a pure-`Send` [`boa_mir::Func`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn optimize_and_lower_mir(
     mut func: boa_mir::Func,
     lower_opts: LowerOptions,
@@ -1061,7 +1083,7 @@ pub(super) fn optimize_and_lower_mir(
 }
 
 /// Installs one completed background T2/OSR compilation on the main VM thread (Moving-GC safe).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::BgCompileResult) {
     let install_start = Instant::now();
     let Some(fb_cell) = bg::PendingBgJob::cell_of(&job.fb_cell) else {
@@ -1100,6 +1122,7 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
             feedback_flags::T2_FAILED
         };
         FeedbackVector::or_flags(fb_cell, fail_bit);
+        context.vm.baseline.record_t2_rejected();
         if opt_trace_enabled() {
             eprintln!(
                 "[t2] kind={} status=lower_fail bg_us={} bc={} mir={} build_us={} invocs={} ticks={} deopts={} fn={}",
@@ -1149,6 +1172,7 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
             feedback_flags::T2_FAILED
         };
         FeedbackVector::or_flags(fb_cell, fail_bit);
+        context.vm.baseline.record_t2_rejected();
         return;
     };
 
@@ -1188,18 +1212,20 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
             expected_fn,
             &mut context.heap,
         );
+        let opt_root = TempRoot::new(opt_ptr);
         if let Some(prev) = old_head_root {
-            // SAFETY: `opt_ptr` is newly allocated and live; `prev` is rooted across allocation.
-            unsafe { OptCode::from_cell(opt_ptr) }
+            // SAFETY: `opt_root` roots the newly allocated `OptCode`; `prev` is rooted across allocation.
+            unsafe { OptCode::from_cell(opt_root.cell_ptr()) }
                 .next_osr
                 .set(prev.cell_ptr());
-            boa_heap::mark_dirty_cell(opt_ptr);
+            boa_heap::mark_dirty_cell(opt_root.cell_ptr());
         }
-        FeedbackVector::set_osr_code(fb_root.cell_ptr(), Some(opt_ptr));
-        if let Some(base_code) =
+        let live_opt = opt_root.cell_ptr();
+        FeedbackVector::set_osr_code(fb_root.cell_ptr(), Some(live_opt));
+        if let Some(base_cell) =
             SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).baseline_code_cell()
         {
-            CodeCell::set_osr_code(base_code, Some(opt_ptr));
+            CodeCell::set_osr_code(base_cell, Some(live_opt));
         }
     } else {
         let opt_ptr = alloc_opt_code_in_heap(
@@ -1209,14 +1235,16 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
             expected_fn,
             &mut context.heap,
         );
-        FeedbackVector::set_t2_retry_after_invoc(fb_root.cell_ptr(), 0);
-        FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(opt_ptr));
-        let live_base = base_root
+        let opt_root = TempRoot::new(opt_ptr);
+        let base_cell = base_root
             .as_ref()
             .map(TempRoot::cell_ptr)
             .or_else(|| SharedFunctionInfo::from_cell(sfi_root.cell_ptr()).baseline_code_cell());
-        if let Some(base_code) = live_base {
-            CodeCell::set_opt_code(base_code, Some(opt_ptr));
+        let live_opt = opt_root.cell_ptr();
+        FeedbackVector::set_t2_retry_after_invoc(fb_root.cell_ptr(), 0);
+        FeedbackVector::set_optimized_code(fb_root.cell_ptr(), Some(live_opt));
+        if let Some(base) = base_cell {
+            CodeCell::set_opt_code(base, Some(live_opt));
         }
         SharedFunctionInfo::set_tier(sfi_root.cell_ptr(), TierState::Optimized);
     }
@@ -1245,10 +1273,13 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
     }
     #[allow(clippy::cast_possible_truncation)]
     let main_dur = std::time::Duration::from_micros(main_us as u64);
-    context.vm.baseline.record_compiled(main_dur);
+    context
+        .vm
+        .baseline
+        .record_t2_compiled(main_dur, job.osr_pc.is_some());
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn finalize_opt_code(
     compiled: CompiledMirData,
     resolve_const: impl Fn(boa_mir::HeapRef) -> Option<CellPtr>,
@@ -1387,6 +1418,12 @@ fn finalize_opt_code(
     if meta.expected_fn_present {
         fast_flags |= code::OPT_FAST_PIN_FN;
     }
+    if fast_reg_entry != 0 && is_pure_read_only && (fast_flags & code::OPT_FAST_OK) != 0 {
+        fast_flags |= code::OPT_FAST_REG;
+        if fast_reg_uses_env {
+            fast_flags |= code::OPT_FAST_REG_ENV;
+        }
+    }
     #[allow(clippy::cast_possible_truncation)]
     let clamped_max_args = meta.max_arg_count.min(graph::MAX_T2_ARGS) as u16;
     let fast = code::OptFastHeader {
@@ -1444,7 +1481,7 @@ fn finalize_opt_code(
 /// Fuses intra-block left-associative string `AddGeneric` chains (`'s' + a + '-' + i`) into a
 /// single `RuntimeFn::AddChain` call, and fuses `s += (a + b + ...)` into
 /// `RuntimeFn::StringAppendChain`, preserving exact JS evaluation and exception order.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn fuse_string_add_chains(func: &mut boa_mir::Func) {
     use boa_jit_abi::RuntimeFn;
     use boa_mir::{FsValue, Op, TypeSet};
@@ -1602,7 +1639,7 @@ fn fuse_string_add_chains(func: &mut boa_mir::Func) {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn debug_optimized_mir(
     context: &mut Context,
     cb: &CodeBlock,
@@ -1611,7 +1648,7 @@ pub(crate) fn debug_optimized_mir(
     debug_optimized_mir_with_self(context, cb, fb_cell, None)
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn debug_optimized_mir_with_self(
     context: &mut Context,
     cb: &CodeBlock,
@@ -1632,7 +1669,7 @@ pub(crate) fn debug_optimized_mir_with_self(
     Ok(built.func)
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn diagnose_code_block(
     context: &mut Context,
     cb: &CodeBlock,

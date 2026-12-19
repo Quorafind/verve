@@ -1431,6 +1431,7 @@ impl Heap {
     /// Releases pooled empty Immix blocks above `max_pooled` back to the OS allocator.
     pub fn trim_free_pools(&mut self, max_pooled: usize) {
         self.immix.trim_free_pool(max_pooled);
+        self.stats.immix_blocks = self.immix.blocks.len();
     }
 
     fn collect_full_inner(&mut self, roots: &[CellPtr], root_visitor: Option<&Visitor>) {

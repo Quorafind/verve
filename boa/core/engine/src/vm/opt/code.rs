@@ -24,6 +24,11 @@ pub(crate) const OPT_FAST_NEEDS_ENV: u32 = 1 << 1;
 pub(crate) const OPT_FAST_SLOPPY_THIS: u32 = 1 << 2;
 /// `OptFastHeader::flags` bit 3: callee is pinned to a specific function identity (`cached_env_fn`).
 pub(crate) const OPT_FAST_PIN_FN: u32 = 1 << 3;
+/// `OptFastHeader::flags` bit 4: callee exposes a pure read-only register-passed `fast_reg_entry`
+/// eligible for zero-`NativeT2Link` lightweight T2-to-T2 direct calls (O24).
+pub(crate) const OPT_FAST_REG: u32 = 1 << 4;
+/// `OptFastHeader::flags` bit 5: `fast_reg_entry`'s 4th register carries `env_bits` instead of `a2`.
+pub(crate) const OPT_FAST_REG_ENV: u32 = 1 << 5;
 
 /// Fixed 64-byte `#[repr(C)]` hot header placed at offset `0` of [`OptCode`] (cell offset `+8`
 /// inside `ManagedCell<OptCode>`) so the native T2-to-T2 call trampoline reads every dispatch

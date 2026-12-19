@@ -1,20 +1,35 @@
-//! Shared x86-64 native T2-to-T2 call trampoline, stack-linked Moving-GC safepoint chain,
-//! and cold deoptimization / external-RC helpers (O18-1).
+//! Shared native T2-to-T2 call trampoline (x86-64 and `AArch64`), stack-linked Moving-GC
+//! safepoint chain, O24 zero-`NativeT2Link` `fast_reg` direct-call path, and cold deoptimization
+//! / external-RC helpers (O18-1 + O24).
 
 #![cfg_attr(not(test), forbid(clippy::unwrap_used))]
 
-use core::mem::{offset_of, size_of};
+#[cfg(any(target_arch = "aarch64", test))]
+mod a64;
+
+#[cfg(target_arch = "aarch64")]
+pub(super) use a64::emit_native_t2_call_trampoline;
+
+#[cfg(target_arch = "x86_64")]
+use core::mem::offset_of;
+use core::mem::size_of;
 use std::ptr;
+#[cfg(target_arch = "x86_64")]
 use std::rc::Rc;
 
 use boa_heap::{CellPtr, RawValue, Visitor, raw_value_slot_ref};
+use boa_jit_abi::UNDEFINED_BITS;
+#[cfg(target_arch = "x86_64")]
 use boa_jit_abi::{
     FEEDBACK_CELL_VECTOR_OFFSET, FEEDBACK_VECTOR_OPTIMIZED_OFFSET, FUNCTION_FEEDBACK_CELL_OFFSET,
-    InstanceType, OBJECT_SHAPE_OFFSET, OBJECT_TAG, POINTER_MASK, SHAPE_INSTANCE_TYPE_OFFSET,
-    Status, UNDEFINED_BITS, jit_context_offsets,
+    HOLE_BITS, InstanceType, OBJECT_SHAPE_OFFSET, OBJECT_TAG, POINTER_MASK,
+    SHAPE_INSTANCE_TYPE_OFFSET, Status, jit_context_offsets,
 };
+#[cfg(target_arch = "x86_64")]
 use boa_masm::Assembler;
+#[cfg(target_arch = "x86_64")]
 use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
+#[cfg(target_arch = "x86_64")]
 use boa_masm::x64::{Cond, Gpr, Mem, Scale, X64};
 
 use crate::Context;
@@ -25,9 +40,11 @@ use crate::object::{ErasedObjectData, cell_to_js_object};
 use crate::vm::Lent;
 use crate::vm::source_info::SourceInfo;
 
+use super::code::OptCode;
+#[cfg(target_arch = "x86_64")]
 use super::code::{
-    OPT_CELL_PAYLOAD_OFFSET, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN,
-    OPT_FAST_SLOPPY_THIS, OptCode, OptFastHeader,
+    OPT_CELL_PAYLOAD_OFFSET, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN, OPT_FAST_REG,
+    OPT_FAST_REG_ENV, OPT_FAST_SLOPPY_THIS, OptFastHeader,
 };
 use super::deopt::resume_deopted_direct_t2;
 use super::runtime::{
@@ -70,15 +87,23 @@ const _: () = {
     assert!(ENV_PARAM_IDX == 14);
 };
 
-// Trampoline stack-frame layout (288 bytes = 18 * 16, maintaining 16B alignment after 5 pushes + ret_pc).
-const OUT_RET_OFF: i32 = 32;
-const SAVED_OPT_CELL_OFF: i32 = 40;
-const SAVED_CONST_POOL_OFF: i32 = 48;
-const SAVED_CODE_INV_OFF: i32 = 56;
-const SAVED_SELF_ENTRY_OFF: i32 = 64;
-const LINK_OFF: i32 = 80;
-const ARGS_BUF_OFF: i32 = 160;
-const FRAME_SIZE: i32 = 288;
+// Trampoline stack-frame layout (288 bytes = 18 * 16, 16-byte aligned on both x86-64 and AArch64).
+pub(super) const OUT_RET_OFF: i32 = 32;
+pub(super) const SAVED_OPT_CELL_OFF: i32 = 40;
+pub(super) const SAVED_CONST_POOL_OFF: i32 = 48;
+pub(super) const SAVED_CODE_INV_OFF: i32 = 56;
+pub(super) const SAVED_SELF_ENTRY_OFF: i32 = 64;
+pub(super) const LINK_OFF: i32 = 80;
+pub(super) const ARGS_BUF_OFF: i32 = 160;
+pub(super) const FRAME_SIZE: i32 = 288;
+
+// Lightweight `fast_reg` stack-frame layout (x86-64: 32B shadow space + 16B saved words = 48B).
+#[cfg(target_arch = "x86_64")]
+const FAST_REG_SAVED_CP_OFF: i32 = 32;
+#[cfg(target_arch = "x86_64")]
+const FAST_REG_SAVED_INV_OFF: i32 = 40;
+#[cfg(target_arch = "x86_64")]
+const FAST_REG_FRAME_SIZE: i32 = 48;
 
 const _: () = {
     assert!(LINK_OFF + size_of::<NativeT2Link>() as i32 == ARGS_BUF_OFF);
@@ -241,7 +266,7 @@ pub(crate) fn trace_active_t2_execs(active: &[*const T2ExecCtx], visitor: &mut V
 
 /// Cold helper invoked by the native T2-to-T2 trampoline only when a callee returns an external
 /// ref-counted value (`String` / `Symbol` / `BigInt`) that must be pinned in `t2_rc_pin_pool`.
-extern "C" fn rt_t2_pin_rc_ret(exec_ptr: *mut T2ExecCtx, ret_bits: u64) -> u64 {
+pub(super) extern "C" fn rt_t2_pin_rc_ret(exec_ptr: *mut T2ExecCtx, ret_bits: u64) -> u64 {
     // SAFETY: `exec_ptr` and `exec.context` are live across the trampoline return.
     let exec = unsafe { &mut *exec_ptr };
     let context = unsafe { &mut *exec.context };
@@ -254,7 +279,7 @@ extern "C" fn rt_t2_pin_rc_ret(exec_ptr: *mut T2ExecCtx, ret_bits: u64) -> u64 {
 ///
 /// The caller's `NativeT2Link` remains linked at `exec.native_sp_head` throughout this helper so
 /// every enclosing T2 frame is fully rooted across materialization and interpreter resumption.
-extern "C" fn rt_t2_native_call_deopt(
+pub(super) extern "C" fn rt_t2_native_call_deopt(
     exec_ptr: *mut T2ExecCtx,
     child_opt_addr: usize,
     link_ptr: *const NativeT2Link,
@@ -266,9 +291,6 @@ extern "C" fn rt_t2_native_call_deopt(
 
     let deopt_id = exec.last_deopt_id;
     let spill = core::mem::replace(&mut exec.rc_pin_spill, false);
-    // Clear any in-callee pending-exception flag; if the deopted callee's `try/catch` handles the
-    // exception and returns normally, the caller must not observe a stale flag. If it rethrows,
-    // the `Err(err)` arm below re-sets `pending_exception = 1`.
     exec.jcx.pending_exception = 0;
 
     let Some(child_opt_cell) = CellPtr::from_addr(child_opt_addr) else {
@@ -338,7 +360,6 @@ extern "C" fn rt_t2_native_call_deopt(
     };
 
     if spill {
-        // Propagate RC pin-pool spill so the enclosing T2 frame soft-deoptimizes to drain it.
         exec.rc_pin_spill = true;
         let inv_ptr = exec.jcx.code_invalidated as *mut u8;
         if !inv_ptr.is_null() {
@@ -369,14 +390,21 @@ extern "C" fn rt_t2_native_call_deopt(
 ///
 /// Fast-checks `callee` -> `FeedbackCell` -> `FeedbackVector` -> `OptCode` (`OPT_FAST_OK`,
 /// non-invalidated, same realm, intact protectors, sloppy-`this`/cached-env guards, depth limit)
-/// using only volatile scratch registers (`rax`, `r10`, `r11`). On any miss it tail-jumps directly
-/// to `fallback_addr` (`rt_t2_call_generic`) with zero stack frame and all argument registers intact.
+/// using only volatile scratch registers (`rax`, `r10`, `r11`).
+///
+/// - **O24 Leaf `OPT_FAST_REG` path**: invokes pure read-only `fast_reg_entry(jcx, a0, a1, a2)`
+///   without building `NativeT2Link`, `args_buf`, or switching `opt_cell`/`self_entry`/depths.
+/// - **General T2-to-T2 path**: unrolls 1..=4 argument copies without loop branches before
+///   linking `NativeT2Link` and invoking `callee_entry(jcx, &args_buf, &mut out_ret)`.
+/// - On any guard miss (or `HOLE_BITS` deopt from `fast_reg`), tail-jumps to `fallback_addr`
+///   with zero stack frame and all incoming argument registers untouched.
+#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_lines)]
 pub(super) fn emit_native_t2_call_trampoline(
     live: &Rc<LiveCode>,
     fallback_addr: u64,
 ) -> Result<ExecRegion, ExecError> {
-    let mut asm = Assembler::<X64>::with_capacity(640);
+    let mut asm = Assembler::<X64>::with_capacity(1024);
 
     // Calling convention input registers (identical for both checks and frame setup).
     let (jcx_reg, callee_reg, this_reg, args_ptr_reg) = if cfg!(windows) {
@@ -413,6 +441,7 @@ pub(super) fn emit_native_t2_call_trampoline(
     let opt_dep_prot_off = p + offset_of!(OptFastHeader, dep_protector_mask) as i32;
     let opt_max_args_off = p + offset_of!(OptFastHeader, max_arg_count) as i32;
     let opt_source_info_off = p + offset_of!(OptFastHeader, source_info_ptr) as i32;
+    let opt_fast_reg_entry_off = p + offset_of!(OptCode, fast_reg_entry) as i32;
 
     let obj_tag_hi = (OBJECT_TAG >> 48) as i32;
 
@@ -420,7 +449,15 @@ pub(super) fn emit_native_t2_call_trampoline(
     let l_prot_ok = asm.new_label();
     let l_this_ok = asm.new_label();
     let l_env_none = asm.new_label();
-    let l_fast_enter = asm.new_label();
+    let l_env_none_ok = asm.new_label();
+    let l_dispatch = asm.new_label();
+    let l_fast_reg = asm.new_label();
+    let l_fr_args_done = asm.new_label();
+    let l_fr_env_done = asm.new_label();
+    let l_fr_ret = asm.new_label();
+    let l_fr_pin_rc = asm.new_label();
+    let l_fr_deopt = asm.new_label();
+    let l_copy_slow = asm.new_label();
     let l_copy_check = asm.new_label();
     let l_copy_loop = asm.new_label();
     let l_undef_check = asm.new_label();
@@ -492,6 +529,7 @@ pub(super) fn emit_native_t2_call_trampoline(
     asm.jcc(Cond::E, l_fallback);
 
     // 6. Check `OPT_FAST_OK`, `!invalidated`, same `realm_global`, and `dep_protector_mask`.
+    // Preserve `eax = opt.fast.flags` across Step 7 (only reload when `dep_protector_mask != 0`).
     asm.mov32_rm(Gpr::Rax, Mem::disp(Gpr::R10, opt_flags_off));
     asm.test32_ri(Gpr::Rax, OPT_FAST_OK);
     asm.jcc(Cond::E, l_fallback);
@@ -510,10 +548,10 @@ pub(super) fn emit_native_t2_call_trampoline(
     asm.and32_rr(Gpr::Rax, Gpr::R11);
     asm.cmp32_rr(Gpr::Rax, Gpr::R11);
     asm.jcc(Cond::Ne, l_fallback);
+    asm.mov32_rm(Gpr::Rax, Mem::disp(Gpr::R10, opt_flags_off));
 
     // 7. Check `OPT_FAST_SLOPPY_THIS` and resolve `env_bits` into `r11`.
     let _ = asm.bind(l_prot_ok);
-    asm.mov32_rm(Gpr::Rax, Mem::disp(Gpr::R10, opt_flags_off));
     asm.test32_ri(Gpr::Rax, OPT_FAST_SLOPPY_THIS);
     asm.jcc(Cond::E, l_this_ok);
     asm.mov_rr(Gpr::R11, this_reg);
@@ -533,10 +571,9 @@ pub(super) fn emit_native_t2_call_trampoline(
     asm.test32_rr(Gpr::R11, Gpr::R11);
     asm.jcc(Cond::Ne, l_fallback);
     asm.mov_rm(Gpr::R11, Mem::disp(Gpr::R10, opt_cached_ctx_off));
-    asm.jmp(l_fast_enter);
+    asm.jmp(l_dispatch);
 
     let _ = asm.bind(l_env_none);
-    let l_env_none_ok = asm.new_label();
     asm.test32_ri(Gpr::Rax, OPT_FAST_PIN_FN);
     asm.jcc(Cond::E, l_env_none_ok);
     asm.cmp_rm(callee_reg, Mem::disp(Gpr::R10, opt_cached_fn_off));
@@ -544,14 +581,17 @@ pub(super) fn emit_native_t2_call_trampoline(
     let _ = asm.bind(l_env_none_ok);
     asm.mov_ri64(Gpr::R11, UNDEFINED_BITS);
 
-    // 8. Fast enter: establish aligned trampoline frame, populate `args_buf` & `NativeT2Link`.
-    let _ = asm.bind(l_fast_enter);
+    // 7b. O24 dispatch: take zero-`NativeT2Link` `fast_reg` path for pure read-only leaf callees.
+    let _ = asm.bind(l_dispatch);
+    asm.test32_ri(Gpr::Rax, OPT_FAST_REG);
+    asm.jcc(Cond::Ne, l_fast_reg);
+
+    // 8. General fast enter: establish aligned trampoline frame, populate `args_buf` & `NativeT2Link`.
     asm.push_r(Gpr::Rbx);
     asm.push_r(Gpr::R12);
     asm.push_r(Gpr::R13);
     asm.push_r(Gpr::R14);
     asm.push_r(Gpr::R15);
-    // Preserve incoming args in callee-saved registers before adjusting `rsp`:
     // rbx = exec, r12 = child_opt_cell, r13 = orig_args_ptr, r14 = orig_argc, r15 = callee_bits.
     asm.mov_rr(Gpr::Rbx, jcx_reg);
     asm.mov_rr(Gpr::R12, Gpr::R10);
@@ -601,7 +641,31 @@ pub(super) fn emit_native_t2_call_trampoline(
     asm.test32_rr(Gpr::Rax, Gpr::Rax);
     asm.jcc(Cond::E, l_args_done);
 
-    // rdx = copy_len = if orig_args_ptr == null { 0 } else { min(orig_argc, needed_args) }
+    // O24 unrolled 1..=4 argument copy fast path when `orig_argc >= needed_args && needed_args <= 4`.
+    asm.cmp_rr(Gpr::R14, Gpr::Rax);
+    asm.jcc(Cond::B, l_copy_slow);
+    asm.cmp32_ri(Gpr::Rax, 4);
+    asm.jcc(Cond::A, l_copy_slow);
+    asm.test_rr(Gpr::R13, Gpr::R13);
+    asm.jcc(Cond::E, l_copy_slow);
+    asm.mov_rm(Gpr::R10, Mem::base(Gpr::R13));
+    asm.mov_mr(Mem::disp(Gpr::Rsp, ARGS_BUF_OFF), Gpr::R10);
+    asm.cmp32_ri(Gpr::Rax, 1);
+    asm.jcc(Cond::E, l_args_done);
+    asm.mov_rm(Gpr::R10, Mem::disp(Gpr::R13, 8));
+    asm.mov_mr(Mem::disp(Gpr::Rsp, ARGS_BUF_OFF + 8), Gpr::R10);
+    asm.cmp32_ri(Gpr::Rax, 2);
+    asm.jcc(Cond::E, l_args_done);
+    asm.mov_rm(Gpr::R10, Mem::disp(Gpr::R13, 16));
+    asm.mov_mr(Mem::disp(Gpr::Rsp, ARGS_BUF_OFF + 16), Gpr::R10);
+    asm.cmp32_ri(Gpr::Rax, 3);
+    asm.jcc(Cond::E, l_args_done);
+    asm.mov_rm(Gpr::R10, Mem::disp(Gpr::R13, 24));
+    asm.mov_mr(Mem::disp(Gpr::Rsp, ARGS_BUF_OFF + 24), Gpr::R10);
+    asm.jmp(l_args_done);
+
+    // Slow/general argument copy + `UNDEFINED_BITS` padding loop.
+    let _ = asm.bind(l_copy_slow);
     asm.mov_rr(Gpr::Rdx, Gpr::R14);
     asm.cmp_rr(Gpr::Rdx, Gpr::Rax);
     asm.cmovcc_rr(Cond::A, Gpr::Rdx, Gpr::Rax);
@@ -781,7 +845,121 @@ pub(super) fn emit_native_t2_call_trampoline(
     asm.pop_r(Gpr::Rbx);
     asm.ret();
 
-    // Cold external-RC pin return.
+    // O24 Lightweight pure read-only leaf `fast_reg` call (0 `NativeT2Link`, 0 `args_buf`).
+    let _ = asm.bind(l_fast_reg);
+    asm.push_r(Gpr::Rbx);
+    asm.push_r(Gpr::R12);
+    asm.push_r(Gpr::R13);
+    asm.push_r(Gpr::R14);
+    asm.push_r(Gpr::R15);
+    // Preserve incoming args so `HOLE_BITS` deopt restores them losslessly before `l_fallback`.
+    asm.mov_rr(Gpr::Rbx, jcx_reg);
+    asm.mov_rr(Gpr::R12, callee_reg);
+    asm.mov_rr(Gpr::R13, this_reg);
+    asm.mov_rr(Gpr::R14, args_ptr_reg);
+    if cfg!(windows) {
+        asm.mov_rm(Gpr::R15, Mem::disp(Gpr::Rsp, 80));
+    } else {
+        asm.mov_rr(Gpr::R15, Gpr::R8);
+    }
+    asm.sub_ri(Gpr::Rsp, FAST_REG_FRAME_SIZE);
+
+    // Save & switch only `jcx.const_pool` and `jcx.code_invalidated` (pure leaf never GCs/recurses).
+    let (fr_arg1, fr_arg2, fr_arg3) = if cfg!(windows) {
+        (Gpr::Rdx, Gpr::R8, Gpr::R9)
+    } else {
+        (Gpr::Rsi, Gpr::Rdx, Gpr::Rcx)
+    };
+    asm.mov_rm(jcx_reg, Mem::disp(Gpr::Rbx, jcx_const_pool_off));
+    asm.mov_mr(Mem::disp(Gpr::Rsp, FAST_REG_SAVED_CP_OFF), jcx_reg);
+    asm.mov_rm(jcx_reg, Mem::disp(Gpr::R10, opt_const_pool_off));
+    asm.mov_mr(Mem::disp(Gpr::Rbx, jcx_const_pool_off), jcx_reg);
+    asm.mov_rm(jcx_reg, Mem::disp(Gpr::Rbx, jcx_code_inv_off));
+    asm.mov_mr(Mem::disp(Gpr::Rsp, FAST_REG_SAVED_INV_OFF), jcx_reg);
+    asm.mov_rm(jcx_reg, Mem::disp(Gpr::R10, opt_inv_ptr_off));
+    asm.mov_mr(Mem::disp(Gpr::Rbx, jcx_code_inv_off), jcx_reg);
+
+    asm.mov_ri64(fr_arg1, UNDEFINED_BITS);
+    asm.mov_rr(fr_arg2, fr_arg1);
+    asm.mov_rr(fr_arg3, fr_arg1);
+    asm.test_rr(Gpr::R14, Gpr::R14);
+    asm.jcc(Cond::E, l_fr_args_done);
+    asm.test_rr(Gpr::R15, Gpr::R15);
+    asm.jcc(Cond::E, l_fr_args_done);
+    asm.mov_rm(fr_arg1, Mem::base(Gpr::R14));
+    asm.cmp_ri(Gpr::R15, 1);
+    asm.jcc(Cond::E, l_fr_args_done);
+    asm.mov_rm(fr_arg2, Mem::disp(Gpr::R14, 8));
+    asm.cmp_ri(Gpr::R15, 2);
+    asm.jcc(Cond::E, l_fr_args_done);
+    asm.mov_rm(fr_arg3, Mem::disp(Gpr::R14, 16));
+
+    let _ = asm.bind(l_fr_args_done);
+    asm.test32_ri(Gpr::Rax, OPT_FAST_REG_ENV);
+    asm.jcc(Cond::E, l_fr_env_done);
+    asm.mov_rr(fr_arg3, Gpr::R11);
+
+    let _ = asm.bind(l_fr_env_done);
+    asm.mov_rr(jcx_reg, Gpr::Rbx);
+    asm.mov_rm(Gpr::R10, Mem::disp(Gpr::R10, opt_fast_reg_entry_off));
+    asm.call_r(Gpr::R10);
+
+    // Restore `jcx.const_pool` and `jcx.code_invalidated` (preserving `rax = ret_bits`).
+    asm.mov_rm(Gpr::R10, Mem::disp(Gpr::Rsp, FAST_REG_SAVED_CP_OFF));
+    asm.mov_mr(Mem::disp(Gpr::Rbx, jcx_const_pool_off), Gpr::R10);
+    asm.mov_rm(Gpr::R10, Mem::disp(Gpr::Rsp, FAST_REG_SAVED_INV_OFF));
+    asm.mov_mr(Mem::disp(Gpr::Rbx, jcx_code_inv_off), Gpr::R10);
+
+    // `HOLE_BITS` signals deopt or pending host interrupt; replay cleanly through `l_fallback`.
+    asm.mov_ri64(Gpr::R10, HOLE_BITS);
+    asm.cmp_rr(Gpr::Rax, Gpr::R10);
+    asm.jcc(Cond::E, l_fr_deopt);
+
+    // Fast-check external RC tag (`0x7FFD..=0x7FFF`).
+    asm.mov_rr(Gpr::R10, Gpr::Rax);
+    asm.shr_imm(Gpr::R10, 48);
+    asm.sub32_ri(Gpr::R10, 0x7FFD);
+    asm.cmp32_ri(Gpr::R10, 2);
+    asm.jcc(Cond::Be, l_fr_pin_rc);
+
+    let _ = asm.bind(l_fr_ret);
+    asm.add_ri(Gpr::Rsp, FAST_REG_FRAME_SIZE);
+    asm.pop_r(Gpr::R15);
+    asm.pop_r(Gpr::R14);
+    asm.pop_r(Gpr::R13);
+    asm.pop_r(Gpr::R12);
+    asm.pop_r(Gpr::Rbx);
+    asm.ret();
+
+    let _ = asm.bind(l_fr_pin_rc);
+    if cfg!(windows) {
+        asm.mov_rr(Gpr::Rcx, Gpr::Rbx);
+        asm.mov_rr(Gpr::Rdx, Gpr::Rax);
+    } else {
+        asm.mov_rr(Gpr::Rdi, Gpr::Rbx);
+        asm.mov_rr(Gpr::Rsi, Gpr::Rax);
+    }
+    asm.mov_ri64(Gpr::R10, rt_t2_pin_rc_ret as *const () as usize as u64);
+    asm.call_r(Gpr::R10);
+    asm.jmp(l_fr_ret);
+
+    let _ = asm.bind(l_fr_deopt);
+    asm.mov_rr(jcx_reg, Gpr::Rbx);
+    asm.mov_rr(callee_reg, Gpr::R12);
+    asm.mov_rr(this_reg, Gpr::R13);
+    asm.mov_rr(args_ptr_reg, Gpr::R14);
+    if !cfg!(windows) {
+        asm.mov_rr(Gpr::R8, Gpr::R15);
+    }
+    asm.add_ri(Gpr::Rsp, FAST_REG_FRAME_SIZE);
+    asm.pop_r(Gpr::R15);
+    asm.pop_r(Gpr::R14);
+    asm.pop_r(Gpr::R13);
+    asm.pop_r(Gpr::R12);
+    asm.pop_r(Gpr::Rbx);
+    asm.jmp(l_fallback);
+
+    // Cold external-RC pin return (general path).
     let _ = asm.bind(l_cold_pin_rc);
     if cfg!(windows) {
         asm.mov_rr(Gpr::Rcx, Gpr::Rbx);

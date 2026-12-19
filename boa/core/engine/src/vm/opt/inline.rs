@@ -58,6 +58,8 @@ pub(super) const MAX_TOTAL_INLINE_BYTECODE: usize = 3600;
 pub(super) const MEDIUM_CALLER_BYTECODE_LEN: usize = 800;
 /// Expanded bytecode-byte budget for compact dispatch-loop callers (e.g. scheduler loops).
 pub(super) const MAX_MEDIUM_CALLER_INLINE_BYTECODE: usize = 5200;
+/// Maximum bytecode length for a tiny single-loop helper inlined into a compact loop-free caller.
+const SMALL_LOOP_CALLEE_IN_COMPACT_CALLER: usize = 160;
 /// Maximum bytecode length for loop-containing callees inlined into loop-free or large callers.
 const MAX_LOOP_CALLEE_IN_LARGE_CALLER: usize = 320;
 /// Outer-function bytecode size above which large loop callees compile independently instead of
@@ -1758,12 +1760,16 @@ struct SavedCallerFrame {
 
 impl GraphCtx {
     /// Avoid duplicating multi-loop kernels or large loop-containing callees into straight-line
-    /// (loop-free) wrappers or large outer functions while still allowing small single-loop
-    /// helpers (`<= MAX_LOOP_CALLEE_IN_LARGE_CALLER`).
+    /// (loop-free) wrappers or large outer functions while still allowing tiny single-loop helpers
+    /// (`<= SMALL_LOOP_CALLEE_IN_COMPACT_CALLER`) inside compact callers and small single-loop
+    /// helpers (`<= MAX_LOOP_CALLEE_IN_LARGE_CALLER`) inside loop-containing callers.
     #[inline]
     const fn skip_loop_callee(&self, has_loop: bool, multi_loop: bool, bc_len: usize) -> bool {
-        (has_loop && !self.caller_has_loop)
-            || multi_loop
+        multi_loop
+            || (has_loop
+                && !self.caller_has_loop
+                && (bc_len > SMALL_LOOP_CALLEE_IN_COMPACT_CALLER
+                    || self.outer_bytecode_len > MEDIUM_CALLER_BYTECODE_LEN))
             || (has_loop
                 && bc_len > MAX_LOOP_CALLEE_IN_LARGE_CALLER
                 && self.outer_bytecode_len > LARGE_CALLER_BYTECODE_LEN)

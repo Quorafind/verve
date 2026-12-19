@@ -1133,7 +1133,7 @@ pub(super) fn find_owned_string_append_pcs(
     out
 }
 
-fn reg_bit(r: RegisterOperand, reg_count: usize) -> u128 {
+pub(super) fn reg_bit(r: RegisterOperand, reg_count: usize) -> u128 {
     let idx = usize::from(r);
     if idx < reg_count && idx < 128 {
         1u128 << idx
@@ -1142,7 +1142,7 @@ fn reg_bit(r: RegisterOperand, reg_count: usize) -> u128 {
     }
 }
 
-fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128, u128) {
+pub(super) fn instr_reg_rw(instr: &Instruction, reg_count: usize, all_live: u128) -> (u128, u128) {
     let rb = |r: RegisterOperand| reg_bit(r, reg_count);
     let acc = 1u128 << reg_count;
     if let Some((_, (dst, lhs, rhs, _))) = as_num_bin(instr) {
@@ -1390,6 +1390,8 @@ pub(super) struct GraphCtx {
     pub(super) state_ty: Vec<TypeSet>,
     /// Intra-block known candidate JS method cells loaded via mono/poly `ProtoLoad` ICs.
     pub(super) reg_known_fns: Vec<Option<Vec<CellPtr>>>,
+    /// Pre-estimated initial element capacity for fresh `StoreNewArray` SSA values (O26).
+    pub(super) array_init_cap: FxHashMap<ValueId, u16>,
     /// Deferred polymorphic `ProtoLoad` waiting to fuse into its matching intra-block `CallReg`.
     pub(super) pending_poly_method: Option<PendingPolyMethod>,
     /// True while lowering an OSR post-loop tail block where `CallReg` forces a cold deopt.
@@ -1530,6 +1532,7 @@ impl GraphCtx {
             state: init_state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             reg_known_fns: vec![None; slot_count],
+            array_init_cap: FxHashMap::default(),
             pending_poly_method: None,
             in_osr_tail: false,
             inline_slot_depth: 0,
@@ -1602,6 +1605,7 @@ impl GraphCtx {
             state,
             state_ty: vec![TypeSet::ANY_JS; slot_count],
             reg_known_fns: vec![None; slot_count],
+            array_init_cap: FxHashMap::default(),
             pending_poly_method: None,
             in_osr_tail: false,
             inline_slot_depth: 0,
@@ -2348,7 +2352,7 @@ impl GraphCtx {
                 Ok(false)
             }
             Instruction::StoreNewArray { dst } => {
-                self.emit_store_new_array(dst, pc)?;
+                self.emit_store_new_array(dst, pc, block_tail)?;
                 Ok(false)
             }
             Instruction::StoreArrayLiteral { dst, index } => {

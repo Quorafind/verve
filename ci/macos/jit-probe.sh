@@ -17,14 +17,17 @@ expected="result=-1297967296"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# JIT v2 T1/T2 codegen currently targets x86_64; arm64 falls back cleanly to T0.
+# JIT v2 T1/T2 codegen targets x86_64 and arm64; other architectures fall back cleanly to T0.
 arch=$(lipo -archs "$probe" 2>/dev/null || uname -m)
-if [ "$arch" = "x86_64" ]; then
-    want_jit=compiles
-else
-    want_jit=either
-    echo "note: $probe is $arch (T0 interpreter fallback until AArch64 JIT v2 lands)"
-fi
+case "$arch" in
+    x86_64|arm64)
+        want_jit=compiles
+        ;;
+    *)
+        want_jit=either
+        echo "note: $probe is $arch (T0 interpreter fallback)"
+        ;;
+esac
 
 check() {
     label=$1 want=$2 bin=$3

@@ -8,11 +8,13 @@
 #   scripts/js-bench/run.sh --runs 7 --only typed <verve.exe> node
 #   scripts/js-bench/run.sh --scaling <verve.exe> [node]
 #   scripts/js-bench/run.sh --classic <verve.exe> [node]
+#   scripts/js-bench/run.sh --frontend <verve.exe> [node]
+#   scripts/js-bench/run.sh --jit-only --profile out/prof --trace --only vdom <verve.exe> [node]
 #
 # The columns are the ones docs/electron/perf-js.md's tables use, so a row pastes straight in.
-# The test names are bench.js's fourteen (or classic.js's five with --classic), the probe names
-# scaling.js's; a probe is timed at n and at 4n, and a ratio above 8 is super-linear, above 5
-# suspicious.
+# The test names are bench.js's fourteen (or classic.js's five with --classic, frontend.js's four
+# with --frontend), the probe names scaling.js's; a probe is timed at n and at 4n, and a ratio
+# above 8 is super-linear, above 5 suspicious.
 #
 # A process the wrapper kills after 300 s counts as a timeout: a throughput cell reads "timeout",
 # a scaling row is marked super-linear (which is what a run past 20 s means), and stderr says how
@@ -24,23 +26,33 @@ runs=5
 only=""
 scaling=0
 classic=0
+frontend=0
+jit_only=0
+profile_dir=""
+trace_jit=0
 verve=""
 node_bin=""
 
 usage() {
-    echo "usage: run.sh [--runs N] [--only test] [--scaling | --classic] <verve.exe> [node]" >&2
+    echo "usage: run.sh [--runs N] [--only test] [--scaling | --classic | --frontend] [--jit-only] [--profile DIR] [--trace] <verve.exe> [node]" >&2
     exit 2
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --runs|--only)
+        --runs|--only|--profile)
             [ $# -ge 2 ] || { echo "$1 needs a value" >&2; usage; }
-            if [ "$1" = "--runs" ]; then runs="$2"; else only="$2"; fi
+            if [ "$1" = "--runs" ]; then runs="$2"
+            elif [ "$1" = "--only" ]; then only="$2"
+            else profile_dir="$2"
+            fi
             shift 2
             ;;
         --scaling) scaling=1; shift ;;
         --classic) classic=1; shift ;;
+        --frontend) frontend=1; shift ;;
+        --jit-only) jit_only=1; shift ;;
+        --trace) trace_jit=1; shift ;;
         -h|--help) usage ;;
         -*) echo "unknown argument: $1" >&2; usage ;;
         *)
@@ -49,8 +61,8 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
-if [ "$scaling" = 1 ] && [ "$classic" = 1 ]; then
-    echo "--scaling and --classic cannot be used together" >&2
+if [ $((scaling + classic + frontend)) -gt 1 ]; then
+    echo "--scaling, --classic, and --frontend are mutually exclusive" >&2
     usage
 fi
 [ -n "$verve" ] || usage
@@ -91,6 +103,7 @@ fi
 script=bench.js
 [ "$scaling" = 1 ] && script=scaling.js
 [ "$classic" = 1 ] && script=classic.js
+[ "$frontend" = 1 ] && script=frontend.js
 
 # One measurement in a process of its own, and its stderr kept for the report if it fails.
 timeout_s=300
@@ -99,8 +112,18 @@ trap 'rm -f "$stderr_log"' EXIT
 
 run_once() {
     local engine="$1" test="$2"
+    local -a extra_env=()
+    if [ "$engine" = "jit" ]; then
+        if [ -n "$profile_dir" ]; then
+            mkdir -p "$profile_dir/$test"
+            extra_env+=("VERVE_JS_PROFILE=$profile_dir/$test")
+        fi
+        if [ "$trace_jit" = 1 ]; then
+            extra_env+=("BOA_JIT_TRACE=1" "BOA_T2_STATS=1")
+        fi
+    fi
     case "$engine" in
-        jit) "$timeout_cmd" "$timeout_s" env VERVE_JIT= "$verve" run $cache_flag "$here/$script" "$test" ;;
+        jit) "$timeout_cmd" "$timeout_s" env VERVE_JIT= "${extra_env[@]}" "$verve" run $cache_flag "$here/$script" "$test" ;;
         interp) "$timeout_cmd" "$timeout_s" env VERVE_JIT=0 "$verve" run $cache_flag "$here/$script" "$test" ;;
         node) "$timeout_cmd" "$timeout_s" "$node_bin" "$here/$script" "$test" ;;
     esac
@@ -117,6 +140,10 @@ samples() {
         line=$(run_once "$engine" "$test" 2> "$stderr_log") || rc=$?
         if [ "$rc" -eq 0 ] && [ -n "$line" ]; then
             taken+=1
+            if [ "$engine" = "jit" ] && [ "$trace_jit" = 1 ] && [ "$i" -eq 0 ] && [ -s "$stderr_log" ]; then
+                echo "=== trace [$test] ===" >&2
+                cat "$stderr_log" >&2
+            fi
             echo "$line"
             continue
         fi
@@ -301,9 +328,9 @@ fi
 columns=('test')
 [ -n "$node_bin" ] && columns+=('Node')
 [ "$jit" = 1 ] && columns+=('Verve JIT')
-columns+=('Verve interp')
+[ "$jit_only" = 0 ] && columns+=('Verve interp')
 [ "$jit" = 1 ] && [ -n "$node_bin" ] && columns+=('JIT / Node')
-[ -n "$node_bin" ] && columns+=('interp / Node')
+[ "$jit_only" = 0 ] && [ -n "$node_bin" ] && columns+=('interp / Node')
 header "${columns[@]}"
 
 for test in $names; do
@@ -318,9 +345,17 @@ for test in $names; do
         read -r jit_median jit_best <<< "$(measure jit "$test" "")"
         row="$row $(cell "$jit_median ($jit_best)") |"
     fi
-    read -r interp_median interp_best <<< "$(measure interp "$test" "")"
-    row="$row $(cell "$interp_median ($interp_best)") |"
+    interp_median="-"
+    if [ "$jit_only" = 0 ]; then
+        read -r interp_median interp_best <<< "$(measure interp "$test" "")"
+        row="$row $(cell "$interp_median ($interp_best)") |"
+    fi
     [ "$jit" = 1 ] && [ -n "$node_bin" ] && row="$row $(ratio "$jit_median" "$node_median") |"
-    [ -n "$node_bin" ] && row="$row $(ratio "$interp_median" "$node_median") |"
+    [ "$jit_only" = 0 ] && [ -n "$node_bin" ] && row="$row $(ratio "$interp_median" "$node_median") |"
     echo "$row"
 done
+
+if [ -n "$profile_dir" ]; then
+    echo
+    echo "JS profiles written under: $profile_dir/<test>/"
+fi

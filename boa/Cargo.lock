@@ -583,6 +583,7 @@ version = "0.22.0"
 dependencies = [
  "bitflags 2.13.1",
  "boa_jit_abi",
+ "boa_masm",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-native",
