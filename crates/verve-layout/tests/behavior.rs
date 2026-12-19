@@ -2,6 +2,8 @@
 //! and opacity groups, hit boxes, scrolling, sticky and fixed boxes, and keeping up with a
 //! document that changes. The geometry itself is checked against Chromium in `chromium.rs`.
 
+#[path = "behavior/chromium.rs"]
+mod chromium;
 mod common;
 #[path = "behavior/sizing.rs"]
 mod sizing;
@@ -1028,6 +1030,62 @@ fn fixed_header_descendants_stay_in_viewport_when_page_scrolls() {
             hit,
             Some(btn),
             "clicking fixed header button must hit it after scrolling"
+        );
+    });
+}
+
+#[test]
+fn absolute_inset_inline_end_with_auto_margins_pins_to_right_edge() {
+    on_page(|| {
+        // Obsidian search clear button shape (compat.md gap 19):
+        // `inset-inline-end: 2px` with `top: 0; bottom: 0; margin: auto; display: flex`
+        // inside a `position: relative` container must align 2px from the right edge.
+        let page = page(
+            r#"<style>
+                body { margin: 0; }
+                #field { position: relative; width: 200px; height: 32px; }
+                #clear {
+                    position: absolute;
+                    top: 0;
+                    bottom: 0;
+                    inset-inline-end: 2px;
+                    width: 28px;
+                    height: 20px;
+                    margin: auto;
+                    display: flex;
+                }
+                #flex-field { position: relative; display: flex; width: 200px; height: 32px; }
+                #flex-clear {
+                    position: absolute;
+                    top: 0;
+                    bottom: 0;
+                    inset-inline-end: 2px;
+                    width: 28px;
+                    height: 20px;
+                    margin: auto;
+                    display: flex;
+                }
+               </style>
+               <div id="field"><div id="clear">x</div></div>
+               <div id="flex-field"><div id="flex-clear">x</div></div>"#,
+        );
+        let clear = page.engine.rect(page.node("clear")).expect("clear rect");
+        assert!(
+            (clear.x - 170.).abs() < 0.5 && (clear.width - 28.).abs() < 0.5,
+            "expected clear at x=170 (200 - 28 - 2), got {clear:?}"
+        );
+        assert!(
+            (clear.y - 6.).abs() < 0.5,
+            "expected clear vertically centered at y=6, got {clear:?}"
+        );
+
+        let flex_clear = page
+            .engine
+            .rect(page.node("flex-clear"))
+            .expect("flex-clear rect");
+        assert!(
+            (flex_clear.x - 170.).abs() < 0.5 && (flex_clear.width - 28.).abs() < 0.5,
+            "expected flex-clear at x=170 (200 - 28 - 2), got {flex_clear:?}"
         );
     });
 }

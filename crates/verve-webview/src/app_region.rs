@@ -252,4 +252,41 @@ mod tests {
         assert!(!covers(15., 15.), "the popup is not a place to drag from");
         assert_eq!(drag_area_without(&[bar], None), drag_area(&[bar]));
     }
+
+    #[test]
+    fn regions_of_fast_paths_empty_when_no_app_region_hitboxes_exist() {
+        use verve_layout::{Cursor, DisplayList, PaintItem};
+        let list = DisplayList {
+            revision: 1,
+            items: vec![PaintItem::Hitbox {
+                node: 1,
+                bounds: verve_dom::Rect::new(0., 0., 100., 30.),
+                cursor: Cursor::Pointer,
+                app_region: None,
+            }]
+            .into(),
+            ..DisplayList::default()
+        };
+        assert!(regions_of(&list).is_empty());
+    }
+
+    #[test]
+    fn partial_overlapping_and_full_covering_no_drag_leave_only_positive_pieces() {
+        let bar = rect(0., 0., 100., 40.);
+        // Full cover removes the drag area completely.
+        assert!(drag_area(&[drag(bar), no_drag(rect(-10., -10., 200., 100.))]).is_empty());
+
+        // Partial corner overlap leaves two positive-area pieces covering the remainder.
+        let area = drag_area(&[drag(bar), no_drag(rect(80., 0., 40., 20.))]);
+        assert!(area.iter().all(|r| r.width > 0. && r.height > 0.));
+        assert_eq!(covered(&area), 100. * 40. - 20. * 20.);
+
+        // Multiple sequential no-drag cutouts (left + right titlebar controls).
+        let trimmed = drag_area(&[
+            drag(bar),
+            no_drag(rect(0., 0., 20., 40.)),
+            no_drag(rect(80., 0., 20., 40.)),
+        ]);
+        assert_eq!(trimmed, vec![rect(20., 0., 60., 40.)]);
+    }
 }

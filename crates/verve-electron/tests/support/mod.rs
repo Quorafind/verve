@@ -125,6 +125,20 @@ impl App {
     /// [`App::launch_script`] with `packed` files in an `app.asar` beside the script, which the
     /// app reads through the archive overlay (`path.join(__dirname, 'app.asar', name)`).
     pub fn launch_script_with_asar(main_js: &str, packed: &[(&str, &str)]) -> App {
+        let entries: Vec<(&str, &[u8], bool)> = packed
+            .iter()
+            .map(|(name, text)| (*name, text.as_bytes(), false))
+            .collect();
+        Self::launch_script_with_asar_entries(main_js, &[], &entries)
+    }
+
+    /// Launches `main_js` with extra plain `files` on disk and binary `asar_entries` packed into
+    /// `app.asar` (or `app.asar.unpacked` when the third tuple element `unpacked` is `true`).
+    pub fn launch_script_with_asar_entries(
+        main_js: &str,
+        files: &[(&str, &[u8])],
+        asar_entries: &[(&str, &[u8], bool)],
+    ) -> App {
         let dir = std::env::temp_dir().join(format!(
             "verve-electron-asar-{}-{}",
             std::process::id(),
@@ -132,7 +146,13 @@ impl App {
         ));
         std::fs::create_dir_all(&dir).expect("the app's directory is made");
         std::fs::write(dir.join("main.js"), main_js).expect("the app's script is written");
-        std::fs::write(dir.join("app.asar"), asar_of(packed)).expect("the archive is written");
+        for (name, bytes) in files {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().expect("a file is in a directory"))
+                .expect("the file's parent directory is made");
+            std::fs::write(path, bytes).expect("the app's file is written");
+        }
+        write_asar(&dir.join("app.asar"), asar_entries);
         Self::start(
             &dir,
             dir.join("main.js"),
@@ -437,12 +457,12 @@ pub fn run_main(body: &str) -> Vec<String> {
     written_by(&lines, "main")
 }
 
-/// An archive holding `files` (names with `/`), in the format of `@electron/asar`: two Pickles,
-/// a JSON header whose `offset`s are decimal strings, then the contents.
-fn asar_of(files: &[(&str, &str)]) -> Vec<u8> {
+/// Writes an `@electron/asar` archive at `archive`, placing entries with `unpacked == true` into
+/// `<archive>.unpacked` alongside it.
+pub fn write_asar(archive: &Path, entries: &[(&str, &[u8], bool)]) {
     let mut root = serde_json::Map::new();
     let mut contents = Vec::<u8>::new();
-    for (name, text) in files {
+    for (name, bytes, unpacked) in entries {
         let mut folder = &mut root;
         let mut names: Vec<&str> = name.split('/').collect();
         let last = names.pop().expect("a name");
@@ -452,21 +472,111 @@ fn asar_of(files: &[(&str, &str)]) -> Vec<u8> {
                 .or_insert_with(|| serde_json::json!({ "files": {} }));
             folder = entry["files"].as_object_mut().expect("a folder");
         }
-        folder.insert(
-            last.to_owned(),
-            serde_json::json!({ "size": text.len(), "offset": contents.len().to_string() }),
-        );
-        contents.extend(text.as_bytes());
+        if *unpacked {
+            let mut unpacked_dir = archive.as_os_str().to_owned();
+            unpacked_dir.push(".unpacked");
+            let real = PathBuf::from(unpacked_dir).join(name);
+            std::fs::create_dir_all(real.parent().expect("unpacked parent")).expect("mkdir");
+            std::fs::write(real, bytes).expect("write unpacked entry");
+            folder.insert(
+                last.to_owned(),
+                serde_json::json!({ "size": bytes.len(), "unpacked": true }),
+            );
+        } else {
+            folder.insert(
+                last.to_owned(),
+                serde_json::json!({ "size": bytes.len(), "offset": contents.len().to_string() }),
+            );
+            contents.extend(*bytes);
+        }
     }
     let json = serde_json::to_vec(&serde_json::json!({ "files": root })).expect("a header");
     let padded = json.len().div_ceil(4) * 4;
     let header_size = 8 + padded as u32;
-    let mut bytes = Vec::new();
+    let mut out = Vec::new();
     for word in [4, header_size, header_size - 4, json.len() as u32] {
-        bytes.extend(word.to_le_bytes());
+        out.extend(word.to_le_bytes());
     }
-    bytes.extend(&json);
-    bytes.resize(16 + padded, 0);
-    bytes.extend(contents);
-    bytes
+    out.extend(&json);
+    out.resize(16 + padded, 0);
+    out.extend(contents);
+    std::fs::write(archive, out).expect("the archive is written");
+}
+
+/// Attempts to compile a C N-API addon into `dir/<name>.node` using `clang`, `gcc`, `cc`, or
+/// Windows MSVC `cl.exe`. Returns `None` with a diagnostic if no host C compiler is available.
+pub fn try_compile_test_addon(dir: &Path, name: &str, c_source: &str) -> Option<PathBuf> {
+    use std::process::Command;
+
+    enum Cc {
+        GnuLike(PathBuf),
+        #[cfg(windows)]
+        Msvc(PathBuf),
+    }
+
+    let compiler = ["clang", "gcc", "cc"]
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok())
+        .map(|c| Cc::GnuLike(PathBuf::from(c)))
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                if Command::new("cl").arg("/?").output().is_ok() {
+                    return Some(Cc::Msvc(PathBuf::from("cl")));
+                }
+                if let Ok(vc) = std::env::var("VCToolsInstallDir") {
+                    let cl = PathBuf::from(vc).join("bin/Hostx64/x64/cl.exe");
+                    if cl.is_file() {
+                        return Some(Cc::Msvc(cl));
+                    }
+                }
+            }
+            None
+        });
+    let Some(compiler) = compiler else {
+        eprintln!(
+            "[skip] no C compiler (clang, gcc, cc, or MSVC cl.exe) found; \
+             skipping Electron N-API addon '{name}'"
+        );
+        return None;
+    };
+
+    std::fs::create_dir_all(dir).expect("create addon build dir");
+    let src = dir.join(format!("{name}.c"));
+    let out = dir.join(format!("{name}.node"));
+    std::fs::write(&src, c_source).expect("write addon C source");
+
+    let mut cmd = match &compiler {
+        Cc::GnuLike(bin) => {
+            let mut c = Command::new(bin);
+            c.arg("-shared");
+            #[cfg(not(windows))]
+            c.arg("-fPIC");
+            #[cfg(target_os = "macos")]
+            c.args(["-undefined", "dynamic_lookup"]);
+            c.arg(&src).arg("-o").arg(&out);
+            #[cfg(windows)]
+            c.arg("-lkernel32");
+            c
+        }
+        #[cfg(windows)]
+        Cc::Msvc(bin) => {
+            let obj = dir.join(format!("{name}.obj"));
+            let mut c = Command::new(bin);
+            c.args(["/nologo", "/LD", "/TC"]);
+            c.arg(&src);
+            c.arg(format!("/Fo:{}", obj.display()));
+            c.arg(format!("/Fe:{}", out.display()));
+            c.args(["/link", "kernel32.lib"]);
+            c
+        }
+    };
+    let output = cmd.output().expect("spawn C compiler");
+    assert!(
+        output.status.success(),
+        "failed to compile test addon:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(out)
 }

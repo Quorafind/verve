@@ -58,7 +58,7 @@ fn compiled_and_interpreted_runs_agree() {
         compiled.set_jit_enabled(true);
         compiled.jit_options_mut().threshold = threshold;
         assert_eq!(eval(&mut compiled), expected, "threshold {threshold}");
-        if cfg!(target_arch = "x86_64") {
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while compiled.jit_stats().entries == 0 && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -83,7 +83,7 @@ fn switching_off_stops_compiled_code() {
         .eval("function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s } f(10)")
         .expect("runs");
     let entries = runtime.jit_stats().entries;
-    if cfg!(target_arch = "x86_64") {
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         assert!(entries > 0);
     }
     runtime.set_jit_enabled(false);
@@ -138,7 +138,7 @@ fn background_jit_compiles_without_blocking_and_agrees() {
         "function work(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i * 3) | 0; return s; }",
     )
     .expect("defines work");
-    if cfg!(target_arch = "x86_64") {
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while rt.jit_stats().entries == 0 && std::time::Instant::now() < deadline {
             let v = rt.eval("work(400)").expect("runs");
@@ -174,7 +174,7 @@ fn background_jit_does_not_leak_in_flight_slots_for_one_shot_functions() {
     )
     .expect("defines tail");
     let before = rt.jit_stats().entries;
-    if cfg!(target_arch = "x86_64") {
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while rt.jit_stats().entries == before && std::time::Instant::now() < deadline {
             let v = rt.eval("tail(400)").expect("runs tail");
@@ -192,7 +192,7 @@ fn background_jit_does_not_leak_in_flight_slots_for_one_shot_functions() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn t2_compiles_and_interrupts_loop_when_interrupt_handle_is_attached() {
     use verve::boa_engine::Source;
@@ -249,7 +249,7 @@ fn t2_compiles_and_interrupts_loop_when_interrupt_handle_is_attached() {
     assert_eq!(verve::print(&resumed), "19900");
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn t2_fast_self_recursion_is_interruptible() {
     use verve::boa_engine::Source;
@@ -295,7 +295,7 @@ fn t2_fast_self_recursion_is_interruptible() {
     assert_eq!(verve::print(&ok), "6765");
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn t2_direct_callback_and_native_calls_respect_interrupt_and_sample() {
     use verve::boa_engine::Source;
@@ -361,7 +361,7 @@ fn t2_direct_callback_and_native_calls_respect_interrupt_and_sample() {
     );
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn t2_string_indexing_switch_cmp_parse_float_and_char_code_at_match_t0() {
     let script = r#"
@@ -459,7 +459,7 @@ fn t2_string_indexing_switch_cmp_parse_float_and_char_code_at_match_t0() {
     );
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn t2_nested_closure_parent_hops_and_set_name_match_t0() {
     let script = r#"
@@ -522,7 +522,7 @@ fn t2_nested_closure_parent_hops_and_set_name_match_t0() {
     assert_eq!(verve::print(&actual), verve::print(&expected));
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn t2_dict_keyed_megamorphic_number_isnan_and_throw_match_t0() {
     let script = r#"

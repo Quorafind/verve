@@ -635,3 +635,116 @@ fn clamp_svg_raster_size_bounds_oversized_targets() {
     let clamped_ratio = f64::from(w) / f64::from(h);
     assert!((orig_ratio - clamped_ratio).abs() < 0.01);
 }
+
+#[test]
+fn zero_dimensions_clamp_to_1px_and_transparent_png_encodes_cleanly() {
+    let empty = list(Vec::new());
+    let clamped_w = render(&empty, (0, 20), Some([1.; 4]), &|_| None).expect("clamped width");
+    assert_eq!((clamped_w.width(), clamped_w.height()), (1, 20));
+    let clamped_h = render(&empty, (20, 0), Some([1.; 4]), &|_| None).expect("clamped height");
+    assert_eq!((clamped_h.width(), clamped_h.height()), (20, 1));
+
+    let clear = render(&empty, (8, 8), None, &|_| None).expect("transparent pixmap");
+    assert_eq!(pixel(&clear, 4, 4), [0, 0, 0, 0]);
+
+    let encoded = png(
+        &empty,
+        &ImageTable::default(),
+        (4, 4),
+        Some([0., 1., 0., 1.]),
+    )
+    .expect("png encoding succeeds");
+    assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[test]
+fn rounded_box_and_border_rasterize_distinct_interior_border_and_outer_pixels() {
+    let page = list(vec![PaintItem::Box(Box::new(verve_layout::BoxItem {
+        node: 1,
+        bounds: Rect::new(4., 4., 32., 32.),
+        radii: [8.; 4],
+        radii_y: None,
+        background: vec![ListFill::Color([0., 0., 1., 1.])],
+        background_blend: Vec::new(),
+        border: Border {
+            widths: [4.; 4],
+            colors: [[1., 0., 0., 1.]; 4],
+            styles: [BorderLine::Solid; 4],
+        },
+        shadows: Vec::new(),
+    }))]);
+    let pic = render(&page, (40, 40), Some([1.; 4]), &|_| None).expect("pixmap");
+    // Outside box -> white background.
+    assert_eq!(pixel(&pic, 1, 1), [255, 255, 255, 255]);
+    // Outer corner clipped by border-radius -> white background.
+    assert_eq!(pixel(&pic, 4, 4), [255, 255, 255, 255]);
+    // Top border midpoint -> red border.
+    assert_eq!(pixel(&pic, 20, 5), [255, 0, 0, 255]);
+    // Interior center -> blue fill.
+    assert_eq!(pixel(&pic, 20, 20), [0, 0, 255, 255]);
+}
+
+#[test]
+fn push_clip_and_opacity_layer_bound_and_blend_painted_content() {
+    let page = list(vec![
+        PaintItem::PushClip {
+            bounds: Rect::new(0., 0., 15., 20.),
+            radii: [0.; 4],
+        },
+        PaintItem::PushOpacity {
+            node: 1,
+            opacity: 0.5,
+        },
+        PaintItem::Box(Box::new(verve_layout::BoxItem {
+            node: 1,
+            bounds: Rect::new(0., 0., 30., 20.),
+            radii: [0.; 4],
+            radii_y: None,
+            background: vec![ListFill::Color([1., 0., 0., 1.])],
+            background_blend: Vec::new(),
+            border: Border::NONE,
+            shadows: Vec::new(),
+        })),
+        PaintItem::PopOpacity,
+        PaintItem::PopClip,
+    ]);
+    let pic = render(&page, (30, 20), Some([1.; 4]), &|_| None).expect("pixmap");
+    // Inside clip (x=5): 50% red over white => ~(255, 128, 128, 255).
+    let inside = pixel(&pic, 5, 10);
+    assert_eq!(inside[0], 255);
+    assert!((inside[1] as i32 - 128).abs() <= 2, "inside={inside:?}");
+    assert!((inside[2] as i32 - 128).abs() <= 2, "inside={inside:?}");
+    // Outside clip (x=22): untouched white.
+    assert_eq!(pixel(&pic, 22, 10), [255, 255, 255, 255]);
+}
+
+#[test]
+fn render_with_videos_paints_video_frame_bgra_into_rgba_pixmap() {
+    // 1x1 BGRA pixel: B=0, G=255, R=0, A=255 => bright green.
+    let videos = verve_page::VideoFrameTable::new(std::collections::HashMap::from([(
+        9,
+        std::sync::Arc::new(verve_page::VideoFrame {
+            width: 1,
+            height: 1,
+            pixels: std::sync::Arc::from(vec![0u8, 255, 0, 255]),
+            seq: 1,
+        }),
+    )]));
+    let page = list(vec![PaintItem::Video {
+        node: 9,
+        bounds: Rect::new(5., 5., 10., 10.),
+        clip: Rect::new(5., 5., 10., 10.),
+        fit: verve_layout::ObjectFit::Fill,
+    }]);
+    let pic = render_with_videos(
+        &page,
+        &ImageTable::default(),
+        &videos,
+        (20, 20),
+        Some([0., 0., 0., 1.]),
+        &|_| None,
+    )
+    .expect("video pixmap");
+    assert_eq!(pixel(&pic, 2, 2), [0, 0, 0, 255]);
+    assert_eq!(pixel(&pic, 10, 10), [0, 255, 0, 255]);
+}

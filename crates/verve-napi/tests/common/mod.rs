@@ -350,12 +350,39 @@ NAPI_SYM(napi_status, node_api_create_external_string_latin1, (napi_env env, cha
 NAPI_SYM(napi_status, node_api_create_external_string_utf16, (napi_env env, uint16_t* str, size_t length, napi_finalize finalize_callback, void* finalize_hint, napi_value* result, bool* copied))
 NAPI_SYM(napi_status, node_api_get_module_file_name, (napi_env env, const char** result))
 NAPI_SYM(napi_status, node_api_create_buffer_from_arraybuffer, (napi_env env, napi_value arraybuffer, size_t byte_offset, size_t byte_length, napi_value* result))
+NAPI_SYM(int, uv_thread_create, (void* tid, void (*entry)(void*), void* arg))
+NAPI_SYM(int, uv_thread_join, (void* tid))
 
 #endif
 "#;
 
-/// Compiles `c_source` into a native `.node` shared library at `dir/<name>.node`.
-pub fn compile_addon(dir: &Path, name: &str, c_source: &str) -> PathBuf {
+enum Compiler {
+    GnuLike(PathBuf),
+    #[cfg(windows)]
+    Msvc(PathBuf),
+}
+
+impl Compiler {
+    fn display(&self) -> std::path::Display<'_> {
+        match self {
+            Self::GnuLike(p) => p.display(),
+            #[cfg(windows)]
+            Self::Msvc(p) => p.display(),
+        }
+    }
+}
+
+/// Attempts to compile `c_source` into a native `.node` shared library at `dir/<name>.node`.
+/// Returns `None` (with a clear diagnostic) when no C compiler (`clang`, `gcc`, `cc`, or MSVC
+/// `cl.exe`) is available in the host environment.
+pub fn try_compile_addon(dir: &Path, name: &str, c_source: &str) -> Option<PathBuf> {
+    let Some(compiler) = find_compiler() else {
+        eprintln!(
+            "[skip] no C compiler (clang, gcc, cc, or MSVC cl.exe) found; \
+             skipping native addon '{name}'"
+        );
+        return None;
+    };
     std::fs::create_dir_all(dir).expect("create addon build dir");
     let header_path = dir.join("verve_napi_test.h");
     std::fs::write(&header_path, NAPI_TEST_HEADER).expect("write header");
@@ -363,18 +390,34 @@ pub fn compile_addon(dir: &Path, name: &str, c_source: &str) -> PathBuf {
     std::fs::write(&src_path, c_source).expect("write C source");
     let out_path = dir.join(format!("{name}.node"));
 
-    let compiler = find_compiler().expect("a C compiler (clang or cc) must be available");
-    let mut cmd = Command::new(&compiler);
-    cmd.arg("-shared");
-    #[cfg(not(windows))]
-    cmd.arg("-fPIC");
-    #[cfg(target_os = "macos")]
-    cmd.args(["-undefined", "dynamic_lookup"]);
-    cmd.arg("-I").arg(dir);
-    cmd.arg(&src_path);
-    cmd.arg("-o").arg(&out_path);
-    #[cfg(windows)]
-    cmd.arg("-lkernel32");
+    let mut cmd = match &compiler {
+        Compiler::GnuLike(bin) => {
+            let mut c = Command::new(bin);
+            c.arg("-shared");
+            #[cfg(not(windows))]
+            c.arg("-fPIC");
+            #[cfg(target_os = "macos")]
+            c.args(["-undefined", "dynamic_lookup"]);
+            c.arg("-I").arg(dir);
+            c.arg(&src_path);
+            c.arg("-o").arg(&out_path);
+            #[cfg(windows)]
+            c.arg("-lkernel32");
+            c
+        }
+        #[cfg(windows)]
+        Compiler::Msvc(bin) => {
+            let obj_path = dir.join(format!("{name}.obj"));
+            let mut c = Command::new(bin);
+            c.args(["/nologo", "/LD", "/TC"]);
+            c.arg(format!("/I{}", dir.display()));
+            c.arg(&src_path);
+            c.arg(format!("/Fo:{}", obj_path.display()));
+            c.arg(format!("/Fe:{}", out_path.display()));
+            c.args(["/link", "kernel32.lib"]);
+            c
+        }
+    };
 
     let output = cmd.output().expect("spawn C compiler");
     assert!(
@@ -384,13 +427,41 @@ pub fn compile_addon(dir: &Path, name: &str, c_source: &str) -> PathBuf {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    out_path
+    Some(out_path)
 }
 
-fn find_compiler() -> Option<PathBuf> {
+/// Compiles `c_source` into a native `.node` shared library at `dir/<name>.node`.
+pub fn compile_addon(dir: &Path, name: &str, c_source: &str) -> PathBuf {
+    try_compile_addon(dir, name, c_source)
+        .expect("a C compiler (clang, gcc, cc, or MSVC cl.exe) must be available")
+}
+
+fn find_compiler() -> Option<Compiler> {
     for name in ["clang", "gcc", "cc"] {
         if Command::new(name).arg("--version").output().is_ok() {
-            return Some(PathBuf::from(name));
+            return Some(Compiler::GnuLike(PathBuf::from(name)));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(cl) = find_msvc_cl() {
+        return Some(Compiler::Msvc(cl));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_msvc_cl() -> Option<PathBuf> {
+    if Command::new("cl").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("cl"));
+    }
+    if let Ok(vc_tools) = std::env::var("VCToolsInstallDir") {
+        let candidate = PathBuf::from(vc_tools)
+            .join("bin")
+            .join("Hostx64")
+            .join("x64")
+            .join("cl.exe");
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     None

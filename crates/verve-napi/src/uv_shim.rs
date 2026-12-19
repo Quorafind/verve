@@ -1001,3 +1001,343 @@ pub unsafe extern "C" fn uv_hrtime() -> u64 {
 pub unsafe extern "C" fn uv_now(_loop: *const c_void) -> u64 {
     epoch().elapsed().as_millis() as u64
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::HostCallbacks;
+
+    #[repr(C)]
+    struct TestHandle {
+        data: *mut c_void,
+        loop_: *mut c_void,
+    }
+
+    #[repr(C, align(8))]
+    struct RawMutex([u8; 64]);
+
+    #[repr(C, align(8))]
+    struct RawThread([u8; 16]);
+
+    fn make_test_env() -> (Box<NapiEnv>, Arc<AtomicUsize>, Arc<AtomicUsize>, Context) {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let active_refs = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(HostCallbacks {
+            wake: Arc::new(move || {
+                wakes_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+            report_exception: |_cx, _val| {},
+            make_buffer: |_cx, _bytes| Ok(boa_engine::JsValue::undefined()),
+            make_buffer_from_ab: |_cx, _ab| Ok(boa_engine::JsValue::undefined()),
+            is_buffer: |_val, _cx| false,
+        });
+        let env = Box::new(NapiEnv::new(
+            "uv-shim-test".to_owned(),
+            crate::sys::NAPI_VERSION as i32,
+            host,
+            None,
+            Arc::clone(&active_refs),
+        ));
+        (env, wakes, active_refs, Context::default())
+    }
+
+    unsafe extern "C" fn bump_handle_data(handle: *mut c_void) {
+        // SAFETY: tests store a pointer to an `AtomicUsize` in `TestHandle::data`.
+        let h = unsafe { &*handle.cast::<TestHandle>() };
+        // SAFETY: `h.data` was initialized to a live `AtomicUsize` for the test's duration.
+        let counter = unsafe { &*h.data.cast::<AtomicUsize>() };
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn uv_async_send_coalesces_wakes_and_preserves_handle_data() {
+        let (env, wakes, refs, mut cx) = make_test_env();
+        let loop_ptr = env.uv_loop.as_raw_ptr();
+        let fired = AtomicUsize::new(0);
+        let closed = AtomicUsize::new(0);
+        let mut handle = TestHandle {
+            data: (&raw const fired).cast_mut().cast(),
+            loop_: null_mut(),
+        };
+        let raw = (&raw mut handle).cast::<c_void>();
+
+        // SAFETY: `raw` points to a valid `TestHandle` starting with `{ data, loop_ }`.
+        unsafe {
+            assert_eq!(
+                uv_async_init(null_mut(), raw, Some(bump_handle_data)),
+                UV_EINVAL
+            );
+            assert_eq!(
+                uv_async_init(loop_ptr, null_mut(), Some(bump_handle_data)),
+                UV_EINVAL
+            );
+            assert_eq!(uv_async_init(loop_ptr, raw, Some(bump_handle_data)), 0);
+            assert_eq!(handle.loop_, loop_ptr);
+            assert_eq!(handle.data, (&raw const fired).cast_mut().cast());
+            assert_eq!(uv_is_active(raw), 1);
+            assert_eq!(refs.load(Ordering::SeqCst), 1);
+
+            // Coalesce two sends across threads into a single poll callback.
+            let addr = raw as usize;
+            std::thread::spawn(move || {
+                assert_eq!(uv_async_send(addr as *mut c_void), 0);
+                assert_eq!(uv_async_send(addr as *mut c_void), 0);
+            })
+            .join()
+            .expect("join sender thread");
+        }
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+        assert!(env.uv_loop.poll(&env, &mut cx));
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(!env.uv_loop.poll(&env, &mut cx));
+
+        // Ref / unref / close lifecycle.
+        // SAFETY: `raw` is registered on `env.uv_loop` and points to our `TestHandle`.
+        unsafe {
+            (*raw.cast::<TestHandle>()).data = (&raw const closed).cast_mut().cast();
+            uv_unref(raw);
+            assert_eq!(refs.load(Ordering::SeqCst), 0);
+            uv_ref(raw);
+            assert_eq!(refs.load(Ordering::SeqCst), 1);
+            uv_close(raw, Some(bump_handle_data));
+            uv_close(raw, Some(bump_handle_data));
+            assert_eq!(uv_is_closing(raw), 1);
+            assert_eq!(uv_is_active(raw), 0);
+        }
+        assert!(env.uv_loop.poll(&env, &mut cx));
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(refs.load(Ordering::SeqCst), 0);
+        // SAFETY: handle was unregistered after close callback drained.
+        unsafe {
+            assert_eq!(uv_is_closing(raw), 0);
+            assert_eq!(uv_async_send(raw), UV_EINVAL);
+        }
+        env.uv_loop.shutdown();
+    }
+
+    #[test]
+    fn uv_check_and_idle_start_stop_ref_and_reject_mismatched_kind() {
+        let (env, _wakes, refs, mut cx) = make_test_env();
+        let loop_ptr = env.uv_loop.as_raw_ptr();
+        let idle_hits = AtomicUsize::new(0);
+        let check_hits = AtomicUsize::new(0);
+        let mut idle = TestHandle {
+            data: (&raw const idle_hits).cast_mut().cast(),
+            loop_: null_mut(),
+        };
+        let mut check = TestHandle {
+            data: (&raw const check_hits).cast_mut().cast(),
+            loop_: null_mut(),
+        };
+        let raw_idle = (&raw mut idle).cast::<c_void>();
+        let raw_check = (&raw mut check).cast::<c_void>();
+
+        // SAFETY: valid `TestHandle` headers bound to `loop_ptr`.
+        unsafe {
+            assert_eq!(uv_idle_init(loop_ptr, raw_idle), 0);
+            assert_eq!(uv_check_init(loop_ptr, raw_check), 0);
+            assert_eq!(uv_is_active(raw_idle), 0);
+            assert_eq!(uv_is_active(raw_check), 0);
+            assert_eq!(refs.load(Ordering::SeqCst), 0);
+
+            // Kind mismatch and null callback fail with UV_EINVAL.
+            assert_eq!(uv_check_start(raw_idle, Some(bump_handle_data)), UV_EINVAL);
+            assert_eq!(uv_idle_start(raw_check, Some(bump_handle_data)), UV_EINVAL);
+            assert_eq!(uv_idle_start(raw_idle, None), UV_EINVAL);
+
+            assert_eq!(uv_idle_start(raw_idle, Some(bump_handle_data)), 0);
+            assert_eq!(uv_check_start(raw_check, Some(bump_handle_data)), 0);
+            assert_eq!(uv_is_active(raw_idle), 1);
+            assert_eq!(uv_is_active(raw_check), 1);
+            assert_eq!(refs.load(Ordering::SeqCst), 2);
+        }
+        assert!(env.uv_loop.poll(&env, &mut cx));
+        assert_eq!(idle_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(check_hits.load(Ordering::SeqCst), 1);
+
+        // SAFETY: stopping active handles transitions them back to inactive.
+        unsafe {
+            assert_eq!(uv_idle_stop(raw_idle), 0);
+            assert_eq!(uv_check_stop(raw_check), 0);
+            assert_eq!(uv_is_active(raw_idle), 0);
+            assert_eq!(uv_is_active(raw_check), 0);
+            assert_eq!(refs.load(Ordering::SeqCst), 0);
+            uv_close(raw_idle, None);
+            uv_close(raw_check, None);
+        }
+        assert!(env.uv_loop.poll(&env, &mut cx));
+        assert_eq!(idle_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(check_hits.load(Ordering::SeqCst), 1);
+        env.uv_loop.shutdown();
+    }
+
+    #[test]
+    fn uv_queue_work_runs_off_thread_and_delivers_after_work_on_poll() {
+        struct WorkReq {
+            worker_tid: Mutex<Option<std::thread::ThreadId>>,
+            after_status: AtomicUsize,
+            after_ran: AtomicUsize,
+        }
+
+        unsafe extern "C" fn work_fn(req: *mut c_void) {
+            // SAFETY: `req` points to a stack-pinned `WorkReq` alive until after `poll`.
+            let r = unsafe { &*req.cast::<WorkReq>() };
+            if let Ok(mut slot) = r.worker_tid.lock() {
+                *slot = Some(std::thread::current().id());
+            }
+        }
+
+        unsafe extern "C" fn after_fn(req: *mut c_void, status: c_int) {
+            // SAFETY: `req` points to `WorkReq`.
+            let r = unsafe { &*req.cast::<WorkReq>() };
+            r.after_status.store(status as usize, Ordering::SeqCst);
+            r.after_ran.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let (env, _wakes, refs, mut cx) = make_test_env();
+        let loop_ptr = env.uv_loop.as_raw_ptr();
+        let mut req = WorkReq {
+            worker_tid: Mutex::new(None),
+            after_status: AtomicUsize::new(999),
+            after_ran: AtomicUsize::new(0),
+        };
+        let raw_req = (&raw mut req).cast::<c_void>();
+
+        // SAFETY: `raw_req` outlives the queued work and poll below.
+        unsafe {
+            assert_eq!(
+                uv_queue_work(loop_ptr, null_mut(), Some(work_fn), Some(after_fn)),
+                UV_EINVAL
+            );
+            assert_eq!(
+                uv_queue_work(loop_ptr, raw_req, None, Some(after_fn)),
+                UV_EINVAL
+            );
+            assert_eq!(
+                uv_queue_work(null_mut(), raw_req, Some(work_fn), Some(after_fn)),
+                UV_EINVAL
+            );
+            assert_eq!(
+                uv_queue_work(loop_ptr, raw_req, Some(work_fn), Some(after_fn)),
+                0
+            );
+        }
+        assert_eq!(refs.load(Ordering::SeqCst), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while req.after_ran.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            let seen = env.uv_loop.notify_gen();
+            if !env.uv_loop.poll(&env, &mut cx) {
+                env.uv_loop.wait_notify(seen, Duration::from_millis(50));
+            }
+        }
+        assert_eq!(req.after_ran.load(Ordering::SeqCst), 1);
+        assert_eq!(req.after_status.load(Ordering::SeqCst), 0);
+        assert_eq!(refs.load(Ordering::SeqCst), 0);
+        let worker_tid = req
+            .worker_tid
+            .lock()
+            .expect("lock tid")
+            .expect("worker ran");
+        assert_ne!(worker_tid, std::thread::current().id());
+
+        env.uv_loop.shutdown();
+        // SAFETY: loop has been shut down, so new work is rejected.
+        unsafe {
+            assert_eq!(
+                uv_queue_work(loop_ptr, raw_req, Some(work_fn), Some(after_fn)),
+                UV_EINVAL
+            );
+        }
+    }
+
+    #[test]
+    fn uv_mutex_and_uv_thread_synchronize_across_threads() {
+        struct Shared {
+            mutex: RawMutex,
+            counter: usize,
+            trylock_busy: c_int,
+            worker_ran: AtomicUsize,
+        }
+
+        unsafe extern "C" fn try_while_locked(arg: *mut c_void) {
+            // SAFETY: `arg` points to `Shared` alive until `uv_thread_join`.
+            let s = unsafe { &mut *arg.cast::<Shared>() };
+            let m = (&raw mut s.mutex).cast::<c_void>();
+            // SAFETY: `m` is an initialized mutex owned by `Shared`.
+            s.trylock_busy = unsafe { uv_mutex_trylock(m) };
+            // SAFETY: `m` is valid and balanced lock/unlock.
+            unsafe {
+                uv_mutex_lock(m);
+                s.counter += 41;
+                uv_mutex_unlock(m);
+            }
+            s.worker_ran.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let mut shared = Shared {
+            mutex: RawMutex([0; 64]),
+            counter: 1,
+            trylock_busy: 0,
+            worker_ran: AtomicUsize::new(0),
+        };
+        let m = (&raw mut shared.mutex).cast::<c_void>();
+        let mut tid = RawThread([0; 16]);
+        let raw_tid = (&raw mut tid).cast::<c_void>();
+
+        // SAFETY: null guards, then valid mutex and thread lifecycle.
+        unsafe {
+            assert_eq!(uv_mutex_init(null_mut()), UV_EINVAL);
+            assert_eq!(uv_mutex_trylock(null_mut()), UV_EINVAL);
+            assert_eq!(
+                uv_thread_create(null_mut(), Some(try_while_locked), null_mut()),
+                UV_EINVAL
+            );
+            assert_eq!(uv_thread_create(raw_tid, None, null_mut()), UV_EINVAL);
+            assert_eq!(uv_thread_join(null_mut()), UV_EINVAL);
+
+            assert_eq!(uv_mutex_init(m), 0);
+            assert_eq!(uv_mutex_trylock(m), 0);
+            assert_eq!(
+                uv_thread_create(raw_tid, Some(try_while_locked), (&raw mut shared).cast()),
+                0
+            );
+            // Hold lock briefly so the worker observes contention on `uv_mutex_trylock`.
+            uv_sleep(30);
+            uv_mutex_unlock(m);
+            assert_eq!(uv_thread_join(raw_tid), 0);
+            uv_mutex_destroy(m);
+        }
+        assert_eq!(shared.worker_ran.load(Ordering::SeqCst), 1);
+        assert_ne!(
+            shared.trylock_busy, 0,
+            "trylock from another thread must report busy"
+        );
+        assert_eq!(shared.counter, 42);
+    }
+
+    #[test]
+    fn uv_hrtime_and_uv_now_advance_monotonically_across_sleep() {
+        // SAFETY: clock and sleep helpers have no pointer preconditions.
+        let (t0_ns, t0_ms, t1_ns, t1_ms) = unsafe {
+            let ns0 = uv_hrtime();
+            let ms0 = uv_now(std::ptr::null());
+            uv_sleep(25);
+            let ns1 = uv_hrtime();
+            let ms1 = uv_now(std::ptr::null());
+            (ns0, ms0, ns1, ms1)
+        };
+        assert!(
+            t1_ns >= t0_ns + 10_000_000,
+            "hrtime delta too small: {t0_ns} -> {t1_ns}"
+        );
+        assert!(
+            t1_ms >= t0_ms + 10,
+            "uv_now delta too small: {t0_ms} -> {t1_ms}"
+        );
+    }
+}

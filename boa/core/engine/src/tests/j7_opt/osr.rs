@@ -1,0 +1,737 @@
+//! T2 optimizing JIT tests: on-stack replacement (OSR), retry caps, and real-world parser workloads.
+
+use boa_parser::Source;
+
+use crate::{Context, JsValue, vm::TierMode};
+
+#[test]
+fn t2_osr_enters_hot_top_level_and_function_loops_with_exact_deopt() {
+    let script = r#"
+        function singleShotLoop(n, triggerOverflow) {
+            const arr = new Float64Array(32);
+            for (let k = 0; k < 32; k++) arr[k] = k + 0.5;
+            let acc = 0;
+            let bump = 1;
+            for (let i = 0; i < n; i++) {
+                if (triggerOverflow && i === 12000) {
+                    acc = 2147483640;
+                    bump = 100;
+                }
+                acc = acc + bump;
+                arr[i & 31] = arr[i & 31] + 0.25;
+            }
+            return acc + arr[0] + arr[31];
+        }
+        const a = singleShotLoop(20000, false);
+        const b = singleShotLoop(20000, true);
+        const buf = new Int32Array(16);
+        let topSum = 0;
+        for (let i = 0; i < 30000; i++) {
+            buf[i & 15] = (buf[i & 15] + i) | 0;
+            topSum = (topSum + buf[i & 15]) | 0;
+        }
+        [a, b, topSum].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 osr eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def
+        .eval(Source::from_bytes(script))
+        .expect("default osr eval");
+    assert_eq!(got_def, expected);
+
+    let pure_script = r#"
+        function hotOnce(n) {
+            const ta = new Float64Array(16);
+            let s = 0.0;
+            for (let i = 0; i < n; i++) {
+                ta[i & 15] = i * 0.5;
+                s += ta[i & 15];
+            }
+            return s;
+        }
+        hotOnce(40000)
+    "#;
+    let r_def = def
+        .eval(Source::from_bytes(pure_script))
+        .expect("hotOnce default");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    let r_t0 = t0
+        .eval(Source::from_bytes(pure_script))
+        .expect("hotOnce t0");
+    assert_eq!(r_def, r_t0);
+    let hf = def
+        .global_object()
+        .get(crate::JsString::from("hotOnce"), &mut def)
+        .expect("hotOnce");
+    let hobj = hf.as_object().expect("hotOnce obj");
+    let hfb = crate::object::cell::cell_function_feedback_cell(hobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("hotOnce fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(hfb).is_some(),
+        "hotOnce should install live T2 OSR OptCode on a single call (fb flags={:#x})",
+        crate::vm::feedback::FeedbackVector::flags(hfb)
+    );
+
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    let got_gc = gc_ctx
+        .eval(Source::from_bytes(script))
+        .expect("gc osr eval");
+    assert_eq!(got_gc, expected);
+}
+
+#[test]
+fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
+    let script = r#"
+        // 1. Holey dense array shift with strings, holes, and length decrement.
+        const a = new Array(8);
+        a[0] = "alpha";
+        a[2] = "gamma";
+        a[5] = { x: 42 };
+        const s0 = a.shift();
+        const s1 = a.shift();
+        const s2 = a.shift();
+
+        // 2. Custom prototype setter must NOT be bypassed by holey shift.
+        const proto = Object.create(Array.prototype);
+        let protoReads = 0;
+        Object.defineProperty(proto, 0, {
+            get() { protoReads++; return "fromProto"; },
+            configurable: true,
+        });
+        const custom = new Array(3);
+        Object.setPrototypeOf(custom, proto);
+        custom[2] = "tail";
+        const sc = custom.shift();
+
+        // 3. RegExp match array template preserves exact properties and descriptors.
+        const re = /(foo)(\d+)/;
+        const m = re.exec("xxfoo99yy");
+        const desc = Object.getOwnPropertyDescriptor(m, "index");
+        const keys = Object.keys(m).join(",");
+
+        // 4. Loop calling Array.prototype.push now compiles directly to OSR T2 (since O7),
+        //    while an unsupported loop (e.g. `delete`) caps OSR retries and sets `OSR_FAILED`.
+        var pushLoop = function () {
+            let out = [];
+            for (let i = 0; i < 4000; i++) {
+                out.push(i);
+                if (out.length > 200) out = [];
+            }
+            return out.length;
+        };
+        const pLen = pushLoop();
+        var osrCapLoop = function () {
+            const tmp = { k: 1 };
+            let s = 0;
+            for (let i = 0; i < 4000; i++) {
+                delete tmp.z;
+                s += i & 1;
+            }
+            return s;
+        };
+        const capSum = osrCapLoop();
+
+        [
+            s0, String(s1), s2, a.length, 0 in a, a[2].x,
+            sc, protoReads,
+            m[0], m[1], m[2], m.index, m.input, String(m.groups),
+            desc.writable, desc.enumerable, desc.configurable, keys,
+            pLen, capSum,
+        ].join("|")
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o1 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o1 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    let pf = def
+        .global_object()
+        .get(crate::JsString::from("pushLoop"), &mut def)
+        .expect("pushLoop");
+    let pobj = pf.as_object().expect("pushLoop obj");
+    let pfb = crate::object::cell::cell_function_feedback_cell(pobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("pushLoop fb");
+    let pdiag = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
+        .map(|(cb, _, _)| crate::vm::opt::diagnose_code_block(&mut def, &cb, Some(pfb)));
+    let psfi = crate::object::cell::cell_function_inline_info(pobj.cell_ptr())
+        .and_then(|(cb, _, _)| cb.sfi.get());
+    let (p_deopts, p_attempts) = psfi.map_or((0, 0), |s| {
+        let r = crate::vm::sfi::SharedFunctionInfo::from_cell(s);
+        (r.deopt_count.get(), r.opt_attempts.get())
+    });
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(pfb).is_some(),
+        "pushLoop should compile directly to OSR T2 (ticks={}, flags={:#x}, deopts={p_deopts}, attempts={p_attempts}, diag={pdiag:?})",
+        crate::vm::feedback::FeedbackVector::profiler_ticks(pfb),
+        crate::vm::feedback::FeedbackVector::flags(pfb),
+    );
+
+    let cf = def
+        .global_object()
+        .get(crate::JsString::from("osrCapLoop"), &mut def)
+        .expect("osrCapLoop");
+    let cobj = cf.as_object().expect("osrCapLoop obj");
+    let cfb = crate::object::cell::cell_function_feedback_cell(cobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("osrCapLoop fb");
+    assert_ne!(
+        crate::vm::feedback::FeedbackVector::flags(cfb) & boa_jit_abi::feedback_flags::OSR_FAILED,
+        0,
+        "osrCapLoop must cap OSR retries and set OSR_FAILED instead of spinning"
+    );
+
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.heap_mut().set_verify_on_gc(true);
+    gc_ctx.heap_mut().set_move_all(true);
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc o1 eval");
+    assert_eq!(got_gc, expected);
+}
+
+#[test]
+fn o4_navierstokes_multi_loop_osr_and_float_bitop_t2() {
+    let script = r#"
+        (function () {
+            class FluidSolver {
+                constructor(n) {
+                    this.n = n; this.row = n + 2; const size = this.row * this.row;
+                    this.size = size; this.dt = 0.1; this.iterations = 4;
+                    this.u = new Float64Array(size); this.v = new Float64Array(size);
+                    this.uPrev = new Float64Array(size); this.vPrev = new Float64Array(size);
+                    this.dens = new Float64Array(size); this.densPrev = new Float64Array(size);
+                    for (let i = 0; i < size; i++) {
+                        this.u[i] = (i % 7) * 0.1;
+                        this.v[i] = (i % 5) * 0.1;
+                        this.densPrev[i] = (i % 11) * 0.05;
+                    }
+                }
+                setBnd(b, x) {
+                    const n = this.n, row = this.row;
+                    for (let i = 1; i <= n; i++) {
+                        x[i] = b === 2 ? -x[i + row] : x[i + row];
+                        x[i + (n + 1) * row] = b === 2 ? -x[i + n * row] : x[i + n * row];
+                        x[i * row] = b === 1 ? -x[1 + i * row] : x[1 + i * row];
+                        x[n + 1 + i * row] = b === 1 ? -x[n + i * row] : x[n + i * row];
+                    }
+                    x[0] = 0.5 * (x[1] + x[row]);
+                    x[(n + 1) * row] = 0.5 * (x[1 + (n + 1) * row] + x[n * row]);
+                    x[n + 1] = 0.5 * (x[n] + x[n + 1 + row]);
+                    x[n + 1 + (n + 1) * row] = 0.5 * (x[n + (n + 1) * row] + x[n + 1 + n * row]);
+                }
+                linSolve(b, x, x0, a, c) {
+                    const n = this.n, row = this.row, invC = 1.0 / c, iters = this.iterations;
+                    for (let k = 0; k < iters; k++) {
+                        for (let j = 1; j <= n; j++) {
+                            let idx = j * row + 1;
+                            for (let i = 1; i <= n; i++) {
+                                x[idx] = (x0[idx] + a * (x[idx - 1] + x[idx + 1] + x[idx - row] + x[idx + row])) * invC;
+                                idx++;
+                            }
+                        }
+                        this.setBnd(b, x);
+                    }
+                }
+                advect(b, d, d0, u, v, dt) {
+                    const n = this.n, row = this.row, dt0 = dt * n, limit = n + 0.5;
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            let x = i - dt0 * u[idx], y = j - dt0 * v[idx];
+                            if (x < 0.5) x = 0.5; else if (x > limit) x = limit;
+                            if (y < 0.5) y = 0.5; else if (y > limit) y = limit;
+                            const i0 = x | 0, i1 = i0 + 1, j0 = y | 0, j1 = j0 + 1;
+                            const s1 = x - i0, s0 = 1.0 - s1, t1 = y - j0, t0 = 1.0 - t1;
+                            const base0 = j0 * row, base1 = j1 * row;
+                            d[idx] = s0 * (t0 * d0[base0 + i0] + t1 * d0[base1 + i0]) + s1 * (t0 * d0[base0 + i1] + t1 * d0[base1 + i1]);
+                            idx++;
+                        }
+                    }
+                    this.setBnd(b, d);
+                }
+                project(u, v, p, div) {
+                    const n = this.n, row = this.row, h = -0.5 / n;
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            div[idx] = h * (u[idx + 1] - u[idx - 1] + v[idx + row] - v[idx - row]);
+                            p[idx] = 0.0;
+                            idx++;
+                        }
+                    }
+                    this.setBnd(0, div); this.setBnd(0, p);
+                    this.linSolve(0, p, div, 1.0, 4.0);
+                    const halfN = 0.5 * n;
+                    for (let j = 1; j <= n; j++) {
+                        let idx = j * row + 1;
+                        for (let i = 1; i <= n; i++) {
+                            u[idx] -= halfN * (p[idx + 1] - p[idx - 1]);
+                            v[idx] -= halfN * (p[idx + row] - p[idx - row]);
+                            idx++;
+                        }
+                    }
+                    this.setBnd(1, u); this.setBnd(2, v);
+                }
+            }
+            const s = new FluidSolver(12);
+            for (let k = 0; k < 25; k++) {
+                s.linSolve(1, s.u, s.uPrev, 0.02, 1.08);
+                s.project(s.u, s.v, s.uPrev, s.vPrev);
+                s.advect(0, s.dens, s.densPrev, s.u, s.v, 0.1);
+            }
+            // Edge cases for float bitwise ToInt32: huge float, NaN, negative fractional.
+            function floatOrZero(v) { return v | 0; }
+            let edgeAcc = 0;
+            for (let i = 0; i < 60; i++) edgeAcc += floatOrZero(i * 1.75 - 10.25);
+            const hugeBit = floatOrZero(1e20) + floatOrZero(NaN) + floatOrZero(3e9);
+
+            globalThis.__ns_linSolve = FluidSolver.prototype.linSolve;
+            globalThis.__ns_project = FluidSolver.prototype.project;
+            globalThis.__ns_advect = FluidSolver.prototype.advect;
+            globalThis.__ns_setBnd = FluidSolver.prototype.setBnd;
+
+            let sum = 0;
+            for (let i = 0; i < s.size; i++) sum += s.u[i] + s.v[i] + s.dens[i];
+            return Math.round(sum * 1e6) + "|" + edgeAcc + "|" + hugeBit;
+        })()
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 ns eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def ns eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    for name in [
+        "__ns_linSolve",
+        "__ns_project",
+        "__ns_advect",
+        "__ns_setBnd",
+    ] {
+        let f = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let fobj = f.as_object().expect("fn obj");
+        let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(fb).is_some(),
+            "{name} must have live T2 OptCode (inv={}, ticks={}, flags={:#x})",
+            crate::vm::feedback::FeedbackVector::invocation_count(fb),
+            crate::vm::feedback::FeedbackVector::profiler_ticks(fb),
+            crate::vm::feedback::FeedbackVector::flags(fb),
+        );
+    }
+
+    let mut eager = Context::default();
+    eager.jit_options_mut().apply_tier(TierMode::T2Eager);
+    let got_eager = eager
+        .eval(Source::from_bytes(script))
+        .expect("eager ns eval");
+    assert_eq!(got_eager, expected);
+}
+
+#[test]
+fn o24_real_svg_pathdata_parser_osr_and_builtins() {
+    let script = r#"
+        const Ce = {
+            CLOSE_PATH: 1, MOVE_TO: 2, HORIZ_LINE_TO: 4, VERT_LINE_TO: 8,
+            LINE_TO: 16, CURVE_TO: 32, SMOOTH_CURVE_TO: 64, QUAD_TO: 128,
+            SMOOTH_QUAD_TO: 256, ARC: 512,
+        };
+        const AP = {};
+        AP[1] = 0; AP[2] = 2; AP[4] = 1; AP[8] = 1; AP[16] = 2;
+        AP[32] = 6; AP[64] = 4; AP[128] = 4; AP[256] = 2; AP[512] = 7;
+
+        const mP = function(e) { return e === " " || e === "\t" || e === "\r" || e === "\n"; };
+        const Xv = function(e) { return 48 <= e.charCodeAt(0) && e.charCodeAt(0) <= 57; };
+
+        function Parser() {
+            this.curNumber = "";
+            this.curCommandType = -1;
+            this.curCommandRelative = false;
+            this.canParseCommandOrComma = true;
+            this.curNumberHasExp = false;
+            this.curNumberHasExpDigits = false;
+            this.curNumberHasDecimal = false;
+            this.curArgs = [];
+        }
+        Parser.prototype.parse = function(n) {
+            for (var r = this, i = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : [], a = function(d) {
+                i.push(d), r.curArgs.length = 0, r.canParseCommandOrComma = !0;
+            }, o = 0; o < n.length; o++) {
+                var s = n[o],
+                    c = !(this.curCommandType !== Ce.ARC || this.curArgs.length !== 3 && this.curArgs.length !== 4 || this.curNumber.length !== 1 || this.curNumber !== "0" && this.curNumber !== "1"),
+                    l = Xv(s) && (this.curNumber === "0" && s === "0" || c);
+                if (!Xv(s) || l)
+                    if (s !== "e" && s !== "E")
+                        if (s !== "-" && s !== "+" || !this.curNumberHasExp || this.curNumberHasExpDigits)
+                            if (s !== "." || this.curNumberHasExp || this.curNumberHasDecimal || c) {
+                                if (this.curNumber && this.curCommandType !== -1) {
+                                    var u = Number(this.curNumber);
+                                    if (isNaN(u)) throw new SyntaxError("Invalid number ending at " + o);
+                                    if (this.curCommandType === Ce.ARC) {
+                                        if (this.curArgs.length === 0 || this.curArgs.length === 1) {
+                                            if (0 > u) throw new SyntaxError("Expected positive");
+                                        } else if ((this.curArgs.length === 3 || this.curArgs.length === 4) && this.curNumber !== "0" && this.curNumber !== "1") {
+                                            throw new SyntaxError("Expected flag");
+                                        }
+                                    }
+                                    this.curArgs.push(u), this.curArgs.length === AP[this.curCommandType] && (
+                                        Ce.HORIZ_LINE_TO === this.curCommandType ? a({ type: Ce.HORIZ_LINE_TO, relative: this.curCommandRelative, x: u }) :
+                                        Ce.VERT_LINE_TO === this.curCommandType ? a({ type: Ce.VERT_LINE_TO, relative: this.curCommandRelative, y: u }) :
+                                        this.curCommandType === Ce.MOVE_TO || this.curCommandType === Ce.LINE_TO || this.curCommandType === Ce.SMOOTH_QUAD_TO ? (
+                                            a({ type: this.curCommandType, relative: this.curCommandRelative, x: this.curArgs[0], y: this.curArgs[1] }),
+                                            Ce.MOVE_TO === this.curCommandType && (this.curCommandType = Ce.LINE_TO)
+                                        ) :
+                                        this.curCommandType === Ce.CURVE_TO ? a({ type: Ce.CURVE_TO, relative: this.curCommandRelative, x1: this.curArgs[0], y1: this.curArgs[1], x2: this.curArgs[2], y2: this.curArgs[3], x: this.curArgs[4], y: this.curArgs[5] }) :
+                                        this.curCommandType === Ce.SMOOTH_CURVE_TO ? a({ type: Ce.SMOOTH_CURVE_TO, relative: this.curCommandRelative, x2: this.curArgs[0], y2: this.curArgs[1], x: this.curArgs[2], y: this.curArgs[3] }) :
+                                        this.curCommandType === Ce.QUAD_TO ? a({ type: Ce.QUAD_TO, relative: this.curCommandRelative, x1: this.curArgs[0], y1: this.curArgs[1], x: this.curArgs[2], y: this.curArgs[3] }) :
+                                        this.curCommandType === Ce.ARC && a({ type: Ce.ARC, relative: this.curCommandRelative, rX: this.curArgs[0], rY: this.curArgs[1], xRot: this.curArgs[2], lArcFlag: this.curArgs[3], sweepFlag: this.curArgs[4], x: this.curArgs[5], y: this.curArgs[6] })
+                                    ), this.curNumber = "", this.curNumberHasExpDigits = !1, this.curNumberHasExp = !1, this.curNumberHasDecimal = !1, this.canParseCommandOrComma = !0;
+                                }
+                                if (!mP(s))
+                                    if (s === "," && this.canParseCommandOrComma) this.canParseCommandOrComma = !1;
+                                    else if (s !== "+" && s !== "-" && s !== ".")
+                                        if (l) this.curNumber = s, this.curNumberHasDecimal = !1;
+                                        else {
+                                            if (this.curArgs.length !== 0) throw new SyntaxError("Unterminated");
+                                            if (!this.canParseCommandOrComma) throw new SyntaxError("Unexpected");
+                                            if (this.canParseCommandOrComma = !1, s !== "z" && s !== "Z")
+                                                if (s === "h" || s === "H") this.curCommandType = Ce.HORIZ_LINE_TO, this.curCommandRelative = s === "h";
+                                                else if (s === "v" || s === "V") this.curCommandType = Ce.VERT_LINE_TO, this.curCommandRelative = s === "v";
+                                                else if (s === "m" || s === "M") this.curCommandType = Ce.MOVE_TO, this.curCommandRelative = s === "m";
+                                                else if (s === "l" || s === "L") this.curCommandType = Ce.LINE_TO, this.curCommandRelative = s === "l";
+                                                else if (s === "c" || s === "C") this.curCommandType = Ce.CURVE_TO, this.curCommandRelative = s === "c";
+                                                else if (s === "s" || s === "S") this.curCommandType = Ce.SMOOTH_CURVE_TO, this.curCommandRelative = s === "s";
+                                                else if (s === "q" || s === "Q") this.curCommandType = Ce.QUAD_TO, this.curCommandRelative = s === "q";
+                                                else if (s === "t" || s === "T") this.curCommandType = Ce.SMOOTH_QUAD_TO, this.curCommandRelative = s === "t";
+                                                else {
+                                                    if (s !== "a" && s !== "A") throw new SyntaxError("Unexpected char");
+                                                    this.curCommandType = Ce.ARC, this.curCommandRelative = s === "a";
+                                                }
+                                            else i.push({ type: Ce.CLOSE_PATH }), this.canParseCommandOrComma = !0, this.curCommandType = -1;
+                                        }
+                                    else this.curNumber = s, this.curNumberHasDecimal = s === ".";
+                            } else this.curNumber += s, this.curNumberHasDecimal = !0;
+                        else this.curNumber += s;
+                    else this.curNumber += s, this.curNumberHasExp = !0;
+                else this.curNumber += s, this.curNumberHasExpDigits = this.curNumberHasExp;
+            }
+            return i;
+        };
+        globalThis.__o24_parse = Parser.prototype.parse;
+
+        const d = "M12.5 3.25C15.1 3.25 18.75 6.4 18.75 10.5S15.2 17.8 11.4 17.8L4.2 17.8Q2.1 14.5 3.5 10.2T9.8 4.1H14.5V9.2A3 3 0 0 1 17 12Z ".repeat(10);
+        let total = 0;
+        let lastSum = 0;
+        for (let k = 0; k < 5; k++) {
+            const cmds = new Parser().parse(d);
+            total += cmds.length;
+            lastSum = cmds.reduce((acc, c) => acc + c.type + (c.x || 0) + (c.y || 0), 0);
+        }
+
+        // Number(x), isNaN(x), dictionary keyed access, and megamorphic named get/set checks.
+        function numAndNan(xs) {
+            let acc = 0;
+            for (let i = 0; i < xs.length; i++) {
+                const v = Number(xs[i]);
+                if (!isNaN(v)) acc += v;
+            }
+            return acc;
+        }
+        const mix = ["1.5", "-0", "42", "bad", " 3.25 ", "", null, true, false, undefined, 7];
+        let nn = 0;
+        for (let r = 0; r < 50; r++) nn += numAndNan(mix);
+
+        function megaReadWrite(objs, dict, keys) {
+            let sum = 0;
+            for (let i = 0; i < objs.length; i++) {
+                const o = objs[i];
+                const k = keys[i % keys.length];
+                o.v = (o.v || 0) + (dict[k] || 0);
+                sum += o.v;
+            }
+            return sum;
+        }
+        const megaObjs = [
+            { a: 1, v: 1 },
+            { b: 1, v: 2 },
+            { c: 1, v: 3 },
+            { d: 1, v: 4 },
+            { e: 1, v: 5 },
+            { f: 1, v: 6 },
+        ];
+        const strDict = { alpha: 3, beta: 5, gamma: 7 };
+        const dictKeys = ["alpha", "beta", "gamma"];
+        let megaSum = 0;
+        for (let r = 0; r < 60; r++) megaSum += megaReadWrite(megaObjs, strDict, dictKeys);
+        globalThis.__o24_mega = megaReadWrite;
+        globalThis.__o24_num = numAndNan;
+
+        // Cold throw inside compiled T2 function still throws properly when triggered.
+        let threwMsg = "";
+        try {
+            new Parser().parse("M12.5!");
+        } catch (e) {
+            threwMsg = e.name;
+        }
+
+        [
+            total,
+            Math.round(lastSum * 100),
+            Math.round(nn * 100),
+            Object.is(Number("-0"), -0),
+            megaSum,
+            threwMsg,
+        ].join("|");
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 o24 eval");
+
+    let mut def = Context::default();
+    def.jit_options_mut().apply_tier(TierMode::Default);
+    let got_def = def.eval(Source::from_bytes(script)).expect("def o24 eval");
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    let f = def
+        .global_object()
+        .get(crate::JsString::from("__o24_parse"), &mut def)
+        .expect("__o24_parse");
+    let fobj = f.as_object().expect("fn obj");
+    let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("fn fb");
+    let flags = crate::vm::feedback::FeedbackVector::flags(fb);
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(fb).is_some(),
+        "real SVGPathDataParser.parse must compile and stay in OSR T2 (flags={flags:#x})"
+    );
+    assert_eq!(
+        flags
+            & (boa_jit_abi::feedback_flags::OSR_FAILED
+                | boa_jit_abi::feedback_flags::NO_SPECULATION),
+        0,
+        "real SVGPathDataParser.parse must not bail out (flags={flags:#x})"
+    );
+
+    for name in ["__o24_mega", "__o24_num"] {
+        let mf = def
+            .global_object()
+            .get(crate::JsString::from(name), &mut def)
+            .expect(name);
+        let mobj = mf.as_object().expect("fn obj");
+        let mfb = crate::object::cell::cell_function_feedback_cell(mobj.cell_ptr())
+            .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+            .expect("fn fb");
+        assert!(
+            crate::vm::feedback::FeedbackVector::optimized_code(mfb).is_some(),
+            "{name} must compile to T2 despite megamorphic/dictionary/Number/isNaN ops"
+        );
+    }
+
+    // Strict Moving-GC verification across all newly added safepoint-backed fallbacks & ToBool(STRING_TAG).
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    {
+        let mut heap_opts = gc_ctx.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_gc = gc_ctx
+        .eval(Source::from_bytes(script))
+        .expect("moving-gc o24 eval");
+    assert_eq!(got_gc, expected);
+}
+
+#[test]
+fn o25_es_module_t2_and_svg_parser_osr() {
+    let module_src = r#"
+        var Ce = {
+            CLOSE_PATH: 1, MOVE_TO: 2, HORIZ_LINE_TO: 4, VERT_LINE_TO: 8,
+            LINE_TO: 16, CURVE_TO: 32, SMOOTH_CURVE_TO: 64, QUAD_TO: 128,
+            SMOOTH_QUAD_TO: 256, ARC: 512,
+        };
+        var AP = {};
+        AP[1] = 0; AP[2] = 2; AP[4] = 1; AP[8] = 1; AP[16] = 2;
+        AP[32] = 6; AP[64] = 4; AP[128] = 4; AP[256] = 2; AP[512] = 7;
+        var mP = function(e) { return e === " " || e === "\t" || e === "\r" || e === "\n"; };
+        var Xv = function(e) { return 48 <= e.charCodeAt(0) && e.charCodeAt(0) <= 57; };
+
+        let modBias = 1;
+        function readModBindings(x) {
+            return x + modBias + AP[2];
+        }
+        function Parser() {
+            this.curNumber = "";
+            this.curCommandType = -1;
+            this.curCommandRelative = false;
+            this.canParseCommandOrComma = true;
+            this.curNumberHasExp = false;
+            this.curNumberHasExpDigits = false;
+            this.curNumberHasDecimal = false;
+            this.curArgs = [];
+        }
+        Parser.prototype.parse = function(n) {
+            for (var r = this, i = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : [], a = function(d) {
+                i.push(d), r.curArgs.length = 0, r.canParseCommandOrComma = !0;
+            }, o = 0; o < n.length; o++) {
+                var s = n[o],
+                    c = !(this.curCommandType !== Ce.ARC || this.curArgs.length !== 3 && this.curArgs.length !== 4 || this.curNumber.length !== 1 || this.curNumber !== "0" && this.curNumber !== "1"),
+                    l = Xv(s) && (this.curNumber === "0" && s === "0" || c);
+                if (!Xv(s) || l)
+                    if (s !== "e" && s !== "E")
+                        if (s !== "-" && s !== "+" || !this.curNumberHasExp || this.curNumberHasExpDigits)
+                            if (s !== "." || this.curNumberHasExp || this.curNumberHasDecimal || c) {
+                                if (this.curNumber && this.curCommandType !== -1) {
+                                    var u = Number(this.curNumber);
+                                    if (isNaN(u)) throw new SyntaxError("Invalid number ending at ".concat(o));
+                                    if (this.curCommandType === Ce.ARC) {
+                                        if (this.curArgs.length === 0 || this.curArgs.length === 1) {
+                                            if (0 > u) throw new SyntaxError("Expected positive");
+                                        } else if ((this.curArgs.length === 3 || this.curArgs.length === 4) && this.curNumber !== "0" && this.curNumber !== "1") {
+                                            throw new SyntaxError("Expected flag");
+                                        }
+                                    }
+                                    this.curArgs.push(u), this.curArgs.length === AP[this.curCommandType] && (
+                                        Ce.HORIZ_LINE_TO === this.curCommandType ? a({ type: Ce.HORIZ_LINE_TO, relative: this.curCommandRelative, x: u }) :
+                                        Ce.VERT_LINE_TO === this.curCommandType ? a({ type: Ce.VERT_LINE_TO, relative: this.curCommandRelative, y: u }) :
+                                        this.curCommandType === Ce.MOVE_TO || this.curCommandType === Ce.LINE_TO || this.curCommandType === Ce.SMOOTH_QUAD_TO ? (
+                                            a({ type: this.curCommandType, relative: this.curCommandRelative, x: this.curArgs[0], y: this.curArgs[1] }),
+                                            Ce.MOVE_TO === this.curCommandType && (this.curCommandType = Ce.LINE_TO)
+                                        ) :
+                                        this.curCommandType === Ce.CURVE_TO ? a({ type: Ce.CURVE_TO, relative: this.curCommandRelative, x1: this.curArgs[0], y1: this.curArgs[1], x2: this.curArgs[2], y2: this.curArgs[3], x: this.curArgs[4], y: this.curArgs[5] }) :
+                                        this.curCommandType === Ce.SMOOTH_CURVE_TO ? a({ type: Ce.SMOOTH_CURVE_TO, relative: this.curCommandRelative, x2: this.curArgs[0], y2: this.curArgs[1], x: this.curArgs[2], y: this.curArgs[3] }) :
+                                        this.curCommandType === Ce.QUAD_TO ? a({ type: Ce.QUAD_TO, relative: this.curCommandRelative, x1: this.curArgs[0], y1: this.curArgs[1], x: this.curArgs[2], y: this.curArgs[3] }) :
+                                        this.curCommandType === Ce.ARC && a({ type: Ce.ARC, relative: this.curCommandRelative, rX: this.curArgs[0], rY: this.curArgs[1], xRot: this.curArgs[2], lArcFlag: this.curArgs[3], sweepFlag: this.curArgs[4], x: this.curArgs[5], y: this.curArgs[6] })
+                                    ), this.curNumber = "", this.curNumberHasExpDigits = !1, this.curNumberHasExp = !1, this.curNumberHasDecimal = !1, this.canParseCommandOrComma = !0;
+                                }
+                                if (!mP(s))
+                                    if (s === "," && this.canParseCommandOrComma) this.canParseCommandOrComma = !1;
+                                    else if (s !== "+" && s !== "-" && s !== ".")
+                                        if (l) this.curNumber = s, this.curNumberHasDecimal = !1;
+                                        else {
+                                            if (this.curArgs.length !== 0) throw new SyntaxError("Unterminated");
+                                            if (!this.canParseCommandOrComma) throw new SyntaxError("Unexpected");
+                                            if (this.canParseCommandOrComma = !1, s !== "z" && s !== "Z")
+                                                if (s === "h" || s === "H") this.curCommandType = Ce.HORIZ_LINE_TO, this.curCommandRelative = s === "h";
+                                                else if (s === "v" || s === "V") this.curCommandType = Ce.VERT_LINE_TO, this.curCommandRelative = s === "v";
+                                                else if (s === "m" || s === "M") this.curCommandType = Ce.MOVE_TO, this.curCommandRelative = s === "m";
+                                                else if (s === "l" || s === "L") this.curCommandType = Ce.LINE_TO, this.curCommandRelative = s === "l";
+                                                else if (s === "c" || s === "C") this.curCommandType = Ce.CURVE_TO, this.curCommandRelative = s === "c";
+                                                else if (s === "s" || s === "S") this.curCommandType = Ce.SMOOTH_CURVE_TO, this.curCommandRelative = s === "s";
+                                                else if (s === "q" || s === "Q") this.curCommandType = Ce.QUAD_TO, this.curCommandRelative = s === "q";
+                                                else if (s === "t" || s === "T") this.curCommandType = Ce.SMOOTH_QUAD_TO, this.curCommandRelative = s === "t";
+                                                else {
+                                                    if (s !== "a" && s !== "A") throw new SyntaxError("Unexpected char");
+                                                    this.curCommandType = Ce.ARC, this.curCommandRelative = s === "a";
+                                                }
+                                            else i.push({ type: Ce.CLOSE_PATH }), this.canParseCommandOrComma = !0, this.curCommandType = -1;
+                                        }
+                                    else this.curNumber = s, this.curNumberHasDecimal = s === ".";
+                            } else this.curNumber += s, this.curNumberHasDecimal = !0;
+                        else this.curNumber += s;
+                    else this.curNumber += s, this.curNumberHasExp = !0;
+                else this.curNumber += s, this.curNumberHasExpDigits = this.curNumberHasExp;
+            }
+            return i;
+        };
+
+        const d = "M12.5 3.25C15.1 3.25 18.75 6.4 18.75 10.5S15.2 17.8 11.4 17.8L4.2 17.8Q2.1 14.5 3.5 10.2T9.8 4.1H14.5V9.2A3 3 0 0 1 17 12Z ".repeat(10);
+        let total = 0;
+        for (let k = 0; k < 5; k++) total += new Parser().parse(d).length;
+
+        let b1 = 0;
+        for (let k = 0; k < 50; k++) b1 += readModBindings(k);
+        modBias = 10;
+        let b2 = 0;
+        for (let k = 0; k < 60; k++) b2 += readModBindings(k);
+
+        globalThis.__o25_parse = Parser.prototype.parse;
+        globalThis.__o25_read = readModBindings;
+        globalThis.__o25_out = `${total}|${b1}|${b2}`;
+    "#;
+
+    let run_mod = |tier: TierMode, moving_gc: bool| -> (Context, JsValue) {
+        let mut ctx = Context::default();
+        ctx.jit_options_mut().apply_tier(tier);
+        if moving_gc {
+            let mut heap_opts = ctx.heap_options_mut();
+            heap_opts.move_all = true;
+            heap_opts.verify = true;
+        }
+        let m = crate::Module::parse(Source::from_bytes(module_src), None, &mut ctx)
+            .expect("parse esm");
+        let p = m.load_link_evaluate(&mut ctx);
+        ctx.run_jobs().expect("run jobs");
+        assert!(
+            p.state().as_fulfilled().is_some(),
+            "module eval failed: {:?}",
+            p.state()
+        );
+        let out = ctx
+            .global_object()
+            .get(crate::JsString::from("__o25_out"), &mut ctx)
+            .expect("__o25_out");
+        (ctx, out)
+    };
+
+    let (_, expected) = run_mod(TierMode::T0, false);
+    let (mut def, got_def) = run_mod(TierMode::Default, false);
+    crate::vm::opt::bg::wait_bg_compiles_for_test(&mut def);
+    assert_eq!(got_def, expected);
+
+    let f = def
+        .global_object()
+        .get(crate::JsString::from("__o25_parse"), &mut def)
+        .expect("__o25_parse");
+    let fobj = f.as_object().expect("fn obj");
+    let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("fn fb");
+    let flags = crate::vm::feedback::FeedbackVector::flags(fb);
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(fb).is_some(),
+        "ES module SVGPathDataParser.parse must compile and stay in OSR T2 (flags={flags:#x})"
+    );
+
+    let rf = def
+        .global_object()
+        .get(crate::JsString::from("__o25_read"), &mut def)
+        .expect("__o25_read");
+    let robj = rf.as_object().expect("read fn obj");
+    let rfb = crate::object::cell::cell_function_feedback_cell(robj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("read fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::optimized_code(rfb).is_some(),
+        "ES module function reading mutable + immutable module bindings must compile to T2"
+    );
+
+    let (_, got_gc) = run_mod(TierMode::Default, true);
+    assert_eq!(got_gc, expected);
+}

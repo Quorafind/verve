@@ -51,6 +51,8 @@ pub struct Answer {
     /// It says `GOAWAY` before it answers: it answers this stream and those before it, and takes
     /// no new one on the connection.
     pub going_away: bool,
+    /// Drops the underlying connection abruptly without sending `GOAWAY`.
+    pub drop_connection: bool,
 }
 
 impl Answer {
@@ -62,6 +64,7 @@ impl Answer {
             delay: Duration::ZERO,
             reset: None,
             going_away: false,
+            drop_connection: false,
         }
     }
 
@@ -79,6 +82,11 @@ impl Answer {
 
     pub fn going_away(mut self) -> Self {
         self.going_away = true;
+        self
+    }
+
+    pub fn drop_connection(mut self) -> Self {
+        self.drop_connection = true;
         self
     }
 
@@ -177,6 +185,7 @@ async fn serve<T>(
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let mut builder = h2::server::Builder::new();
+    builder.max_header_list_size(256 * 1024);
     if let Some(max) = max_streams {
         builder.max_concurrent_streams(max);
     }
@@ -185,18 +194,24 @@ async fn serve<T>(
     };
     // A stream that is to say `GOAWAY` asks the connection to, and answers once it is said.
     let (go_away, mut asked) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+    let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<()>();
     let mut said = Vec::new();
     loop {
         tokio::select! {
             next = connection.accept() => match next {
                 Some(Ok((request, respond))) => {
-                    let (handler, counts, go_away) =
-                        (Arc::clone(&handler), Arc::clone(&counts), go_away.clone());
-                    tokio::spawn(stream(index, request, respond, handler, counts, go_away));
+                    let (handler, counts, go_away, abort_tx) = (
+                        Arc::clone(&handler),
+                        Arc::clone(&counts),
+                        go_away.clone(),
+                        abort_tx.clone(),
+                    );
+                    tokio::spawn(stream(index, request, respond, handler, counts, go_away, abort_tx));
                 }
                 _ => return,
             },
             Some(done) = asked.recv() => said.push(done),
+            Some(()) = abort_rx.recv() => return,
         }
         for done in said.drain(..) {
             // `GOAWAY` naming the last stream there may be, then, a round trip later, the last
@@ -214,6 +229,7 @@ async fn stream(
     handler: Arc<Handler>,
     counts: Arc<Counts>,
     go_away: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    abort_tx: mpsc::UnboundedSender<()>,
 ) {
     let (parts, mut body) = request.into_parts();
     let mut bytes = Vec::new();
@@ -257,6 +273,11 @@ async fn stream(
     }
     if !answer.delay.is_zero() {
         tokio::time::sleep(answer.delay).await;
+    }
+    if answer.drop_connection {
+        let _ = abort_tx.send(());
+        counts.open.fetch_sub(1, Ordering::SeqCst);
+        return;
     }
     if let Some(reason) = answer.reset {
         respond.send_reset(reason);

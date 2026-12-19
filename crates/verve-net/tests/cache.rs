@@ -571,3 +571,332 @@ fn a_request_for_only_what_is_cached_is_answered_504_without_it() {
     assert_eq!(fetch(&service, only()).unwrap().text(), "answer 0");
     assert_eq!(origin.asked(), 1);
 }
+
+fn temp_cache_folder(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let folder =
+        std::env::temp_dir().join(format!("verve-net-{tag}-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    folder
+}
+
+fn wait_for_disk_entries(folder: &std::path::Path, min_files: usize) -> Vec<std::path::PathBuf> {
+    let deadline = std::time::Instant::now() + support::WAIT;
+    loop {
+        let mut ready = Vec::new();
+        let mut partials = 0usize;
+        if let Ok(listing) = std::fs::read_dir(folder) {
+            for item in listing.flatten() {
+                let name = item.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".partial") {
+                    partials += 1;
+                } else {
+                    ready.push(item.path());
+                }
+            }
+        }
+        if ready.len() >= min_files && partials == 0 {
+            return ready;
+        }
+        if std::time::Instant::now() >= deadline {
+            return ready;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_corrupted_disk_cache_file_is_ignored_and_healed_on_refetch() {
+    let folder = temp_cache_folder("corrupt");
+    let config = || NetConfig {
+        cache: CacheConfig {
+            folder: Some(folder.clone()),
+            ..CacheConfig::default()
+        },
+        ..NetConfig::default()
+    };
+    let origin = fresh_origin();
+
+    // Populate two entries on disk so we can test both invalid-magic and truncated-body corruption.
+    let first = NetService::new(config()).unwrap();
+    assert_eq!(
+        fetch(&first, get(&origin.url("/bad-magic")))
+            .unwrap()
+            .text(),
+        "answer 0"
+    );
+    assert_eq!(
+        fetch(&first, get(&origin.url("/truncated")))
+            .unwrap()
+            .text(),
+        "answer 1"
+    );
+    let files = wait_for_disk_entries(&folder, 2);
+    assert_eq!(files.len(), 2, "both entries must be flushed to disk");
+    drop(first);
+
+    // Corrupt one with bad magic, truncate the other, and leave a stray `.partial` file behind.
+    std::fs::write(&files[0], b"NOTACACHE_GARBAGE").unwrap();
+    let original = std::fs::read(&files[1]).unwrap();
+    let truncated = original[..original.len() / 2].to_vec();
+    std::fs::write(&files[1], &truncated).unwrap();
+    let stray = folder.join("stray.0.partial");
+    std::fs::write(&stray, b"half-written").unwrap();
+
+    // A fresh service falls back to origin on both corrupt files and overwrites them cleanly.
+    let second = NetService::new(config()).unwrap();
+    let a = fetch(&second, get(&origin.url("/bad-magic")))
+        .unwrap()
+        .text();
+    let b = fetch(&second, get(&origin.url("/truncated")))
+        .unwrap()
+        .text();
+    assert_eq!((a.as_str(), b.as_str()), ("answer 2", "answer 3"));
+    assert_eq!(origin.asked(), 4);
+    let deadline = std::time::Instant::now() + support::WAIT;
+    let both_healed = || {
+        let f0 = std::fs::read(&files[0]).unwrap_or_default();
+        let f1 = std::fs::read(&files[1]).unwrap_or_default();
+        !stray.exists()
+            && f0.starts_with(b"VRVCACH1")
+            && f1.starts_with(b"VRVCACH1")
+            && f1 != truncated
+    };
+    while !both_healed() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        both_healed(),
+        "both corrupted files must be healed and stray .partial removed"
+    );
+    drop(second);
+
+    // A third service reads the healed entries straight from disk without hitting origin.
+    let third = NetService::new(config()).unwrap();
+    assert_eq!(
+        fetch(&third, get(&origin.url("/bad-magic")))
+            .unwrap()
+            .text(),
+        "answer 2"
+    );
+    assert_eq!(
+        fetch(&third, get(&origin.url("/truncated")))
+            .unwrap()
+            .text(),
+        "answer 3"
+    );
+    assert_eq!(origin.asked(), 4);
+    drop(third);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn memory_cache_evicts_least_recently_used_entries_past_quota() {
+    // Limit = 16 KB, max single entry = 2 KB.
+    let origin = Origin::start(|received, index| {
+        let mut body = format!("{index}:{}|", received.request_line()).into_bytes();
+        body.resize(1700, b'm');
+        ("200 OK", lines(&["Cache-Control: max-age=60"]), body)
+    });
+    let service = NetService::new(NetConfig {
+        cache: CacheConfig {
+            memory: 16 * 1024,
+            folder: None,
+            disk: 0,
+        },
+        ..NetConfig::default()
+    })
+    .unwrap();
+    for i in 0..8 {
+        fetch(&service, get(&origin.url(&format!("/m/{i}")))).unwrap();
+    }
+    assert_eq!(origin.asked(), 8);
+    // Touch /m/0 so /m/1 becomes the least recently used entry.
+    let touched = fetch(&service, get(&origin.url("/m/0"))).unwrap();
+    assert!(touched.text().starts_with("0:"));
+    assert_eq!(origin.asked(), 8);
+    // Insert two more entries to push total size over the 16 KB quota.
+    fetch(&service, get(&origin.url("/m/8"))).unwrap();
+    fetch(&service, get(&origin.url("/m/9"))).unwrap();
+    assert_eq!(origin.asked(), 10);
+    // /m/1 was evicted, while /m/0 (recently touched) and /m/9 remain cached.
+    let evicted = fetch(
+        &service,
+        get_with(&origin.url("/m/1"), CacheMode::OnlyIfCached),
+    );
+    assert_eq!(evicted.unwrap_err().code, "ERR_CACHE_MISS");
+    assert!(
+        fetch(
+            &service,
+            get_with(&origin.url("/m/0"), CacheMode::OnlyIfCached),
+        )
+        .is_ok()
+    );
+    assert!(
+        fetch(
+            &service,
+            get_with(&origin.url("/m/9"), CacheMode::OnlyIfCached),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn disk_cache_evicts_least_recently_used_entries_past_quota() {
+    let folder = temp_cache_folder("quota");
+    let disk_limit: u64 = 12 * 1024;
+    let disk_config = || NetConfig {
+        cache: CacheConfig {
+            memory: 16 * 1024,
+            folder: Some(folder.clone()),
+            disk: disk_limit,
+        },
+        ..NetConfig::default()
+    };
+    let origin = Origin::start(|_, index| {
+        let mut body = format!("{index}|").into_bytes();
+        body.resize(1100, b'd');
+        ("200 OK", lines(&["Cache-Control: max-age=60"]), body)
+    });
+    let writer = NetService::new(disk_config()).unwrap();
+    for i in 0..10 {
+        fetch(&writer, get(&origin.url(&format!("/d/{i}")))).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let deadline = std::time::Instant::now() + support::WAIT;
+    let total_bytes = || -> (usize, u64, usize) {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let mut partials = 0usize;
+        if let Ok(listing) = std::fs::read_dir(&folder) {
+            for item in listing.flatten() {
+                if item.file_name().to_string_lossy().ends_with(".partial") {
+                    partials += 1;
+                } else if let Ok(meta) = item.metadata() {
+                    count += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
+        (count, bytes, partials)
+    };
+    while std::time::Instant::now() < deadline {
+        let (count, bytes, partials) = total_bytes();
+        if count > 0 && count < 10 && bytes <= disk_limit && partials == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(writer);
+
+    let (count, bytes, partials) = total_bytes();
+    assert_eq!(partials, 0);
+    assert!(
+        bytes <= disk_limit && count < 10,
+        "disk cache must evict down to quota ({bytes} bytes across {count} files, limit {disk_limit})"
+    );
+    let reader = NetService::new(disk_config()).unwrap();
+    let oldest = fetch(
+        &reader,
+        get_with(&origin.url("/d/0"), CacheMode::OnlyIfCached),
+    );
+    assert_eq!(oldest.unwrap_err().code, "ERR_CACHE_MISS");
+    assert!(
+        fetch(
+            &reader,
+            get_with(&origin.url("/d/9"), CacheMode::OnlyIfCached),
+        )
+        .is_ok(),
+        "most recent entry survives disk eviction"
+    );
+    drop(reader);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn range_206_partial_content_does_not_pollute_full_cache_entry() {
+    let origin = Origin::start(|received, index| {
+        if received.header("range").is_some()
+            || received.request_line().contains("/forced-206") && index == 0
+        {
+            (
+                "206 Partial Content",
+                lines(&["Cache-Control: max-age=60", "Content-Range: bytes 0-3/10"]),
+                b"0123".to_vec(),
+            )
+        } else {
+            (
+                "200 OK",
+                lines(&["Cache-Control: max-age=60"]),
+                format!("full-{index}-0123456789").into_bytes(),
+            )
+        }
+    });
+    let service = service();
+
+    // Case A: Full 200 cached first -> Range 206 bypasses and must not overwrite the full body.
+    let full = fetch(&service, get(&origin.url("/asset"))).unwrap();
+    assert_eq!(
+        (full.status, full.text()),
+        (200, "full-0-0123456789".to_owned())
+    );
+
+    let mut ranged = get(&origin.url("/asset"));
+    ranged
+        .headers
+        .push(("Range".to_owned(), "bytes=0-3".to_owned()));
+    let partial = fetch(&service, ranged).unwrap();
+    assert_eq!((partial.status, partial.text()), (206, "0123".to_owned()));
+
+    let cached_full = fetch(&service, get(&origin.url("/asset"))).unwrap();
+    assert_eq!(
+        (cached_full.status, cached_full.text()),
+        (200, "full-0-0123456789".to_owned()),
+        "206 response must never overwrite the full cached 200 entry"
+    );
+    assert_eq!(origin.asked(), 2);
+
+    // Case B: Range 206 first -> subsequent full GET must go to origin for the full 200.
+    let mut ranged_first = get(&origin.url("/partial-first"));
+    ranged_first
+        .headers
+        .push(("Range".to_owned(), "bytes=0-3".to_owned()));
+    assert_eq!(fetch(&service, ranged_first).unwrap().status, 206);
+    let after_partial = fetch(&service, get(&origin.url("/partial-first"))).unwrap();
+    assert_eq!(
+        (after_partial.status, after_partial.text()),
+        (200, "full-3-0123456789".to_owned())
+    );
+    assert_eq!(origin.asked(), 4);
+
+    // Case C: Even an unsolicited 206 to a plain GET is not stored.
+    let forced = Origin::start(|_, index| {
+        if index == 0 {
+            (
+                "206 Partial Content",
+                lines(&["Cache-Control: max-age=60", "Content-Range: bytes 0-3/10"]),
+                b"0123".to_vec(),
+            )
+        } else {
+            (
+                "200 OK",
+                lines(&["Cache-Control: max-age=60"]),
+                b"complete".to_vec(),
+            )
+        }
+    });
+    assert_eq!(
+        fetch(&service, get(&forced.url("/forced-206")))
+            .unwrap()
+            .status,
+        206
+    );
+    let complete = fetch(&service, get(&forced.url("/forced-206"))).unwrap();
+    assert_eq!(
+        (complete.status, complete.text()),
+        (200, "complete".to_owned())
+    );
+    assert_eq!(forced.asked(), 2);
+}

@@ -1029,3 +1029,140 @@ fn external_buffers_over_no_memory_are_detached() {
         assert_eq!(eval_str(cx, "addon.null_freed_count()"), "2");
     });
 }
+
+const MULTI_ISOLATE_AND_THREAD_C: &str = r#"
+#include "verve_napi_test.h"
+#include <stdlib.h>
+
+typedef struct {
+  int32_t value;
+  int32_t finalized_slot;
+} PerIsolate;
+
+static volatile int32_t g_finalized = 0;
+
+static void free_instance_data(napi_env env, void* data, void* hint) {
+  (void)env;
+  (void)hint;
+  g_finalized += 1;
+  free(data);
+}
+
+static napi_value set_and_inc(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  NAPI_CALL(napi_get_cb_info, env, info, &argc, argv, NULL, NULL);
+  int32_t delta = 1;
+  if (argc >= 1) {
+    NAPI_CALL(napi_get_value_int32, env, argv[0], &delta);
+  }
+  PerIsolate* inst = NULL;
+  NAPI_CALL(napi_get_instance_data, env, (void**)&inst);
+  inst->value += delta;
+  napi_value out;
+  NAPI_CALL(napi_create_int32, env, inst->value, &out);
+  return out;
+}
+
+typedef struct {
+  napi_env env;
+  napi_status s_create_i32;
+  napi_status s_get_undef;
+  napi_status s_get_inst;
+  napi_status s_pending;
+} CrossThreadArgs;
+
+static void illegal_worker(void* arg) {
+  CrossThreadArgs* a = (CrossThreadArgs*)arg;
+  napi_value v = NULL;
+  void* inst = NULL;
+  bool pending = false;
+  a->s_create_i32 = NAPI_CALL(napi_create_int32, a->env, 7, &v);
+  a->s_get_undef = NAPI_CALL(napi_get_undefined, a->env, &v);
+  a->s_get_inst = NAPI_CALL(napi_get_instance_data, a->env, &inst);
+  a->s_pending = NAPI_CALL(napi_is_exception_pending, a->env, &pending);
+}
+
+static napi_value probe_cross_thread(napi_env env, napi_callback_info info) {
+  (void)info;
+  CrossThreadArgs a = { env, napi_ok, napi_ok, napi_ok, napi_ok };
+  unsigned char tid[32] = { 0 };
+  NAPI_CALL(uv_thread_create, tid, illegal_worker, &a);
+  NAPI_CALL(uv_thread_join, tid);
+  int32_t all_generic_failure =
+    (a.s_create_i32 == napi_generic_failure &&
+     a.s_get_undef == napi_generic_failure &&
+     a.s_get_inst == napi_generic_failure &&
+     a.s_pending == napi_generic_failure) ? 1 : 0;
+  napi_value out;
+  NAPI_CALL(napi_create_int32, env, all_generic_failure, &out);
+  return out;
+}
+
+NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+  PerIsolate* inst = (PerIsolate*)calloc(1, sizeof(PerIsolate));
+  NAPI_CALL(napi_set_instance_data, env, inst, free_instance_data, NULL);
+  napi_value f1, f2;
+  NAPI_CALL(napi_create_function, env, "inc", NAPI_AUTO_LENGTH, set_and_inc, NULL, &f1);
+  NAPI_CALL(napi_create_function, env, "probeCrossThread", NAPI_AUTO_LENGTH, probe_cross_thread, NULL, &f2);
+  NAPI_CALL(napi_set_named_property, env, exports, "inc", f1);
+  NAPI_CALL(napi_set_named_property, env, exports, "probeCrossThread", f2);
+  return exports;
+}
+"#;
+
+#[test]
+fn multiple_isolates_reuse_one_addon_with_isolated_instance_data() {
+    let dir = temp_dir("multi-isolate");
+    let Some(path) = common::try_compile_addon(&dir, "multi_iso", MULTI_ISOLATE_AND_THREAD_C)
+    else {
+        return;
+    };
+
+    // Load the same `.node` concurrently across three independent isolate threads and verify each
+    // isolate retains private `napi_set_instance_data` even after peers shut down.
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for id in 1i32..=3 {
+        let addon_path = path.clone();
+        let sync = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let state = make_state();
+            let mut cx = load(&state, &addon_path, None);
+            assert_eq!(
+                eval_str(&mut cx, &format!("addon.inc({id})")),
+                id.to_string()
+            );
+            sync.wait();
+            if id == 1 {
+                // Shut down isolate 1 while isolates 2 and 3 keep calling into the same `.node`.
+                state.shutdown(&mut cx);
+                sync.wait();
+            } else {
+                sync.wait();
+                let next = eval_str(&mut cx, &format!("addon.inc({})", id * 10));
+                assert_eq!(next, (id + id * 10).to_string());
+                state.shutdown(&mut cx);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("isolate thread completed cleanly");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_thread_napi_calls_return_generic_failure_without_corrupting_env() {
+    let dir = temp_dir("cross-thread");
+    let Some(path) = common::try_compile_addon(&dir, "xthread", MULTI_ISOLATE_AND_THREAD_C) else {
+        return;
+    };
+    let state = make_state();
+    let mut cx = load(&state, &path, None);
+    assert_eq!(eval_str(&mut cx, "addon.probeCrossThread()"), "1");
+    // Owner thread continues functioning normally after rejected off-thread calls.
+    assert_eq!(eval_str(&mut cx, "addon.inc(5)"), "5");
+    state.shutdown(&mut cx);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,365 @@
+name: CI Modules
+
+# Path-based modular CI: detects which modules are touched by a PR/push and runs only the
+# affected module suites through scripts/test.sh, avoiding full-workspace test runs on every edit.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      module:
+        description: "Module to run (all, node, net, modules, isolation, web, cli, napi, asar, dom, layout, electron, gpu, page, webview, browser, boa, jit-stress)"
+        required: false
+        default: "all"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  detect:
+    name: Detect affected modules
+    runs-on: ubuntu-latest
+    outputs:
+      node: ${{ steps.filter.outputs.node }}
+      net: ${{ steps.filter.outputs.net }}
+      modules: ${{ steps.filter.outputs.modules }}
+      isolation: ${{ steps.filter.outputs.isolation }}
+      web: ${{ steps.filter.outputs.web }}
+      cli: ${{ steps.filter.outputs.cli }}
+      napi: ${{ steps.filter.outputs.napi }}
+      asar: ${{ steps.filter.outputs.asar }}
+      dom: ${{ steps.filter.outputs.dom }}
+      layout: ${{ steps.filter.outputs.layout }}
+      electron: ${{ steps.filter.outputs.electron }}
+      gpu: ${{ steps.filter.outputs.gpu }}
+      page: ${{ steps.filter.outputs.page }}
+      webview: ${{ steps.filter.outputs.webview }}
+      browser: ${{ steps.filter.outputs.browser }}
+      boa: ${{ steps.filter.outputs.boa }}
+      jit_stress: ${{ steps.filter.outputs.jit_stress }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Map changed paths to modules
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          declare -A hit=(
+            [node]=false [net]=false [modules]=false [isolation]=false
+            [web]=false [cli]=false [napi]=false [asar]=false
+            [dom]=false [layout]=false [electron]=false
+            [gpu]=false [page]=false [webview]=false [browser]=false
+            [boa]=false [jit_stress]=false
+          )
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            req="${{ inputs.module }}"
+            if [ "$req" = "all" ] || [ -z "$req" ]; then
+              for k in "${!hit[@]}"; do hit[$k]=true; done
+            elif [ "$req" = "jit-stress" ]; then
+              hit[jit_stress]=true
+            elif [ -n "${hit[$req]+x}" ]; then
+              hit[$req]=true
+            else
+              echo "Unknown module input: $req" >&2
+              exit 2
+            fi
+          else
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              base="${{ github.event.pull_request.base.sha }}"
+            else
+              base="${{ github.event.before }}"
+            fi
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              base="HEAD~1"
+            fi
+
+            changed="$(git diff --name-only "${base}...HEAD" 2>/dev/null || git diff --name-only "$base" 2>/dev/null || true)"
+            echo "Changed files against $base:"
+            echo "$changed"
+
+            while IFS= read -r p; do
+              [ -n "$p" ] || continue
+              case "$p" in
+                Cargo.toml|Cargo.lock)
+                  for k in node net modules isolation web cli napi asar dom layout electron gpu page webview browser; do
+                    hit[$k]=true
+                  done
+                  ;;
+                scripts/test.sh|.github/workflows/ci-modules.yml)
+                  hit[net]=true
+                  hit[asar]=true
+                  ;;
+                crates/verve-http1/*|crates/verve-net/*)
+                  hit[net]=true
+                  ;;
+                crates/verve-napi/*|src/addon.rs|tests/napi_suite*)
+                  hit[napi]=true
+                  ;;
+                crates/verve-asar/*)
+                  hit[asar]=true
+                  ;;
+                crates/verve-dom/*)
+                  hit[dom]=true
+                  ;;
+                crates/verve-layout/*)
+                  hit[layout]=true
+                  ;;
+                crates/verve-electron/*|tests/electron/*)
+                  hit[electron]=true
+                  ;;
+                crates/verve-gpu/*)
+                  hit[gpu]=true
+                  ;;
+                crates/verve-page/*)
+                  hit[page]=true
+                  ;;
+                crates/verve-webview/*)
+                  hit[webview]=true
+                  ;;
+                crates/verve-browser/*)
+                  hit[browser]=true
+                  ;;
+                boa/core/engine/src/vm/jit/*|boa/core/engine/src/vm/opt/*|boa/core/engine/src/vm/baseline/*|boa/core/engine/src/tests/j7_opt/*|boa/core/jit_abi/*|boa/core/mir/*|boa/core/masm/*)
+                  hit[boa]=true
+                  hit[jit_stress]=true
+                  ;;
+                boa/*)
+                  hit[boa]=true
+                  ;;
+                src/crypto*|src/stream*|src/streams.rs|src/fs*|src/child_process*|src/sqlite*|tests/node_io*|tests/fs.rs|tests/run_as_node.rs)
+                  hit[node]=true
+                  ;;
+                src/network/*|src/fetch*|src/browser_net*|src/sockets.rs|src/transport.rs|tests/net*)
+                  hit[net]=true
+                  ;;
+                src/modules.rs|src/cjs_exports.rs|src/module_hooks.rs|src/import_map.rs|src/package_json.rs|src/esm*|src/typescript.rs|src/code_cache*|src/npm/*|tests/modules_cli/module*|tests/modules_cli/esm.rs|tests/modules_cli/typescript.rs|tests/modules_cli/code_cache.rs|tests/modules_cli/npm/*)
+                  hit[modules]=true
+                  ;;
+                src/world.rs|src/worker*|src/vm.rs|src/isolate.rs|src/embed.rs|src/hooks.rs|src/clone*|src/alloc_tag.rs|src/external_bytes.rs|tests/isolation*)
+                  hit[isolation]=true
+                  ;;
+                src/dom_events*|src/messaging*|src/origin.rs|src/indexeddb*|tests/web*)
+                  hit[web]=true
+                  ;;
+                src/bin/verve.rs|src/cli*|src/js_profile.rs|src/permission.rs|src/wasm.rs|tests/modules_cli/cli.rs|tests/modules_cli/js_profile.rs|tests/modules_cli/rebon.rs|tests/modules_cli/permission.rs|tests/modules_cli/wasm.rs|tests/jit.rs)
+                  hit[cli]=true
+                  ;;
+                tests/modules_cli.rs)
+                  hit[modules]=true
+                  hit[cli]=true
+                  ;;
+                src/*|tests/*)
+                  hit[node]=true
+                  ;;
+              esac
+            done <<< "$changed"
+          fi
+
+          for k in "${!hit[@]}"; do
+            echo "${k}=${hit[$k]}" >> "$GITHUB_OUTPUT"
+            echo "module ${k}: ${hit[$k]}"
+          done
+
+  node:
+    name: Module (node)
+    needs: detect
+    if: needs.detect.outputs.node == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh node
+
+  net:
+    name: Module (net)
+    needs: detect
+    if: needs.detect.outputs.net == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh net
+
+  modules:
+    name: Module (modules)
+    needs: detect
+    if: needs.detect.outputs.modules == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh modules
+
+  isolation:
+    name: Module (isolation)
+    needs: detect
+    if: needs.detect.outputs.isolation == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh isolation
+
+  web:
+    name: Module (web)
+    needs: detect
+    if: needs.detect.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh web
+
+  cli:
+    name: Module (cli)
+    needs: detect
+    if: needs.detect.outputs.cli == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh cli
+
+  napi:
+    name: Module (napi)
+    needs: detect
+    if: needs.detect.outputs.napi == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh napi
+
+  asar:
+    name: Module (asar)
+    needs: detect
+    if: needs.detect.outputs.asar == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh asar
+
+  dom:
+    name: Module (dom)
+    needs: detect
+    if: needs.detect.outputs.dom == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh dom
+
+  layout:
+    name: Module (layout)
+    needs: detect
+    if: needs.detect.outputs.layout == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh layout
+
+  electron:
+    name: Module (electron)
+    needs: detect
+    if: needs.detect.outputs.electron == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh electron
+
+  gpu:
+    name: Module (gpu)
+    needs: detect
+    if: needs.detect.outputs.gpu == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh gpu
+
+  page:
+    name: Module (page)
+    needs: detect
+    if: needs.detect.outputs.page == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh page
+
+  webview:
+    name: Module (webview)
+    needs: detect
+    if: needs.detect.outputs.webview == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: GPUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh webview
+
+  browser:
+    name: Module (browser)
+    needs: detect
+    if: needs.detect.outputs.browser == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: GPUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: bash scripts/test.sh browser
+
+  boa:
+    name: Module (boa + x86_64 JIT)
+    needs: detect
+    if: needs.detect.outputs.boa == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - name: Boa heap, masm, mir, regex
+        run: |
+          bash scripts/test.sh boa heap
+          bash scripts/test.sh boa masm
+          bash scripts/test.sh boa mir
+          bash scripts/test.sh boa regex
+      - name: Boa x86_64 JIT T1 & T2 (non-zero guard)
+        run: |
+          t1_count=$(cargo test --manifest-path boa/Cargo.toml -p boa_engine --features jit --lib tests::j6_baseline:: -- --list | grep -c ': test$')
+          test "${t1_count}" -gt 0 || { echo "ERROR: j6_baseline matched 0 tests"; exit 1; }
+          bash scripts/test.sh boa jit-t1
+
+          t2_count=$(cargo test --manifest-path boa/Cargo.toml -p boa_engine --features jit --lib tests::j7_opt:: -- --list | grep -c ': test$')
+          test "${t2_count}" -gt 0 || { echo "ERROR: j7_opt matched 0 tests"; exit 1; }
+          bash scripts/test.sh boa jit-t2
+      - name: Verve JIT integration
+        run: bash scripts/test.sh cli jit
+
+  jit-stress:
+    name: JIT Stress & Diff Matrix
+    needs: detect
+    if: needs.detect.outputs.jit_stress == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - name: Deterministic T0/T1/T2 differential suite
+        run: bash scripts/test.sh jit diff
+      - name: T2 stress matrix (deopt, moving-GC + heap verify, invalidate)
+        run: bash scripts/test.sh jit stress
+      - name: Verify --features jit,fuzz build and execution
+        run: bash scripts/test.sh jit fuzz-check

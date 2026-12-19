@@ -448,3 +448,118 @@ fn requests_waiting_for_a_first_connection_that_stalls_open_their_own_after_a_wh
         .count();
     assert!(connects >= 2, "{connects} tunnels were asked for");
 }
+
+#[test]
+fn large_headers_spanning_continuation_frames_round_trip_cleanly() {
+    // Default HTTP/2 MAX_FRAME_SIZE is 16 KB, so ~36 KB of distinct header values forces both
+    // client request headers and server response headers across CONTINUATION frames.
+    let identity = identity(NAME);
+    let make_value = |prefix: &str, idx: usize| -> String {
+        let mut val = format!("{prefix}-{idx:04}-");
+        while val.len() < 1500 {
+            val.push_str(&format!(
+                "{:08x}",
+                (idx as u32).wrapping_mul(2_654_435_761) ^ val.len() as u32
+            ));
+        }
+        val
+    };
+    let req_headers: Vec<(String, String)> = (0..24)
+        .map(|i| (format!("x-req-{i:02}"), make_value("req", i)))
+        .collect();
+    let resp_headers: Vec<(String, String)> = (0..24)
+        .map(|i| (format!("x-resp-{i:02}"), make_value("resp", i)))
+        .collect();
+
+    let expected_req = req_headers.clone();
+    let sent_resp = resp_headers.clone();
+    let server = H2Server::start(&identity, None, move |asked| {
+        if asked.path == "/huge-resp" {
+            let mut answer = Answer::ok("ok");
+            for (k, v) in &sent_resp {
+                answer = answer.header(k, v);
+            }
+            for (k, expected) in &expected_req {
+                assert_eq!(asked.header(k), Some(expected.as_str()));
+            }
+            return answer;
+        }
+        Answer::ok("small")
+    });
+
+    let service = NetService::new(config(&identity)).unwrap();
+    let mut req = get(&url(server.port, "/huge-resp"));
+    req.headers = req_headers;
+    let resp = fetch(&service, req).unwrap();
+    assert_eq!((resp.status, resp.text()), (200, "ok".to_owned()));
+    for (k, expected) in &resp_headers {
+        assert_eq!(resp.header(k), Some(expected.as_str()));
+    }
+    // Subsequent normal request reuses the same HTTP/2 session cleanly.
+    assert_eq!(
+        fetch(&service, get(&url(server.port, "/after")))
+            .unwrap()
+            .text(),
+        "small"
+    );
+    assert_eq!(server.accepted(), 1);
+}
+
+#[test]
+fn abrupt_connection_drop_retries_reused_session_and_recovers_on_new_connection() {
+    let identity = identity(NAME);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&attempts);
+    let server = H2Server::start(&identity, None, move |asked| {
+        if asked.path == "/warm" {
+            return Answer::ok(format!("warm on {}", asked.connection));
+        }
+        if asked.path == "/drop-once" && counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Drop the TCP/TLS connection abruptly without GOAWAY on the reused session.
+            return Answer::ok("").drop_connection();
+        }
+        Answer::ok(format!("{} on {}", asked.path, asked.connection))
+    });
+
+    let service = NetService::new(config(&identity)).unwrap();
+    // Establish and reuse connection 0.
+    assert_eq!(
+        fetch(&service, get(&url(server.port, "/warm")))
+            .unwrap()
+            .text(),
+        "warm on 0"
+    );
+    // Connection 0 drops mid-request without GOAWAY: because the session was previously used,
+    // the client retries transparently on a newly opened connection 1.
+    assert_eq!(
+        fetch(&service, get(&url(server.port, "/drop-once")))
+            .unwrap()
+            .text(),
+        "/drop-once on 1"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(server.accepted(), 2);
+
+    // Also verify recovery when a fresh (unused) connection drops before responding:
+    // the failing request reports an error cleanly, and the next request opens a new session.
+    let drop_first = H2Server::start(&identity, None, |asked| {
+        if asked.connection == 0 {
+            Answer::ok("").drop_connection()
+        } else {
+            Answer::ok(format!("recovered on {}", asked.connection))
+        }
+    });
+    let service2 = NetService::new(config(&identity)).unwrap();
+    let err = fetch(&service2, get(&url(drop_first.port, "/fail"))).unwrap_err();
+    assert!(
+        !err.code.is_empty(),
+        "abrupt drop must surface a failure code"
+    );
+    assert_eq!(
+        fetch(&service2, get(&url(drop_first.port, "/ok")))
+            .unwrap()
+            .text(),
+        "recovered on 1"
+    );
+    assert_eq!(drop_first.accepted(), 2);
+}

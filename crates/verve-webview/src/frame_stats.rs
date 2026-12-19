@@ -119,7 +119,7 @@ pub fn percentile(values: &mut [f32], share: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::percentile;
+    use super::*;
 
     #[test]
     fn the_median_and_the_95th_percentile_of_a_hundred_values() {
@@ -127,5 +127,65 @@ mod tests {
         assert_eq!(percentile(&mut values, 0.5), 51.);
         assert_eq!(percentile(&mut values, 0.95), 95.);
         assert_eq!(percentile(&mut [], 0.5), 0.);
+    }
+
+    #[test]
+    fn percentile_handles_single_two_and_boundary_shares() {
+        let mut single = [42.5];
+        assert_eq!(percentile(&mut single, 0.0), 42.5);
+        assert_eq!(percentile(&mut single, 0.5), 42.5);
+        assert_eq!(percentile(&mut single, 1.0), 42.5);
+
+        let mut pair = [9.0, 3.0];
+        assert_eq!(percentile(&mut pair, 0.0), 3.0);
+        assert_eq!(percentile(&mut pair, 1.0), 9.0);
+
+        let mut dup = [5.0, 1.0, 5.0, 1.0, 3.0];
+        assert_eq!(percentile(&mut dup, 0.5), 3.0);
+    }
+
+    #[test]
+    fn frame_stats_begin_and_end_tracks_intervals_and_ignores_unpaired_end() {
+        let mut stats = FrameStats {
+            began: None,
+            last: None,
+            built: Vec::new(),
+            apart: Vec::new(),
+        };
+        // Calling end() without begin() is a safe no-op.
+        stats.end();
+        assert!(stats.built.is_empty());
+        assert!(stats.apart.is_empty());
+
+        // First frame records build time only; second frame also records inter-frame interval.
+        stats.begin();
+        stats.end();
+        assert_eq!(stats.built.len(), 1);
+        assert!(stats.apart.is_empty());
+
+        stats.begin();
+        stats.end();
+        assert_eq!(stats.built.len(), 2);
+        assert_eq!(stats.apart.len(), 1);
+        assert!(stats.built.iter().all(|&ms| ms >= 0.0));
+        assert!(stats.apart[0] >= 0.0);
+    }
+
+    #[test]
+    fn timer_is_inert_when_stats_disabled_and_accumulates_when_enabled() {
+        let prev = ON.swap(false, Ordering::SeqCst);
+        let _ = BUSY[Busy::Plan as usize].swap(0, Ordering::SeqCst);
+        {
+            let t = Timer::start(Busy::Plan);
+            assert!(t.0.is_none());
+        }
+        assert_eq!(BUSY[Busy::Plan as usize].load(Ordering::SeqCst), 0);
+
+        ON.store(true, Ordering::SeqCst);
+        {
+            let t = Timer::start(Busy::Wheel);
+            assert!(t.0.is_some());
+        }
+        ON.store(prev, Ordering::SeqCst);
     }
 }

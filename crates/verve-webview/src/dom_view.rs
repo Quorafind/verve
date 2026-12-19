@@ -836,4 +836,118 @@ mod tests {
         assert!(!state.predicted.contains_key(&7));
         assert!(state.glides.is_empty());
     }
+
+    #[test]
+    fn show_images_and_show_videos_detect_updates_and_dedup_identical_tables() {
+        let mut view = DomView::new(Some(white()));
+        assert_eq!(view.background(), Some(white()));
+        view.set_background(None);
+        assert_eq!(view.background(), None);
+
+        let initial_imgs = view.images();
+        assert!(!view.show_images(Arc::clone(&initial_imgs)));
+
+        let next_imgs = Arc::new(ImageTable::default());
+        assert!(view.show_images(Arc::clone(&next_imgs)));
+        assert!(!view.show_images(Arc::clone(&next_imgs)));
+        assert!(Arc::ptr_eq(&view.images(), &next_imgs));
+
+        let videos = VideoFrameTable::new(HashMap::from([(
+            42,
+            Arc::new(verve_page::VideoFrame {
+                width: 2,
+                height: 2,
+                pixels: Arc::from(vec![0u8; 16]),
+                seq: 1,
+            }),
+        )]));
+        let videos_arc = Arc::new(videos);
+        assert!(view.show_videos(Arc::clone(&videos_arc)));
+        assert!(!view.show_videos(Arc::clone(&videos_arc)));
+    }
+
+    #[test]
+    fn ack_frame_clears_applied_predictions_and_restarted_isolate_resets_glides() {
+        use std::time::Instant;
+
+        let mut view = DomView::new(None);
+        view.show(list(1));
+        {
+            let mut state = view.state.borrow_mut();
+            state.predict(9, [0., 50.]);
+            state.glide(9, [0., 120.], Instant::now());
+            state.predicted_job = 5;
+            state.applied = 4;
+        }
+
+        // Before predicted_job completes, prediction and glide stay active.
+        assert!(!view.ack_frame(4, &[]));
+        assert!(view.state.borrow().predicted.contains_key(&9));
+        assert_eq!(view.state.borrow().glides.nodes().count(), 1);
+
+        // Once applied catches up, prediction clears and unconfirmed glides drop.
+        assert!(view.ack_frame(5, &[]));
+        assert!(view.state.borrow().predicted.is_empty());
+        assert!(view.state.borrow().glides.is_empty());
+
+        // Lower `applied` signals isolate restart and clears any in-flight echo/glides.
+        {
+            let mut state = view.state.borrow_mut();
+            state.glide(11, [0., 80.], Instant::now());
+            *state.echo.borrow_mut() = Echo::seeded(2, 6);
+        }
+        assert!(view.ack_frame(1, &[11]));
+        let state = view.state.borrow();
+        assert_eq!(state.predicted_job, 0);
+        assert!(state.glides.is_empty());
+        assert!(!state.echo.borrow().active());
+    }
+
+    #[test]
+    fn read_handle_hit_tests_with_predicted_scroll_and_app_regions_update_drag_area() {
+        use verve_layout::{Cursor, PaintItem};
+
+        let mut view = DomView::new(None);
+        let dl = Arc::new(DisplayList {
+            revision: 3,
+            items: vec![
+                PaintItem::PushScroll { node: 10 },
+                PaintItem::Hitbox {
+                    node: 20,
+                    bounds: Rect::new(0., 100., 50., 20.),
+                    cursor: Cursor::Pointer,
+                    app_region: None,
+                },
+                PaintItem::PopScroll,
+            ]
+            .into(),
+            ..DisplayList::default()
+        });
+        assert_eq!(view.show(dl), Shown::New);
+
+        let handle = view.read_handle();
+        assert_eq!(handle.list().map(|l| l.revision), Some(3));
+        assert_eq!(handle.hit_test(10., 105.), Some(20));
+        assert_eq!(handle.hit_test(10., 5.), None);
+
+        // Predicted scroll of +100px moves node 20 into y=[0..20].
+        view.state.borrow_mut().predict(10, [0., 100.]);
+        assert_eq!(handle.hit_test(10., 5.), Some(20));
+
+        // set_app_regions updates cached drag_area on DomState.
+        view.set_app_regions(vec![
+            AppRegion {
+                rect: Rect::new(0., 0., 200., 30.),
+                drag: true,
+            },
+            AppRegion {
+                rect: Rect::new(160., 0., 40., 30.),
+                drag: false,
+            },
+        ]);
+        assert_eq!(
+            view.state.borrow().drag_area,
+            vec![Rect::new(0., 0., 160., 30.)]
+        );
+    }
 }

@@ -15,6 +15,21 @@ use support::{App, TIMEOUT, console_of, fixture, recorded_console, written_by};
 /// How long a fixture may take to end by itself.
 const ENDS_WITHIN: Duration = Duration::from_secs(30);
 
+/// Strips machine-local stack frames (`    at ...`) from console lines, matching what
+/// `tests/electron/record.cjs`'s `plain()` did when recording `expected.json`.
+fn strip_stack_frames(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|entry| {
+            entry
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("at "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect()
+}
+
 /// Runs the fixture to its end and holds it to the recording: the same lines from each process,
 /// and exit code 0. The recorded lines of each process go through `filter` first, for what the
 /// system that recorded them added by itself.
@@ -24,7 +39,7 @@ fn replays_without(name: &str, filter: fn(Vec<String>) -> Vec<String>) {
     let (actual, recorded) = (console_of(&app), recorded_console(name));
     for from in ["main", "renderer"] {
         assert_eq!(
-            written_by(&actual, from),
+            strip_stack_frames(written_by(&actual, from)),
             filter(written_by(&recorded, from)),
             "{name}: {from} console"
         );
@@ -108,7 +123,6 @@ fn quick_start_opens_its_window_and_quits_when_it_closes() {
 }
 
 #[test]
-#[ignore = "P13/P20: webContents events, loadFile and <script src>; its conversation runs in tests/ipc.rs"]
 fn ipc_messages_travel_both_ways() {
     replays("ipc");
 }
@@ -153,7 +167,6 @@ fn window_events_come_in_the_recorded_order() {
 }
 
 #[test]
-#[ignore = "P16: protocol.handle, with P20's page loader"]
 fn a_site_is_served_from_a_custom_scheme() {
     replays("protocol");
 }
@@ -187,19 +200,17 @@ fn dialogs_answer_from_the_shells_presets() {
 }
 
 #[test]
-#[ignore = "P17: child_process"]
+#[ignore = "slow: requires real electron binary with ELECTRON_RUN_AS_NODE (under cargo test process.execPath is libtest; covered by tests/run_as_node.rs and verve-gpui/tests/electron_bin.rs)"]
 fn children_are_spawned_executed_and_forked() {
     replays("child");
 }
 
 #[test]
-#[ignore = "P11: the test packs the directory into an app.asar first"]
 fn an_app_runs_from_an_asar_archive() {
     replays("asar");
 }
 
 #[test]
-#[ignore = "P30: the layout a click needs (P20 loads and renders the page: tests/page_load.rs)"]
 fn a_react_app_built_by_vite_renders_and_counts_clicks() {
     let app = App::launch(&fixture("react-vite"));
     let window = app

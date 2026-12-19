@@ -128,3 +128,16 @@ fn json(text: &str) -> Value {
 pub fn list<const N: usize>(items: [Value; N]) -> Value {
     Value::Array(items.into())
 }
+
+#[path = "ipc/ipc_bench.rs"]
+mod ipc_bench;
+#[path = "ipc/page_frames.rs"]
+mod page_frames;
+#[path = "ipc/page_iframes.rs"]
+mod page_iframes;
+#[path = "ipc/page_load.rs"]
+mod page_load;
+#[path = "ipc/page_worker.rs"]
+mod page_worker;
+#[path = "ipc/worker_confinement.rs"]
+mod worker_confinement;

@@ -504,6 +504,372 @@ mod tests {
         p.buffer.extend_from_slice(
             b"POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
         );
-        assert!(p.step().is_err());
+        assert_eq!(
+            p.step().err().as_deref(),
+            Some("HPE_UNEXPECTED_CONTENT_LENGTH")
+        );
+    }
+
+    #[test]
+    fn chunked_rejects_overflow_malformed_extensions_and_missing_crlf() {
+        // Chunk-size overflowing usize::MAX.
+        let mut overflow = Parser::new(true);
+        overflow.buffer.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffff\r\n",
+        );
+        assert!(matches!(overflow.step().unwrap(), Some(Action::Head(_))));
+        assert_eq!(
+            overflow.step().err().as_deref(),
+            Some("HPE_INVALID_CHUNK_SIZE")
+        );
+
+        // Missing hex digits before a chunk extension (malformed extension).
+        let mut bad_ext = Parser::new(true);
+        bad_ext
+            .buffer
+            .extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n;ext=1\r\n");
+        assert!(matches!(bad_ext.step().unwrap(), Some(Action::Head(_))));
+        assert_eq!(
+            bad_ext.step().err().as_deref(),
+            Some("HPE_INVALID_CHUNK_SIZE")
+        );
+
+        // Non-hex chunk size and negative sign.
+        for raw in [b"zz\r\n".as_slice(), b"-5\r\n", b"\r\n"] {
+            let mut p = Parser::new(true);
+            p.buffer
+                .extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            p.buffer.extend_from_slice(raw);
+            assert!(matches!(p.step().unwrap(), Some(Action::Head(_))));
+            assert_eq!(p.step().err().as_deref(), Some("HPE_INVALID_CHUNK_SIZE"));
+        }
+
+        // Unterminated chunk-size line exceeding the 8 KB safety bound.
+        let mut long_ext = Parser::new(true);
+        long_ext
+            .buffer
+            .extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;");
+        long_ext.buffer.extend(std::iter::repeat_n(b'a', 8200));
+        assert!(matches!(long_ext.step().unwrap(), Some(Action::Head(_))));
+        assert_eq!(
+            long_ext.step().err().as_deref(),
+            Some("HPE_INVALID_CHUNK_SIZE")
+        );
+
+        // Missing CRLF terminator after chunk payload.
+        for bad_term in [b"XX".as_slice(), b"\n0"] {
+            let mut missing_crlf = Parser::new(true);
+            missing_crlf.buffer.extend_from_slice(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello",
+            );
+            missing_crlf.buffer.extend_from_slice(bad_term);
+            assert!(matches!(
+                missing_crlf.step().unwrap(),
+                Some(Action::Head(_))
+            ));
+            assert!(matches!(missing_crlf.step().unwrap(), Some(Action::Body(v)) if v == b"hello"));
+            assert_eq!(
+                missing_crlf.step().err().as_deref(),
+                Some("HPE_INVALID_CHUNK_SIZE")
+            );
+        }
+
+        // Valid chunk extensions on both data and terminal chunks are skipped cleanly.
+        let mut with_ext = Parser::new(true);
+        with_ext.buffer.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1;foo=\"bar\"\r\nhello\r\n0;last=yes\r\n\r\n",
+        );
+        assert!(matches!(with_ext.step().unwrap(), Some(Action::Head(_))));
+        assert!(matches!(with_ext.step().unwrap(), Some(Action::Body(v)) if v == b"hello"));
+        assert!(matches!(with_ext.step().unwrap(), Some(Action::End)));
+    }
+
+    #[test]
+    fn multiple_content_length_smuggling_variants_strict_and_lenient() {
+        // Strict mode rejects duplicate Content-Length even when values match.
+        for response in [false, true] {
+            let head = if response {
+                "HTTP/1.1 200 OK"
+            } else {
+                "POST / HTTP/1.1"
+            };
+            for dup in [
+                format!("{head}\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody"),
+                format!("{head}\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\nbody"),
+            ] {
+                let mut p = Parser::new(response);
+                p.buffer.extend_from_slice(dup.as_bytes());
+                assert_eq!(
+                    p.step().err().as_deref(),
+                    Some("HPE_UNEXPECTED_CONTENT_LENGTH"),
+                    "strict parser must reject duplicate Content-Length"
+                );
+            }
+
+            let mut comma = Parser::new(response);
+            comma.buffer.extend_from_slice(
+                format!("{head}\r\nContent-Length: 4, 4\r\n\r\nbody").as_bytes(),
+            );
+            assert_eq!(
+                comma.step().err().as_deref(),
+                Some("HPE_INVALID_CONTENT_LENGTH")
+            );
+        }
+
+        // Lenient response mode deduplicates identical values, but rejects conflicting ones.
+        let mut same = Parser::new(true);
+        same.lenient = true;
+        same.buffer.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody",
+        );
+        assert!(matches!(same.step().unwrap(), Some(Action::Head(_))));
+        assert!(matches!(same.step().unwrap(), Some(Action::Body(v)) if v == b"body"));
+        assert!(matches!(same.step().unwrap(), Some(Action::End)));
+
+        for conflict in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\nbody".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4, 8\r\n\r\nbody",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 8\r\nContent-Length: 4\r\n\r\nbody",
+        ] {
+            let mut p = Parser::new(true);
+            p.lenient = true;
+            p.buffer.extend_from_slice(conflict);
+            assert_eq!(
+                p.step().err().as_deref(),
+                Some("HPE_UNEXPECTED_CONTENT_LENGTH")
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_encoding_and_content_length_coexistence_and_non_chunked_te() {
+        // Strict response rejects TE + CL coexistence in either header order.
+        for msg in [
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let mut p = Parser::new(true);
+            p.buffer.extend_from_slice(msg);
+            assert_eq!(
+                p.step().err().as_deref(),
+                Some("HPE_UNEXPECTED_CONTENT_LENGTH")
+            );
+        }
+
+        // Non-chunked Transfer-Encoding is rejected in both strict and lenient modes.
+        for lenient in [false, true] {
+            for te in ["gzip", "chunked, gzip"] {
+                let mut p = Parser::new(true);
+                p.lenient = lenient;
+                p.buffer.extend_from_slice(
+                    format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {te}\r\n\r\n").as_bytes(),
+                );
+                assert_eq!(
+                    p.step().err().as_deref(),
+                    Some("HPE_INVALID_TRANSFER_ENCODING")
+                );
+            }
+        }
+
+        // Lenient response follows Chromium: Transfer-Encoding wins over Content-Length.
+        let mut lenient = Parser::new(true);
+        lenient.lenient = true;
+        lenient.buffer.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        );
+        assert!(matches!(lenient.step().unwrap(), Some(Action::Head(_))));
+        assert!(matches!(lenient.step().unwrap(), Some(Action::Body(v)) if v == b"abc"));
+        assert!(matches!(lenient.step().unwrap(), Some(Action::End)));
+    }
+
+    #[test]
+    fn header_size_and_header_count_limits_are_enforced() {
+        // Overlong status line without terminator (> 16 KB).
+        for lenient in [false, true] {
+            let mut p = Parser::new(true);
+            p.lenient = lenient;
+            p.buffer.extend_from_slice(b"HTTP/1.1 200 ");
+            p.buffer.extend(std::iter::repeat_n(b'A', 16_384));
+            assert_eq!(p.step().err().as_deref(), Some("HPE_HEADER_OVERFLOW"));
+        }
+
+        // Overlong header line whose complete head crosses the 16,384-byte ceiling.
+        let prefix = b"HTTP/1.1 200 OK\r\nX-Pad: ";
+        let suffix = b"\r\nContent-Length: 0\r\n\r\n";
+        let exact_pad = 16_384 - prefix.len() - suffix.len();
+
+        let mut at_limit = Parser::new(true);
+        at_limit.buffer.extend_from_slice(prefix);
+        at_limit.buffer.extend(std::iter::repeat_n(b'x', exact_pad));
+        at_limit.buffer.extend_from_slice(suffix);
+        assert_eq!(at_limit.buffer.len(), 16_384);
+        assert!(matches!(at_limit.step().unwrap(), Some(Action::Head(_))));
+        assert!(matches!(at_limit.step().unwrap(), Some(Action::End)));
+
+        let mut over_limit = Parser::new(true);
+        over_limit.buffer.extend_from_slice(prefix);
+        over_limit
+            .buffer
+            .extend(std::iter::repeat_n(b'x', exact_pad + 1));
+        over_limit.buffer.extend_from_slice(suffix);
+        assert_eq!(over_limit.buffer.len(), 16_385);
+        assert_eq!(
+            over_limit.step().err().as_deref(),
+            Some("HPE_HEADER_OVERFLOW")
+        );
+
+        // Strict parser enforces the 128-header slot cap.
+        let build_headers = |count: usize| {
+            let mut raw = b"HTTP/1.1 200 OK\r\n".to_vec();
+            for i in 0..count {
+                raw.extend_from_slice(format!("H{i}: v\r\n").as_bytes());
+            }
+            raw.extend_from_slice(b"\r\n");
+            raw
+        };
+        let mut max_headers = Parser::new(true);
+        max_headers.buffer.extend_from_slice(&build_headers(128));
+        let Some(Action::Head(head)) = max_headers.step().unwrap() else {
+            panic!("128 headers must succeed");
+        };
+        assert_eq!(head.headers.len(), 128);
+
+        let mut too_many = Parser::new(true);
+        too_many.buffer.extend_from_slice(&build_headers(129));
+        assert_eq!(
+            too_many.step().err().as_deref(),
+            Some("HPE_INVALID_HEADER_TOKEN")
+        );
+
+        // Overlong chunk trailers also trigger HPE_HEADER_OVERFLOW.
+        let mut long_trailers = Parser::new(true);
+        long_trailers
+            .buffer
+            .extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: ");
+        long_trailers
+            .buffer
+            .extend(std::iter::repeat_n(b't', 16_400));
+        assert!(matches!(
+            long_trailers.step().unwrap(),
+            Some(Action::Head(_))
+        ));
+        assert_eq!(
+            long_trailers.step().err().as_deref(),
+            Some("HPE_HEADER_OVERFLOW")
+        );
+    }
+
+    #[test]
+    fn consecutive_1xx_informational_responses_precede_final_response() {
+        let wire = concat!(
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone",
+        );
+        for lenient in [false, true] {
+            let mut p = Parser::new(true);
+            p.lenient = lenient;
+            p.buffer.extend_from_slice(wire.as_bytes());
+
+            let Some(Action::Head(h100)) = p.step().unwrap() else {
+                panic!("expected 100 head");
+            };
+            assert_eq!(h100.status, 100);
+            assert!(matches!(p.step().unwrap(), Some(Action::End)));
+
+            let Some(Action::Head(h103)) = p.step().unwrap() else {
+                panic!("expected 103 head");
+            };
+            assert_eq!(h103.status, 103);
+            assert_eq!(
+                h103.headers,
+                [("Link".to_owned(), "</app.css>; rel=preload".to_owned())]
+            );
+            assert!(matches!(p.step().unwrap(), Some(Action::End)));
+
+            let Some(Action::Head(h200)) = p.step().unwrap() else {
+                panic!("expected 200 head");
+            };
+            assert_eq!(h200.status, 200);
+            assert!(matches!(p.step().unwrap(), Some(Action::Body(v)) if v == b"done"));
+            assert!(matches!(p.step().unwrap(), Some(Action::End)));
+            assert!(p.step().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn bodyless_responses_204_304_and_head_never_consume_next_response() {
+        let next = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+        // 204 and 304 must ignore framing headers and leave pipelined bytes untouched.
+        for (status, first) in [
+            (
+                204u16,
+                "HTTP/1.1 204 No Content\r\nContent-Length: 99\r\n\r\n",
+            ),
+            (
+                204,
+                "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+            ),
+            (
+                304,
+                "HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",
+            ),
+        ] {
+            let mut p = Parser::new(true);
+            p.buffer.extend_from_slice(first.as_bytes());
+            p.buffer.extend_from_slice(next.as_bytes());
+
+            let Some(Action::Head(h)) = p.step().unwrap() else {
+                panic!("expected {status} head");
+            };
+            assert_eq!(h.status, status);
+            assert!(matches!(p.step().unwrap(), Some(Action::End)));
+
+            let Some(Action::Head(h2)) = p.step().unwrap() else {
+                panic!("expected following 200 head after {status}");
+            };
+            assert_eq!(h2.status, 200);
+            assert!(matches!(p.step().unwrap(), Some(Action::Body(v)) if v == b"ok"));
+            assert!(matches!(p.step().unwrap(), Some(Action::End)));
+        }
+
+        // HEAD response carries Content-Length / chunked metadata without a message body.
+        for first in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            let mut p = Parser::new(true);
+            p.head_request = true;
+            p.buffer.extend_from_slice(first.as_bytes());
+            p.buffer.extend_from_slice(next.as_bytes());
+
+            let Some(Action::Head(h)) = p.step().unwrap() else {
+                panic!("expected HEAD 200");
+            };
+            assert_eq!(h.status, 200);
+            assert!(matches!(p.step().unwrap(), Some(Action::End)));
+
+            p.head_request = false;
+            let Some(Action::Head(h2)) = p.step().unwrap() else {
+                panic!("expected following GET 200");
+            };
+            assert_eq!(h2.status, 200);
+            assert!(matches!(p.step().unwrap(), Some(Action::Body(v)) if v == b"ok"));
+            assert!(matches!(p.step().unwrap(), Some(Action::End)));
+        }
+
+        // 101 Switching Protocols enters Upgraded mode and preserves tunnel payload bytes.
+        let mut up = Parser::new(true);
+        up.buffer.extend_from_slice(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nRAWFRAME",
+        );
+        let Some(Action::Head(h)) = up.step().unwrap() else {
+            panic!("expected 101 head");
+        };
+        assert_eq!(h.status, 101);
+        assert!(h.upgrade);
+        assert!(up.step().unwrap().is_none());
+        assert_eq!(up.buffer, b"RAWFRAME");
     }
 }
