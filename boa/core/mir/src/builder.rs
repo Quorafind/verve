@@ -124,6 +124,11 @@ impl FuncBuilder {
     pub fn terminate(&mut self, term: Terminator) {
         self.0.blocks[self.1].term = term;
     }
+    /// Returns the number of MIR instructions emitted into the function so far.
+    #[must_use]
+    pub fn inst_count(&self) -> usize {
+        self.0.insts.len()
+    }
     /// Consumes the builder and returns the constructed [`Func`].
     #[must_use]
     pub fn finish(self) -> Func {

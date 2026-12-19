@@ -1549,6 +1549,7 @@ impl CachedModule {
             lazy: None,
             sfi: crate::heap::HeapOptCell::none(),
             feedback_metadata: raw.feedback_metadata,
+            osr_rejected_pcs: std::cell::Cell::new([0; 4]),
         })
     }
 }

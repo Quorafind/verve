@@ -29,6 +29,10 @@ pub(crate) const OPT_FAST_PIN_FN: u32 = 1 << 3;
 pub(crate) const OPT_FAST_REG: u32 = 1 << 4;
 /// `OptFastHeader::flags` bit 5: `fast_reg_entry`'s 4th register carries `env_bits` instead of `a2`.
 pub(crate) const OPT_FAST_REG_ENV: u32 = 1 << 5;
+/// `OptFastHeader::flags` bit 6: callee's captured `env_stack_idx` equals each closure's own
+/// `FunctionObjectCell::context` (`FUNCTION_CONTEXT_OFFSET`), allowing multi-closure direct calls
+/// without pinning to a single `cached_env_fn`.
+pub(crate) const OPT_FAST_TOP_CTX: u32 = 1 << 6;
 
 /// Fixed 64-byte `#[repr(C)]` hot header placed at offset `0` of [`OptCode`] (cell offset `+8`
 /// inside `ManagedCell<OptCode>`) so the native T2-to-T2 call trampoline reads every dispatch

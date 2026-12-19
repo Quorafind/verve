@@ -322,6 +322,12 @@ pub struct CodeBlock {
     /// Feedback slot kinds registered by the bytecode compiler (JIT v2 J5-1).
     #[boa_heap(ignore)]
     pub(crate) feedback_metadata: super::feedback::FeedbackMetadata,
+
+    /// Loop header PCs permanently rejected by T2 OSR (`0` = empty slot) so an unsupported
+    /// setup loop never blocks OSR compilation of subsequent hot loops in the same function.
+    #[boa_heap(ignore)]
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) osr_rejected_pcs: Cell<[u32; 4]>,
 }
 
 /// The body of a function that is compiled when the function is first called (see
@@ -453,7 +459,38 @@ impl CodeBlock {
             lazy: None,
             sfi: HeapOptCell::none(),
             feedback_metadata: super::feedback::FeedbackMetadata::default(),
+            osr_rejected_pcs: Cell::new([0; 4]),
         }
+    }
+
+    /// Returns `true` if `loop_pc` was already permanently rejected by T2 OSR.
+    #[cfg(feature = "jit")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_osr_rejected(&self, loop_pc: u32) -> bool {
+        loop_pc != 0 && self.osr_rejected_pcs.get().contains(&loop_pc)
+    }
+
+    /// Records `loop_pc` as permanently rejected by T2 OSR; returns `true` when all slots are
+    /// full and the caller should fall back to setting function-wide `OSR_FAILED`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_osr_rejected(&self, loop_pc: u32) -> bool {
+        if loop_pc == 0 {
+            return true;
+        }
+        let mut pcs = self.osr_rejected_pcs.get();
+        for slot in &mut pcs {
+            if *slot == loop_pc {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = loop_pc;
+                self.osr_rejected_pcs.set(pcs);
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns this `CodeBlock`'s cached [`SharedFunctionInfo`] cell, allocating and attaching

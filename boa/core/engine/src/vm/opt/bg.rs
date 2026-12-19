@@ -29,8 +29,9 @@ use crate::vm::CodeBlock;
 
 use super::{CompiledMirData, optimize_and_lower_mir};
 
-/// Number of shared background T2 compiler worker threads (lazily spawned on first enqueue).
-const BG_WORKER_THREADS: usize = 2;
+/// Default worker thread cap for shared background T2 compilation (scaled to available cores).
+const MIN_BG_WORKER_THREADS: usize = 2;
+const MAX_BG_WORKER_THREADS: usize = 4;
 
 /// Maximum concurrent in-flight background T2 jobs per VM to bound memory under bursty loads.
 const MAX_IN_FLIGHT_PER_VM: usize = 32;
@@ -51,6 +52,7 @@ pub(crate) fn bg_jit_enabled() -> bool {
 /// Pure-`Send` work item sent to the shared background T2 compiler pool (contains zero GC pointers).
 struct BgCompileRequest {
     job_id: u64,
+    priority: u32,
     func: boa_mir::Func,
     lower_opts: LowerOptions,
     result_tx: mpsc::Sender<BgCompileResult>,
@@ -83,6 +85,7 @@ pub(super) struct PendingBgJob {
     pub(super) is_pure_read_only: bool,
     pub(super) has_for_of_handlers: bool,
     pub(super) env_stack_idx: Option<u32>,
+    pub(super) env_is_top_ctx: bool,
     pub(super) global_env_len: Option<usize>,
     pub(super) bc_len: usize,
     pub(super) mir_insts: usize,
@@ -119,7 +122,11 @@ impl BgWorkerPool {
                 Mutex::new(VecDeque::<BgCompileRequest>::new()),
                 Condvar::new(),
             ));
-            for idx in 0..BG_WORKER_THREADS {
+            let worker_count = std::thread::available_parallelism()
+                .map_or(MIN_BG_WORKER_THREADS, |n| {
+                    n.get().clamp(MIN_BG_WORKER_THREADS, MAX_BG_WORKER_THREADS)
+                });
+            for idx in 0..worker_count {
                 let q = Arc::clone(&queue);
                 drop(
                     std::thread::Builder::new()
@@ -131,14 +138,16 @@ impl BgWorkerPool {
         })
     }
 
-    fn push(&self, req: BgCompileRequest, high_priority: bool) {
+    fn push(&self, req: BgCompileRequest) {
         let (lock, cv) = &*self.queue;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if high_priority {
-            guard.push_front(req);
-        } else {
-            guard.push_back(req);
-        }
+        // Shortest-job-first ordering (with OSR boosted) prevents multi-tens-of-ms large CFGs
+        // from head-of-line blocking tiny hot leaf functions.
+        let pos = guard
+            .iter()
+            .position(|existing| req.priority < existing.priority)
+            .unwrap_or(guard.len());
+        guard.insert(pos, req);
         cv.notify_one();
     }
 }
@@ -227,16 +236,22 @@ impl BgOptState {
         func: boa_mir::Func,
         lower_opts: LowerOptions,
     ) {
-        let high_priority = job.osr_pc.is_some();
+        let mir_cost = u32::try_from(job.mir_insts).unwrap_or(u32::MAX);
+        let priority = if job.osr_pc.is_some() {
+            mir_cost / 2
+        } else {
+            mir_cost
+        };
         let req = BgCompileRequest {
             job_id: job.job_id,
+            priority,
             func,
             lower_opts,
             result_tx: self.result_tx.clone(),
             ready_count: Arc::clone(&self.ready_count),
         };
         self.in_flight.push(job);
-        BgWorkerPool::global().push(req, high_priority);
+        BgWorkerPool::global().push(req);
     }
 
     /// Traces all exact heap roots owned by in-flight background compilation jobs so moving GC

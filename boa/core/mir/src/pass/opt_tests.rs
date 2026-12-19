@@ -2156,3 +2156,88 @@ fn o27_sra_handles_conditional_uninitialized_field_and_chained_diamonds() {
     assert_eq!(func.blocks[m1].params.len(), 1);
     assert_eq!(func.blocks[m2].params.len(), 1);
 }
+
+#[test]
+fn gvn_folds_nested_test_shape_and_prunes_dead_poly_arm() {
+    // Outer `TestShape(obj, S1)` then-branch tests `TestShape(obj, S2)` (must fold to false) and
+    // `TestShape(obj, S1)` (must fold to true), eliminating the dead `S2` branch completely.
+    let mut b = FuncBuilder::new();
+    let obj = b.emit_val(Op::Param(0), None);
+    let s1 = HeapRef::new(1);
+    let s2 = HeapRef::new(2);
+    let fs0 = b.create_frame_state(FrameState {
+        args: vec![FsValue::Value(obj)],
+        ..empty_fs(0, 0)
+    });
+
+    let c_s1 = b.emit_val(Op::TestShape(obj, s1), None);
+    let then_s1 = b.create_block();
+    let else_s1 = b.create_block();
+    branch(&mut b, c_s1, then_s1, vec![], else_s1, vec![]);
+
+    b.switch_to_block(then_s1);
+    let inner_s2 = b.emit_val(Op::TestShape(obj, s2), None);
+    let dead_s2 = b.create_block();
+    let check_s1 = b.create_block();
+    branch(&mut b, inner_s2, dead_s2, vec![], check_s1, vec![]);
+
+    b.switch_to_block(dead_s2);
+    let bad = b.emit_val(Op::Const(ConstVal::Int32(999)), None);
+    let bad_box = b.emit_val(Op::BoxInt32(bad), None);
+    b.terminate(Terminator::Return(bad_box));
+
+    b.switch_to_block(check_s1);
+    let inner_s1 = b.emit_val(Op::TestShape(obj, s1), None);
+    let ok_bb = b.create_block();
+    let dead_deopt = b.create_block();
+    branch(&mut b, inner_s1, ok_bb, vec![], dead_deopt, vec![]);
+
+    b.switch_to_block(ok_bb);
+    let one = b.emit_val(Op::Const(ConstVal::Int32(42)), None);
+    let one_box = b.emit_val(Op::BoxInt32(one), None);
+    b.terminate(Terminator::Return(one_box));
+
+    b.switch_to_block(dead_deopt);
+    b.terminate(Terminator::Deopt {
+        fs: fs0,
+        reason: DeoptReason::ShapeMismatch,
+    });
+
+    // In `else_s1`, `S1` is disproven: a repeated `TestShape(obj, S1)` must also fold to false.
+    b.switch_to_block(else_s1);
+    let repeat_s1 = b.emit_val(Op::TestShape(obj, s1), None);
+    let dead_rep = b.create_block();
+    let else_ok = b.create_block();
+    branch(&mut b, repeat_s1, dead_rep, vec![], else_ok, vec![]);
+
+    b.switch_to_block(dead_rep);
+    let bad2 = b.emit_val(Op::Const(ConstVal::Int32(777)), None);
+    let bad2_box = b.emit_val(Op::BoxInt32(bad2), None);
+    b.terminate(Terminator::Return(bad2_box));
+
+    b.switch_to_block(else_ok);
+    let zero = b.emit_val(Op::Const(ConstVal::Int32(0)), None);
+    let zero_box = b.emit_val(Op::BoxInt32(zero), None);
+    b.terminate(Terminator::Return(zero_box));
+
+    let mut func = b.finish();
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(count_ops(&func, |op| matches!(op, Op::TestShape(_, _))), 4);
+
+    let stats = run_default_pipeline_checked(&mut func).expect("pipeline must stay valid");
+    assert_eq!(verify(&func), Ok(()));
+    assert_eq!(stats.gvn.simplified, 3);
+    assert_eq!(
+        count_ops(&func, |op| matches!(op, Op::TestShape(_, _))),
+        1,
+        "all 3 dominated/disproven TestShape checks must fold away"
+    );
+    assert_eq!(
+        count_ops(&func, |op| matches!(
+            op,
+            Op::Const(ConstVal::Int32(999 | 777))
+        )),
+        0,
+        "dead polymorphic arms must be pruned by const_fold + dce"
+    );
+}

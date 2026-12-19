@@ -67,6 +67,13 @@ const MAX_LOOP_CALLEE_IN_LARGE_CALLER: usize = 320;
 const LARGE_CALLER_BYTECODE_LEN: usize = 1200;
 /// Safety headroom kept below `MAX_DEOPT_SLOTS` when deciding whether to inline another frame.
 const DEOPT_SLOT_HEADROOM: usize = 64;
+/// Minimum MIR instruction ceiling for non-leaf inlining in compact callers (scaled up for
+/// larger callers like `raytrace::trace` up to `MAX_INLINE_MIR_INSTS_CAP`).
+const MIN_INLINE_MIR_INSTS: usize = 520;
+const MAX_INLINE_MIR_INSTS_CAP: usize = 1200;
+/// Extra MIR instruction headroom granted to loop-free small helpers (`<= SMALL_LEAF_MAX_LEN`,
+/// e.g. `Vec3` arithmetic methods) so scalar replacement (SRA) still eliminates temporary objects.
+const SMALL_HELPER_MIR_HEADROOM: usize = 360;
 
 /// Outcome of attempting to inline a call or constructor at the current MIR site.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1766,6 +1773,7 @@ impl GraphCtx {
     #[inline]
     const fn skip_loop_callee(&self, has_loop: bool, multi_loop: bool, bc_len: usize) -> bool {
         multi_loop
+            || (has_loop && self.inline_depth >= 1 && bc_len > SMALL_LOOP_CALLEE_IN_COMPACT_CALLER)
             || (has_loop
                 && !self.caller_has_loop
                 && (bc_len > SMALL_LOOP_CALLEE_IN_COMPACT_CALLER
@@ -1773,6 +1781,18 @@ impl GraphCtx {
             || (has_loop
                 && bc_len > MAX_LOOP_CALLEE_IN_LARGE_CALLER
                 && self.outer_bytecode_len > LARGE_CALLER_BYTECODE_LEN)
+    }
+
+    #[inline]
+    fn can_fit_mir_budget(&self, has_loop: bool, bc_len: usize) -> bool {
+        let base_cap =
+            (self.outer_bytecode_len / 2).clamp(MIN_INLINE_MIR_INSTS, MAX_INLINE_MIR_INSTS_CAP);
+        let limit = if !has_loop && bc_len <= SMALL_LEAF_MAX_LEN {
+            base_cap + SMALL_HELPER_MIR_HEADROOM
+        } else {
+            base_cap
+        };
+        self.b.inst_count() < limit
     }
 
     /// Attempts to inline a monomorphic JS call directly into the current MIR CFG with exact
@@ -1812,6 +1832,7 @@ impl GraphCtx {
         };
         if (!is_small_leaf && self.inline_depth >= MAX_INLINE_DEPTH)
             || self.skip_loop_callee(has_loop, multi_loop, bc_len)
+            || !self.can_fit_mir_budget(has_loop, bc_len)
             || !self.can_fit_deopt_slots(callee_regs, argc)
         {
             return Ok(InlineOutcome::NotInlined);
@@ -1907,6 +1928,7 @@ impl GraphCtx {
                         callee.has_multi_loop(),
                         callee.bytecode_len,
                     )
+                    || !self.can_fit_mir_budget(callee.has_loop(), callee.bytecode_len)
                     || !self.can_fit_deopt_slots(callee.reg_count, argc)
                 {
                     all_candidates_covered = false;
@@ -1947,6 +1969,15 @@ impl GraphCtx {
         let mut merged_ty = TypeSet::empty();
 
         for cand in eligible {
+            let can_still_fit = self
+                .snap
+                .inline_callees
+                .get(&cand.addr())
+                .is_some_and(|c| self.can_fit_mir_budget(c.has_loop(), c.bytecode_len));
+            if !can_still_fit {
+                all_candidates_covered = false;
+                continue;
+            }
             let Some(callee) = self.snap.inline_callees.remove(&cand.addr()) else {
                 continue;
             };
@@ -2252,6 +2283,7 @@ impl GraphCtx {
                     };
                     (c.is_small_leaf() || self.inline_depth < MAX_INLINE_DEPTH)
                         && !self.skip_loop_callee(c.has_loop(), c.has_multi_loop(), c.bytecode_len)
+                        && self.can_fit_mir_budget(c.has_loop(), c.bytecode_len)
                         && self.can_fit_deopt_slots(c.reg_count, argc)
                         && cost <= self.inline_budget
                 });

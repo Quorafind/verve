@@ -190,10 +190,15 @@ fn o1_holey_shift_regexp_match_template_and_osr_retry_cap() {
     let cfb = crate::object::cell::cell_function_feedback_cell(cobj.cell_ptr())
         .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
         .expect("osrCapLoop fb");
-    assert_ne!(
-        crate::vm::feedback::FeedbackVector::flags(cfb) & boa_jit_abi::feedback_flags::OSR_FAILED,
-        0,
-        "osrCapLoop must cap OSR retries and set OSR_FAILED instead of spinning"
+    let c_rejected_pcs = crate::object::cell::cell_function_inline_info(cobj.cell_ptr())
+        .map_or([0; 4], |(cb, _, _)| cb.osr_rejected_pcs.get());
+    let has_per_loop_rejection = c_rejected_pcs.iter().any(|&pc| pc != 0);
+    let has_osr_failed = (crate::vm::feedback::FeedbackVector::flags(cfb)
+        & boa_jit_abi::feedback_flags::OSR_FAILED)
+        != 0;
+    assert!(
+        has_per_loop_rejection || has_osr_failed,
+        "osrCapLoop must record per-loop OSR rejection or set OSR_FAILED instead of spinning (rejected={c_rejected_pcs:?})"
     );
 
     let mut gc_ctx = Context::default();
@@ -733,5 +738,105 @@ fn o25_es_module_t2_and_svg_parser_osr() {
     );
 
     let (_, got_gc) = run_mod(TierMode::Default, true);
+    assert_eq!(got_gc, expected);
+}
+
+#[test]
+fn osr_per_loop_rejection_and_multi_closure_top_ctx_direct_call() {
+    // Models `eventBus`: setup loop creates per-iteration closures (OSR-unsupported at loop 1),
+    // followed by a hot dispatch loop invoking 255 distinct closures sharing one `OptCode` via
+    // `OPT_FAST_TOP_CTX` without falling back, plus an `eval` poisoning safety check.
+    let script = r#"
+        function runBus() {
+            const nodes = [];
+            const root = { id: 0, parent: null, cap: null, bub: (e) => { e.hits++; } };
+            nodes.push(root);
+            for (let i = 1; i < 512; i++) {
+                const parent = nodes[(i - 1) >> 1];
+                nodes.push({
+                    id: i,
+                    parent,
+                    cap: (i & 3) === 0 ? (e) => { e.hits += 2; } : null,
+                    bub: (i & 1) === 0 ? (e) => { e.hits += 1; if (e.stopAt === i) e.stopped = true; } : null,
+                });
+            }
+            let total = 0;
+            const path = [];
+            for (let r = 0; r < 6000; r++) {
+                let cur = nodes[256 + (r & 255)];
+                path.length = 0;
+                while (cur !== null) {
+                    path.push(cur);
+                    cur = cur.parent;
+                }
+                const ev = { hits: 0, stopped: false, stopAt: (r & 15) === 0 ? 3 : -1 };
+                for (let i = path.length - 1; i >= 0 && !ev.stopped; i--) {
+                    const fn = path[i].cap;
+                    if (fn !== null) fn(ev);
+                }
+                for (let i = 0; i < path.length && !ev.stopped; i++) {
+                    const fn = path[i].bub;
+                    if (fn !== null) fn(ev);
+                }
+                total += ev.hits;
+            }
+            return total;
+        }
+        globalThis.__bus_fn = runBus;
+        const a = runBus();
+
+        // Verify `OPT_FAST_TOP_CTX` respects per-closure `CONTEXT_FLAG_POISONED` via direct eval.
+        function makePoisonable(k, doPoison) {
+            let x = k;
+            const get = () => x;
+            if (doPoison) eval("x = k * 100");
+            return get;
+        }
+        const fns = [];
+        for (let i = 0; i < 64; i++) fns.push(makePoisonable(i, i === 60));
+        function callAll(arr) {
+            let s = 0;
+            for (let r = 0; r < 80; r++) {
+                for (let i = 0; i < arr.length; i++) s += arr[i]();
+            }
+            return s;
+        }
+        const b = callAll(fns);
+        `${a}|${b}`;
+    "#;
+
+    let mut t0 = Context::default();
+    t0.jit_options_mut().apply_tier(TierMode::T0);
+    let expected = t0.eval(Source::from_bytes(script)).expect("t0 eval");
+
+    let mut ctx = Context::default();
+    ctx.jit_options_mut().apply_tier(TierMode::Default);
+    ctx.jit_options_mut().t2_sync = true;
+    let got = ctx.eval(Source::from_bytes(script)).expect("t2 eval");
+    assert_eq!(got, expected);
+
+    let f = ctx
+        .global_object()
+        .get(crate::JsString::from("__bus_fn"), &mut ctx)
+        .expect("__bus_fn");
+    let fobj = f.as_object().expect("fn obj");
+    let fb = crate::object::cell::cell_function_feedback_cell(fobj.cell_ptr())
+        .and_then(|fc| crate::vm::feedback::FeedbackCell::from_cell(fc).vector())
+        .expect("fn fb");
+    assert!(
+        crate::vm::feedback::FeedbackVector::osr_code(fb).is_some(),
+        "second hot loop in runBus must compile via OSR despite setup loop rejection"
+    );
+
+    // Moving-GC verification across multi-closure `OPT_FAST_TOP_CTX` direct calls.
+    let mut gc_ctx = Context::default();
+    gc_ctx.jit_options_mut().apply_tier(TierMode::Default);
+    gc_ctx.jit_options_mut().t2_sync = true;
+    {
+        let mut heap_opts = gc_ctx.heap_options_mut();
+        heap_opts.move_all = true;
+        heap_opts.verify = true;
+    }
+    let got_gc = gc_ctx.eval(Source::from_bytes(script)).expect("gc eval");
     assert_eq!(got_gc, expected);
 }

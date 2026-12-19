@@ -769,7 +769,12 @@ pub(crate) fn cell_function_set_sfi(cell: CellPtr, sfi: CellPtr) {
     // SAFETY: `FUNCTION_SFI_OFFSET` (`+32`) is a `Cell<RawValue>` prefix field.
     unsafe { cell_function_write_ptr(cell, FUNCTION_SFI_OFFSET, sfi) };
 }
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+#[inline]
+#[must_use]
 pub(crate) fn cell_function_context(cell: CellPtr) -> Option<CellPtr> {
     // SAFETY: `FUNCTION_CONTEXT_OFFSET` (`+40`) is a `Cell<RawValue>` prefix field.
     unsafe { cell_function_opt_ptr(cell, FUNCTION_CONTEXT_OFFSET) }

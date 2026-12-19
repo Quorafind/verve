@@ -199,6 +199,10 @@ impl Sampler {
                     {
                         frame_cursor += 1;
                         frame_tier(frame, jit_enabled)
+                    } else if jit_enabled {
+                        // Unmatched bytecode entries synced from `NativeShadowSyncGuard` belong
+                        // to live native T2-to-T2 trampoline frames with no `CallFrame`.
+                        FrameTier::T2
                     } else {
                         FrameTier::T0
                     };

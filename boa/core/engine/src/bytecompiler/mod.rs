@@ -3064,6 +3064,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             lazy: None,
             sfi: crate::heap::HeapOptCell::none(),
             feedback_metadata: self.feedback.build(),
+            osr_rejected_pcs: Cell::new([0; 4]),
         }
     }
 

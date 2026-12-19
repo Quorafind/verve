@@ -121,14 +121,24 @@ fn run_pipeline_impl(func: &mut Func, check_each: bool) -> Result<PipelineStats,
     let check = |f: &Func| if check_each { verify(f) } else { Ok(()) };
     // Eliminate unreachable blocks and trivial loop-invariant block parameters upfront so repr
     // unboxing, GVN, LICM, and range analysis see outer SSA definitions directly.
-    let dce_init = dce(func);
+    let mut dce_init = dce(func);
     check(func)?;
     let mut repr = propagate_types_and_simplify_boxes(func);
     check(func)?;
-    let const_fold_1 = const_fold(func);
+    let mut const_fold_1 = const_fold(func);
     check(func)?;
     let gvn_stats = gvn(func);
     check(func)?;
+    if gvn_stats.simplified > 0 {
+        let cf_gvn = const_fold(func);
+        const_fold_1.simplified += cf_gvn.simplified;
+        const_fold_1.eliminated += cf_gvn.eliminated;
+        check(func)?;
+        let dce_gvn = dce(func);
+        dce_init.simplified += dce_gvn.simplified;
+        dce_init.eliminated += dce_gvn.eliminated;
+        check(func)?;
+    }
     let mut licm_stats = licm(func);
     check(func)?;
     let pred_stats = loop_predication(func);

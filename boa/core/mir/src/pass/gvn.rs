@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use crate::effects::{AliasKinds, AliasSet};
-use crate::index::{BlockId, ValueId};
-use crate::ir::{BitOp, Def, FloatCmp, Func, IntCmp, Op, Terminator};
+use crate::index::{BlockId, HeapRef, ValueId};
+use crate::ir::{BitOp, ConstVal, Def, FloatCmp, Func, IntCmp, Op, Terminator};
 use crate::pass::PassStats;
 use crate::pass::rewrite::{compact_func, replace_uses, resolve_root, rewrite_op_operands};
 use crate::verify::DomTree;
@@ -17,14 +17,22 @@ struct MemEntry {
 
 enum DfsEvent {
     Enter(BlockId),
-    Leave(Vec<Op>, HashMap<Op, MemEntry>),
+    Leave(
+        Vec<Op>,
+        HashMap<Op, MemEntry>,
+        HashMap<ValueId, HeapRef>,
+        HashMap<ValueId, Vec<HeapRef>>,
+    ),
 }
 
 #[derive(Default)]
 struct GvnState {
     pure_table: HashMap<Op, Option<ValueId>>,
     mem_table: HashMap<Op, MemEntry>,
+    known_shapes: HashMap<ValueId, HeapRef>,
+    disproven_shapes: HashMap<ValueId, Vec<HeapRef>>,
     replacements: HashMap<ValueId, ValueId>,
+    simplified: usize,
     eliminated: usize,
 }
 
@@ -42,6 +50,8 @@ pub fn gvn(func: &mut Func) -> PassStats {
         match event {
             DfsEvent::Enter(bid) => {
                 let saved_mem = ctx.mem_table.clone();
+                let saved_known = ctx.known_shapes.clone();
+                let saved_disproven = ctx.disproven_shapes.clone();
                 let pred_list = &preds[bid.index()];
                 if pred_list.len() > 1 {
                     if let Some(idom) = dom.idom(bid) {
@@ -49,31 +59,47 @@ pub fn gvn(func: &mut Func) -> PassStats {
                         if !path_writes.is_empty() {
                             ctx.mem_table
                                 .retain(|_, e| !e.reads.intersects(&path_writes));
+                            if path_writes.intersects(&AliasSet::from_kinds(AliasKinds::GLOBAL)) {
+                                ctx.known_shapes.clear();
+                                ctx.disproven_shapes.clear();
+                            }
                         }
                     } else {
                         ctx.mem_table.clear();
+                        ctx.known_shapes.clear();
+                        ctx.disproven_shapes.clear();
                     }
                 } else if pred_list.is_empty() && bid != func.entry {
                     ctx.mem_table.clear();
+                    ctx.known_shapes.clear();
+                    ctx.disproven_shapes.clear();
                 }
                 let mut added_pure = Vec::new();
                 if pred_list.len() == 1 {
                     refine_from_branch_pred(func, pred_list[0], bid, &mut ctx, &mut added_pure);
                 }
                 process_block(func, bid, &mut ctx, &mut added_pure);
-                stack.push(DfsEvent::Leave(added_pure, saved_mem));
+                stack.push(DfsEvent::Leave(
+                    added_pure,
+                    saved_mem,
+                    saved_known,
+                    saved_disproven,
+                ));
                 for &child in children[bid.index()].iter().rev() {
                     stack.push(DfsEvent::Enter(child));
                 }
             }
-            DfsEvent::Leave(added_pure, saved_mem) => {
+            DfsEvent::Leave(added_pure, saved_mem, saved_known, saved_disproven) => {
                 for key in added_pure {
                     ctx.pure_table.remove(&key);
                 }
                 ctx.mem_table = saved_mem;
+                ctx.known_shapes = saved_known;
+                ctx.disproven_shapes = saved_disproven;
             }
         }
     }
+    stats.simplified = ctx.simplified;
     stats.eliminated = ctx.eliminated;
     if !ctx.replacements.is_empty() {
         replace_uses(func, &ctx.replacements);
@@ -171,9 +197,10 @@ fn refine_from_branch_pred(
     else {
         return;
     };
-    if then_target != bid || then_target == else_target {
+    if then_target == else_target || (then_target != bid && else_target != bid) {
         return;
     }
+    let is_then = then_target == bid;
     let root_cond = resolve_root(cond, &state.replacements);
     let Def::Inst(cid) = func.values[root_cond].def else {
         return;
@@ -181,16 +208,24 @@ fn refine_from_branch_pred(
     let canon = canonicalize_op(&func.insts[cid].op, &state.replacements);
     match canon {
         Op::TestShape(obj, shape) if state.mem_table.contains_key(&canon) => {
-            state.mem_table.insert(
-                Op::GuardShape(obj, shape),
-                MemEntry {
-                    result: None,
-                    reads: AliasSet::from_kinds(AliasKinds::GLOBAL),
-                },
-            );
-            record_known_object(state, added_pure, obj);
+            if is_then {
+                state.mem_table.insert(
+                    Op::GuardShape(obj, shape),
+                    MemEntry {
+                        result: None,
+                        reads: AliasSet::from_kinds(AliasKinds::GLOBAL),
+                    },
+                );
+                state.known_shapes.insert(obj, shape);
+                record_known_object(state, added_pure, obj);
+            } else {
+                let list = state.disproven_shapes.entry(obj).or_default();
+                if !list.contains(&shape) {
+                    list.push(shape);
+                }
+            }
         }
-        Op::TestDenseArray(obj, _) if state.mem_table.contains_key(&canon) => {
+        Op::TestDenseArray(obj, _) if is_then && state.mem_table.contains_key(&canon) => {
             state.mem_table.insert(
                 Op::GuardDenseArray(obj),
                 MemEntry {
@@ -200,7 +235,7 @@ fn refine_from_branch_pred(
             );
             record_known_object(state, added_pure, obj);
         }
-        Op::TestNotRc(v) => {
+        Op::TestNotRc(v) if is_then => {
             insert_pure_if_absent(state, added_pure, Op::GuardNotRc(v));
         }
         _ => {}
@@ -218,6 +253,13 @@ fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState, added_pure
                 state
                     .mem_table
                     .retain(|_, e| !e.reads.intersects(&eff.writes));
+                if eff
+                    .writes
+                    .intersects(&AliasSet::from_kinds(AliasKinds::GLOBAL))
+                {
+                    state.known_shapes.clear();
+                    state.disproven_shapes.clear();
+                }
             }
             if let Op::Allocate(shape, _) = inst.op
                 && let Some(res) = inst.result
@@ -229,6 +271,7 @@ fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState, added_pure
                         reads: AliasSet::from_kinds(AliasKinds::GLOBAL),
                     },
                 );
+                state.known_shapes.insert(res, shape);
                 record_known_object(state, added_pure, res);
             } else if let Op::StoreHeaderShape(obj, shape) = inst.op {
                 let root_obj = resolve_root(obj, &state.replacements);
@@ -239,12 +282,34 @@ fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState, added_pure
                         reads: AliasSet::from_kinds(AliasKinds::GLOBAL),
                     },
                 );
+                state.known_shapes.insert(root_obj, shape);
                 record_known_object(state, added_pure, root_obj);
             }
             kept.push(iid);
             continue;
         }
         let key = canonicalize_op(&inst.op, &state.replacements);
+        if let Op::TestShape(obj, target_shape) = key {
+            let folded = if let Some(&known) = state.known_shapes.get(&obj) {
+                Some(known == target_shape)
+            } else if state
+                .disproven_shapes
+                .get(&obj)
+                .is_some_and(|list| list.contains(&target_shape))
+            {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(known_bool) = folded {
+                let inst_mut = &mut func.insts[iid];
+                inst_mut.op = Op::Const(ConstVal::Bool(known_bool));
+                inst_mut.fs = None;
+                state.simplified += 1;
+                kept.push(iid);
+                continue;
+            }
+        }
         let hit = if eff.reads.is_empty() {
             state.pure_table.get(&key).copied()
         } else {
@@ -260,7 +325,10 @@ fn process_block(func: &mut Func, bid: BlockId, state: &mut GvnState, added_pure
             added_pure.push(key);
             kept.push(iid);
         } else {
-            if let Op::GuardShape(obj, _) | Op::GuardDenseArray(obj) = key {
+            if let Op::GuardShape(obj, shape) = key {
+                state.known_shapes.insert(obj, shape);
+                record_known_object(state, added_pure, obj);
+            } else if let Op::GuardDenseArray(obj) = key {
                 record_known_object(state, added_pure, obj);
             }
             state.mem_table.insert(

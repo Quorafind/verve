@@ -6,8 +6,9 @@
 use boa_heap::{CellPtr, RawValue};
 use boa_jit_abi::{
     ARRAY_FLAGS_OFFSET, CONTEXT_PARENT_OFFSET, CONTEXT_SLOTS_OFFSET, ELEMENTS_CAPACITY_OFFSET,
-    ELEMENTS_FLAGS_OFFSET, INOBJECT_SLOTS_OFFSET, OBJECT_ELEMENTS_OFFSET, OBJECT_FLAGS_OFFSET,
-    OBJECT_SLOTS_OFFSET, ObjectFlags, RuntimeFn, SLOT_ARRAY_DATA_OFFSET, SLOT_ARRAY_USED_OFFSET,
+    ELEMENTS_FLAGS_OFFSET, HOLE_BITS, INOBJECT_SLOTS_OFFSET, OBJECT_ELEMENTS_OFFSET,
+    OBJECT_FLAGS_OFFSET, OBJECT_SLOTS_OFFSET, ObjectFlags, RuntimeFn, SLOT_ARRAY_DATA_OFFSET,
+    SLOT_ARRAY_USED_OFFSET,
 };
 
 // Compile-time checks that `boa_jit_abi` / `boa_mir` string layout constants match `boa_string`.
@@ -19,8 +20,8 @@ const _: () = {
 };
 
 use boa_mir::{
-    BitOp, ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, Op, ProtectorId, Repr,
-    Terminator, TypeSet, ValueId,
+    BitOp, ConstVal, DeoptReason, FieldKind, IntCmp, IntrinsicOp, OnOverflow, Op, ProtectorId,
+    Repr, Terminator, TypeSet, ValueId,
 };
 
 use crate::heap::TracedValue;
@@ -1618,7 +1619,83 @@ impl GraphCtx {
             else_args: Vec::new(),
         });
 
+        // Keep small non-COW/non-RC backing stores (`cap <= 32 && old_len <= cap`) alive by
+        // clearing `elems[0..old_len]` to `HOLE_BITS` in place so repeated `buf.length = 0;
+        // buf.push(...)` loops reuse capacity with zero heap allocations or growth calls.
         self.b.switch_to_block(fast_clear);
+        let cap = self.b.emit_val(
+            Op::LoadField(
+                elems,
+                FieldKind::Fixed,
+                u32_off(ELEMENTS_CAPACITY_OFFSET),
+                Repr::Int32,
+            ),
+            None,
+        );
+        let max_reuse_cap = self.c_i32(32);
+        let cap_small = self
+            .b
+            .emit_val(Op::CmpI32(IntCmp::Ule, cap, max_reuse_cap), None);
+        let chk_len_le_cap = self.b.create_block();
+        let drop_backing = self.b.create_block();
+        let reuse_hdr = self.b.create_block();
+        let reuse_idx = self
+            .b
+            .add_block_param(reuse_hdr, Repr::Int32, TypeSet::INT32);
+        let reuse_body = self.b.create_block();
+        let reuse_done = self.b.create_block();
+        self.b.terminate(Terminator::Branch {
+            cond: cap_small,
+            then_target: chk_len_le_cap,
+            then_args: Vec::new(),
+            else_target: drop_backing,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(chk_len_le_cap);
+        let len_le_cap = self.b.emit_val(Op::CmpI32(IntCmp::Ule, old_len, cap), None);
+        self.b.terminate(Terminator::Branch {
+            cond: len_le_cap,
+            then_target: reuse_hdr,
+            then_args: vec![zero],
+            else_target: drop_backing,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(reuse_hdr);
+        let more = self
+            .b
+            .emit_val(Op::CmpI32(IntCmp::Ult, reuse_idx, old_len), None);
+        self.b.terminate(Terminator::Branch {
+            cond: more,
+            then_target: reuse_body,
+            then_args: Vec::new(),
+            else_target: reuse_done,
+            else_args: Vec::new(),
+        });
+
+        self.b.switch_to_block(reuse_body);
+        let hole_v = self.c_val(ConstVal::Raw(RawValue::from_bits(HOLE_BITS)));
+        self.b
+            .emit_void(Op::StoreElement(elems, reuse_idx, hole_v, false), None);
+        let next_idx = self
+            .b
+            .emit_val(Op::AddI32(reuse_idx, one, OnOverflow::Wrap), None);
+        self.b.terminate(Terminator::Jump {
+            target: reuse_hdr,
+            args: vec![next_idx],
+        });
+
+        self.b.switch_to_block(reuse_done);
+        let _ = self
+            .b
+            .emit_val(Op::Intrinsic(IntrinsicOp::SetArrayLength(arr, zero)), None);
+        self.b.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: Vec::new(),
+        });
+
+        self.b.switch_to_block(drop_backing);
         self.b.emit_void(
             Op::StoreField(
                 arr,

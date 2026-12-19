@@ -77,7 +77,7 @@ const T2_OSR_TICK_THRESHOLD: u16 = 12;
 const MAX_OPT_ATTEMPTS: u16 = 12;
 /// Maximum concurrent OSR loop entries cached per function before refusing additional OSR compiles.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const MAX_OSR_ENTRIES: usize = 4;
+const MAX_OSR_ENTRIES: usize = 8;
 /// Extra invocations/ticks allowed for `NeedsFeedback` warmup before bailing out on permanently
 /// un-cacheable IC sites (e.g. unique-shape builtin prototypes).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -277,6 +277,7 @@ pub(crate) fn try_enter_osr(
             | feedback_flags::OSR_FAILED
             | feedback_flags::NO_SPECULATION))
         != 0
+        || context.vm.frame().code_block.is_osr_rejected(loop_pc)
     {
         return None;
     }
@@ -443,6 +444,32 @@ fn compile_and_install_t2(
     };
     let build_us = start.elapsed().as_micros();
     let mir_insts = built.func.insts.len();
+    let env_is_top_ctx = built.env_stack_idx.is_some()
+        && !built.uses_env_chain
+        && built.global_env_len.is_none()
+        && built.expected_fn.is_none()
+        && !cb.has_function_scope()
+        && context
+            .vm
+            .frames
+            .last()
+            .filter(|f| f.function_index() < context.vm.stack.len())
+            .and_then(|f| context.vm.stack.get_function(f))
+            .is_some_and(|fn_obj| {
+                let fn_cell = fn_obj.cell_ptr();
+                let Some(top_bits) = crate::object::cell::cell_function_context(fn_cell)
+                    .and_then(CellPtr::to_raw_value)
+                    .map(RawValue::to_bits)
+                else {
+                    return false;
+                };
+                crate::object::cell::cell_function_direct_info(fn_cell, built.env_stack_idx)
+                    .is_some_and(|(fn_global, env_clean, env_bits)| {
+                        env_clean
+                            && fn_global == context.vm.frame().realm.global_object().cell_ptr()
+                            && env_bits == top_bits
+                    })
+            });
 
     if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) > MAX_OPT_ATTEMPTS {
         FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::T2_FAILED);
@@ -485,6 +512,7 @@ fn compile_and_install_t2(
             is_pure_read_only: built.is_pure_read_only,
             has_for_of_handlers: built.has_for_of_handlers,
             env_stack_idx: built.env_stack_idx,
+            env_is_top_ctx,
             global_env_len: built.global_env_len,
             bc_len: context.vm.frame().code_block.bytecode.bytes.len(),
             mir_insts,
@@ -528,6 +556,7 @@ fn compile_and_install_t2(
         is_pure_read_only: built.is_pure_read_only,
         has_for_of_handlers: built.has_for_of_handlers,
         env_stack_idx: built.env_stack_idx,
+        env_is_top_ctx,
         global_env_len: built.global_env_len,
         expected_fn_present: built.expected_fn.is_some(),
         string_consts: built.string_consts,
@@ -645,9 +674,9 @@ fn compile_and_install_osr(
                     format_cb_loc(&cb)
                 );
             }
-            // Another inner loop in this function may still be OSR-eligible; bail out of OSR
-            // after a few attempts without exhausting whole-function T2's `MAX_OPT_ATTEMPTS`.
-            if SharedFunctionInfo::increment_opt_attempts(sfi_root.cell_ptr()) >= 4 {
+            // Record only this `loop_pc` as OSR-unsupported so subsequent hot loops in the same
+            // function (e.g. a compute loop after a closure-creating setup loop) remain OSR-eligible.
+            if cb.record_osr_rejected(loop_pc) {
                 FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
             }
             return None;
@@ -695,6 +724,7 @@ fn compile_and_install_osr(
             is_pure_read_only: built.is_pure_read_only,
             has_for_of_handlers: built.has_for_of_handlers,
             env_stack_idx: built.env_stack_idx,
+            env_is_top_ctx: false,
             global_env_len: built.global_env_len,
             bc_len,
             mir_insts,
@@ -726,7 +756,9 @@ fn compile_and_install_osr(
                 format_cb_loc(&cb)
             );
         }
-        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        if cb.record_osr_rejected(loop_pc) {
+            FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        }
         context.vm.baseline.record_t2_rejected();
         return None;
     };
@@ -739,6 +771,7 @@ fn compile_and_install_osr(
         is_pure_read_only: built.is_pure_read_only,
         has_for_of_handlers: built.has_for_of_handlers,
         env_stack_idx: built.env_stack_idx,
+        env_is_top_ctx: false,
         global_env_len: built.global_env_len,
         expected_fn_present: built.expected_fn.is_some(),
         string_consts: built.string_consts,
@@ -751,7 +784,9 @@ fn compile_and_install_osr(
         context,
         Some(loop_pc),
     ) else {
-        FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        if cb.record_osr_rejected(loop_pc) {
+            FeedbackVector::or_flags(fb_root.cell_ptr(), feedback_flags::OSR_FAILED);
+        }
         context.vm.baseline.record_t2_rejected();
         return None;
     };
@@ -952,6 +987,7 @@ struct FinalizeMeta {
     is_pure_read_only: bool,
     has_for_of_handlers: bool,
     env_stack_idx: Option<u32>,
+    env_is_top_ctx: bool,
     global_env_len: Option<usize>,
     expected_fn_present: bool,
     string_consts: Vec<boa_string::JsString>,
@@ -1116,12 +1152,13 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
     }
 
     let Some(compiled) = res.compiled else {
-        let fail_bit = if job.osr_pc.is_some() {
-            feedback_flags::OSR_FAILED
+        if let Some(loop_pc) = job.osr_pc {
+            if job.cb.record_osr_rejected(loop_pc) {
+                FeedbackVector::or_flags(fb_cell, feedback_flags::OSR_FAILED);
+            }
         } else {
-            feedback_flags::T2_FAILED
-        };
-        FeedbackVector::or_flags(fb_cell, fail_bit);
+            FeedbackVector::or_flags(fb_cell, feedback_flags::T2_FAILED);
+        }
         context.vm.baseline.record_t2_rejected();
         if opt_trace_enabled() {
             eprintln!(
@@ -1150,6 +1187,7 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
         is_pure_read_only: job.is_pure_read_only,
         has_for_of_handlers: job.has_for_of_handlers,
         env_stack_idx: job.env_stack_idx,
+        env_is_top_ctx: job.env_is_top_ctx,
         global_env_len: job.global_env_len,
         expected_fn_present: expected_fn.is_some(),
         string_consts: job.string_consts,
@@ -1166,12 +1204,13 @@ fn install_bg_compiled(context: &mut Context, job: bg::PendingBgJob, res: bg::Bg
         context,
         job.osr_pc,
     ) else {
-        let fail_bit = if job.osr_pc.is_some() {
-            feedback_flags::OSR_FAILED
+        if let Some(loop_pc) = job.osr_pc {
+            if job.cb.record_osr_rejected(loop_pc) {
+                FeedbackVector::or_flags(fb_cell, feedback_flags::OSR_FAILED);
+            }
         } else {
-            feedback_flags::T2_FAILED
-        };
-        FeedbackVector::or_flags(fb_cell, fail_bit);
+            FeedbackVector::or_flags(fb_cell, feedback_flags::T2_FAILED);
+        }
         context.vm.baseline.record_t2_rejected();
         return;
     };
@@ -1417,6 +1456,12 @@ fn finalize_opt_code(
     }
     if meta.expected_fn_present {
         fast_flags |= code::OPT_FAST_PIN_FN;
+    }
+    if meta.env_is_top_ctx
+        && (fast_flags & code::OPT_FAST_OK) != 0
+        && (fast_flags & code::OPT_FAST_PIN_FN) == 0
+    {
+        fast_flags |= code::OPT_FAST_TOP_CTX;
     }
     if fast_reg_entry != 0 && is_pure_read_only && (fast_flags & code::OPT_FAST_OK) != 0 {
         fast_flags |= code::OPT_FAST_REG;

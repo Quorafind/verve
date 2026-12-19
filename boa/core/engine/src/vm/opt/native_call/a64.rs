@@ -8,7 +8,8 @@ use core::mem::offset_of;
 use std::rc::Rc;
 
 use boa_jit_abi::{
-    FEEDBACK_CELL_VECTOR_OFFSET, FEEDBACK_VECTOR_OPTIMIZED_OFFSET, FUNCTION_FEEDBACK_CELL_OFFSET,
+    CONTEXT_FLAG_POISONED, CONTEXT_FLAGS_OFFSET, FEEDBACK_CELL_VECTOR_OFFSET,
+    FEEDBACK_VECTOR_OPTIMIZED_OFFSET, FUNCTION_CONTEXT_OFFSET, FUNCTION_FEEDBACK_CELL_OFFSET,
     HOLE_BITS, InstanceType, OBJECT_SHAPE_OFFSET, OBJECT_TAG, POINTER_MASK,
     SHAPE_INSTANCE_TYPE_OFFSET, Status, UNDEFINED_BITS, jit_context_offsets,
 };
@@ -19,7 +20,7 @@ use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
 
 use super::super::code::{
     OPT_CELL_PAYLOAD_OFFSET, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN, OPT_FAST_REG,
-    OPT_FAST_REG_ENV, OPT_FAST_SLOPPY_THIS, OptCode, OptFastHeader,
+    OPT_FAST_REG_ENV, OPT_FAST_SLOPPY_THIS, OPT_FAST_TOP_CTX, OptCode, OptFastHeader,
 };
 use super::super::runtime::T2ExecCtx;
 use super::super::snapshot::{ENV_PARAM_IDX, THIS_PARAM_IDX};
@@ -83,6 +84,7 @@ fn emit_native_t2_call_trampoline_a64_bytes(
     let l_fallback = asm.new_label();
     let l_prot_ok = asm.new_label();
     let l_this_ok = asm.new_label();
+    let l_env_top_ctx = asm.new_label();
     let l_env_none = asm.new_label();
     let l_env_none_ok = asm.new_label();
     let l_dispatch = asm.new_label();
@@ -196,14 +198,37 @@ fn emit_native_t2_call_trampoline_a64_bytes(
     asm.bind(l_this_ok)?;
     asm.tst32_imm(A64Gpr::X9, OPT_FAST_NEEDS_ENV);
     asm.b_cond(A64Cond::Eq, l_env_none);
-    asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, opt_cached_fn_off));
-    asm.cmp_reg(A64Gpr::X1, A64Gpr::X11);
-    asm.b_cond(A64Cond::Ne, l_fallback);
     asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X0, env_poison_ptr_off));
     asm.cbz(A64Gpr::X11, l_fallback);
     asm.ldrb(A64Gpr::X11, A64Mem::base(A64Gpr::X11));
     asm.cbnz32(A64Gpr::X11, l_fallback);
+    asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, opt_cached_fn_off));
+    asm.cmp_reg(A64Gpr::X1, A64Gpr::X11);
+    asm.b_cond(A64Cond::Ne, l_env_top_ctx);
     asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, opt_cached_ctx_off));
+    asm.b(l_dispatch);
+
+    // Multi-closure fast path (`OPT_FAST_TOP_CTX`): load each closure's own top `ContextCell`
+    // directly from `callee_cell + FUNCTION_CONTEXT_OFFSET` and verify tag + `!POISONED`.
+    asm.bind(l_env_top_ctx)?;
+    asm.tst32_imm(A64Gpr::X9, OPT_FAST_TOP_CTX);
+    asm.b_cond(A64Cond::Eq, l_fallback);
+    asm.and_imm(A64Gpr::X11, A64Gpr::X1, POINTER_MASK);
+    asm.ldr(
+        A64Gpr::X11,
+        A64Mem::disp(A64Gpr::X11, FUNCTION_CONTEXT_OFFSET as i32),
+    );
+    asm.lsr_imm(A64Gpr::X12, A64Gpr::X11, 48);
+    asm.movz32(A64Gpr::X16, obj_tag_hi, 0);
+    asm.cmp32_reg(A64Gpr::X12, A64Gpr::X16);
+    asm.b_cond(A64Cond::Ne, l_fallback);
+    asm.and_imm(A64Gpr::X12, A64Gpr::X11, POINTER_MASK);
+    asm.ldr32(
+        A64Gpr::X12,
+        A64Mem::disp(A64Gpr::X12, CONTEXT_FLAGS_OFFSET as i32),
+    );
+    asm.tst32_imm(A64Gpr::X12, CONTEXT_FLAG_POISONED);
+    asm.b_cond(A64Cond::Ne, l_fallback);
     asm.b(l_dispatch);
 
     asm.bind(l_env_none)?;
