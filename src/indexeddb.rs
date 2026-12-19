@@ -28,8 +28,7 @@ use boa_engine::{
 use serde::{Deserialize, Serialize};
 
 use crate::native::{
-    PlainClass, arg, arg_text, define_global, function, hidden, js_text, list_from, object,
-    plain_class, text_of,
+    PlainClass, arg, arg_text, function, hidden, js_text, list_from, object, plain_class, text_of,
 };
 use crate::shared;
 
@@ -2373,67 +2372,75 @@ const RANGE_METHODS: &[(&str, usize, NativeFunctionPointer)] =
 
 // ─── Installing it ──────────────────────────────────────────────────────────────────────────
 
-/// An `IDB*` interface: a global that cannot be constructed, on `parent`'s prototype.
-fn define_interface(
+/// Prototype of an existing (or lazily initialized) global interface `name`.
+fn proto_of(context: &mut Context, name: &str) -> JsResult<Option<JsObject>> {
+    let class = context.global_object().get(JsString::from(name), context)?;
+    let Some(class) = class.as_object() else {
+        return Ok(None);
+    };
+    Ok(class.get(js_string!("prototype"), context)?.as_object())
+}
+
+/// An `IDB*` interface constructor that cannot be constructed, inheriting from `parent_name`.
+pub(super) fn make_interface(
     context: &mut Context,
     name: &str,
-    parent: Option<&JsObject>,
+    parent_name: Option<&str>,
     methods: &[(&str, usize, NativeFunctionPointer)],
     getters: &[(&str, NativeFunctionPointer)],
 ) -> JsResult<JsObject> {
-    let (class, prototype) = plain_class(
+    let parent = match parent_name {
+        Some(p) => proto_of(context, p)?,
+        None => None,
+    };
+    let (class, _) = plain_class(
         context,
         PlainClass {
             name,
             construct: crate::native::illegal_constructor,
             length: 0,
-            parent: parent.cloned(),
+            parent,
             methods,
             getters,
         },
     )?;
-    define_global(context, name, class)?;
-    Ok(prototype)
+    Ok(class)
 }
 
 pub fn install(context: &mut Context) -> JsResult<()> {
-    let target = define_interface(context, "IDBEventTarget", None, TARGET_METHODS, &[])?;
-    let request = define_interface(context, "IDBRequest", Some(&target), &[], &[])?;
-    define_interface(context, "IDBOpenDBRequest", Some(&request), &[], &[])?;
-    define_interface(
-        context,
-        "IDBDatabase",
-        Some(&target),
-        DATABASE_METHODS,
-        DATABASE_GETTERS,
-    )?;
-    define_interface(
-        context,
-        "IDBTransaction",
-        Some(&target),
-        TRANSACTION_METHODS,
-        TRANSACTION_GETTERS,
-    )?;
-    let store = define_interface(
-        context,
-        "IDBObjectStore",
-        None,
-        STORE_METHODS,
-        STORE_GETTERS,
-    )?;
-    define_interface(context, "IDBIndex", Some(&store), &[], &[])?;
-    let cursor = define_interface(context, "IDBCursor", None, CURSOR_METHODS, &[])?;
-    define_interface(context, "IDBCursorWithValue", Some(&cursor), &[], &[])?;
-    define_interface(context, "IDBKeyRange", None, RANGE_METHODS, &[])?;
-    let range_class = context
-        .global_object()
-        .get(js_string!("IDBKeyRange"), context)?;
-    if let Some(range_class) = range_class.as_object() {
-        for (name, length, f) in RANGE_STATICS {
-            let f = function(context, name, *length, *f);
-            range_class.set(JsString::from(*name), f, false, context)?;
-        }
+    macro_rules! reg {
+        ($n:expr, $p:expr, $m:expr, $g:expr) => {
+            crate::native::lazy_global(context, $n, |cx| {
+                Ok(make_interface(cx, $n, $p, $m, $g)?.into())
+            })?;
+        };
     }
+    reg!("IDBEventTarget", None, TARGET_METHODS, &[]);
+    reg!("IDBRequest", Some("IDBEventTarget"), &[], &[]);
+    reg!("IDBOpenDBRequest", Some("IDBRequest"), &[], &[]);
+    reg!(
+        "IDBDatabase",
+        Some("IDBEventTarget"),
+        DATABASE_METHODS,
+        DATABASE_GETTERS
+    );
+    reg!(
+        "IDBTransaction",
+        Some("IDBEventTarget"),
+        TRANSACTION_METHODS,
+        TRANSACTION_GETTERS
+    );
+    reg!("IDBObjectStore", None, STORE_METHODS, STORE_GETTERS);
+    reg!("IDBIndex", Some("IDBObjectStore"), &[], &[]);
+    reg!("IDBCursor", None, CURSOR_METHODS, &[]);
+    reg!("IDBCursorWithValue", Some("IDBCursor"), &[], &[]);
+    crate::native::lazy_global(context, "IDBKeyRange", |cx| {
+        let class = make_interface(cx, "IDBKeyRange", None, RANGE_METHODS, &[])?;
+        for &(n, l, f) in RANGE_STATICS {
+            class.set(JsString::from(n), function(cx, n, l, f), false, cx)?;
+        }
+        Ok(class.into())
+    })?;
     globals::install_factory_and_events(context)
 }
 

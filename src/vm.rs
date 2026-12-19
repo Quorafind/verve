@@ -829,6 +829,7 @@ pub(crate) fn wasi_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
 /// `node:sqlite`: there to be required — bundles that can use it require it at load and choose
 /// later — with `DatabaseSync` and `StatementSync` refusing to be made, since this runtime keeps
 /// no SQLite of its own. Plugins keep their data in the vault, or in IndexedDB.
+#[cfg(not(feature = "sqlite"))]
 pub(crate) fn sqlite_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     let module = object(context);
     for name in ["DatabaseSync", "StatementSync", "Session"] {

@@ -8,14 +8,13 @@ use boa_engine::{
     js_string,
     native_function::NativeFunctionPointer,
     object::{FunctionObjectBuilder, builtins::JsArray},
-    property::{Attribute, PropertyDescriptor},
+    property::PropertyDescriptor,
 };
 
-use super::{define_global, define_interface, delete_database, idb, open, require_key, with_proto};
-use crate::native::{arg, arg_text, get, hidden, js_text, object};
+use super::{delete_database, idb, make_interface, open, require_key, with_proto};
+use crate::native::{arg, arg_text, get, hidden, js_text, lazy_global, object};
 
-/// Installs `IDBVersionChangeEvent`, `IDBFactory`, and the global `indexedDB` instance.
-pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> {
+fn build_version_change_event(context: &mut Context) -> JsResult<JsValue> {
     let classes = crate::dom_events::classes(context)?;
     let (event_ctor, event_proto) = classes.event;
     let prototype = object(context);
@@ -71,16 +70,18 @@ pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> 
             .configurable(false),
         context,
     )?;
-    define_global(context, "IDBVersionChangeEvent", ctor)?;
+    Ok(ctor.into())
+}
 
-    define_interface(context, "IDBFactory", None, FACTORY_METHODS, &[])?;
-    let factory = with_proto(context, "IDBFactory");
-    context.register_global_property(
-        js_string!("indexedDB"),
-        factory,
-        Attribute::WRITABLE | Attribute::CONFIGURABLE,
-    )?;
-    Ok(())
+/// Lazily installs `IDBVersionChangeEvent`, `IDBFactory`, and the global `indexedDB` instance.
+pub(super) fn install_factory_and_events(context: &mut Context) -> JsResult<()> {
+    lazy_global(context, "IDBVersionChangeEvent", build_version_change_event)?;
+    lazy_global(context, "IDBFactory", |cx| {
+        Ok(make_interface(cx, "IDBFactory", None, FACTORY_METHODS, &[])?.into())
+    })?;
+    lazy_global(context, "indexedDB", |cx| {
+        Ok(with_proto(cx, "IDBFactory").into())
+    })
 }
 
 const FACTORY_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[

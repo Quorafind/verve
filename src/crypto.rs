@@ -1458,7 +1458,7 @@ fn class_prototype(context: &mut Context, name: &str) -> JsResult<JsObject> {
 
 /// The web's classes that cannot be made from script — `Crypto`, `SubtleCrypto`, `CryptoKey` —
 /// for `instanceof`.
-fn illegal_class(context: &mut Context, name: &str) -> JsResult<()> {
+fn make_illegal_class(context: &mut Context, name: &str) -> JsResult<JsValue> {
     let (class, _) = crate::native::class(
         context,
         crate::native::ClassSpec {
@@ -1467,15 +1467,18 @@ fn illegal_class(context: &mut Context, name: &str) -> JsResult<()> {
             ..Default::default()
         },
     )?;
-    crate::native::define_global(context, name, class)
+    Ok(class.into())
 }
 
 pub(crate) fn install(context: &mut Context) -> JsResult<()> {
-    for name in ["Crypto", "SubtleCrypto", "CryptoKey"] {
-        illegal_class(context, name)?;
-    }
-    let crypto = web_crypto(context)?;
-    crate::native::define_global(context, "crypto", crypto)
+    crate::native::lazy_global(context, "Crypto", |cx| make_illegal_class(cx, "Crypto"))?;
+    crate::native::lazy_global(context, "SubtleCrypto", |cx| {
+        make_illegal_class(cx, "SubtleCrypto")
+    })?;
+    crate::native::lazy_global(context, "CryptoKey", |cx| {
+        make_illegal_class(cx, "CryptoKey")
+    })?;
+    crate::native::lazy_global(context, "crypto", |cx| Ok(web_crypto(cx)?.into()))
 }
 
 // ─── Node's crypto: hashes, HMACs, ciphers ──────────────────────────────────────────────────

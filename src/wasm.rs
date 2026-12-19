@@ -24,7 +24,7 @@ use boa_engine::{
         FunctionObjectBuilder,
         builtins::{JsArray, JsArrayBuffer, JsPromise, JsSharedArrayBuffer},
     },
-    property::{Attribute, PropertyDescriptor},
+    property::PropertyDescriptor,
 };
 use wasmi::{
     AsContextMut, Caller, Engine, Extern, ExternRef, ExternType, Func, FuncRef, FuncType, Global,
@@ -1328,13 +1328,8 @@ fn make_error(
     Ok(error.into())
 }
 
-pub fn install(context: &mut Context) -> JsResult<()> {
+fn build_wasm(context: &mut Context) -> JsResult<JsValue> {
     let namespace = object(context);
-    context.register_global_property(
-        js_string!("WebAssembly"),
-        namespace.clone(),
-        Attribute::WRITABLE | Attribute::CONFIGURABLE,
-    )?;
     for (name, length, f) in NAMESPACE {
         let f = function(context, name, *length, *f);
         namespace.set(JsString::from(*name), f, false, context)?;
@@ -1432,5 +1427,9 @@ pub fn install(context: &mut Context) -> JsResult<()> {
     for name in ["CompileError", "LinkError", "RuntimeError"] {
         error_class(context, &namespace, name)?;
     }
-    Ok(())
+    Ok(namespace.into())
+}
+
+pub fn install(context: &mut Context) -> JsResult<()> {
+    crate::native::lazy_global(context, "WebAssembly", build_wasm)
 }

@@ -1,6 +1,8 @@
 //! The globals of a fresh realm: timers, `queueMicrotask`, the console, and what each web and
 //! Node module installs.
 
+use std::sync::OnceLock;
+
 #[cfg(feature = "wasm")]
 use crate::wasm;
 use crate::{
@@ -13,7 +15,16 @@ use boa_engine::{
     object::ObjectInitializer, property::Attribute,
 };
 
+pub(super) fn trace_init_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("VERVE_TRACE_INIT").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
 pub(super) fn install(context: &mut Context) -> JsResult<()> {
+    let trace = trace_init_enabled();
+    let t0 = trace.then(web_time::Instant::now);
     let global = context.global_object();
     context.register_global_property(js_string!("global"), global.clone(), Attribute::all())?;
 
@@ -147,25 +158,177 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
         Attribute::WRITABLE | Attribute::CONFIGURABLE,
     )?;
 
-    intl::install(context)?;
-    encoding::install(context)?;
-    url::install(context)?;
-    origin::install(context)?;
-    url_pattern::install(context)?;
-    web::install(context)?;
-    crypto::install(context)?;
-    streams::install(context)?;
-    fetch::install(context)?;
-    zlib::install(context)?;
-    dom_events::install(context)?;
-    messaging::install(context)?;
-    navigator::install(context)?;
-    worker::install(context)?;
-    indexeddb::install(context)?;
+    if !trace {
+        intl::install(context)?;
+        encoding::install(context)?;
+        url::install(context)?;
+        origin::install(context)?;
+        url_pattern::install(context)?;
+        web::install(context)?;
+        crypto::install(context)?;
+        streams::install(context)?;
+        fetch::install(context)?;
+        zlib::install(context)?;
+        dom_events::install(context)?;
+        messaging::install(context)?;
+        navigator::install(context)?;
+        worker::install(context)?;
+        indexeddb::install(context)?;
+        #[cfg(feature = "wasm")]
+        wasm::install(context)?;
+        // Node's own modules, which Electron gives a desktop plugin, are made when first required;
+        // `process` is a global too, and an `EventEmitter`.
+        process::install(context)?;
+        return Ok(());
+    }
+
+    let mut line = format!(
+        "verve-init globals core_us={}",
+        t0.map_or(0, |t| t.elapsed().as_micros())
+    );
+    let mut step = |name: &str, f: fn(&mut Context) -> JsResult<()>| -> JsResult<()> {
+        let s = web_time::Instant::now();
+        f(context)?;
+        let _ = std::fmt::Write::write_fmt(
+            &mut line,
+            format_args!(" {name}={}", s.elapsed().as_micros()),
+        );
+        Ok(())
+    };
+    step("intl", intl::install)?;
+    step("encoding", encoding::install)?;
+    step("url", url::install)?;
+    step("origin", origin::install)?;
+    step("url_pattern", url_pattern::install)?;
+    step("web", web::install)?;
+    step("crypto", crypto::install)?;
+    step("streams", streams::install)?;
+    step("fetch", fetch::install)?;
+    step("zlib", zlib::install)?;
+    step("dom_events", dom_events::install)?;
+    step("messaging", messaging::install)?;
+    step("navigator", navigator::install)?;
+    step("worker", worker::install)?;
+    step("indexeddb", indexeddb::install)?;
     #[cfg(feature = "wasm")]
-    wasm::install(context)?;
-    // Node's own modules, which Electron gives a desktop plugin, are made when first required;
-    // `process` is a global too, and an `EventEmitter`.
-    process::install(context)?;
+    step("wasm", wasm::install)?;
+    step("process", process::install)?;
+    eprintln!(
+        "{line} total_us={}",
+        t0.map_or(0, |t| t.elapsed().as_micros())
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Runtime;
+
+    #[test]
+    fn heavy_host_globals_are_lazy_until_first_access() {
+        let mut rt = Runtime::new();
+        // Before touching Intl / crypto / indexedDB / WebAssembly, their global descriptors
+        // should still be accessor properties (lazy getters) rather than eagerly built objects.
+        for name in [
+            "Intl",
+            "crypto",
+            "Crypto",
+            "SubtleCrypto",
+            "indexedDB",
+            "IDBFactory",
+        ] {
+            let desc_kind = rt
+                .eval(&format!(
+                    "(() => {{ const d = Object.getOwnPropertyDescriptor(globalThis, '{name}'); return typeof d?.get === 'function' ? 'lazy' : 'eager'; }})()"
+                ))
+                .expect("descriptor check")
+                .as_string()
+                .expect("string")
+                .to_std_string_escaped();
+            assert_eq!(desc_kind, "lazy", "{name} should start as a lazy getter");
+        }
+        #[cfg(feature = "wasm")]
+        {
+            let desc_kind = rt
+                .eval("typeof Object.getOwnPropertyDescriptor(globalThis, 'WebAssembly')?.get")
+                .expect("wasm descriptor")
+                .as_string()
+                .expect("string")
+                .to_std_string_escaped();
+            assert_eq!(
+                desc_kind, "function",
+                "WebAssembly should start as a lazy getter"
+            );
+        }
+
+        // Before reading them, none of the heavy globals are materialised in `lazy_values`.
+        {
+            let state = crate::shared(rt.context());
+            let values = state.lazy_values.borrow();
+            for name in [
+                "Intl",
+                "crypto",
+                "Crypto",
+                "SubtleCrypto",
+                "indexedDB",
+                "IDBFactory",
+            ] {
+                assert!(
+                    !values.contains_key(name),
+                    "{name} should not be materialised before first read"
+                );
+            }
+        }
+        // `process.env` should also start as a lazy accessor on `process`.
+        let env_kind = rt
+            .eval("typeof Object.getOwnPropertyDescriptor(process, 'env')?.get")
+            .expect("process.env descriptor")
+            .as_string()
+            .expect("string")
+            .to_std_string_escaped();
+        assert_eq!(env_kind, "function", "process.env should start lazy");
+
+        // First access materialises each global once and caches the exact same object identity.
+        let ok = rt
+            .eval(
+                "typeof Intl.NumberFormat === 'function' \
+                 && Intl === Intl \
+                 && typeof crypto.randomUUID() === 'string' \
+                 && crypto === crypto \
+                 && typeof indexedDB.open === 'function' \
+                 && indexedDB === indexedDB \
+                 && typeof process.env === 'object' \
+                 && typeof Object.getOwnPropertyDescriptor(process, 'env').value === 'object'",
+            )
+            .expect("materialised globals")
+            .to_boolean();
+        assert!(
+            ok,
+            "lazy globals should materialise and preserve identity on first read"
+        );
+        {
+            let state = crate::shared(rt.context());
+            let values = state.lazy_values.borrow();
+            for name in ["Intl", "crypto", "indexedDB"] {
+                assert!(
+                    values.contains_key(name),
+                    "{name} should be cached in lazy_values after first read"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trim_idle_memory_reclaims_garbage_and_drains_free_pools() {
+        let mut rt = Runtime::new();
+        rt.eval("let junk = []; for (let i = 0; i < 40000; i++) junk.push({ a: i, b: 'x' + i }); junk = null;")
+            .expect("allocate garbage");
+        let before = rt.heap_stats().immix_blocks;
+        rt.trim_idle_memory();
+        let after = rt.heap_stats().immix_blocks;
+        assert!(
+            after < before,
+            "trim_idle_memory should shrink immix_blocks after reclaiming garbage: before={before}, after={after}"
+        );
+    }
 }

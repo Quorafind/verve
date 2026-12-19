@@ -86,6 +86,8 @@ pub use querystring::query_string;
 mod readline;
 mod report;
 mod sockets;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 mod stream;
 mod streams;
 mod string_decoder;
@@ -460,6 +462,8 @@ impl Runtime {
 
     /// A runtime on a clock of the host's choosing — a test's, which only moves when told to.
     pub fn with_clock(clock: impl Fn() -> Millis + 'static) -> Self {
+        let trace_init = globals::trace_init_enabled();
+        let t_start = trace_init.then(web_time::Instant::now);
         let microtasks = Rc::new(jobs::Microtasks::default());
         let esm = Rc::new(esm::Loader::default());
         let mut context = ContextBuilder::new()
@@ -468,6 +472,7 @@ impl Runtime {
             .module_loader(esm.clone())
             .build()
             .expect("a Boa context builds");
+        let boa_us = t_start.map(|t| t.elapsed().as_micros());
         // Deep recursion through natives stops with a RangeError before the thread's stack
         // runs out: half of it, on a thread whose size is known (see `set_thread_stack`).
         if let Some(stack) = THREAD_STACK.with(Cell::get) {
@@ -554,7 +559,15 @@ impl Runtime {
             code_cache_deferred: RefCell::default(),
             buffer_class: RefCell::default(),
         }));
+        let t_globals = trace_init.then(web_time::Instant::now);
         globals::install(&mut context).expect("the globals install");
+        if let (Some(t0), Some(boa_us), Some(tg)) = (t_start, boa_us, t_globals) {
+            eprintln!(
+                "verve-init runtime boa_context_us={boa_us} globals_us={} total_us={}",
+                tg.elapsed().as_micros(),
+                t0.elapsed().as_micros()
+            );
+        }
         Self { context }
     }
 
@@ -1098,6 +1111,13 @@ impl Runtime {
     /// Runs the collector, so what nothing holds any more is gone.
     pub fn collect_garbage(&mut self) {
         self.context.collect_gc();
+    }
+
+    /// Runs a full GC and drains all pooled empty Immix blocks back to the system allocator,
+    /// minimising idle RSS when an isolate enters a quiet state.
+    pub fn trim_idle_memory(&mut self) {
+        self.context.collect_gc();
+        self.context.heap_mut().trim_free_pools(0);
     }
 }
 

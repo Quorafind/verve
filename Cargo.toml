@@ -101,6 +101,8 @@ iana-time-zone = "0.1"
 wasmi = { version = "0.35", optional = true }
 # Node-API (N-API v10) native addons (`.node`). Only with the `napi` feature.
 verve-napi = { path = "crates/verve-napi", optional = true }
+# Bundled SQLite for native `node:sqlite` (`DatabaseSync`, `StatementSync`, `backup`). Only with the `sqlite` feature.
+libsqlite3-sys = { version = "0.35", features = ["bundled"], optional = true }
 
 # Permissioned TCP/UDP: one portable readiness reactor, with kernel socket options; `os-ext` for
 # the pipes of child processes (`mio::windows::NamedPipe`, `mio::net::UnixStream` pairs).
@@ -163,7 +165,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 [features]
 # Every API Verve carries by default. An Electron build turns off what its compatibility target
 # does not need, one switch at a time; see `docs/electron/size.md`.
-default = ["npm", "typescript", "wasm", "napi", "dns-records", "x509", "brotli"]
+default = ["npm", "typescript", "wasm", "napi", "sqlite", "dns-records", "x509", "brotli", "diagnostics"]
+# Runtime diagnostics (`VERVE_JS_PROFILE` sampling profiler). Embedders like `electron` can turn
+# this off in shipping builds to save binary size.
+diagnostics = []
 # The npm installer: an embedder that installs no packages leaves out its HTTP client.
 npm = ["dep:ureq", "dep:tar", "dep:base64"]
 # `module.stripTypeScriptTypes`: oxc's TypeScript parser and transformer. Without it the
@@ -183,6 +188,8 @@ typescript = [
 wasm = ["dep:wasmi"]
 # Node-API (N-API v10) native `.node` addons via `require` and `process.dlopen`.
 napi = ["dep:verve-napi"]
+# Native `node:sqlite` (`DatabaseSync`, `StatementSync`, `backup`) via bundled SQLite.
+sqlite = ["dep:libsqlite3-sys"]
 # `dns.resolve4/6/Txt/Srv`: record queries by hickory. Without it only `dns.lookup` answers.
 dns-records = ["dep:hickory-resolver"]
 # `getPeerCertificate`'s subject, issuer, validity and SANs, by x509-parser. Without it the
@@ -286,15 +293,9 @@ opt-level = "s"
 opt-level = 3
 [profile.release.package.boa_parser]
 opt-level = 3
-[profile.release.package.boa_ast]
-opt-level = 3
 [profile.release.package.boa_heap]
 opt-level = 3
 [profile.release.package.boa_jit_abi]
-opt-level = 3
-[profile.release.package.boa_masm]
-opt-level = 3
-[profile.release.package.boa_mir]
 opt-level = 3
 [profile.release.package.boa_regex]
 opt-level = 3
@@ -306,21 +307,18 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.wasmi]
 opt-level = 3
-[profile.release.package.cranelift-codegen]
-opt-level = 3
-[profile.release.package.cranelift-frontend]
-opt-level = 3
-[profile.release.package.regalloc2]
-opt-level = 3
+# Keep JIT compiler backend crates (`cranelift-codegen`, `cranelift-frontend`, `regalloc2`,
+# `boa_mir`, `boa_masm`) and `boa_ast` at the release default `opt-level = "s"`: T2 compiles off
+# the JS thread so generated native code speed is unaffected while saving multi-MiB `.text` bloat.
 [profile.release.package.sha2]
 opt-level = 3
 [profile.release.package.hmac]
 opt-level = 3
 [profile.release.package.digest]
 opt-level = 3
-# Image decoding and software rasterization hot loops benefit heavily from auto-vectorization.
-[profile.release.package.image]
-opt-level = 3
+# Keep hot codec crates (`image-webp`, `zune-jpeg`, `png`, `flate2`, `gif`, `tiny-skia`) at
+# `opt-level = 3`, while leaving the top-level `image` umbrella crate at `"s"` so unused format
+# decoders pulled transitively by GPUI (`exr`, `tiff`, `hdr`, `qoi`, `pnm`, `dds`, `tga`) stay compact.
 [profile.release.package.image-webp]
 opt-level = 3
 [profile.release.package.zune-jpeg]

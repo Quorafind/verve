@@ -85,6 +85,9 @@ pub(crate) const MODULES: &[(&str, crate::ModuleMaker)] = &[
     ("_stream_transform", crate::stream::legacy_module),
     ("_stream_passthrough", crate::stream::legacy_module),
     ("string_decoder", crate::string_decoder::module),
+    #[cfg(feature = "sqlite")]
+    ("sqlite", crate::sqlite::module),
+    #[cfg(not(feature = "sqlite"))]
     ("sqlite", crate::vm::sqlite_module),
 ];
 

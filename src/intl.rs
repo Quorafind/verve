@@ -23,9 +23,8 @@ use std::cmp::Ordering;
 use boa_engine::heap::HeapObj;
 use boa_engine::{
     Context, JsData, JsObject, JsResult, JsString, JsSymbol, JsValue, NativeFunction, js_string,
-    native_function::NativeFunctionPointer,
-    object::FunctionObjectBuilder,
-    property::{Attribute, PropertyDescriptor},
+    native_function::NativeFunctionPointer, object::FunctionObjectBuilder,
+    property::PropertyDescriptor,
 };
 use boa_heap::Trace;
 
@@ -1849,7 +1848,7 @@ fn route_prototypes(context: &mut Context) -> JsResult<()> {
 }
 
 // ─── Installing it ──────────────────────────────────────────────────────────────────────────
-pub fn install(context: &mut Context) -> JsResult<()> {
+fn build_intl(context: &mut Context) -> JsResult<JsValue> {
     let intl = object(context);
     let classes: [(&str, usize, Make, Methods, Accessors); 9] = [
         (
@@ -1928,13 +1927,12 @@ pub fn install(context: &mut Context) -> JsResult<()> {
             .configurable(true),
         context,
     )?;
+    Ok(intl.into())
+}
+
+pub fn install(context: &mut Context) -> JsResult<()> {
     route_prototypes(context)?;
-    context.register_global_property(
-        js_string!("Intl"),
-        intl,
-        Attribute::WRITABLE | Attribute::CONFIGURABLE,
-    )?;
-    Ok(())
+    crate::native::lazy_global(context, "Intl", build_intl)
 }
 #[cfg(test)]
 mod tests {
