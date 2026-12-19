@@ -319,6 +319,7 @@ fn prepare_image(
     }
     #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     {
+        let _ = code;
         spec.validate()?;
         Ok((None, None))
     }
@@ -421,6 +422,7 @@ mod macos {
         }
 
         #[cfg(target_arch = "aarch64")]
+        #[allow(clippy::unnecessary_wraps)]
         fn write(&self, image: &[u8]) -> Result<(), String> {
             // SAFETY: enables per-thread `MAP_JIT` writes solely during copy on this thread.
             unsafe { libc::pthread_jit_write_protect_np(0) };

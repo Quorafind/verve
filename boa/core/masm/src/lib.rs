@@ -4,7 +4,7 @@
 //! This crate provides:
 //! - the architecture-independent [`Assembler`] buffer, typed [`Label`] allocation,
 //!   and forward/backward branch fixup patching;
-//! - target instruction encoders (starting with [`x64`]);
+//! - target instruction encoders ([`x64`] and [`aarch64`]);
 //! - the portable [`macro_asm::MacroAssembler`] trait and architecture backends;
 //! - [`exec`], the sole module permitted to use `unsafe` code, providing W^X
 //!   executable code pages, memory budgets, and platform unwind registration.
@@ -16,6 +16,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use std::error::Error;
 
+pub mod aarch64;
 #[allow(unsafe_code)]
 pub mod exec;
 pub mod macro_asm;
@@ -69,11 +70,19 @@ impl fmt::Display for AsmError {
 
 impl Error for AsmError {}
 
-/// Encoding kind of a deferred branch fixup.
+/// Encoding kind of a deferred branch or PC-relative fixup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FixupKind {
-    /// PC-relative signed 32-bit displacement (`target - (patch_offset + 4)`).
+pub(crate) enum FixupKind {
+    /// x86-64 PC-relative signed 32-bit displacement (`target - (patch_offset + 4)`).
     Rel32,
+    /// `AArch64` `B`/`BL` signed 26-bit instruction offset (`±128 MiB`, 4-byte aligned, bits `[25:0]`).
+    Arm64B26,
+    /// `AArch64` `B.cond`/`CBZ`/`CBNZ` signed 19-bit instruction offset (`±1 MiB`, 4-byte aligned, bits `[23:5]`).
+    Arm64Cond19,
+    /// `AArch64` `TBZ`/`TBNZ` signed 14-bit instruction offset (`±32 KiB`, 4-byte aligned, bits `[18:5]`).
+    Arm64Test14,
+    /// `AArch64` `ADR` signed 21-bit byte offset (`±1 MiB`, `immlo[30:29] | immhi[23:5]`).
+    Arm64Adr21,
 }
 
 /// Deferred relocation site waiting for its target [`Label`] to be bound.
@@ -268,19 +277,59 @@ impl<A: Arch> Assembler<A> {
         }
     }
 
+    /// Emits a 32-bit `AArch64` instruction with a PC-relative fixup targeting `label`.
+    pub(crate) fn emit_a64_branch(&mut self, base_insn: u32, label: Label, kind: FixupKind) {
+        let patch_offset = self.offset();
+        match self.labels.get_mut(label.index()) {
+            Some(LabelState::Bound(target)) => {
+                let target = *target;
+                match encode_a64_fixup(base_insn, target, patch_offset, kind) {
+                    Ok(patched) => self.emit_u32(patched),
+                    Err(err) => {
+                        self.pending_error.get_or_insert(err);
+                        self.emit_u32(base_insn);
+                    }
+                }
+            }
+            Some(LabelState::Unbound(fixups)) => {
+                fixups.push(Fixup {
+                    offset: patch_offset,
+                    kind,
+                });
+                self.emit_u32(base_insn);
+            }
+            None => {
+                self.pending_error
+                    .get_or_insert(AsmError::UnboundLabel(label));
+                self.emit_u32(base_insn);
+            }
+        }
+    }
+
     fn apply_fixup(&mut self, fixup: Fixup, target: usize) -> Result<(), AsmError> {
+        let end = fixup
+            .offset
+            .checked_add(4)
+            .ok_or(AsmError::DispOutOfRange)?;
+        let slice = self
+            .buf
+            .get_mut(fixup.offset..end)
+            .ok_or(AsmError::DispOutOfRange)?;
         match fixup.kind {
             FixupKind::Rel32 => {
                 let disp = compute_rel32(target, fixup.offset)?;
-                let end = fixup
-                    .offset
-                    .checked_add(4)
-                    .ok_or(AsmError::DispOutOfRange)?;
-                let slice = self
-                    .buf
-                    .get_mut(fixup.offset..end)
-                    .ok_or(AsmError::DispOutOfRange)?;
                 slice.copy_from_slice(&disp.to_le_bytes());
+                Ok(())
+            }
+            kind @ (FixupKind::Arm64B26
+            | FixupKind::Arm64Cond19
+            | FixupKind::Arm64Test14
+            | FixupKind::Arm64Adr21) => {
+                let mut raw = [0_u8; 4];
+                raw.copy_from_slice(slice);
+                let insn = u32::from_le_bytes(raw);
+                let patched = encode_a64_fixup(insn, target, fixup.offset, kind)?;
+                slice.copy_from_slice(&patched.to_le_bytes());
                 Ok(())
             }
         }
@@ -294,4 +343,56 @@ fn compute_rel32(target: usize, patch_offset: usize) -> Result<i32, AsmError> {
     let target_i = i128::try_from(target).map_err(|_| AsmError::DispOutOfRange)?;
     let next_i = i128::try_from(next_ip).map_err(|_| AsmError::DispOutOfRange)?;
     i32::try_from(target_i - next_i).map_err(|_| AsmError::DispOutOfRange)
+}
+
+fn signed_field(value: i128, bits: u32) -> Result<u32, AsmError> {
+    let min = -(1_i128 << (bits - 1));
+    let max = (1_i128 << (bits - 1)) - 1;
+    if value < min || value > max {
+        return Err(AsmError::DispOutOfRange);
+    }
+    let mask = (1_u32 << bits) - 1;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok((value as u32) & mask)
+}
+
+fn encode_a64_fixup(
+    insn: u32,
+    target: usize,
+    patch_offset: usize,
+    kind: FixupKind,
+) -> Result<u32, AsmError> {
+    let target_i = i128::try_from(target).map_err(|_| AsmError::DispOutOfRange)?;
+    let pc_i = i128::try_from(patch_offset).map_err(|_| AsmError::DispOutOfRange)?;
+    let delta = target_i - pc_i;
+    match kind {
+        FixupKind::Arm64B26 => {
+            if (delta & 3) != 0 {
+                return Err(AsmError::DispOutOfRange);
+            }
+            let imm26 = signed_field(delta >> 2, 26)?;
+            Ok(insn | imm26)
+        }
+        FixupKind::Arm64Cond19 => {
+            if (delta & 3) != 0 {
+                return Err(AsmError::DispOutOfRange);
+            }
+            let imm19 = signed_field(delta >> 2, 19)?;
+            Ok(insn | (imm19 << 5))
+        }
+        FixupKind::Arm64Test14 => {
+            if (delta & 3) != 0 {
+                return Err(AsmError::DispOutOfRange);
+            }
+            let imm14 = signed_field(delta >> 2, 14)?;
+            Ok(insn | (imm14 << 5))
+        }
+        FixupKind::Arm64Adr21 => {
+            let raw = signed_field(delta, 21)?;
+            let immlo = raw & 0b11;
+            let immhi = (raw >> 2) & 0x0007_FFFF;
+            Ok(insn | (immlo << 29) | (immhi << 5))
+        }
+        FixupKind::Rel32 => Err(AsmError::DispOutOfRange),
+    }
 }

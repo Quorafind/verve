@@ -1,4 +1,4 @@
-//! x86-64 machine-code compiler and JIT eligibility checker for `boa_regex` bytecode.
+//! Native machine-code compiler and JIT eligibility checker for `boa_regex` bytecode.
 
 #![forbid(unsafe_code)]
 
@@ -8,6 +8,9 @@ use boa_masm::exec::{ExecRegion, LiveCode};
 
 use crate::ir::{Inst, Prefilter, Program};
 use crate::{CharClass, Flags};
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use super::analysis::analyze_top_dispatch;
 
 /// Returns `true` when the R2 JIT embeds the non-sticky outer candidate scan loop inside native
 /// machine code instead of bouncing back to Rust on each failed offset.
@@ -34,11 +37,11 @@ pub(crate) const fn uses_inline_scan(program: &Program) -> bool {
 /// Returns `true` when `program` compiles with a 128-entry ASCII top-level alternation jump table.
 #[must_use]
 pub(crate) fn has_top_dispatch(program: &Program) -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        x64_backend::has_top_dispatch(program)
+        analyze_top_dispatch(program).is_some()
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = program;
         false
@@ -52,6 +55,23 @@ pub(crate) enum ElemWidth {
     Latin1,
     /// 16-bit UTF-16 code units (`&[u16]`).
     Utf16,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+impl ElemWidth {
+    pub(super) const fn bytes(self) -> i32 {
+        match self {
+            Self::Latin1 => 1,
+            Self::Utf16 => 2,
+        }
+    }
+
+    pub(super) const fn max_unit(self) -> u32 {
+        match self {
+            Self::Latin1 => 0xFF,
+            Self::Utf16 => 0xFFFF,
+        }
+    }
 }
 
 /// Returns `true` if `program` lies within the x86-64 JIT-compilable bytecode subset.
@@ -133,7 +153,14 @@ pub(crate) fn compile_program(
         }
         x64_backend::compile(program, width, live)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !can_jit(program) {
+            return None;
+        }
+        super::compile_a64::compile(program, width, live)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (program, width, live);
         None
@@ -148,14 +175,18 @@ mod x64_backend {
         AsmError, Assembler, Label,
         exec::{ExecRegion, LiveCode, UnwindSpec},
         macro_asm::fixed_prologue_size,
-        x64::{Cond, Gpr, Mem, Scale, X64},
+        x64::{Cond, Gpr, Mem, Scale, X64, Xmm},
     };
 
     use crate::CharClass;
-    use crate::char_class::{WORD_BITS, ascii_bit, ascii_char_bits};
+    use crate::char_class::WORD_BITS;
     use crate::ir::{Inst, Pc, Prefilter, Program};
     use crate::jit::abi::{JitStatus, offsets as off};
 
+    use super::super::analysis::{
+        DispatchTarget, TopDispatch, analyze_top_dispatch, effective_ranges, is_tail_match,
+        single_ascii_range,
+    };
     use super::{ElemWidth, uses_inline_scan};
 
     const TAG_CHOICE: u32 = 0;
@@ -184,10 +215,6 @@ mod x64_backend {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct BtId(u32);
 
-    pub(super) fn has_top_dispatch(program: &Program) -> bool {
-        analyze_top_dispatch(program).is_some()
-    }
-
     pub(super) fn compile(
         program: &Program,
         width: ElemWidth,
@@ -205,36 +232,10 @@ mod x64_backend {
                 Self::Utf16 => Scale::X2,
             }
         }
-        const fn bytes(self) -> i32 {
-            match self {
-                Self::Latin1 => 1,
-                Self::Utf16 => 2,
-            }
-        }
-        const fn max_unit(self) -> u32 {
-            match self {
-                Self::Latin1 => 0xFF,
-                Self::Utf16 => 0xFFFF,
-            }
-        }
     }
 
     const fn bt_mem(disp: i32) -> Mem {
         Mem::indexed(BT, BT_SP, Scale::X8, disp)
-    }
-
-    struct TopDispatch {
-        /// For each ASCII byte `0..128`, either `None` (no branch can match -> `lbl_no_match`),
-        /// `Some(DispatchTarget::Single(pc))`, or `Some(DispatchTarget::Stub(stub_idx))`.
-        entries: [Option<DispatchTarget>; 128],
-        /// Deduplicated multi-branch candidate lists (each has len >= 2, leftmost-first order).
-        stubs: Vec<Vec<Pc>>,
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum DispatchTarget {
-        Single(Pc),
-        Stub(usize),
     }
 
     struct Emitter<'a> {
@@ -409,6 +410,17 @@ mod x64_backend {
             self.asm.xor32_rr(BT_SP, BT_SP);
             self.asm.mov_rm(STEPS, Mem::disp(STATE, off::STEPS_LEFT));
 
+            // Pre-splat the SSE2 search byte once per invocation (XMM0 is volatile and untouched
+            // everywhere else in compiled regex code).
+            if self.inline_scan
+                && matches!(self.width, ElemWidth::Latin1)
+                && let Prefilter::InnerByteAfterClass { byte, .. } = self.prog.prefilter
+            {
+                self.asm.mov_ri64(Gpr::R10, u64::from_ne_bytes([byte; 8]));
+                self.asm.movq_xg(Xmm::Xmm0, Gpr::R10);
+                self.asm.punpcklqdq(Xmm::Xmm0, Xmm::Xmm0);
+            }
+
             self.asm.bind(self.lbl_scan_entry)?;
             if self.inline_scan {
                 match self.prog.prefilter {
@@ -466,9 +478,10 @@ mod x64_backend {
             self.asm.cmp_rr(Gpr::R8, LEN);
             self.asm.jcc(Cond::Ae, self.lbl_real_no_match);
 
-            // Latin-1 8-byte SWAR fast scan; falls into `byte_loop` on match or tail < 8 bytes.
+            // Latin-1 16-byte SSE2 fast scan (`pcmpeqb + pmovmskb + bsf`); jumps directly to
+            // `found_byte` on hit, or falls into `byte_loop` for the < 16 byte tail.
             if matches!(self.width, ElemWidth::Latin1) {
-                self.emit_swar_byte_scan(byte, byte_loop)?;
+                self.emit_sse2_byte_scan(byte_loop, found_byte)?;
             }
 
             self.asm.bind(byte_loop)?;
@@ -542,30 +555,34 @@ mod x64_backend {
             self.asm.bind(hit)
         }
 
-        fn emit_swar_byte_scan(&mut self, byte: u8, byte_loop: Label) -> Result<(), AsmError> {
-            let swar_loop = self.asm.new_label();
-            self.asm.cmp_ri(LEN, 8);
+        fn emit_sse2_byte_scan(
+            &mut self,
+            byte_loop: Label,
+            found_byte: Label,
+        ) -> Result<(), AsmError> {
+            let (sse2_loop, sse2_hit) = (self.asm.new_label(), self.asm.new_label());
+            self.asm.cmp_ri(LEN, 16);
             self.asm.jcc(Cond::B, byte_loop);
-            self.asm.lea(Gpr::R9, Mem::disp(LEN, -8));
+            self.asm.lea(Gpr::R9, Mem::disp(LEN, -16));
             self.asm.cmp_rr(Gpr::R8, Gpr::R9);
             self.asm.jcc(Cond::A, byte_loop);
-            self.asm.mov_ri64(Gpr::Rdx, u64::from_ne_bytes([byte; 8]));
-            self.asm.mov_ri64(Gpr::R10, 0x0101_0101_0101_0101);
-            self.asm.mov_ri64(Gpr::R11, 0x8080_8080_8080_8080);
 
-            self.asm.bind(swar_loop)?;
+            self.asm.bind(sse2_loop)?;
             self.asm
-                .mov_rm(Gpr::Rax, Mem::indexed(INPUT, Gpr::R8, Scale::X1, 0));
-            self.asm.xor_rr(Gpr::Rax, Gpr::Rdx);
-            self.asm.mov_rr(Gpr::Rcx, Gpr::Rax);
-            self.asm.sub_rr(Gpr::Rcx, Gpr::R10);
-            self.asm.not(Gpr::Rax);
-            self.asm.and_rr(Gpr::Rcx, Gpr::Rax);
-            self.asm.test_rr(Gpr::Rcx, Gpr::R11);
-            self.asm.jcc(Cond::Ne, byte_loop);
-            self.asm.add_ri(Gpr::R8, 8);
+                .movdqu_rm(Xmm::Xmm1, Mem::indexed(INPUT, Gpr::R8, Scale::X1, 0));
+            self.asm.pcmpeqb(Xmm::Xmm1, Xmm::Xmm0);
+            self.asm.pmovmskb(Gpr::Rax, Xmm::Xmm1);
+            self.asm.test32_rr(Gpr::Rax, Gpr::Rax);
+            self.asm.jcc(Cond::Ne, sse2_hit);
+            self.asm.add_ri(Gpr::R8, 16);
             self.asm.cmp_rr(Gpr::R8, Gpr::R9);
-            self.asm.jcc(Cond::Be, swar_loop);
+            self.asm.jcc(Cond::Be, sse2_loop);
+            self.asm.jmp(byte_loop);
+
+            self.asm.bind(sse2_hit)?;
+            self.asm.bsf32_rr(Gpr::Rax, Gpr::Rax);
+            self.asm.add_rr(Gpr::R8, Gpr::Rax);
+            self.asm.jmp(found_byte);
             Ok(())
         }
 
@@ -681,6 +698,7 @@ mod x64_backend {
             Ok(())
         }
 
+        #[allow(clippy::too_many_lines)]
         fn emit_inst(&mut self, idx: usize, inst: Inst) -> Result<(), AsmError> {
             match inst {
                 Inst::MatchChar(cp) => self.emit_match_char(cp, false),
@@ -744,6 +762,44 @@ mod x64_backend {
                     self.asm.jcc(Cond::E, self.lbl_bt);
                 }
                 Inst::Match => {
+                    if self.inline_scan {
+                        let single_exit = self.asm.new_label();
+                        let non_empty = self.asm.new_label();
+                        self.asm.mov_rm(Gpr::Rcx, Mem::disp(STATE, off::BATCH_CAP));
+                        self.asm.test_rr(Gpr::Rcx, Gpr::Rcx);
+                        self.asm.jcc(Cond::E, single_exit);
+
+                        // Batched mode: append `(match_start, POS)` to `batch_ptr[batch_len * 2..]`
+                        // and keep scanning inside native code until `batch_cap` matches or EOF.
+                        self.asm.mov_rm(Gpr::Rdx, Mem::disp(STATE, off::BATCH_LEN));
+                        self.asm.mov_rm(Gpr::R9, Mem::disp(STATE, off::BATCH_PTR));
+                        self.asm.mov_rm(Gpr::R8, Mem::disp(STATE, off::MATCH_START));
+                        self.asm.mov_rr(Gpr::Rax, Gpr::Rdx);
+                        self.asm.shl_imm(Gpr::Rax, 4);
+                        self.asm.add_rr(Gpr::R9, Gpr::Rax);
+                        self.asm.mov_mr(Mem::disp(Gpr::R9, 0), Gpr::R8);
+                        self.asm.mov_mr(Mem::disp(Gpr::R9, 8), POS);
+                        self.asm.add_ri(Gpr::Rdx, 1);
+                        self.asm.mov_mr(Mem::disp(STATE, off::BATCH_LEN), Gpr::Rdx);
+                        self.asm.cmp_rr(Gpr::Rdx, Gpr::Rcx);
+                        self.asm.jcc(Cond::Ae, single_exit);
+
+                        self.asm.cmp_rr(POS, Gpr::R8);
+                        self.asm.jcc(Cond::Ne, non_empty);
+                        self.asm.add_ri(POS, 1);
+                        self.asm.bind(non_empty)?;
+                        self.asm.cmp_rr(POS, LEN);
+                        let stop_cond = match self.prog.prefilter {
+                            Prefilter::AsciiStartBitmap(_)
+                            | Prefilter::InnerByteAfterClass { .. } => Cond::Ae,
+                            _ => Cond::A,
+                        };
+                        self.asm.jcc(stop_cond, self.lbl_real_no_match);
+                        self.asm.xor32_rr(BT_SP, BT_SP);
+                        self.asm.jmp(self.lbl_scan_entry);
+
+                        self.asm.bind(single_exit)?;
+                    }
                     self.asm.mov_mr(Mem::disp(STATE, off::MATCH_END), POS);
                     self.asm.mov32_ri(Gpr::Rax, JitStatus::Matched as u32);
                     self.asm.jmp(self.lbl_exit);
@@ -1232,238 +1288,6 @@ mod x64_backend {
                 }
             }
             Ok(())
-        }
-    }
-
-    fn is_tail_match(prog: &Program, mut pc: Pc) -> bool {
-        for _ in 0..8 {
-            match prog.instructions.get(pc.0 as usize) {
-                Some(Inst::Match) => return true,
-                Some(&Inst::Jump(t)) => pc = t,
-                Some(Inst::SaveStart(_) | Inst::SaveEnd(_)) => pc = Pc(pc.0 + 1),
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    fn single_ascii_range(bits: [u64; 2]) -> Option<(u32, u32)> {
-        let count = bits[0].count_ones() + bits[1].count_ones();
-        if count == 0 {
-            return None;
-        }
-        let lo = if bits[0] != 0 {
-            bits[0].trailing_zeros()
-        } else {
-            64 + bits[1].trailing_zeros()
-        };
-        let hi = if bits[1] != 0 {
-            64 + bits[1].ilog2()
-        } else {
-            bits[0].ilog2()
-        };
-        (hi - lo + 1 == count).then_some((lo, hi))
-    }
-
-    fn effective_ranges(cc: &CharClass, width: ElemWidth) -> Vec<(u32, u32)> {
-        let max_u = width.max_unit();
-        let mut out: Vec<(u32, u32)> = cc
-            .ranges()
-            .iter()
-            .filter_map(|&(lo, hi)| {
-                let (a, b) = (lo.max(128), hi.min(max_u));
-                (a <= b).then_some((a, b))
-            })
-            .collect();
-        if out.len() <= 1 {
-            return out;
-        }
-        out.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(out.len());
-        for (lo, hi) in out {
-            if let Some(last) = merged.last_mut()
-                && lo <= last.1.saturating_add(1)
-            {
-                last.1 = last.1.max(hi);
-            } else {
-                merged.push((lo, hi));
-            }
-        }
-        merged
-    }
-
-    const MAX_DISPATCH_BRANCHES: usize = 64;
-    const ALL_ASCII_BITS: [u64; 2] = [u64::MAX, u64::MAX];
-    const NON_LINE_TERM_ASCII_BITS: [u64; 2] = [!((1u64 << 0x0A) | (1u64 << 0x0D)), u64::MAX];
-
-    fn analyze_top_dispatch(prog: &Program) -> Option<TopDispatch> {
-        if !matches!(prog.instructions.first(), Some(Inst::Split { .. })) {
-            return None;
-        }
-        let mut branches = Vec::new();
-        let mut visited = Vec::new();
-        collect_top_branches(prog, Pc(0), &mut visited, &mut branches)?;
-        if branches.len() < 3 {
-            return None;
-        }
-        let mut branch_bits = Vec::with_capacity(branches.len());
-        let mut any_selective = false;
-        for &pc in &branches {
-            let mut seen = Vec::new();
-            let bits = first_ascii_bits(prog, pc, &mut seen, 0);
-            if bits != ALL_ASCII_BITS {
-                any_selective = true;
-            }
-            branch_bits.push(bits);
-        }
-        if !any_selective {
-            return None;
-        }
-
-        let mut entries = [None; 128];
-        let mut stubs: Vec<Vec<Pc>> = Vec::new();
-        for ch in 0u32..128 {
-            let mut cands: Vec<Pc> = Vec::new();
-            for (&pc, &bits) in branches.iter().zip(&branch_bits) {
-                if ascii_bit(bits, ch) {
-                    cands.push(pc);
-                }
-            }
-            entries[ch as usize] = match cands.as_slice() {
-                [] => None,
-                &[only] => Some(DispatchTarget::Single(only)),
-                _ => {
-                    let stub_idx = if let Some(pos) = stubs.iter().position(|s| *s == cands) {
-                        pos
-                    } else {
-                        let idx = stubs.len();
-                        stubs.push(cands);
-                        idx
-                    };
-                    Some(DispatchTarget::Stub(stub_idx))
-                }
-            };
-        }
-        Some(TopDispatch { entries, stubs })
-    }
-
-    fn collect_top_branches(
-        prog: &Program,
-        pc: Pc,
-        visited: &mut Vec<Pc>,
-        out: &mut Vec<Pc>,
-    ) -> Option<()> {
-        if out.len() >= MAX_DISPATCH_BRANCHES || visited.contains(&pc) {
-            return None;
-        }
-        match *prog.instructions.get(pc.0 as usize)? {
-            Inst::Split { first, second } => {
-                visited.push(pc);
-                collect_top_branches(prog, first, visited, out)?;
-                collect_top_branches(prog, second, visited, out)?;
-                visited.pop();
-            }
-            _ => out.push(pc),
-        }
-        Some(())
-    }
-
-    fn cp_ascii_bits(cp: u32, ignore_case: bool) -> [u64; 2] {
-        if cp < 128 {
-            ascii_char_bits(cp, ignore_case)
-        } else {
-            [0, 0]
-        }
-    }
-
-    fn or_bits(a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
-        [a[0] | b[0], a[1] | b[1]]
-    }
-
-    fn first_ascii_bits(prog: &Program, pc: Pc, seen: &mut Vec<Pc>, depth: u8) -> [u64; 2] {
-        if depth >= 24 || seen.contains(&pc) {
-            return ALL_ASCII_BITS;
-        }
-        let Some(&inst) = prog.instructions.get(pc.0 as usize) else {
-            return ALL_ASCII_BITS;
-        };
-        let next = Pc(pc.0 + 1);
-        let recurse = |target: Pc, seen: &mut Vec<Pc>| {
-            seen.push(pc);
-            let res = first_ascii_bits(prog, target, seen, depth + 1);
-            seen.pop();
-            res
-        };
-        match inst {
-            Inst::MatchChar(cp) => cp_ascii_bits(cp, false),
-            Inst::MatchCharNoCase(cp) => cp_ascii_bits(cp, true),
-            Inst::MatchLiteral { len: 0, .. }
-            | Inst::SaveStart(_)
-            | Inst::SaveEnd(_)
-            | Inst::ClearCaptures { .. }
-            | Inst::SetMark(_)
-            | Inst::CheckProgress(_)
-            | Inst::AnchorStart { .. }
-            | Inst::AnchorEnd { .. }
-            | Inst::WordBoundary { .. } => recurse(next, seen),
-            Inst::MatchLiteral {
-                offset,
-                ignore_case,
-                ..
-            } => cp_ascii_bits(prog.literals[offset as usize], ignore_case),
-            Inst::MatchAny { dot_all } => {
-                if dot_all {
-                    ALL_ASCII_BITS
-                } else {
-                    NON_LINE_TERM_ASCII_BITS
-                }
-            }
-            Inst::MatchClass(id) => class_ascii_bits(&prog.classes[id.0 as usize]),
-            Inst::RepeatCharGreedy {
-                ch,
-                min,
-                ignore_case,
-                ..
-            } => {
-                let cur = cp_ascii_bits(ch, ignore_case);
-                if min > 0 {
-                    cur
-                } else {
-                    or_bits(cur, recurse(next, seen))
-                }
-            }
-            Inst::RepeatClassGreedy { class, min, .. } => {
-                let cur = class_ascii_bits(&prog.classes[class.0 as usize]);
-                if min > 0 {
-                    cur
-                } else {
-                    or_bits(cur, recurse(next, seen))
-                }
-            }
-            Inst::RepeatAnyGreedy { dot_all, min, .. } => {
-                let cur = if dot_all {
-                    ALL_ASCII_BITS
-                } else {
-                    NON_LINE_TERM_ASCII_BITS
-                };
-                if min > 0 {
-                    cur
-                } else {
-                    or_bits(cur, recurse(next, seen))
-                }
-            }
-            Inst::Jump(t) => recurse(t, seen),
-            Inst::Split { first, second } => or_bits(recurse(first, seen), recurse(second, seen)),
-            Inst::Match | Inst::Backref { .. } | Inst::Lookaround { .. } => ALL_ASCII_BITS,
-        }
-    }
-
-    fn class_ascii_bits(cc: &CharClass) -> [u64; 2] {
-        let bits = cc.ascii_bits();
-        if cc.is_negated() {
-            [!bits[0], !bits[1]]
-        } else {
-            bits
         }
     }
 }

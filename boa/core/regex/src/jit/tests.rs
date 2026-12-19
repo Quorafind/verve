@@ -21,9 +21,9 @@ fn assert_diff_case(
     let vm = CompiledRegex::compile(pattern, flags).unwrap();
     assert!(vm.can_jit(), "expected can_jit() == true for /{pattern}/");
     let Some(jit) = vm.compile_jit(live) else {
-        #[cfg(target_arch = "x86_64")]
-        panic!("expected compile_jit().is_some() on x86-64 for /{pattern}/");
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        panic!("expected compile_jit().is_some() on JIT target for /{pattern}/");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         return;
     };
     assert!(jit.code_len_latin1() > 0);
@@ -180,9 +180,9 @@ fn bench_js_token_pattern_jit_matches_vm_and_node_v22_golden() {
     let vm = CompiledRegex::compile(TOKEN_PATTERN, Flags::STICKY).unwrap();
     assert!(vm.can_jit());
     let Some(jit) = vm.compile_jit(&live) else {
-        #[cfg(target_arch = "x86_64")]
-        panic!("TOKEN_PATTERN must compile to x86-64 JIT");
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        panic!("TOKEN_PATTERN must compile to native JIT");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         return;
     };
 
@@ -265,9 +265,9 @@ fn bench_js_regex_email_and_date_jit_match_vm_and_node_v22_golden() {
     let date_vm = CompiledRegex::compile(r"\d{4}-\d\d-\d+", Flags::GLOBAL).unwrap();
     assert!(email_vm.can_jit() && date_vm.can_jit());
     let Some(email_jit) = email_vm.compile_jit(&live) else {
-        #[cfg(target_arch = "x86_64")]
-        panic!("email regex must compile to x86-64 JIT");
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        panic!("email regex must compile to native JIT");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         return;
     };
     let date_jit = date_vm.compile_jit(&live).unwrap();
@@ -307,9 +307,9 @@ fn step_limit_catastrophic_backtracking_and_stack_overflow_fallback() {
     let live = Rc::new(LiveCode::unlimited());
     let evil_vm = CompiledRegex::compile("(a+)+b", Flags::empty()).unwrap();
     let Some(evil_jit) = evil_vm.compile_jit(&live) else {
-        #[cfg(target_arch = "x86_64")]
-        panic!("(a+)+b must compile to x86-64 JIT");
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        panic!("(a+)+b must compile to native JIT");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         return;
     };
     let input = format!("{}c", "a".repeat(30));
@@ -392,11 +392,11 @@ fn unsupported_patterns_budget_limits_and_unwind_lifecycle() {
     assert_eq!(one_page_live.live_bytes(), 0);
 
     // Unwind registration on Windows x64 and complete reclamation on drop.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let jit = simple.compile_jit(&live).unwrap();
         assert!(live.live_bytes() > 0);
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
         assert!(
             jit.has_unwind(),
             "Windows x64 ExecRegion must register UnwindSpec"
@@ -408,7 +408,7 @@ fn unsupported_patterns_budget_limits_and_unwind_lifecycle() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn o11_top_dispatch_jump_table_inner_prefilter_and_inline_scan() {
     let live = Rc::new(LiveCode::unlimited());
@@ -489,5 +489,314 @@ fn o11_top_dispatch_jump_table_inner_prefilter_and_inline_scan() {
             re.find_all_utf16(&hay_u16),
             "inline scan utf16 mismatch for /{pat}/"
         );
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn sse2_prefilter_and_batched_latin1_range_scan_match_vm_across_boundaries() {
+    let live = Rc::new(LiveCode::unlimited());
+    let mut text = String::new();
+    for i in 0..160 {
+        let _ = writeln!(
+            text,
+            "pad{:0>3} foo{i} user{i}@example.com tail 2024-01-{:02}",
+            i % 19,
+            (i % 28) + 1
+        );
+    }
+    let hay = text.as_bytes();
+    let mut bt_buf = Vec::new();
+
+    for pat in [r"(\w+)@(\w+)\.com", r"\d{4}-\d\d-\d+", r"foo\d+", r"(a)?$"] {
+        let vm = CompiledRegex::compile(pat, Flags::empty()).unwrap();
+        let jit = vm
+            .compile_jit(&live)
+            .unwrap_or_else(|| panic!("/{pat}/ must compile to native JIT"));
+        let expected: Vec<(usize, usize)> = vm
+            .find_all_latin1(hay)
+            .into_iter()
+            .map(|m| m.range)
+            .collect();
+
+        let mut got = Vec::new();
+        let mut batch = [(0usize, 0usize); 64];
+        let mut pos = 0usize;
+        while pos <= hay.len() {
+            let (n, done) = jit
+                .find_ranges_latin1_batch(hay, pos, DEFAULT_MAX_STEPS, &mut bt_buf, &mut batch)
+                .unwrap();
+            got.extend_from_slice(&batch[..n]);
+            if done || n == 0 {
+                break;
+            }
+            let (ms, me) = batch[n - 1];
+            pos = if ms == me { me + 1 } else { me };
+        }
+        assert_eq!(got, expected, "batched scan mismatch for /{pat}/");
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn prefilter_unaligned_tail_and_empty_match_batch_boundaries() {
+    let live = Rc::new(LiveCode::unlimited());
+    let mut bt_buf = Vec::new();
+
+    // 1. Unaligned offsets across 16/32/48-byte SIMD boundaries and short (< 16B) tails.
+    for pat in [r"(\w+)@(\w+)\.com", r"\d{4}-\d\d-\d+", r"z\d+"] {
+        let vm = CompiledRegex::compile(pat, Flags::empty()).unwrap();
+        let jit = vm.compile_jit(&live).unwrap();
+        for pad_before in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49] {
+            for pad_after in [0usize, 1, 5, 15, 16, 19] {
+                let hay = format!(
+                    "{}a@b.com {}2024-05-09 {}z42{}",
+                    "x".repeat(pad_before),
+                    "y".repeat(pad_before % 13),
+                    "w".repeat(pad_after % 11),
+                    ".".repeat(pad_after),
+                );
+                let bytes = hay.as_bytes();
+                for start in [0usize, 1, pad_before.min(bytes.len()), bytes.len()] {
+                    assert_eq!(
+                        jit.find_latin1(bytes, start),
+                        vm.find_latin1(bytes, start),
+                        "prefilter boundary mismatch for /{pat}/ pad=({pad_before},{pad_after}) start={start}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. > 64 matches including zero-length matches at every boundary.
+    for pat in [r"a?", r"b*", r"\d*"] {
+        let vm = CompiledRegex::compile(pat, Flags::empty()).unwrap();
+        let jit = vm.compile_jit(&live).unwrap();
+        let hay = "a1b2a3b4".repeat(16);
+        let bytes = hay.as_bytes();
+        let expected: Vec<(usize, usize)> = vm
+            .find_all_latin1(bytes)
+            .into_iter()
+            .map(|m| m.range)
+            .collect();
+        assert!(expected.len() > 64);
+
+        let mut got = Vec::new();
+        let mut batch = [(0usize, 0usize); 64];
+        let mut pos = 0usize;
+        while pos <= bytes.len() {
+            let (n, done) = jit
+                .find_ranges_latin1_batch(bytes, pos, DEFAULT_MAX_STEPS, &mut bt_buf, &mut batch)
+                .unwrap();
+            got.extend_from_slice(&batch[..n]);
+            if done || n == 0 {
+                break;
+            }
+            let (ms, me) = batch[n - 1];
+            pos = if ms == me { me + 1 } else { me };
+        }
+        assert_eq!(got, expected, "zero-length batch mismatch for /{pat}/");
+    }
+}
+
+mod a64_offline_tests {
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use boa_masm::exec::UnwindSpec;
+
+    use crate::jit::compile::{ElemWidth, has_top_dispatch};
+    use crate::jit::compile_a64::{A64_REGEX_FRAME_BYTES, emit_bytes};
+    use crate::{CompiledRegex, Flags};
+
+    fn push_shdr(
+        out: &mut Vec<u8>,
+        name: u32,
+        kind: u32,
+        flags: u64,
+        off: u64,
+        size: u64,
+        align: u64,
+    ) {
+        out.extend_from_slice(&name.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0_u64.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&align.to_le_bytes());
+        out.extend_from_slice(&0_u64.to_le_bytes());
+    }
+
+    fn wrap_elf64_aarch64(code: &[u8]) -> Vec<u8> {
+        let shstrtab = b"\0.text\0.shstrtab\0";
+        let code_off: u64 = 64;
+        let code_len = u64::try_from(code.len()).unwrap();
+        let shstr_off = code_off + code_len;
+        let shstr_len = u64::try_from(shstrtab.len()).unwrap();
+        let sh_off = (shstr_off + shstr_len + 7) & !7;
+        let pad = usize::try_from(sh_off - (shstr_off + shstr_len)).unwrap();
+
+        let mut out = Vec::with_capacity(usize::try_from(sh_off).unwrap() + 192);
+        out.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&183_u16.to_le_bytes()); // EM_AARCH64
+        out.extend_from_slice(&1_u32.to_le_bytes());
+        out.extend_from_slice(&0_u64.to_le_bytes());
+        out.extend_from_slice(&0_u64.to_le_bytes());
+        out.extend_from_slice(&sh_off.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&64_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&64_u16.to_le_bytes());
+        out.extend_from_slice(&3_u16.to_le_bytes());
+        out.extend_from_slice(&2_u16.to_le_bytes());
+        out.extend_from_slice(code);
+        out.extend_from_slice(shstrtab);
+        out.resize(out.len() + pad, 0);
+        out.resize(out.len() + 64, 0);
+        push_shdr(&mut out, 1, 1, 0x6, code_off, code_len, 4);
+        push_shdr(&mut out, 7, 3, 0, shstr_off, shstr_len, 1);
+        out
+    }
+
+    struct TempFileGuard(PathBuf);
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
+    }
+
+    fn disassemble_a64(code: &[u8]) -> Option<Vec<String>> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        assert!(!code.is_empty() && code.len().is_multiple_of(4));
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("boa_regex_a64_{}_{id}.o", std::process::id()));
+        let _guard = TempFileGuard(path.clone());
+        std::fs::write(&path, wrap_elf64_aarch64(code)).unwrap();
+
+        let output = match Command::new("llvm-objdump")
+            .args(["-d", "--no-show-raw-insn"])
+            .arg(&path)
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == ErrorKind::NotFound => return None,
+            Err(err) => panic!("failed to invoke llvm-objdump: {err}"),
+        };
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut in_text = false;
+        let mut insns = Vec::new();
+        for line in stdout.lines() {
+            if line.contains("<.text>:") {
+                in_text = true;
+                continue;
+            }
+            if !in_text {
+                continue;
+            }
+            let Some((addr, rest)) = line.split_once(':') else {
+                continue;
+            };
+            if addr.trim().is_empty() || !addr.trim().bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            assert!(
+                !rest.contains("<unknown>") && !rest.contains(".word") && !rest.contains("udf"),
+                "invalid AArch64 regex instruction: {line}"
+            );
+            let text = rest.split("//").next().unwrap_or(rest);
+            let text = text.split('<').next().unwrap_or(text);
+            let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !normalized.is_empty() {
+                insns.push(normalized);
+            }
+        }
+        assert_eq!(insns.len(), code.len() / 4);
+        Some(insns)
+    }
+
+    #[test]
+    fn a64_regex_jit_offline_disassembly_and_frame_verification() {
+        const TOKEN_PATTERN: &str = r#"//[^\n]*|\s+|[A-Za-z_$][\w$]*|\d+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|===|!==|=>|&&|\|\||[+\-*/%<>=!?:;,.(){}\[\]]"#;
+        let cases: &[(&str, Flags)] = &[
+            (TOKEN_PATTERN, Flags::STICKY),
+            (r"(\w+)@(\w+)\.com", Flags::GLOBAL),
+            (r"\d{4}-\d\d-\d+", Flags::GLOBAL),
+            (r"(?:(a)?)*b", Flags::empty()),
+            (r"\bfoo\B|\bbar\b", Flags::IGNORE_CASE),
+            (r"^line.*end$", Flags::MULTILINE),
+            (r"[\u0100-\u0200\u2028]+", Flags::empty()),
+            (r"===|==|=|//|/|abc|a|", Flags::empty()),
+        ];
+
+        UnwindSpec::for_aarch64_fixed_prologue(A64_REGEX_FRAME_BYTES)
+            .validate()
+            .expect("AArch64 regex prologue UnwindSpec is valid");
+
+        for &(pat, flags) in cases {
+            let re = CompiledRegex::compile(pat, flags).unwrap();
+            assert!(re.can_jit(), "/{pat}/ must be JIT-eligible");
+            let prog = re.program();
+            let has_tbl = has_top_dispatch(prog);
+
+            for width in [ElemWidth::Latin1, ElemWidth::Utf16] {
+                let bytes = emit_bytes(prog, width).unwrap_or_else(|e| {
+                    panic!("AArch64 emit failed for /{pat}/ ({width:?}): {e:?}")
+                });
+                assert!(bytes.len().is_multiple_of(4));
+
+                let code_slice = if has_tbl {
+                    let tbl_start = bytes.len() - 128 * 4;
+                    let tbl_bytes = &bytes[tbl_start..];
+                    for chunk in tbl_bytes.chunks_exact(4) {
+                        let rel = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        let target = i64::try_from(tbl_start).unwrap() + i64::from(rel);
+                        let target_usize = usize::try_from(target).unwrap_or(usize::MAX);
+                        assert!(
+                            target_usize < tbl_start && target_usize.is_multiple_of(4),
+                            "invalid AArch64 dispatch table offset {rel} for /{pat}/"
+                        );
+                    }
+                    &bytes[..tbl_start]
+                } else {
+                    bytes.as_slice()
+                };
+
+                if let Some(insns) = disassemble_a64(code_slice) {
+                    assert_eq!(insns[0], "stp x29, x30, [sp, #-0x10]!");
+                    assert_eq!(insns[1], "mov x29, sp");
+                    assert_eq!(insns[2], "sub sp, sp, #0x40");
+                    assert!(
+                        insns.iter().any(|i| i == "add sp, sp, #0x40"),
+                        "missing frame teardown for /{pat}/"
+                    );
+                    assert!(
+                        insns.iter().any(|i| i == "ldp x29, x30, [sp], #0x10"),
+                        "missing fp/lr restore for /{pat}/"
+                    );
+                    assert_eq!(insns.last().map(String::as_str), Some("ret"));
+                    if has_tbl {
+                        assert!(
+                            insns.iter().any(|i| i == "ldrsw x10, [x9, x0, lsl #2]"),
+                            "missing top-dispatch table load for /{pat}/"
+                        );
+                        assert!(
+                            insns.iter().any(|i| i == "br x9"),
+                            "missing top-dispatch indirect branch for /{pat}/"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

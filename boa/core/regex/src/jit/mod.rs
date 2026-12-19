@@ -1,9 +1,13 @@
-//! x86-64 JIT-compiled regular expression runner with prefiltering and VM fallback.
+//! Native JIT-compiled regular expression runner (x86-64 and `AArch64`) with prefiltering and VM fallback.
 
 #![forbid(unsafe_code)]
 
 pub(crate) mod abi;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+mod analysis;
 pub(crate) mod compile;
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) mod compile_a64;
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +25,7 @@ use compile::{ElemWidth, can_jit, compile_program, has_top_dispatch, uses_inline
 
 const DEFAULT_BT_CAP: usize = 512;
 const INLINE_SLOTS: usize = 16;
+const MAX_NATIVE_BATCH: usize = 64;
 
 thread_local! {
     /// Reusable per-thread backtracking buffer for [`JitRegex`]; avoids zeroing 4 KiB on the stack
@@ -178,6 +183,86 @@ impl JitRegex {
         self.search_into_with_bt(input, start, max_steps, bt_buf, Some(caps_out))
     }
 
+    /// Allocation-free batched Latin-1 range scan writing up to `out.len()` `(start, end)` match
+    /// pairs in a single native invocation (amortizing FFI/prologue overhead up to 64x on global
+    /// scans such as `String.prototype.replace`).
+    ///
+    /// Returns `Ok((written, exhausted))` where `written` matches were stored in `out[..written]`
+    /// and `exhausted` is `true` when the end of `input` was reached with no more matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegexError::StepLimitExceeded`] if execution exceeds `max_steps`.
+    pub fn find_ranges_latin1_batch(
+        &self,
+        input: &[u8],
+        start: usize,
+        max_steps: u64,
+        bt_buf: &mut Vec<u64>,
+        out: &mut [(usize, usize)],
+    ) -> Result<(usize, bool), RegexError> {
+        if out.is_empty() || start > input.len() {
+            return Ok((0, true));
+        }
+        let prog = self.fallback.program();
+        let mark_count = usize::from(prog.mark_count);
+        // Native batched loop requires inline outer scan and no progress marks that need per-match
+        // zeroing between successive matches inside the native loop.
+        if !uses_inline_scan(prog) || mark_count != 0 {
+            return match self.find_range_latin1_with_bt(input, start, max_steps, bt_buf)? {
+                Some(range) => {
+                    out[0] = range;
+                    Ok((1, false))
+                }
+                None => Ok((0, true)),
+            };
+        }
+        if bt_buf.len() < DEFAULT_BT_CAP {
+            bt_buf.resize(DEFAULT_BT_CAP, 0);
+        }
+        let bt_slice = &mut bt_buf[..DEFAULT_BT_CAP];
+        let cap_slots = usize::from(prog.capture_count) * 2;
+        let mut captures = Scratch::<i64, INLINE_SLOTS>::new(cap_slots, -1);
+        let cap_slice = captures.as_mut_slice();
+
+        let batch_cap = out.len().min(MAX_NATIVE_BATCH);
+        let mut raw = [0usize; MAX_NATIVE_BATCH * 2];
+        let mut state = Self::make_state(input, start, cap_slice, &mut [], bt_slice, max_steps);
+        state.batch_ptr = raw.as_mut_ptr();
+        state.batch_cap = batch_cap;
+        state.batch_len = 0;
+
+        let status = trampoline::invoke(&self.latin1, &mut state);
+        let written = state.batch_len.min(batch_cap);
+        for (dst, pair) in out[..written]
+            .iter_mut()
+            .zip(raw[..written * 2].chunks_exact(2))
+        {
+            *dst = (pair[0], pair[1]);
+        }
+        match status {
+            JitStatus::Matched => Ok((written, false)),
+            JitStatus::NoMatch => Ok((written, true)),
+            JitStatus::StepLimit => Err(RegexError::StepLimitExceeded),
+            JitStatus::StackOverflow => {
+                if written > 0 {
+                    Ok((written, false))
+                } else {
+                    match self
+                        .fallback
+                        .search(input, state.match_start, state.steps_left)?
+                    {
+                        Some(m) => {
+                            out[0] = m.range;
+                            Ok((1, false))
+                        }
+                        None => Ok((0, true)),
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     fn make_state<I: JitInput + ?Sized>(
         input: &I,
@@ -202,6 +287,9 @@ impl JitRegex {
             mark_count: mark_slice.len(),
             steps_left,
             status: JitStatus::NoMatch as u32,
+            batch_ptr: core::ptr::null_mut(),
+            batch_cap: 0,
+            batch_len: 0,
         }
     }
 
@@ -489,6 +577,9 @@ impl JitRegex {
                 mark_count: mark_slice.len(),
                 steps_left: max_steps,
                 status: JitStatus::NoMatch as u32,
+                batch_ptr: core::ptr::null_mut(),
+                batch_cap: 0,
+                batch_len: 0,
             };
             return match trampoline::invoke(region, &mut state) {
                 JitStatus::Matched => (Ok(Some(build_match(&state, cap_slice))), false),
@@ -529,6 +620,9 @@ impl JitRegex {
                 mark_count: mark_slice.len(),
                 steps_left,
                 status: JitStatus::NoMatch as u32,
+                batch_ptr: core::ptr::null_mut(),
+                batch_cap: 0,
+                batch_len: 0,
             };
 
             let status = trampoline::invoke(region, &mut state);

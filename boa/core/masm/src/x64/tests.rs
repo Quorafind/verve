@@ -370,8 +370,8 @@ fn bytes_control_flow() {
     assert_eq!(encode(|a| a.jmp_r(Gpr::R11)), [0x41, 0xFF, 0xE3]);
     assert_eq!(encode(|a| a.call_r(Gpr::Rax)), [0xFF, 0xD0]);
     assert_eq!(encode(|a| a.call_r(Gpr::R10)), [0x41, 0xFF, 0xD2]);
-    assert_eq!(encode(Assembler::ret), [0xC3]);
-    assert_eq!(encode(Assembler::nop), [0x90]);
+    assert_eq!(encode(Assembler::<X64>::ret), [0xC3]);
+    assert_eq!(encode(Assembler::<X64>::nop), [0x90]);
     assert_eq!(encode(Assembler::int3), [0xCC]);
     assert_eq!(encode(Assembler::ud2), [0x0F, 0x0B]);
 }
@@ -1262,5 +1262,58 @@ mod exec_tests {
 
         assert_eq!(func(3, 5), 135);
         assert_eq!(func(-10, 4), 43);
+    }
+
+    #[test]
+    fn bytes_and_exec_sse2_byte_prefilter() {
+        assert_eq!(
+            encode(|a| a.punpcklqdq(Xmm::Xmm0, Xmm::Xmm0)),
+            [0x66, 0x0F, 0x6C, 0xC0]
+        );
+        assert_eq!(
+            encode(|a| a.movdqu_rm(
+                Xmm::Xmm1,
+                Mem::indexed(Gpr::R12, Gpr::R8, crate::x64::Scale::X1, 0)
+            )),
+            [0xF3, 0x43, 0x0F, 0x6F, 0x0C, 0x04]
+        );
+        assert_eq!(
+            encode(|a| a.pcmpeqb(Xmm::Xmm1, Xmm::Xmm0)),
+            [0x66, 0x0F, 0x74, 0xC8]
+        );
+        assert_eq!(
+            encode(|a| a.pmovmskb(Gpr::Rax, Xmm::Xmm1)),
+            [0x66, 0x0F, 0xD7, 0xC1]
+        );
+        assert_eq!(
+            encode(|a| a.bsf32_rr(Gpr::Rax, Gpr::Rax)),
+            [0x0F, 0xBC, 0xC0]
+        );
+
+        // Execute a 16-byte SSE2 find-byte routine: `fn(ptr: *const u8) -> i64`.
+        let code = encode(|a| {
+            let not_found = a.new_label();
+            a.mov_ri64(Gpr::R10, u64::from_ne_bytes([b'@'; 8]));
+            a.movq_xg(Xmm::Xmm0, Gpr::R10);
+            a.punpcklqdq(Xmm::Xmm0, Xmm::Xmm0);
+            a.movdqu_rm(Xmm::Xmm1, Mem::base(ARG0));
+            a.pcmpeqb(Xmm::Xmm1, Xmm::Xmm0);
+            a.pmovmskb(Gpr::Rax, Xmm::Xmm1);
+            a.test32_rr(Gpr::Rax, Gpr::Rax);
+            a.jcc(Cond::E, not_found);
+            a.bsf32_rr(Gpr::Rax, Gpr::Rax);
+            a.ret();
+            a.bind(not_found).unwrap();
+            a.mov_ri64(Gpr::Rax, u64::MAX);
+            a.ret();
+        });
+        let exec = ExecBuf::new(&code);
+        // SAFETY: `exec` contains valid RX x86-64 code reading 16 bytes from `ptr`.
+        let find_at: extern "C" fn(*const u8) -> i64 =
+            unsafe { core::mem::transmute(exec.entry()) };
+        assert_eq!(find_at(b"0123456789abcdef".as_ptr()), -1);
+        assert_eq!(find_at(b"@123456789abcdef".as_ptr()), 0);
+        assert_eq!(find_at(b"0123456789a@cdef".as_ptr()), 11);
+        assert_eq!(find_at(b"0123456789abcde@".as_ptr()), 15);
     }
 }

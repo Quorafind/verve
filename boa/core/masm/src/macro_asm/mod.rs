@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aarch64;
 pub mod x64;
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ use boa_jit_abi::{RuntimeFn, ValueTag};
 
 use crate::{Arch, AsmError, Label};
 
+pub use aarch64::{AArch64MacroAssembler, AArch64Regs, aarch64_fixed_prologue_size};
 pub use x64::{X64MacroAssembler, X64Regs, align_frame_bytes, fixed_prologue_size};
 
 /// General-purpose register type for a [`MacroAssembler`] backend.

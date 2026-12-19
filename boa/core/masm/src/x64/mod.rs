@@ -567,4 +567,29 @@ impl Assembler<X64> {
     pub fn andpd(&mut self, dst: Xmm, src: Xmm) {
         emit_sse_rr(self, 0x66, &[0x0F, 0x54], false, dst.code(), src.code());
     }
+
+    /// Emits `punpcklqdq dst, src` (unpack and interleave low 64-bit lanes into `dst`).
+    pub fn punpcklqdq(&mut self, dst: Xmm, src: Xmm) {
+        emit_sse_rr(self, 0x66, &[0x0F, 0x6C], false, dst.code(), src.code());
+    }
+
+    /// Emits `movdqu dst, xmmword ptr [src]` (unaligned 128-bit vector load into `XMM`).
+    pub fn movdqu_rm(&mut self, dst: Xmm, src: Mem) {
+        emit_sse_rm(self, 0xF3, &[0x0F, 0x6F], false, dst.code(), src);
+    }
+
+    /// Emits `pcmpeqb dst, src` (compare packed bytes for equality, setting matching lanes to `0xFF`).
+    pub fn pcmpeqb(&mut self, dst: Xmm, src: Xmm) {
+        emit_sse_rr(self, 0x66, &[0x0F, 0x74], false, dst.code(), src.code());
+    }
+
+    /// Emits `pmovmskb dst32, src` (extract MSB of each of the 16 byte lanes into `dst`).
+    pub fn pmovmskb(&mut self, dst: Gpr, src: Xmm) {
+        emit_sse_rr(self, 0x66, &[0x0F, 0xD7], false, dst.code(), src.code());
+    }
+
+    /// Emits `bsf dst32, src32` (bit scan forward: index of least-significant set bit in `src`).
+    pub fn bsf32_rr(&mut self, dst: Gpr, src: Gpr) {
+        emit_rr(self, false, &[0x0F, 0xBC], dst.code(), src.code(), false);
+    }
 }
