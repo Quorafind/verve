@@ -2,11 +2,13 @@
 # What a release binary weighs, against the baseline recorded in docs/electron/size.md, and
 # the crates it carries. Builds exactly one configuration; CI fails past --max-bytes.
 #
-#   scripts/size-report.sh                                   # default features
-#   scripts/size-report.sh --features wasm                   # the Electron feature set
+#   scripts/size-report.sh                                         # default features
+#   scripts/size-report.sh --features wasm                         # the Electron feature set
+#   scripts/size-report.sh --package verve-gpui --bin electron --features jit
 #   scripts/size-report.sh --profile dist --max-bytes 25165824
 set -euo pipefail
 
+pkg=""
 bin=verve
 features=""
 profile=release
@@ -15,6 +17,7 @@ bloat=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        -p|--package) pkg="$2"; shift 2 ;;
         --bin) bin="$2"; shift 2 ;;
         --features) features="$2"; shift 2 ;;
         --profile) profile="$2"; shift 2 ;;
@@ -27,6 +30,11 @@ done
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
+pkg_args=()
+if [ -n "$pkg" ]; then
+    pkg_args=(-p "$pkg")
+fi
+
 feature_args=()
 if [ -n "$features" ] && [ "$features" != none ]; then
     feature_args=(--no-default-features --features "$features")
@@ -35,7 +43,7 @@ elif [ "$features" = none ]; then
 fi
 
 echo "building $bin ($profile) with ${features:-default features}"
-cargo build --profile "$profile" --bin "$bin" "${feature_args[@]}"
+cargo build --profile "$profile" "${pkg_args[@]}" --bin "$bin" "${feature_args[@]}"
 
 binary="target/$profile/$bin"
 if [ ! -f "$binary" ]; then
@@ -58,7 +66,7 @@ fi
 echo "$line"
 
 if [ "$bloat" = 1 ]; then
-    cargo bloat --profile "$profile" --bin "$bin" --crates -n 20 "${feature_args[@]}"
+    cargo bloat --profile "$profile" "${pkg_args[@]}" --bin "$bin" --crates -n 20 "${feature_args[@]}"
 fi
 
 if [ "$max_bytes" -gt 0 ] && [ "$bytes" -gt "$max_bytes" ]; then

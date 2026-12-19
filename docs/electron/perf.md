@@ -188,6 +188,8 @@ Paste each script's rows. The tables carry the script's own header.
 
 ### Code cache (second start, same profile)
 
+> 状态更新（2026-12）：下表为 P42 第一阶段（接线前）的历史基线记录。主进程 CJS、渲染器 ESM 与经典 `<script>`（外链及 ≥4 KiB 内联脚本）的代码缓存已在 P42 2a / P46 全面接线（`crates/verve-electron/src/hub/code_cache.rs`）；剩余待补项为 `preload.rs` 代码缓存接线与多渲染器并发 flush 保护。
+
 | Measure | Runtime | Run | Isolate | Code cache |
 |---|---|---|---|---|
 | code cache | verve | 1 | main | |

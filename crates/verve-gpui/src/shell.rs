@@ -351,6 +351,11 @@ impl Shell {
         let opened = window::primary(cx).and_then(|display| window::open(opening, &display, cx));
         match opened {
             Some(window) => {
+                // Pull any display list the renderer already published while the window/GPU was
+                // being created, so `ShowWindow`'s first paint draws the real page instead of a
+                // blank frame.
+                draw_window(&self.hub, &mut self.inspectors, &window, cx);
+                window.start(options, cx);
                 self.windows.insert(id, window);
             }
             None => self.hub.from_shell(FromShell::Window {
@@ -412,39 +417,41 @@ impl Shell {
     fn draw(&mut self, cx: &mut AsyncApp) {
         verve_electron::memtrace::SHELL_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for window in self.windows.values() {
-            verve_electron::trace::mark(verve_electron::trace::Point::ShellDraw);
-            // The document the view is of: read before the view is taken, so a view of the old
-            // document is never tagged with the new one's number.
-            let generation = self.hub.page_generation(window.contents);
-            let Some(view) = self.hub.renderer_view(window.contents) else {
-                continue;
-            };
-            verve_electron::trace::mark(verve_electron::trace::Point::ShellView);
-            window.note_document(generation, cx);
-            if view.wants_frame {
-                let throttled = self
-                    .hub
-                    .preferences_of(window.contents)
-                    .is_none_or(|prefs| prefs.background_throttling);
-                window.ask_frame(throttled, cx);
-            }
-            if let Some(update) = &view.update {
-                let page = (view.ime_rect, view.applied, &view.gliding[..]);
-                window.show_page(update.snapshot.clone(), page, cx);
-            }
-            // The pictures first: the list that names them is drawn with them.
-            window.show_images(view.images, cx);
-            window.show_videos(view.videos, cx);
-            let list = view.display_list;
-            self.inspectors
-                .page(window.contents, generation, view.update, list.clone(), cx);
-            if let Some(list) = list {
-                window.show_list(list, cx);
-            }
-            // After the list: the pop-up hangs from the select's box in it.
-            if let Some(select) = view.open_select {
-                window.open_popup(select, cx);
-            }
+            draw_window(&self.hub, &mut self.inspectors, window, cx);
         }
+    }
+}
+
+fn draw_window(hub: &Arc<Hub>, inspectors: &mut Inspectors, window: &Window, cx: &mut AsyncApp) {
+    verve_electron::trace::mark(verve_electron::trace::Point::ShellDraw);
+    // The document the view is of: read before the view is taken, so a view of the old
+    // document is never tagged with the new one's number.
+    let generation = hub.page_generation(window.contents);
+    let Some(view) = hub.renderer_view(window.contents) else {
+        return;
+    };
+    verve_electron::trace::mark(verve_electron::trace::Point::ShellView);
+    window.note_document(generation, cx);
+    if view.wants_frame {
+        let throttled = hub
+            .preferences_of(window.contents)
+            .is_none_or(|prefs| prefs.background_throttling);
+        window.ask_frame(throttled, cx);
+    }
+    if let Some(update) = &view.update {
+        let page = (view.ime_rect, view.applied, &view.gliding[..]);
+        window.show_page(update.snapshot.clone(), page, cx);
+    }
+    // The pictures first: the list that names them is drawn with them.
+    window.show_images(view.images, cx);
+    window.show_videos(view.videos, cx);
+    let list = view.display_list;
+    inspectors.page(window.contents, generation, view.update, list.clone(), cx);
+    if let Some(list) = list {
+        window.show_list(list, cx);
+    }
+    // After the list: the pop-up hangs from the select's box in it.
+    if let Some(select) = view.open_select {
+        window.open_popup(select, cx);
     }
 }

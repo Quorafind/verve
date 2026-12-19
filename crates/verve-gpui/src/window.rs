@@ -221,7 +221,6 @@ pub(crate) fn open(opening: Opening, display: &Display, cx: &mut AsyncApp) -> Op
         frame_due: Rc::new(Cell::new(Instant::now())),
     };
     window.guard(cx, options.closable, (hub, inbox), id);
-    window.start(options, cx);
     Some(window)
 }
 
@@ -325,7 +324,7 @@ impl Window {
 
     /// The window is complete: it is shown and covers its display as the options say, and the page
     /// and the main process are told its handle.
-    fn start(&self, options: &WindowOptions, cx: &mut AsyncApp) {
+    pub(crate) fn start(&self, options: &WindowOptions, cx: &mut AsyncApp) {
         if options.always_on_top || options.kiosk {
             self.native.set_always_on_top(true);
         }
@@ -406,9 +405,15 @@ impl Window {
 
     /// Shows the window and asks for a frame, so that `FirstPaint` comes though no page changed.
     fn show_now(&self, activate: bool, cx: &mut AsyncApp) {
+        let painted_before = self.reporter.is_painted();
         self.native.show(activate);
         verve_electron::trace::mark(verve_electron::trace::Point::NativeShown);
-        self.show(|_| {}, cx);
+        // When `native.show` already completed the synchronous first paint with a preloaded
+        // display list, skip the redundant `cx.notify()` that would immediately draw a second
+        // identical startup frame.
+        if painted_before || !self.reporter.is_painted() {
+            self.show(|_| {}, cx);
+        }
         verve_electron::trace::mark(verve_electron::trace::Point::WindowShown);
     }
 

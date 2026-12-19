@@ -9,7 +9,7 @@
 cargo fmt --all --check
 bash scripts/style-check.sh
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p <改动的 crate>          # 总控合并前再跑全量
+bash scripts/test.sh changed <基线>   # Windows 用 scripts/test.ps1 changed <基线>，详见 docs/testing.md
 ```
 
 分支先 rebase 到最新的基线（`docs/electron-plan`，合并后是 `main`），再跑。
@@ -54,6 +54,7 @@ git rebase --exec 'cargo fmt --all --check && bash scripts/style-check.sh' <基�
 ## 5. 范围与契约
 
 - [ ] 只改了任务书「修改」允许的文件；越界的改动单独 commit 并说明理由（如 P23 改 `src/dom_events.rs`）。
+- [ ] 测试组织符合 [`docs/testing.md`](../testing.md)：未在 `tests/` 根目录随意新增零散顶层 `.rs` 文件；新 `#[ignore]` 均带标准前缀（`bench:`/`gui:`/`net:`/`corpus:`/`slow:`）；新增独立功能测试入口已同步更新 `scripts/test.{ps1,sh}` 与 [`docs/testing.md`](../testing.md)。
 - [ ] 契约变更有单独的 docs commit，并同步到 `P02` 汇总表或相关包文档。
 - [ ] 「状态」一节写清：完成/未完成、哪些只 check 过、给其他包的备注。
 

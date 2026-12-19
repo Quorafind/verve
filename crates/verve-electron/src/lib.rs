@@ -31,6 +31,7 @@ pub mod log;
 pub mod main_guest;
 mod media_host;
 pub mod memtrace;
+#[cfg(feature = "diagnostics")]
 mod memtrace_os;
 pub mod menu;
 pub mod msg;

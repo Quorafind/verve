@@ -27,7 +27,10 @@ macOS：把 `Contents/MacOS/<App>` 换成 Verve 的可执行文件（Mach-O，�
 
 ## 已知限制
 
-- `app.asar.unpacked` 里的 `.node` 原生模块在 v1 不可用（P50）。
+- `.node` 原生模块（`v0.2.0` / `electron v39.2.0-verve.2` 起已默认启用 `verve-napi`）：
+  - **支持**：基于 **Node-API（N-API v1–v10）** 的预编译 `.node` 模块（如 `napi-rs`、`node-addon-api`、纯 C Node-API 模块，以及依赖常见 `uv_async`/`uv_queue_work`/`uv_mutex`/`uv_thread` 等最小 libuv 垫片的模块）可直接加载，无需针对 Verve 重编译；`app.asar.unpacked/` 中的模块直接从磁盘加载并解析同目录依赖库，打进 `app.asar` 内的单文件模块会自动释放到独占临时目录加载并在退出时清理。
+  - **不支持**：直接链接 V8 / NAN C++ ABI 符号的旧模块（如 `better-sqlite3`、旧版 `node-pty`、`robotjs`）或重度依赖完整 libuv 的模块会在 `require()`/`process.dlopen()` 时抛出 `ERR_DLOPEN_FAILED`（重新编译也无法工作），需替换为 N-API 同类包、WASM/纯 JS 或独立子进程方案。
+  - **崩溃隔离差异**：Verve 为单进程多线程 Isolate 架构，第三方 `.node` 内部发生段错误/内存越界会直接导致整个应用进程退出。
 - 应用若用 electron-builder / `@electron/packager` 启用了 `EnableEmbeddedAsarIntegrityValidation`，完整性记录在**原 exe**
   的 `INTEGRITY/ELECTRONASAR` 资源里。换成 Verve 的 exe 之后这个资源没了：Verve 的 fuse 默认是关的，所以应用照常启动；
   如果你用 `@electron/fuses` 把 Verve 的这个 fuse 打开，Verve 会找不到记录并以 `FATAL: FindResource failed.` 退出。要么保持 fuse 关，
@@ -45,3 +48,5 @@ macOS：把 `Contents/MacOS/<App>` 换成 Verve 的可执行文件（Mach-O，�
 
 2026-11-27：用 `@electron/packager` 20.3.0 产出的 win32 应用目录，把 `<App>.exe` 换成（没有 Windows 资源的）Verve exe，
 应用启动并正常退出。P41 L1 的 electron-builder 示例应用没有在这里试（没有安装程序，也不运行安装程序）；放进 P40 的手工检查清单。
+
+2026-12（v39.2.0-verve.1–v39.2.0-verve.3）：Verve `electron.exe` 已内置 Windows 图标/版本资源、JIT v2 与 N-API v10 符号导出，并在 Windows 10 x64 上通过 Obsidian 1.9.14 原地替换验收（启动 561 ms、空闲内存 249.6 MiB）。

@@ -104,7 +104,7 @@ impl MainGuest {
             return;
         }
         self.runtime.run_microtasks();
-        self.runtime.collect_garbage();
+        self.runtime.trim_idle_memory();
         crate::allocator::purge();
         self.idle_swept = true;
     }

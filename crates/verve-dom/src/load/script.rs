@@ -337,7 +337,11 @@ fn schedule(context: &mut Context, node: NodeId, prepared: Prepared, parser: boo
             module,
             None,
             prepared.text,
-            Status::Ready,
+            if module {
+                Status::Fetching
+            } else {
+                Status::Ready
+            },
         );
     };
     let flow = match (parser, module, prepared.is_async, prepared.defer) {

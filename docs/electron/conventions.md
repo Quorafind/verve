@@ -63,7 +63,8 @@
 
 - **先写，少编译**：一块完整功能写完再验证，不要每改几行就编译。
 - **验证首选 `cargo check -p <crate>`**（加 `--tests` 检查测试代码），不用 `cargo build`。
-- 不跑 release 构建、不跑全量 `cargo test --workspace`；测试在 check 通过后用 `-p <crate> --test <name>` 缩小范围跑。
+- 不跑 release 构建、不跑全量 `cargo test --workspace`；测试在 check 通过后统一通过 `scripts/test.ps1` / `scripts/test.sh`
+  按模块与子功能缩小范围跑（完整速查与增量跑法见 [`docs/testing.md`](../testing.md)）。
 - 全量测试与 release 体积测量由总控在合并前统一跑；「状态」里写明哪些验收是 check 过的、哪些测试实际跑过。
 - `CARGO_BUILD_JOBS` 由总控设置，不要自行调大。
 - **性能线例外**（P60–P67，以及 P42）：测量需要 release 构建，允许 `cargo build --release --bin verve`（或任务书写明的 bin）与 `--profile profiling`。
@@ -72,17 +73,23 @@
 
 ## 测试
 
+**完整的模块/功能速查表、`#[ignore]` 分类规范与目录纪律见 [`docs/testing.md`](../testing.md)。** 下面是要点：
+
+- 统一使用 `scripts/test.ps1 <module> [feature]`（Windows）或 `bash scripts/test.sh <module> [feature]`（Linux/macOS）运行精准模块/功能测试，
+  提交前可用 `scripts/test.ps1 changed`（或 `--dry-run`）只跑本次变更涉及的最小测试集。
+- **禁止在 `tests/` 根目录随意新增零散顶层 `.rs` 文件**：新测试用例必须归入对应模块的功能测试文件或子目录模块；
+  若确需新增独立功能入口，必须同步更新 `scripts/test.ps1`、`scripts/test.sh` 与 [`docs/testing.md`](../testing.md)。
 - 单元/集成测试放在所在 crate 的 `tests/`。Electron 行为的端到端验收用 P00 的无头夹具：
-  `cargo test -p verve-electron --test <name>`，不需要显示器、不需要 GPU。
+  `scripts/test.ps1 electron <feature>`（底层为 `cargo test -p verve-electron --test <name>`），不需要显示器、不需要 GPU。
 - 每个对外 API 至少一个测试；行为以**真实 Electron 39** 为准。拿不准时在 PR 里附上用真实
   Electron 跑出的结果（脚本 + 输出），测试里把期望值冻结下来（参考 `tests/network.rs` 冻结
   Node 观测值的做法）。
 - 环境变量 `VERVE_NO_SYSTEM_DIALOGS` 的意思是“Shell 不碰桌面”：不弹系统对话框，不建原生菜单、托盘图标和全局快捷键。
-  跑真实 Shell 的测试（`verve-gpui` 的二进制测试）都要设它；碰桌面的测试标 `#[ignore = "touches the desktop"]`。
+  跑真实 Shell 的测试（`verve-gpui` 的二进制测试）都要设它（`scripts/test.{ps1,sh} gpui` 已自动设置）。
 - 环境变量 `VERVE_STDERR_FILE`：欢迎页给它起的进程指定 stderr 文件（P40，12.2）。只有名字是 `verve-start-<父进程号>-<数字>.log`、在临时目录里、已存在且为空的普通文件才被采用；进程取走后即从环境里删掉。
-- 需要联网或 npm 的测试标 `#[ignore]`，并在包文档里写如何准备夹具。
+- 所有 `#[ignore]` 必须按 [`docs/testing.md`](../testing.md) §3 注明标准分类前缀（`bench:` / `gui:` / `net:` / `corpus:` / `slow:`），禁止裸写无原因的 `#[ignore]`。
 - 完成前必须自查通过：`cargo fmt --all --check`、`bash scripts/style-check.sh`、`cargo clippy -p <你的 crate> --all-targets -- -D warnings`，
-  以及你的包列出的验收命令；全量 `cargo test --workspace` 由总控在合并前跑。
+  以及 `scripts/test.{ps1,sh}` 对应的模块/功能验收命令；全量测试由总控在合并前或 CI 统一跑。
 
 ## Commit
 

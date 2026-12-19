@@ -18,7 +18,7 @@ gpui = { workspace = true }
 gpui_platform = { workspace = true }
 # A wake from any thread, turned into a task on the OS thread by the shell's pump.
 async-channel = "2"
-verve-electron = { path = "../verve-electron" }
+verve-electron = { path = "../verve-electron", default-features = false }
 # Shared page-level protocol and Electron-free GPUI webview component.
 verve-page = { path = "../verve-page" }
 verve-webview = { path = "../verve-webview" }
@@ -84,8 +84,10 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 # The `electron` binary with Boa's JIT in its isolates (`crates/verve-electron`'s `jit`); see
 # `docs/jit.md`. Off by default.
 jit = ["verve-electron/jit"]
+# Runtime diagnostics (`VERVE_TRACE_STARTUP`, `VERVE_TRACE_MEMORY`, `VERVE_JS_PROFILE`).
+diagnostics = ["verve-electron/diagnostics", "verve/diagnostics"]
 # Counts the live bytes of each thread for `VERVE_TRACE_MEMORY` (`crates/verve-electron/src/alloc_trace.rs`).
-alloc-trace = ["verve-electron/alloc-trace"]
+alloc-trace = ["verve-electron/alloc-trace", "diagnostics"]
 
 [lints]
 workspace = true

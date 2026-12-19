@@ -77,11 +77,15 @@ windows-sys = { version = "0.61", features = [
 serde_json = "1"
 
 [features]
+default = ["diagnostics"]
+# Runtime diagnostics (`VERVE_TRACE_STARTUP`, `VERVE_TRACE_MEMORY`, `VERVE_JS_PROFILE`).
+# Disabled by default in the shipping `electron` binary (`verve-gpui`) to reduce binary size.
+diagnostics = ["verve/diagnostics"]
 # Boa's JIT in every isolate (see `docs/jit.md`); `VERVE_JIT=0` switches it off at run time.
 jit = ["verve/jit"]
 # A counting global allocator for the memory trace (`alloc_<thread>`); see `alloc_trace.rs`. Only the
 # `electron` binary installs it, and only when this is on.
-alloc-trace = []
+alloc-trace = ["diagnostics"]
 # Opt-in native OS HTML5 media decoding backend (off by default to protect the 40 MiB budget).
 media = ["verve-page/media"]
 

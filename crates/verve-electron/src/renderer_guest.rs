@@ -187,6 +187,7 @@ impl RendererGuest {
             return;
         }
         self.document.sweep(&mut self.runtime);
+        self.runtime.trim_idle_memory();
         crate::allocator::purge();
         self.idle_swept = true;
     }

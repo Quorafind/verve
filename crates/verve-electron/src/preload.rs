@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use boa_engine::heap::{HeapObj, HeapVal};
-use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, Source, js_string};
+use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
 use verve::native::{self, arg};
 use verve::vfs::Overlay;
 use verve::{MAIN_WORLD, Runtime, WorldId, current_world};
@@ -473,9 +473,10 @@ fn execute(
         )
     };
     let text = format!("{wrapper}{source}\n}})");
-    let function = context
-        .eval(Source::from_reader(text.as_bytes(), Some(path)))
-        .map_err(|e| fail(e, context))?;
+    let path_str = path.to_string_lossy();
+    let script =
+        verve::classic_script(&text, &path_str, true, context).map_err(|e| fail(e, context))?;
+    let function = script.evaluate(context).map_err(|e| fail(e, context))?;
     verve::call(context, &function, &this, &args).map_err(|e| fail(e, context))?;
     Ok(())
 }

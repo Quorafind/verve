@@ -336,7 +336,11 @@ impl Computed {
             refreshed.compared = pass.compared;
             return refreshed;
         }
-        if touched.values().any(|touch| *touch == Touch::Children) {
+        if touched.values().any(|touch| *touch == Touch::Children)
+            || changed
+                .iter()
+                .any(|id| dom.get(*id).and_then(|n| n.tag()) == Some("details"))
+        {
             self.boxes.mark_dirty();
         }
         let roots = reach::roots(dom, styler.features(), changed, touched, child_from);
@@ -509,7 +513,7 @@ impl Computed {
                     }
                 };
             if descend {
-                for child in dom.flat_children(id) {
+                for child in dom.style_children(id) {
                     let next = if dom.is_iframe_document_root(child) {
                         Arc::new(Style::new())
                     } else {

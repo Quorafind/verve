@@ -1,10 +1,12 @@
 # What a release binary weighs, against the baseline recorded in docs/electron/size.md, and
 # the crates it carries. Builds exactly one configuration; CI fails past -MaxBytes.
 #
-#   scripts/size-report.ps1                                   # default features
-#   scripts/size-report.ps1 -Features wasm                    # the Electron feature set
-#   scripts/size-report.ps1 -Profile dist -MaxBytes 25165824  # the shipping budget
+#   scripts/size-report.ps1                                        # default features
+#   scripts/size-report.ps1 -Features wasm                         # the Electron feature set
+#   scripts/size-report.ps1 -Package verve-gpui -Bin electron -Features jit
+#   scripts/size-report.ps1 -Profile dist -MaxBytes 25165824       # the shipping budget
 param(
+    [string]$Package = "",
     [string]$Bin = "verve",
     [string[]]$Features = @(),
     [ValidateSet("release", "dist")]
@@ -17,6 +19,11 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+$pkgArgs = @()
+if ($Package -ne "") {
+    $pkgArgs = @("-p", $Package)
+}
+
 $featureArgs = @()
 if ($Features.Count -gt 0 -and $Features -ne @("none")) {
     $featureArgs = @("--no-default-features", "--features", ($Features -join ","))
@@ -26,7 +33,7 @@ if ($Features.Count -gt 0 -and $Features -ne @("none")) {
 
 $shown = if ($Features.Count -gt 0) { $Features -join "," } else { "default features" }
 Write-Host "building $Bin ($Profile) with $shown"
-cargo build --profile $Profile --bin $Bin @featureArgs
+cargo build --profile $Profile @pkgArgs --bin $Bin @featureArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $binary = Join-Path $root "target/$Profile/$Bin.exe"
@@ -51,7 +58,7 @@ if ($baseline) {
 Write-Host $line
 
 if (-not $NoBloat) {
-    $bloatArgs = @("bloat", "--profile", $Profile, "--bin", $Bin, "--crates", "-n", "20")
+    $bloatArgs = @("bloat", "--profile", $Profile) + $pkgArgs + @("--bin", $Bin, "--crates", "-n", "20")
     $bloatArgs += $featureArgs
     cargo @bloatArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

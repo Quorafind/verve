@@ -104,7 +104,7 @@ fn pass_down(
                 .animated(n, state.now)
                 .is_some_and(|a| a.contains_key(property))
         };
-        let mut stack = state.dom.flat_children(node);
+        let mut stack = state.dom.style_children(node);
         while let Some(child) = stack.pop() {
             let Some(style) = computed.cascaded(child) else {
                 continue;
@@ -115,7 +115,7 @@ fn pass_down(
             }
             let entry = shown.entry(child).or_insert_with(|| style.clone());
             Arc::make_mut(entry).insert(property.clone(), value.clone());
-            stack.extend(state.dom.flat_children(child));
+            stack.extend(state.dom.style_children(child));
         }
     }
 }

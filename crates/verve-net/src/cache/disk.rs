@@ -158,6 +158,9 @@ impl Disk {
         if bytes.len() > self.entry_limit() || fs::create_dir_all(&self.folder).is_err() {
             return;
         }
+        // Finish the startup scan before creating any new `.partial` file so a concurrent writer
+        // cannot trigger `scan()` and delete this in-flight `.partial` file before rename.
+        self.with_index(|_| {});
         let name = name_of(key);
         let write = self.writes.fetch_add(1, Ordering::Relaxed);
         let partial = self.folder.join(format!("{name}.{write}{PARTIAL}"));

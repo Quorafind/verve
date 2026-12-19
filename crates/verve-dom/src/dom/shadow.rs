@@ -280,6 +280,26 @@ impl Dom {
     /// `<details>` that is not open draws only its first `<summary>`: the rest is its hidden
     /// content, which Chromium keeps out of the flat tree's boxes the same way.
     pub fn flat_children(&self, id: NodeId) -> Vec<NodeId> {
+        if self.shadow_root(id).is_none()
+            && self.get(id).and_then(|n| n.tag()) == Some("details")
+            && self.get_attr(id, "open").is_none()
+        {
+            return self
+                .children(id)
+                .iter()
+                .copied()
+                .find(|child| self.get(*child).and_then(|n| n.tag()) == Some("summary"))
+                .into_iter()
+                .collect();
+        }
+        self.style_children(id)
+    }
+
+    /// The children style cascade and inherited animations walk: the same tree as
+    /// [`Self::flat_children`], except a closed `<details>` keeps its hidden children so their
+    /// computed styles stay cached and inherit ancestor animations even though no boxes are laid
+    /// out for them.
+    pub fn style_children(&self, id: NodeId) -> Vec<NodeId> {
         if let Some(root) = self.shadow_root(id) {
             return self.children(root).to_vec();
         }
@@ -291,17 +311,6 @@ impl Dom {
             if !assigned.is_empty() {
                 return assigned;
             }
-        }
-        if self.get(id).and_then(|n| n.tag()) == Some("details")
-            && self.get_attr(id, "open").is_none()
-        {
-            return self
-                .children(id)
-                .iter()
-                .copied()
-                .find(|child| self.get(*child).and_then(|n| n.tag()) == Some("summary"))
-                .into_iter()
-                .collect();
         }
         self.children(id).to_vec()
     }

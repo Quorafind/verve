@@ -1,11 +1,9 @@
 //! Where the code cache of an app lives, and the isolates that use it (P42).
 //!
 //! `<userData>/Code Cache/verve/<generation>/main/` for the main process and `.../renderer/` for
-//! the pages. They never share a pack: a flush reads the pack, merges, writes a temporary file and
-//! renames it into place with no lock, so two isolates flushing at the end of the run (the main
-//! process and a page do, within a moment) lose one of the two's new entries, and at shutdown
-//! there is no next flush to write it. The pages share the renderer's pack among themselves, where
-//! a lost update only costs one recompile. `<userData>` is the profile the app
+//! the pages. Separating `main/` and `renderer/` keeps shutdown contention low, while concurrent
+//! renderer flushes against the shared `renderer/` pack are serialized by `PackLock`
+//! (`<pack>.lock`) in `src/code_cache_pack.rs`. `<userData>` is the profile the app
 //! starts with: `--user-data-dir`, or the default of its `productName` or `name`, as `app.getPath`
 //! says before the app moves it. An app that calls `app.setPath('userData', ...)` afterwards keeps
 //! this directory for the run, and the next start uses the default again.

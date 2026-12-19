@@ -804,3 +804,19 @@ No new crate. The cap (41,943,040) leaves 2,665,984 bytes.
 ## P46 phase 3r: streaming `RegExp[@@replace]` callbacks, descriptor-free `hasOwnProperty`/`in`, and direct native calls
 
 `electron/p46-js-replace-hasown` (merged as `829738fa7` on `123aba819`): the release `electron.exe` of its tested tree (`3cda90138`) is 39,605,248 bytes, +11,776 bytes over `621ea7125` (39,593,472): in `boa_engine`, streaming `RegExp.prototype[@@replace]` matches directly into `CommonJsStringBuilder` with a 3-element stack array for zero-capture callback replacements and reused buffers for captured matches, adding `PropertyMap::contains_key_with_slot` so ordinary `hasOwnProperty`, `Object.hasOwn`, and `in` checks skip `PropertyDescriptor` construction and value cloning, and dispatching `JsObject::call` directly to `native_function::call_native_direct` without VM stack round-trips or redundant same-realm swaps. No new crate. The cap (41,943,040) leaves 2,337,792 bytes.
+
+## A2 size audit & release profile trimming (`diagnostics` feature + compiler-backend `opt-level = "s"`)
+
+Measured on Windows x64 (`cargo build --offline --release -p verve-gpui --bin electron --features jit`, stripped fat LTO):
+
+| build | bytes | MiB | `.text` | `.rdata` | delta |
+|---|---|---|---|---|---|
+| `electron.exe --features jit` (`diagnostics` off, prior `[profile.release]`) | 49,631,744 | 47.33 | 35.40 MiB | 10.12 MiB | — |
+| **`electron.exe --features jit` (`diagnostics` off + backend `"s"`)** | **46,865,408** | **44.69** | **32.99 MiB** | **9.91 MiB** | **-2,766,336 B (-2.64 MiB, -5.6%)** |
+| `verve.exe --features jit` (all default features incl. `sqlite`, `napi`, `wasm`, `typescript`, `diagnostics`) | 35,522,560 | 33.88 | — | — | -289,792 B vs 35.81 MiB baseline |
+
+Changes:
+- Gated `VERVE_TRACE_STARTUP`, `VERVE_TRACE_MEMORY` (including 519-line `memtrace_os.rs`), and `VERVE_JS_PROFILE` behind the `diagnostics` Cargo feature (on by default in `verve` / `verve-electron`, off by default in shipping `verve-gpui`'s `electron` binary; opt in via `--features jit,diagnostics`).
+- Removed `[profile.release.package.*]` `opt-level = 3` overrides for off-thread JIT compiler crates (`cranelift-codegen`, `cranelift-frontend`, `regalloc2`, `boa_mir`, `boa_masm`, `boa_ast`) and the top-level `image` umbrella crate (which pulls unused format decoders via `gpui`), letting them inherit `opt-level = "s"` while keeping all runtime hot paths (`boa_engine`, `boa_parser`, `boa_heap`, `boa_regex`, `boa_string`, `regress`, `wasmi`, `sha2`/`hmac`/`digest`, `png`, `zune-jpeg`, `image-webp`, `flate2`, `gif`, `tiny-skia`) at `opt-level = 3`.
+- Extended `scripts/size-report.{ps1,sh}` with `-Package` / `--package` for measuring `verve-gpui`'s `electron` directly.
+- Remaining gap to the 40 MiB target (~4.69 MiB) is dominated by Cranelift 0.135 + `cranelift-assembler-x64`, transitive `image` codecs pulled by the `gpui` fork, and `icu_segmenter_data`.

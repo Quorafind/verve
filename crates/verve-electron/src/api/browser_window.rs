@@ -104,7 +104,24 @@ fn init(this: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<()
     if !read.paint_when_initially_hidden && !read.options.show {
         hub.input(contents, ToRendererInput::Visibility(false));
     }
-    let record = record_for(window, this, page, &read, parent, &hub.primary_display());
+    let display = hub.primary_display();
+    let record = record_for(window, this, page, &read, parent, &display);
+    {
+        let st = record.state.borrow();
+        let (width, height) = WindowState::inside_of(st.bounds.width, st.bounds.height, st.frame);
+        if width > 0. && height > 0. {
+            // Seed the renderer with the predicted content viewport immediately so first layout
+            // overlaps GPU/window creation instead of laying out at the 1280x800 default first.
+            hub.input(
+                contents,
+                ToRendererInput::Viewport {
+                    width,
+                    height,
+                    scale: display.scale_factor,
+                },
+            );
+        }
+    }
     *record.accessible_title.borrow_mut() = accessible_title;
     state.windows.insert(record);
     define::bind(this, WINDOW, window, context);
