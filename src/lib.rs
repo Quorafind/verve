@@ -1269,24 +1269,12 @@ pub fn print(value: &JsValue) -> String {
 }
 
 pub(crate) fn microtask(context: &mut Context, callback: JsValue, args: Vec<JsValue>) {
-    context.enqueue_job(
-        PromiseJob::new(move |context| {
-            call(context, &callback, &JsValue::undefined(), &args)?;
-            Ok(JsValue::undefined())
-        })
-        .into(),
-    );
+    context.enqueue_job(PromiseJob::from_callback(callback, args, None).into());
 }
 
 pub(crate) fn next_tick(context: &mut Context, callback: JsValue, args: Vec<JsValue>) {
     let jobs = shared(context).jobs.clone();
-    jobs.push_next_tick(
-        PromiseJob::new(move |context| {
-            call(context, &callback, &JsValue::undefined(), &args)?;
-            Ok(JsValue::undefined())
-        }),
-        context,
-    );
+    jobs.push_next_tick(PromiseJob::from_callback(callback, args, None), context);
 }
 
 /// A console line, written as Node's console writes it (`util.format`): `%s` and the rest

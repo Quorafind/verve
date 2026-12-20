@@ -23,7 +23,7 @@ use boa_engine::{
     builtins::promise::{OperationType, Promise, PromiseState},
     context::{HostHooks, intrinsics::Intrinsics},
     heap::{HeapObj, HeapVal},
-    job::{JobCallback, PromiseJob},
+    job::JobCallback,
     js_string,
     native_function::NativeFunctionPointer,
     object::builtins::{JsFunction, JsPromise},
@@ -73,14 +73,24 @@ fn within<R>(
     out
 }
 
-/// A promise job queued while a store is set, made to run with that store set again — called
-/// by the runtime's job queue for every job it is given.
-pub(crate) fn carry(job: PromiseJob, context: &Context) -> PromiseJob {
-    let snapshot = current(context);
+/// Captures the active `AsyncLocalStorage` stores for a queued microtask (empty when unused,
+/// incurring zero heap allocation).
+pub(crate) fn snapshot_stores(context: &Context) -> Vec<(JsObject, JsValue)> {
+    current(context)
+}
+
+/// Runs `f` with `snapshot` installed as the active `AsyncLocalStorage` stores if non-empty,
+/// avoiding an extra closure wrapper around every queued `PromiseJob`.
+pub(crate) fn run_with_stores<R>(
+    context: &mut Context,
+    snapshot: Vec<(JsObject, JsValue)>,
+    f: impl FnOnce(&mut Context) -> R,
+) -> R {
     if snapshot.is_empty() {
-        return job;
+        f(context)
+    } else {
+        within(context, snapshot, f)
     }
-    PromiseJob::new(move |context| within(context, snapshot, |context| job.call(context)))
 }
 
 /// A timer's callback, made to run with the stores set when it was started.

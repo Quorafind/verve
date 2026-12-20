@@ -30,10 +30,14 @@
 //! [JobCallback]: https://tc39.es/ecma262/#sec-jobcallback-records
 //! [`HeapBox`]: crate::heap::HeapBox
 
+use crate::builtins::promise::{
+    Promise, ReactionType, ResolvingFunctions, run_promise_reaction_job,
+    run_promise_resolve_thenable_job,
+};
 use crate::context::time::{JsDuration, JsInstant};
 use crate::sys::time;
 use crate::{
-    Context, JsResult, JsValue,
+    Context, JsNativeError, JsObject, JsResult, JsValue,
     heap::HeapObj,
     object::{JsFunction, NativeObject},
     realm::Realm,
@@ -573,6 +577,29 @@ impl NativeAsyncJob {
     }
 }
 
+#[allow(variant_size_differences)]
+enum PromiseJobInner {
+    Reaction {
+        functions: Option<ResolvingFunctions>,
+        reaction_type: ReactionType,
+        handler: Option<JobCallback>,
+        argument: JsValue,
+        realm: Realm,
+    },
+    ResolveThenable {
+        promise_to_resolve: JsObject<Promise>,
+        thenable: JsValue,
+        then: JobCallback,
+        realm: Realm,
+    },
+    Callback {
+        callback: JsValue,
+        args: Vec<JsValue>,
+        realm: Option<Realm>,
+    },
+    Native(NativeJob),
+}
+
 /// An ECMAScript [Job Abstract Closure] executing code related to [`Promise`] objects.
 ///
 /// This represents the [`HostEnqueuePromiseJob`] operation from the specification.
@@ -586,7 +613,7 @@ impl NativeAsyncJob {
 ///   such that `scriptOrModule` is the active script or module at the time of job's invocation.
 /// - Jobs must run in the same order as the `HostEnqueuePromiseJob` invocations that scheduled them.
 ///
-/// Of all the requirements, Boa guarantees the first two by its internal implementation of `NativeJob`, meaning
+/// Of all the requirements, Boa guarantees the first two by its internal implementation, meaning
 /// implementations of [`JobExecutor`] must only guarantee that jobs are run in the same order as they're enqueued.
 ///
 /// [`Promise`]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise
@@ -594,7 +621,7 @@ impl NativeAsyncJob {
 /// [Job Abstract Closure]: https://tc39.es/ecma262/#sec-jobs
 /// [Requirements]: https://tc39.es/ecma262/multipage/executable-code-and-execution-contexts.html#sec-hostenqueuepromisejob
 /// [`GetActiveScriptOrModule()`]: https://tc39.es/ecma262/multipage/executable-code-and-execution-contexts.html#sec-getactivescriptormodule
-pub struct PromiseJob(NativeJob);
+pub struct PromiseJob(PromiseJobInner);
 
 impl Debug for PromiseJob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -608,7 +635,7 @@ impl PromiseJob {
     where
         F: FnOnce(&mut Context) -> JsResult<JsValue> + 'static,
     {
-        Self(NativeJob::new(f))
+        Self(PromiseJobInner::Native(NativeJob::new(f)))
     }
 
     /// Creates a new `PromiseJob` from a closure and an execution realm.
@@ -616,13 +643,63 @@ impl PromiseJob {
     where
         F: FnOnce(&mut Context) -> JsResult<JsValue> + 'static,
     {
-        Self(NativeJob::with_realm(f, realm))
+        Self(PromiseJobInner::Native(NativeJob::with_realm(f, realm)))
+    }
+
+    /// Creates a zero-boxing `PromiseJob` that directly invokes a JavaScript callable with `args`
+    /// (for `queueMicrotask` / `process.nextTick`).
+    #[must_use]
+    pub fn from_callback(callback: JsValue, args: Vec<JsValue>, realm: Option<Realm>) -> Self {
+        Self(PromiseJobInner::Callback {
+            callback,
+            args,
+            realm,
+        })
+    }
+
+    /// Creates a zero-boxing inline `PromiseReaction` job.
+    #[must_use]
+    pub(crate) fn reaction(
+        functions: Option<ResolvingFunctions>,
+        reaction_type: ReactionType,
+        handler: Option<JobCallback>,
+        argument: JsValue,
+        realm: Realm,
+    ) -> Self {
+        Self(PromiseJobInner::Reaction {
+            functions,
+            reaction_type,
+            handler,
+            argument,
+            realm,
+        })
+    }
+
+    /// Creates a zero-boxing inline `PromiseResolveThenable` job.
+    #[must_use]
+    pub(crate) fn resolve_thenable(
+        promise_to_resolve: JsObject<Promise>,
+        thenable: JsValue,
+        then: JobCallback,
+        realm: Realm,
+    ) -> Self {
+        Self(PromiseJobInner::ResolveThenable {
+            promise_to_resolve,
+            thenable,
+            then,
+            realm,
+        })
     }
 
     /// Gets a reference to the execution realm of the `PromiseJob`.
     #[must_use]
     pub const fn realm(&self) -> Option<&Realm> {
-        self.0.realm()
+        match &self.0 {
+            PromiseJobInner::Reaction { realm, .. }
+            | PromiseJobInner::ResolveThenable { realm, .. } => Some(realm),
+            PromiseJobInner::Callback { realm, .. } => realm.as_ref(),
+            PromiseJobInner::Native(job) => job.realm(),
+        }
     }
 
     /// Calls the `PromiseJob` with the specified [`Context`].
@@ -630,9 +707,59 @@ impl PromiseJob {
     /// # Note
     ///
     /// If the job has an execution realm defined, this sets the running execution
-    /// context to the realm's before calling the inner closure, and resets it after execution.
+    /// context to the realm's before calling the inner task, and resets it after execution.
     pub fn call(self, context: &mut Context) -> JsResult<JsValue> {
-        self.0.call(context)
+        match self.0 {
+            PromiseJobInner::Reaction {
+                functions,
+                reaction_type,
+                handler,
+                argument,
+                realm,
+            } => {
+                let old_realm = context.enter_realm(realm);
+                let result =
+                    run_promise_reaction_job(functions, reaction_type, handler, argument, context);
+                context.enter_realm(old_realm);
+                result
+            }
+            PromiseJobInner::ResolveThenable {
+                promise_to_resolve,
+                thenable,
+                then,
+                realm,
+            } => {
+                let old_realm = context.enter_realm(realm);
+                let result =
+                    run_promise_resolve_thenable_job(promise_to_resolve, thenable, then, context);
+                context.enter_realm(old_realm);
+                result
+            }
+            PromiseJobInner::Callback {
+                callback,
+                args,
+                realm,
+            } => {
+                let run = |cx: &mut Context| match callback.as_callable() {
+                    Some(callable) => {
+                        callable.call(&JsValue::undefined(), &args, cx)?;
+                        Ok(JsValue::undefined())
+                    }
+                    None => Err(JsNativeError::typ()
+                        .with_message(format!("{} is not a function", callback.display()))
+                        .into()),
+                };
+                if let Some(realm) = realm {
+                    let old_realm = context.enter_realm(realm);
+                    let result = run(context);
+                    context.enter_realm(old_realm);
+                    result
+                } else {
+                    run(context)
+                }
+            }
+            PromiseJobInner::Native(job) => job.call(context),
+        }
     }
 }
 

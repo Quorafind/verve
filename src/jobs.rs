@@ -7,18 +7,38 @@ use std::rc::Rc;
 
 use boa_engine::job::{GenericJob, Job, JobExecutor, NativeAsyncJob, PromiseJob};
 use boa_engine::{
-    Context, JsNativeError, JsResult, JsString, JsValue, js_string, object::builtins::JsArray,
+    Context, JsNativeError, JsObject, JsResult, JsString, JsValue, js_string,
+    object::builtins::JsArray,
 };
 
 use crate::native::{arg, js_text, object};
 use crate::{hooks, report};
 
+/// A queued microtask paired with its captured `AsyncLocalStorage` snapshot (zero-alloc when empty).
+struct ScheduledJob {
+    job: PromiseJob,
+    stores: Vec<(JsObject, JsValue)>,
+}
+
+impl ScheduledJob {
+    fn capture(job: PromiseJob, context: &Context) -> Self {
+        Self {
+            job,
+            stores: hooks::snapshot_stores(context),
+        }
+    }
+
+    fn run(self, context: &mut Context) -> JsResult<JsValue> {
+        hooks::run_with_stores(context, self.stores, |cx| self.job.call(cx))
+    }
+}
+
 /// The microtask queue: `process.nextTick` (highest priority, as in Node), promise reactions,
 /// `queueMicrotask`, generic jobs, and native async module jobs.
 #[derive(Default)]
 pub(crate) struct Microtasks {
-    next_ticks: RefCell<VecDeque<PromiseJob>>,
-    queue: RefCell<VecDeque<PromiseJob>>,
+    next_ticks: RefCell<VecDeque<ScheduledJob>>,
+    queue: RefCell<VecDeque<ScheduledJob>>,
     generic: RefCell<VecDeque<GenericJob>>,
     asynchronous: RefCell<VecDeque<NativeAsyncJob>>,
     /// How many nested beats ([`crate::Focus`]) are under way: their turns end without the
@@ -29,8 +49,8 @@ pub(crate) struct Microtasks {
 
 /// The jobs a nested beat set aside ([`Microtasks::set_aside`]).
 pub(crate) struct Aside {
-    next_ticks: VecDeque<PromiseJob>,
-    queue: VecDeque<PromiseJob>,
+    next_ticks: VecDeque<ScheduledJob>,
+    queue: VecDeque<ScheduledJob>,
     generic: VecDeque<GenericJob>,
     asynchronous: VecDeque<NativeAsyncJob>,
 }
@@ -67,7 +87,7 @@ impl Microtasks {
     pub(crate) fn push_next_tick(&self, job: PromiseJob, context: &Context) {
         self.next_ticks
             .borrow_mut()
-            .push_back(hooks::carry(job, context));
+            .push_back(ScheduledJob::capture(job, context));
     }
 
     fn has_pending(&self) -> bool {
@@ -85,7 +105,7 @@ impl JobExecutor for Microtasks {
             Job::PromiseJob(job) => self
                 .queue
                 .borrow_mut()
-                .push_back(hooks::carry(job, context)),
+                .push_back(ScheduledJob::capture(job, context)),
             Job::GenericJob(job) => self.generic.borrow_mut().push_back(job),
             // The native module loader returns Ready. TLA is continued by promise reactions,
             // never by waiting for a host timer while a job holds the context.
@@ -101,14 +121,14 @@ impl JobExecutor for Microtasks {
             // Node drains the `nextTick` queue completely before each promise microtask.
             let next_tick = self.next_ticks.borrow_mut().pop_front();
             if let Some(job) = next_tick {
-                if let Err(error) = job.call(context) {
+                if let Err(error) = job.run(context) {
                     report(context, &error);
                 }
                 continue;
             }
             let next = self.queue.borrow_mut().pop_front();
             if let Some(job) = next {
-                if let Err(error) = job.call(context) {
+                if let Err(error) = job.run(context) {
                     report(context, &error);
                 }
                 continue;

@@ -234,15 +234,6 @@ impl StoredPromiseCapability {
     pub(crate) fn reject(&self) -> JsObject {
         self.functions.reject()
     }
-    pub(crate) fn into_capability(self) -> PromiseCapability {
-        PromiseCapability {
-            promise: self.promise.to_js_object(),
-            functions: ResolvingFunctions {
-                resolve: JsFunction::from_object_unchecked(self.functions.resolve()),
-                reject: JsFunction::from_object_unchecked(self.functions.reject()),
-            },
-        }
-    }
 }
 
 /// The internal `PromiseReaction` data type.
@@ -271,7 +262,7 @@ pub(crate) struct ReactionRecord {
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-promisereaction-records
 #[derive(Debug, Clone, Copy)]
-enum ReactionType {
+pub(crate) enum ReactionType {
     Fulfill,
     Reject,
 }
@@ -2727,12 +2718,14 @@ fn new_promise_reaction_job(
     argument: JsValue,
     context: &mut Context,
 ) -> PromiseJob {
-    // Upgrade in-heap slots to rooted handles before moving into an off-heap job closure.
-    let mut promise_capability = reaction
-        .promise_capability
-        .map(StoredPromiseCapability::into_capability);
+    // Upgrade in-heap slots to rooted handles before enqueuing off-heap. Only the resolving
+    // functions are read when the reaction runs, avoiding an extra `promise` handle clone/drop.
+    let functions = reaction.promise_capability.map(|cap| ResolvingFunctions {
+        resolve: JsFunction::from_object_unchecked(cap.resolve()),
+        reject: JsFunction::from_object_unchecked(cap.reject()),
+    });
     let reaction_type = reaction.reaction_type;
-    let mut handler = reaction.handler.map(StoredJobCallback::into_job_callback);
+    let handler = reaction.handler.map(StoredJobCallback::into_job_callback);
 
     // 2. Let handlerRealm be null.
     // 3. If reaction.[[Handler]] is not empty, then
@@ -2746,78 +2739,71 @@ fn new_promise_reaction_job(
         .and_then(|handler| handler.callback().get_function_realm(context).ok())
         .unwrap_or_else(|| context.realm().clone());
 
-    // 1. Let job be a new Job Abstract Closure with no parameters that captures reaction and argument and performs the following steps when called:
-    let job = move |context: &mut Context| {
-        //   a. Let promiseCapability be reaction.[[Capability]].
-        let promise_capability = promise_capability.take();
-        //   c. Let handler be reaction.[[Handler]].
-        let handler = handler.take();
+    // 4. Return the Record { [[Job]]: job, [[Realm]]: handlerRealm }.
+    PromiseJob::reaction(functions, reaction_type, handler, argument, realm)
+}
 
-        let handler_result = match handler {
-            // d. If handler is empty, then
-            None => match reaction_type {
-                // i. If type is Fulfill, let handlerResult be NormalCompletion(argument).
-                ReactionType::Fulfill => Ok(argument.clone()),
-                // ii. Else,
-                //   1. Assert: type is Reject.
-                ReactionType::Reject => {
-                    // 2. Let handlerResult be ThrowCompletion(argument).
-                    Err(argument.clone())
+/// Executes an inline `PromiseReaction` job directly without a boxed closure.
+pub(crate) fn run_promise_reaction_job(
+    functions: Option<ResolvingFunctions>,
+    reaction_type: ReactionType,
+    handler: Option<JobCallback>,
+    argument: JsValue,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let handler_result = match handler {
+        // d. If handler is empty, then
+        None => match reaction_type {
+            // i. If type is Fulfill, let handlerResult be NormalCompletion(argument).
+            ReactionType::Fulfill => Ok(argument),
+            // ii. Else, Assert: type is Reject; let handlerResult be ThrowCompletion(argument).
+            ReactionType::Reject => Err(argument),
+        },
+        // e. Else, let handlerResult be Completion(HostCallJobCallback(handler, undefined, « argument »)).
+        Some(handler) => match context.host_hooks().call_job_callback(
+            &handler,
+            &JsValue::undefined(),
+            std::slice::from_ref(&argument),
+            context,
+        ) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(e.into_opaque(context)?),
+        },
+    };
+
+    match functions {
+        None => {
+            // f. If promiseCapability is undefined, then
+            //    i. Assert: handlerResult is not an abrupt completion.
+            assert!(
+                handler_result.is_ok(),
+                "Assertion: <handlerResult is not an abrupt completion> failed"
+            );
+
+            // ii. Return empty.
+            Ok(JsValue::undefined())
+        }
+        Some(resolving) => {
+            // g. Assert: promiseCapability is a PromiseCapability Record.
+            match handler_result {
+                // h. If handlerResult is an abrupt completion, then
+                Err(value) => {
+                    // i. Return ? Call(promiseCapability.[[Reject]], undefined, « handlerResult.[[Value]] »).
+                    resolving
+                        .reject
+                        .call(&JsValue::undefined(), &[value], context)
                 }
-            },
-            //   e. Else, let handlerResult be Completion(HostCallJobCallback(handler, undefined, « argument »)).
-            Some(handler) => match context.host_hooks().call_job_callback(
-                &handler,
-                &JsValue::undefined(),
-                std::slice::from_ref(&argument),
-                context,
-            ) {
-                Ok(v) => Ok(v),
-                Err(e) => Err(e.into_opaque(context)?),
-            },
-        };
 
-        match promise_capability {
-            None => {
-                // f. If promiseCapability is undefined, then
-                //    i. Assert: handlerResult is not an abrupt completion.
-                assert!(
-                    handler_result.is_ok(),
-                    "Assertion: <handlerResult is not an abrupt completion> failed"
-                );
-
-                // ii. Return empty.
-                Ok(JsValue::undefined())
-            }
-            Some(promise_capability_record) => {
-                // g. Assert: promiseCapability is a PromiseCapability Record.
-                match handler_result {
-                    // h. If handlerResult is an abrupt completion, then
-                    Err(value) => {
-                        // i. Return ? Call(promiseCapability.[[Reject]], undefined, « handlerResult.[[Value]] »).
-                        promise_capability_record.reject().call(
-                            &JsValue::undefined(),
-                            &[value],
-                            context,
-                        )
-                    }
-
-                    // i. Else,
-                    Ok(value) => {
-                        // i. Return ? Call(promiseCapability.[[Resolve]], undefined, « handlerResult.[[Value]] »).
-                        promise_capability_record.resolve().call(
-                            &JsValue::undefined(),
-                            &[value],
-                            context,
-                        )
-                    }
+                // i. Else,
+                Ok(value) => {
+                    // i. Return ? Call(promiseCapability.[[Resolve]], undefined, « handlerResult.[[Value]] »).
+                    resolving
+                        .resolve
+                        .call(&JsValue::undefined(), &[value], context)
                 }
             }
         }
-    };
-
-    // 4. Return the Record { [[Job]]: job, [[Realm]]: handlerRealm }.
-    PromiseJob::with_realm(job, realm)
+    }
 }
 
 /// More information:
@@ -2830,8 +2816,6 @@ fn new_promise_resolve_thenable_job(
     then: JobCallback,
     context: &mut Context,
 ) -> PromiseJob {
-    // Inverting order since `job` captures variables by value.
-
     // 2. Let getThenRealmResult be Completion(GetFunctionRealm(then.[[Callback]])).
     // 3. If getThenRealmResult is a normal completion, let thenRealm be getThenRealmResult.[[Value]].
     // 4. Else, let thenRealm be the current Realm Record.
@@ -2841,37 +2825,42 @@ fn new_promise_resolve_thenable_job(
         .get_function_realm(context)
         .unwrap_or_else(|_| context.realm().clone());
 
-    // 1. Let job be a new Job Abstract Closure with no parameters that captures promiseToResolve, thenable, and then and performs the following steps when called:
-    let job = move |context: &mut Context| {
-        //    a. Let resolvingFunctions be CreateResolvingFunctions(promiseToResolve).
-        let resolving_functions = Promise::create_resolving_functions(&promise_to_resolve, context);
-
-        //    b. Let thenCallResult be Completion(HostCallJobCallback(then, thenable, « resolvingFunctions.[[Resolve]], resolvingFunctions.[[Reject]] »)).
-        let then_call_result = context.host_hooks().call_job_callback(
-            &then,
-            &thenable,
-            &[
-                resolving_functions.resolve.clone().into(),
-                resolving_functions.reject.clone().into(),
-            ],
-            context,
-        );
-
-        //    c. If thenCallResult is an abrupt completion, then
-        if let Err(value) = then_call_result {
-            let value = value.into_opaque(context)?;
-            //    i. Return ? Call(resolvingFunctions.[[Reject]], undefined, « thenCallResult.[[Value]] »).
-            return resolving_functions
-                .reject
-                .call(&JsValue::undefined(), &[value], context);
-        }
-
-        //    d. Return ? thenCallResult.
-        then_call_result
-    };
-
     // 6. Return the Record { [[Job]]: job, [[Realm]]: thenRealm }.
-    PromiseJob::with_realm(job, realm)
+    PromiseJob::resolve_thenable(promise_to_resolve, thenable, then, realm)
+}
+
+/// Executes an inline `PromiseResolveThenable` job directly without a boxed closure.
+pub(crate) fn run_promise_resolve_thenable_job(
+    promise_to_resolve: JsObject<Promise>,
+    thenable: JsValue,
+    then: JobCallback,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    // a. Let resolvingFunctions be CreateResolvingFunctions(promiseToResolve).
+    let resolving_functions = Promise::create_resolving_functions(&promise_to_resolve, context);
+
+    // b. Let thenCallResult be Completion(HostCallJobCallback(then, thenable, « resolvingFunctions.[[Resolve]], resolvingFunctions.[[Reject]] »)).
+    let then_call_result = context.host_hooks().call_job_callback(
+        &then,
+        &thenable,
+        &[
+            resolving_functions.resolve.clone().into(),
+            resolving_functions.reject.clone().into(),
+        ],
+        context,
+    );
+
+    // c. If thenCallResult is an abrupt completion, then
+    if let Err(value) = then_call_result {
+        let value = value.into_opaque(context)?;
+        // i. Return ? Call(resolvingFunctions.[[Reject]], undefined, « thenCallResult.[[Value]] »).
+        return resolving_functions
+            .reject
+            .call(&JsValue::undefined(), &[value], context);
+    }
+
+    // d. Return ? thenCallResult.
+    then_call_result
 }
 #[cfg(feature = "experimental")]
 /// Variant for the `PerformPromiseAllKeyed` algorithm.
