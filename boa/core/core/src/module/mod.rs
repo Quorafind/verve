@@ -599,7 +599,8 @@ impl Module {
     /// # Errors
     /// This will return an error if the JSON string is invalid or cannot be converted.
     pub fn parse_json(json: JsString, context: &mut Context) -> JsResult<Self> {
-        let value = builtins::Json::parse(&JsValue::undefined(), &[json.into()], context)?;
+        let value =
+            (builtins::hooks::hooks().json_parse)(&JsValue::undefined(), &[json.into()], context)?;
         Ok(Self::from_value_as_default(value, context))
     }
 

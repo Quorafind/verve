@@ -1,5 +1,5 @@
-//! Boa's **`boa_engine`** facade crate re-exporting [`boa_core`] and linking optional execution
-//! tiers (`boa_jit`) without changing any embedder-facing types or APIs.
+//! Boa's **`boa_engine`** facade crate re-exporting [`boa_core`] and linking [`boa_builtins`]
+//! plus optional execution tiers (`boa_jit`) without changing any embedder-facing types or APIs.
 
 #![doc = include_str!("../ABOUT.md")]
 #![doc(
@@ -8,7 +8,31 @@
 )]
 #![allow(unused_crate_dependencies)]
 
+extern crate boa_builtins as _;
 #[cfg(feature = "jit")]
 extern crate boa_jit as _;
 
 pub use boa_core::*;
+
+/// Boa's ECMAScript built-in object implementations.
+pub mod builtins {
+    #[cfg(feature = "annex-b")]
+    pub use boa_builtins::escape;
+    #[cfg(feature = "temporal")]
+    pub use boa_builtins::temporal;
+    pub use boa_builtins::{atomics, json, math, reflect, weak};
+    pub use boa_core::builtins::*;
+}
+
+/// Boa's representation of a JavaScript object and builtin object wrappers.
+pub mod object {
+    #[doc(hidden)]
+    pub use boa_builtins::wrappers::*;
+    pub use boa_core::object::*;
+
+    /// All Rust API wrappers for Boa's ECMAScript objects.
+    pub mod builtins {
+        pub use boa_builtins::wrappers::*;
+        pub use boa_core::object::builtins::*;
+    }
+}

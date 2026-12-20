@@ -281,7 +281,9 @@ impl Default for Shape {
 impl Shape {
     #[inline]
     #[must_use]
-    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn from_cell_ptr(cell: CellPtr) -> Self {
         Self {
             slot: raw_global_from_cell(cell),
         }
@@ -457,7 +459,9 @@ impl Debug for HeapShape {
 impl HeapShape {
     #[inline]
     #[must_use]
-    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn from_cell_ptr(cell: CellPtr) -> Self {
         Self(Cell::new(
             cell.to_raw_value()
                 .expect("live ShapeCell fits in 48-bit aligned RawValue"),

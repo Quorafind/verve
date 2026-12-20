@@ -16,9 +16,9 @@ pub use hooks::{DefaultHooks, HostHooks};
 pub use icu::IcuError;
 use intrinsics::Intrinsics;
 #[cfg(any(feature = "temporal", feature = "intl"))]
-use temporal_rs::provider::TimeZoneProvider;
-#[cfg(any(feature = "temporal", feature = "intl"))]
 use timezone_provider::experimental_tzif::ZeroCompiledTzdbProvider;
+#[cfg(any(feature = "temporal", feature = "intl"))]
+use timezone_provider::provider::TimeZoneProvider;
 
 use crate::job::Job;
 use crate::js_error;
@@ -125,7 +125,9 @@ pub struct Context {
     #[allow(missing_docs)]
     pub vm: Vm,
 
-    pub(crate) kept_alive: Vec<JsObject>,
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub kept_alive: Vec<JsObject>,
 
     finalization_registries: Vec<FinalizationRegistryEntry>,
     next_finalization_registry_id: u64,
@@ -1310,7 +1312,9 @@ impl Context {
 
     /// Get the Time Zone Provider
     #[cfg(feature = "temporal")]
-    pub(crate) fn timezone_provider(&self) -> &dyn TimeZoneProvider {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn timezone_provider(&self) -> &dyn TimeZoneProvider {
         self.timezone_provider.as_ref()
     }
 }

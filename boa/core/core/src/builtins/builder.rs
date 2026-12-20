@@ -15,7 +15,7 @@ use super::{BuiltInConstructor, IntrinsicObject, function::ConstructorKind};
 /// Marker for a constructor function.
 // TODO: Remove this marker and use `Constructor` directly.
 #[allow(dead_code)]
-pub(crate) struct Constructor {
+pub struct Constructor {
     prototype: JsObject,
     inherits: JsPrototype,
     attributes: Attribute,
@@ -24,13 +24,13 @@ pub(crate) struct Constructor {
 /// Marker for a constructor function without a custom prototype for its instances.
 // TODO: Remove this marker and use `ConstructorNoProto` directly.
 #[allow(dead_code)]
-pub(crate) struct ConstructorNoProto;
+pub struct ConstructorNoProto;
 
 /// Marker for an ordinary function.
-pub(crate) struct OrdinaryFunction;
+pub struct OrdinaryFunction;
 
 /// Indicates if the marker is a constructor.
-pub(crate) trait IsConstructor {
+pub trait IsConstructor {
     const IS_CONSTRUCTOR: bool;
 }
 
@@ -47,7 +47,7 @@ impl IsConstructor for OrdinaryFunction {
 }
 
 /// Marker for a callable object.
-pub(crate) struct Callable<Kind> {
+pub struct Callable<Kind> {
     function: NativeFunctionPointer,
     name: JsString,
     length: usize,
@@ -56,10 +56,10 @@ pub(crate) struct Callable<Kind> {
 }
 
 /// Marker for an ordinary object.
-pub(crate) struct OrdinaryObject;
+pub struct OrdinaryObject;
 
 /// Applies the pending builder data to the object.
-pub(crate) trait ApplyToObject {
+pub trait ApplyToObject {
     fn apply_to(self, object: &JsObject, heap: &mut boa_heap::Heap);
 }
 
@@ -141,7 +141,7 @@ impl ApplyToObject for OrdinaryObject {
 /// The marker `ObjectType` restricts the methods that can be called depending on the
 /// type of object that is being constructed.
 #[must_use = "You need to call the `build` method in order for this to correctly assign the inner data"]
-pub(crate) struct BuiltInBuilder<'ctx, 'heap, Kind> {
+pub struct BuiltInBuilder<'ctx, 'heap, Kind> {
     realm: &'ctx Realm,
     heap: &'heap mut boa_heap::Heap,
     object: JsObject,
@@ -150,7 +150,7 @@ pub(crate) struct BuiltInBuilder<'ctx, 'heap, Kind> {
 }
 
 impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
-    pub(crate) fn with_intrinsic<I: IntrinsicObject>(
+    pub fn with_intrinsic<I: IntrinsicObject>(
         realm: &'ctx Realm,
         heap: &'heap mut boa_heap::Heap,
     ) -> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
@@ -164,7 +164,7 @@ impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
     }
 }
 
-pub(crate) struct BuiltInConstructorWithPrototype<'ctx, 'heap> {
+pub struct BuiltInConstructorWithPrototype<'ctx, 'heap> {
     realm: &'ctx Realm,
     heap: &'heap mut boa_heap::Heap,
     function: NativeFunctionPointer,
@@ -203,7 +203,7 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     ///
     /// Default is `0`.
     #[inline]
-    pub(crate) const fn length(mut self, length: usize) -> Self {
+    pub const fn length(mut self, length: usize) -> Self {
         self.length = length;
         self
     }
@@ -211,13 +211,13 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     /// Specify the name of the constructor function.
     ///
     /// Default is `""`
-    pub(crate) fn name(mut self, name: JsString) -> Self {
+    pub fn name(mut self, name: JsString) -> Self {
         self.name = name;
         self
     }
 
     /// Adds a new static method to the builtin object.
-    pub(crate) fn static_method<B>(
+    pub fn static_method<B>(
         mut self,
         function: NativeFunctionPointer,
         binding: B,
@@ -247,7 +247,7 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     }
 
     /// Adds a new static data property to the builtin object.
-    pub(crate) fn static_property<K, V>(mut self, key: K, value: V, attribute: Attribute) -> Self
+    pub fn static_property<K, V>(mut self, key: K, value: V, attribute: Attribute) -> Self
     where
         K: Into<PropertyKey>,
         V: Into<JsValue>,
@@ -264,7 +264,7 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     }
 
     /// Adds a new static accessor property to the builtin object.
-    pub(crate) fn static_accessor<K>(
+    pub fn static_accessor<K>(
         mut self,
         key: K,
         get: Option<JsFunction>,
@@ -296,18 +296,13 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     /// Specify the `[[Prototype]]` internal field of the builtin object.
     ///
     /// Default is `Function.prototype` for constructors and `Object.prototype` for statics.
-    pub(crate) fn prototype(mut self, prototype: JsObject) -> Self {
+    pub fn prototype(mut self, prototype: JsObject) -> Self {
         self.__proto__ = Some(prototype);
         self
     }
 
     /// Adds a new method to the constructor's prototype.
-    pub(crate) fn method<B>(
-        mut self,
-        function: NativeFunctionPointer,
-        binding: B,
-        length: usize,
-    ) -> Self
+    pub fn method<B>(mut self, function: NativeFunctionPointer, binding: B, length: usize) -> Self
     where
         B: Into<FunctionBinding>,
     {
@@ -332,7 +327,7 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     }
 
     /// Adds a new data property to the constructor's prototype.
-    pub(crate) fn property<K, V>(mut self, key: K, value: V, attribute: Attribute) -> Self
+    pub fn property<K, V>(mut self, key: K, value: V, attribute: Attribute) -> Self
     where
         K: Into<PropertyKey>,
         V: Into<JsValue>,
@@ -349,7 +344,7 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     }
 
     /// Adds new accessor property to the constructor's prototype.
-    pub(crate) fn accessor<K>(
+    pub fn accessor<K>(
         mut self,
         key: K,
         get: Option<JsFunction>,
@@ -382,19 +377,19 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     ///
     /// Default is `Object.prototype`.
     #[allow(clippy::missing_const_for_fn)]
-    pub(crate) fn inherits(mut self, prototype: JsPrototype) -> Self {
+    pub fn inherits(mut self, prototype: JsPrototype) -> Self {
         self.inherits = prototype;
         self
     }
 
     /// Specifies the property attributes of the prototype's "constructor" property.
-    pub(crate) const fn constructor_attributes(mut self, attributes: Attribute) -> Self {
+    pub const fn constructor_attributes(mut self, attributes: Attribute) -> Self {
         self.attributes = attributes;
         self
     }
 
     #[track_caller]
-    pub(crate) fn build(mut self) {
+    pub fn build(mut self) {
         let length = self.length;
         let name = self.name.clone();
         let prototype = self.prototype.clone();
@@ -438,7 +433,7 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
         self.install_constructor_fn();
     }
 
-    pub(crate) fn build_without_prototype(mut self) {
+    pub fn build_without_prototype(mut self) {
         let length = self.length;
         let name = self.name.clone();
         self = self.static_property(js_string!("length"), length, Attribute::CONFIGURABLE);
@@ -462,7 +457,7 @@ impl BuiltInConstructorWithPrototype<'_, '_> {
     }
 }
 
-pub(crate) struct BuiltInCallable<'ctx, 'heap> {
+pub struct BuiltInCallable<'ctx, 'heap> {
     realm: &'ctx Realm,
     heap: &'heap mut boa_heap::Heap,
     function: NativeFunctionPointer,
@@ -475,7 +470,7 @@ impl BuiltInCallable<'_, '_> {
     ///
     /// Default is `0`.
     #[inline]
-    pub(crate) const fn length(mut self, length: usize) -> Self {
+    pub const fn length(mut self, length: usize) -> Self {
         self.length = length;
         self
     }
@@ -483,12 +478,12 @@ impl BuiltInCallable<'_, '_> {
     /// Specify the name of the constructor function.
     ///
     /// Default is `""`
-    pub(crate) fn name(mut self, name: JsString) -> Self {
+    pub fn name(mut self, name: JsString) -> Self {
         self.name = name;
         self
     }
 
-    pub(crate) fn build(self) -> JsFunction {
+    pub fn build(self) -> JsFunction {
         let object = self
             .realm
             .intrinsics()
@@ -512,7 +507,7 @@ impl BuiltInCallable<'_, '_> {
 }
 
 impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
-    pub(crate) fn callable(
+    pub fn callable(
         realm: &'ctx Realm,
         heap: &'heap mut boa_heap::Heap,
         function: NativeFunctionPointer,
@@ -526,7 +521,7 @@ impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
         }
     }
 
-    pub(crate) fn callable_with_intrinsic<I: IntrinsicObject>(
+    pub fn callable_with_intrinsic<I: IntrinsicObject>(
         realm: &'ctx Realm,
         heap: &'heap mut boa_heap::Heap,
         function: NativeFunctionPointer,
@@ -546,7 +541,7 @@ impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, OrdinaryObject> {
         }
     }
 
-    pub(crate) fn callable_with_object(
+    pub fn callable_with_object(
         realm: &'ctx Realm,
         heap: &'heap mut boa_heap::Heap,
         object: JsObject,
@@ -573,7 +568,7 @@ impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, Callable<Constructor>> {
     ///
     /// This sets the properties ahead of time for optimizations
     /// (less reallocations).
-    pub(crate) fn from_standard_constructor<SC: BuiltInConstructor>(
+    pub fn from_standard_constructor<SC: BuiltInConstructor>(
         realm: &'ctx Realm,
         heap: &'heap mut boa_heap::Heap,
     ) -> BuiltInConstructorWithPrototype<'ctx, 'heap> {
@@ -607,7 +602,7 @@ impl<'ctx, 'heap> BuiltInBuilder<'ctx, 'heap, Callable<Constructor>> {
 
 impl<T> BuiltInBuilder<'_, '_, T> {
     /// Adds a new static method to the builtin object.
-    pub(crate) fn static_method<B>(
+    pub fn static_method<B>(
         self,
         function: NativeFunctionPointer,
         binding: B,
@@ -635,7 +630,7 @@ impl<T> BuiltInBuilder<'_, '_, T> {
     }
 
     /// Adds a new static data property to the builtin object.
-    pub(crate) fn static_property<K, V>(self, key: K, value: V, attribute: Attribute) -> Self
+    pub fn static_property<K, V>(self, key: K, value: V, attribute: Attribute) -> Self
     where
         K: Into<PropertyKey>,
         V: Into<JsValue>,
@@ -650,7 +645,7 @@ impl<T> BuiltInBuilder<'_, '_, T> {
     }
 
     /// Adds a new accessor property to the builtin object.
-    pub(crate) fn static_accessor<K>(
+    pub fn static_accessor<K>(
         self,
         key: K,
         get: Option<JsFunction>,
@@ -682,7 +677,7 @@ impl<T> BuiltInBuilder<'_, '_, T> {
     /// Specify the `[[Prototype]]` internal field of the builtin object.
     ///
     /// Default is `Function.prototype` for constructors and `Object.prototype` for statics.
-    pub(crate) fn prototype(mut self, prototype: JsObject) -> Self {
+    pub fn prototype(mut self, prototype: JsObject) -> Self {
         self.prototype = prototype;
         self
     }
@@ -693,7 +688,7 @@ impl<FnTyp> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
     ///
     /// Default is `0`.
     #[inline]
-    pub(crate) const fn length(mut self, length: usize) -> Self {
+    pub const fn length(mut self, length: usize) -> Self {
         self.kind.length = length;
         self
     }
@@ -701,7 +696,7 @@ impl<FnTyp> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
     /// Specify the name of the constructor function.
     ///
     /// Default is `""`
-    pub(crate) fn name(mut self, name: JsString) -> Self {
+    pub fn name(mut self, name: JsString) -> Self {
         self.kind.name = name;
         self
     }
@@ -709,7 +704,7 @@ impl<FnTyp> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
 
 impl BuiltInBuilder<'_, '_, OrdinaryObject> {
     /// Build the builtin object.
-    pub(crate) fn build(self) -> JsObject {
+    pub fn build(self) -> JsObject {
         self.kind.apply_to(&self.object, self.heap);
 
         self.object
@@ -721,7 +716,7 @@ impl BuiltInBuilder<'_, '_, OrdinaryObject> {
 
 impl<FnTyp: ApplyToObject + IsConstructor> BuiltInBuilder<'_, '_, Callable<FnTyp>> {
     /// Build the builtin callable.
-    pub(crate) fn build(self) -> JsFunction {
+    pub fn build(self) -> JsFunction {
         self.kind.apply_to(&self.object, self.heap);
 
         self.object

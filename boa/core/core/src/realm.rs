@@ -264,11 +264,9 @@ impl Realm {
 
     /// Returns the shared root [`ShapeCell`] for plain object literals with `cap` (`1..=64`)
     /// in-object slots in this realm, creating and caching it on first use.
-    pub(crate) fn ordinary_literal_root(
-        &self,
-        cap: u16,
-        heap: &mut boa_heap::Heap,
-    ) -> boa_heap::CellPtr {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn ordinary_literal_root(&self, cap: u16, heap: &mut boa_heap::Heap) -> boa_heap::CellPtr {
         if usize::from(cap) == ORDINARY_INOBJECT_SLOTS {
             return self
                 .intrinsics()

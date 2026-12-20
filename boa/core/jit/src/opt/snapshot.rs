@@ -14,9 +14,9 @@ use boa_core::JsValue;
 use boa_core::builtins::map::ordered_map::OrderedMap;
 use boa_core::builtins::set::ordered_set::OrderedSet;
 use boa_core::builtins::typed_array::{TypedArray, TypedArrayKind};
-use boa_core::builtins::weak_map::{NativeWeakMap, WeakMap};
+use boa_core::builtins::weak_map::NativeWeakMap;
 use boa_core::builtins::weak_set::NativeWeakSet;
-use boa_core::builtins::{Array, Map, Reflect, RegExp, Set};
+use boa_core::builtins::{Array, Map, RegExp, Set};
 use boa_core::native_function::{NativeFunctionObject, NativeFunctionPointer};
 use boa_core::object::cell::{
     cell_function_home_object_ptr, cell_get_inobject_raw, cell_header, cell_is_function,
@@ -449,14 +449,24 @@ impl OptSnapshot {
         let set_add_fn = snapshot_builtin_method(&set_proto_obj, "add", Set::add);
         let set_has_fn = snapshot_builtin_method(&set_proto_obj, "has", Set::has);
         let set_delete_fn = snapshot_builtin_method(&set_proto_obj, "delete", Set::delete);
+        let fast_fns = boa_core::builtins::hooks::hooks().fast_builtin_fns;
         let weak_map_proto_obj = context.intrinsics().constructors().weak_map().prototype();
-        let weak_map_get_fn = snapshot_builtin_method(&weak_map_proto_obj, "get", WeakMap::get);
-        let weak_map_set_fn = snapshot_builtin_method(&weak_map_proto_obj, "set", WeakMap::set);
-        let weak_map_has_fn = snapshot_builtin_method(&weak_map_proto_obj, "has", WeakMap::has);
-        let weak_map_delete_fn =
-            snapshot_builtin_method(&weak_map_proto_obj, "delete", WeakMap::delete);
+        let weak_map_get_fn = fast_fns
+            .weak_map_get
+            .and_then(|fp| snapshot_builtin_method(&weak_map_proto_obj, "get", fp));
+        let weak_map_set_fn = fast_fns
+            .weak_map_set
+            .and_then(|fp| snapshot_builtin_method(&weak_map_proto_obj, "set", fp));
+        let weak_map_has_fn = fast_fns
+            .weak_map_has
+            .and_then(|fp| snapshot_builtin_method(&weak_map_proto_obj, "has", fp));
+        let weak_map_delete_fn = fast_fns
+            .weak_map_delete
+            .and_then(|fp| snapshot_builtin_method(&weak_map_proto_obj, "delete", fp));
         let reflect_obj = context.intrinsics().objects().reflect();
-        let reflect_get_fn = snapshot_builtin_method(&reflect_obj, "get", Reflect::get);
+        let reflect_get_fn = fast_fns
+            .reflect_get
+            .and_then(|fp| snapshot_builtin_method(&reflect_obj, "get", fp));
         let map_ctor_fn = Some(map_ctor.constructor().cell_ptr());
         let set_ctor_fn = Some(set_ctor.constructor().cell_ptr());
         let math_fns = snapshot_math_fns(context);

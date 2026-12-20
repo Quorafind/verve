@@ -29,6 +29,7 @@ rustc-hash = { workspace = true, features = ["std"] }
 ryu-js.workspace = true
 
 [dev-dependencies]
+boa_builtins.workspace = true
 boa_parser.workspace = true
 indoc.workspace = true
 

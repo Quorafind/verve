@@ -13,7 +13,9 @@
 pub(crate) mod shared;
 #[cfg(test)]
 mod tests;
-pub(crate) mod utils;
+#[doc(hidden)]
+#[allow(missing_docs, missing_debug_implementations, unreachable_pub)]
+pub mod utils;
 
 use std::ops::{Deref, DerefMut};
 
@@ -55,7 +57,9 @@ use super::{
 pub type AlignedVec<T> = AVec<T, ConstAlign<64>>;
 pub(crate) type AlignedBox<T> = ABox<T, ConstAlign<64>>;
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum BufferRef<B, S> {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub enum BufferRef<B, S> {
     Buffer(B),
     SharedBuffer(S),
 }
@@ -78,7 +82,9 @@ where
     /// Returns `None` if the buffer is detached or if the provided `len` is bigger than
     /// the allocated buffer.
     #[track_caller]
-    pub(crate) fn bytes_with_len(&self, len: usize) -> Option<SliceRef<'_>> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn bytes_with_len(&self, len: usize) -> Option<SliceRef<'_>> {
         match self {
             Self::Buffer(buf) => buf.deref().bytes_with_len(len).map(SliceRef::Slice),
             Self::SharedBuffer(buf) => Some(SliceRef::AtomicSlice(buf.deref().bytes_with_len(len))),
@@ -93,7 +99,9 @@ where
     }
 }
 #[derive(Debug)]
-pub(crate) enum BufferRefMut<B, S> {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub enum BufferRefMut<B, S> {
     Buffer(B),
     SharedBuffer(S),
 }
@@ -116,7 +124,9 @@ where
     ///
     /// Returns `None` if the buffer is detached or if the provided `len` is bigger than
     /// the allocated buffer.
-    pub(crate) fn bytes_with_len(&mut self, len: usize) -> Option<SliceRefMut<'_>> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn bytes_with_len(&mut self, len: usize) -> Option<SliceRefMut<'_>> {
         match self {
             Self::Buffer(buf) => buf
                 .deref_mut()
@@ -195,7 +205,9 @@ impl BufferObject {
     /// Gets the buffer data of the object.
     #[inline]
     #[must_use]
-    pub(crate) fn as_buffer(&self) -> BufferRef<Ref<'_, ArrayBuffer>, Ref<'_, SharedArrayBuffer>> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn as_buffer(&self) -> BufferRef<Ref<'_, ArrayBuffer>, Ref<'_, SharedArrayBuffer>> {
         match self {
             Self::Buffer(buf) => BufferRef::Buffer(buf.borrow_data()),
             Self::SharedBuffer(buf) => BufferRef::SharedBuffer(buf.borrow_data()),
@@ -205,7 +217,9 @@ impl BufferObject {
     /// Gets the mutable buffer data of the object
     #[inline]
     #[track_caller]
-    pub(crate) fn as_buffer_mut(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn as_buffer_mut(
         &self,
     ) -> BufferRefMut<RefMut<'_, ArrayBuffer>, RefMut<'_, SharedArrayBuffer>> {
         match self {
@@ -472,7 +486,9 @@ impl ArrayBuffer {
 
     /// Gets the inner bytes of the buffer without accessing the current atomic length.
     #[track_caller]
-    pub(crate) fn bytes_with_len(&self, len: usize) -> Option<&[u8]> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn bytes_with_len(&self, len: usize) -> Option<&[u8]> {
         self.bytes().map(|s| &s[..len])
     }
 

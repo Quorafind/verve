@@ -47,7 +47,9 @@ const BUF_SIZE: usize = 2200;
 
 /// `Number` implementation.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Number;
+#[doc(hidden)]
+#[allow(missing_docs, missing_copy_implementations)]
+pub struct Number;
 
 impl IntrinsicObject for Number {
     fn init(realm: &Realm, heap: &mut boa_heap::Heap) {
@@ -901,7 +903,9 @@ impl Number {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-isinteger
-    pub(crate) fn is_integer(val: &JsValue) -> bool {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn is_integer(val: &JsValue) -> bool {
         match val.variant() {
             JsVariant::Integer32(_) => true,
             JsVariant::Float64(number) => Self::is_float_integer(number),

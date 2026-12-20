@@ -213,6 +213,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "boa_builtins"
+version = "0.22.0"
+dependencies = [
+ "boa_core",
+ "boa_heap",
+ "boa_jit_abi",
+ "boa_macros",
+ "boa_parser",
+ "boa_string",
+ "cow-utils",
+ "fast-float2",
+ "float-cmp",
+ "float16",
+ "futures-lite",
+ "iana-time-zone",
+ "icu_calendar",
+ "indexmap",
+ "indoc",
+ "intrusive-collections",
+ "num-traits",
+ "oneshot",
+ "rand",
+ "rustc-hash",
+ "ryu-js",
+ "serde_json",
+ "small_btree",
+ "temporal_rs",
+ "test-case",
+ "textwrap",
+ "time",
+ "timezone_provider",
+ "xsum",
+]
+
+[[package]]
 name = "boa_core"
 version = "0.22.0"
 dependencies = [
@@ -245,7 +280,6 @@ dependencies = [
  "getrandom 0.4.3",
  "hashbrown 0.17.1",
  "husky-rs",
- "iana-time-zone",
  "icu_calendar",
  "icu_casemap",
  "icu_collator",
@@ -282,7 +316,6 @@ dependencies = [
  "sys-locale",
  "tag_ptr",
  "tap",
- "temporal_rs",
  "test-case",
  "textwrap",
  "thin-vec",
@@ -292,7 +325,6 @@ dependencies = [
  "tinystr",
  "web-time",
  "writeable",
- "xsum",
  "yoke",
  "zerofrom",
 ]
@@ -301,6 +333,7 @@ dependencies = [
 name = "boa_engine"
 version = "0.22.0"
 dependencies = [
+ "boa_builtins",
  "boa_core",
  "boa_jit",
  "boa_parser",
@@ -372,6 +405,7 @@ name = "boa_jit"
 version = "0.22.0"
 dependencies = [
  "boa_ast",
+ "boa_builtins",
  "boa_core",
  "boa_heap",
  "boa_jit_abi",

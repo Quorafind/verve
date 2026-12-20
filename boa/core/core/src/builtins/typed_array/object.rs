@@ -33,19 +33,18 @@ use boa_macros::js_str;
 use super::{ContentType, TypedArrayKind, is_valid_integer_index};
 
 /// Exotic internal method vtable shared by all 64-byte `TypedArrayObjectCell` instances.
-pub(crate) static TYPED_ARRAY_EXOTIC_INTERNAL_METHODS: InternalObjectMethods =
-    InternalObjectMethods {
-        __get_own_property__: typed_array_exotic_get_own_property,
-        __has_property__: typed_array_exotic_has_property,
-        __define_own_property__: typed_array_exotic_define_own_property,
-        __try_get__: typed_array_exotic_try_get,
-        __get__: typed_array_exotic_get,
-        __set__: typed_array_exotic_set,
-        __delete__: typed_array_exotic_delete,
-        __own_property_keys__: typed_array_exotic_own_property_keys,
-        __prevent_extensions__: typed_array_exotic_prevent_extensions,
-        ..ORDINARY_INTERNAL_METHODS_BASE
-    };
+pub static TYPED_ARRAY_EXOTIC_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __get_own_property__: typed_array_exotic_get_own_property,
+    __has_property__: typed_array_exotic_has_property,
+    __define_own_property__: typed_array_exotic_define_own_property,
+    __try_get__: typed_array_exotic_try_get,
+    __get__: typed_array_exotic_get,
+    __set__: typed_array_exotic_set,
+    __delete__: typed_array_exotic_delete,
+    __own_property_keys__: typed_array_exotic_own_property_keys,
+    __prevent_extensions__: typed_array_exotic_prevent_extensions,
+    ..ORDINARY_INTERNAL_METHODS_BASE
+};
 
 /// A `TypedArray` object is an exotic object that performs special handling of integer
 /// index property keys.
@@ -71,7 +70,7 @@ impl JsData for TypedArray {
 }
 
 impl TypedArray {
-    pub(crate) const fn new(
+    pub const fn new(
         viewed_array_buffer: BufferObject,
         kind: TypedArrayKind,
         byte_offset: u64,
@@ -88,19 +87,19 @@ impl TypedArray {
     }
 
     #[inline]
-    pub(crate) const fn raw_array_length(&self) -> Option<u64> {
+    pub const fn raw_array_length(&self) -> Option<u64> {
         self.array_length
     }
 
     /// Returns `true` if the typed array has an automatic array length.
-    pub(crate) fn is_auto_length(&self) -> bool {
+    pub fn is_auto_length(&self) -> bool {
         self.array_length.is_none()
     }
 
     /// Abstract operation [`IsTypedArrayOutOfBounds ( taRecord )`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/sec-istypedarrayoutofbounds
-    pub(crate) fn is_out_of_bounds(&self, buf_byte_len: usize) -> bool {
+    pub fn is_out_of_bounds(&self, buf_byte_len: usize) -> bool {
         // Checks when allocating the buffer ensure the length fits inside an `u64`.
         let buf_byte_len = buf_byte_len as u64;
 
@@ -145,7 +144,7 @@ impl TypedArray {
     /// Get a reference to the `TypedArray` object's viewed array buffer.
     #[inline]
     #[must_use]
-    pub(crate) const fn viewed_array_buffer(&self) -> &BufferObject {
+    pub const fn viewed_array_buffer(&self) -> &BufferObject {
         &self.viewed_array_buffer
     }
 
@@ -216,7 +215,7 @@ impl TypedArray {
     /// Abstract operation [`ValidateTypedArray ( O, order )`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/sec-validatetypedarray
-    pub(crate) fn validate(this: &JsValue, order: Ordering) -> JsResult<(JsObject<Self>, usize)> {
+    pub fn validate(this: &JsValue, order: Ordering) -> JsResult<(JsObject<Self>, usize)> {
         // 1. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         let obj = this
             .as_object()
@@ -250,7 +249,7 @@ impl TypedArray {
     ///
     /// Note: if this is only used for bounds checking, it is recommended to use
     /// the `Ordering::Relaxed` ordering to get the buffer slice.
-    pub(crate) fn validate_index(&self, index: f64, buf_len: usize) -> Option<u64> {
+    pub fn validate_index(&self, index: f64, buf_len: usize) -> Option<u64> {
         // 2. If IsIntegralNumber(index) is false, return false.
         if index.is_nan() || index.is_infinite() || index.fract() != 0.0 {
             return None;
@@ -283,7 +282,7 @@ impl TypedArray {
     /// This is an optimized variant of [`validate_index`](Self::validate_index) for cases where
     /// the index is already known to be a non-negative integer (`u64`), skipping the redundant
     /// checks for `NaN`, infinity, fractional values, and negative zero.
-    pub(crate) fn validate_index_u64(&self, index: u64, buf_len: usize) -> Option<u64> {
+    pub fn validate_index_u64(&self, index: u64, buf_len: usize) -> Option<u64> {
         // 1. If IsTypedArrayOutOfBounds(taRecord) is true, return false.
         if self.is_out_of_bounds(buf_len) {
             return None;
@@ -327,7 +326,7 @@ impl TypedArray {
 //
 // 1. If IsTypedArrayFixedLength(O) is false, return false.
 // 2. Return OrdinaryPreventExtensions(O).
-pub(crate) fn typed_array_exotic_prevent_extensions(
+pub fn typed_array_exotic_prevent_extensions(
     obj: &JsObject,
     context: &mut Context,
 ) -> JsResult<bool> {
@@ -389,7 +388,7 @@ fn canonical_numeric_index_string(argument: &JsString) -> Option<f64> {
 
 /// Whether `object` is a current-realm typed array whose `length` resolves to the intrinsic
 /// `%TypedArray%.prototype.length` getter, guarded by the `TypedArrayLength` protector.
-pub(crate) fn typed_array_length_guard(object: &JsObject, context: &Context) -> bool {
+pub fn typed_array_length_guard(object: &JsObject, context: &Context) -> bool {
     let cell = object.cell_ptr();
     if !context
         .protectors()
@@ -439,7 +438,7 @@ fn raw_typed_array_byte_index(
 
 /// The value of `length` for `object`, as the intrinsic getter computes it from the internal
 /// slots, once [`typed_array_length_guard`] has accepted `object`.
-pub(crate) fn typed_array_length_read(object: &JsObject) -> Option<JsValue> {
+pub fn typed_array_length_read(object: &JsObject) -> Option<JsValue> {
     let cell = object.cell_ptr();
     if !cell_is_typed_array(cell) {
         return None;
@@ -468,7 +467,7 @@ pub(crate) fn typed_array_length_read(object: &JsObject) -> Option<JsValue> {
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-typedarray-getownproperty
-pub(crate) fn typed_array_exotic_get_own_property(
+pub fn typed_array_exotic_get_own_property(
     obj: &JsObject,
     key: &PropertyKey,
     context: &mut InternalMethodPropertyContext<'_>,
@@ -510,7 +509,7 @@ pub(crate) fn typed_array_exotic_get_own_property(
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-typedarray-hasproperty
-pub(crate) fn typed_array_exotic_has_property(
+pub fn typed_array_exotic_has_property(
     obj: &JsObject,
     key: &PropertyKey,
     context: &mut InternalMethodPropertyContext<'_>,
@@ -540,7 +539,7 @@ pub(crate) fn typed_array_exotic_has_property(
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-typedarray-defineownproperty
-pub(crate) fn typed_array_exotic_define_own_property(
+pub fn typed_array_exotic_define_own_property(
     obj: &JsObject,
     key: &PropertyKey,
     desc: PropertyDescriptor,
@@ -606,7 +605,7 @@ pub(crate) fn typed_array_exotic_define_own_property(
 ///
 /// [spec0]: https://tc39.es/ecma262/#sec-typedarray-hasproperty
 /// [spec1]: https://tc39.es/ecma262/#sec-typedarray-get
-pub(crate) fn typed_array_exotic_try_get(
+pub fn typed_array_exotic_try_get(
     obj: &JsObject,
     key: &PropertyKey,
     receiver: JsValue,
@@ -638,7 +637,7 @@ pub(crate) fn typed_array_exotic_try_get(
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-typedarray-get
-pub(crate) fn typed_array_exotic_get(
+pub fn typed_array_exotic_get(
     obj: &JsObject,
     key: &PropertyKey,
     receiver: JsValue,
@@ -670,7 +669,7 @@ pub(crate) fn typed_array_exotic_get(
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-typedarray-set
-pub(crate) fn typed_array_exotic_set(
+pub fn typed_array_exotic_set(
     obj: &JsObject,
     key: PropertyKey,
     value: JsValue,
@@ -714,7 +713,7 @@ pub(crate) fn typed_array_exotic_set(
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-typedarray-delete
-pub(crate) fn typed_array_exotic_delete(
+pub fn typed_array_exotic_delete(
     obj: &JsObject,
     key: &PropertyKey,
     context: &mut InternalMethodPropertyContext<'_>,
@@ -746,7 +745,7 @@ pub(crate) fn typed_array_exotic_delete(
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-typedarray-ownpropertykeys
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) fn typed_array_exotic_own_property_keys(
+pub fn typed_array_exotic_own_property_keys(
     obj: &JsObject,
     _context: &mut Context,
 ) -> JsResult<Vec<PropertyKey>> {
@@ -787,7 +786,7 @@ pub(crate) fn typed_array_exotic_own_property_keys(
 ///
 /// Returns `None` when `object` is not a typed array, so that the caller takes the spec path.
 /// No receiver can observe an integer-indexed read, so there is nothing else to check.
-pub(crate) fn typed_array_element_get_shortcut(object: &JsObject, index: u32) -> Option<JsValue> {
+pub fn typed_array_element_get_shortcut(object: &JsObject, index: u32) -> Option<JsValue> {
     let cell = object.cell_ptr();
     if !cell_is_typed_array(cell) {
         return None;
@@ -830,7 +829,7 @@ pub(crate) fn typed_array_element_get_shortcut(object: &JsObject, index: u32) ->
 }
 
 /// Writes `value` to element `index` of `object` when the conversion cannot run user code.
-pub(crate) fn typed_array_element_set_shortcut(
+pub fn typed_array_element_set_shortcut(
     object: &JsObject,
     index: u32,
     value: &JsValue,
@@ -929,7 +928,7 @@ fn typed_array_get_element(obj: &JsObject, index: f64) -> JsResult<Option<JsValu
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-typedarraysetelement
-pub(crate) fn typed_array_set_element(
+pub fn typed_array_set_element(
     obj: &JsObject,
     index: f64,
     value: &JsValue,

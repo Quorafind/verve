@@ -1,0 +1,74 @@
+[package]
+name = "boa_builtins"
+keywords = ["javascript", "js", "builtins", "ecmascript"]
+categories = ["compilers"]
+description = "ECMAScript built-in objects and standard library methods for Boa."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["float16", "xsum", "temporal"]
+
+annex-b = ["boa_core/annex-b"]
+experimental = ["boa_core/experimental"]
+float16 = ["boa_core/float16", "dep:float16"]
+intl = ["boa_core/intl"]
+intl_bundled = ["intl", "boa_core/intl_bundled"]
+js = ["boa_core/js"]
+native-backtrace = ["boa_core/native-backtrace"]
+system-time-zone = ["boa_core/system-time-zone", "dep:iana-time-zone"]
+temporal = [
+    "boa_core/temporal",
+    "dep:icu_calendar",
+    "dep:temporal_rs",
+    "dep:timezone_provider",
+    "timezone_provider/experimental_tzif",
+]
+xsum = ["boa_core/xsum", "dep:xsum"]
+
+[dependencies]
+boa_core = { workspace = true, features = ["builtins-extern"] }
+boa_heap = { workspace = true, features = ["thin-vec", "boa_string", "arrayvec"] }
+boa_jit_abi.workspace = true
+boa_macros.workspace = true
+boa_string.workspace = true
+cow-utils.workspace = true
+fast-float2.workspace = true
+float16 = { version = "0.1", optional = true }
+iana-time-zone = { workspace = true, optional = true }
+icu_calendar = { workspace = true, default-features = false, optional = true }
+indexmap = { workspace = true, features = ["std"] }
+intrusive-collections.workspace = true
+num-traits.workspace = true
+oneshot = { workspace = true, features = ["async"] }
+rand.workspace = true
+rustc-hash = { workspace = true, features = ["std"] }
+ryu-js.workspace = true
+serde_json.workspace = true
+small_btree.workspace = true
+temporal_rs = { workspace = true, optional = true }
+time.workspace = true
+timezone_provider = { workspace = true, optional = true }
+xsum = { version = "0.1.6", optional = true }
+
+[dev-dependencies]
+boa_parser.workspace = true
+float-cmp.workspace = true
+futures-lite.workspace = true
+indoc.workspace = true
+test-case.workspace = true
+textwrap.workspace = true
+
+[lib]
+crate-type = ["lib"]
+name = "boa_builtins"
+bench = false
+# Public doc-examples reference the `boa_engine` facade and are tested via `boa_engine --doc`.
+doctest = false
+
+[lints]
+workspace = true

@@ -102,9 +102,10 @@ impl TracedValue {
     }
 
     /// Creates a `TracedValue` holding a bare heap [`CellPtr`] under `OBJECT_TAG`.
+    #[doc(hidden)]
     #[inline]
     #[must_use]
-    pub(crate) fn from_cell_ptr(cell: CellPtr) -> Self {
+    pub fn from_cell_ptr(cell: CellPtr) -> Self {
         Self(Cell::new(
             cell.to_raw_value()
                 .expect("live heap cell fits in 48-bit aligned RawValue"),

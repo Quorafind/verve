@@ -11,14 +11,14 @@ use crate::{
 use super::ArrayBuffer;
 
 #[derive(Clone, Copy)]
-pub(crate) enum BytesConstPtr {
+pub enum BytesConstPtr {
     Bytes(*const u8),
     AtomicBytes(*const AtomicU8),
 }
 
 impl BytesConstPtr {
     /// Offsets this const pointer by a positive amount.
-    pub(crate) unsafe fn add(self, count: usize) -> Self {
+    pub unsafe fn add(self, count: usize) -> Self {
         // SAFETY: the operation is guaranteed to be safe by the caller.
         unsafe {
             match self {
@@ -30,14 +30,14 @@ impl BytesConstPtr {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum BytesMutPtr {
+pub enum BytesMutPtr {
     Bytes(*mut u8),
     AtomicBytes(*const AtomicU8),
 }
 
 impl BytesMutPtr {
     /// Offsets this mut pointer by a positive amount.
-    pub(crate) unsafe fn add(self, count: usize) -> Self {
+    pub unsafe fn add(self, count: usize) -> Self {
         // SAFETY: the operation is guaranteed to be safe by the caller.
         unsafe {
             match self {
@@ -49,14 +49,14 @@ impl BytesMutPtr {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum SliceRef<'a> {
+pub enum SliceRef<'a> {
     Slice(&'a [u8]),
     AtomicSlice(&'a [AtomicU8]),
 }
 
 impl SliceRef<'_> {
     /// Gets the byte length of this `SliceRef`.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Self::Slice(buf) => buf.len(),
             Self::AtomicSlice(buf) => buf.len(),
@@ -64,7 +64,7 @@ impl SliceRef<'_> {
     }
 
     /// Gets a subslice of this `SliceRef`.
-    pub(crate) fn subslice<I>(&self, index: I) -> SliceRef<'_>
+    pub fn subslice<I>(&self, index: I) -> SliceRef<'_>
     where
         I: SliceIndex<[u8], Output = [u8]> + SliceIndex<[AtomicU8], Output = [AtomicU8]>,
     {
@@ -78,7 +78,7 @@ impl SliceRef<'_> {
 
     /// Copies the slice into a new `Vec<u8>`. For `AtomicSlice`, each byte is loaded with `SeqCst` ordering.
     #[must_use]
-    pub(crate) fn to_vec(self) -> Vec<u8> {
+    pub fn to_vec(self) -> Vec<u8> {
         match self {
             Self::Slice(s) => s.to_vec(),
             Self::AtomicSlice(s) => {
@@ -103,7 +103,7 @@ impl SliceRef<'_> {
 
     /// Gets the starting address of this `SliceRef`.
     #[cfg(debug_assertions)]
-    pub(crate) fn addr(&self) -> usize {
+    pub fn addr(&self) -> usize {
         match self {
             Self::Slice(buf) => buf.as_ptr().addr(),
             Self::AtomicSlice(buf) => buf.as_ptr().addr(),
@@ -111,7 +111,7 @@ impl SliceRef<'_> {
     }
 
     /// Gets a pointer to the underlying slice.
-    pub(crate) fn as_ptr(&self) -> BytesConstPtr {
+    pub fn as_ptr(&self) -> BytesConstPtr {
         match self {
             SliceRef::Slice(s) => BytesConstPtr::Bytes(s.as_ptr()),
             SliceRef::AtomicSlice(s) => BytesConstPtr::AtomicBytes(s.as_ptr()),
@@ -128,11 +128,7 @@ impl SliceRef<'_> {
     /// - `buffer` must be aligned to the alignment of said element.
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-getvaluefrombuffer
-    pub(crate) unsafe fn get_value(
-        &self,
-        kind: TypedArrayKind,
-        order: Ordering,
-    ) -> TypedArrayElement {
+    pub unsafe fn get_value(&self, kind: TypedArrayKind, order: Ordering) -> TypedArrayElement {
         unsafe fn read_elem<T: Element>(buffer: SliceRef<'_>, order: Ordering) -> T {
             // <https://tc39.es/ecma262/#sec-getvaluefrombuffer>
 
@@ -192,7 +188,7 @@ impl SliceRef<'_> {
     /// [`CloneArrayBuffer ( srcBuffer, srcByteOffset, srcLength )`][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-clonearraybuffer
-    pub(crate) fn clone(&self, context: &mut Context) -> JsResult<JsObject<ArrayBuffer>> {
+    pub fn clone(&self, context: &mut Context) -> JsResult<JsObject<ArrayBuffer>> {
         // 1. Assert: IsDetachedBuffer(srcBuffer) is false.
 
         // 2. Let targetBuffer be ? AllocateArrayBuffer(%ArrayBuffer%, srcLength).
@@ -250,14 +246,14 @@ impl<'a> From<&'a [AtomicU8]> for SliceRef<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) enum SliceRefMut<'a> {
+pub enum SliceRefMut<'a> {
     Slice(&'a mut [u8]),
     AtomicSlice(&'a [AtomicU8]),
 }
 
 impl SliceRefMut<'_> {
     /// Gets the byte length of this `SliceRefMut`.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Self::Slice(buf) => buf.len(),
             Self::AtomicSlice(buf) => buf.len(),
@@ -265,8 +261,8 @@ impl SliceRefMut<'_> {
     }
 
     /// Gets a subslice of this `SliceRefMut`.
-    #[expect(unused, reason = "could still be useful in the future")]
-    pub(crate) fn subslice<I>(&self, index: I) -> SliceRef<'_>
+    #[allow(unused)]
+    pub fn subslice<I>(&self, index: I) -> SliceRef<'_>
     where
         I: SliceIndex<[u8], Output = [u8]> + SliceIndex<[AtomicU8], Output = [AtomicU8]>,
     {
@@ -279,7 +275,7 @@ impl SliceRefMut<'_> {
     }
 
     /// Gets a mutable subslice of this `SliceRefMut`.
-    pub(crate) fn subslice_mut<I>(&mut self, index: I) -> SliceRefMut<'_>
+    pub fn subslice_mut<I>(&mut self, index: I) -> SliceRefMut<'_>
     where
         I: SliceIndex<[u8], Output = [u8]> + SliceIndex<[AtomicU8], Output = [AtomicU8]>,
     {
@@ -295,7 +291,7 @@ impl SliceRefMut<'_> {
 
     /// Gets the starting address of this `SliceRefMut`.
     #[cfg(debug_assertions)]
-    pub(crate) fn addr(&self) -> usize {
+    pub fn addr(&self) -> usize {
         match self {
             Self::Slice(buf) => buf.as_ptr().addr(),
             Self::AtomicSlice(buf) => buf.as_ptr().addr(),
@@ -303,7 +299,7 @@ impl SliceRefMut<'_> {
     }
 
     /// Gets a pointer to the underlying slice.
-    pub(crate) fn as_ptr(&mut self) -> BytesMutPtr {
+    pub fn as_ptr(&mut self) -> BytesMutPtr {
         match self {
             Self::Slice(s) => BytesMutPtr::Bytes(s.as_mut_ptr()),
             Self::AtomicSlice(s) => BytesMutPtr::AtomicBytes(s.as_ptr()),
@@ -327,7 +323,7 @@ impl SliceRefMut<'_> {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-setvalueinbuffer
-    pub(crate) unsafe fn set_value(&mut self, value: TypedArrayElement, order: Ordering) {
+    pub unsafe fn set_value(&mut self, value: TypedArrayElement, order: Ordering) {
         unsafe fn write_elem<T: Element>(buffer: SliceRefMut<'_>, value: T, order: Ordering) {
             // <https://tc39.es/ecma262/#sec-setvalueinbuffer>
 
@@ -761,7 +757,7 @@ unsafe fn copy_shared_to_shared_backwards(
 /// - Both `src` and `dest` must have at least `count` bytes to read and write, respectively.
 /// - The region of memory referenced by `src` must not overlap with the region of memory
 ///   referenced by `dest`.
-pub(crate) unsafe fn memcpy(src: BytesConstPtr, dest: BytesMutPtr, count: usize) {
+pub unsafe fn memcpy(src: BytesConstPtr, dest: BytesMutPtr, count: usize) {
     match (src, dest) {
         // SAFETY: The invariants of this operation are ensured by the caller of the function.
         (BytesConstPtr::Bytes(src), BytesMutPtr::Bytes(dest)) => unsafe {
@@ -793,7 +789,7 @@ pub(crate) unsafe fn memcpy(src: BytesConstPtr, dest: BytesMutPtr, count: usize)
 // This looks like a worse version of `memmove`... and it is exactly that...
 // but it's the correct behaviour for a weird usage of `%TypedArray%.prototype.slice` so ¯\_(ツ)_/¯.
 // Obviously don't use this if you need to implement something that requires a "proper" memmove.
-pub(crate) unsafe fn memmove_naive(ptr: BytesMutPtr, from: usize, to: usize, count: usize) {
+pub unsafe fn memmove_naive(ptr: BytesMutPtr, from: usize, to: usize, count: usize) {
     match ptr {
         // SAFETY: The invariants of this operation are ensured by the caller of the function.
         BytesMutPtr::Bytes(ptr) => unsafe {
@@ -816,7 +812,7 @@ pub(crate) unsafe fn memmove_naive(ptr: BytesMutPtr, from: usize, to: usize, cou
 ///
 /// - `ptr` must be valid from the offset `ptr + from` for `count` reads of bytes.
 /// - `ptr` must be valid from the offset `ptr + to` for `count` writes of bytes.
-pub(crate) unsafe fn memmove(ptr: BytesMutPtr, from: usize, to: usize, count: usize) {
+pub unsafe fn memmove(ptr: BytesMutPtr, from: usize, to: usize, count: usize) {
     match ptr {
         // SAFETY: The invariants of this operation are ensured by the caller of the function.
         BytesMutPtr::Bytes(ptr) => unsafe {

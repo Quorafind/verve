@@ -111,7 +111,9 @@ impl From<()> for JsValue {
 ///
 /// It will convert the `None` variant to `JsValue::undefined()`, and the `Some()` variant into a
 /// `JsValue` using the `Into` trait.
-pub(crate) trait IntoOrUndefined {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub trait IntoOrUndefined {
     /// Converts an `Option<T>` into a `JsValue`.
     fn into_or_undefined(self) -> JsValue;
 }

@@ -59,10 +59,10 @@ trace = ["js"]
 annex-b = ["boa_ast/annex-b", "boa_parser/annex-b"]
 
 # Enable Boa's Temporal proposal implementation.
-temporal = ["dep:icu_calendar", "dep:temporal_rs", "dep:timezone_provider", "timezone_provider/experimental_tzif"]
+temporal = ["dep:icu_calendar", "dep:timezone_provider", "timezone_provider/experimental_tzif"]
 
 # Enable access to host system timezone.
-system-time-zone = ["dep:iana-time-zone"]
+system-time-zone = []
 
 # Enable experimental features, like Stage 3 proposals.
 experimental = []
@@ -74,10 +74,13 @@ js = ["dep:web-time", "dep:getrandom", "getrandom/wasm_js", "time/wasm-bindgen"]
 float16 = ["dep:float16"]
 
 # Enable support for `Math.sumPrecise`.
-xsum = ["dep:xsum"]
+xsum = []
 
 # Native Backtraces.
 native-backtrace = []
+
+# Links the external `boa_builtins` hook table (`__boa_builtins_hooks`).
+builtins-extern = []
 
 # Exposes JIT runtime hooks and `Context::jit_*` surface (uses no-op hooks unless `jit-extern` is enabled).
 jit = []
@@ -100,7 +103,6 @@ cow-utils.workspace = true
 futures-lite.workspace = true
 float16 = { version = "0.1", optional = true }
 lz4_flex = { workspace = true, optional = true }
-xsum = { version = "0.1.6", optional = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 rand.workspace = true
@@ -183,10 +185,8 @@ fixed_decimal = { workspace = true, features = [
 ], optional = true }
 tinystr = { workspace = true, optional = true }
 
-# temporal deps
-temporal_rs = { workspace = true, optional = true }
+# temporal timezone provider (shared with intl)
 timezone_provider = { workspace = true, optional = true }
-iana-time-zone = { workspace = true, optional = true }
 
 [target.'cfg(all(target_family = "wasm", not(any(target_os = "emscripten", target_os = "wasi"))))'.dependencies]
 web-time = { workspace = true, optional = true }
@@ -206,6 +206,8 @@ jemallocator.workspace = true
 crate-type = ["lib"]
 name = "boa_core"
 bench = false
+# Public doc-examples reference the `boa_engine` facade and are tested via `boa_engine --doc`.
+doctest = false
 
 [lints]
 workspace = true

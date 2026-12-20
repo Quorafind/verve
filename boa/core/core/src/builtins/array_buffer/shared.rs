@@ -80,12 +80,16 @@ impl SharedArrayBuffer {
 
     /// Gets the inner data of the buffer without accessing the current atomic length.
     #[track_caller]
-    pub(crate) fn bytes_with_len(&self, len: usize) -> &[AtomicU8] {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn bytes_with_len(&self, len: usize) -> &[AtomicU8] {
         &self.data.buffer[..len]
     }
 
     /// Gets a pointer to the internal shared buffer.
-    pub(crate) fn as_ptr(&self) -> *const AtomicU8 {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn as_ptr(&self) -> *const AtomicU8 {
         (*self.data.buffer).as_ptr()
     }
 

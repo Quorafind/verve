@@ -60,9 +60,10 @@ impl HeapVal {
 
     /// Wraps a GC-managed object `CellPtr` directly into an in-heap slot without creating a
     /// `GlobalSlot` handle.
+    #[doc(hidden)]
     #[inline]
     #[must_use]
-    pub(crate) fn from_cell_ptr(ptr: CellPtr) -> Self {
+    pub fn from_cell_ptr(ptr: CellPtr) -> Self {
         Self(TracedValue::from_cell_ptr(ptr))
     }
 

@@ -6,7 +6,7 @@ use crate::value::JsVariant;
 use crate::{Context, JsNativeError, JsResult, JsString, JsValue, object::JsObject};
 
 /// A type used as an option parameter for [`get_option`].
-pub(crate) trait OptionType: Sized {
+pub trait OptionType: Sized {
     /// Parses a [`JsValue`] into an instance of `Self`.
     ///
     /// Roughly equivalent to the algorithm steps of [9.12.13.3-7][spec], but allows for parsing
@@ -19,7 +19,7 @@ pub(crate) trait OptionType: Sized {
 /// A type that implements [`OptionType`] by parsing a string.
 ///
 /// This automatically implements `OptionType` for a type if the type implements `FromStr`.
-pub(crate) trait ParsableOptionType: FromStr {}
+pub trait ParsableOptionType: FromStr {}
 
 impl<T: ParsableOptionType> OptionType for T
 where
@@ -49,7 +49,7 @@ where
 /// it wants to parse from a [`str`] or convert directly from a boolean or number.
 ///
 /// [spec]: https://tc39.es/ecma402/#sec-getoption
-pub(crate) fn get_option<T: OptionType>(
+pub fn get_option<T: OptionType>(
     options: &JsObject,
     property: JsString,
     context: &mut Context,
@@ -74,7 +74,7 @@ pub(crate) fn get_option<T: OptionType>(
 /// default empty `JsObject`. It throws a `TypeError` if `options` is not undefined and not a `JsObject`.
 ///
 /// [spec]: https://tc39.es/ecma402/#sec-getoptionsobject
-pub(crate) fn get_options_object(options: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+pub fn get_options_object(options: &JsValue, context: &mut Context) -> JsResult<JsObject> {
     match options.variant() {
         // If options is undefined, then
         JsVariant::Undefined => {

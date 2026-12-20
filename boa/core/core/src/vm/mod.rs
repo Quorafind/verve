@@ -557,8 +557,9 @@ impl Vm {
     /// Returns the active [`Realm`] of the current call frame.
     ///
     /// Exposed on [`Vm`] so internal callers can borrow `context.vm` alongside `&mut context.heap`.
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn realm(&self) -> &Realm {
+    pub fn realm(&self) -> &Realm {
         &self.frame().realm
     }
 
@@ -765,7 +766,9 @@ impl Context {
 /// Where the native stack is now: the address of a local. The stack grows down on every
 /// platform Boa runs on, so what a nested call has taken is the base minus this.
 #[inline(never)]
-pub(crate) fn native_stack_position() -> usize {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub fn native_stack_position() -> usize {
     let marker = 0u8;
     std::hint::black_box(&raw const marker) as usize
 }

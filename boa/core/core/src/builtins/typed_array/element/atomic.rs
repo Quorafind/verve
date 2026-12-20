@@ -5,7 +5,8 @@ use portable_atomic::{
 };
 
 /// An atomic type that supports atomic operations.
-pub(crate) trait Atomic {
+#[doc(hidden)]
+pub trait Atomic {
     /// The "plain" type of the atomic e.g. `AtomicU8::Plain == u8`
     type Plain;
 

@@ -29,13 +29,29 @@ use boa_heap::Trace;
 use boa_jit_abi::ElementsKind;
 
 mod builtin;
-mod element;
-pub(crate) mod object;
+#[doc(hidden)]
+#[allow(
+    missing_docs,
+    missing_debug_implementations,
+    missing_copy_implementations,
+    unreachable_pub
+)]
+pub mod element;
+#[doc(hidden)]
+#[allow(
+    missing_docs,
+    missing_debug_implementations,
+    missing_copy_implementations,
+    unreachable_pub
+)]
+pub mod object;
 
 pub(crate) use builtin::{BuiltinTypedArray, is_valid_integer_index};
 #[cfg(feature = "float16")]
-pub(crate) use element::Float16;
-pub(crate) use element::{Atomic, ClampedU8, Element};
+#[doc(hidden)]
+pub use element::Float16;
+#[doc(hidden)]
+pub use element::{Atomic, ClampedU8, Element};
 pub use object::TypedArray;
 
 pub(crate) trait TypedArrayMarker {
@@ -344,7 +360,9 @@ impl TypedArrayMarker for Float64Array {
 
 /// Type of the array content.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum ContentType {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub enum ContentType {
     Number,
     BigInt,
 }
@@ -468,7 +486,9 @@ impl TypedArrayKind {
     /// Returns `true` if this kind of typed array supports `Atomics` operations
     ///
     /// Equivalent to `IsUnclampedIntegerElementType(type) is true || IsBigIntElementType(type) is true`.
-    pub(crate) fn supports_atomic_ops(self) -> bool {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn supports_atomic_ops(self) -> bool {
         match self {
             TypedArrayKind::Int8
             | TypedArrayKind::Uint8
@@ -491,7 +511,9 @@ impl TypedArrayKind {
     }
 
     /// Gets the size of the type of element of this `TypedArrayKind`.
-    pub(crate) const fn element_size(self) -> u64 {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub const fn element_size(self) -> u64 {
         match self {
             TypedArrayKind::Int8 | TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
                 size_of::<u8>() as u64
@@ -509,7 +531,9 @@ impl TypedArrayKind {
     }
 
     /// Returns the content type of this `TypedArrayKind`.
-    pub(crate) const fn content_type(self) -> ContentType {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub const fn content_type(self) -> ContentType {
         match self {
             TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => ContentType::BigInt,
             TypedArrayKind::Int8
@@ -527,7 +551,9 @@ impl TypedArrayKind {
     }
 
     /// Convert `value` into the typed array element corresponding to this `TypedArrayKind`.
-    pub(crate) fn get_element(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn get_element(
         self,
         value: &JsValue,
         context: &mut Context,
@@ -597,7 +623,9 @@ impl TypedArrayKind {
 
 /// An element of a certain `TypedArray` kind.
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub(crate) enum TypedArrayElement {
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub enum TypedArrayElement {
     Int8(i8),
     Uint8(u8),
     Uint8Clamped(ClampedU8),
@@ -618,7 +646,9 @@ impl TypedArrayElement {
     ///
     /// This is guaranteed to never fail, since all numeric types supported by JS are less than
     /// 8 bytes long.
-    pub(crate) fn to_bits(self) -> u64 {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn to_bits(self) -> u64 {
         #[allow(clippy::cast_lossless)]
         match self {
             TypedArrayElement::Int8(num) => num as u64,

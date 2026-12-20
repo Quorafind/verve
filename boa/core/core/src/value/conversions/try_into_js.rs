@@ -55,7 +55,6 @@ impl_try_into_js_by_from![
     crate::object::JsArray,
     crate::object::JsArrayBuffer,
     crate::object::JsDataView,
-    crate::object::JsDate,
     crate::object::JsFunction,
     crate::object::JsGenerator,
     crate::object::JsMapIterator,

@@ -450,10 +450,7 @@ impl Hash for JsSymbol {
 mod tests {
     use boa_macros::js_str;
 
-    use crate::{
-        Context, JsObject, JsValue, TestAction, builtins::Json, run_test_actions, string::JsString,
-        value::TryIntoJs,
-    };
+    use crate::{Context, JsObject, JsValue, TestAction, run_test_actions, string::JsString};
 
     use super::JsSymbol;
     use std::collections::hash_set::HashSet;
@@ -497,23 +494,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hidden_in_stringify() {
-        let mut context = Context::default();
-        let symbol = JsSymbol::new(None).unwrap();
-        let test_obj = JsObject::with_object_proto(context.intrinsics());
-        test_obj
-            .set(symbol, js_str!("This won't show up"), false, &mut context)
-            .unwrap();
-        let json = test_obj
-            .try_into_js(&mut context)
-            .expect("try_into_js() failed");
-        let json_str = Json::stringify(&JsValue::from(0), &[json], &mut context)
-            .expect("Json::stringify() failed")
-            .as_string()
-            .expect("Json::stringify() did not return string");
-        assert_eq!(js_str!("{}"), json_str);
-    }
     #[test]
     fn type_conversions() {
         run_test_actions([

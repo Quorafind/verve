@@ -724,7 +724,9 @@ impl JsObject {
     ///  - [ECMAScript][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-ordinarytoprimitive
-    pub(crate) fn ordinary_to_primitive(
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn ordinary_to_primitive(
         &self,
         context: &mut Context,
         hint: PreferredType,

@@ -8,9 +8,9 @@ cfg_if::cfg_if! {
         feature = "js"
     ))] {
         mod js;
-        pub(crate) use self::js::*;
+        pub use self::js::*;
     } else {
         mod fallback;
-        pub(crate) use self::fallback::*;
+        pub use self::fallback::*;
     }
 }

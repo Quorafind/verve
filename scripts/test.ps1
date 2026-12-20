@@ -192,6 +192,7 @@ $ModuleCatalog = [ordered]@{
             regex    = "boa_regex bytecode compiler and backtracking VM"
             "jit-t1" = "boa_jit T1 baseline JIT tests (tests::j6_baseline)"
             "jit-t2" = "boa_jit T2 optimizing JIT tests (tests::j7_opt::, or jit-t2:<arith|collections|deopt|diff|gc|ic|inline|osr|strings>)"
+            builtins = "boa_builtins standard library built-in unit tests"
             engine   = "boa_core library unit tests + boa_engine facade integration tests"
         }
     }
@@ -547,8 +548,9 @@ function Get-FeatureSteps {
                 "mir"    { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_mir"))) }
                 "masm"   { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_masm"))) }
                 "regex"  { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_regex"))) }
-                "jit-t1" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j6_baseline::"))) }
-                "jit-t2" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j7_opt::"))) }
+                "jit-t1"   { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j6_baseline::"))) }
+                "jit-t2"   { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_jit", "--lib", "tests::j7_opt::"))) }
+                "builtins" { return @((New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_builtins"))) }
                 "engine" {
                     return @(
                         (New-Step -CargoArgs @("--manifest-path", "boa/Cargo.toml", "-p", "boa_core", "--lib")),
@@ -706,6 +708,7 @@ function Map-PathToTargets {
         '^boa/core/mir/'                             { return @("boa:mir") }
         '^boa/core/masm/'                            { return @("boa:masm") }
         '^boa/core/regex/'                           { return @("boa:regex") }
+        '^boa/core/builtins/'                        { return @("boa:builtins") }
         '^boa/core/jit/src/tests/j6_baseline'        { return @("boa:jit-t1") }
         '^boa/core/jit/src/tests/j7_opt/([a-z]+)\.rs$' {
             $sub = $Matches[1]

@@ -15,7 +15,8 @@ pub use conversions::convert::Convert;
 #[doc(inline)]
 pub use conversions::nullable::Nullable;
 
-pub(crate) use self::conversions::IntoOrUndefined;
+#[doc(hidden)]
+pub use self::conversions::IntoOrUndefined;
 #[doc(inline)]
 pub use self::{
     conversions::try_from_js::TryFromJs, conversions::try_into_js::TryIntoJs,

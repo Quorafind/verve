@@ -107,7 +107,9 @@ pub mod value;
 pub mod vm;
 
 mod host_defined;
-mod sys;
+#[doc(hidden)]
+#[allow(missing_docs, unreachable_pub)]
+pub mod sys;
 
 mod spanned_source_text;
 use spanned_source_text::SourceText;
@@ -189,8 +191,9 @@ impl JsArgs for [JsValue] {
 }
 
 /// Utility trait to "expect" a `JsResult`, but returning a `PanicError` instead of panicking.
+#[doc(hidden)]
 #[allow(dead_code)]
-pub(crate) trait JsExpect<V> {
+pub trait JsExpect<V> {
     /// "expects" a `JsResult`, wrapping the error with a `PanicError`.
     fn js_expect<S: Into<Box<str>>>(self, msg: S) -> StdResult<V, PanicError>;
 }

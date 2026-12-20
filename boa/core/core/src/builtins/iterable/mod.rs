@@ -846,7 +846,9 @@ impl StoredIteratorRecord {
     /// Returns a rooted handle to `[[Iterator]]`.
     #[inline]
     #[must_use]
-    pub(crate) fn iterator(&self) -> JsObject {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn iterator(&self) -> JsObject {
         self.iterator.to_js_object()
     }
 
@@ -1027,7 +1029,9 @@ impl IteratorRecord {
     }
 
     /// Get the `[[Iterator]]` field of the `IteratorRecord`.
-    pub(crate) fn iterator(&self) -> JsObject {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn iterator(&self) -> JsObject {
         self.iterator.clone()
     }
 
@@ -1244,7 +1248,9 @@ impl IteratorRecord {
     ///  - [ECMA reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-iteratorstepvalue
-    pub(crate) fn step_value(&mut self, context: &mut Context) -> JsResult<Option<JsValue>> {
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn step_value(&mut self, context: &mut Context) -> JsResult<Option<JsValue>> {
         // 1. Let result be ? IteratorStep(iteratorRecord).
         if self.step(context)? {
             // 2. If result is done, then

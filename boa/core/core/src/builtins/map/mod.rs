@@ -830,7 +830,9 @@ impl Map {
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-add-entries-from-iterable
-pub(crate) fn add_entries_from_iterable(
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub fn add_entries_from_iterable(
     target: &JsObject,
     iterable: &JsValue,
     adder: &JsFunction,

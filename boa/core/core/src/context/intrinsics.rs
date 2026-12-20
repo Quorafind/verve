@@ -2047,7 +2047,8 @@ impl ObjectTemplates {
     /// 1. `__proto__`: `Object.prototype`
     /// 2. `"async"`: (`WRITABLE`, `ENUMERABLE`, `CONFIGURABLE`)
     /// 3. `"value"`: (`WRITABLE`, `ENUMERABLE`, `CONFIGURABLE`)
-    pub(crate) const fn wait_async(&self) -> &ObjectTemplate {
+    #[doc(hidden)]
+    pub const fn wait_async(&self) -> &ObjectTemplate {
         &self.wait_async
     }
 }

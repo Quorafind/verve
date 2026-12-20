@@ -5,7 +5,6 @@ pub mod array_buffer;
 pub mod async_function;
 pub mod async_generator;
 pub mod async_generator_function;
-pub mod atomics;
 pub mod bigint;
 pub mod boolean;
 pub mod dataview;
@@ -19,47 +18,48 @@ pub mod generator_function;
 #[cfg(feature = "annex-b")]
 pub mod is_html_dda;
 pub mod iterable;
-pub mod json;
 pub mod map;
-pub mod math;
 pub mod number;
 pub mod object;
 pub mod promise;
 pub mod proxy;
-pub mod reflect;
 pub mod regexp;
 pub mod set;
 pub mod string;
 pub mod symbol;
 pub mod typed_array;
 pub mod uri;
-pub mod weak;
 pub mod weak_map;
 pub mod weak_set;
 
-mod builder;
+#[doc(hidden)]
+#[allow(
+    missing_docs,
+    missing_debug_implementations,
+    missing_copy_implementations,
+    unreachable_pub
+)]
+pub mod builder;
+#[doc(hidden)]
+pub mod hooks;
 
-use builder::BuiltInBuilder;
+pub use builder::BuiltInBuilder;
 use error::Error;
 use num_traits::Zero;
-
-#[cfg(feature = "annex-b")]
-pub mod escape;
 
 #[cfg(feature = "intl")]
 pub mod intl;
 
 // TODO: remove `cfg` when `Temporal` gets to stage 4.
 #[cfg(any(feature = "intl", feature = "temporal"))]
-pub(crate) mod options;
-
-#[cfg(feature = "temporal")]
-pub mod temporal;
+#[doc(hidden)]
+#[allow(missing_docs, unreachable_pub)]
+pub mod options;
 
 #[doc(hidden)]
 pub use self::{
-    array::Array, map::Map, math::Math, reflect::Reflect, regexp::RegExp, set::Set, string::String,
-    weak_map::WeakMap,
+    array::Array, date::Date, map::Map, number::Number, object::OrdinaryObject, regexp::RegExp,
+    set::Set, string::String,
 };
 
 pub(crate) use self::{
@@ -67,16 +67,13 @@ pub(crate) use self::{
     bigint::BigInt,
     boolean::Boolean,
     dataview::DataView,
-    date::Date,
     error::{
         AggregateError, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, UriError,
     },
     eval::Eval,
     finalization_registry::FinalizationRegistry,
     function::BuiltInFunctionObject,
-    json::Json,
-    number::{IsFinite, IsNaN, Number, ParseFloat, ParseInt},
-    object::OrdinaryObject,
+    number::{IsFinite, IsNaN, ParseFloat, ParseInt},
     promise::Promise,
     proxy::Proxy,
     symbol::Symbol,
@@ -93,7 +90,6 @@ use crate::{
         array_buffer::{ArrayBuffer, SharedArrayBuffer},
         async_generator::AsyncGenerator,
         async_generator_function::AsyncGeneratorFunction,
-        atomics::Atomics,
         error::r#type::ThrowTypeError,
         generator::Generator,
         generator_function::GeneratorFunction,
@@ -106,9 +102,6 @@ use crate::{
         set::SetIterator,
         string::StringIterator,
         typed_array::BuiltinTypedArray,
-        uri::{DecodeUri, DecodeUriComponent, EncodeUri, EncodeUriComponent},
-        weak::WeakRef,
-        weak_set::WeakSet,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     js_string,
@@ -123,7 +116,8 @@ use crate::{
 /// the specification and which usually have realm-specific identities.
 ///
 /// [Well-Known Intrinsic Object]: https://tc39.es/ecma262/#sec-well-known-intrinsic-objects
-pub(crate) trait IntrinsicObject {
+#[doc(hidden)]
+pub trait IntrinsicObject {
     /// Initializes the intrinsic object in `heap`.
     ///
     /// This is where the methods, properties, static methods and the constructor of a built-in must
@@ -139,7 +133,8 @@ pub(crate) trait IntrinsicObject {
 /// This trait must be implemented for any global built-in that lives in the global context of a script.
 ///
 /// [built-in object]: https://tc39.es/ecma262/#sec-built-in-object
-pub(crate) trait BuiltInObject: IntrinsicObject {
+#[doc(hidden)]
+pub trait BuiltInObject: IntrinsicObject {
     /// Binding name of the builtin inside the global object.
     ///
     /// E.g. If you want access the properties of a `Complex` built-in with the name `Cplx` you must
@@ -161,7 +156,8 @@ pub(crate) trait BuiltInObject: IntrinsicObject {
 /// construct an object instance e.g. `Array`, `Map` or `Object`.
 ///
 /// [built-in object]: https://tc39.es/ecma262/#sec-built-in-object
-pub(crate) trait BuiltInConstructor: BuiltInObject {
+#[doc(hidden)]
+pub trait BuiltInConstructor: BuiltInObject {
     /// The minimum storage slots that need to be allocated for the constructor's
     /// prototype object.
     ///
@@ -200,7 +196,9 @@ pub(crate) trait BuiltInConstructor: BuiltInObject {
     ) -> JsResult<JsValue>;
 }
 
-fn global_binding<B: BuiltInObject>(context: &mut Context) -> JsResult<()> {
+/// Defines a global property binding for builtin `B` on `context.global_object()`.
+#[doc(hidden)]
+pub fn global_binding<B: BuiltInObject>(context: &mut Context) -> JsResult<()> {
     let name = B::NAME;
     let attr = B::ATTRIBUTE;
     let intrinsic = B::get(context.intrinsics());
@@ -229,7 +227,8 @@ fn global_binding<B: BuiltInObject>(context: &mut Context) -> JsResult<()> {
 ///    2. Return key.
 ///
 /// [spec]: https://tc39.es/ecma262/multipage/keyed-collections.html#sec-canonicalizekeyedcollectionkey
-pub(crate) fn canonicalize_keyed_collection_key(value: JsValue) -> JsValue {
+#[doc(hidden)]
+pub fn canonicalize_keyed_collection_key(value: JsValue) -> JsValue {
     match value.as_number() {
         Some(n) if n.is_zero() => JsValue::new(0),
         _ => value,
@@ -249,8 +248,6 @@ impl Realm {
         IteratorConstructor::init(self, heap);
         WrapForValidIterator::init(self, heap);
         IteratorHelper::init(self, heap);
-        Math::init(self, heap);
-        Json::init(self, heap);
         Array::init(self, heap);
         ArrayIterator::init(self, heap);
         Proxy::init(self, heap);
@@ -258,7 +255,6 @@ impl Realm {
         SharedArrayBuffer::init(self, heap);
         BigInt::init(self, heap);
         Boolean::init(self, heap);
-        Date::init(self, heap);
         DataView::init(self, heap);
         Map::init(self, heap);
         MapIterator::init(self, heap);
@@ -298,28 +294,13 @@ impl Realm {
         EvalError::init(self, heap);
         UriError::init(self, heap);
         AggregateError::init(self, heap);
-        Reflect::init(self, heap);
         Generator::init(self, heap);
         GeneratorFunction::init(self, heap);
         Promise::init(self, heap);
         AsyncFunction::init(self, heap);
         AsyncGenerator::init(self, heap);
         AsyncGeneratorFunction::init(self, heap);
-        EncodeUri::init(self, heap);
-        EncodeUriComponent::init(self, heap);
-        DecodeUri::init(self, heap);
-        DecodeUriComponent::init(self, heap);
-        WeakRef::init(self, heap);
-        WeakMap::init(self, heap);
-        WeakSet::init(self, heap);
-        Atomics::init(self, heap);
         FinalizationRegistry::init(self, heap);
-
-        #[cfg(feature = "annex-b")]
-        {
-            escape::Escape::init(self, heap);
-            escape::Unescape::init(self, heap);
-        }
 
         #[cfg(feature = "intl")]
         {
@@ -335,19 +316,8 @@ impl Realm {
             intl::NumberFormat::init(self, heap);
         }
 
-        #[cfg(feature = "temporal")]
-        {
-            temporal::Temporal::init(self, heap);
-            temporal::Now::init(self, heap);
-            temporal::Instant::init(self, heap);
-            temporal::Duration::init(self, heap);
-            temporal::PlainDate::init(self, heap);
-            temporal::PlainTime::init(self, heap);
-            temporal::PlainDateTime::init(self, heap);
-            temporal::PlainMonthDay::init(self, heap);
-            temporal::PlainYearMonth::init(self, heap);
-            temporal::ZonedDateTime::init(self, heap);
-        }
+        // Initialize builtins hosted in `boa_builtins`.
+        (hooks::hooks().init_realm)(self, heap);
 
         // Arm global protector watches only after every intrinsic and template is initialized.
         crate::object::protectors::arm_watched_intrinsics(self.intrinsics(), heap);
@@ -391,15 +361,12 @@ pub(crate) fn set_default_global_bindings(context: &mut Context) -> JsResult<()>
 
     global_binding::<BuiltInFunctionObject>(context)?;
     global_binding::<OrdinaryObject>(context)?;
-    global_binding::<Math>(context)?;
-    global_binding::<Json>(context)?;
     global_binding::<Array>(context)?;
     global_binding::<Proxy>(context)?;
     global_binding::<ArrayBuffer>(context)?;
     global_binding::<SharedArrayBuffer>(context)?;
     global_binding::<BigInt>(context)?;
     global_binding::<Boolean>(context)?;
-    global_binding::<Date>(context)?;
     global_binding::<DataView>(context)?;
     global_binding::<Map>(context)?;
     global_binding::<IsFinite>(context)?;
@@ -434,32 +401,14 @@ pub(crate) fn set_default_global_bindings(context: &mut Context) -> JsResult<()>
     global_binding::<EvalError>(context)?;
     global_binding::<UriError>(context)?;
     global_binding::<AggregateError>(context)?;
-    global_binding::<Reflect>(context)?;
     global_binding::<Promise>(context)?;
-    global_binding::<EncodeUri>(context)?;
-    global_binding::<EncodeUriComponent>(context)?;
-    global_binding::<DecodeUri>(context)?;
-    global_binding::<DecodeUriComponent>(context)?;
-    global_binding::<WeakRef>(context)?;
-    global_binding::<WeakMap>(context)?;
-    global_binding::<WeakSet>(context)?;
     global_binding::<IteratorConstructor>(context)?;
-    global_binding::<Atomics>(context)?;
     global_binding::<FinalizationRegistry>(context)?;
-
-    #[cfg(feature = "annex-b")]
-    {
-        global_binding::<escape::Escape>(context)?;
-        global_binding::<escape::Unescape>(context)?;
-    }
 
     #[cfg(feature = "intl")]
     global_binding::<intl::Intl>(context)?;
 
-    #[cfg(feature = "temporal")]
-    {
-        global_binding::<temporal::Temporal>(context)?;
-    }
+    (hooks::hooks().install_globals)(context)?;
 
     Ok(())
 }

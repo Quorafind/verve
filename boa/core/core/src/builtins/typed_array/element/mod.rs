@@ -3,7 +3,8 @@
 
 mod atomic;
 
-pub(crate) use self::atomic::Atomic;
+#[doc(hidden)]
+pub use self::atomic::Atomic;
 
 use std::ops::{BitOr, BitXor};
 use std::sync::atomic::Ordering;
@@ -26,14 +27,14 @@ use crate::{
 
 /// A reference to an element inside an array buffer.
 #[derive(Debug, Copy, Clone)]
-pub(crate) enum ElementRef<'a, E: Element> {
+pub enum ElementRef<'a, E: Element> {
     Atomic(&'a E::Atomic),
     Plain(&'a E),
 }
 
 impl<E: Element> ElementRef<'_, E> {
     /// Loads the value of this reference.
-    pub(crate) fn load(&self, order: Ordering) -> E {
+    pub fn load(&self, order: Ordering) -> E {
         match self {
             ElementRef::Atomic(num) => E::from_plain(num.load(order)),
             ElementRef::Plain(num) => **num,
@@ -42,14 +43,14 @@ impl<E: Element> ElementRef<'_, E> {
 }
 
 /// A mutable reference to an element inside an array buffer.
-pub(crate) enum ElementRefMut<'a, E: Element> {
+pub enum ElementRefMut<'a, E: Element> {
     Atomic(&'a E::Atomic),
     Plain(&'a mut E),
 }
 
 impl<E: Element> ElementRefMut<'_, E> {
     /// Stores `value` on this mutable reference.
-    pub(crate) fn store(&mut self, value: E, order: Ordering) {
+    pub fn store(&mut self, value: E, order: Ordering) {
         match self {
             ElementRefMut::Atomic(num) => num.store(value.to_plain(), order),
             ElementRefMut::Plain(num) => **num = value,
@@ -63,7 +64,7 @@ where
 {
     /// Computes the `+` operation between `self` and `value`, storing the result
     /// on `self` and returning the old value. This operation wraps on overflow.
-    pub(crate) fn add(&mut self, value: E, order: Ordering) -> E
+    pub fn add(&mut self, value: E, order: Ordering) -> E
     where
         E: WrappingAdd,
     {
@@ -78,7 +79,7 @@ where
 
     /// Computes the `&` operation between `self` and `value`, storing the result
     /// on `self` and returning the old value.
-    pub(crate) fn bit_and(&mut self, value: E, order: Ordering) -> E
+    pub fn bit_and(&mut self, value: E, order: Ordering) -> E
     where
         E: BitAnd<Output = E>,
     {
@@ -93,7 +94,7 @@ where
 
     /// Compares the current value of `self` with `expected`, exchanging it with `replacement`
     /// if they're equal and returning its old value in all cases.
-    pub(crate) fn compare_exchange(&mut self, expected: E, replacement: E, order: Ordering) -> E
+    pub fn compare_exchange(&mut self, expected: E, replacement: E, order: Ordering) -> E
     where
         E: Eq,
     {
@@ -110,7 +111,7 @@ where
     }
 
     /// Swaps `self` with `value`, returning the old value of `self`.
-    pub(crate) fn swap(&mut self, value: E, order: Ordering) -> E {
+    pub fn swap(&mut self, value: E, order: Ordering) -> E {
         match self {
             ElementRefMut::Atomic(num) => num.swap(value, order),
             ElementRefMut::Plain(num) => std::mem::replace(num, value),
@@ -119,7 +120,7 @@ where
 
     /// Computes the `|` operation between `self` and `value`, storing the result
     /// on `self` and returning the old value.
-    pub(crate) fn bit_or(&mut self, value: E, order: Ordering) -> E
+    pub fn bit_or(&mut self, value: E, order: Ordering) -> E
     where
         E: BitOr<Output = E>,
     {
@@ -134,7 +135,7 @@ where
 
     /// Computes the `-` operation between `self` and `value`, storing the result
     /// on `self` and returning the old value. This operation wraps on overflow.
-    pub(crate) fn sub(&mut self, value: E, order: Ordering) -> E
+    pub fn sub(&mut self, value: E, order: Ordering) -> E
     where
         E: WrappingSub,
     {
@@ -149,7 +150,7 @@ where
 
     /// Computes the `^` operation between `self` and `value`, storing the result
     /// on `self` and returning the old value.
-    pub(crate) fn bit_xor(&mut self, value: E, order: Ordering) -> E
+    pub fn bit_xor(&mut self, value: E, order: Ordering) -> E
     where
         E: BitXor<Output = E>,
     {
@@ -166,16 +167,16 @@ where
 /// An `u8` that clamps instead of overflowing when converting from a `JsValue`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, AnyBitPattern, NoUninit)]
 #[repr(transparent)]
-pub(crate) struct ClampedU8(pub(crate) u8);
+pub struct ClampedU8(pub u8);
 
 impl ClampedU8 {
     /// Converts this `ClampedU8` to its big endian representation.
-    pub(crate) fn to_be(self) -> Self {
+    pub fn to_be(self) -> Self {
         Self(self.0.to_be())
     }
 
     /// Converts this `ClampedU8` to its little endian representation.
-    pub(crate) fn to_le(self) -> Self {
+    pub fn to_le(self) -> Self {
         Self(self.0.to_le())
     }
 }
@@ -191,7 +192,7 @@ impl From<ClampedU8> for Numeric {
 #[cfg(feature = "float16")]
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 #[repr(transparent)]
-pub(crate) struct Float16(pub(crate) float16::f16);
+pub struct Float16(pub float16::f16);
 
 #[cfg(feature = "float16")]
 impl From<Float16> for Numeric {
@@ -214,9 +215,9 @@ unsafe impl bytemuck::Zeroable for Float16 {}
 unsafe impl bytemuck::Pod for Float16 {}
 
 /// A native element that can be inside a `TypedArray`.
-pub(crate) trait Element:
-    Sized + Into<TypedArrayElement> + NoUninit + AnyBitPattern
-{
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub trait Element: Sized + Into<TypedArrayElement> + NoUninit + AnyBitPattern {
     /// The atomic type used for shared array buffers.
     type Atomic: Atomic;
 

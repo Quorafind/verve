@@ -165,7 +165,7 @@ pub(in crate::opt) fn snapshot_inline_callee(
 /// Returns `true` when a `CallReg` feedback slot is monomorphically bound to a zero-overhead
 /// T2-lowered builtin (`Array.prototype.push`/`pop` or `Math.*`), preserving `is_small_leaf`.
 pub(super) fn is_fast_builtin_call_site(fb_cell: Option<CellPtr>, slot: u32) -> bool {
-    use boa_core::builtins::{Array, Math};
+    use boa_core::builtins::Array;
     use boa_core::native_function::{NativeFunctionObject, NativeFunctionPointer};
     use boa_core::object::cell::cell_try_downcast_ref;
     use boa_core::vm::feedback::FeedbackVector;
@@ -185,18 +185,22 @@ pub(super) fn is_fast_builtin_call_site(fb_cell: Option<CellPtr>, slot: u32) -> 
     else {
         return false;
     };
-    let builtins: [NativeFunctionPointer; 9] = [
-        Array::push,
-        Array::pop,
-        Math::abs,
-        Math::sqrt,
-        Math::floor,
-        Math::ceil,
-        Math::trunc,
-        Math::imul,
-        Math::clz32,
+    let fast_fns = boa_core::builtins::hooks::hooks().fast_builtin_fns;
+    let builtins: [Option<NativeFunctionPointer>; 9] = [
+        Some(Array::push),
+        Some(Array::pop),
+        fast_fns.math_abs,
+        fast_fns.math_sqrt,
+        fast_fns.math_floor,
+        fast_fns.math_ceil,
+        fast_fns.math_trunc,
+        fast_fns.math_imul,
+        fast_fns.math_clz32,
     ];
-    builtins.iter().any(|&b| core::ptr::fn_addr_eq(fp, b))
+    builtins
+        .iter()
+        .flatten()
+        .any(|&b| core::ptr::fn_addr_eq(fp, b))
 }
 
 /// Verifies every reachable basic block starts and ends with an empty virtual operand stack and
