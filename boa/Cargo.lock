@@ -331,18 +331,26 @@ dependencies = [
 name = "boa_engine"
 version = "0.22.0"
 dependencies = [
+ "boa_ast",
  "boa_builtins",
  "boa_core",
+ "boa_heap",
  "boa_jit",
+ "boa_jit_abi",
+ "boa_macros",
  "boa_parser",
  "boa_string",
  "criterion",
  "float-cmp",
+ "futures-lite",
  "husky-rs",
  "indoc",
  "jemallocator",
+ "rustc-hash",
+ "serde_json",
  "test-case",
  "textwrap",
+ "thin-vec",
 ]
 
 [[package]]
