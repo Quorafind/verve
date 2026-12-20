@@ -39,13 +39,13 @@ impl GraphCtx {
     ) -> Result<bool, BuildFailure> {
         let argc = usize::from(argument_count);
         let start = usize::from(args_start);
-        if start + argc > self.reg_count {
+        if start + argc > self.frame.reg_count {
             return Err(BuildFailure::Unsupported);
         }
 
         // Fast path 0: single-pass fused polymorphic `ProtoLoad + CallReg` dispatch (`TestShape`
         // directly drives inlining + GVN receiver-shape propagation into each inlined body).
-        if let Some(pending) = self.pending_poly_method.take() {
+        if let Some(pending) = self.frame.pending_poly_method.take() {
             if pending.dst == usize::from(func) && pending.recv_reg == usize::from(this_reg) {
                 match self.try_emit_fused_poly_method_call(
                     dst,
@@ -63,6 +63,7 @@ impl GraphCtx {
 
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let (cstate, ctarget) = self
+            .frame
             .snap
             .call_entries
             .get(usize::from(slot))
@@ -72,7 +73,10 @@ impl GraphCtx {
             if self.can_soft_deopt_cold() {
                 return self.emit_cold_unreached_or_needs_fb(pc);
             }
-            if !(self.snap.invocation_count >= 64 && !self.in_osr_tail && !self.in_inline_ctor()) {
+            if !(self.frame.snap.invocation_count >= 64
+                && !self.in_osr_tail
+                && !self.in_inline_ctor())
+            {
                 return Err(BuildFailure::NeedsFeedback);
             }
             // Mature hot function whose entry/header call site never populated call feedback:
@@ -84,6 +88,7 @@ impl GraphCtx {
         {
             // Fast path 1: hardware-lowered `Math.*` intrinsics.
             if let Some((math_op, _)) = self
+                .frame
                 .snap
                 .math_fns
                 .iter()
@@ -95,13 +100,19 @@ impl GraphCtx {
             }
 
             // Fast path 1b: inline `Array.prototype.push(v)` (1 arg) with cold slow-path fallback.
-            if argc == 1 && self.snap.array_push_fn == Some(target_cell) && !self.in_inline_ctor() {
+            if argc == 1
+                && self.frame.snap.array_push_fn == Some(target_cell)
+                && !self.in_inline_ctor()
+            {
                 self.emit_inline_array_push(dst, this_reg, func, start, target_cell, fs, next_pc)?;
                 return Ok(false);
             }
 
             // Fast path 1c: inline `Array.prototype.pop()` (0 args) with cold fallback.
-            if argc == 0 && self.snap.array_pop_fn == Some(target_cell) && !self.in_inline_ctor() {
+            if argc == 0
+                && self.frame.snap.array_pop_fn == Some(target_cell)
+                && !self.in_inline_ctor()
+            {
                 self.emit_inline_array_pop(dst, this_reg, func, target_cell, fs, next_pc)?;
                 return Ok(false);
             }
@@ -109,13 +120,13 @@ impl GraphCtx {
             // Fast path 1d: allocation-free `RegExp.prototype.exec(s)` when match result is only
             // compared against `null` / tested for truthiness and dead afterward.
             if argc == 1
-                && self.snap.regexp_exec_fn == Some(target_cell)
+                && self.frame.snap.regexp_exec_fn == Some(target_cell)
                 && !self.in_inline_ctor()
                 && is_result_only_null_or_bool_tested(
                     block_tail,
                     dst,
-                    &self.live_in,
-                    self.reg_count,
+                    &self.frame.live_in,
+                    self.frame.reg_count,
                 )
             {
                 self.is_pure_read_only = false;
@@ -125,7 +136,7 @@ impl GraphCtx {
                     .after_call_frame_state(next_pc, dst)
                     .ok_or(BuildFailure::Unsupported)?;
                 let this_val = self.reg_val(this_reg);
-                let input_val = self.state[start];
+                let input_val = self.frame.state[start];
                 let ret = self.b.emit_val(
                     Op::CallRuntime(RuntimeFn::ToBoolean, vec![this_val, input_val]),
                     Some(after_fs),
@@ -151,11 +162,13 @@ impl GraphCtx {
             }
 
             // Fast path 1f: zero-GC `parseFloat(x)` for strings/numbers (deopts on non-string/number).
-            if argc == 1 && self.snap.parse_float_fn == Some(target_cell) && !self.in_inline_ctor()
+            if argc == 1
+                && self.frame.snap.parse_float_fn == Some(target_cell)
+                && !self.in_inline_ctor()
             {
                 let callee = self.reg_val(func);
                 self.emit_guard_fn(callee, target_cell, fs);
-                let arg0 = self.state[start];
+                let arg0 = self.frame.state[start];
                 let ret = self
                     .b
                     .emit_val(Op::CallRuntime(RuntimeFn::ParseFloat, vec![arg0]), Some(fs));
@@ -165,14 +178,15 @@ impl GraphCtx {
             }
 
             // Fast path 1h: zero-GC `Number(x)` for primitives/strings (deopts on objects/symbols/bigints).
-            if argc <= 1 && self.snap.number_fn == Some(target_cell) && !self.in_inline_ctor() {
+            if argc <= 1 && self.frame.snap.number_fn == Some(target_cell) && !self.in_inline_ctor()
+            {
                 let callee = self.reg_val(func);
                 self.emit_guard_fn(callee, target_cell, fs);
                 if argc == 0 {
                     let zero = self.c_val(ConstVal::Raw(RawValue::from_i32(0)));
                     self.set_reg(dst, zero, TypeSet::INT32);
                 } else {
-                    let arg0 = self.state[start];
+                    let arg0 = self.frame.state[start];
                     let ret = self
                         .b
                         .emit_val(Op::CallRuntime(RuntimeFn::ToNumber, vec![arg0]), Some(fs));
@@ -184,7 +198,7 @@ impl GraphCtx {
 
             // Fast path 1k: inline `Array.isArray(x)` via `TestObjKind(IsArray)`, delegating
             // `Proxy`/`Host`/`Boxed` objects to a cold `CallJs` so revoked Proxies throw `TypeError`.
-            if self.snap.array_is_array_fn == Some(target_cell) && !self.in_inline_ctor() {
+            if self.frame.snap.array_is_array_fn == Some(target_cell) && !self.in_inline_ctor() {
                 let callee = self.reg_val(func);
                 self.emit_guard_fn(callee, target_cell, fs);
                 if argc == 0 {
@@ -193,7 +207,7 @@ impl GraphCtx {
                     return Ok(false);
                 }
                 self.is_pure_read_only = false;
-                let arg0 = self.state[start];
+                let arg0 = self.frame.state[start];
                 let kind = self.b.emit_val(
                     Op::Intrinsic(IntrinsicOp::TestObjKind(arg0, ObjKindTest::IsArray)),
                     None,
@@ -224,7 +238,7 @@ impl GraphCtx {
                     .after_call_frame_state(next_pc, dst)
                     .ok_or(BuildFailure::Unsupported)?;
                 let this_val = self.reg_val(this_reg);
-                let call_args = self.state[start..start + argc].to_vec();
+                let call_args = self.frame.state[start..start + argc].to_vec();
                 let slow_ret = self.b.emit_val(
                     Op::CallJs(CallTarget::Dynamic(callee), this_val, call_args),
                     Some(after_fs),
@@ -241,7 +255,7 @@ impl GraphCtx {
 
             // Fast path 1j: safepoint-backed `Reflect.get(target, key[, receiver])`.
             if (2..=3).contains(&argc)
-                && self.snap.reflect_get_fn == Some(target_cell)
+                && self.frame.snap.reflect_get_fn == Some(target_cell)
                 && !self.in_inline_ctor()
             {
                 self.is_pure_read_only = false;
@@ -250,10 +264,10 @@ impl GraphCtx {
                 let after_fs = self
                     .after_call_frame_state(next_pc, dst)
                     .ok_or(BuildFailure::Unsupported)?;
-                let target_v = self.state[start];
-                let key_v = self.state[start + 1];
+                let target_v = self.frame.state[start];
+                let key_v = self.frame.state[start + 1];
                 let recv_v = if argc == 3 {
-                    self.state[start + 2]
+                    self.frame.state[start + 2]
                 } else {
                     target_v
                 };
@@ -266,14 +280,15 @@ impl GraphCtx {
             }
 
             // Fast path 1i: inline global `isNaN(x)` for numeric operands (`x !== x`).
-            if argc == 1 && self.snap.is_nan_fn == Some(target_cell) && !self.in_inline_ctor() {
+            if argc == 1 && self.frame.snap.is_nan_fn == Some(target_cell) && !self.in_inline_ctor()
+            {
                 let callee = self.reg_val(func);
                 self.emit_guard_fn(callee, target_cell, fs);
-                if self.state_ty[start] == TypeSet::INT32 {
+                if self.frame.state_ty[start] == TypeSet::INT32 {
                     let fval = self.c_val(ConstVal::Raw(RawValue::FALSE));
                     self.set_reg(dst, fval, TypeSet::BOOL);
                 } else {
-                    let arg0 = self.state[start];
+                    let arg0 = self.frame.state[start];
                     let f = self.guard_unbox_f64_val(arg0, fs);
                     let is_nan = self.b.emit_val(Op::CmpF64(FloatCmp::Ne, f, f), None);
                     let boxed = self.box_bool_inverted(is_nan, false);
@@ -284,14 +299,14 @@ impl GraphCtx {
 
             // Fast path 1g: inline `String.prototype.charCodeAt(i)` for in-bounds Latin-1 code units.
             if argc == 1
-                && self.snap.string_char_code_at_fn == Some(target_cell)
+                && self.frame.snap.string_char_code_at_fn == Some(target_cell)
                 && !self.in_inline_ctor()
             {
                 let callee = self.reg_val(func);
                 self.emit_guard_fn(callee, target_cell, fs);
                 let str_val = self.reg_val(this_reg);
                 self.b.emit_void(Op::GuardString(str_val), Some(fs));
-                let idx_val = self.state[start];
+                let idx_val = self.frame.state[start];
                 let idx = self.guard_unbox_i32_val(idx_val, fs);
                 let len = self
                     .b
@@ -309,28 +324,28 @@ impl GraphCtx {
             }
 
             // Fast path 2: pure direct native self-recursion (`fib`, including CJS/ESM closure-scoped).
-            if self.pure_for_self_call
+            if self.frame.pure_for_self_call
                 && !self.uses_this
                 && argc <= 8
-                && self.snap.self_fn == Some(target_cell)
+                && self.frame.snap.self_fn == Some(target_cell)
             {
                 let callee = self.reg_val(func);
                 self.emit_guard_fn(callee, target_cell, fs);
-                let needed = if self.env_stack_idx.is_some() {
+                let needed = if self.frame.env_stack_idx.is_some() {
                     usize::from(ENV_PARAM_IDX) + 1
                 } else {
-                    argc.max(self.max_arg_count as usize)
+                    argc.max(self.frame.max_arg_count as usize)
                 };
                 let mut call_args = Vec::with_capacity(needed);
                 for i in 0..argc {
-                    call_args.push(self.state[start + i]);
+                    call_args.push(self.frame.state[start + i]);
                 }
                 if needed > argc {
                     let undef = self.c_val(ConstVal::Undefined);
                     call_args.resize(needed, undef);
                 }
-                if self.env_stack_idx.is_some() {
-                    call_args[usize::from(ENV_PARAM_IDX)] = self.env_param;
+                if self.frame.env_stack_idx.is_some() {
+                    call_args[usize::from(ENV_PARAM_IDX)] = self.frame.env_param;
                 }
                 let ret = self.b.emit_val(Op::CallSelf(call_args), Some(fs));
                 self.set_reg(dst, ret, TypeSet::ANY_JS);
@@ -354,7 +369,7 @@ impl GraphCtx {
         }
 
         // Fast path 4: 1–4 target polymorphic devirtualized inlining from `ProtoLoad` ICs.
-        if let Some(candidates) = self.reg_known_fns[usize::from(func)].clone() {
+        if let Some(candidates) = self.frame.reg_known_fns[usize::from(func)].clone() {
             match self.try_emit_poly_inlined_call(
                 dst,
                 this_reg,
@@ -382,7 +397,7 @@ impl GraphCtx {
         let this_val = self.reg_val(this_reg);
         let mut call_args = Vec::with_capacity(argc);
         for i in 0..argc {
-            call_args.push(self.state[start + i]);
+            call_args.push(self.frame.state[start + i]);
         }
         let ret = self.b.emit_val(
             Op::CallJs(CallTarget::Dynamic(callee_val), this_val, call_args),
@@ -397,7 +412,11 @@ impl GraphCtx {
         dst: RegisterOperand,
         pc: u32,
     ) -> Result<(), BuildFailure> {
-        let (shape, words) = self.snap.empty_obj_shape.ok_or(BuildFailure::Unsupported)?;
+        let (shape, words) = self
+            .frame
+            .snap
+            .empty_obj_shape
+            .ok_or(BuildFailure::Unsupported)?;
         self.is_pure_read_only = false;
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
         let sref = self.consts.intern(shape);
@@ -413,6 +432,7 @@ impl GraphCtx {
         pc: u32,
     ) -> Result<bool, BuildFailure> {
         let Some((shape, words)) = self
+            .frame
             .snap
             .object_literal_shapes
             .get(usize::from(index))
@@ -431,18 +451,33 @@ impl GraphCtx {
 
     fn emit_string_const_val(&mut self, index: IndexOperand) -> Result<ValueId, BuildFailure> {
         let idx = usize::from(index);
-        if let Some(perm_raw) = self.snap.string_literal_raws.get(idx).copied().flatten() {
+        if let Some(perm_raw) = self
+            .frame
+            .snap
+            .string_literal_raws
+            .get(idx)
+            .copied()
+            .flatten()
+        {
             let v = self.c_val(ConstVal::Raw(perm_raw));
             self.perm_str_vals.insert(v);
-            if let Some(b) = self.snap.string_literal_bytes.get(idx).copied().flatten() {
+            if let Some(b) = self
+                .frame
+                .snap
+                .string_literal_bytes
+                .get(idx)
+                .copied()
+                .flatten()
+            {
                 self.latin1_char_vals.insert(v, Some(b));
             }
-            if let Some(Some(s)) = self.snap.string_literals.get(idx) {
+            if let Some(Some(s)) = self.frame.snap.string_literals.get(idx) {
                 self.const_str_vals.insert(v, s.clone());
             }
             return Ok(v);
         }
         let Some(s) = self
+            .frame
             .snap
             .string_literals
             .get(idx)
@@ -499,6 +534,7 @@ impl GraphCtx {
         block_tail: &[DecodedInst],
     ) -> Result<(), BuildFailure> {
         let shape = self
+            .frame
             .snap
             .empty_array_shape
             .ok_or(BuildFailure::Unsupported)?;
@@ -514,7 +550,7 @@ impl GraphCtx {
         // instructions initializing this array literal (`[a, b, c, d, e, ...]`), avoiding mid-literal
         // slow-path reallocations while capping inline TLAB zero-init at 32 slots.
         let mut literal_pushes = 0u16;
-        let dst_bit = super::graph::reg_bit(dst, self.reg_count);
+        let dst_bit = super::graph::reg_bit(dst, self.frame.reg_count);
         for next in block_tail {
             match next.instr {
                 Instruction::PushValueToArray { array, .. }
@@ -523,7 +559,8 @@ impl GraphCtx {
                     literal_pushes = literal_pushes.saturating_add(1);
                 }
                 _ => {
-                    let (_, writes) = super::graph::instr_reg_rw(&next.instr, self.reg_count, 0);
+                    let (_, writes) =
+                        super::graph::instr_reg_rw(&next.instr, self.frame.reg_count, 0);
                     if (writes & dst_bit) != 0 {
                         break;
                     }
@@ -545,6 +582,7 @@ impl GraphCtx {
         pc: u32,
     ) -> Result<bool, BuildFailure> {
         let Some((shape, tpl_elems, len)) = self
+            .frame
             .snap
             .array_literals
             .get(usize::from(index))
@@ -582,11 +620,11 @@ impl GraphCtx {
     /// Picks the target dense array shape for transitioning an empty array on its first element.
     fn target_packed_array_shape(&self, val_ty: TypeSet) -> Option<CellPtr> {
         if val_ty == TypeSet::INT32 {
-            self.snap.packed_array_shapes[0]
+            self.frame.snap.packed_array_shapes[0]
         } else if val_ty == TypeSet::DOUBLE {
-            self.snap.packed_array_shapes[1]
+            self.frame.snap.packed_array_shapes[1]
         } else {
-            self.snap.packed_array_shapes[2]
+            self.frame.snap.packed_array_shapes[2]
         }
     }
 
@@ -731,9 +769,9 @@ impl GraphCtx {
         let post_fs = self.frame_state(next_pc).ok_or(BuildFailure::Unsupported)?;
         let arr = self.reg_val(array);
         let val = self.reg_val(value);
-        let val_ty = self.state_ty[usize::from(value)];
+        let val_ty = self.frame.state_ty[usize::from(value)];
         let val_wb = val_ty.contains(TypeSet::OBJECT);
-        let proto_ref = self.consts.intern(self.snap.array_proto);
+        let proto_ref = self.consts.intern(self.frame.snap.array_proto);
 
         let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
 
@@ -796,7 +834,7 @@ impl GraphCtx {
         // Fast path B: fresh empty array (`[]` -> `[v]`) allocated inline in TLAB.
         self.b.switch_to_block(try_empty);
         if let (Some(empty_shape), Some(target_shape)) = (
-            self.snap.empty_array_shape,
+            self.frame.snap.empty_array_shape,
             self.target_packed_array_shape(val_ty),
         ) {
             let init_cap = self.array_init_cap.get(&arr).copied().unwrap_or(4);
@@ -850,11 +888,11 @@ impl GraphCtx {
             .after_call_frame_state(next_pc, dst)
             .ok_or(BuildFailure::Unsupported)?;
         let arr = self.reg_val(this_reg);
-        let val = self.state[arg_idx];
-        let val_ty = self.state_ty[arg_idx];
+        let val = self.frame.state[arg_idx];
+        let val_ty = self.frame.state_ty[arg_idx];
         let val_wb = !self.perm_str_vals.contains(&val)
             && val_ty.intersects(TypeSet::OBJECT | TypeSet::STRING);
-        let proto_ref = self.consts.intern(self.snap.array_proto);
+        let proto_ref = self.consts.intern(self.frame.snap.array_proto);
 
         let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
         let res = self
@@ -884,7 +922,7 @@ impl GraphCtx {
 
         // Fast path for arrays truncated to `length = 0` (`elements == NULL`, already `PackedAny`).
         self.b.switch_to_block(try_reused_empty);
-        if let Some(packed_any) = self.snap.packed_array_shapes[2] {
+        if let Some(packed_any) = self.frame.snap.packed_array_shapes[2] {
             let boxed_one = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
             let init_cap = self
                 .array_init_cap
@@ -910,7 +948,7 @@ impl GraphCtx {
         // Fast path for fresh empty arrays (`ElementsKind::Empty`, `[]` -> `arr.push(v)`).
         self.b.switch_to_block(try_empty);
         if let (Some(empty_shape), Some(target_shape)) = (
-            self.snap.empty_array_shape,
+            self.frame.snap.empty_array_shape,
             self.target_packed_array_shape(val_ty),
         ) {
             let boxed_one = self.c_val(ConstVal::Raw(RawValue::from_i32(1)));
@@ -1011,7 +1049,7 @@ impl GraphCtx {
             .after_call_frame_state(next_pc, dst)
             .ok_or(BuildFailure::Unsupported)?;
         let arr = self.reg_val(this_reg);
-        let proto_ref = self.consts.intern(self.snap.array_proto);
+        let proto_ref = self.consts.intern(self.frame.snap.array_proto);
 
         let (slow_bb, merge_bb) = (self.b.create_block(), self.b.create_block());
         let res = self
@@ -1125,6 +1163,7 @@ impl GraphCtx {
         next_pc: u32,
     ) -> Result<bool, BuildFailure> {
         let (cstate, ctarget) = self
+            .frame
             .snap
             .call_entries
             .get(usize::from(slot))
@@ -1134,7 +1173,10 @@ impl GraphCtx {
             if self.can_soft_deopt_cold() {
                 return self.emit_cold_unreached_or_needs_fb(pc);
             }
-            if !(self.snap.invocation_count >= 64 && !self.in_osr_tail && !self.in_inline_ctor()) {
+            if !(self.frame.snap.invocation_count >= 64
+                && !self.in_osr_tail
+                && !self.in_inline_ctor())
+            {
                 return Err(BuildFailure::NeedsFeedback);
             }
             // Mature hot function whose entry/header call site never populated call feedback:
@@ -1142,14 +1184,14 @@ impl GraphCtx {
         }
         let argc = usize::from(argument_count);
         let start = usize::from(args_start);
-        if start + argc > self.reg_count {
+        if start + argc > self.frame.reg_count {
             return Err(BuildFailure::Unsupported);
         }
         if cstate == call_state::MONOMORPHIC_FN
             && let Some(target_cell) = ctarget
         {
-            if argc == 0 && self.snap.map_ctor_fn == Some(target_cell) {
-                if let Some(map_shape) = self.snap.map_default_shape {
+            if argc == 0 && self.frame.snap.map_ctor_fn == Some(target_cell) {
+                if let Some(map_shape) = self.frame.snap.map_default_shape {
                     let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
                     self.is_pure_read_only = false;
                     let callee = self.reg_val(func);
@@ -1175,7 +1217,10 @@ impl GraphCtx {
                     return Ok(false);
                 }
             }
-            if argc == 0 && !self.in_inline_ctor() && self.snap.set_ctor_fn == Some(target_cell) {
+            if argc == 0
+                && !self.in_inline_ctor()
+                && self.frame.snap.set_ctor_fn == Some(target_cell)
+            {
                 let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
                 let after_fs = self
                     .after_call_frame_state(next_pc, dst)
@@ -1191,10 +1236,10 @@ impl GraphCtx {
                 return Ok(false);
             }
             if matches!(
-                self.snap.inline_ctors.get(&target_cell.addr()),
+                self.frame.snap.inline_ctors.get(&target_cell.addr()),
                 Some(CtorSnap::WarmingUp)
             ) {
-                if !self.warm_for_cold_deopt {
+                if !self.frame.warm_for_cold_deopt {
                     return Err(BuildFailure::NeedsFeedback);
                 }
             } else {
@@ -1225,7 +1270,7 @@ impl GraphCtx {
         let mut rt_args = Vec::with_capacity(argc + 1);
         rt_args.push(self.reg_val(func));
         for i in 0..argc {
-            rt_args.push(self.state[start + i]);
+            rt_args.push(self.frame.state[start + i]);
         }
         let ret = self.b.emit_val(
             Op::CallRuntime(RuntimeFn::ConstructGeneric, rt_args),
@@ -1246,27 +1291,27 @@ impl GraphCtx {
         fs: boa_mir::FsId,
         next_pc: u32,
     ) -> Result<bool, BuildFailure> {
-        let (rt_fn, needs_two_args, res_ty) = if self.snap.map_get_fn == Some(target_cell) {
+        let (rt_fn, needs_two_args, res_ty) = if self.frame.snap.map_get_fn == Some(target_cell) {
             (RuntimeFn::MapGet, false, TypeSet::ANY_JS)
-        } else if self.snap.map_set_fn == Some(target_cell) {
+        } else if self.frame.snap.map_set_fn == Some(target_cell) {
             (RuntimeFn::MapSet, true, TypeSet::OBJECT)
-        } else if self.snap.map_has_fn == Some(target_cell) {
+        } else if self.frame.snap.map_has_fn == Some(target_cell) {
             (RuntimeFn::MapHas, false, TypeSet::BOOL)
-        } else if self.snap.map_delete_fn == Some(target_cell) {
+        } else if self.frame.snap.map_delete_fn == Some(target_cell) {
             (RuntimeFn::MapDelete, false, TypeSet::BOOL)
-        } else if self.snap.set_add_fn == Some(target_cell) {
+        } else if self.frame.snap.set_add_fn == Some(target_cell) {
             (RuntimeFn::SetAdd, false, TypeSet::OBJECT)
-        } else if self.snap.set_has_fn == Some(target_cell) {
+        } else if self.frame.snap.set_has_fn == Some(target_cell) {
             (RuntimeFn::SetHas, false, TypeSet::BOOL)
-        } else if self.snap.set_delete_fn == Some(target_cell) {
+        } else if self.frame.snap.set_delete_fn == Some(target_cell) {
             (RuntimeFn::SetDelete, false, TypeSet::BOOL)
-        } else if self.snap.weak_map_get_fn == Some(target_cell) {
+        } else if self.frame.snap.weak_map_get_fn == Some(target_cell) {
             (RuntimeFn::WeakMapGet, false, TypeSet::ANY_JS)
-        } else if self.snap.weak_map_set_fn == Some(target_cell) {
+        } else if self.frame.snap.weak_map_set_fn == Some(target_cell) {
             (RuntimeFn::WeakMapSet, true, TypeSet::OBJECT)
-        } else if self.snap.weak_map_has_fn == Some(target_cell) {
+        } else if self.frame.snap.weak_map_has_fn == Some(target_cell) {
             (RuntimeFn::WeakMapHas, false, TypeSet::BOOL)
-        } else if self.snap.weak_map_delete_fn == Some(target_cell) {
+        } else if self.frame.snap.weak_map_delete_fn == Some(target_cell) {
             (RuntimeFn::WeakMapDelete, false, TypeSet::BOOL)
         } else {
             return Ok(false);
@@ -1280,13 +1325,13 @@ impl GraphCtx {
             .ok_or(BuildFailure::Unsupported)?;
         let recv = self.reg_val(this_reg);
         let first_val = if argc >= 1 {
-            self.state[start]
+            self.frame.state[start]
         } else {
             self.c_val(ConstVal::Undefined)
         };
         let rt_args = if needs_two_args {
             let second_val = if argc >= 2 {
-                self.state[start + 1]
+                self.frame.state[start + 1]
             } else {
                 self.c_val(ConstVal::Undefined)
             };
@@ -1322,7 +1367,7 @@ impl GraphCtx {
                 if argc < 1 {
                     return Err(BuildFailure::Unsupported);
                 }
-                let a = self.guard_unbox_f64_val(self.state[args_start], fs);
+                let a = self.guard_unbox_f64_val(self.frame.state[args_start], fs);
                 let iop = match op {
                     MathIntrinsic::Abs => IntrinsicOp::MathAbsF64(a),
                     MathIntrinsic::Sqrt => IntrinsicOp::MathSqrtF64(a),
@@ -1338,8 +1383,8 @@ impl GraphCtx {
                 if argc < 2 {
                     return Err(BuildFailure::Unsupported);
                 }
-                let a = self.guard_unbox_i32_val(self.state[args_start], fs);
-                let b = self.guard_unbox_i32_val(self.state[args_start + 1], fs);
+                let a = self.guard_unbox_i32_val(self.frame.state[args_start], fs);
+                let b = self.guard_unbox_i32_val(self.frame.state[args_start + 1], fs);
                 let res = self
                     .b
                     .emit_val(Op::Intrinsic(IntrinsicOp::MathImulI32(a, b)), None);
@@ -1349,7 +1394,7 @@ impl GraphCtx {
                 if argc < 1 {
                     return Err(BuildFailure::Unsupported);
                 }
-                let a = self.guard_unbox_i32_val(self.state[args_start], fs);
+                let a = self.guard_unbox_i32_val(self.frame.state[args_start], fs);
                 let res = self
                     .b
                     .emit_val(Op::Intrinsic(IntrinsicOp::MathClz32I32(a)), None);

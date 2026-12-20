@@ -103,14 +103,14 @@ pub(crate) fn build_osr_mir_from_bytecode(
         &decoded,
         &all_leaders,
         code.register_count as usize,
-        &ctx.snap,
-        &ctx.live_in,
+        &ctx.frame.snap,
+        &ctx.frame.live_in,
     );
     ctx.latin1_char_reg_in = super::graph::compute_latin1_char_regs(
         &decoded,
         &all_leaders,
         code.register_count as usize,
-        &ctx.snap,
+        &ctx.frame.snap,
         loop_header_pc,
     );
     emit_osr_blocks(
@@ -129,7 +129,7 @@ pub(crate) fn build_osr_mir_from_bytecode(
                 .with(super::OptMetaFlags::USES_THIS, ctx.uses_this)
                 .with(super::OptMetaFlags::USES_ENV_CHAIN, ctx.uses_env_chain)
                 .with(super::OptMetaFlags::PURE_READ_ONLY, ctx.is_pure_read_only),
-            env_stack_idx: ctx.env_stack_idx,
+            env_stack_idx: ctx.frame.env_stack_idx,
             global_env_len: ctx.global_env_len,
             string_consts: ctx.string_consts,
         },
@@ -351,18 +351,18 @@ fn emit_osr_blocks(
     max_backedge_pc: u32,
 ) -> Result<(), BuildFailure> {
     for &leader_pc in reachable_leaders {
-        let bb: BlockId = ctx.pc_to_block[&leader_pc];
+        let bb: BlockId = ctx.frame.pc_to_block[&leader_pc];
         ctx.b.switch_to_block(bb);
-        ctx.cur_block_is_header = leader_pc == loop_header_pc;
-        ctx.state = ctx.block_params[&bb].clone();
-        ctx.state_ty.fill(TypeSet::ANY_JS);
+        ctx.frame.cur_block_is_header = leader_pc == loop_header_pc;
+        ctx.frame.state = ctx.frame.block_params[&bb].clone();
+        ctx.frame.state_ty.fill(TypeSet::ANY_JS);
         ctx.seed_block_latin1_chars(leader_pc);
-        for slot in &mut ctx.reg_known_fns {
+        for slot in &mut ctx.frame.reg_known_fns {
             *slot = None;
         }
-        ctx.pending_poly_method = None;
+        ctx.frame.pending_poly_method = None;
         ctx.in_osr_tail = false;
-        ctx.vstack.clear();
+        ctx.frame.vstack.clear();
 
         let (insts, next_leader) = block_slice(decoded, all_leaders, leader_pc);
         let mut terminated = false;
@@ -375,14 +375,14 @@ fn emit_osr_blocks(
                 && matches!(
                     item.instr,
                     Instruction::JumpLoop { address }
-                        if !ctx.pc_to_block.contains_key(&u32::from(address))
+                        if !ctx.frame.pc_to_block.contains_key(&u32::from(address))
                 );
             let force_tail_deopt = !is_supported_instr(&item.instr)
                 || matches!(item.instr, Instruction::JumpTable { .. })
                 || (in_tail && matches!(item.instr, Instruction::CallReg { .. }))
                 || unfollowed_tail_loop;
             if force_tail_deopt {
-                if !in_tail || ctx.pending_poly_method.is_some() {
+                if !in_tail || ctx.frame.pending_poly_method.is_some() {
                     return Err(BuildFailure::Unsupported);
                 }
                 let fs = ctx.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
@@ -393,20 +393,22 @@ fn emit_osr_blocks(
                 terminated = true;
                 break;
             }
-            let saved_warm = ctx.warm_for_cold_deopt;
+            let saved_warm = ctx.frame.warm_for_cold_deopt;
             ctx.in_osr_tail = in_tail;
             if in_tail {
                 // Force uninitialized tail ICs to return `NeedsFeedback` so they emit
                 // `DeoptReason::Unreached` instead of `GuardFail` (preserving `osr_code` on exit).
-                ctx.warm_for_cold_deopt = false;
+                ctx.frame.warm_for_cold_deopt = false;
             }
             let emit_res = ctx.emit_instr(&item.instr, item.pc, item.next_pc, &insts[idx + 1..]);
-            ctx.warm_for_cold_deopt = saved_warm;
+            ctx.frame.warm_for_cold_deopt = saved_warm;
             ctx.in_osr_tail = false;
             match emit_res {
                 Ok(done) => terminated = done,
                 Err(BuildFailure::Unsupported | BuildFailure::NeedsFeedback)
-                    if in_tail && ctx.vstack.is_empty() && ctx.pending_poly_method.is_none() =>
+                    if in_tail
+                        && ctx.frame.vstack.is_empty()
+                        && ctx.frame.pending_poly_method.is_none() =>
                 {
                     let fs = ctx.frame_state(item.pc).ok_or(BuildFailure::Unsupported)?;
                     ctx.b.terminate(Terminator::Deopt {
@@ -420,19 +422,19 @@ fn emit_osr_blocks(
             }
         }
 
-        if !ctx.vstack.is_empty() || ctx.pending_poly_method.is_some() {
+        if !ctx.frame.vstack.is_empty() || ctx.frame.pending_poly_method.is_some() {
             return Err(BuildFailure::Unsupported);
         }
         if !terminated {
             if let Some(nl) = next_leader
-                && let Some(&target) = ctx.pc_to_block.get(&nl)
+                && let Some(&target) = ctx.frame.pc_to_block.get(&nl)
             {
                 ctx.b.terminate(Terminator::Jump {
                     target,
-                    args: ctx.state.clone(),
+                    args: ctx.frame.state.clone(),
                 });
             } else {
-                let accum: ValueId = ctx.state[ctx.reg_count];
+                let accum: ValueId = ctx.frame.state[ctx.frame.reg_count];
                 ctx.b.terminate(Terminator::Return(accum));
             }
         }

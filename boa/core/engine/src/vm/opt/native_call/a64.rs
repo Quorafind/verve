@@ -11,22 +11,21 @@ use boa_jit_abi::{
     CONTEXT_FLAG_POISONED, CONTEXT_FLAGS_OFFSET, FEEDBACK_CELL_VECTOR_OFFSET,
     FEEDBACK_VECTOR_OPTIMIZED_OFFSET, FUNCTION_CONTEXT_OFFSET, FUNCTION_FEEDBACK_CELL_OFFSET,
     HOLE_BITS, InstanceType, OBJECT_SHAPE_OFFSET, OBJECT_TAG, POINTER_MASK,
-    SHAPE_INSTANCE_TYPE_OFFSET, Status, UNDEFINED_BITS, jit_context_offsets,
+    SHAPE_INSTANCE_TYPE_OFFSET, Status, UNDEFINED_BITS,
 };
-use boa_masm::Assembler;
 use boa_masm::aarch64::{AArch64, Cond as A64Cond, Gpr as A64Gpr, Mem as A64Mem, PairMode};
 #[cfg(target_arch = "aarch64")]
 use boa_masm::exec::{ExecError, ExecRegion, LiveCode};
+use boa_masm::{AsmError, Assembler, Label};
 
 use super::super::code::{
-    OPT_CELL_PAYLOAD_OFFSET, OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN, OPT_FAST_REG,
-    OPT_FAST_REG_ENV, OPT_FAST_SLOPPY_THIS, OPT_FAST_TOP_CTX, OptCode, OptFastHeader,
+    OPT_FAST_NEEDS_ENV, OPT_FAST_OK, OPT_FAST_PIN_FN, OPT_FAST_REG, OPT_FAST_REG_ENV,
+    OPT_FAST_SLOPPY_THIS, OPT_FAST_TOP_CTX,
 };
-use super::super::runtime::T2ExecCtx;
 use super::super::snapshot::{ENV_PARAM_IDX, THIS_PARAM_IDX};
 use super::{
     ARGS_BUF_OFF, FRAME_SIZE, LINK_OFF, NativeT2Link, OUT_RET_OFF, SAVED_CODE_INV_OFF,
-    SAVED_CONST_POOL_OFF, SAVED_OPT_CELL_OFF, SAVED_SELF_ENTRY_OFF,
+    SAVED_CONST_POOL_OFF, SAVED_OPT_CELL_OFF, SAVED_SELF_ENTRY_OFF, off,
 };
 #[cfg(target_arch = "aarch64")]
 use super::{rt_t2_native_call_deopt, rt_t2_pin_rc_ret};
@@ -34,731 +33,843 @@ use super::{rt_t2_native_call_deopt, rt_t2_pin_rc_ret};
 const FAST_REG_A64_FRAME_SIZE: u32 = 16;
 const FAST_REG_A64_SAVED_CP_OFF: i32 = 0;
 const FAST_REG_A64_SAVED_INV_OFF: i32 = 8;
+const OBJ_TAG_HI: u16 = (OBJECT_TAG >> 48) as u16;
+
+struct A64Labels {
+    fallback: Label,
+    prot_ok: Label,
+    this_ok: Label,
+    env_top_ctx: Label,
+    env_none: Label,
+    env_none_ok: Label,
+    dispatch: Label,
+    fast_reg: Label,
+    fr_args_done: Label,
+    fr_env_done: Label,
+    fr_ret: Label,
+    fr_pin_rc: Label,
+    fr_deopt: Label,
+    copy_slow: Label,
+    copy_loop: Label,
+    undef_check: Label,
+    undef_loop: Label,
+    args_done: Label,
+    epilogue: Label,
+    cold_pin_rc: Label,
+    cold_non_ok: Label,
+    cold_deopt: Label,
+}
+
+struct A64TrampolineEmitter {
+    asm: Assembler<AArch64>,
+    lbl: A64Labels,
+}
+
+impl A64TrampolineEmitter {
+    fn new() -> Self {
+        let mut asm = Assembler::<AArch64>::with_capacity(1024);
+        let lbl = A64Labels {
+            fallback: asm.new_label(),
+            prot_ok: asm.new_label(),
+            this_ok: asm.new_label(),
+            env_top_ctx: asm.new_label(),
+            env_none: asm.new_label(),
+            env_none_ok: asm.new_label(),
+            dispatch: asm.new_label(),
+            fast_reg: asm.new_label(),
+            fr_args_done: asm.new_label(),
+            fr_env_done: asm.new_label(),
+            fr_ret: asm.new_label(),
+            fr_pin_rc: asm.new_label(),
+            fr_deopt: asm.new_label(),
+            copy_slow: asm.new_label(),
+            copy_loop: asm.new_label(),
+            undef_check: asm.new_label(),
+            undef_loop: asm.new_label(),
+            args_done: asm.new_label(),
+            epilogue: asm.new_label(),
+            cold_pin_rc: asm.new_label(),
+            cold_non_ok: asm.new_label(),
+            cold_deopt: asm.new_label(),
+        };
+        Self { asm, lbl }
+    }
+
+    fn emit_callee_guards(&mut self) -> Result<(), AsmError> {
+        // 1. Record caller safepoint (`X30 = ret_pc`, `SP = caller_sp`, no +8 on AAPCS64).
+        self.asm
+            .str(A64Gpr::X30, A64Mem::disp(A64Gpr::X0, off::SF_PC));
+        self.asm.mov_rr(A64Gpr::X16, A64Gpr::Sp);
+        self.asm
+            .str(A64Gpr::X16, A64Mem::disp(A64Gpr::X0, off::SF_SP));
+
+        // 2. Depth/stress/loop-limit/recursion gate + host request poll.
+        self.asm
+            .ldr32(A64Gpr::X9, A64Mem::disp(A64Gpr::X0, off::FAST_DEPTH));
+        self.asm
+            .ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X0, off::FAST_LIMIT));
+        self.asm.cmp32_reg(A64Gpr::X9, A64Gpr::X10);
+        self.asm.b_cond(A64Cond::HS, self.lbl.fallback);
+        self.asm.ldr(
+            A64Gpr::X9,
+            A64Mem::disp(A64Gpr::X0, off::JCX_REQUESTS_FLAGS_PTR),
+        );
+        self.asm.ldrb(A64Gpr::X9, A64Mem::base(A64Gpr::X9));
+        self.asm.cbnz32(A64Gpr::X9, self.lbl.fallback);
+
+        // 3. `callee_bits` (`X1`) must have `OBJECT_TAG` -> `X10 = callee_cell`.
+        self.asm.lsr_imm(A64Gpr::X9, A64Gpr::X1, 48);
+        self.asm.movz32(A64Gpr::X16, OBJ_TAG_HI, 0);
+        self.asm.cmp32_reg(A64Gpr::X9, A64Gpr::X16);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+        self.asm.and_imm(A64Gpr::X10, A64Gpr::X1, POINTER_MASK);
+
+        // 4. `cell_is_function(callee_cell)`: `shape->instance_type == InstanceType::Function`.
+        self.asm.ldr(
+            A64Gpr::X9,
+            A64Mem::disp(A64Gpr::X10, OBJECT_SHAPE_OFFSET as i32),
+        );
+        self.asm.and_imm(A64Gpr::X9, A64Gpr::X9, !7_u64);
+        self.asm.ldrb(
+            A64Gpr::X9,
+            A64Mem::disp(A64Gpr::X9, SHAPE_INSTANCE_TYPE_OFFSET as i32),
+        );
+        self.asm
+            .cmp32_imm(A64Gpr::X9, u32::from(InstanceType::Function as u8));
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+
+        // 5. `callee -> feedback_cell -> feedback_vector -> optimized_code` -> `X10 = opt_cell`.
+        self.asm.ldr(
+            A64Gpr::X9,
+            A64Mem::disp(A64Gpr::X10, FUNCTION_FEEDBACK_CELL_OFFSET as i32),
+        );
+        self.asm.lsr_imm(A64Gpr::X11, A64Gpr::X9, 48);
+        self.asm.movz32(A64Gpr::X16, OBJ_TAG_HI, 0);
+        self.asm.cmp32_reg(A64Gpr::X11, A64Gpr::X16);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+        self.asm.and_imm(A64Gpr::X9, A64Gpr::X9, POINTER_MASK);
+        self.asm.ldr(
+            A64Gpr::X9,
+            A64Mem::disp(A64Gpr::X9, FEEDBACK_CELL_VECTOR_OFFSET as i32),
+        );
+        self.asm.lsr_imm(A64Gpr::X11, A64Gpr::X9, 48);
+        self.asm.movz32(A64Gpr::X16, OBJ_TAG_HI, 0);
+        self.asm.cmp32_reg(A64Gpr::X11, A64Gpr::X16);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+        self.asm.and_imm(A64Gpr::X9, A64Gpr::X9, POINTER_MASK);
+        self.asm.ldr(
+            A64Gpr::X10,
+            A64Mem::disp(A64Gpr::X9, FEEDBACK_VECTOR_OPTIMIZED_OFFSET as i32),
+        );
+        self.asm.cbz(A64Gpr::X10, self.lbl.fallback);
+
+        // 6. Check `OPT_FAST_OK`, `!invalidated`, same `realm_global`, and `dep_protector_mask`.
+        // Keep `opt.flags` in `X9` through Step 7b.
+        self.asm
+            .ldr32(A64Gpr::X9, A64Mem::disp(A64Gpr::X10, off::OPT_FLAGS));
+        self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_OK);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.fallback);
+        self.asm
+            .ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, off::OPT_INV_PTR));
+        self.asm.ldrb(A64Gpr::X11, A64Mem::base(A64Gpr::X11));
+        self.asm.cbnz32(A64Gpr::X11, self.lbl.fallback);
+        self.asm.ldr(
+            A64Gpr::X11,
+            A64Mem::disp(A64Gpr::X10, off::OPT_REALM_GLOBAL),
+        );
+        self.asm
+            .ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X0, off::CUR_GLOBAL));
+        self.asm.cmp_reg(A64Gpr::X11, A64Gpr::X12);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+        self.asm
+            .ldrh(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, off::OPT_DEP_PROT));
+        self.asm.cbz32(A64Gpr::X11, self.lbl.prot_ok);
+        self.asm
+            .ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X0, off::PROT_MASK_PTR));
+        self.asm.ldrh(A64Gpr::X12, A64Mem::base(A64Gpr::X12));
+        self.asm.and32_reg(A64Gpr::X12, A64Gpr::X12, A64Gpr::X11);
+        self.asm.cmp32_reg(A64Gpr::X12, A64Gpr::X11);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+
+        // 7. Check `OPT_FAST_SLOPPY_THIS` and resolve `env_bits` into `X11`.
+        self.asm.bind(self.lbl.prot_ok)?;
+        self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_SLOPPY_THIS);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.this_ok);
+        self.asm.lsr_imm(A64Gpr::X11, A64Gpr::X2, 48);
+        self.asm.movz32(A64Gpr::X16, OBJ_TAG_HI, 0);
+        self.asm.cmp32_reg(A64Gpr::X11, A64Gpr::X16);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+
+        self.asm.bind(self.lbl.this_ok)?;
+        self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_NEEDS_ENV);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.env_none);
+        self.asm
+            .ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X0, off::ENV_POISON_PTR));
+        self.asm.cbz(A64Gpr::X11, self.lbl.fallback);
+        self.asm.ldrb(A64Gpr::X11, A64Mem::base(A64Gpr::X11));
+        self.asm.cbnz32(A64Gpr::X11, self.lbl.fallback);
+        self.asm
+            .ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, off::OPT_CACHED_FN));
+        self.asm.cmp_reg(A64Gpr::X1, A64Gpr::X11);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.env_top_ctx);
+        self.asm
+            .ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, off::OPT_CACHED_CTX));
+        self.asm.b(self.lbl.dispatch);
+
+        // Multi-closure fast path (`OPT_FAST_TOP_CTX`): load each closure's own top `ContextCell`
+        // directly from `callee_cell + FUNCTION_CONTEXT_OFFSET` and verify tag + `!POISONED`.
+        self.asm.bind(self.lbl.env_top_ctx)?;
+        self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_TOP_CTX);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.fallback);
+        self.asm.and_imm(A64Gpr::X11, A64Gpr::X1, POINTER_MASK);
+        self.asm.ldr(
+            A64Gpr::X11,
+            A64Mem::disp(A64Gpr::X11, FUNCTION_CONTEXT_OFFSET as i32),
+        );
+        self.asm.lsr_imm(A64Gpr::X12, A64Gpr::X11, 48);
+        self.asm.movz32(A64Gpr::X16, OBJ_TAG_HI, 0);
+        self.asm.cmp32_reg(A64Gpr::X12, A64Gpr::X16);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+        self.asm.and_imm(A64Gpr::X12, A64Gpr::X11, POINTER_MASK);
+        self.asm.ldr32(
+            A64Gpr::X12,
+            A64Mem::disp(A64Gpr::X12, CONTEXT_FLAGS_OFFSET as i32),
+        );
+        self.asm.tst32_imm(A64Gpr::X12, CONTEXT_FLAG_POISONED);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+        self.asm.b(self.lbl.dispatch);
+
+        self.asm.bind(self.lbl.env_none)?;
+        self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_PIN_FN);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.env_none_ok);
+        self.asm
+            .ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, off::OPT_CACHED_FN));
+        self.asm.cmp_reg(A64Gpr::X1, A64Gpr::X11);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fallback);
+        self.asm.bind(self.lbl.env_none_ok)?;
+        self.asm.mov_imm64(A64Gpr::X11, UNDEFINED_BITS);
+
+        // 7b. O24 dispatch: take zero-`NativeT2Link` `fast_reg` path for pure read-only leaf callees.
+        self.asm.bind(self.lbl.dispatch)?;
+        self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_REG);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.fast_reg);
+
+        Ok(())
+    }
+
+    fn emit_general_frame_and_args(&mut self) -> Result<(), AsmError> {
+        // 8. General fast enter: establish 16B-aligned AAPCS64 frame (4 register pairs + 288B local frame).
+        // X19=exec, X20=child_opt_cell, X21=orig_args_ptr, X22=orig_argc, X23=callee_bits, X24=this_bits.
+        self.asm.stp(
+            A64Gpr::X29,
+            A64Gpr::X30,
+            A64Gpr::Sp,
+            -16,
+            PairMode::PreIndex,
+        );
+        self.asm.mov_rr(A64Gpr::X29, A64Gpr::Sp);
+        self.asm.stp(
+            A64Gpr::X19,
+            A64Gpr::X20,
+            A64Gpr::Sp,
+            -16,
+            PairMode::PreIndex,
+        );
+        self.asm.stp(
+            A64Gpr::X21,
+            A64Gpr::X22,
+            A64Gpr::Sp,
+            -16,
+            PairMode::PreIndex,
+        );
+        self.asm.stp(
+            A64Gpr::X23,
+            A64Gpr::X24,
+            A64Gpr::Sp,
+            -16,
+            PairMode::PreIndex,
+        );
+        self.asm.sub_imm(A64Gpr::Sp, A64Gpr::Sp, FRAME_SIZE as u32);
+
+        self.asm.mov_rr(A64Gpr::X19, A64Gpr::X0);
+        self.asm.mov_rr(A64Gpr::X20, A64Gpr::X10);
+        self.asm.mov_rr(A64Gpr::X21, A64Gpr::X3);
+        self.asm.mov_rr(A64Gpr::X22, A64Gpr::X4);
+        self.asm.mov_rr(A64Gpr::X23, A64Gpr::X1);
+        self.asm.mov_rr(A64Gpr::X24, A64Gpr::X2);
+
+        // Store `this_bits` (`X24`) and `env_bits` (`X11`) into `args_buf` and `NativeT2Link`.
+        self.asm.str(
+            A64Gpr::X24,
+            A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + i32::from(THIS_PARAM_IDX) * 8),
+        );
+        self.asm.str(
+            A64Gpr::X11,
+            A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + i32::from(ENV_PARAM_IDX) * 8),
+        );
+        self.asm.str(
+            A64Gpr::X24,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, this_bits) as i32,
+            ),
+        );
+
+        // Populate `args_buf[0..needed_args]` and store `orig_argc`/`needed_args` in `NativeT2Link`.
+        self.asm
+            .ldrh(A64Gpr::X9, A64Mem::disp(A64Gpr::X20, off::OPT_MAX_ARGS));
+        self.asm.str32(
+            A64Gpr::X22,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, orig_argc) as i32,
+            ),
+        );
+        self.asm.str32(
+            A64Gpr::X9,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, needed_args) as i32,
+            ),
+        );
+        self.asm.cbz32(A64Gpr::X9, self.lbl.args_done);
+
+        // O24 unrolled 1..=4 argument copy fast path when `orig_argc >= needed_args && needed_args <= 4`.
+        self.asm.cmp_reg(A64Gpr::X22, A64Gpr::X9);
+        self.asm.b_cond(A64Cond::LO, self.lbl.copy_slow);
+        self.asm.cmp32_imm(A64Gpr::X9, 4);
+        self.asm.b_cond(A64Cond::Hi, self.lbl.copy_slow);
+        self.asm.cbz(A64Gpr::X21, self.lbl.copy_slow);
+        self.asm.ldr(A64Gpr::X14, A64Mem::base(A64Gpr::X21));
+        self.asm
+            .str(A64Gpr::X14, A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF));
+        self.asm.cmp32_imm(A64Gpr::X9, 1);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.args_done);
+        self.asm.ldr(A64Gpr::X14, A64Mem::disp(A64Gpr::X21, 8));
+        self.asm
+            .str(A64Gpr::X14, A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + 8));
+        self.asm.cmp32_imm(A64Gpr::X9, 2);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.args_done);
+        self.asm.ldr(A64Gpr::X14, A64Mem::disp(A64Gpr::X21, 16));
+        self.asm
+            .str(A64Gpr::X14, A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + 16));
+        self.asm.cmp32_imm(A64Gpr::X9, 3);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.args_done);
+        self.asm.ldr(A64Gpr::X14, A64Mem::disp(A64Gpr::X21, 24));
+        self.asm
+            .str(A64Gpr::X14, A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + 24));
+        self.asm.b(self.lbl.args_done);
+
+        // Slow/general argument copy + `UNDEFINED_BITS` padding loop.
+        self.asm.bind(self.lbl.copy_slow)?;
+        self.asm.cmp_reg(A64Gpr::X22, A64Gpr::X9);
+        self.asm
+            .csel(A64Gpr::X10, A64Gpr::X9, A64Gpr::X22, A64Cond::Hi);
+        self.asm.cmp_imm(A64Gpr::X21, 0);
+        self.asm
+            .csel(A64Gpr::X10, A64Gpr::Xzr, A64Gpr::X10, A64Cond::Eq);
+
+        self.asm
+            .add_imm(A64Gpr::X12, A64Gpr::Sp, ARGS_BUF_OFF as u32);
+        self.asm.movz(A64Gpr::X13, 0, 0);
+
+        self.asm.bind(self.lbl.copy_loop)?;
+        self.asm.cmp_reg(A64Gpr::X13, A64Gpr::X10);
+        self.asm.b_cond(A64Cond::HS, self.lbl.undef_check);
+        self.asm
+            .ldr(A64Gpr::X14, A64Mem::indexed(A64Gpr::X21, A64Gpr::X13, true));
+        self.asm
+            .str(A64Gpr::X14, A64Mem::indexed(A64Gpr::X12, A64Gpr::X13, true));
+        self.asm.add_imm(A64Gpr::X13, A64Gpr::X13, 1);
+        self.asm.b(self.lbl.copy_loop);
+
+        self.asm.bind(self.lbl.undef_check)?;
+        self.asm.cmp_reg(A64Gpr::X13, A64Gpr::X9);
+        self.asm.b_cond(A64Cond::HS, self.lbl.args_done);
+        self.asm.mov_imm64(A64Gpr::X14, UNDEFINED_BITS);
+
+        self.asm.bind(self.lbl.undef_loop)?;
+        self.asm
+            .str(A64Gpr::X14, A64Mem::indexed(A64Gpr::X12, A64Gpr::X13, true));
+        self.asm.add_imm(A64Gpr::X13, A64Gpr::X13, 1);
+        self.asm.cmp_reg(A64Gpr::X13, A64Gpr::X9);
+        self.asm.b_cond(A64Cond::LO, self.lbl.undef_loop);
+
+        Ok(())
+    }
+
+    fn emit_general_invoke_and_epilogue(&mut self) -> Result<(), AsmError> {
+        self.asm.bind(self.lbl.args_done)?;
+        // Save caller's 4 exec words and complete `NativeT2Link`.
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::OPT_CELL));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_OPT_CELL_OFF));
+        self.asm.str(
+            A64Gpr::X10,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, opt_cell) as i32,
+            ),
+        );
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_CONST_POOL));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_CONST_POOL_OFF));
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_CODE_INV));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_CODE_INV_OFF));
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_SELF_ENTRY));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_SELF_ENTRY_OFF));
+
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::NATIVE_HEAD));
+        self.asm.str(
+            A64Gpr::X10,
+            A64Mem::disp(A64Gpr::Sp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),
+        );
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::SF_PC));
+        self.asm.str(
+            A64Gpr::X10,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, ret_pc) as i32,
+            ),
+        );
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::SF_SP));
+        self.asm.str(
+            A64Gpr::X10,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, caller_sp) as i32,
+            ),
+        );
+        self.asm.str(
+            A64Gpr::X23,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, callee_bits) as i32,
+            ),
+        );
+        self.asm.str(
+            A64Gpr::X21,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, orig_args_ptr) as i32,
+            ),
+        );
+        self.asm
+            .add_imm(A64Gpr::X10, A64Gpr::Sp, ARGS_BUF_OFF as u32);
+        self.asm.str(
+            A64Gpr::X10,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, args_buf_ptr) as i32,
+            ),
+        );
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X20, off::OPT_SOURCE_INFO));
+        self.asm.str(
+            A64Gpr::X10,
+            A64Mem::disp(
+                A64Gpr::Sp,
+                LINK_OFF + offset_of!(NativeT2Link, source_info_ptr) as i32,
+            ),
+        );
+
+        // Link `NativeT2Link` at `exec.native_sp_head`.
+        self.asm.add_imm(A64Gpr::X10, A64Gpr::Sp, LINK_OFF as u32);
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::NATIVE_HEAD));
+
+        // Switch exec's 4 active-function words to callee and bump call/self depths.
+        self.asm
+            .str(A64Gpr::X20, A64Mem::disp(A64Gpr::X19, off::OPT_CELL));
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X20, off::OPT_CONST_POOL));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_CONST_POOL));
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X20, off::OPT_INV_PTR));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_CODE_INV));
+        self.asm
+            .ldr(A64Gpr::X9, A64Mem::disp(A64Gpr::X20, off::OPT_ENTRY));
+        self.asm
+            .str(A64Gpr::X9, A64Mem::disp(A64Gpr::X19, off::JCX_SELF_ENTRY));
+
+        self.asm
+            .ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::FAST_DEPTH));
+        self.asm.add32_imm(A64Gpr::X10, A64Gpr::X10, 1);
+        self.asm
+            .str32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::FAST_DEPTH));
+        self.asm
+            .ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_SELF_DEPTH));
+        self.asm.add32_imm(A64Gpr::X10, A64Gpr::X10, 1);
+        self.asm
+            .str32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_SELF_DEPTH));
+
+        // Initialize `out_ret = UNDEFINED_BITS` and invoke `callee_entry(jcx, &args_buf, &mut out_ret)`.
+        self.asm.mov_imm64(A64Gpr::X10, UNDEFINED_BITS);
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, OUT_RET_OFF));
+        self.asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
+        self.asm
+            .add_imm(A64Gpr::X1, A64Gpr::Sp, ARGS_BUF_OFF as u32);
+        self.asm.add_imm(A64Gpr::X2, A64Gpr::Sp, OUT_RET_OFF as u32);
+        self.asm.blr(A64Gpr::X9);
+
+        // Restore caller's 4 exec words and depths (preserving `W0 = status`).
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_OPT_CELL_OFF));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::OPT_CELL));
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_CONST_POOL_OFF));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_CONST_POOL));
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_CODE_INV_OFF));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_CODE_INV));
+        self.asm
+            .ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_SELF_ENTRY_OFF));
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_SELF_ENTRY));
+
+        self.asm
+            .ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::FAST_DEPTH));
+        self.asm.sub32_imm(A64Gpr::X10, A64Gpr::X10, 1);
+        self.asm
+            .str32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::FAST_DEPTH));
+        self.asm
+            .ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_SELF_DEPTH));
+        self.asm.sub32_imm(A64Gpr::X10, A64Gpr::X10, 1);
+        self.asm
+            .str32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_SELF_DEPTH));
+
+        // Dispatch on `W0 = status` (`Status::Ok == 0`).
+        self.asm.cbnz32(A64Gpr::X0, self.lbl.cold_non_ok);
+
+        // Hot `Status::Ok`: unlink `NativeT2Link`, load `out_ret`, and fast-check external RC tag.
+        self.asm.ldr(
+            A64Gpr::X10,
+            A64Mem::disp(A64Gpr::Sp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),
+        );
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::NATIVE_HEAD));
+        self.asm
+            .ldr(A64Gpr::X0, A64Mem::disp(A64Gpr::Sp, OUT_RET_OFF));
+        self.asm.lsr_imm(A64Gpr::X10, A64Gpr::X0, 48);
+        self.asm.movz32(A64Gpr::X16, 0x7FFD, 0);
+        self.asm.sub32_reg(A64Gpr::X10, A64Gpr::X10, A64Gpr::X16);
+        self.asm.cmp32_imm(A64Gpr::X10, 2);
+        self.asm.b_cond(A64Cond::Ls, self.lbl.cold_pin_rc);
+
+        self.asm.bind(self.lbl.epilogue)?;
+        self.asm.add_imm(A64Gpr::Sp, A64Gpr::Sp, FRAME_SIZE as u32);
+        self.asm.ldp(
+            A64Gpr::X23,
+            A64Gpr::X24,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ldp(
+            A64Gpr::X21,
+            A64Gpr::X22,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ldp(
+            A64Gpr::X19,
+            A64Gpr::X20,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ldp(
+            A64Gpr::X29,
+            A64Gpr::X30,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ret();
+
+        Ok(())
+    }
+
+    fn emit_fast_reg_path(&mut self, pin_rc_addr: u64) -> Result<(), AsmError> {
+        // O24 Lightweight pure read-only leaf `fast_reg` call (0 `NativeT2Link`, 0 `args_buf`).
+        // Preserve incoming `X0..X4` in `X19..X23` (plus `X24 = child_opt_cell`) so `HOLE_BITS`
+        // deopt restores them losslessly and tail-jumps to `self.lbl.fallback`.
+        self.asm.bind(self.lbl.fast_reg)?;
+        self.asm.stp(
+            A64Gpr::X29,
+            A64Gpr::X30,
+            A64Gpr::Sp,
+            -16,
+            PairMode::PreIndex,
+        );
+        self.asm.mov_rr(A64Gpr::X29, A64Gpr::Sp);
+        self.asm.stp(
+            A64Gpr::X19,
+            A64Gpr::X20,
+            A64Gpr::Sp,
+            -16,
+            PairMode::PreIndex,
+        );
+        self.asm.stp(
+            A64Gpr::X21,
+            A64Gpr::X22,
+            A64Gpr::Sp,
+            -16,
+            PairMode::PreIndex,
+        );
+        self.asm.stp(
+            A64Gpr::X23,
+            A64Gpr::X24,
+            A64Gpr::Sp,
+            -16,
+            PairMode::PreIndex,
+        );
+        self.asm
+            .sub_imm(A64Gpr::Sp, A64Gpr::Sp, FAST_REG_A64_FRAME_SIZE);
+
+        self.asm.mov_rr(A64Gpr::X19, A64Gpr::X0);
+        self.asm.mov_rr(A64Gpr::X20, A64Gpr::X1);
+        self.asm.mov_rr(A64Gpr::X21, A64Gpr::X2);
+        self.asm.mov_rr(A64Gpr::X22, A64Gpr::X3);
+        self.asm.mov_rr(A64Gpr::X23, A64Gpr::X4);
+        self.asm.mov_rr(A64Gpr::X24, A64Gpr::X10);
+
+        // Save & switch only `jcx.const_pool` and `jcx.code_invalidated`.
+        self.asm
+            .ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X19, off::JCX_CONST_POOL));
+        self.asm.str(
+            A64Gpr::X12,
+            A64Mem::disp(A64Gpr::Sp, FAST_REG_A64_SAVED_CP_OFF),
+        );
+        self.asm
+            .ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X24, off::OPT_CONST_POOL));
+        self.asm
+            .str(A64Gpr::X12, A64Mem::disp(A64Gpr::X19, off::JCX_CONST_POOL));
+        self.asm
+            .ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X19, off::JCX_CODE_INV));
+        self.asm.str(
+            A64Gpr::X12,
+            A64Mem::disp(A64Gpr::Sp, FAST_REG_A64_SAVED_INV_OFF),
+        );
+        self.asm
+            .ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X24, off::OPT_INV_PTR));
+        self.asm
+            .str(A64Gpr::X12, A64Mem::disp(A64Gpr::X19, off::JCX_CODE_INV));
+
+        // Populate `(X0, X1, X2, X3) = (jcx, a0, a1, a2|env_bits)`.
+        self.asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
+        self.asm.mov_imm64(A64Gpr::X1, UNDEFINED_BITS);
+        self.asm.mov_rr(A64Gpr::X2, A64Gpr::X1);
+        self.asm.mov_rr(A64Gpr::X3, A64Gpr::X1);
+        self.asm.cbz(A64Gpr::X22, self.lbl.fr_args_done);
+        self.asm.cbz(A64Gpr::X23, self.lbl.fr_args_done);
+        self.asm.ldr(A64Gpr::X1, A64Mem::base(A64Gpr::X22));
+        self.asm.cmp_imm(A64Gpr::X23, 1);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.fr_args_done);
+        self.asm.ldr(A64Gpr::X2, A64Mem::disp(A64Gpr::X22, 8));
+        self.asm.cmp_imm(A64Gpr::X23, 2);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.fr_args_done);
+        self.asm.ldr(A64Gpr::X3, A64Mem::disp(A64Gpr::X22, 16));
+
+        self.asm.bind(self.lbl.fr_args_done)?;
+        self.asm.tst32_imm(A64Gpr::X9, OPT_FAST_REG_ENV);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.fr_env_done);
+        self.asm.mov_rr(A64Gpr::X3, A64Gpr::X11);
+
+        self.asm.bind(self.lbl.fr_env_done)?;
+        self.asm.ldr(
+            A64Gpr::X16,
+            A64Mem::disp(A64Gpr::X24, off::OPT_FAST_REG_ENTRY),
+        );
+        self.asm.blr(A64Gpr::X16);
+
+        // Restore `jcx.const_pool` and `jcx.code_invalidated` (preserving `X0 = ret_bits`).
+        self.asm.ldr(
+            A64Gpr::X10,
+            A64Mem::disp(A64Gpr::Sp, FAST_REG_A64_SAVED_CP_OFF),
+        );
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_CONST_POOL));
+        self.asm.ldr(
+            A64Gpr::X10,
+            A64Mem::disp(A64Gpr::Sp, FAST_REG_A64_SAVED_INV_OFF),
+        );
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_CODE_INV));
+
+        self.asm.mov_imm64(A64Gpr::X10, HOLE_BITS);
+        self.asm.cmp_reg(A64Gpr::X0, A64Gpr::X10);
+        self.asm.b_cond(A64Cond::Eq, self.lbl.fr_deopt);
+
+        self.asm.lsr_imm(A64Gpr::X10, A64Gpr::X0, 48);
+        self.asm.movz32(A64Gpr::X16, 0x7FFD, 0);
+        self.asm.sub32_reg(A64Gpr::X10, A64Gpr::X10, A64Gpr::X16);
+        self.asm.cmp32_imm(A64Gpr::X10, 2);
+        self.asm.b_cond(A64Cond::Ls, self.lbl.fr_pin_rc);
+
+        self.asm.bind(self.lbl.fr_ret)?;
+        self.asm
+            .add_imm(A64Gpr::Sp, A64Gpr::Sp, FAST_REG_A64_FRAME_SIZE);
+        self.asm.ldp(
+            A64Gpr::X23,
+            A64Gpr::X24,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ldp(
+            A64Gpr::X21,
+            A64Gpr::X22,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ldp(
+            A64Gpr::X19,
+            A64Gpr::X20,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ldp(
+            A64Gpr::X29,
+            A64Gpr::X30,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ret();
+
+        self.asm.bind(self.lbl.fr_pin_rc)?;
+        self.asm.mov_rr(A64Gpr::X1, A64Gpr::X0);
+        self.asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
+        self.asm.mov_imm64(A64Gpr::X16, pin_rc_addr);
+        self.asm.blr(A64Gpr::X16);
+        self.asm.b(self.lbl.fr_ret);
+
+        self.asm.bind(self.lbl.fr_deopt)?;
+        self.asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
+        self.asm.mov_rr(A64Gpr::X1, A64Gpr::X20);
+        self.asm.mov_rr(A64Gpr::X2, A64Gpr::X21);
+        self.asm.mov_rr(A64Gpr::X3, A64Gpr::X22);
+        self.asm.mov_rr(A64Gpr::X4, A64Gpr::X23);
+        self.asm
+            .add_imm(A64Gpr::Sp, A64Gpr::Sp, FAST_REG_A64_FRAME_SIZE);
+        self.asm.ldp(
+            A64Gpr::X23,
+            A64Gpr::X24,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ldp(
+            A64Gpr::X21,
+            A64Gpr::X22,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ldp(
+            A64Gpr::X19,
+            A64Gpr::X20,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.ldp(
+            A64Gpr::X29,
+            A64Gpr::X30,
+            A64Gpr::Sp,
+            16,
+            PairMode::PostIndex,
+        );
+        self.asm.b(self.lbl.fallback);
+
+        Ok(())
+    }
+
+    fn emit_cold_handlers(
+        &mut self,
+        fallback_addr: u64,
+        pin_rc_addr: u64,
+        deopt_addr: u64,
+    ) -> Result<(), AsmError> {
+        // Cold external-RC pin return (general path).
+        self.asm.bind(self.lbl.cold_pin_rc)?;
+        self.asm.mov_rr(A64Gpr::X1, A64Gpr::X0);
+        self.asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
+        self.asm.mov_imm64(A64Gpr::X16, pin_rc_addr);
+        self.asm.blr(A64Gpr::X16);
+        self.asm.b(self.lbl.epilogue);
+
+        // Cold `Status::Exception` or `Status::Deopt`.
+        self.asm.bind(self.lbl.cold_non_ok)?;
+        self.asm.cmp32_imm(A64Gpr::X0, Status::Exception as u32);
+        self.asm.b_cond(A64Cond::Ne, self.lbl.cold_deopt);
+        self.asm.ldr(
+            A64Gpr::X10,
+            A64Mem::disp(A64Gpr::Sp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),
+        );
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::NATIVE_HEAD));
+        self.asm.movz32(A64Gpr::X10, 1, 0);
+        self.asm
+            .strb(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::JCX_PENDING_EXC));
+        self.asm.mov_imm64(A64Gpr::X0, UNDEFINED_BITS);
+        self.asm.b(self.lbl.epilogue);
+
+        // Cold `Status::Deopt`: keep `NativeT2Link` linked across `rt_t2_native_call_deopt` for GC.
+        self.asm.bind(self.lbl.cold_deopt)?;
+        self.asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
+        self.asm.mov_rr(A64Gpr::X1, A64Gpr::X20);
+        self.asm.add_imm(A64Gpr::X2, A64Gpr::Sp, LINK_OFF as u32);
+        self.asm.mov_imm64(A64Gpr::X16, deopt_addr);
+        self.asm.blr(A64Gpr::X16);
+        self.asm.ldr(
+            A64Gpr::X10,
+            A64Mem::disp(A64Gpr::Sp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),
+        );
+        self.asm
+            .str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, off::NATIVE_HEAD));
+        self.asm.b(self.lbl.epilogue);
+
+        // Cold fallback tail-jump to `rt_t2_call_generic` with original stack & argument registers.
+        self.asm.bind(self.lbl.fallback)?;
+        self.asm.mov_imm64(A64Gpr::X16, fallback_addr);
+        self.asm.br(A64Gpr::X16);
+        Ok(())
+    }
+}
 
 /// Emits the shared `AArch64` native T2-to-T2 call trampoline bytes (AAPCS64).
-///
-/// Incoming arguments: `X0 = jcx`, `X1 = callee_bits`, `X2 = this_bits`, `X3 = args_ptr`,
-/// `X4 = argc`, `X30 = caller_ret_pc`, `SP = caller_sp`. Fast checks use only volatile scratch
-/// registers (`X9..X12`, `X16`) so any miss tail-jumps directly to `fallback_addr` with zero
-/// stack frame and all incoming arguments untouched.
-#[allow(clippy::too_many_lines)]
 fn emit_native_t2_call_trampoline_a64_bytes(
     fallback_addr: u64,
     pin_rc_addr: u64,
     deopt_addr: u64,
-) -> Result<Vec<u8>, boa_masm::AsmError> {
-    let mut asm = Assembler::<AArch64>::with_capacity(1024);
-
-    let sf_pc_off = offset_of!(T2ExecCtx, safepoint_ret_pc) as i32;
-    let sf_sp_off = offset_of!(T2ExecCtx, safepoint_caller_sp) as i32;
-    let opt_cell_off = offset_of!(T2ExecCtx, opt_cell) as i32;
-    let native_head_off = offset_of!(T2ExecCtx, native_sp_head) as i32;
-    let cur_global_off = offset_of!(T2ExecCtx, cur_global_bits) as i32;
-    let prot_mask_ptr_off = offset_of!(T2ExecCtx, protectors_mask_ptr) as i32;
-    let env_poison_ptr_off = offset_of!(T2ExecCtx, global_env_poisoned_ptr) as i32;
-    let fast_depth_off = offset_of!(T2ExecCtx, fast_call_depth) as i32;
-    let fast_limit_off = offset_of!(T2ExecCtx, fast_call_limit) as i32;
-
-    let jcx_const_pool_off = jit_context_offsets::CONST_POOL as i32;
-    let jcx_code_inv_off = jit_context_offsets::CODE_INVALIDATED as i32;
-    let jcx_pending_exc_off = jit_context_offsets::PENDING_EXCEPTION as i32;
-    let jcx_self_depth_off = jit_context_offsets::SELF_DEPTH as i32;
-    let jcx_self_entry_off = jit_context_offsets::SELF_ENTRY as i32;
-    let jcx_requests_flags_ptr_off = jit_context_offsets::REQUESTS_FLAGS_PTR as i32;
-
-    let p = OPT_CELL_PAYLOAD_OFFSET as i32;
-    let opt_entry_off = p + offset_of!(OptFastHeader, entry_ptr) as i32;
-    let opt_const_pool_off = p + offset_of!(OptFastHeader, const_pool_ptr) as i32;
-    let opt_inv_ptr_off = p + offset_of!(OptFastHeader, inv_ptr) as i32;
-    let opt_realm_global_off = p + offset_of!(OptFastHeader, realm_global) as i32;
-    let opt_cached_fn_off = p + offset_of!(OptFastHeader, cached_env_fn) as i32;
-    let opt_cached_ctx_off = p + offset_of!(OptFastHeader, cached_env_ctx) as i32;
-    let opt_flags_off = p + offset_of!(OptFastHeader, flags) as i32;
-    let opt_dep_prot_off = p + offset_of!(OptFastHeader, dep_protector_mask) as i32;
-    let opt_max_args_off = p + offset_of!(OptFastHeader, max_arg_count) as i32;
-    let opt_source_info_off = p + offset_of!(OptFastHeader, source_info_ptr) as i32;
-    let opt_fast_reg_entry_off = p + offset_of!(OptCode, fast_reg_entry) as i32;
-
-    let obj_tag_hi = (OBJECT_TAG >> 48) as u16;
-
-    let l_fallback = asm.new_label();
-    let l_prot_ok = asm.new_label();
-    let l_this_ok = asm.new_label();
-    let l_env_top_ctx = asm.new_label();
-    let l_env_none = asm.new_label();
-    let l_env_none_ok = asm.new_label();
-    let l_dispatch = asm.new_label();
-    let l_fast_reg = asm.new_label();
-    let l_fr_args_done = asm.new_label();
-    let l_fr_env_done = asm.new_label();
-    let l_fr_ret = asm.new_label();
-    let l_fr_pin_rc = asm.new_label();
-    let l_fr_deopt = asm.new_label();
-    let l_copy_slow = asm.new_label();
-    let l_copy_loop = asm.new_label();
-    let l_undef_check = asm.new_label();
-    let l_undef_loop = asm.new_label();
-    let l_args_done = asm.new_label();
-    let l_epilogue = asm.new_label();
-    let l_cold_pin_rc = asm.new_label();
-    let l_cold_non_ok = asm.new_label();
-    let l_cold_deopt = asm.new_label();
-
-    // 1. Record caller safepoint (`X30 = ret_pc`, `SP = caller_sp`, no +8 on AAPCS64).
-    asm.str(A64Gpr::X30, A64Mem::disp(A64Gpr::X0, sf_pc_off));
-    asm.mov_rr(A64Gpr::X16, A64Gpr::Sp);
-    asm.str(A64Gpr::X16, A64Mem::disp(A64Gpr::X0, sf_sp_off));
-
-    // 2. Depth/stress/loop-limit/recursion gate + host request poll.
-    asm.ldr32(A64Gpr::X9, A64Mem::disp(A64Gpr::X0, fast_depth_off));
-    asm.ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X0, fast_limit_off));
-    asm.cmp32_reg(A64Gpr::X9, A64Gpr::X10);
-    asm.b_cond(A64Cond::HS, l_fallback);
-    asm.ldr(
-        A64Gpr::X9,
-        A64Mem::disp(A64Gpr::X0, jcx_requests_flags_ptr_off),
-    );
-    asm.ldrb(A64Gpr::X9, A64Mem::base(A64Gpr::X9));
-    asm.cbnz32(A64Gpr::X9, l_fallback);
-
-    // 3. `callee_bits` (`X1`) must have `OBJECT_TAG` -> `X10 = callee_cell`.
-    asm.lsr_imm(A64Gpr::X9, A64Gpr::X1, 48);
-    asm.movz32(A64Gpr::X16, obj_tag_hi, 0);
-    asm.cmp32_reg(A64Gpr::X9, A64Gpr::X16);
-    asm.b_cond(A64Cond::Ne, l_fallback);
-    asm.and_imm(A64Gpr::X10, A64Gpr::X1, POINTER_MASK);
-
-    // 4. `cell_is_function(callee_cell)`: `shape->instance_type == InstanceType::Function`.
-    asm.ldr(
-        A64Gpr::X9,
-        A64Mem::disp(A64Gpr::X10, OBJECT_SHAPE_OFFSET as i32),
-    );
-    asm.and_imm(A64Gpr::X9, A64Gpr::X9, !7_u64);
-    asm.ldrb(
-        A64Gpr::X9,
-        A64Mem::disp(A64Gpr::X9, SHAPE_INSTANCE_TYPE_OFFSET as i32),
-    );
-    asm.cmp32_imm(A64Gpr::X9, u32::from(InstanceType::Function as u8));
-    asm.b_cond(A64Cond::Ne, l_fallback);
-
-    // 5. `callee -> feedback_cell -> feedback_vector -> optimized_code` -> `X10 = opt_cell`.
-    asm.ldr(
-        A64Gpr::X9,
-        A64Mem::disp(A64Gpr::X10, FUNCTION_FEEDBACK_CELL_OFFSET as i32),
-    );
-    asm.lsr_imm(A64Gpr::X11, A64Gpr::X9, 48);
-    asm.movz32(A64Gpr::X16, obj_tag_hi, 0);
-    asm.cmp32_reg(A64Gpr::X11, A64Gpr::X16);
-    asm.b_cond(A64Cond::Ne, l_fallback);
-    asm.and_imm(A64Gpr::X9, A64Gpr::X9, POINTER_MASK);
-    asm.ldr(
-        A64Gpr::X9,
-        A64Mem::disp(A64Gpr::X9, FEEDBACK_CELL_VECTOR_OFFSET as i32),
-    );
-    asm.lsr_imm(A64Gpr::X11, A64Gpr::X9, 48);
-    asm.movz32(A64Gpr::X16, obj_tag_hi, 0);
-    asm.cmp32_reg(A64Gpr::X11, A64Gpr::X16);
-    asm.b_cond(A64Cond::Ne, l_fallback);
-    asm.and_imm(A64Gpr::X9, A64Gpr::X9, POINTER_MASK);
-    asm.ldr(
-        A64Gpr::X10,
-        A64Mem::disp(A64Gpr::X9, FEEDBACK_VECTOR_OPTIMIZED_OFFSET as i32),
-    );
-    asm.cbz(A64Gpr::X10, l_fallback);
-
-    // 6. Check `OPT_FAST_OK`, `!invalidated`, same `realm_global`, and `dep_protector_mask`.
-    // Keep `opt.flags` in `X9` through Step 7b.
-    asm.ldr32(A64Gpr::X9, A64Mem::disp(A64Gpr::X10, opt_flags_off));
-    asm.tst32_imm(A64Gpr::X9, OPT_FAST_OK);
-    asm.b_cond(A64Cond::Eq, l_fallback);
-    asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, opt_inv_ptr_off));
-    asm.ldrb(A64Gpr::X11, A64Mem::base(A64Gpr::X11));
-    asm.cbnz32(A64Gpr::X11, l_fallback);
-    asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, opt_realm_global_off));
-    asm.ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X0, cur_global_off));
-    asm.cmp_reg(A64Gpr::X11, A64Gpr::X12);
-    asm.b_cond(A64Cond::Ne, l_fallback);
-    asm.ldrh(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, opt_dep_prot_off));
-    asm.cbz32(A64Gpr::X11, l_prot_ok);
-    asm.ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X0, prot_mask_ptr_off));
-    asm.ldrh(A64Gpr::X12, A64Mem::base(A64Gpr::X12));
-    asm.and32_reg(A64Gpr::X12, A64Gpr::X12, A64Gpr::X11);
-    asm.cmp32_reg(A64Gpr::X12, A64Gpr::X11);
-    asm.b_cond(A64Cond::Ne, l_fallback);
-
-    // 7. Check `OPT_FAST_SLOPPY_THIS` and resolve `env_bits` into `X11`.
-    asm.bind(l_prot_ok)?;
-    asm.tst32_imm(A64Gpr::X9, OPT_FAST_SLOPPY_THIS);
-    asm.b_cond(A64Cond::Eq, l_this_ok);
-    asm.lsr_imm(A64Gpr::X11, A64Gpr::X2, 48);
-    asm.movz32(A64Gpr::X16, obj_tag_hi, 0);
-    asm.cmp32_reg(A64Gpr::X11, A64Gpr::X16);
-    asm.b_cond(A64Cond::Ne, l_fallback);
-
-    asm.bind(l_this_ok)?;
-    asm.tst32_imm(A64Gpr::X9, OPT_FAST_NEEDS_ENV);
-    asm.b_cond(A64Cond::Eq, l_env_none);
-    asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X0, env_poison_ptr_off));
-    asm.cbz(A64Gpr::X11, l_fallback);
-    asm.ldrb(A64Gpr::X11, A64Mem::base(A64Gpr::X11));
-    asm.cbnz32(A64Gpr::X11, l_fallback);
-    asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, opt_cached_fn_off));
-    asm.cmp_reg(A64Gpr::X1, A64Gpr::X11);
-    asm.b_cond(A64Cond::Ne, l_env_top_ctx);
-    asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, opt_cached_ctx_off));
-    asm.b(l_dispatch);
-
-    // Multi-closure fast path (`OPT_FAST_TOP_CTX`): load each closure's own top `ContextCell`
-    // directly from `callee_cell + FUNCTION_CONTEXT_OFFSET` and verify tag + `!POISONED`.
-    asm.bind(l_env_top_ctx)?;
-    asm.tst32_imm(A64Gpr::X9, OPT_FAST_TOP_CTX);
-    asm.b_cond(A64Cond::Eq, l_fallback);
-    asm.and_imm(A64Gpr::X11, A64Gpr::X1, POINTER_MASK);
-    asm.ldr(
-        A64Gpr::X11,
-        A64Mem::disp(A64Gpr::X11, FUNCTION_CONTEXT_OFFSET as i32),
-    );
-    asm.lsr_imm(A64Gpr::X12, A64Gpr::X11, 48);
-    asm.movz32(A64Gpr::X16, obj_tag_hi, 0);
-    asm.cmp32_reg(A64Gpr::X12, A64Gpr::X16);
-    asm.b_cond(A64Cond::Ne, l_fallback);
-    asm.and_imm(A64Gpr::X12, A64Gpr::X11, POINTER_MASK);
-    asm.ldr32(
-        A64Gpr::X12,
-        A64Mem::disp(A64Gpr::X12, CONTEXT_FLAGS_OFFSET as i32),
-    );
-    asm.tst32_imm(A64Gpr::X12, CONTEXT_FLAG_POISONED);
-    asm.b_cond(A64Cond::Ne, l_fallback);
-    asm.b(l_dispatch);
-
-    asm.bind(l_env_none)?;
-    asm.tst32_imm(A64Gpr::X9, OPT_FAST_PIN_FN);
-    asm.b_cond(A64Cond::Eq, l_env_none_ok);
-    asm.ldr(A64Gpr::X11, A64Mem::disp(A64Gpr::X10, opt_cached_fn_off));
-    asm.cmp_reg(A64Gpr::X1, A64Gpr::X11);
-    asm.b_cond(A64Cond::Ne, l_fallback);
-    asm.bind(l_env_none_ok)?;
-    asm.mov_imm64(A64Gpr::X11, UNDEFINED_BITS);
-
-    // 7b. O24 dispatch: take zero-`NativeT2Link` `fast_reg` path for pure read-only leaf callees.
-    asm.bind(l_dispatch)?;
-    asm.tst32_imm(A64Gpr::X9, OPT_FAST_REG);
-    asm.b_cond(A64Cond::Ne, l_fast_reg);
-
-    // 8. General fast enter: establish 16B-aligned AAPCS64 frame (4 register pairs + 288B local frame).
-    // X19=exec, X20=child_opt_cell, X21=orig_args_ptr, X22=orig_argc, X23=callee_bits, X24=this_bits.
-    asm.stp(
-        A64Gpr::X29,
-        A64Gpr::X30,
-        A64Gpr::Sp,
-        -16,
-        PairMode::PreIndex,
-    );
-    asm.mov_rr(A64Gpr::X29, A64Gpr::Sp);
-    asm.stp(
-        A64Gpr::X19,
-        A64Gpr::X20,
-        A64Gpr::Sp,
-        -16,
-        PairMode::PreIndex,
-    );
-    asm.stp(
-        A64Gpr::X21,
-        A64Gpr::X22,
-        A64Gpr::Sp,
-        -16,
-        PairMode::PreIndex,
-    );
-    asm.stp(
-        A64Gpr::X23,
-        A64Gpr::X24,
-        A64Gpr::Sp,
-        -16,
-        PairMode::PreIndex,
-    );
-    asm.sub_imm(A64Gpr::Sp, A64Gpr::Sp, FRAME_SIZE as u32);
-
-    asm.mov_rr(A64Gpr::X19, A64Gpr::X0);
-    asm.mov_rr(A64Gpr::X20, A64Gpr::X10);
-    asm.mov_rr(A64Gpr::X21, A64Gpr::X3);
-    asm.mov_rr(A64Gpr::X22, A64Gpr::X4);
-    asm.mov_rr(A64Gpr::X23, A64Gpr::X1);
-    asm.mov_rr(A64Gpr::X24, A64Gpr::X2);
-
-    // Store `this_bits` (`X24`) and `env_bits` (`X11`) into `args_buf` and `NativeT2Link`.
-    asm.str(
-        A64Gpr::X24,
-        A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + i32::from(THIS_PARAM_IDX) * 8),
-    );
-    asm.str(
-        A64Gpr::X11,
-        A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + i32::from(ENV_PARAM_IDX) * 8),
-    );
-    asm.str(
-        A64Gpr::X24,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, this_bits) as i32,
-        ),
-    );
-
-    // Populate `args_buf[0..needed_args]` and store `orig_argc`/`needed_args` in `NativeT2Link`.
-    asm.ldrh(A64Gpr::X9, A64Mem::disp(A64Gpr::X20, opt_max_args_off));
-    asm.str32(
-        A64Gpr::X22,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, orig_argc) as i32,
-        ),
-    );
-    asm.str32(
-        A64Gpr::X9,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, needed_args) as i32,
-        ),
-    );
-    asm.cbz32(A64Gpr::X9, l_args_done);
-
-    // O24 unrolled 1..=4 argument copy fast path when `orig_argc >= needed_args && needed_args <= 4`.
-    asm.cmp_reg(A64Gpr::X22, A64Gpr::X9);
-    asm.b_cond(A64Cond::LO, l_copy_slow);
-    asm.cmp32_imm(A64Gpr::X9, 4);
-    asm.b_cond(A64Cond::Hi, l_copy_slow);
-    asm.cbz(A64Gpr::X21, l_copy_slow);
-    asm.ldr(A64Gpr::X14, A64Mem::base(A64Gpr::X21));
-    asm.str(A64Gpr::X14, A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF));
-    asm.cmp32_imm(A64Gpr::X9, 1);
-    asm.b_cond(A64Cond::Eq, l_args_done);
-    asm.ldr(A64Gpr::X14, A64Mem::disp(A64Gpr::X21, 8));
-    asm.str(A64Gpr::X14, A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + 8));
-    asm.cmp32_imm(A64Gpr::X9, 2);
-    asm.b_cond(A64Cond::Eq, l_args_done);
-    asm.ldr(A64Gpr::X14, A64Mem::disp(A64Gpr::X21, 16));
-    asm.str(A64Gpr::X14, A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + 16));
-    asm.cmp32_imm(A64Gpr::X9, 3);
-    asm.b_cond(A64Cond::Eq, l_args_done);
-    asm.ldr(A64Gpr::X14, A64Mem::disp(A64Gpr::X21, 24));
-    asm.str(A64Gpr::X14, A64Mem::disp(A64Gpr::Sp, ARGS_BUF_OFF + 24));
-    asm.b(l_args_done);
-
-    // Slow/general argument copy + `UNDEFINED_BITS` padding loop.
-    asm.bind(l_copy_slow)?;
-    asm.cmp_reg(A64Gpr::X22, A64Gpr::X9);
-    asm.csel(A64Gpr::X10, A64Gpr::X9, A64Gpr::X22, A64Cond::Hi);
-    asm.cmp_imm(A64Gpr::X21, 0);
-    asm.csel(A64Gpr::X10, A64Gpr::Xzr, A64Gpr::X10, A64Cond::Eq);
-
-    asm.add_imm(A64Gpr::X12, A64Gpr::Sp, ARGS_BUF_OFF as u32);
-    asm.movz(A64Gpr::X13, 0, 0);
-
-    asm.bind(l_copy_loop)?;
-    asm.cmp_reg(A64Gpr::X13, A64Gpr::X10);
-    asm.b_cond(A64Cond::HS, l_undef_check);
-    asm.ldr(A64Gpr::X14, A64Mem::indexed(A64Gpr::X21, A64Gpr::X13, true));
-    asm.str(A64Gpr::X14, A64Mem::indexed(A64Gpr::X12, A64Gpr::X13, true));
-    asm.add_imm(A64Gpr::X13, A64Gpr::X13, 1);
-    asm.b(l_copy_loop);
-
-    asm.bind(l_undef_check)?;
-    asm.cmp_reg(A64Gpr::X13, A64Gpr::X9);
-    asm.b_cond(A64Cond::HS, l_args_done);
-    asm.mov_imm64(A64Gpr::X14, UNDEFINED_BITS);
-
-    asm.bind(l_undef_loop)?;
-    asm.str(A64Gpr::X14, A64Mem::indexed(A64Gpr::X12, A64Gpr::X13, true));
-    asm.add_imm(A64Gpr::X13, A64Gpr::X13, 1);
-    asm.cmp_reg(A64Gpr::X13, A64Gpr::X9);
-    asm.b_cond(A64Cond::LO, l_undef_loop);
-
-    asm.bind(l_args_done)?;
-    // Save caller's 4 exec words and complete `NativeT2Link`.
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, opt_cell_off));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_OPT_CELL_OFF));
-    asm.str(
-        A64Gpr::X10,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, opt_cell) as i32,
-        ),
-    );
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_const_pool_off));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_CONST_POOL_OFF));
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_code_inv_off));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_CODE_INV_OFF));
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_self_entry_off));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_SELF_ENTRY_OFF));
-
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, native_head_off));
-    asm.str(
-        A64Gpr::X10,
-        A64Mem::disp(A64Gpr::Sp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),
-    );
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, sf_pc_off));
-    asm.str(
-        A64Gpr::X10,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, ret_pc) as i32,
-        ),
-    );
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, sf_sp_off));
-    asm.str(
-        A64Gpr::X10,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, caller_sp) as i32,
-        ),
-    );
-    asm.str(
-        A64Gpr::X23,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, callee_bits) as i32,
-        ),
-    );
-    asm.str(
-        A64Gpr::X21,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, orig_args_ptr) as i32,
-        ),
-    );
-    asm.add_imm(A64Gpr::X10, A64Gpr::Sp, ARGS_BUF_OFF as u32);
-    asm.str(
-        A64Gpr::X10,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, args_buf_ptr) as i32,
-        ),
-    );
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X20, opt_source_info_off));
-    asm.str(
-        A64Gpr::X10,
-        A64Mem::disp(
-            A64Gpr::Sp,
-            LINK_OFF + offset_of!(NativeT2Link, source_info_ptr) as i32,
-        ),
-    );
-
-    // Link `NativeT2Link` at `exec.native_sp_head`.
-    asm.add_imm(A64Gpr::X10, A64Gpr::Sp, LINK_OFF as u32);
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, native_head_off));
-
-    // Switch exec's 4 active-function words to callee and bump call/self depths.
-    asm.str(A64Gpr::X20, A64Mem::disp(A64Gpr::X19, opt_cell_off));
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X20, opt_const_pool_off));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_const_pool_off));
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::X20, opt_inv_ptr_off));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_code_inv_off));
-    asm.ldr(A64Gpr::X9, A64Mem::disp(A64Gpr::X20, opt_entry_off));
-    asm.str(A64Gpr::X9, A64Mem::disp(A64Gpr::X19, jcx_self_entry_off));
-
-    asm.ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, fast_depth_off));
-    asm.add32_imm(A64Gpr::X10, A64Gpr::X10, 1);
-    asm.str32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, fast_depth_off));
-    asm.ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_self_depth_off));
-    asm.add32_imm(A64Gpr::X10, A64Gpr::X10, 1);
-    asm.str32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_self_depth_off));
-
-    // Initialize `out_ret = UNDEFINED_BITS` and invoke `callee_entry(jcx, &args_buf, &mut out_ret)`.
-    asm.mov_imm64(A64Gpr::X10, UNDEFINED_BITS);
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, OUT_RET_OFF));
-    asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
-    asm.add_imm(A64Gpr::X1, A64Gpr::Sp, ARGS_BUF_OFF as u32);
-    asm.add_imm(A64Gpr::X2, A64Gpr::Sp, OUT_RET_OFF as u32);
-    asm.blr(A64Gpr::X9);
-
-    // Restore caller's 4 exec words and depths (preserving `W0 = status`).
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_OPT_CELL_OFF));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, opt_cell_off));
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_CONST_POOL_OFF));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_const_pool_off));
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_CODE_INV_OFF));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_code_inv_off));
-    asm.ldr(A64Gpr::X10, A64Mem::disp(A64Gpr::Sp, SAVED_SELF_ENTRY_OFF));
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_self_entry_off));
-
-    asm.ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, fast_depth_off));
-    asm.sub32_imm(A64Gpr::X10, A64Gpr::X10, 1);
-    asm.str32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, fast_depth_off));
-    asm.ldr32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_self_depth_off));
-    asm.sub32_imm(A64Gpr::X10, A64Gpr::X10, 1);
-    asm.str32(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_self_depth_off));
-
-    // Dispatch on `W0 = status` (`Status::Ok == 0`).
-    asm.cbnz32(A64Gpr::X0, l_cold_non_ok);
-
-    // Hot `Status::Ok`: unlink `NativeT2Link`, load `out_ret`, and fast-check external RC tag.
-    asm.ldr(
-        A64Gpr::X10,
-        A64Mem::disp(A64Gpr::Sp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),
-    );
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, native_head_off));
-    asm.ldr(A64Gpr::X0, A64Mem::disp(A64Gpr::Sp, OUT_RET_OFF));
-    asm.lsr_imm(A64Gpr::X10, A64Gpr::X0, 48);
-    asm.movz32(A64Gpr::X16, 0x7FFD, 0);
-    asm.sub32_reg(A64Gpr::X10, A64Gpr::X10, A64Gpr::X16);
-    asm.cmp32_imm(A64Gpr::X10, 2);
-    asm.b_cond(A64Cond::Ls, l_cold_pin_rc);
-
-    asm.bind(l_epilogue)?;
-    asm.add_imm(A64Gpr::Sp, A64Gpr::Sp, FRAME_SIZE as u32);
-    asm.ldp(
-        A64Gpr::X23,
-        A64Gpr::X24,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ldp(
-        A64Gpr::X21,
-        A64Gpr::X22,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ldp(
-        A64Gpr::X19,
-        A64Gpr::X20,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ldp(
-        A64Gpr::X29,
-        A64Gpr::X30,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ret();
-
-    // O24 Lightweight pure read-only leaf `fast_reg` call (0 `NativeT2Link`, 0 `args_buf`).
-    // Preserve incoming `X0..X4` in `X19..X23` (plus `X24 = child_opt_cell`) so `HOLE_BITS`
-    // deopt restores them losslessly and tail-jumps to `l_fallback`.
-    asm.bind(l_fast_reg)?;
-    asm.stp(
-        A64Gpr::X29,
-        A64Gpr::X30,
-        A64Gpr::Sp,
-        -16,
-        PairMode::PreIndex,
-    );
-    asm.mov_rr(A64Gpr::X29, A64Gpr::Sp);
-    asm.stp(
-        A64Gpr::X19,
-        A64Gpr::X20,
-        A64Gpr::Sp,
-        -16,
-        PairMode::PreIndex,
-    );
-    asm.stp(
-        A64Gpr::X21,
-        A64Gpr::X22,
-        A64Gpr::Sp,
-        -16,
-        PairMode::PreIndex,
-    );
-    asm.stp(
-        A64Gpr::X23,
-        A64Gpr::X24,
-        A64Gpr::Sp,
-        -16,
-        PairMode::PreIndex,
-    );
-    asm.sub_imm(A64Gpr::Sp, A64Gpr::Sp, FAST_REG_A64_FRAME_SIZE);
-
-    asm.mov_rr(A64Gpr::X19, A64Gpr::X0);
-    asm.mov_rr(A64Gpr::X20, A64Gpr::X1);
-    asm.mov_rr(A64Gpr::X21, A64Gpr::X2);
-    asm.mov_rr(A64Gpr::X22, A64Gpr::X3);
-    asm.mov_rr(A64Gpr::X23, A64Gpr::X4);
-    asm.mov_rr(A64Gpr::X24, A64Gpr::X10);
-
-    // Save & switch only `jcx.const_pool` and `jcx.code_invalidated`.
-    asm.ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X19, jcx_const_pool_off));
-    asm.str(
-        A64Gpr::X12,
-        A64Mem::disp(A64Gpr::Sp, FAST_REG_A64_SAVED_CP_OFF),
-    );
-    asm.ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X24, opt_const_pool_off));
-    asm.str(A64Gpr::X12, A64Mem::disp(A64Gpr::X19, jcx_const_pool_off));
-    asm.ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X19, jcx_code_inv_off));
-    asm.str(
-        A64Gpr::X12,
-        A64Mem::disp(A64Gpr::Sp, FAST_REG_A64_SAVED_INV_OFF),
-    );
-    asm.ldr(A64Gpr::X12, A64Mem::disp(A64Gpr::X24, opt_inv_ptr_off));
-    asm.str(A64Gpr::X12, A64Mem::disp(A64Gpr::X19, jcx_code_inv_off));
-
-    // Populate `(X0, X1, X2, X3) = (jcx, a0, a1, a2|env_bits)`.
-    asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
-    asm.mov_imm64(A64Gpr::X1, UNDEFINED_BITS);
-    asm.mov_rr(A64Gpr::X2, A64Gpr::X1);
-    asm.mov_rr(A64Gpr::X3, A64Gpr::X1);
-    asm.cbz(A64Gpr::X22, l_fr_args_done);
-    asm.cbz(A64Gpr::X23, l_fr_args_done);
-    asm.ldr(A64Gpr::X1, A64Mem::base(A64Gpr::X22));
-    asm.cmp_imm(A64Gpr::X23, 1);
-    asm.b_cond(A64Cond::Eq, l_fr_args_done);
-    asm.ldr(A64Gpr::X2, A64Mem::disp(A64Gpr::X22, 8));
-    asm.cmp_imm(A64Gpr::X23, 2);
-    asm.b_cond(A64Cond::Eq, l_fr_args_done);
-    asm.ldr(A64Gpr::X3, A64Mem::disp(A64Gpr::X22, 16));
-
-    asm.bind(l_fr_args_done)?;
-    asm.tst32_imm(A64Gpr::X9, OPT_FAST_REG_ENV);
-    asm.b_cond(A64Cond::Eq, l_fr_env_done);
-    asm.mov_rr(A64Gpr::X3, A64Gpr::X11);
-
-    asm.bind(l_fr_env_done)?;
-    asm.ldr(
-        A64Gpr::X16,
-        A64Mem::disp(A64Gpr::X24, opt_fast_reg_entry_off),
-    );
-    asm.blr(A64Gpr::X16);
-
-    // Restore `jcx.const_pool` and `jcx.code_invalidated` (preserving `X0 = ret_bits`).
-    asm.ldr(
-        A64Gpr::X10,
-        A64Mem::disp(A64Gpr::Sp, FAST_REG_A64_SAVED_CP_OFF),
-    );
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_const_pool_off));
-    asm.ldr(
-        A64Gpr::X10,
-        A64Mem::disp(A64Gpr::Sp, FAST_REG_A64_SAVED_INV_OFF),
-    );
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_code_inv_off));
-
-    asm.mov_imm64(A64Gpr::X10, HOLE_BITS);
-    asm.cmp_reg(A64Gpr::X0, A64Gpr::X10);
-    asm.b_cond(A64Cond::Eq, l_fr_deopt);
-
-    asm.lsr_imm(A64Gpr::X10, A64Gpr::X0, 48);
-    asm.movz32(A64Gpr::X16, 0x7FFD, 0);
-    asm.sub32_reg(A64Gpr::X10, A64Gpr::X10, A64Gpr::X16);
-    asm.cmp32_imm(A64Gpr::X10, 2);
-    asm.b_cond(A64Cond::Ls, l_fr_pin_rc);
-
-    asm.bind(l_fr_ret)?;
-    asm.add_imm(A64Gpr::Sp, A64Gpr::Sp, FAST_REG_A64_FRAME_SIZE);
-    asm.ldp(
-        A64Gpr::X23,
-        A64Gpr::X24,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ldp(
-        A64Gpr::X21,
-        A64Gpr::X22,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ldp(
-        A64Gpr::X19,
-        A64Gpr::X20,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ldp(
-        A64Gpr::X29,
-        A64Gpr::X30,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ret();
-
-    asm.bind(l_fr_pin_rc)?;
-    asm.mov_rr(A64Gpr::X1, A64Gpr::X0);
-    asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
-    asm.mov_imm64(A64Gpr::X16, pin_rc_addr);
-    asm.blr(A64Gpr::X16);
-    asm.b(l_fr_ret);
-
-    asm.bind(l_fr_deopt)?;
-    asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
-    asm.mov_rr(A64Gpr::X1, A64Gpr::X20);
-    asm.mov_rr(A64Gpr::X2, A64Gpr::X21);
-    asm.mov_rr(A64Gpr::X3, A64Gpr::X22);
-    asm.mov_rr(A64Gpr::X4, A64Gpr::X23);
-    asm.add_imm(A64Gpr::Sp, A64Gpr::Sp, FAST_REG_A64_FRAME_SIZE);
-    asm.ldp(
-        A64Gpr::X23,
-        A64Gpr::X24,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ldp(
-        A64Gpr::X21,
-        A64Gpr::X22,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ldp(
-        A64Gpr::X19,
-        A64Gpr::X20,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.ldp(
-        A64Gpr::X29,
-        A64Gpr::X30,
-        A64Gpr::Sp,
-        16,
-        PairMode::PostIndex,
-    );
-    asm.b(l_fallback);
-
-    // Cold external-RC pin return (general path).
-    asm.bind(l_cold_pin_rc)?;
-    asm.mov_rr(A64Gpr::X1, A64Gpr::X0);
-    asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
-    asm.mov_imm64(A64Gpr::X16, pin_rc_addr);
-    asm.blr(A64Gpr::X16);
-    asm.b(l_epilogue);
-
-    // Cold `Status::Exception` or `Status::Deopt`.
-    asm.bind(l_cold_non_ok)?;
-    asm.cmp32_imm(A64Gpr::X0, Status::Exception as u32);
-    asm.b_cond(A64Cond::Ne, l_cold_deopt);
-    asm.ldr(
-        A64Gpr::X10,
-        A64Mem::disp(A64Gpr::Sp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),
-    );
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, native_head_off));
-    asm.movz32(A64Gpr::X10, 1, 0);
-    asm.strb(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, jcx_pending_exc_off));
-    asm.mov_imm64(A64Gpr::X0, UNDEFINED_BITS);
-    asm.b(l_epilogue);
-
-    // Cold `Status::Deopt`: keep `NativeT2Link` linked across `rt_t2_native_call_deopt` for GC.
-    asm.bind(l_cold_deopt)?;
-    asm.mov_rr(A64Gpr::X0, A64Gpr::X19);
-    asm.mov_rr(A64Gpr::X1, A64Gpr::X20);
-    asm.add_imm(A64Gpr::X2, A64Gpr::Sp, LINK_OFF as u32);
-    asm.mov_imm64(A64Gpr::X16, deopt_addr);
-    asm.blr(A64Gpr::X16);
-    asm.ldr(
-        A64Gpr::X10,
-        A64Mem::disp(A64Gpr::Sp, LINK_OFF + offset_of!(NativeT2Link, prev) as i32),
-    );
-    asm.str(A64Gpr::X10, A64Mem::disp(A64Gpr::X19, native_head_off));
-    asm.b(l_epilogue);
-
-    // Cold fallback tail-jump to `rt_t2_call_generic` with original stack & argument registers.
-    asm.bind(l_fallback)?;
-    asm.mov_imm64(A64Gpr::X16, fallback_addr);
-    asm.br(A64Gpr::X16);
-
-    asm.finish()
+) -> Result<Vec<u8>, AsmError> {
+    let mut em = A64TrampolineEmitter::new();
+    em.emit_callee_guards()?;
+    em.emit_general_frame_and_args()?;
+    em.emit_general_invoke_and_epilogue()?;
+    em.emit_fast_reg_path(pin_rc_addr)?;
+    em.emit_cold_handlers(fallback_addr, pin_rc_addr, deopt_addr)?;
+    em.asm.finish()
 }
 
 /// Emits and maps the shared `AArch64` native T2-to-T2 call trampoline replacing the plain

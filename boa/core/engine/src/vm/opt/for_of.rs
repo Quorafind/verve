@@ -418,35 +418,35 @@ impl GraphCtx {
         };
         let spec = self.for_of.loops[loop_id];
         let fs = self.frame_state(pc).ok_or(BuildFailure::Unsupported)?;
-        let arr_slot = self.reg_count + 1 + loop_id * 2;
+        let arr_slot = self.frame.reg_count + 1 + loop_id * 2;
         let idx_slot = arr_slot + 1;
         let src_val = self.reg_val(src);
         let undef = self.c_val(ConstVal::Undefined);
 
         // Post-GetIterator FrameState: if user `[Symbol.iterator]()` invalidated this T2 code
         // while succeeding, resume directly at `IteratorNext` with the pushed iterator active.
-        let saved_arr = self.state[arr_slot];
-        let saved_idx = self.state[idx_slot];
-        self.state[arr_slot] = undef;
-        self.state[idx_slot] = undef;
+        let saved_arr = self.frame.state[arr_slot];
+        let saved_idx = self.frame.state[idx_slot];
+        self.frame.state[arr_slot] = undef;
+        self.frame.state[idx_slot] = undef;
         let idx_reg =
             RegisterOperand::from(u32::try_from(idx_slot).map_err(|_| BuildFailure::Unsupported)?);
         let after_get_fs_id = self
             .after_call_frame_state(spec.loop_pc, idx_reg)
             .ok_or(BuildFailure::Unsupported)?;
-        self.state[arr_slot] = saved_arr;
-        self.state[idx_slot] = saved_idx;
+        self.frame.state[arr_slot] = saved_arr;
+        self.frame.state[idx_slot] = saved_idx;
 
-        if spec.entry.is_some() || self.snap.array_shapes.is_empty() {
+        if spec.entry.is_some() || self.frame.snap.array_shapes.is_empty() {
             self.is_pure_read_only = false;
             let neg_idx = self.b.emit_val(
                 Op::CallRuntime(RuntimeFn::GetSyncIter, vec![src_val]),
                 Some(after_get_fs_id),
             );
-            self.state[arr_slot] = undef;
-            self.state_ty[arr_slot] = TypeSet::UNDEFINED;
-            self.state[idx_slot] = neg_idx;
-            self.state_ty[idx_slot] = TypeSet::INT32;
+            self.frame.state[arr_slot] = undef;
+            self.frame.state_ty[arr_slot] = TypeSet::UNDEFINED;
+            self.frame.state[idx_slot] = neg_idx;
+            self.frame.state_ty[idx_slot] = TypeSet::INT32;
             return Ok(());
         }
 
@@ -462,7 +462,7 @@ impl GraphCtx {
             .b
             .add_block_param(merge_bb, Repr::Tagged, TypeSet::INT32);
 
-        let shapes = self.snap.array_shapes.clone();
+        let shapes = self.frame.snap.array_shapes.clone();
         for shape in shapes {
             let sref = self.consts.intern(shape);
             let cond = self.b.emit_val(Op::TestShape(src_val, sref), None);
@@ -495,10 +495,10 @@ impl GraphCtx {
         });
 
         self.b.switch_to_block(merge_bb);
-        self.state[arr_slot] = m_arr;
-        self.state_ty[arr_slot] = TypeSet::ANY_JS;
-        self.state[idx_slot] = m_idx;
-        self.state_ty[idx_slot] = TypeSet::INT32;
+        self.frame.state[arr_slot] = m_arr;
+        self.frame.state_ty[arr_slot] = TypeSet::ANY_JS;
+        self.frame.state[idx_slot] = m_idx;
+        self.frame.state_ty[idx_slot] = TypeSet::INT32;
         Ok(())
     }
 
@@ -514,16 +514,17 @@ impl GraphCtx {
         let done_fs = self
             .frame_state(spec.done_pc)
             .ok_or(BuildFailure::Unsupported)?;
-        let arr_slot = self.reg_count + 1 + spec.id * 2;
+        let arr_slot = self.frame.reg_count + 1 + spec.id * 2;
         let idx_slot = arr_slot + 1;
-        let arr = self.state[arr_slot];
-        let idx_tagged = self.state[idx_slot];
+        let arr = self.frame.state[arr_slot];
+        let idx_tagged = self.frame.state[idx_slot];
 
         if let Some(entry) = spec.entry {
             return self.emit_for_of_entry_step(spec, entry, fs, done_fs, arr_slot, idx_slot);
         }
 
         let body_bb = *self
+            .frame
             .pc_to_block
             .get(&spec.iter_val_pc)
             .ok_or(BuildFailure::Unsupported)?;
@@ -541,19 +542,19 @@ impl GraphCtx {
 
         // Exhausted exit shared by both modes: clear virtual slots and jump past `iterator_close`.
         self.b.switch_to_block(done_bb);
-        let mut exit_state = self.state.clone();
+        let mut exit_state = self.frame.state.clone();
         let undef = self.c_val(ConstVal::Undefined);
         exit_state[arr_slot] = undef;
         exit_state[idx_slot] = undef;
-        if let Some(&after_bb) = self.pc_to_block.get(&spec.after_exit_pc) {
+        if let Some(&after_bb) = self.frame.pc_to_block.get(&spec.after_exit_pc) {
             self.b.terminate(Terminator::Jump {
                 target: after_bb,
                 args: exit_state,
             });
         } else {
-            let saved = core::mem::replace(&mut self.state, exit_state);
+            let saved = core::mem::replace(&mut self.frame.state, exit_state);
             self.terminate_return();
-            self.state = saved;
+            self.frame.state = saved;
         }
 
         // Mode 1: dense standard Array indexed step.
@@ -600,7 +601,7 @@ impl GraphCtx {
             .emit_val(Op::AddI32(idx_i32, one, OnOverflow::Deopt), Some(fs));
         let next_idx_boxed = self.b.emit_val(Op::BoxInt32(next_idx), None);
 
-        let mut arr_body_state = self.state.clone();
+        let mut arr_body_state = self.frame.state.clone();
         arr_body_state[idx_slot] = next_idx_boxed;
         arr_body_state[usize::from(spec.val_reg)] = elem;
         self.b.terminate(Terminator::Jump {
@@ -612,6 +613,7 @@ impl GraphCtx {
         self.b.switch_to_block(gen_bb);
         self.is_pure_read_only = false;
         let live_at_body = self
+            .frame
             .live_in
             .get(&spec.body_start_pc)
             .copied()
@@ -634,7 +636,7 @@ impl GraphCtx {
         self.b.br(is_done, done_bb, gen_body_bb);
 
         self.b.switch_to_block(gen_body_bb);
-        let mut gen_body_state = self.state.clone();
+        let mut gen_body_state = self.frame.state.clone();
         gen_body_state[usize::from(spec.val_reg)] = gen_val;
         self.b.terminate(Terminator::Jump {
             target: body_bb,
@@ -653,6 +655,7 @@ impl GraphCtx {
         idx_slot: usize,
     ) -> Result<bool, BuildFailure> {
         let live_at_body = self
+            .frame
             .live_in
             .get(&entry.after_if_pc)
             .copied()
@@ -670,10 +673,11 @@ impl GraphCtx {
             ITER_STEP_MODE_ENTRY_VALUE
         };
         let body_bb = *self
+            .frame
             .pc_to_block
             .get(&entry.after_if_pc)
             .ok_or(BuildFailure::Unsupported)?;
-        let idx_tagged = self.state[idx_slot];
+        let idx_tagged = self.frame.state[idx_slot];
 
         self.is_pure_read_only = false;
         self.b.emit_void(
@@ -711,23 +715,23 @@ impl GraphCtx {
         self.b.br(is_done, done_bb, body_jump_bb);
 
         self.b.switch_to_block(done_bb);
-        let mut exit_state = self.state.clone();
+        let mut exit_state = self.frame.state.clone();
         let undef = self.c_val(ConstVal::Undefined);
         exit_state[arr_slot] = undef;
         exit_state[idx_slot] = undef;
-        if let Some(&after_bb) = self.pc_to_block.get(&spec.after_exit_pc) {
+        if let Some(&after_bb) = self.frame.pc_to_block.get(&spec.after_exit_pc) {
             self.b.terminate(Terminator::Jump {
                 target: after_bb,
                 args: exit_state,
             });
         } else {
-            let saved = core::mem::replace(&mut self.state, exit_state);
+            let saved = core::mem::replace(&mut self.frame.state, exit_state);
             self.terminate_return();
-            self.state = saved;
+            self.frame.state = saved;
         }
 
         self.b.switch_to_block(body_jump_bb);
-        let mut body_state = self.state.clone();
+        let mut body_state = self.frame.state.clone();
         if both_live {
             let take_mode = self.c_val(ConstVal::Raw(boa_heap::RawValue::from_i32(
                 ITER_STEP_MODE_TAKE_VAL,
@@ -756,7 +760,7 @@ impl GraphCtx {
     }
 
     fn emit_guard_standard_array_shape(&mut self, arr: boa_mir::ValueId, fs: boa_mir::FsId) {
-        let shapes = self.snap.array_shapes.clone();
+        let shapes = self.frame.snap.array_shapes.clone();
         let hit_bb = self.b.create_block();
         for shape in shapes {
             let sref = self.consts.intern(shape);

@@ -242,6 +242,39 @@ fn collect_cluster_nodes(
     })
 }
 
+struct MergeFuncCtx<'a> {
+    func: &'a Func,
+    dom: &'a DomTree,
+    in_edges: &'a [Vec<(BlockId, Vec<ValueId>)>],
+    inst_block: &'a [Option<BlockId>],
+}
+
+struct MergeAllocSeed<'a> {
+    obj: ValueId,
+    alloc_iid: InstId,
+    alloc_blk: BlockId,
+    shape: HeapRef,
+    words: u16,
+    offsets: &'a [u32],
+    non_local_fs_blocks: &'a [BlockId],
+    remove_insts: Vec<InstId>,
+    rewrites: Vec<(InstId, Op)>,
+}
+
+struct ParamUseAcc {
+    loads: Vec<(InstId, Option<ValueId>, usize, usize)>,
+    remove: Vec<InstId>,
+    rewrites: Vec<ParamRewrite>,
+}
+
+struct MergeCommitPhis<'a> {
+    field_phis: &'a [Vec<ValueId>],
+    ex_phis: &'a [Option<ValueId>],
+    undef_val: ValueId,
+    null_val: Option<ValueId>,
+    repls: &'a HashMap<ValueId, ValueId>,
+}
+
 fn analyze_merge_cluster(
     func: &Func,
     dom: &DomTree,
@@ -251,6 +284,12 @@ fn analyze_merge_cluster(
     root_p_idx: usize,
     root_param: ValueId,
 ) -> Option<MergePhiPlan> {
+    let ctx = MergeFuncCtx {
+        func,
+        dom,
+        in_edges,
+        inst_block,
+    };
     let raw = collect_cluster_nodes(
         func, dom, in_edges, inst_block, root_blk, root_p_idx, root_param,
     )?;
@@ -261,17 +300,7 @@ fn analyze_merge_cluster(
     let mut allocs: HashMap<ValueId, MergeAllocInfo> = HashMap::new();
     let mut expected_offsets: Option<Vec<u32>> = None;
     for &av in &raw.leaf_alloc_ids {
-        let info = analyze_merge_alloc(
-            func,
-            dom,
-            inst_block,
-            av,
-            raw.shape,
-            raw.words,
-            &raw.nodes,
-            &raw.node_by_block,
-            &forbidden_stored,
-        )?;
+        let info = analyze_merge_alloc(&ctx, &raw, av, &forbidden_stored)?;
         let offs: Vec<u32> = info.final_slots.keys().copied().collect();
         if offs.is_empty() {
             return None;
@@ -285,17 +314,8 @@ fn analyze_merge_cluster(
     }
     let offsets = expected_offsets?;
 
-    let (param_loads, param_remove, param_rewrites) = analyze_cluster_param_uses(
-        func,
-        dom,
-        in_edges,
-        &raw.nodes,
-        &raw.node_by_param,
-        &raw.node_by_block,
-        raw.shape,
-        &offsets,
-        raw.has_null,
-    )?;
+    let (param_loads, param_remove, param_rewrites) =
+        analyze_cluster_param_uses(&ctx, &raw, &offsets)?;
 
     Some(MergePhiPlan {
         nodes: raw.nodes,
@@ -338,18 +358,15 @@ fn term_only_passes_to_cluster(
     total == allowed
 }
 
-#[allow(clippy::too_many_arguments)]
 fn analyze_merge_alloc(
-    func: &Func,
-    dom: &DomTree,
-    inst_block: &[Option<BlockId>],
+    ctx: &MergeFuncCtx<'_>,
+    raw: &RawCluster,
     obj: ValueId,
-    shape: HeapRef,
-    words: u16,
-    nodes: &[MergeNode],
-    node_by_block: &HashMap<BlockId, usize>,
     forbidden_stored: &HashSet<ValueId>,
 ) -> Option<MergeAllocInfo> {
+    let (func, dom, inst_block) = (ctx.func, ctx.dom, ctx.inst_block);
+    let (shape, words, nodes, node_by_block) =
+        (raw.shape, raw.words, &raw.nodes, &raw.node_by_block);
     let Def::Inst(alloc_iid) = func.values[obj].def else {
         return None;
     };
@@ -422,31 +439,32 @@ fn analyze_merge_alloc(
     }
     simulate_merge_alloc(
         func,
+        MergeAllocSeed {
+            obj,
+            alloc_iid,
+            alloc_blk,
+            shape,
+            words,
+            offsets: &offsets,
+            non_local_fs_blocks: &non_local_fs_blocks,
+            remove_insts,
+            rewrites,
+        },
+    )
+}
+
+fn simulate_merge_alloc(func: &Func, seed: MergeAllocSeed<'_>) -> Option<MergeAllocInfo> {
+    let MergeAllocSeed {
         obj,
         alloc_iid,
         alloc_blk,
         shape,
         words,
-        &offsets,
-        &non_local_fs_blocks,
-        remove_insts,
+        offsets,
+        non_local_fs_blocks,
+        mut remove_insts,
         rewrites,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn simulate_merge_alloc(
-    func: &Func,
-    obj: ValueId,
-    alloc_iid: InstId,
-    alloc_blk: BlockId,
-    shape: HeapRef,
-    words: u16,
-    offsets: &[u32],
-    non_local_fs_blocks: &[BlockId],
-    mut remove_insts: Vec<InstId>,
-    rewrites: Vec<(InstId, Op)>,
-) -> Option<MergeAllocInfo> {
+    } = seed;
     let mut slots: BTreeMap<u32, ValueId> = BTreeMap::new();
     let mut local_loads = Vec::new();
     let mut fs_sites = Vec::new();
@@ -642,21 +660,17 @@ type ClusterParamUses = (
     Vec<ParamRewrite>,
 );
 
-#[allow(clippy::too_many_arguments)]
 fn analyze_cluster_param_uses(
-    func: &Func,
-    dom: &DomTree,
-    in_edges: &[Vec<(BlockId, Vec<ValueId>)>],
-    nodes: &[MergeNode],
-    node_by_param: &HashMap<ValueId, usize>,
-    node_by_block: &HashMap<BlockId, usize>,
-    shape: HeapRef,
+    ctx: &MergeFuncCtx<'_>,
+    raw: &RawCluster,
     offsets: &[u32],
-    has_null: bool,
 ) -> Option<ClusterParamUses> {
-    let mut loads = Vec::new();
-    let mut remove = Vec::new();
-    let mut rewrites = Vec::new();
+    let (func, dom, in_edges) = (ctx.func, ctx.dom, ctx.in_edges);
+    let mut acc = ParamUseAcc {
+        loads: Vec::new(),
+        remove: Vec::new(),
+        rewrites: Vec::new(),
+    };
 
     for (bid, blk) in func.blocks.iter_enumerated() {
         for &iid in &blk.insts {
@@ -664,7 +678,7 @@ fn analyze_cluster_param_uses(
             let mut hit_node: Option<(usize, ValueId)> = None;
             let mut multi_hit = false;
             inst.op.visit_operands(|v| {
-                if let Some(&nidx) = node_by_param.get(&v) {
+                if let Some(&nidx) = raw.node_by_param.get(&v) {
                     if let Some((prev, _)) = hit_node
                         && prev != nidx
                     {
@@ -679,45 +693,30 @@ fn analyze_cluster_param_uses(
             let Some((nidx, pval)) = hit_node else {
                 continue;
             };
-            let def_blk = nodes[nidx].blk;
-            let non_null = !has_null || is_proven_non_null(func, dom, in_edges, bid, def_blk, pval);
-            classify_cluster_op(
-                func,
-                iid,
-                nidx,
-                pval,
-                shape,
-                offsets,
-                has_null,
-                non_null,
-                &mut loads,
-                &mut remove,
-                &mut rewrites,
-            )?;
+            let def_blk = raw.nodes[nidx].blk;
+            let non_null =
+                !raw.has_null || is_proven_non_null(func, dom, in_edges, bid, def_blk, pval);
+            classify_cluster_op(func, raw, (iid, nidx, pval), offsets, non_null, &mut acc)?;
         }
-        for node in nodes {
-            if !term_only_passes_to_cluster(&blk.term, node.param, nodes, node_by_block) {
+        for node in &raw.nodes {
+            if !term_only_passes_to_cluster(&blk.term, node.param, &raw.nodes, &raw.node_by_block) {
                 return None;
             }
         }
     }
-    Some((loads, remove, rewrites))
+    Some((acc.loads, acc.remove, acc.rewrites))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classify_cluster_op(
     func: &Func,
-    iid: InstId,
-    nidx: usize,
-    pval: ValueId,
-    shape: HeapRef,
+    raw: &RawCluster,
+    (iid, nidx, pval): (InstId, usize, ValueId),
     offsets: &[u32],
-    has_null: bool,
     non_null: bool,
-    loads: &mut Vec<(InstId, Option<ValueId>, usize, usize)>,
-    remove: &mut Vec<InstId>,
-    rewrites: &mut Vec<ParamRewrite>,
+    acc: &mut ParamUseAcc,
 ) -> Option<()> {
+    let (shape, has_null) = (raw.shape, raw.has_null);
+    let (loads, remove, rewrites) = (&mut acc.loads, &mut acc.remove, &mut acc.rewrites);
     let inst = &func.insts[iid];
     match inst.op {
         Op::LoadField(o, FieldKind::Fixed, off, Repr::Tagged) if o == pval => {
@@ -824,6 +823,13 @@ fn commit_merge_phi(func: &mut Func, plan: &MergePhiPlan) -> PassStats {
     let (repls, remove, rewrites, all_allocs) =
         collect_cluster_edits(plan, &node_field_phis, &node_ex_phis, undef_val);
 
+    let commit_phis = MergeCommitPhis {
+        field_phis: &node_field_phis,
+        ex_phis: &node_ex_phis,
+        undef_val,
+        null_val,
+        repls: &repls,
+    };
     patch_merge_frame_states(
         func,
         plan,
@@ -833,15 +839,7 @@ fn commit_merge_phi(func: &mut Func, plan: &MergePhiPlan) -> PassStats {
         &repls,
         &mut stats,
     );
-    rewrite_cluster_edges(
-        func,
-        plan,
-        &node_field_phis,
-        &node_ex_phis,
-        undef_val,
-        null_val,
-        &repls,
-    );
+    rewrite_cluster_edges(func, plan, &commit_phis);
 
     for node in &plan.nodes {
         func.blocks[node.blk].params.remove(node.p_idx);
@@ -1054,16 +1052,14 @@ fn patch_merge_frame_states(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rewrite_cluster_edges(
-    func: &mut Func,
-    plan: &MergePhiPlan,
-    node_field_phis: &[Vec<ValueId>],
-    node_ex_phis: &[Option<ValueId>],
-    undef_val: ValueId,
-    null_val: Option<ValueId>,
-    repls: &HashMap<ValueId, ValueId>,
-) {
+fn rewrite_cluster_edges(func: &mut Func, plan: &MergePhiPlan, phis: &MergeCommitPhis<'_>) {
+    let (node_field_phis, node_ex_phis, undef_val, null_val, repls) = (
+        phis.field_phis,
+        phis.ex_phis,
+        phis.undef_val,
+        phis.null_val,
+        phis.repls,
+    );
     let rewrite_edge = |target: BlockId, args: &mut Vec<ValueId>| {
         let Some(&nidx) = plan.node_by_block.get(&target) else {
             return;

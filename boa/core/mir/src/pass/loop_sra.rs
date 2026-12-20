@@ -117,6 +117,12 @@ pub(crate) fn run_loop_phi_sra_once(func: &mut Func) -> PassStats {
             inst_block[iid.index()] = Some(bid);
         }
     }
+    let ctx = LoopFuncCtx {
+        func,
+        dom: &dom,
+        in_edges: &in_edges,
+        inst_block: &inst_block,
+    };
 
     for &header in dom.rpo() {
         let edges = &in_edges[header.index()];
@@ -133,23 +139,18 @@ pub(crate) fn run_loop_phi_sra_once(func: &mut Func) -> PassStats {
             continue;
         }
         let (pre, pre_args) = entry_edges[0];
+        let header_cfg = LoopHeaderCfg {
+            header,
+            pre,
+            pre_args,
+            back_edges: &back_edges,
+        };
         for p_idx in 0..func.blocks[header].params.len() {
             let param = func.blocks[header].params[p_idx];
             if func.values[param].repr != Repr::Tagged {
                 continue;
             }
-            if let Some(plan) = analyze_loop_phi(
-                func,
-                &dom,
-                &in_edges,
-                &inst_block,
-                header,
-                pre,
-                pre_args,
-                &back_edges,
-                p_idx,
-                param,
-            ) {
+            if let Some(plan) = analyze_loop_phi(&ctx, &header_cfg, p_idx, param) {
                 let stats = commit_loop_phi(func, plan);
                 compact_func(func, None);
                 return stats;
@@ -157,6 +158,61 @@ pub(crate) fn run_loop_phi_sra_once(func: &mut Func) -> PassStats {
         }
     }
     PassStats::default()
+}
+
+struct LoopFuncCtx<'a> {
+    func: &'a Func,
+    dom: &'a DomTree,
+    in_edges: &'a [Vec<(BlockId, Vec<ValueId>)>],
+    inst_block: &'a [Option<BlockId>],
+}
+
+struct LoopHeaderCfg<'a> {
+    header: BlockId,
+    pre: BlockId,
+    pre_args: &'a [ValueId],
+    back_edges: &'a [(BlockId, &'a [ValueId])],
+}
+
+#[derive(Clone, Copy)]
+struct AllocTarget {
+    obj: ValueId,
+    shape: HeapRef,
+    words: u16,
+}
+
+struct LocalAllocSeed<'a> {
+    target: AllocTarget,
+    alloc_iid: InstId,
+    alloc_blk: BlockId,
+    offsets: &'a [u32],
+    non_local_fs_blocks: &'a [BlockId],
+    remove_insts: Vec<InstId>,
+    rewrites: Vec<(InstId, Op)>,
+}
+
+struct NodeUseAcc {
+    loads: Vec<(InstId, Option<ValueId>, usize, usize)>,
+    remove: Vec<InstId>,
+    rewrites: Vec<NodeRewrite>,
+    escape_sites: Vec<(BlockId, Option<usize>)>,
+}
+
+#[derive(Clone, Copy)]
+struct NodeInstSite {
+    bid: BlockId,
+    pos: usize,
+    iid: InstId,
+    nidx: usize,
+    p: ValueId,
+    non_null_ok: bool,
+    in_loop: bool,
+}
+
+struct CommitPhis<'a> {
+    field_phis: &'a [Vec<ValueId>],
+    existing_phis: &'a [Option<ValueId>],
+    repls: &'a HashMap<ValueId, ValueId>,
 }
 
 struct BackCluster {
@@ -169,36 +225,20 @@ struct BackCluster {
     has_null_back: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn analyze_loop_phi(
-    func: &Func,
-    dom: &DomTree,
-    in_edges: &[Vec<(BlockId, Vec<ValueId>)>],
-    inst_block: &[Option<BlockId>],
-    header: BlockId,
-    pre: BlockId,
-    pre_args: &[ValueId],
-    back_edges: &[(BlockId, &[ValueId])],
+    ctx: &LoopFuncCtx<'_>,
+    cfg: &LoopHeaderCfg<'_>,
     p_idx: usize,
     param: ValueId,
 ) -> Option<LoopPhiPlan> {
-    let init_val = *pre_args.get(p_idx)?;
+    let init_val = *cfg.pre_args.get(p_idx)?;
     if init_val == param {
         return None;
     }
 
-    let loop_blocks = collect_natural_loop_blocks(dom, in_edges, header, back_edges);
-    let cluster = collect_back_cluster(
-        func,
-        dom,
-        in_edges,
-        inst_block,
-        &loop_blocks,
-        header,
-        back_edges,
-        p_idx,
-        param,
-    )?;
+    let loop_blocks =
+        collect_natural_loop_blocks(ctx.dom, ctx.in_edges, cfg.header, cfg.back_edges);
+    let cluster = collect_back_cluster(ctx, &loop_blocks, cfg, p_idx, param)?;
 
     let mut forbidden_stored: HashSet<ValueId> = cluster.back_alloc_ids.iter().copied().collect();
     for node in &cluster.nodes {
@@ -208,17 +248,12 @@ fn analyze_loop_phi(
     let mut back_allocs: HashMap<ValueId, LocalAllocInfo> = HashMap::new();
     let mut expected_offsets: Option<Vec<u32>> = None;
     for &bv in &cluster.back_alloc_ids {
-        let info = analyze_local_alloc(
-            func,
-            dom,
-            inst_block,
-            bv,
-            cluster.shape,
-            cluster.words,
-            &cluster.nodes,
-            &forbidden_stored,
-            None,
-        )?;
+        let target = AllocTarget {
+            obj: bv,
+            shape: cluster.shape,
+            words: cluster.words,
+        };
+        let info = analyze_local_alloc(ctx, target, &cluster.nodes, &forbidden_stored, None)?;
         let offs: Vec<u32> = info.final_slots.keys().copied().collect();
         if offs.is_empty() {
             return None;
@@ -232,39 +267,21 @@ fn analyze_loop_phi(
     }
     let offsets = expected_offsets?;
 
-    let init_mode = select_init_mode(
-        func,
-        dom,
-        inst_block,
-        &cluster,
-        header,
-        pre,
-        pre_args,
-        init_val,
-        &offsets,
-        &forbidden_stored,
-    )?;
+    let init_mode = select_init_mode(ctx, cfg, &cluster, init_val, &offsets, &forbidden_stored)?;
     let is_nullable = matches!(init_mode, InitMode::Null) || cluster.has_null_back;
 
-    let (node_loads, node_remove, node_rewrites, escape_sites) = analyze_cluster_uses(
-        func,
-        dom,
-        in_edges,
-        &loop_blocks,
-        &cluster,
-        &offsets,
-        is_nullable,
-    )?;
+    let (node_loads, node_remove, node_rewrites, escape_sites) =
+        analyze_cluster_uses(ctx, &loop_blocks, &cluster, &offsets, is_nullable)?;
 
     let exit_mat = if escape_sites.is_empty() {
         None
     } else {
         Some(plan_exit_materialization(
-            func,
-            dom,
-            in_edges,
+            ctx.func,
+            ctx.dom,
+            ctx.in_edges,
             &loop_blocks,
-            header,
+            cfg.header,
             &escape_sites,
         )?)
     };
@@ -273,7 +290,7 @@ fn analyze_loop_phi(
         nodes: cluster.nodes,
         node_by_param: cluster.node_by_param,
         node_by_block: cluster.node_by_block,
-        pre,
+        pre: cfg.pre,
         init_val,
         shape: cluster.shape,
         words: cluster.words,
@@ -288,31 +305,27 @@ fn analyze_loop_phi(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn select_init_mode(
-    func: &Func,
-    dom: &DomTree,
-    inst_block: &[Option<BlockId>],
+    ctx: &LoopFuncCtx<'_>,
+    cfg: &LoopHeaderCfg<'_>,
     cluster: &BackCluster,
-    header: BlockId,
-    pre: BlockId,
-    pre_args: &[ValueId],
     init_val: ValueId,
     offsets: &[u32],
     forbidden_stored: &HashSet<ValueId>,
 ) -> Option<InitMode> {
-    if is_const_null(func, init_val) {
+    if is_const_null(ctx.func, init_val) {
         return Some(InitMode::Null);
     }
+    let target = AllocTarget {
+        obj: init_val,
+        shape: cluster.shape,
+        words: cluster.words,
+    };
     if let Some(init_info) = try_analyze_init_alloc(
-        func,
-        dom,
-        inst_block,
-        init_val,
-        cluster.shape,
-        cluster.words,
+        ctx,
+        target,
         &cluster.nodes,
-        pre,
+        cfg.pre,
         offsets,
         forbidden_stored,
     ) {
@@ -321,14 +334,21 @@ fn select_init_mode(
     // Keep `ExternalObject` non-nullable so `existing_phi` distinguishes initial external
     // object vs fresh allocation (`Undefined`) without colliding with `Null`.
     if cluster.has_null_back
-        || !matches!(func.blocks[pre].term, Terminator::Jump { target, .. } if target == header)
+        || !matches!(ctx.func.blocks[cfg.pre].term, Terminator::Jump { target, .. } if target == cfg.header)
     {
         return None;
     }
-    let pre_fs = if pre_already_guards_shape(func, pre, init_val, cluster.shape) {
+    let pre_fs = if pre_already_guards_shape(ctx.func, cfg.pre, init_val, cluster.shape) {
         PreFsPlan::AlreadyGuarded
     } else {
-        find_or_plan_pre_fs(func, dom, inst_block, header, pre, pre_args)?
+        find_or_plan_pre_fs(
+            ctx.func,
+            ctx.dom,
+            ctx.inst_block,
+            cfg.header,
+            cfg.pre,
+            cfg.pre_args,
+        )?
     };
     Some(InitMode::ExternalObject(pre_fs))
 }
@@ -353,18 +373,16 @@ fn collect_natural_loop_blocks(
     blocks
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_back_cluster(
-    func: &Func,
-    dom: &DomTree,
-    in_edges: &[Vec<(BlockId, Vec<ValueId>)>],
-    inst_block: &[Option<BlockId>],
+    ctx: &LoopFuncCtx<'_>,
     loop_blocks: &HashSet<BlockId>,
-    header: BlockId,
-    back_edges: &[(BlockId, &[ValueId])],
+    cfg: &LoopHeaderCfg<'_>,
     p_idx: usize,
     param: ValueId,
 ) -> Option<BackCluster> {
+    let (func, dom, in_edges, inst_block) = (ctx.func, ctx.dom, ctx.in_edges, ctx.inst_block);
+    let header = cfg.header;
+    let back_edges = cfg.back_edges;
     let mut nodes = vec![MergeSlot {
         blk: header,
         p_idx,
@@ -462,59 +480,41 @@ fn collect_back_cluster(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_analyze_init_alloc(
-    func: &Func,
-    dom: &DomTree,
-    inst_block: &[Option<BlockId>],
-    init_val: ValueId,
-    shape: HeapRef,
-    words: u16,
+    ctx: &LoopFuncCtx<'_>,
+    target: AllocTarget,
     nodes: &[MergeSlot],
     pre: BlockId,
     offsets: &[u32],
     forbidden_stored: &HashSet<ValueId>,
 ) -> Option<LocalAllocInfo> {
-    let Def::Inst(iid) = func.values[init_val].def else {
+    let Def::Inst(iid) = ctx.func.values[target.obj].def else {
         return None;
     };
-    let Op::Allocate(s, w) = func.insts[iid].op else {
+    let Op::Allocate(s, w) = ctx.func.insts[iid].op else {
         return None;
     };
-    if s != shape || w != words {
+    if s != target.shape || w != target.words {
         return None;
     }
-    let alloc_blk = inst_block[iid.index()]?;
-    if !dom.dominates(alloc_blk, pre) {
+    let alloc_blk = ctx.inst_block[iid.index()]?;
+    if !ctx.dom.dominates(alloc_blk, pre) {
         return None;
     }
-    let info = analyze_local_alloc(
-        func,
-        dom,
-        inst_block,
-        init_val,
-        shape,
-        words,
-        nodes,
-        forbidden_stored,
-        Some(pre),
-    )?;
+    let info = analyze_local_alloc(ctx, target, nodes, forbidden_stored, Some(pre))?;
     let init_offs: Vec<u32> = info.final_slots.keys().copied().collect();
     (init_offs == offsets).then_some(info)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn analyze_local_alloc(
-    func: &Func,
-    dom: &DomTree,
-    inst_block: &[Option<BlockId>],
-    obj: ValueId,
-    shape: HeapRef,
-    words: u16,
+    ctx: &LoopFuncCtx<'_>,
+    target: AllocTarget,
     nodes: &[MergeSlot],
     forbidden_stored: &HashSet<ValueId>,
     only_from_pre: Option<BlockId>,
 ) -> Option<LocalAllocInfo> {
+    let (func, dom, inst_block) = (ctx.func, ctx.dom, ctx.inst_block);
+    let AllocTarget { obj, shape, .. } = target;
     let Def::Inst(alloc_iid) = func.values[obj].def else {
         return None;
     };
@@ -599,31 +599,28 @@ fn analyze_local_alloc(
     }
     simulate_local_alloc(
         func,
-        obj,
-        alloc_iid,
-        alloc_blk,
-        shape,
-        words,
-        &offsets,
-        &non_local_fs_blocks,
-        remove_insts,
-        rewrites,
+        LocalAllocSeed {
+            target,
+            alloc_iid,
+            alloc_blk,
+            offsets: &offsets,
+            non_local_fs_blocks: &non_local_fs_blocks,
+            remove_insts,
+            rewrites,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn simulate_local_alloc(
-    func: &Func,
-    obj: ValueId,
-    alloc_iid: InstId,
-    alloc_blk: BlockId,
-    shape: HeapRef,
-    words: u16,
-    offsets: &[u32],
-    non_local_fs_blocks: &[BlockId],
-    mut remove_insts: Vec<InstId>,
-    rewrites: Vec<(InstId, Op)>,
-) -> Option<LocalAllocInfo> {
+fn simulate_local_alloc(func: &Func, seed: LocalAllocSeed<'_>) -> Option<LocalAllocInfo> {
+    let LocalAllocSeed {
+        target: AllocTarget { obj, shape, words },
+        alloc_iid,
+        alloc_blk,
+        offsets,
+        non_local_fs_blocks,
+        mut remove_insts,
+        rewrites,
+    } = seed;
     let mut slots: BTreeMap<u32, ValueId> = BTreeMap::new();
     let mut local_loads = Vec::new();
     let mut fs_sites = Vec::new();
@@ -741,20 +738,20 @@ type ClusterUses = (
     Vec<(BlockId, Option<usize>)>,
 );
 
-#[allow(clippy::too_many_arguments)]
 fn analyze_cluster_uses(
-    func: &Func,
-    dom: &DomTree,
-    in_edges: &[Vec<(BlockId, Vec<ValueId>)>],
+    ctx: &LoopFuncCtx<'_>,
     loop_blocks: &HashSet<BlockId>,
     cluster: &BackCluster,
     offsets: &[u32],
     is_nullable: bool,
 ) -> Option<ClusterUses> {
-    let mut loads = Vec::new();
-    let mut remove = Vec::new();
-    let mut rewrites = Vec::new();
-    let mut escape_sites: Vec<(BlockId, Option<usize>)> = Vec::new();
+    let (func, dom, in_edges) = (ctx.func, ctx.dom, ctx.in_edges);
+    let mut acc = NodeUseAcc {
+        loads: Vec::new(),
+        remove: Vec::new(),
+        rewrites: Vec::new(),
+        escape_sites: Vec::new(),
+    };
     let mut saw_any_use = false;
 
     let header_param = cluster.nodes[0].param;
@@ -780,7 +777,7 @@ fn analyze_cluster_uses(
                     && hit_node == Some(0)
                     && only_hits_header_param(&inst.op, header_param, &cluster.node_by_param)
                 {
-                    escape_sites.push((bid, Some(pos)));
+                    acc.escape_sites.push((bid, Some(pos)));
                     continue;
                 }
                 return None;
@@ -790,24 +787,16 @@ fn analyze_cluster_uses(
             let p = node.param;
             let non_null_ok =
                 !is_nullable || is_proven_non_null(func, dom, in_edges, bid, node.blk, p);
-            classify_node_inst(
-                func,
-                iid,
-                inst,
-                p,
-                nidx,
-                cluster.shape,
-                offsets,
-                is_nullable,
-                non_null_ok,
-                in_loop,
+            let site = NodeInstSite {
                 bid,
                 pos,
-                &mut loads,
-                &mut remove,
-                &mut rewrites,
-                &mut escape_sites,
-            )?;
+                iid,
+                nidx,
+                p,
+                non_null_ok,
+                in_loop,
+            };
+            classify_node_inst(func, site, cluster.shape, offsets, is_nullable, &mut acc)?;
         }
 
         // Check terminator operands for every cluster node.
@@ -816,7 +805,7 @@ fn analyze_cluster_uses(
             {
                 if !in_loop && nidx == 0 {
                     saw_any_use = true;
-                    escape_sites.push((bid, None));
+                    acc.escape_sites.push((bid, None));
                 } else {
                     return None;
                 }
@@ -824,50 +813,50 @@ fn analyze_cluster_uses(
         }
     }
 
-    saw_any_use.then_some((loads, remove, rewrites, escape_sites))
+    saw_any_use.then_some((acc.loads, acc.remove, acc.rewrites, acc.escape_sites))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classify_node_inst(
     func: &Func,
-    iid: InstId,
-    inst: &Inst,
-    p: ValueId,
-    nidx: usize,
+    site: NodeInstSite,
     shape: HeapRef,
     offsets: &[u32],
     is_nullable: bool,
-    non_null_ok: bool,
-    in_loop: bool,
-    bid: BlockId,
-    pos: usize,
-    loads: &mut Vec<(InstId, Option<ValueId>, usize, usize)>,
-    remove: &mut Vec<InstId>,
-    rewrites: &mut Vec<NodeRewrite>,
-    escape_sites: &mut Vec<(BlockId, Option<usize>)>,
+    acc: &mut NodeUseAcc,
 ) -> Option<()> {
+    let NodeInstSite {
+        bid,
+        pos,
+        iid,
+        nidx,
+        p,
+        non_null_ok,
+        in_loop,
+    } = site;
+    let inst = &func.insts[iid];
     match inst.op {
         Op::LoadField(o, FieldKind::Fixed, off, Repr::Tagged) if o == p && non_null_ok => {
             let slot_idx = offsets.iter().position(|&k| k == off)?;
-            loads.push((iid, inst.result, nidx, slot_idx));
+            acc.loads.push((iid, inst.result, nidx, slot_idx));
         }
         Op::GuardShape(o, s) if o == p && s == shape && non_null_ok => {
-            remove.push(iid);
+            acc.remove.push(iid);
         }
         Op::GuardObject(o) | Op::GuardNotRc(o) if o == p && non_null_ok => {
-            remove.push(iid);
+            acc.remove.push(iid);
         }
         Op::TestShape(o, s) if o == p && non_null_ok => {
-            rewrites.push(NodeRewrite::ReplaceOp(
+            acc.rewrites.push(NodeRewrite::ReplaceOp(
                 iid,
                 Op::Const(ConstVal::Bool(s == shape)),
             ));
         }
         Op::TestNotRc(o) if o == p => {
-            rewrites.push(NodeRewrite::ReplaceOp(iid, Op::Const(ConstVal::Bool(true))));
+            acc.rewrites
+                .push(NodeRewrite::ReplaceOp(iid, Op::Const(ConstVal::Bool(true))));
         }
         Op::CmpTaggedIdentity(a, b) if a == p && is_const_null(func, b) => {
-            rewrites.push(if is_nullable {
+            acc.rewrites.push(if is_nullable {
                 NodeRewrite::CmpNull {
                     iid,
                     node_idx: nidx,
@@ -879,7 +868,7 @@ fn classify_node_inst(
             });
         }
         Op::CmpTaggedIdentity(a, b) if b == p && is_const_null(func, a) => {
-            rewrites.push(if is_nullable {
+            acc.rewrites.push(if is_nullable {
                 NodeRewrite::CmpNull {
                     iid,
                     node_idx: nidx,
@@ -891,7 +880,7 @@ fn classify_node_inst(
             });
         }
         Op::ToBool(o) if o == p => {
-            rewrites.push(if is_nullable {
+            acc.rewrites.push(if is_nullable {
                 NodeRewrite::IsNonNull {
                     iid,
                     node_idx: nidx,
@@ -901,7 +890,7 @@ fn classify_node_inst(
             });
         }
         _ if !in_loop && nidx == 0 => {
-            escape_sites.push((bid, Some(pos)));
+            acc.escape_sites.push((bid, Some(pos)));
         }
         _ => return None,
     }
@@ -1238,16 +1227,15 @@ fn emit_pre_shape_guard(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn patch_cluster_frame_states(
     func: &mut Func,
     plan: &LoopPhiPlan,
-    node_field_phis: &[Vec<ValueId>],
-    node_existing_phis: &[Option<ValueId>],
+    phis: &CommitPhis<'_>,
     all_allocs: &[LocalAllocInfo],
-    repls: &HashMap<ValueId, ValueId>,
     stats: &mut PassStats,
 ) {
+    let (node_field_phis, node_existing_phis, repls) =
+        (phis.field_phis, phis.existing_phis, phis.repls);
     let mut node_aids = Vec::with_capacity(plan.nodes.len());
     for (nidx, _) in plan.nodes.iter().enumerate() {
         let aid = func.allocations.push(VirtualObject {
@@ -1339,15 +1327,14 @@ fn patch_cluster_frame_states(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rewrite_cluster_edges(
     func: &mut Func,
     plan: &LoopPhiPlan,
     setup: &InitSetup,
-    node_field_phis: &[Vec<ValueId>],
-    node_existing_phis: &[Option<ValueId>],
-    repls: &HashMap<ValueId, ValueId>,
+    phis: &CommitPhis<'_>,
 ) {
+    let (node_field_phis, node_existing_phis, repls) =
+        (phis.field_phis, phis.existing_phis, phis.repls);
     let header = plan.nodes[0].blk;
     let values = &func.values;
     let insts = &func.insts;
@@ -1435,16 +1422,16 @@ fn rewrite_cluster_edges(
 
 /// Inserts a single lazy object materialization at `exit_mat.exit_bb` and replaces all remaining
 /// post-loop escape uses of `header_param` with the materialized value.
-#[allow(clippy::too_many_arguments)]
 fn emit_exit_materialization(
     func: &mut Func,
     plan: &LoopPhiPlan,
     exit_mat: &ExitMatPlan,
-    field_phis: &[ValueId],
-    existing_phi: Option<ValueId>,
+    phis: &CommitPhis<'_>,
     undef_val: Option<ValueId>,
     stats: &mut PassStats,
 ) {
+    let field_phis = &phis.field_phis[0];
+    let existing_phi = phis.existing_phis[0];
     let header_param = plan.nodes[0].param;
     let insert_pos = exit_mat
         .insert_before_inst
@@ -1460,11 +1447,9 @@ fn emit_exit_materialization(
         emit_exit_diamond_mat(
             func,
             plan,
-            exit_mat.exit_bb,
-            insert_pos,
+            (exit_mat.exit_bb, insert_pos),
             field_phis,
-            ex_phi,
-            u_val,
+            (ex_phi, u_val),
         )
     } else {
         let mut inserted = Vec::with_capacity(plan.offsets.len() + 1);
@@ -1504,15 +1489,12 @@ fn emit_exit_materialization(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_exit_diamond_mat(
     func: &mut Func,
     plan: &LoopPhiPlan,
-    exit_bb: BlockId,
-    insert_pos: usize,
+    (exit_bb, insert_pos): (BlockId, usize),
     field_phis: &[ValueId],
-    ex_phi: ValueId,
-    u_val: ValueId,
+    (ex_phi, u_val): (ValueId, ValueId),
 ) -> ValueId {
     let tail_insts = func.blocks[exit_bb].insts.split_off(insert_pos);
     let orig_term = core::mem::replace(
@@ -1738,23 +1720,13 @@ fn commit_loop_phi(func: &mut Func, mut plan: LoopPhiPlan) -> PassStats {
         }
     }
 
-    patch_cluster_frame_states(
-        func,
-        &plan,
-        &node_field_phis,
-        &node_existing_phis,
-        &all_allocs,
-        &repls,
-        &mut stats,
-    );
-    rewrite_cluster_edges(
-        func,
-        &plan,
-        &setup,
-        &node_field_phis,
-        &node_existing_phis,
-        &repls,
-    );
+    let commit_phis = CommitPhis {
+        field_phis: &node_field_phis,
+        existing_phis: &node_existing_phis,
+        repls: &repls,
+    };
+    patch_cluster_frame_states(func, &plan, &commit_phis, &all_allocs, &mut stats);
+    rewrite_cluster_edges(func, &plan, &setup, &commit_phis);
 
     for (iid, op) in rewrites {
         func.insts[iid].op = op;
@@ -1773,8 +1745,7 @@ fn commit_loop_phi(func: &mut Func, mut plan: LoopPhiPlan) -> PassStats {
             func,
             &plan,
             exit_mat,
-            &node_field_phis[0],
-            node_existing_phis[0],
+            &commit_phis,
             setup.undef_val,
             &mut stats,
         );
