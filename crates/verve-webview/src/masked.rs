@@ -27,6 +27,15 @@ pub(crate) struct Baked {
     pub y: i32,
 }
 
+/// Shared scene tables and device scale factor passed to software offscreen bakers.
+#[derive(Clone, Copy)]
+pub(crate) struct BakeSurface<'a> {
+    pub list: &'a DisplayList,
+    pub images: &'a ImageTable,
+    pub videos: &'a VideoFrameTable,
+    pub scale: f32,
+}
+
 /// The device pixels `bounds` covers at `scale`: left, top, width and height.
 pub(crate) fn device_rect(bounds: Rect, scale: f32) -> Option<(i32, i32, u32, u32)> {
     let left = (bounds.x * scale).floor();
@@ -40,16 +49,18 @@ pub(crate) fn device_rect(bounds: Rect, scale: f32) -> Option<(i32, i32, u32, u3
 
 /// The group's shapes, cut to the mask. `None` when nothing of it shows (a mask with no layers,
 /// or a box of no size).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
+    surface: BakeSurface<'_>,
     group: &[Command],
     mask: &MaskPlan,
-    scale: f32,
     glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
     let (x, y, width, height) = device_rect(mask.bounds, scale)?;
     if mask.layers.is_empty() && mask.clip_shape.is_none() {
         return None;

@@ -417,15 +417,13 @@ impl RendererGuest {
     }
 
     /// What a person did to the window, to the page under it: the pointer, the wheel, keys and text
-    /// act on the document ([`page_script::person`]). The page lays itself out, so the boxes a
-    /// shell measured ([`ToRendererInput::Layout`]) are not taken; the viewport, the colour scheme
-    /// and the frames are; composition goes to the document (P24), focus is P32's.
+    /// act on the document ([`page_script::person`]). The viewport, the colour scheme and the
+    /// frames act on the page; composition goes to the document (P24), focus is P32's.
     pub fn input(&mut self, msg: ToRendererInput) {
         if !matches!(msg, ToRendererInput::Visibility(false)) {
             self.note_activity();
         }
         match msg {
-            ToRendererInput::Layout(_) => {}
             ToRendererInput::Viewport { width, height, .. } => {
                 self.document.set_viewport(&mut self.runtime, width, height)
             }
@@ -811,7 +809,6 @@ impl Guest for RendererGuest {
             update: Some(update),
             wants_frame,
             gliding,
-            cursor: None,
             ime_rect: self
                 .document
                 .focused()

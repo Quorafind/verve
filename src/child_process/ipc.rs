@@ -403,7 +403,7 @@ fn disconnected(owner: &JsObject, context: &mut Context) -> JsResult<()> {
 pub(super) fn send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let message = arg(args, 0);
     if message.is_undefined() {
-        return Err(crate::events::coded_type_error(
+        return Err(crate::native::coded_type_error(
             context,
             "The \"message\" argument must be specified",
             "ERR_MISSING_ARGS",
@@ -423,7 +423,7 @@ pub(super) fn send(this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     if let Some(ref handle) = send_handle
         && network::id(handle, context)? == 0
     {
-        return Err(crate::events::coded_type_error(
+        return Err(crate::native::coded_type_error(
             context,
             "This handle type can't be sent",
             "ERR_INVALID_HANDLE_TYPE",
@@ -538,7 +538,7 @@ fn prepare_handle_envelope(
 ) -> JsResult<(JsValue, MaybeFd)> {
     let handle_id = network::id(handle, context)?;
     if handle_id == 0 {
-        return Err(crate::events::coded_type_error(
+        return Err(crate::native::coded_type_error(
             context,
             "This handle type can't be sent",
             "ERR_INVALID_HANDLE_TYPE",

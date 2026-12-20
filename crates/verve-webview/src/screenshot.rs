@@ -381,15 +381,15 @@ impl<'a> Painter<'a> {
             if let Shape::MaskBegin(mask) = &commands[at].shape {
                 let len = masked::group_len(&commands[at..]);
                 let glyph_ctx = self.glyph_ctx.as_mut().map(GlyphCtx::reborrow);
-                if let Some(baked) = masked::bake(
-                    self.list,
-                    self.images,
-                    self.videos,
-                    &commands[at + 1..at + len],
-                    mask,
-                    1.,
-                    glyph_ctx,
-                ) {
+                let surface = masked::BakeSurface {
+                    list: self.list,
+                    images: self.images,
+                    videos: self.videos,
+                    scale: 1.,
+                };
+                if let Some(baked) =
+                    masked::bake(surface, &commands[at + 1..at + len], mask, glyph_ctx)
+                {
                     let paint = PixmapPaint {
                         blend_mode: self.current_blend(),
                         ..PixmapPaint::default()

@@ -111,7 +111,11 @@ pub fn coded_error(context: &mut Context, message: &str, code: &str) -> JsError 
 
 /// A `TypeError` with Node's `code` on it: `ERR_INVALID_URL` of `new URL('nonsense')`.
 pub fn coded_type_error(context: &mut Context, message: &str, code: &str) -> JsError {
-    crate::events::coded_type_error(context, message, code)
+    let error = JsNativeError::typ()
+        .with_message(message.to_owned())
+        .into_opaque(context);
+    let _ = error.set(js_string!("code"), JsString::from(code), false, context);
+    JsError::from_opaque(error.into())
 }
 
 /// The same, as a value: what a callback or an `error` event is handed.
@@ -138,7 +142,7 @@ pub fn invalid_arg_type(
         "The \"{name}\" {kind} must be {expected}. Received {}",
         received(value, context)
     );
-    crate::events::coded_type_error(context, &message, "ERR_INVALID_ARG_TYPE")
+    coded_type_error(context, &message, "ERR_INVALID_ARG_TYPE")
 }
 
 /// Node's `ERR_INVALID_ARG_VALUE`: a `TypeError` for a `name` of the right type but a value
@@ -154,7 +158,7 @@ pub fn invalid_arg_value(
         _ => received(value, context),
     };
     let message = format!("The argument '{name}' {reason}. Received {shown}");
-    crate::events::coded_type_error(context, &message, "ERR_INVALID_ARG_VALUE")
+    coded_type_error(context, &message, "ERR_INVALID_ARG_VALUE")
 }
 
 /// How Node's argument errors name what they were given.

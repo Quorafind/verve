@@ -158,27 +158,34 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
         Attribute::WRITABLE | Attribute::CONFIGURABLE,
     )?;
 
-    if !trace {
-        intl::install(context)?;
-        encoding::install(context)?;
-        url::install(context)?;
-        origin::install(context)?;
-        url_pattern::install(context)?;
-        web::install(context)?;
-        crypto::install(context)?;
-        streams::install(context)?;
-        fetch::install(context)?;
-        zlib::install(context)?;
-        dom_events::install(context)?;
-        messaging::install(context)?;
-        navigator::install(context)?;
-        worker::install(context)?;
-        indexeddb::install(context)?;
+    // Node's own modules, which Electron gives a desktop plugin, are made when first required;
+    // `process` is a global too, and an `EventEmitter`.
+    type ModuleInstaller = fn(&mut Context) -> JsResult<()>;
+    let installers: &[(&str, ModuleInstaller)] = &[
+        ("intl", intl::install),
+        ("encoding", encoding::install),
+        ("url", url::install),
+        ("origin", origin::install),
+        ("url_pattern", url_pattern::install),
+        ("web", web::install),
+        ("crypto", crypto::install),
+        ("streams", streams::install),
+        ("fetch", fetch::install),
+        ("zlib", zlib::install),
+        ("dom_events", dom_events::install),
+        ("messaging", messaging::install),
+        ("navigator", navigator::install),
+        ("worker", worker::install),
+        ("indexeddb", indexeddb::install),
         #[cfg(feature = "wasm")]
-        wasm::install(context)?;
-        // Node's own modules, which Electron gives a desktop plugin, are made when first required;
-        // `process` is a global too, and an `EventEmitter`.
-        process::install(context)?;
+        ("wasm", wasm::install),
+        ("process", process::install),
+    ];
+
+    if !trace {
+        for &(_, install) in installers {
+            install(context)?;
+        }
         return Ok(());
     }
 
@@ -186,33 +193,14 @@ pub(super) fn install(context: &mut Context) -> JsResult<()> {
         "verve-init globals core_us={}",
         t0.map_or(0, |t| t.elapsed().as_micros())
     );
-    let mut step = |name: &str, f: fn(&mut Context) -> JsResult<()>| -> JsResult<()> {
+    for &(name, install) in installers {
         let s = web_time::Instant::now();
-        f(context)?;
+        install(context)?;
         let _ = std::fmt::Write::write_fmt(
             &mut line,
             format_args!(" {name}={}", s.elapsed().as_micros()),
         );
-        Ok(())
-    };
-    step("intl", intl::install)?;
-    step("encoding", encoding::install)?;
-    step("url", url::install)?;
-    step("origin", origin::install)?;
-    step("url_pattern", url_pattern::install)?;
-    step("web", web::install)?;
-    step("crypto", crypto::install)?;
-    step("streams", streams::install)?;
-    step("fetch", fetch::install)?;
-    step("zlib", zlib::install)?;
-    step("dom_events", dom_events::install)?;
-    step("messaging", messaging::install)?;
-    step("navigator", navigator::install)?;
-    step("worker", worker::install)?;
-    step("indexeddb", indexeddb::install)?;
-    #[cfg(feature = "wasm")]
-    step("wasm", wasm::install)?;
-    step("process", process::install)?;
+    }
     eprintln!(
         "{line} total_us={}",
         t0.map_or(0, |t| t.elapsed().as_micros())

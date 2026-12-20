@@ -1375,14 +1375,14 @@ pub fn define_event_class(
     context: &mut Context,
     name: &'static str,
     parent: (&JsObject, &JsObject),
-    fields: &'static [(&'static str, FieldDefault)],
+    field_groups: &'static [&'static [(&'static str, FieldDefault)]],
     methods: &[(&str, usize, NativeFunctionPointer)],
 ) -> JsResult<(JsObject, JsObject)> {
     let (constructor, prototype) =
         web_class(context, name, 1, illegal, Some(parent), methods, &[])?;
     // The constructor `web_class` made calls a plain `Make`, which carries nothing; this class's
     // fields are on its constructor instead, read when it makes an event.
-    let fields_list = FieldList(fields);
+    let fields_list = FieldList(field_groups);
     let realm = context.realm().clone();
     let make = FunctionObjectBuilder::new(
         &realm,
@@ -1399,6 +1399,7 @@ pub fn define_event_class(
                 let defaults: Vec<(&str, JsValue)> = fields
                     .0
                     .iter()
+                    .flat_map(|group| group.iter())
                     .map(|(name, default)| (*name, default.value()))
                     .collect();
                 Ok(make_event(&own, args, &defaults, context)?.into())
@@ -1428,7 +1429,7 @@ pub fn define_event_class(
         context,
     )?;
     let _ = constructor;
-    for (field, _) in fields {
+    for (field, _) in field_groups.iter().flat_map(|group| group.iter()) {
         let getter = closure(
             context,
             &format!("get {field}"),
@@ -1470,7 +1471,7 @@ impl FieldDefault {
     }
 }
 #[derive(Clone, Copy)]
-struct FieldList(&'static [(&'static str, FieldDefault)]);
+struct FieldList(&'static [&'static [(&'static str, FieldDefault)]]);
 
 // SAFETY: static names and plain values hold no garbage-collected value.
 impl Trace for FieldList {

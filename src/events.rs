@@ -11,7 +11,7 @@
 //! `getEventListeners`, `setMaxListeners`, `addAbortListener`, `listenerCount`.
 
 use boa_engine::{
-    Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
+    Context, JsError, JsNativeError, JsObject, JsResult, JsSymbol, JsValue,
     heap::{HeapObj, HeapVal},
     js_string,
     native_function::NativeFunctionPointer,
@@ -23,15 +23,6 @@ use crate::native::{
     ClassSpec, arg, array, class, closure, coded_error, get, hidden, invoke, js_text, list_of,
     object,
 };
-
-/// A `TypeError` with Node's `code`: what a bad argument throws.
-pub(crate) fn coded_type_error(context: &mut Context, message: &str, code: &str) -> JsError {
-    let error = JsNativeError::typ()
-        .with_message(message.to_owned())
-        .into_opaque(context);
-    let _ = error.set(js_string!("code"), JsString::from(code), false, context);
-    JsError::from_opaque(error.into())
-}
 
 /// An `AbortError`, as Node's `events` and `stream` reject with when a signal aborts.
 pub(crate) fn abort_error(context: &mut Context, reason: JsValue) -> JsValue {

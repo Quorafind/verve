@@ -2,7 +2,7 @@
 
 use boa_engine::{Context, JsResult, JsValue};
 
-use crate::events::coded_type_error;
+use crate::native::coded_type_error;
 use crate::native::text_of;
 use crate::os::SIGNALS;
 

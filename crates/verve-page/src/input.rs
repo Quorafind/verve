@@ -15,9 +15,6 @@ pub enum PageInput {
     ColorScheme {
         dark: bool,
     },
-    /// Deprecated and ignored: a page lays itself out on its own thread (`verve-layout`), so
-    /// no shell reports boxes. Kept so existing match arms stay compatible.
-    Layout(Vec<(verve_dom::NodeId, verve_dom::Rect)>),
     ScrollOffsets(Vec<(verve_dom::NodeId, [f32; 2])>),
     Frame {
         now: f64,
@@ -135,8 +132,6 @@ pub struct PageView {
     pub wants_frame: bool,
     /// The containers a mouse wheel is still easing in the page.
     pub gliding: Vec<verve_dom::NodeId>,
-    /// Not used: the shell reads the cursor from the display list's hitboxes directly.
-    pub cursor: Option<String>,
     /// Where a candidate window goes: the caret's box.
     pub ime_rect: Option<verve_dom::Rect>,
     /// What a drop from the system would do where the last [`PageInput::Drag`] left it.

@@ -440,7 +440,7 @@ impl WebPageGuest {
             PageInput::ColorScheme { dark } => {
                 self.document.set_color_scheme(&mut self.runtime, dark);
             }
-            PageInput::Layout(_) | PageInput::ScrollOffsets(_) => {}
+            PageInput::ScrollOffsets(_) => {}
             PageInput::Wheel {
                 pointer,
                 dx,
@@ -976,7 +976,6 @@ impl Guest for WebPageGuest {
             update,
             wants_frame,
             gliding,
-            cursor: None,
             ime_rect,
             drop_effect: self.drop_effect,
             display_list: Some(list),

@@ -183,7 +183,7 @@ const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("write", 1, |this, args, cx| {
         let chunk = arg(args, 0);
         if !chunk.is_string() && crate::encoding::bytes_of(&chunk, cx)?.is_none() {
-            return Err(crate::events::coded_type_error(
+            return Err(crate::native::coded_type_error(
                 cx,
                 "The \"buf\" argument must be an instance of Buffer, TypedArray, or DataView.",
                 "ERR_INVALID_ARG_TYPE",
@@ -210,7 +210,7 @@ fn init(target: &boa_engine::JsObject, args: &[JsValue], context: &mut Context) 
         text_of(&given, context)?
     };
     let Some(encoding) = normalize_encoding(&name) else {
-        return Err(crate::events::coded_type_error(
+        return Err(crate::native::coded_type_error(
             context,
             &format!("Unknown encoding: {name}"),
             "ERR_UNKNOWN_ENCODING",

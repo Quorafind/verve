@@ -28,10 +28,10 @@ use boa_engine::{
     },
 };
 
-use crate::events::{abort_error, coded_type_error};
+use crate::events::abort_error;
 use crate::native::{
-    ClassSpec, HeapResolvers, arg, arg_text, array, class, closure, coded_error_value, function,
-    get, hidden, invoke, js_text, list_of, object, text_of,
+    ClassSpec, HeapResolvers, arg, arg_text, array, class, closure, coded_error_value,
+    coded_type_error, function, get, hidden, invoke, js_text, list_of, object, text_of,
 };
 
 // ─── Small things ────────────────────────────────────────────────────────────────────────────

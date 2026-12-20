@@ -23,8 +23,8 @@ use std::sync::Arc;
 use gpui::{RenderImage, TextSystem};
 use verve_dom::{NodeId, Rect};
 use verve_layout::{
-    BlendMode, BorderLine, DisplayList, FilterOp, ImageFrames, ImageKey, ImageTable, RasterSpec,
-    Rgba, VectorSpec, canvas_slot,
+    BlendMode, DisplayList, FilterOp, ImageFrames, ImageKey, ImageTable, RasterSpec, VectorSpec,
+    canvas_slot,
 };
 use verve_page::{VideoFrame, VideoFrameTable};
 
@@ -35,8 +35,9 @@ use effect_key::{
     hash_viewport_if_clipped,
 };
 
-use crate::effects_bake;
+use crate::effects_bake::{self, BorderImageSpec, ShadowSpec, StyledBorderSpec};
 use crate::glyph_raster::GlyphRasterizer;
+use crate::masked::BakeSurface;
 use crate::plan::{Command, MaskPlan, Paint, TextClipPlan};
 use crate::raster;
 use crate::screenshot::{GlyphCtx, filter_margin};
@@ -173,7 +174,13 @@ impl Pictures {
                 text_system,
                 scale,
             });
-            crate::masked::bake(list, table, videos, group, mask, scale, ctx)
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            crate::masked::bake(surface, group, mask, ctx)
         })
     }
 
@@ -205,9 +212,13 @@ impl Pictures {
                 text_system,
                 scale,
             });
-            effects_bake::bake_filter(
-                list, table, videos, bounds, filters, group, viewport, scale, ctx,
-            )
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            effects_bake::bake_filter(surface, bounds, filters, group, viewport, ctx)
         })
     }
 
@@ -254,12 +265,17 @@ impl Pictures {
                 text_system,
                 scale,
             });
-            effects_bake::bake_transform(list, table, videos, matrix, group, viewport, scale, ctx)
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            effects_bake::bake_transform(surface, matrix, group, viewport, ctx)
         })
     }
 
     /// Cached offscreen bake of a `backdrop-filter` region against intersecting prior commands.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn backdrop_filtered(
         &mut self,
         list: &DisplayList,
@@ -282,14 +298,19 @@ impl Pictures {
                 text_system,
                 scale,
             });
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
             effects_bake::bake_backdrop_filter(
-                list, table, videos, under, bounds, radii, filters, viewport, scale, ctx,
+                surface, under, bounds, radii, filters, viewport, ctx,
             )
         })
     }
 
     /// Cached offscreen bake of a `mix-blend-mode` group against intersecting prior commands.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn blended(
         &mut self,
         list: &DisplayList,
@@ -325,9 +346,13 @@ impl Pictures {
                 text_system,
                 scale,
             });
-            effects_bake::bake_blend(
-                list, table, videos, under, mode, group, viewport, scale, ctx,
-            )
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            effects_bake::bake_blend(surface, under, mode, group, viewport, ctx)
         })
     }
 
@@ -358,7 +383,13 @@ impl Pictures {
                 text_system,
                 scale,
             });
-            effects_bake::bake_text_clip(list, table, videos, plan, group, scale, ctx)
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            effects_bake::bake_text_clip(surface, plan, group, ctx)
         })
     }
 
@@ -378,9 +409,13 @@ impl Pictures {
         hash_paint(&mut hasher, list, &self.table, paint);
         let key = hasher.finish();
         self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
-            effects_bake::bake_elliptical_fill(
-                list, table, videos, bounds, radii_x, radii_y, paint, scale,
-            )
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            effects_bake::bake_elliptical_fill(surface, bounds, radii_x, radii_y, paint)
         })
     }
 
@@ -409,9 +444,13 @@ impl Pictures {
                 text_system,
                 scale,
             });
-            effects_bake::bake_rounded_clip(
-                list, table, videos, bounds, radii, group, viewport, scale, ctx,
-            )
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            effects_bake::bake_rounded_clip(surface, bounds, radii, group, viewport, ctx)
         })
     }
 
@@ -447,88 +486,87 @@ impl Pictures {
                 text_system,
                 scale,
             });
-            effects_bake::bake_opacity_group(
-                list, table, videos, alpha, group, viewport, scale, ctx,
-            )
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            effects_bake::bake_opacity_group(surface, alpha, group, viewport, ctx)
         })
     }
 
     /// Cached offscreen bake of a complex styled border.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn styled_border(
         &mut self,
         list: &DisplayList,
-        bounds: Rect,
-        radii: [f32; 4],
-        widths: [f32; 4],
-        colors: [Rgba; 4],
-        styles: [BorderLine; 4],
+        border: StyledBorderSpec,
         scale: f32,
     ) -> Option<Baked> {
         use std::hash::Hash;
-        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let (dev_shift, shift) = anchor_shift([border.bounds.x, border.bounds.y], scale);
         let mut hasher = self.effect_hasher(list, scale, 10, &[], shift);
-        hash_rect_shifted(&mut hasher, bounds, shift, scale);
-        radii.map(f32::to_bits).hash(&mut hasher);
-        widths.map(f32::to_bits).hash(&mut hasher);
-        colors.map(|c| c.map(f32::to_bits)).hash(&mut hasher);
-        styles.map(|s| s as u8).hash(&mut hasher);
+        hash_rect_shifted(&mut hasher, border.bounds, shift, scale);
+        border.radii.map(f32::to_bits).hash(&mut hasher);
+        border.widths.map(f32::to_bits).hash(&mut hasher);
+        border.colors.map(|c| c.map(f32::to_bits)).hash(&mut hasher);
+        border.styles.map(|s| s as u8).hash(&mut hasher);
         let key = hasher.finish();
         self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
-            effects_bake::bake_styled_border(
-                list, table, videos, bounds, radii, widths, colors, styles, scale,
-            )
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            effects_bake::bake_styled_border(surface, border)
         })
     }
 
     /// Cached offscreen bake of a 9-slice `border-image`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn border_image(
         &mut self,
         list: &DisplayList,
-        bounds: Rect,
-        widths: [f32; 4],
-        paint: &Paint,
-        slice: [f32; 4],
-        fill_center: bool,
+        spec: BorderImageSpec<'_>,
         scale: f32,
     ) -> Option<Baked> {
         use std::hash::Hash;
-        let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
+        let (dev_shift, shift) = anchor_shift([spec.bounds.x, spec.bounds.y], scale);
         let mut hasher = self.effect_hasher(list, scale, 11, &[], shift);
-        hash_rect_shifted(&mut hasher, bounds, shift, scale);
-        widths.map(f32::to_bits).hash(&mut hasher);
-        slice.map(f32::to_bits).hash(&mut hasher);
-        fill_center.hash(&mut hasher);
-        hash_paint(&mut hasher, list, &self.table, paint);
+        hash_rect_shifted(&mut hasher, spec.bounds, shift, scale);
+        spec.widths.map(f32::to_bits).hash(&mut hasher);
+        spec.slice.map(f32::to_bits).hash(&mut hasher);
+        spec.fill_center.hash(&mut hasher);
+        hash_paint(&mut hasher, list, &self.table, spec.paint);
         let key = hasher.finish();
         self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
-            effects_bake::bake_border_image(
+            let surface = BakeSurface {
                 list,
-                table,
+                images: table,
                 videos,
-                bounds,
-                widths,
-                paint,
-                slice,
-                fill_center,
                 scale,
-            )
+            };
+            effects_bake::bake_border_image(surface, spec)
         })
     }
 
     /// Cached offscreen bake of an outer drop shadow with interior cutout.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn shadow_cutout(
         &mut self,
         list: &DisplayList,
-        bounds: Rect,
-        radii: [f32; 4],
-        (offset, blur, spread, color): ([f32; 2], f32, f32, Rgba),
+        shadow: ShadowSpec,
         viewport: Rect,
         scale: f32,
     ) -> Option<Baked> {
         use std::hash::Hash;
+        let ShadowSpec {
+            bounds,
+            radii,
+            offset,
+            blur,
+            spread,
+            color,
+        } = shadow;
         let (dev_shift, shift) = anchor_shift([bounds.x, bounds.y], scale);
         let reach = (blur.max(0.) * 1.5).ceil() + 2.;
         let shape = Rect::new(
@@ -549,9 +587,13 @@ impl Pictures {
         }
         let key = hasher.finish();
         self.bake_cached_shifted(key, dev_shift, |table, videos, _| {
-            effects_bake::bake_shadow_cutout(
-                list, table, videos, bounds, radii, offset, blur, spread, color, viewport, scale,
-            )
+            let surface = BakeSurface {
+                list,
+                images: table,
+                videos,
+                scale,
+            };
+            effects_bake::bake_shadow_cutout(surface, shadow, viewport)
         })
     }
 

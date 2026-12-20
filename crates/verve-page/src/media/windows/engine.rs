@@ -802,14 +802,16 @@ impl EngineWorker {
             } => self.handle_mse_append(
                 node,
                 generation,
-                request_id,
-                source_id,
-                buffer_id,
-                mode,
-                timestamp_offset,
-                append_window_start,
-                append_window_end,
-                &data,
+                &crate::media::mse::MseAppendRequest {
+                    request_id,
+                    source_id,
+                    buffer_id,
+                    mode,
+                    timestamp_offset,
+                    append_window_start,
+                    append_window_end,
+                    data: &data,
+                },
             ),
             MediaCommandKind::MseRemoveRange {
                 source_id,
@@ -817,54 +819,30 @@ impl EngineWorker {
                 start,
                 end,
             } => self.handle_mse_remove(
-                node, generation, request_id, source_id, buffer_id, start, end,
+                node,
+                generation,
+                &crate::media::mse::MseRemoveRequest {
+                    request_id,
+                    source_id,
+                    buffer_id,
+                    start,
+                    end,
+                },
             ),
             _ => {}
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_mse_append(
         &mut self,
         node: NodeId,
         generation: u64,
-        request_id: u64,
-        source_id: u32,
-        buffer_id: u32,
-        mode: verve_dom::AppendMode,
-        timestamp_offset: f64,
-        append_window_start: f64,
-        append_window_end: f64,
-        data: &[u8],
+        req: &crate::media::mse::MseAppendRequest<'_>,
     ) {
         let Some(session) = self.mse_session(node, generation) else {
             return;
         };
-        let update = match session.append_buffer(
-            buffer_id,
-            mode,
-            timestamp_offset,
-            append_window_start,
-            append_window_end,
-            data,
-        ) {
-            Ok(out) => MediaUpdate::MseBufferUpdated {
-                source_id,
-                buffer_id,
-                request_id,
-                buffered: out.buffered,
-                timestamp_offset: out.timestamp_offset,
-                active: out.active,
-                duration: out.duration,
-            },
-            Err(fail) => MediaUpdate::MseBufferError {
-                source_id,
-                buffer_id,
-                request_id,
-                kind: fail.kind,
-                message: fail.message,
-            },
-        };
+        let update = session.apply_append(req);
         self.bridge.push_update(node, generation, update);
         self.maybe_emit_mse_frame_ready(node, generation);
     }
@@ -902,33 +880,16 @@ impl EngineWorker {
             .push_update(node, generation, MediaUpdate::FrameReady);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_mse_remove(
         &mut self,
         node: NodeId,
         generation: u64,
-        request_id: u64,
-        source_id: u32,
-        buffer_id: u32,
-        start: f64,
-        end: f64,
+        req: &crate::media::mse::MseRemoveRequest,
     ) {
         if let Some(session) = self.mse_session(node, generation)
-            && let Some(out) = session.remove_range(buffer_id, start, end)
+            && let Some(update) = session.apply_remove(req)
         {
-            self.bridge.push_update(
-                node,
-                generation,
-                MediaUpdate::MseBufferUpdated {
-                    source_id,
-                    buffer_id,
-                    request_id,
-                    buffered: out.buffered,
-                    timestamp_offset: None,
-                    active: out.active,
-                    duration: out.duration,
-                },
-            );
+            self.bridge.push_update(node, generation, update);
         }
     }
 

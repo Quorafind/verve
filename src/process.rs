@@ -206,10 +206,7 @@ const PROCESS_FUNCTIONS: &[(
             ));
         }
         let target = std::fs::canonicalize(&target).unwrap_or(target);
-        let text = target
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .to_owned();
+        let text = crate::permission::unverbatim_str(&target);
         *crate::shared(cx).cwd.borrow_mut() = text;
         Ok(JsValue::undefined())
     }),

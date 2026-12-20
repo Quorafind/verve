@@ -34,7 +34,7 @@ fn module_error(context: &mut Context, message: &str, code: &str) -> JsError {
             | "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED"
             | "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"
     ) {
-        crate::events::coded_type_error(context, message, code)
+        crate::native::coded_type_error(context, message, code)
     } else {
         crate::native::coded_error(context, message, code)
     }
@@ -42,7 +42,7 @@ fn module_error(context: &mut Context, message: &str, code: &str) -> JsError {
 
 /// The `TypeError` a browser throws for a module it cannot find, with Node's code on it.
 fn coded_type_error(context: &mut Context, message: &str) -> JsError {
-    crate::events::coded_type_error(context, message, "ERR_MODULE_NOT_FOUND")
+    crate::native::coded_type_error(context, message, "ERR_MODULE_NOT_FOUND")
 }
 
 /// Public crate helper for rejecting an asynchronous dynamic `import()` fetch failure.
@@ -376,7 +376,7 @@ impl Loader {
         if matches!(rules, ModuleRules::Node | ModuleRules::Sealed) {
             let path = if foreign { None } else { referrer.path() };
             if path.is_none_or(|path| self.is_document(path)) {
-                return Err(crate::events::coded_type_error(
+                return Err(crate::native::coded_type_error(
                     context,
                     "A dynamic import callback was not specified.",
                     "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING",

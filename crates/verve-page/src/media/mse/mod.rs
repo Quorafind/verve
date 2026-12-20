@@ -68,6 +68,72 @@ pub struct AppendFailure {
     pub message: String,
 }
 
+/// 跨后端共享的 `MseAppendBuffer` 请求参数（消除 mock 与平台后端的逐参重复传递）。
+pub(crate) struct MseAppendRequest<'a> {
+    pub(crate) request_id: u64,
+    pub(crate) source_id: u32,
+    pub(crate) buffer_id: u32,
+    pub(crate) mode: AppendMode,
+    pub(crate) timestamp_offset: f64,
+    pub(crate) append_window_start: f64,
+    pub(crate) append_window_end: f64,
+    pub(crate) data: &'a [u8],
+}
+
+/// 跨后端共享的 `MseRemoveRange` 请求参数。
+pub(crate) struct MseRemoveRequest {
+    pub(crate) request_id: u64,
+    pub(crate) source_id: u32,
+    pub(crate) buffer_id: u32,
+    pub(crate) start: f64,
+    pub(crate) end: f64,
+}
+
+impl MseSession {
+    /// 执行 `append_buffer` 并直接构造返回给 DOM 层的 [`verve_dom::MediaUpdate`]。
+    pub(crate) fn apply_append(&self, req: &MseAppendRequest<'_>) -> verve_dom::MediaUpdate {
+        match self.append_buffer(
+            req.buffer_id,
+            req.mode,
+            req.timestamp_offset,
+            req.append_window_start,
+            req.append_window_end,
+            req.data,
+        ) {
+            Ok(out) => verve_dom::MediaUpdate::MseBufferUpdated {
+                source_id: req.source_id,
+                buffer_id: req.buffer_id,
+                request_id: req.request_id,
+                buffered: out.buffered,
+                timestamp_offset: out.timestamp_offset,
+                active: out.active,
+                duration: out.duration,
+            },
+            Err(fail) => verve_dom::MediaUpdate::MseBufferError {
+                source_id: req.source_id,
+                buffer_id: req.buffer_id,
+                request_id: req.request_id,
+                kind: fail.kind,
+                message: fail.message,
+            },
+        }
+    }
+
+    /// 执行 `remove_range` 并构造 [`verve_dom::MediaUpdate::MseBufferUpdated`]。
+    pub(crate) fn apply_remove(&self, req: &MseRemoveRequest) -> Option<verve_dom::MediaUpdate> {
+        let out = self.remove_range(req.buffer_id, req.start, req.end)?;
+        Some(verve_dom::MediaUpdate::MseBufferUpdated {
+            source_id: req.source_id,
+            buffer_id: req.buffer_id,
+            request_id: req.request_id,
+            buffered: out.buffered,
+            timestamp_offset: None,
+            active: out.active,
+            duration: out.duration,
+        })
+    }
+}
+
 type NotifyCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct SourceBufferEntry {

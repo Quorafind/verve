@@ -8,15 +8,45 @@ use tiny_skia::{
     Color, FillRule, FilterQuality, Paint as SkiaPaint, Pattern, Pixmap, SpreadMode, Transform,
 };
 use verve_dom::Rect;
-use verve_layout::{BlendMode, BorderLine, DisplayList, FilterOp, ImageTable, Rgba};
-use verve_page::VideoFrameTable;
+use verve_layout::{BlendMode, BorderLine, FilterOp, Rgba};
 
 use crate::masked::{
-    self, Baked, blend_group_len, device_rect, group_len, moved_all, opacity_group_len,
+    BakeSurface, Baked, blend_group_len, device_rect, group_len, moved_all, opacity_group_len,
     rounded_clip_group_len, scale_filters, text_clip_group_len, transform_group_len,
 };
 use crate::plan::{Command, Paint, Shape, TextClipPlan};
 use crate::screenshot::{self, GlyphCtx, Painter, apply_filters, filter_group_len, filter_margin};
+
+/// Geometry and per-side styling for a software-baked complex CSS border.
+#[derive(Clone, Copy)]
+pub(crate) struct StyledBorderSpec {
+    pub bounds: Rect,
+    pub radii: [f32; 4],
+    pub widths: [f32; 4],
+    pub colors: [Rgba; 4],
+    pub styles: [BorderLine; 4],
+}
+
+/// Geometry and 9-slice parameters for a CSS `border-image`.
+#[derive(Clone, Copy)]
+pub(crate) struct BorderImageSpec<'a> {
+    pub bounds: Rect,
+    pub widths: [f32; 4],
+    pub paint: &'a Paint,
+    pub slice: [f32; 4],
+    pub fill_center: bool,
+}
+
+/// Geometry and style of a drop shadow.
+#[derive(Clone, Copy)]
+pub(crate) struct ShadowSpec {
+    pub bounds: Rect,
+    pub radii: [f32; 4],
+    pub offset: [f32; 2],
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Rgba,
+}
 
 /// Maximum device-pixel single side and area for baking a self-contained offscreen effect intact
 /// (without intersecting the window viewport) so scrolling across a viewport edge hits cache every
@@ -166,18 +196,20 @@ pub(crate) fn backdrop_slice(prior: &[Command], target: Rect) -> Vec<Command> {
 }
 
 /// Bakes a CSS `filter` group into a device-pixel pixmap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_filter(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
+    surface: BakeSurface<'_>,
     bounds: Rect,
     filters: &[FilterOp],
     group: &[Command],
     viewport: Rect,
-    scale: f32,
     glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
     let margin = filter_margin(filters);
     let expanded = Rect::new(
         bounds.x - margin,
@@ -210,17 +242,19 @@ pub(crate) fn bake_filter(
 }
 
 /// Bakes a non-translation 2D `transform` group into a device-pixel pixmap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_transform(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
+    surface: BakeSurface<'_>,
     matrix: [f32; 6],
     group: &[Command],
     viewport: Rect,
-    scale: f32,
     glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
     let raw = commands_bounds(group)?;
     let transformed = transform_rect(raw, matrix);
     let clipped = match bake_clip_box(transformed, viewport, scale) {
@@ -250,19 +284,21 @@ pub(crate) fn bake_transform(
 
 /// Bakes a CSS `backdrop-filter` region by replaying intersecting prior commands into an
 /// expanded local backdrop, applying `filters`, and masking to the rounded `bounds`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_backdrop_filter(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
+    surface: BakeSurface<'_>,
     under: &[Command],
     bounds: Rect,
     radii: [f32; 4],
     filters: &[FilterOp],
     viewport: Rect,
-    scale: f32,
     glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
     let clipped = bounds.intersection(&viewport)?;
     let (ox, oy, ow, oh) = device_rect(clipped, scale)?;
     let margin = filter_margin(filters);
@@ -317,18 +353,20 @@ pub(crate) fn bake_backdrop_filter(
 
 /// Bakes a `mix-blend-mode` group against the intersecting prior backdrop commands, keeping only
 /// pixels covered by `group` so unaffected native window pixels remain untouched.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_blend(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
+    surface: BakeSurface<'_>,
     under: &[Command],
     mode: BlendMode,
     group: &[Command],
     viewport: Rect,
-    scale: f32,
     mut glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
     let raw = commands_bounds(group)?;
     let clipped = raw.intersection(&viewport)?;
     let (x, y, width, height) = device_rect(clipped, scale)?;
@@ -377,16 +415,18 @@ pub(crate) fn bake_blend(
 }
 
 /// Bakes a `background-clip: text` group into a device-pixel pixmap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_text_clip(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
+    surface: BakeSurface<'_>,
     plan: &Arc<TextClipPlan>,
     group: &[Command],
-    scale: f32,
     glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
     let (x, y, width, height) = device_rect(plan.bounds, scale)?;
     let mut wrapped = Vec::with_capacity(group.len() + 2);
     wrapped.push(Command {
@@ -409,17 +449,19 @@ pub(crate) fn bake_text_clip(
 }
 
 /// Bakes a single `border-radius: rx / ry` elliptical fill into a device-pixel pixmap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_elliptical_fill(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
+    surface: BakeSurface<'_>,
     bounds: Rect,
     radii_x: [f32; 4],
     radii_y: [f32; 4],
     paint: &Paint,
-    scale: f32,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
     let (x, y, width, height) = device_rect(bounds, scale)?;
     let cmd = [Command {
         clip: None,
@@ -440,18 +482,20 @@ pub(crate) fn bake_elliptical_fill(
 }
 
 /// Bakes a rounded clip group (`overflow: hidden` with `border-radius` or `clip-path: inset(... round ...)`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_rounded_clip(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
+    surface: BakeSurface<'_>,
     bounds: Rect,
     radii: [f32; 4],
     group: &[Command],
     viewport: Rect,
-    scale: f32,
     glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
     let clipped = match bake_clip_box(bounds, viewport, scale) {
         Some(vp) => bounds.intersection(&vp)?,
         None => bounds,
@@ -494,17 +538,19 @@ pub(crate) fn bake_rounded_clip(
 }
 
 /// Bakes an isolated group-opacity compositing scope into a device-pixel pixmap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_opacity_group(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
+    surface: BakeSurface<'_>,
     alpha: f32,
     group: &[Command],
     viewport: Rect,
-    scale: f32,
     glyph_ctx: Option<GlyphCtx<'_>>,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
     let raw = commands_bounds(group)?;
     let clipped = match bake_clip_box(raw, viewport, scale) {
         Some(vp) => raw.intersection(&vp)?,
@@ -529,18 +575,23 @@ pub(crate) fn bake_opacity_group(
 
 /// Bakes a complex styled border (dotted, multi-color, rounded multi-color, mitered CSS
 /// triangles, or 3D `groove`/`ridge`/`inset`/`outset`) into a device-pixel pixmap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_styled_border(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
-    bounds: Rect,
-    radii: [f32; 4],
-    widths: [f32; 4],
-    colors: [Rgba; 4],
-    styles: [BorderLine; 4],
-    scale: f32,
+    surface: BakeSurface<'_>,
+    border: StyledBorderSpec,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
+    let StyledBorderSpec {
+        bounds,
+        radii,
+        widths,
+        colors,
+        styles,
+    } = border;
     let (x, y, width, height) = device_rect(bounds, scale)?;
     let cmd = [Command {
         clip: None,
@@ -562,18 +613,23 @@ pub(crate) fn bake_styled_border(
 }
 
 /// Bakes a true 9-slice CSS `border-image` into a device-pixel pixmap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_border_image(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
-    bounds: Rect,
-    widths: [f32; 4],
-    paint: &Paint,
-    slice: [f32; 4],
-    fill_center: bool,
-    scale: f32,
+    surface: BakeSurface<'_>,
+    spec: BorderImageSpec<'_>,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
+    let BorderImageSpec {
+        bounds,
+        widths,
+        paint,
+        slice,
+        fill_center,
+    } = spec;
     let (x, y, width, height) = device_rect(bounds, scale)?;
     let cmd = [Command {
         clip: None,
@@ -596,20 +652,25 @@ pub(crate) fn bake_border_image(
 
 /// Bakes an outer drop shadow with the box's interior punched out (`cutout: true`), so
 /// translucent/transparent boxes do not reveal the shadow behind their fill.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bake_shadow_cutout(
-    list: &DisplayList,
-    images: &ImageTable,
-    videos: &VideoFrameTable,
-    bounds: Rect,
-    radii: [f32; 4],
-    offset: [f32; 2],
-    blur: f32,
-    spread: f32,
-    color: Rgba,
+    surface: BakeSurface<'_>,
+    shadow: ShadowSpec,
     viewport: Rect,
-    scale: f32,
 ) -> Option<Baked> {
+    let BakeSurface {
+        list,
+        images,
+        videos,
+        scale,
+    } = surface;
+    let ShadowSpec {
+        bounds,
+        radii,
+        offset,
+        blur,
+        spread,
+        color,
+    } = shadow;
     let reach = (blur.max(0.) * 1.5).ceil() + 2.;
     let shape = Rect::new(
         bounds.x + offset[0] - spread - reach,
@@ -644,17 +705,25 @@ pub(crate) fn bake_shadow_cutout(
     })
 }
 
-/// Ensures `masked` helper exports stay linked.
-#[allow(dead_code)]
-fn _keep_masked() {
-    let _ = masked::group_len;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::glyph_raster::GlyphRasterizer;
-    use verve_layout::{FontKey, Glyphs, PlacedGlyph};
+    use verve_layout::{DisplayList, FontKey, Glyphs, ImageTable, PlacedGlyph};
+    use verve_page::VideoFrameTable;
+
+    fn test_surface<'a>(
+        list: &'a DisplayList,
+        images: &'a ImageTable,
+        videos: &'a VideoFrameTable,
+    ) -> BakeSurface<'a> {
+        BakeSurface {
+            list,
+            images,
+            videos,
+            scale: 1.,
+        }
+    }
 
     fn solid_fill(bounds: Rect, color: [f32; 4]) -> Command {
         Command {
@@ -675,14 +744,11 @@ mod tests {
         let bounds = Rect::new(10., 10., 20., 20.);
         let group = [solid_fill(bounds, [1., 0., 0., 1.])];
         let baked = bake_filter(
-            &list,
-            &images,
-            &videos,
+            test_surface(&list, &images, &videos),
             bounds,
             &[FilterOp::Grayscale(1.)],
             &group,
             Rect::new(0., 0., 100., 100.),
-            1.,
             None,
         )
         .expect("filtered bake");
@@ -708,13 +774,10 @@ mod tests {
         // 90 deg rotation around (50, 50): x' = -(y - 50) + 50, y' = (x - 50) + 50
         let matrix = [0., 1., -1., 0., 100., 0.];
         let baked = bake_transform(
-            &list,
-            &images,
-            &videos,
+            test_surface(&list, &images, &videos),
             matrix,
             &group,
             Rect::new(0., 0., 100., 100.),
-            1.,
             None,
         )
         .expect("rotated bake");
@@ -744,15 +807,12 @@ mod tests {
         let bounds = Rect::new(10., 10., 20., 20.);
         let under = backdrop_slice(&prior, Rect::new(0., 0., 40., 40.));
         let baked = bake_backdrop_filter(
-            &list,
-            &images,
-            &videos,
+            test_surface(&list, &images, &videos),
             &under,
             bounds,
             [10.; 4],
             &[FilterOp::Blur(4.)],
             Rect::new(0., 0., 40., 40.),
-            1.,
             None,
         )
         .expect("backdrop bake");
@@ -779,14 +839,11 @@ mod tests {
         let group = [solid_fill(Rect::new(10., 10., 20., 20.), [0., 1., 0., 1.])];
         let under = backdrop_slice(&prior, Rect::new(10., 10., 20., 20.));
         let baked = bake_blend(
-            &list,
-            &images,
-            &videos,
+            test_surface(&list, &images, &videos),
             &under,
             BlendMode::Multiply,
             &group,
             Rect::new(0., 0., 40., 40.),
-            1.,
             None,
         )
         .expect("blend bake");
@@ -804,14 +861,11 @@ mod tests {
         let images = ImageTable::default();
         let videos = VideoFrameTable::default();
         let baked = bake_elliptical_fill(
-            &list,
-            &images,
-            &videos,
+            test_surface(&list, &images, &videos),
             Rect::new(0., 0., 100., 40.),
             [40., 0., 0., 0.],
             [10., 0., 0., 0.],
             &Paint::Solid([1., 0., 0., 1.]),
-            1.,
         )
         .expect("elliptical bake");
         // At (2, 15): below ry=10 so inside the elliptical corner (unlike a r=25 circle!).
@@ -862,12 +916,9 @@ mod tests {
             },
         }];
         let baked = bake_text_clip(
-            &list,
-            &images,
-            &videos,
+            test_surface(&list, &images, &videos),
             &plan,
             &group,
-            1.,
             Some(GlyphCtx {
                 rasterizer: &mut rasterizer,
                 text_system: None,
@@ -894,19 +945,17 @@ mod tests {
         let list = DisplayList::default();
         let images = ImageTable::default();
         let videos = VideoFrameTable::default();
+        let surface = test_surface(&list, &images, &videos);
         let vp = Rect::new(0., 0., 60., 60.);
 
         // 1. Rounded clip baking cuts corners while keeping interior opaque.
         let group = [solid_fill(Rect::new(0., 0., 40., 40.), [1., 0., 0., 1.])];
         let rc = bake_rounded_clip(
-            &list,
-            &images,
-            &videos,
+            surface,
             Rect::new(0., 0., 40., 40.),
             [16.; 4],
             &group,
             vp,
-            1.,
             None,
         )
         .expect("rounded clip bake");
@@ -918,25 +967,23 @@ mod tests {
             solid_fill(Rect::new(0., 0., 20., 20.), [1., 0., 0., 1.]),
             solid_fill(Rect::new(5., 5., 20., 20.), [0., 0., 1., 1.]),
         ];
-        let op = bake_opacity_group(&list, &images, &videos, 0.5, &overlap, vp, 1., None)
-            .expect("opacity bake");
+        let op = bake_opacity_group(surface, 0.5, &overlap, vp, None).expect("opacity bake");
         let mid = op.pixmap.pixel(12, 12).expect("overlap mid");
         assert_eq!(mid.red(), 0);
         assert!((mid.alpha() as i32 - 128).abs() <= 2);
 
         // 3. Shadow cutout baking leaves the interior of the box transparent.
         let sh = bake_shadow_cutout(
-            &list,
-            &images,
-            &videos,
-            Rect::new(15., 15., 20., 20.),
-            [0.; 4],
-            [0., 0.],
-            0.,
-            5.,
-            [0., 0., 0., 1.],
+            surface,
+            ShadowSpec {
+                bounds: Rect::new(15., 15., 20., 20.),
+                radii: [0.; 4],
+                offset: [0., 0.],
+                blur: 0.,
+                spread: 5.,
+                color: [0., 0., 0., 1.],
+            },
             vp,
-            1.,
         )
         .expect("shadow cutout bake");
         let cx = (25 - sh.x) as u32;

@@ -1,10 +1,10 @@
 //! Node-API P0 value primitives, handle scopes, numbers, strings (UTF-8 / Latin-1 / UTF-16),
 //! type checks, coercions, equality, `instanceof`, and runtime version queries.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
 use boa_engine::string::JsStrVariant;
-use boa_engine::{Context, JsString, JsValue, JsVariant};
+use boa_engine::{JsString, JsValue, JsVariant};
 
 use crate::env::{napi_entry, napi_entry_basic, napi_entry_no_cx, read_c_bytes, write_out};
 use crate::sys::{
@@ -710,6 +710,3 @@ pub(crate) unsafe fn c_utf8_to_js_string(ptr: *const c_char, len: usize) -> Opti
     let bytes = unsafe { read_c_bytes(ptr, len) }?;
     Some(JsString::from(String::from_utf8_lossy(bytes).as_ref()))
 }
-
-#[allow(dead_code)]
-fn _unused(_: &mut Context, _: *mut c_void) {}

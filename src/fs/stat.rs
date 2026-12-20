@@ -120,11 +120,7 @@ pub(crate) fn dirent_kind(file_type: std::io::Result<std::fs::FileType>) -> u32 
 
 /// A path with Windows' `\\?\` taken off, as `realpath` and `readlink` answer one.
 pub(crate) fn plain(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
-    }
-    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+    crate::permission::unverbatim_str(path)
 }
 
 fn date(ms: f64, context: &mut Context) -> JsResult<JsValue> {

@@ -5,11 +5,11 @@
 
 use std::sync::Arc;
 
-use gpui::{App, ContentMask, Pixels, Window, point, px};
+use gpui::{App, ContentMask, Window, point, px};
 use verve_dom::Rect;
-use verve_layout::{BlendMode, DisplayList, FilterOp, Rgba};
+use verve_layout::{BlendMode, FilterOp, Rgba};
 
-use super::{DomElement, in_window, paint_baked, paint_glyphs};
+use super::{DomElement, PaintCtx, in_window, paint_baked, paint_glyphs};
 use crate::effects_bake;
 use crate::masked;
 use crate::plan::{Command, MaskPlan, Paint, Shape, TextClipPlan};
@@ -22,8 +22,7 @@ impl DomElement {
         &self,
         mask: &MaskPlan,
         group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
+        ctx: PaintCtx<'_>,
         window: &mut Window,
         cx: &App,
     ) {
@@ -32,35 +31,32 @@ impl DomElement {
             .map(|(x, y, w, h)| Rect::new(x as f32, y as f32, w as f32, h as f32))
             .map(|r| Rect::new(r.x / scale, r.y / scale, r.width / scale, r.height / scale));
         let baked_glyphs = self.state.borrow_mut().pictures.glyphs_available();
-        if seen.is_some_and(|seen| self.shows(seen, None, origin, window)) {
+        if seen.is_some_and(|seen| self.shows(seen, None, ctx.origin, window)) {
             let baked = self.state.borrow_mut().pictures.masked(
-                list,
+                ctx.list,
                 (mask, group),
                 scale,
                 Some(cx.text_system()),
             );
             if let Some(baked) = baked {
-                paint_baked(baked, scale, origin, window);
+                paint_baked(baked, scale, ctx.origin, window);
             }
         }
         if !baked_glyphs {
             for command in group {
                 if matches!(command.shape, Shape::Glyphs { .. }) {
-                    self.paint_command(command, list, origin, window);
+                    self.paint_command(command, ctx.list, ctx.origin, window);
                 }
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_filtered(
         &self,
         bounds: Rect,
         filters: &[FilterOp],
         group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
+        ctx: PaintCtx<'_>,
         window: &mut Window,
         cx: &App,
     ) {
@@ -71,30 +67,27 @@ impl DomElement {
             bounds.width + 2. * margin,
             bounds.height + 2. * margin,
         );
-        if !self.shows(seen, None, origin, window) {
+        if !self.shows(seen, None, ctx.origin, window) {
             return;
         }
         let scale = window.scale_factor();
         let baked = self.state.borrow_mut().pictures.filtered(
-            list,
+            ctx.list,
             (bounds, filters, group),
-            viewport,
+            ctx.viewport,
             scale,
             Some(cx.text_system()),
         );
         if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
+            paint_baked(baked, scale, ctx.origin, window);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_transformed(
         &self,
         matrix: [f32; 6],
         group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
+        ctx: PaintCtx<'_>,
         window: &mut Window,
         cx: &App,
     ) {
@@ -106,18 +99,21 @@ impl DomElement {
                 )
             })
         {
-            let shifted_origin = point(origin.x + px(tx), origin.y + px(ty));
-            let shifted_view = Rect::new(
-                viewport.x - tx,
-                viewport.y - ty,
-                viewport.width,
-                viewport.height,
-            );
+            let shifted_ctx = PaintCtx {
+                origin: point(ctx.origin.x + px(tx), ctx.origin.y + px(ty)),
+                viewport: Rect::new(
+                    ctx.viewport.x - tx,
+                    ctx.viewport.y - ty,
+                    ctx.viewport.width,
+                    ctx.viewport.height,
+                ),
+                ..ctx
+            };
             if group.iter().all(|cmd| cmd.clip.is_none()) {
-                self.paint_commands(group, list, shifted_origin, shifted_view, window, cx);
+                self.paint_commands(group, shifted_ctx, window, cx);
             } else {
                 // `Command.clip` is in untransformed window coordinates; offset it by `(-tx, -ty)`
-                // so `in_window(shifted_origin, clip)` restores the exact window clip rectangle.
+                // so `in_window(shifted_ctx.origin, clip)` restores the exact window clip rectangle.
                 let shifted_group: Vec<Command> = group
                     .iter()
                     .map(|cmd| Command {
@@ -127,84 +123,71 @@ impl DomElement {
                         shape: cmd.shape.clone(),
                     })
                     .collect();
-                self.paint_commands(
-                    &shifted_group,
-                    list,
-                    shifted_origin,
-                    shifted_view,
-                    window,
-                    cx,
-                );
+                self.paint_commands(&shifted_group, shifted_ctx, window, cx);
             }
             return;
         }
-        if self.try_paint_scaled_pictures(matrix, group, list, origin, window) {
+        if self.try_paint_scaled_pictures(matrix, group, ctx.list, ctx.origin, window) {
             return;
         }
         let Some(raw) = effects_bake::commands_bounds(group) else {
             return;
         };
         let transformed = effects_bake::transform_rect(raw, matrix);
-        if !self.shows(transformed, None, origin, window) {
+        if !self.shows(transformed, None, ctx.origin, window) {
             return;
         }
         let scale = window.scale_factor();
         let baked = self.state.borrow_mut().pictures.transformed(
-            list,
+            ctx.list,
             (matrix, group),
-            viewport,
+            ctx.viewport,
             scale,
             Some(cx.text_system()),
         );
         if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
+            paint_baked(baked, scale, ctx.origin, window);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_blended(
         &self,
         prior: &[Command],
         mode: BlendMode,
         group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
+        ctx: PaintCtx<'_>,
         window: &mut Window,
         cx: &App,
     ) {
         let Some(bounds) = effects_bake::commands_bounds(group) else {
             return;
         };
-        if !self.shows(bounds, None, origin, window) {
+        if !self.shows(bounds, None, ctx.origin, window) {
             return;
         }
         let under = effects_bake::backdrop_slice(prior, bounds);
         let scale = window.scale_factor();
         let baked = self.state.borrow_mut().pictures.blended(
-            list,
+            ctx.list,
             (&under, mode, group),
-            viewport,
+            ctx.viewport,
             scale,
             Some(cx.text_system()),
         );
         if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
+            paint_baked(baked, scale, ctx.origin, window);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_backdrop_filter(
         &self,
         prior: &[Command],
         (bounds, radii, filters, clip): (Rect, [f32; 4], &[FilterOp], Option<Rect>),
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
+        ctx: PaintCtx<'_>,
         window: &mut Window,
         cx: &App,
     ) {
-        if !self.shows(bounds, clip, origin, window) {
+        if !self.shows(bounds, clip, ctx.origin, window) {
             return;
         }
         let margin = screenshot::filter_margin(filters);
@@ -217,18 +200,18 @@ impl DomElement {
         let under = effects_bake::backdrop_slice(prior, sample);
         let scale = window.scale_factor();
         let baked = self.state.borrow_mut().pictures.backdrop_filtered(
-            list,
+            ctx.list,
             (&under, bounds, radii, filters),
-            viewport,
+            ctx.viewport,
             scale,
             Some(cx.text_system()),
         );
         if let Some(baked) = baked {
             let mask = clip.map(|c| ContentMask {
-                bounds: in_window(origin, c),
+                bounds: in_window(ctx.origin, c),
             });
             window.with_content_mask(mask, |window| {
-                paint_baked(baked, scale, origin, window);
+                paint_baked(baked, scale, ctx.origin, window);
             });
         }
     }
@@ -237,25 +220,24 @@ impl DomElement {
         &self,
         plan: &Arc<TextClipPlan>,
         group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
+        ctx: PaintCtx<'_>,
         window: &mut Window,
         cx: &App,
     ) {
-        if !self.shows(plan.bounds, None, origin, window) {
+        if !self.shows(plan.bounds, None, ctx.origin, window) {
             return;
         }
         let scale = window.scale_factor();
         let has_glyphs = self.state.borrow_mut().pictures.glyphs_available();
         if has_glyphs {
             let baked = self.state.borrow_mut().pictures.text_clipped(
-                list,
+                ctx.list,
                 (plan, group),
                 scale,
                 Some(cx.text_system()),
             );
             if let Some(baked) = baked {
-                paint_baked(baked, scale, origin, window);
+                paint_baked(baked, scale, ctx.origin, window);
                 return;
             }
         }
@@ -277,31 +259,28 @@ impl DomElement {
                     fallback_color.unwrap_or(*color)
                 };
                 let mask = cmd.clip.map(|clip| ContentMask {
-                    bounds: in_window(origin, clip),
+                    bounds: in_window(ctx.origin, clip),
                 });
                 window.with_content_mask(mask, |window| {
-                    paint_glyphs(*at, *size, effective, glyphs, origin, window);
+                    paint_glyphs(*at, *size, effective, glyphs, ctx.origin, window);
                 });
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_rounded_clip(
         &self,
         bounds: Rect,
         radii: [f32; 4],
         group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
+        ctx: PaintCtx<'_>,
         window: &mut Window,
         cx: &App,
     ) {
-        if !self.shows(bounds, None, origin, window) {
+        if !self.shows(bounds, None, ctx.origin, window) {
             return;
         }
-        if self.try_paint_rounded_clip_gpu(bounds, radii, group, list, origin, window) {
+        if self.try_paint_rounded_clip_gpu(bounds, radii, group, ctx.list, ctx.origin, window) {
             crate::img_diag::with_mut(|d| d.rc_gpu_n += 1);
             return;
         }
@@ -336,10 +315,10 @@ impl DomElement {
                 })
                 .collect();
             let outer = Some(ContentMask {
-                bounds: in_window(origin, bounds),
+                bounds: in_window(ctx.origin, bounds),
             });
             window.with_content_mask(outer, |window| {
-                self.paint_commands(&adjusted, list, origin, viewport, window, cx);
+                self.paint_commands(&adjusted, ctx, window, cx);
             });
             crate::img_diag::with_mut(|d| d.rc_gpu_n += 1);
             return;
@@ -348,14 +327,14 @@ impl DomElement {
         let scale = window.scale_factor();
         let has_glyphs = self.state.borrow_mut().pictures.glyphs_available();
         let baked = self.state.borrow_mut().pictures.rounded_clipped(
-            list,
+            ctx.list,
             (bounds, radii, group),
-            viewport,
+            ctx.viewport,
             scale,
             Some(cx.text_system()),
         );
         if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
+            paint_baked(baked, scale, ctx.origin, window);
         }
         if let Some(t) = t_rc {
             let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -371,26 +350,23 @@ impl DomElement {
         }
         if !has_glyphs {
             let mask = Some(ContentMask {
-                bounds: in_window(origin, bounds),
+                bounds: in_window(ctx.origin, bounds),
             });
             window.with_content_mask(mask, |window| {
                 for command in group {
                     if matches!(command.shape, Shape::Glyphs { .. }) {
-                        self.paint_command(command, list, origin, window);
+                        self.paint_command(command, ctx.list, ctx.origin, window);
                     }
                 }
             });
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_opacity_group(
         &self,
         alpha: f32,
         group: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
+        ctx: PaintCtx<'_>,
         window: &mut Window,
         cx: &App,
     ) {
@@ -398,29 +374,29 @@ impl DomElement {
             return;
         }
         if alpha >= 0.999 {
-            self.paint_commands(group, list, origin, viewport, window, cx);
+            self.paint_commands(group, ctx, window, cx);
             return;
         }
         let Some(bounds) = effects_bake::commands_bounds(group) else {
             return;
         };
-        if !self.shows(bounds, None, origin, window) {
+        if !self.shows(bounds, None, ctx.origin, window) {
             return;
         }
-        if self.try_paint_opacity_gpu(alpha, group, list, origin, window) {
+        if self.try_paint_opacity_gpu(alpha, group, ctx.list, ctx.origin, window) {
             return;
         }
         let scale = window.scale_factor();
         let has_glyphs = self.state.borrow_mut().pictures.glyphs_available();
         let baked = self.state.borrow_mut().pictures.opacity_group(
-            list,
+            ctx.list,
             (alpha, group),
-            viewport,
+            ctx.viewport,
             scale,
             Some(cx.text_system()),
         );
         if let Some(baked) = baked {
-            paint_baked(baked, scale, origin, window);
+            paint_baked(baked, scale, ctx.origin, window);
         }
         if !has_glyphs {
             for command in group {
@@ -434,10 +410,10 @@ impl DomElement {
                 {
                     let faded = [color[0], color[1], color[2], color[3] * alpha];
                     let mask = command.clip.map(|clip| ContentMask {
-                        bounds: in_window(origin, clip),
+                        bounds: in_window(ctx.origin, clip),
                     });
                     window.with_content_mask(mask, |window| {
-                        paint_glyphs(*at, *size, faded, glyphs, origin, window);
+                        paint_glyphs(*at, *size, faded, glyphs, ctx.origin, window);
                     });
                 }
             }

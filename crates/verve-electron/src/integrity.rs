@@ -185,17 +185,27 @@ fn names(path: &Path) -> Vec<String> {
             Component::Prefix(prefix) => prefix.as_os_str().to_string_lossy().into_owned(),
             Component::Normal(name) => name.to_string_lossy().into_owned(),
         };
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
+        let text = strip_verbatim(&text);
         names.push(if fold { text.to_lowercase() } else { text });
     }
     names
 }
 
+fn strip_verbatim(text: &str) -> String {
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
+}
+
 /// `path` without Windows' verbatim prefix, as Node's `realpath` gives it.
 fn plain_path(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
-        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
-        _ => path,
+    let text = path.to_string_lossy();
+    let stripped = strip_verbatim(&text);
+    if stripped.len() == text.len() {
+        path
+    } else {
+        PathBuf::from(stripped)
     }
 }
 

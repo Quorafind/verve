@@ -22,6 +22,7 @@ mod fast_path;
 
 use crate::cursor;
 use crate::dom_view::DomState;
+use crate::effects_bake::{BorderImageSpec, ShadowSpec, StyledBorderSpec};
 use crate::ime;
 use crate::input;
 use crate::masked;
@@ -30,6 +31,14 @@ use crate::plan::{Command, Paint, Shape};
 use crate::screenshot;
 use crate::text_measurer::GpuiMeasurer;
 use crate::wheel;
+
+/// Frame-local immutable paint context threaded through `DomElement` command replay.
+#[derive(Clone, Copy)]
+pub(super) struct PaintCtx<'a> {
+    pub list: &'a DisplayList,
+    pub origin: gpui::Point<Pixels>,
+    pub viewport: Rect,
+}
 
 /// The page of a window, drawn from the state it shares with its view.
 pub(crate) struct DomElement {
@@ -236,8 +245,13 @@ impl Element for DomElement {
                 f32::from(bounds.size.width),
                 f32::from(bounds.size.height),
             );
+            let ctx = PaintCtx {
+                list: &list,
+                origin: bounds.origin,
+                viewport,
+            };
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                self.paint_commands(&plan.commands, &list, bounds.origin, viewport, window, cx);
+                self.paint_commands(&plan.commands, ctx, window, cx);
             });
             let t_end = t_paint.map(|_| Instant::now());
             self.state.borrow_mut().pictures.end_frame();
@@ -441,25 +455,30 @@ impl DomElement {
                 radii_x,
                 radii_y,
                 paint,
-            } => {
-                self.paint_elliptical_fill(*bounds, *radii_x, *radii_y, paint, list, origin, window)
-            }
+            } => self.paint_elliptical_fill(
+                *bounds,
+                (*radii_x, *radii_y),
+                paint,
+                list,
+                origin,
+                window,
+            ),
             Shape::BorderImage {
                 bounds,
                 widths,
                 paint,
                 slice,
                 fill_center,
-            } => self.paint_baked_border_image(
-                *bounds,
-                *widths,
-                paint,
-                *slice,
-                *fill_center,
-                list,
-                origin,
-                window,
-            ),
+            } => {
+                let spec = BorderImageSpec {
+                    bounds: *bounds,
+                    widths: *widths,
+                    paint,
+                    slice: *slice,
+                    fill_center: *fill_center,
+                };
+                self.paint_baked_border_image(spec, list, origin, window);
+            }
             Shape::Border {
                 bounds,
                 radii,
@@ -474,15 +493,14 @@ impl DomElement {
                 colors,
                 styles,
             } => {
-                let scale = window.scale_factor();
-                let baked = self
-                    .state
-                    .borrow_mut()
-                    .pictures
-                    .styled_border(list, *bounds, *radii, *widths, *colors, *styles, scale);
-                if let Some(baked) = baked {
-                    paint_baked(baked, scale, origin, window);
-                }
+                let border = StyledBorderSpec {
+                    bounds: *bounds,
+                    radii: *radii,
+                    widths: *widths,
+                    colors: *colors,
+                    styles: *styles,
+                };
+                self.paint_styled_border(border, list, origin, window);
             }
             Shape::Shadow {
                 bounds,
@@ -493,24 +511,43 @@ impl DomElement {
                 color,
                 inset,
                 cutout,
-            } => self.paint_shadow_cmd(
-                *bounds,
-                *radii,
-                (*offset, *blur, *spread, *color, *inset, *cutout),
-                list,
-                origin,
-                window,
-            ),
+            } => {
+                let shadow = ShadowSpec {
+                    bounds: *bounds,
+                    radii: *radii,
+                    offset: *offset,
+                    blur: *blur,
+                    spread: *spread,
+                    color: *color,
+                };
+                self.paint_shadow_cmd(shadow, (*inset, *cutout), list, origin, window);
+            }
             _ => {}
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn paint_styled_border(
+        &self,
+        border: StyledBorderSpec,
+        list: &DisplayList,
+        origin: gpui::Point<Pixels>,
+        window: &mut Window,
+    ) {
+        let scale = window.scale_factor();
+        let baked = self
+            .state
+            .borrow_mut()
+            .pictures
+            .styled_border(list, border, scale);
+        if let Some(baked) = baked {
+            paint_baked(baked, scale, origin, window);
+        }
+    }
+
     fn paint_elliptical_fill(
         &self,
         bounds: Rect,
-        radii_x: [f32; 4],
-        radii_y: [f32; 4],
+        (radii_x, radii_y): ([f32; 4], [f32; 4]),
         paint: &crate::plan::Paint,
         list: &DisplayList,
         origin: gpui::Point<Pixels>,
@@ -534,46 +571,42 @@ impl DomElement {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_baked_border_image(
         &self,
-        bounds: Rect,
-        widths: [f32; 4],
-        paint: &crate::plan::Paint,
-        slice: [f32; 4],
-        fill_center: bool,
+        spec: BorderImageSpec<'_>,
         list: &DisplayList,
         origin: gpui::Point<Pixels>,
         window: &mut Window,
     ) {
         let scale = window.scale_factor();
-        let baked = self.state.borrow_mut().pictures.border_image(
-            list,
-            bounds,
-            widths,
-            paint,
-            slice,
-            fill_center,
-            scale,
-        );
+        let baked = self
+            .state
+            .borrow_mut()
+            .pictures
+            .border_image(list, spec, scale);
         if let Some(baked) = baked {
             paint_baked(baked, scale, origin, window);
         } else {
-            self.paint_border_image(bounds, widths, paint, fill_center, list, origin, window);
+            self.paint_border_image(spec, list, origin, window);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_shadow_cmd(
         &self,
-        bounds: Rect,
-        radii: [f32; 4],
-        spec: ([f32; 2], f32, f32, [f32; 4], bool, bool),
+        shadow: ShadowSpec,
+        (inset, cutout): (bool, bool),
         list: &DisplayList,
         origin: gpui::Point<Pixels>,
         window: &mut Window,
     ) {
-        let (offset, blur, spread, color, inset, cutout) = spec;
+        let ShadowSpec {
+            bounds,
+            radii,
+            offset,
+            blur,
+            spread,
+            color,
+        } = shadow;
         if color[3] <= 0. {
             return;
         }
@@ -599,14 +632,11 @@ impl DomElement {
                 f32::from(view.width),
                 f32::from(view.height),
             );
-            let baked = self.state.borrow_mut().pictures.shadow_cutout(
-                list,
-                bounds,
-                radii,
-                (offset, blur, spread, color),
-                viewport,
-                scale,
-            );
+            let baked = self
+                .state
+                .borrow_mut()
+                .pictures
+                .shadow_cutout(list, shadow, viewport, scale);
             if let Some(baked) = baked {
                 paint_baked(baked, scale, origin, window);
                 return;
@@ -620,17 +650,20 @@ impl DomElement {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_border_image(
         &self,
-        bounds: Rect,
-        widths: [f32; 4],
-        paint: &crate::plan::Paint,
-        fill_center: bool,
+        spec: BorderImageSpec<'_>,
         list: &DisplayList,
         origin: gpui::Point<Pixels>,
         window: &mut Window,
     ) {
+        let BorderImageSpec {
+            bounds,
+            widths,
+            paint,
+            fill_center,
+            ..
+        } = spec;
         if fill_center {
             self.fill(bounds, [0.; 4], paint, list, origin, window);
             return;
@@ -653,9 +686,7 @@ impl DomElement {
     fn paint_commands(
         &self,
         commands: &[Command],
-        list: &DisplayList,
-        origin: gpui::Point<Pixels>,
-        viewport: Rect,
+        ctx: PaintCtx<'_>,
         window: &mut Window,
         cx: &App,
     ) {
@@ -665,36 +696,25 @@ impl DomElement {
                 Shape::MaskBegin(mask) => {
                     let len = masked::group_len(&commands[at..]);
                     let group = &commands[at + 1..at + len];
-                    self.paint_masked(mask, group, list, origin, window, cx);
+                    self.paint_masked(mask, group, ctx, window, cx);
                     at += len + 1;
                 }
                 Shape::FilterBegin { bounds, filters } => {
                     let len = screenshot::filter_group_len(&commands[at..]);
                     let group = &commands[at + 1..at + len];
-                    self.paint_filtered(
-                        *bounds, filters, group, list, origin, viewport, window, cx,
-                    );
+                    self.paint_filtered(*bounds, filters, group, ctx, window, cx);
                     at += len + 1;
                 }
                 Shape::TransformBegin(matrix) => {
                     let len = masked::transform_group_len(&commands[at..]);
                     let group = &commands[at + 1..at + len];
-                    self.paint_transformed(*matrix, group, list, origin, viewport, window, cx);
+                    self.paint_transformed(*matrix, group, ctx, window, cx);
                     at += len + 1;
                 }
                 Shape::BlendBegin(mode) => {
                     let len = masked::blend_group_len(&commands[at..]);
                     let group = &commands[at + 1..at + len];
-                    self.paint_blended(
-                        &commands[..at],
-                        *mode,
-                        group,
-                        list,
-                        origin,
-                        viewport,
-                        window,
-                        cx,
-                    );
+                    self.paint_blended(&commands[..at], *mode, group, ctx, window, cx);
                     at += len + 1;
                 }
                 Shape::BackdropFilter {
@@ -705,9 +725,7 @@ impl DomElement {
                     self.paint_backdrop_filter(
                         &commands[..at],
                         (*bounds, *radii, filters, commands[at].clip),
-                        list,
-                        origin,
-                        viewport,
+                        ctx,
                         window,
                         cx,
                     );
@@ -716,24 +734,22 @@ impl DomElement {
                 Shape::TextClipBegin(plan) => {
                     let len = masked::text_clip_group_len(&commands[at..]);
                     let group = &commands[at + 1..at + len];
-                    self.paint_text_clip(plan, group, list, origin, window, cx);
+                    self.paint_text_clip(plan, group, ctx, window, cx);
                     at += len + 1;
                 }
                 Shape::RoundedClipBegin { bounds, radii } => {
                     let len = masked::rounded_clip_group_len(&commands[at..]);
                     let group = &commands[at + 1..at + len];
-                    self.paint_rounded_clip(
-                        *bounds, *radii, group, list, origin, viewport, window, cx,
-                    );
+                    self.paint_rounded_clip(*bounds, *radii, group, ctx, window, cx);
                     at += len + 1;
                 }
                 Shape::OpacityBegin(alpha) => {
                     let len = masked::opacity_group_len(&commands[at..]);
                     let group = &commands[at + 1..at + len];
-                    self.paint_opacity_group(*alpha, group, list, origin, viewport, window, cx);
+                    self.paint_opacity_group(*alpha, group, ctx, window, cx);
                     at += len + 1;
                 }
-                _ => at += self.paint_plain_step(commands, at, list, origin, window),
+                _ => at += self.paint_plain_step(commands, at, ctx.list, ctx.origin, window),
             }
         }
     }

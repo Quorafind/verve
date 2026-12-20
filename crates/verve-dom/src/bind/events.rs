@@ -100,11 +100,8 @@ fn visible(node: &JsValue, item: &JsValue, context: &mut Context) -> bool {
     read_dom(context, |dom| dom.is_visible_from(item, node_id(node)))
 }
 
-const UI: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
-    ("which", F::Number(0.)),
-];
+const UI_BASE: &[(&str, F)] = &[("view", F::Null), ("detail", F::Number(0.))];
+const UI_WHICH: &[(&str, F)] = &[("which", F::Number(0.))];
 
 const MODIFIERS: &[(&str, F)] = &[
     ("ctrlKey", F::Bool(false)),
@@ -113,14 +110,7 @@ const MODIFIERS: &[(&str, F)] = &[
     ("metaKey", F::Bool(false)),
 ];
 
-const MOUSE: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
-    ("which", F::Number(0.)),
-    ("ctrlKey", F::Bool(false)),
-    ("shiftKey", F::Bool(false)),
-    ("altKey", F::Bool(false)),
-    ("metaKey", F::Bool(false)),
+const MOUSE_OWN: &[(&str, F)] = &[
     ("screenX", F::Number(0.)),
     ("screenY", F::Number(0.)),
     ("clientX", F::Number(0.)),
@@ -138,29 +128,7 @@ const MOUSE: &[(&str, F)] = &[
     ("relatedTarget", F::Null),
 ];
 
-const POINTER: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
-    ("which", F::Number(0.)),
-    ("ctrlKey", F::Bool(false)),
-    ("shiftKey", F::Bool(false)),
-    ("altKey", F::Bool(false)),
-    ("metaKey", F::Bool(false)),
-    ("screenX", F::Number(0.)),
-    ("screenY", F::Number(0.)),
-    ("clientX", F::Number(0.)),
-    ("clientY", F::Number(0.)),
-    ("pageX", F::Number(0.)),
-    ("pageY", F::Number(0.)),
-    ("offsetX", F::Number(0.)),
-    ("offsetY", F::Number(0.)),
-    ("layerX", F::Number(0.)),
-    ("layerY", F::Number(0.)),
-    ("movementX", F::Number(0.)),
-    ("movementY", F::Number(0.)),
-    ("button", F::Number(0.)),
-    ("buttons", F::Number(0.)),
-    ("relatedTarget", F::Null),
+const POINTER_OWN: &[(&str, F)] = &[
     ("pointerId", F::Number(1.)),
     ("width", F::Number(1.)),
     ("height", F::Number(1.)),
@@ -175,60 +143,16 @@ const POINTER: &[(&str, F)] = &[
     ("isPrimary", F::Bool(true)),
 ];
 
-const WHEEL: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
-    ("which", F::Number(0.)),
-    ("ctrlKey", F::Bool(false)),
-    ("shiftKey", F::Bool(false)),
-    ("altKey", F::Bool(false)),
-    ("metaKey", F::Bool(false)),
-    ("screenX", F::Number(0.)),
-    ("screenY", F::Number(0.)),
-    ("clientX", F::Number(0.)),
-    ("clientY", F::Number(0.)),
-    ("pageX", F::Number(0.)),
-    ("pageY", F::Number(0.)),
-    ("offsetX", F::Number(0.)),
-    ("offsetY", F::Number(0.)),
-    ("movementX", F::Number(0.)),
-    ("movementY", F::Number(0.)),
-    ("button", F::Number(0.)),
-    ("buttons", F::Number(0.)),
-    ("relatedTarget", F::Null),
+const WHEEL_OWN: &[(&str, F)] = &[
     ("deltaX", F::Number(0.)),
     ("deltaY", F::Number(0.)),
     ("deltaZ", F::Number(0.)),
     ("deltaMode", F::Number(0.)),
 ];
 
-const DRAG: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
-    ("ctrlKey", F::Bool(false)),
-    ("shiftKey", F::Bool(false)),
-    ("altKey", F::Bool(false)),
-    ("metaKey", F::Bool(false)),
-    ("screenX", F::Number(0.)),
-    ("screenY", F::Number(0.)),
-    ("clientX", F::Number(0.)),
-    ("clientY", F::Number(0.)),
-    ("pageX", F::Number(0.)),
-    ("pageY", F::Number(0.)),
-    ("button", F::Number(0.)),
-    ("buttons", F::Number(0.)),
-    ("relatedTarget", F::Null),
-    ("dataTransfer", F::Null),
-];
+const DRAG_OWN: &[(&str, F)] = &[("dataTransfer", F::Null)];
 
-const KEYBOARD: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
-    ("which", F::Number(0.)),
-    ("ctrlKey", F::Bool(false)),
-    ("shiftKey", F::Bool(false)),
-    ("altKey", F::Bool(false)),
-    ("metaKey", F::Bool(false)),
+const KEYBOARD_OWN: &[(&str, F)] = &[
     ("key", F::Text("")),
     ("code", F::Text("")),
     ("location", F::Number(0.)),
@@ -238,131 +162,139 @@ const KEYBOARD: &[(&str, F)] = &[
     ("keyCode", F::Number(0.)),
 ];
 
-const FOCUS: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
-    ("relatedTarget", F::Null),
-];
+const FOCUS_OWN: &[(&str, F)] = &[("relatedTarget", F::Null)];
 
-const INPUT: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
+const INPUT_OWN: &[(&str, F)] = &[
     ("data", F::Null),
     ("inputType", F::Text("")),
     ("isComposing", F::Bool(false)),
     ("dataTransfer", F::Null),
 ];
 
-const COMPOSITION: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
-    ("data", F::Text("")),
-];
+const COMPOSITION_OWN: &[(&str, F)] = &[("data", F::Text(""))];
 
-const TOUCH: &[(&str, F)] = &[
-    ("view", F::Null),
-    ("detail", F::Number(0.)),
-    ("ctrlKey", F::Bool(false)),
-    ("shiftKey", F::Bool(false)),
-    ("altKey", F::Bool(false)),
-    ("metaKey", F::Bool(false)),
+const TOUCH_OWN: &[(&str, F)] = &[
     ("touches", F::Undefined),
     ("targetTouches", F::Undefined),
     ("changedTouches", F::Undefined),
 ];
 
-/// An event class: its name, its parent's, and its fields (the parent's included).
-type EventClass = (&'static str, &'static str, &'static [(&'static str, F)]);
+/// An event class: its name, its parent's, and composed field slices (the parent's included).
+type EventClass = (
+    &'static str,
+    &'static str,
+    &'static [&'static [(&'static str, F)]],
+);
 
 /// The event classes.
 const CLASSES: &[EventClass] = &[
-    ("UIEvent", "Event", UI),
-    ("MouseEvent", "UIEvent", MOUSE),
-    ("PointerEvent", "MouseEvent", POINTER),
-    ("WheelEvent", "MouseEvent", WHEEL),
-    ("DragEvent", "MouseEvent", DRAG),
-    ("KeyboardEvent", "UIEvent", KEYBOARD),
-    ("FocusEvent", "UIEvent", FOCUS),
-    ("InputEvent", "UIEvent", INPUT),
-    ("CompositionEvent", "UIEvent", COMPOSITION),
-    ("TouchEvent", "UIEvent", TOUCH),
+    ("UIEvent", "Event", &[UI_BASE, UI_WHICH]),
+    (
+        "MouseEvent",
+        "UIEvent",
+        &[UI_BASE, UI_WHICH, MODIFIERS, MOUSE_OWN],
+    ),
+    (
+        "PointerEvent",
+        "MouseEvent",
+        &[UI_BASE, UI_WHICH, MODIFIERS, MOUSE_OWN, POINTER_OWN],
+    ),
+    (
+        "WheelEvent",
+        "MouseEvent",
+        &[UI_BASE, UI_WHICH, MODIFIERS, MOUSE_OWN, WHEEL_OWN],
+    ),
+    (
+        "DragEvent",
+        "MouseEvent",
+        &[UI_BASE, UI_WHICH, MODIFIERS, MOUSE_OWN, DRAG_OWN],
+    ),
+    (
+        "KeyboardEvent",
+        "UIEvent",
+        &[UI_BASE, UI_WHICH, MODIFIERS, KEYBOARD_OWN],
+    ),
+    ("FocusEvent", "UIEvent", &[UI_BASE, FOCUS_OWN]),
+    ("InputEvent", "UIEvent", &[UI_BASE, INPUT_OWN]),
+    ("CompositionEvent", "UIEvent", &[UI_BASE, COMPOSITION_OWN]),
+    ("TouchEvent", "UIEvent", &[UI_BASE, MODIFIERS, TOUCH_OWN]),
     (
         "AnimationEvent",
         "Event",
-        &[
+        &[&[
             ("animationName", F::Text("")),
             ("elapsedTime", F::Number(0.)),
             ("pseudoElement", F::Text("")),
-        ],
+        ]],
     ),
     (
         "TransitionEvent",
         "Event",
-        &[
+        &[&[
             ("propertyName", F::Text("")),
             ("elapsedTime", F::Number(0.)),
             ("pseudoElement", F::Text("")),
-        ],
+        ]],
     ),
-    ("ClipboardEvent", "Event", &[("clipboardData", F::Null)]),
-    ("SubmitEvent", "Event", &[("submitter", F::Null)]),
-    ("FormDataEvent", "Event", &[("formData", F::Null)]),
+    ("ClipboardEvent", "Event", &[&[("clipboardData", F::Null)]]),
+    ("SubmitEvent", "Event", &[&[("submitter", F::Null)]]),
+    ("FormDataEvent", "Event", &[&[("formData", F::Null)]]),
     (
         "HashChangeEvent",
         "Event",
-        &[("oldURL", F::Text("")), ("newURL", F::Text(""))],
+        &[&[("oldURL", F::Text("")), ("newURL", F::Text(""))]],
     ),
     (
         "PopStateEvent",
         "Event",
-        &[
+        &[&[
             ("state", F::Null),
             ("hasUAVisualTransition", F::Bool(false)),
-        ],
+        ]],
     ),
     (
         "PageTransitionEvent",
         "Event",
-        &[("persisted", F::Bool(false))],
+        &[&[("persisted", F::Bool(false))]],
     ),
     (
         "BeforeUnloadEvent",
         "Event",
-        &[("returnValue", F::Text(""))],
+        &[&[("returnValue", F::Text(""))]],
     ),
     (
         "StorageEvent",
         "Event",
-        &[
+        &[&[
             ("key", F::Null),
             ("oldValue", F::Null),
             ("newValue", F::Null),
             ("url", F::Text("")),
             ("storageArea", F::Null),
-        ],
+        ]],
     ),
     (
         "ToggleEvent",
         "Event",
-        &[("oldState", F::Text("")), ("newState", F::Text(""))],
+        &[&[("oldState", F::Text("")), ("newState", F::Text(""))]],
     ),
     (
         "MediaQueryListEvent",
         "Event",
-        &[("media", F::Text("")), ("matches", F::Bool(false))],
+        &[&[("media", F::Text("")), ("matches", F::Bool(false))]],
     ),
     (
         "SecurityPolicyViolationEvent",
         "Event",
-        &[
+        &[&[
             ("violatedDirective", F::Text("")),
             ("blockedURI", F::Text("")),
-        ],
+        ]],
     ),
     (
         "NavigateEvent",
         "Event",
-        &[
+        &[&[
             ("navigationType", F::Text("push")),
             ("destination", F::Null),
             ("canIntercept", F::Bool(false)),
@@ -373,12 +305,12 @@ const CLASSES: &[EventClass] = &[
             ("downloadRequest", F::Null),
             ("info", F::Undefined),
             ("hasUAVisualTransition", F::Bool(false)),
-        ],
+        ]],
     ),
     (
         "NavigationCurrentEntryChangeEvent",
         "Event",
-        &[("navigationType", F::Null), ("from", F::Null)],
+        &[&[("navigationType", F::Null), ("from", F::Null)]],
     ),
 ];
 
@@ -448,9 +380,13 @@ pub(crate) fn register_base_events(context: &mut Context) -> JsResult<()> {
 }
 
 fn define_event_classes(context: &mut Context) -> JsResult<()> {
-    for (name, parent, fields) in CLASSES {
+    for (name, parent, field_groups) in CLASSES {
         let parent = crate::state::class_of(context, parent).expect("made first");
-        let methods: &[Method] = if fields.iter().any(|(f, _)| *f == "ctrlKey") {
+        let methods: &[Method] = if field_groups
+            .iter()
+            .flat_map(|group| group.iter())
+            .any(|(f, _)| *f == "ctrlKey")
+        {
             MODIFIER_METHODS
         } else {
             &[]
@@ -459,7 +395,7 @@ fn define_event_classes(context: &mut Context) -> JsResult<()> {
             context,
             name,
             (&parent.0, &parent.1),
-            fields,
+            field_groups,
             methods,
         )?;
         let world = verve::current_world(context);

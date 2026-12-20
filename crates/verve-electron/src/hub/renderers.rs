@@ -463,7 +463,6 @@ mod tests {
             update: Some(update),
             wants_frame: false,
             gliding: Vec::new(),
-            cursor: None,
             ime_rect: None,
             drop_effect: None,
             display_list: None,

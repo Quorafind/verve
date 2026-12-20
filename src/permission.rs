@@ -215,8 +215,18 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// A canonical Windows path written the way it is opened: `\\?\C:\x` as `C:\x`.
-fn unverbatim(path: PathBuf) -> PathBuf {
+/// A canonical Windows path written the way it is opened: `\\?\C:\x` as `C:\x`,
+/// and `\\?\UNC\server\share\x` as `\\server\share\x`.
+pub(crate) fn unverbatim_str(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
+/// Owned [`PathBuf`] counterpart to [`unverbatim_str`].
+pub(crate) fn unverbatim(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{share}"));
@@ -448,7 +458,7 @@ pub(crate) fn install(context: &mut Context, process: &boa_engine::JsObject) -> 
 fn has(args: &[JsValue], context: &mut Context) -> JsResult<bool> {
     let scope = arg(args, 0);
     if !scope.is_string() {
-        return Err(coded_error(
+        return Err(crate::native::coded_type_error(
             context,
             "The \"scope\" argument must be of type string",
             "ERR_INVALID_ARG_TYPE",
@@ -476,8 +486,6 @@ fn has(args: &[JsValue], context: &mut Context) -> JsResult<bool> {
             Some(path) => grants.may_write(&real(Path::new(&path), true)),
         },
         "worker" => permissions.worker,
-        // The reserved child-process bit: it says whether this realm may start one, once
-        // anything could (P17).
         "child" => permissions.child_process,
         "addon" => permissions.addon && cfg!(feature = "napi"),
         // Verve's own: the outbound rules, for a `host` or `host:port`.

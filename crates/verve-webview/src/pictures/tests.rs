@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::plan::Shape;
-use verve_layout::{ColorStop, Gradient, LinearDirection};
+use verve_layout::{ColorStop, Gradient, LinearDirection, Rgba};
 
 fn spec() -> RasterSpec {
     let stop = |color| ColorStop {
@@ -575,9 +575,14 @@ fn modest_offscreen_bakes_stay_cached_while_scrolling_across_viewport_edges() {
     let s0 = pictures
         .shadow_cutout(
             &list,
-            Rect::new(20., 10., 400., 200.),
-            [8.; 4],
-            ([0., 4.], 8., 0., [0., 0., 0., 0.2]),
+            crate::effects_bake::ShadowSpec {
+                bounds: Rect::new(20., 10., 400., 200.),
+                radii: [8.; 4],
+                offset: [0., 4.],
+                blur: 8.,
+                spread: 0.,
+                color: [0., 0., 0., 0.2],
+            },
             viewport,
             1.,
         )
@@ -585,9 +590,14 @@ fn modest_offscreen_bakes_stay_cached_while_scrolling_across_viewport_edges() {
     let s1 = pictures
         .shadow_cutout(
             &list,
-            Rect::new(20., -50., 400., 200.),
-            [8.; 4],
-            ([0., 4.], 8., 0., [0., 0., 0., 0.2]),
+            crate::effects_bake::ShadowSpec {
+                bounds: Rect::new(20., -50., 400., 200.),
+                radii: [8.; 4],
+                offset: [0., 4.],
+                blur: 8.,
+                spread: 0.,
+                color: [0., 0., 0., 0.2],
+            },
             viewport,
             1.,
         )

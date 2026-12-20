@@ -5,7 +5,6 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock};
 
 use crate::sys::{NODE_API_DEFAULT_MODULE_API_VERSION, napi_addon_register_func, napi_module};
@@ -179,10 +178,4 @@ mod platform {
             Some(ptr.cast_const())
         }
     }
-}
-
-/// Ensures unused imports do not fire across cfg branches.
-#[allow(dead_code)]
-fn _null() -> *mut std::ffi::c_void {
-    null_mut()
 }
