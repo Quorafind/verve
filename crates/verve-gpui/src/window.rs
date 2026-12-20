@@ -565,6 +565,16 @@ impl Window {
         });
     }
 
+    /// Lightweight acknowledgement when a page processed input or a frame without a new DOM
+    /// snapshot (e.g. scroll glide or no-op animation frame).
+    pub fn ack_frame(&self, applied: u64, gliding: &[verve_dom::NodeId], cx: &mut AsyncApp) {
+        let _ = self.handle.update(cx, |view, _, cx| {
+            if view.ack_frame(applied, gliding) {
+                cx.notify();
+            }
+        });
+    }
+
     /// The page now shows the document `generation`; a pop-up of an earlier one is closed.
     pub fn note_document(&self, generation: u64, cx: &mut AsyncApp) {
         let _ = self.handle.update(cx, |view, _, cx| {

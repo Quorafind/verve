@@ -61,19 +61,21 @@ impl RendererSlot {
 
     /// Called on the page's own thread, by its isolate, when it has a view, events, or died:
     /// the view waits for the shell, the events go to the main process's thread, and a page
-    /// that died is reported to it — once — as `render-process-gone`.
-    fn published(&self, generation: u64) {
+    /// that died is reported to it — once — as `render-process-gone`. Answers whether the shell
+    /// needs to be woken (a new view arrived, or console lines arrived while DevTools is open).
+    fn published(&self, generation: u64) -> bool {
         crate::trace::mark(crate::trace::Point::PublishWake);
         let Some(hub) = self.hub.upgrade() else {
-            return;
+            return false;
         };
         if self.generation.load(Ordering::SeqCst) != generation {
-            return;
+            return false;
         }
         let (view, events, health) = match lock(&self.isolate).as_ref() {
             Some(isolate) => (isolate.take_view(), isolate.take_events(), isolate.health()),
             None => (None, Vec::new(), Health::Alive),
         };
+        let has_view = view.is_some();
         if let Some(mut view) = view {
             let mut waiting = lock(&self.view);
             // A view the shell has not read yet is replaced, but what changed in it is not lost.
@@ -82,6 +84,10 @@ impl RendererSlot {
             }
             *waiting = Some(view);
         }
+        let wake_devtools = hub.any_devtools.load(Ordering::Relaxed)
+            && events
+                .iter()
+                .any(|e| matches!(e, FromRenderer::Console { .. }));
         if !events.is_empty() {
             hub.from_renderer_batch(self.contents, generation, events);
         }
@@ -97,6 +103,7 @@ impl RendererSlot {
                 },
             );
         }
+        has_view || wake_devtools
     }
 }
 
@@ -180,10 +187,10 @@ impl Hub {
         let published = Arc::downgrade(slot);
         let weak = Arc::downgrade(self);
         let wake = move || {
-            if let Some(slot) = published.upgrade() {
-                slot.published(generation);
-            }
-            if let Some(hub) = weak.upgrade() {
+            let wake_shell = published
+                .upgrade()
+                .is_some_and(|slot| slot.published(generation));
+            if wake_shell && let Some(hub) = weak.upgrade() {
                 hub.wake();
             }
         };

@@ -1,7 +1,19 @@
 //! Proxy detection for `verve-browser`: honors `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` environment
 //! variables first, and falls back to the OS system proxy (WinHTTP Internet Options on Windows).
 
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use verve::ProxyEnv;
+
+/// How long an OS system proxy lookup (e.g. WinHTTP registry query) is cached before re-probing.
+/// Process environment variables are always read live so runtime overrides and tests take effect
+/// immediately.
+const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(30);
+
+type SystemProxyEntry = (Instant, Option<ProxyEnv>);
+
+static SYSTEM_PROXY_CACHE: Mutex<Option<SystemProxyEntry>> = Mutex::new(None);
 
 /// Detects the active proxy configuration for a new browser tab runtime.
 pub fn detect() -> Option<ProxyEnv> {
@@ -9,7 +21,32 @@ pub fn detect() -> Option<ProxyEnv> {
     if env.http_proxy.is_some() || env.https_proxy.is_some() {
         return Some(env);
     }
-    system_proxy()
+    cached_system_proxy(
+        &SYSTEM_PROXY_CACHE,
+        Instant::now(),
+        SYSTEM_PROXY_TTL,
+        system_proxy,
+    )
+}
+
+fn cached_system_proxy(
+    cache: &Mutex<Option<SystemProxyEntry>>,
+    now: Instant,
+    ttl: Duration,
+    probe: impl FnOnce() -> Option<ProxyEnv>,
+) -> Option<ProxyEnv> {
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, value)) = guard.as_ref()
+            && now.saturating_duration_since(*at) < ttl
+        {
+            return value.clone();
+        }
+    }
+    let fresh = probe();
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    *guard = Some((now, fresh.clone()));
+    fresh
 }
 
 /// Parses WinHTTP / system proxy strings (`lpszProxy`, `lpszProxyBypass`) into a [`ProxyEnv`].
@@ -175,5 +212,49 @@ mod tests {
         assert_eq!(env.no_proxy.as_deref(), Some("*.corp.local"));
         assert!(parse_system_proxy("", "").is_none());
         assert!(parse_system_proxy("socks=127.0.0.1:1080", "").is_none());
+    }
+
+    #[test]
+    fn caches_system_proxy_within_ttl_and_refreshes_after_expiry() {
+        let cache = Mutex::new(None);
+        let ttl = Duration::from_secs(30);
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        let first = cached_system_proxy(&cache, t0, ttl, || {
+            calls += 1;
+            None
+        });
+        assert!(first.is_none());
+        assert_eq!(calls, 1);
+
+        // Negative results are also cached inside the TTL window.
+        let second = cached_system_proxy(&cache, t0 + Duration::from_secs(10), ttl, || {
+            calls += 1;
+            parse_system_proxy("127.0.0.1:7890", "")
+        });
+        assert!(second.is_none());
+        assert_eq!(calls, 1);
+
+        // Once the TTL elapses, the probe runs again and caches the updated proxy.
+        let third = cached_system_proxy(&cache, t0 + ttl, ttl, || {
+            calls += 1;
+            parse_system_proxy("127.0.0.1:7890", "")
+        });
+        assert_eq!(
+            third.as_ref().and_then(|p| p.http_proxy.as_deref()),
+            Some("127.0.0.1:7890")
+        );
+        assert_eq!(calls, 2);
+
+        let fourth = cached_system_proxy(&cache, t0 + ttl + Duration::from_secs(5), ttl, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(
+            fourth.as_ref().and_then(|p| p.http_proxy.as_deref()),
+            Some("127.0.0.1:7890")
+        );
+        assert_eq!(calls, 2);
     }
 }

@@ -16,11 +16,13 @@
 
 pub(crate) mod scope;
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use boa_engine::{
     Context, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string,
@@ -30,7 +32,9 @@ use boa_engine::{
 };
 
 use crate::clone::{Cloned, entries};
-use crate::native::{arg, function, type_error};
+use crate::native::{arg, function, get, invoke, js_text, type_error};
+use crate::network::fetch::{InternalFetch, fetch_internal};
+use crate::streams::when;
 use crate::{Level, Runtime, shared};
 
 /// A worker, as its page holds it: the way to its thread, and what came back from it.
@@ -55,25 +59,29 @@ pub(crate) struct Port {
 
 // ─── The worker's own realm ─────────────────────────────────────────────────────────────────
 
+fn apply_grant_network(runtime: &mut Runtime, grant: &Grant) {
+    runtime.set_permissions(grant.permissions.clone());
+    runtime.set_cookie_jar(grant.cookie_jar.clone());
+    runtime.set_transport(grant.transport.clone());
+    for pem in &grant.trusted {
+        let _ = runtime.add_trusted_certificates(pem);
+    }
+    runtime.set_proxy_env(grant.proxy.clone());
+}
+
 /// A runtime made a worker's: `self`, `postMessage`, `close`, the `message` listeners.
 fn worker_runtime(name: &str, grant: Grant) -> JsResult<Runtime> {
     let mut runtime = Runtime::new();
-    runtime.set_permissions(grant.permissions.clone());
+    apply_grant_network(&mut runtime, &grant);
     runtime.set_worker_permissions(grant.permissions);
     // What a worker's own workers are, and the page's limits on modules: stated, never left to
     // the realm's defaults, which are those of `verve run`.
     runtime.set_workers_node(grant.node);
     runtime.set_worker_setup(grant.setup);
-    runtime.set_cookie_jar(grant.cookie_jar);
-    runtime.set_transport(grant.transport);
     runtime.set_local_modules(!grant.local_refused);
     if !grant.node {
         runtime.set_web_modules(true);
     }
-    for pem in &grant.trusted {
-        let _ = runtime.add_trusted_certificates(pem);
-    }
-    runtime.set_proxy_env(grant.proxy);
     let context = runtime.context();
     *shared(context).blobs.borrow_mut() = grant.blobs;
     *shared(context).broadcast.borrow_mut() = grant.broadcast;
@@ -156,18 +164,24 @@ fn take_node_globals(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
+fn listener_key(kind: &JsValue, context: &mut Context) -> JsResult<Option<JsString>> {
+    Ok(
+        match kind.to_string(context)?.to_std_string_escaped().as_str() {
+            "message" => Some(js_string!("__listeners")),
+            "error" => Some(js_string!("__error_listeners")),
+            _ => None,
+        },
+    )
+}
+
 fn add_listener(target: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let kind = arg(args, 0).to_string(context)?.to_std_string_escaped();
-    let listener = arg(args, 1);
-    let key = match kind.as_str() {
-        "message" => js_string!("__listeners"),
-        "error" => js_string!("__error_listeners"),
-        _ => return Ok(JsValue::undefined()),
-    };
-    if !listener.is_callable() {
+    let Some(key) = listener_key(&arg(args, 0), context)? else {
         return Ok(JsValue::undefined());
-    }
-    if let Some(list) = target.get(key, context)?.as_object() {
+    };
+    let listener = arg(args, 1);
+    if listener.is_callable()
+        && let Some(list) = target.get(key, context)?.as_object()
+    {
         JsArray::from_object(list)?.push(listener, context)?;
     }
     Ok(JsValue::undefined())
@@ -178,13 +192,10 @@ fn remove_listener(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let kind = arg(args, 0).to_string(context)?.to_std_string_escaped();
-    let listener = arg(args, 1);
-    let key = match kind.as_str() {
-        "message" => js_string!("__listeners"),
-        "error" => js_string!("__error_listeners"),
-        _ => return Ok(JsValue::undefined()),
+    let Some(key) = listener_key(&arg(args, 0), context)? else {
+        return Ok(JsValue::undefined());
     };
+    let listener = arg(args, 1);
     let Some(list) = target.get(key.clone(), context)?.as_object() else {
         return Ok(JsValue::undefined());
     };
@@ -192,9 +203,40 @@ fn remove_listener(
         .into_iter()
         .filter(|l| *l != listener)
         .collect();
-    let fresh = JsArray::from_iter(kept, context);
-    target.set(key, fresh, false, context)?;
+    target.set(key, JsArray::from_iter(kept, context), false, context)?;
     Ok(JsValue::undefined())
+}
+
+fn deliver_event(
+    target: &JsObject,
+    event: &JsObject,
+    prop: JsString,
+    list_key: JsString,
+    context: &mut Context,
+) {
+    crate::dom_events::address_event(event, &target.clone().into());
+    let mut handlers = Vec::new();
+    if let Ok(handler) = target.get(prop, context)
+        && handler.is_callable()
+    {
+        handlers.push(handler);
+    }
+    if let Ok(list) = target.get(list_key, context)
+        && let Ok(list) = entries(&list, context)
+    {
+        handlers.extend(list);
+    }
+    for handler in handlers {
+        if let Err(error) = crate::call(
+            context,
+            &handler,
+            &target.clone().into(),
+            &[event.clone().into()],
+        ) {
+            crate::report(context, &error);
+        }
+    }
+    crate::dom_events::finish_event(event);
 }
 
 /// A `message` event carrying `data`, heard by `target`'s `onmessage` and its listeners.
@@ -207,29 +249,13 @@ fn dispatch_message(target: &JsObject, data: JsValue, context: &mut Context) {
         return;
     };
     crate::dom_events::set_event_field(&event, "data", data);
-    crate::dom_events::address_event(&event, &target.clone().into());
-    let mut handlers = Vec::new();
-    if let Ok(handler) = target.get(js_string!("onmessage"), context)
-        && handler.is_callable()
-    {
-        handlers.push(handler);
-    }
-    if let Ok(list) = target.get(js_string!("__listeners"), context)
-        && let Ok(list) = entries(&list, context)
-    {
-        handlers.extend(list);
-    }
-    for handler in handlers {
-        if let Err(error) = crate::call(
-            context,
-            &handler,
-            &target.clone().into(),
-            &[event.clone().into()],
-        ) {
-            crate::report(context, &error);
-        }
-    }
-    crate::dom_events::finish_event(&event);
+    deliver_event(
+        target,
+        &event,
+        js_string!("onmessage"),
+        js_string!("__listeners"),
+        context,
+    );
 }
 
 /// A plain `Event` of type `error` on the `Worker` `target`, heard by its `onerror` and its
@@ -238,30 +264,13 @@ fn dispatch_error(target: &JsObject, context: &mut Context) {
     let Ok(event) = crate::dom_events::new_event(context, "error") else {
         return;
     };
-    // The `Worker` is the event's target and current target, and the host made it (trusted).
-    crate::dom_events::address_event(&event, &target.clone().into());
-    let mut handlers = Vec::new();
-    if let Ok(handler) = target.get(js_string!("onerror"), context)
-        && handler.is_callable()
-    {
-        handlers.push(handler);
-    }
-    if let Ok(list) = target.get(js_string!("__error_listeners"), context)
-        && let Ok(list) = entries(&list, context)
-    {
-        handlers.extend(list);
-    }
-    for handler in handlers {
-        if let Err(error) = crate::call(
-            context,
-            &handler,
-            &target.clone().into(),
-            &[event.clone().into()],
-        ) {
-            crate::report(context, &error);
-        }
-    }
-    crate::dom_events::finish_event(&event);
+    deliver_event(
+        target,
+        &event,
+        js_string!("onerror"),
+        js_string!("__error_listeners"),
+        context,
+    );
 }
 
 // ─── The worker's thread ────────────────────────────────────────────────────────────────────
@@ -367,6 +376,12 @@ enum ModuleFetch {
     Remote(String),
 }
 
+type FetchBell = (Mutex<bool>, Condvar);
+type FetchReply = (String, Option<Result<String, String>>);
+
+#[derive(Clone, Default, boa_heap::Trace)]
+struct FetchSlot(#[boa_heap(ignore)] Rc<RefCell<FetchReply>>);
+
 /// What a worker fetches the scripts it imports with: its way of fetching, whether its page has
 /// a host hook, the page's origin (when hosted), its way to its page, its grant, and whether its
 /// page let go of it.
@@ -377,17 +392,23 @@ pub(crate) struct Fetcher {
     out: Outbox,
     grant: Grant,
     progress: Arc<Progress>,
+    /// Lazily initialized fetch runtime reused across a burst of remote fetches, dropped once
+    /// the turn settles so idle workers keep no extra runtime or reactor thread.
+    remote_client: RefCell<Option<(Runtime, Arc<FetchBell>)>>,
 }
 
 impl Fetcher {
+    fn release_client(&self) {
+        self.remote_client.borrow_mut().take();
+    }
+
     /// Fetches a same-origin ES module dependency at `url`, waited for.
     fn fetch_module(&self, url: &url::Url) -> Result<String, String> {
         match &self.mode {
             ModuleFetch::None => Err(format!("'{url}' cannot be fetched by this worker")),
             ModuleFetch::Hosted => self.ask_host(url, crate::WorkerScriptKind::SameOrigin),
             ModuleFetch::Remote(origin) => {
-                fetch_remote_url(url, Some(origin), &self.grant, &self.progress)
-                    .map(|(text, _)| text)
+                self.fetch_remote(url, Some(origin)).map(|(text, _)| text)
             }
         }
     }
@@ -422,9 +443,80 @@ impl Fetcher {
             && let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
             && self.grant.permissions.allows_outbound(host, port)
         {
-            return fetch_remote_url(url, None, &self.grant, &self.progress).map(|(text, _)| text);
+            return self.fetch_remote(url, None).map(|(text, _)| text);
         }
         Err(format!("'{url}' cannot be fetched by this worker"))
+    }
+
+    /// Fetches an `http:`/`https:` script or ES module via native `fetch_internal` + condvar
+    /// waker (no JS `eval`, no 5 ms polling), honoring permissions, CAs, proxy, cookies,
+    /// transport, and same-origin redirect rules.
+    fn fetch_remote(
+        &self,
+        url: &url::Url,
+        expected_origin: Option<&str>,
+    ) -> Result<(String, Option<url::Url>), String> {
+        if let Some(origin) = expected_origin
+            && url.origin().ascii_serialization() != origin
+        {
+            return Err(format!(
+                "cross-origin module '{url}' cannot be loaded from '{origin}'"
+            ));
+        }
+        let mut client = self.remote_client.borrow_mut();
+        let outcome = (|| {
+            let (rt, bell) = client.get_or_insert_with(|| {
+                let mut rt = Runtime::new();
+                apply_grant_network(&mut rt, &self.grant);
+                let bell = Arc::new(FetchBell::default());
+                let ring = Arc::clone(&bell);
+                rt.set_waker(Some(Arc::new(move || {
+                    if let Ok(mut rung) = ring.0.lock() {
+                        *rung = true;
+                        ring.1.notify_one();
+                    }
+                })));
+                (rt, bell)
+            });
+            let slot = FetchSlot::default();
+            let cx = rt.context();
+            let u = js_text(url.as_str());
+            let p = fetch_internal(cx, &u, &JsValue::undefined(), InternalFetch::of_realm(cx));
+            when(cx, p.into(), slot.clone(), on_fetch_res, set_fetch_err)
+                .map_err(|e| e.to_string())?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if self.progress.cancelled.load(Ordering::SeqCst) {
+                    return Err("worker terminated".to_owned());
+                }
+                rt.run_due();
+                rt.run_microtasks();
+                let mut st = slot.0.borrow_mut();
+                if let Some(done) = st.1.take() {
+                    return done.map(|body| (std::mem::take(&mut st.0), body));
+                }
+                drop(st);
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(format!("timed out fetching '{url}'"));
+                };
+                let nap = left.min(Duration::from_millis(20));
+                if let Ok(rung) = bell.0.lock()
+                    && let Ok((mut rung, _)) = bell.1.wait_timeout_while(rung, nap, |r| !*r)
+                {
+                    *rung = false;
+                }
+            }
+        })();
+        let (final_url, body) = outcome.inspect_err(|_| *client = None)?;
+        let parsed = url::Url::parse(&final_url).ok();
+        if let (Some(origin), Some(p)) = (expected_origin, &parsed)
+            && p.origin().ascii_serialization() != origin
+        {
+            return Err(format!(
+                "the script was redirected to '{p}', which is of another origin"
+            ));
+        }
+        Ok((body, parsed))
     }
 
     fn ask_host(&self, url: &url::Url, kind: crate::WorkerScriptKind) -> Result<String, String> {
@@ -438,9 +530,7 @@ impl Fetcher {
             }
             match reply_rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(fetched) => return fetched,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err("the page is gone".to_owned());
-                }
+                Err(RecvTimeoutError::Disconnected) => return Err("the page is gone".to_owned()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
@@ -468,89 +558,41 @@ struct Launch {
     self_wake: std::sync::Weak<std::sync::Mutex<Sender<ToWorker>>>,
 }
 
-/// Fetches an `http:`/`https:` script or ES module on a worker thread, honoring the worker's
-/// network permissions, trusted CAs, proxy configuration, cookie jar, and (when `expected_origin`
-/// is `Some`) same-origin and same-origin-redirect rules.
-fn fetch_remote_url(
-    url: &url::Url,
-    expected_origin: Option<&str>,
-    grant: &Grant,
-    progress: &Progress,
-) -> Result<(String, Option<url::Url>), String> {
-    if let Some(expected_origin) = expected_origin
-        && url.origin().ascii_serialization() != expected_origin
-    {
-        return Err(format!(
-            "cross-origin module '{url}' cannot be loaded from '{expected_origin}'"
-        ));
+fn on_fetch_res(slot: &FetchSlot, res: JsValue, cx: &mut Context) -> JsResult<JsValue> {
+    let final_url = match get(&res, "url", cx)? {
+        v if v.is_null_or_undefined() => String::new(),
+        v => v.to_string(cx)?.to_std_string_escaped(),
+    };
+    if !get(&res, "ok", cx)?.to_boolean() {
+        let status = get(&res, "status", cx)?.as_number().unwrap_or(0.) as u16;
+        slot.0.borrow_mut().1 = Some(Err(format!("HTTP status {status} fetching '{final_url}'")));
+        return Ok(JsValue::undefined());
     }
-    let mut fetcher = Runtime::new();
-    fetcher.set_permissions(grant.permissions.clone());
-    fetcher.set_cookie_jar(grant.cookie_jar.clone());
-    fetcher.set_transport(grant.transport.clone());
-    for pem in &grant.trusted {
-        let _ = fetcher.add_trusted_certificates(pem);
-    }
-    fetcher.set_proxy_env(grant.proxy.clone());
-    let target = serde_json::to_string(url.as_str()).map_err(|e| e.to_string())?;
-    let code = format!(
-        "globalThis.__r = null;
-         fetch({target})
-           .then(async (res) => {{
-             const body = await res.text();
-             globalThis.__r = {{ ok: res.ok, status: res.status, url: res.url, body }};
-           }})
-           .catch((err) => {{
-             globalThis.__r = {{ err: String(err && err.message ? err.message : err) }};
-           }});"
-    );
-    fetcher.eval(&code)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if progress.cancelled.load(Ordering::SeqCst) {
-            return Err("worker terminated".to_owned());
-        }
-        fetcher.run_due();
-        fetcher.run_workers();
-        let ready = fetcher
-            .eval("globalThis.__r !== null")
-            .map(|v| v.to_boolean())
-            .unwrap_or(false);
-        if ready {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(format!("timed out fetching '{url}'"));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let err = crate::print(&fetcher.eval("globalThis.__r.err || ''")?);
-    if !err.is_empty() {
-        return Err(err);
-    }
-    let ok = fetcher.eval("Boolean(globalThis.__r.ok)")?.to_boolean();
-    let status = fetcher
-        .eval("Number(globalThis.__r.status)")?
-        .as_number()
-        .unwrap_or(0.0) as u16;
-    if !ok {
-        return Err(format!("HTTP status {status} fetching '{url}'"));
-    }
-    let final_url = crate::print(&fetcher.eval("String(globalThis.__r.url || '')")?);
-    let parsed_final = (!final_url.is_empty())
-        .then(|| url::Url::parse(&final_url).ok())
-        .flatten();
-    if let (Some(expected_origin), Some(parsed)) = (expected_origin, &parsed_final)
-        && parsed.origin().ascii_serialization() != expected_origin
-    {
-        return Err(format!(
-            "the script was redirected to '{parsed}', which is of another origin"
-        ));
-    }
-    Ok((
-        crate::print(&fetcher.eval("String(globalThis.__r.body)")?),
-        parsed_final,
-    ))
+    slot.0.borrow_mut().0 = final_url;
+    let text = invoke(&res, "text", &[], cx)?;
+    when(
+        cx,
+        text,
+        slot.clone(),
+        |slot, body, cx| {
+            slot.0.borrow_mut().1 = Some(Ok(body.to_string(cx)?.to_std_string_escaped()));
+            Ok(JsValue::undefined())
+        },
+        set_fetch_err,
+    )?;
+    Ok(JsValue::undefined())
+}
+
+fn set_fetch_err(slot: &FetchSlot, err: JsValue, cx: &mut Context) -> JsResult<JsValue> {
+    let msg = err
+        .as_object()
+        .and_then(|o| o.get(js_string!("message"), cx).ok())
+        .filter(|m| m.to_boolean())
+        .unwrap_or(err)
+        .to_string(cx)
+        .map_or_else(|_| "fetch failed".to_owned(), |s| s.to_std_string_escaped());
+    slot.0.borrow_mut().1 = Some(Err(msg));
+    Ok(JsValue::undefined())
 }
 
 /// Installs the ESM `ModuleSource` hook for a hosted or standalone remote module worker, caching
@@ -559,11 +601,9 @@ fn install_worker_module_source(
     runtime: &mut Runtime,
     entry_url: &str,
     entry_source: &str,
-    fetcher: std::rc::Rc<Fetcher>,
+    fetcher: Rc<Fetcher>,
 ) {
-    use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::rc::Rc;
 
     if matches!(fetcher.mode, ModuleFetch::None) {
         return;
@@ -606,9 +646,18 @@ fn worker_thread(
     } = launch;
     let out = Outbox { out, wake };
     let startup = Startup(&progress);
+    let fetcher = Rc::new(Fetcher {
+        mode: module_fetch,
+        hosted,
+        page_origin,
+        out: out.clone(),
+        grant: grant.clone(),
+        progress: Arc::clone(&progress),
+        remote_client: RefCell::new(None),
+    });
     if let Some(entry_url) = remote_entry {
         let origin = entry_url.origin().ascii_serialization();
-        match fetch_remote_url(&entry_url, Some(&origin), &grant, &progress) {
+        match fetcher.fetch_remote(&entry_url, Some(&origin)) {
             Ok((text, final_url)) => {
                 script = text;
                 if let Some(final_url) = final_url {
@@ -624,7 +673,6 @@ fn worker_thread(
             }
         }
     }
-    let grant_for_fetch = grant.clone();
     let setup = grant.setup;
     let mut runtime = match worker_runtime(&name, grant) {
         Ok(runtime) => runtime,
@@ -654,63 +702,45 @@ fn worker_thread(
             let _ = tx.send(ToWorker::Wake);
         }
     })));
-    let fetcher = std::rc::Rc::new(Fetcher {
-        mode: module_fetch,
-        hosted,
-        page_origin,
-        out: Outbox {
-            out: out.out.clone(),
-            wake: out.wake.clone(),
-        },
-        grant: grant_for_fetch,
-        progress: Arc::clone(&progress),
-    });
     let base = url::Url::parse(&url).ok();
-    let opaque_id = match base.as_ref() {
-        Some(parsed) if parsed.scheme() == "blob" => match shared(runtime.context())
-            .blobs
-            .borrow()
-            .origin(parsed.as_str())
-        {
-            Some(crate::origin::OriginValue::Opaque(id)) => id,
-            _ => crate::origin::fresh_opaque_id(),
-        },
-        _ => crate::origin::fresh_opaque_id(),
-    };
+    let opaque_id = base
+        .as_ref()
+        .filter(|p| p.scheme() == "blob")
+        .and_then(
+            |p| match shared(runtime.context()).blobs.borrow().origin(p.as_str()) {
+                Some(crate::origin::OriginValue::Opaque(id)) => Some(id),
+                _ => None,
+            },
+        )
+        .unwrap_or_else(crate::origin::fresh_opaque_id);
     if let Some(port) = shared(runtime.context()).port.borrow_mut().as_mut() {
         port.scope = scope::Scope {
             base: base.clone(),
             module,
-            fetcher: Some(std::rc::Rc::clone(&fetcher)),
+            fetcher: Some(Rc::clone(&fetcher)),
             opaque_id,
         };
     }
     if let Some(setup) = setup
-        && let Err(error) = setup(&mut runtime, base.as_ref())
+        && let Err(e) = setup(&mut runtime, base.as_ref())
     {
-        let _ = out.send(FromWorker::Console(
-            Level::Error,
-            format!("[worker] {error}"),
-        ));
+        let _ = out.send(FromWorker::Console(Level::Error, format!("[worker] {e}")));
     }
     if module {
-        install_worker_module_source(&mut runtime, &url, &script, fetcher);
+        install_worker_module_source(&mut runtime, &url, &script, Rc::clone(&fetcher));
     }
     let evaluated = if module {
         runtime
             .load_esm(std::path::Path::new(&url), &script)
             .map(|promise| {
-                // A module whose graph does not load (a static import of what a worker may not
-                // have, say) is a worker that never ran: its page's `Worker` hears `error`.
                 let unloaded = matches!(
                     promise.state(),
                     boa_engine::builtins::promise::PromiseState::Rejected(_)
                 );
-                let rejected =
-                    crate::native::function(runtime.context(), "", 1, |_, args, context| {
-                        crate::report(context, &JsError::from_opaque(arg(args, 0)));
-                        Ok(JsValue::undefined())
-                    });
+                let rejected = function(runtime.context(), "", 1, |_, args, cx| {
+                    crate::report(cx, &JsError::from_opaque(arg(args, 0)));
+                    Ok(JsValue::undefined())
+                });
                 let _ = promise.then(
                     None,
                     boa_engine::object::builtins::JsFunction::from_object(rejected),
@@ -726,10 +756,11 @@ fn worker_thread(
             .map_err(|error| crate::describe(runtime.context(), &error))
     };
     runtime.run_microtasks();
-    if let Err(error) = &evaluated {
+    fetcher.release_client();
+    if let Err(e) = &evaluated {
         let _ = out.send(FromWorker::Console(
             Level::Error,
-            format!("[worker] Uncaught {error}"),
+            format!("[worker] Uncaught {e}"),
         ));
     }
     if !flush(&mut runtime, &out, &progress) {
@@ -745,9 +776,10 @@ fn worker_thread(
     loop {
         // Asleep until a message comes or a timer is due — a worker with workers of its own
         // looks in on them now and then.
-        let wait = runtime.next_due().map(|due| (due - runtime.now()).max(0.));
-        let first = match wait {
-            Some(ms) => match inbox.recv_timeout(Duration::from_secs_f64(ms / 1000.)) {
+        let first = match runtime.next_due() {
+            Some(due) => match inbox.recv_timeout(Duration::from_secs_f64(
+                (due - runtime.now()).max(0.) / 1000.,
+            )) {
                 Ok(message) => Some(message),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -757,26 +789,22 @@ fn worker_thread(
                 Err(_) => return,
             },
         };
-        let mut messages: Vec<ToWorker> = first.into_iter().collect();
-        while let Ok(message) = inbox.try_recv() {
-            messages.push(message);
-        }
+        let messages: Vec<_> = first.into_iter().chain(inbox.try_iter()).collect();
         for message in messages {
             match message {
                 ToWorker::Terminate => return,
                 ToWorker::Wake => {}
                 ToWorker::Message(cloned) => {
                     match cloned.to_value(runtime.context()) {
-                        Ok(data) => {
-                            let global = runtime.context().global_object();
-                            dispatch_message(&global, data, runtime.context());
-                        }
+                        Ok(data) => dispatch_message(
+                            &runtime.context().global_object(),
+                            data,
+                            runtime.context(),
+                        ),
                         Err(error) => crate::report(runtime.context(), &error),
                     }
                     runtime.run_microtasks();
                     let open = flush(&mut runtime, &out, &progress);
-                    // Done with only once what it answered is on its way: a page that sees no
-                    // message pending never misses the answer to one.
                     progress.pending.fetch_sub(1, Ordering::SeqCst);
                     if !open {
                         return;
@@ -787,6 +815,7 @@ fn worker_thread(
         runtime.run_workers();
         runtime.run_due();
         runtime.run_microtasks();
+        fetcher.release_client();
         if !flush(&mut runtime, &out, &progress) {
             return;
         }
@@ -794,6 +823,7 @@ fn worker_thread(
 }
 
 /// The worker's way to its page: every send wakes the page's host.
+#[derive(Clone)]
 struct Outbox {
     out: Sender<FromWorker>,
     wake: Arc<crate::WakeSlot>,
@@ -953,11 +983,14 @@ impl Start {
 
     /// The script did not come: the page's `Worker` gets an `error` event and nothing runs.
     fn fail(self, reason: &str) {
-        let out = Outbox {
-            out: self.out,
-            wake: self.launch.wake,
-        };
-        tell_failure(&out, &self.progress, reason);
+        tell_failure(
+            &Outbox {
+                out: self.out,
+                wake: self.launch.wake,
+            },
+            &self.progress,
+            reason,
+        );
     }
 }
 
@@ -1135,17 +1168,14 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         return Err(type_error("Worker type must be classic or module"));
     }
     let (script, absolute) = resolve_script(&url, context)?;
-    let name = match options.as_object() {
-        Some(o) => o.get(js_string!("name"), context)?,
-        None => JsValue::undefined(),
-    };
-    let name = if name.is_undefined() {
+    let name_val = get(&options, "name", context)?;
+    let name = if name_val.is_undefined() {
         String::new()
     } else {
-        name.to_string(context)?.to_std_string_escaped()
+        name_val.to_string(context)?.to_std_string_escaped()
     };
     let (to, inbox) = mpsc::channel();
-    let to = Arc::new(std::sync::Mutex::new(to));
+    let to = Arc::new(Mutex::new(to));
     let self_wake = Arc::downgrade(&to);
     let (out, from) = mpsc::channel();
     let progress = Arc::new(Progress::starting());
@@ -1162,31 +1192,23 @@ fn construct_worker(this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         Script::Remote(addr) => ModuleFetch::Remote(addr.origin().ascii_serialization()),
         _ => ModuleFetch::None,
     };
-    let (hosted, page_origin) = {
-        let host = shared(context).worker_host.borrow().clone();
-        match host {
-            Some(host) => {
-                let origin = (host.document)().map(|doc| (host.origin)(&doc));
-                (true, origin)
-            }
-            None => (false, None),
-        }
-    };
-    let launch = Launch {
-        name,
-        script: String::new(),
-        remote_entry: None,
-        url: named,
-        module,
-        module_fetch,
-        hosted,
-        page_origin,
-        grant: grant_of(context),
-        wake: shared(context).wake.clone(),
-        self_wake,
-    };
+    let host = shared(context).worker_host.borrow().clone();
+    let hosted = host.is_some();
+    let page_origin = host.and_then(|h| (h.document)().map(|doc| (h.origin)(&doc)));
     let start = Start {
-        launch,
+        launch: Launch {
+            name,
+            script: String::new(),
+            remote_entry: None,
+            url: named,
+            module,
+            module_fetch,
+            hosted,
+            page_origin,
+            grant: grant_of(context),
+            wake: shared(context).wake.clone(),
+            self_wake,
+        },
         inbox,
         out,
         progress: Arc::clone(&progress),
@@ -1264,16 +1286,12 @@ const WORKER_METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
         Ok(JsValue::undefined())
     }),
     ("addEventListener", 2, |this, args, cx| {
-        match this.as_object() {
-            Some(object) => add_listener(&object, args, cx),
-            None => Ok(JsValue::undefined()),
-        }
+        this.as_object()
+            .map_or(Ok(JsValue::undefined()), |o| add_listener(&o, args, cx))
     }),
     ("removeEventListener", 2, |this, args, cx| {
-        match this.as_object() {
-            Some(object) => remove_listener(&object, args, cx),
-            None => Ok(JsValue::undefined()),
-        }
+        this.as_object()
+            .map_or(Ok(JsValue::undefined()), |o| remove_listener(&o, args, cx))
     }),
 ];
 
@@ -1293,7 +1311,7 @@ fn gather(page: &Context) {
 /// later beat — and stops at `deadline`, at least one message heard: what four workers sent in
 /// one beat is heard over the next few, rather than all at once in one that holds the window.
 /// Answers whether anything was heard.
-pub(crate) fn run_workers(page: &mut Context, deadline: Option<std::time::Instant>) -> bool {
+pub(crate) fn run_workers(page: &mut Context, deadline: Option<Instant>) -> bool {
     gather(page);
     let mut busy = false;
     loop {
@@ -1301,75 +1319,67 @@ pub(crate) fn run_workers(page: &mut Context, deadline: Option<std::time::Instan
         let next = {
             let state = shared(page);
             let mut workers = state.workers.borrow_mut();
-            let mut found = None;
-            for slot in workers.iter_mut() {
-                if let Some(event) = slot.heard.pop_front() {
-                    found = Some((slot.id, slot.object.clone(), event));
-                    break;
-                }
-            }
-            if let Some((id, ..)) = found {
-                // The one heard from goes to the back of the line.
-                if let Some(at) = workers.iter().position(|w| w.id == id) {
-                    let slot = workers.remove(at);
-                    workers.push(slot);
-                }
-            }
-            found
+            let hit = workers
+                .iter_mut()
+                .enumerate()
+                .find_map(|(i, s)| s.heard.pop_front().map(|e| (i, s.id, s.object.clone(), e)));
+            hit.map(|(i, id, object, event)| {
+                let slot = workers.remove(i);
+                workers.push(slot);
+                (id, object, event)
+            })
         };
         let Some((id, object, event)) = next else {
             break;
         };
         busy = true;
-        {
-            match event {
-                FromWorker::Message(cloned) => match cloned.to_value(page) {
-                    Ok(data) => dispatch_message(&object, data, page),
-                    Err(error) => crate::report(page, &error),
-                },
-                FromWorker::Console(level, text) => crate::console_line(page, level, text),
-                FromWorker::FetchScript(dep_url, kind, reply_tx) => {
-                    let host = shared(page).worker_host.borrow().clone();
-                    let document = host.as_ref().and_then(|h| (h.document)());
-                    match (host, document) {
-                        (Some(host), Some(doc)) => {
-                            let page_origin = (host.origin)(&doc);
-                            let same_origin_only = kind == crate::WorkerScriptKind::SameOrigin;
-                            if same_origin_only
-                                && (page_origin == "null" || (host.origin)(&dep_url) != page_origin)
-                            {
-                                let _ = reply_tx.send(Err(format!(
-                                    "cross-origin module '{dep_url}' cannot be loaded from '{page_origin}'"
-                                )));
-                            } else {
-                                (host.source)(
-                                    &dep_url,
-                                    kind,
-                                    Box::new(move |fetched| {
-                                        let _ = reply_tx.send(fetched.map(|s| s.text));
-                                    }),
-                                );
-                            }
-                        }
-                        _ => {
-                            let _ = reply_tx.send(Err("no worker host".to_owned()));
+        match event {
+            FromWorker::Message(cloned) => match cloned.to_value(page) {
+                Ok(data) => dispatch_message(&object, data, page),
+                Err(error) => crate::report(page, &error),
+            },
+            FromWorker::Console(level, text) => crate::console_line(page, level, text),
+            FromWorker::FetchScript(dep_url, kind, reply_tx) => {
+                let host = shared(page).worker_host.borrow().clone();
+                let document = host.as_ref().and_then(|h| (h.document)());
+                match (host, document) {
+                    (Some(host), Some(doc)) => {
+                        let page_origin = (host.origin)(&doc);
+                        let same_origin_only = kind == crate::WorkerScriptKind::SameOrigin;
+                        if same_origin_only
+                            && (page_origin == "null" || (host.origin)(&dep_url) != page_origin)
+                        {
+                            let _ = reply_tx.send(Err(format!(
+                                "cross-origin module '{dep_url}' cannot be loaded from '{page_origin}'"
+                            )));
+                        } else {
+                            (host.source)(
+                                &dep_url,
+                                kind,
+                                Box::new(move |fetched| {
+                                    let _ = reply_tx.send(fetched.map(|s| s.text));
+                                }),
+                            );
                         }
                     }
-                }
-                FromWorker::Failed(reason) => {
-                    crate::console_line(
-                        page,
-                        Level::Error,
-                        format!("Failed to load worker script: {reason}"),
-                    );
-                    dispatch_error(&object, page);
-                }
-                FromWorker::Closed => {
-                    shared(page).workers.borrow_mut().retain(|w| w.id != id);
+                    _ => {
+                        let _ = reply_tx.send(Err("no worker host".to_owned()));
+                    }
                 }
             }
+            FromWorker::Failed(reason) => {
+                crate::console_line(
+                    page,
+                    Level::Error,
+                    format!("Failed to load worker script: {reason}"),
+                );
+                dispatch_error(&object, page);
+            }
+            FromWorker::Closed => {
+                shared(page).workers.borrow_mut().retain(|w| w.id != id);
+            }
         }
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
     }
@@ -1400,10 +1410,7 @@ pub(crate) fn next_due(page: &Context, woken: bool) -> Option<crate::Millis> {
                 at => Some((at as f64 - now).max(0.)),
             }
         };
-        next = match (next, due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        next = next.into_iter().chain(due).min_by(f64::total_cmp);
     }
     next
 }
@@ -1421,19 +1428,19 @@ pub(crate) fn alive(page: &Context) -> bool {
 /// A worker is at work while it has a message or its script to finish, or a timer that falls due
 /// before `timeout` is up: a message it answered by arming a timer is not done with yet.
 pub(crate) fn wait(page: &Context, timeout: Duration) -> bool {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     loop {
         // Whether any worker is at work is read before what it sent is gathered: a worker sends
         // before it stops counting as at work, so one seen idle has already sent all it will.
         let working = is_working(page, timeout.saturating_sub(started.elapsed()));
         gather(page);
-        if crate::messaging::has_pending(page)
+        let pending = crate::messaging::has_pending(page)
             || shared(page)
                 .workers
                 .borrow()
                 .iter()
-                .any(|w| !w.heard.is_empty())
-        {
+                .any(|w| !w.heard.is_empty());
+        if pending {
             return true;
         }
         if !working || started.elapsed() >= timeout {
@@ -1447,11 +1454,8 @@ pub(crate) fn wait(page: &Context, timeout: Duration) -> bool {
 fn is_working(page: &Context, horizon: Duration) -> bool {
     let until = epoch_ms() + horizon.as_secs_f64() * 1000.;
     shared(page).workers.borrow().iter().any(|w| {
-        w.progress.pending.load(Ordering::SeqCst) > 0
-            || match w.progress.next_timer.load(Ordering::SeqCst) {
-                0 => false,
-                at => at as f64 <= until,
-            }
+        let at = w.progress.next_timer.load(Ordering::SeqCst);
+        w.progress.pending.load(Ordering::SeqCst) > 0 || (at != 0 && at as f64 <= until)
     })
 }
 

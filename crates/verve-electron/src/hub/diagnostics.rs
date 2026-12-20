@@ -45,11 +45,11 @@ fn brief(value: &dyn Debug) -> String {
     out.text
 }
 
-/// How many arguments a message carries: they travel as the one array [`ipc::pack`] made.
+/// How many arguments a message carries, without re-materializing [`ipc::pack`]'s payload.
 ///
 /// [`ipc::pack`]: crate::ipc
 fn count(args: &[Cloned]) -> usize {
-    args.first().and_then(Cloned::array_len).unwrap_or(0)
+    crate::ipc::arg_count(args)
 }
 
 impl Hub {

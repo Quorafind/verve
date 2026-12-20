@@ -441,6 +441,8 @@ fn draw_window(hub: &Arc<Hub>, inspectors: &mut Inspectors, window: &Window, cx:
     if let Some(update) = &view.update {
         let page = (view.ime_rect, view.applied, &view.gliding[..]);
         window.show_page(update.snapshot.clone(), page, cx);
+    } else {
+        window.ack_frame(view.applied, &view.gliding, cx);
     }
     // The pictures first: the list that names them is drawn with them.
     window.show_images(view.images, cx);

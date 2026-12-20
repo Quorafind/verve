@@ -229,6 +229,11 @@ fn run_headless_check(url: String, screenshot: Option<PathBuf>, timeout: Duratio
 fn run_gui(initial_urls: Vec<String>) -> ExitCode {
     verve_webview::prewarm_gpu();
     verve_dom::canvas::prewarm_system_font_database();
+    let _ = std::thread::Builder::new()
+        .name("realm-prewarm".into())
+        .spawn(|| {
+            let _ = verve::warm_realm_snapshot();
+        });
     let urls = if initial_urls.is_empty() {
         vec![START_URL.to_owned()]
     } else {

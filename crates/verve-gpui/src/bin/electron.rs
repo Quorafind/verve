@@ -182,7 +182,13 @@ fn boot_traced(
     verve_electron::trace::mark(verve_electron::trace::Point::ArgsParsed);
     if warm_gpu {
         verve_gpui::prewarm_gpu();
+        verve_dom::canvas::prewarm_system_font_database();
     }
+    let _ = std::thread::Builder::new()
+        .name("realm-prewarm".into())
+        .spawn(|| {
+            let _ = verve::warm_realm_snapshot();
+        });
     let booted = launcher::boot(start);
     verve_electron::trace::mark(verve_electron::trace::Point::Booted);
     booted

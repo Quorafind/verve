@@ -13,10 +13,10 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use boa_engine::heap::{HeapBox, HeapObj};
+use boa_engine::heap::HeapObj;
 use boa_engine::object::builtins::{JsFunction, JsPromise};
 use boa_engine::property::PropertyDescriptor;
-use boa_engine::{Context, JsObject, JsResult, JsString, JsValue, js_string};
+use boa_engine::{Context, JsData, JsObject, JsResult, JsValue, js_string};
 use boa_heap::Trace;
 use verve::clone::Cloned;
 use verve::events::emitter_init;
@@ -39,6 +39,16 @@ pub(crate) struct IpcState {
     class: JsObject,
     /// `WebFrameMain`.
     pub(crate) frame_class: JsObject,
+    /// Shared prototype for `IpcMainEvent` / `IpcMainInvokeEvent` carrying `preventDefault` and
+    /// default `defaultPrevented: false`.
+    event_proto: JsObject,
+    /// Cached stateless getter for `event.senderFrame`, reading [`IpcEventData`] from `this`.
+    sender_frame_getter: JsObject,
+    /// Cached stateless method for `event.reply`, reading [`IpcEventData`] from `this`.
+    reply_fn: JsObject,
+    /// Cached stateless getter/setter for `sendSync`'s `event.returnValue`.
+    return_value_getter: JsObject,
+    return_value_setter: JsObject,
     /// For each `IpcMainImpl` that has handlers, by channel.
     handlers: RefCell<Vec<(JsObject, HashMap<String, Handler>)>>,
     /// The objects of the pages that are open.
@@ -89,10 +99,22 @@ pub(crate) fn state(context: &mut Context) -> JsResult<Rc<IpcState>> {
         },
     )?;
     let ipc_main = class.construct(&[], None, context)?;
+    let event_proto = make_event_proto(context)?;
+    let sender_frame_getter = native::function(context, "get senderFrame", 0, sender_frame_get);
+    let reply_fn = native::function(context, "reply", 1, reply_method);
+    let return_value_getter = native::function(context, "get returnValue", 0, |_, _, _| {
+        Ok(JsValue::undefined())
+    });
+    let return_value_setter = native::function(context, "set returnValue", 1, set_return_value);
     let made = Rc::new(IpcState {
         ipc_main,
         class,
         frame_class: web_frame_main::make_class(context)?,
+        event_proto,
+        sender_frame_getter,
+        reply_fn,
+        return_value_getter,
+        return_value_setter,
         handlers: RefCell::new(Vec::new()),
         pages: RefCell::new(BTreeMap::new()),
         last_sync: RefCell::new(None),
@@ -211,57 +233,95 @@ enum Heard {
     Post,
 }
 
+/// Native backing data stored on each `IpcMainEvent` / `IpcMainInvokeEvent` instance so the
+/// shared per-realm accessors (`senderFrame`, `reply`, `returnValue`) need no per-message
+/// Rust closures.
+#[derive(Trace, JsData)]
+struct IpcEventData {
+    #[boa_heap(ignore)]
+    id: ContentsId,
+    frame: HeapObj,
+    /// Held only by `sendSync` events: when the event object is collected with the reply unsent,
+    /// this `Rc` drops with the event and wakes the waiting page with `NEVER_SENT`.
+    #[boa_heap(ignore)]
+    sync_reply: RefCell<Option<Rc<Reply>>>,
+}
+
+/// Shared prototype for IPC events in this realm: provides `preventDefault()` and the default
+/// non-enumerable `defaultPrevented: false` without rebuilding them per message.
+fn make_event_proto(context: &mut Context) -> JsResult<JsObject> {
+    let proto = native::object(context);
+    native::hidden(&proto, js_string!("defaultPrevented"), false, context)?;
+    let prevent = native::function(context, "preventDefault", 0, |this, _, cx| {
+        if let Some(event) = this.as_object() {
+            native::hidden(&event, js_string!("defaultPrevented"), true, cx)?;
+        }
+        Ok(JsValue::undefined())
+    });
+    native::hidden(&proto, js_string!("preventDefault"), prevent, context)?;
+    Ok(proto)
+}
+
 /// A fresh event for a message from page `id`: an `IpcMainEvent`, or an `IpcMainInvokeEvent`.
+///
+/// Uses a shared per-realm prototype, shared Boa shape transition tree, and cached stateless
+/// accessors backed by [`IpcEventData`] while preserving exact own-property order (`Object.keys`)
+/// and descriptor semantics from Electron 39.8.10.
 fn make_event(
     kind: Heard,
     page: &Contents,
     id: ContentsId,
+    sync_reply: Option<Rc<Reply>>,
     context: &mut Context,
 ) -> JsResult<JsObject> {
-    let event = define::event(context)?;
-    let fields = [
-        ("type", js_text("frame")),
-        ("sender", page.object.clone().into()),
-    ];
-    let rest: [(&str, JsValue); 3] = [
-        ("frameId", MAIN_FRAME.into()),
-        ("processId", ipc::process_id(id).into()),
-        ("frameTreeNodeId", MAIN_FRAME.into()),
-    ];
-    for (name, value) in fields {
-        event.set(JsString::from(name), value, false, context)?;
-    }
+    let state = state(context)?;
+    let root_shape = context.root_shape().clone();
+    let event: JsObject = JsObject::from_proto_and_data_with_shared_shape_in(
+        &root_shape,
+        Some(state.event_proto.clone()),
+        IpcEventData {
+            id,
+            frame: HeapObj::from_js_object(page.frame.clone()),
+            sync_reply: RefCell::new(sync_reply),
+        },
+        context.heap_mut(),
+    )
+    .upcast();
+    event.set(js_string!("type"), js_string!("frame"), false, context)?;
+    event.set(js_string!("sender"), page.object.clone(), false, context)?;
     // The frame is `null` once the sender is gone, whenever it is asked.
-    let frame = native::closure(
-        context,
-        "get senderFrame",
-        0,
-        sender_frame,
-        (id, HeapObj::from_js_object(page.frame.clone())),
-    );
     let accessor = PropertyDescriptor::builder()
-        .get(frame)
+        .get(state.sender_frame_getter.clone())
         .enumerable(true)
         .configurable(true);
     event.define_property_or_throw(js_string!("senderFrame"), accessor, context)?;
-    for (name, value) in rest {
-        event.set(JsString::from(name), value, false, context)?;
-    }
+    event.set(js_string!("frameId"), MAIN_FRAME, false, context)?;
+    event.set(js_string!("processId"), ipc::process_id(id), false, context)?;
+    event.set(js_string!("frameTreeNodeId"), MAIN_FRAME, false, context)?;
     if matches!(kind, Heard::Send | Heard::Sync) {
-        let reply = native::closure(context, "reply", 1, reply, id);
-        event.set(js_string!("reply"), reply, false, context)?;
+        event.set(js_string!("reply"), state.reply_fn.clone(), false, context)?;
+    }
+    if kind == Heard::Sync {
+        let accessor = PropertyDescriptor::builder()
+            .get(state.return_value_getter.clone())
+            .set(state.return_value_setter.clone())
+            .enumerable(false)
+            .configurable(true);
+        event.define_property_or_throw(js_string!("returnValue"), accessor, context)?;
     }
     Ok(event)
 }
 
-fn sender_frame(
-    _: &JsValue,
-    _: &[JsValue],
-    (id, frame): &(ContentsId, HeapObj),
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    if contents_ipc::is_open(context, *id) {
-        Ok(frame.to_js_object().into())
+fn sender_frame_get(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some((id, frame)) = this.as_object().and_then(|object| {
+        object
+            .downcast_ref::<IpcEventData>()
+            .map(|data| (data.id, data.frame.to_js_object()))
+    }) else {
+        return Ok(JsValue::null());
+    };
+    if contents_ipc::is_open(context, id) {
+        Ok(frame.into())
     } else {
         Ok(JsValue::null())
     }
@@ -269,14 +329,15 @@ fn sender_frame(
 
 /// `event.reply(channel, ...args)`: a message back to the page the event came from, if it is
 /// still there.
-fn reply(
-    _: &JsValue,
-    args: &[JsValue],
-    id: &ContentsId,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    if contents_ipc::is_open(context, *id) {
-        contents_ipc::send(context, *id, args)?;
+fn reply_method(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(id) = this
+        .as_object()
+        .and_then(|object| object.downcast_ref::<IpcEventData>().map(|data| data.id))
+    else {
+        return Ok(JsValue::undefined());
+    };
+    if contents_ipc::is_open(context, id) {
+        contents_ipc::send(context, id, args)?;
     }
     Ok(JsValue::undefined())
 }
@@ -334,7 +395,7 @@ fn send_heard(
     args: Vec<JsValue>,
     ports: Option<Vec<PortEnd>>,
 ) -> JsResult<()> {
-    let event = make_event(kind, page, id, context)?;
+    let event = make_event(kind, page, id, None, context)?;
     if let Some(ports) = ports {
         let list = message_port_main::adopt_all(ports, context)?;
         event.set(js_string!("ports"), list, false, context)?;
@@ -371,16 +432,6 @@ fn emit_chain(
 
 // ---------- sendSync ----------
 
-/// What a `sendSync` is answered with, held by the event's `returnValue` setter: when the
-/// event is collected with the reply unsent, the page is told no answer is coming.
-#[derive(Trace)]
-struct ReplySlot {
-    /// Shared with [`IpcState`]'s weak references only: when the collector frees the slot, the
-    /// reply is dropped with it and the page stops waiting.
-    #[boa_heap(ignore)]
-    reply: Rc<Reply>,
-}
-
 /// A `sendSync`'s answer, until it is sent.
 type Reply = RefCell<Option<SyncReply>>;
 
@@ -402,36 +453,27 @@ fn sync_heard(
         reply.send(ipc::clone(&none.into(), context)?);
         return Ok(());
     }
-    let event = make_event(Heard::Sync, page, id, context)?;
     let reply = Rc::new(RefCell::new(Some(reply)));
     *state(context)?.last_sync.borrow_mut() = Some(Rc::downgrade(&reply));
-    let slot = HeapBox::new_in(ReplySlot { reply }, context.heap_mut());
-    let setter = native::closure(context, "set returnValue", 1, set_return_value, slot);
-    let getter = native::function(context, "get returnValue", 0, |_, _, _| {
-        Ok(JsValue::undefined())
-    });
-    let accessor = PropertyDescriptor::builder()
-        .get(getter)
-        .set(setter)
-        .enumerable(false)
-        .configurable(true);
-    event.define_property_or_throw(js_string!("returnValue"), accessor, context)?;
+    let event = make_event(Heard::Sync, page, id, Some(reply), context)?;
     let mut all = vec![event.into()];
     all.extend(ipc::unpack(args, context)?);
     emit_chain(context, page, Some("ipc-message-sync"), channel, &all)
 }
 
-fn set_return_value(
-    _: &JsValue,
-    args: &[JsValue],
-    slot: &HeapBox<ReplySlot>,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    if slot.reply.borrow().is_none() {
+fn set_return_value(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let Some(slot) = this.as_object().and_then(|object| {
+        object
+            .downcast_ref::<IpcEventData>()
+            .and_then(|data| data.sync_reply.borrow().clone())
+    }) else {
+        return Ok(JsValue::undefined());
+    };
+    if slot.borrow().is_none() {
         return Ok(JsValue::undefined());
     }
     let value = ipc::clone(&arg(args, 0), context)?;
-    if let Some(reply) = slot.reply.borrow_mut().take() {
+    if let Some(reply) = slot.borrow_mut().take() {
         reply.send(value);
     }
     Ok(JsValue::undefined())
@@ -534,7 +576,7 @@ fn answer(
         let error = ipc::error_value(&format!("No handler registered for '{channel}'"), context)?;
         return settle(Err(error), &pending, context);
     };
-    let mut all = vec![make_event(Heard::Invoke, page, id, context)?.into()];
+    let mut all = vec![make_event(Heard::Invoke, page, id, None, context)?.into()];
     all.extend(ipc::unpack(args, context)?);
     match verve::call(context, &handler.into(), &JsValue::undefined(), &all) {
         Ok(value) => settle_later(value, pending, context),

@@ -76,6 +76,14 @@ pub struct RendererGuest {
     /// Whether the last view said the page wants frames: a change of it is published, so that
     /// the shell stops (or starts) sending them.
     said_wants_frame: bool,
+    /// Whether this renderer has published at least one DOM snapshot since creation.
+    has_published_snapshot: bool,
+    /// Forces a snapshot publish on the next turn (e.g. when returning from hidden).
+    needs_publish: bool,
+    /// Set when shell input was processed so `view.applied` is acknowledged to the shell.
+    ack_pending: bool,
+    /// Last `Document::images_generation()` synced into [`Self::images`].
+    synced_images_gen: u64,
     /// When the page's timers last ran: a page that is out of sight runs them once a second.
     timers_ran: Instant,
     /// When this page last handled external work or input, for one-shot idle memory reclamation.
@@ -160,6 +168,10 @@ impl RendererGuest {
             drop_effect: None,
             app_path: hub.options().app_path.clone(),
             said_wants_frame: false,
+            has_published_snapshot: false,
+            needs_publish: false,
+            ack_pending: false,
+            synced_images_gen: u64::MAX,
             timers_ran: Instant::now(),
             last_activity: Instant::now(),
             idle_swept: false,
@@ -423,6 +435,9 @@ impl RendererGuest {
         if !matches!(msg, ToRendererInput::Visibility(false)) {
             self.note_activity();
         }
+        if !matches!(msg, ToRendererInput::Visibility(_)) {
+            self.ack_pending = true;
+        }
         match msg {
             ToRendererInput::Viewport { width, height, .. } => {
                 self.document.set_viewport(&mut self.runtime, width, height)
@@ -444,9 +459,13 @@ impl RendererGuest {
             ToRendererInput::Visibility(drawn) => {
                 // `backgroundThrottling: false` keeps a page that is not drawn running, as
                 // Electron's documentation has it ("also affects the Page Visibility API").
+                let was_hidden = self.document.is_hidden();
                 let hidden = !drawn && self.prefs.background_throttling;
                 self.document.set_visibility(&mut self.runtime, hidden);
                 self.images.set_hidden(hidden, Instant::now());
+                if was_hidden && !hidden {
+                    self.needs_publish = true;
+                }
             }
             // The shell's display is ready for a frame: the callbacks run and animations move
             // on, on the renderer's own clock (the shell's `now` is on another one).
@@ -678,6 +697,37 @@ impl RendererGuest {
         }
         self.report_move_within_page();
     }
+
+    /// Takes a fresh DOM update and syncs images/canvases only when the document or layout
+    /// changed; strips heavy media payloads after syncing so published views do not keep raw
+    /// pixel buffers alive across threads.
+    fn sync_publish_update(
+        &mut self,
+        doc_changed: bool,
+        list: Option<&verve_layout::DisplayList>,
+    ) -> Option<verve_dom::Update> {
+        if doc_changed {
+            let mut update = self.document.update();
+            self.has_published_snapshot = true;
+            self.synced_images_gen = self.document.images_generation();
+            self.images.sync(
+                &update.snapshot.images,
+                &update.snapshot.canvases,
+                (list, update.snapshot.viewport),
+            );
+            update.snapshot = update.snapshot.without_media_payloads();
+            return Some(update);
+        }
+        let images_gen = self.document.images_generation();
+        if images_gen != self.synced_images_gen {
+            let (images, canvases, viewport) = self.document.media_state();
+            self.synced_images_gen = images_gen;
+            self.images.sync(&images, &canvases, (None, viewport));
+        } else if self.images.pending() > 0 || self.images.release_due() {
+            self.images.poll_decoded();
+        }
+        None
+    }
 }
 
 /// Makes the realm's `process` a renderer's, and sends its console lines to `outbox`: the main
@@ -714,9 +764,10 @@ impl Guest for RendererGuest {
         self.pump();
         // The page lays itself out and nobody reports the boxes: the observers hear once per
         // turn, after the timers, the frames and what the loader ran, and what their callbacks
-        // ask for is drained next. The layout itself is made when something reads it, not after
-        // each message.
-        self.document.deliver_layout(&mut self.runtime);
+        // ask for is drained next. Hidden pages defer observer layout until shown again.
+        if !self.document.is_hidden() {
+            self.document.deliver_layout(&mut self.runtime);
+        }
         self.maybe_idle_sweep();
     }
 
@@ -763,24 +814,38 @@ impl Guest for RendererGuest {
         api::ipc_renderer::flush(self.runtime.context());
     }
 
-    fn publish(&mut self, applied: u64, ran: bool) -> Option<RendererView> {
+    fn publish(&mut self, applied: u64, _ran: bool) -> Option<RendererView> {
+        if self.document.is_hidden() {
+            let flipped = std::mem::replace(&mut self.said_wants_frame, false);
+            if !flipped {
+                return None;
+            }
+            return Some(RendererView {
+                applied,
+                update: None,
+                wants_frame: false,
+                gliding: Vec::new(),
+                ime_rect: None,
+                drop_effect: self.drop_effect,
+                display_list: None,
+                images: self.images.table().0,
+                videos: Arc::clone(&self.published_videos),
+                open_select: None,
+            });
+        }
+        let forced = std::mem::take(&mut self.needs_publish) || !self.has_published_snapshot;
+        let ack = std::mem::take(&mut self.ack_pending);
         // What a task drew in a canvas is a change the layout has to hear of.
         self.document.commit_canvases();
         self.document.ensure_layout();
         self.layout.follow_focus(&mut self.runtime, &self.document);
         self.layout
             .show_selection(&mut self.runtime, &self.document);
-        let update = self.document.update();
-        self.document.wake_frames(&mut self.runtime);
-        let changed = !update.changes.is_empty();
         let (list, new_list) = self.layout.list();
-        crate::trace::mark(crate::trace::Point::FirstPublish);
-        crate::trace::page_published();
-        self.images.sync(
-            &update.snapshot.images,
-            &update.snapshot.canvases,
-            (new_list.then_some(&*list), update.snapshot.viewport),
-        );
+        let doc_changed = forced || new_list || self.document.has_pending_update();
+        let update = self.sync_publish_update(doc_changed, new_list.then_some(&*list));
+        self.document.wake_frames(&mut self.runtime);
+        let changed = update.as_ref().is_some_and(|u| !u.changes.is_empty());
         let (images, new_images) = self.images.table();
         let (list, moved) = self.images.animate(&list, Instant::now());
         let latest_videos = self.media.snapshot_frames();
@@ -789,36 +854,44 @@ impl Guest for RendererGuest {
             self.published_videos = Arc::new(latest_videos);
         }
         let open_select = self.document.take_open_select();
-        // The shell sends frames while the view says the page wants them, so a page that is out
-        // of sight wants none, and a change of what it wants is published.
+        // The shell sends frames while the view says the page wants them, and a change of what
+        // it wants is published.
         let gliding = self.layout.gliding();
-        let wants_frame =
-            (self.document.wants_frame() || !gliding.is_empty()) && !self.document.is_hidden();
+        let wants_frame = self.document.wants_frame() || !gliding.is_empty();
         let flipped = std::mem::replace(&mut self.said_wants_frame, wants_frame) != wants_frame;
-        let wanted = ran
+        let list_changed = forced || new_list || moved;
+        let wanted = forced
+            || ack
             || changed
-            || new_list
+            || list_changed
             || new_images
             || new_videos
-            || moved
             || open_select.is_some()
-            || wants_frame
             || flipped;
-        wanted.then(|| RendererView {
-            applied,
-            update: Some(update),
-            wants_frame,
-            gliding,
-            ime_rect: self
-                .document
-                .focused()
-                .and_then(|field| list.caret_of(field))
-                .or_else(|| self.document.caret_rect()),
-            drop_effect: self.drop_effect,
-            display_list: Some(list),
-            images,
-            videos: Arc::clone(&self.published_videos),
-            open_select,
+        wanted.then(|| {
+            crate::trace::mark(crate::trace::Point::FirstPublish);
+            crate::trace::page_published();
+            let ime_rect = update
+                .is_some()
+                .then(|| {
+                    self.document
+                        .focused()
+                        .and_then(|field| list.caret_of(field))
+                        .or_else(|| self.document.caret_rect())
+                })
+                .flatten();
+            RendererView {
+                applied,
+                update,
+                wants_frame,
+                gliding,
+                ime_rect,
+                drop_effect: self.drop_effect,
+                display_list: Some(list),
+                images,
+                videos: Arc::clone(&self.published_videos),
+                open_select,
+            }
         })
     }
 

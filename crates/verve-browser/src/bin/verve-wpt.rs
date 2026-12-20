@@ -245,6 +245,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    let _ = verve::warm_realm_snapshot();
     let mut refs = RefCache::default();
     let stdout = std::io::stdout();
     for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
