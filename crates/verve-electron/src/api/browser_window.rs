@@ -51,9 +51,9 @@ pub(crate) fn make(context: &mut Context) -> JsResult<JsObject> {
                 ("loadURL", 1, load_url),
                 ("loadFile", 1, load_file),
                 ("reload", 0, reload),
-                ("capturePage", 0, |this, _, cx| {
-                    page_of(this, cx)?;
-                    define::rejected(cx, "capturePage")
+                ("capturePage", 0, |this, args, cx| {
+                    let (_, page) = page_of(this, cx)?;
+                    super::contents_stubs::capture_page(page.contents, args, cx)
                 }),
             ],
             accessors: &[("id", id, None), ("webContents", web_contents, None)],

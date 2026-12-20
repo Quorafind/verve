@@ -123,6 +123,26 @@ pub enum ToRenderer {
         call: u64,
         code: String,
     },
+    /// `webContents.findInPage(text, options)`: searches the page DOM and answers with
+    /// [`FromRenderer::FoundInPage`].
+    FindInPage {
+        request_id: u64,
+        text: String,
+        forward: bool,
+        find_next: bool,
+        match_case: bool,
+    },
+    /// `webContents.stopFindInPage(action)`: clears the active search state.
+    StopFindInPage {
+        action: String,
+    },
+    /// `webContents.setAudioMuted(muted)`: applies tab-level audio mute to active and future media.
+    SetAudioMuted(bool),
+    /// `session.clearStorageData` / `clearData`: clears in-memory page storage for the session.
+    ClearStorage {
+        local_storage: bool,
+        indexed_db: bool,
+    },
 }
 
 /// What `webContents` does to the text a page has selected or focused.
@@ -332,6 +352,13 @@ pub enum FromRenderer {
     /// The page left a key down alone: it did not prevent it and its default action did nothing
     /// but type. The menu's accelerator for it, if any, is chosen (P15, P32).
     KeyUnhandled(verve_dom::Key),
+    /// The result of [`ToRenderer::FindInPage`], emitted on `webContents` as `'found-in-page'`.
+    FoundInPage {
+        request_id: u64,
+        active_match_ordinal: u32,
+        matches: u32,
+        final_update: bool,
+    },
 }
 
 /// The page's life, in the order `webContents` reports it.

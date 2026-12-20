@@ -127,6 +127,7 @@ impl MainGuest {
     /// Lets work finished on another thread — a socket, a worker — wake the isolate.
     pub fn set_waker(&mut self, waker: verve::Waker) {
         api::message_port_main::set_waker(self.runtime.context(), waker.clone());
+        api::utility_process::set_waker(self.runtime.context(), waker.clone());
         self.runtime.set_waker(Some(waker));
     }
 
@@ -229,13 +230,6 @@ impl MainGuest {
 
     fn emit_process(&mut self, event: &str) {
         define::emit_process(self.runtime.context(), event, &[]);
-    }
-
-    /// `findInPage`'s `found-in-page`, heard after the call that asked for it returned.
-    pub(crate) fn found_in_page(&mut self, contents: ContentsId, request: u64) {
-        let found = api::contents_stubs::found(self.runtime.context(), contents, request);
-        api::define::report(self.runtime.context(), found);
-        self.runtime.run_microtasks();
     }
 
     /// `'devtools-opened'` or `'devtools-closed'` of page `contents`, heard after the call that
@@ -477,6 +471,22 @@ fn page_family(context: &mut boa_engine::Context, contents: ContentsId, event: F
             protocol_serve::cancel_all(context, contents);
             page_events::render_process_gone(context, contents, &reason);
         }
+        FromRenderer::FoundInPage {
+            request_id,
+            active_match_ordinal,
+            matches,
+            final_update,
+        } => {
+            let found = api::contents_stubs::found_result(
+                context,
+                contents,
+                request_id,
+                active_match_ordinal,
+                matches,
+                final_update,
+            );
+            api::define::report(context, found);
+        }
         _ => {}
     }
 }
@@ -591,7 +601,8 @@ impl Guest for MainGuest {
         let beat = self.take_beat();
         let closed = window_lifecycle::close_overdue(self.runtime.context());
         let pumped = api::message_port_main::pump(self.runtime.context());
-        if beat || closed || pumped {
+        let utility = api::utility_process::pump(self.runtime.context());
+        if beat || closed || pumped || utility {
             self.runtime.run_microtasks();
         }
         // Last, so that what timers and their microtasks changed goes out in this turn.
@@ -643,6 +654,7 @@ impl Guest for MainGuest {
     }
 
     fn shutdown(&mut self) {
+        api::utility_process::shutdown(self.runtime.context());
         self.runtime.flush_code_cache();
         crate::trace::code_cache(format_args!("main"), self.runtime.code_cache_stats());
     }

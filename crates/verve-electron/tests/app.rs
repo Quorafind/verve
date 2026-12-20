@@ -18,6 +18,8 @@ mod linked_bindings;
 mod main_programs;
 #[path = "app/owner_window.rs"]
 mod owner_window;
+#[path = "app/phase4d.rs"]
+mod phase4d;
 #[path = "app/pipeline.rs"]
 mod pipeline;
 #[path = "app/shell_contract.rs"]

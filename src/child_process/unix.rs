@@ -271,7 +271,12 @@ fn place_descriptors(places: &[(RawFd, RawFd)]) -> io::Result<()> {
 
 /// The name Node reports for a failed start and the negative errno libuv gives it.
 pub(crate) fn classify(error: &io::Error) -> (&'static str, i64) {
-    let number = error.raw_os_error().unwrap_or(libc::EIO);
+    let number = error.raw_os_error().unwrap_or(match error.kind() {
+        io::ErrorKind::NotFound => libc::ENOENT,
+        io::ErrorKind::PermissionDenied => libc::EACCES,
+        io::ErrorKind::NotADirectory => libc::ENOTDIR,
+        _ => libc::EIO,
+    });
     let name = crate::os::ERRNO
         .iter()
         .find(|(_, known)| *known == i64::from(number))

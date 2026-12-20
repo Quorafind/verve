@@ -802,3 +802,133 @@ fn fork_transfers_tcp_server_handle_to_child() {
     ));
     assert_eq!(stdout.trim(), "true");
 }
+
+#[test]
+fn child_process_materializes_virtual_overlay_executable() {
+    use std::borrow::Cow;
+    use std::io;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use verve::vfs::{DirEntry, Kind, Metadata, Overlay};
+
+    struct VirtualExeOverlay {
+        virtual_root: PathBuf,
+        virtual_exe: PathBuf,
+        real_exe: PathBuf,
+    }
+
+    impl Overlay for VirtualExeOverlay {
+        fn stat(&self, path: &Path) -> Option<io::Result<Metadata>> {
+            if path == self.virtual_exe {
+                return Some(Ok(Metadata::new(
+                    Kind::File,
+                    0,
+                    0.,
+                    Kind::File.mode() | 0o755,
+                )));
+            }
+            if path.starts_with(&self.virtual_root) {
+                return Some(Err(io::Error::new(io::ErrorKind::NotFound, "not found")));
+            }
+            None
+        }
+
+        fn read(&self, path: &Path) -> Option<io::Result<Cow<'static, [u8]>>> {
+            if path.starts_with(&self.virtual_root) {
+                return Some(Err(io::Error::new(io::ErrorKind::NotFound, "not found")));
+            }
+            None
+        }
+
+        fn read_dir(&self, path: &Path) -> Option<io::Result<Vec<DirEntry>>> {
+            if path.starts_with(&self.virtual_root) {
+                return Some(Err(io::Error::new(io::ErrorKind::NotFound, "not found")));
+            }
+            None
+        }
+
+        fn realpath(&self, path: &Path) -> Option<io::Result<PathBuf>> {
+            if path == self.virtual_exe {
+                return Some(Ok(path.to_path_buf()));
+            }
+            None
+        }
+
+        fn materialize(&self, path: &Path) -> Option<io::Result<PathBuf>> {
+            if path == self.virtual_exe {
+                return Some(Ok(self.real_exe.clone()));
+            }
+            if path.starts_with(&self.virtual_root) {
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "missing virtual binary",
+                )));
+            }
+            None
+        }
+    }
+
+    let dir = common::Dir::new("child-vfs-materialize");
+    let virtual_root = dir.0.join("app.asar");
+    let exe_name = if cfg!(windows) { "tool.exe" } else { "tool" };
+    let virtual_exe = virtual_root.join("bin").join(exe_name);
+    let missing_exe = virtual_root.join("bin").join("missing");
+    let materialized_exe = dir.0.join(format!("extracted-{exe_name}"));
+    std::fs::copy(VERVE, &materialized_exe).expect("copy verve binary");
+
+    let mut rt = verve::Runtime::new();
+    rt.set_permissions(verve::Permissions {
+        child_process: true,
+        ..verve::Permissions::all()
+    });
+    rt.set_vfs(Some(Arc::new(VirtualExeOverlay {
+        virtual_root,
+        virtual_exe: virtual_exe.clone(),
+        real_exe: materialized_exe,
+    })));
+
+    let vexe = serde_json::to_string(&virtual_exe.to_string_lossy()).unwrap();
+    let vmiss = serde_json::to_string(&missing_exe.to_string_lossy()).unwrap();
+    let script = format!(
+        r#"
+        const cp = require('child_process');
+        const syncRes = cp.spawnSync({vexe}, ['-e', 'console.log("sync-ok")'], {{ encoding: 'utf8' }});
+        const execFileSyncOut = cp.execFileSync({vexe}, ['-e', 'console.log("efs-ok")'], {{ encoding: 'utf8' }});
+        const missRes = cp.spawnSync({vmiss}, []);
+        globalThis.out = {{
+            sync: syncRes.status === 0 && syncRes.stdout.trim() === 'sync-ok',
+            efs: execFileSyncOut.trim() === 'efs-ok',
+            miss: missRes.error && missRes.error.code,
+            spawn: null,
+            execFile: null,
+        }};
+        const c1 = cp.spawn({vexe}, ['-e', 'console.log("spawn-ok")']);
+        let s1 = '';
+        c1.stdout.on('data', (d) => s1 += d.toString());
+        c1.on('close', (code) => {{ globalThis.out.spawn = code === 0 && s1.trim() === 'spawn-ok'; }});
+        cp.execFile({vexe}, ['-e', 'console.log("ef-ok")'], (err, stdout) => {{
+            globalThis.out.execFile = !err && stdout.trim() === 'ef-ok';
+        }});
+        "#
+    );
+    rt.load_module(&dir.0.join("test.cjs"), &script)
+        .expect("load_module");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        rt.run_due();
+        rt.run_microtasks();
+        let done = rt
+            .eval("globalThis.out.spawn !== null && globalThis.out.execFile !== null")
+            .unwrap()
+            .to_boolean();
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let summary = rt.eval("JSON.stringify(globalThis.out)").unwrap();
+    assert_eq!(
+        verve::print(&summary),
+        r#"{"sync":true,"efs":true,"miss":"ENOENT","spawn":true,"execFile":true}"#
+    );
+}

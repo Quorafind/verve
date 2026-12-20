@@ -380,22 +380,23 @@ fn events_carry_an_event_except_ready_to_show() {
 }
 
 #[test]
-fn reload_loads_the_committed_address_again_and_capture_page_is_not_supported() {
+fn reload_loads_the_committed_address_again_and_capture_page_returns_native_image() {
     let lines = run(r#"
-    const win = new BrowserWindow({ show: false });
+    const win = new BrowserWindow({ show: false, width: 320, height: 240, frame: false });
     let loads = 0;
     win.webContents.on('did-finish-load', () => loads++);
     await load(win, '<p>a</p>');
     win.reload();
     await sleep(300);
     log('loads', loads);
-    await win.capturePage().catch((e) => log(e.code, e.message));
+    const full = await win.capturePage();
+    const cropped = await win.webContents.capturePage({ x: 10, y: 20, width: 50, height: 40 });
+    log('full', full.getSize().width, full.getSize().height, full.toPNG().length > 0);
+    log('cropped', cropped.getSize().width, cropped.getSize().height, cropped.toPNG().length > 0);
     "#);
     assert_eq!(lines[0], "loads 2");
-    assert_eq!(
-        lines[1],
-        "ERR_NOT_SUPPORTED capturePage is not supported by Verve"
-    );
+    assert_eq!(lines[1], "full 320 240 true");
+    assert_eq!(lines[2], "cropped 50 40 true");
 }
 
 #[test]

@@ -53,6 +53,9 @@ pub(crate) fn start(
     if record.page.to_renderer(ToRenderer::Load { url, options }) {
         shared(context).calls.fail(context, contents);
         super::protocol_serve::cancel_all(context, contents);
+        if record.page_state.audio_muted.get() {
+            record.page.to_renderer(ToRenderer::SetAudioMuted(true));
+        }
     }
     Ok(promise)
 }

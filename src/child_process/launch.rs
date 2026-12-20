@@ -65,6 +65,12 @@ pub(crate) struct Started {
 
 /// Starts the program `spec` describes.
 pub(crate) fn spawn(spec: &SpawnSpec, mode: Mode) -> std::io::Result<Started> {
+    if let Some((kind, message, raw)) = &spec.materialize_error {
+        return Err(match raw {
+            Some(code) => std::io::Error::from_raw_os_error(*code),
+            None => std::io::Error::new(*kind, message.clone()),
+        });
+    }
     sys::spawn(spec, mode)
 }
 

@@ -424,8 +424,13 @@ fn stop(context: &mut Context, abort: Option<JsObject>, reader: Option<JsObject>
 
 /// Asks where to save the file with the app's save dialog (`setSaveDialogOptions` apply).
 fn ask_where(context: &mut Context, id: u32) -> JsResult<()> {
-    let Some((options, name, run)) = with_item(context, id, |item| {
-        (item.dialog_options.clone(), item.filename.clone(), item.run)
+    let Some((session, options, name, run)) = with_item(context, id, |item| {
+        (
+            Arc::clone(&item.session),
+            item.dialog_options.clone(),
+            item.filename.clone(),
+            item.run,
+        )
     }) else {
         return Ok(());
     };
@@ -436,14 +441,19 @@ fn ask_where(context: &mut Context, id: u32) -> JsResult<()> {
     };
     let wanted = get(&options.clone().into(), "defaultPath", context)?;
     if wanted.is_undefined() {
-        let folder = invoke(
-            &get(&electron, "app", context)?,
-            "getPath",
-            &[js_text("downloads")],
-            context,
-        )?;
-        let folder = native::text_of(&folder, context)?;
-        let path = PathBuf::from(folder).join(&name);
+        let folder = match session.download_path() {
+            Some(dir) => dir,
+            None => {
+                let folder = invoke(
+                    &get(&electron, "app", context)?,
+                    "getPath",
+                    &[js_text("downloads")],
+                    context,
+                )?;
+                PathBuf::from(native::text_of(&folder, context)?)
+            }
+        };
+        let path = folder.join(&name);
         let text = js_text(&path.to_string_lossy());
         options.set(boa_engine::js_string!("defaultPath"), text, false, context)?;
     }

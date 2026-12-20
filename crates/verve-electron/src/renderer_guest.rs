@@ -5,6 +5,7 @@
 //! Nothing here calls the shell or the main process; what a page wants of them leaves as events
 //! through the Hub, which is what keeps the page from ever holding anyone else up.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,10 +13,14 @@ use std::time::{Duration, Instant};
 
 use verve::isolate::{Guest, InterruptHandle, Outbox as IsolateOutbox};
 use verve::{Level, Runtime};
-use verve_dom::{AutoplayPolicy, Document, FrameClock, LoadEvent, Options};
+use verve_dom::{
+    AutoplayPolicy, Document, FileStorage, FrameClock, LoadEvent, MediaCommand, MediaCommandKind,
+    NodeId, Options,
+};
 
 use crate::api::{self, ipc_renderer::Outbox};
 use crate::beat;
+use crate::find_in_page::FindState;
 use crate::hub::Hub;
 use crate::ids::ContentsId;
 use crate::inspector;
@@ -92,6 +97,12 @@ pub struct RendererGuest {
     idle_swept: bool,
     /// What the page tells the memory trace, when `VERVE_TRACE_MEMORY` is on.
     mem: Option<crate::memtrace::Source>,
+    /// Active in-page search state for `webContents.findInPage` / `stopFindInPage`.
+    find_state: FindState,
+    /// Tab-level mute state set by `webContents.setAudioMuted`.
+    audio_muted: bool,
+    /// Active media elements `(generation, element_muted)` so tab-level mute can be toggled cleanly.
+    active_media: BTreeMap<NodeId, (u64, bool)>,
 }
 
 impl RendererGuest {
@@ -106,8 +117,13 @@ impl RendererGuest {
         crate::trace::mark(crate::trace::Point::RendererThread);
         crate::trace::set_role(format_args!("renderer-{contents}"));
         let dark = hub.dark();
-        let mut runtime = Self::runtime_for(hub, (contents, generation), &prefs);
+        let session = hub.session_for(prefs.partition.as_deref());
+        let session_preloads = session.frame_preload_paths();
+        let has_session_preloads = session_preloads.iter().any(|p| p.is_absolute());
+        let mut runtime =
+            Self::runtime_for(hub, (contents, generation), &prefs, has_session_preloads);
         crate::trace::mark(crate::trace::Point::RendererRuntime);
+        let local_storage = configure_session_storage(&mut runtime, hub, &session);
         let outbox = api::ipc_renderer::outbox(runtime.context());
         set_up_process(&mut runtime, &outbox);
         let lane = hub.lane_of(contents);
@@ -123,30 +139,25 @@ impl RendererGuest {
         let media: Box<dyn MediaBackend> = Box::new(Unsupported::new());
         let document = verve_dom::install(
             &mut runtime,
-            Options {
-                loader: Some(Box::new(loader.clone())),
-                // Frames come from the shell's display (GPUI's next frame of the window), as
-                // `Frame`; `wants_frame` in the published view says when one is wanted.
-                frames: FrameClock::Host,
+            page_dom_options(
+                &loader,
                 dark,
-                standard_schemes: crate::hub::scheme_names(&network.privileged, |p| p.standard),
-                secure_schemes: crate::hub::scheme_names(&network.privileged, |p| p.secure),
-                cookies: Some(network.cookies),
-                permissions: Some(Box::new(permissions)),
-                // A page's workers are new realms: they have Node only where `webPreferences`
-                // say so, and not because the page's own realm keeps it for a preload.
-                workers_node: preload::workers_have_node(&prefs),
-                // Electron's default autoplay policy is `no-user-gesture-required`.
-                autoplay_policy: AutoplayPolicy::AllowAll,
-                media_can_play: Some(media.capability_checker()),
-                // `webSecurity: false`: the page's frames reach into each other whatever their
-                // origins.
-                web_security: prefs.web_security,
-                ..Options::default()
-            },
+                local_storage,
+                &network.privileged,
+                network.cookies,
+                permissions,
+                &prefs,
+                media.capability_checker(),
+            ),
         )
         .expect("a page's document installs");
-        preload::prepare(&mut runtime, &prefs, &outbox, hub.overlay());
+        preload::prepare(
+            &mut runtime,
+            &prefs,
+            session_preloads,
+            &outbox,
+            hub.overlay(),
+        );
         let layout = PageLayout::install(&document, hub.text_measurer().for_page());
         crate::trace::mark(crate::trace::Point::RendererRealm);
         Self {
@@ -176,6 +187,9 @@ impl RendererGuest {
             last_activity: Instant::now(),
             idle_swept: false,
             mem: crate::memtrace::source(format!("renderer {contents}")),
+            find_state: FindState::default(),
+            audio_muted: false,
+            active_media: BTreeMap::new(),
         }
     }
 
@@ -218,7 +232,12 @@ impl RendererGuest {
 
     /// The realm of a page made with `prefs`: what it may do, how its modules resolve, and its
     /// `electron` module.
-    fn runtime_for(hub: &Arc<Hub>, page: (ContentsId, u64), prefs: &WebPreferences) -> Runtime {
+    fn runtime_for(
+        hub: &Arc<Hub>,
+        page: (ContentsId, u64),
+        prefs: &WebPreferences,
+        has_session_preloads: bool,
+    ) -> Runtime {
         let mut runtime = Runtime::new();
         // The isolate a navigation gave the page has a profile of its own.
         let role = match page {
@@ -227,13 +246,23 @@ impl RendererGuest {
         };
         hub.start_js_profile(&mut runtime, &role);
         hub.set_up_code_cache(&mut runtime, "renderer");
-        runtime.set_permissions(preload::permissions_for(prefs));
+        runtime.set_permissions(preload::permissions_for_with(prefs, has_session_preloads));
         runtime.set_vfs(hub.overlay());
         // A page without Node resolves its modules as a browser does.
         runtime.set_web_modules(!preload::page_has_node(prefs));
         api::install_page(&mut runtime, Arc::clone(hub), page, prefs)
             .expect("a page's electron module installs");
         runtime
+    }
+
+    /// Whether tab-level audio mute (`webContents.setAudioMuted`) is active on this renderer.
+    pub fn is_audio_muted(&self) -> bool {
+        self.audio_muted
+    }
+
+    /// Code cache statistics collected by this renderer's runtime, if code caching is enabled.
+    pub fn code_cache_stats(&self) -> Option<verve::CodeCacheStats> {
+        self.runtime.code_cache_stats()
     }
 
     /// The page's `webContents.id`.
@@ -317,8 +346,46 @@ impl RendererGuest {
             }
             ToRenderer::BeforeUnload { call } => self.before_unload(call),
             ToRenderer::Unload { call } => self.unload(call),
+            ToRenderer::FindInPage {
+                request_id,
+                text,
+                forward,
+                find_next,
+                match_case,
+            } => self.find_in_page(request_id, &text, forward, find_next, match_case),
+            ToRenderer::StopFindInPage { .. } => self.find_state.clear(),
+            ToRenderer::SetAudioMuted(muted) => self.set_audio_muted(muted),
+            ToRenderer::ClearStorage {
+                local_storage: true,
+                ..
+            } => {
+                let _ = self
+                    .runtime
+                    .eval("try { localStorage.clear(); } catch (_) {}");
+            }
             _ => {}
         }
+    }
+
+    fn find_in_page(
+        &mut self,
+        request_id: u64,
+        text: &str,
+        forward: bool,
+        find_next: bool,
+        match_case: bool,
+    ) {
+        let (active_match_ordinal, matches) = {
+            let dom = self.document.dom();
+            self.find_state
+                .search(&dom, text, forward, find_next, match_case)
+        };
+        self.tell(FromRenderer::FoundInPage {
+            request_id,
+            active_match_ordinal,
+            matches,
+            final_update: true,
+        });
     }
 
     /// Runs `code` in `world` (as a person's gesture if asked) and settles `call` with the result.
@@ -387,16 +454,67 @@ impl RendererGuest {
         probe::evaluate(&mut self.runtime, code)
     }
 
-    /// Answers the media commands the page gave through the configured [`MediaBackend`].
+    /// Applies tab-level audio mute (`webContents.setAudioMuted`) to all active media nodes.
+    fn set_audio_muted(&mut self, muted: bool) {
+        self.audio_muted = muted;
+        for (&node, &(generation, element_muted)) in &self.active_media {
+            self.media.submit(
+                MediaCommand {
+                    node,
+                    generation,
+                    request_id: 0,
+                    kind: MediaCommandKind::SetMuted {
+                        muted: muted || element_muted,
+                    },
+                },
+                None,
+            );
+        }
+    }
+
+    /// Answers the media commands the page gave through the configured [`MediaBackend`],
+    /// overlaying tab-level audio mute (`self.audio_muted`) onto active and newly loaded media.
     fn serve_media(&mut self) {
         let _ = self.media.tick(Instant::now());
-        let (activity, error) = verve_page::pump_media(
+        let mut activity = false;
+        let commands = self.document.take_media_commands();
+        for mut command in commands {
+            match &mut command.kind {
+                MediaCommandKind::Load { settings, .. } => {
+                    self.active_media
+                        .insert(command.node, (command.generation, settings.muted));
+                    if self.audio_muted {
+                        settings.muted = true;
+                    }
+                }
+                MediaCommandKind::SetMuted { muted } => {
+                    self.active_media
+                        .insert(command.node, (command.generation, *muted));
+                    if self.audio_muted {
+                        *muted = true;
+                    }
+                }
+                MediaCommandKind::Dispose => {
+                    self.active_media.remove(&command.node);
+                }
+                _ => {}
+            }
+            let source = match &command.kind {
+                MediaCommandKind::Load { src, .. } => {
+                    Some(self.media_broker.open(&self.runtime, src))
+                }
+                _ => None,
+            };
+            self.media.submit(command, source);
+            activity = true;
+        }
+        let (pumped, error) = verve_page::pump_media(
             &self.document,
             &mut self.runtime,
             &self.media_broker,
             self.media.as_mut(),
         );
-        if activity {
+        if activity || pumped {
             self.document.pump_loads(&mut self.runtime);
         }
         if let Some(error) = error {
@@ -728,6 +846,48 @@ impl RendererGuest {
         }
         None
     }
+}
+
+/// Builds the [`verve_dom::Options`] for a renderer page.
+#[allow(clippy::too_many_arguments)]
+fn page_dom_options(
+    loader: &ElectronLoader,
+    dark: bool,
+    storage: Option<Box<dyn verve_dom::StorageBackend>>,
+    privileged: &[crate::hub::Privileged],
+    cookies: Box<dyn verve_dom::CookieBackend>,
+    permissions: PagePermissions,
+    prefs: &WebPreferences,
+    media_can_play: verve_dom::MediaTypeCheck,
+) -> Options {
+    Options {
+        loader: Some(Box::new(loader.clone())),
+        frames: FrameClock::Host,
+        dark,
+        storage,
+        standard_schemes: crate::hub::scheme_names(privileged, |p| p.standard),
+        secure_schemes: crate::hub::scheme_names(privileged, |p| p.secure),
+        cookies: Some(cookies),
+        permissions: Some(Box::new(permissions)),
+        workers_node: preload::workers_have_node(prefs),
+        autoplay_policy: AutoplayPolicy::AllowAll,
+        media_can_play: Some(media_can_play),
+        web_security: prefs.web_security,
+        ..Options::default()
+    }
+}
+
+/// Connects a persistent session's `IndexedDB` and `Local Storage` paths to the page runtime.
+fn configure_session_storage(
+    runtime: &mut Runtime,
+    hub: &Hub,
+    session: &crate::hub::Session,
+) -> Option<Box<dyn verve_dom::StorageBackend>> {
+    let storage_root = hub.user_data().and_then(|dir| session.storage_path(&dir))?;
+    runtime.set_storage_dir(Some(storage_root.join("IndexedDB")));
+    Some(Box::new(FileStorage(
+        storage_root.join("Local Storage").join("localStorage.json"),
+    )))
 }
 
 /// Makes the realm's `process` a renderer's, and sends its console lines to `outbox`: the main

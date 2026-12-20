@@ -12,10 +12,13 @@ use boa_engine::object::builtins::{JsFunction, JsPromise};
 use boa_engine::{Context, JsObject, JsResult, JsString, JsValue};
 use verve::native::{self, arg, js_text};
 
-use super::define::{self, Args};
+use super::define::{self, Args, Fields};
 use super::shared;
 use super::web_contents::record_of;
+use crate::hub::CaptureRect;
 use crate::ids::ContentsId;
+use crate::msg::ToRenderer;
+use crate::pixels::NativeImage;
 
 /// What a member answers.
 enum Answer {
@@ -46,7 +49,6 @@ const TABLE: &[(&str, usize, Answer)] = &[
     ("setImageAnimationPolicy", 1, Nothing),
     ("setWebRTCIPHandlingPolicy", 1, Nothing),
     ("setWebRTCUDPPortRange", 1, Nothing),
-    ("stopFindInPage", 1, Nothing),
     ("inspectSharedWorker", 0, Nothing),
     ("inspectServiceWorker", 0, Nothing),
     ("setDevToolsWebContents", 1, Nothing),
@@ -57,7 +59,6 @@ const TABLE: &[(&str, usize, Answer)] = &[
     ("isPainting", 0, False),
     ("isCurrentlyAudible", 0, False),
     ("setVisualZoomLevelLimits", 2, Resolved),
-    ("capturePage", 0, Rejected),
     ("printToPDF", 0, Rejected),
     ("savePage", 2, Rejected),
     ("takeHeapSnapshot", 1, Rejected),
@@ -70,14 +71,15 @@ const TABLE: &[(&str, usize, Answer)] = &[
 ];
 
 const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
-    ("setAudioMuted", 1, |this, args, cx| {
-        let record = record_of(this, cx)?;
-        record.page_state.audio_muted.set(arg(args, 0).to_boolean());
-        Ok(JsValue::undefined())
-    }),
+    ("setAudioMuted", 1, set_audio_muted),
     ("isAudioMuted", 0, |this, _, cx| {
         Ok(record_of(this, cx)?.page_state.audio_muted.get().into())
     }),
+    ("capturePage", 0, |this, args, cx| {
+        let record = record_of(this, cx)?;
+        capture_page(record.page.contents, args, cx)
+    }),
+    ("stopFindInPage", 1, stop_find_in_page),
     ("getFrameRate", 0, |this, _, cx| {
         record_of(this, cx)?;
         Ok(60.into())
@@ -110,31 +112,107 @@ const METHODS: &[(&str, usize, NativeFunctionPointer)] = &[
     ("findInPage", 2, find_in_page),
 ];
 
-/// `findInPage(text)`: no search in v1. The request gets a number, and `found-in-page` says it
-/// found nothing.
-fn find_in_page(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let record = record_of(this, context)?;
-    Args::new(args).string(0, "text", context)?;
-    let request = shared(context).windows.next_call();
-    let contents = record.page.contents;
-    shared(context)
+/// `webContents.capturePage([rect])` and `BrowserWindow.capturePage([rect])`.
+pub(crate) fn capture_page(
+    contents: ContentsId,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let rect = match Args::new(args).object_opt(0, "rect", context)? {
+        Some(obj) => {
+            let fields = Fields::new(Some(&obj));
+            let x = fields.f64("x", 0.0, context)?.max(0.0).round() as u32;
+            let y = fields.f64("y", 0.0, context)?.max(0.0).round() as u32;
+            let width = fields.f64("width", 0.0, context)?.max(0.0).round() as u32;
+            let height = fields.f64("height", 0.0, context)?.max(0.0).round() as u32;
+            Some(CaptureRect {
+                x,
+                y,
+                width,
+                height,
+            })
+        }
+        None => None,
+    };
+    let image = shared(context)
         .hub
-        .to_main(move |guest| guest.found_in_page(contents, request));
-    Ok(request.into())
+        .capture_page(contents, rect)
+        .unwrap_or_else(NativeImage::empty);
+    let wrapped = super::native_image::wrap(context, image)?;
+    native::settled(Ok(wrapped), context)
 }
 
-/// `found-in-page` for `request`, said after `findInPage` returned its number: nothing was found.
-pub(crate) fn found(context: &mut Context, contents: ContentsId, request: u64) -> JsResult<()> {
+/// `webContents.setAudioMuted(muted)` / `webContents.audioMuted = muted`.
+fn set_audio_muted(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let record = record_of(this, context)?;
+    let muted = arg(args, 0).to_boolean();
+    record.page_state.audio_muted.set(muted);
+    record.page.to_renderer(ToRenderer::SetAudioMuted(muted));
+    Ok(JsValue::undefined())
+}
+
+/// `findInPage(text[, options])`: routes search to the page's DOM and returns `requestId`.
+fn find_in_page(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let record = record_of(this, context)?;
+    let text = Args::new(args).string(0, "text", context)?;
+    if text.is_empty() {
+        return Err(define::error("Must provide a non-empty search text"));
+    }
+    let options = Args::new(args).object_opt(1, "options", context)?;
+    let fields = Fields::new(options.as_ref());
+    let forward = fields.bool("forward", true, context)?;
+    let find_next = fields.bool("findNext", false, context)?;
+    let match_case = fields.bool("matchCase", false, context)?;
+    let request_id = shared(context).windows.next_call();
+    record.page.to_renderer(ToRenderer::FindInPage {
+        request_id,
+        text,
+        forward,
+        find_next,
+        match_case,
+    });
+    Ok(request_id.into())
+}
+
+/// `stopFindInPage(action)`: clears active search state in the renderer.
+fn stop_find_in_page(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let record = record_of(this, context)?;
+    let action = Args::new(args).string(0, "action", context)?;
+    record
+        .page
+        .to_renderer(ToRenderer::StopFindInPage { action });
+    Ok(JsValue::undefined())
+}
+
+/// Emits `'found-in-page'` on `contents`'s `webContents` with the renderer's search result.
+pub(crate) fn found_result(
+    context: &mut Context,
+    contents: ContentsId,
+    request_id: u64,
+    active_match_ordinal: u32,
+    matches: u32,
+    final_update: bool,
+) -> JsResult<()> {
     if shared(context).showing(contents).is_none() {
         return Ok(());
     }
+    let area = define::record(
+        context,
+        &[
+            ("x", 0.into()),
+            ("y", 0.into()),
+            ("width", 0.into()),
+            ("height", 0.into()),
+        ],
+    )?;
     let result = define::record(
         context,
         &[
-            ("requestId", request.into()),
-            ("activeMatchOrdinal", 0.into()),
-            ("matches", 0.into()),
-            ("finalUpdate", true.into()),
+            ("requestId", request_id.into()),
+            ("activeMatchOrdinal", active_match_ordinal.into()),
+            ("matches", matches.into()),
+            ("selectionArea", area.into()),
+            ("finalUpdate", final_update.into()),
         ],
     )?;
     let object = super::contents_ipc::contents_object(context, contents)?;
@@ -189,13 +267,7 @@ pub(crate) fn install(context: &mut Context, prototype: &JsObject) -> JsResult<(
             (
                 "audioMuted",
                 |this, _, cx| Ok(record_of(this, cx)?.page_state.audio_muted.get().into()),
-                Some(|this, args, cx| {
-                    record_of(this, cx)?
-                        .page_state
-                        .audio_muted
-                        .set(arg(args, 0).to_boolean());
-                    Ok(JsValue::undefined())
-                }),
+                Some(set_audio_muted),
             ),
             ("session", session, None),
         ],

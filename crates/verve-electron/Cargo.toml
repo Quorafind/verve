@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 # The feature set docs/electron/size.md settled on for the Electron build: no defaults, WebAssembly and N-API.
-verve = { path = "../..", default-features = false, features = ["wasm", "napi"] }
+verve = { path = "../..", default-features = false, features = ["wasm", "napi", "sqlite"] }
 verve-dom = { path = "../verve-dom" }
 # The boxes of a page: laid out on its own thread, and the display list the shell draws.
 verve-layout = { path = "../verve-layout" }

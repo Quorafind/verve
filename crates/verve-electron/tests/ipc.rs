@@ -139,5 +139,7 @@ mod page_iframes;
 mod page_load;
 #[path = "ipc/page_worker.rs"]
 mod page_worker;
+#[path = "ipc/utility_process.rs"]
+mod utility_process;
 #[path = "ipc/worker_confinement.rs"]
 mod worker_confinement;

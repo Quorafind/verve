@@ -5,7 +5,18 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::{Hub, lock};
+use crate::ids::ContentsId;
 use crate::msg::{AppEvent, Display, FromShell, ThemeSource, ToRendererInput, ToShell};
+use crate::pixels::NativeImage;
+
+/// Logical-pixel capture rectangle for `webContents.capturePage([rect])`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// How long what needs the shell waits for a starting one to be up.
 const SHELL_WAIT: Duration = Duration::from_secs(5);
@@ -46,6 +57,16 @@ pub trait ShellPort: Send + Sync {
     /// There is news: what was just sent, or a page that published a view. Reached from any
     /// thread, so a shell on another one — GPUI's OS thread — sends itself what it needs.
     fn wake(&self);
+
+    /// Captures page `contents` as a [`NativeImage`], optionally cropped to `rect` in logical
+    /// pixels. Returns `None` if the shell cannot render or has no picture for `contents`.
+    fn capture_page(
+        &self,
+        _contents: ContentsId,
+        _rect: Option<CaptureRect>,
+    ) -> Option<NativeImage> {
+        None
+    }
 }
 
 /// What [`Hub::observe_shell`] calls.
@@ -166,5 +187,16 @@ impl Hub {
     /// ones. A shell that draws on another thread keeps its queue here and is woken there.
     pub fn set_shell(&self, shell: Arc<dyn ShellPort>) {
         *lock(&self.shell) = Some(shell);
+    }
+
+    /// Asks the shell to capture page `contents` as a [`NativeImage`], optionally cropped to
+    /// `rect` in logical pixels.
+    pub fn capture_page(
+        &self,
+        contents: ContentsId,
+        rect: Option<CaptureRect>,
+    ) -> Option<NativeImage> {
+        let shell = lock(&self.shell).clone()?;
+        shell.capture_page(contents, rect)
     }
 }

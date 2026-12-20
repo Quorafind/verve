@@ -287,6 +287,20 @@ impl Jar {
         changes
     }
 
+    /// Removes all cookies, or only those matching any origin in `origins`.
+    pub fn clear(&mut self, origins: Option<&[Url]>, now: f64) -> Vec<CookieChange> {
+        let mut changes = self.sweep(now);
+        let (gone, kept): (Vec<_>, Vec<_>) = match origins {
+            Some(list) if !list.is_empty() => std::mem::take(&mut self.cookies)
+                .into_iter()
+                .partition(|c| list.iter().any(|origin| cookie_matches_origin(c, origin))),
+            _ => (std::mem::take(&mut self.cookies), Vec::new()),
+        };
+        self.cookies = kept;
+        changes.extend(gone.iter().map(|c| change(c, CookieCause::Explicit, true)));
+        changes
+    }
+
     /// Reads a `Set-Cookie` line received for `url` as RFC 6265 5.3 says and stores the cookie,
     /// unless the jar refuses it. `cross_site`: the response is to a request from another site.
     pub fn store(
@@ -315,6 +329,18 @@ impl Jar {
             return Vec::new();
         }
         self.insert(cookie, now)
+    }
+}
+
+/// Whether `cookie` belongs to `origin`'s host (exact match for host-only, domain match otherwise).
+fn cookie_matches_origin(cookie: &Cookie, origin: &Url) -> bool {
+    let Some(host) = host_of(origin) else {
+        return false;
+    };
+    if cookie.host_only {
+        host == cookie.domain
+    } else {
+        domain_match(&host, &cookie.domain)
     }
 }
 
@@ -493,6 +519,19 @@ impl CookieStore {
     pub fn remove(&self, url: &Url, name: &str) -> Vec<CookieChange> {
         let changes = self.jar().remove(url, name, now());
         self.touched(&changes);
+        changes
+    }
+
+    /// Removes all cookies (or only those matching `origins`) and persists the cleared jar.
+    pub fn clear(&self, origins: Option<&[Url]>) -> Vec<CookieChange> {
+        let changes = self.jar().clear(origins, now());
+        if self.file.is_some() {
+            {
+                let mut written = self.written.lock().unwrap_or_else(|p| p.into_inner());
+                written.dirty = true;
+            }
+            self.flush();
+        }
         changes
     }
 

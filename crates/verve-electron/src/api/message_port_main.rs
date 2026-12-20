@@ -282,6 +282,20 @@ pub(crate) fn pump(context: &mut Context) -> bool {
     heard
 }
 
+/// Whether this realm currently has any started, open `MessagePortMain` still holding its remote
+/// end (used by `utilityProcess` isolates to keep the event loop alive while listening).
+pub(crate) fn has_active_ports(context: &Context) -> bool {
+    let Some(all) = context.get_data::<Rc<Ports>>() else {
+        return false;
+    };
+    all.open.borrow().iter().any(|port| {
+        with_port(&port.clone().into(), |state| {
+            state.end.is_some() && state.started && !state.closed
+        })
+        .unwrap_or(false)
+    })
+}
+
 /// What a port heard: a message with its ports, or its close.
 enum Heard {
     Message(Cloned, Vec<PortEnd>),

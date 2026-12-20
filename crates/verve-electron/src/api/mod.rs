@@ -56,6 +56,7 @@ pub(crate) mod shell;
 pub(crate) mod sub_frames;
 pub(crate) mod system_preferences;
 pub(crate) mod tray;
+pub(crate) mod utility_process;
 pub(crate) mod web_contents;
 pub(crate) mod web_frame;
 pub(crate) mod web_frame_main;
@@ -214,7 +215,7 @@ fn main_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
     exports.set(js_string!("app"), app::make(context)?, false, context)?;
     ipc_main::add_exports(context, &exports)?;
     menu::add_exports(context, &exports)?;
-    let modules: [(&str, ModuleMaker); 16] = [
+    let modules: [(&str, ModuleMaker); 17] = [
         ("session", session::make),
         ("protocol", protocol::make),
         ("net", net::make),
@@ -231,6 +232,7 @@ fn main_module(context: &mut Context, _: &str) -> JsResult<JsValue> {
         ("powerMonitor", power::make_monitor),
         ("safeStorage", safe_storage::make),
         ("systemPreferences", system_preferences::make),
+        ("utilityProcess", utility_process::make),
     ];
     for (name, make) in modules {
         exports.set(JsString::from(name), make(context)?, false, context)?;

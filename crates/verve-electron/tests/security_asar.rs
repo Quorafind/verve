@@ -13,5 +13,7 @@ mod jit;
 mod page_require;
 #[path = "security_asar/preload.rs"]
 mod preload;
+#[path = "security_asar/preload_session_cache.rs"]
+mod preload_session_cache;
 #[path = "security_asar/realm_modules.rs"]
 mod realm_modules;

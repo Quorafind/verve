@@ -23,14 +23,18 @@ pub use menu::{HeadlessPopup, HeadlessTray};
 pub use window::HeadlessWindow;
 
 use crate::accelerator::Accelerator;
-use crate::hub::{Hub, ShellPort};
+use crate::hub::{CaptureRect, Hub, ShellPort};
 use crate::ids::{ContentsId, WindowId};
 use crate::msg::{
     AppEvent, DialogReply, DialogResult, DialogSpec, Display, DragInput, FromShell, InspectorEvent,
     MenuId, MenuSpec, Rect, ToRendererInput, ToShell, TrayEvent, TrayId, WindowEvent, WindowOp,
     WindowOptions,
 };
+use crate::pixels::{NativeImage, Representation};
 use window::Window;
+
+type CaptureHook =
+    Arc<dyn Fn(ContentsId, Option<CaptureRect>) -> Option<NativeImage> + Send + Sync>;
 
 /// What a headless shell is told about the machine it pretends to be.
 #[derive(Clone, Debug)]
@@ -65,6 +69,7 @@ pub struct HeadlessShell {
     trace: bool,
     state: Mutex<State>,
     desk: Mutex<DialogDesk>,
+    capture_hook: Mutex<Option<CaptureHook>>,
 }
 
 /// The dialogs a headless shell was asked for and how they are answered: from the answers a test
@@ -337,6 +342,7 @@ impl HeadlessShell {
                 ..State::default()
             }),
             desk: Mutex::new(DialogDesk::default()),
+            capture_hook: Mutex::new(None),
         });
         // `screen` is right from the first line: the main process is not up to hear it said.
         hub.set_displays(options.displays.clone());
@@ -363,6 +369,17 @@ impl HeadlessShell {
     /// The code the app ended with, once it has.
     pub fn exit_code(&self) -> Option<i32> {
         self.state().exit
+    }
+
+    /// Installs a custom capture handler for `webContents.capturePage` tests.
+    pub fn set_capture_hook(
+        &self,
+        hook: Option<
+            impl Fn(ContentsId, Option<CaptureRect>) -> Option<NativeImage> + Send + Sync + 'static,
+        >,
+    ) {
+        *self.capture_hook.lock().unwrap_or_else(|p| p.into_inner()) =
+            hook.map(|h| Arc::new(h) as CaptureHook);
     }
 
     /// The document `window`'s page last published, as a drawer would have it.
@@ -878,5 +895,41 @@ impl ShellPort for HeadlessShell {
 
     fn wake(&self) {
         self.pump();
+    }
+
+    fn capture_page(&self, contents: ContentsId, rect: Option<CaptureRect>) -> Option<NativeImage> {
+        self.pump();
+        let hook = self
+            .capture_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            return hook(contents, rect);
+        }
+        let state = self.state();
+        let window = state
+            .windows
+            .values()
+            .find(|w| w.shown.contents == contents && !w.shown.closed)?;
+        let (vw, vh) = window.viewport_of(window.shown.bounds.width, window.shown.bounds.height);
+        let width = vw.round().max(1.0) as u32;
+        let height = vh.round().max(1.0) as u32;
+        let pixels = vec![
+            255u8;
+            (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4)
+        ];
+        let image = NativeImage::from_rep(Representation {
+            scale: 1.0,
+            width,
+            height,
+            rgba: pixels.into(),
+        });
+        Some(match rect {
+            Some(r) => image.crop(r.x, r.y, r.width, r.height),
+            None => image,
+        })
     }
 }

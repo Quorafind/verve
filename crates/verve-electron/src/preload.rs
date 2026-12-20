@@ -39,14 +39,20 @@ const SANDBOX_MODULES: [&str; 6] = [
 /// What a page was made as, and the worlds it has.
 pub(crate) struct Setup {
     pub(crate) prefs: WebPreferences,
+    /// Ordered absolute preload paths: session-level preloads followed by `webPreferences.preload`.
+    preloads: Vec<PathBuf>,
     /// The world the preload runs in: the page's own without isolation.
     preload_world: Cell<WorldId>,
+    /// Whether `describe_isolated_world` has already initialized `preload_world`.
+    isolated_described: Cell<bool>,
     /// The worlds `exposeInIsolatedWorld` and `webFrame` were asked for, by Electron's number.
     numbered: RefCell<HashMap<i64, WorldId>>,
     /// `require('electron')` in each world.
     exports: RefCell<HashMap<WorldId, JsObject>>,
     /// The page's Node globals, kept for a sandboxed preload that runs in the page's world.
     node_globals: RefCell<Vec<(&'static str, JsValue)>>,
+    /// Node globals stripped from `preload_world`, cached so multiple sandboxed preloads share them.
+    isolated_node_globals: RefCell<Option<Vec<(&'static str, JsValue)>>>,
     /// The zoom factor `webFrame` set; Electron's is 1.
     pub(crate) zoom: Cell<f64>,
     /// How many stylesheets `webFrame.insertCSS` has added: the number its next key has.
@@ -90,20 +96,23 @@ pub(crate) fn workers_have_node(prefs: &WebPreferences) -> bool {
     node_allowed(prefs) && prefs.node_integration_in_worker
 }
 
-/// Whether Node runs in the page's realm at all: with `nodeIntegration` or a preload, and no
+/// Whether Node runs in the page's realm at all: with `nodeIntegration` or any preload, and no
 /// sandbox (`page_has_node` only decides what the page's own scripts see: a preload's world has
 /// Node in the same realm as a page that has none). A sandboxed preload gets the limited
 /// `require` and `process`.
-pub(crate) fn node_in_realm(prefs: &WebPreferences) -> bool {
-    !prefs.sandbox && (prefs.node_integration || prefs.preload.is_some())
+pub(crate) fn node_in_realm_with(prefs: &WebPreferences, has_preloads: bool) -> bool {
+    !prefs.sandbox && (prefs.node_integration || prefs.preload.is_some() || has_preloads)
 }
 
 /// What a page's realm may do beyond the page itself: every network, as Chromium's renderer
-/// reaches any, and more only where [`node_in_realm`]. A page without Node gets no listening
+/// reaches any, and more only where [`node_in_realm_with`]. A page without Node gets no listening
 /// sockets, no raw DNS, and no file it may read or write: the realm's default is `verve run`'s,
 /// the disk. (Its own `file:` scripts are the document's to load, by `set_local_modules`.)
-pub(crate) fn permissions_for(prefs: &WebPreferences) -> verve::Permissions {
-    if node_in_realm(prefs) {
+pub(crate) fn permissions_for_with(
+    prefs: &WebPreferences,
+    has_preloads: bool,
+) -> verve::Permissions {
+    if node_in_realm_with(prefs, has_preloads) {
         return verve::Permissions {
             addon: true,
             ..verve::Permissions::all()
@@ -118,6 +127,11 @@ pub(crate) fn permissions_for(prefs: &WebPreferences) -> verve::Permissions {
         fs_write: verve::FsAccess::Only(Vec::new()),
         ..verve::Permissions::default()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn permissions_for(prefs: &WebPreferences) -> verve::Permissions {
+    permissions_for_with(prefs, false)
 }
 
 /// The world Electron's `number` stands for, made when first asked for.
@@ -237,19 +251,31 @@ pub(crate) fn renderer_info() -> verve::ProcessInfo {
 
 /// Gives the page its setup, takes Node's globals off the page's world when it has no Node, and
 /// makes the world its preload will run in. Called once, with the page's document just made;
-/// [`run`] then runs the preload when the document starts to load.
+/// [`run`] then runs the preloads in order when the document starts to load.
 pub(crate) fn prepare(
     runtime: &mut Runtime,
     prefs: &WebPreferences,
+    session_preloads: Vec<PathBuf>,
     outbox: &Outbox,
     overlay: Option<Arc<dyn Overlay>>,
 ) {
+    let mut preloads: Vec<PathBuf> = session_preloads
+        .into_iter()
+        .filter(|path| path.is_absolute())
+        .collect();
+    if let Some(path) = prefs.preload.as_ref().filter(|path| path.is_absolute()) {
+        preloads.push(path.clone());
+    }
+    let has_preloads = !preloads.is_empty();
     let setup = Rc::new(Setup {
         prefs: prefs.clone(),
+        preloads,
         preload_world: Cell::new(MAIN_WORLD),
+        isolated_described: Cell::new(false),
         numbered: RefCell::new(HashMap::new()),
         exports: RefCell::new(HashMap::new()),
         node_globals: RefCell::new(Vec::new()),
+        isolated_node_globals: RefCell::new(None),
         zoom: Cell::new(1.),
         sheets: Cell::new(0),
         overlay,
@@ -263,12 +289,7 @@ pub(crate) fn prepare(
         let kept = take_node_globals(runtime.context());
         *setup.node_globals.borrow_mut() = kept;
     }
-    if prefs
-        .preload
-        .as_ref()
-        .is_some_and(|path| path.is_absolute())
-        && prefs.context_isolation
-    {
+    if has_preloads && prefs.context_isolation {
         match verve_dom::create_world(runtime.context()) {
             // The world imports by the web's rules: a `Node` grant to it let the page borrow it
             // (a module instance the preload loaded, a handler called beneath the preload's
@@ -277,7 +298,7 @@ pub(crate) fn prepare(
             // (`executeJavaScriptInIsolatedWorld(999)`) may not import at all, as in Electron.
             Ok(world) => {
                 setup.preload_world.set(world);
-                if node_in_realm(prefs) {
+                if node_in_realm_with(prefs, has_preloads) {
                     verve::set_world_modules(runtime.context(), world, verve::ModuleRules::Sealed);
                 }
             }
@@ -288,32 +309,33 @@ pub(crate) fn prepare(
     }
 }
 
-/// Runs the page's preload in its world, once; a failure goes to the main process as
-/// `'preload-error'`. The page's scripts come after.
+/// Runs the page's preloads in order in their world, once; each failure goes to the main process
+/// as `'preload-error'`. The page's scripts come after.
 pub(crate) fn run(runtime: &mut Runtime) {
     let setup = setup(runtime.context());
-    let Some(path) = setup
-        .prefs
-        .preload
-        .as_ref()
-        .filter(|path| path.is_absolute())
-    else {
-        return;
-    };
-    if setup.ran.replace(true) {
+    if setup.preloads.is_empty() || setup.ran.replace(true) {
         return;
     }
     let previous = runtime.enter_world(setup.preload_world.get());
-    let failure = run_preload(runtime, &setup, path, setup.overlay.as_deref());
+    let mut failures = Vec::new();
+    for path in &setup.preloads {
+        if let Err((name, message)) = run_preload(runtime, &setup, path, setup.overlay.as_deref()) {
+            failures.push((path.to_string_lossy().into_owned(), name, message));
+        }
+        runtime.run_microtasks();
+    }
     runtime.enter_world(previous);
     runtime.run_microtasks();
     crate::trace::mark(crate::trace::Point::PreloadDone);
-    if let Err((name, message)) = failure {
-        setup.outbox.borrow_mut().push(FromRenderer::PreloadError {
-            path: path.to_string_lossy().into_owned(),
-            name,
-            message,
-        });
+    if !failures.is_empty() {
+        let mut outbox = setup.outbox.borrow_mut();
+        for (path, name, message) in failures {
+            outbox.push(FromRenderer::PreloadError {
+                path,
+                name,
+                message,
+            });
+        }
     }
 }
 
@@ -412,7 +434,7 @@ fn read_source(path: &Path, overlay: Option<&dyn Overlay>) -> Result<String, Str
 
 /// The page's own `process` was described with the page; an isolated world's is new.
 fn describe_isolated_world(runtime: &mut Runtime, setup: &Setup) -> Result<(), (String, String)> {
-    if setup.preload_world.get() != MAIN_WORLD {
+    if setup.preload_world.get() != MAIN_WORLD && !setup.isolated_described.replace(true) {
         runtime
             .set_process_info(renderer_info())
             .map_err(|e| error_parts(&e, runtime.context()))?;
@@ -428,7 +450,7 @@ fn execute(
     path: &Path,
     source: &str,
 ) -> Result<(), (String, String)> {
-    let sandboxed = !node_in_realm(&setup.prefs);
+    let sandboxed = !node_in_realm_with(&setup.prefs, !setup.preloads.is_empty());
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     describe_isolated_world(runtime, setup)?;
     let context = runtime.context();
@@ -488,7 +510,10 @@ fn world_globals(setup: &Setup, context: &mut Context) -> JsResult<Vec<JsValue>>
     let own = if setup.preload_world.get() == MAIN_WORLD {
         setup.node_globals.borrow().clone()
     } else {
-        take_node_globals(context)
+        let mut cached = setup.isolated_node_globals.borrow_mut();
+        cached
+            .get_or_insert_with(|| take_node_globals(context))
+            .clone()
     };
     let find = |name: &str| {
         own.iter()

@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use gpui::AsyncApp;
 use verve_electron::Hub;
+use verve_electron::hub::CaptureRect;
 use verve_electron::ids::{ContentsId, WindowId};
 use verve_electron::msg::{AppEvent, FromShell, ToRendererInput, ToShell, WindowOp};
+use verve_electron::{NativeImage, Representation};
 
 use crate::capture::Capture;
 use crate::dialog;
@@ -44,6 +46,12 @@ pub(crate) enum Item {
     Picked(ContentsId, PickEvent),
     /// A person closed this inspector window (its number) of this page.
     InspectorGone(ContentsId, u64),
+    /// `webContents.capturePage([rect])`: rasterize the page's display list on the OS thread.
+    CapturePage {
+        contents: ContentsId,
+        rect: Option<CaptureRect>,
+        reply: std::sync::mpsc::SyncSender<Option<NativeImage>>,
+    },
     /// A menu item was chosen, a tray icon touched or a global hotkey pressed.
     #[cfg(any(windows, target_os = "macos"))]
     Native(native::Event),
@@ -222,6 +230,14 @@ impl Shell {
                 if self.inspectors.gone(contents, serial, &self.hub) {
                     inspector_windows::clear_overlay(&self.windows, contents, cx);
                 }
+            }
+            Item::CapturePage {
+                contents,
+                rect,
+                reply,
+            } => {
+                let image = self.capture_page(contents, rect, cx);
+                let _ = reply.send(image);
             }
             #[cfg(any(windows, target_os = "macos"))]
             Item::Native(event) => self.native.heard(event, &self.hub),
@@ -419,6 +435,37 @@ impl Shell {
         for window in self.windows.values() {
             draw_window(&self.hub, &mut self.inspectors, window, cx);
         }
+    }
+
+    /// Rasterizes page `contents` offline into a [`NativeImage`], optionally cropped to `rect`.
+    fn capture_page(
+        &mut self,
+        contents: ContentsId,
+        rect: Option<CaptureRect>,
+        cx: &mut AsyncApp,
+    ) -> Option<NativeImage> {
+        self.draw(cx);
+        let window = self.windows.values().find(|w| w.contents == contents)?;
+        let (list, viewport, background, images) = window.look(cx)?;
+        let size = (
+            viewport.0.round().max(1.0) as u32,
+            viewport.1.round().max(1.0) as u32,
+        );
+        let color = background.map(|c| [c.r, c.g, c.b, c.a]);
+        let pixmap = crate::screenshot::render_with(&list, &images, size, color, &|_| None)?;
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut pixels = pixmap.take();
+        verve_dom::canvas::unpremultiply(&mut pixels);
+        let image = NativeImage::from_rep(Representation {
+            scale: 1.0,
+            width,
+            height,
+            rgba: pixels.into(),
+        });
+        Some(match rect {
+            Some(r) => image.crop(r.x, r.y, r.width, r.height),
+            None => image,
+        })
     }
 }
 

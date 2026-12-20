@@ -106,6 +106,8 @@ pub(crate) struct SpawnSpec {
     pub windows_hide: bool,
     #[cfg(windows)]
     pub windows_verbatim_arguments: bool,
+    /// Error returned by virtual-filesystem materialization (e.g. `.asar`) when resolving `file`.
+    pub materialize_error: Option<(std::io::ErrorKind, String, Option<i32>)>,
 }
 
 /// How `fork` and `send` encode a message.
@@ -169,6 +171,7 @@ pub(crate) fn parse(
     }
     let cwd = cwd_of(&options, context)?;
     let mut file = file;
+    let mut materialize_error = None;
     let mut verbatim = flag(&options, "windowsVerbatimArguments", context)?;
     if let Some(shell) = shell_of(&options, context)? {
         let command = std::iter::once(file.as_str())
@@ -176,6 +179,8 @@ pub(crate) fn parse(
             .collect::<Vec<_>>()
             .join(" ");
         (file, args, verbatim) = shell_command(&shell, &command, cfg!(windows), verbatim);
+    } else {
+        (file, materialize_error) = materialize_file(&file, &cwd, context);
     }
     inherit_permissions(&file, &mut args, context)?;
     let argv0 = get(&options, "argv0", context)?;
@@ -208,9 +213,39 @@ pub(crate) fn parse(
         windows_hide,
         #[cfg(windows)]
         windows_verbatim_arguments: verbatim,
+        materialize_error,
     };
     let _ = (windows_hide, verbatim);
     Ok(Parsed { spec, behavior })
+}
+
+/// If `file` names a program inside a virtual filesystem overlay (e.g. `app.asar`), materializes
+/// it to a real executable path on disk before launching. Plain command names without path
+/// separators skip the overlay so `PATH` lookup stays untouched.
+fn materialize_file(
+    file: &str,
+    cwd: &std::path::Path,
+    context: &Context,
+) -> (String, Option<(std::io::ErrorKind, String, Option<i32>)>) {
+    let path = std::path::Path::new(file);
+    if !path.is_absolute() && !file.contains(['/', '\\']) {
+        return (file.to_owned(), None);
+    }
+    let view = crate::vfs::View::of(context);
+    let resolved = if path.is_absolute() {
+        view.materialize(path)
+    } else {
+        view.materialize(&cwd.join(path))
+            .or_else(|| view.materialize(path))
+    };
+    match resolved {
+        Some(Ok(real)) => (real.to_string_lossy().into_owned(), None),
+        Some(Err(err)) => (
+            file.to_owned(),
+            Some((err.kind(), err.to_string(), err.raw_os_error())),
+        ),
+        None => (file.to_owned(), None),
+    }
 }
 
 /// A string that goes to the system must have no NUL in it, or the system would read it short.

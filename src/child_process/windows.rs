@@ -931,6 +931,12 @@ pub(crate) fn classify(error: &io::Error) -> (&'static str, i64) {
         Some(5) => ("EPERM", -4048),
         Some(87) => ("EINVAL", -4071),
         Some(120) => ("ENOSYS", -4054),
+        None => match error.kind() {
+            io::ErrorKind::NotFound => ("ENOENT", -4058),
+            io::ErrorKind::PermissionDenied => ("EACCES", -4092),
+            io::ErrorKind::NotADirectory => ("ENOTDIR", -4052),
+            _ => ("UNKNOWN", -4094),
+        },
         _ => ("UNKNOWN", -4094),
     }
 }
@@ -1006,6 +1012,7 @@ mod tests {
             gid: None,
             windows_hide: false,
             windows_verbatim_arguments: false,
+            materialize_error: None,
         };
         let block = String::from_utf16_lossy(&environment_block(&spec));
         assert!(block.starts_with("A=1\0b=2\0"));

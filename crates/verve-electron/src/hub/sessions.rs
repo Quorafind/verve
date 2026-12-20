@@ -63,12 +63,27 @@ pub struct Session {
     proxy: Mutex<Option<Proxy>>,
 }
 
+/// A preload script registered on a [`Session`] via `session.registerPreloadScript`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreloadScript {
+    pub id: String,
+    pub script_type: String,
+    pub file_path: PathBuf,
+}
+
 #[derive(Default)]
 struct State {
     user_agent: Option<String>,
     /// The schemes the main process answers: `protocol.handle` and the older `register*` and
     /// `intercept*` calls put them here. Case counts, as it does in Electron.
     handled: BTreeSet<String>,
+    /// Preload scripts registered via `session.registerPreloadScript`, in registration order.
+    preload_scripts: Vec<PreloadScript>,
+    next_preload_id: u64,
+    /// Legacy preload paths registered via `session.setPreloads`.
+    legacy_preloads: Vec<PathBuf>,
+    /// Default download directory set by `session.setDownloadPath`.
+    download_path: Option<PathBuf>,
 }
 
 impl Session {
@@ -212,6 +227,85 @@ impl Session {
     pub fn set_user_agent(&self, agent: Option<String>) {
         lock(&self.state).user_agent = agent;
     }
+
+    /// Registers a session-level preload script (`session.registerPreloadScript`), returning its
+    /// assigned ID or an error if an explicit ID is already registered.
+    pub fn register_preload_script(
+        &self,
+        id: Option<String>,
+        script_type: String,
+        file_path: PathBuf,
+    ) -> Result<String, String> {
+        let mut state = lock(&self.state);
+        let id = match id {
+            Some(explicit) if !explicit.is_empty() => {
+                if state.preload_scripts.iter().any(|s| s.id == explicit) {
+                    return Err(format!(
+                        "Preload script with id '{explicit}' already exists"
+                    ));
+                }
+                explicit
+            }
+            _ => loop {
+                state.next_preload_id += 1;
+                let candidate = format!("preload-{}", state.next_preload_id);
+                if !state.preload_scripts.iter().any(|s| s.id == candidate) {
+                    break candidate;
+                }
+            },
+        };
+        state.preload_scripts.push(PreloadScript {
+            id: id.clone(),
+            script_type,
+            file_path,
+        });
+        Ok(id)
+    }
+
+    /// Removes a previously registered preload script by ID (`session.unregisterPreloadScript`).
+    pub fn unregister_preload_script(&self, id: &str) {
+        lock(&self.state).preload_scripts.retain(|s| s.id != id);
+    }
+
+    /// Returns all scripts registered via `session.registerPreloadScript`, in registration order.
+    pub fn preload_scripts(&self) -> Vec<PreloadScript> {
+        lock(&self.state).preload_scripts.clone()
+    }
+
+    /// Replaces legacy session preload paths (`session.setPreloads`).
+    pub fn set_preloads(&self, paths: Vec<PathBuf>) {
+        lock(&self.state).legacy_preloads = paths;
+    }
+
+    /// Returns legacy session preload paths (`session.getPreloads`).
+    pub fn preloads(&self) -> Vec<PathBuf> {
+        lock(&self.state).legacy_preloads.clone()
+    }
+
+    /// All session-level preload paths applicable to a renderer frame, in execution order:
+    /// legacy `setPreloads` entries followed by `registerPreloadScript` entries of type `"frame"`.
+    pub fn frame_preload_paths(&self) -> Vec<PathBuf> {
+        let state = lock(&self.state);
+        let mut paths = state.legacy_preloads.clone();
+        paths.extend(
+            state
+                .preload_scripts
+                .iter()
+                .filter(|s| s.script_type == "frame")
+                .map(|s| s.file_path.clone()),
+        );
+        paths
+    }
+
+    /// Sets the default download directory (`session.setDownloadPath`).
+    pub fn set_download_path(&self, path: Option<PathBuf>) {
+        lock(&self.state).download_path = path;
+    }
+
+    /// Returns the default download directory set via `session.setDownloadPath`, if any.
+    pub fn download_path(&self) -> Option<PathBuf> {
+        lock(&self.state).download_path.clone()
+    }
 }
 
 /// The sessions made so far, by partition, and `fromPath`'s by their folder (a partition may be
@@ -293,6 +387,22 @@ impl Hub {
     /// main process tells it when the app starts and whenever `app.setPath` moves it.
     pub fn set_user_data(&self, path: PathBuf) {
         lock(&self.sessions).user_data = Some(path);
+    }
+
+    /// The profile directory (`userData`) currently configured on this Hub, if known.
+    pub fn user_data(&self) -> Option<PathBuf> {
+        lock(&self.sessions).user_data.clone()
+    }
+
+    /// All live `ContentsId`s currently belonging to `session_id`.
+    pub fn contents_in_session(&self, session_id: SessionId) -> Vec<crate::ids::ContentsId> {
+        let ids: Vec<_> = lock(&self.renderers).keys().copied().collect();
+        ids.into_iter()
+            .filter(|id| {
+                self.session_of(*id)
+                    .is_some_and(|session| session.id() == session_id)
+            })
+            .collect()
     }
 
     /// The cookies of `session`, read from its file the first time.

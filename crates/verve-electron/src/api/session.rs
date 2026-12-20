@@ -89,6 +89,11 @@ fn session_class(context: &mut Context) -> JsResult<JsObject> {
                 ("setDevicePermissionHandler", 1, |this, args, cx| {
                     permissions::set_handler(cx, this, args, Which::Device)
                 }),
+                ("registerPreloadScript", 1, register_preload_script),
+                ("unregisterPreloadScript", 1, unregister_preload_script),
+                ("getPreloadScripts", 0, get_preload_scripts),
+                ("setPreloads", 1, set_preloads),
+                ("getPreloads", 0, get_preloads),
             ],
             accessors: &[
                 ("protocol", get_protocol, None),
@@ -165,6 +170,102 @@ fn get_cookies(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult
 fn get_web_request(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let session = session_of(this, context)?;
     Ok(web_request::object_of(context, &session)?.into())
+}
+
+/// `session.registerPreloadScript(script)`: registers a preload script and returns its ID.
+fn register_preload_script(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let session = session_of(this, context)?;
+    let wanted = Args::new(args);
+    wanted.require(1)?;
+    let obj = wanted
+        .object_opt(0, "script", context)?
+        .ok_or_else(|| wanted.conversion_failure(0))?;
+    let fields = define::Fields::new(Some(&obj));
+    let script_type = fields
+        .string("type", context)?
+        .ok_or_else(|| define::error("Missing required option 'type'"))?;
+    if !matches!(script_type.as_str(), "frame" | "service-worker") {
+        return Err(define::error(&format!(
+            "Invalid preload script type '{script_type}'"
+        )));
+    }
+    let file_path = fields
+        .string("filePath", context)?
+        .ok_or_else(|| define::error("Missing required option 'filePath'"))?;
+    let path = std::path::PathBuf::from(&file_path);
+    if !path.is_absolute() {
+        return Err(define::error("preload script filePath must be absolute"));
+    }
+    let id = fields.string("id", context)?;
+    let assigned = session
+        .register_preload_script(id, script_type, path)
+        .map_err(|msg| define::error(&msg))?;
+    Ok(js_text(&assigned))
+}
+
+/// `session.unregisterPreloadScript(id)`.
+fn unregister_preload_script(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let session = session_of(this, context)?;
+    let id = Args::new(args).string(0, "id", context)?;
+    session.unregister_preload_script(&id);
+    Ok(JsValue::undefined())
+}
+
+/// `session.getPreloadScripts()`: returns `{ id, type, filePath }[]`.
+fn get_preload_scripts(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let session = session_of(this, context)?;
+    let scripts = session.preload_scripts();
+    let mut items = Vec::with_capacity(scripts.len());
+    for script in scripts {
+        let entry = define::record(
+            context,
+            &[
+                ("id", js_text(&script.id)),
+                ("type", js_text(&script.script_type)),
+                ("filePath", js_text(&script.file_path.to_string_lossy())),
+            ],
+        )?;
+        items.push(entry.into());
+    }
+    Ok(native::array(context, items))
+}
+
+/// Legacy `session.setPreloads(preloads)`.
+fn set_preloads(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let session = session_of(this, context)?;
+    let value = arg(args, 0);
+    let list = match value.as_object().filter(|o| o.is_array()) {
+        Some(_) => native::list_of(&value, context)?,
+        None => return Err(Args::new(args).conversion_failure(0)),
+    };
+    let mut paths = Vec::with_capacity(list.len());
+    for item in list {
+        let text = native::text_of(&item, context)?;
+        if !text.is_empty() {
+            paths.push(std::path::PathBuf::from(text));
+        }
+    }
+    session.set_preloads(paths);
+    Ok(JsValue::undefined())
+}
+
+/// Legacy `session.getPreloads()`.
+fn get_preloads(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let session = session_of(this, context)?;
+    let items = session
+        .preloads()
+        .into_iter()
+        .map(|p| js_text(&p.to_string_lossy()))
+        .collect();
+    Ok(native::array(context, items))
 }
 
 // ─── The module ─────────────────────────────────────────────────────────────────────────────

@@ -17,6 +17,7 @@ pub use verve_page::allocator;
 pub mod api;
 mod beat;
 mod files;
+mod find_in_page;
 pub mod fuses;
 pub mod headless;
 pub mod hub;

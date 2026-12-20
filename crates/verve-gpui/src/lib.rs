@@ -285,6 +285,20 @@ impl ShellPort for Port {
     fn wake(&self) {
         self.inbox.wake();
     }
+
+    fn capture_page(
+        &self,
+        contents: verve_electron::ids::ContentsId,
+        rect: Option<verve_electron::hub::CaptureRect>,
+    ) -> Option<verve_electron::NativeImage> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.inbox.push_item(Item::CapturePage {
+            contents,
+            rect,
+            reply: tx,
+        });
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    }
 }
 
 #[cfg(test)]

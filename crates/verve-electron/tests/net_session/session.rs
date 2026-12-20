@@ -1203,3 +1203,92 @@ fn a_download_link_and_an_attachment_page_are_downloads() {
     ));
     assert!(app.eval_main("load_error").contains("ERR_FAILED (-2)"));
 }
+
+#[test]
+fn clear_cache_and_clear_storage_data_remove_cookies_and_storage_files() {
+    let (port, _) = server();
+    let base = format!("http://127.0.0.1:{port}");
+    let setup = "globalThis.fs = require('node:fs'); globalThis.path = require('node:path');";
+    let app = page_app(setup, &base);
+    done(&app);
+    let contents = contents_of(&app);
+
+    let cache_out = main_result(
+        &app,
+        r#"(async () => {
+          const s = session.fromPartition('persist:cache-test');
+          const cacheDir = path.join(s.getStoragePath(), 'Cache');
+          fs.mkdirSync(cacheDir, { recursive: true });
+          fs.writeFileSync(path.join(cacheDir, 'entry.bin'), Buffer.alloc(1024, 7));
+          const before = await s.getCacheSize();
+          await s.clearCache();
+          const after = await s.getCacheSize();
+          globalThis.cacheOut = { before, after, remaining: fs.readdirSync(cacheDir).length };
+        })()"#,
+        "cacheOut",
+    );
+    let cache_val: Value = serde_json::from_str(&cache_out).unwrap();
+    assert_eq!(
+        cache_val,
+        json!({ "before": 1024, "after": 0, "remaining": 0 })
+    );
+
+    app.run_page(
+        contents,
+        "localStorage.setItem('k', 'v'); return localStorage.getItem('k');",
+        TIMEOUT,
+    );
+    let storage_out = main_result(
+        &app,
+        r#"(async () => {
+          const s = session.defaultSession;
+          const idbDir = path.join(s.getStoragePath(), 'IndexedDB');
+          fs.mkdirSync(idbDir, { recursive: true });
+          fs.writeFileSync(path.join(idbDir, 'db.json'), '{}');
+          await s.cookies.set({ url: 'https://a.example/', name: 'a', value: '1', expirationDate: Date.now() / 1000 + 3600 });
+          await s.cookies.set({ url: 'https://b.example/', name: 'b', value: '2', expirationDate: Date.now() / 1000 + 3600 });
+          const cBefore = (await s.cookies.get({})).length;
+          await s.clearStorageData({ origin: 'https://a.example', storages: ['cookies'] });
+          const cMid = (await s.cookies.get({})).map((c) => c.name);
+          await s.clearData();
+          const cAfter = (await s.cookies.get({})).length;
+          globalThis.storageOut = { cBefore, cMid, cAfter, idbExists: fs.existsSync(idbDir) };
+        })()"#,
+        "storageOut",
+    );
+    let storage_val: Value = serde_json::from_str(&storage_out).unwrap();
+    assert_eq!(
+        storage_val,
+        json!({ "cBefore": 2, "cMid": ["b"], "cAfter": 0, "idbExists": false })
+    );
+    assert!(app.run_until(
+        |a| a.eval_renderer(contents, "localStorage.getItem('k')") == "null",
+        TIMEOUT
+    ));
+}
+
+#[test]
+fn set_download_path_supplies_default_save_dialog_directory() {
+    let (port, _) = server();
+    let base = format!("http://127.0.0.1:{port}");
+    let custom_dl = App::scratch_dir("session-dl-path");
+    let custom_dl_json = serde_json::to_string(&custom_dl.to_string_lossy()).unwrap();
+    let setup = format!("globalThis.dlDir = {custom_dl_json};");
+    let app = page_app(&setup, &base);
+    done(&app);
+
+    app.eval_main(
+        "session.defaultSession.setDownloadPath(dlDir); \
+         session.defaultSession.downloadURL(base + '/att'); 1",
+    );
+    assert!(app.run_until(|a| !a.shell.dialogs().is_empty(), TIMEOUT));
+    let dialogs = app.shell.dialogs();
+    let expected = custom_dl.join("att.txt");
+    match &dialogs[0].1 {
+        verve_electron::msg::DialogSpec::Save { default_path, .. } => {
+            assert_eq!(std::path::Path::new(default_path), expected.as_path());
+        }
+        other => panic!("expected Save dialog, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&custom_dl);
+}
