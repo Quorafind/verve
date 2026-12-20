@@ -12,3 +12,6 @@ publish = false
 [dependencies]
 # Incremental HTTP/1 head parsing without a blocking HTTP client or async runtime.
 httparse = "1.10"
+
+[lints]
+workspace = true
