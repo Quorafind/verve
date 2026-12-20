@@ -1,0 +1,422 @@
+//! Per-tab navigation session (`TabSession`) and isolate lifecycle controller.
+
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Duration;
+
+use verve::isolate::{Isolate, Options as IsolateOptions};
+use verve_layout::TextMeasurer;
+use verve_page::{PageInput, PageView};
+
+use super::{PageConfig, TabAction, TabEvent, WebPageGuest};
+use crate::cookies::BrowserCookies;
+use crate::history::{History, fallback_title};
+use crate::url_bar::{START_URL, is_allowed_navigation};
+
+/// Per-tab isolate thread stack size (8 MiB; native recursion limit is 4 MiB, well above 1 MiB).
+const TAB_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Owns one browser tab's navigation history and live [`Isolate<WebPageGuest>`].
+pub struct TabSession {
+    id: u64,
+    generation: u64,
+    history: History,
+    loading: bool,
+    viewport: (f32, f32, f32),
+    dark: bool,
+    visible: bool,
+    measurer: Arc<dyn TextMeasurer>,
+    cookies: BrowserCookies,
+    remote_fonts: bool,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    isolate: Option<Isolate<WebPageGuest>>,
+    /// The page was let go in the background ([`TabSession::discard`]); showing the tab loads
+    /// its current history entry again.
+    discarded: bool,
+    /// The person typed into this document: what they typed would be lost with it.
+    typed: Cell<bool>,
+    /// The page says it has work a person would miss (media playing).
+    keep_alive: bool,
+}
+
+/// Initial parameters for creating a [`TabSession`].
+pub struct TabInit {
+    pub id: u64,
+    pub url: String,
+    pub viewport: (f32, f32, f32),
+    pub dark: bool,
+    pub visible: bool,
+    pub measurer: Arc<dyn TextMeasurer>,
+    pub cookies: BrowserCookies,
+    /// [`PageConfig::remote_fonts`] for every page the tab loads.
+    pub remote_fonts: bool,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl TabSession {
+    /// Creates a new tab session and immediately begins loading `init.url`.
+    pub fn new(init: TabInit) -> Self {
+        let initial_url = init.url;
+        let mut session = Self {
+            id: init.id,
+            generation: 0,
+            history: History::new(initial_url.clone()),
+            loading: false,
+            viewport: init.viewport,
+            dark: init.dark,
+            visible: init.visible,
+            measurer: init.measurer,
+            cookies: init.cookies,
+            remote_fonts: init.remote_fonts,
+            wake: init.wake,
+            isolate: None,
+            discarded: false,
+            typed: Cell::new(false),
+            keep_alive: false,
+        };
+        session.spawn_and_load(initial_url);
+        session
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn url(&self) -> &str {
+        self.history
+            .current()
+            .map_or(START_URL, |entry| entry.url.as_str())
+    }
+
+    pub fn title(&self) -> &str {
+        self.history
+            .current()
+            .map_or("New Tab", |entry| entry.title.as_str())
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn can_back(&self) -> bool {
+        self.history.can_back()
+    }
+
+    pub fn can_forward(&self) -> bool {
+        self.history.can_forward()
+    }
+
+    /// Navigates to `url`, pushing onto the history stack (or replacing when `replace` is true).
+    pub fn navigate(&mut self, url: String, replace: bool) {
+        if replace {
+            self.history.replace(url.clone());
+        } else {
+            self.history.push(url.clone());
+        }
+        self.spawn_and_load(url);
+    }
+
+    /// Navigates one step backward in history if possible.
+    pub fn back(&mut self) -> bool {
+        let Some(url) = self.history.back() else {
+            return false;
+        };
+        self.spawn_and_load(url);
+        true
+    }
+
+    /// Navigates one step forward in history if possible.
+    pub fn forward(&mut self) -> bool {
+        let Some(url) = self.history.forward() else {
+            return false;
+        };
+        self.spawn_and_load(url);
+        true
+    }
+
+    /// Reloads the current URL in a fresh isolate.
+    pub fn reload(&mut self) {
+        let url = self.url().to_owned();
+        self.spawn_and_load(url);
+    }
+
+    /// Stops an in-flight load and interrupts any running script.
+    pub fn stop(&mut self) {
+        self.loading = false;
+        if let Some(isolate) = &self.isolate {
+            isolate.interrupt();
+            let _ = isolate.send(|guest, _| {
+                guest.stopped = true;
+            });
+        }
+    }
+
+    /// Updates the viewport size and scale factor, forwarding to the live isolate if changed.
+    pub fn set_viewport(&mut self, width: f32, height: f32, scale: f32) {
+        let next = (width, height, scale);
+        if self.viewport == next || width <= 0. || height <= 0. {
+            return;
+        }
+        self.viewport = next;
+        let _ = self.send_input(PageInput::Viewport {
+            width,
+            height,
+            scale,
+        });
+    }
+
+    /// Updates tab visibility (background tabs throttle timers to 1 Hz and reclaim idle memory).
+    /// Showing a discarded tab loads its current history entry again, in a new generation.
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible && self.discarded {
+            let url = self.url().to_owned();
+            self.spawn_and_load(url);
+            return;
+        }
+        let _ = self.send_input(PageInput::Visibility(visible));
+    }
+
+    /// Whether [`TabSession::discard`] would let this tab's page go: it is hidden and live, the
+    /// person has not typed into it, and it has no media playing.
+    pub fn can_discard(&self) -> bool {
+        !self.visible
+            && !self.discarded
+            && self.isolate.is_some()
+            && !self.typed.get()
+            && !self.keep_alive
+    }
+
+    /// Lets a background tab's page go: its isolate, and with it the script state, document,
+    /// layout and all the memory they hold, is retired; the tab keeps its history and title.
+    /// Showing the tab again loads its current entry afresh. Answers whether it did.
+    pub fn discard(&mut self) -> bool {
+        if !self.can_discard() {
+            return false;
+        }
+        if let Some(old) = self.isolate.take() {
+            old.retire();
+        }
+        self.discarded = true;
+        self.loading = false;
+        true
+    }
+
+    /// Closes the tab's page now: its isolate is retired, whoever still holds this session.
+    pub fn close(&mut self) {
+        if let Some(old) = self.isolate.take() {
+            old.retire();
+        }
+        self.loading = false;
+    }
+
+    /// Whether the tab's page was discarded and has not been loaded again yet.
+    pub fn is_discarded(&self) -> bool {
+        self.discarded
+    }
+
+    /// Updates dark mode preference (`prefers-color-scheme`).
+    pub fn set_dark(&mut self, dark: bool) {
+        if self.dark == dark {
+            return;
+        }
+        self.dark = dark;
+        let _ = self.send_input(PageInput::ColorScheme { dark });
+    }
+
+    /// Sends one [`PageInput`] to the active isolate and returns its job serial number.
+    pub fn send_input(&self, input: PageInput) -> u64 {
+        let Some(isolate) = &self.isolate else {
+            return 0;
+        };
+        if matches!(input, PageInput::Text(_) | PageInput::Composition(_)) {
+            self.typed.set(true);
+        }
+        isolate.send(move |guest, _| guest.apply_input(input))
+    }
+
+    /// Exits DOM fullscreen mode in the active isolate if one is open (e.g. on `Escape`).
+    pub fn exit_fullscreen(&self) {
+        if let Some(isolate) = &self.isolate {
+            let _ = isolate.send(|guest, _| {
+                if guest.document.exit_fullscreen(&mut guest.runtime) {
+                    guest.publish.needs_publish = true;
+                }
+            });
+        }
+    }
+
+    /// Sends an evaluation closure to the active isolate (used in tests and CLI verification).
+    pub fn eval_blocking(&self, script: String, timeout: Duration) -> Result<String, String> {
+        let isolate = self
+            .isolate
+            .as_ref()
+            .ok_or_else(|| "no active isolate".to_owned())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        isolate.send(move |guest, _| {
+            let _ = tx.send(guest.eval_string(&script));
+        });
+        rx.recv_timeout(timeout)
+            .map_err(|_| "eval timed out".to_owned())?
+    }
+
+    /// Runs `job` on the active isolate's thread and waits for its answer (diagnostics and tests).
+    pub fn with_guest_blocking<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut WebPageGuest) -> R + Send + 'static,
+        timeout: Duration,
+    ) -> Result<R, String> {
+        let isolate = self
+            .isolate
+            .as_ref()
+            .ok_or_else(|| "no active isolate".to_owned())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        isolate.send(move |guest, _| {
+            let _ = tx.send(job(guest));
+        });
+        rx.recv_timeout(timeout)
+            .map_err(|_| "guest job timed out".to_owned())
+    }
+
+    /// Flushes persistent caches and prints startup trace summaries when enabled.
+    pub fn flush_and_trace_blocking(&self, timeout: Duration) {
+        let _ = self.with_guest_blocking(
+            |guest| {
+                guest.flush_and_trace();
+            },
+            timeout,
+        );
+    }
+
+    /// Drains the newest view and any queued page events from the active isolate.
+    pub fn poll(&mut self) -> (Option<PageView>, Vec<TabAction>) {
+        let Some(isolate) = &self.isolate else {
+            return (None, Vec::new());
+        };
+        let view = isolate.take_view();
+        let events = isolate.take_events();
+        let dead = matches!(isolate.health(), verve::isolate::Health::Dead(_));
+        let mut actions = Vec::new();
+        let mut meta_dirty = false;
+        if dead && self.loading {
+            self.loading = false;
+            meta_dirty = true;
+        }
+        let mut pending_nav: Option<(String, bool)> = None;
+        let mut pending_reload = false;
+        for event in events {
+            match event {
+                TabEvent::LoadStarted => {
+                    self.loading = true;
+                    meta_dirty = true;
+                }
+                TabEvent::Committed { url } | TabEvent::InPageUrl { url } => {
+                    self.history.update_url(url);
+                    meta_dirty = true;
+                }
+                TabEvent::LoadFinished => {
+                    self.loading = false;
+                    meta_dirty = true;
+                }
+                TabEvent::LoadFailed { url, .. } => {
+                    self.history.update_url(url);
+                    self.loading = false;
+                    meta_dirty = true;
+                }
+                TabEvent::TitleChanged(title) => {
+                    self.history.update_title(title);
+                    meta_dirty = true;
+                }
+                TabEvent::NavigateRequest { url, replace } => {
+                    if is_allowed_navigation(&url) {
+                        pending_nav = Some((url, replace));
+                    }
+                }
+                TabEvent::ReloadRequest => pending_reload = true,
+                TabEvent::OpenTab { url } => {
+                    if is_allowed_navigation(&url) {
+                        actions.push(TabAction::OpenTab(url));
+                    }
+                }
+                TabEvent::WriteClipboard { text } => {
+                    actions.push(TabAction::WriteClipboard(text));
+                }
+                TabEvent::ZoomDelta { .. } => {}
+                TabEvent::KeepAlive(on) => self.keep_alive = on,
+                TabEvent::FullscreenChanged(on) => {
+                    actions.push(TabAction::FullscreenChanged(on));
+                }
+            }
+        }
+        if let Some((url, replace)) = pending_nav {
+            self.navigate(url, replace);
+            actions.push(TabAction::DocumentChanged(self.generation));
+            meta_dirty = true;
+        } else if pending_reload {
+            self.reload();
+            actions.push(TabAction::DocumentChanged(self.generation));
+            meta_dirty = true;
+        }
+        if meta_dirty {
+            actions.push(TabAction::MetaChanged);
+        }
+        (view, actions)
+    }
+
+    fn spawn_and_load(&mut self, url: String) {
+        if let Some(old) = self.isolate.take() {
+            old.retire();
+        }
+        self.discarded = false;
+        self.typed.set(false);
+        self.keep_alive = false;
+        self.generation += 1;
+        self.loading =
+            !url.eq_ignore_ascii_case(START_URL) && !url.eq_ignore_ascii_case("about:blank");
+        if let Some(entry) = self.history.current()
+            && entry.title.is_empty()
+        {
+            self.history.update_title(fallback_title(&url));
+        }
+        let config = PageConfig {
+            viewport: (self.viewport.0, self.viewport.1),
+            scale: self.viewport.2,
+            dark: self.dark,
+            visible: self.visible,
+            measurer: Arc::clone(&self.measurer),
+            cookies: self.cookies.clone(),
+            remote_fonts: self.remote_fonts,
+        };
+        let wake = Arc::clone(&self.wake);
+        let options = IsolateOptions {
+            name: format!("browser-tab-{}-g{}", self.id, self.generation),
+            stack_size: TAB_STACK_SIZE,
+            idle: Duration::from_millis(250),
+        };
+        if let Ok(isolate) =
+            Isolate::spawn(options, move || WebPageGuest::new(config), move || wake())
+        {
+            let poker = isolate.poker();
+            let _ = isolate.send(move |guest, _| {
+                guest.attach_waker(poker);
+                guest.load_url(&url);
+            });
+            self.isolate = Some(isolate);
+        }
+    }
+}
+
+impl Drop for TabSession {
+    fn drop(&mut self) {
+        if let Some(old) = self.isolate.take() {
+            old.retire();
+        }
+    }
+}

@@ -1,0 +1,530 @@
+//! Sandboxed web page isolate (`WebPageGuest`) and per-tab navigation controller (`TabSession`).
+//!
+//! Each tab runs inside its own [`verve::isolate::Isolate`] with zero Node globals, zero
+//! filesystem access, zero Electron APIs, and Verve's native HTTP/HTTPS/TLS loader. Navigating to
+//! a new document retires the previous isolate and spawns a fresh one so memory from the previous
+//! page is reclaimed immediately.
+
+mod input;
+mod lifecycle;
+mod tab_session;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use verve::boa_engine::JsString;
+#[cfg(test)]
+use verve::isolate::Guest;
+use verve::{FsAccess, NetworkRule, Permissions, Runtime};
+use verve_dom::{AutoplayPolicy, Document, FrameClock, Options as DomOptions};
+use verve_layout::TextMeasurer;
+use verve_page::{
+    MediaBackend, MediaFetchBroker, PageImages, PageInput, PageLayout, VideoFrameTable,
+    default_media_backend,
+};
+
+#[cfg(test)]
+use self::lifecycle::HIBERNATE_DELAY;
+use crate::cookies::BrowserCookies;
+use crate::url_bar::{START_URL, error_page_html, is_allowed_navigation, start_page_html};
+
+pub use self::tab_session::{TabInit, TabSession};
+
+/// Standard desktop browser User-Agent sent to web servers.
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Verve/0.1.1";
+
+/// Maximum live JIT-compiled machine code bytes per browser tab isolate (16 MiB).
+#[cfg(feature = "jit")]
+const TAB_JIT_MAX_LIVE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum cumulative JIT-compiled machine code bytes over a tab's lifetime (64 MiB).
+#[cfg(feature = "jit")]
+const TAB_JIT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum number of JIT-compiled functions over a tab's lifetime.
+#[cfg(feature = "jit")]
+const TAB_JIT_MAX_COMPILED_FUNCS: u64 = 4_000;
+
+/// Configuration passed when spawning a fresh [`WebPageGuest`].
+#[derive(Clone)]
+pub struct PageConfig {
+    pub viewport: (f32, f32),
+    pub scale: f32,
+    pub dark: bool,
+    pub visible: bool,
+    pub measurer: Arc<dyn TextMeasurer>,
+    pub cookies: BrowserCookies,
+    /// Whether the page's `@font-face` fonts are loaded. Off in the browser: the faces go into
+    /// the process-wide text system, where another site could see them, until a page's fonts
+    /// can be let go with it. On for conformance runs (`verve-wpt --web-fonts`).
+    pub remote_fonts: bool,
+}
+
+/// Low-level events emitted by [`WebPageGuest`] to its owning [`TabSession`].
+#[derive(Clone, Debug)]
+pub enum TabEvent {
+    LoadStarted,
+    Committed {
+        url: String,
+    },
+    InPageUrl {
+        url: String,
+    },
+    LoadFinished,
+    LoadFailed {
+        url: String,
+        code: i32,
+        description: String,
+    },
+    TitleChanged(String),
+    NavigateRequest {
+        url: String,
+        replace: bool,
+    },
+    ReloadRequest,
+    OpenTab {
+        url: String,
+    },
+    WriteClipboard {
+        text: String,
+    },
+    ZoomDelta {
+        zoom_in: bool,
+    },
+    /// The page has work a person would miss if its tab were discarded (media playing), or no
+    /// longer has.
+    KeepAlive(bool),
+    /// The page entered (`true`) or exited (`false`) DOM fullscreen mode.
+    FullscreenChanged(bool),
+}
+
+/// High-level actions emitted by [`TabSession::poll`] for the browser UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabAction {
+    /// Tab title, URL, loading state, or history buttons changed.
+    MetaChanged,
+    /// Document switched to a new generation (dismiss open `<select>` popups / typing echo).
+    DocumentChanged(u64),
+    /// Page called `window.open(url)` — open a new tab.
+    OpenTab(String),
+    /// Page wrote text to the clipboard.
+    WriteClipboard(String),
+    /// Active page entered (`true`) or exited (`false`) DOM fullscreen mode.
+    FullscreenChanged(bool),
+}
+
+/// Media decoder, network range broker, and published video frame state for one page.
+struct MediaState {
+    backend: Box<dyn MediaBackend>,
+    broker: MediaFetchBroker,
+    next_due: Option<Duration>,
+    published_videos: Arc<VideoFrameTable>,
+    said_keep_alive: bool,
+}
+
+impl MediaState {
+    fn new(backend: Box<dyn MediaBackend>) -> Self {
+        Self {
+            backend,
+            broker: MediaFetchBroker::new(),
+            next_due: None,
+            published_videos: Arc::new(VideoFrameTable::default()),
+            said_keep_alive: false,
+        }
+    }
+}
+
+/// Timer throttling, idle/periodic GC sweeps, background hibernation, and trace dump state.
+struct LifecycleState {
+    timers_ran: Instant,
+    last_activity: Instant,
+    last_sweep: Instant,
+    idle_swept: bool,
+    hidden_since: Option<Instant>,
+    hibernated: bool,
+    /// The layout's use count when this guest last looked, and when it last saw it move.
+    layout_uses: u64,
+    layout_used_at: Instant,
+    trace_dumped: bool,
+}
+
+impl LifecycleState {
+    fn new(visible: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            timers_ran: now,
+            last_activity: now,
+            last_sweep: now,
+            idle_swept: false,
+            hidden_since: (!visible).then_some(now),
+            hibernated: false,
+            layout_uses: 0,
+            layout_used_at: now,
+            trace_dumped: false,
+        }
+    }
+}
+
+/// Frame publishing, FOUC paint-hold budget, coalesced inputs, and image/drag sync state.
+struct PublishState {
+    said_wants_frame: bool,
+    said_fullscreen: bool,
+    needs_publish: bool,
+    has_published_snapshot: bool,
+    synced_images_gen: u64,
+    ack_pending: bool,
+    pending_pointer_move: Option<PageInput>,
+    pending_viewport: Option<(f32, f32)>,
+    blocking_since: Option<Instant>,
+    drop_effect: Option<verve_dom::DropEffect>,
+}
+
+impl PublishState {
+    fn new(visible: bool) -> Self {
+        Self {
+            said_wants_frame: false,
+            said_fullscreen: false,
+            needs_publish: visible,
+            has_published_snapshot: false,
+            synced_images_gen: u64::MAX,
+            ack_pending: false,
+            pending_pointer_move: None,
+            pending_viewport: None,
+            blocking_since: None,
+            drop_effect: None,
+        }
+    }
+}
+
+/// One sandboxed web page running inside a dedicated Verve isolate thread.
+pub struct WebPageGuest {
+    runtime: Runtime,
+    document: Document,
+    layout: PageLayout,
+    images: PageImages,
+    media: MediaState,
+    lifecycle: LifecycleState,
+    publish: PublishState,
+    url: String,
+    /// The site of the top-level document, which the page's requests carry for the HTTP cache.
+    partition: crate::net::Partition,
+    pending_events: Vec<TabEvent>,
+    stopped: bool,
+}
+
+impl WebPageGuest {
+    /// Constructs a clean, zero-trust web page guest with Node globals stripped and native media enabled.
+    pub fn new(config: PageConfig) -> Self {
+        Self::new_with_media(config, default_media_backend())
+    }
+
+    /// Constructs a web page guest wired to a specific [`MediaBackend`] (e.g. OS decoder or mock).
+    pub fn new_with_media(config: PageConfig, mut media: Box<dyn MediaBackend>) -> Self {
+        if verve::timing::enabled() {
+            verve::timing::reset();
+        }
+        let partition = crate::net::Partition::default();
+        let mut runtime = build_sandbox_runtime(&partition);
+        // `VERVE_JS_PROFILE=<dir>` samples each page's JavaScript, as Electron renderers do;
+        // every page gets its own role so two pages of the process never share a file.
+        if verve::js_profile::Settings::from_env().is_some() {
+            static PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let page = PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            runtime.start_js_profile_from_env(&format!("page{page}"));
+        }
+        // The page's requests carry the jar's cookies, as `document.cookie` reads them.
+        runtime.set_cookie_jar(Some(Arc::new(config.cookies.clone())));
+        let document = verve_dom::install(
+            &mut runtime,
+            DomOptions {
+                url: "about:blank".into(),
+                user_agent: Some(USER_AGENT.into()),
+                viewport: config.viewport,
+                device_pixel_ratio: config.scale,
+                dark: config.dark,
+                frames: FrameClock::Host,
+                loader: None,
+                cookies: Some(Box::new(config.cookies)),
+                permissions: None,
+                workers_node: false,
+                autoplay_policy: AutoplayPolicy::AllowMuted,
+                media_can_play: Some(media.capability_checker()),
+                ..DomOptions::default()
+            },
+        )
+        .expect("web document installs");
+        if !config.visible {
+            document.set_visibility(&mut runtime, true);
+            media.set_hidden(true);
+        }
+        // Keep remote `@font-face` binaries out of GPUI's process-global TextSystem until
+        // per-page font unloading exists, avoiding cross-site leakage across tabs.
+        let layout = PageLayout::install_with_fonts(
+            &document,
+            config.measurer.for_page(),
+            config.remote_fonts,
+        );
+        let mut images = PageImages::new();
+        images.set_scale(config.scale);
+        if !config.visible {
+            images.set_hidden(true, Instant::now());
+        }
+        Self {
+            runtime,
+            document,
+            layout,
+            images,
+            media: MediaState::new(media),
+            lifecycle: LifecycleState::new(config.visible),
+            publish: PublishState::new(config.visible),
+            url: String::new(),
+            partition,
+            pending_events: Vec::new(),
+            stopped: false,
+        }
+    }
+
+    /// Attaches the isolate poker so async network/image/media completions wake this thread immediately.
+    pub fn attach_waker(&mut self, waker: verve::Waker) {
+        self.runtime.set_waker(Some(waker.clone()));
+        self.images.set_waker(waker.clone());
+        self.media.broker.set_waker(Some(waker.clone()));
+        self.media.backend.set_waker(Some(waker));
+    }
+
+    /// Starts loading `url` (built-in `verve://start`, `about:blank`, or HTTP/HTTPS/data).
+    pub fn load_url(&mut self, url: &str) {
+        self.note_activity();
+        self.stopped = false;
+        self.publish.blocking_since = None;
+        if url.eq_ignore_ascii_case(START_URL) {
+            self.url = START_URL.to_owned();
+            self.document
+                .load_html(&mut self.runtime, START_URL, &start_page_html());
+            self.collect_load_events();
+            return;
+        }
+        if url.eq_ignore_ascii_case("about:blank") {
+            self.url = "about:blank".to_owned();
+            self.document.load_html(
+                &mut self.runtime,
+                "about:blank",
+                "<!DOCTYPE html><html><head><title>New Tab</title></head><body></body></html>",
+            );
+            self.collect_load_events();
+            return;
+        }
+        if !is_allowed_navigation(url) {
+            self.show_error_page(url, -301, "ERR_DISALLOWED_URL_SCHEME");
+            return;
+        }
+        self.partition.set(url);
+        self.document.navigate_initial(&mut self.runtime, url);
+        self.collect_load_events();
+    }
+
+    /// Evaluates a snippet inside the page (primarily for headless tests and diagnostics).
+    pub fn eval_string(&mut self, script: &str) -> Result<String, String> {
+        self.note_activity();
+        self.flush_viewport();
+        let value = self.runtime.eval(script).map_err(|err| err.to_string())?;
+        let text = verve::native::text_of(&value, self.runtime.context())
+            .map_err(|err| err.to_string())?;
+        Ok(text)
+    }
+
+    /// What this page holds, for memory diagnostics: this isolate thread's collector, the layout
+    /// engine, decoded pictures and the code cache. Runs on the isolate thread.
+    pub fn memory_fields(&self) -> Vec<(&'static str, u64)> {
+        let gc = self.runtime.heap_stats();
+        let mut out = vec![
+            ("gc_bytes", gc.live_bytes as u64),
+            ("gc_allocated", gc.allocated_bytes as u64),
+            ("gc_collections", gc.collections),
+            ("gc_reclaimed", gc.reclaimed_bytes as u64),
+            ("gc_moved", gc.moved_objects),
+            ("hibernated", u64::from(self.lifecycle.hibernated)),
+        ];
+        out.extend(self.layout.memory());
+        out.extend(self.images.memory());
+        if let Some(cc) = self.runtime.code_cache_memory() {
+            out.extend([
+                ("cc_index_entries", cc.index_entries),
+                ("cc_pending_entries", cc.pending_entries),
+                ("cc_pending_bytes", cc.pending_bytes),
+            ]);
+        }
+        out
+    }
+
+    /// Flushes persistent code-cache entries and prints `[trace]` diagnostics when enabled.
+    pub fn flush_and_trace(&mut self) {
+        self.runtime.flush_code_cache();
+        if verve::timing::enabled() && !self.lifecycle.trace_dumped {
+            self.lifecycle.trace_dumped = true;
+            let acc = verve::timing::snapshot();
+            let mut parts = Vec::new();
+            for (i, name) in verve::timing::NAMES.iter().enumerate() {
+                if acc.us[i] > 0 || acc.n[i] > 0 {
+                    parts.push(format!(
+                        "{name}={:.1}ms({})",
+                        acc.us[i] as f64 / 1000.0,
+                        acc.n[i]
+                    ));
+                }
+            }
+            let mut counts = Vec::new();
+            for (i, name) in verve::timing::COUNTERS.iter().enumerate() {
+                if acc.counts[i] > 0 {
+                    counts.push(format!("{name}={}", acc.counts[i]));
+                }
+            }
+            let heap = self.runtime.context().heap().stats();
+            let cc = self.runtime.code_cache_stats();
+            eprintln!(
+                "[trace] wall={:.1}ms host_calls={} gc={} (minor={} full={} alloc={}MB live={}MB moved={})",
+                acc.wall_us as f64 / 1000.0,
+                acc.host_calls,
+                acc.gc,
+                heap.minor_collections,
+                heap.full_collections,
+                heap.allocated_bytes / (1024 * 1024),
+                heap.live_bytes / (1024 * 1024),
+                heap.moved_objects,
+            );
+            eprintln!("[trace] accounts: {}", parts.join(" "));
+            eprintln!("[trace] counters: {}", counts.join(" "));
+            // The runtime has JIT statistics only when it is built with the JIT.
+            #[cfg(feature = "jit")]
+            {
+                let jit = self.runtime.jit_stats();
+                eprintln!(
+                    "[trace] jit: compiled={} rejected={} entries={} compile_ms={:.1} code_kb={} live_kb={}",
+                    jit.compiled,
+                    jit.rejected,
+                    jit.entries,
+                    jit.compile_time.as_secs_f64() * 1000.0,
+                    jit.code_bytes / 1024,
+                    jit.live_code_bytes / 1024,
+                );
+            }
+            if let Some(cc) = cc {
+                eprintln!("[trace] code_cache: {cc:?}");
+            }
+            let mut forced = acc.forced;
+            forced.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+            for (cause, [n, us]) in forced.into_iter().take(12) {
+                eprintln!(
+                    "[trace] forced: {:.1}ms ({n}x) <- {cause}",
+                    us as f64 / 1000.0
+                );
+            }
+        }
+    }
+
+    fn show_error_page(&mut self, url: &str, code: i32, description: &str) {
+        self.pending_events.push(TabEvent::LoadFailed {
+            url: url.to_owned(),
+            code,
+            description: description.to_owned(),
+        });
+        let html = error_page_html(url, code, description);
+        self.document.load_html(&mut self.runtime, url, &html);
+        self.collect_load_events();
+    }
+}
+
+/// Builds a strictly sandboxed browser [`Runtime`]: outbound network allowed (to its workers
+/// too), zero filesystem access, web-standard ESM resolution, and all Node globals removed from
+/// the global object.
+fn build_sandbox_runtime(partition: &crate::net::Partition) -> Runtime {
+    let mut runtime = Runtime::new();
+    // Discard unconsumed page `console.*` lines so noisy sites/players cannot grow `Shared.console`
+    // without bound inside `verve-browser`.
+    runtime.set_console_sink(Some(Box::new(|_, _, _| {})));
+    #[cfg(feature = "jit")]
+    {
+        let opts = runtime.jit_options_mut();
+        // Clamp per-tab executable code budgets so untrusted web pages cannot exhaust JIT memory.
+        opts.max_live_code_bytes = opts.max_live_code_bytes.min(TAB_JIT_MAX_LIVE_BYTES);
+        opts.max_total_code_bytes = opts.max_total_code_bytes.min(TAB_JIT_MAX_TOTAL_BYTES);
+        opts.max_compiled_functions = opts.max_compiled_functions.min(TAB_JIT_MAX_COMPILED_FUNCS);
+    }
+    let permissions = Permissions {
+        outbound: vec![NetworkRule {
+            host: None,
+            port: None,
+        }],
+        fs_read: FsAccess::Only(Vec::new()),
+        fs_write: FsAccess::Only(Vec::new()),
+        ..Permissions::default()
+    };
+    // A page's workers reach the network as the page does (their `XMLHttpRequest`, `fetch`).
+    runtime.set_worker_permissions(permissions.clone());
+    runtime.set_permissions(permissions);
+    if let Some(proxy) = crate::proxy::detect() {
+        runtime.set_proxy_env(Some(proxy));
+    }
+    // Every tab's requests, its frames' and its workers' too, go over the process's connections.
+    runtime.set_transport(crate::net::transport(partition));
+    runtime.set_web_modules(true);
+    let context = runtime.context();
+    let global = context.global_object();
+    for name in verve::NODE_GLOBALS {
+        let _ = global.delete_property_or_throw(JsString::from(name), context);
+    }
+    if let Some(dir) = browser_code_cache_dir() {
+        let _ = runtime.set_code_cache_dir_with_user_secret(&dir);
+    }
+    runtime
+}
+
+/// Resolves the persistent JS bytecode cache directory (`VERVE_CODE_CACHE=0|off|false|no`
+/// disables it; an absolute path overrides it; unit tests stay off disk unless overridden).
+fn browser_code_cache_dir() -> Option<PathBuf> {
+    browser_code_cache_dir_from(
+        std::env::var_os("VERVE_CODE_CACHE").map(PathBuf::from),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        cfg!(windows),
+        cfg!(test),
+    )
+}
+
+fn browser_code_cache_dir_from(
+    override_env: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    xdg_cache_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    windows: bool,
+    in_test: bool,
+) -> Option<PathBuf> {
+    if let Some(val) = override_env {
+        let disabled = val.to_str().is_some_and(|s| {
+            let t = s.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("0")
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+        });
+        return (!disabled && val.is_absolute()).then_some(val);
+    }
+    if in_test {
+        return None;
+    }
+    let abs = |p: Option<PathBuf>| p.filter(|path| path.is_absolute());
+    let base = if windows {
+        abs(local_app_data)?.join("Verve")
+    } else {
+        abs(xdg_cache_home)
+            .map(|c| c.join("verve"))
+            .or_else(|| abs(home).map(|h| h.join(".cache/verve")))?
+    };
+    Some(base.join("browser-code-cache"))
+}

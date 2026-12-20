@@ -150,9 +150,12 @@ fn background_hibernation_releases_layout_and_preserves_js_state() {
     assert!(guest.publish(2, true).is_none());
 
     // Fast-forward past the hibernation threshold and tick.
-    guest.hidden_since = Some(Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1));
+    guest.lifecycle.hidden_since = Some(Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1));
     guest.tick();
-    assert!(guest.hibernated, "background tab should hibernate when due");
+    assert!(
+        guest.lifecycle.hibernated,
+        "background tab should hibernate when due"
+    );
 
     // JS heap state stays intact across hibernation.
     assert_eq!(
@@ -162,7 +165,7 @@ fn background_hibernation_releases_layout_and_preserves_js_state() {
 
     // Returning to foreground clears hibernation and republishes a fresh view.
     guest.apply_input(PageInput::Visibility(true));
-    assert!(!guest.hibernated);
+    assert!(!guest.lifecycle.hibernated);
     let restored = guest.publish(3, false);
     assert!(
         restored
@@ -567,9 +570,9 @@ fn a_layout_a_hidden_script_brings_back_is_released_again_once_quiet() {
     guest.tick();
     assert!(guest.publish(1, true).is_some());
     guest.apply_input(PageInput::Visibility(false));
-    guest.hidden_since = Some(Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1));
+    guest.lifecycle.hidden_since = Some(Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1));
     guest.tick();
-    assert!(guest.hibernated);
+    assert!(guest.lifecycle.hibernated);
     assert!(!guest.layout.holds_layout());
     assert_eq!(guest.hibernate_due(), None, "nothing left to release");
 
@@ -582,7 +585,7 @@ fn a_layout_a_hidden_script_brings_back_is_released_again_once_quiet() {
     assert!(guest.hibernate_due().is_some_and(|due| !due.is_zero()));
 
     // Unused for the hibernation delay: let go again; geometry still answers after.
-    guest.layout_used_at = Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1);
+    guest.lifecycle.layout_used_at = Instant::now() - HIBERNATE_DELAY - Duration::from_secs(1);
     guest.tick();
     assert!(!guest.layout.holds_layout());
     assert_eq!(eval(&mut guest, width), "100");
