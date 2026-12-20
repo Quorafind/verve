@@ -124,15 +124,13 @@ const _NAN_BOX_COMPAT_CHECK: () = const {
     // We can only NaN-box pointers that are 32 or 64 bits.
     assert!(
         size_of::<usize>() == size_of::<u64>() || size_of::<usize>() == size_of::<u32>(),
-        "this platform is not compatible with a nan-boxed `JsValueInner`\n\
-        enable the `jsvalue-enum` feature to use the enum-based `JsValueInner`"
+        "this platform is not compatible with a nan-boxed `JsValueInner`"
     );
 
     // We cannot NaN-box pointers that are not 4-bytes aligned.
     assert!(
         align_of::<*mut ()>() >= 4,
-        "this platform is not compatible with a nan-boxed `JsValueInner`\n\
-        enable the `jsvalue-enum` feature to use the enum-based `JsValueInner`"
+        "this platform is not compatible with a nan-boxed `JsValueInner`"
     );
 };
 
@@ -280,10 +278,7 @@ mod bits {
         #[cold]
         #[inline(never)]
         fn unsupported_platform() {
-            panic!(
-                "this platform is not compatible with a nan-boxed `JsValueInner`\n\
-                enable the `jsvalue-enum` feature to use the enum-based `JsValueInner`"
-            )
+            panic!("this platform is not compatible with a nan-boxed `JsValueInner`")
         }
 
         let value = ptr.addr().get() as u64;

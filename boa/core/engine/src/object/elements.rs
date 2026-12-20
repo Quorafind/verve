@@ -141,6 +141,7 @@ static ELEMENTS_CELL_SHAPE: CellShape = CellShape {
 
 /// Returns the constant header word (`&ELEMENTS_CELL_SHAPE as u64`) for inline T2 `ElementsCell`
 /// TLAB allocation.
+#[cfg(feature = "jit")]
 #[inline]
 #[must_use]
 pub(crate) fn elements_shape_word() -> u64 {
@@ -217,6 +218,7 @@ impl Elements {
     /// Allocates a tightly sized packed `ElementsCell` directly from unmanaged primitive
     /// [`RawValue`]s (`Int32`/`Float64`/`Boolean`/`Null`/`Undefined`, no `Object`/RC/hole),
     /// copying raw words directly without an intermediate `HOLE` fill pass.
+    #[cfg(feature = "jit")]
     #[must_use]
     pub(crate) fn from_primitive_raws_in(values: &[RawValue], heap: &mut Heap) -> Option<Self> {
         const _: () = assert!(size_of::<TracedValue>() == size_of::<RawValue>());
@@ -258,6 +260,7 @@ impl Elements {
 
     /// Overwrites `[0..values.len())` of a writable non-COW `ElementsCell` with unmanaged
     /// primitive [`RawValue`]s (e.g. sorted numeric array write-back).
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn write_primitive_raws_in_place(self, values: &[RawValue]) {
         debug_assert!(!self.is_cow() && (self.capacity() as usize) >= values.len());
@@ -390,6 +393,7 @@ impl Elements {
     ///
     /// Caller must ensure `!self.is_cow()`, `idx < self.capacity()`, and that neither the old slot
     /// nor `raw` holds a GC pointer or external RC leaf.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn set_raw_primitive_fast(self, idx: u32, raw: RawValue) {
         debug_assert!(!self.is_cow());
@@ -409,6 +413,7 @@ impl Elements {
     /// Caller must guarantee `!self.is_cow()`, `len <= self.capacity() as usize`, no GC runs for
     /// `'a`, every slot in `0..len` holds an unmanaged primitive (`Int32`/`Float64`, no RC/GC
     /// cell), and every value written back is also an unmanaged primitive.
+    #[cfg(feature = "jit")]
     #[inline]
     #[allow(clippy::cast_ptr_alignment)]
     pub(crate) unsafe fn as_primitive_raws_mut<'a>(self, len: usize) -> &'a mut [RawValue] {

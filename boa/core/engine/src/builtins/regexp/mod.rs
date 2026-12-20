@@ -1234,6 +1234,7 @@ impl RegExp {
     /// invoked from T2 (`rt_t2_regexp_exec_bool`).
     ///
     /// Returns `Some(matched)` on hit, or `None` when the caller must run the full safepoint path.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn try_exec_bool_cell_fast(
         rx_cell: CellPtr,
@@ -1290,6 +1291,7 @@ impl RegExp {
     /// Zero-allocation fast step for `RegExpStringIterator` when the loop body never reads the
     /// yielded match array (e.g. `for (const m of s.matchAll(re)) count++`): advances `lastIndex`
     /// via R2 JIT `find_range_fast` without allocating any match array, elements, slots, or strings.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn try_fast_iterator_step_discard_cell(
         iter_cell: CellPtr,
@@ -1487,6 +1489,7 @@ impl RegExp {
 
     /// Like [`Self::abstract_builtin_exec`], but returns only whether a match occurred, updating
     /// `lastIndex` identically without allocating the match result array or capture substrings.
+    #[cfg(feature = "jit")]
     pub(crate) fn abstract_builtin_exec_bool(
         this: JsObject<RegExp>,
         input: &JsString,

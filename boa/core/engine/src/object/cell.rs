@@ -830,6 +830,7 @@ pub(crate) fn cell_function_set_initial_shape(cell: CellPtr, shape: CellPtr) {
     // SAFETY: `FUNCTION_INITIAL_SHAPE_OFFSET` (`+64`) is a `Cell<RawValue>` prefix field.
     unsafe { cell_function_write_ptr(cell, FUNCTION_INITIAL_SHAPE_OFFSET, shape) };
 }
+#[cfg(feature = "jit")]
 #[inline]
 #[must_use]
 pub(crate) fn cell_function_home_object_ptr(cell: CellPtr) -> Option<CellPtr> {

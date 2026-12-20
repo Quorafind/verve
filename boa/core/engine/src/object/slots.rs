@@ -230,6 +230,7 @@ impl SlotArray {
 
     /// Overwrites an already-in-use non-RC slot `idx` with a non-RC, non-GC primitive [`RawValue`]
     /// (e.g. `RegExp.lastIndex` `Int32`), skipping `TracedValue` drop and write barriers.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn set_raw_primitive_in_place(self, idx: u32, raw: RawValue) {
         debug_assert!(!raw.is_gc_cell());

@@ -2,11 +2,16 @@ use std::cell::{Cell, RefCell};
 
 use crate::{
     JsValue,
-    heap::{HeapBox, HeapRefCell, HeapVal},
-    object::prototype::{HeapValidityCell, ValidityCell},
+    heap::{HeapRefCell, HeapVal},
+    object::prototype::HeapValidityCell,
 };
-use boa_heap::{CellPtr, Heap, RawValue, Trace};
+#[cfg(feature = "jit")]
+use crate::{heap::HeapBox, object::prototype::ValidityCell};
+use boa_heap::Trace;
+#[cfg(feature = "jit")]
+use boa_heap::{CellPtr, Heap, RawValue};
 
+#[cfg(feature = "jit")]
 use super::DeclarativeEnvironment;
 
 #[derive(Debug, Trace)]
@@ -42,6 +47,7 @@ impl GlobalEnvironment {
         }
     }
 
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn bindings_len_validity_cell(&self) -> Option<CellPtr> {
         let vc = self.bindings_len_validity.borrow().as_ref()?.cell_ptr()?;
@@ -53,6 +59,7 @@ impl GlobalEnvironment {
         self.poisoned_flag.set(1);
     }
 
+    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) fn poisoned_flag_ptr(&self) -> *const u8 {
@@ -102,6 +109,7 @@ impl GlobalEnvironment {
 
     /// Ensures every initialized, never-overwritten global declarative slot has a live
     /// [`ValidityCell`] so T2 snapshots can constant-fold global `const`/`class`/`let` reads.
+    #[cfg(feature = "jit")]
     pub(crate) fn ensure_const_validities(
         owner: &HeapBox<DeclarativeEnvironment>,
         heap: &mut Heap,
@@ -165,6 +173,7 @@ impl GlobalEnvironment {
     }
 
     /// Zero-GC snapshot of a never-overwritten initialized global declarative slot.
+    #[cfg(feature = "jit")]
     pub(crate) fn const_slot_snapshot(&self, index: u32) -> Option<(RawValue, CellPtr)> {
         let idx = index as usize;
         if self.mutated.borrow().get(idx).copied().unwrap_or(false) {

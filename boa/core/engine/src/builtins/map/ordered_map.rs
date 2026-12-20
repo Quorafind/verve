@@ -1,9 +1,11 @@
 //! Implements a map type that preserves insertion order with zero-alloc empty state,
 //! single-probe tombstone removal, and zero-copy `RawValue` access.
 
+#[cfg(feature = "jit")]
+use crate::heap::{ValueTag, raw_same_value_zero};
 use crate::{
     JsData, JsValue,
-    heap::{HeapVal, RawValue, ValueTag, hash_raw_value, raw_same_value_zero},
+    heap::{HeapVal, RawValue, hash_raw_value},
     object::JsObject,
 };
 use boa_heap::{Trace, Visitor};
@@ -135,6 +137,7 @@ impl FastMapBuildHasher {
 }
 
 /// Canonicalizes a raw collection key per ECMAScript `CanonicalizeKeyedCollectionKey` (`-0` -> `+0`).
+#[cfg(feature = "jit")]
 #[inline]
 #[must_use]
 pub(crate) fn canonicalize_raw_key(raw: RawValue) -> RawValue {
@@ -519,6 +522,7 @@ impl OrderedMap<JsValue> {
     }
 
     /// Zero-copy raw lookup without boxing `JsValue` or materializing `StringCell`s.
+    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) fn get_raw(&self, key: RawValue) -> Option<RawValue> {
@@ -536,6 +540,7 @@ impl OrderedMap<JsValue> {
     }
 
     /// Zero-copy raw membership test without boxing `JsValue` or materializing `StringCell`s.
+    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) fn contains_raw(&self, key: RawValue) -> bool {
@@ -554,6 +559,7 @@ impl OrderedMap<JsValue> {
     }
 
     /// Zero-copy raw insert/update without boxing `JsValue` or materializing `StringCell`s.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn insert_raw(&mut self, key: RawValue, value: RawValue) {
         let key = canonicalize_raw_key(key);
@@ -584,6 +590,7 @@ impl OrderedMap<JsValue> {
     }
 
     /// Zero-copy raw deletion (single hash probe, in-place tombstone).
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn remove_raw(&mut self, key: RawValue) -> bool {
         if self.table.is_empty() {

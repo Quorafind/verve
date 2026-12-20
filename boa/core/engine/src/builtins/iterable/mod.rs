@@ -705,6 +705,7 @@ impl StoredIteratorRecord {
     }
 
     /// Restores an inline array iterator at `next_index` during T2 deoptimization.
+    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) fn new_inline_array_at(array: JsObject, next_index: u64) -> Self {

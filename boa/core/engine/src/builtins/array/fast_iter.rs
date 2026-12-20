@@ -5,13 +5,13 @@
 
 use std::cmp::Ordering;
 
-use boa_heap::{RawValue, ValueTag};
+use boa_heap::RawValue;
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+use boa_heap::ValueTag;
 
-use crate::{
-    Context, JsObject, JsResult, JsValue,
-    heap::TracedValue,
-    object::elements::{Elements, value_to_element_traced},
-};
+use crate::{Context, JsObject, JsResult, JsValue, object::elements::value_to_element_traced};
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+use crate::{heap::TracedValue, object::elements::Elements};
 use boa_jit_abi::ElementsKind;
 
 use super::fast::array_species_is_default;
@@ -133,6 +133,7 @@ fn raw_cmp_ordering(raw: RawValue) -> Option<Ordering> {
     None
 }
 
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 const fn is_unmanaged_primitive(raw: RawValue) -> bool {
     matches!(
@@ -162,6 +163,7 @@ fn raw_to_boolean_fast(raw: RawValue) -> Option<bool> {
     }
 }
 
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 const fn join_primitive_raw_kind(kind: ElementsKind, raw: RawValue) -> ElementsKind {
     match raw.tag() {
@@ -180,6 +182,7 @@ const fn join_primitive_raw_kind(kind: ElementsKind, raw: RawValue) -> ElementsK
     }
 }
 
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 const fn is_numeric_elements_kind(kind: ElementsKind) -> bool {
     matches!(

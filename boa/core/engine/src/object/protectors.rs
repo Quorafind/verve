@@ -154,6 +154,7 @@ impl Protectors {
     }
 
     /// Returns the monotonic intact-protector bitmask (`bit i == 1` iff `ProtectorKind(i)` intact).
+    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) fn intact_mask(&self) -> u16 {
@@ -163,6 +164,7 @@ impl Protectors {
     }
 
     /// Returns a stable off-heap pointer to the monotonic intact-protector bitmask (`u16`).
+    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) fn intact_mask_ptr(&self) -> *const u16 {

@@ -338,6 +338,7 @@ impl FeedbackVector {
         next
     }
 
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn reset_tiering_counters(cell: CellPtr) {
         let hdr = Self::header(cell);

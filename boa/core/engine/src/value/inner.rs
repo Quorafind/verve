@@ -6,19 +6,11 @@ use std::{
 
 use boa_heap::{RawValue, ValueTag};
 use boa_string::JsString;
-use cfg_if::cfg_if;
 
 use crate::{JsBigInt, JsSymbol};
 
-cfg_if!(
-    if #[cfg(feature = "jsvalue-enum")] {
-        mod legacy;
-        pub(crate) use legacy::EnumBasedValue as InnerValue;
-    } else {
-        mod nan_boxed;
-        pub(crate) use nan_boxed::NanBoxedValue as InnerValue;
-    }
-);
+mod nan_boxed;
+pub(crate) use nan_boxed::NanBoxedValue as InnerValue;
 
 /// Packs an owned [`JsString`] into a `STRING_TAG` [`RawValue`] without touching refcount.
 #[inline]

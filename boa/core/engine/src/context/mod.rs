@@ -166,11 +166,13 @@ pub struct Context {
 
     /// Cache of short Latin-1 string literals interned as immortal `PermSpace` `StringCell`s
     /// for T2 constants so object-field stores bypass `TestNotRc` / `StoreFieldRc` / finalizers.
+    #[cfg(feature = "jit")]
     perm_string_cache: rustc_hash::FxHashMap<JsString, boa_heap::RawValue>,
 
     /// Lazily initialized 256-entry table of immortal `PermSpace` 1-byte Latin-1 `StringCell`s
     /// (`HEAP_STRING_TAG`) shared between `StoreLiteral` and T1/T2 `str[i]` so single-character
     /// comparisons (`c === 'M'`, `switch (c)`) hit single-instruction pointer equality.
+    #[cfg(feature = "jit")]
     perm_latin1_chars: Option<Box<[u64; 256]>>,
 
     /// Garbage-collected heap for this context. Declared last so every rooted/weak handle on
@@ -243,6 +245,7 @@ impl Context {
 
     /// Returns the pointer to the 256-entry immortal Latin-1 char table if already allocated,
     /// or `0` without allocating.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn perm_latin1_chars_ptr_or_null(&self) -> usize {
         self.perm_latin1_chars
@@ -252,6 +255,7 @@ impl Context {
 
     /// Returns a stable pointer to the 256-entry table of immortal `PermSpace` 1-byte Latin-1
     /// `StringCell` raw values (`HEAP_STRING_TAG`), allocating it on first use.
+    #[cfg(feature = "jit")]
     pub(crate) fn perm_latin1_char_table(&mut self) -> *const u64 {
         if let Some(table) = &self.perm_latin1_chars {
             return table.as_ptr();
@@ -275,6 +279,7 @@ impl Context {
     /// so T1/T2 stores avoid external-RC refcount/finalizer overhead and write barriers.
     ///
     /// Allocates strictly in `PermSpace` (never triggers GC or relocates cells).
+    #[cfg(feature = "jit")]
     pub(crate) fn intern_perm_latin1_string(&mut self, s: &JsString) -> Option<boa_heap::RawValue> {
         const MAX_PERM_INTERN_ENTRIES: usize = 4096;
         let js_str = s.as_str();
@@ -1600,7 +1605,9 @@ impl ContextBuilder {
             can_block: self.can_block,
             data: HostDefined::default(),
             private_elements: boa_heap::HeapWeakMap::new(),
+            #[cfg(feature = "jit")]
             perm_string_cache: rustc_hash::FxHashMap::default(),
+            #[cfg(feature = "jit")]
             perm_latin1_chars: None,
             heap,
         };

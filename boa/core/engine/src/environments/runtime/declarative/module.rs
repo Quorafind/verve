@@ -1,15 +1,20 @@
 use std::cell::RefCell;
 
 use boa_ast::scope::Scope;
-use boa_heap::{CellPtr, Heap, RawValue, Trace};
+use boa_heap::Trace;
+#[cfg(feature = "jit")]
+use boa_heap::{CellPtr, Heap, RawValue};
 
 use crate::{
     JsString, JsValue,
-    heap::{HeapBox, HeapRefCell, HeapVal},
+    heap::{HeapRefCell, HeapVal},
     module::{HeapModule, Module},
-    object::prototype::{HeapValidityCell, ValidityCell},
+    object::prototype::HeapValidityCell,
 };
+#[cfg(feature = "jit")]
+use crate::{heap::HeapBox, object::prototype::ValidityCell};
 
+#[cfg(feature = "jit")]
 use super::DeclarativeEnvironment;
 
 /// Type of accessor used to access an indirect binding.
@@ -89,6 +94,7 @@ impl ModuleEnvironment {
 
     /// Ensures every initialized, never-overwritten direct binding on this module environment has
     /// a live [`ValidityCell`] so T2 snapshots can constant-fold immutable ES module bindings.
+    #[cfg(feature = "jit")]
     pub(crate) fn ensure_const_validities(
         owner: &HeapBox<DeclarativeEnvironment>,
         heap: &mut Heap,
@@ -152,6 +158,7 @@ impl ModuleEnvironment {
     }
 
     /// Zero-GC snapshot of a never-overwritten initialized direct module binding.
+    #[cfg(feature = "jit")]
     pub(crate) fn const_slot_snapshot(&self, index: u32) -> Option<(RawValue, CellPtr)> {
         let idx = index as usize;
         if self.mutated.borrow().get(idx).copied().unwrap_or(false) {

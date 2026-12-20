@@ -1262,6 +1262,7 @@ impl ShapeCell {
     }
 
     /// Zero-GC lookup of an existing `ElementsKind` transition child on a non-dictionary shape.
+    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) fn lookup_elements_kind_transition(
@@ -1446,6 +1447,7 @@ impl ShapeCell {
             .map_or((0, 0), |p| (p.entry_count(), p.insertions_since_prune))
     }
 
+    #[cfg(feature = "jit")]
     pub(crate) fn lookup_prototype_transition(&self, proto: Option<CellPtr>) -> Option<CellPtr> {
         self.lookup_prototype_transition_raw(proto)
     }

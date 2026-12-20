@@ -23,8 +23,10 @@ use boa_heap::{
     ValueTag, Visitor, align_up, cell_prefix_ref, heap_string_ptr_from_raw_value,
     untyped_cell_type_id,
 };
+#[cfg(feature = "jit")]
+use boa_jit_abi::Bump;
 use boa_jit_abi::{
-    Bump, STRING_CELL_DATA_OFFSET, STRING_CELL_FLAG_UTF16, STRING_CELL_FLAGS_OFFSET,
+    STRING_CELL_DATA_OFFSET, STRING_CELL_FLAG_UTF16, STRING_CELL_FLAGS_OFFSET,
     STRING_CELL_LEN_OFFSET,
 };
 use boa_string::{JsStr, JsString, StaticJsStrings};
@@ -110,6 +112,7 @@ pub(crate) fn alloc_latin1_string_cell_in<F: FnOnce(&mut [u8])>(
 }
 
 /// Allocates an immortal, non-moving Latin-1 `StringCell` in `PermSpace` for T2 string constants.
+#[cfg(feature = "jit")]
 #[inline]
 pub(crate) fn alloc_perm_latin1_string_cell_in(bytes: &[u8], heap: &mut Heap) -> CellPtr {
     debug_assert!(u32::try_from(bytes.len()).is_ok());
@@ -135,6 +138,7 @@ pub(crate) fn alloc_perm_latin1_string_cell_in(bytes: &[u8], heap: &mut Heap) ->
 ///
 /// Returns `Some(HEAP_STRING_TAG | cell)` when the bump window has enough room, or `None` when
 /// the caller must fall back to [`alloc_latin1_string_cell_in`].
+#[cfg(feature = "jit")]
 #[inline]
 pub(crate) fn try_bump_alloc_latin1_string_cell<F: FnOnce(&mut [u8])>(
     bump: &mut Bump,
@@ -173,6 +177,7 @@ pub(crate) fn try_bump_alloc_latin1_string_cell<F: FnOnce(&mut [u8])>(
 ///
 /// # Safety
 /// Caller guarantees `cell` is a live, non-forwarded `StringCell` and no GC runs for `'a`.
+#[cfg(feature = "jit")]
 #[inline]
 #[must_use]
 pub(crate) unsafe fn string_cell_as_latin1<'a>(cell: CellPtr) -> Option<&'a [u8]> {
@@ -194,6 +199,7 @@ pub(crate) unsafe fn string_cell_as_latin1<'a>(cell: CellPtr) -> Option<&'a [u8]
 /// when at least `align_up(16 + MAX_HEAP_STRING_BYTES, 8)` bytes remain. Returns:
 /// - `Some(raw)` if `fill` returned `Some(len)` (committing the TLAB cursor only when `len >= 2`),
 /// - `None` if the TLAB has insufficient headroom or `fill` returned `None` (cursor untouched).
+#[cfg(feature = "jit")]
 #[inline]
 pub(crate) fn try_bump_write_latin1_string_cell_direct<F>(
     bump: &mut Bump,
@@ -312,6 +318,7 @@ pub(crate) fn raw_string_needs_drop(raw: RawValue) -> bool {
 
 /// Returns the UTF-16 code-unit length of any string [`RawValue`] (`String` or `HeapString`)
 /// in `O(1)` without flattening `RopeString`s.
+#[cfg(feature = "jit")]
 #[inline]
 #[must_use]
 pub(crate) fn raw_string_len(raw: RawValue) -> Option<usize> {

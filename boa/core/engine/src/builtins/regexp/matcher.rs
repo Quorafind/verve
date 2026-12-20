@@ -61,6 +61,7 @@ impl Drop for ReleaseWidened {
 }
 
 /// Outcome of [`CompiledMatcher::find_range_fast`].
+#[cfg(feature = "jit")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FastMatchRange {
     /// R2 JIT matched the half-open code-unit range `(start, end)`.
@@ -195,6 +196,7 @@ impl CompiledMatcher {
     }
 
     /// Zero-allocation R2 JIT range search using a caller-owned backtracking stack.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(super) fn find_range_fast(
         &self,

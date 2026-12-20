@@ -26,8 +26,10 @@ pub use boa_heap::{
     raw_weak_from_cell, trace_cell,
 };
 pub use facade::{FacadeObject, FacadeValue};
+#[cfg(feature = "jit")]
+pub(crate) use slots::raw_same_value_zero;
 pub use slots::{HeapBox, HeapObj, HeapRefCell, HeapVal, HeapWeakBox, HeapWeakObj};
-pub(crate) use slots::{HeapOptCell, RootedBox, hash_raw_value, raw_same_value_zero};
+pub(crate) use slots::{HeapOptCell, RootedBox, hash_raw_value};
 pub use traced::TracedValue;
 
 use crate::context::Context;

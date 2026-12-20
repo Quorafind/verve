@@ -2,10 +2,13 @@
 //! single-probe tombstone removal, and zero-copy `RawValue` access.
 
 use crate::{
-    JsData, JsValue,
-    builtins::map::ordered_map::{FastMapBuildHasher, canonicalize_raw_key},
-    heap::{HeapVal, RawValue, raw_same_value_zero},
+    JsData, JsValue, builtins::map::ordered_map::FastMapBuildHasher, heap::HeapVal,
     object::JsObject,
+};
+#[cfg(feature = "jit")]
+use crate::{
+    builtins::map::ordered_map::canonicalize_raw_key,
+    heap::{RawValue, raw_same_value_zero},
 };
 use boa_heap::{Trace, Visitor};
 use hashbrown::HashTable;
@@ -129,6 +132,7 @@ impl OrderedSet {
     }
 
     /// Zero-copy raw insertion without boxing `JsValue` or materializing `StringCell`s.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn add_raw(&mut self, value: RawValue) -> bool {
         let value = canonicalize_raw_key(value);
@@ -183,6 +187,7 @@ impl OrderedSet {
     }
 
     /// Zero-copy raw deletion (single hash probe, in-place tombstone).
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn delete_raw(&mut self, value: RawValue) -> bool {
         if self.table.is_empty() {
@@ -238,6 +243,7 @@ impl OrderedSet {
     }
 
     /// Zero-copy raw membership test.
+    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) fn contains_raw(&self, value: RawValue) -> bool {

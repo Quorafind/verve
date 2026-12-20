@@ -61,6 +61,7 @@ static VALIDITY_CELL_SHAPE: CellShape = CellShape {
 };
 
 impl ValidityCell {
+    #[cfg(feature = "jit")]
     pub(crate) fn new_in(heap: &mut Heap) -> CellPtr {
         heap.alloc_fixed(
             &VALIDITY_CELL_SHAPE,

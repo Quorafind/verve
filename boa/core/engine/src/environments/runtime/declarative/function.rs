@@ -6,11 +6,15 @@ use crate::{
     JsNativeError, JsObject, JsResult, JsValue,
     builtins::function::OrdinaryFunction,
     environments::ContextCellHandle,
-    heap::{HeapBox, HeapObj, HeapRefCell, HeapVal},
-    object::prototype::{HeapValidityCell, ValidityCell},
+    heap::{HeapObj, HeapRefCell, HeapVal},
+    object::prototype::HeapValidityCell,
 };
+#[cfg(feature = "jit")]
+use crate::{heap::HeapBox, object::prototype::ValidityCell};
+#[cfg(feature = "jit")]
 use boa_heap::RawValue;
 
+#[cfg(feature = "jit")]
 use super::DeclarativeEnvironment;
 
 #[derive(Debug, Trace)]
@@ -92,6 +96,7 @@ impl FunctionEnvironment {
 
     /// Ensures every initialized, never-overwritten slot on this function environment has a live
     /// [`ValidityCell`] so T2 snapshots can constant-fold immutable CJS/closure bindings.
+    #[cfg(feature = "jit")]
     pub(crate) fn ensure_const_validities(
         owner: &HeapBox<DeclarativeEnvironment>,
         heap: &mut Heap,
@@ -167,6 +172,7 @@ impl FunctionEnvironment {
     }
 
     /// Returns `true` when `index` has already been overwritten (so no T2 `StackConst` folds it).
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn is_slot_mutated(&self, index: u32) -> bool {
         self.mutated
@@ -177,6 +183,7 @@ impl FunctionEnvironment {
     }
 
     /// Zero-GC snapshot of an initialized, never-overwritten function environment slot.
+    #[cfg(feature = "jit")]
     pub(crate) fn const_slot_snapshot(&self, index: u32) -> Option<(RawValue, CellPtr)> {
         if self.bindings.is_poisoned() {
             return None;

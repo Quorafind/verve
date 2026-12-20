@@ -29,11 +29,9 @@ use crate::{
     property::{PropertyDescriptor, PropertyKey},
     value::PreferredType,
 };
-#[cfg(not(feature = "jsvalue-enum"))]
-use boa_heap::GlobalSlot;
 use boa_heap::{
-    CellPtr, RawGlobalSlot, RawWeakSlot, Trace, clone_raw_global, clone_raw_weak, drop_raw_global,
-    drop_raw_weak, managed_payload_ref, raw_global_cell_ptr, raw_global_equals,
+    CellPtr, GlobalSlot, RawGlobalSlot, RawWeakSlot, Trace, clone_raw_global, clone_raw_weak,
+    drop_raw_global, drop_raw_weak, managed_payload_ref, raw_global_cell_ptr, raw_global_equals,
     raw_global_from_cell, raw_weak_cell_ptr, raw_weak_from_cell,
 };
 use boa_jit_abi::ObjectFlags;
@@ -51,7 +49,6 @@ use std::{
     result::Result as StdResult,
 };
 
-#[cfg(not(feature = "jsvalue-enum"))]
 use std::ptr::NonNull;
 
 /// A wrapper type for an immutably borrowed type T.
@@ -146,7 +143,6 @@ pub(super) fn next_identity_hash() -> u32 {
 
 impl JsObject {
     /// Converts the `JsObject` into a raw pointer to its immobile `GlobalSlot`.
-    #[cfg(not(feature = "jsvalue-enum"))]
     pub(crate) fn into_raw(self) -> NonNull<GlobalSlot> {
         let this = ManuallyDrop::new(self);
         this.slot.as_non_null()
@@ -157,7 +153,6 @@ impl JsObject {
     /// # Safety
     /// The caller must ensure that the pointer is valid and points to a live `GlobalSlot`
     /// owning a reference count for a `VTableObject`.
-    #[cfg(not(feature = "jsvalue-enum"))]
     pub(crate) unsafe fn from_raw(raw: NonNull<GlobalSlot>) -> Self {
         JsObject {
             slot: RawGlobalSlot::from_non_null(raw),

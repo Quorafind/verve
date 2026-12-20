@@ -65,18 +65,21 @@ impl DeclarativeEnvironment {
 
     /// Ensures every initialized, never-overwritten global declarative slot has a live
     /// [`ValidityCell`](crate::object::prototype::ValidityCell) for T2 constant folding.
+    #[cfg(feature = "jit")]
     pub(crate) fn ensure_global_const_validities(this: &HeapBox<Self>, heap: &mut Heap) {
         GlobalEnvironment::ensure_const_validities(this, heap);
     }
 
     /// Ensures every initialized, never-overwritten function environment slot has a live
     /// [`ValidityCell`](crate::object::prototype::ValidityCell) for T2 constant folding.
+    #[cfg(feature = "jit")]
     pub(crate) fn ensure_function_const_validities(this: &HeapBox<Self>, heap: &mut Heap) {
         FunctionEnvironment::ensure_const_validities(this, heap);
     }
 
     /// Ensures every initialized, never-overwritten module environment slot has a live
     /// [`ValidityCell`](crate::object::prototype::ValidityCell) for T2 constant folding.
+    #[cfg(feature = "jit")]
     pub(crate) fn ensure_module_const_validities(this: &HeapBox<Self>, heap: &mut Heap) {
         ModuleEnvironment::ensure_const_validities(this, heap);
     }
@@ -92,6 +95,7 @@ impl DeclarativeEnvironment {
     }
 
     /// Returns whether this environment is a lexical block environment.
+    #[cfg(feature = "jit")]
     pub(crate) fn is_lexical(&self) -> bool {
         matches!(self.kind(), DeclarativeEnvironmentKind::Lexical(_))
     }
@@ -213,6 +217,7 @@ impl DeclarativeEnvironment {
     }
 
     /// Returns the stable off-heap poisoned flag byte pointer for a global environment.
+    #[cfg(feature = "jit")]
     #[inline]
     #[must_use]
     pub(crate) fn global_poisoned_flag_ptr(&self) -> Option<*const u8> {

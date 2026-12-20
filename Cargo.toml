@@ -26,7 +26,8 @@ path = "src/bin/verve.rs"
 # `verve-webview`: embeddable GPUI webview component (`DomView`, `DomElement`, `GpuiMeasurer`, `screenshot`), zero Electron deps.
 # `verve-browser`: standalone multi-tab sandboxed web browser, zero Electron deps.
 members = ["crates/verve-dom", "crates/verve-asar", "crates/verve-napi", "crates/verve-gpu", "crates/verve-page", "crates/verve-webview", "crates/verve-browser", "crates/verve-electron", "crates/verve-gpui", "crates/verve-layout", "crates/verve-http1", "crates/verve-net"]
-# Boa keeps its own workspace, as upstream has it, so `git subtree pull` stays a plain merge.
+# Verve's dedicated JS engine (Immix Moving GC, NaN-boxed RawValue, T1/T2 JIT, boa_regex)
+# lives in its own sub-workspace for independent engine/JIT verification and lint profiles.
 exclude = ["boa", "patches/taffy"]
 
 [workspace.dependencies]

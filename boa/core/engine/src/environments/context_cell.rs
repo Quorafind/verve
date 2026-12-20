@@ -46,6 +46,7 @@ const _: () = {
 ///
 /// # Safety
 /// `cell` must be a live, non-forwarded `ContextCell` under no-GC.
+#[cfg(feature = "jit")]
 #[inline]
 pub(crate) unsafe fn context_cell_parent(cell: CellPtr) -> Option<CellPtr> {
     // SAFETY: Caller guarantees `cell` is a live `ContextCell` under no-GC.

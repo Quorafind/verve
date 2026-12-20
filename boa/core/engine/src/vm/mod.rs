@@ -189,7 +189,6 @@ pub struct Vm {
 
 /// Arguments popped off the [`Stack`]: inline when there are few, else in a `Vec`.
 #[derive(Debug)]
-#[cfg_attr(feature = "jsvalue-enum", allow(variant_size_differences))]
 pub(crate) enum PoppedArguments {
     Inline(arrayvec::ArrayVec<JsValue, { PoppedArguments::INLINE }>),
     Heap(Vec<JsValue>),

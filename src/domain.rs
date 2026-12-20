@@ -55,6 +55,7 @@ pub(crate) fn exit(context: &mut Context, domain: &JsObject) {
 }
 
 /// Enters `recv.domain` when `recv` is an object carrying a non-disposed `domain` property.
+#[cfg(feature = "napi")]
 pub(crate) fn enter_from_receiver(context: &mut Context, recv: &JsValue) -> Option<JsObject> {
     let obj = recv.as_object()?;
     let domain_val = obj.get(js_string!("domain"), context).ok()?;

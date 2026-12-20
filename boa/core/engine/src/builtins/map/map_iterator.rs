@@ -197,6 +197,7 @@ impl MapIterator {
 
     /// Like [`Self::advance_raw_cell`], but requires `PropertyNameKind::KeyAndValue` (`entries`)
     /// and returns [`RawMapStep::NotApplicable`] without advancing the iterator otherwise.
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn advance_entry_raw_cell(iter_cell: boa_heap::CellPtr) -> RawMapStep {
         Self::advance_raw_cell_inner(iter_cell, true)
